@@ -78,11 +78,9 @@ namespace geosun::splat::training::kernels {
         rgb_out[2 * num_pixels + idx] = rgb.z;
     }
 
-    template <bool ApplyCRF>
     __global__ void ppisp_inverse_chw_kernel(int height, int width, const float* __restrict__ exposure_params,
                                              const VignettingChannelParams* __restrict__ vignetting_params,
                                              const ColorPPISPParams* __restrict__ color_params,
-                                             const CRFPPISPChannelParams* __restrict__ crf_params,
                                              const float* __restrict__ rgb_in, float* __restrict__ rgb_out,
                                              int camera_idx, int frame_idx) {
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -90,9 +88,6 @@ namespace geosun::splat::training::kernels {
         if (idx >= num_pixels)
             return;
         float3 rgb = make_float3(rgb_in[idx], rgb_in[num_pixels + idx], rgb_in[2 * num_pixels + idx]);
-        if constexpr (ApplyCRF) {
-            rgb = ppisp_invert_crf(rgb, &crf_params[camera_idx * 3]);
-        }
         rgb = ppisp_invert_color(rgb, &color_params[frame_idx]);
         rgb = ppisp_invert_vignetting(rgb, &vignetting_params[camera_idx * 3], make_float2(idx % width + 0.5f, idx / width + 0.5f),
                                       static_cast<float>(width), static_cast<float>(height));
@@ -103,17 +98,15 @@ namespace geosun::splat::training::kernels {
     }
 
     // Backward kernel (CHW layout)
-    template <int BLOCK_SIZE, bool ApplyCRF, bool ClampWithoutCRF = true>
+    template <int BLOCK_SIZE, bool ClampWithoutCRF = true>
     __global__ void ppisp_backward_chw_kernel(int height, int width, int num_cameras, int num_frames,
                                               const float* __restrict__ exposure_params,
                                               const VignettingChannelParams* __restrict__ vignetting_params,
                                               const ColorPPISPParams* __restrict__ color_params,
-                                              const CRFPPISPChannelParams* __restrict__ crf_params,
                                               const float* __restrict__ rgb_in, const float* grad_rgb_out,
                                               float* __restrict__ grad_exposure_params,
                                               VignettingChannelParams* __restrict__ grad_vignetting_params,
                                               ColorPPISPParams* __restrict__ grad_color_params,
-                                              CRFPPISPChannelParams* __restrict__ grad_crf_params,
                                               float* grad_rgb_in, int camera_idx, int frame_idx) {
         constexpr int WARP_SIZE = 32;
         constexpr int NUM_WARPS = BLOCK_SIZE / WARP_SIZE;
@@ -129,7 +122,6 @@ namespace geosun::splat::training::kernels {
         float grad_exposure_local = 0.0f;
         VignettingChannelParams grad_vignetting_local[3] = {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}};
         ColorPPISPParams grad_color_local = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
-        CRFPPISPChannelParams grad_crf_local[3] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
 
         for (int idx = static_cast<int>(blockIdx.x) * BLOCK_SIZE + tid; idx < num_pixels; idx += stride) {
             float3 grad_rgb = make_float3(grad_rgb_out[0 * num_pixels + idx], grad_rgb_out[1 * num_pixels + idx],
@@ -176,11 +168,7 @@ namespace geosun::splat::training::kernels {
             }
 
             // Backward pass (reverse order)
-            if constexpr (ApplyCRF) {
-                if (camera_idx != -1) {
-                    ppisp_apply_crf_bwd(rgb_after_color, &crf_params[camera_idx * 3], grad_rgb, grad_rgb, grad_crf_local);
-                }
-            } else if constexpr (ClampWithoutCRF) {
+            if constexpr (ClampWithoutCRF) {
                 if (camera_idx != -1) {
                     // Only block gradients that push further past [0, 1]; allow gradients that restore saturated values.
                     if ((rgb_after_color.x <= 0.0f && grad_rgb.x > 0.0f) ||
@@ -219,7 +207,7 @@ namespace geosun::splat::training::kernels {
         }
 
         // Single-barrier warp-shuffle block reduction over active parameter accumulators.
-        float acc[36];
+        float acc[24];
         acc[0] = grad_exposure_local;
         acc[1] = grad_color_local.b.x;
         acc[2] = grad_color_local.b.y;
@@ -237,19 +225,10 @@ namespace geosun::splat::training::kernels {
             acc[9 + ch * 5 + 3] = grad_vignetting_local[ch].alpha1;
             acc[9 + ch * 5 + 4] = grad_vignetting_local[ch].alpha2;
         }
-        if constexpr (ApplyCRF) {
-#pragma unroll
-            for (int ch = 0; ch < 3; ++ch) {
-                acc[24 + ch * 4 + 0] = grad_crf_local[ch].toe;
-                acc[24 + ch * 4 + 1] = grad_crf_local[ch].shoulder;
-                acc[24 + ch * 4 + 2] = grad_crf_local[ch].gamma;
-                acc[24 + ch * 4 + 3] = grad_crf_local[ch].center;
-            }
-        }
 
-        __shared__ float warp_sums[(ApplyCRF ? 36 : 24) * NUM_WARPS];
+        __shared__ float warp_sums[24 * NUM_WARPS];
         const int k_begin = (frame_idx != -1) ? 0 : 9;
-        const int k_end = (camera_idx != -1) ? (ApplyCRF ? 36 : 24) : 9;
+        const int k_end = (camera_idx != -1) ? 24 : 9;
         for (int k = k_begin; k < k_end; ++k) {
             float val = acc[k];
 #pragma unroll
@@ -283,7 +262,7 @@ namespace geosun::splat::training::kernels {
                     case 7: atomicAdd(&out_c->n.x, sum); break;
                     default: atomicAdd(&out_c->n.y, sum); break;
                     }
-                } else if (tid < 24) {
+                } else {
                     const int v = tid - 9;
                     VignettingChannelParams* out_v = &grad_vignetting_params[camera_idx * 3 + (v / 5)];
                     switch (v % 5) {
@@ -292,15 +271,6 @@ namespace geosun::splat::training::kernels {
                     case 2: atomicAdd(&out_v->alpha0, sum); break;
                     case 3: atomicAdd(&out_v->alpha1, sum); break;
                     default: atomicAdd(&out_v->alpha2, sum); break;
-                    }
-                } else if constexpr (ApplyCRF) {
-                    const int c = tid - 24;
-                    CRFPPISPChannelParams* out_crf = &grad_crf_params[camera_idx * 3 + (c / 4)];
-                    switch (c % 4) {
-                    case 0: atomicAdd(&out_crf->toe, sum); break;
-                    case 1: atomicAdd(&out_crf->shoulder, sum); break;
-                    case 2: atomicAdd(&out_crf->gamma, sum); break;
-                    default: atomicAdd(&out_crf->center, sum); break;
                     }
                 }
             }
@@ -374,116 +344,6 @@ namespace geosun::splat::training::kernels {
             ppisp_adam_one(g3.params, g3.exp_avg, g3.exp_avg_sq, g3.grad, idx - t012, lr, beta1, beta2, bc1_rcp,
                            bc2_sqrt_rcp, eps);
         }
-    }
-
-    __device__ __forceinline__ void ppisp_adagrad_one(float* params, float* accum, const float* grad, int idx,
-                                                      float lr, float eps) {
-        const bool valid_param = isfinite(params[idx]);
-        const float p = valid_param ? params[idx] : 0.0f;
-        const float g = valid_param && isfinite(grad[idx]) ? grad[idx] : 0.0f;
-        float a0 = valid_param && isfinite(accum[idx]) && accum[idx] >= 0.0f ? accum[idx] : 0.0f;
-        float a = a0 + g * g;
-        if (!isfinite(a))
-            a = a0;
-        const float updated = p - lr * g / (sqrtf(a) + eps);
-        if (isfinite(updated)) {
-            params[idx] = updated;
-            accum[idx] = a;
-        }
-    }
-
-    __global__ void ppisp_adagrad_update_batched_kernel(PPISPAdamGroup g0, PPISPAdamGroup g1, PPISPAdamGroup g2,
-                                                         PPISPAdamGroup g3, float lr, float eps) {
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        const int n0 = g0.n > 0 ? g0.n : 0;
-        const int n1 = g1.n > 0 ? g1.n : 0;
-        const int n2 = g2.n > 0 ? g2.n : 0;
-        const int n3 = g3.n > 0 ? g3.n : 0;
-        const int t01 = n0 + n1;
-        const int t012 = t01 + n2;
-        const int total = t012 + n3;
-        if (idx >= total)
-            return;
-        if (idx < n0) {
-            ppisp_adagrad_one(g0.params, g0.exp_avg_sq, g0.grad, idx, lr, eps);
-        } else if (idx < t01) {
-            ppisp_adagrad_one(g1.params, g1.exp_avg_sq, g1.grad, idx - n0, lr, eps);
-        } else if (idx < t012) {
-            ppisp_adagrad_one(g2.params, g2.exp_avg_sq, g2.grad, idx - t01, lr, eps);
-        } else {
-            ppisp_adagrad_one(g3.params, g3.exp_avg_sq, g3.grad, idx - t012, lr, eps);
-        }
-    }
-
-    // One thread owns one camera's 15 vignetting params so grad += needs no atomics.
-    __global__ void ppisp_vignetting_reg_kernel(const float* __restrict__ vig, float* __restrict__ grad,
-                                                float* __restrict__ loss, int num_cameras, float w_center,
-                                                float w_channel, float w_non_pos, float w_alpha_l2) {
-        using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
-        __shared__ typename BlockReduce::TempStorage temp;
-
-        float local_loss = 0.0f;
-        const int cam = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-        if (cam < num_cameras) {
-            const float* p = vig + static_cast<size_t>(cam) * 15;
-            float* g = grad ? grad + static_cast<size_t>(cam) * 15 : nullptr;
-            const float inv_center = 1.0f / static_cast<float>(num_cameras * 3);
-            const float inv_non_pos = 1.0f / static_cast<float>(num_cameras * 3 * 3);
-            const float inv_channel = 1.0f / static_cast<float>(num_cameras * 5 * 3);
-
-            if (w_center != 0.0f) {
-                const float s = w_center * 2.0f * inv_center;
-                for (int ch = 0; ch < 3; ++ch) {
-                    const float cx = p[ch * 5 + 0];
-                    const float cy = p[ch * 5 + 1];
-                    local_loss += w_center * (cx * cx + cy * cy) * inv_center;
-                    if (g) {
-                        g[ch * 5 + 0] += s * cx;
-                        g[ch * 5 + 1] += s * cy;
-                    }
-                }
-            }
-            if (w_non_pos != 0.0f || w_alpha_l2 != 0.0f) {
-                const float s_l2 = w_alpha_l2 * 2.0f * inv_non_pos;
-                for (int ch = 0; ch < 3; ++ch) {
-                    for (int a = 0; a < 3; ++a) {
-                        const float alpha = p[ch * 5 + 2 + a];
-                        if (w_non_pos != 0.0f && alpha > 0.0f) {
-                            local_loss += w_non_pos * alpha * inv_non_pos;
-                            if (g)
-                                g[ch * 5 + 2 + a] += w_non_pos * inv_non_pos;
-                        }
-                        if (w_alpha_l2 != 0.0f) {
-                            local_loss += w_alpha_l2 * alpha * alpha * inv_non_pos;
-                            if (g)
-                                g[ch * 5 + 2 + a] += s_l2 * alpha;
-                        }
-                    }
-                }
-            }
-            if (w_channel != 0.0f) {
-                const float s = w_channel * 2.0f * inv_channel;
-                for (int param = 0; param < 5; ++param) {
-                    float vals[3];
-                    float mean = 0.0f;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        vals[ch] = p[ch * 5 + param];
-                        mean += vals[ch];
-                    }
-                    mean /= 3.0f;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        const float diff = vals[ch] - mean;
-                        local_loss += w_channel * diff * diff * inv_channel;
-                        if (g)
-                            g[ch * 5 + param] += s * diff;
-                    }
-                }
-            }
-        }
-
-        const float block_loss = BlockReduce(temp).Sum(local_loss);
-        if (loss && threadIdx.x == 0 && block_loss != 0.0f)
-            atomicAdd(loss, block_loss);
     }
 
     // Per-frame ZCA color latent L2.
@@ -641,20 +501,13 @@ namespace geosun::splat::training::kernels {
     }
 
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
-                                  const float* crf_params, const float* rgb_in, float* rgb_out, int height, int width,
-                                  int camera_idx, int frame_idx, cudaStream_t stream, bool apply_crf) {
+                                  const float* rgb_in, float* rgb_out, int height, int width,
+                                  int camera_idx, int frame_idx, cudaStream_t stream) {
         stream = resolve_stream(stream);
-        if (apply_crf) {
-            ppisp_inverse_chw_kernel<true><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
-                height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-                reinterpret_cast<const ColorPPISPParams*>(color_params), reinterpret_cast<const CRFPPISPChannelParams*>(crf_params),
-                rgb_in, rgb_out, camera_idx, frame_idx);
-        } else {
-            ppisp_inverse_chw_kernel<false><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
-                height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-                reinterpret_cast<const ColorPPISPParams*>(color_params), reinterpret_cast<const CRFPPISPChannelParams*>(crf_params),
-                rgb_in, rgb_out, camera_idx, frame_idx);
-        }
+        ppisp_inverse_chw_kernel<<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+            height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+            reinterpret_cast<const ColorPPISPParams*>(color_params),
+            rgb_in, rgb_out, camera_idx, frame_idx);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP inverse kernel launch failed");
     }
 
@@ -669,11 +522,11 @@ namespace geosun::splat::training::kernels {
     }
 
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
-                                   const float* color_params, const float* crf_params, const float* rgb_in,
+                                   const float* color_params, const float* rgb_in,
                                    const float* grad_rgb_out, float* grad_exposure_params,
-                                   float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
+                                   float* grad_vignetting_params, float* grad_color_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
-                                   int camera_idx, int frame_idx, cudaStream_t stream, bool apply_crf,
+                                   int camera_idx, int frame_idx, cudaStream_t stream,
                                    bool clamp_without_crf) {
         stream = resolve_stream(stream);
         int num_pixels = height * width;
@@ -682,22 +535,20 @@ namespace geosun::splat::training::kernels {
         int threads = PPISP_BLOCK_SIZE;
         int blocks = min(divUp(num_pixels, threads), 512);
 
-        auto launch = [&](auto apply_crf_tag, auto clamp_tag) {
-            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, apply_crf_tag.value, clamp_tag.value><<<blocks, threads, 0, stream>>>(
+        if (clamp_without_crf) {
+            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, true><<<blocks, threads, 0, stream>>>(
                 height, width, num_cameras, num_frames, exposure_params,
                 reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-                reinterpret_cast<const ColorPPISPParams*>(color_params),
-                reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
+                reinterpret_cast<const ColorPPISPParams*>(color_params), rgb_in, grad_rgb_out, grad_exposure_params,
                 reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
-                reinterpret_cast<ColorPPISPParams*>(grad_color_params),
-                reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx);
-        };
-        if (apply_crf) {
-            launch(std::true_type{}, std::false_type{});
-        } else if (clamp_without_crf) {
-            launch(std::false_type{}, std::true_type{});
+                reinterpret_cast<ColorPPISPParams*>(grad_color_params), grad_rgb_in, camera_idx, frame_idx);
         } else {
-            launch(std::false_type{}, std::false_type{});
+            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, false><<<blocks, threads, 0, stream>>>(
+                height, width, num_cameras, num_frames, exposure_params,
+                reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+                reinterpret_cast<const ColorPPISPParams*>(color_params), rgb_in, grad_rgb_out, grad_exposure_params,
+                reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
+                reinterpret_cast<ColorPPISPParams*>(grad_color_params), grad_rgb_in, camera_idx, frame_idx);
         }
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");
@@ -737,37 +588,6 @@ namespace geosun::splat::training::kernels {
             exposure, vignetting, color, crf, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps,
             f_lr, f_bc1_rcp, f_bc2_sqrt_rcp);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP batched Adam update kernel launch failed");
-    }
-
-    void launch_ppisp_adagrad_update_batched(PPISPAdamGroup exposure, PPISPAdamGroup vignetting, PPISPAdamGroup color,
-                                             PPISPAdamGroup crf, float lr, float eps, cudaStream_t stream) {
-        const int n0 = exposure.n > 0 ? exposure.n : 0;
-        const int n1 = vignetting.n > 0 ? vignetting.n : 0;
-        const int n2 = color.n > 0 ? color.n : 0;
-        const int n3 = crf.n > 0 ? crf.n : 0;
-        const int total = n0 + n1 + n2 + n3;
-        if (total <= 0)
-            return;
-        stream = resolve_stream(stream);
-        const int threads = PPISP_BLOCK_SIZE;
-        const int blocks = divUp(total, threads);
-        ppisp_adagrad_update_batched_kernel<<<blocks, threads, 0, stream>>>(
-            exposure, vignetting, color, crf, lr, eps);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.ppisp.adagrad_update_batched");
-    }
-
-    void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,
-                                     int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
-                                     cudaStream_t stream, float vig_alpha_l2) {
-        if (num_cameras <= 0)
-            return;
-        stream = resolve_stream(stream);
-        const int threads = PPISP_BLOCK_SIZE;
-        const int blocks = divUp(num_cameras, threads);
-        ppisp_vignetting_reg_kernel<<<blocks, threads, 0, stream>>>(
-            vignetting_params, vignetting_grad, loss, num_cameras, vig_center, vig_channel, vig_non_pos,
-            vig_alpha_l2);
-        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting reg kernel launch failed");
     }
 
     void launch_ppisp_frame_reg(const float* color_params, float* color_grad,

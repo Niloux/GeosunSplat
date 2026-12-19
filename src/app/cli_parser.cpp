@@ -462,12 +462,9 @@ namespace geosun::splat::app {
             OptimizationCliBinding{"--growth-exchange", "growth_exchange", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-growth-exchange", "growth_exchange", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", OptimizationCliParseType::Enum, false,
-                                   "; values: solidcolor, image, random, skybox", "solid_color", "solidcolor"},
-            OptimizationCliBinding{"--random", "random", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--init-num-pts", "init_num_pts", OptimizationCliParseType::Integer},
-            OptimizationCliBinding{"--init-extent", "init_extent", OptimizationCliParseType::Float},
+                                   "; values: solidcolor, skybox", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--mask-mode", "mask_mode", OptimizationCliParseType::Enum, false,
-                                   "; values: none, segment, ignore, segment_and_ignore, alpha_consistent"},
+                                   "; values: none, ignore, segment_and_ignore"},
             OptimizationCliBinding{"--invert-masks", "invert_masks", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-alpha-as-mask", "use_alpha_as_mask", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--use-depth-loss", "use_depth_loss", OptimizationCliParseType::Bool},
@@ -475,23 +472,16 @@ namespace geosun::splat::app {
             OptimizationCliBinding{"--depth-loss-mode", "depth_loss_mode", OptimizationCliParseType::String},
             OptimizationCliBinding{"--use-normal-loss", "use_normal_loss", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--normal-loss-weight", "normal_loss_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--normal-consistency-weight", "normal_consistency_weight", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--depth-distortion-weight", "depth_distortion_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--normal-flatten-weight", "normal_flatten_weight", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--normal-start-fraction", "normal_start_fraction", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--normal-end-fraction", "normal_end_fraction", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--value-only-geometry-grad", "value_only_geometry_grad", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-value-only-geometry-grad", "value_only_geometry_grad", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--ppisp-holdout-appearance", "ppisp_holdout_appearance", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--normal-loss-space", "normal_loss_space", OptimizationCliParseType::Enum},
-            OptimizationCliBinding{"--enable-mip", "mip_filter", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--bilateral-grid", "use_bilateral_grid", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--exposure-correction", "use_exposure_correction", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-exposure-correction", "use_exposure_correction", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--ppisp-adagrad-lr", "ppisp_adagrad_lr", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--bilateral-grid-adagrad-lr", "bilateral_grid_adagrad_lr", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--no-calibration-correction", "calibration_correction", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--ppisp", "ppisp", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval", "enable_eval", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool, true},
@@ -745,10 +735,6 @@ namespace geosun::splat::app {
             using geosun::splat::core::param::BackgroundMode;
             if (mode == "solidcolor")
                 return BackgroundMode::SolidColor;
-            if (mode == "image")
-                return BackgroundMode::Image;
-            if (mode == "random")
-                return BackgroundMode::Random;
             if (mode == "skybox")
                 return BackgroundMode::Skybox;
             return std::nullopt;
@@ -1206,26 +1192,6 @@ namespace geosun::splat::app {
                 training_group, "color",
                 "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)",
                 {"bg-color"});
-            ::args::ValueFlag<std::string> bg_image_path(
-                training_group, "path", "Background image path (required when --bg-mode image)",
-                {"bg-image-path", "bg-image"});
-            ::args::Flag bg_match_luminance(
-                training_group, "bg_match_luminance",
-                "Bias random background toward each camera's mean luminance", {"bg-match-luminance"});
-
-            // =========================================================================
-            // INITIALIZATION
-            // =========================================================================
-            ::args::Group init_sep(parser, " ");
-            ::args::Group init_group(parser, "INITIALIZATION:");
-            ::args::Flag random(
-                init_group, "random", optimization_cli_help("--random"), {"random"});
-            ::args::ValueFlag<int> init_num_pts(
-                init_group, "init_num_pts",
-                optimization_cli_help("--init-num-pts"), {"init-num-pts"});
-            ::args::ValueFlag<float> init_extent(
-                init_group, "init_extent",
-                optimization_cli_help("--init-extent"), {"init-extent"});
 
             // =========================================================================
             // DATASET OPTIONS
@@ -1255,14 +1221,6 @@ namespace geosun::splat::app {
                 {"min-track-length"});
             ::args::Flag no_cpu_cache(
                 dataset_group, "no_cpu_cache", "Disable CPU memory caching (default: enabled)", {"no-cpu-cache"});
-            ::args::MapFlag<std::string, std::string> centralize(
-                dataset_group, "mode",
-                "Centralize dataset origin: off, by_pointcloud, by_cameras (default: off)",
-                {"centralize"},
-                std::unordered_map<std::string, std::string>{
-                    {"off", "off"},
-                    {"by_pointcloud", "by_pointcloud"},
-                    {"by_cameras", "by_cameras"}});
 
             // =========================================================================
             // MASK / DEPTH / NORMAL OPTIONS
@@ -1275,10 +1233,8 @@ namespace geosun::splat::app {
                 {"mask-mode"},
                 std::unordered_map<std::string, geosun::splat::core::param::MaskMode>{
                     {"none", geosun::splat::core::param::MaskMode::None},
-                    {"segment", geosun::splat::core::param::MaskMode::Segment},
                     {"ignore", geosun::splat::core::param::MaskMode::Ignore},
-                    {"segment_and_ignore", geosun::splat::core::param::MaskMode::SegmentAndIgnore},
-                    {"alpha_consistent", geosun::splat::core::param::MaskMode::AlphaConsistent}});
+                    {"segment_and_ignore", geosun::splat::core::param::MaskMode::SegmentAndIgnore}});
             ::args::Flag invert_masks(
                 mask_group, "invert_masks",
                 optimization_cli_help("--invert-masks"), {"invert-masks"});
@@ -1300,15 +1256,9 @@ namespace geosun::splat::app {
             ::args::ValueFlag<float> normal_loss_weight(
                 mask_group, "normal_loss_weight",
                 optimization_cli_help("--normal-loss-weight"), {"normal-loss-weight"});
-            ::args::ValueFlag<float> normal_consistency_weight(
-                mask_group, "normal_consistency_weight",
-                optimization_cli_help("--normal-consistency-weight"), {"normal-consistency-weight"});
             ::args::ValueFlag<float> depth_distortion_weight(
                 mask_group, "depth_distortion_weight",
                 optimization_cli_help("--depth-distortion-weight"), {"depth-distortion-weight"});
-            ::args::ValueFlag<float> normal_flatten_weight(
-                mask_group, "normal_flatten_weight",
-                optimization_cli_help("--normal-flatten-weight"), {"normal-flatten-weight"});
             ::args::ValueFlag<float> normal_start_fraction(
                 mask_group, "normal_start_fraction",
                 optimization_cli_help("--normal-start-fraction"), {"normal-start-fraction"});
@@ -1336,35 +1286,21 @@ namespace geosun::splat::app {
             // =========================================================================
             ::args::Group rendering_sep(parser, " ");
             ::args::Group rendering_group(parser, "RENDERING OPTIONS:");
-            ::args::Flag enable_mip(
-                rendering_group, "enable_mip",
-                optimization_cli_help("--enable-mip"), {"enable-mip"});
-            ::args::Flag use_bilateral_grid(
-                rendering_group, "bilateral_grid",
-                optimization_cli_help("--bilateral-grid"), {"bilateral-grid"});
             ::args::Flag use_exposure_correction(
                 rendering_group, "exposure_correction",
                 optimization_cli_help("--exposure-correction"), {"exposure-correction"});
             ::args::Flag no_exposure_correction(
                 rendering_group, "no_exposure_correction",
                 optimization_cli_help("--no-exposure-correction"), {"no-exposure-correction"});
-            ::args::ValueFlag<float> ppisp_adagrad_lr(
-                rendering_group, "ppisp_adagrad_lr",
-                optimization_cli_help("--ppisp-adagrad-lr"), {"ppisp-adagrad-lr"});
-            ::args::ValueFlag<float> bilateral_grid_adagrad_lr(
-                rendering_group, "bilateral_grid_adagrad_lr",
-                optimization_cli_help("--bilateral-grid-adagrad-lr"), {"bilateral-grid-adagrad-lr"});
             ::args::ValueFlag<std::string> ppisp_holdout_appearance(
                 rendering_group, "ppisp_holdout_appearance",
                 optimization_cli_help("--ppisp-holdout-appearance"), {"ppisp-holdout-appearance"});
-            ::args::Flag use_ppisp(
-                rendering_group, "ppisp", optimization_cli_help("--ppisp"), {"ppisp"});
 
             // =========================================================================
-            // OUTPUT / EVAL / TIMELAPSE
+            // OUTPUT / EVAL
             // =========================================================================
             ::args::Group output_sep(parser, " ");
-            ::args::Group output_group(parser, "OUTPUT / EVAL / TIMELAPSE:");
+            ::args::Group output_group(parser, "OUTPUT / EVAL:");
             ::args::Flag enable_eval(
                 output_group, "eval", optimization_cli_help("--eval"), {"eval"});
             ::args::Flag eval_all(
@@ -1405,12 +1341,6 @@ namespace geosun::splat::app {
             ::args::Flag no_keep_all_checkpoints(
                 output_group, "disabled",
                 "Replace the checkpoint superseded by each new training save", {"no-keep-all-checkpoints"});
-            ::args::ValueFlagList<std::string> timelapse_images(
-                output_group, "timelapse_images",
-                "Image filenames to render timelapse images for", {"timelapse-images"});
-            ::args::ValueFlag<int> timelapse_every(
-                output_group, "timelapse_every",
-                "Render timelapse image every N iterations (default: 50)", {"timelapse-every"});
 
             // =========================================================================
             // PERF / PROFILING
@@ -1706,9 +1636,6 @@ namespace geosun::splat::app {
 
             // Validate early flags before loading JSON config
             if (init_path) {
-                if (random) {
-                    return std::unexpected("--init cannot be used together with --random");
-                }
                 const auto path_str = ::args::get(init_path);
                 if (!geosun::splat::core::native_fs::exists(geosun::splat::core::utf8_to_path(path_str))) {
                     return std::unexpected(std::format("Initialization file does not exist: {}", path_str));
@@ -1802,13 +1729,6 @@ namespace geosun::splat::app {
             if (sb_chroma_reg && (!std::isfinite(::args::get(sb_chroma_reg)) || ::args::get(sb_chroma_reg) < 0.0f)) {
                 return std::unexpected("ERROR: --sb-chroma-reg must be finite and >= 0");
             }
-            if (ppisp_adagrad_lr && (!std::isfinite(::args::get(ppisp_adagrad_lr)) || ::args::get(ppisp_adagrad_lr) < 0.0f)) {
-                return std::unexpected("ERROR: --ppisp-adagrad-lr must be finite and >= 0");
-            }
-            if (bilateral_grid_adagrad_lr &&
-                (!std::isfinite(::args::get(bilateral_grid_adagrad_lr)) || ::args::get(bilateral_grid_adagrad_lr) < 0.0f)) {
-                return std::unexpected("ERROR: --bilateral-grid-adagrad-lr must be finite and >= 0");
-            }
             if (sb_min_beta &&
                 (!std::isfinite(::args::get(sb_min_beta)) || ::args::get(sb_min_beta) < -4.0f || ::args::get(sb_min_beta) > 4.0f)) {
                 return std::unexpected("ERROR: --sb-min-beta must be finite and within [-4, 4]");
@@ -1838,16 +1758,13 @@ namespace geosun::splat::app {
             if (min_opacity && (::args::get(min_opacity) < 0.0f || ::args::get(min_opacity) > 1.0f)) {
                 return std::unexpected("ERROR: --min-opacity must be between 0.0 and 1.0");
             }
-            if (init_num_pts && ::args::get(init_num_pts) <= 0) {
-                return std::unexpected("ERROR: --init-num-pts must be greater than 0");
-            }
 
             std::optional<geosun::splat::core::param::BackgroundMode> parsed_bg_mode;
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
                     return std::unexpected(
-                        "ERROR: --bg-mode must be one of solidcolor, image, random, or skybox");
+                        "ERROR: --bg-mode must be one of solidcolor or skybox");
                 }
             }
             std::optional<std::array<float, 3>> parsed_bg_color;
@@ -1856,10 +1773,6 @@ namespace geosun::splat::app {
                 if (!parsed_bg_color) {
                     return std::unexpected("ERROR: --bg-color must be #RRGGBB or (R,G,B) with 0-255 channels");
                 }
-            }
-            if (parsed_bg_mode == geosun::splat::core::param::BackgroundMode::Image &&
-                (!bg_image_path || ::args::get(bg_image_path).empty())) {
-                return std::unexpected("ERROR: --bg-image-path is required when --bg-mode image");
             }
 
             std::optional<std::vector<size_t>> eval_steps_val;
@@ -2016,8 +1929,6 @@ namespace geosun::splat::app {
                 const bool sb_params_lr_present = cli_option_present({"--sb-params-lr"});
                 const bool sb_color_reg_present = cli_option_present({"--sb-color-reg"});
                 const bool sb_chroma_reg_present = cli_option_present({"--sb-chroma-reg"});
-                const bool ppisp_adagrad_lr_present = cli_option_present({"--ppisp-adagrad-lr"});
-                const bool bilateral_grid_adagrad_lr_present = cli_option_present({"--bilateral-grid-adagrad-lr"});
                 const bool sb_min_beta_present = cli_option_present({"--sb-min-beta"});
                 const bool sb_start_iter_present = cli_option_present({"--sb-start-iter"});
                 const bool min_opacity_present = cli_option_present({"--min-opacity"});
@@ -2025,23 +1936,15 @@ namespace geosun::splat::app {
                 const bool cropbox_lr_present = cli_option_present({"--cropbox-lr-scale"});
                 const bool cropbox_loss_present = cli_option_present({"--cropbox-loss-weight"});
                 const bool cropbox_growth_present = cli_option_present({"--cropbox-growth-inside"});
-                const bool init_num_pts_present = cli_option_present({"--init-num-pts"});
-                const bool init_extent_present = cli_option_present({"--init-extent"});
-                const bool timelapse_images_present = cli_option_present({"--timelapse-images"});
-                const bool timelapse_every_present = cli_option_present({"--timelapse-every"});
                 const bool mask_mode_present = cli_option_present({"--mask-mode"});
                 const bool depth_loss_weight_present = cli_option_present({"--depth-loss-weight"});
                 const bool depth_loss_mode_present = cli_option_present({"--depth-loss-mode"});
                 const bool normal_loss_weight_present = cli_option_present({"--normal-loss-weight"});
-                const bool normal_consistency_present = cli_option_present({"--normal-consistency-weight"});
                 const bool depth_distortion_present = cli_option_present({"--depth-distortion-weight"});
-                const bool normal_flatten_present = cli_option_present({"--normal-flatten-weight"});
                 const bool normal_start_present = cli_option_present({"--normal-start-fraction"});
                 const bool normal_end_present = cli_option_present({"--normal-end-fraction"});
                 const bool ppisp_holdout_present = cli_option_present({"--ppisp-holdout-appearance"});
                 const bool loss_sat_present = cli_option_present({"--loss-saturation-threshold"});
-                const bool centralize_present = cli_option_present({"--centralize"});
-                const bool bg_image_present = cli_option_present({"--bg-image-path", "--bg-image"});
                 const bool densify_error_map_present = cli_option_present({"--densify-error-map"});
                 const bool max_screen_share_present = cli_option_present({"--max-screen-share"});
                 const bool screen_share_penalty_present = cli_option_present({"--screen-share-penalty"});
@@ -2082,10 +1985,6 @@ namespace geosun::splat::app {
                 if (sb_params_lr_present) opt.sb_params_lr = ::args::get(sb_params_lr);
                 if (sb_color_reg_present) opt.sb_color_reg = ::args::get(sb_color_reg);
                 if (sb_chroma_reg_present) opt.sb_chroma_reg = ::args::get(sb_chroma_reg);
-                if (ppisp_adagrad_lr_present) opt.ppisp_adagrad_lr = ::args::get(ppisp_adagrad_lr);
-                if (bilateral_grid_adagrad_lr_present) {
-                    opt.bilateral_grid_adagrad_lr = ::args::get(bilateral_grid_adagrad_lr);
-                }
                 if (sb_min_beta_present) opt.sb_min_beta = ::args::get(sb_min_beta);
                 if (sb_start_iter_present) opt.sb_start_iter = ::args::get(sb_start_iter);
                 if (sb_strip_on_export) opt.sb_strip_on_export = true;
@@ -2096,21 +1995,14 @@ namespace geosun::splat::app {
                 if (cropbox_lr_present) opt.cropbox_lr_scale = ::args::get(cropbox_lr_scale);
                 if (cropbox_loss_present) opt.cropbox_loss_weight = ::args::get(cropbox_loss_weight);
                 if (cropbox_growth_present) opt.cropbox_growth_inside = ::args::get(cropbox_growth_inside);
-                if (init_num_pts_present) opt.init_num_pts = ::args::get(init_num_pts);
-                if (init_extent_present) opt.init_extent = ::args::get(init_extent);
-                if (timelapse_images_present) ds.timelapse_images = ::args::get(timelapse_images);
-                if (timelapse_every_present) ds.timelapse_every = ::args::get(timelapse_every);
                 if (output_name_present) ds.output_name = ::args::get(output_name);
 
                 set_val(parsed_profile_start, opt.profile_start_iter);
                 set_val(parsed_profile_stop, opt.profile_stop_iter);
 
-                set_flag(bool(enable_mip), opt.mip_filter);
-                set_flag(bool(use_bilateral_grid), opt.use_bilateral_grid);
                 set_flag(bool(use_exposure_correction), opt.use_exposure_correction);
                 if (no_exposure_correction) opt.use_exposure_correction = false;
                 if (no_calibration_correction) opt.calibration_correction = false;
-                set_flag(bool(use_ppisp), opt.use_ppisp);
                 set_flag(bool(enable_eval) || is_eval_only, opt.enable_eval);
                 set_flag(bool(eval_all), opt.eval_all);
                 set_flag(bool(eval_all), opt.enable_eval);
@@ -2136,11 +2028,6 @@ namespace geosun::splat::app {
                 if (parsed_bg_color) {
                     params->cli_bg_color_set = true;
                 }
-                if (bg_image_present) {
-                    opt.bg_image_path = geosun::splat::core::utf8_to_path(::args::get(bg_image_path));
-                }
-                set_flag(bool(bg_match_luminance), opt.bg_match_luminance);
-                set_flag(bool(random), opt.random);
                 if (no_error_map) opt.use_error_map = false;
                 if (densify_error_map_present) opt.densify_error_map = ::args::get(densify_error_map);
                 if (max_screen_share_present) opt.max_screen_share = ::args::get(max_screen_share);
@@ -2165,9 +2052,7 @@ namespace geosun::splat::app {
                 if (depth_loss_mode_present) opt.depth_loss_mode = ::args::get(depth_loss_mode);
                 set_flag(bool(use_normal_loss), opt.use_normal_loss);
                 if (normal_loss_weight_present) opt.normal_loss_weight = ::args::get(normal_loss_weight);
-                if (normal_consistency_present) opt.normal_consistency_weight = ::args::get(normal_consistency_weight);
                 if (depth_distortion_present) opt.depth_distortion_weight = ::args::get(depth_distortion_weight);
-                if (normal_flatten_present) opt.normal_flatten_weight = ::args::get(normal_flatten_weight);
                 if (normal_start_present) opt.normal_start_fraction = ::args::get(normal_start_fraction);
                 if (normal_end_present) opt.normal_end_fraction = ::args::get(normal_end_fraction);
                 if (ppisp_holdout_present) {
@@ -2180,7 +2065,6 @@ namespace geosun::splat::app {
                 if (no_value_only_geometry_grad) opt.value_only_geometry_grad = false;
                 ds.invert_masks = opt.invert_masks;
                 ds.mask_threshold = opt.mask_threshold;
-                if (centralize_present) ds.centralize_dataset = ::args::get(centralize);
 
                 {
                     std::error_code ec;
@@ -2234,11 +2118,8 @@ namespace geosun::splat::app {
                 note_ds("images", images_present);
                 note_ds("test_every", test_every_present);
                 note_ds("val_list_path", val_list_present);
-                note_ds("timelapse_images", timelapse_images_present);
-                note_ds("timelapse_every", timelapse_every_present);
                 note_ds("output_name", output_name_present);
                 note_ds("invert_masks", bool(invert_masks));
-                note_ds("centralize_dataset", centralize_present);
                 note_opt("max_cap", max_cap_present);
                 note_opt("thin_structure_weight", thin_structure_present);
                 note_opt("late_lr_anneal", late_lr_present);
@@ -2257,8 +2138,6 @@ namespace geosun::splat::app {
                 note_opt("sb_params_lr", sb_params_lr_present);
                 note_opt("sb_color_reg", sb_color_reg_present);
                 note_opt("sb_chroma_reg", sb_chroma_reg_present);
-                note_opt("ppisp_adagrad_lr", ppisp_adagrad_lr_present);
-                note_opt("bilateral_grid_adagrad_lr", bilateral_grid_adagrad_lr_present);
                 note_opt("sb_min_beta", sb_min_beta_present);
                 note_opt("sb_start_iter", sb_start_iter_present);
                 note_opt("sb_strip_on_export", bool(sb_strip_on_export) || bool(no_sb_strip_on_export));
@@ -2268,16 +2147,11 @@ namespace geosun::splat::app {
                 note_opt("cropbox_loss_weight", cropbox_loss_present);
                 note_opt("cropbox_growth_inside", cropbox_growth_present);
                 note_opt("crop_to_cropbox", bool(crop));
-                note_opt("init_num_pts", init_num_pts_present);
-                note_opt("init_extent", init_extent_present);
                 note_opt("profile_start_iter", parsed_profile_start.has_value());
                 note_opt("profile_stop_iter", parsed_profile_stop.has_value());
-                note_opt("mip_filter", bool(enable_mip));
-                note_opt("use_bilateral_grid", bool(use_bilateral_grid));
                 note_opt("use_exposure_correction",
                          bool(use_exposure_correction) || bool(no_exposure_correction));
                 note_opt("calibration_correction", bool(no_calibration_correction));
-                note_opt("use_ppisp", bool(use_ppisp));
                 note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || is_eval_only);
                 note_opt("eval_all", bool(eval_all));
                 note_opt("eval_flip", bool(eval_flip));
@@ -2296,9 +2170,6 @@ namespace geosun::splat::app {
                          bool(keep_all_checkpoints) || bool(no_keep_all_checkpoints));
                 note_opt("bg_mode", parsed_bg_mode.has_value());
                 note_opt("bg_color", parsed_bg_color.has_value());
-                note_opt("bg_image_path", bg_image_present);
-                note_opt("bg_match_luminance", bool(bg_match_luminance));
-                note_opt("random", bool(random));
                 note_opt("use_error_map", bool(no_error_map));
                 note_opt("densify_error_map", densify_error_map_present);
                 note_opt("max_screen_share", max_screen_share_present);
@@ -2314,9 +2185,7 @@ namespace geosun::splat::app {
                 note_opt("depth_loss_mode", depth_loss_mode_present);
                 note_opt("use_normal_loss", bool(use_normal_loss));
                 note_opt("normal_loss_weight", normal_loss_weight_present);
-                note_opt("normal_consistency_weight", normal_consistency_present);
                 note_opt("depth_distortion_weight", depth_distortion_present);
-                note_opt("normal_flatten_weight", normal_flatten_present);
                 note_opt("normal_start_fraction", normal_start_present);
                 note_opt("normal_end_fraction", normal_end_present);
                 note_opt("ppisp_holdout_appearance", ppisp_holdout_present);
@@ -2330,10 +2199,6 @@ namespace geosun::splat::app {
                     for (const char* key : opt_keys) {
                         if (serialized.contains(key)) {
                             cli_opt[key] = serialized[key];
-                            continue;
-                        }
-                        if (std::string_view(key) == "bg_image_path") {
-                            cli_opt[key] = geosun::splat::core::path_to_utf8(opt.bg_image_path);
                         }
                     }
                     if (!cli_opt.empty()) {
@@ -2348,8 +2213,6 @@ namespace geosun::splat::app {
                     for (const char* key : ds_keys) {
                         if (serialized.contains(key)) {
                             cli_ds[key] = serialized[key];
-                        } else if (std::string_view(key) == "centralize_dataset") {
-                            cli_ds[key] = ds.centralize_dataset;
                         }
                     }
                     if (no_cpu_cache_flag)
@@ -2387,16 +2250,8 @@ namespace geosun::splat::app {
                                                           params->optimization.normal_loss_weight)) {
                 return std::unexpected("ERROR: " + *err);
             }
-            if (const auto err = validate_cli_nonnegative("--normal-consistency-weight", "normal_consistency_weight",
-                                                          params->optimization.normal_consistency_weight)) {
-                return std::unexpected("ERROR: " + *err);
-            }
             if (const auto err = validate_cli_nonnegative("--depth-distortion-weight", "depth_distortion_weight",
                                                           params->optimization.depth_distortion_weight)) {
-                return std::unexpected("ERROR: " + *err);
-            }
-            if (const auto err = validate_cli_nonnegative("--normal-flatten-weight", "normal_flatten_weight",
-                                                          params->optimization.normal_flatten_weight)) {
                 return std::unexpected("ERROR: " + *err);
             }
             if (const auto err = validate_cli_nonnegative("--vis-opacity-entropy-reg", "vis_opacity_entropy_reg",

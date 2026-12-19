@@ -45,23 +45,12 @@ namespace geosun::splat::training {
         constexpr float kCharbonnierTvZWeight = 0.5f;
 
         [[nodiscard]] bool is_known_parameterization(const int32_t value) {
-            return value == static_cast<int32_t>(BilateralGridParameterization::Affine) ||
-                   value == static_cast<int32_t>(BilateralGridParameterization::ExposureChroma);
+            return value == static_cast<int32_t>(BilateralGridParameterization::ExposureChroma);
         }
-
-        struct LegacyConfigV1 {
-            double lr;
-            double beta1;
-            double beta2;
-            double eps;
-            int warmup_steps;
-            double warmup_start_factor;
-            double final_lr_factor;
-        };
 
         struct DeserializedGridConfig {
             BilateralGrid::Config config{};
-            BilateralGridParameterization parameterization = BilateralGridParameterization::Affine;
+            BilateralGridParameterization parameterization = BilateralGridParameterization::ExposureChroma;
         };
 
         void serialize_config(std::ostream& os,
@@ -84,8 +73,9 @@ namespace geosun::splat::training {
             write_little_endian(os, config.final_lr_factor, "bilateral-grid config final_lr_factor");
             write_little_endian(os, static_cast<int32_t>(parameterization),
                                 "bilateral-grid config parameterization");
-            write_little_endian(os, static_cast<int32_t>(config.use_adagrad ? 1 : 0),
-                                "bilateral-grid config use_adagrad");
+            // Reserved slot formerly holding use_adagrad (removed).
+            write_little_endian(os, int32_t{0},
+                                "bilateral-grid config reserved");
             write_little_endian(os, static_cast<int32_t>(config.per_image_adam ? 1 : 0),
                                 "bilateral-grid config per_image_adam");
             write_little_endian(os, static_cast<int32_t>(config.charbonnier_tv ? 1 : 0),
@@ -134,9 +124,12 @@ namespace geosun::splat::training {
                 consumed = CONFIG_SCHEMA_V2_BYTES;
             }
             if (payload_bytes >= CONFIG_SCHEMA_V3_BYTES) {
-                const int32_t use_adagrad =
+                const int32_t legacy_use_adagrad =
                     read_little_endian<int32_t>(is, "bilateral-grid config use_adagrad");
-                parsed.config.use_adagrad = (use_adagrad != 0);
+                if (legacy_use_adagrad != 0) {
+                    config_serialization_detail::throw_config_data_loss(
+                        "bilateral-grid config use_adagrad", "AdaGrad bilateral grids are no longer supported");
+                }
                 consumed = CONFIG_SCHEMA_V3_BYTES;
             }
             if (payload_bytes >= CONFIG_SCHEMA_V4_BYTES) {
@@ -154,31 +147,6 @@ namespace geosun::splat::training {
             config_serialization_detail::skip_bytes(
                 is, payload_bytes - consumed, "bilateral-grid config");
             return parsed;
-        }
-
-        [[nodiscard]] BilateralGrid::Config deserialize_legacy_config(std::istream& is) {
-            static_assert(std::is_standard_layout_v<LegacyConfigV1>);
-            static_assert(sizeof(LegacyConfigV1) == 56);
-            static_assert(offsetof(LegacyConfigV1, lr) == 0);
-            static_assert(offsetof(LegacyConfigV1, beta1) == 8);
-            static_assert(offsetof(LegacyConfigV1, beta2) == 16);
-            static_assert(offsetof(LegacyConfigV1, eps) == 24);
-            static_assert(offsetof(LegacyConfigV1, warmup_steps) == 32);
-            static_assert(offsetof(LegacyConfigV1, warmup_start_factor) == 40);
-            static_assert(offsetof(LegacyConfigV1, final_lr_factor) == 48);
-
-            LegacyConfigV1 legacy{};
-            geosun::splat::core::serialization_detail::read_exact(
-                is, &legacy, sizeof(legacy), "legacy bilateral-grid configuration");
-            return {
-                .lr = legacy.lr,
-                .beta1 = legacy.beta1,
-                .beta2 = legacy.beta2,
-                .eps = legacy.eps,
-                .warmup_steps = legacy.warmup_steps,
-                .warmup_start_factor = legacy.warmup_start_factor,
-                .final_lr_factor = legacy.final_lr_factor,
-            };
         }
 
         struct ImageLayout {
@@ -283,7 +251,7 @@ namespace geosun::splat::training {
                                  int total_iterations, Config config,
                                  BilateralGridParameterization parameterization)
         : config_(config),
-          current_lr_((!config.use_adagrad && config.warmup_steps > 0)
+          current_lr_(config.warmup_steps > 0
                           ? config.lr * config.warmup_start_factor
                           : config.lr),
           initial_lr_(config.lr),
@@ -295,7 +263,7 @@ namespace geosun::splat::training {
           channels_(bilateral_grid_channel_count(parameterization)),
           parameterization_(parameterization) {
 
-        const size_t grid_elements = validated_grid_elements(
+        (void)validated_grid_elements(
             num_images, grid_W, grid_H, grid_L, channels_, total_iterations, config);
 
         const size_t n = static_cast<size_t>(num_images);
@@ -304,16 +272,6 @@ namespace geosun::splat::training {
         const size_t height = static_cast<size_t>(grid_H);
         const size_t width = static_cast<size_t>(grid_W);
         grids_ = geosun::splat::core::Tensor::zeros({n, c, guidance, height, width}, geosun::splat::core::Device::CPU);
-        if (parameterization_ == BilateralGridParameterization::Affine) {
-            // Identity affine transform: diagonal entries of the 3x4 matrix are one.
-            const size_t spatial = guidance * height * width;
-            float* const data = grids_.ptr<float>();
-            for (size_t image = 0; image < n; ++image) {
-                for (const size_t channel : {size_t{0}, size_t{5}, size_t{10}}) {
-                    std::fill_n(data + (image * c + channel) * spatial, spatial, 1.0f);
-                }
-            }
-        }
         exp_avg_ = geosun::splat::core::Tensor::zeros(grids_.shape(), geosun::splat::core::Device::CPU);
         exp_avg_sq_ = geosun::splat::core::Tensor::zeros(grids_.shape(), geosun::splat::core::Device::CPU);
         allocate_resident_slots();
@@ -368,31 +326,17 @@ namespace geosun::splat::training {
 
         const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (layout.chw) {
-            if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-                kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw(
-                    grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
-                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, guidance_ptr, stream);
-            } else {
-                kernels::launch_bilateral_grid_slice_forward_chw(
-                    grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
-                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, stream);
-            }
-            return;
-        }
-
-        if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-            kernels::launch_bilateral_grid_slice_forward_exposure_chroma(
+            kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw(
                 grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
                 grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
                 offset_ptr, guidance_ptr, stream);
-        } else {
-            kernels::launch_bilateral_grid_slice_forward(
-                grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
-                grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, stream);
+            return;
         }
+
+        kernels::launch_bilateral_grid_slice_forward_exposure_chroma(
+            grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
+            grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+            offset_ptr, guidance_ptr, stream);
     }
 
     geosun::splat::core::Tensor BilateralGrid::backward(const geosun::splat::core::Tensor& rgb,
@@ -429,9 +373,6 @@ namespace geosun::splat::training {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::backward: image_idx out of range");
         }
-        if (!accumulate_grid_grad && parameterization_ != BilateralGridParameterization::ExposureChroma) {
-            throw std::logic_error("BilateralGrid::backward_rgb_only_in_place is only supported for ExposureChroma");
-        }
 
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward");
         const ImageLayout grad_layout = validate_image_tensor(grad_output, "BilateralGrid::backward");
@@ -453,50 +394,34 @@ namespace geosun::splat::training {
         }
 
         if (layout.chw) {
-            if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-                if (accumulate_grid_grad) {
-                    kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw(
-                        grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                        grad_grid_ptr, grad_rgb.ptr<float>(),
-                        grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                        offset_ptr, guidance_ptr, stream);
-                } else {
-                    kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_rgb_only(
-                        grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                        grad_rgb.ptr<float>(),
-                        grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                        offset_ptr, guidance_ptr, stream);
-                }
-            } else {
-                kernels::launch_bilateral_grid_slice_backward_chw(
-                    grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                    grad_grid_ptr, grad_rgb.ptr<float>(),
-                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, stream);
-            }
-            return;
-        }
-
-        if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
             if (accumulate_grid_grad) {
-                kernels::launch_bilateral_grid_slice_backward_exposure_chroma(
+                kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw(
                     grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
                     grad_grid_ptr, grad_rgb.ptr<float>(),
                     grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
                     offset_ptr, guidance_ptr, stream);
             } else {
-                kernels::launch_bilateral_grid_slice_backward_exposure_chroma_rgb_only(
+                kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_rgb_only(
                     grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
                     grad_rgb.ptr<float>(),
                     grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
                     offset_ptr, guidance_ptr, stream);
             }
-        } else {
-            kernels::launch_bilateral_grid_slice_backward(
+            return;
+        }
+
+        if (accumulate_grid_grad) {
+            kernels::launch_bilateral_grid_slice_backward_exposure_chroma(
                 grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
                 grad_grid_ptr, grad_rgb.ptr<float>(),
                 grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, stream);
+                offset_ptr, guidance_ptr, stream);
+        } else {
+            kernels::launch_bilateral_grid_slice_backward_exposure_chroma_rgb_only(
+                grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
+                grad_rgb.ptr<float>(),
+                grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+                offset_ptr, guidance_ptr, stream);
         }
     }
 
@@ -580,18 +505,6 @@ namespace geosun::splat::training {
         const int slot = resident_slot(image_idx);
         slots_[static_cast<size_t>(slot)].dirty = true;
         float* const exp_avg_sq = device_slice(resident_exp_avg_sq_, slot);
-        if (config_.use_adagrad) {
-            kernels::launch_bilateral_grid_adagrad_update(
-                device_slice(resident_grids_, slot),
-                exp_avg_sq,
-                slice_grad_.ptr<float>(),
-                static_cast<int>(slice_elements()),
-                static_cast<float>(current_lr_),
-                static_cast<float>(config_.eps),
-                stream);
-            last_step_[static_cast<size_t>(image_idx)] = step_;
-            return;
-        }
         float* const exp_avg = device_slice(resident_exp_avg_, slot);
         if (config_.per_image_adam) {
             if (image_steps_.size() != static_cast<size_t>(num_images_)) {
@@ -636,8 +549,7 @@ namespace geosun::splat::training {
         tv_backward(tv_weight, image_idx);
         nvtxRangePop();
 
-        const bool skip_projection =
-            parameterization_ == BilateralGridParameterization::ExposureChroma && config_.charbonnier_tv;
+        const bool skip_projection = config_.charbonnier_tv;
         const geosun::splat::core::Tensor mean_old = skip_projection ? geosun::splat::core::Tensor{} : channel_mean_of_image(image_idx);
 
         nvtxRangePush("bilateral_grid_adam");
@@ -646,18 +558,7 @@ namespace geosun::splat::training {
 
         if (!skip_projection) {
             nvtxRangePush("bilateral_grid_project_mean");
-            if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-                project_image_with_old_mean(image_idx, mean_old);
-            } else {
-                const auto mean_new = channel_mean_of_image(image_idx);
-                const float spatial = static_cast<float>(
-                    grid_guidance_ * grid_height_ * grid_width_);
-                const float inv_n_spatial = 1.0f / (static_cast<float>(num_images_) * spatial);
-                kernels::launch_bilateral_grid_update_shared_offset(
-                    channel_sum_.ptr<float>(), shared_offset_.ptr<float>(),
-                    identity_mean_.ptr<float>(), mean_old.ptr<float>(), mean_new.ptr<float>(),
-                    channels_, spatial, inv_n_spatial, geosun::splat::core::getCurrentCUDAStream());
-            }
+            project_image_with_old_mean(image_idx, mean_old);
             nvtxRangePop();
         }
 
@@ -673,10 +574,6 @@ namespace geosun::splat::training {
 
     void BilateralGrid::scheduler_step() {
         ++step_;
-        if (config_.use_adagrad) {
-            current_lr_ = initial_lr_;
-            return;
-        }
 
         if (config_.warmup_steps > 0 && step_ <= config_.warmup_steps) {
             const double progress = static_cast<double>(step_) / config_.warmup_steps;
@@ -692,11 +589,6 @@ namespace geosun::splat::training {
 
     void BilateralGrid::rebuild_identity_mean() {
         std::vector<float> identity(static_cast<size_t>(channels_), 0.0f);
-        if (parameterization_ == BilateralGridParameterization::Affine) {
-            identity[0] = 1.0f;
-            identity[5] = 1.0f;
-            identity[10] = 1.0f;
-        }
         identity_mean_ = geosun::splat::core::Tensor::from_vector(
             identity,
             {static_cast<size_t>(channels_)},
@@ -942,8 +834,7 @@ namespace geosun::splat::training {
                  tag,
                  max_abs_channel_mean_deviation(),
                  bilateral_grid_parameterization_name(parameterization_));
-        if (parameterization_ != BilateralGridParameterization::ExposureChroma ||
-            !grids_.is_valid() || grids_.ndim() != 5 || grids_.shape()[1] < 1) {
+        if (!grids_.is_valid() || grids_.ndim() != 5 || grids_.shape()[1] < 1) {
             return;
         }
         flush_resident();
@@ -1017,7 +908,7 @@ namespace geosun::splat::training {
         int grid_height = 0;
         int grid_guidance = 0;
         Config config{};
-        BilateralGridParameterization parameterization = BilateralGridParameterization::Affine;
+        BilateralGridParameterization parameterization = BilateralGridParameterization::ExposureChroma;
         int64_t step = 0;
         double current_lr = 0.0;
         double initial_lr = 0.0;
@@ -1027,12 +918,11 @@ namespace geosun::splat::training {
         geosun::splat::core::serialization_detail::read_exact(is, &grid_height, sizeof(grid_height), "bilateral-grid height");
         geosun::splat::core::serialization_detail::read_exact(is, &grid_guidance, sizeof(grid_guidance), "bilateral-grid guidance size");
         if (version == CHECKPOINT_MIN_VERSION) {
-            config = deserialize_legacy_config(is);
-        } else {
-            const auto parsed = deserialize_config(is);
-            config = parsed.config;
-            parameterization = parsed.parameterization;
+            throw std::runtime_error("Legacy v1 Affine BilateralGrid checkpoints are no longer supported");
         }
+        const auto parsed = deserialize_config(is);
+        config = parsed.config;
+        parameterization = parsed.parameterization;
         geosun::splat::core::serialization_detail::read_exact(is, &step, sizeof(step), "bilateral-grid step");
         geosun::splat::core::serialization_detail::read_exact(is, &current_lr, sizeof(current_lr), "bilateral-grid learning rate");
         geosun::splat::core::serialization_detail::read_exact(is, &initial_lr, sizeof(initial_lr), "bilateral-grid initial learning rate");
@@ -1138,7 +1028,7 @@ namespace geosun::splat::training {
         image_steps_ = std::move(image_steps);
         allocate_resident_slots();
         rebuild_identity_mean();
-        if (parameterization_ == BilateralGridParameterization::ExposureChroma && config_.charbonnier_tv) {
+        if (config_.charbonnier_tv) {
             set_projection_state(identity_mean_);
         } else {
             rebuild_projection_state();

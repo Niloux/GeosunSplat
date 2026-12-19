@@ -10,35 +10,7 @@ namespace geosun::splat::training::kernels {
     // Slice forwards may write output over rgb, and slice backwards may write grad_rgb over grad_output: every
     // pixel is read before it is written, and the grid gradient is taken before grad_rgb.
 
-    // HWC layout kernels
-
-    void launch_bilateral_grid_slice_forward(
-        const float* grid, const float* rgb, float* output,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr);
-
-    void launch_bilateral_grid_slice_backward(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr);
-
-    // CHW layout kernels (zero-copy for rasterizer output)
-
-    void launch_bilateral_grid_slice_forward_chw(
-        const float* grid, const float* rgb, float* output,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr);
-
-    void launch_bilateral_grid_slice_backward_chw(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr);
+    // HWC layout ExposureChroma kernels
 
     void launch_bilateral_grid_slice_forward_exposure_chroma(
         const float* grid, const float* rgb, float* output,
@@ -115,20 +87,6 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream = nullptr);
 
     // Pre-privatisation scatter kernels, compiled for equivalence tests only.
-    void launch_bilateral_grid_slice_backward_reference(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr);
-
-    void launch_bilateral_grid_slice_backward_chw_reference(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr);
-
     void launch_bilateral_grid_slice_backward_exposure_chroma_reference(
         const float* grid, const float* rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
@@ -170,10 +128,6 @@ namespace geosun::splat::training::kernels {
 
     // Utility kernels
 
-    void launch_bilateral_grid_init_identity(
-        float* grids, int N, int L, int H, int W,
-        cudaStream_t stream = nullptr);
-
     void launch_bilateral_grid_project_mean(
         float* grids, const float* mean, const float* identity,
         int N, int C, int L, int H, int W, int per_image,
@@ -193,11 +147,6 @@ namespace geosun::splat::training::kernels {
         float* grid, float* exp_avg, float* exp_avg_sq, const float* grad_grid,
         int num_elements, float lr, float beta1, float beta2,
         float bias_corr1_rcp, float bias_corr2_sqrt_rcp, float eps,
-        cudaStream_t stream = nullptr);
-
-    void launch_bilateral_grid_adagrad_update(
-        float* grid, float* accum, const float* grad_grid,
-        int num_elements, float lr, float eps,
         cudaStream_t stream = nullptr);
 
     void launch_bilateral_grid_scale_moments(

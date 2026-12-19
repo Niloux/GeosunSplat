@@ -61,12 +61,9 @@ namespace geosun::splat::training {
         float vig_channel = 0.1f;   // Encourage similar vignetting across RGB channels
         float vig_non_pos = 0.01f;  // Penalize positive vignetting alpha coefficients
         float color_mean = 1.0f;    // Encourage color correction mean ~ 0
-        float crf_channel = 0.1f;   // Encourage similar CRF across RGB channels
-        bool train_crf = true;      // When false, CRF stays at identity and is not stepped
-        float vig_alpha_l2 = 0.0f;   // L2 penalty on vignetting alpha coefficients
+        float crf_channel = 0.1f;   // Preserved for checkpoint config compatibility
+        float vig_alpha_l2 = 0.0f;   // Preserved for checkpoint config compatibility
         float color_l2 = 0.0f;       // Per-frame L2 penalty on ZCA color latents
-        bool train_vignetting = true; // When false, vignetting stays at zero/identity and is not stepped
-        bool use_adagrad = false;    // When true, use unscheduled AdaGrad accumulator (exp_avg_sq_)
         bool direct_frame_lr = false; // When true, per-frame Adam uses current_lr_ directly without the 0.02 cap
     };
 
@@ -90,11 +87,6 @@ namespace geosun::splat::training {
 
         /// Finalize registration and allocate tensors (must call after all register_frame calls)
         void finalize();
-
-        void set_train_crf(bool train) { config_.train_crf = train; }
-        [[nodiscard]] bool train_crf() const { return config_.train_crf; }
-        void set_train_vignetting(bool train) { config_.train_vignetting = train; }
-        [[nodiscard]] bool train_vignetting() const { return config_.train_vignetting; }
 
         /// Per-frame exposure in EV (same units as the optimiser).
         [[nodiscard]] geosun::splat::core::Tensor& exposure_params() { return exposure_params_; }

@@ -164,8 +164,6 @@ namespace geosun::splat::core {
                     return error;
                 if (auto error = check("enable_save_eval_images", "boolean", [](const auto& value) { return value.is_boolean(); }))
                     return error;
-                if (auto error = check("bg_image_path", "string", [](const auto& value) { return value.is_string(); }))
-                    return error;
                 if (auto error = check("seed", "non-negative integer", is_json_size_t))
                     return error;
                 for (const auto key : {"eval_align", "eval_photo_align", "full_budget_schedule"}) {
@@ -231,17 +229,11 @@ namespace geosun::splat::core {
                     return error;
                 if (auto error = check("test_every", "integer", is_json_int32))
                     return error;
-                if (auto error = check("timelapse_images", "array of strings", [](const auto& v) { return v.is_array() && std::ranges::all_of(v, [](const auto& item) { return item.is_string(); }); }))
-                    return error;
-                if (auto error = check("timelapse_every", "integer", is_json_int32))
-                    return error;
                 if (auto error = check("output_name", "string", [](const auto& v) { return v.is_string(); }))
                     return error;
                 if (auto error = check("invert_masks", "boolean", [](const auto& v) { return v.is_boolean(); }))
                     return error;
                 if (auto error = check("mask_threshold", "number", [](const auto& v) { return v.is_number(); }))
-                    return error;
-                if (auto error = check("centralize_dataset", "string", [](const auto& v) { return v.is_string(); }))
                     return error;
                 if (auto error = check("val_list_path", "string", [](const auto& v) { return v.is_string(); }))
                     return error;
@@ -438,10 +430,6 @@ namespace geosun::splat::core {
                         json.at("bg_color")[1],
                         json.at("bg_color")[2]};
                 }
-                if (json.contains("bg_image_path")) {
-                    params.bg_image_path =
-                        utf8_to_path(json.at("bg_image_path").get<std::string>());
-                }
                 if (json.contains("seed"))
                     params.seed = json.at("seed").get<std::uint64_t>();
                 if (json.contains("eval_align"))
@@ -479,18 +467,12 @@ namespace geosun::splat::core {
                     dataset.min_track_length = j["min_track_length"].get<int>();
                 if (j.contains("test_every"))
                     dataset.test_every = j["test_every"].get<int>();
-                if (j.contains("timelapse_images"))
-                    dataset.timelapse_images = j["timelapse_images"].get<std::vector<std::string>>();
-                if (j.contains("timelapse_every"))
-                    dataset.timelapse_every = j["timelapse_every"].get<int>();
                 if (j.contains("output_name"))
                     dataset.output_name = j["output_name"].get<std::string>();
                 if (j.contains("invert_masks"))
                     dataset.invert_masks = j["invert_masks"].get<bool>();
                 if (j.contains("mask_threshold"))
                     dataset.mask_threshold = j["mask_threshold"].get<float>();
-                if (j.contains("centralize_dataset"))
-                    dataset.centralize_dataset = j["centralize_dataset"].get<std::string>();
                 if (j.contains("val_list_path"))
                     dataset.val_list_path = utf8_to_path(j["val_list_path"].get<std::string>());
                 if (j.contains("loading_params") && j["loading_params"].is_object()) {
@@ -555,7 +537,6 @@ namespace geosun::splat::core {
                 p.color_variance_warmup_iters = scale(p.color_variance_warmup_iters);
                 scale_nonnegative_int(p.sb_start_iter);
                 scale_nonnegative_int(p.exposure_correction_grid_start_iter);
-                scale_nonnegative_int(p.ppisp_warmup_steps);
                 for (auto* steps : {&p.eval_steps, &p.save_steps}) {
                     std::set<size_t> unique;
                     for (const size_t step : *steps) {
@@ -875,8 +856,6 @@ namespace geosun::splat::core {
             opt_json["save_steps"] = save_steps;
             opt_json["enable_save_eval_images"] = enable_save_eval_images;
             opt_json["bg_color"] = {bg_color[0], bg_color[1], bg_color[2]};
-            if (!bg_image_path.empty())
-                opt_json["bg_image_path"] = path_to_utf8(bg_image_path);
             if (seed.has_value())
                 opt_json["seed"] = *seed;
             if (eval_align)
@@ -967,10 +946,6 @@ namespace geosun::splat::core {
             if (exposure_correction_grid_start_iter < -1)
                 return std::format("exposure_correction_grid_start_iter must be >= -1 (got {})",
                                    exposure_correction_grid_start_iter);
-            if (init_num_pts <= 0)
-                return std::format("init_num_pts must be positive (got {})", init_num_pts);
-            if (!std::isfinite(init_extent) || init_extent <= 0.0f)
-                return std::format("init_extent must be finite and positive (got {})", init_extent);
             if (!std::isfinite(init_scaling) || init_scaling <= 0.0f)
                 return std::format("init_scaling must be finite and positive (got {})", init_scaling);
             if (!std::isfinite(init_opacity) || init_opacity <= 0.0f || init_opacity >= 1.0f)
@@ -996,8 +971,6 @@ namespace geosun::splat::core {
             if (color_variance_weight > 0.0f) {
                 if (color_variance_warmup_iters >= iterations)
                     return "color_variance_warmup_iters must be less than iterations when color variance is enabled";
-                if (mip_filter)
-                    return "Color variance does not yet support mip filtering";
             }
             if (!std::isfinite(thin_structure_weight) || thin_structure_weight < 0.0f || thin_structure_weight > 4.0f)
                 return std::format("thin_structure_weight must be finite and within [0, 4] (got {})", thin_structure_weight);
@@ -1005,8 +978,6 @@ namespace geosun::splat::core {
                 return std::format("late_lr_anneal must be finite and within (0, 1] (got {})", late_lr_anneal);
             if (!std::isfinite(scale_reg_decay_power) || scale_reg_decay_power < -1.0f)
                 return std::format("scale_reg_decay_power must be finite and at least -1 (got {})", scale_reg_decay_power);
-            if (ppisp_warmup_steps < 0)
-                return std::format("ppisp_warmup_steps must be nonnegative (got {})", ppisp_warmup_steps);
 
             const std::array nonnegative_fields{
                 std::pair{"means_lr", means_lr},
@@ -1028,12 +999,7 @@ namespace geosun::splat::core {
                 std::pair{"sky_nullspace_reg", sky_nullspace_reg},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
-                std::pair{"bilateral_grid_lr", bilateral_grid_lr},
-                std::pair{"bilateral_grid_adagrad_lr", bilateral_grid_adagrad_lr},
                 std::pair{"tv_loss_weight", tv_loss_weight},
-                std::pair{"ppisp_lr", ppisp_lr},
-                std::pair{"ppisp_adagrad_lr", ppisp_adagrad_lr},
-                std::pair{"ppisp_reg_weight", ppisp_reg_weight},
                 std::pair{"means_noise_weight", means_noise_weight},
                 std::pair{"screen_share_penalty", screen_share_penalty},
             };
@@ -1080,10 +1046,6 @@ namespace geosun::splat::core {
                                    static_cast<uint64_t>(bilateral_grid_W))
                 return std::format("bilateral grid dimensions are too large ({}x{}x{})",
                                    bilateral_grid_X, bilateral_grid_Y, bilateral_grid_W);
-            if (use_exposure_correction && (use_bilateral_grid || use_ppisp)) {
-                return "use_exposure_correction cannot be combined with use_bilateral_grid or use_ppisp; "
-                       "exposure correction replaces the standalone bilateral grid and PPISP options";
-            }
             if (depth_loss_mode != "ssi" && depth_loss_mode != "ssi-disparity" && depth_loss_mode != "ssi-depth")
                 return "depth_loss_mode must be 'ssi', 'ssi-disparity', or 'ssi-depth'";
             if (normal_loss_space != NormalLossSpace::Auto &&
@@ -1161,8 +1123,6 @@ namespace geosun::splat::core {
                 return std::format("resize_factor must be -1 or positive (got {})", resize_factor);
             if (test_every <= 0)
                 return std::format("test_every must be positive (got {})", test_every);
-            if (timelapse_every <= 0)
-                return std::format("timelapse_every must be positive (got {})", timelapse_every);
             if (max_width < 0)
                 return std::format("max_width must be nonnegative (got {})", max_width);
             if (min_track_length < 0)
@@ -1567,14 +1527,11 @@ namespace geosun::splat::core {
             json["images"] = images;
             json["resize_factor"] = resize_factor;
             json["test_every"] = test_every;
-            json["timelapse_images"] = timelapse_images;
-            json["timelapse_every"] = timelapse_every;
             json["max_width"] = max_width;
             json["min_track_length"] = min_track_length;
             json["loading_params"] = loading_params.to_json();
             json["invert_masks"] = invert_masks;
             json["mask_threshold"] = mask_threshold;
-            json["centralize_dataset"] = centralize_dataset;
             if (!val_list_path.empty())
                 json["val_list_path"] = path_to_utf8(val_list_path);
             if (!output_name.empty())
@@ -1595,15 +1552,6 @@ namespace geosun::splat::core {
                 dataset.min_track_length = j["min_track_length"].get<int>();
             }
             dataset.test_every = j.at("test_every").get<int>();
-            if (j.contains("timelapse_images")) {
-                dataset.timelapse_images =
-                    j["timelapse_images"]
-                        .get<std::vector<std::string>>();
-            }
-            if (j.contains("timelapse_every")) {
-                dataset.timelapse_every =
-                    j["timelapse_every"].get<int>();
-            }
             dataset.output_path = utf8_to_path(j.at("output_folder").get<std::string>());
 
             if (j.contains("output_name")) {
@@ -1617,9 +1565,6 @@ namespace geosun::splat::core {
             }
             if (j.contains("mask_threshold")) {
                 dataset.mask_threshold = j["mask_threshold"].get<float>();
-            }
-            if (j.contains("centralize_dataset")) {
-                dataset.centralize_dataset = j["centralize_dataset"].get<std::string>();
             }
             if (j.contains("val_list_path")) {
                 dataset.val_list_path = utf8_to_path(j["val_list_path"].get<std::string>());

@@ -1059,7 +1059,6 @@ namespace geosun::splat::app {
             .resize_factor = ds.resize_factor,
             .max_width = ds.max_width,
             .min_track_length = ds.min_track_length,
-            .centralize_dataset = ds.centralize_dataset,
             .test_every = ds.test_every,
             .load_masks = (opt.mask_mode != geosun::splat::core::param::MaskMode::None),
             .load_depths = (opt.use_depth_loss && opt.depth_loss_weight > 0.0f),
@@ -1088,7 +1087,6 @@ namespace geosun::splat::app {
                fp.resize_factor != ds.resize_factor ||
                fp.max_width != ds.max_width ||
                fp.min_track_length != ds.min_track_length ||
-               fp.centralize_dataset != ds.centralize_dataset ||
                fp.test_every != ds.test_every ||
                fp.load_masks != load_masks ||
                fp.load_depths != load_depths ||

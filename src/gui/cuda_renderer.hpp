@@ -59,7 +59,6 @@ namespace geosun::splat::gui {
         bool apply_ppisp = true;
         bool use_gut = true;
         bool enable_sb = true;
-        bool mip_filter = false;
         float scaling_modifier = 1.0f;
         float ring_width = 0.05f;
         float vfov_deg = 60.0f;

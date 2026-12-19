@@ -161,7 +161,6 @@ namespace geosun::splat::training {
         int tile_width,
         int tile_height,
         float scaling_modifier,
-        bool mip_filter,
         GsplatRenderMode render_mode,
         bool use_gut,
         const core::Tensor& bg_image,
@@ -301,12 +300,12 @@ namespace geosun::splat::training {
             }
 
             // Settings
-            const float eps2d = mip_filter ? kMipFilterDilation : kSplatDilation;
+            const float eps2d = kSplatDilation;
             constexpr float near_plane = 0.01f;
             constexpr float far_plane = 10000.0f;
             constexpr float radius_clip = 0.0f;
             constexpr uint32_t tile_size = 16;
-            const bool calc_compensations = mip_filter;
+            const bool calc_compensations = false;
             const float* K_ptr = K_tensor.ptr<float>();
 
             // Distortion coefficients. CPU tensors are uploaded through the

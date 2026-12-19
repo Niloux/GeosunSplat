@@ -65,7 +65,6 @@
 #include "training/kernels/grad_alpha.hpp"
 #include "training/kernels/mask_preprocess.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
-#include "training/kernels/normal_consistency_loss.hpp"
 #include "training/kernels/normal_loss.hpp"
 #include "training/kernels/roi_weight_map.hpp"
 #include "training/training_setup.hpp"

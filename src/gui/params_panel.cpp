@@ -104,15 +104,7 @@ namespace geosun::splat::gui {
         }
 
         int appearanceModeIndex(const OptParams& opt) noexcept {
-            if (opt.use_exposure_correction)
-                return 1;
-            if (opt.use_ppisp && opt.use_bilateral_grid)
-                return 4;
-            if (opt.use_ppisp)
-                return 2;
-            if (opt.use_bilateral_grid)
-                return 3;
-            return 0;
+            return opt.use_exposure_correction ? 1 : 0;
         }
 
         bool beginPropertyTable(const char* table_id) {
@@ -291,7 +283,6 @@ namespace geosun::splat::gui {
         opt.sb_start_iter = defaults.sb_start_iter;
         opt.exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
         opt.color_variance_warmup_iters = defaults.color_variance_warmup_iters;
-        opt.ppisp_warmup_steps = defaults.ppisp_warmup_steps;
         opt.eval_steps = defaults.eval_steps;
         opt.save_steps = defaults.save_steps;
         opt.steps_scaler = defaults.steps_scaler;
@@ -317,11 +308,7 @@ namespace geosun::splat::gui {
                    (ds.images != def_ds.images) +
                    (ds.resize_factor != def_ds.resize_factor) +
                    (ds.max_width != def_ds.max_width) +
-                   (ds.centralize_dataset != def_ds.centralize_dataset) +
                    (ds.min_track_length != def_ds.min_track_length) +
-                   (opt.random != def_opt.random) +
-                   (opt.init_num_pts != def_opt.init_num_pts) +
-                   floatDiff(opt.init_extent, def_opt.init_extent) +
                    (ds.loading_params.use_cpu_memory != def_ds.loading_params.use_cpu_memory) +
                    floatDiff(ds.loading_params.raw_cache_memory_ratio, def_ds.loading_params.raw_cache_memory_ratio) +
                    (opt.enable_eval != def_opt.enable_eval) +
@@ -355,8 +342,6 @@ namespace geosun::splat::gui {
                    floatDiff(opt.normal_start_fraction, def_opt.normal_start_fraction) +
                    floatDiff(opt.normal_end_fraction, def_opt.normal_end_fraction) +
                    floatDiff(opt.depth_distortion_weight, def_opt.depth_distortion_weight) +
-                   floatDiff(opt.normal_consistency_weight, def_opt.normal_consistency_weight) +
-                   floatDiff(opt.normal_flatten_weight, def_opt.normal_flatten_weight) +
                    (opt.value_only_geometry_grad != def_opt.value_only_geometry_grad) +
                    floatDiff(opt.vis_opacity_entropy_reg, def_opt.vis_opacity_entropy_reg) +
                    floatDiff(opt.gut_vis_opacity_entropy_reg, def_opt.gut_vis_opacity_entropy_reg);
@@ -364,18 +349,10 @@ namespace geosun::splat::gui {
         case LabParamPage::Appearance:
             return (opt.bg_mode != def_opt.bg_mode) +
                    vec3Diff(opt.bg_color, def_opt.bg_color) +
-                   (opt.bg_match_luminance != def_opt.bg_match_luminance) +
-                   (opt.bg_image_path != def_opt.bg_image_path) +
                    (opt.calibration_correction != def_opt.calibration_correction) +
                    (appearanceModeIndex(opt) != appearanceModeIndex(def_opt)) +
                    (opt.exposure_correction_grid_start_iter != def_opt.exposure_correction_grid_start_iter) +
-                   floatDiff(opt.ppisp_adagrad_lr, def_opt.ppisp_adagrad_lr) +
-                   floatDiff(opt.ppisp_lr, def_opt.ppisp_lr) +
-                   floatDiff(opt.ppisp_reg_weight, def_opt.ppisp_reg_weight) +
-                   (opt.ppisp_warmup_steps != def_opt.ppisp_warmup_steps) +
                    (opt.ppisp_holdout_appearance != def_opt.ppisp_holdout_appearance) +
-                   floatDiff(opt.bilateral_grid_adagrad_lr, def_opt.bilateral_grid_adagrad_lr) +
-                   floatDiff(opt.bilateral_grid_lr, def_opt.bilateral_grid_lr) +
                    floatDiff(opt.tv_loss_weight, def_opt.tv_loss_weight) +
                    (opt.bilateral_grid_X != def_opt.bilateral_grid_X ||
                     opt.bilateral_grid_Y != def_opt.bilateral_grid_Y ||
@@ -429,7 +406,6 @@ namespace geosun::splat::gui {
                    floatDiff(opt.dc_reg, def_opt.dc_reg) +
                    floatDiff(opt.max_screen_share, def_opt.max_screen_share) +
                    floatDiff(opt.screen_share_penalty, def_opt.screen_share_penalty) +
-                   (opt.mip_filter != def_opt.mip_filter) +
                    floatDiff(opt.means_lr, def_opt.means_lr) +
                    floatDiff(opt.means_lr_end, def_opt.means_lr_end) +
                    floatDiff(opt.ray_depth_lr, def_opt.ray_depth_lr) +
@@ -601,7 +577,6 @@ namespace geosun::splat::gui {
                 render_settings.show_skybox = (params.optimization.bg_mode == BgMode::Skybox);
                 render_settings.enable_sb = (params.optimization.sb_lobes > 0);
                 render_settings.apply_ppisp = params.optimization.ppisp_active();
-                render_settings.mip_filter = params.optimization.mip_filter;
                 steps_synced_ = false;
                 editing_iterations_ = false;
                 editing_steps_scaler_ = false;
@@ -892,33 +867,8 @@ namespace geosun::splat::gui {
                 }
                 int_row("最大图像宽度", "max_width", ds.max_width, def_ds.max_width,
                         16.0f, 0, 8192, "自动缩放时的最大图像宽/边像素上限 (0 为不限制)");
-                {
-                    const bool mod = (ds.centralize_dataset != def_ds.centralize_dataset);
-                    if (matchFilter("坐标中心化", "centralize_dataset", query, only_modified_, mod)) {
-                        any_rendered = true;
-                        drawPropertyLabel("坐标中心化", "加载数据集时是否自动平移相机与点云坐标原点", mod, dpi_scale);
-                        drawPropertyControl(
-                            "centralize_dataset", mod, lock_training_params, true,
-                            [&]() {
-                                constexpr const char* kLabels[] = {"关闭 (off)", "按点云 (by_pointcloud)", "按相机 (by_cameras)"};
-                                constexpr const char* kVals[] = {"off", "by_pointcloud", "by_cameras"};
-                                int idx = (ds.centralize_dataset == "by_pointcloud") ? 1 : (ds.centralize_dataset == "by_cameras" ? 2 : 0);
-                                if (theme::combo("##ctrl", &idx, kLabels, 3))
-                                    ds.centralize_dataset = kVals[idx];
-                            },
-                            [&]() { ds.centralize_dataset = def_ds.centralize_dataset; });
-                    }
-                }
                 int_row("最小轨迹长度", "min_track_length", ds.min_track_length, def_ds.min_track_length,
                         0.25f, 0, 50, "过滤稀疏点云时的最小三角化视角数");
-                bool_row("随机点云初始化", "random", opt.random, def_opt.random,
-                         "忽略稀疏点云，改用随机均匀分布点云初始化高斯");
-                if (opt.random || show_cond) {
-                    int_row("初始点数", "init_num_pts random", opt.init_num_pts, def_opt.init_num_pts,
-                            5000.0f, 1000, 2000000, "随机初始化生成的初始高斯点数", true);
-                    float_row("初始范围", "init_extent random", opt.init_extent, def_opt.init_extent,
-                              0.1f, 0.1f, 100.0f, "%.2f", "随机点云包围盒半径尺度", true);
-                }
                 bool_row("CPU 图像缓存", "use_cpu_memory", ds.loading_params.use_cpu_memory, def_ds.loading_params.use_cpu_memory,
                          "将解码后的图像常驻 CPU 内存以加速迭代");
                 if (ds.loading_params.use_cpu_memory || show_cond) {
@@ -1095,9 +1045,9 @@ namespace geosun::splat::gui {
                         drawPropertyControl(
                             "mask_mode", mod, lock_training_params, true,
                             [&]() {
-                                constexpr const char* kMaskModes[] = {"None", "Segment", "Ignore", "SegmentAndIgnore", "AlphaConsistent"};
-                                int idx = std::clamp(static_cast<int>(opt.mask_mode), 0, 4);
-                                if (theme::combo("##ctrl", &idx, kMaskModes, 5))
+                                constexpr const char* kMaskModes[] = {"None", "Ignore", "SegmentAndIgnore"};
+                                int idx = std::clamp(static_cast<int>(opt.mask_mode), 0, 2);
+                                if (theme::combo("##ctrl", &idx, kMaskModes, 3))
                                     opt.mask_mode = static_cast<MaskMode>(idx);
                             },
                             [&]() { opt.mask_mode = def_opt.mask_mode; });
@@ -1199,12 +1149,6 @@ namespace geosun::splat::gui {
                 float_row("深度畸变正则", "depth_distortion_weight",
                           opt.depth_distortion_weight, def_opt.depth_distortion_weight,
                           0.001f, 0.0f, 10.0f, "%.4f", "减少沿射线方向的多层半透明重影 (--gut)", false, true);
-                float_row("深度法线一致性", "normal_consistency_weight",
-                          opt.normal_consistency_weight, def_opt.normal_consistency_weight,
-                          0.001f, 0.0f, 10.0f, "%.4f", "强制渲染法线与深度梯度计算法线一致", false, true);
-                float_row("压扁正则", "normal_flatten_weight",
-                          opt.normal_flatten_weight, def_opt.normal_flatten_weight,
-                          0.001f, 0.0f, 10.0f, "%.4f", "压平高斯最小轴以形成更清晰的表面", false, true);
                 bool_row("几何先验仅更新位置/旋转", "value_only_geometry_grad",
                          opt.value_only_geometry_grad, def_opt.value_only_geometry_grad,
                          "阻断外部深度/法向梯度进入不透明度以抑制雾化");
@@ -1231,15 +1175,15 @@ namespace geosun::splat::gui {
                 };
                 {
                     const bool mod = (opt.bg_mode != def_opt.bg_mode);
-                    if (matchFilter("背景模式", "bg_mode skybox solidcolor random image", query, only_modified_, mod)) {
+                    if (matchFilter("背景模式", "bg_mode skybox solidcolor", query, only_modified_, mod)) {
                         any_rendered = true;
-                        drawPropertyLabel("背景模式", "纯色 / 自定义图像 / 逐像素随机 / 可学习天空球 (Skybox)", mod, dpi_scale);
+                        drawPropertyLabel("背景模式", "纯色 / 可学习天空球 (Skybox)", mod, dpi_scale);
                         drawPropertyControl(
                             "bg_mode", mod, lock_training_params, true,
                             [&]() {
-                                constexpr const char* kBgModes[] = {"纯色 (SolidColor)", "图像 (Image)", "随机 (Random)", "天空球 (Skybox)"};
-                                int idx = std::clamp(static_cast<int>(opt.bg_mode), 0, 3);
-                                if (theme::combo("##ctrl", &idx, kBgModes, 4)) {
+                                constexpr const char* kBgModes[] = {"纯色 (SolidColor)", "天空球 (Skybox)"};
+                                int idx = std::clamp(static_cast<int>(opt.bg_mode), 0, 1);
+                                if (theme::combo("##ctrl", &idx, kBgModes, 2)) {
                                     opt.bg_mode = static_cast<BgMode>(idx);
                                     sync_bg();
                                 }
@@ -1260,34 +1204,6 @@ namespace geosun::splat::gui {
                                             [&]() { opt.bg_color = def_opt.bg_color; });
                     }
                 }
-                if (opt.bg_mode == BgMode::Random || show_cond) {
-                    bool_row("随机背景亮度匹配", "bg_match_luminance random",
-                             opt.bg_match_luminance, def_opt.bg_match_luminance,
-                             "按各相机图像平均亮度加权随机背景", true);
-                }
-                if (opt.bg_mode == BgMode::Image || show_cond) {
-                    const bool mod = (opt.bg_image_path != def_opt.bg_image_path);
-                    if (matchFilter("背景图像路径", "bg_image_path image", query, only_modified_, mod)) {
-                        any_rendered = true;
-                        drawPropertyLabel("背景图像路径", "图像背景模式使用的 RGB 背景图片路径", mod, dpi_scale, true);
-                        drawPropertyControl(
-                            "bg_image_path", mod, lock_training_params, true,
-                            [&]() {
-                                std::string buf = geosun::splat::core::path_to_utf8(opt.bg_image_path);
-                                buf.resize(std::max<size_t>(buf.size() + 64, 512), '\0');
-                                const float bw = 30.0f * dpi_scale;
-                                ImGui::SetNextItemWidth(std::max(32.0f, ImGui::GetContentRegionAvail().x - bw - st.ItemSpacing.x));
-                                if (ImGui::InputTextWithHint("##ctrl", "选择 RGB 背景图片...", buf.data(), buf.size()))
-                                    opt.bg_image_path = geosun::splat::core::utf8_to_path(buf.c_str());
-                                ImGui::SameLine();
-                                if (ImGui::Button("...##pick_bg", ImVec2(bw, 0.0f)) && callbacks.on_pick_bg_image) {
-                                    if (auto p = callbacks.on_pick_bg_image(); !p.empty())
-                                        opt.bg_image_path = std::move(p);
-                                }
-                            },
-                            [&]() { opt.bg_image_path = def_opt.bg_image_path; });
-                    }
-                }
                 if (opt.bg_mode == BgMode::Skybox || show_cond) {
                     float_row("天空零空间正则", "sky_nullspace_reg",
                               opt.sky_nullspace_reg, def_opt.sky_nullspace_reg,
@@ -1298,30 +1214,25 @@ namespace geosun::splat::gui {
                 bool_row("校准修正", "calibration_correction", opt.calibration_correction, def_opt.calibration_correction,
                          "训练中联合微调相机畸变/校准残差位移场");
 
-                // Appearance mutual-exclusion combo
+                // Appearance mode toggle (off vs unified exposure correction)
                 {
                     const bool mod = (appearanceModeIndex(opt) != appearanceModeIndex(def_opt));
-                    if (matchFilter("外观校正模式", "use_exposure_correction use_ppisp use_bilateral_grid ppisp", query, only_modified_, mod)) {
+                    if (matchFilter("外观校正模式", "use_exposure_correction ppisp", query, only_modified_, mod)) {
                         any_rendered = true;
-                        drawPropertyLabel("外观校正模式", "逐图曝光与色彩残差校正方式 (互斥组合)", mod, dpi_scale);
+                        drawPropertyLabel("外观校正模式", "逐图曝光与色彩残差校正开关", mod, dpi_scale);
                         drawPropertyControl(
                             "appearance_mode", mod, lock_training_params, true,
                             [&]() {
-                                constexpr const char* kAppModes[] = {
-                                    "关闭", "联合曝光校正 (推荐)", "独立 PPISP", "独立双边网格", "PPISP + 双边网格"};
+                                constexpr const char* kAppModes[] = {"关闭", "联合曝光校正 (推荐)"};
                                 int idx = appearanceModeIndex(opt);
-                                if (theme::combo("##ctrl", &idx, kAppModes, 5)) {
+                                if (theme::combo("##ctrl", &idx, kAppModes, 2)) {
                                     opt.use_exposure_correction = (idx == 1);
-                                    opt.use_ppisp = (idx == 2 || idx == 4);
-                                    opt.use_bilateral_grid = (idx == 3 || idx == 4);
                                     render_settings.apply_ppisp = opt.ppisp_active();
                                     nav_dirty_out = true;
                                 }
                             },
                             [&]() {
                                 opt.use_exposure_correction = def_opt.use_exposure_correction;
-                                opt.use_ppisp = def_opt.use_ppisp;
-                                opt.use_bilateral_grid = def_opt.use_bilateral_grid;
                                 render_settings.apply_ppisp = opt.ppisp_active();
                                 nav_dirty_out = true;
                             });
@@ -1333,19 +1244,6 @@ namespace geosun::splat::gui {
                             50.0f, -1, 100000, "开始启用空间曝光残差网格的迭代步 (-1 为禁用)", true);
                 }
                 if (opt.ppisp_active() || show_cond) {
-                    if (opt.use_exposure_correction || show_cond) {
-                        float_row("PPISP AdaGrad LR", "ppisp_adagrad_lr",
-                                  opt.ppisp_adagrad_lr, def_opt.ppisp_adagrad_lr,
-                                  0.005f, 0.0f, 10.0f, "%.4f", "联合曝光校正模式下的 PPISP AdaGrad 学习率", true, true);
-                    }
-                    if (!opt.use_exposure_correction || show_cond) {
-                        float_row("PPISP LR", "ppisp_lr", opt.ppisp_lr, def_opt.ppisp_lr,
-                                  0.0005f, 0.0f, 1.0f, "%.5f", "PPISP 外观校正模块学习率", true, true);
-                    }
-                    float_row("PPISP 正则", "ppisp_reg_weight", opt.ppisp_reg_weight, def_opt.ppisp_reg_weight,
-                              0.0005f, 0.0f, 10.0f, "%.5f", "防止外观校正过度漂移的正则权重", true, true);
-                    int_row("PPISP 预热步", "ppisp_warmup_steps", opt.ppisp_warmup_steps, def_opt.ppisp_warmup_steps,
-                            50.0f, 0, 50000, "开启 PPISP 优化前的预热迭代步数", true);
                     {
                         const bool mod = (opt.ppisp_holdout_appearance != def_opt.ppisp_holdout_appearance);
                         if (matchFilter("验证集外观策略", "ppisp_holdout_appearance", query, only_modified_, mod)) {
@@ -1364,15 +1262,6 @@ namespace geosun::splat::gui {
                     }
                 }
                 if (opt.bilateral_grid_active() || show_cond) {
-                    if (opt.use_exposure_correction || show_cond) {
-                        float_row("双边网格 AdaGrad LR", "bilateral_grid_adagrad_lr",
-                                  opt.bilateral_grid_adagrad_lr, def_opt.bilateral_grid_adagrad_lr,
-                                  0.005f, 0.0f, 10.0f, "%.4f", "联合曝光校正模式下的双边网格 AdaGrad 学习率", true, true);
-                    }
-                    if (!opt.use_exposure_correction || show_cond) {
-                        float_row("双边网格 LR", "bilateral_grid_lr", opt.bilateral_grid_lr, def_opt.bilateral_grid_lr,
-                                  0.0005f, 0.0f, 1.0f, "%.5f", "双边网格学习率", true, true);
-                    }
                     float_row("TV 损失权重", "tv_loss_weight", opt.tv_loss_weight, def_opt.tv_loss_weight,
                               0.25f, 0.0f, 100.0f, "%.2f", "双边网格总变差 (Total Variation) 平滑权重", true);
                     const bool dmod = opt.bilateral_grid_X != def_opt.bilateral_grid_X ||
@@ -1558,11 +1447,6 @@ namespace geosun::splat::gui {
                                  0.0f, 1.0f, "%.2f", "单个高斯允许覆盖的最大屏幕比例阈值");
                 float_row("屏幕占比惩罚", "screen_share_penalty", opt.screen_share_penalty, def_opt.screen_share_penalty,
                           0.1f, 0.0f, 100.0f, "%.2f", "超出最大屏幕占比时的惩罚权重", false, true);
-                bool_row("MIP 滤波", "mip_filter", opt.mip_filter, def_opt.mip_filter,
-                         "启用抗锯齿 Mip-Splatting 滤波", false, [&]() {
-                             render_settings.mip_filter = opt.mip_filter;
-                             nav_dirty_out = true;
-                         });
 
                 float_row("位置学习率", "means_lr", opt.means_lr, def_opt.means_lr,
                           1e-6f, 0.0f, 1.0f, "%.2e", "高斯中心点坐标初始学习率", false, true);
@@ -1884,7 +1768,6 @@ namespace geosun::splat::gui {
                 toggle_row("天空盒背景", "vp_sky", render_settings.show_skybox, true);
             if (has_splats) {
                 toggle_row("SB 镜面高光", "vp_sb", render_settings.enable_sb, true);
-                toggle_row("视口 MIP 滤波", "vp_mip", render_settings.mip_filter, true);
             }
             if (has_ppisp)
                 toggle_row("实时 PPISP", "vp_ppisp", render_settings.apply_ppisp, true);

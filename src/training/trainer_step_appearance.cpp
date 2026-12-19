@@ -145,7 +145,6 @@ namespace geosun::splat::training {
                         camera_light_slot_map_[unique_cam_ids[static_cast<size_t>(i)]] = i;
                     }
                     BilateralGrid::Config cam_cfg;
-                    cam_cfg.use_adagrad = false;
                     cam_cfg.per_image_adam = true;
                     cam_cfg.charbonnier_tv = true;
                     cam_cfg.zero_prior_weight = 0.006f;
@@ -187,31 +186,20 @@ namespace geosun::splat::training {
             }
 
             BilateralGrid::Config config;
-            int schedule_iters = get_total_iterations();
-            if (params_.optimization.use_exposure_correction) {
-                schedule_iters = std::max(
-                    1, get_total_iterations() - params_.optimization.exposure_correction_grid_start_iter);
-                const size_t n_train = std::max<size_t>(1, train_dataset_size_);
-                const double v_est =
-                    std::max(8.0, static_cast<double>(schedule_iters) / static_cast<double>(n_train));
-                config.use_adagrad = false;
-                config.per_image_adam = true;
-                config.charbonnier_tv = true;
-                config.zero_prior_weight = 0.003f;
-                config.beta1 = 0.7;
-                config.beta2 = 0.85;
-                config.eps = 1e-6;
-                config.warmup_steps = 0;
-                config.final_lr_factor = 0.05;
-                config.lr = std::clamp(0.45 * (50.0 / v_est), 0.05, 0.55);
-            } else {
-                config.use_adagrad = false;
-                config.lr = params_.optimization.bilateral_grid_lr;
-            }
-
-            const auto parameterization = params_.optimization.use_exposure_correction
-                                              ? BilateralGridParameterization::ExposureChroma
-                                              : BilateralGridParameterization::Affine;
+            const int schedule_iters = std::max(
+                1, get_total_iterations() - params_.optimization.exposure_correction_grid_start_iter);
+            const size_t n_train = std::max<size_t>(1, train_dataset_size_);
+            const double v_est =
+                std::max(8.0, static_cast<double>(schedule_iters) / static_cast<double>(n_train));
+            config.per_image_adam = true;
+            config.charbonnier_tv = true;
+            config.zero_prior_weight = 0.003f;
+            config.beta1 = 0.7;
+            config.beta2 = 0.85;
+            config.eps = 1e-6;
+            config.warmup_steps = 0;
+            config.final_lr_factor = 0.05;
+            config.lr = std::clamp(0.45 * (50.0 / v_est), 0.05, 0.55);
 
             auto slots = camera_slot_count();
             if (!slots)
@@ -224,7 +212,7 @@ namespace geosun::splat::training {
                 params_.optimization.bilateral_grid_W,
                 schedule_iters,
                 config,
-                parameterization);
+                BilateralGridParameterization::ExposureChroma);
 
             LOG_INFO("Bilateral grid initialized: {}x{}x{} for {} camera slots ({} train images, {}, lr={:.2e})",
                      params_.optimization.bilateral_grid_X,
@@ -232,7 +220,7 @@ namespace geosun::splat::training {
                      params_.optimization.bilateral_grid_W,
                      camera_slots,
                      train_dataset_size_,
-                     config.use_adagrad ? "AdaGrad" : (config.per_image_adam ? "PerImageAdam" : "Adam"),
+                     config.per_image_adam ? "PerImageAdam" : "Adam",
                      config.lr);
 
             return {};
@@ -339,40 +327,24 @@ namespace geosun::splat::training {
 
         try {
             PPISPConfig config;
-            config.lr = params_.optimization.ppisp_lr;
-            config.warmup_steps = params_.optimization.ppisp_warmup_steps;
-            const bool exposure_correction = params_.optimization.use_exposure_correction;
-            if (exposure_correction) {
-                const int n_frames = std::max(1, static_cast<int>(train_dataset_->get_cameras().size()));
-                const double v_est = std::max(
-                    8.0, static_cast<double>(std::max(1, get_total_iterations())) / static_cast<double>(n_frames));
-                config.use_adagrad = false;
-                config.direct_frame_lr = true;
-                config.beta1 = 0.7;
-                config.beta2 = 0.85;
-                config.eps = 1e-4;
-                config.lr = std::clamp(0.15 * (50.0 / v_est), 0.02, 0.25);
-                config.warmup_steps = 0;
-                config.final_lr_factor = 0.05;
-                config.train_crf = false;
-                config.train_vignetting = false;
-                config.exposure_mean = 0.0f;
-                config.color_mean = 0.0f;
-                config.crf_channel = 0.0f;
-                config.vig_center = 0.0f;
-                config.vig_non_pos = 0.0f;
-                config.vig_channel = 0.0f;
-                config.vig_alpha_l2 = 0.0f;
-                config.color_l2 = 0.0f;
-            } else {
-                const float reg_weight = params_.optimization.ppisp_reg_weight;
-                config.exposure_mean *= reg_weight;
-                config.vig_center *= reg_weight;
-                config.vig_channel *= reg_weight;
-                config.vig_non_pos *= reg_weight;
-                config.color_mean *= reg_weight;
-                config.crf_channel *= reg_weight;
-            }
+            const int n_frames = std::max(1, static_cast<int>(train_dataset_->get_cameras().size()));
+            const double v_est = std::max(
+                8.0, static_cast<double>(std::max(1, get_total_iterations())) / static_cast<double>(n_frames));
+            config.direct_frame_lr = true;
+            config.beta1 = 0.7;
+            config.beta2 = 0.85;
+            config.eps = 1e-4;
+            config.lr = std::clamp(0.15 * (50.0 / v_est), 0.02, 0.25);
+            config.warmup_steps = 0;
+            config.final_lr_factor = 0.05;
+            config.exposure_mean = 0.0f;
+            config.color_mean = 0.0f;
+            config.crf_channel = 0.0f;
+            config.vig_center = 0.0f;
+            config.vig_non_pos = 0.0f;
+            config.vig_channel = 0.0f;
+            config.vig_alpha_l2 = 0.0f;
+            config.color_l2 = 0.0f;
 
             ppisp_ = std::make_unique<PPISP>(get_total_iterations(), config);
             for (const auto& cam : train_dataset_->get_cameras()) {
@@ -382,11 +354,11 @@ namespace geosun::splat::training {
             }
             ppisp_->finalize();
 
-            LOG_INFO("PPISP initialized: {} cameras (physical), {} frames, {}, lr={:.2e}, warmup={}, train_crf={}, train_vig={}",
+            LOG_INFO("PPISP initialized: {} cameras (physical), {} frames, {}, lr={:.2e}, warmup={}",
                      ppisp_->num_cameras(), ppisp_->num_frames(),
-                     config.use_adagrad ? "AdaGrad" : (config.direct_frame_lr ? "PerFrameAdam" : "Adam"),
+                     config.direct_frame_lr ? "PerFrameAdam" : "Adam",
                      config.lr,
-                     config.warmup_steps, config.train_crf, config.train_vignetting);
+                     config.warmup_steps);
 
             refresh_dc_max_rgb();
 

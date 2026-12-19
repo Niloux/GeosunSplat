@@ -296,7 +296,7 @@ namespace geosun::splat::gui {
                     const std::string& k = it.key();
                     if (k == "eval_align" || k == "eval_photo_align" || k == "full_budget_schedule") {
                         opt_delta[k] = false;
-                    } else if (k == "bg_image_path" || k == "eval_mask") {
+                    } else if (k == "eval_mask") {
                         opt_delta[k] = std::string{};
                     }
                 }

@@ -275,8 +275,6 @@ namespace {
         params1.dataset.images = "images";
         params1.optimization.enable_eval = false;
         params1.optimization.headless = true;
-        params1.optimization.use_bilateral_grid = false;
-        params1.optimization.use_ppisp = false;
         params1.optimization.use_exposure_correction = false;
 
         geosun::splat::io::ScenePolicyOptions policy_opts;
@@ -440,8 +438,6 @@ namespace {
         params.optimization.refine_every = 2;
         params.optimization.enable_eval = false;
         params.optimization.headless = true;
-        params.optimization.use_bilateral_grid = false;
-        params.optimization.use_ppisp = false;
         params.optimization.use_exposure_correction = false;
         ASSERT_TRUE(geosun::splat::app::normalize_loaded_training_parameters(params, /*apply_step_scaling=*/false).has_value());
 

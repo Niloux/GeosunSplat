@@ -998,7 +998,9 @@ namespace geosun::splat::training {
         const bool invert_masks,
         const float mask_threshold,
         const bool allow_closed_without_sky_mask) {
-        const bool use_segment_sky_masks = mask_mode != SkyPriorMaskMode::None;
+        const bool use_segment_sky_masks = mask_mode == SkyPriorMaskMode::SegmentAndIgnore;
+        (void)invert_masks;
+        (void)mask_threshold;
         struct CameraJob {
             std::filesystem::path image_path;
             std::filesystem::path mask_path;
@@ -1065,12 +1067,6 @@ namespace geosun::splat::training {
         const size_t num_workers = std::min<size_t>(
             4, std::max<size_t>(1, std::min<size_t>(selected.size(), std::thread::hardware_concurrency())));
 
-        auto encode_prior_mask = [&](const float norm_val) -> uint8_t {
-            float v = invert_masks ? (1.0f - norm_val) : norm_val;
-            const bool keep = mask_threshold > 0.0f ? (v >= mask_threshold) : (v > 0.0f);
-            return keep ? uint8_t{255} : uint8_t{128};
-        };
-
         auto worker = [&]() {
             constexpr float kInv255 = 1.0f / 255.0f;
             for (;;) {
@@ -1122,16 +1118,6 @@ namespace geosun::splat::training {
                                             (static_cast<size_t>(my) * static_cast<size_t>(mw) + static_cast<size_t>(mx)) *
                                             static_cast<size_t>(mch);
                                         uint8_t mv = mask_raw[src_idx];
-                                        if (mask_mode == SkyPriorMaskMode::Segment) {
-                                            float norm_v = static_cast<float>(mv) * kInv255;
-                                            if (mch >= 3) {
-                                                norm_v = (static_cast<float>(mask_raw[src_idx + 0]) +
-                                                          static_cast<float>(mask_raw[src_idx + 1]) +
-                                                          static_cast<float>(mask_raw[src_idx + 2])) *
-                                                         (kInv255 / 3.0f);
-                                            }
-                                            mv = encode_prior_mask(norm_v);
-                                        }
                                         out.mask_u8[static_cast<size_t>(y) * static_cast<size_t>(w) +
                                                     static_cast<size_t>(x)] = mv;
                                     }
@@ -1157,9 +1143,6 @@ namespace geosun::splat::training {
                                                 static_cast<size_t>(ich) +
                                             3;
                                         uint8_t mv = img_raw[src_idx];
-                                        if (mask_mode == SkyPriorMaskMode::Segment) {
-                                            mv = encode_prior_mask(static_cast<float>(mv) * kInv255);
-                                        }
                                         out.mask_u8[static_cast<size_t>(y) * static_cast<size_t>(w) +
                                                     static_cast<size_t>(x)] = mv;
                                     }

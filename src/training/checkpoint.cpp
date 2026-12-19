@@ -760,8 +760,6 @@ namespace geosun::splat::training {
                     loaded_params.dataset.output_name;
                 const auto runtime_headless =
                     loaded_params.optimization.headless;
-                const auto runtime_auto_train =
-                    loaded_params.optimization.auto_train;
                 const auto runtime_config_file =
                     loaded_params.optimization.config_file;
                 const auto cli_iterations_set =
@@ -784,8 +782,6 @@ namespace geosun::splat::training {
                     loaded_params.dataset.output_name = cli_output_name;
                 loaded_params.optimization.headless =
                     runtime_headless;
-                loaded_params.optimization.auto_train =
-                    runtime_auto_train;
                 loaded_params.optimization.config_file =
                     runtime_config_file;
                 if (cli_iterations_set)

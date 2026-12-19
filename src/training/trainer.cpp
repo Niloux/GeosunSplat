@@ -638,15 +638,12 @@ namespace geosun::splat::training {
 
     void Trainer::release_training_transient_state_at_boundary() {
         // These tensors are recreated lazily by train_step. Keep the model,
-        // optimizer, evaluator, and source background image for resume.
-        random_bg_buffer_ = {};
+        // optimizer, and evaluator for resume.
         sat_mask_buffer_ = {};
-        camera_mean_luma_.clear();
         skybox_bg_buffer_ = {};
         legacy_solid_mask_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
-        clearBackgroundImageCache();
         pipelined_mask_ = {};
         pipelined_depth_ = {};
         pipelined_normal_ = {};
@@ -681,8 +678,6 @@ namespace geosun::splat::training {
         free_space_weight_ = {};
         behind_surface_limit_ = {};
         behind_surface_weight_ = {};
-        normal_consistency_scalar_ = {};
-        normal_consistency_partials_ = {};
         bilateral_depth_guide_ = {};
         bilateral_depth_reduce_buf_ = {};
         bilateral_depth_bounds_buf_ = {};
@@ -1256,7 +1251,7 @@ namespace geosun::splat::training {
                 const auto& opt = source.optimization;
                 const bool legacy_geometry_unverified =
                     !saved_seed &&
-                    (opt.random || !source.add_splat_paths.empty() ||
+                    (!source.add_splat_paths.empty() ||
                      (opt.max_cap > 0 && (*loaded)->size() > opt.max_cap));
                 if ((saved_seed && seed != saved_seed) || legacy_geometry_unverified) {
                     geometry = "source point cloud";
@@ -2134,20 +2129,6 @@ namespace geosun::splat::training {
             LOG_WARN("gut_vis_opacity_entropy_reg ({}) is inactive: requires use_error_map=true",
                      effective_params.optimization.gut_vis_opacity_entropy_reg);
         }
-        if (effective_params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Image) {
-            if (effective_params.optimization.bg_image_path.empty()) {
-                return std::unexpected(
-                    "Image background mode requires a background image path");
-            }
-            std::error_code ec;
-            if (!geosun::splat::core::native_fs::is_regular_file(
-                    effective_params.optimization.bg_image_path, ec)) {
-                return std::unexpected(std::format(
-                    "Image background file does not exist or is not a regular file: '{}'",
-                    geosun::splat::core::path_to_utf8(
-                        effective_params.optimization.bg_image_path)));
-            }
-        }
 
         // Thread-safe initialization using mutex
         std::lock_guard<std::mutex> lock(init_mutex_);
@@ -2352,9 +2333,7 @@ namespace geosun::splat::training {
                     const auto prior_mode =
                         params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
                             ? SkyPriorMaskMode::SegmentAndIgnore
-                            : (params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::Segment
-                                   ? SkyPriorMaskMode::Segment
-                                   : SkyPriorMaskMode::None);
+                            : SkyPriorMaskMode::None;
                     const auto summary = sky.fit_parallax_prior(
                         train_dataset_->get_cameras(),
                         prior_mode,
@@ -2388,37 +2367,6 @@ namespace geosun::splat::training {
                 params_.dataset.loading_params.min_cpu_free_memory_ratio,
                 params_.dataset.loading_params.print_cache_status,
                 params_.dataset.loading_params.print_status_freq_num);
-
-            // Load background image if specified
-            if (params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Image &&
-                !params.optimization.bg_image_path.empty()) {
-                try {
-                    auto& loader = geosun::splat::io::CacheLoader::getInstance();
-                    geosun::splat::io::LoadParams load_params{
-                        .resize_factor = 1,
-                        .max_width = 0, // No max width limit
-                        .cuda_stream = nullptr};
-                    bg_image_base_ = loader.load_cached_image(params.optimization.bg_image_path, load_params);
-                    if (bg_image_base_.device() != geosun::splat::core::Device::CUDA) {
-                        bg_image_base_ = bg_image_base_.to(geosun::splat::core::Device::CUDA);
-                    }
-                    if (bg_image_base_.shape()[0] != 3) {
-                        return std::unexpected(std::format(
-                            "Image background must have 3 RGB channels (got {})",
-                            bg_image_base_.shape()[0]));
-                    } else {
-                        LOG_INFO("Background image: {} [{}x{}]",
-                                 geosun::splat::core::path_to_utf8(params.optimization.bg_image_path),
-                                 bg_image_base_.shape()[2], bg_image_base_.shape()[1]);
-                    }
-                } catch (const std::exception& e) {
-                    return std::unexpected(std::format(
-                        "Failed to load image background '{}': {}",
-                        geosun::splat::core::path_to_utf8(
-                            params.optimization.bg_image_path),
-                        e.what()));
-                }
-            }
 
             // Create progress bar based on headless flag
             if (params.optimization.headless) {
@@ -2502,53 +2450,12 @@ namespace geosun::splat::training {
                     }
                     refresh_cropbox_snapshot();
                 }
-
-                // Reload bg_image if checkpoint restored different settings
-                if (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Image &&
-                    !bg_image_base_.is_valid()) {
-                    if (params_.optimization.bg_image_path.empty()) {
-                        return std::unexpected(
-                            "Image background mode restored from checkpoint without a path");
-                    }
-                    std::error_code bg_path_error;
-                    if (!geosun::splat::core::native_fs::is_regular_file(
-                            params_.optimization.bg_image_path,
-                            bg_path_error)) {
-                        return std::unexpected(std::format(
-                            "Checkpoint image background file does not exist or is not a regular file: '{}'",
-                            geosun::splat::core::path_to_utf8(
-                                params_.optimization.bg_image_path)));
-                    }
-                    try {
-                        auto& loader = geosun::splat::io::CacheLoader::getInstance();
-                        geosun::splat::io::LoadParams load_params{.resize_factor = 1, .max_width = 0, .cuda_stream = nullptr};
-                        bg_image_base_ = loader.load_cached_image(params_.optimization.bg_image_path, load_params);
-                        if (bg_image_base_.device() != geosun::splat::core::Device::CUDA) {
-                            bg_image_base_ = bg_image_base_.to(geosun::splat::core::Device::CUDA);
-                        }
-                        if (bg_image_base_.shape()[0] != 3) {
-                            return std::unexpected(std::format(
-                                "Checkpoint image background must have 3 RGB channels (got {})",
-                                bg_image_base_.shape()[0]));
-                        } else {
-                            LOG_INFO("Background image from checkpoint: {} [{}x{}]",
-                                     geosun::splat::core::path_to_utf8(params_.optimization.bg_image_path),
-                                     bg_image_base_.shape()[2], bg_image_base_.shape()[1]);
-                        }
-                    } catch (const std::exception& e) {
-                        return std::unexpected(std::format(
-                            "Failed to load checkpoint image background '{}': {}",
-                            geosun::splat::core::path_to_utf8(
-                                params_.optimization.bg_image_path),
-                            e.what()));
-                    }
-                }
             }
 
             // Print configuration
             LOG_INFO("Strategy: {}", params.optimization.strategy);
             if (params.optimization.mask_mode != geosun::splat::core::param::MaskMode::None) {
-                static constexpr const char* MASK_MODE_NAMES[] = {"none", "segment", "ignore", "segment_and_ignore", "alpha_consistent"};
+                static constexpr const char* MASK_MODE_NAMES[] = {"none", "ignore", "segment_and_ignore"};
                 LOG_INFO("Mask mode: {}", MASK_MODE_NAMES[static_cast<int>(params.optimization.mask_mode)]);
             }
             if (current_iteration_ > 0) {
@@ -2732,7 +2639,7 @@ namespace geosun::splat::training {
                     }
                     output = gsplat_rasterize(
                         render_camera, model, background,
-                        1.0f, params.optimization.mip_filter,
+                        1.0f,
                         geosun::splat::core::param::is_eval_mask_depth(params.optimization.eval_mask)
                             ? GsplatRenderMode::RGB_D
                             : GsplatRenderMode::RGB,
@@ -2896,11 +2803,7 @@ namespace geosun::splat::training {
             strategy_->set_image_loader(nullptr);
         }
         background_ = {};
-        bg_image_base_ = {};
-        bg_image_cache_.clear();
-        random_bg_buffer_ = {};
         sat_mask_buffer_ = {};
-        camera_mean_luma_.clear();
         pipelined_mask_ = {};
         pipelined_depth_ = {};
         pipelined_normal_ = {};
@@ -2924,8 +2827,6 @@ namespace geosun::splat::training {
         free_space_weight_ = {};
         behind_surface_limit_ = {};
         behind_surface_weight_ = {};
-        normal_consistency_scalar_ = {};
-        normal_consistency_partials_ = {};
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
         gut_view_compensation_ = {};
@@ -3018,20 +2919,16 @@ namespace geosun::splat::training {
             LOG_ERROR("Rejected invalid training parameter update: {}", validation_error);
             return;
         }
-        bool bg_image_path_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             if (is_running_.load(std::memory_order_acquire)) {
                 pending_params_ = accepted;
                 return;
             }
-            const auto& current = pending_params_ ? *pending_params_ : params_;
-            bg_image_path_changed =
-                accepted.optimization.bg_image_path != current.optimization.bg_image_path;
             params_ = accepted;
             pending_params_.reset();
         }
-        apply_param_side_effects(accepted, bg_image_path_changed);
+        apply_param_side_effects(accepted);
     }
 
     void Trainer::set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {
@@ -3042,7 +2939,6 @@ namespace geosun::splat::training {
 
     void Trainer::apply_pending_params_at_safe_point() {
         std::optional<geosun::splat::core::param::TrainingParameters> update;
-        bool bg_image_path_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             if (!pending_params_) {
@@ -3050,16 +2946,13 @@ namespace geosun::splat::training {
             }
             update = std::move(pending_params_);
             pending_params_.reset();
-            bg_image_path_changed =
-                update->optimization.bg_image_path != params_.optimization.bg_image_path;
             params_ = *update;
         }
-        apply_param_side_effects(*update, bg_image_path_changed);
+        apply_param_side_effects(*update);
     }
 
     void Trainer::apply_param_side_effects(
-        const geosun::splat::core::param::TrainingParameters& params,
-        const bool bg_image_path_changed) {
+        const geosun::splat::core::param::TrainingParameters& params) {
         // Fit any newly created skybox prior outside render_mutex_ so image/mask disk I/O
         // does not stall the viewport render thread.
         std::unique_ptr<BackgroundSH> new_skybox;
@@ -3069,9 +2962,7 @@ namespace geosun::splat::training {
             const auto prior_mode =
                 params.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
                     ? SkyPriorMaskMode::SegmentAndIgnore
-                    : (params.optimization.mask_mode == geosun::splat::core::param::MaskMode::Segment
-                           ? SkyPriorMaskMode::Segment
-                           : SkyPriorMaskMode::None);
+                    : SkyPriorMaskMode::None;
             const auto summary = new_skybox->fit_parallax_prior(
                 train_dataset_->get_cameras(),
                 prior_mode,
@@ -3102,45 +2993,6 @@ namespace geosun::splat::training {
             skybox_bg_buffer_ = {};
             legacy_solid_mask_ = {};
             eval_skybox_bg_buffer_ = {};
-        }
-        const bool bg_mode_is_image =
-            params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Image;
-
-        // Load/reload background image if needed
-        if (bg_mode_is_image && bg_image_path_changed &&
-            !params.optimization.bg_image_path.empty() &&
-            geosun::splat::core::native_fs::exists(params.optimization.bg_image_path)) {
-            try {
-                auto& loader = geosun::splat::io::CacheLoader::getInstance();
-                geosun::splat::io::LoadParams load_params{
-                    .resize_factor = 1,
-                    .max_width = 0,
-                    .cuda_stream = nullptr};
-                bg_image_base_ = loader.load_cached_image(params.optimization.bg_image_path, load_params);
-                if (bg_image_base_.device() != geosun::splat::core::Device::CUDA) {
-                    bg_image_base_ = bg_image_base_.to(geosun::splat::core::Device::CUDA);
-                }
-                clearBackgroundImageCache();
-                if (bg_image_base_.shape()[0] != 3) {
-                    LOG_WARN("Background image has {} channels, expected 3 (RGB)", bg_image_base_.shape()[0]);
-                    bg_image_base_ = {};
-                    std::lock_guard<std::mutex> lock(params_mutex_);
-                    params_.optimization.bg_mode = geosun::splat::core::param::BackgroundMode::SolidColor;
-                } else {
-                    LOG_INFO("Background image: {} [{}x{}]",
-                             geosun::splat::core::path_to_utf8(params.optimization.bg_image_path),
-                             bg_image_base_.shape()[2], bg_image_base_.shape()[1]);
-                }
-            } catch (const std::exception& e) {
-                LOG_WARN("Failed to load background image: {}", e.what());
-                std::lock_guard<std::mutex> lock(params_mutex_);
-                params_.optimization.bg_mode = geosun::splat::core::param::BackgroundMode::SolidColor;
-            }
-        }
-
-        if (!bg_mode_is_image && (bg_image_base_.is_valid() || !bg_image_cache_.empty())) {
-            clearBackgroundImageCache();
-            bg_image_base_ = {};
         }
 
         // Update background color tensor if changed
@@ -4141,10 +3993,9 @@ namespace geosun::splat::training {
                     LOG_WARN("Mask refresh before training run reported: {}", refreshed.error().user_message());
                 }
                 const bool is_seg_ignore = params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
-                const bool is_segment = params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::Segment;
-                // Keep sky pixels intact in Segment / SegmentAndIgnore so live mode switches to Skybox
+                // Keep sky pixels intact in SegmentAndIgnore so live mode switches to Skybox
                 // never train the skybox on foreground-inpainted RGB; SegmentAndIgnore still fills Ignore (0).
-                aux_pipeline_config.fill_masked_rgb = !is_segment;
+                aux_pipeline_config.fill_masked_rgb = true;
                 aux_pipeline_config.mask_keep_high_band = is_seg_ignore;
                 aux_pipeline_config.mask_keep_segment_band = is_seg_ignore;
                 aux_pipeline_config.invert_masks = is_seg_ignore ? false : params_.optimization.invert_masks;
@@ -4750,24 +4601,16 @@ namespace geosun::splat::training {
                      peeked_params->optimization.use_exposure_correction !=
                          params_.optimization.use_exposure_correction)) {
                     params_.optimization.use_exposure_correction = peeked_params->optimization.use_exposure_correction;
-                    params_.optimization.use_bilateral_grid = peeked_params->optimization.use_bilateral_grid;
                     params_.optimization.bilateral_grid_X = peeked_params->optimization.bilateral_grid_X;
                     params_.optimization.bilateral_grid_Y = peeked_params->optimization.bilateral_grid_Y;
                     params_.optimization.bilateral_grid_W = peeked_params->optimization.bilateral_grid_W;
                     params_.optimization.exposure_correction_grid_start_iter =
                         peeked_params->optimization.exposure_correction_grid_start_iter;
-                    if (params_.optimization.use_exposure_correction) {
-                        params_.optimization.use_ppisp = false;
-                    }
                     patched_appearance_for_load = true;
                 }
-                if (has_ppisp_block && !params_.optimization.ppisp_active()) {
-                    if (peeked_params->optimization.use_exposure_correction) {
-                        params_.optimization.use_exposure_correction = true;
-                        params_.optimization.use_ppisp = false;
-                    } else {
-                        params_.optimization.use_ppisp = true;
-                    }
+                if (has_ppisp_block && !params_.optimization.ppisp_active() &&
+                    peeked_params->optimization.use_exposure_correction) {
+                    params_.optimization.use_exposure_correction = true;
                     patched_appearance_for_load = true;
                 }
             }
@@ -4793,14 +4636,9 @@ namespace geosun::splat::training {
             }
         });
 
-        // Create/re-parameterize bilateral grid (and camera light/glare grids) before loading if needed
-        const auto expected_preload_bg_param =
-            params_.optimization.use_exposure_correction
-                ? BilateralGridParameterization::ExposureChroma
-                : BilateralGridParameterization::Affine;
+        // Create bilateral grid (and camera light/glare grids) before loading if needed
         if ((params_.optimization.bilateral_grid_active() || has_bilateral_block) &&
-            (!bilateral_grid_ ||
-             bilateral_grid_->parameterization() != expected_preload_bg_param)) {
+            !bilateral_grid_) {
             rebuilt_bilateral_for_load = true;
             if (auto init_result = initialize_bilateral_grid(); !init_result) {
                 LOG_WARN("Failed to init bilateral grid for resume: {}", init_result.error());
@@ -4851,17 +4689,10 @@ namespace geosun::splat::training {
             calibration_correction_.reset();
         if (!params_.optimization.bilateral_grid_active()) {
             bilateral_grid_.reset();
-        } else {
-            const auto final_bg_param =
-                params_.optimization.use_exposure_correction
-                    ? BilateralGridParameterization::ExposureChroma
-                    : BilateralGridParameterization::Affine;
-            if (!bilateral_grid_ ||
-                bilateral_grid_->parameterization() != final_bg_param) {
-                if (auto init_result = initialize_bilateral_grid(); !init_result) {
-                    return std::unexpected(std::format(
-                        "Failed to reconcile bilateral grid after checkpoint override: {}", init_result.error()));
-                }
+        } else if (!bilateral_grid_) {
+            if (auto init_result = initialize_bilateral_grid(); !init_result) {
+                return std::unexpected(std::format(
+                    "Failed to reconcile bilateral grid after checkpoint override: {}", init_result.error()));
             }
         }
         if (!params_.optimization.ppisp_active()) {
@@ -4892,13 +4723,6 @@ namespace geosun::splat::training {
             publish_skybox_snapshot();
         }
         if (ppisp_) {
-            if (params_.optimization.use_exposure_correction) {
-                ppisp_->set_train_crf(false);
-                ppisp_->set_train_vignetting(false);
-            } else {
-                ppisp_->set_train_crf(true);
-                ppisp_->set_train_vignetting(true);
-            }
             refresh_dc_max_rgb();
         }
         {

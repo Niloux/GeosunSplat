@@ -150,7 +150,6 @@ namespace geosun::splat::gui {
         settings.show_skybox = (params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox);
         settings.enable_sb = (params.optimization.sb_lobes > 0);
         settings.apply_ppisp = params.optimization.ppisp_active();
-        settings.mip_filter = params.optimization.mip_filter;
     }
 
     bool ViewportBridge::usesStandaloneWorldUp(const geosun::splat::app::TrainingSession& session) const noexcept {

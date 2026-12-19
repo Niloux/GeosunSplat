@@ -31,7 +31,6 @@ set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/grad_alpha.cu
     kernels/depth_loss.cu
     kernels/normal_loss.cu
-    kernels/normal_consistency_loss.cu
     kernels/depth_distortion_loss.cu
     kernels/roi_weight_map.cu
     kernels/photometric_robust_weight.cu

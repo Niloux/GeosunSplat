@@ -410,8 +410,7 @@ namespace geosun::splat::training {
         }
 
         [[nodiscard]] bool eval_uses_masks(const geosun::splat::core::param::MaskMode mode) {
-            return mode == geosun::splat::core::param::MaskMode::Segment ||
-                   mode == geosun::splat::core::param::MaskMode::Ignore ||
+            return mode == geosun::splat::core::param::MaskMode::Ignore ||
                    mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
         }
 
@@ -688,7 +687,7 @@ namespace geosun::splat::training {
                     background.is_valid() ? background : geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CUDA);
                 geosun::splat::core::Tensor alpha;
                 try {
-                    alpha = gsplat_rasterize(*render_camera, model, mask_background, 1.0f, params.optimization.mip_filter,
+                    alpha = gsplat_rasterize(*render_camera, model, mask_background, 1.0f,
                                              GsplatRenderMode::RGB, true)
                                 .alpha;
                 } catch (const std::exception& e) {
@@ -1485,7 +1484,7 @@ namespace geosun::splat::training {
                 (void)dilation_scale;
                 RenderOutput output = gsplat_rasterize(
                     render_camera, *rendered, background,
-                    1.0f, _params.optimization.mip_filter,
+                    1.0f,
                     GsplatRenderMode::RGB_D_N,
                     true, enable_sb, bg_image);
                 auto raw_image = output.image;

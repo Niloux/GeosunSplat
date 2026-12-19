@@ -149,7 +149,6 @@ namespace geosun::splat::training {
     geosun::splat::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, geosun::splat::core::Tensor& scores);
 
     // Forward pass with optional tiling (tile_width/height=0 = full image)
-    // mip_filter: optimization.mip_filter, the smaller dilation plus opacity compensation
     // bg_image is optional - if provided, uses per-pixel background blending instead of solid color
     std::expected<std::pair<RenderOutput, GsplatRasterizeContext>, std::string> gsplat_rasterize_forward(
         geosun::splat::core::Camera& viewpoint_camera,
@@ -160,7 +159,6 @@ namespace geosun::splat::training {
         int tile_width = 0,
         int tile_height = 0,
         float scaling_modifier = 1.0f,
-        bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
         const geosun::splat::core::Tensor& bg_image = {},
@@ -221,7 +219,6 @@ namespace geosun::splat::training {
         geosun::splat::core::SplatData& gaussian_model,
         geosun::splat::core::Tensor& bg_color,
         float scaling_modifier = 1.0f,
-        bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
         bool enable_sb = true,
@@ -229,7 +226,7 @@ namespace geosun::splat::training {
         float ring_width = 0.0f) {
         auto result = gsplat_rasterize_forward(
             viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0,
-            scaling_modifier, mip_filter, render_mode, use_gut,
+            scaling_modifier, render_mode, use_gut,
             bg_image, {}, nullptr, 8, enable_sb, ring_width);
         if (!result) {
             throw std::runtime_error(result.error());
@@ -251,7 +248,6 @@ namespace geosun::splat::training {
         geosun::splat::core::SplatData& gaussian_model,
         geosun::splat::core::Tensor& bg_color,
         float scaling_modifier = 1.0f,
-        bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
         bool enable_sb = true,
@@ -262,7 +258,6 @@ namespace geosun::splat::training {
             gaussian_model,
             bg_color,
             scaling_modifier,
-            mip_filter,
             render_mode,
             use_gut,
             enable_sb,

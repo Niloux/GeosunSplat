@@ -25,18 +25,17 @@ namespace geosun::splat::training::kernels {
 
     // Takes a photo back to what the forward pass was given.
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
-                                  const float* crf_params, const float* rgb_in, float* rgb_out, int height, int width,
-                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                  bool apply_crf = true);
+                                  const float* rgb_in, float* rgb_out, int height, int width,
+                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
 
     // Backward pass (CHW layout)
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
-                                   const float* color_params, const float* crf_params, const float* rgb_in,
+                                   const float* color_params, const float* rgb_in,
                                    const float* grad_rgb_out, float* grad_exposure_params,
-                                   float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
+                                   float* grad_vignetting_params, float* grad_color_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                   bool apply_crf = true, bool clamp_without_crf = true);
+                                   bool clamp_without_crf = true);
 
     // Adam optimizer update
     void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,
@@ -60,19 +59,6 @@ namespace geosun::splat::training::kernels {
                                           float frame_lr = -1.0f,
                                           float frame_bc1_rcp = -1.0f,
                                           float frame_bc2_sqrt_rcp = -1.0f);
-
-    // One launch covering the four PPISP AdaGrad groups. A group with n==0 is skipped.
-    // Reuses PPISPAdamGroup where exp_avg_sq holds the AdaGrad squared-gradient accumulator.
-    void launch_ppisp_adagrad_update_batched(PPISPAdamGroup exposure, PPISPAdamGroup vignetting,
-                                             PPISPAdamGroup color, PPISPAdamGroup crf,
-                                             float lr, float eps,
-                                             cudaStream_t stream = nullptr);
-
-    // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
-    // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.
-    void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,
-                                     int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
-                                     cudaStream_t stream = nullptr, float vig_alpha_l2 = 0.0f);
 
     // Per-frame ZCA color latent L2 regulariser.
     // Null grad or loss skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.

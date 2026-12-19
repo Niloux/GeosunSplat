@@ -15,20 +15,17 @@
 namespace geosun::splat::training {
 
     enum class BilateralGridParameterization {
-        Affine = 0,
         ExposureChroma = 1,
     };
 
     [[nodiscard]] constexpr int bilateral_grid_channel_count(
-        const BilateralGridParameterization parameterization) noexcept {
-        return parameterization == BilateralGridParameterization::ExposureChroma ? 9 : 12;
+        const BilateralGridParameterization) noexcept {
+        return 9;
     }
 
     [[nodiscard]] constexpr const char* bilateral_grid_parameterization_name(
-        const BilateralGridParameterization parameterization) noexcept {
-        return parameterization == BilateralGridParameterization::ExposureChroma
-                   ? "ExposureChroma"
-                   : "Affine";
+        const BilateralGridParameterization) noexcept {
+        return "ExposureChroma";
     }
 
     struct BilateralGridConfig {
@@ -39,7 +36,6 @@ namespace geosun::splat::training {
         int warmup_steps = 1000;
         double warmup_start_factor = 0.01;
         double final_lr_factor = 0.01;
-        bool use_adagrad = false;
         bool per_image_adam = false;
         bool charbonnier_tv = false;
         float zero_prior_weight = 0.0f;
@@ -53,7 +49,7 @@ namespace geosun::splat::training {
         BilateralGrid(int num_images, int grid_W, int grid_H, int grid_L,
                       int total_iterations, Config config = {},
                       BilateralGridParameterization parameterization =
-                          BilateralGridParameterization::Affine);
+                          BilateralGridParameterization::ExposureChroma);
 
         /// Forward pass: apply color correction
         geosun::splat::core::Tensor apply(const geosun::splat::core::Tensor& rgb, int image_idx,
@@ -202,8 +198,8 @@ namespace geosun::splat::training {
         int grid_width_;
         int grid_height_;
         int grid_guidance_;
-        int channels_ = 12;
-        BilateralGridParameterization parameterization_ = BilateralGridParameterization::Affine;
+        int channels_ = 9;
+        BilateralGridParameterization parameterization_ = BilateralGridParameterization::ExposureChroma;
     };
 
 } // namespace geosun::splat::training

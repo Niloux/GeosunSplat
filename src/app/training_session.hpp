@@ -357,7 +357,6 @@ namespace geosun::splat::app {
             int resize_factor = -1;
             int max_width = 3840;
             int min_track_length = 0;
-            std::string centralize_dataset;
             int test_every = 8;
             bool load_masks = false;
             bool load_depths = false;

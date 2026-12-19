@@ -434,10 +434,6 @@ namespace geosun::splat::training {
         // Returns the background color to use at a given iteration
         geosun::splat::core::Tensor& background_for_step(int iter);
 
-        // Returns the resized background image for the given camera dimensions
-        // Returns empty tensor if no background image is set
-        geosun::splat::core::Tensor get_background_image_for_camera(int width, int height);
-        void clearBackgroundImageCache();
         geosun::splat::core::Tensor get_edge_weight_map(int camera_uid,
                                               const geosun::splat::core::Tensor& gt_image,
                                               const geosun::splat::core::Tensor& photometric_mask);
@@ -456,23 +452,16 @@ namespace geosun::splat::training {
         // a finished/stopped trainer can be resumed without reinitialization.
         void release_training_transient_state_at_boundary();
 
-        geosun::splat::core::Tensor get_random_background_for_camera(int width, int height, int iteration, float power = 1.0f);
-        [[nodiscard]] float random_bg_power_for_camera(const geosun::splat::core::Camera& camera,
-                                                       const geosun::splat::core::Tensor& gt_image,
-                                                       const geosun::splat::core::param::OptimizationParameters& opt);
-
         BackgroundSH& ensure_skybox();
         void publish_skybox_snapshot();
         void clear_skybox_snapshot();
-        // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
+        // The photometric mask for a SegmentAndIgnore view; empty for other modes.
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
             geosun::splat::core::Camera& camera, const geosun::splat::core::param::OptimizationParameters& opt);
-        // The learned sky behind `camera`. SegmentAndIgnore renders a unified physical skybox across
-        // the entire frame, while legacy Segment blends kept pixels with a random background.
+        // The learned sky behind `camera` (SegmentAndIgnore renders a unified physical skybox).
         geosun::splat::core::Tensor get_skybox_background_for_camera(
-            const geosun::splat::core::Camera& camera, int iteration,
-            const BackgroundSHMask* mask,
-            float kept_bg_power = 1.0f);
+            const geosun::splat::core::Camera& camera,
+            const BackgroundSHMask* mask);
 
         // Protected method for processing a single training step
         struct TrainStepContext;
@@ -646,7 +635,6 @@ namespace geosun::splat::training {
         void write_training_diagnostics_reports(int terminal_iteration, bool user_stopped) const;
         void log_and_save_model_health(const std::filesystem::path& out_path, int iteration, const char* stage_label) const;
         void evaluate_at(int iteration, std::stop_token stop_token = {});
-        // With --pose-opt each held-out camera is refitted to the model first (RefittedCameraPoses).
         EvalMetrics evaluate_model(int iteration, geosun::splat::io::PipelinedImageLoader* image_loader,
                                    std::function<bool()> on_view_boundary,
                                    bool write_summary = true);
@@ -658,8 +646,7 @@ namespace geosun::splat::training {
         [[nodiscard]] int completed_iteration_for_progress() const;
         void apply_pending_params_at_safe_point();
         void apply_param_side_effects(
-            const geosun::splat::core::param::TrainingParameters& params,
-            bool background_image_path_changed);
+            const geosun::splat::core::param::TrainingParameters& params);
 
         void updateGTLoadConfigSnapshot();
         void clearActiveImageLoader();
@@ -709,20 +696,7 @@ namespace geosun::splat::training {
         geosun::splat::core::SplatTensorAllocator splat_tensor_allocator_;
 
         geosun::splat::core::Tensor background_{};
-        geosun::splat::core::Tensor bg_image_base_{}; // Original background image [C, H, W]
-        struct BackgroundImageCacheEntry {
-            geosun::splat::core::Tensor tensor;
-            size_t allocation_bytes = 0;
-            uint64_t last_used = 0;
-        };
-        // Resized backgrounds are bounded by physical bucket size, not entry count.
-        static constexpr size_t BG_IMAGE_CACHE_BUDGET_BYTES = 256ULL * 1024 * 1024;
-        std::unordered_map<uint64_t, BackgroundImageCacheEntry> bg_image_cache_;
-        size_t bg_image_cache_bytes_ = 0;
-        uint64_t bg_image_cache_clock_ = 0;
-        geosun::splat::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
         geosun::splat::core::Tensor sat_mask_buffer_{};  // Reusable [H, W] buffer for mutual saturation weight mask
-        std::unordered_map<int, float> camera_mean_luma_; // Cached target mean Rec.709 luminance per camera uid
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         geosun::splat::core::Tensor skybox_bg_buffer_{};
@@ -812,8 +786,6 @@ namespace geosun::splat::training {
         core::Tensor behind_surface_limit_;
         core::Tensor behind_surface_weight_;
         core::Tensor prior_surface_depth_;
-        core::Tensor normal_consistency_scalar_;
-        core::Tensor normal_consistency_partials_;
         core::Tensor bilateral_depth_guide_;
         core::Tensor bilateral_depth_reduce_buf_;
         core::Tensor bilateral_depth_bounds_buf_;

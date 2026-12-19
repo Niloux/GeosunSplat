@@ -420,12 +420,29 @@ namespace {
         expect_rejected({"--export-sh-degree", "0"}, "--export-sh-degree 0");
         expect_rejected({"--no-gut"}, "--no-gut");
         expect_rejected({"--gut"}, "--gut");
+        expect_rejected({"--random"}, "--random");
+        expect_rejected({"--enable-mip"}, "--enable-mip");
+        expect_rejected({"--ppisp"}, "--ppisp");
+        expect_rejected({"--bilateral-grid"}, "--bilateral-grid");
+        expect_rejected({"--timelapse-every", "100"}, "--timelapse-every 100");
+        expect_rejected({"--centralize", "by_pointcloud"}, "--centralize by_pointcloud");
+        expect_rejected({"--normal-consistency-weight", "0.1"}, "--normal-consistency-weight 0.1");
+        expect_rejected({"--normal-flatten-weight", "0.1"}, "--normal-flatten-weight 0.1");
+        expect_rejected({"--bg-mode", "image"}, "--bg-mode image");
+        expect_rejected({"--bg-mode", "random"}, "--bg-mode random");
+        expect_rejected({"--mask-mode", "segment"}, "--mask-mode segment");
+        expect_rejected({"--mask-mode", "alpha_consistent"}, "--mask-mode alpha_consistent");
 
         // Serialized optimization defaults must not expose removed training/export fields.
         const auto json = geosun::splat::core::param::OptimizationParameters::mrnf_defaults().to_json();
         for (const char* key : {"sh_degree", "sh_degree_interval", "sh_rest_reg", "export_sh_degree",
                                 "gut", "bg_modulation", "colors_only", "undistort",
-                                "eval_green_infill", "depth_auto_generate"}) {
+                                "eval_green_infill", "depth_auto_generate",
+                                "auto_train", "normal_consistency_weight", "normal_flatten_weight",
+                                "mip_filter", "bg_image_path", "bg_match_luminance",
+                                "use_bilateral_grid", "bilateral_grid_lr", "bilateral_grid_adagrad_lr",
+                                "use_ppisp", "ppisp_lr", "ppisp_adagrad_lr", "ppisp_reg_weight",
+                                "ppisp_warmup_steps", "random", "init_num_pts", "init_extent"}) {
             EXPECT_FALSE(json.contains(key)) << "Removed JSON key still present: " << key;
         }
 

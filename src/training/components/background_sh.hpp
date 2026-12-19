@@ -47,7 +47,6 @@ namespace geosun::splat::training {
     enum class SkyPriorMaskMode : std::uint8_t {
         None = 0,
         SegmentAndIgnore = 1,
-        Segment = 2,
     };
 
     struct ParallaxViewInput {

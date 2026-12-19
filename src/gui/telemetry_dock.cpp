@@ -1415,9 +1415,8 @@ namespace geosun::splat::gui {
 
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + sec_gap * 0.25f);
                     const std::string vp_meta = (ctx.last_render_w > 0)
-                                                    ? std::format("分辨率 {}×{} · {} · {}",
+                                                    ? std::format("分辨率 {}×{} · {}",
                                                                   ctx.last_render_w, ctx.last_render_h,
-                                                                  ctx.render_settings.mip_filter ? "3DGUT Mip" : "No Mip",
                                                                   ctx.render_settings.enable_sb ? "SB 开" : "SH / 漫反射")
                                                     : "暂无视口帧统计";
                     ImGui::TextColored(theme::colors::kTextSecondary, "%s",

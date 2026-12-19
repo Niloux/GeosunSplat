@@ -344,7 +344,7 @@ namespace {
             opt.zero_grad(0);
             Tensor med = Tensor::zeros({kH, kW}, Device::CUDA);
             auto fwd = gsplat_rasterize_forward(
-                cam, splats, bg, 0, 0, 0, 0, 1.0f, false,
+                cam, splats, bg, 0, 0, 0, 0, 1.0f,
                 GsplatRenderMode::RGB_D_N, true, {}, {}, med.ptr<float>());
             EXPECT_TRUE(fwd.has_value()) << fwd.error();
             gsplat_rasterize_backward(
@@ -390,7 +390,7 @@ namespace {
             opt.allocate_gradients();
             opt.zero_grad(0);
             auto fwd = gsplat_rasterize_forward(
-                cam, splats, bg, 0, 0, 0, 0, 1.0f, false,
+                cam, splats, bg, 0, 0, 0, 0, 1.0f,
                 GsplatRenderMode::RGB_ED, true);
             ASSERT_TRUE(fwd.has_value()) << fwd.error();
             gsplat_rasterize_backward(

@@ -27,10 +27,8 @@ namespace geosun::splat::core {
         // Mask mode for attention mask behavior during training
         enum class MaskMode {
             None,             // No masking applied
-            Segment,          // Soft penalty to enforce alpha→0 in masked areas
             Ignore,           // Completely ignore masked regions in loss
             SegmentAndIgnore, // 4-band mask (0-255): <128 ignore, 128..160 sky, 161..224 transition keep, >224 solid keep
-            AlphaConsistent   // Enforce exact alpha values from mask
         };
 
         enum class PPISPHoldoutAppearance { Mean,
@@ -163,8 +161,6 @@ namespace geosun::splat::core {
         // Background mode for training - only one can be active at a time
         enum class BackgroundMode {
             SolidColor, // Use bg_color RGB values
-            Image,      // Use custom background image
-            Random,     // Random per-pixel colors each iteration
             Skybox      // Learned spherical-harmonics sky of the ray direction
         };
 
@@ -267,7 +263,6 @@ namespace geosun::splat::core {
             float eval_mask_opacity = 0.85f;                   // Rendered opacity a pixel needs to count as covered by a splat mask
             bool enable_save_eval_images = true;               // Save during evaluation images
             bool headless = false;                             // Disable visualization during training
-            bool auto_train = false;                           // Start training immediately on startup
             std::string strategy = std::string(kStrategyMRNF); // Fixed optimization strategy: mrnf.
 
             // Mask parameters
@@ -286,42 +281,31 @@ namespace geosun::splat::core {
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
             float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
-            float normal_consistency_weight = 0.0f; // Depth-normal consistency weight
             float depth_distortion_weight = 0.0f;     // Spread of depth along each ray (--gut); 0 = off
-            float normal_flatten_weight = 0.0f;       // L1 on the smallest scale axis; off by default - it suppresses densification under the benchmark refine regime
             float normal_start_fraction = 0.08f;      // Start normal supervision at floor(fraction * total iterations)
             float normal_end_fraction = 1.0f;         // Active while iter < end_fraction * total; 1.0 means until the end
             bool value_only_geometry_grad = true;     // Keep external depth/normal supervision gradients off opacity/transmittance
             NormalLossSpace normal_loss_space = NormalLossSpace::Auto;
 
-            // Mip filter (anti-aliasing)
-            bool mip_filter = false;
-
             // Background settings for training
             BackgroundMode bg_mode = BackgroundMode::SolidColor; // Which background mode to use
             std::array<float, 3> bg_color = {0.0f, 0.0f, 0.0f};  // RGB background color [0-1]
-            std::filesystem::path bg_image_path = {};            // Custom background image path
-            bool bg_match_luminance = false;                     // Bias random background toward each camera's mean luminance
 
-            // Bilateral grid parameters
-            bool use_bilateral_grid = false;
+            // Residual bilateral grid parameters (active under use_exposure_correction)
             int bilateral_grid_X = 16;
             int bilateral_grid_Y = 16;
             int bilateral_grid_W = 8;
-            float bilateral_grid_lr = 2e-3f;
-            float bilateral_grid_adagrad_lr = 0.04f;
             float tv_loss_weight = 10.f;
 
-            // Combined per-photo exposure + residual grid (replaces standalone grid/PPISP)
+            // Combined per-photo exposure + residual grid
             bool use_exposure_correction = false;
             int exposure_correction_grid_start_iter = 200;
 
             [[nodiscard]] bool bilateral_grid_active() const {
-                return use_bilateral_grid ||
-                       (use_exposure_correction && exposure_correction_grid_start_iter >= 0);
+                return use_exposure_correction && exposure_correction_grid_start_iter >= 0;
             }
             [[nodiscard]] bool ppisp_active() const {
-                return use_ppisp || use_exposure_correction;
+                return use_exposure_correction;
             }
 
             // Aligns each training photo to the render with a smooth per-photo displacement field before the loss
@@ -330,12 +314,7 @@ namespace geosun::splat::core {
             static constexpr int CALIBRATION_CORRECTION_START_ITER = 1000;
             [[nodiscard]] int calibration_correction_start_iteration() const;
 
-            // PPISP (Physically-Plausible ISP) parameters
-            bool use_ppisp = false;
-            float ppisp_lr = 2e-3f;
-            float ppisp_adagrad_lr = 0.1f;
-            float ppisp_reg_weight = 0.001f;
-            int ppisp_warmup_steps = 500;
+            // PPISP (Physically-Plausible ISP) holdout appearance policy
             PPISPHoldoutAppearance ppisp_holdout_appearance = PPISPHoldoutAppearance::Nearest;
 
             // Step scaling controls
@@ -356,11 +335,6 @@ namespace geosun::splat::core {
             float screen_share_penalty = 1.0f;
             bool use_edge_map = true;
             bool growth_exchange = true;
-
-            // Random initialization parameters
-            bool random = false;        // Use random initialization instead of SfM
-            int init_num_pts = 100'000; // Number of random points to initialize
-            float init_extent = 3.0f;   // Extent of random point cloud
 
             // Perf / profiling instruments (CLI-only; no env toggles)
             int profile_start_iter = -1; // --profile-window=START:STOP
@@ -443,8 +417,6 @@ namespace geosun::splat::core {
             std::string images = "images";
             int resize_factor = 2; // -1 keeps the photos' native size
             int test_every = 8;
-            std::vector<std::string> timelapse_images = {};
-            int timelapse_every = 50;
             int max_width = 3840;
             int min_track_length = 0;
             LoadingParams loading_params;
@@ -453,8 +425,6 @@ namespace geosun::splat::core {
             bool invert_masks = false;
             float mask_threshold = 0.5f;
 
-            // Dataset import option; persisted in training configs and project PRMS.
-            std::string centralize_dataset = "off";
             std::filesystem::path val_list_path = {};
 
             nlohmann::json to_json() const;

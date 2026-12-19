@@ -606,8 +606,7 @@ namespace geosun::splat::training {
                         const float dc_weight = update_gaussians_this_iter ? step_params.dc_reg : 0.0f;
                         const float log_scale_weight =
                             gut_rendered_only ? step_params.scale_reg_at(iter) * 0.01f / train_frame_scale_ : 0.0f;
-                        const float flatten_weight =
-                            gut_rendered_only && normal_supervision_started ? step_params.normal_flatten_weight : 0.0f;
+                        const float flatten_weight = 0.0f;
                         const float gut_opacity_reg_weight =
                             gut_rendered_only && update_gaussians_this_iter ? step_params.opacity_reg : 0.0f;
                         const bool can_fold_gut_reg =
@@ -1070,57 +1069,6 @@ namespace geosun::splat::training {
                     }
 
                     current_phase = StepPhase::TerminalCleanup;
-
-                    if (!params_.dataset.timelapse_images.empty() && iter % params_.dataset.timelapse_every == 0) {
-                        for (const auto& img_name : params_.dataset.timelapse_images) {
-                            auto train_cam = train_dataset_->get_camera_by_filename(img_name);
-                            auto val_cam = val_dataset_ ? val_dataset_->get_camera_by_filename(img_name) : std::nullopt;
-                            if (train_cam.has_value() || val_cam.has_value()) {
-                                geosun::splat::core::Camera* cam_to_use = train_cam.has_value() ? train_cam.value() : val_cam.value();
-
-                                // Image size isn't correct until the image has been loaded once
-                                // If we use the camera before it's loaded, it will render images at the non-scaled size
-                                if ((cam_to_use->camera_height() == cam_to_use->image_height() && params_.dataset.resize_factor != 1) ||
-                                    (params_.dataset.max_width > 0 &&
-                                     (cam_to_use->image_height() > params_.dataset.max_width ||
-                                      cam_to_use->image_width() > params_.dataset.max_width))) {
-                                    cam_to_use->load_image_size(params_.dataset.resize_factor, params_.dataset.max_width);
-                                }
-
-                                geosun::splat::core::Tensor timelapse_bg_image;
-                                if (step_params.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox && skybox_ &&
-                                    !(step_params.mask_mode == geosun::splat::core::param::MaskMode::None &&
-                                      step_params.use_alpha_as_mask && cam_to_use->has_alpha()) &&
-                                    !(skybox_->is_closed_black() &&
-                                      step_params.bg_color[0] == 0.0f && step_params.bg_color[1] == 0.0f &&
-                                      step_params.bg_color[2] == 0.0f)) {
-                                    skybox_->render(*cam_to_use, timelapse_bg_image);
-                                }
-                                RenderOutput rendered_timelapse_output = gsplat_rasterize(
-                                    *cam_to_use, strategy_->get_model(), background_,
-                                    1.0f, step_params.mip_filter, GsplatRenderMode::RGB,
-                                    true, true, timelapse_bg_image);
-
-                                // Get folder name to save in by stripping file extension
-                                std::string folder_name = geosun::splat::io::strip_extension(img_name);
-
-                                auto output_path = params_.dataset.output_path / "timelapse" / folder_name;
-                                geosun::splat::core::native_fs::create_directories(output_path);
-
-                                auto stamp = params_.include_provenance ? geosun::splat::core::make_provenance_stamp()
-                                                                        : geosun::splat::core::make_minimal_provenance_stamp();
-                                if (params_.include_provenance) {
-                                    stamp.iteration = iter;
-                                    stamp.strategy = std::string(geosun::splat::core::param::kStrategyMRNF);
-                                }
-                                geosun::splat::core::image_io::save_image_async(output_path / std::format("{:06d}.jpg", iter),
-                                                                      rendered_timelapse_output.image,
-                                                                      geosun::splat::core::provenance_to_json(stamp));
-                            } else {
-                                LOG_WARN("Timelapse image '{}' not found in dataset.", img_name);
-                            }
-                        }
-                    }
                 }
         return {};
     }

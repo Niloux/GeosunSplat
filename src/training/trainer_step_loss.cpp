@@ -41,7 +41,7 @@ namespace geosun::splat::training {
         const auto mode = params.mask_mode;
         const bool user_masks_photometric =
             mask.is_valid() && mask.numel() > 0 &&
-            (mode == MaskMode::Segment || mode == MaskMode::Ignore || mode == MaskMode::SegmentAndIgnore);
+            (mode == MaskMode::Ignore || mode == MaskMode::SegmentAndIgnore);
         const core::Tensor base_weight = losses::fuse_photometric_mask_weight(
             roi_report_mask_, user_masks_photometric ? (mask.ndim() == 3 ? mask.squeeze(0) : mask) : core::Tensor{},
             region, mode == MaskMode::SegmentAndIgnore);
@@ -238,9 +238,7 @@ namespace geosun::splat::training {
             params_.optimization.invert_masks = false;
         }
 
-        // AlphaConsistent evaluation does not use masks. With eval_all, the
-        // validation cameras are already included in the training set.
-        const bool validate_eval = !opt.eval_all && opt.mask_mode != geosun::splat::core::param::MaskMode::AlphaConsistent;
+        const bool validate_eval = !opt.eval_all;
         for (const auto* dataset : {train_dataset_.get(), validate_eval ? val_dataset_.get() : nullptr}) {
             if (!dataset)
                 continue;
@@ -307,7 +305,6 @@ namespace geosun::splat::training {
         const geosun::splat::core::Tensor* opacity_roi_weight) {
 
         using namespace geosun::splat::core;
-        constexpr float ALPHA_CONSISTENCY_WEIGHT = 10.0f;
 
         const auto mode = opt_params.mask_mode;
         const bool has_user_mask = mask.is_valid() && mask.numel() > 0;
@@ -324,14 +321,12 @@ namespace geosun::splat::training {
 
         const bool user_masks_photometric =
             has_user_mask &&
-            (mode == param::MaskMode::Segment ||
-             mode == param::MaskMode::Ignore ||
+            (mode == param::MaskMode::Ignore ||
              mode == param::MaskMode::SegmentAndIgnore);
 
         const bool normal_terms_on =
             (opt_params.use_normal_loss && opt_params.normal_loss_weight > 0.0f) ||
             (opt_params.use_depth_loss && opt_params.depth_loss_weight > 0.0f) ||
-            opt_params.normal_consistency_weight > 0.0f ||
             opt_params.depth_distortion_weight > 0.0f ||
             opt_params.color_variance_weight > 0.0f;
 
@@ -444,14 +439,13 @@ namespace geosun::splat::training {
                 check_empty_ignore_mask(mask_normalization, mask_normalization_device);
 
             if (has_user_mask &&
-                (mode == param::MaskMode::Segment || mode == param::MaskMode::SegmentAndIgnore) &&
+                mode == param::MaskMode::SegmentAndIgnore &&
                 alpha.is_valid()) {
                 const Tensor alpha_2d = alpha.ndim() == 3 ? alpha.squeeze(0) : alpha;
                 // Fused: band remap + (1-mask)^power + mean/grad (single kernel).
                 const Tensor effective_opacity_roi =
                     opacity_roi_weight ? *opacity_roi_weight : roi_weight;
                 const bool apply_solid_barrier =
-                    mode == param::MaskMode::SegmentAndIgnore &&
                     opt_params.bg_mode == param::BackgroundMode::Skybox &&
                     opt_params.mask_opacity_penalty_weight > 0.0f;
                 const float solid_scale =
@@ -469,7 +463,7 @@ namespace geosun::splat::training {
                     effective_opacity_roi,
                     opt_params.mask_opacity_penalty_power,
                     opt_params.mask_opacity_penalty_weight,
-                    mode == param::MaskMode::SegmentAndIgnore,
+                    true,
                     opt_params.bg_mode == param::BackgroundMode::Skybox,
                     solid_scale,
                     solid_override);
@@ -483,33 +477,12 @@ namespace geosun::splat::training {
             if (!fallback) {
                 return std::unexpected(fallback.error());
             }
-            if (has_user_mask && mode == param::MaskMode::AlphaConsistent) {
-                loss = fallback->loss;
-                grad_corrected = fallback->grad_corrected;
-                raw_gradient = fallback->raw_gradient;
-                raw_residual = fallback->raw_residual;
-            } else {
-                return MaskLossResult{
-                    .loss = fallback->loss,
-                    .grad_corrected = fallback->grad_corrected,
-                    .raw_gradient = fallback->raw_gradient,
-                    .raw_residual = fallback->raw_residual,
-                    .grad_alpha = {}};
-            }
-        }
-
-        if (has_user_mask && mode == param::MaskMode::AlphaConsistent && alpha.is_valid()) {
-            const Tensor alpha_2d = alpha.ndim() == 3 ? alpha.squeeze(0) : alpha;
-            // Fused: abs/sign + optional ROI + mean/grad (single kernel).
-            const auto alpha_term = losses::fuse_alpha_consistent(
-                mask_preprocess_workspace_,
-                alpha_2d,
-                mask_2d,
-                roi_weight,
-                ALPHA_CONSISTENCY_WEIGHT);
-            loss = loss + alpha_term.loss;
-            grad_alpha = alpha_term.grad_alpha;
-            mask_regularization_loss = alpha_term.loss;
+            return MaskLossResult{
+                .loss = fallback->loss,
+                .grad_corrected = fallback->grad_corrected,
+                .raw_gradient = fallback->raw_gradient,
+                .raw_residual = fallback->raw_residual,
+                .grad_alpha = {}};
         }
 
         if (photometric_weight.is_valid())
@@ -857,9 +830,7 @@ namespace geosun::splat::training {
                     record_vram_tensor("train.persistent", "pipelined_depth", pipelined_depth_);
                     record_vram_tensor("train.persistent", "pipelined_normal", pipelined_normal_);
                     record_vram_tensor("train.persistent", "background", background_);
-                    record_vram_tensor("train.persistent", "background_image_base", bg_image_base_);
                     record_vram_tensor("train.persistent", "background_skybox", skybox_bg_buffer_);
-                    record_vram_current("train.persistent", "background_image_cache", bg_image_cache_bytes_);
                     record_pipeline_vram_breakdown(getActiveImageLoader());
                 }
                 LossBreakdownTensors loss_breakdown;
@@ -917,8 +888,7 @@ namespace geosun::splat::training {
                         ? step_params.gut_vis_opacity_entropy_reg * vis_ramp
                         : 0.0f;
                 const bool has_segment_sky_mask =
-                    (step_params.mask_mode == geosun::splat::core::param::MaskMode::Segment ||
-                     step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore) &&
+                    step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
                     (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
                 const int total_iters = std::max(1, static_cast<int>(step_params.resolved_total_iterations()));
                 const int seg_start = std::max(1, total_iters / 20);
@@ -938,17 +908,6 @@ namespace geosun::splat::training {
                         : 0.0f;
                 geosun::splat::core::Tensor gut_view_compensation;
                 geosun::splat::core::Tensor gut_sky_nullspace_eligible;
-                if (gut_visible_opacity_weight > 0.0f && step_params.mip_filter) {
-                    const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
-                    if (n_splats > 0) {
-                        if (!gut_view_compensation_.is_valid() || gut_view_compensation_.numel() != n_splats ||
-                            gut_view_compensation_.dtype() != geosun::splat::core::DataType::Float32) {
-                            gut_view_compensation_ = geosun::splat::core::Tensor::empty({n_splats}, geosun::splat::core::Device::CUDA);
-                        }
-                        gut_view_compensation_.zero_();
-                        gut_view_compensation = gut_view_compensation_;
-                    }
-                }
                 if (gut_sky_nullspace_weight > 0.0f) {
                     const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
                     if (n_splats > 0) {
@@ -1034,8 +993,7 @@ namespace geosun::splat::training {
                         edge_score_scratch.numel() == static_cast<size_t>(model.size())) {
                         const auto mask_mode = params_.optimization.mask_mode;
                         const bool mask_excludes_pixels =
-                            (mask_mode == geosun::splat::core::param::MaskMode::Segment ||
-                             mask_mode == geosun::splat::core::param::MaskMode::Ignore ||
+                            (mask_mode == geosun::splat::core::param::MaskMode::Ignore ||
                              mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore) &&
                             (cam->has_mask() || (params_.optimization.use_alpha_as_mask && cam->has_alpha()));
                         geosun::splat::core::Tensor photometric_mask;
@@ -1127,7 +1085,7 @@ namespace geosun::splat::training {
                             thin_structure_workspace_.bind_step_scratch(loss_step_scratch_, avail);
                         }
                         auto structure = get_thin_structure_map(cam->uid(), stable_gt, gain,
-                                                                use_mask && step_params.mask_mode != core::param::MaskMode::AlphaConsistent ? mask : core::Tensor{});
+                                                                use_mask ? mask : core::Tensor{});
                         if (borrow_ridge_scratch) {
                             thin_structure_workspace_.release_step_scratch();
                             // Ridge horizontal bands are dead once `structure` is written; rewind
@@ -1525,31 +1483,6 @@ namespace geosun::splat::training {
                                 // Sobel gradient residual, and MRNF tile_error_map without phantom dark-tunnel error.
                                 raw_loss_input = corrected_image;
                             }
-                        } else {
-                            if (grid_on) {
-                                nvtxRangePush("bilateral_grid_forward");
-                                LFS_VRAM_SCOPE("train.bilateral_grid.forward");
-                                LOG_VRAM_DIFF("train.bilateral_grid.forward");
-                                corrected_image = bilateral_grid_->apply(output.image, cam->uid());
-                                nvtxRangePop();
-                            }
-
-                            if (ppisp_on) {
-                                nvtxRangePush("ppisp_forward");
-                                LFS_VRAM_SCOPE("train.ppisp.forward");
-                                LOG_VRAM_DIFF("train.ppisp.forward");
-                                ppisp_input = corrected_image;
-                                corrected_image = ppisp_->apply(
-                                    ppisp_input, cam->camera_id(), cam->uid());
-                                nvtxRangePop();
-                            }
-                            // Final tonemapping: clamp to [0, 1] for loss computation.
-                            // Skip when PPISP applies its clamping CRF.
-                            if (!ppisp_on || !ppisp_->train_crf()) {
-                                clamp_corrected();
-                            }
-                            if (grid_on || ppisp_on)
-                                raw_loss_input = output.image;
                         }
 
                         nvtxRangePush("compute_photometric_loss");
@@ -1650,8 +1583,7 @@ namespace geosun::splat::training {
                             (step_params.thin_structure_weight > 0.0f || roi_weight.is_valid() ||
                              step_params.loss_saturation_threshold > 0.0f ||
                              (use_mask &&
-                              (step_params.mask_mode == geosun::splat::core::param::MaskMode::Segment ||
-                               step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore ||
+                              (step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore ||
                                step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore))) &&
                             step_params.lambda_dssim > 0.0f;
                         {
@@ -2099,119 +2031,6 @@ namespace geosun::splat::training {
                                     LOG_WARN("Skipping normal loss for '{}': rendered normal shape and target normal shape differ",
                                              cam->image_name());
                                 }
-                            }
-                        }
-
-                        if (run_gut_gaussian_backward &&
-                            normal_supervision_started &&
-                            step_params.normal_consistency_weight > 0.0f &&
-                            output.normal.is_valid() &&
-                            output.normal.numel() > 0 &&
-                            output.depth.is_valid() &&
-                            output.depth.numel() > 0 &&
-                            output.alpha.is_valid() &&
-                            output.alpha.numel() > 0) {
-                            LFS_VRAM_SCOPE("train.normal_consistency_loss");
-                            LOG_VRAM_DIFF("train.normal_consistency_loss");
-
-                            geosun::splat::core::Tensor rendered_normal = output.normal;
-                            if (!rendered_normal.is_contiguous()) {
-                                rendered_normal = rendered_normal.contiguous();
-                            }
-                            geosun::splat::core::Tensor rendered_depth = output.depth;
-                            if (rendered_depth.ndim() == 3 && rendered_depth.shape()[0] == 1) {
-                                rendered_depth = rendered_depth.squeeze(0);
-                            }
-                            if (!rendered_depth.is_contiguous()) {
-                                rendered_depth = rendered_depth.contiguous();
-                            }
-                            geosun::splat::core::Tensor rendered_alpha = output.alpha;
-                            if (rendered_alpha.ndim() == 3 && rendered_alpha.shape()[0] == 1) {
-                                rendered_alpha = rendered_alpha.squeeze(0);
-                            }
-                            if (!rendered_alpha.is_contiguous()) {
-                                rendered_alpha = rendered_alpha.contiguous();
-                            }
-
-                            const int render_h = static_cast<int>(rendered_normal.shape()[1]);
-                            const int render_w = static_cast<int>(rendered_normal.shape()[2]);
-                            const bool consistency_shapes_match =
-                                rendered_normal.ndim() == 3 &&
-                                rendered_normal.shape()[0] == 3 &&
-                                rendered_depth.ndim() == 2 &&
-                                rendered_alpha.ndim() == 2 &&
-                                rendered_depth.shape()[0] == rendered_normal.shape()[1] &&
-                                rendered_depth.shape()[1] == rendered_normal.shape()[2] &&
-                                rendered_alpha.shape()[0] == rendered_normal.shape()[1] &&
-                                rendered_alpha.shape()[1] == rendered_normal.shape()[2] &&
-                                cam->camera_width() > 0 && cam->camera_height() > 0 &&
-                                (gsplat_ctx || (cam->focal_x() > 0.0f && cam->focal_y() > 0.0f));
-
-                            if (consistency_shapes_match) {
-                                const cudaStream_t consistency_stream = rendered_normal.stream();
-
-                                if (!tile_grad_normal.is_valid()) {
-                                    if (!normal_loss_grad_.is_valid() ||
-                                        normal_loss_grad_.shape() != rendered_normal.shape()) {
-                                        normal_loss_grad_ = geosun::splat::core::Tensor::empty(rendered_normal.shape(), geosun::splat::core::Device::CUDA);
-                                    }
-                                    normal_loss_grad_.set_stream(consistency_stream);
-                                    normal_loss_grad_.zero_();
-                                    tile_grad_normal = normal_loss_grad_;
-                                }
-                                ensure_depth_grad_buffers(
-                                    rendered_depth, consistency_stream, !depth_grad_buffers_active);
-
-                                const size_t num_consistency_pixels =
-                                    static_cast<size_t>(render_h) * static_cast<size_t>(render_w);
-                                const size_t consistency_partials =
-                                    geosun::splat::training::kernels::normal_consistency_partial_count(num_consistency_pixels);
-                                if (!normal_consistency_scalar_.is_valid()) {
-                                    normal_consistency_scalar_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
-                                }
-                                normal_consistency_scalar_.set_stream(consistency_stream);
-                                if (!normal_consistency_partials_.is_valid() ||
-                                    normal_consistency_partials_.shape()[0] != consistency_partials) {
-                                    normal_consistency_partials_ = geosun::splat::core::Tensor::empty({consistency_partials}, geosun::splat::core::Device::CUDA);
-                                }
-                                normal_consistency_partials_.set_stream(consistency_stream);
-
-                                const float fx = cam->focal_x() * static_cast<float>(render_w) /
-                                                 static_cast<float>(cam->camera_width());
-                                const float fy = cam->focal_y() * static_cast<float>(render_h) /
-                                                 static_cast<float>(cam->camera_height());
-                                const float cx = cam->center_x() * static_cast<float>(render_w) /
-                                                 static_cast<float>(cam->camera_width());
-                                const float cy = cam->center_y() * static_cast<float>(render_h) /
-                                                 static_cast<float>(cam->camera_height());
-
-                                geosun::splat::core::pin_operands(
-                                    {&rendered_normal, &rendered_depth, &rendered_alpha, &tile_grad_normal});
-                                const float* const consistency_pixel_weight =
-                                    normal_weight_ptr_on_stream(consistency_stream);
-                                geosun::splat::training::kernels::launch_normal_consistency_loss(
-                                    rendered_normal.ptr<float>(),
-                                    rendered_depth.ptr<float>(),
-                                    rendered_alpha.ptr<float>(),
-                                    tile_grad_normal.ptr<float>(),
-                                    depth_loss_grad_.ptr<float>(),
-                                    depth_loss_grad_alpha_.ptr<float>(),
-                                    normal_consistency_scalar_.ptr<float>(),
-                                    normal_consistency_partials_.ptr<float>(),
-                                    render_w,
-                                    render_h,
-                                    fx,
-                                    fy,
-                                    cx,
-                                    cy,
-                                    step_params.normal_consistency_weight,
-                                    consistency_stream,
-                                    consistency_pixel_weight,
-                                    gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>() : nullptr,
-                                    gsplat_ctx && gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR);
-
-                                tile_loss = tile_loss + normal_consistency_scalar_;
-                                accum_term(loss_breakdown.normal_cons, normal_consistency_scalar_);
                             }
                         }
 
@@ -2729,8 +2548,7 @@ namespace geosun::splat::training {
                             }
 
                             if (use_mask &&
-                                (step_params.mask_mode == geosun::splat::core::param::MaskMode::Segment ||
-                                 step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore)) {
+                                step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore) {
                                 const auto mask_for_error =
                                     (mask_tile.dtype() == geosun::splat::core::DataType::UInt8 ||
                                      mask_tile.dtype() == geosun::splat::core::DataType::Bool)
@@ -2748,7 +2566,7 @@ namespace geosun::splat::training {
                         }
 
                         if (tile_error_map.is_valid() && params_.optimization.densify_structure_weight > 0.0f) {
-                            const auto structure_map = fit ? corrected_structure : get_thin_structure_map(cam->uid(), stable_gt, params_.optimization.densify_structure_weight, use_mask && params_.optimization.mask_mode != geosun::splat::core::param::MaskMode::AlphaConsistent ? mask_tile : geosun::splat::core::Tensor{});
+                            const auto structure_map = fit ? corrected_structure : get_thin_structure_map(cam->uid(), stable_gt, params_.optimization.densify_structure_weight, use_mask ? mask_tile : geosun::splat::core::Tensor{});
                             kernels::structure_densification_weight(tile_error_map, structure_map,
                                                                     params_.optimization.densify_structure_weight);
                         }
@@ -2965,8 +2783,7 @@ namespace geosun::splat::training {
                             nvtxRangePush("skybox_backward");
                             LFS_VRAM_SCOPE("train.skybox_background.backward");
                             LOG_VRAM_DIFF("train.skybox_background.backward");
-                            if ((step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore ||
-                                 step_params.mask_mode == geosun::splat::core::param::MaskMode::Segment) &&
+                            if (step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
                                 use_mask && mask_tile.is_valid() && gt_tile.is_valid()) {
                                 geosun::splat::core::Tensor sky_target = gt_tile;
                                 if (ppisp_on && ppisp_->is_known_frame(cam->uid()) &&
@@ -3049,7 +2866,6 @@ namespace geosun::splat::training {
                                     }
                                     geosun::splat::core::Tensor mask_contig;
                                     const bool seg_mask_mode =
-                                        step_params.mask_mode == geosun::splat::core::param::MaskMode::Segment ||
                                         step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
                                     if (seg_mask_mode && use_mask && mask_tile.is_valid() && mask_tile.numel() > 0 &&
                                         mask_tile.device() == geosun::splat::core::Device::CUDA) {
@@ -3119,9 +2935,7 @@ namespace geosun::splat::training {
                                                           edge_weight_scoring_active_ ? edge_weight_map : geosun::splat::core::Tensor{},
                                                           edge_weight_scoring_active_ ? edge_score_scratch : geosun::splat::core::Tensor{},
                                                           tile_grad_depth, tile_grad_normal,
-                                                          normal_supervision_started && !gut_rendered_only
-                                                              ? step_params.normal_flatten_weight
-                                                              : 0.f,
+                                                          0.f,
                                                           GsplatColorVarianceLoss{
                                                               color_variance.loss,
                                                               color_variance.weight,

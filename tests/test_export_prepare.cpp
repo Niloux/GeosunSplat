@@ -683,13 +683,13 @@ namespace {
         auto bg = geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CUDA);
 
         const auto out_sh3 = geosun::splat::training::gsplat_rasterize(
-            cam, *splat_sh3, bg, 1.0f, false, geosun::splat::training::GsplatRenderMode::RGB, true);
+            cam, *splat_sh3, bg, 1.0f, geosun::splat::training::GsplatRenderMode::RGB, true);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         // gsplat_rasterize reuses a thread-local output buffer; copy img3 before rendering img0.
         const auto img3 = out_sh3.image.cpu().contiguous().clone();
 
         const auto out_sh0 = geosun::splat::training::gsplat_rasterize(
-            cam, splat_sh0, bg, 1.0f, false, geosun::splat::training::GsplatRenderMode::RGB, true);
+            cam, splat_sh0, bg, 1.0f, geosun::splat::training::GsplatRenderMode::RGB, true);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto img0 = out_sh0.image.cpu().contiguous().clone();
         ASSERT_EQ(img3.numel(), static_cast<size_t>(3 * kSize * kSize));
@@ -787,7 +787,7 @@ namespace {
             kSize, kSize, 0, 0);
         auto bg = geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CUDA);
         const auto rendered = geosun::splat::training::gsplat_rasterize(
-            cam, *loaded_ply, bg, 1.0f, false, geosun::splat::training::GsplatRenderMode::RGB, true);
+            cam, *loaded_ply, bg, 1.0f, geosun::splat::training::GsplatRenderMode::RGB, true);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         EXPECT_EQ(rendered.image.numel(), static_cast<size_t>(3 * kSize * kSize));
 

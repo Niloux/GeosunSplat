@@ -1128,10 +1128,6 @@ namespace geosun::splat::gui {
                                 .on_open_run_settings = [&]() {
                                     open_start_train_modal(ctx, true);
                                 },
-                                .on_pick_bg_image = [&]() -> std::filesystem::path {
-                                    return D3D11Host::pickOpenFile(
-                                        ctx.host.hwnd(), L"选择背景图像", L"Image Files", L"*.png;*.jpg;*.jpeg");
-                                },
                                 .on_camera_split_changed = [&]() {
                                     ctx.syncCameraSplitFromParams();
                                 },

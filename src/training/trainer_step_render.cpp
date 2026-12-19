@@ -20,12 +20,6 @@ namespace geosun::splat::training {
         return background_;
     }
 
-    void Trainer::clearBackgroundImageCache() {
-        bg_image_cache_.clear();
-        bg_image_cache_bytes_ = 0;
-        bg_image_cache_clock_ = 0;
-    }
-
     void Trainer::clear_thin_structure_cache() {
         thin_structure_last_key_ = {};
         thin_structure_workspace_ = {};
@@ -130,92 +124,6 @@ namespace geosun::splat::training {
         return edge_map_buffer_;
     }
 
-    geosun::splat::core::Tensor Trainer::get_background_image_for_camera(int width, int height) {
-        // Return empty tensor if no background image is loaded
-        if (!bg_image_base_.is_valid() || bg_image_base_.is_empty()) {
-            return geosun::splat::core::Tensor();
-        }
-
-        // Check cache first - key is (height << 32) | width
-        const uint64_t cache_key = (static_cast<uint64_t>(height) << 32) | static_cast<uint64_t>(width);
-        auto it = bg_image_cache_.find(cache_key);
-        if (it != bg_image_cache_.end()) {
-            it->second.last_used = ++bg_image_cache_clock_;
-            return it->second.tensor;
-        }
-
-        // Resize background image to match camera dimensions
-        const int src_h = static_cast<int>(bg_image_base_.shape()[1]);
-        const int src_w = static_cast<int>(bg_image_base_.shape()[2]);
-        const int channels = static_cast<int>(bg_image_base_.shape()[0]);
-
-        // If dimensions match, use the original
-        if (src_w == width && src_h == height) {
-            return bg_image_base_;
-        }
-
-        // Create resized tensor
-        auto resized = geosun::splat::core::Tensor::empty(
-            {static_cast<size_t>(channels), static_cast<size_t>(height), static_cast<size_t>(width)},
-            geosun::splat::core::Device::CUDA,
-            geosun::splat::core::DataType::Float32);
-
-        // Use bilinear resize kernel
-        kernels::launch_bilinear_resize_chw(
-            bg_image_base_.ptr<float>(),
-            resized.ptr<float>(),
-            channels,
-            src_h, src_w,
-            height, width,
-            resized.stream());
-
-        // Cache only if this physical bucket can fit under the hard byte ceiling.
-        // Returned Tensor copies retain storage safely if an older entry is evicted.
-        const size_t allocation_bytes = geosun::splat::core::SizeBucketedPool::get_bucket_size(resized.bytes());
-        if (allocation_bytes <= BG_IMAGE_CACHE_BUDGET_BYTES) {
-            while (!bg_image_cache_.empty() &&
-                   bg_image_cache_bytes_ > BG_IMAGE_CACHE_BUDGET_BYTES - allocation_bytes) {
-                const auto lru = std::min_element(
-                    bg_image_cache_.begin(), bg_image_cache_.end(), [](const auto& left, const auto& right) {
-                        return left.second.last_used < right.second.last_used;
-                    });
-                bg_image_cache_bytes_ -= std::min(bg_image_cache_bytes_, lru->second.allocation_bytes);
-                bg_image_cache_.erase(lru);
-            }
-
-            bg_image_cache_.emplace(
-                cache_key,
-                BackgroundImageCacheEntry{
-                    .tensor = resized,
-                    .allocation_bytes = allocation_bytes,
-                    .last_used = ++bg_image_cache_clock_});
-            bg_image_cache_bytes_ += allocation_bytes;
-            LFS_ASSERT_MSG(
-                bg_image_cache_bytes_ <= BG_IMAGE_CACHE_BUDGET_BYTES,
-                "Background image cache exceeded its physical byte budget");
-        }
-        LOG_DEBUG("Background image resized: {}x{} -> {}x{}", src_w, src_h, width, height);
-
-        return resized;
-    }
-
-    geosun::splat::core::Tensor Trainer::get_random_background_for_camera(int width, int height, int iteration, float power) {
-        const geosun::splat::core::TensorShape shape{3, static_cast<size_t>(height), static_cast<size_t>(width)};
-
-        if (!random_bg_buffer_.is_valid() || random_bg_buffer_.shape() != shape) {
-            random_bg_buffer_ = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
-        }
-
-        kernels::launch_random_background(
-            random_bg_buffer_.ptr<float>(),
-            height, width,
-            static_cast<uint64_t>(iteration),
-            random_bg_buffer_.stream(),
-            power);
-
-        return random_bg_buffer_;
-    }
-
     BackgroundSH& Trainer::ensure_skybox() {
         if (!skybox_)
             skybox_ = std::make_unique<BackgroundSH>();
@@ -277,54 +185,28 @@ namespace geosun::splat::training {
         skybox_snapshot_.reset();
     }
 
-    float Trainer::random_bg_power_for_camera(const geosun::splat::core::Camera& camera,
-                                              const geosun::splat::core::Tensor& gt_image,
-                                              const geosun::splat::core::param::OptimizationParameters& opt) {
-        if (!opt.bg_match_luminance)
-            return 1.0f;
-        auto luma_it = camera_mean_luma_.find(camera.uid());
-        if (luma_it == camera_mean_luma_.end()) {
-            float luma = 0.5f;
-            if (gt_image.is_valid() && gt_image.ndim() == 3 && gt_image.shape()[0] >= 3) {
-                const auto gt_luma_src =
-                    gt_image.dtype() == geosun::splat::core::DataType::UInt8
-                        ? gt_image.to(geosun::splat::core::DataType::Float32) / 255.0f
-                        : gt_image;
-                const auto ch_means = gt_luma_src.mean({1, 2}, false).cpu().to_vector();
-                if (ch_means.size() >= 3) {
-                    luma = 0.2126f * ch_means[0] + 0.7152f * ch_means[1] + 0.0722f * ch_means[2];
-                }
-            }
-            luma = std::clamp(luma, 0.04f, 0.96f);
-            luma_it = camera_mean_luma_.emplace(camera.uid(), luma).first;
-        }
-        return std::clamp(1.0f / luma_it->second - 1.0f, 0.05f, 20.0f);
-    }
-
     std::optional<BackgroundSHMask> Trainer::skybox_segment_mask(
         geosun::splat::core::Camera& camera, const geosun::splat::core::param::OptimizationParameters& opt) {
         using geosun::splat::core::param::MaskMode;
-        if (opt.mask_mode != MaskMode::Segment && opt.mask_mode != MaskMode::SegmentAndIgnore)
+        if (opt.mask_mode != MaskMode::SegmentAndIgnore)
             return std::nullopt;
         if (!camera.has_mask() && !(opt.use_alpha_as_mask && camera.has_alpha()))
             return std::nullopt;
-        const bool is_seg_ignore = opt.mask_mode == MaskMode::SegmentAndIgnore;
         auto mask = !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0
                         ? pipelined_mask_
                         : camera.load_and_get_mask(params_.dataset.resize_factor, params_.dataset.max_width,
                                                    opt.invert_masks, opt.mask_threshold,
-                                                   !is_seg_ignore, is_seg_ignore);
+                                                   false, true);
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
         return BackgroundSHMask{
             .mask = std::move(mask),
-            .segment_and_ignore = is_seg_ignore};
+            .segment_and_ignore = true};
     }
 
     geosun::splat::core::Tensor Trainer::get_skybox_background_for_camera(
-        const geosun::splat::core::Camera& camera, const int iteration,
-        const BackgroundSHMask* mask,
-        const float kept_bg_power) {
+        const geosun::splat::core::Camera& camera,
+        const BackgroundSHMask* mask) {
         auto& skybox = ensure_skybox();
         if (mask && mask->segment_and_ignore) {
             skybox.render(camera, skybox_bg_buffer_);
@@ -336,10 +218,7 @@ namespace geosun::splat::training {
             return skybox_bg_buffer_;
         }
         legacy_solid_mask_ = {};
-        geosun::splat::core::Tensor kept;
-        if (mask)
-            kept = get_random_background_for_camera(camera.image_width(), camera.image_height(), iteration, kept_bg_power);
-        skybox.render(camera, skybox_bg_buffer_, mask, kept);
+        skybox.render(camera, skybox_bg_buffer_, mask);
         return skybox_bg_buffer_;
     }
 
@@ -367,16 +246,7 @@ namespace geosun::splat::training {
                 std::optional<BackgroundSHMask> skybox_mask;
                 bool closed_black_skybox = false;
                 legacy_solid_mask_ = {};
-                if (step_params.bg_mode == geosun::splat::core::param::BackgroundMode::Image) {
-                    LFS_VRAM_SCOPE("train.background_image");
-                    LOG_VRAM_DIFF("train.background_image");
-                    bg_image = get_background_image_for_camera(cam->image_width(), cam->image_height());
-                } else if (step_params.bg_mode == geosun::splat::core::param::BackgroundMode::Random) {
-                    LFS_VRAM_SCOPE("train.random_background");
-                    LOG_VRAM_DIFF("train.random_background");
-                    const float bg_power = random_bg_power_for_camera(*cam, gt_image, step_params);
-                    bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter, bg_power);
-                } else if (step_params.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
+                if (step_params.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
                     LFS_VRAM_SCOPE("train.skybox_background");
                     LOG_VRAM_DIFF("train.skybox_background");
                     // RGBA targets composited over solid background match held-out eval and avoid sky self-feedback.
@@ -397,10 +267,8 @@ namespace geosun::splat::training {
                             bg_ptr = &skybox_black_bg_;
                         } else {
                             skybox_mask = skybox_segment_mask(*cam, step_params);
-                            const float kept_bg_power =
-                                skybox_mask ? random_bg_power_for_camera(*cam, gt_image, step_params) : 1.0f;
                             bg_image = get_skybox_background_for_camera(
-                                *cam, iter, skybox_mask ? &*skybox_mask : nullptr, kept_bg_power);
+                                *cam, skybox_mask ? &*skybox_mask : nullptr);
                         }
                     }
                 }
@@ -502,11 +370,10 @@ namespace geosun::splat::training {
                                 auto rasterize_result = gsplat_rasterize_forward(
                                     *cam, model_for_fwd, bg,
                                     0, 0, 0, 0,
-                                    1.0f, step_params.mip_filter,
+                                    1.0f,
                                     (normal_loss_weight_now > 0.f ||
                                      (normal_supervision_started &&
-                                      (step_params.normal_consistency_weight > 0.f ||
-                                       step_params.depth_distortion_weight > 0.f ||
+                                      (step_params.depth_distortion_weight > 0.f ||
                                        (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&
                                         step_params.use_depth_loss && step_params.depth_loss_weight > 0.f))))
                                         ? GsplatRenderMode::RGB_D_N

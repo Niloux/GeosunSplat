@@ -32,7 +32,6 @@ namespace geosun::splat::gui {
         std::function<void(const std::filesystem::path&)> on_output_dir_edited;
         std::function<void()> on_open_output_dir;
         std::function<void()> on_open_run_settings;
-        std::function<std::filesystem::path()> on_pick_bg_image;
         std::function<void()> on_camera_split_changed;
         std::function<void()> on_reset_defaults;
     };

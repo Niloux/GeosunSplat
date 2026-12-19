@@ -881,8 +881,6 @@ namespace geosun::splat::gui {
                                         qp_toggle("天空盒背景", "##QpSky", &ctx.render_settings.show_skybox, true);
                                     if (st.has_ppisp)
                                         qp_toggle("实时 PPISP", "##QpApp", &ctx.render_settings.apply_ppisp, true);
-                                    if (ctx.session.hasSplats())
-                                        qp_toggle("3DGUT Mip 抗锯齿", "##QpMip", &ctx.render_settings.mip_filter, true);
                                     qp_toggle("3D 坐标轴导航球", "##QpGizmo", &ctx.show_gizmo, false);
                                     qp_toggle("视口性能 HUD", "##QpHud", &ctx.show_hud, false);
                                     ImGui::EndTable();

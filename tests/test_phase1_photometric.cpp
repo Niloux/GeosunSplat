@@ -1496,7 +1496,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
         opt_sub.zero_grad(0);
 
         auto fwd = gsplat_rasterize_forward(
-            cam, splats_sub, bg, 0, 0, 0, 0, 1.0f, false,
+            cam, splats_sub, bg, 0, 0, 0, 0, 1.0f,
             GsplatRenderMode::RGB_D_N, true);
         ASSERT_TRUE(fwd.has_value()) << fwd.error();
 
@@ -1591,7 +1591,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
             opt_ft.allocate_gradients();
             opt_ft.zero_grad(0);
             auto fwd_ft = gsplat_rasterize_forward(
-                cam, splats_front_trusted, bg, 0, 0, 0, 0, 1.0f, false,
+                cam, splats_front_trusted, bg, 0, 0, 0, 0, 1.0f,
                 GsplatRenderMode::RGB_D_N, true);
             ASSERT_TRUE(fwd_ft.has_value()) << fwd_ft.error();
             Tensor distrust_both_ft = Tensor::from_vector({1.0f, 1.0f}, {2}, Device::CUDA);
@@ -1623,7 +1623,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
             opt_fs.allocate_gradients();
             opt_fs.zero_grad(0);
             auto fwd_fs = gsplat_rasterize_forward(
-                cam, splats_fs, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, splats_fs, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             ASSERT_TRUE(fwd_fs.has_value()) << fwd_fs.error();
             const Tensor fs_lim_t = Tensor::full({kH, kW}, 1.5f, Device::CUDA, DataType::Float32);
             const Tensor fs_wt_t = Tensor::full({kH, kW}, 0.001f, Device::CUDA, DataType::Float32);
@@ -1657,7 +1657,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
         opt_sealed.allocate_gradients();
         opt_sealed.zero_grad(0);
         auto fwd_sealed = gsplat_rasterize_forward(
-            cam, splats_sealed, bg, 0, 0, 0, 0, 1.0f, false,
+            cam, splats_sealed, bg, 0, 0, 0, 0, 1.0f,
             GsplatRenderMode::RGB_D_N, true);
         ASSERT_TRUE(fwd_sealed.has_value()) << fwd_sealed.error();
         Tensor front_sealed = Tensor::zeros({2}, Device::CUDA);
@@ -1678,7 +1678,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
         opt_trusted.allocate_gradients();
         opt_trusted.zero_grad(0);
         auto fwd_trusted = gsplat_rasterize_forward(
-            cam, splats_trusted, bg, 0, 0, 0, 0, 1.0f, false,
+            cam, splats_trusted, bg, 0, 0, 0, 0, 1.0f,
             GsplatRenderMode::RGB_D_N, true);
         ASSERT_TRUE(fwd_trusted.has_value()) << fwd_trusted.error();
         Tensor distrust_zero = Tensor::zeros({2}, Device::CUDA);
@@ -1855,7 +1855,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
         opt_glass.allocate_gradients();
         opt_glass.zero_grad(0);
         auto fwd_glass = gsplat_rasterize_forward(
-            cam, splats_glass, bg, 0, 0, 0, 0, 1.0f, false,
+            cam, splats_glass, bg, 0, 0, 0, 0, 1.0f,
             GsplatRenderMode::RGB_D_N, true);
         ASSERT_TRUE(fwd_glass.has_value()) << fwd_glass.error();
 
@@ -2166,7 +2166,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             opt_hi.allocate_gradients();
             opt_hi.zero_grad(0);
             auto fwd_hi = gsplat_rasterize_forward(
-                cam, splats_hi, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, splats_hi, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             ASSERT_TRUE(fwd_hi.has_value()) << fwd_hi.error();
             const auto& ctx = fwd_hi->second;
 
@@ -2238,7 +2238,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             opt_ref.allocate_gradients();
             opt_ref.zero_grad(0);
             auto fwd_ref = gsplat_rasterize_forward(
-                cam, splats_ref, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, splats_ref, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             ASSERT_TRUE(fwd_ref.has_value()) << fwd_ref.error();
             gsplat_rasterize_backward(
                 fwd_ref->second, zero_img, zero_alpha, splats_ref, opt_ref, {}, {}, {},
@@ -2255,7 +2255,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
                 opt_early.allocate_gradients();
                 opt_early.zero_grad(0);
                 auto fwd_early = gsplat_rasterize_forward(
-                    cam, splats_early, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                    cam, splats_early, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
                 ASSERT_TRUE(fwd_early.has_value()) << fwd_early.error();
                 gsplat_rasterize_backward(
                     fwd_early->second, zero_img, zero_alpha, splats_early, opt_early, {}, {}, {},
@@ -2272,7 +2272,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             opt_sub.allocate_gradients();
             opt_sub.zero_grad(0);
             auto fwd = gsplat_rasterize_forward(
-                cam, splats_sub, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, splats_sub, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             ASSERT_TRUE(fwd.has_value()) << fwd.error();
             const auto& ctx = fwd->second;
 
@@ -2345,7 +2345,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             // External normal channels (ch 4..6) detach at T < 0.15 on both kernels.
             auto sp_n = make_two_splats(2.20f, 0.0f);
             auto fwd_n = gsplat_rasterize_forward(
-                cam, sp_n, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, sp_n, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             ASSERT_TRUE(fwd_n.has_value());
             const auto& cn = fwd_n->second;
             ASSERT_GE(cn.channels, 7u);
@@ -2403,7 +2403,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             opt_hi.allocate_gradients();
             opt_hi.zero_grad(0);
             auto fwd_hi = gsplat_rasterize_forward(
-                cam, sp_hi, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, sp_hi, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             EXPECT_TRUE(fwd_hi.has_value());
             const auto& c = fwd_hi->second;
             Tensor pm = Tensor::zeros({2, 3}, Device::CUDA);
@@ -2494,7 +2494,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             opt_tr.allocate_gradients();
             opt_tr.zero_grad(0);
             auto fwd_tr = gsplat_rasterize_forward(
-                cam, sp_tr, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, sp_tr, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             ASSERT_TRUE(fwd_tr.has_value());
             const auto& ct = fwd_tr->second;
             Tensor pm_p = Tensor::zeros({2, 3}, Device::CUDA);
@@ -2571,7 +2571,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
         {
             auto sp_vo_d = make_two_splats(2.20f, 0.0f);
             auto fwd_vd = gsplat_rasterize_forward(
-                cam, sp_vo_d, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, sp_vo_d, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             ASSERT_TRUE(fwd_vd.has_value());
             const auto& cvd = fwd_vd->second;
             auto run_vo_depth_ch = [&](const Tensor& prior_opt, const Tensor& depth_grad) {
@@ -2638,7 +2638,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             opt.allocate_gradients();
             opt.zero_grad(0);
             auto fwd_d = gsplat_rasterize_forward(
-                cam, sp, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, sp, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             EXPECT_TRUE(fwd_d.has_value());
             auto& out_d = fwd_d->first;
             Tensor g_depth = Tensor::zeros({kH, kW}, Device::CUDA);
@@ -2753,7 +2753,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             opt.allocate_gradients();
             opt.zero_grad(0);
             auto fwd_cv = gsplat_rasterize_forward(
-                cam, sp, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, sp, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             EXPECT_TRUE(fwd_cv.has_value());
 
             std::vector<float> pix_op_vec(2, 0.0f);
@@ -2866,7 +2866,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
         opt_hi_t.allocate_gradients();
         opt_hi_t.zero_grad(0);
         auto fwd_hi = gsplat_rasterize_forward(
-            cam, splats_hi_t, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+            cam, splats_hi_t, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
         ASSERT_TRUE(fwd_hi.has_value()) << fwd_hi.error();
         gsplat_rasterize_backward(
             fwd_hi->second, grad_img, zero_alpha, splats_hi_t, opt_hi_t, {}, {}, {},
@@ -2894,7 +2894,7 @@ TEST(Phase1PhotometricTest, BehindPriorFullTDetachAndDualKernelParity) {
             opt.allocate_gradients();
             opt.zero_grad(0);
             auto fwd = gsplat_rasterize_forward(
-                cam, sp, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, sp, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             EXPECT_TRUE(fwd.has_value());
             const auto& ctx = fwd->second;
             const Tensor bk_lim_wall = Tensor::full({kH, kW}, 2.5f, Device::CUDA, DataType::Float32);
@@ -3044,7 +3044,7 @@ TEST(Phase1PhotometricTest, BehindDistrustDualChannelVetoAndEdgeBugFix) {
         opt.allocate_gradients();
         opt.zero_grad(0);
         auto fwd = gsplat_rasterize_forward(
-            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
         EXPECT_TRUE(fwd.has_value());
         const auto& ctx = fwd->second;
 
@@ -3364,7 +3364,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceTightConfirmAndGreyBandAbstain) {
         opt.allocate_gradients();
         opt.zero_grad(0);
         auto fwd = gsplat_rasterize_forward(
-            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
         ASSERT_TRUE(fwd.has_value());
         const Tensor prior_d = Tensor::full({kH, kW}, 2.0f, Device::CUDA, DataType::Float32);
         const Tensor bk_lim = Tensor::full({kH, kW}, 2.07f, Device::CUDA, DataType::Float32);
@@ -3401,7 +3401,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceTightConfirmAndGreyBandAbstain) {
         opt.allocate_gradients();
         opt.zero_grad(0);
         auto fwd = gsplat_rasterize_forward(
-            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
         ASSERT_TRUE(fwd.has_value());
         const Tensor prior_d = Tensor::full({kH, kW}, 10.0f, Device::CUDA, DataType::Float32);
         const Tensor bk_lim = Tensor::full({kH, kW}, 11.0f, Device::CUDA, DataType::Float32);
@@ -3438,7 +3438,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceTightConfirmAndGreyBandAbstain) {
             opt.allocate_gradients();
             opt.zero_grad(0);
             auto fwd = gsplat_rasterize_forward(
-                cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+                cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
             EXPECT_TRUE(fwd.has_value());
             const auto& ctx = fwd->second;
             const Tensor prior_d = Tensor::full({kH, kW}, 2.0f, Device::CUDA, DataType::Float32);
@@ -3672,7 +3672,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceShallowMedianAnchorAndConfirmVetoBlock)
         opt.allocate_gradients();
         opt.zero_grad(0);
         auto fwd = gsplat_rasterize_forward(
-            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB_D_N, true);
+            cam, splats, const_cast<Tensor&>(bg), 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
         ASSERT_TRUE(fwd.has_value());
         const auto& ctx = fwd->second;
 

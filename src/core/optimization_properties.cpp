@@ -395,10 +395,8 @@ namespace geosun::splat::core::param {
             .enum_prop(&OptimizationParameters::mask_mode,
                        "mask_mode", "Mask Mode", d.mask_mode,
                        {{"None", MaskMode::None, "training.options.mask.none", "none"},
-                        {"Segment", MaskMode::Segment, "training.options.mask.segment", "segment"},
                         {"Ignore", MaskMode::Ignore, "training.options.mask.ignore", "ignore"},
-                        {"SegmentAndIgnore", MaskMode::SegmentAndIgnore, "training.options.mask.segment_and_ignore", "segment_and_ignore"},
-                        {"AlphaConsistent", MaskMode::AlphaConsistent, "training.options.mask.alpha_consistent", "alpha_consistent"}},
+                        {"SegmentAndIgnore", MaskMode::SegmentAndIgnore, "training.options.mask.segment_and_ignore", "segment_and_ignore"}},
                        "Attention mask behavior during training")
             .locale("training_params.mask_mode")
             .tooltip("training.tooltip.mask_mode")
@@ -471,14 +469,6 @@ namespace geosun::splat::core::param {
             .precision(3)
             .ui_step(0.01)
             .all_strategies()
-            .float_prop(&OptimizationParameters::normal_consistency_weight,
-                        "normal_consistency_weight", "Normal Consistency Weight", d.normal_consistency_weight, 0.0f, 100.0f,
-                        "Weight for depth-normal consistency")
-            .locale("training_params.normal_consistency_weight")
-            .tooltip("training.tooltip.normal_consistency_weight")
-            .precision(3)
-            .ui_step(0.01)
-            .all_strategies()
             .float_prop(&OptimizationParameters::depth_distortion_weight,
                         "depth_distortion_weight", "Depth Distortion Weight", d.depth_distortion_weight, 0.0f, 100.0f,
                         "Weight for the spread of depth along each ray, which thins layered surfaces (--gut)")
@@ -486,14 +476,6 @@ namespace geosun::splat::core::param {
             .tooltip("training.tooltip.depth_distortion_weight")
             .precision(3)
             .ui_step(0.01)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::normal_flatten_weight,
-                        "normal_flatten_weight", "Normal Flatten Weight", d.normal_flatten_weight, 0.0f, 1000.0f,
-                        "Min-axis scale flattening weight while normal supervision is active")
-            .locale("training_params.normal_flatten_weight")
-            .tooltip("training.tooltip.normal_flatten_weight")
-            .precision(3)
-            .ui_step(0.1)
             .all_strategies()
             .float_prop(&OptimizationParameters::normal_start_fraction,
                         "normal_start_fraction", "Normal Start Fraction", d.normal_start_fraction, 0.0f, 1.0f,
@@ -549,13 +531,6 @@ namespace geosun::splat::core::param {
             .ui_step(100)
             .flags(PROP_ADVANCED)
             .all_strategies()
-            .bool_prop(&OptimizationParameters::use_bilateral_grid,
-                       "use_bilateral_grid", "Bilateral Grid", d.use_bilateral_grid,
-                       "Enable bilateral grid color correction")
-            .locale("training_params.bilateral_grid")
-            .tooltip("training.tooltip.bilateral_grid")
-            .flags(PROP_NEEDS_RESTART)
-            .all_strategies()
             .int_prop(&OptimizationParameters::bilateral_grid_X,
                       "bilateral_grid_x", "Grid X", d.bilateral_grid_X, 4, 64,
                       "Bilateral grid X resolution")
@@ -582,21 +557,6 @@ namespace geosun::splat::core::param {
             .tooltip("training.tooltip.bilateral_grid_w")
             .precision(0)
             .ui_step(1)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::bilateral_grid_lr,
-                        "bilateral_grid_lr", "Grid LR", d.bilateral_grid_lr, 0.0f, 0.1f,
-                        "Bilateral grid learning rate")
-            .locale("training.bilateral.learning_rate")
-            .tooltip("training.tooltip.bilateral_grid_lr")
-            .precision(6)
-            .ui_step(0.00001)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::bilateral_grid_adagrad_lr,
-                        "bilateral_grid_adagrad_lr", "Grid AdaGrad LR", d.bilateral_grid_adagrad_lr, 0.0f, 1.0f,
-                        "Bilateral grid AdaGrad learning rate used in combined exposure correction mode")
-            .precision(4)
-            .ui_step(0.005)
-            .flags(PROP_ADVANCED)
             .all_strategies()
             .float_prop(&OptimizationParameters::tv_loss_weight,
                         "tv_loss_weight", "TV Loss Weight", d.tv_loss_weight, 0.0f, 100.0f,
@@ -725,12 +685,6 @@ namespace geosun::splat::core::param {
 
             // Flags
             .all_strategies()
-            .bool_prop(&OptimizationParameters::mip_filter,
-                       "mip_filter", "Mip Filter", d.mip_filter,
-                       "Enable mip filtering (anti-aliasing)")
-            .locale("training_params.mip_filter")
-            .tooltip("training.tooltip.mip_filter")
-            .all_strategies()
             .bool_prop(&OptimizationParameters::calibration_correction,
                        "calibration_correction", "Calibration Correction", d.calibration_correction,
                        "Fits a small, smooth warp to every training photo that absorbs what the calibration missed "
@@ -740,47 +694,6 @@ namespace geosun::splat::core::param {
                        "to the photo.")
             .locale("training_params.calibration_correction")
             .tooltip("training.tooltip.calibration_correction")
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::use_ppisp,
-                       "ppisp", "PPISP", d.use_ppisp,
-                       "Enable per-camera physically plausible image signal processing")
-            .json_key("use_ppisp")
-            .locale("training_params.ppisp")
-            .tooltip("training.tooltip.ppisp")
-            .all_strategies()
-            .float_prop(&OptimizationParameters::ppisp_lr,
-                        "ppisp_lr", "PPISP Learning Rate", d.ppisp_lr, 0.0f, 0.1f,
-                        "Learning rate for PPISP parameters")
-            .locale("training_params.ppisp_lr")
-            .tooltip("training.tooltip.ppisp_lr")
-            .precision(5)
-            .ui_step(0.0001)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::ppisp_adagrad_lr,
-                        "ppisp_adagrad_lr", "PPISP AdaGrad Learning Rate", d.ppisp_adagrad_lr, 0.0f, 1.0f,
-                        "PPISP AdaGrad learning rate used in combined exposure correction mode")
-            .precision(4)
-            .ui_step(0.005)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::ppisp_reg_weight,
-                        "ppisp_reg_weight", "PPISP Regularization", d.ppisp_reg_weight, 0.0f, 2.0f,
-                        "Regularization weight for PPISP parameters")
-            .locale("training_params.ppisp_reg")
-            .tooltip("training.tooltip.ppisp_reg")
-            .precision(5)
-            .ui_step(0.0001)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .int_prop(&OptimizationParameters::ppisp_warmup_steps,
-                      "ppisp_warmup_steps", "PPISP Warmup Steps", d.ppisp_warmup_steps, 0, 100000,
-                      "Steps before PPISP training starts")
-            .locale("training_params.ppisp_warmup")
-            .tooltip("training.tooltip.ppisp_warmup")
-            .precision(0)
-            .ui_step(100)
             .flags(PROP_ADVANCED)
             .all_strategies()
             .enum_prop(&OptimizationParameters::ppisp_holdout_appearance,
@@ -854,31 +767,6 @@ namespace geosun::splat::core::param {
             .precision(2)
             .ui_step(0.05)
             .flags(PROP_NEEDS_RESTART)
-
-            // Random initialization
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::random,
-                       "random", "Random Init", d.random,
-                       "Use random initialization instead of SfM")
-            .locale("training.init.random_init")
-            .tooltip("training.tooltip.random_init")
-            .flags(PROP_NEEDS_RESTART)
-            .all_strategies()
-            .int_prop(&OptimizationParameters::init_num_pts,
-                      "init_num_pts", "Init Points", d.init_num_pts, 1000, 1000000,
-                      "Number of random points to initialize")
-            .locale("training.init.num_points")
-            .tooltip("training.tooltip.num_points")
-            .precision(0)
-            .ui_step(10000)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::init_extent,
-                        "init_extent", "Init Extent", d.init_extent, 0.1f, 10.0f,
-                        "Extent of random point cloud")
-            .locale("training.init.extent")
-            .tooltip("training.tooltip.extent")
-            .precision(1)
-            .ui_step(0.5)
             .all_strategies()
             .float_prop(&OptimizationParameters::steps_scaler,
                         "steps_scaler", "Steps Scaler", d.steps_scaler, 0.0f, 10.0f,
@@ -892,17 +780,10 @@ namespace geosun::splat::core::param {
             .enum_prop(&OptimizationParameters::bg_mode,
                        "bg_mode", "Background Mode", d.bg_mode,
                        {{"SolidColor", BackgroundMode::SolidColor, "training.options.bg.color", "solid_color"},
-                        {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
-                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
                         {"Skybox", BackgroundMode::Skybox, "training.options.bg.skybox", "skybox"}},
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::bg_match_luminance,
-                       "bg_match_luminance", "Match Background Luminance", d.bg_match_luminance,
-                       "Bias random background toward each camera's mean luminance")
-            .flags(PROP_ADVANCED)
             .all_strategies()
             .build();
     }

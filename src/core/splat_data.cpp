@@ -1927,8 +1927,7 @@ namespace geosun::splat::core {
 
         try {
             LOG_DEBUG("=== init_model_from_pointcloud starting ===");
-            LOG_DEBUG("  capacity={}, random={}, sh_degree=0",
-                      capacity, params.optimization.random);
+            LOG_DEBUG("  capacity={}, sh_degree=0", capacity);
             LOG_DEBUG("  scene_center: is_valid={}, device={}, shape={}",
                       scene_center.is_valid(),
                       scene_center.device() == Device::CUDA ? "CUDA" : "CPU",
@@ -1942,30 +1941,9 @@ namespace geosun::splat::core {
                       pcd.colors.device() == Device::CUDA ? "CUDA" : "CPU",
                       pcd.colors.shape().str(), pcd.colors.numel());
 
-            // Generate positions and colors based on init type
+            // Load positions and colors from the point cloud
             Tensor positions, colors;
-
-            if (params.optimization.random) {
-                int num_points = params.optimization.init_num_pts;
-                if (capacity > 0 && capacity < num_points) {
-                    LOG_WARN("Max cap ({}) is less than random init count ({}), "
-                             "initializing only {} splats",
-                             capacity,
-                             num_points,
-                             capacity);
-                    num_points = capacity;
-                }
-                const float extent = params.optimization.init_extent;
-
-                LOG_DEBUG("  Using random initialization: num_points={}, extent={}", num_points, extent);
-                positions = (Tensor::rand({static_cast<size_t>(num_points), 3}, Device::CUDA)
-                                 .mul(2.0f)
-                                 .sub(1.0f))
-                                .mul(extent);
-                colors = Tensor::rand({static_cast<size_t>(num_points), 3}, Device::CUDA);
-                LOG_DEBUG("  Random positions created: shape={}, numel={}", positions.shape().str(), positions.numel());
-                LOG_DEBUG("  Random colors created: shape={}, numel={}", colors.shape().str(), colors.numel());
-            } else {
+            {
                 LOG_DEBUG("  Using point cloud initialization");
                 if (!pcd.means.is_valid() || !pcd.colors.is_valid()) {
                     LOG_ERROR("Point cloud has invalid means or colors: means.is_valid()={}, colors.is_valid()={}",
@@ -2073,7 +2051,7 @@ namespace geosun::splat::core {
 
             if (capacity > 0) {
                 // Fill the preallocated parameters in place so the pool sees no full-size temporaries.
-                means_.copy_from(params.optimization.random ? positions.mul(scene_scale) : positions);
+                means_.copy_from(positions);
 
                 if (geosun::splat::core::param::is_mrnf_strategy(params.optimization.strategy)) {
                     if (num_points >= 3)
@@ -2101,12 +2079,7 @@ namespace geosun::splat::core {
                 sh0_.sub_(0.5f).div_(kInvSH);
             } else {
                 // No capacity specified - use pool
-                Tensor means_temp;
-                if (params.optimization.random) {
-                    means_temp = positions.mul(scene_scale).cuda();
-                } else {
-                    means_temp = positions.cuda();
-                }
+                Tensor means_temp = positions.cuda();
 
                 Tensor scaling_temp;
                 if (geosun::splat::core::param::is_mrnf_strategy(params.optimization.strategy)) {

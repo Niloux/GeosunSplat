@@ -52,14 +52,6 @@ namespace geosun::splat::training {
             return scene.getTrainingModel();
         }
 
-        std::shared_ptr<geosun::splat::core::PointCloud> createRandomPointCloud(const geosun::splat::core::param::TrainingParameters& params) {
-            const auto N = static_cast<size_t>(params.optimization.init_num_pts);
-            const float extent = params.optimization.init_extent;
-            auto positions = (geosun::splat::core::Tensor::rand({N, 3}, geosun::splat::core::Device::CPU) * 2.0f - 1.0f) * extent;
-            auto colors = geosun::splat::core::Tensor::randint({N, 3}, 0, 256, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::UInt8);
-            return std::make_shared<geosun::splat::core::PointCloud>(positions, colors);
-        }
-
         int effectiveMinTrackLengthForLoad(const geosun::splat::core::param::TrainingParameters& params) {
             if (params.dataset.min_track_length > 0 &&
                 params.init_path.has_value() &&
@@ -109,14 +101,6 @@ namespace geosun::splat::training {
             select_rows(point_cloud.opacity);
             select_rows(point_cloud.scaling);
             select_rows(point_cloud.rotation);
-        }
-
-        geosun::splat::io::CentralizeDataset parse_centralize(const std::string& s) {
-            if (s == "by_pointcloud")
-                return geosun::splat::io::CentralizeDataset::ByPointCloud;
-            if (s == "by_cameras")
-                return geosun::splat::io::CentralizeDataset::ByCameras;
-            return geosun::splat::io::CentralizeDataset::Off;
         }
 
         void applyTrainingSHDegree(geosun::splat::core::SplatData& splat) {
@@ -388,13 +372,14 @@ namespace geosun::splat::training {
             } else if (data.point_cloud && data.point_cloud->size() > 0) {
                 point_cloud = data.point_cloud;
             } else {
-                LOG_WARN("No sparse points available; using random initialization with {} points and extent {}",
-                         params.optimization.init_num_pts, params.optimization.init_extent);
-                point_cloud = createRandomPointCloud(params);
-                if (verbose) {
-                    LOG_INFO("Adding {} random points to scene", point_cloud->size());
-                }
+                return geosun::splat::Status::failure(geosun::splat::make_error({
+                    .code = geosun::splat::ErrorCode::InvalidArgument,
+                    .domain = geosun::splat::ErrorDomain::Training,
+                    .user_message = "No sparse points available and no --init file was given.",
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
             }
+            (void)verbose;
 
             scene.setInitialPointCloud(point_cloud);
             scene.addPointCloud("PointCloud", point_cloud, dataset_id);
@@ -828,7 +813,7 @@ namespace geosun::splat::training {
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization) ||
                             params.optimization.enable_eval,
-            .centralize = parse_centralize(params.dataset.centralize_dataset),
+            .centralize = geosun::splat::io::CentralizeDataset::Off,
             .progress = [](float percentage, const std::string& message) {
                 LOG_DEBUG("[{:5.1f}%] {}", percentage, message);
             }};
@@ -962,7 +947,7 @@ namespace geosun::splat::training {
             .max_width = params.dataset.max_width,
             .images_folder = params.dataset.images,
             .min_track_length = effectiveMinTrackLengthForLoad(params),
-            .centralize = parse_centralize(params.dataset.centralize_dataset)};
+            .centralize = geosun::splat::io::CentralizeDataset::Off};
         const auto data_path = geosun::splat::core::path_to_utf8(params.dataset.data_path);
         auto load_result = geosun::splat::io::Loader::create()->load(params.dataset.data_path, load_options);
         if (!load_result)
@@ -1101,15 +1086,13 @@ namespace geosun::splat::training {
                 point_cloud_to_use.colors = point_cloud_to_use.colors.cpu();
             }
         } else {
-            LOG_WARN("No sparse points available; using random initialization with {} points and extent {}",
-                     params.optimization.init_num_pts, params.optimization.init_extent);
-            point_cloud_to_use = *createRandomPointCloud(params);
+            return std::unexpected("No sparse points available and no --init file was given");
         }
 
         const int init_cap = max_cap > 0
                                  ? std::max(1, static_cast<int>(std::llround(0.75 * static_cast<double>(max_cap))))
                                  : 0;
-        if (!params.optimization.random && init_cap > 0 &&
+        if (init_cap > 0 &&
             point_cloud_to_use.size() > static_cast<int64_t>(init_cap)) {
             LOG_WARN("Max cap ({}) reserves densification headroom (init cap {} < initial point count {}), "
                      "sampling point cloud before training tensor allocation",
