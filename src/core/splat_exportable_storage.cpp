@@ -6,9 +6,7 @@
 
 #include "core/checked_arithmetic.hpp"
 #include "core/cuda_device.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/logger.hpp"
-#include "core/sh_value_quant.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_impl.hpp"
 #include "diagnostics/vram_profiler.hpp"
@@ -27,11 +25,6 @@ namespace geosun::splat::core {
     namespace {
 
         constexpr std::size_t kFloatBytes = sizeof(float);
-        // Exportable training SH rest is pad-dropped q16 (uint16 cells) with
-        // per-256-splat float2 bounds. Same format as headless; the Vulkan
-        // projection shader dequants in registers (LFS_SHN_Q16). Standalone
-        // PLY/SOG viewing keeps the separate IEEE f16 resident path.
-        constexpr std::size_t kShNElementBytes = sizeof(std::uint16_t);
 
         // True when `source` is a view into `block`'s VA range (CUDA-only or
         // Vulkan-interop alias of the same ExportableBlock). In that case
@@ -77,28 +70,15 @@ namespace geosun::splat::core {
             using R = SplatExportableStorage;
             const auto rest_coeffs =
                 static_cast<std::uint32_t>(sh_rest_coefficients_for_degree(sh_degree));
-            std::size_t shN_bytes = 0;
-            std::size_t bounds_bytes = 0;
-            if (sh_value_quant::enabled()) {
-                const std::size_t shN_u16_cells =
-                    sh_value_quant::sh_value_u16_count(capacity, rest_coeffs);
-                shN_bytes = checked_product(
-                    shN_u16_cells, kShNElementBytes, "exportable q16 shN byte count");
-                const std::size_t bounds_float2s = sh_value_quant::n_bounds_for_prims(capacity);
-                bounds_bytes = bounds_float2s * 2u * kFloatBytes;
-            } else {
-                const std::size_t shN_floats = sh_swizzled_float_count(capacity, rest_coeffs);
-                shN_bytes = checked_product(
-                    shN_floats, kFloatBytes, "exportable float shN byte count");
-            }
+            const std::size_t shN_bytes = region_bytes_for(capacity, static_cast<std::size_t>(rest_coeffs) * kShChannels);
             return {
                 region_bytes_for(capacity, 3), // Means {N,3}
                 region_bytes_for(capacity, 3), // Scaling {N,3}
                 region_bytes_for(capacity, 4), // Rotation {N,4}
                 region_bytes_for(capacity, 1), // Opacity {N,1}
                 region_bytes_for(capacity, 3), // Sh0 {N,1,3}
-                shN_bytes,                     // ShN (q16 codes or float4-swizzle)
-                bounds_bytes,                  // ShNBounds (float2 / 256); empty if q16 off
+                shN_bytes,                     // ShN canonical Float32 [N, K_rest, 3]
+                0,                             // ShNBounds (unused)
             };
         }
 
@@ -130,8 +110,6 @@ namespace geosun::splat::core {
                 return SplatExportableStorage::Sh0;
             if (name == "SplatData.shN")
                 return SplatExportableStorage::ShN;
-            if (name == "SplatData.shN_value_bounds")
-                return SplatExportableStorage::ShNBounds;
             throw std::runtime_error(
                 std::format("SplatExportableStorage: unknown allocator name '{}'", name));
         }
@@ -415,19 +393,10 @@ namespace geosun::splat::core {
 
             std::size_t clamped = capacity;
             if (region == SplatExportableStorage::ShN) {
-                if (sh_value_quant::enabled()) {
-                    dtype = DataType::Float16;
-                    const std::size_t max_cells = region_bytes / kShNElementBytes;
-                    clamped = std::min(capacity, max_cells);
-                } else {
-                    dtype = DataType::Float32;
-                    const std::size_t max_floats = region_bytes / kFloatBytes;
-                    clamped = std::min(capacity, max_floats);
-                }
-            } else if (region == SplatExportableStorage::ShNBounds) {
                 dtype = DataType::Float32;
-                const std::size_t max_floats = region_bytes / kFloatBytes;
-                clamped = std::min(capacity, max_floats);
+                if (ctrl->capacity > 0) {
+                    clamped = std::min(capacity, ctrl->capacity);
+                }
             } else if (ctrl->capacity > 0) {
                 clamped = std::min(capacity, ctrl->capacity);
             }
@@ -588,38 +557,6 @@ namespace geosun::splat::core {
         return live;
     }
 
-    Q16BindPtrs resolve_q16_bind_ptrs(const SplatData& model) {
-        Q16BindPtrs out{};
-        if (!model.shN_value_quantized()) {
-            return out;
-        }
-        const Tensor& codes = model.shN_raw();
-        const Tensor& bounds = model.shN_value_bounds();
-        if (!codes.is_valid() || codes.numel() == 0) {
-            return out;
-        }
-        out.codes = static_cast<const float*>(resolve_exportable_device_ptr(codes));
-        if (bounds.is_valid() && bounds.numel() > 0) {
-            out.bounds = static_cast<const float*>(resolve_exportable_device_ptr(bounds));
-        }
-        out.n_cells_per_prim = static_cast<unsigned>(
-            sh_value_quant::n_value_cells_per_prim(
-                static_cast<std::uint32_t>(model.max_sh_coeffs_rest())));
-        if (codes.has_exportable_provenance()) {
-            out.generation = codes.exportable_bound_generation();
-            out.generation_checked = true;
-            // Codes + bounds must share the same live generation (0.15 alt).
-            if (bounds.is_valid() && bounds.has_exportable_provenance() &&
-                bounds.exportable_bound_generation() != codes.exportable_bound_generation()) {
-                LOG_ERROR(
-                    "q16 codes/bounds generation pair mismatch: codes_gen={} bounds_gen={}",
-                    codes.exportable_bound_generation(),
-                    bounds.exportable_bound_generation());
-            }
-        }
-        return out;
-    }
-
     std::expected<void, std::string>
     SplatExportableStorage::rebindSplatData(SplatData& model,
                                             SplatTensorAllocator allocator) const {
@@ -717,99 +654,10 @@ namespace geosun::splat::core {
                 model.opacity_raw(), model.opacity_raw().shape(), capacity_, "SplatData.opacity");
 
             Tensor shN;
-            Tensor shN_bounds;
             const auto layout_rest =
                 static_cast<std::uint32_t>(model.max_sh_coeffs_rest());
-            const size_t n_live = static_cast<size_t>(model.size());
             if (layout_rest > 0 && model.shN_raw().is_valid() && model.shN_raw().numel() > 0) {
-                const bool quant_enabled = sh_value_quant::enabled();
-                const bool shN_is_float16 = model.shN_raw().dtype() == DataType::Float16;
-                if (!quant_enabled && shN_is_float16) {
-                    if (model.shN_value_quantized()) {
-                        model.shN_set_from_canonical(model.shN_canonical(), capacity_);
-                    } else {
-                        model.shN_raw() = model.shN_raw().to(DataType::Float32);
-                    }
-                }
-
-                const Tensor& shN_src = model.shN_raw();
-                const bool aliases = tensor_aliases_exportable_block(shN_src, block_ref);
-                const bool src_is_q16 = model.shN_value_quantized();
-
-                if (!quant_enabled) {
-                    const size_t shN_cap = sh_swizzled_float_count(capacity_, layout_rest);
-                    const size_t shN_logical = sh_swizzled_float_count(n_live, layout_rest);
-                    shN = install_param(shN_src,
-                                        TensorShape({shN_logical}),
-                                        shN_cap,
-                                        "SplatData.shN");
-                } else {
-                    // Pad-dropped q16 codes + per-256 float2 bounds live in the block.
-                    // Same-block rebind only re-views. Cross-allocator install
-                    // copies q16 codes when the source is already quantized.
-                    // Float densify temps (ensure_shN_fp32) are kept outside the block —
-                    // commit_shN_after_mutation re-encodes into exportable after mutation.
-                    const size_t shN_cap = sh_value_quant::sh_value_u16_count(capacity_, layout_rest);
-                    const size_t shN_logical = sh_value_quant::sh_value_u16_count(n_live, layout_rest);
-                    const size_t bounds_cap = sh_value_quant::n_bounds_for_prims(capacity_) * 2u;
-                    const size_t bounds_logical = sh_value_quant::n_bounds_for_prims(n_live) * 2u;
-
-                    if (!aliases && !src_is_q16) {
-                        // Densify expand path: preserve float/f16 temp; do not zero-fill.
-                        shN = shN_src;
-                        if (shN.device() != Device::CUDA) {
-                            shN = shN.cuda();
-                        }
-                        if (!shN.is_contiguous()) {
-                            shN = shN.contiguous();
-                        }
-                        // Bounds stay empty until commit re-encodes.
-                        shN_bounds = Tensor{};
-                    } else {
-                        Tensor dst = allocator(
-                            TensorShape({shN_logical}),
-                            shN_cap,
-                            DataType::Float16,
-                            "SplatData.shN");
-                        dst.set_name("SplatData.shN");
-                        if (!aliases && src_is_q16 && shN_src.is_valid() && shN_src.numel() > 0) {
-                            Tensor src = shN_src;
-                            if (src.device() != Device::CUDA) {
-                                src = src.cuda();
-                            }
-                            if (!src.is_contiguous()) {
-                                src = src.contiguous();
-                            }
-                            dst.copy_from(src);
-                        }
-                        shN = std::move(dst);
-
-                        Tensor bounds_dst = allocator(
-                            TensorShape({bounds_logical}),
-                            bounds_cap,
-                            DataType::Float32,
-                            "SplatData.shN_value_bounds");
-                        bounds_dst.set_name("SplatData.shN_value_bounds");
-                        const Tensor& bounds_src = model.shN_value_bounds();
-                        const bool bounds_alias =
-                            bounds_src.is_valid() &&
-                            tensor_aliases_exportable_block(bounds_src, block_ref);
-                        if (!bounds_alias && bounds_src.is_valid() && bounds_src.numel() > 0) {
-                            Tensor bsrc = bounds_src;
-                            if (bsrc.device() != Device::CUDA) {
-                                bsrc = bsrc.cuda();
-                            }
-                            if (!bsrc.is_contiguous()) {
-                                bsrc = bsrc.contiguous();
-                            }
-                            if (bsrc.dtype() != DataType::Float32) {
-                                bsrc = bsrc.to(DataType::Float32);
-                            }
-                            bounds_dst.copy_from(bsrc);
-                        }
-                        shN_bounds = std::move(bounds_dst);
-                    }
-                }
+                shN = install_param(model.shN_raw(), model.shN_raw().shape(), capacity_, "SplatData.shN");
             }
 
             SplatData rebound(max_sh,
@@ -819,9 +667,8 @@ namespace geosun::splat::core {
                               std::move(scaling),
                               std::move(rotation),
                               std::move(opacity),
-                              scene_scale,
-                              SplatData::ShNLayout::Swizzled);
-            rebound.set_active_sh_degree(active_sh, std::move(shN_bounds));
+                              scene_scale);
+            rebound.set_active_sh_degree(active_sh);
             if (deleted.is_valid()) {
                 rebound.deleted() = std::move(deleted);
                 // Preserve soft-delete content across exportable rebind; force a

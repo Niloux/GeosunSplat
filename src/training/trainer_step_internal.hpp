@@ -48,7 +48,6 @@
 #include "training/live_model_mutation_guard.hpp"
 #include "training/morton_reorder.hpp"
 #include "training/screen_share.cuh"
-#include "training/sh_value_codec.hpp"
 #include "training/vram_ledger.hpp"
 #include "losses/losses.hpp"
 #include "metrics/eval_mask.hpp"

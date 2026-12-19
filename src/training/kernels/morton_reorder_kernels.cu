@@ -3,7 +3,6 @@
 
 #include "morton_reorder_kernels.hpp"
 
-#include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "kernel_stream.hpp"
@@ -197,7 +196,7 @@ namespace geosun::splat::training::kernels {
 
         __device__ __forceinline__ std::int64_t sh_moment_cell(
             std::uint32_t prim, std::uint32_t k, int c, std::uint32_t slots) {
-            constexpr std::uint32_t R = geosun::splat::core::kShReorderSize;
+            constexpr std::uint32_t R = 32u;
             const std::uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
             return static_cast<std::int64_t>(slot) * 4 + c;
         }
@@ -520,7 +519,7 @@ namespace geosun::splat::training::kernels {
         }
         stream = resolve_stream(stream);
         const int grid = grid_for_prims(n_prims);
-        constexpr std::size_t R = geosun::splat::core::kShReorderSize;
+        constexpr std::size_t R = 32u;
         const std::size_t tiles = (static_cast<std::size_t>(n_prims) + R - 1) / R;
         const std::size_t slot_tile_bytes =
             R * 4 * static_cast<std::size_t>(geosun::splat::training::joint_adam::bytes_per_cell(bits));

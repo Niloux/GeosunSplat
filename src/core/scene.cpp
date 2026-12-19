@@ -4,7 +4,6 @@
 
 #include "core/scene.hpp"
 
-#include "core/cuda/sh_layout.cuh"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data_transform.hpp"
@@ -998,13 +997,7 @@ namespace geosun::splat::core {
             splats.begin(), splats.end(),
             [](const auto& entry) { return entry.second == IDENTITY; });
 
-        const auto shN_requires_float_materialize = [](const geosun::splat::core::SplatData& src) {
-            return src.shN_raw().is_valid() && src.shN_raw().numel() > 0 &&
-                   (src.shN_raw().dtype() != geosun::splat::core::DataType::Float32 ||
-                    src.shN_value_quantized() || src.shN_ieee_f16());
-        };
-
-        const auto clone_filtered_swizzled = [&](const geosun::splat::core::SplatData& src)
+        const auto clone_filtered = [&](const geosun::splat::core::SplatData& src)
             -> std::unique_ptr<geosun::splat::core::SplatData> {
             if (!src.has_deleted_mask()) {
                 const int active_sh = src.get_active_sh_degree();
@@ -1016,13 +1009,8 @@ namespace geosun::splat::core {
                     src.scaling_raw().clone(),
                     src.rotation_raw().clone(),
                     src.opacity_raw().clone(),
-                    src.get_scene_scale(),
-                    geosun::splat::core::SplatData::ShNLayout::Swizzled);
-                result->set_active_sh_degree(
-                    active_sh,
-                    (src.shN_value_quantized() && src.shN_value_bounds().is_valid())
-                        ? src.shN_value_bounds().clone()
-                        : geosun::splat::core::Tensor{});
+                    src.get_scene_scale());
+                result->set_active_sh_degree(active_sh);
                 if (src.has_spherical_beta()) {
                     result->set_sb_params(src.sb_params_raw().clone(), src.get_sb_lobes());
                 }
@@ -1037,54 +1025,9 @@ namespace geosun::splat::core {
 
             const int active_sh = src.get_active_sh_degree();
             const auto layout_rest = static_cast<std::uint32_t>(src.max_sh_coeffs_rest());
-
-            if (layout_rest > 0 && src.shN_raw().is_valid() && src.shN_raw().numel() > 0 &&
-                shN_requires_float_materialize(src)) {
-                auto kept_indices = keep_mask.nonzero();
-                if (kept_indices.ndim() == 2) {
-                    kept_indices = kept_indices.squeeze(1);
-                }
-                kept_indices = kept_indices.to(geosun::splat::core::DataType::Int32)
-                                   .to(geosun::splat::core::Device::CPU);
-                auto shN_canon = src.shN_canonical_cpu_rows(kept_indices);
-                auto result = std::make_unique<geosun::splat::core::SplatData>(
-                    src.get_max_sh_degree(),
-                    src.means_raw().index_select(0, keep_mask).contiguous(),
-                    src.sh0_raw().index_select(0, keep_mask).contiguous(),
-                    std::move(shN_canon),
-                    src.scaling_raw().index_select(0, keep_mask).contiguous(),
-                    src.rotation_raw().index_select(0, keep_mask).contiguous(),
-                    src.opacity_raw().index_select(0, keep_mask).contiguous(),
-                    src.get_scene_scale(),
-                    geosun::splat::core::SplatData::ShNLayout::Canonical);
-                result->set_active_sh_degree(active_sh);
-                if (src.has_spherical_beta()) {
-                    result->set_sb_params(
-                        src.sb_params_raw().index_select(0, keep_mask).contiguous(),
-                        src.get_sb_lobes());
-                }
-                return limit_degree(std::move(result));
-            }
-
             geosun::splat::core::Tensor shN;
             if (layout_rest > 0 && src.shN_raw().is_valid() && src.shN_raw().numel() > 0) {
-                auto kept_indices = keep_mask.nonzero();
-                if (kept_indices.ndim() == 2) {
-                    kept_indices = kept_indices.squeeze(1);
-                }
-                kept_indices = kept_indices.to(geosun::splat::core::DataType::Int32);
-                shN = geosun::splat::core::Tensor::zeros_direct(
-                    geosun::splat::core::TensorShape({geosun::splat::core::sh_swizzled_float_count(visible, layout_rest)}),
-                    geosun::splat::core::sh_swizzled_float_count(visible, layout_rest),
-                    geosun::splat::core::Device::CUDA);
-                geosun::splat::core::shN_swizzled_gather_self(
-                    src.shN_raw().ptr<float>(),
-                    shN.ptr<float>(),
-                    kept_indices.ptr<int>(),
-                    visible,
-                    0,
-                    layout_rest,
-                    shN.stream());
+                shN = src.shN_raw().index_select(0, keep_mask).contiguous();
             }
 
             auto result = std::make_unique<geosun::splat::core::SplatData>(
@@ -1095,8 +1038,7 @@ namespace geosun::splat::core {
                 src.scaling_raw().index_select(0, keep_mask).contiguous(),
                 src.rotation_raw().index_select(0, keep_mask).contiguous(),
                 src.opacity_raw().index_select(0, keep_mask).contiguous(),
-                src.get_scene_scale(),
-                geosun::splat::core::SplatData::ShNLayout::Swizzled);
+                src.get_scene_scale());
             result->set_active_sh_degree(active_sh);
             if (src.has_spherical_beta()) {
                 result->set_sb_params(
@@ -1104,13 +1046,6 @@ namespace geosun::splat::core {
                     src.get_sb_lobes());
             }
             return limit_degree(std::move(result));
-        };
-
-        const auto ensure_float_swizzled_shN = [&](geosun::splat::core::SplatData& piece) {
-            if (!shN_requires_float_materialize(piece))
-                return;
-            geosun::splat::core::Tensor canonical = piece.shN_canonical();
-            piece.shN_set_from_canonical(canonical, piece.means().capacity());
         };
 
         if (all_identity) {
@@ -1127,13 +1062,8 @@ namespace geosun::splat::core {
                         src->scaling_raw(),
                         src->rotation_raw(),
                         src->opacity_raw(),
-                        src->get_scene_scale(),
-                        geosun::splat::core::SplatData::ShNLayout::Swizzled);
-                    result->set_active_sh_degree(
-                        active_sh,
-                        (src->shN_value_quantized() && src->shN_value_bounds().is_valid())
-                            ? src->shN_value_bounds()
-                            : geosun::splat::core::Tensor{});
+                        src->get_scene_scale());
+                    result->set_active_sh_degree(active_sh);
                     if (src->lod_tree) {
                         result->lod_tree =
                             std::make_unique<geosun::splat::core::SplatLodTree>(
@@ -1145,7 +1075,7 @@ namespace geosun::splat::core {
                     return limit_degree(std::move(result));
                 }
 
-                return clone_filtered_swizzled(*src);
+                return clone_filtered(*src);
             }
 
             size_t total_visible = 0;
@@ -1181,12 +1111,11 @@ namespace geosun::splat::core {
             geosun::splat::core::Tensor scaling = geosun::splat::core::Tensor::empty({total_visible, 3}, device);
             geosun::splat::core::Tensor rotation = geosun::splat::core::Tensor::empty({total_visible, 4}, device);
             geosun::splat::core::Tensor opacity = geosun::splat::core::Tensor::empty({total_visible, 1}, device);
-            geosun::splat::core::Tensor shN = has_shN
-                                        ? geosun::splat::core::Tensor::zeros_direct(
-                                              geosun::splat::core::TensorShape({geosun::splat::core::sh_swizzled_float_count(total_visible, dst_layout_rest)}),
-                                              geosun::splat::core::sh_swizzled_float_count(total_visible, dst_layout_rest),
-                                              geosun::splat::core::Device::CUDA)
-                                        : geosun::splat::core::Tensor{};
+            geosun::splat::core::Tensor shN =
+                has_shN && dst_layout_rest > 0
+                    ? geosun::splat::core::Tensor::zeros(
+                          {total_visible, static_cast<size_t>(dst_layout_rest), kShChannels}, device)
+                    : geosun::splat::core::Tensor{};
             geosun::splat::core::Tensor merged_sb_identity;
             if (max_sb_lobes > 0) {
                 merged_sb_identity = geosun::splat::core::Tensor::zeros(
@@ -1200,11 +1129,10 @@ namespace geosun::splat::core {
 
             size_t offset = 0;
             for (const auto& [model, _] : splats) {
-                auto piece = clone_filtered_swizzled(*model);
+                auto piece = clone_filtered(*model);
                 if (!piece || piece->size() == 0) {
                     continue;
                 }
-                ensure_float_swizzled_shN(*piece);
                 const size_t visible = static_cast<size_t>(piece->size());
 
                 means.slice(0, offset, offset + visible).copy_from(piece->means_raw());
@@ -1216,14 +1144,10 @@ namespace geosun::splat::core {
                 const auto src_layout_rest = static_cast<std::uint32_t>(piece->max_sh_coeffs_rest());
                 if (shN.is_valid() && src_layout_rest > 0 && piece->shN_raw().is_valid() &&
                     piece->shN_raw().numel() > 0) {
-                    geosun::splat::core::shN_swizzled_copy_contiguous(
-                        piece->shN_raw().ptr<float>(),
-                        shN.ptr<float>(),
-                        visible,
-                        offset,
-                        src_layout_rest,
-                        dst_layout_rest,
-                        shN.stream());
+                    const size_t copy_k = std::min<size_t>(src_layout_rest, dst_layout_rest);
+                    shN.slice(0, offset, offset + visible)
+                        .slice(1, 0, static_cast<int>(copy_k))
+                        .copy_from(piece->shN_raw().slice(1, 0, static_cast<int>(copy_k)).contiguous());
                 }
                 if (merged_sb_identity.is_valid() && piece->has_spherical_beta()) {
                     const size_t src_cols = static_cast<size_t>(
@@ -1244,8 +1168,7 @@ namespace geosun::splat::core {
                 std::move(scaling),
                 std::move(rotation),
                 std::move(opacity),
-                total_scale / static_cast<float>(splats.size()),
-                geosun::splat::core::SplatData::ShNLayout::Swizzled);
+                total_scale / static_cast<float>(splats.size()));
             result->set_active_sh_degree(max_active_sh_identity);
             if (max_sb_lobes > 0 && merged_sb_identity.is_valid()) {
                 result->set_sb_params(std::move(merged_sb_identity), max_sb_lobes);
@@ -1278,7 +1201,7 @@ namespace geosun::splat::core {
         int max_sb_lobes = 0;
 
         for (const auto& [model, world_transform] : splats) {
-            auto transformed = clone_filtered_swizzled(*model);
+            auto transformed = clone_filtered(*model);
             if (!transformed || transformed->size() == 0) {
                 total_scale += model->get_scene_scale();
                 continue;
@@ -1290,8 +1213,6 @@ namespace geosun::splat::core {
                 LOG_ERROR("Failed to transform splat data while merging scene nodes: {}", e.what());
                 return nullptr;
             }
-
-            ensure_float_swizzled_shN(*transformed);
 
             means_list.push_back(transformed->means_raw().clone());
             sh0_list.push_back(transformed->sh0_raw().clone());
@@ -1324,24 +1245,19 @@ namespace geosun::splat::core {
 
         geosun::splat::core::Tensor merged_shN;
         if (shN_coeffs > 0) {
-            merged_shN = geosun::splat::core::Tensor::zeros_direct(
-                geosun::splat::core::TensorShape({geosun::splat::core::sh_swizzled_float_count(total_count, shN_coeffs)}),
-                geosun::splat::core::sh_swizzled_float_count(total_count, shN_coeffs),
-                geosun::splat::core::Device::CUDA);
+            merged_shN = geosun::splat::core::Tensor::zeros(
+                {total_count, static_cast<size_t>(shN_coeffs), kShChannels},
+                means_list.front().device());
 
             size_t offset = 0;
             for (size_t i = 0; i < shN_list.size(); ++i) {
                 const size_t count = shN_sizes[i];
                 const auto src_layout_rest = shN_layout_rests[i];
                 if (src_layout_rest > 0 && shN_list[i].is_valid() && shN_list[i].numel() > 0) {
-                    geosun::splat::core::shN_swizzled_copy_contiguous(
-                        shN_list[i].ptr<float>(),
-                        merged_shN.ptr<float>(),
-                        count,
-                        offset,
-                        src_layout_rest,
-                        static_cast<std::uint32_t>(shN_coeffs),
-                        merged_shN.stream());
+                    const size_t copy_k = std::min<size_t>(src_layout_rest, static_cast<size_t>(shN_coeffs));
+                    merged_shN.slice(0, offset, offset + count)
+                        .slice(1, 0, static_cast<int>(copy_k))
+                        .copy_from(shN_list[i].slice(1, 0, static_cast<int>(copy_k)).contiguous());
                 }
                 offset += count;
             }
@@ -1355,8 +1271,7 @@ namespace geosun::splat::core {
             geosun::splat::core::Tensor::cat(scaling_list, 0),
             geosun::splat::core::Tensor::cat(rotation_list, 0),
             geosun::splat::core::Tensor::cat(opacity_list, 0),
-            total_scale / static_cast<float>(splats.size()),
-            geosun::splat::core::SplatData::ShNLayout::Swizzled);
+            total_scale / static_cast<float>(splats.size()));
         result->set_active_sh_degree(max_active_sh);
         if (max_sb_lobes > 0) {
             geosun::splat::core::Tensor merged_sb = geosun::splat::core::Tensor::zeros(

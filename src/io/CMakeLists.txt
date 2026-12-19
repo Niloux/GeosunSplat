@@ -2,12 +2,10 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# CUDA library for IO-specific kernels (morton encoding, e-means)
+# CUDA library for IO-specific kernels (morton encoding)
 add_library(gsplat_io_cuda STATIC
         cuda/morton_encoding.hpp
         cuda/morton_encoding.cu
-        cuda/emeans.hpp
-        cuda/emeans.cu
         cuda/image_format_kernels.cuh
         cuda/image_format_kernels.cu
         cuda/masked_image_fill.cu
@@ -161,7 +159,7 @@ target_link_libraries(gsplat_io
         CUDA::cudart           # CUDA runtime for nvJPEG & image kernels
         $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
         ZLIB::ZLIB             # Lossless sidecar cache compression
-        gsplat_io_cuda         # IO-specific CUDA kernels (morton, e-means, nvJPEG)
+        gsplat_io_cuda         # IO-specific CUDA kernels (morton, nvJPEG)
 )
 target_compile_definitions(gsplat_io PRIVATE nsel_CONFIG_SELECT_EXPECTED=1)
 
@@ -177,6 +175,6 @@ target_compile_options(gsplat_io PRIVATE
 )
 
 message(STATUS "I/O module configured with SOG support")
-message(STATUS "  IO CUDA library: gsplat_io_cuda (morton, e-means)")
+message(STATUS "  IO CUDA library: gsplat_io_cuda (morton)")
 message(STATUS "  WebP decoder library: ${WEBP_DECODE_LIB}")
 message(STATUS "  Archive library: ${ARCHIVE_LIB}")

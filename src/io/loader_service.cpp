@@ -6,7 +6,6 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
-#include "core/sh_value_quant.hpp"
 #include "core/splat_data.hpp"
 #include "io/error.hpp"
 #include "io/loaders/checkpoint_loader.hpp"
@@ -45,16 +44,12 @@ namespace geosun::splat::io {
     } // namespace
 
     bool splatTensorsRendererReady(const geosun::splat::core::SplatData& model) {
-        const bool base_ready =
-            splat_tensor_renderer_ready(model.means_raw()) &&
-            splat_tensor_renderer_ready(model.sh0_raw()) &&
-            splat_tensor_renderer_ready(model.scaling_raw()) &&
-            splat_tensor_renderer_ready(model.rotation_raw()) &&
-            splat_tensor_renderer_ready(model.opacity_raw()) &&
-            splat_tensor_renderer_ready(model.shN_raw());
-        return base_ready &&
-               (!model.shN_value_quantized() ||
-                splat_tensor_renderer_ready(model.shN_value_bounds()));
+        return splat_tensor_renderer_ready(model.means_raw()) &&
+               splat_tensor_renderer_ready(model.sh0_raw()) &&
+               splat_tensor_renderer_ready(model.scaling_raw()) &&
+               splat_tensor_renderer_ready(model.rotation_raw()) &&
+               splat_tensor_renderer_ready(model.opacity_raw()) &&
+               splat_tensor_renderer_ready(model.shN_raw());
     }
 
     Result<void> migrateSplatTensorsToAllocator(geosun::splat::core::SplatData& model,
@@ -63,18 +58,6 @@ namespace geosun::splat::io {
             return {};
         }
         try {
-            const bool shN_is_float16 = model.shN_raw().is_valid() &&
-                                        model.shN_raw().dtype() == geosun::splat::core::DataType::Float16;
-            if (!geosun::splat::core::sh_value_quant::enabled() && shN_is_float16) {
-                const size_t capacity = model.means_raw().is_valid()
-                                            ? std::max(model.means_raw().capacity(), static_cast<size_t>(model.size()))
-                                            : static_cast<size_t>(model.size());
-                if (model.shN_value_quantized()) {
-                    model.shN_set_from_canonical(model.shN_canonical(), capacity);
-                } else {
-                    model.shN_raw() = model.shN_raw().to(geosun::splat::core::DataType::Float32);
-                }
-            }
             if (splatTensorsRendererReady(model)) {
                 model.set_tensor_allocator(allocator);
                 return {};
@@ -94,26 +77,12 @@ namespace geosun::splat::io {
             const int max_sh = model.get_max_sh_degree();
             const int active_sh = model.get_active_sh_degree();
             const float scene_scale = model.get_scene_scale();
-            const bool shN_q16 = model.shN_value_quantized();
-            const bool encode_q16 = geosun::splat::core::sh_value_quant::enabled() && !shN_q16;
             geosun::splat::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : geosun::splat::core::Tensor{};
 
             geosun::splat::core::Tensor shN;
-            geosun::splat::core::Tensor shN_bounds;
             const auto& shN_src = model.shN_raw();
             if (shN_src.is_valid() && shN_src.numel() > 0) {
-                if (encode_q16) {
-                    // Keep the source float/f16 workspace; encode into allocator
-                    // q16 after the migrate so we do not import a full-size float
-                    // rest buffer just to throw it away.
-                    shN = shN_src;
-                } else {
-                    shN = copy_to_allocator(shN_src, "SplatData.shN");
-                }
-            }
-            if (shN_q16) {
-                shN_bounds = copy_to_allocator(
-                    model.shN_value_bounds(), "SplatData.shN_value_bounds");
+                shN = copy_to_allocator(shN_src, "SplatData.shN");
             }
             geosun::splat::core::SplatData migrated(max_sh,
                                           copy_to_allocator(model.means_raw(), "SplatData.means"),
@@ -122,9 +91,8 @@ namespace geosun::splat::io {
                                           copy_to_allocator(model.scaling_raw(), "SplatData.scaling"),
                                           copy_to_allocator(model.rotation_raw(), "SplatData.rotation"),
                                           copy_to_allocator(model.opacity_raw(), "SplatData.opacity"),
-                                          scene_scale,
-                                          geosun::splat::core::SplatData::ShNLayout::Swizzled);
-            migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
+                                          scene_scale);
+            migrated.set_active_sh_degree(active_sh);
             if (deleted.is_valid()) {
                 migrated.deleted() = std::move(deleted);
                 migrated.refresh_deleted_count();
@@ -133,9 +101,6 @@ namespace geosun::splat::io {
             model = std::move(migrated);
             model.lod_tree = std::move(lod_tree);
             model.set_tensor_allocator(allocator);
-            if (encode_q16) {
-                (void)model.apply_shN_value_quant();
-            }
             geosun::splat::core::Tensor::trim_memory_pool();
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,

@@ -89,7 +89,6 @@ set(CORE_SOURCES
         splat_data.cpp
         splat_data_transform.cpp
         splat_exportable_storage.cpp
-        sh_value_quant.cpp
         shareable_allocation_limit.cpp
         mesh_data.cpp
         system_info.cpp

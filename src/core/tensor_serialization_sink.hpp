@@ -16,8 +16,6 @@ namespace geosun::splat::core {
 
     enum class TensorPayloadEncoding : std::uint8_t {
         NativeContiguous = 0,
-        SwizzledShToCanonical = 1,
-        QuantizedShToCanonical = 2,
     };
 
     struct TensorSerializationDescriptor {
@@ -28,7 +26,6 @@ namespace geosun::splat::core {
             TensorPayloadEncoding::NativeContiguous;
         std::size_t sh_primitives = 0;
         std::uint32_t sh_coefficients_rest = 0;
-        std::uint32_t sh_layout_coefficients_rest = 0;
 
         [[nodiscard]] LFS_CORE_API std::uint64_t payload_bytes() const;
     };

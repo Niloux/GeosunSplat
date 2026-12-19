@@ -710,6 +710,11 @@ namespace geosun::splat::training {
                 return std::unexpected("Invalid checkpoint: truncated header");
             if (auto validation = geosun::splat::core::validate_checkpoint_header(header, file_size); !validation)
                 return std::unexpected(validation.error());
+            if (header.sh_degree > 0) {
+                return std::unexpected(
+                    std::format("Unsupported checkpoint: SH degree {} is not supported for training resume (SH0 only)",
+                                header.sh_degree));
+            }
 
             // Verify strategy compatibility
             uint32_t type_len = 0;

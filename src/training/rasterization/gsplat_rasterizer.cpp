@@ -5,7 +5,6 @@
 #include "gsplat_rasterizer.hpp"
 #include "core/crash_handler.hpp"
 #include "core/cuda/memory_arena.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
@@ -220,10 +219,8 @@ namespace geosun::splat::training {
             auto scales = ensure_contiguous(gaussian_model.scaling_raw());
             auto quats = ensure_contiguous(gaussian_model.rotation_raw());
             auto sh0 = ensure_contiguous(gaussian_model.sh0());
-            auto shN = ensure_contiguous(gaussian_model.shN());
+            auto shN = gaussian_model.shN().is_valid() ? ensure_contiguous(gaussian_model.shN()) : core::Tensor{};
             const uint32_t sh_degree = static_cast<uint32_t>(gaussian_model.get_active_sh_degree());
-            const uint32_t sh_layout_degree =
-                static_cast<uint32_t>(gaussian_model.get_max_sh_degree());
             const bool sb_active = enable_sb && gaussian_model.has_spherical_beta();
             const uint32_t sb_lobes =
                 sb_active ? static_cast<uint32_t>(gaussian_model.get_sb_lobes()) : 0u;
@@ -263,26 +260,20 @@ namespace geosun::splat::training {
             const float* scales_ptr = scales.ptr<float>();
             const float* quats_ptr = quats.ptr<float>();
             const float* sh0_ptr = sh0.ptr<float>();
-            // The SH kernels read q16 shN in place, like the FastGS path.
+            // Read canonical contiguous Float32 [N, K_rest, 3] SH-rest storage directly for SH1-3 forward viewing/eval.
             gsplat_lfs::ShRestSource shN_source;
             if (sh_degree > 0 && shN.is_valid() && shN.numel() > 0) {
-                if (gaussian_model.shN_value_quantized() &&
-                    gaussian_model.shN_value_bounds().is_valid()) {
-                    const auto q16 = geosun::splat::core::resolve_q16_bind_ptrs(gaussian_model);
-                    shN_source.q16_codes = reinterpret_cast<const std::uint16_t*>(q16.codes);
-                    shN_source.q16_bounds = q16.bounds;
-                    shN_source.q16_cells = q16.n_cells_per_prim;
-                } else {
-                    if (shN.dtype() != core::DataType::Float32) {
-                        LOG_ERROR(
-                            "gsplat SH-rest requires Float32 or valid q16 codes+bounds; "
-                            "refusing to reinterpret non-Float32 storage");
-                        throw std::runtime_error(
-                            "gsplat_rasterize_forward: unsupported SH-rest storage; "
-                            "expected Float32 or valid q16 codes+bounds");
-                    }
-                    shN_source.f32_swizzled = shN.ptr<float>();
+                if (shN.dtype() != core::DataType::Float32 || shN.ndim() != 3 || shN.size(2) != 3) {
+                    LOG_ERROR(
+                        "gsplat SH-rest requires canonical Float32 [N, K_rest, 3]; "
+                        "got dtype={} shape={}",
+                        core::dtype_name(shN.dtype()), shN.shape().str());
+                    throw std::runtime_error(
+                        "gsplat_rasterize_forward: unsupported SH-rest storage; "
+                        "expected canonical Float32 [N, K_rest, 3]");
                 }
+                shN_source.f32_canonical = shN.ptr<float>();
+                shN_source.layout_rest = static_cast<uint32_t>(shN.size(1));
             }
 
             // Background color and image pointers
@@ -843,7 +834,6 @@ namespace geosun::splat::training {
                 sh0_ptr,
                 shN_source,
                 sh_degree,
-                sh_layout_degree,
                 bg_color_ptr,
                 bg_image_ptr, // per-pixel background image
                 nullptr,      // masks
@@ -1035,7 +1025,6 @@ namespace geosun::splat::training {
             ctx.K_sh = K;
             ctx.channels = channels;
             ctx.sh_degree = sh_degree;
-            ctx.sh_layout_degree = sh_layout_degree;
             ctx.sb_lobes = sb_lobes;
             ctx.sb_active = sb_active;
             ctx.image_width = image_width;
@@ -1603,7 +1592,6 @@ namespace geosun::splat::training {
                 ctx.scales.ptr<float>(),
                 ctx.opacities.ptr<float>(),
                 ctx.sh_degree,
-                ctx.sh_layout_degree,
                 bg_color_ptr,
                 bg_image_ptr, // per-pixel background image
                 nullptr,      // masks

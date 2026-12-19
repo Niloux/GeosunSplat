@@ -15,10 +15,6 @@
 #include <limits>
 #include <memory>
 
-namespace geosun::splat::training::sh_value {
-    class ShNMutationBatch;
-}
-
 class MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
 class MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
 class MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
@@ -309,14 +305,12 @@ namespace geosun::splat::training {
             const geosun::splat::core::Tensor& child_raw_opacities,
             size_t append_start,
             size_t K,
-            geosun::splat::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
             const geosun::splat::core::Tensor* child_sb = nullptr);
         void publish_vram_attribution() noexcept;
         size_t active_count() const;
         size_t free_count() const;
         [[nodiscard]] geosun::splat::core::Tensor get_active_indices() const;
         void mark_as_free(const geosun::splat::core::Tensor& indices);
-        // Writes child shN linear rows directly into resident swizzled splat_data.shN().
         std::pair<geosun::splat::core::Tensor, int64_t> fill_free_slots_with_data(
             const geosun::splat::core::Tensor& positions,
             const geosun::splat::core::Tensor& rotations,
@@ -325,7 +319,6 @@ namespace geosun::splat::training {
             const geosun::splat::core::Tensor& shN,
             const geosun::splat::core::Tensor& opacities,
             int64_t count,
-            geosun::splat::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
             const geosun::splat::core::Tensor* sb_params = nullptr);
         [[nodiscard]] mrnf_strategy::EdgeGuidance edge_guidance();
 

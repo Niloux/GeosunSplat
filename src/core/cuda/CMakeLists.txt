@@ -12,11 +12,9 @@ set(GSPLAT_CORE_CUDA_SOURCES
     exportable_storage.cpp
     lanczos_resize/lanczos_resize.cu
     kernels/splat_transform.cu
-    kernels/sh_layout.cu
     kernels/initial_scales.cu
     kernels/image_quantize.cu
     kernels/mask_normalization.cu
-    sh_value_quant_kernels.cu
 )
 
 add_library(gsplat_core_cuda STATIC ${GSPLAT_CORE_CUDA_SOURCES})

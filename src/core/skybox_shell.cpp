@@ -276,8 +276,7 @@ namespace geosun::splat::core {
             Tensor::from_vector(scaling_vec, TensorShape({n, 3}), options.device),
             Tensor::from_vector(rotation_vec, TensorShape({n, 4}), options.device),
             Tensor::from_vector(opacity_vec, TensorShape({n, 1}), options.device),
-            scene_scale,
-            SplatData::ShNLayout::Canonical);
+            scene_scale);
     }
 
     NodeId upsert_skybox_background_node(Scene& scene, const SkyboxSHSnapshot& snapshot,

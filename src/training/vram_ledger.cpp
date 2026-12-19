@@ -45,8 +45,6 @@ namespace geosun::splat::training {
         ledger.params_bytes += tensor_logical_bytes(splat.means());
         ledger.params_bytes += tensor_logical_bytes(splat.sh0());
         ledger.params_bytes += tensor_logical_bytes(splat.shN());
-        // float2 bounds per 256-splat block (≪1 B/splat large-N).
-        ledger.params_bytes += tensor_logical_bytes(splat.shN_value_bounds());
         ledger.params_bytes += tensor_logical_bytes(splat.scaling_raw());
         ledger.params_bytes += tensor_logical_bytes(splat.rotation_raw());
         ledger.params_bytes += tensor_logical_bytes(splat.opacity_raw());
@@ -88,7 +86,6 @@ namespace geosun::splat::training {
         bytes += tensor_reserved_bytes(splat.means());
         bytes += tensor_reserved_bytes(splat.sh0());
         bytes += tensor_reserved_bytes(splat.shN());
-        bytes += tensor_reserved_bytes(splat.shN_value_bounds());
         bytes += tensor_reserved_bytes(splat.scaling_raw());
         bytes += tensor_reserved_bytes(splat.rotation_raw());
         bytes += tensor_reserved_bytes(splat.opacity_raw());

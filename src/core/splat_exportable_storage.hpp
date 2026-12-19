@@ -23,10 +23,7 @@ namespace geosun::splat::core {
     // Vulkan viewer imports this single sparse-bound buffer and reads the
     // trainer's writes directly — no per-frame copy.
     //
-    // ShN is pad-dropped q16 (uint16 cells, [ceil(N/32), n_cells, 32]) with
-    // per-256-splat float2 bounds in ShNBounds. The training viewport dequants
-    // in-shader (zero-copy). Standalone PLY/SOG viewing (no exportable block)
-    // keeps the separate IEEE f16 resident path.
+    // ShN is canonical Float32 [N, K_rest, 3]. ShNBounds is kept empty (unused).
     //
     // Capacity is the *committed* gaussian-row budget (live N + headroom), not
     // max_cap. Region offsets are constant for the storage lifetime. grow()
@@ -86,15 +83,13 @@ namespace geosun::splat::core {
         // Returns a SplatTensorAllocator that hands out Tensor views into the
         // backing block. Matches on the name passed by SplatData
         // ("SplatData.means", "SplatData.scaling", "SplatData.rotation",
-        //  "SplatData.opacity", "SplatData.sh0", "SplatData.shN",
-        //  "SplatData.shN_value_bounds").
+        //  "SplatData.opacity", "SplatData.sh0", "SplatData.shN").
         // Tensor capacity is clamped to this storage's committed capacity so
         // callers that still pass max_cap cannot overflow the packed regions.
         // Captures a shared control block so post-grow offset updates are visible
         // to *new* tensors from this allocator; existing tensors must be rebuilt
         // (see rebindSplatDataToStorage).
-        // ShN is Float16 q16 codes when value-quant is on; Float32 float4-swizzle
-        // when off. ShNBounds is Float32 float2s (empty region when q16 is off).
+        // ShN is canonical Float32 [N, K_rest, 3].
         [[nodiscard]] LFS_CORE_API SplatTensorAllocator make_allocator() const;
 
         // Rebuild SplatData parameter tensors as views into this storage at the
@@ -165,16 +160,5 @@ namespace geosun::splat::core {
     // pointer (release) / throws (debug asserts). Non-exportable tensors fall
     // through to data_ptr().
     [[nodiscard]] LFS_CORE_API void* resolve_exportable_device_ptr(const Tensor& tensor);
-
-    // q16 codes + bounds pair fetched through live control when exportable-
-    // tracked; null bounds when not q16. Generation mismatch fails loud.
-    struct Q16BindPtrs {
-        const float* codes = nullptr;  // u16 bit-patterns as float*
-        const float* bounds = nullptr; // float2 as float*
-        unsigned n_cells_per_prim = 0;
-        std::uint64_t generation = 0;
-        bool generation_checked = false;
-    };
-    [[nodiscard]] LFS_CORE_API Q16BindPtrs resolve_q16_bind_ptrs(const SplatData& model);
 
 } // namespace geosun::splat::core

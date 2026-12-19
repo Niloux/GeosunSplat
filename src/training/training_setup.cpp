@@ -5,7 +5,6 @@
 #define GLM_ENABLE_EXPERIMENTAL
 
 #include "training_setup.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/error.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
@@ -14,7 +13,6 @@
 #include "core/point_cloud.hpp"
 #include "core/provenance.hpp"
 #include "core/scene.hpp"
-#include "core/sh_value_quant.hpp"
 #include "core/shareable_allocation_limit.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/source_site.hpp"
@@ -24,7 +22,6 @@
 #include "dataset.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
-#include "training/sh_value_storage.hpp"
 #include "strategies/strategy_utils.hpp"
 #include "trainer.hpp"
 #include <algorithm>
@@ -522,8 +519,7 @@ namespace geosun::splat::training {
                 std::move(merged->scaling_raw()),
                 std::move(merged->rotation_raw()),
                 std::move(merged->opacity_raw()),
-                model.get_scene_scale(),
-                geosun::splat::core::SplatData::ShNLayout::Swizzled);
+                model.get_scene_scale());
             merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
             applyTrainingSHDegree(merged_with_base_scale);
             if (merged->has_spherical_beta()) {
@@ -674,34 +670,9 @@ namespace geosun::splat::training {
                            ? configured_max
                            : std::max<size_t>(model.means_raw().capacity(), n));
             const auto layout_rest = static_cast<std::uint32_t>(model.max_sh_coeffs_rest());
-            // Exportable/GUI path stores pad-dropped q16 codes; headless non-exportable
-            // may still be float4-swizzle until quant. Size the readiness check from
-            const bool shN_is_q16 = model.shN_value_quantized();
-            // Single-buffer design: q16 is steady-state (always-commit). Densify
-            // may hold a barrier-transient float workspace outside the exportable
-            // block under render_mutex exclusive. Treat that float as migrate-ready
-            // so ensureModel never remigrates/re-encodes mid-barrier.
-            // commit restores q16 before the barrier ends.
-            const bool shN_float_densify_workspace =
-                layout_rest > 0 && model.shN_raw().is_valid() &&
-                model.shN_raw().dtype() == geosun::splat::core::DataType::Float32 && !shN_is_q16;
-            const size_t target_shN_capacity =
-                layout_rest == 0
-                    ? 0
-                    : (shN_is_q16
-                           ? geosun::splat::core::sh_value_quant::sh_value_u16_count(target_capacity, layout_rest)
-                           : geosun::splat::core::sh_swizzled_float_count(target_capacity, layout_rest));
-            const size_t target_bounds_capacity =
-                shN_is_q16 ? geosun::splat::core::sh_value_quant::n_bounds_for_prims(target_capacity) * 2u
-                           : 0;
-
             const bool shN_ready =
-                target_shN_capacity == 0 || shN_float_densify_workspace ||
-                isAllocatorBackedTrainingTensorReady(model.shN_raw(), target_shN_capacity);
-            const bool bounds_ready =
-                target_bounds_capacity == 0 || shN_float_densify_workspace ||
-                isAllocatorBackedTrainingTensorReady(model.shN_value_bounds(),
-                                                     target_bounds_capacity);
+                layout_rest == 0 ||
+                isAllocatorBackedTrainingTensorReady(model.shN_raw(), target_capacity);
 
             const bool already_allocator_backed =
                 isAllocatorBackedTrainingTensorReady(model.means_raw(), target_capacity) &&
@@ -714,7 +685,7 @@ namespace geosun::splat::training {
                   model.sb_params_raw().device() == geosun::splat::core::Device::CUDA &&
                   model.sb_params_raw().is_contiguous() &&
                   model.sb_params_raw().capacity() >= target_capacity)) &&
-                shN_ready && bounds_ready;
+                shN_ready;
             if (already_allocator_backed && !force_reallocation) {
                 model.set_tensor_allocator(tensor_allocator);
                 return {};
@@ -788,72 +759,9 @@ namespace geosun::splat::training {
                 }
 
                 geosun::splat::core::Tensor shN;
-                geosun::splat::core::Tensor shN_bounds;
-                bool need_q16_encode = false;
                 if (layout_rest > 0 && model.shN_raw().is_valid() && model.shN_raw().numel() > 0) {
-                    const size_t float_cap =
-                        geosun::splat::core::sh_swizzled_float_count(target_capacity, layout_rest);
-                    const size_t q16_cap =
-                        geosun::splat::core::sh_value_quant::sh_value_u16_count(target_capacity, layout_rest);
-                    const size_t bounds_cap =
-                        geosun::splat::core::sh_value_quant::n_bounds_for_prims(target_capacity) * 2u;
-
-                    if (model.shN_value_quantized()) {
-                        // Pad-dropped q16 codes + bounds → exportable/view target.
-                        shN = copy_param(
-                            model.shN_raw(), model.shN_raw().shape(), q16_cap, "SplatData.shN");
-                        if (model.shN_value_bounds().is_valid() &&
-                            model.shN_value_bounds().numel() > 0) {
-                            shN_bounds = copy_param(
-                                model.shN_value_bounds(),
-                                model.shN_value_bounds().shape(),
-                                bounds_cap,
-                                "SplatData.shN_value_bounds");
-                        }
-                    } else {
-                        // Try float topology install. Real SplatExportableStorage
-                        // forces Float16 and clamps capacity to q16 cells — and rejects
-                        // the swizzled float shape outright when live-N cells exceed the
-                        // pad-dropped region — detect that and re-encode instead of
-                        // bitcasting float into half.
-                        geosun::splat::core::Tensor src_float = model.shN_raw();
-                        if (src_float.device() != geosun::splat::core::Device::CUDA) {
-                            src_float = src_float.cuda();
-                        }
-                        if (!src_float.is_contiguous()) {
-                            src_float = src_float.contiguous();
-                        }
-                        geosun::splat::core::Tensor installed;
-                        try {
-                            installed = tensor_allocator(src_float.shape(),
-                                                         float_cap,
-                                                         geosun::splat::core::DataType::Float32,
-                                                         "SplatData.shN");
-                        } catch (const geosun::splat::core::ShareableAllocationLimitError& error) {
-                            LOG_INFO("Float shN install rejected by shareable allocation limit ({}); "
-                                     "re-encoding to q16 instead",
-                                     error.what());
-                        } catch (const std::exception& error) {
-                            // Exportable q16 region rejects the swizzled float shape when
-                            // live-N cells exceed the pad-dropped capacity; same fallback
-                            // as the Float16/clamp detection below.
-                            LOG_DEBUG("Float shN install rejected by allocator ({}); "
-                                      "re-encoding to q16 instead",
-                                      error.what());
-                        }
-                        const bool landed_in_q16_exportable =
-                            !installed.is_valid() ||
-                            installed.dtype() == geosun::splat::core::DataType::Float16 ||
-                            installed.capacity() < float_cap;
-                        if (landed_in_q16_exportable) {
-                            shN = std::move(src_float);
-                            need_q16_encode = true;
-                        } else {
-                            installed.set_name("SplatData.shN");
-                            installed.copy_from(src_float);
-                            shN = std::move(installed);
-                        }
-                    }
+                    shN = copy_param(
+                        model.shN_raw(), model.shN_raw().shape(), target_capacity, "SplatData.shN");
                 }
 
                 geosun::splat::core::SplatData migrated(max_sh,
@@ -863,9 +771,8 @@ namespace geosun::splat::training {
                                               std::move(scaling),
                                               std::move(rotation),
                                               std::move(opacity),
-                                              scene_scale,
-                                              geosun::splat::core::SplatData::ShNLayout::Swizzled);
-                migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
+                                              scene_scale);
+                migrated.set_active_sh_degree(active_sh);
                 if (deleted.is_valid()) {
                     migrated.deleted() = std::move(deleted);
                     migrated.refresh_deleted_count();
@@ -884,13 +791,6 @@ namespace geosun::splat::training {
                 model.set_tensor_allocator(tensor_allocator);
                 if (capacity_ensure) {
                     model.set_capacity_ensure(std::move(capacity_ensure));
-                }
-                // Encode float/f16 rest into exportable q16 when the target block
-                // is pad-dropped (probe above detected Float16-clamped ShN).
-                // Single-buffer: cold migrate and any force rebuild land q16.
-                if (need_q16_encode && model.shN_raw().is_valid() &&
-                    !model.shN_value_quantized()) {
-                    (void)geosun::splat::training::sh_value::apply_shN_value_quant(model);
                 }
                 geosun::splat::core::Tensor::trim_memory_pool();
             } catch (const std::exception& e) {

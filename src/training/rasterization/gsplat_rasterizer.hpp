@@ -105,7 +105,6 @@ namespace geosun::splat::training {
 
         // Settings
         uint32_t sh_degree = 0;
-        uint32_t sh_layout_degree = 0;
         uint32_t sb_lobes = 0;
         bool sb_active = false;
         uint32_t image_width = 0;

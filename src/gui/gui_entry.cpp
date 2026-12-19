@@ -407,7 +407,7 @@ namespace geosun::splat::gui {
                         };
                         standalone_model_bytes =
                             tb(sm->means_raw()) + tb(sm->sh0_raw()) + tb(sm->shN_raw()) +
-                            tb(sm->shN_value_bounds()) + tb(sm->scaling_raw()) +
+                            tb(sm->scaling_raw()) +
                             tb(sm->rotation_raw()) + tb(sm->opacity_raw()) +
                             tb(sm->sb_params_raw()) + tb(sm->deleted());
                         standalone_splat_count = static_cast<int64_t>(sm->size());

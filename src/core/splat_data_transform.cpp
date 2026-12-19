@@ -4,12 +4,10 @@
 
 #include "core/splat_data_transform.hpp"
 #include "core/assert.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/cuda/splat_transform.hpp"
 #include "core/logger.hpp"
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
-#include "core/sh_value_quant.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "geometry/bounding_box.hpp"
@@ -595,51 +593,8 @@ namespace geosun::splat::core {
         auto cropped_sh0 = splat_data._sh0.index_select(0, indices).contiguous();
         Tensor cropped_shN;
         const size_t layout_rest = splat_data.max_sh_coeffs_rest();
-        const bool use_canonical_shN =
-            splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0 &&
-            (splat_data._shN.dtype() != DataType::Float32 || splat_data.shN_value_quantized() ||
-             splat_data.shN_ieee_f16());
-        if (use_canonical_shN) {
-            // q16 / IEEE-f16: dequant to [N,K,3] then index_select (no ptr<float> on codes).
-            Tensor canon = splat_data.shN_canonical();
-            if (canon.device() != splat_data._means.device()) {
-                canon = canon.to(splat_data._means.device());
-            }
-            auto indices_for_select = indices;
-            if (indices_for_select.dtype() != DataType::Int32 &&
-                indices_for_select.dtype() != DataType::Int64) {
-                indices_for_select = indices_for_select.to(DataType::Int32);
-            }
-            cropped_shN = canon.index_select(0, indices_for_select).contiguous();
-        } else if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0) {
-            cropped_shN = Tensor::empty({static_cast<size_t>(points_selected), layout_rest, 3},
-                                        splat_data._shN.device());
-            if (indices.dtype() == DataType::Int64) {
-                const cudaStream_t stream =
-                    prepare_inputs_for_stream({&splat_data._shN, &indices}, cropped_shN.stream());
-                shN_swizzled_gather_to_linear_i64(
-                    splat_data._shN.ptr<float>(),
-                    indices.ptr<int64_t>(),
-                    cropped_shN.ptr<float>(),
-                    static_cast<size_t>(points_selected),
-                    static_cast<uint32_t>(layout_rest),
-                    static_cast<uint32_t>(layout_rest),
-                    stream);
-            } else {
-                auto indices_i32 = indices.dtype() == DataType::Int32
-                                       ? indices
-                                       : indices.to(DataType::Int32);
-                const cudaStream_t stream =
-                    prepare_inputs_for_stream({&splat_data._shN, &indices_i32}, cropped_shN.stream());
-                shN_swizzled_gather_to_linear(
-                    splat_data._shN.ptr<float>(),
-                    indices_i32.ptr<int>(),
-                    cropped_shN.ptr<float>(),
-                    static_cast<size_t>(points_selected),
-                    static_cast<uint32_t>(layout_rest),
-                    static_cast<uint32_t>(layout_rest),
-                    stream);
-            }
+        if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0) {
+            cropped_shN = splat_data._shN.index_select(0, indices).contiguous();
         }
         auto cropped_scaling = splat_data._scaling.index_select(0, indices).contiguous();
         auto cropped_rotation = splat_data._rotation.index_select(0, indices).contiguous();
@@ -681,8 +636,6 @@ namespace geosun::splat::core {
             cropped_splat._max_screen_share =
                 splat_data._max_screen_share.index_select(0, indices).contiguous();
         }
-
-        (void)cropped_splat.apply_shN_value_quant();
 
         LOG_DEBUG("Cropped SplatData: {} -> {} points (inverse={})", num_points, points_selected, inverse);
         return cropped_splat;
@@ -837,51 +790,19 @@ namespace geosun::splat::core {
             TensorShape({static_cast<size_t>(num_required_splat)}),
             splat_data._means.device());
 
-        Tensor shN_selected_swizzled;
-        Tensor shN_selected_canonical;
+        Tensor shN_selected;
         const auto layout_rest = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
-        const bool q16_or_f16 =
-            splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0 &&
-            (splat_data._shN.dtype() != DataType::Float32 || splat_data.shN_value_quantized() ||
-             splat_data.shN_ieee_f16());
-        if (q16_or_f16) {
-            Tensor canon = splat_data.shN_canonical();
-            if (canon.device() != splat_data._means.device()) {
-                canon = canon.to(splat_data._means.device());
-            }
-            shN_selected_canonical = canon.index_select(0, indices_tensor).contiguous();
-        } else if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0 &&
-                   layout_rest > 0) {
-            shN_selected_swizzled = Tensor::zeros_direct(
-                {sh_swizzled_float_count(static_cast<size_t>(num_required_splat), layout_rest)},
-                sh_swizzled_float_count(static_cast<size_t>(num_required_splat), layout_rest),
-                splat_data._shN.device());
-            auto indices_i32 = indices_tensor.dtype() == DataType::Int32
-                                   ? indices_tensor
-                                   : indices_tensor.to(DataType::Int32);
-            const cudaStream_t stream = prepare_inputs_for_stream(
-                {&splat_data._shN, &indices_i32}, shN_selected_swizzled.stream());
-            shN_swizzled_gather_self(
-                splat_data._shN.ptr<float>(),
-                shN_selected_swizzled.ptr<float>(),
-                indices_i32.ptr<int>(),
-                static_cast<size_t>(num_required_splat),
-                0,
-                layout_rest,
-                stream);
+        if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0) {
+            shN_selected = splat_data._shN.index_select(0, indices_tensor).contiguous();
         }
 
         const bool has_sb = splat_data.has_spherical_beta();
         splat_data._means = splat_data._means.index_select(0, indices_tensor).contiguous();
         splat_data._sh0 = splat_data._sh0.index_select(0, indices_tensor).contiguous();
-        if (shN_selected_canonical.is_valid() && shN_selected_canonical.numel() > 0) {
-            splat_data._shN_value_bounds = Tensor{};
-            splat_data.shN_set_from_canonical(shN_selected_canonical,
-                                              static_cast<size_t>(num_required_splat));
-        } else if (shN_selected_swizzled.is_valid() && shN_selected_swizzled.numel() > 0) {
-            splat_data._shN = std::move(shN_selected_swizzled);
+        if (shN_selected.is_valid() && shN_selected.numel() > 0) {
+            splat_data._shN = std::move(shN_selected);
+            splat_data._shN.set_name("splat.shN");
         }
-        (void)splat_data.apply_shN_value_quant();
         splat_data._scaling = splat_data._scaling.index_select(0, indices_tensor).contiguous();
         splat_data._rotation = splat_data._rotation.index_select(0, indices_tensor).contiguous();
         splat_data._opacity = splat_data._opacity.index_select(0, indices_tensor).contiguous();
@@ -907,16 +828,8 @@ namespace geosun::splat::core {
             if (has_sb) {
                 home(splat_data._sb_params, "SplatData.sb_params");
             }
-            if (!sh_value_quant::enabled() && splat_data._shN.is_valid() &&
-                splat_data._shN.dtype() == DataType::Float32) {
-                const auto rest = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
-                Tensor dest = splat_data.allocate_named_param(
-                    splat_data._shN.shape(),
-                    sh_swizzled_float_count(dest_cap, rest),
-                    DataType::Float32,
-                    "SplatData.shN");
-                dest.copy_from(splat_data._shN);
-                splat_data._shN = std::move(dest);
+            if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0) {
+                home(splat_data._shN, "SplatData.shN");
             }
         }
         if (!splat_data._frozen_ranges.empty()) {
@@ -1088,50 +1001,8 @@ namespace geosun::splat::core {
 
         Tensor shN_selected;
         const size_t layout_rest = splat_data.max_sh_coeffs_rest();
-        const bool use_canonical_shN =
-            splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0 &&
-            (splat_data._shN.dtype() != DataType::Float32 || splat_data.shN_value_quantized() ||
-             splat_data.shN_ieee_f16());
-        if (use_canonical_shN) {
-            Tensor canon = splat_data.shN_canonical();
-            if (canon.device() != splat_data._means.device()) {
-                canon = canon.to(splat_data._means.device());
-            }
-            auto indices_for_select = indices;
-            if (indices_for_select.dtype() != DataType::Int32 &&
-                indices_for_select.dtype() != DataType::Int64) {
-                indices_for_select = indices_for_select.to(DataType::Int32);
-            }
-            shN_selected = canon.index_select(0, indices_for_select).contiguous();
-        } else if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0) {
-            shN_selected = Tensor::empty({static_cast<size_t>(count), layout_rest, 3},
-                                         splat_data._shN.device());
-            if (indices.dtype() == DataType::Int64) {
-                const cudaStream_t stream =
-                    prepare_inputs_for_stream({&splat_data._shN, &indices}, shN_selected.stream());
-                shN_swizzled_gather_to_linear_i64(
-                    splat_data._shN.ptr<float>(),
-                    indices.ptr<int64_t>(),
-                    shN_selected.ptr<float>(),
-                    static_cast<size_t>(count),
-                    static_cast<uint32_t>(layout_rest),
-                    static_cast<uint32_t>(layout_rest),
-                    stream);
-            } else {
-                auto indices_i32 = indices.dtype() == DataType::Int32
-                                       ? indices
-                                       : indices.to(DataType::Int32);
-                const cudaStream_t stream =
-                    prepare_inputs_for_stream({&splat_data._shN, &indices_i32}, shN_selected.stream());
-                shN_swizzled_gather_to_linear(
-                    splat_data._shN.ptr<float>(),
-                    indices_i32.ptr<int>(),
-                    shN_selected.ptr<float>(),
-                    static_cast<size_t>(count),
-                    static_cast<uint32_t>(layout_rest),
-                    static_cast<uint32_t>(layout_rest),
-                    stream);
-            }
+        if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0) {
+            shN_selected = splat_data._shN.index_select(0, indices).contiguous();
         }
 
         SplatData result(
@@ -1155,7 +1026,6 @@ namespace geosun::splat::core {
             result.lod_tree = std::make_unique<geosun::splat::core::SplatLodTree>(*splat_data.lod_tree);
         }
 
-        (void)result.apply_shN_value_quant();
         return result;
     }
 
@@ -1206,13 +1076,8 @@ namespace geosun::splat::core {
             splat_data.scaling_raw(),
             splat_data.rotation_raw(),
             tree.lod_opacity_encoded ? splat_data.opacity_raw().logit() : splat_data.opacity_raw(),
-            splat_data.get_scene_scale(),
-            SplatData::ShNLayout::Swizzled);
-        view->set_active_sh_degree(
-            splat_data.get_active_sh_degree(),
-            splat_data.shN_value_quantized() && splat_data.shN_value_bounds().is_valid()
-                ? splat_data.shN_value_bounds()
-                : Tensor{});
+            splat_data.get_scene_scale());
+        view->set_active_sh_degree(splat_data.get_active_sh_degree());
 
         std::vector<bool> interior(rows);
         for (size_t i = 0; i < rows; ++i) {

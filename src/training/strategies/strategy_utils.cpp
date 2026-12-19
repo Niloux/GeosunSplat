@@ -5,12 +5,10 @@
 #include "strategy_utils.hpp"
 #include "core/assert.hpp"
 #include "core/cuda/memory_arena.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/lazy_direct_storage.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "kernels/pruning_kernels.hpp"
-#include "training/sh_value_storage.hpp"
 #include "training/vram_ledger.hpp"
 #include <algorithm>
 #include <atomic>
@@ -304,10 +302,6 @@ namespace geosun::splat::training {
 
             splat_data.reserve_capacity(capacity);
         }
-
-        // Apply quantization after reserving capacity so the quantized layout
-        // inherits the correct capacity.
-        geosun::splat::training::sh_value::apply_shN_value_quant(splat_data);
     }
 
     std::unique_ptr<AdamOptimizer> create_optimizer(
@@ -1154,7 +1148,7 @@ namespace geosun::splat::training {
             const bool valid = tensor.is_valid() && tensor.ndim() > 0;
             tensors_.push_back({&tensor, valid ? tensor.size(0) : 0, valid, may_shrink});
         };
-        for (auto* tensor : {&splat.means(), &splat.sh0(), &splat.shN(), &splat.shN_value_bounds(),
+        for (auto* tensor : {&splat.means(), &splat.sh0(), &splat.shN(),
                              &splat.scaling_raw(), &splat.rotation_raw(), &splat.opacity_raw(),
                              &splat.sb_params()}) {
             record(*tensor, false);

@@ -74,7 +74,6 @@ namespace geosun::splat::core {
         Tensor opacity = Tensor::cat({fg.opacity_raw(), bg_ptr->opacity_raw()}, 0);
 
         Tensor merged_shN;
-        constexpr SplatData::ShNLayout shN_layout = SplatData::ShNLayout::Swizzled;
 
         SplatData merged(
             target_sh,
@@ -84,8 +83,7 @@ namespace geosun::splat::core {
             std::move(scaling),
             std::move(rotation),
             std::move(opacity),
-            fg.get_scene_scale(),
-            shN_layout);
+            fg.get_scene_scale());
         merged.set_active_sh_degree(target_sh);
 
         int exported_sb_lobes = 0;

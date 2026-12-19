@@ -9,18 +9,15 @@
 #endif
 
 #include "sogs.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/error_reporter.hpp"
 #include "core/file_extensions.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
-#include "core/sh_value_quant_kernels.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
-#include "cuda/emeans.hpp"
 #include "cuda/morton_encoding.hpp"
 #include "formats/archive_member_names.hpp"
 #include "io/atomic_output.hpp"
@@ -1716,46 +1713,19 @@ namespace geosun::splat::io {
             constexpr double COMPRESSION_RATIO = 0.4;
             constexpr size_t OVERHEAD = 4096;
             const int sh_degree = splat_data.get_max_sh_degree();
-            if (sh_degree < 0 || sh_degree > 3) {
+            if (sh_degree != 0) {
                 return make_error(
                     ErrorCode::INVALID_DATASET,
-                    std::format("SOG export supports SH degree 0..3 (got {})", sh_degree),
+                    std::format("SOG export only supports SH0 (got SH degree {}); strip higher-order SH via prepare_splat_for_export first",
+                                sh_degree),
                     options.output_path);
             }
 
-            struct ShKmeansResult {
-                Tensor centroids;
-                Tensor labels;
-                double milliseconds = 0.0;
-                double done_ms = 0.0;
-            };
-            std::future<ShKmeansResult> sh_kmeans_future;
-            std::optional<ShKmeansResult> sh_kmeans_result;
-            int sh_coeffs = 0;
-            int sh_dims = 0;
-            int palette_size = 0;
-            Tensor shN_float_swizzled;
-            double t_kmeans_launch_ms = 0.0;
-            double t_kmeans_done_ms = 0.0;
-            double t_join_ms = 0.0;
-            double t_labels_encoded_ms = 0.0;
             double t_webp5_archived_ms = 0.0;
             double t_archive_done_ms = 0.0;
 
-            const auto join_sh_kmeans_if_started = [&]() {
-                // The e-means kernel has no cancellation token, so cancellation checkpoints must join it.
-                if (sh_kmeans_future.valid() && !sh_kmeans_result) {
-                    sh_kmeans_result.emplace(sh_kmeans_future.get());
-                }
-            };
-
             const size_t texture_size = static_cast<size_t>(width) * height * CHANNELS;
-
-            size_t estimated_size = texture_size * 5;
-            if (sh_degree > 0) {
-                estimated_size += texture_size * 2;
-            }
-            estimated_size = static_cast<size_t>(estimated_size * COMPRESSION_RATIO) + OVERHEAD;
+            const size_t estimated_size = static_cast<size_t>(texture_size * 5 * COMPRESSION_RATIO) + OVERHEAD;
 
             if (auto result = check_disk_space(options.output_path, estimated_size); !result) {
                 return std::unexpected(result.error());
@@ -1770,121 +1740,11 @@ namespace geosun::splat::io {
                                   "SOG export supports at most INT_MAX splats",
                                   options.output_path);
             }
-            const int num_rows_int = static_cast<int>(num_rows);
-
-            if (sh_degree > 0) {
-                static const int SH_COEFFS_TABLE[] = {0, 3, 8, 15};
-                sh_coeffs = SH_COEFFS_TABLE[sh_degree];
-                sh_dims = sh_coeffs * 3;
-
-                palette_size = std::min(
-                                   64, static_cast<int>(std::pow(2, std::floor(std::log2(num_rows / 1024.0))))) *
-                               1024;
-                palette_size = std::clamp(palette_size, 1, num_rows_int);
-
-                // e-means expects 1D float32 swizzled layout. Resident shN may be:
-                //  - Float32 swizzled (training default / legacy)
-                //  - Float16 pad-dropped q16 — must dequant+reswizzle first
-                //  - any other dtype/layout is rejected
-                const auto& shN_raw = splat_data.shN_raw();
-                if (!shN_raw.is_valid() || shN_raw.numel() == 0) {
-                    return make_error(ErrorCode::INVALID_DATASET,
-                                      "Invalid SH tensor for SOG export",
-                                      options.output_path);
-                }
-
-                if (shN_raw.ndim() == 1 && shN_raw.dtype() == geosun::splat::core::DataType::Float32) {
-                    shN_float_swizzled = shN_raw;
-                } else if (shN_raw.dtype() == geosun::splat::core::DataType::Float16 &&
-                           splat_data.shN_value_quantized() &&
-                           splat_data.shN_value_bounds().is_valid() &&
-                           splat_data.shN_value_bounds().numel() > 0) {
-                    const size_t n = static_cast<size_t>(num_rows);
-                    const uint32_t k = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
-                    const size_t float_count = geosun::splat::core::sh_swizzled_float_count(n, k);
-                    shN_float_swizzled = Tensor::empty(
-                        {float_count}, Device::CUDA, geosun::splat::core::DataType::Float32);
-
-                    const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-                    if (shN_float_swizzled.stream() != stream)
-                        shN_float_swizzled.set_stream(stream);
-                    const auto q16 = geosun::splat::core::resolve_q16_bind_ptrs(splat_data);
-                    if (q16.codes == nullptr || q16.bounds == nullptr) {
-                        return make_error(ErrorCode::INVALID_DATASET,
-                                          "Invalid q16 SH codes or bounds for SOG export",
-                                          options.output_path);
-                    }
-                    geosun::splat::core::sh_value_quant::decode_shN_u16_to_float4(
-                        reinterpret_cast<const std::uint16_t*>(q16.codes),
-                        q16.bounds,
-                        shN_float_swizzled.ptr<float>(),
-                        n,
-                        k,
-                        stream);
-                    const cudaError_t sync_status = cudaStreamSynchronize(stream);
-                    if (sync_status != cudaSuccess) {
-                        return make_error(
-                            ErrorCode::ENCODING_FAILED,
-                            std::format("Failed to decode quantized SH tensor for SOG export: {}",
-                                        cudaGetErrorString(sync_status)),
-                            options.output_path);
-                    }
-                } else {
-                    // Fallback for IEEE-f16 without q16 bounds and any other layout:
-                    // materialise canonical [N,K,3], then re-swizzle to float1D.
-                    Tensor shN_canon = splat_data.shN_canonical();
-                    if (!shN_canon.is_valid() || shN_canon.ndim() != 3 ||
-                        shN_canon.dtype() != geosun::splat::core::DataType::Float32) {
-                        return make_error(ErrorCode::INVALID_DATASET,
-                                          "Failed to materialise float SH for SOG export",
-                                          options.output_path);
-                    }
-                    if (shN_canon.device() != Device::CUDA) {
-                        shN_canon = shN_canon.cuda();
-                    }
-                    const size_t n = static_cast<size_t>(num_rows);
-                    const uint32_t k = static_cast<uint32_t>(shN_canon.size(1));
-                    const size_t float_count = geosun::splat::core::sh_swizzled_float_count(n, k);
-                    shN_float_swizzled = Tensor::zeros({float_count}, Device::CUDA, geosun::splat::core::DataType::Float32);
-                    // Written on its home stream, after its zero fill; the palette
-                    // search waits for that stream before reading it.
-                    const cudaStream_t stream =
-                        geosun::splat::core::prepare_inputs_for_stream({&shN_canon}, shN_float_swizzled.stream());
-                    geosun::splat::core::reorder_sh_to_swizzled(
-                        shN_canon.ptr<float>(),
-                        shN_float_swizzled.ptr<float>(),
-                        n, k, k, stream);
-                }
-
-                sh_kmeans_future = std::async(
-                    std::launch::async,
-                    [shN_float_swizzled, num_rows, sh_coeffs, palette_size,
-                     fast = options.fast_webp, export_started]() mutable {
-                        const auto started = std::chrono::steady_clock::now();
-                        auto [centroids, labels] = geosun::splat::io::emeans_sh_swizzled(
-                            shN_float_swizzled, static_cast<int>(num_rows), sh_coeffs,
-                            palette_size);
-                        if (fast) {
-                            // Deliver CPU inputs with the future so packing can
-                            // proceed without a later default-stream readback.
-                            centroids = centroids.to_pageable_host();
-                            labels = labels.to_pageable_host();
-                        }
-                        const auto finished = std::chrono::steady_clock::now();
-                        return ShKmeansResult{
-                            std::move(centroids),
-                            std::move(labels),
-                            std::chrono::duration<double, std::milli>(finished - started).count(),
-                            std::chrono::duration<double, std::milli>(finished - export_started).count()};
-                    });
-                t_kmeans_launch_ms = milliseconds(export_started, std::chrono::steady_clock::now());
-            }
 
             const auto morton_started = std::chrono::steady_clock::now();
             auto means_cuda = as_cuda_contiguous(splat_data.means_raw());
             auto sort_indices_tensor = options.presorted ? Tensor{} : morton_sort_indices_for_positions(means_cuda);
             if (!options.presorted && !sort_indices_tensor.is_valid()) {
-                join_sh_kmeans_if_started();
                 return make_error(ErrorCode::ENCODING_FAILED,
                                   "Failed to compute Morton order for SOG export",
                                   options.output_path);
@@ -1900,7 +1760,6 @@ namespace geosun::splat::io {
             };
 
             if (auto result = archive.open(); !result) {
-                join_sh_kmeans_if_started();
                 return result;
             }
 
@@ -1923,9 +1782,9 @@ namespace geosun::splat::io {
                 double milliseconds = 0.0;
             };
             std::vector<WebpTiming> webp_timings;
-            webp_timings.reserve(sh_degree > 0 ? 7 : 5);
+            webp_timings.reserve(5);
             std::vector<std::future<Result<EncodedWebpResult>>> webp_futures;
-            webp_futures.reserve(sh_degree > 0 ? 7 : 5);
+            webp_futures.reserve(5);
             auto webp_started = std::chrono::steady_clock::time_point::max();
 
             const auto encode_webp = [&options, milliseconds, export_started](PendingWebp image) -> Result<EncodedWebpResult> {
@@ -1990,7 +1849,7 @@ namespace geosun::splat::io {
                 return encoded;
             };
             std::vector<PendingWebp> pending_webps;
-            pending_webps.reserve(sh_degree > 0 ? 7 : 5);
+            pending_webps.reserve(5);
             const auto queue_webp = [&](const char* filename, const std::vector<uint8_t>& data,
                                         const int image_width, const int image_height,
                                         const int method, const float quality) {
@@ -2023,28 +1882,9 @@ namespace geosun::splat::io {
             const auto* opacity_ptr = opacity.ptr<float>();
 
             if (!report_progress(0.10f, "Positions")) {
-                join_sh_kmeans_if_started();
                 wait_for_webp_encodes();
                 return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
             }
-
-            const auto join_sh_kmeans = [&]() -> ShKmeansResult& {
-                if (!sh_kmeans_result) {
-                    sh_kmeans_result.emplace(sh_kmeans_future.get());
-                }
-                return *sh_kmeans_result;
-            };
-            const auto join_sh_kmeans_and_wait_for_webp_encodes = [&]() {
-                if (sh_degree > 0) {
-                    try {
-                        (void)join_sh_kmeans();
-                    } catch (...) {
-                        wait_for_webp_encodes();
-                        throw;
-                    }
-                }
-                wait_for_webp_encodes();
-            };
 
             constexpr size_t OVERLAPPED_WEBP_COUNT = 5;
             size_t archived_webps = 0;
@@ -2059,24 +1899,21 @@ namespace geosun::splat::io {
                     try {
                         encoded = future.get();
                     } catch (...) {
-                        join_sh_kmeans_and_wait_for_webp_encodes();
+                        wait_for_webp_encodes();
                         throw;
                     }
                     if (!encoded) {
-                        join_sh_kmeans_and_wait_for_webp_encodes();
+                        wait_for_webp_encodes();
                         return std::unexpected(encoded.error());
                     }
                     if (debug_logging_enabled) {
                         webp_timings.push_back({pending_webps[archived_webps].filename, encoded->milliseconds});
                     }
-                    if (pending_webps[archived_webps].filename == "shN_labels.webp") {
-                        t_labels_encoded_ms = encoded->finished_ms;
-                    }
                     auto result = archive.add_file(
                         pending_webps[archived_webps].filename,
                         encoded->bytes.data(), encoded->bytes.size());
                     if (!result) {
-                        join_sh_kmeans_and_wait_for_webp_encodes();
+                        wait_for_webp_encodes();
                         return std::unexpected(result.error());
                     }
                     ++archived_webps;
@@ -2090,8 +1927,6 @@ namespace geosun::splat::io {
             double pack_ms = 0.0;
             double cluster_scales_ms = 0.0;
             double cluster_sh0_ms = 0.0;
-            double kmeans_sh_ms = 0.0;
-            double kmeans_sh_wait_ms = 0.0;
 
             std::array<std::array<double, 2>, 3> means_min_max = {{{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()},
                                                                    {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()},
@@ -2169,10 +2004,6 @@ namespace geosun::splat::io {
             constexpr float SCALES_WEBP_QUALITY = 75.0f;
             constexpr int SH0_WEBP_METHOD = 4;
             constexpr float SH0_WEBP_QUALITY = 0.0f;
-            constexpr int CRITICAL_CENTROIDS_WEBP_METHOD = 4;
-            constexpr float CRITICAL_CENTROIDS_WEBP_QUALITY = 50.0f;
-            constexpr int CRITICAL_LABELS_WEBP_METHOD = 1;
-            constexpr float CRITICAL_LABELS_WEBP_QUALITY = 0.0f;
 
             queue_webp("means_l.webp", means_l, width, height,
                        MEANS_L_WEBP_METHOD, MEANS_L_WEBP_QUALITY);
@@ -2180,7 +2011,7 @@ namespace geosun::splat::io {
                        MEANS_U_WEBP_METHOD, MEANS_U_WEBP_QUALITY);
 
             if (!report_progress(0.20f, "Rotations")) {
-                join_sh_kmeans_and_wait_for_webp_encodes();
+                wait_for_webp_encodes();
                 return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
             }
 
@@ -2227,7 +2058,7 @@ namespace geosun::splat::io {
                        QUATS_WEBP_METHOD, QUATS_WEBP_QUALITY);
 
             if (!report_progress(0.30f, "Scales k-means")) {
-                join_sh_kmeans_and_wait_for_webp_encodes();
+                wait_for_webp_encodes();
                 return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
             }
 
@@ -2253,7 +2084,7 @@ namespace geosun::splat::io {
                        SCALES_WEBP_METHOD, SCALES_WEBP_QUALITY);
 
             if (!report_progress(0.45f, "Colors k-means")) {
-                join_sh_kmeans_and_wait_for_webp_encodes();
+                wait_for_webp_encodes();
                 return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
             }
 
@@ -2284,113 +2115,7 @@ namespace geosun::splat::io {
                 return std::unexpected(result.error());
             }
 
-            nlohmann::json sh_n_meta;
-            std::vector<uint8_t> sh_centroids_buf;
-            std::vector<uint8_t> sh_labels_buf;
-
-            if (sh_degree > 0) {
-                if (!report_progress(0.60f, "SH e-means")) {
-                    join_sh_kmeans_and_wait_for_webp_encodes();
-                    return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
-                }
-
-                const auto kmeans_sh_join_started = std::chrono::steady_clock::now();
-                while (sh_kmeans_future.wait_for(std::chrono::milliseconds(5)) !=
-                       std::future_status::ready) {
-                    if (auto result = archive_ready_webps(); !result) {
-                        return std::unexpected(result.error());
-                    }
-                }
-                if (auto result = archive_ready_webps(); !result) {
-                    return std::unexpected(result.error());
-                }
-                auto& sh_kmeans_data = join_sh_kmeans();
-                kmeans_sh_wait_ms = milliseconds(
-                    kmeans_sh_join_started, std::chrono::steady_clock::now());
-                t_join_ms = milliseconds(export_started, std::chrono::steady_clock::now());
-                t_kmeans_done_ms = sh_kmeans_data.done_ms;
-                auto sh_centroids = std::move(sh_kmeans_data.centroids);
-                auto sh_labels = std::move(sh_kmeans_data.labels);
-                if (!sh_centroids.is_valid() || !sh_labels.is_valid()) {
-                    wait_for_webp_encodes();
-                    return make_error(ErrorCode::ENCODING_FAILED,
-                                      "Failed to cluster swizzled SH tensor for SOG export",
-                                      options.output_path);
-                }
-
-                auto sh_centroids_cpu = sh_centroids.to_pageable_host();
-                const auto* sh_centroids_ptr = static_cast<const float*>(sh_centroids_cpu.data_ptr());
-                const int actual_palette_size = static_cast<int>(sh_centroids.size(0));
-
-                // Keep the full SH tensor in source layout for e-means, then regroup only
-                // the much smaller centroid table into the SOG texture/codebook layout.
-                std::vector<float> sh_centroids_grouped(actual_palette_size * sh_dims);
-                for (int i = 0; i < actual_palette_size; ++i) {
-                    for (int c = 0; c < 3; ++c) {
-                        for (int j = 0; j < sh_coeffs; ++j) {
-                            sh_centroids_grouped[i * sh_dims + c * sh_coeffs + j] =
-                                sh_centroids_ptr[i * sh_dims + j * 3 + c];
-                        }
-                    }
-                }
-
-                const auto codebook_started = std::chrono::steady_clock::now();
-                auto codebook_result = cluster1d(sh_centroids_grouped.data(), actual_palette_size, sh_dims, options.kmeans_iterations, options.fast_webp);
-                kmeans_sh_ms = sh_kmeans_data.milliseconds +
-                               milliseconds(codebook_started, std::chrono::steady_clock::now());
-
-                const int centroids_width = 64 * sh_coeffs;
-                const int centroids_height = (actual_palette_size + 63) / 64;
-
-                sh_centroids_buf.assign(centroids_width * centroids_height * CHANNELS, 0);
-
-                for (int i = 0; i < actual_palette_size; ++i) {
-                    for (int j = 0; j < sh_coeffs; ++j) {
-                        const int pixel_idx = i * sh_coeffs + j;
-                        for (int c = 0; c < 3; ++c) {
-                            const int col_idx = sh_coeffs * c + j;
-                            const int label_idx = col_idx * actual_palette_size + i;
-                            sh_centroids_buf[pixel_idx * 4 + c] = codebook_result.labels[label_idx];
-                        }
-                        sh_centroids_buf[pixel_idx * 4 + 3] = 0xff;
-                    }
-                }
-
-                queue_webp("shN_centroids.webp", sh_centroids_buf, centroids_width, centroids_height,
-                           CRITICAL_CENTROIDS_WEBP_METHOD, CRITICAL_CENTROIDS_WEBP_QUALITY);
-
-                auto sh_labels_cpu = sh_labels.to_pageable_host();
-                const auto* sh_labels_ptr = static_cast<const int32_t*>(sh_labels_cpu.data_ptr());
-
-                sh_labels_buf.assign(width * height * CHANNELS, 0);
-                const auto sh_labels_pack_started = std::chrono::steady_clock::now();
-                tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
-                    const size_t begin = chunk * PACK_CHUNK_SIZE;
-                    const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
-                    for (size_t i = begin; i < end; ++i) {
-                        const int64_t idx = source_index(static_cast<int64_t>(i));
-                        const int32_t label = sh_labels_ptr[idx];
-
-                        sh_labels_buf[i * 4 + 0] = label & 0xff;
-                        sh_labels_buf[i * 4 + 1] = (label >> 8) & 0xff;
-                        sh_labels_buf[i * 4 + 2] = 0;
-                        sh_labels_buf[i * 4 + 3] = 0xff;
-                    }
-                });
-                pack_ms += milliseconds(sh_labels_pack_started, std::chrono::steady_clock::now());
-
-                queue_webp("shN_labels.webp", sh_labels_buf, width, height,
-                           CRITICAL_LABELS_WEBP_METHOD, CRITICAL_LABELS_WEBP_QUALITY);
-
-                sh_n_meta["count"] = actual_palette_size;
-                sh_n_meta["bands"] = sh_degree;
-                sh_n_meta["codebook"] = codebook_result.centroids;
-                sh_n_meta["files"] = {"shN_centroids.webp", "shN_labels.webp"};
-            }
-
-            // The non-SH encodes started as their buffers were queued above, and the SH
-            // encodes started after their buffers were completed. Consume and archive all
-            // remaining results in archive order below, releasing each encoded buffer immediately.
+            // Consume and archive all queued WebP results in archive order, releasing each buffer immediately.
             const auto archive_started = std::chrono::steady_clock::now();
             for (size_t i = archived_webps; i < webp_futures.size(); ++i) {
                 auto encoded = [&]() -> Result<EncodedWebpResult> {
@@ -2407,9 +2132,6 @@ namespace geosun::splat::io {
                 }
                 if (debug_logging_enabled) {
                     webp_timings.push_back({pending_webps[i].filename, encoded->milliseconds});
-                }
-                if (pending_webps[i].filename == "shN_labels.webp") {
-                    t_labels_encoded_ms = encoded->finished_ms;
                 }
                 auto result = archive.add_file(
                     pending_webps[i].filename, encoded->bytes.data(), encoded->bytes.size());
@@ -2452,10 +2174,6 @@ namespace geosun::splat::io {
             meta["sh0"]["codebook"] = color_result.centroids;
             meta["sh0"]["files"] = {"sh0.webp"};
 
-            if (sh_degree > 0) {
-                meta["shN"] = sh_n_meta;
-            }
-
             std::string meta_json = meta.dump();
             if (auto result = archive.add_file("meta.json", meta_json.c_str(), meta_json.size()); !result) {
                 return std::unexpected(result.error());
@@ -2482,9 +2200,7 @@ namespace geosun::splat::io {
                 }
                 LOG_DEBUG(
                     "SOG export stages: path={} rows={} presorted={} fast_webp={} webp_threads=1 prepare_ms={:.3f} morton_ms={:.3f} pack_ms={:.3f} cluster_scales_ms={:.3f} "
-                    "cluster_sh0_ms={:.3f} kmeans_sh_ms={:.3f} kmeans_sh_wait_ms={:.3f} "
-                    "t_kmeans_launch_ms={:.3f} t_join_ms={:.3f} t_kmeans_done_ms={:.3f} "
-                    "t_labels_encoded_ms={:.3f} t_webp5_archived_ms={:.3f} "
+                    "cluster_sh0_ms={:.3f} t_webp5_archived_ms={:.3f} "
                     "t_archive_done_ms={:.3f} webp_total_ms={:.3f} "
                     "{} archive_ms={:.3f} total_ms={:.3f}",
                     core::path_to_utf8(options.output_path), num_rows, options.presorted, options.fast_webp,
@@ -2493,12 +2209,6 @@ namespace geosun::splat::io {
                     pack_ms,
                     cluster_scales_ms,
                     cluster_sh0_ms,
-                    kmeans_sh_ms,
-                    kmeans_sh_wait_ms,
-                    t_kmeans_launch_ms,
-                    t_join_ms,
-                    t_kmeans_done_ms,
-                    t_labels_encoded_ms,
                     t_webp5_archived_ms,
                     t_archive_done_ms,
                     milliseconds(webp_started, webp_finished),

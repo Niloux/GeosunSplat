@@ -18,58 +18,15 @@ namespace gsplat_lfs {
     // Spherical Harmonics
     //=========================================================================
 
-    void spherical_harmonics_swizzled_fwd(
-        uint32_t degrees_to_use,
-        uint32_t layout_degree,
-        const float* dirs,             // [..., 3] flattened
-        const float* sh0,              // [N, 1, 3] / [N, 3]
-        const float* sh_rest_swizzled, // FP32 swizzle, or q16 codes when bounds are supplied
-        const bool* masks,             // [...] optional (can be nullptr)
-        int64_t total_elements,        // total batch size
-        float* colors,                 // [..., 3] output (pre-allocated)
-        uint32_t color_stride = 3,
-        cudaStream_t stream = nullptr,
-        const float* sh_value_bounds = nullptr);
-
-    // Optimizer gradients the SH backward adds into, instead of writing a
-    // canonical [N, K, 3] buffer for a separate accumulate pass.
-    struct ShGradientTarget {
-        float* sh0 = nullptr;   // [N, 1, 3]
-        float* shN = nullptr;   // swizzled FP32 shN gradient, optional
-        uint32_t shN_slots = 0; // float4 slots per primitive of shN
-    };
-
-    void spherical_harmonics_swizzled_bwd(
-        uint32_t K,
-        uint32_t degrees_to_use,
-        uint32_t layout_degree,
-        const float* dirs,             // [..., 3]
-        const float* sh0,              // [N, 1, 3] / [N, 3]
-        const float* sh_rest_swizzled, // FP32 swizzle, or q16 codes when bounds are supplied
-        const bool* masks,             // [...] optional
-        const float* v_colors,         // [..., 3] gradient
-        int64_t total_elements,
-        bool compute_v_dirs,
-        float* v_coeffs, // [..., K, 3] canonical output; unused with sh_grads
-        float* v_dirs,   // [..., 3] optional output
-        uint32_t color_stride = 3,
-        cudaStream_t stream = nullptr,
-        const float* sh_value_bounds = nullptr,
-        const ShGradientTarget& sh_grads = {});
-
-    // SH-rest storage as the model keeps it: q16 cells with one (min, max) bound per
-    // 256 splats, or fp32 in the float4-swizzled layout. Set exactly one of them.
+    // Canonical dense Float32 SH-rest storage: [N, layout_rest, 3] row-major.
     struct ShRestSource {
-        const float* f32_swizzled = nullptr;
-        const uint16_t* q16_codes = nullptr;
-        const float* q16_bounds = nullptr; // float2 per 256 splats
-        uint32_t q16_cells = 0;            // cells per splat
+        const float* f32_canonical = nullptr;
+        uint32_t layout_rest = 0; // K_rest coefficients per primitive (3, 8, or 15)
     };
 
-    // One thread per splat; reads the rest coefficients straight from their storage.
+    // One thread per splat; reads canonical Float32 rest coefficients directly (SH0-3 forward viewing/eval).
     void spherical_harmonics_streamed_fwd(
         uint32_t degrees_to_use,
-        uint32_t layout_degree,
         const float* dirs, // [C, N, 3]
         const float* sh0,  // [N, 3]
         const ShRestSource& sh_rest,
@@ -81,18 +38,17 @@ namespace gsplat_lfs {
         const int32_t* radii = nullptr, // [C, N, 2] optional: skip invisible elements
         const int32_t* vis_gids = nullptr);
 
-    // Adds dL/d(sh0) and the swizzled dL/d(shN) straight into the optimizer's gradient
-    // buffers, summing the C cameras. One thread per splat; v_shN may be null.
+    // SH0-only backward: adds dL/d(sh0) straight into v_sh0, summing C cameras.
+    // Throws std::invalid_argument if degrees_to_use > 0 and v_shN != nullptr.
     void spherical_harmonics_streamed_bwd(
         uint32_t degrees_to_use,
-        uint32_t layout_degree,
         const float* dirs,     // [C, N, 3] or [nnz, 3]
         const float* v_colors, // [C, N, color_stride] or [nnz, color_stride]
         uint32_t C,
         uint32_t N,
         uint32_t color_stride,
         float* v_sh0, // [global_N, 3], accumulated
-        float* v_shN, // swizzled at layout_degree, accumulated
+        float* v_shN, // must be null (SH1-3 backward removed)
         cudaStream_t stream,
         const int32_t* vis_gids = nullptr,
         const float* sh0_clamp_ref = nullptr);
@@ -594,7 +550,6 @@ namespace gsplat_lfs {
         const float* sh0,       // [N, 1, 3]
         const ShRestSource& shN,
         uint32_t sh_degree,
-        uint32_t sh_layout_degree,
         const float* backgrounds, // [C, channels] optional - solid color
         const float* bg_images,   // [C, channels, H, W] optional - per-pixel background
         const bool* masks,        // optional
@@ -649,7 +604,6 @@ namespace gsplat_lfs {
         const float* scales,    // [N, 3]
         const float* opacities, // [N]
         uint32_t sh_degree,
-        uint32_t sh_layout_degree,
         const float* backgrounds, // [C, channels] optional - solid color
         const float* bg_images,   // [C, channels, H, W] optional - per-pixel background
         const bool* masks,        // optional

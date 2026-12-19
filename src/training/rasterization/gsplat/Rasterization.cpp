@@ -261,7 +261,6 @@ namespace gsplat_lfs {
         const float* sh0,
         const ShRestSource& shN,
         uint32_t sh_degree,
-        uint32_t sh_layout_degree,
         const float* backgrounds,
         const float* bg_images,
         const bool* masks,
@@ -390,7 +389,7 @@ namespace gsplat_lfs {
                     compute_view_dirs(means, reference, C, active_n, result.dirs, stream, active_vis_gids);
                 }
                 spherical_harmonics_streamed_fwd(
-                    sh_degree, sh_layout_degree, (sh_degree > 0) ? result.dirs : nullptr,
+                    sh_degree, (sh_degree > 0) ? result.dirs : nullptr,
                     sh0, shN, C, active_n, result.colors, channels, stream, result.radii, active_vis_gids);
                 if (use_sb) {
                     launch_spherical_beta_add_fwd_kernel(
@@ -547,7 +546,6 @@ namespace gsplat_lfs {
         const float* scales,
         const float* opacities,
         uint32_t sh_degree,
-        uint32_t sh_layout_degree,
         const float* backgrounds,
         const float* bg_images,
         const bool* masks,
@@ -719,7 +717,7 @@ namespace gsplat_lfs {
             if (render_mode == 0 || render_mode >= 3) {
                 if (active_n > 0) {
                     spherical_harmonics_streamed_bwd(
-                        sh_degree, sh_layout_degree, dirs, v_colors, C, active_n, channels,
+                        sh_degree, dirs, v_colors, C, active_n, channels,
                         v_sh0, v_shN, stream, active_vis_gids,
                         (sh_degree == 0u && sb_lobes > 0u) ? sh0_clamp_ref : nullptr);
                     if (sb_lobes > 0 && sb_params != nullptr && v_sb_params != nullptr && dirs != nullptr) {

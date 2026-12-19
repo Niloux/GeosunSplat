@@ -83,8 +83,6 @@ add_subdirectory(depth_anchor)
 # Optimizer sources
 set(TRAINING_NEW_SOURCES
     optimizer/adam_optimizer.cpp
-    sh_value_codec.cpp
-    sh_value_storage.cpp
     morton_reorder.cpp
     live_model_mutation_guard.cpp
     optimizer/scheduler.cpp

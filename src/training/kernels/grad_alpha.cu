@@ -1,7 +1,6 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "grad_alpha.hpp"
 #include <cstdint>

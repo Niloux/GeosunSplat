@@ -4,15 +4,11 @@
 
 #include "core/splat_data.hpp"
 #include "core/cuda/initial_scales.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "core/point_cloud.hpp"
-#include "core/sh_value_codec.cuh"
-#include "core/sh_value_quant.hpp"
-#include "core/sh_value_quant_kernels.hpp"
 #include "core/shareable_allocation_limit.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
@@ -187,15 +183,6 @@ namespace {
         return result.to(points.device());
     }
 
-    // Allocate a 1D swizzled-layout shN tensor sized for `n` primitives with `capacity`
-    // primitive-row slots reserved. Zero-initialised so dead lanes & inactive coefficient
-    // slots contribute nothing in Adam updates.
-    //
-    // The swizzled layout is intrinsically CUDA-only: every reader / writer
-    // (reorder_sh_to_swizzled, undo_reorder_sh_from_swizzled, shN_swizzled_gather_self,
-    // the rasterizer's load_shN_coeffs, the fused Adam path) is a CUDA kernel. There is no
-    // CPU swizzle path, so this buffer always lives on Device::CUDA regardless of where
-    // the other SplatData tensors live.
     geosun::splat::core::Tensor allocate_param_tensor(const geosun::splat::core::TensorShape& shape,
                                             size_t capacity,
                                             const geosun::splat::core::SplatTensorAllocator& allocator,
@@ -234,576 +221,59 @@ namespace {
         return dest;
     }
 
-    [[nodiscard]] uint32_t infer_swizzled_rest_coefficients(size_t n, size_t numel) {
+    [[nodiscard]] geosun::splat::core::Tensor normalize_canonical_shN(
+        geosun::splat::core::Tensor src,
+        const size_t n,
+        const uint32_t layout_coeffs_rest,
+        const geosun::splat::core::Device device,
+        const size_t capacity = 0) {
         using namespace geosun::splat::core;
-        const size_t blocks = sh_swizzled_block_count(n);
-        if (blocks == 0 || numel == 0) {
-            return 0;
+        if (layout_coeffs_rest == 0u) {
+            return Tensor{};
         }
-        const size_t denom = blocks * kShReorderSize * 4u;
-        const size_t slots = denom > 0 ? numel / denom : 0;
-        if (slots == 0) {
-            return 0;
-        }
-        if (slots <= 3) {
-            return sh_rest_coefficients_for_degree(1);
-        }
-        if (slots <= 6) {
-            return sh_rest_coefficients_for_degree(2);
-        }
-        return sh_rest_coefficients_for_degree(3);
-    }
-
-    geosun::splat::core::Tensor allocate_swizzled_shN(size_t n, size_t capacity, uint32_t layout_coeffs_rest) {
-        using namespace geosun::splat::core;
         const size_t cap = std::max(capacity, n);
-        // Always allocate float4-swizzled fp32 here. Training may convert in-place to
-        // pad-dropped Float16 u16 codes via apply_shN_value_quant
-        // so densify/export keep a float-native constructor path.
-        const size_t logical_floats = sh_swizzled_float_count(n, layout_coeffs_rest);
-        const size_t capacity_floats = sh_swizzled_float_count(cap, layout_coeffs_rest);
-        if (capacity_floats == 0) {
-            return Tensor::zeros({0}, Device::CUDA);
-        }
-        return Tensor::zeros_direct(TensorShape({logical_floats}), capacity_floats, Device::CUDA);
-    }
-
-    geosun::splat::core::Tensor allocate_swizzled_shN(size_t n,
-                                            size_t capacity,
-                                            uint32_t layout_coeffs_rest,
-                                            const geosun::splat::core::SplatTensorAllocator& allocator,
-                                            std::string_view name) {
-        using namespace geosun::splat::core;
-        const size_t cap = std::max(capacity, n);
-        const size_t logical_floats = sh_swizzled_float_count(n, layout_coeffs_rest);
-        const size_t capacity_floats = sh_swizzled_float_count(cap, layout_coeffs_rest);
-        if (capacity_floats == 0) {
-            Tensor tensor = Tensor::zeros({0}, Device::CUDA);
-            tensor.set_name(std::string{name});
-            return tensor;
-        }
-        if (allocator) {
-            // Real SplatExportableStorage forces Float16 and clamps to pad-dropped
-            // q16 cells — too small / wrong dtype for float construction — and
-            // rejects the swizzled float shape outright once live-N swizzled cells
-            // exceed the q16 region (SH1: 12 vs 9, SH3: 48 vs 45 cells/prim near
-            // max-cap). Either way fall through to a float zeros_direct workspace;
-            // apply_shN_value_quant later encodes into the exportable q16 region
-            // via the same allocator.
-            Tensor t;
-            try {
-                t = allocate_param_tensor(TensorShape({logical_floats}),
-                                          capacity_floats,
-                                          allocator,
-                                          name,
-                                          DataType::Float32);
-            } catch (const ShareableAllocationLimitError& error) {
-                LOG_INFO("allocate_swizzled_shN: allocator rejected float topology "
-                         "for '{}' ({}); using zeros_direct workspace",
-                         name,
-                         error.what());
-            } catch (const std::exception& error) {
-                LOG_DEBUG("allocate_swizzled_shN: allocator rejected float topology "
-                          "for '{}' ({}); using zeros_direct workspace",
-                          name,
-                          error.what());
-            }
-            if (t.is_valid() && t.dtype() == DataType::Float32 &&
-                t.capacity() >= logical_floats) {
-                return t;
-            }
-        }
-        Tensor tensor = Tensor::zeros_direct(TensorShape({logical_floats}),
-                                             capacity_floats,
-                                             Device::CUDA);
-        tensor.set_name(std::string{name});
-        return tensor;
-    }
-
-    geosun::splat::core::Tensor home_swizzled_shN(const geosun::splat::core::Tensor& gathered,
-                                        size_t n,
-                                        size_t primitive_capacity,
-                                        uint32_t layout_rest,
-                                        const geosun::splat::core::SplatTensorAllocator& allocator,
-                                        std::string_view name) {
-        using namespace geosun::splat::core;
-        if (!gathered.is_valid()) {
-            return {};
-        }
-        if (!allocator) {
-            Tensor out = gathered;
-            out.set_name(std::string{name});
+        if (!src.is_valid() || src.numel() == 0) {
+            Tensor out = Tensor::zeros_direct(
+                TensorShape({n, static_cast<size_t>(layout_coeffs_rest), SH_CHANNELS}),
+                cap, device, DataType::Float32);
+            out.set_name("splat.shN");
             return out;
         }
-        const size_t cap = std::max(n, primitive_capacity);
-        Tensor dest = allocate_swizzled_shN(n, cap, layout_rest, allocator, name);
-        dest.copy_from(gathered);
-        return dest;
-    }
-
-    [[nodiscard]] uint32_t canonical_rest_coefficients(const geosun::splat::core::Tensor& canonical) {
-        if (!canonical.is_valid() || canonical.numel() == 0) {
-            return 0;
+        if (src.dtype() != DataType::Float32) {
+            throw std::invalid_argument(std::format(
+                "SplatData shN must be Float32 canonical [N, K_rest, 3], got dtype {}",
+                dtype_name(src.dtype())));
         }
-        if (canonical.ndim() == 3) {
-            return static_cast<uint32_t>(std::min<size_t>(
-                canonical.size(1), geosun::splat::core::kShMaxCoeffsRest));
+        if (src.device() != device) {
+            src = src.to(device);
         }
-        if (canonical.ndim() == 2) {
-            return static_cast<uint32_t>(std::min<size_t>(
-                canonical.size(1) / SH_CHANNELS, geosun::splat::core::kShMaxCoeffsRest));
+        if (src.ndim() == 2 && src.size(0) == n && src.size(1) % SH_CHANNELS == 0) {
+            src = src.contiguous().reshape(
+                {static_cast<int>(n), static_cast<int>(src.size(1) / SH_CHANNELS), static_cast<int>(SH_CHANNELS)});
         }
-        return 0;
-    }
-
-    // Reorder a canonical-layout shN tensor into the swizzled `dst` buffer.
-    // canonical may be [N, K, 3] or [N, K*3]. K may be smaller than the resident
-    // layout; missing coefficients are zero-filled.
-    // When dst is IEEE f16 (exportable GUI), stages through a float buffer then
-    // converts element-wise so the CUDA reorder kernels stay float-native.
-    void reorder_canonical_into_swizzled(
-        const geosun::splat::core::Tensor& canonical,
-        geosun::splat::core::Tensor& dst_swizzled,
-        size_t n_primitives,
-        uint32_t src_coeffs_rest,
-        uint32_t layout_coeffs_rest) {
-        using namespace geosun::splat::core;
-        if (n_primitives == 0 || !dst_swizzled.is_valid()) {
-            return;
-        }
-        if (src_coeffs_rest == 0 || layout_coeffs_rest == 0) {
-            return;
-        }
-        Tensor src = canonical;
-        Tensor truncated;
-        if (canonical.ndim() == 3 &&
-            canonical.size(1) > src_coeffs_rest) {
-            truncated = canonical.slice(1, 0, static_cast<int>(src_coeffs_rest)).contiguous();
-            src = truncated;
-        } else if (canonical.ndim() == 2 &&
-                   canonical.size(1) > static_cast<size_t>(src_coeffs_rest) * SH_CHANNELS) {
-            truncated = canonical.slice(
-                                     1,
-                                     0,
-                                     static_cast<int>(src_coeffs_rest * SH_CHANNELS))
-                            .contiguous();
-            src = truncated;
-        }
-        Tensor src_cuda = src.device() == Device::CUDA ? src : src.cuda();
-        if (!src_cuda.is_contiguous()) {
-            src_cuda = src_cuda.contiguous();
-        }
-        // The reorder runs on the stream of the buffer it writes. The source may
-        // still be filling on its own home stream (uploads are asynchronous there),
-        // so that stream first waits for the source, which also keeps the source's
-        // storage from being reused before the kernel has read it.
-        const size_t n_floats = sh_swizzled_float_count(n_primitives, layout_coeffs_rest);
-        if (dst_swizzled.dtype() == DataType::Float32) {
-            const cudaStream_t stream = dst_swizzled.stream();
-            prepare_inputs_for_stream({&src_cuda}, stream);
-            reorder_sh_to_swizzled(src_cuda.ptr<float>(),
-                                   dst_swizzled.ptr<float>(),
-                                   n_primitives,
-                                   src_coeffs_rest,
-                                   layout_coeffs_rest,
-                                   stream);
-            return;
-        }
-        // IEEE f16 float4-swizzle destination.
-        Tensor staging = Tensor::zeros({n_floats}, Device::CUDA, DataType::Float32);
-        prepare_inputs_for_stream({&src_cuda}, staging.stream());
-        reorder_sh_to_swizzled(src_cuda.ptr<float>(),
-                               staging.ptr<float>(),
-                               n_primitives,
-                               src_coeffs_rest,
-                               layout_coeffs_rest,
-                               staging.stream());
-        Tensor half = staging.to(DataType::Float16);
-        half.sync_to_stream(dst_swizzled.stream());
-        const size_t nbytes = std::min(static_cast<size_t>(dst_swizzled.numel()), n_floats) *
-                              sizeof(std::uint16_t);
-        cudaMemcpyAsync(dst_swizzled.data_ptr(), half.data_ptr(), nbytes,
-                        cudaMemcpyDeviceToDevice, dst_swizzled.stream());
-    }
-
-    // The shN representation is DECLARED by SplatData state (dtype + bounds validity),
-    // never inferred from element counts, because degree growth can coincide
-    // with densification.
-    enum class ShNRepr {
-        F32Swizzle,    // fp32 float4-swizzle (pre-quant models, mutation workspaces)
-        IeeeF16,       // IEEE half, fp32 topology (standalone viewer path, no bounds)
-        Q16PadDropped, // pad-dropped q16 codes + per-block bounds (training resident)
-    };
-
-    [[nodiscard]] bool swizzled_storage_matches(const geosun::splat::core::Tensor& shN,
-                                                ShNRepr repr,
-                                                const geosun::splat::core::Tensor& bounds,
-                                                size_t n,
-                                                size_t capacity,
-                                                uint32_t layout_coeffs_rest) {
-        using namespace geosun::splat::core;
-        const size_t cap = std::max(capacity, n);
-        if (!shN.is_valid() || shN.ndim() != 1)
-            return false;
-        switch (repr) {
-        case ShNRepr::Q16PadDropped: {
-            const size_t q16_need = sh_value_quant::sh_value_u16_count(n, layout_coeffs_rest);
-            const size_t q16_cap = sh_value_quant::sh_value_u16_count(cap, layout_coeffs_rest);
-            const size_t bounds_need = sh_value_quant::n_bounds_for_prims(n) * 2;
-            return static_cast<size_t>(shN.shape()[0]) == q16_need &&
-                   shN.capacity() >= q16_cap &&
-                   bounds.is_valid() &&
-                   static_cast<size_t>(bounds.numel()) >= bounds_need;
-        }
-        case ShNRepr::IeeeF16: {
-            const size_t f16_need = sh_swizzled_float_count(n, layout_coeffs_rest);
-            const size_t f16_cap = sh_swizzled_float_count(cap, layout_coeffs_rest);
-            return static_cast<size_t>(shN.shape()[0]) == f16_need && shN.capacity() >= f16_cap;
-        }
-        case ShNRepr::F32Swizzle:
-            break;
-        }
-        return static_cast<size_t>(shN.shape()[0]) == sh_swizzled_float_count(n, layout_coeffs_rest) &&
-               shN.capacity() >= sh_swizzled_float_count(cap, layout_coeffs_rest);
-    }
-
-    // Deswizzles the first n rows of an fp32 swizzled buffer into a new canonical
-    // [n, rest, 3] tensor. The kernel runs on the legacy stream, where callers that
-    // read the result through its raw pointer expect it, once that stream has waited
-    // for the buffer's home stream. The result is homed on the legacy stream too, so
-    // tensor readers on other streams wait for the kernel.
-    [[nodiscard]] geosun::splat::core::Tensor canonical_from_swizzled(const geosun::splat::core::Tensor& swizzled,
-                                                            const size_t n,
-                                                            const uint32_t rest) {
-        using namespace geosun::splat::core;
-        constexpr cudaStream_t legacy_stream = nullptr;
-        Tensor canonical;
-        {
-            const CUDAStreamGuard guard(legacy_stream);
-            canonical = Tensor::empty({n, static_cast<size_t>(rest), SH_CHANNELS}, swizzled.device());
-        }
-        prepare_inputs_for_stream({&swizzled}, legacy_stream);
-        undo_reorder_sh_from_swizzled(swizzled.ptr<float>(), canonical.ptr<float>(), n, rest, rest,
-                                      legacy_stream);
-        return canonical;
-    }
-
-    // src_rest_hint == 0: same-layout grow/verify (capacity-padded buffers are
-    // already complete — no-op). src_rest_hint > 0: forced relayout from the
-    // caller-KNOWN old topology; element-count inference is never used to pick
-    // a layout whose representation and topology are declared.
-    void resize_swizzled_storage_preserving(geosun::splat::core::Tensor& shN,
-                                            ShNRepr repr,
-                                            size_t n,
-                                            size_t capacity,
-                                            uint32_t layout_coeffs_rest,
-                                            uint32_t src_rest_hint = 0) {
-        using namespace geosun::splat::core;
-        const size_t cap = std::max(capacity, n);
-
-        // Q16 has exactly ONE writer: the sh_value codec commit under the trainer's
-        // exclusion barrier (codes and bounds are rebuilt together, atomically).
-        // A byte-level "preserving" resize here would extend codes without extending
-        // bounds — silent corruption. Fail loudly instead.
-        if (repr == ShNRepr::Q16PadDropped) {
-            LOG_ERROR("resize_swizzled_storage_preserving called on q16 shN "
-                      "(n={} cap={} rest={}): q16 storage is codec-owned; "
-                      "callers must go through the sh_value mutation path",
-                      n, cap, layout_coeffs_rest);
-            throw std::runtime_error(
-                "resize_swizzled_storage_preserving: q16 shN is codec-owned");
-        }
-
-        if (repr == ShNRepr::IeeeF16) {
-            const size_t need = sh_swizzled_float_count(n, layout_coeffs_rest);
-            const size_t need_cap = sh_swizzled_float_count(cap, layout_coeffs_rest);
-            if (shN.capacity() >= need_cap) {
-                if (static_cast<size_t>(shN.numel()) < need) {
-                    shN.append_zeros(need - static_cast<size_t>(shN.numel()));
+        if (src.ndim() == 3 && src.size(0) == n && src.size(2) == SH_CHANNELS) {
+            const size_t src_k = src.size(1);
+            if (src_k == static_cast<size_t>(layout_coeffs_rest)) {
+                if (!src.is_contiguous()) {
+                    src = src.contiguous();
                 }
-                return;
+                src.set_name("splat.shN");
+                return src;
             }
-            Tensor grown = Tensor::zeros_direct(TensorShape({need}), need_cap, Device::CUDA,
-                                                DataType::Float16);
-            if (shN.numel() > 0) {
-                // The copy runs on the grown buffer's home stream, after its zero fill
-                // there, once that stream has waited for the old buffer's writers.
-                const size_t copy_n = std::min(static_cast<size_t>(shN.numel()), need);
-                const cudaStream_t stream = prepare_inputs_for_stream({&shN}, grown.stream());
-                cudaMemcpyAsync(grown.data_ptr(), shN.data_ptr(),
-                                copy_n * sizeof(std::uint16_t),
-                                cudaMemcpyDeviceToDevice, stream);
+            Tensor out = Tensor::zeros_direct(
+                TensorShape({n, static_cast<size_t>(layout_coeffs_rest), SH_CHANNELS}),
+                cap, device, DataType::Float32);
+            const size_t copy_k = std::min(src_k, static_cast<size_t>(layout_coeffs_rest));
+            if (n > 0 && copy_k > 0) {
+                out.slice(1, 0, static_cast<int>(copy_k))
+                    .copy_from(src.slice(1, 0, static_cast<int>(copy_k)).contiguous());
             }
-            grown.set_name(shN.name().empty() ? "splat.shN" : shN.name());
-            shN = std::move(grown);
-            return;
-        }
-
-        // F32Swizzle. Same-layout mode: a capacity-padded mutation workspace already
-        // carries the full layout for n — nothing to resize; numel-based inference
-        // would misread the padding. Relayout mode (src_rest_hint
-        // set) skips this and rebuilds from the declared old topology.
-        if (src_rest_hint == 0 && shN.is_valid() &&
-            static_cast<size_t>(shN.numel()) >= sh_swizzled_float_count(n, layout_coeffs_rest) &&
-            shN.capacity() >= sh_swizzled_float_count(cap, layout_coeffs_rest)) {
-            return;
-        }
-
-        const uint32_t old_layout_rest =
-            src_rest_hint != 0
-                ? src_rest_hint
-                : ((shN.is_valid() && shN.ndim() == 1 && n > 0)
-                       ? infer_swizzled_rest_coefficients(n, static_cast<size_t>(shN.numel()))
-                       : 0u);
-
-        Tensor old_canonical;
-        if (shN.is_valid() && shN.numel() > 0 && n > 0 && old_layout_rest > 0) {
-            old_canonical = canonical_from_swizzled(shN, n, old_layout_rest);
-        }
-
-        Tensor resized = allocate_swizzled_shN(n, cap, layout_coeffs_rest);
-        const auto copy_rest = std::min(old_layout_rest, layout_coeffs_rest);
-        if (copy_rest > 0 && old_canonical.is_valid() && old_canonical.numel() > 0) {
-            reorder_canonical_into_swizzled(old_canonical,
-                                            resized,
-                                            n,
-                                            copy_rest,
-                                            layout_coeffs_rest);
-        }
-        shN = std::move(resized);
-    }
-
-    // Host deswizzle of a 1D float4-packed buffer into canonical [N, K, 3].
-    // Shared by the fp32 shN_canonical_cpu path and IEEE-f16 host decode.
-    [[nodiscard]] geosun::splat::core::Tensor unpack_swizzled_floats_to_canonical_cpu(
-        const float* src,
-        const size_t src_floats,
-        const size_t n,
-        const size_t k) {
-        using namespace geosun::splat::core;
-        Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
-        auto* const dst = out.ptr<float>();
-        const size_t active_floats = k * SH_CHANNELS;
-        tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, n),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t p = range.begin(); p != range.end(); ++p) {
-                    float* const dst_row = dst + p * active_floats;
-                    for (size_t offset = 0; offset < active_floats; ++offset) {
-                        const auto slot = static_cast<std::uint32_t>(offset / 4u);
-                        const auto component = static_cast<std::uint32_t>(offset % 4u);
-                        const size_t src_offset =
-                            static_cast<size_t>(sh_swizzled_index(
-                                static_cast<std::uint32_t>(p), slot, static_cast<uint32_t>(k))) *
-                                4u +
-                            component;
-                        dst_row[offset] = src_offset < src_floats ? src[src_offset] : 0.0f;
-                    }
-                }
-            });
-        return out;
-    }
-
-    // Match the production host decode explicitly on every compiler: round the
-    // subtraction and normalization, then fuse the final multiply-add.
-    [[nodiscard]] float decode_q16_host(const uint16_t q, const float lo, const float hi) {
-        constexpr float inv_q = 1.0f / 65535.0f;
-        const volatile float range = hi - lo;
-        const volatile float normalized = static_cast<float>(q) * inv_q;
-        return std::fma(static_cast<float>(range), static_cast<float>(normalized), lo);
-    }
-
-    // Host q16 dequant into canonical [N, K, 3]. Math matches the previous
-    // single-threaded loop in shN_canonical() (lo/hi/kInvQ + cell-linear index).
-    [[nodiscard]] geosun::splat::core::Tensor dequant_q16_to_canonical_cpu(
-        const std::uint16_t* codes,
-        const float* bounds,
-        const size_t n,
-        const size_t k) {
-        using namespace geosun::splat::core;
-        Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
-        out.zero_();
-        auto* const dst = out.ptr<float>();
-        const std::uint32_t n_cells =
-            sh_value_quant::n_value_cells_per_prim(static_cast<std::uint32_t>(k));
-        tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, n),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t p = range.begin(); p != range.end(); ++p) {
-                    const size_t bidx = p / 256u;
-                    const float lo = bounds[bidx * 2 + 0];
-                    const float hi = bounds[bidx * 2 + 1];
-                    float* row = dst + p * k * SH_CHANNELS;
-                    for (std::uint32_t c = 0; c < n_cells && c < k * SH_CHANNELS; ++c) {
-                        // cell-linear swizzle: block * (n_cells * R) + c * R + lane
-                        const std::uint32_t block = static_cast<std::uint32_t>(p) / kShReorderSize;
-                        const std::uint32_t lane = static_cast<std::uint32_t>(p) % kShReorderSize;
-                        const size_t idx = static_cast<size_t>(block) * n_cells * kShReorderSize +
-                                           static_cast<size_t>(c) * kShReorderSize + lane;
-                        const auto q = codes[idx];
-                        row[c] = decode_q16_host(q, lo, hi);
-                    }
-                }
-            });
-        return out;
-    }
-
-    // Host-only Float16 → canonical [N, K, 3]. D2H of the compact codes is the
-    // only device traffic; no CUDA destination is allocated here.
-    [[nodiscard]] geosun::splat::core::Tensor canonical_shN_from_f16_cpu(
-        const geosun::splat::core::Tensor& shN,
-        const geosun::splat::core::Tensor& bounds,
-        const size_t n,
-        const size_t k) {
-        using namespace geosun::splat::core;
-        if (n == 0 || k == 0) {
-            Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
-            out.zero_();
+            out.set_name("splat.shN");
             return out;
         }
-        const Tensor codes_cpu = shN.to_pageable_host().contiguous();
-        if (bounds.is_valid() && bounds.numel() > 0) {
-            const Tensor bounds_cpu = bounds.to_pageable_host().contiguous();
-            return dequant_q16_to_canonical_cpu(
-                reinterpret_cast<const std::uint16_t*>(codes_cpu.data_ptr()),
-                bounds_cpu.ptr<float>(),
-                n,
-                k);
-        }
-        Tensor fp32_swizzled = Tensor::empty_pageable_host(codes_cpu.shape(), DataType::Float32);
-        const auto* const codes = codes_cpu.ptr<__half>();
-        auto* const fp32 = fp32_swizzled.ptr<float>();
-        for (size_t i = 0; i < static_cast<size_t>(codes_cpu.numel()); ++i) {
-            fp32[i] = static_cast<float>(codes[i]);
-        }
-        if (!fp32_swizzled.is_valid() || fp32_swizzled.numel() == 0) {
-            Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
-            out.zero_();
-            return out;
-        }
-        return unpack_swizzled_floats_to_canonical_cpu(
-            fp32_swizzled.ptr<float>(),
-            static_cast<size_t>(fp32_swizzled.numel()),
-            n,
-            k);
-    }
-
-    // CUDA decode into canonical [N, K, 3] host output. This is the SPZ counterpart
-    // to the PLY banded decoder; SPZ does not need PLY's channel-major permutation.
-    [[nodiscard]] geosun::splat::core::Tensor canonical_shN_from_f16_gpu(
-        const geosun::splat::core::Tensor& shN,
-        const geosun::splat::core::Tensor& bounds,
-        const size_t n,
-        const size_t k) {
-        using namespace geosun::splat::core;
-        constexpr size_t kStagingBudgetBytes = size_t{128} * 1024 * 1024;
-        constexpr size_t kDecodeBuffers = 1;
-        const bool quantized = bounds.is_valid() && bounds.numel() > 0;
-        const size_t floats_per_row = k * SH_CHANNELS;
-        const size_t bytes_per_row = floats_per_row * sizeof(float);
-        size_t band_prims = kStagingBudgetBytes /
-                            (kDecodeBuffers * std::max<size_t>(bytes_per_row, 1));
-        band_prims = (band_prims / kShReorderSize) * kShReorderSize;
-        band_prims = std::max<size_t>(band_prims, 1);
-        band_prims = std::min(band_prims, n);
-
-        struct StreamOwner {
-            cudaStream_t stream = nullptr;
-
-            StreamOwner() {
-                const cudaError_t status =
-                    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-                if (status != cudaSuccess) {
-                    throw TensorError(std::format(
-                        "Failed to create SPZ SH decode stream: {}",
-                        cudaGetErrorString(status)));
-                }
-            }
-
-            ~StreamOwner() noexcept {
-                if (stream) {
-                    CudaMemoryPool::instance().release_stream(stream);
-                    (void)cudaStreamDestroy(stream);
-                }
-            }
-
-            StreamOwner(const StreamOwner&) = delete;
-            StreamOwner& operator=(const StreamOwner&) = delete;
-        } stream_owner;
-
-        Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
-#ifdef __linux__
-        (void)::madvise(out.data_ptr(), out.numel() * sizeof(float), MADV_HUGEPAGE);
-#endif
-        prefault_pageable_host_memory(out.data_ptr(), out.bytes());
-
-        Tensor device_staging = Tensor::empty(
-            {band_prims, k, SH_CHANNELS}, Device::CUDA, DataType::Float32);
-        Tensor host_staging = Tensor::empty(
-            {band_prims, k, SH_CHANNELS}, Device::CPU, DataType::Float32, true);
-        if (!PinnedMemoryAllocator::instance().is_cuda_host_allocation(
-                host_staging.data_ptr())) {
-            throw TensorError(
-                "SPZ SH decode requires cudaHostAlloc-backed host staging memory");
-        }
-
-        shN.sync_to_stream(stream_owner.stream);
-        if (quantized)
-            bounds.sync_to_stream(stream_owner.stream);
-        device_staging.record_stream(stream_owner.stream);
-        host_staging.record_stream(stream_owner.stream);
-
-        const auto* const source = reinterpret_cast<const std::uint16_t*>(
-            resolve_exportable_device_ptr(shN));
-        const auto* const bounds_ptr = quantized
-                                           ? static_cast<const float*>(
-                                                 resolve_exportable_device_ptr(bounds))
-                                           : nullptr;
-        const size_t band_count = (n + band_prims - 1) / band_prims;
-        for (size_t band = 0; band < band_count; ++band) {
-            const size_t begin = band * band_prims;
-            const size_t count = std::min(band_prims, n - begin);
-            const size_t band_bytes = count * bytes_per_row;
-
-            if (quantized) {
-                sh_value_quant::decode_shN_u16_range_to_canonical(
-                    source,
-                    bounds_ptr,
-                    device_staging.ptr<float>(),
-                    static_cast<std::uint64_t>(begin * floats_per_row),
-                    static_cast<std::uint64_t>(count * floats_per_row),
-                    n,
-                    static_cast<std::uint32_t>(k),
-                    static_cast<std::uint32_t>(k),
-                    stream_owner.stream);
-            } else {
-                sh_value_quant::decode_shN_f16_range_to_canonical(
-                    source,
-                    device_staging.ptr<float>(),
-                    static_cast<std::uint64_t>(begin * floats_per_row),
-                    static_cast<std::uint64_t>(count * floats_per_row),
-                    n,
-                    static_cast<std::uint32_t>(k),
-                    static_cast<std::uint32_t>(k),
-                    stream_owner.stream);
-            }
-            LFS_CUDA_CHECK_MSG_STREAM(
-                cudaMemcpyAsync(host_staging.data_ptr(),
-                                device_staging.data_ptr(),
-                                band_bytes,
-                                cudaMemcpyDeviceToHost,
-                                stream_owner.stream),
-                stream_owner.stream,
-                "while copying SPZ SH decode band to host");
-            LFS_CUDA_CHECK_MSG_STREAM(
-                cudaStreamSynchronize(stream_owner.stream),
-                stream_owner.stream,
-                "while completing SPZ SH decode band");
-            std::memcpy(out.ptr<float>() + begin * floats_per_row,
-                        host_staging.ptr<float>(),
-                        band_bytes);
-        }
-        return out;
+        throw std::invalid_argument(std::format(
+            "SplatData shN must be canonical [N={}, K_rest, 3], got shape {}",
+            n, src.shape().str()));
     }
 
 } // anonymous namespace
@@ -819,8 +289,7 @@ namespace geosun::splat::core {
                          Tensor scaling_,
                          Tensor rotation_,
                          Tensor opacity_,
-                         float scene_scale_,
-                         ShNLayout shN_layout)
+                         float scene_scale_)
         : _max_sh_degree(sh_degree),
           _active_sh_degree(sh_degree), // Set to max degree when loading; training will override this
           _scene_scale(scene_scale_),
@@ -836,63 +305,10 @@ namespace geosun::splat::core {
         _opacity.set_name("splat.opacity");
         const size_t n = _means.is_valid() ? static_cast<size_t>(_means.shape()[0]) : 0;
         const size_t capacity = _means.is_valid() ? std::max<size_t>(_means.capacity(), n) : n;
-        uint32_t layout_coeffs_rest =
+        const uint32_t layout_coeffs_rest =
             static_cast<uint32_t>(sh_rest_coefficients_for_degree(_max_sh_degree));
-        // Resident SH is a one-dimensional float4-swizzled buffer; canonical inputs are
-        // rank-2/3.  A few transform/interop call sites clone the resident tensor through
-        // this constructor without repeating the layout tag.  Preserve those coefficients
-        // instead of silently treating the rank-1 storage as an empty canonical tensor.
-        if (shN_layout == ShNLayout::Canonical && shN_.is_valid() && shN_.ndim() == 1 &&
-            n > 0 && static_cast<size_t>(shN_.numel()) == sh_swizzled_float_count(n, layout_coeffs_rest)) {
-            shN_layout = ShNLayout::Swizzled;
-        }
-        if (shN_layout == ShNLayout::Swizzled) {
-            _shN = std::move(shN_);
-            _shN.set_name("splat.shN");
-            if (_shN.is_valid() && _shN.ndim() == 1 && n > 0) {
-                const auto stored_rest = infer_swizzled_rest_coefficients(n, static_cast<size_t>(_shN.numel()));
-                const size_t expected_for_requested_degree = sh_swizzled_float_count(n, layout_coeffs_rest);
-                if (stored_rest > 0 && stored_rest != layout_coeffs_rest &&
-                    static_cast<size_t>(_shN.numel()) == sh_swizzled_float_count(n, stored_rest)) {
-                    Tensor old_canonical = canonical_from_swizzled(_shN, n, stored_rest);
-                    Tensor resized = allocate_swizzled_shN(n, capacity, layout_coeffs_rest);
-                    const auto copy_rest = std::min(stored_rest, layout_coeffs_rest);
-                    reorder_canonical_into_swizzled(old_canonical,
-                                                    resized,
-                                                    n,
-                                                    copy_rest,
-                                                    layout_coeffs_rest);
-                    _shN = std::move(resized);
-                } else if (stored_rest > 0 &&
-                           static_cast<size_t>(_shN.numel()) < expected_for_requested_degree) {
-                    _max_sh_degree = sh_degree_for_rest_coefficients(stored_rest);
-                    _active_sh_degree = std::min(_active_sh_degree, _max_sh_degree);
-                    layout_coeffs_rest =
-                        static_cast<uint32_t>(sh_rest_coefficients_for_degree(_max_sh_degree));
-                }
-            }
-            // Accept float4-swizzle fp32/f16 topology OR pad-dropped q16 cell count.
-            const size_t expected_floats = sh_swizzled_float_count(n, layout_coeffs_rest);
-            const size_t expected_q16 =
-                sh_value_quant::sh_value_u16_count(n, layout_coeffs_rest);
-            const size_t have =
-                _shN.is_valid() && _shN.ndim() == 1 ? static_cast<size_t>(_shN.shape()[0]) : 0;
-            const bool shape_ok =
-                have == expected_floats || (expected_q16 > 0 && have == expected_q16);
-            if (!_shN.is_valid() || _shN.ndim() != 1 || !shape_ok) {
-                _shN = allocate_swizzled_shN(n, capacity, layout_coeffs_rest);
-            }
-            _shN.set_name("splat.shN");
-            return;
-        }
-
-        // Convert the canonical-layout shN argument into swizzled storage.
-        _shN = allocate_swizzled_shN(n, capacity, layout_coeffs_rest);
-        _shN.set_name("splat.shN");
-        const auto src_rest = std::min(canonical_rest_coefficients(shN_), layout_coeffs_rest);
-        if (shN_.is_valid() && shN_.numel() > 0 && n > 0 && src_rest > 0 && layout_coeffs_rest > 0) {
-            reorder_canonical_into_swizzled(shN_, _shN, n, src_rest, layout_coeffs_rest);
-        }
+        const Device device = _means.is_valid() ? _means.device() : Device::CUDA;
+        _shN = normalize_canonical_shN(std::move(shN_), n, layout_coeffs_rest, device, capacity);
     }
 
     SplatData::~SplatData() = default;
@@ -926,7 +342,6 @@ namespace geosun::splat::core {
         copy._means = copied(_means, "splat.positions");
         copy._sh0 = copied(_sh0, "splat.sh0");
         copy._shN = copied(_shN, "splat.shN");
-        copy._shN_value_bounds = copied(_shN_value_bounds, "splat.shN_value_bounds");
         copy._scaling = copied(_scaling, "splat.scaling");
         copy._rotation = copied(_rotation, "splat.rotation");
         copy._opacity = copied(_opacity, "splat.opacity");
@@ -937,11 +352,6 @@ namespace geosun::splat::core {
         copy._deleted = copied(_deleted, "splat.deleted_mask");
         copy._deleted_count.store(_deleted_count.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
-        // q16 degree validation requires shN row capacity >= its reserved row count.
-        if (copy._shN.is_valid() && copy._shN.shape().rank() > 0 &&
-            copy._shN.capacity() < copy._shN.shape()[0]) {
-            copy._shN.reserve(copy._shN.shape()[0]);
-        }
         return copy;
     }
 
@@ -982,7 +392,6 @@ namespace geosun::splat::core {
         copy._means = clone_tensor(_means);
         copy._sh0 = clone_tensor(_sh0);
         copy._shN = clone_tensor(_shN);
-        copy._shN_value_bounds = clone_tensor(_shN_value_bounds);
         copy._scaling = clone_tensor(_scaling);
         copy._rotation = clone_tensor(_rotation);
         copy._opacity = clone_tensor(_opacity);
@@ -1010,7 +419,6 @@ namespace geosun::splat::core {
           _means(std::move(other._means)),
           _sh0(std::move(other._sh0)),
           _shN(std::move(other._shN)),
-          _shN_value_bounds(std::move(other._shN_value_bounds)),
           _scaling(std::move(other._scaling)),
           _rotation(std::move(other._rotation)),
           _opacity(std::move(other._opacity)),
@@ -1048,7 +456,6 @@ namespace geosun::splat::core {
             _means = std::move(other._means);
             _sh0 = std::move(other._sh0);
             _shN = std::move(other._shN);
-            _shN_value_bounds = std::move(other._shN_value_bounds);
             _scaling = std::move(other._scaling);
             _rotation = std::move(other._rotation);
             _opacity = std::move(other._opacity);
@@ -1142,7 +549,6 @@ namespace geosun::splat::core {
             &_means,
             &_sh0,
             &_shN,
-            &_shN_value_bounds,
             &_scaling,
             &_rotation,
             &_opacity,
@@ -1170,24 +576,14 @@ namespace geosun::splat::core {
     Tensor SplatData::shN_canonical() const {
         const size_t n = static_cast<size_t>(size());
         const size_t k = max_sh_coeffs_rest();
-        // The swizzled buffer is CUDA-only (see allocate_swizzled_shN); align the canonical
-        // output device with where the source data actually lives.
-        const Device dst_device = _shN.is_valid() ? _shN.device() : Device::CUDA;
-        if (n == 0 || k == 0) {
+        const Device dst_device = _shN.is_valid() ? _shN.device() : (_means.is_valid() ? _means.device() : Device::CUDA);
+        if (n == 0 || k == 0 || !_shN.is_valid() || _shN.numel() == 0) {
             return Tensor::zeros({n, k, SH_CHANNELS}, dst_device);
         }
-        // Float16 resident SH (q16 codes + bounds, or IEEE-f16 swizzle) decodes on the
-        // host. Device cost is only the returned canonical tensor when dst is CUDA.
-        if (_shN.dtype() == DataType::Float16) {
-            // q16 and IEEE-f16 decode on the host (parallel), then upload the
-            // canonical tensor once when the resident buffer lives on CUDA.
-            Tensor out = canonical_shN_from_f16_cpu(_shN, _shN_value_bounds, n, k);
-            if (dst_device == Device::CUDA) {
-                return out.to(Device::CUDA);
-            }
-            return out;
+        if (_shN.ndim() == 3 && _shN.size(1) == k && _shN.size(2) == SH_CHANNELS) {
+            return _shN.clone().contiguous();
         }
-        return canonical_from_swizzled(_shN, n, static_cast<uint32_t>(k));
+        return normalize_canonical_shN(_shN, n, static_cast<uint32_t>(k), dst_device).clone();
     }
 
     Tensor SplatData::clone_shN_storage() const {
@@ -1204,30 +600,16 @@ namespace geosun::splat::core {
     Tensor SplatData::shN_canonical_cpu() const {
         const size_t n = static_cast<size_t>(size());
         const size_t k = max_sh_coeffs_rest();
-        if (n == 0 || k == 0) {
+        if (n == 0 || k == 0 || !_shN.is_valid() || _shN.numel() == 0) {
             Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
             out.zero_();
             return out;
         }
-
-        // Quantized / IEEE-f16 path: host dequant to [N,K,3] on CPU (export/checkpoint
-        // bit-compat). Must not allocate a CUDA destination.
-        if (_shN.is_valid() && _shN.dtype() == DataType::Float16) {
-            return canonical_shN_from_f16_cpu(_shN, _shN_value_bounds, n, k);
+        Tensor host = _shN.device() == Device::CPU ? _shN.contiguous().clone() : _shN.to_pageable_host().contiguous();
+        if (host.ndim() == 3 && host.size(1) != k) {
+            return normalize_canonical_shN(std::move(host), n, static_cast<uint32_t>(k), Device::CPU);
         }
-
-        if (!_shN.is_valid() || _shN.numel() == 0) {
-            Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
-            out.zero_();
-            return out;
-        }
-
-        const Tensor shN_cpu = _shN.to_pageable_host().contiguous();
-        return unpack_swizzled_floats_to_canonical_cpu(
-            shN_cpu.ptr<float>(),
-            static_cast<size_t>(shN_cpu.numel()),
-            n,
-            k);
+        return host;
     }
 
     Tensor SplatData::shN_canonical_cpu_rows(const Tensor& row_indices) const {
@@ -1242,7 +624,6 @@ namespace geosun::splat::core {
         if (degree < 0 || degree > get_max_sh_degree() || degree > MAX_SUPPORTED_SH_DEGREE) {
             throw std::invalid_argument("SH degree is outside the model's supported range");
         }
-        // Own the indices before validation and asynchronous device transfer.
         const auto indices = row_indices.to(DataType::Int64).contiguous().clone();
         const auto* rows = indices.ptr<int64_t>();
         const size_t selected = indices.numel();
@@ -1256,73 +637,36 @@ namespace geosun::splat::core {
             return Tensor::empty_pageable_host({selected, k, SH_CHANNELS}, DataType::Float32);
 
         const auto layout = static_cast<uint32_t>(max_sh_coeffs_rest());
-        const bool quantized = shN_value_quantized();
-        const bool half = _shN.is_valid() && _shN.dtype() == DataType::Float16;
-        const size_t storage_cells = quantized ? sh_swizzled_padded_n(n) * layout * SH_CHANNELS
-                                               : sh_swizzled_float_count(n, layout);
-        if (!_shN.is_valid() || !_shN.is_contiguous() ||
-            (!half && _shN.dtype() != DataType::Float32) || _shN.numel() < storage_cells ||
-            (quantized && (!_shN_value_bounds.is_contiguous() || _shN_value_bounds.dtype() != DataType::Float32 ||
-                           _shN_value_bounds.device() != _shN.device() ||
-                           _shN_value_bounds.numel() < ((n + 255u) / 256u) * 2u))) {
-            throw std::invalid_argument("SH rows require complete resident storage");
+        if (!_shN.is_valid() || !_shN.is_contiguous() || _shN.dtype() != DataType::Float32 ||
+            _shN.ndim() != 3 || _shN.size(0) < n || _shN.size(1) < k || _shN.size(2) != SH_CHANNELS) {
+            throw std::invalid_argument("SH rows require complete canonical float32 [N, K_rest, 3] storage");
         }
         if (_shN.device() == Device::CUDA) {
             const auto stream = prepare_inputs_for_stream({&_shN});
             const CUDAStreamGuard guard(stream);
             const auto device_rows = indices.to(Device::CUDA, stream);
             device_rows.sync_to_stream(stream);
-            auto out = Tensor::empty({selected, k, SH_CHANNELS}, Device::CUDA, DataType::Float32);
-            if (quantized) {
-                _shN_value_bounds.sync_to_stream(stream);
-                sh_value_quant::decode_shN_u16_gathered_to_canonical(
-                    static_cast<const uint16_t*>(_shN.data_ptr()), _shN_value_bounds.ptr<float>(),
-                    device_rows.ptr<int64_t>(), out.ptr<float>(), selected, n, layout, stream, k, true);
-            } else {
-                sh_value_quant::decode_shN_float_gathered_to_canonical(
-                    _shN.data_ptr(), half, device_rows.ptr<int64_t>(), out.ptr<float>(), selected, n,
-                    layout, k, stream);
+            Tensor gathered = _shN.index_select(0, device_rows);
+            if (k < layout) {
+                gathered = gathered.slice(1, 0, static_cast<int>(k));
             }
-            return out.to_pageable_host(stream);
+            return gathered.contiguous().to_pageable_host(stream);
         }
         auto out = Tensor::empty_pageable_host({selected, k, SH_CHANNELS}, DataType::Float32);
         auto* dst = out.ptr<float>();
+        const auto* src = _shN.ptr<float>();
+        const size_t src_row_floats = static_cast<size_t>(_shN.size(1)) * SH_CHANNELS;
+        const size_t copy_floats = static_cast<size_t>(k) * SH_CHANNELS;
         tbb::parallel_for(tbb::blocked_range<size_t>(0, selected), [&](const tbb::blocked_range<size_t>& range) {
             for (size_t i = range.begin(); i != range.end(); ++i) {
-                const auto row = static_cast<uint32_t>(rows[i]);
-                for (uint32_t cell = 0; cell < k * SH_CHANNELS; ++cell) {
-                    float value;
-                    if (quantized) {
-                        const auto q = static_cast<const uint16_t*>(_shN.data_ptr())[sh_value::shAtU16(row, cell, layout * SH_CHANNELS)];
-                        value = decode_q16_host(q, _shN_value_bounds.ptr<float>()[row / 256u * 2u],
-                                                _shN_value_bounds.ptr<float>()[row / 256u * 2u + 1u]);
-                    } else {
-                        const size_t offset = static_cast<size_t>(sh_swizzled_index(row, cell / 4u, layout)) * 4u + cell % 4u;
-                        value = half ? static_cast<float>(_shN.ptr<__half>()[offset]) : _shN.ptr<float>()[offset];
-                    }
-                    dst[i * k * SH_CHANNELS + cell] = value;
-                }
+                const auto row = static_cast<size_t>(rows[i]);
+                std::memcpy(dst + i * copy_floats, src + row * src_row_floats, copy_floats * sizeof(float));
             }
         });
         return out;
     }
 
     Tensor SplatData::shN_canonical_cpu_gpu_decoded() const {
-        const size_t n = static_cast<size_t>(size());
-        const size_t k = max_sh_coeffs_rest();
-        if (n == 0 || k == 0) {
-            Tensor out = Tensor::empty_pageable_host({n, k, SH_CHANNELS}, DataType::Float32);
-            out.zero_();
-            return out;
-        }
-
-        const bool bounds_are_gpu_compatible =
-            !_shN_value_bounds.is_valid() || _shN_value_bounds.numel() == 0 ||
-            _shN_value_bounds.device() == Device::CUDA;
-        if (_shN.is_valid() && _shN.dtype() == DataType::Float16 &&
-            _shN.device() == Device::CUDA && bounds_are_gpu_compatible) {
-            return canonical_shN_from_f16_gpu(_shN, _shN_value_bounds, n, k);
-        }
         return shN_canonical_cpu();
     }
 
@@ -1334,272 +678,29 @@ namespace geosun::splat::core {
             out.zero_();
             return out;
         }
-
-        if (_shN.is_valid() && _shN.dtype() == DataType::Float16 &&
-            _shN_value_bounds.is_valid() && _shN_value_bounds.numel() > 0 &&
-            _shN.device() == Device::CUDA && _shN_value_bounds.device() == Device::CUDA) {
-            // Keep the device staging buffer at most 128 MiB. Rounding to the q16
-            // block size also
-            // keeps every full band aligned with its source bounds table.
-            constexpr size_t kStagingBudgetBytes = size_t{128} * 1024 * 1024;
-            // GPU wait was effectively zero with the old two-buffer pipeline;
-            // one 128 MiB staging buffer is enough and matches the pre-warmed
-            // pinned-cache bucket.
-            constexpr size_t kDecodeBuffers = 1;
-            const size_t floats_per_row = k * SH_CHANNELS;
-            const size_t bytes_per_row = floats_per_row * sizeof(float);
-            size_t band_prims = kStagingBudgetBytes /
-                                (kDecodeBuffers * std::max<size_t>(bytes_per_row, 1));
-            band_prims = (band_prims / kShReorderSize) * kShReorderSize;
-            band_prims = std::max<size_t>(band_prims, 1);
-            band_prims = std::min(band_prims, n);
-
-            struct StreamOwner {
-                cudaStream_t stream = nullptr;
-
-                StreamOwner() {
-                    const cudaError_t status =
-                        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-                    if (status != cudaSuccess) {
-                        throw TensorError(std::format(
-                            "Failed to create PLY q16 decode stream: {}",
-                            cudaGetErrorString(status)));
-                    }
-                }
-
-                ~StreamOwner() noexcept {
-                    if (stream) {
-                        // Tensor destruction records both staging allocations against this
-                        // stream. Retire those allocator references while the handle is still
-                        // live; destroying the raw CUDA stream first leaves dangling handles in
-                        // the CUDA/pinned-memory pools on the exceptional path.
-                        CudaMemoryPool::instance().release_stream(stream);
-                        (void)cudaStreamDestroy(stream);
-                    }
-                }
-
-                StreamOwner(const StreamOwner&) = delete;
-                StreamOwner& operator=(const StreamOwner&) = delete;
-            } streams[1];
-
-            Tensor out;
-            Tensor device_staging[1];
-            Tensor host_staging[1];
-            {
-                LOG_TIMER_DEBUG("PLY q16 decode: staging alloc");
-                out = Tensor::empty_pageable_host({n, k * SH_CHANNELS}, DataType::Float32);
-#ifdef __linux__
-                (void)::madvise(out.data_ptr(), out.numel() * sizeof(float), MADV_HUGEPAGE);
-#endif
-                {
-                    LOG_TIMER_DEBUG("PLY export: prefault");
-                    prefault_pageable_host_memory(out.data_ptr(), out.bytes());
-                }
-                device_staging[0] = Tensor::empty(
-                    {band_prims, k, SH_CHANNELS}, Device::CUDA, DataType::Float32);
-                host_staging[0] = Tensor::empty(
-                    {band_prims, k, SH_CHANNELS}, Device::CPU, DataType::Float32, true);
-                for (size_t slot = 0; slot < 1; ++slot) {
-                    if (!PinnedMemoryAllocator::instance().is_cuda_host_allocation(
-                            host_staging[slot].data_ptr())) {
-                        throw TensorError(
-                            "PLY q16 decode requires cudaHostAlloc-backed host staging memory");
-                    }
-                }
-            }
-
-            for (size_t slot = 0; slot < 1; ++slot) {
-                _shN.sync_to_stream(streams[slot].stream);
-                _shN_value_bounds.sync_to_stream(streams[slot].stream);
-                device_staging[slot].record_stream(streams[slot].stream);
-                host_staging[slot].record_stream(streams[slot].stream);
-            }
-            const auto* const codes = reinterpret_cast<const std::uint16_t*>(
-                resolve_exportable_device_ptr(_shN));
-            const auto* const bounds = static_cast<const float*>(
-                resolve_exportable_device_ptr(_shN_value_bounds));
-
-            const auto enqueue_band = [&](const size_t band_index) {
-                const size_t begin = band_index * band_prims;
-                const size_t count = std::min(band_prims, n - begin);
-                const size_t slot = 0;
-                const cudaStream_t stream = streams[slot].stream;
-                const size_t band_bytes = count * bytes_per_row;
-
-                sh_value_quant::decode_shN_u16_range_to_canonical(
-                    codes,
-                    bounds,
-                    device_staging[slot].ptr<float>(),
-                    static_cast<std::uint64_t>(begin * floats_per_row),
-                    static_cast<std::uint64_t>(count * floats_per_row),
-                    n,
-                    static_cast<std::uint32_t>(k),
-                    static_cast<std::uint32_t>(k),
-                    stream);
-                LFS_CUDA_CHECK_MSG_STREAM(
-                    cudaMemcpyAsync(host_staging[slot].data_ptr(),
-                                    device_staging[slot].data_ptr(),
-                                    band_bytes,
-                                    cudaMemcpyDeviceToHost,
-                                    stream),
-                    stream,
-                    "while copying PLY q16 decode band to host");
-            };
-
-            const size_t band_count = (n + band_prims - 1) / band_prims;
-            LOG_DEBUG("PLY q16 decode: bands band_prims={} band_count={} bytes={}",
-                      band_prims, band_count, n * bytes_per_row);
-            const size_t initial = std::min<size_t>(1, band_count);
-            for (size_t band = 0; band < initial; ++band)
-                enqueue_band(band);
-
-            auto* const dst = out.ptr<float>();
-            double gpu_wait_ms = 0.0;
-            double permute_ms = 0.0;
-            for (size_t completed = 0; completed < band_count; ++completed) {
-                const size_t slot = 0;
-                const cudaStream_t stream = streams[slot].stream;
-                const auto wait_start = std::chrono::high_resolution_clock::now();
-                {
-                    LOG_TIMER_DEBUG("PLY q16 decode: gpu wait");
-                    LFS_CUDA_CHECK_MSG_STREAM(
-                        cudaStreamSynchronize(stream),
-                        stream,
-                        "while completing PLY q16 decode band");
-                }
-                gpu_wait_ms += std::chrono::duration<double, std::milli>(
-                                   std::chrono::high_resolution_clock::now() - wait_start)
-                                   .count();
-
-                const size_t begin = completed * band_prims;
-                const size_t count = std::min(band_prims, n - begin);
-                const float* const src = host_staging[slot].ptr<float>();
-                const auto permute_start = std::chrono::high_resolution_clock::now();
-                {
-                    LOG_TIMER_DEBUG("PLY q16 decode: permute");
-                    tbb::parallel_for(
-                        tbb::blocked_range<size_t>(0, count, 256),
-                        [&](const tbb::blocked_range<size_t>& range) {
-                            for (size_t local = range.begin(); local != range.end(); ++local) {
-                                const float* const src_row = src + local * floats_per_row;
-                                float* const dst_row = dst + (begin + local) * floats_per_row;
-                                for (size_t c = 0; c < SH_CHANNELS; ++c) {
-                                    for (size_t coeff = 0; coeff < k; ++coeff) {
-                                        dst_row[c * k + coeff] =
-                                            src_row[coeff * SH_CHANNELS + c];
-                                    }
-                                }
-                            }
-                        });
-                }
-                permute_ms += std::chrono::duration<double, std::milli>(
-                                  std::chrono::high_resolution_clock::now() - permute_start)
-                                  .count();
-
-                const size_t next = completed + initial;
-                if (next < band_count)
-                    enqueue_band(next);
-            }
-            LOG_DEBUG("PLY q16 decode: gpu wait took {:.2f}ms", gpu_wait_ms);
-            LOG_DEBUG("PLY q16 decode: permute took {:.2f}ms", permute_ms);
-            return out;
-        }
-
-        if (_shN.is_valid() && _shN.dtype() == DataType::Float16) {
-            const Tensor shN_cpu = _shN.to_pageable_host();
-            Tensor out = Tensor::empty_pageable_host({n, k * SH_CHANNELS}, DataType::Float32);
-            {
-                LOG_TIMER_DEBUG("PLY export: prefault");
-                prefault_pageable_host_memory(out.data_ptr(), out.bytes());
-            }
-            auto* const dst = out.ptr<float>();
-
-            if (_shN_value_bounds.is_valid() && _shN_value_bounds.numel() > 0) {
-                const Tensor bounds_cpu = _shN_value_bounds.to_pageable_host();
-                const auto* const codes = reinterpret_cast<const std::uint16_t*>(shN_cpu.data_ptr());
-                const float* const bounds = bounds_cpu.ptr<float>();
-                const std::uint32_t n_cells =
-                    sh_value_quant::n_value_cells_per_prim(static_cast<std::uint32_t>(k));
-                tbb::parallel_for(
-                    tbb::blocked_range<size_t>(0, n),
-                    [&](const tbb::blocked_range<size_t>& range) {
-                        for (size_t p = range.begin(); p != range.end(); ++p) {
-                            const size_t bidx = p / 256u;
-                            const float lo = bounds[bidx * 2 + 0];
-                            const float hi = bounds[bidx * 2 + 1];
-                            float* const row = dst + p * k * SH_CHANNELS;
-                            const std::uint32_t block =
-                                static_cast<std::uint32_t>(p) / kShReorderSize;
-                            const std::uint32_t lane =
-                                static_cast<std::uint32_t>(p) % kShReorderSize;
-                            for (std::uint32_t c = 0; c < n_cells && c < k * SH_CHANNELS; ++c) {
-                                const size_t idx = static_cast<size_t>(block) * n_cells * kShReorderSize +
-                                                   static_cast<size_t>(c) * kShReorderSize + lane;
-                                row[(c % SH_CHANNELS) * k + c / SH_CHANNELS] =
-                                    decode_q16_host(codes[idx], lo, hi);
-                            }
-                        }
-                    });
-                return out;
-            }
-
-            const auto* const src = shN_cpu.ptr<__half>();
-            const size_t src_values = static_cast<size_t>(shN_cpu.numel());
-            tbb::parallel_for(
-                tbb::blocked_range<size_t>(0, n),
-                [&](const tbb::blocked_range<size_t>& range) {
-                    for (size_t p = range.begin(); p != range.end(); ++p) {
-                        float* const row = dst + p * k * SH_CHANNELS;
-                        for (size_t offset = 0; offset < k * SH_CHANNELS; ++offset) {
-                            const auto slot = static_cast<std::uint32_t>(offset / 4u);
-                            const auto component = static_cast<std::uint32_t>(offset % 4u);
-                            const size_t src_offset =
-                                static_cast<size_t>(sh_swizzled_index(
-                                    static_cast<std::uint32_t>(p), slot, static_cast<uint32_t>(k))) *
-                                    4u +
-                                component;
-                            row[(offset % SH_CHANNELS) * k + offset / SH_CHANNELS] =
-                                src_offset < src_values ? static_cast<float>(src[src_offset]) : 0.0f;
-                        }
-                    }
-                });
-            return out;
-        }
-
         if (!_shN.is_valid() || _shN.numel() == 0) {
             Tensor out = Tensor::empty_pageable_host({n, k * SH_CHANNELS}, DataType::Float32);
-            {
-                LOG_TIMER_DEBUG("PLY export: prefault");
-                prefault_pageable_host_memory(out.data_ptr(), out.bytes());
-            }
+            prefault_pageable_host_memory(out.data_ptr(), out.bytes());
             out.zero_();
             return out;
         }
 
-        const Tensor shN_cpu = _shN.to_pageable_host();
+        const Tensor shN_cpu = _shN.device() == Device::CPU ? _shN.contiguous() : _shN.to_pageable_host().contiguous();
         Tensor out = Tensor::empty_pageable_host({n, k * SH_CHANNELS}, DataType::Float32);
-        {
-            LOG_TIMER_DEBUG("PLY export: prefault");
-            prefault_pageable_host_memory(out.data_ptr(), out.bytes());
-        }
+        prefault_pageable_host_memory(out.data_ptr(), out.bytes());
         auto* const dst = out.ptr<float>();
         const float* const src = shN_cpu.ptr<float>();
-        const size_t src_floats = static_cast<size_t>(shN_cpu.numel());
+        const size_t src_row_floats = static_cast<size_t>(k) * SH_CHANNELS;
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, n),
             [&](const tbb::blocked_range<size_t>& range) {
                 for (size_t p = range.begin(); p != range.end(); ++p) {
-                    float* const row = dst + p * k * SH_CHANNELS;
-                    for (size_t offset = 0; offset < k * SH_CHANNELS; ++offset) {
-                        const auto slot = static_cast<std::uint32_t>(offset / 4u);
-                        const auto component = static_cast<std::uint32_t>(offset % 4u);
-                        const size_t src_offset =
-                            static_cast<size_t>(sh_swizzled_index(
-                                static_cast<std::uint32_t>(p), slot, static_cast<uint32_t>(k))) *
-                                4u +
-                            component;
-                        row[(offset % SH_CHANNELS) * k + offset / SH_CHANNELS] =
-                            src_offset < src_floats ? src[src_offset] : 0.0f;
+                    const float* const src_row = src + p * src_row_floats;
+                    float* const dst_row = dst + p * src_row_floats;
+                    for (size_t c = 0; c < SH_CHANNELS; ++c) {
+                        for (size_t coeff = 0; coeff < k; ++coeff) {
+                            dst_row[c * k + coeff] = src_row[coeff * SH_CHANNELS + c];
+                        }
                     }
                 }
             });
@@ -1610,48 +711,8 @@ namespace geosun::splat::core {
         const size_t n = static_cast<size_t>(size());
         const size_t cap = std::max<size_t>(capacity, n);
         const uint32_t layout_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
-        const size_t needed_floats = sh_swizzled_float_count(n, layout_rest);
-        const size_t needed_capacity = sh_swizzled_float_count(cap, layout_rest);
-
-        // SH degree 2: q16 cell count (rest*3=24/prim) equals ieee-f16 float4-swizzle
-        // count (slots*4=24/prim). Size/capacity reuse cannot distinguish the two,
-        // so a declared q16 pair must be dropped before any numel check — otherwise
-        // IEEE halfs land in the codes buffer while bounds stay attached.
-        const auto replace_shN_fp32 = [&]() {
-            const bool drop_bounds = _shN.is_valid() && _shN.dtype() == DataType::Float16;
-            _shN = allocate_swizzled_shN(n, cap, layout_rest);
-            if (drop_bounds) {
-                _shN_value_bounds = Tensor{};
-            }
-        };
-        if (shN_value_quantized()) {
-            replace_shN_fp32();
-        }
-
-        // Adjust _shN's logical size to match the new N without losing reserved capacity
-        // when possible. Reallocating drops the pre-alloc buffer and can break async
-        // pointer aliasing for downstream kernels; we only do it when capacity is short.
-        if (_shN.is_valid() && _shN.capacity() >= needed_capacity) {
-            if (_shN.numel() < needed_floats) {
-                _shN.append_zeros(needed_floats - _shN.numel());
-            } else if (_shN.numel() > needed_floats) {
-                // N shrank (e.g. random_choose, crop, prune-then-compact). The Tensor lib
-                // doesn't have a "shrink logical size" op other than reassigning shape.
-                // Allocate a smaller buffer in this case — it's a one-shot edit operation.
-                replace_shN_fp32();
-            }
-            // else: numel() == needed_floats, nothing to do.
-        } else {
-            replace_shN_fp32();
-        }
-
-        const auto src_rest = std::min(canonical_rest_coefficients(canonical), layout_rest);
-        if (n > 0 && layout_rest > 0 && src_rest == 0 && _shN.is_valid() && _shN.numel() > 0) {
-            _shN.zero_();
-        }
-        if (canonical.is_valid() && canonical.numel() > 0 && n > 0 && src_rest > 0 && layout_rest > 0) {
-            reorder_canonical_into_swizzled(canonical, _shN, n, src_rest, layout_rest);
-        }
+        const Device device = _means.is_valid() ? _means.device() : Device::CUDA;
+        _shN = normalize_canonical_shN(canonical, n, layout_rest, device, cap);
     }
 
     size_t SplatData::active_sh_coeffs_rest() const {
@@ -1671,69 +732,7 @@ namespace geosun::splat::core {
     }
 
     void SplatData::set_active_sh_degree(int sh_degree) {
-        const int target_degree = std::clamp(sh_degree, 0, _max_sh_degree);
-        const size_t n = static_cast<size_t>(size());
-        const size_t cap = _means.is_valid() ? std::max<size_t>(_means.capacity(), n) : n;
-        const auto layout_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
-
-        // The swizzled layout is pinned to the MAX degree; the active degree is a
-        // flag and never a storage mutation. Collision-safe by construction: a
-        // degree-up landing on the same iteration as densify/grow touches no bytes.
-        if (shN_value_quantized()) {
-            if (!swizzled_storage_matches(_shN, ShNRepr::Q16PadDropped, _shN_value_bounds,
-                                          n, cap, layout_rest)) {
-                LOG_ERROR("set_active_sh_degree: q16 shN/bounds inconsistent with N={} cap={} "
-                          "(codes numel={} bounds numel={}) — refusing silent repair",
-                          n, cap,
-                          _shN.is_valid() ? _shN.numel() : 0,
-                          _shN_value_bounds.is_valid() ? _shN_value_bounds.numel() : 0);
-                throw std::runtime_error(
-                    "set_active_sh_degree: q16 shN storage inconsistent — codec owns q16 sizing");
-            }
-            _active_sh_degree = target_degree;
-            return;
-        }
-
-        verify_or_resize_non_q16_shN(n, cap, layout_rest);
-        _active_sh_degree = target_degree;
-    }
-
-    void SplatData::set_active_sh_degree(int sh_degree, Tensor shN_value_bounds) {
-        if (shN_value_bounds.is_valid() && shN_value_bounds.numel() > 0) {
-            _shN_value_bounds = std::move(shN_value_bounds);
-            if (_shN.is_valid() && _shN.shape().rank() > 0 &&
-                _shN.capacity() < _shN.shape()[0]) {
-                _shN.reserve(_shN.shape()[0]);
-            }
-        }
-        set_active_sh_degree(sh_degree);
-    }
-
-    // Non-quantized shN maintenance shared by the degree setters. IEEE f16 is only
-    // accepted when the sizing matches its declared topology; a Float16 buffer that
-    // matches neither ieee-f16 nor a legal grow target is q16 codes whose bounds were
-    // lost — corrupted state, so fail loudly instead of silently reshaping.
-    void SplatData::verify_or_resize_non_q16_shN(size_t n, size_t cap, uint32_t layout_rest) {
-        if (_shN.is_valid() && _shN.dtype() == DataType::Float16) {
-            if (swizzled_storage_matches(_shN, ShNRepr::IeeeF16, _shN_value_bounds,
-                                         n, cap, layout_rest)) {
-                return;
-            }
-            const size_t q16_need = sh_value_quant::sh_value_u16_count(n, layout_rest);
-            if (q16_need > 0 && static_cast<size_t>(_shN.numel()) == q16_need) {
-                LOG_ERROR("shN looks like q16 codes (numel={}) but bounds are missing — "
-                          "refusing to reinterpret as IEEE f16",
-                          _shN.numel());
-                throw std::runtime_error(
-                    "shN storage: q16 codes without bounds — corrupted state");
-            }
-            resize_swizzled_storage_preserving(_shN, ShNRepr::IeeeF16, n, cap, layout_rest);
-            return;
-        }
-        if (!swizzled_storage_matches(_shN, ShNRepr::F32Swizzle, _shN_value_bounds,
-                                      n, cap, layout_rest)) {
-            resize_swizzled_storage_preserving(_shN, ShNRepr::F32Swizzle, n, cap, layout_rest);
-        }
+        _active_sh_degree = std::clamp(sh_degree, 0, _max_sh_degree);
     }
 
     Tensor SplatData::allocate_named_param(
@@ -1746,74 +745,19 @@ namespace geosun::splat::core {
 
     void SplatData::set_max_sh_degree(int sh_degree) {
         const int target_degree = std::clamp(sh_degree, 0, MAX_SUPPORTED_SH_DEGREE);
-        if (_max_sh_degree == target_degree) {
-            if (_active_sh_degree > _max_sh_degree) {
-                _active_sh_degree = _max_sh_degree;
-            }
-            const size_t n = static_cast<size_t>(size());
-            const size_t cap = _means.is_valid() ? std::max<size_t>(_means.capacity(), n) : n;
-            const auto layout_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
-            if (shN_value_quantized()) {
-                if (!swizzled_storage_matches(_shN, ShNRepr::Q16PadDropped, _shN_value_bounds,
-                                              n, cap, layout_rest)) {
-                    throw std::runtime_error(
-                        "set_max_sh_degree: q16 shN storage inconsistent — codec owns q16 sizing");
-                }
-                return;
-            }
-            verify_or_resize_non_q16_shN(n, cap, layout_rest);
-            return;
-        }
-
-        // Changing MAX degree changes the swizzled topology. q16 / IEEE f16 residents
-        // cannot be relayouted byte-wise — run the documented safe sequence here:
-        // decode to canonical fp32 (old layout), drop the compact form, relayout as
-        // fp32 at the new topology. The model leaves this call UNQUANTIZED; the
-        // training codec re-applies q16 at the next quant entry point. Cold path
-        // (scene setup / degree change UI), so the host-side dequant is fine.
-        if (shN_value_quantized() || shN_ieee_f16()) {
-            const size_t n_now = static_cast<size_t>(size());
-            Tensor canonical = shN_canonical(); // decodes q16 / casts ieee-f16, old max rest
-            _shN = Tensor{};
-            _shN_value_bounds = Tensor{};
-            _max_sh_degree = target_degree;
-            if (_active_sh_degree > _max_sh_degree) {
-                _active_sh_degree = _max_sh_degree;
-            }
-            const size_t cap_now = _means.is_valid() ? std::max<size_t>(_means.capacity(), n_now)
-                                                     : n_now;
-            const auto new_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
-            _shN = allocate_swizzled_shN(n_now, cap_now, new_rest);
-            if (canonical.is_valid() && canonical.numel() > 0 && n_now > 0 && new_rest > 0) {
-                if (canonical.device() != Device::CUDA) {
-                    canonical = canonical.cuda();
-                }
-                const auto src_rest = static_cast<uint32_t>(canonical.size(1));
-                const auto copy_rest = std::min(src_rest, new_rest);
-                if (copy_rest > 0) {
-                    reorder_canonical_into_swizzled(canonical, _shN, n_now, copy_rest, new_rest);
-                }
-            }
-            LOG_DEBUG("set_max_sh_degree: relayouted compact shN via canonical to degree {}; "
-                      "model left fp32 for codec requantization",
-                      target_degree);
-            return;
-        }
-
-        const auto old_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
         _max_sh_degree = target_degree;
         if (_active_sh_degree > _max_sh_degree) {
             _active_sh_degree = _max_sh_degree;
         }
-
         const size_t n = static_cast<size_t>(size());
         const size_t cap = _means.is_valid() ? std::max<size_t>(_means.capacity(), n) : n;
-        resize_swizzled_storage_preserving(_shN,
-                                           ShNRepr::F32Swizzle,
-                                           n,
-                                           cap,
-                                           static_cast<uint32_t>(max_sh_coeffs_rest()),
-                                           /*src_rest_hint=*/old_rest);
+        const auto layout_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
+        const Device device = _means.is_valid() ? _means.device() : Device::CUDA;
+        if (layout_rest == 0u) {
+            _shN = Tensor{};
+            return;
+        }
+        _shN = normalize_canonical_shN(std::move(_shN), n, layout_rest, device, cap);
     }
 
     bool SplatData::set_sh_degree(const int sh_degree) {
@@ -1869,22 +813,8 @@ namespace geosun::splat::core {
             grow_direct(_means, capacity);
         if (_sh0.is_valid())
             grow_direct(_sh0, capacity);
-        if (_shN.is_valid()) {
-            const auto layout_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
-            // q16: capacity is pad-dropped uint16 cells.
-            // fp32 and ieee-f16: capacity is float4-swizzled element count.
-            if (shN_value_quantized()) {
-                const size_t need = sh_value_quant::sh_value_u16_count(capacity, layout_rest);
-                if (need > 0)
-                    grow_direct(_shN, need);
-                if (_shN_value_bounds.is_valid()) {
-                    const size_t nb = sh_value_quant::n_bounds_for_prims(capacity) * 2;
-                    if (nb > 0)
-                        grow_direct(_shN_value_bounds, nb);
-                }
-            } else {
-                grow_direct(_shN, sh_swizzled_float_count(capacity, layout_rest));
-            }
+        if (_shN.is_valid() && _shN.numel() > 0) {
+            grow_direct(_shN, capacity);
         }
         if (_scaling.is_valid())
             grow_direct(_scaling, capacity);
@@ -2252,7 +1182,6 @@ namespace geosun::splat::core {
         Tensor saved_sb_params = _sb_params;
         const int saved_sb_lobes = _sb_lobes;
         Tensor saved_shN = _shN;
-        Tensor saved_bounds = _shN_value_bounds;
         Tensor saved_deleted = _deleted;
         Tensor saved_densify = _densification_info;
         Tensor saved_max_share = _max_screen_share;
@@ -2267,7 +1196,6 @@ namespace geosun::splat::core {
             _sb_params = saved_sb_params;
             _sb_lobes = saved_sb_lobes;
             _shN = saved_shN;
-            _shN_value_bounds = saved_bounds;
             _deleted = saved_deleted;
             _densification_info = saved_densify;
             _max_screen_share = saved_max_share;
@@ -2304,22 +1232,8 @@ namespace geosun::splat::core {
             Tensor gathered_shN;
             const auto layout_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
             if (_shN.is_valid() && _shN.numel() > 0 && layout_rest > 0) {
-                if (_shN.dtype() != DataType::Float32 || shN_value_quantized() || shN_ieee_f16()) {
-                    Tensor canon = shN_canonical();
-                    if (canon.device() != _means.device()) {
-                        canon = canon.to(_means.device());
-                    }
-                    Tensor kept_canon = canon.index_select(0, kept_indices).contiguous();
-                    gathered_shN = allocate_swizzled_shN(new_size, new_size, layout_rest);
-                    reorder_canonical_into_swizzled(kept_canon, gathered_shN, new_size,
-                                                    layout_rest, layout_rest);
-                } else {
-                    gathered_shN = allocate_swizzled_shN(new_size, new_size, layout_rest);
-                    const cudaStream_t stream =
-                        prepare_inputs_for_stream({&_shN, &kept_indices}, gathered_shN.stream());
-                    shN_swizzled_gather_self(_shN.ptr<float>(), gathered_shN.ptr<float>(),
-                                             kept_indices.ptr<int>(), new_size, 0, layout_rest, stream);
-                }
+                gathered_shN = gather_rows(_shN);
+                gathered_shN.set_name("splat.shN");
             }
 
             Tensor new_means = home_param_tensor(gathered_means, _means, _tensor_allocator,
@@ -2332,10 +1246,8 @@ namespace geosun::splat::core {
                                                     "SplatData.rotation");
             Tensor new_opacity = home_param_tensor(gathered_opacity, _opacity, _tensor_allocator,
                                                    "SplatData.opacity");
-            if (gathered_shN.is_valid() && !sh_value_quant::enabled() && _tensor_allocator) {
-                gathered_shN = home_swizzled_shN(gathered_shN, new_size,
-                                                 _means.is_valid() ? _means.capacity() : new_size,
-                                                 layout_rest, _tensor_allocator, "SplatData.shN");
+            if (gathered_shN.is_valid() && _tensor_allocator) {
+                gathered_shN = home_param_tensor(gathered_shN, _shN, _tensor_allocator, "SplatData.shN");
             }
 
             _means = std::move(new_means);
@@ -2350,11 +1262,9 @@ namespace geosun::splat::core {
             }
 
             if (gathered_shN.is_valid()) {
-                _shN_value_bounds = Tensor{};
                 _shN = std::move(gathered_shN);
-                if (sh_value_quant::enabled()) {
-                    (void)apply_shN_value_quant();
-                }
+            } else {
+                _shN = Tensor{};
             }
 
             _densification_info = Tensor();
@@ -2423,42 +1333,19 @@ namespace geosun::splat::core {
             if (!_shN.is_valid()) {
                 throw std::runtime_error("shN tensor must be valid when max_sh_degree > 0");
             }
-            // On-disk format is canonical [N, K, 3]; deswizzle before writing for
-            // forward compatibility and to keep the format identical to pre-swizzle builds.
             if (current_tensor_serialization_sink()) {
-                const auto primitives =
-                    static_cast<std::size_t>(size());
-                const auto coefficients =
-                    static_cast<std::uint32_t>(
-                        max_sh_coeffs_rest());
-                const auto quantized =
-                    shN_value_quantized();
+                const auto primitives = static_cast<std::size_t>(size());
+                const auto coefficients = static_cast<std::uint32_t>(max_sh_coeffs_rest());
                 serialize_tensor_with_descriptor(
                     os, _shN,
                     TensorSerializationDescriptor{
-                        .serialized_shape =
-                            TensorShape{
-                                primitives,
-                                coefficients,
-                                SH_CHANNELS,
-                            },
+                        .serialized_shape = TensorShape{primitives, coefficients, SH_CHANNELS},
                         .dtype = DataType::Float32,
-                        // Preserve the exact legacy LFKP header emitted by
-                        // shN_canonical_cpu().
                         .serialized_device = Device::CPU,
-                        .encoding =
-                            quantized
-                                ? TensorPayloadEncoding::
-                                      QuantizedShToCanonical
-                                : TensorPayloadEncoding::
-                                      SwizzledShToCanonical,
+                        .encoding = TensorPayloadEncoding::NativeContiguous,
                         .sh_primitives = primitives,
                         .sh_coefficients_rest = coefficients,
-                        .sh_layout_coefficients_rest =
-                            coefficients,
-                    },
-                    quantized ? &_shN_value_bounds
-                              : nullptr);
+                    });
             } else {
                 Tensor shN_canon = shN_canonical_cpu();
                 os << shN_canon;
@@ -2730,34 +1617,8 @@ namespace geosun::splat::core {
         }
 
         Tensor loaded_shN;
-        Tensor uploaded_shN_canon;
-        uint32_t shN_src_rest = 0;
-        uint32_t shN_layout_rest = 0;
-        if (max_sh > 0) {
-            // shN_canon is canonical [N, K, 3]; reorder into swizzled storage.
-            const size_t cap = std::max<size_t>(loaded_means.capacity(), n);
-            shN_layout_rest = sh_rest_coefficients_for_degree(max_sh);
-            loaded_shN = allocate_swizzled_shN(n,
-                                               cap,
-                                               shN_layout_rest,
-                                               tensor_allocator,
-                                               "SplatData.shN");
-            shN_src_rest = std::min(canonical_rest_coefficients(shN_canon), shN_layout_rest);
-            if (shN_canon.is_valid() && shN_canon.numel() > 0 && n > 0 && shN_src_rest > 0 &&
-                shN_layout_rest > 0) {
-                if (shN_canon.device() == Device::CUDA) {
-                    uploaded_shN_canon = std::move(shN_canon);
-                } else {
-                    uploaded_shN_canon = shN_canon.to(Device::CUDA, upload_stream);
-                }
-                if (!uploaded_shN_canon.is_contiguous()) {
-                    uploaded_shN_canon = uploaded_shN_canon.contiguous();
-                }
-            }
-        } else {
-            // Allocate an empty swizzled tensor so _shN is valid even at SH degree 0.
-            const size_t cap = std::max<size_t>(loaded_means.capacity(), n);
-            loaded_shN = allocate_swizzled_shN(n, cap, 0, tensor_allocator, "SplatData.shN");
+        if (max_sh > 0 && shN_canon.is_valid() && shN_canon.numel() > 0) {
+            loaded_shN = copy_param(std::move(shN_canon), "SplatData.shN");
         }
 
         Tensor loaded_deleted;
@@ -2793,13 +1654,6 @@ namespace geosun::splat::core {
             upload_stream,
             "while completing SplatData GPU upload");
 
-        if (uploaded_shN_canon.is_valid()) {
-            reorder_canonical_into_swizzled(uploaded_shN_canon,
-                                            loaded_shN,
-                                            n,
-                                            shN_src_rest,
-                                            shN_layout_rest);
-        }
         const auto gpu_upload_finished =
             std::chrono::steady_clock::now();
 
@@ -3037,15 +1891,9 @@ namespace geosun::splat::core {
             result->_max_sh_degree = max_sh_degree;
             result->_active_sh_degree = active_sh_degree;
             result->_scene_scale = scene_scale;
-            result->_shN = allocate_swizzled_shN(
-                n, std::max<std::size_t>(result->_means.capacity(), n),
-                static_cast<std::uint32_t>(sh_rest_coefficients_for_degree(max_sh_degree)),
-                result->_tensor_allocator, "SplatData.shN");
-            if (shN_canonical.numel() > 0)
-                reorder_canonical_into_swizzled(
-                    shN_canonical.cuda(), result->_shN, n,
-                    static_cast<std::size_t>(sh_rest_coefficients_for_degree(max_sh_degree)),
-                    static_cast<std::size_t>(sh_rest_coefficients_for_degree(max_sh_degree)));
+            if (max_sh_degree > 0 && shN_canonical.numel() > 0) {
+                result->_shN = copy_param(std::move(shN_canonical), "SplatData.shN");
+            }
             if (deleted.is_valid()) {
                 auto deleted_bool = std::move(deleted).to(DataType::Bool);
                 result->_deleted_count.store(
@@ -3166,9 +2014,7 @@ namespace geosun::splat::core {
             const int64_t feature_shape = 1; // Training is locked to SH0
 
             // Create final tensors first to avoid pool allocations
-            Tensor means_, scaling_, rotation_, opacity_, sh0_, shN_, shN_bounds_;
-            const bool direct_q16 = capacity > 0 && feature_shape > 1 &&
-                                    sh_value_quant::enabled();
+            Tensor means_, scaling_, rotation_, opacity_, sh0_, shN_;
 
             if (capacity > 0 && capacity < num_points) {
                 LOG_DEBUG("capacity {} was lower than num_points {}.  Matching capacity to points. ", capacity, num_points);
@@ -3218,27 +2064,7 @@ namespace geosun::splat::core {
                           sh0_.is_valid(), static_cast<void*>(sh0_.ptr<float>()),
                           sh0_.shape().str(), sh0_.numel());
 
-                if (direct_q16) {
-                    const auto rest = static_cast<uint32_t>(feature_shape - 1);
-                    const auto n_cells = sh_value_quant::sh_value_u16_count(num_points, rest);
-                    const auto cap_cells = sh_value_quant::sh_value_u16_count(static_cast<size_t>(capacity), rest);
-                    const auto n_bounds = sh_value_quant::n_bounds_for_prims(num_points);
-                    const auto cap_bounds = sh_value_quant::n_bounds_for_prims(static_cast<size_t>(capacity));
-                    shN_ = allocate_param_tensor(TensorShape({n_cells}), cap_cells,
-                                                 tensor_allocator, "SplatData.shN", DataType::Float16);
-                    shN_bounds_ = allocate_param_tensor(TensorShape({n_bounds * 2}), cap_bounds * 2,
-                                                        tensor_allocator, "SplatData.shN_value_bounds");
-                    shN_.zero_();
-                    shN_bounds_.zero_();
-                } else {
-                    shN_ = allocate_swizzled_shN(num_points,
-                                                 static_cast<size_t>(capacity),
-                                                 static_cast<uint32_t>(feature_shape - 1),
-                                                 tensor_allocator,
-                                                 "SplatData.shN");
-                }
-                LOG_DEBUG("  shN_ allocated: is_valid={}, shape={}, numel={}",
-                          shN_.is_valid(), shN_.shape().str(), shN_.numel());
+                LOG_DEBUG("  shN_ allocated: empty (SH0)");
 
                 LOG_DEBUG("Computing and filling values...");
             }
@@ -3271,10 +2097,6 @@ namespace geosun::splat::core {
 
                 sh0_.copy_from(colors.unsqueeze(1));
                 sh0_.sub_(0.5f).div_(kInvSH);
-
-                if (!direct_q16) {
-                    shN_.zero_();
-                }
             } else {
                 // No capacity specified - use pool
                 Tensor means_temp;
@@ -3350,14 +2172,8 @@ namespace geosun::splat::core {
                 std::move(scaling_),
                 std::move(rotation_),
                 std::move(opacity_),
-                scene_scale,
-                capacity > 0 ? SplatData::ShNLayout::Swizzled
-                             : SplatData::ShNLayout::Canonical);
+                scene_scale);
             result.set_tensor_allocator(std::move(tensor_allocator));
-            if (direct_q16) {
-                result.shN_value_bounds() = std::move(shN_bounds_);
-                result.shN_value_bounds().set_name("splat.shN_value_bounds");
-            }
             if (params.optimization.sb_lobes > 0) {
                 result.init_spherical_beta(params.optimization.sb_lobes, params.optimization.sb_min_beta);
             }
@@ -3372,83 +2188,6 @@ namespace geosun::splat::core {
             return std::unexpected(
                 std::format("Failed to initialize SplatData: {}", e.what()));
         }
-    }
-
-    bool SplatData::apply_shN_value_quant() {
-        if (!sh_value_quant::enabled()) {
-            return false;
-        }
-        Tensor& shN = this->shN();
-        if (!shN.is_valid() || shN.numel() == 0) {
-            return false;
-        }
-        if (shN.dtype() == DataType::Float16 && shN_value_quantized()) {
-            return false;
-        }
-
-        const auto n = static_cast<size_t>(size());
-        const auto rest = static_cast<std::uint32_t>(max_sh_coeffs_rest());
-        if (n == 0 || rest == 0) {
-            return false;
-        }
-
-        const auto cap = means().is_valid()
-                             ? std::max(means().capacity() > 0 ? means().capacity() : n, n)
-                             : n;
-        const auto n_cells = sh_value_quant::sh_value_u16_count(n, rest);
-        const auto capacity_cells = sh_value_quant::sh_value_u16_count(cap, rest);
-        const auto n_bounds = sh_value_quant::n_bounds_for_prims(n);
-        const auto n_bounds_cap = sh_value_quant::n_bounds_for_prims(cap);
-
-        Tensor u16 = allocate_named_param(
-            TensorShape({n_cells}),
-            std::max(n_cells, capacity_cells),
-            DataType::Float16,
-            "SplatData.shN");
-        Tensor bounds = allocate_named_param(
-            TensorShape({n_bounds * 2}),
-            std::max(n_bounds, n_bounds_cap) * 2,
-            DataType::Float32,
-            "SplatData.shN_value_bounds");
-        u16.set_name("splat.shN");
-        bounds.set_name("splat.shN_value_bounds");
-
-        Tensor float_src = shN;
-        if (float_src.dtype() == DataType::Float16) {
-            float_src = float_src.to(DataType::Float32);
-        }
-        if (float_src.device() != Device::CUDA) {
-            float_src = float_src.cuda();
-        }
-        if (!float_src.is_contiguous()) {
-            float_src = float_src.contiguous();
-        }
-
-        const cudaStream_t stream = getCurrentCUDAStream();
-        if (u16.stream() != stream) {
-            u16.set_stream(stream);
-        }
-        if (bounds.stream() != stream) {
-            bounds.set_stream(stream);
-        }
-        if (float_src.stream() != stream) {
-            float_src.set_stream(stream);
-        }
-
-        sh_value_quant::encode_shN_float4_to_u16(
-            float_src.ptr<float>(),
-            reinterpret_cast<std::uint16_t*>(resolve_exportable_device_ptr(u16)),
-            static_cast<float*>(resolve_exportable_device_ptr(bounds)),
-            n,
-            rest,
-            stream);
-        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream), "sh_value quant codec stream barrier");
-
-        shN = std::move(u16);
-        shN_value_bounds() = std::move(bounds);
-        LOG_DEBUG("SH value quant applied: N={} cap={} rest={} cells={} bounds={}",
-                  n, cap, rest, n_cells, n_bounds);
-        return true;
     }
 
 } // namespace geosun::splat::core

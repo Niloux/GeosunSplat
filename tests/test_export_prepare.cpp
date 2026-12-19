@@ -98,8 +98,7 @@ namespace {
             geosun::splat::core::Tensor::from_vector(scaling_v, geosun::splat::core::TensorShape({n, 3}), device),
             geosun::splat::core::Tensor::from_vector(rotation_v, geosun::splat::core::TensorShape({n, 4}), device),
             geosun::splat::core::Tensor::from_vector(opacity_v, geosun::splat::core::TensorShape({n, 1}), device),
-            5.0f,
-            geosun::splat::core::SplatData::ShNLayout::Canonical);
+            5.0f);
         splat.set_active_sh_degree(std::clamp(active_sh_degree, 0, max_sh_degree));
 
         if (sb_lobes > 0) {
@@ -312,8 +311,7 @@ namespace {
             geosun::splat::core::Tensor::from_vector(scaling_v, geosun::splat::core::TensorShape({kFg, 3}), geosun::splat::core::Device::CUDA),
             geosun::splat::core::Tensor::from_vector(rotation_v, geosun::splat::core::TensorShape({kFg, 4}), geosun::splat::core::Device::CUDA),
             geosun::splat::core::Tensor::from_vector(opacity_v, geosun::splat::core::TensorShape({kFg, 1}), geosun::splat::core::Device::CUDA),
-            20.0f,
-            geosun::splat::core::SplatData::ShNLayout::Canonical);
+            20.0f);
 
         auto sky = make_non_black_skybox();
         sky.up_axis = {0.0f, 0.0f, 1.0f};
@@ -429,8 +427,7 @@ namespace {
             geosun::splat::core::Tensor::from_vector(scaling_v, geosun::splat::core::TensorShape({kN, 3}), geosun::splat::core::Device::CUDA),
             geosun::splat::core::Tensor::from_vector(rotation_v, geosun::splat::core::TensorShape({kN, 4}), geosun::splat::core::Device::CUDA),
             geosun::splat::core::Tensor::from_vector(opacity_v, geosun::splat::core::TensorShape({kN, 1}), geosun::splat::core::Device::CUDA),
-            20.0f,
-            geosun::splat::core::SplatData::ShNLayout::Canonical);
+            20.0f);
 
         const fs::path sog_path = tmp.path / "rounded.sog";
         ASSERT_TRUE(geosun::splat::io::save_sog(
@@ -670,8 +667,7 @@ namespace {
             splat_sh3->scaling_raw().clone(),
             splat_sh3->rotation_raw().clone(),
             splat_sh3->opacity_raw().clone(),
-            splat_sh3->get_scene_scale(),
-            geosun::splat::core::SplatData::ShNLayout::Canonical);
+            splat_sh3->get_scene_scale());
 
         constexpr int kSize = 64;
         geosun::splat::core::Camera cam(
@@ -709,6 +705,91 @@ namespace {
         }
         EXPECT_GT(max_diff, 0.1f);
         EXPECT_GT(sum_diff / static_cast<double>(img3.numel()), 0.01);
+    }
+
+    TEST(ExportPrepareTest, ExternalSh3PlyLoadsDenseFloat32ShNAndSaveSogRejectsUnstrippedSh3) {
+        ScopedTempDir tmp("sh3_dense_and_sog_reject");
+
+        // 1. Construct a small SH3 SplatData ([N, 15, 3] float32 shN).
+        constexpr size_t kN = 16;
+        auto sh3 = make_synthetic_splat(kN, /*max_sh=*/3, /*active_sh=*/3, /*sb_lobes=*/0);
+        ASSERT_TRUE(sh3.shN().is_valid());
+        EXPECT_EQ(sh3.shN().dtype(), geosun::splat::core::DataType::Float32);
+        EXPECT_TRUE(sh3.shN().is_contiguous());
+        EXPECT_EQ(sh3.shN().shape().dims(), (std::vector<size_t>{kN, 15, 3}));
+
+        // 2. save_sog() directly on unstripped SH3 must fail explicitly mentioning SH0 / strip.
+        const fs::path rejected_sog = tmp.path / "rejected_sh3.sog";
+        const auto direct_res = geosun::splat::io::save_sog(
+            sh3, {.output_path = rejected_sog, .kmeans_iterations = 4, .use_gpu = true});
+        ASSERT_FALSE(direct_res.has_value());
+        const std::string err_msg = direct_res.error().format();
+        EXPECT_TRUE(err_msg.find("SH0") != std::string::npos || err_msg.find("strip") != std::string::npos)
+            << "Unexpected error message: " << err_msg;
+        EXPECT_FALSE(fs::exists(rejected_sog));
+
+        // 3. prepare_splat_for_export() -> save_sog() succeeds as SH0.
+        const auto prep = geosun::splat::core::prepare_splat_for_export(
+            sh3, nullptr, {.include_sb = false, .include_background = false});
+        EXPECT_EQ(prep.effective_sh_degree, 0);
+        EXPECT_EQ(prep.splat.get_max_sh_degree(), 0);
+        EXPECT_FALSE(prep.splat.shN().is_valid() && prep.splat.shN().numel() > 0);
+        const fs::path ok_sog = tmp.path / "stripped_sh0.sog";
+        const auto ok_res = geosun::splat::io::save_sog(
+            prep.splat, {.output_path = ok_sog, .kmeans_iterations = 4, .use_gpu = true});
+        ASSERT_TRUE(ok_res.has_value()) << ok_res.error().format();
+
+        auto loader = geosun::splat::io::Loader::create();
+        ASSERT_TRUE(loader != nullptr);
+        const auto sog_load = loader->load(ok_sog);
+        ASSERT_TRUE(sog_load.has_value()) << sog_load.error().format();
+        const auto& loaded_sog = *std::get<std::shared_ptr<geosun::splat::core::SplatData>>(sog_load->data);
+        EXPECT_EQ(loaded_sog.get_max_sh_degree(), 0);
+        EXPECT_EQ(loaded_sog.size(), kN);
+
+        // 4. Write/read an SH3 PLY: verify contiguous float32 [N, 15, 3] shN and clean forward render.
+        const fs::path sh3_ply = tmp.path / "roundtrip_sh3.ply";
+        const auto ply_save = geosun::splat::io::save_ply(sh3, {.output_path = sh3_ply, .binary = true});
+        ASSERT_TRUE(ply_save.has_value()) << ply_save.error().format();
+
+        const auto ply_load = loader->load(sh3_ply);
+        ASSERT_TRUE(ply_load.has_value()) << ply_load.error().format();
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<geosun::splat::core::SplatData>>(ply_load->data));
+        const auto loaded_ply = std::get<std::shared_ptr<geosun::splat::core::SplatData>>(ply_load->data);
+        ASSERT_NE(loaded_ply, nullptr);
+        EXPECT_EQ(loaded_ply->size(), kN);
+        EXPECT_EQ(loaded_ply->get_max_sh_degree(), 3);
+        EXPECT_EQ(loaded_ply->get_active_sh_degree(), 3);
+        ASSERT_TRUE(loaded_ply->shN().is_valid());
+        EXPECT_EQ(loaded_ply->shN().dtype(), geosun::splat::core::DataType::Float32);
+        EXPECT_TRUE(loaded_ply->shN().is_contiguous());
+        EXPECT_EQ(loaded_ply->shN().shape().dims(), (std::vector<size_t>{kN, 15, 3}));
+
+        // Verify SH coefficients round-tripped faithfully.
+        const auto orig_shN = sh3.shN().cpu().contiguous();
+        const auto load_shN = loaded_ply->shN().cpu().contiguous();
+        ASSERT_EQ(orig_shN.numel(), load_shN.numel());
+        for (size_t i = 0; i < orig_shN.numel(); ++i) {
+            EXPECT_NEAR(orig_shN.ptr<float>()[i], load_shN.ptr<float>()[i], 1e-6f);
+        }
+
+        // Forward-render cleanly without crash.
+        constexpr int kSize = 32;
+        geosun::splat::core::Camera cam(
+            geosun::splat::core::Tensor::eye(3, geosun::splat::core::Device::CPU),
+            geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CPU),
+            32.0f, 32.0f, 16.0f, 16.0f,
+            geosun::splat::core::Tensor{}, geosun::splat::core::Tensor{},
+            geosun::splat::core::CameraModelType::PINHOLE,
+            "sh3_dense.png",
+            fs::path{"sh3_dense.png"},
+            fs::path{},
+            kSize, kSize, 0, 0);
+        auto bg = geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CUDA);
+        const auto rendered = geosun::splat::training::gsplat_rasterize(
+            cam, *loaded_ply, bg, 1.0f, false, geosun::splat::training::GsplatRenderMode::RGB, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(rendered.image.numel(), static_cast<size_t>(3 * kSize * kSize));
     }
 
 } // namespace

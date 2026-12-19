@@ -32,6 +32,27 @@ namespace geosun::splat::core {
         struct TrainingParameters;
     }
 
+    inline constexpr std::uint32_t kShChannels = 3u;
+    inline constexpr std::uint32_t kShMaxCoeffsRest = 15u;
+
+    [[nodiscard]] inline constexpr std::uint32_t sh_rest_coefficients_for_degree(int degree) noexcept {
+        if (degree <= 0) {
+            return 0u;
+        }
+        const auto d = std::min<std::uint32_t>(static_cast<std::uint32_t>(degree), 3u);
+        return (d + 1u) * (d + 1u) - 1u;
+    }
+
+    [[nodiscard]] inline constexpr int sh_degree_for_rest_coefficients(std::uint32_t active_coeffs_rest) noexcept {
+        if (active_coeffs_rest >= 15u)
+            return 3;
+        if (active_coeffs_rest >= 8u)
+            return 2;
+        if (active_coeffs_rest >= 3u)
+            return 1;
+        return 0;
+    }
+
     // Per-node tree metadata in the exact layouts the GPU traversal consumes.
     struct NodeBoundsRecord {
         float x = 0.0f, y = 0.0f, z = 0.0f, size = 0.0f;
@@ -193,11 +214,6 @@ namespace geosun::splat::core {
      */
     class LFS_CORE_API SplatData {
     public:
-        enum class ShNLayout {
-            Canonical,
-            Swizzled
-        };
-
         struct FrozenRange {
             std::size_t start = 0;
             std::size_t count = 0;
@@ -214,7 +230,7 @@ namespace geosun::splat::core {
         SplatData(SplatData&& other) noexcept;
         SplatData& operator=(SplatData&& other) noexcept;
 
-        // Constructor
+        // Constructor (shN is canonical contiguous float32 [N, K_rest, 3] or empty for SH0)
         SplatData(int sh_degree,
                   Tensor means,
                   Tensor sh0,
@@ -222,11 +238,10 @@ namespace geosun::splat::core {
                   Tensor scaling,
                   Tensor rotation,
                   Tensor opacity,
-                  float scene_scale,
-                  ShNLayout shN_layout = ShNLayout::Canonical);
+                  float scene_scale);
 
-        // Deep-copies scalars and tensors, including q16 bounds. Skips allocator,
-        // capacity hook, LOD tree, frozen ranges, and layout generation.
+        // Deep-copies scalars and tensors. Skips allocator, capacity hook,
+        // LOD tree, frozen ranges, and layout generation.
         [[nodiscard]] SplatData clone() const;
 
         // Deep-copy tensor state onto an already-created CUDA stream. Device
@@ -287,79 +302,51 @@ namespace geosun::splat::core {
         void reserve_spherical_beta(size_t capacity);
         [[nodiscard]] static Tensor make_spherical_beta_rows(size_t n, int sb_lobes, uint32_t seed, float min_beta = 0.0f);
 
-        // shN is stored in vksplat-style float4-packed swizzled layout: 1D float tensor of
-        // sh_swizzled_float_count(N, max_rest) = ceil(N / SH_REORDER_SIZE)
-        //                                        * slots_for_max_rest
-        //                                        * SH_REORDER_SIZE * 4 floats.
-        // SH0 allocates no shN rest storage; SH1/SH2/SH3 allocate 3/6/12 float4 slots per
-        // primitive. sh_swizzled_index(p, k, max_rest) / shAt(p, k, slots) returns a
-        // float4-slot index (multiply by 4 for the float offset).
-        // shN() / shN_raw() return the swizzled tensor directly. Use shN_canonical() to
-        // materialise a deswizzled [N, K, 3] view for I/O / transforms / scene merge.
+        // shN is either invalid/empty (for SH0 training/export models) or a
+        // canonical contiguous float32 tensor of shape [N, K_rest, 3] (for
+        // external SH1-3 viewing and offline evaluation).
         inline Tensor& shN() { return _shN; }
         inline const Tensor& shN() const { return _shN; }
         inline Tensor& shN_raw() { return _shN; }
         inline const Tensor& shN_raw() const { return _shN; }
 
-        // float2 bounds per 256-splat block when SH value quant is ON.
-        inline Tensor& shN_value_bounds() { return _shN_value_bounds; }
-        inline const Tensor& shN_value_bounds() const { return _shN_value_bounds; }
-        // q16 pad-dropped codes: Float16 bit-patterns + per-block bounds.
-        // IEEE f16 float4-swizzle (exportable viewer path) is also Float16 but has
-        // no bounds — do not treat it as q16.
-        [[nodiscard]] bool shN_value_quantized() const {
-            return _shN.is_valid() && _shN.dtype() == DataType::Float16 &&
-                   _shN_value_bounds.is_valid() && _shN_value_bounds.numel() > 0;
-        }
-        // IEEE half float4-swizzle (same topology as fp32, 2 B/component). Used by
-        // the GUI exportable block so the Vulkan viewer can zero-copy bind half SH.
-        [[nodiscard]] bool shN_ieee_f16() const {
-            return _shN.is_valid() && _shN.dtype() == DataType::Float16 && !shN_value_quantized();
-        }
-
         // Non-SH display attrs (rotation / log-scale / logit opacity) as IEEE f16.
-        // Means stay Float32. Used by the viewer layout when a path stores half
-        // attrs (lodq pool / future exportable packing). Training exportable
-        // currently keeps these as Float32 and zero-copies them into the viewport.
+        // Means stay Float32.
         [[nodiscard]] bool non_sh_attrs_f16() const {
             return _rotation.is_valid() && _rotation.dtype() == DataType::Float16 &&
                    _scaling.is_valid() && _scaling.dtype() == DataType::Float16 &&
                    _opacity.is_valid() && _opacity.dtype() == DataType::Float16;
         }
 
-        // Materialise a deswizzled [N, K, 3] copy of resident shN storage where
+        // Materialise a contiguous [N, K, 3] float32 copy of resident shN storage where
         // K = sh_rest_coeffs of the max SH degree. Always allocates a new tensor — not a view.
-        // When quantized, dequants to fp32 first (PLY/checkpoint bit-compat).
         Tensor shN_canonical() const;
 
-        // Host-side variant for export/checkpoint paths. Copies the resident swizzled buffer
-        // to CPU first and unpacks there, avoiding a full canonical SH allocation on CUDA.
+        // Host-side copy of canonical [N, K, 3] float32 SH-rest storage.
         Tensor shN_canonical_cpu() const;
 
-        // Gather resident FP32/f16/q16 rows into owned canonical Float32 CPU storage.
+        // Gather resident canonical Float32 rows into owned canonical Float32 CPU storage.
         // Indices must be rank-1 CPU integers; call at a model read boundary.
         // The one-argument form includes all stored SH bands.
         Tensor shN_canonical_cpu_rows(const Tensor& row_indices) const;
         Tensor shN_canonical_cpu_rows(const Tensor& row_indices, int degree) const;
 
-        // Host-side variant for export paths. When resident q16/IEEE-f16 SH is on CUDA,
-        // decode it in bands directly into canonical [N, K, 3] host output memory.
+        // Host-side variant for export paths (delegates to shN_canonical_cpu()).
         Tensor shN_canonical_cpu_gpu_decoded() const;
 
-        // Host-side PLY variant. Copies/dequantizes resident SH storage directly into the
-        // final [N, 3*K] channel-major PLY rest layout, avoiding canonical unpack + transpose.
+        // Host-side PLY variant. Copies resident canonical SH storage into the
+        // final [N, 3*K] channel-major PLY rest layout.
         Tensor shN_ply_rest_cpu() const;
 
-        // Clone resident SH storage while retaining capacity headroom required by q16.
+        // Clone resident SH storage while retaining capacity headroom.
         [[nodiscard]] Tensor clone_shN_storage() const;
 
         // Synchronize every unique non-null CUDA home stream, then re-home all valid CUDA
         // tensor members onto the default stream. Call before a trainer destroys its streams.
         void detach_from_streams();
 
-        // Replace _shN with the swizzled form of a canonical-layout source tensor.
-        // `canonical` may be [N, K, 3] or [N, K*3]; K may be 0 for SH degree 0. The
-        // swizzled buffer is allocated/resized to fit N with optional `capacity`.
+        // Replace _shN with a canonical contiguous float32 [N, K_rest, 3] tensor.
+        // `canonical` may be [N, K, 3] or [N, K*3]; K may be 0 for SH degree 0.
         void shN_set_from_canonical(const Tensor& canonical, size_t capacity = 0);
 
         // Number of "rest" SH coefficients implied by the current active SH degree
@@ -426,14 +413,7 @@ namespace geosun::splat::core {
 
         // ========== SH degree management ==========
         void increment_sh_degree();
-        // Non-q16 shN verify/resize shared by degree setters (fail-loud on
-        // unclassifiable Float16 storage). Internal maintenance helper.
-        void verify_or_resize_non_q16_shN(size_t n, size_t cap, uint32_t layout_rest);
         void set_active_sh_degree(int sh_degree);
-        // Attach optional q16 bounds, then set the active SH degree.
-        // Reconstruct/migrate paths that copy pad-dropped codes must pass the
-        // bounds so the tripwire never sees codes without them (#1616, #1678).
-        void set_active_sh_degree(int sh_degree, Tensor shN_value_bounds);
         void set_max_sh_degree(int sh_degree);
         bool set_sh_degree(int sh_degree);
 
@@ -462,18 +442,13 @@ namespace geosun::splat::core {
         [[nodiscard]] bool has_tensor_allocator() const noexcept {
             return static_cast<bool>(_tensor_allocator);
         }
-        // Allocate a named param tensor via the active backing allocator when set
-        // (exportable / Vulkan-external), otherwise zeros_direct. Used by SH q16
-        // encode to keep codes+bounds inside the exportable block.
+        // Allocate a named param tensor via the active backing allocator when set,
+        // otherwise zeros_direct.
         [[nodiscard]] Tensor allocate_named_param(
             const TensorShape& shape,
             std::size_t capacity,
             DataType dtype,
             std::string_view name);
-
-        // Encode float/ieee-f16 shN into allocator-backed pad-dropped q16.
-        // No-op when already quantized, flag off, or shN empty.
-        [[nodiscard]] bool apply_shN_value_quant();
 
         // Optional hook for exportable / external storage growth.
         // When densification needs more rows than the committed exportable block,
@@ -551,12 +526,9 @@ namespace geosun::splat::core {
         // Parameters — any new Tensor member must be added to detach_from_streams().
         Tensor _means;
         Tensor _sh0;
-        // When sh_value quant is ON: Float16 bit-pattern u16 codes,
-        // pad-dropped cell-linear layout (n_cells = coeffs_rest*3). When OFF: Float32
-        // float4-swizzled as before. Access via shN() / data_ptr(); do not assume dtype.
+        // Canonical contiguous Float32 [N, K_rest, 3] for external SH1-3 viewing/eval;
+        // invalid/empty for SH0 training and export models.
         Tensor _shN;
-        // float2 bounds per 256-splat block (only when quant ON); empty when fp32.
-        Tensor _shN_value_bounds;
         Tensor _scaling;
         Tensor _rotation;
         Tensor _opacity;

@@ -6,11 +6,9 @@
 #include "core/alloc_counter.hpp"
 #include "core/assert.hpp"
 #include "core/camera.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
 #include "core/logger.hpp"
-#include "core/sh_value_quant.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
@@ -19,7 +17,6 @@
 #include "kernels/mrnf_kernels.hpp"
 #include "training/mean_step_scale.cuh"
 #include "training/ray_depth_step.cuh"
-#include "training/sh_value_storage.hpp"
 #include "strategy_utils.hpp"
 #include "training/dataset.hpp"
 #include <algorithm>
@@ -559,37 +556,10 @@ namespace geosun::splat::training {
                 param = std::move(new_param);
             };
 
-            // shN capacity units depend on resident layout: float4-swizzle floats
-            // (fp32 / IEEE f16) or pad-dropped q16 u16 cells. Never treat q16 cell
-            // capacity as float-slot capacity.
-            const auto layout_rest = static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest());
-            auto ensure_shN_capacity_direct = [capacity, layout_rest, &is_interop_external,
-                                               this](Tensor& param) {
-                if (is_interop_external(param))
-                    return;
-                const bool q16 = _splat_data->shN_value_quantized();
-                const size_t need_cap =
-                    q16 ? geosun::splat::core::sh_value_quant::sh_value_u16_count(capacity, layout_rest)
-                        : geosun::splat::core::sh_swizzled_float_count(capacity, layout_rest);
-                if (param.capacity() >= need_cap)
-                    return;
-                // Refuse to grow quantized codes with a float memcpy — expand via
-                // ensure_shN_fp32 / commit instead.
-                if (param.dtype() != DataType::Float32) {
-                    LOG_DEBUG("MRNF: skip pre-alloc grow of non-float shN (dtype={})",
-                              static_cast<int>(param.dtype()));
-                    return;
-                }
-                auto new_param = Tensor::zeros_direct(param.shape(), need_cap);
-                cudaMemcpy(new_param.ptr<float>(), param.ptr<float>(),
-                           param.numel() * sizeof(float), cudaMemcpyDeviceToDevice);
-                param = std::move(new_param);
-            };
-
             ensure_capacity_direct(_splat_data->means());
             ensure_capacity_direct(_splat_data->sh0());
-            if (layout_rest > 0 && _splat_data->shN().is_valid() && _splat_data->shN().numel() > 0) {
-                ensure_shN_capacity_direct(_splat_data->shN());
+            if (_splat_data->max_sh_coeffs_rest() > 0 && _splat_data->shN().is_valid() && _splat_data->shN().numel() > 0) {
+                ensure_capacity_direct(_splat_data->shN());
             }
             ensure_capacity_direct(_splat_data->scaling_raw());
             ensure_capacity_direct(_splat_data->rotation_raw());
@@ -598,9 +568,6 @@ namespace geosun::splat::training {
                 ensure_capacity_direct(_splat_data->sb_params());
             }
         }
-
-        // Convert shN to pad-dropped u16 after reserving float capacity.
-        geosun::splat::training::sh_value::apply_shN_value_quant(*_splat_data);
 
         _optimizer = create_optimizer(*_splat_data, *_params);
         _optimizer->allocate_gradients(_params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0);
@@ -990,15 +957,6 @@ namespace geosun::splat::training {
             _precomputed_edge_scores = Tensor();
             _edge_precompute_valid = false;
             reset_edge_accumulator();
-            // Topology freeze safety net: re-encode if the stop_refine step still
-            // holds float SH (every regular refine already commits). is_refining()
-            // classifies this boundary as an exclusive mutation step even when it
-            // is off cadence, so Trainer holds render_mutex_ across this commit.
-            if (geosun::splat::core::sh_value_quant::enabled() &&
-                _splat_data->shN().is_valid() &&
-                _splat_data->shN().dtype() == geosun::splat::core::DataType::Float32) {
-                geosun::splat::training::sh_value::commit_shN_after_mutation(*_splat_data);
-            }
             _refine_weight_max = Tensor();
             _densify_n_scratch.release();
             reset_exchange_state();
@@ -1473,14 +1431,6 @@ namespace geosun::splat::training {
             } else {
                 _splat_data->_max_screen_share.zero_();
             }
-        }
-
-        // q16 refine never expands; this commit is a safety net for IEEE-f16
-        // or any leftover float workspace (e.g. tests that still expand).
-        if (geosun::splat::core::sh_value_quant::enabled() &&
-            _splat_data->shN().is_valid() &&
-            _splat_data->shN().dtype() == geosun::splat::core::DataType::Float32) {
-            geosun::splat::training::sh_value::commit_shN_after_mutation(*_splat_data);
         }
 
         _densify_n_scratch.release();
@@ -2375,8 +2325,7 @@ namespace geosun::splat::training {
                 conserve_axis_scale);
 
             if (use_shN) {
-                geosun::splat::training::sh_value::gather_shN_to_canonical(
-                    *_splat_data, chunk_indices, child_shN);
+                child_shN = _splat_data->shN().index_select(0, chunk_indices).contiguous();
             }
             Tensor child_sb;
             if (_splat_data->has_spherical_beta()) {
@@ -2385,7 +2334,6 @@ namespace geosun::splat::training {
 
             size_t append_start = 0;
             Tensor filled;
-            geosun::splat::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
             if (free_count() > 0) {
                 auto [filled_indices, remaining_after_fill] = fill_free_slots_with_data(
                     child_means,
@@ -2395,7 +2343,6 @@ namespace geosun::splat::training {
                     child_shN,
                     child_raw_opacities,
                     static_cast<int64_t>(count),
-                    &shn_batch,
                     child_sb.is_valid() ? &child_sb : nullptr);
                 append_start = count - static_cast<size_t>(remaining_after_fill);
                 filled = std::move(filled_indices);
@@ -2411,7 +2358,6 @@ namespace geosun::splat::training {
                 child_raw_opacities,
                 append_start,
                 count,
-                &shn_batch,
                 child_sb.is_valid() ? &child_sb : nullptr);
             n_append += appended;
             if (_ray_depth_state.is_valid() && append_start + appended > 0) {
@@ -2427,7 +2373,6 @@ namespace geosun::splat::training {
                     inherited);
             }
             clear_rendered_support(chunk_indices);
-            shn_batch.flush();
             reused += append_start;
         }
 
@@ -2520,92 +2465,10 @@ namespace geosun::splat::training {
             t = std::move(dest);
         };
 
-        // shN is swizzled — compact via block-aware gather.
-        const auto layout_rest_u32 = static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest());
-        auto compact_shN_swizzled = [&](Tensor& t, size_t cap_rows, int uint8_fill = -1,
-                                        std::string_view param_name = {}) {
-            if (!t.is_valid() || t.numel() == 0)
-                return;
-            if (layout_rest_u32 == 0)
-                return;
-            auto idx_i32 = valid_indices.dtype() == geosun::splat::core::DataType::Int32
-                               ? valid_indices
-                               : valid_indices.to(geosun::splat::core::DataType::Int32);
-            const size_t cap_floats = cap_rows > 0 ? geosun::splat::core::sh_swizzled_float_count(cap_rows, layout_rest_u32)
-                                                   : geosun::splat::core::sh_swizzled_float_count(new_size, layout_rest_u32);
-            const size_t logical_floats = geosun::splat::core::sh_swizzled_float_count(new_size, layout_rest_u32);
-            if (!param_name.empty() && _splat_data->has_tensor_allocator() &&
-                t.device() == Device::CUDA && t.dtype() == DataType::Float32 &&
-                !geosun::splat::core::sh_value_quant::enabled()) {
-                Tensor dest;
-                try {
-                    dest = _splat_data->allocate_named_param(
-                        TensorShape({logical_floats}), cap_floats, DataType::Float32, param_name);
-                } catch (const std::exception&) {
-                    dest = {};
-                }
-                if (dest.is_valid() && dest.dtype() == DataType::Float32 &&
-                    dest.capacity() >= logical_floats) {
-                    dest.set_stream(t.stream());
-                    if (logical_floats > 0) {
-                        if (dest.data_ptr() == t.data_ptr()) {
-                            auto tmp = Tensor::zeros_direct(
-                                TensorShape({logical_floats}), logical_floats, t.device(), DataType::Float32);
-                            geosun::splat::core::shN_swizzled_gather_self(
-                                t.ptr<float>(), tmp.ptr<float>(),
-                                idx_i32.ptr<int>(), new_size, 0, layout_rest_u32);
-                            dest.copy_from(tmp);
-                        } else {
-                            geosun::splat::core::shN_swizzled_gather_self(
-                                t.ptr<float>(), dest.ptr<float>(),
-                                idx_i32.ptr<int>(), new_size, 0, layout_rest_u32);
-                        }
-                    }
-                    t = std::move(dest);
-                    return;
-                }
-            }
-            auto fresh = Tensor::zeros_direct(TensorShape({logical_floats}), cap_floats, t.device(), t.dtype());
-            if (t.dtype() == DataType::Float32) {
-                if (new_size > 0) {
-                    geosun::splat::core::shN_swizzled_gather_self(
-                        t.ptr<float>(), fresh.ptr<float>(),
-                        idx_i32.ptr<int>(), new_size, 0, layout_rest_u32);
-                }
-            } else if (t.dtype() == DataType::UInt8 || t.dtype() == DataType::Bool) {
-                if (uint8_fill >= 0 && cap_floats > 0) {
-                    fresh.commit_rows(cap_floats);
-                    const cudaError_t err = cudaMemsetAsync(
-                        fresh.ptr<uint8_t>(),
-                        static_cast<unsigned char>(uint8_fill),
-                        cap_floats * sizeof(uint8_t),
-                        fresh.stream());
-                    if (err != cudaSuccess) {
-                        throw std::runtime_error(
-                            std::string("MRNF::compact_splats: cudaMemsetAsync failed: ") +
-                            cudaGetErrorString(err));
-                    }
-                }
-                if (new_size > 0) {
-                    geosun::splat::core::shN_swizzled_gather_self_u8(
-                        t.ptr<uint8_t>(), fresh.ptr<uint8_t>(),
-                        idx_i32.ptr<int>(), new_size, 0, layout_rest_u32);
-                }
-            } else {
-                throw std::runtime_error("MRNF::compact_splats: unsupported swizzled shN dtype");
-            }
-            t = std::move(fresh);
-        };
-
         compact_param(_splat_data->means(), "SplatData.means");
         compact_param(_splat_data->sh0(), "SplatData.sh0");
         if (_splat_data->shN().is_valid() && _splat_data->shN().numel() > 0) {
-            if (_splat_data->shN_value_quantized()) {
-                geosun::splat::training::sh_value::compact_shN_gather(
-                    *_splat_data, valid_indices, old_size, cap);
-            } else {
-                compact_shN_swizzled(_splat_data->shN(), cap, -1, "SplatData.shN");
-            }
+            compact_param(_splat_data->shN(), "SplatData.shN");
         }
         compact_param(_splat_data->scaling_raw(), "SplatData.scaling");
         compact_param(_splat_data->rotation_raw(), "SplatData.rotation");
@@ -2983,7 +2846,6 @@ namespace geosun::splat::training {
         const geosun::splat::core::Tensor& shN,
         const geosun::splat::core::Tensor& opacities,
         int64_t count,
-        geosun::splat::training::sh_value::ShNMutationBatch* shn_batch,
         const geosun::splat::core::Tensor* sb_params) {
 
         using namespace geosun::splat::core;
@@ -3042,13 +2904,8 @@ namespace geosun::splat::training {
         const auto layout_rest = static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest());
         if (layout_rest > 0 && shN.is_valid() && shN.numel() > 0 &&
             _splat_data->shN().is_valid() && _splat_data->shN().numel() > 0) {
-            auto shN_slice = shN.slice(0, 0, slots_to_fill);
-            if (shn_batch) {
-                shn_batch->scatter(target_indices, shN_slice);
-            } else {
-                geosun::splat::training::sh_value::scatter_canonical_into_shN(
-                    *_splat_data, target_indices, shN_slice);
-            }
+            auto shN_slice = shN.slice(0, 0, slots_to_fill).contiguous();
+            _splat_data->shN().index_put_(target_indices, shN_slice);
         }
 
         // Zero residual grads so the post-densify Adam step does not use
@@ -3081,7 +2938,6 @@ namespace geosun::splat::training {
         const geosun::splat::core::Tensor& child_raw_opacities,
         const size_t append_start,
         const size_t K,
-        geosun::splat::training::sh_value::ShNMutationBatch* shn_batch,
         const geosun::splat::core::Tensor* child_sb) {
         using namespace geosun::splat::core;
         if (K <= append_start) {
@@ -3131,12 +2987,8 @@ namespace geosun::splat::training {
         _optimizer->add_new_params(ParamType::Sh0, append_sh0, true);
 
         if (use_shN && append_shN.is_valid() && append_shN.numel() > 0) {
-            if (shn_batch) {
-                shn_batch->append(append_shN, old_size);
-            } else {
-                geosun::splat::training::sh_value::append_canonical_to_shN(
-                    *_splat_data, append_shN, old_size);
-            }
+            _splat_data->shN() = Tensor::cat({_splat_data->shN(), append_shN.contiguous()}, 0);
+            _splat_data->shN().set_name("splat.shN");
         }
         _optimizer->add_new_params(ParamType::Scaling, append_scaling, true);
         _optimizer->add_new_params(ParamType::Rotation, append_rotation, true);
@@ -3441,12 +3293,6 @@ namespace geosun::splat::training {
         _step_vis_gids = {};
         _step_vis_gids_model_size = 0;
         compact_splats(keep_mask);
-        // q16 compact stays packed; this commit is only for a leftover float workspace.
-        if (geosun::splat::core::sh_value_quant::enabled() &&
-            _splat_data->shN().is_valid() &&
-            _splat_data->shN().dtype() == geosun::splat::core::DataType::Float32) {
-            geosun::splat::training::sh_value::commit_shN_after_mutation(*_splat_data);
-        }
 
         if (_splat_data->size() == 0) {
             _bounds_valid = false;

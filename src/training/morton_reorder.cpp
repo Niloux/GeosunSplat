@@ -4,19 +4,14 @@
 #include "training/morton_reorder.hpp"
 
 #include "core/assert.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
-#include "core/sh_value_quant.hpp"
-#include "core/sh_value_quant_kernels.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "kernels/morton_reorder_kernels.hpp"
 #include "training/idle_arena_scratch.hpp"
 #include "training/joint_adam_codec.hpp"
 #include "training/live_model_mutation_guard.hpp"
-#include "training/sh_value_codec.hpp"
-#include "training/sh_value_storage.hpp"
 #include "optimizer/adam_optimizer.hpp"
 
 #include <algorithm>
@@ -37,36 +32,7 @@ namespace geosun::splat::training::morton {
         // what is committed. The borrow ends after the reorder's device barrier.
         constexpr std::size_t MIN_MORTON_ARENA_BYTES = 16ull << 20;
 
-        // Buffer for a grouped permutation whose unit is one cell (or slot)
-        // across every tile: the arena block when it holds at least one unit,
-        // otherwise a private allocation bounded by GROUP_BUDGET_BYTES.
-        struct GroupScratch {
-            void* ptr = nullptr;
-            std::size_t bytes = 0;
-            Tensor owner;
-        };
-
-        [[nodiscard]] GroupScratch group_scratch(const IdleArenaScratch& scratch,
-                                                 const std::size_t unit_bytes,
-                                                 const std::size_t units,
-                                                 cudaStream_t stream) {
-            constexpr std::size_t GROUP_BUDGET_BYTES = 64ull << 20;
-            if (scratch.capacity() >= unit_bytes) {
-                return {scratch.data(), scratch.capacity(), {}};
-            }
-            const std::size_t budget_units = std::max<std::size_t>(1, GROUP_BUDGET_BYTES / unit_bytes);
-            const std::size_t bytes = std::min(units, budget_units) * unit_bytes;
-            Tensor owner = Tensor::empty_exact({bytes}, DataType::UInt8);
-            owner.set_stream(stream);
-            return {owner.data_ptr(), bytes, std::move(owner)};
-        }
-
-        void copy_back(Tensor& live, const void* source, const std::size_t bytes, cudaStream_t stream) {
-            LFS_CUDA_CHECK(cudaMemcpyAsync(live.data_ptr(), source, bytes, cudaMemcpyDeviceToDevice, stream));
-            if (live.stream() != stream) {
-                geosun::splat::core::waitForCUDAStream(live.stream(), stream);
-            }
-        }
+        // Borrowed scratch must hold at least one row copy or sort workspace.
 
         // The start of the borrow viewed with `like`'s shape and dtype, or an
         // empty tensor when the borrow is smaller. A permute through it ends
@@ -133,146 +99,17 @@ namespace geosun::splat::training::morton {
             permute_through_scratch(live, 0, perm, scratch, stream);
         }
 
-        void permute_shN_q16(core::SplatData& splat, const Tensor& perm, cudaStream_t stream,
-                             const IdleArenaScratch& scratch, BoundsScratch& bounds_scratch) {
-            auto& live = splat.shN();
-            auto& bounds = splat.shN_value_bounds();
-            const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
-            const std::size_t n = static_cast<std::size_t>(splat.size());
-            const std::size_t n_cells = core::sh_value_quant::sh_value_u16_count(n, rest);
-            const std::size_t n_bound_floats = core::sh_value_quant::n_bounds_for_prims(n) * 2;
-            if (live.numel() < n_cells) {
-                throw std::runtime_error("Morton reorder: q16 shN storage smaller than its logical size");
-            }
-            if (!bounds.is_valid() || bounds.numel() < n_bound_floats) {
-                throw std::runtime_error(
-                    "Morton reorder: shN_value_bounds short/missing — refusing silent SH wipe");
-            }
-
-            if (live.stream() != stream) {
-                live.set_stream(stream);
-            }
-            if (bounds.stream() != stream) {
-                bounds.set_stream(stream);
-            }
-            geosun::splat::core::waitForCUDAStream(stream, live.stream());
-            geosun::splat::core::waitForCUDAStream(stream, bounds.stream());
-            geosun::splat::core::waitForCUDAStream(stream, perm.stream());
-
-            const auto* src_u16 = reinterpret_cast<const std::uint16_t*>(
-                geosun::splat::core::resolve_exportable_device_ptr(live));
-            const auto* src_bounds = static_cast<const float*>(
-                geosun::splat::core::resolve_exportable_device_ptr(bounds));
-            const auto* perm_ptr = perm.ptr<std::int64_t>();
-
-            Tensor dest_bounds = bounds_scratch.take({n_bound_floats}, stream);
-            dest_bounds.zero_();
-            auto* dest_mm = static_cast<float*>(
-                geosun::splat::core::resolve_exportable_device_ptr(dest_bounds));
-            auto* live_codes = reinterpret_cast<std::uint16_t*>(
-                geosun::splat::core::resolve_exportable_device_ptr(live));
-
-            if (auto* dest_codes = static_cast<std::uint16_t*>(scratch.zeroed(n_cells * sizeof(std::uint16_t)))) {
-                core::sh_value_quant::encode_shN_u16_gathered(
-                    src_u16, src_bounds, perm_ptr, dest_codes, dest_mm, n, n, rest, stream);
-                LFS_CUDA_CHECK(cudaMemcpyAsync(
-                    live_codes, dest_codes, n_cells * sizeof(std::uint16_t), cudaMemcpyDeviceToDevice, stream));
-            } else {
-                constexpr std::size_t R = core::kShReorderSize;
-                const std::uint32_t cells_per_prim = core::sh_value_quant::n_value_cells_per_prim(rest);
-                const std::size_t tiles = core::sh_swizzled_padded_n(n) / R;
-                const std::size_t cell_bytes = tiles * R * sizeof(std::uint16_t);
-                const auto group = group_scratch(scratch, cell_bytes, cells_per_prim, stream);
-                const auto cells_per_group = static_cast<std::uint32_t>(
-                    std::min<std::size_t>(group.bytes / cell_bytes, cells_per_prim));
-                core::sh_value_quant::gathered_shN_u16_block_bounds(
-                    src_u16, src_bounds, perm_ptr, dest_mm, n, n, rest, stream);
-                for (std::uint32_t first = 0; first < cells_per_prim; first += cells_per_group) {
-                    const std::uint32_t last = std::min(first + cells_per_group, cells_per_prim);
-                    const std::size_t width = static_cast<std::size_t>(last - first) * R * sizeof(std::uint16_t);
-                    LFS_CUDA_CHECK(cudaMemsetAsync(group.ptr, 0, width * tiles, stream));
-                    core::sh_value_quant::encode_shN_u16_gathered_cells(
-                        src_u16, src_bounds, perm_ptr, dest_mm, static_cast<std::uint16_t*>(group.ptr),
-                        n, n, rest, first, last, stream);
-                    LFS_CUDA_CHECK(cudaMemcpy2DAsync(
-                        live_codes + static_cast<std::size_t>(first) * R,
-                        static_cast<std::size_t>(cells_per_prim) * R * sizeof(std::uint16_t),
-                        group.ptr, width, width, tiles, cudaMemcpyDeviceToDevice, stream));
-                }
-            }
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                geosun::splat::core::resolve_exportable_device_ptr(bounds),
-                dest_mm,
-                n_bound_floats * sizeof(float),
-                cudaMemcpyDeviceToDevice,
-                stream));
-            LFS_CUDA_CHECK_MSG(
-                cudaStreamSynchronize(stream), "q16 morton permute copy-back");
-        }
-
-        void permute_shN_fp32(core::SplatData& splat, const Tensor& perm, cudaStream_t stream,
-                              const IdleArenaScratch& scratch) {
-            const bool expanded = sh_value::ensure_shN_fp32_for_mutation(splat);
-            auto& live = splat.shN();
-            const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
-            const std::size_t n = static_cast<std::size_t>(splat.size());
-            if (!live.is_valid() || live.dtype() != DataType::Float32) {
-                if (expanded) {
-                    (void)sh_value::commit_shN_after_mutation(splat);
-                }
-                return;
-            }
-
-            const std::size_t logical = core::sh_swizzled_float_count(n, rest);
-            if (live.numel() < logical) {
-                throw std::runtime_error("Morton reorder: shN storage smaller than its logical size");
-            }
-            if (live.stream() != stream) {
-                live.set_stream(stream);
-            }
-            Tensor fallback;
-            auto* gathered = static_cast<float*>(scratch.zeroed(logical * sizeof(float)));
-            if (gathered == nullptr) {
-                fallback = Tensor::zeros_direct(
-                    TensorShape({logical}), logical, Device::CUDA, DataType::Float32);
-                fallback.set_stream(stream);
-                gathered = fallback.ptr<float>();
-            }
-            core::shN_swizzled_gather_self_i64(
-                live.ptr<float>(),
-                gathered,
-                perm.ptr<std::int64_t>(),
-                n,
-                0,
-                rest,
-                stream);
-            if (!fallback.is_valid()) {
-                copy_back(live, gathered, logical * sizeof(float), stream);
-            } else if (live.numel() == logical) {
-                live.copy_from(fallback);
-            } else {
-                live.slice(0, 0, logical).copy_from(fallback);
-            }
-            if (expanded) {
-                (void)sh_value::commit_shN_after_mutation(splat);
-            }
-        }
-
         void permute_shN_impl(core::SplatData& splat, const Tensor& perm, cudaStream_t stream,
-                              const IdleArenaScratch& scratch, BoundsScratch& bounds_scratch) {
+                              const IdleArenaScratch& scratch) {
             auto& shN = splat.shN();
-            const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
             const std::size_t n = static_cast<std::size_t>(splat.size());
-            if (!shN.is_valid() || shN.numel() == 0 || rest == 0 || n == 0 ||
+            if (!shN.is_valid() || shN.numel() == 0 || splat.max_sh_coeffs_rest() == 0 || n == 0 ||
                 !perm.is_valid() || perm.numel() != n) {
                 return;
             }
             LiveModelMutationGuard mutation_guard("permute_shN");
-            if (splat.shN_value_quantized() && shN.dtype() == geosun::splat::core::DataType::Float16) {
-                permute_shN_q16(splat, perm, stream, scratch, bounds_scratch);
-                return;
-            }
-            permute_shN_fp32(splat, perm, stream, scratch);
+            Tensor perm32 = perm.dtype() == DataType::Int32 ? perm : perm.to(DataType::Int32);
+            permute_rows_in_place(shN, perm32, scratch, stream);
         }
     } // namespace
 
@@ -280,8 +117,7 @@ namespace geosun::splat::training::morton {
         if (stream == nullptr) {
             stream = core::getCurrentCUDAStream();
         }
-        BoundsScratch bounds;
-        permute_shN_impl(splat, perm, stream, IdleArenaScratch(0, 0, stream), bounds);
+        permute_shN_impl(splat, perm, stream, IdleArenaScratch(0, 0, stream));
     }
 
     namespace {
@@ -356,33 +192,18 @@ namespace geosun::splat::training::morton {
 
     namespace {
         [[nodiscard]] std::size_t morton_scratch_bytes(const core::SplatData& splat) {
-            const auto n = static_cast<std::size_t>(splat.size());
-            const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
-            std::size_t bytes = 0;
-            if (rest > 0 && splat.shN().is_valid()) {
-                bytes = splat.shN_value_quantized()
-                            ? core::sh_value_quant::sh_value_u16_count(n, rest) * sizeof(std::uint16_t)
-                            : core::sh_swizzled_float_count(n, rest) * sizeof(float);
+            if (splat.max_sh_coeffs_rest() > 0 && splat.shN().is_valid()) {
+                return splat.shN().bytes();
             }
-            return bytes;
+            return 0;
         }
 
-        // Minimum scratch that guarantees zero private allocations during the
-        // permutation phase. Quantized SH values stream in cell groups when
-        // the borrowed idle arena is smaller than a full copy.
         [[nodiscard]] std::size_t morton_required_scratch_bytes(const core::SplatData& splat,
                                                                 const std::size_t row_bytes) {
             const auto n = static_cast<std::size_t>(splat.size());
-            const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
-            constexpr std::size_t R = core::kShReorderSize;
             std::size_t bytes = std::max(row_bytes, kernels::morton_permutation_scratch_bytes(n));
-            if (rest > 0 && splat.shN().is_valid() && splat.shN().numel() > 0) {
-                if (splat.shN_value_quantized() && splat.shN().dtype() == DataType::Float16) {
-                    const std::size_t tiles = core::sh_swizzled_padded_n(n) / R;
-                    bytes = std::max(bytes, tiles * R * sizeof(std::uint16_t));
-                } else {
-                    bytes = std::max(bytes, core::sh_swizzled_float_count(n, rest) * sizeof(float));
-                }
+            if (splat.max_sh_coeffs_rest() > 0 && splat.shN().is_valid() && splat.shN().numel() > 0) {
+                bytes = std::max(bytes, splat.shN().bytes());
             }
             return bytes;
         }
@@ -513,8 +334,7 @@ namespace geosun::splat::training::morton {
                 return result;
             }
             perm32 = result.permutation.to(DataType::Int32);
-            const std::size_t blocks = std::max(core::sh_value_quant::n_bounds_for_prims(n),
-                                                joint_adam::n_bounds_for_prims(n));
+            const std::size_t blocks = joint_adam::n_bounds_for_prims(n);
             bounds = BoundsScratch(Tensor::empty_exact(
                 {blocks * 4 * (AdamOptimizer::all_param_types().size() + 1)}, DataType::Float32));
             // A device barrier, not a stream one: the last step's fused Adam reads
@@ -540,7 +360,7 @@ namespace geosun::splat::training::morton {
         if (splat.has_spherical_beta()) {
             permute_rows_in_place(splat.sb_params(), perm32, scratch, stream);
         }
-        permute_shN_impl(splat, result.permutation, stream, scratch, bounds);
+        permute_shN_impl(splat, result.permutation, stream, scratch);
 
         if (splat._densification_info.is_valid() && splat._densification_info.numel() > 0) {
             permute_row_tensor(splat._densification_info, perm32, scratch, stream);

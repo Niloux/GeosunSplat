@@ -4,14 +4,12 @@
 
 #include "ply.hpp"
 #include "core/assert.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "core/provenance.hpp"
-#include "core/sh_value_quant.hpp"
-#include "core/sh_value_quant_kernels.hpp"
+#include "core/splat_data.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
@@ -1377,24 +1375,24 @@ namespace geosun::splat::io {
         });
     }
 
-    void extract_sh_coefficients_to_swizzled_host(const char* __restrict__ vertex_data,
-                                                  const FastPropertyLayout& layout,
-                                                  const std::span<const size_t> rows,
-                                                  const size_t* __restrict__ coeff_offsets,
-                                                  const int coeff_count,
-                                                  const int channels,
-                                                  const std::uint32_t layout_coeffs_rest,
-                                                  float* __restrict__ output) {
+    void extract_sh_coefficients_to_canonical_host(const char* __restrict__ vertex_data,
+                                                   const FastPropertyLayout& layout,
+                                                   const std::span<const size_t> rows,
+                                                   const size_t* __restrict__ coeff_offsets,
+                                                   const int coeff_count,
+                                                   const int channels,
+                                                   const std::uint32_t layout_coeffs_rest,
+                                                   float* __restrict__ output) {
         if (coeff_count == 0 || layout_coeffs_rest == 0)
             return;
 
         const size_t stride = layout.vertex_stride;
         const int B = coeff_count / channels;
-        const auto max_component_count =
-            static_cast<std::uint32_t>(layout_coeffs_rest * static_cast<std::uint32_t>(channels));
+        const size_t row_floats = static_cast<size_t>(layout_coeffs_rest) * static_cast<size_t>(channels);
 
         const auto extract_row = [=](const size_t output_row, const size_t source_row) {
             const size_t base = source_row * stride;
+            float* const dst_row = output + output_row * row_floats;
             for (int j = 0; j < coeff_count; ++j) {
                 const size_t offset = coeff_offsets[j];
                 if (offset == SIZE_MAX) {
@@ -1405,20 +1403,11 @@ namespace geosun::splat::io {
                 const int b = j % B;
                 const auto canonical_component =
                     static_cast<std::uint32_t>(b * channels + channel);
-                if (canonical_component >= max_component_count) {
+                if (canonical_component >= row_floats) {
                     continue;
                 }
 
-                const auto slot = canonical_component / 4u;
-                const auto component = canonical_component % 4u;
-                const size_t dst_offset =
-                    static_cast<size_t>(geosun::splat::core::sh_swizzled_index(
-                        static_cast<std::uint32_t>(output_row),
-                        slot,
-                        layout_coeffs_rest)) *
-                        4u +
-                    component;
-                output[dst_offset] =
+                dst_row[canonical_component] =
                     read_unaligned_float32(vertex_data + base + offset);
             }
         };
@@ -1684,14 +1673,14 @@ namespace geosun::splat::io {
     struct PlyHostStaging {
         HostBuffer means;
         HostBuffer sh0;
-        HostBuffer shN_swizzled;
+        HostBuffer shN;
         HostBuffer opacity;
         HostBuffer scaling;
         HostBuffer rotation;
         HostBuffer sb_params;
 
         [[nodiscard]] bool valid() const {
-            return !means.alloc_failed && !sh0.alloc_failed && !shN_swizzled.alloc_failed &&
+            return !means.alloc_failed && !sh0.alloc_failed && !shN.alloc_failed &&
                    !opacity.alloc_failed && !scaling.alloc_failed && !rotation.alloc_failed &&
                    !sb_params.alloc_failed;
         }
@@ -1818,6 +1807,7 @@ namespace geosun::splat::io {
                             host.sh0.ptr[row_index * 3 + 2] = 0.0f;
                         }
 
+                        const size_t shN_row_floats = static_cast<size_t>(max_rest_components);
                         for (int coefficient = 0; coefficient < layout.rest_count; ++coefficient) {
                             const float value = read_field(layout.rest_offsets[coefficient]);
                             const int channel = coefficient / rest_coefficients_per_channel;
@@ -1827,15 +1817,7 @@ namespace geosun::splat::io {
                             if (canonical_component >= max_rest_components) {
                                 continue;
                             }
-                            const auto slot = canonical_component / 4u;
-                            const auto component = canonical_component % 4u;
-                            const size_t destination =
-                                static_cast<size_t>(geosun::splat::core::sh_swizzled_index(
-                                    static_cast<std::uint32_t>(row_index), slot,
-                                    layout_coeffs_rest)) *
-                                    4u +
-                                component;
-                            host.shN_swizzled.ptr[destination] = value;
+                            host.shN.ptr[static_cast<size_t>(row_index) * shN_row_floats + canonical_component] = value;
                         }
 
                         if (layout.sb_count > 0) {
@@ -1871,123 +1853,6 @@ namespace geosun::splat::io {
             .zero_rotation_count = zero_rotations.load(std::memory_order_relaxed),
             .repaired_opacity_count = repaired_opacity.load(std::memory_order_relaxed),
         };
-    }
-
-    namespace {
-        constexpr std::size_t kDefaultPlyQ16BandPrims = std::size_t{1} << 20;
-        std::atomic<std::size_t> g_ply_q16_band_prims{kDefaultPlyQ16BandPrims};
-
-        [[nodiscard]] std::size_t ply_q16_band_prims() {
-            return g_ply_q16_band_prims.load(std::memory_order_relaxed);
-        }
-
-        [[noreturn]] void throw_cuda_ply(const cudaError_t status, const std::string_view what) {
-            throw_ply_error(
-                geosun::splat::ErrorCode::ResourceExhausted,
-                std::format("PLY q16 encode failed ({}): {} ({})",
-                            what, cudaGetErrorName(status), cudaGetErrorString(status)),
-                {},
-                geosun::splat::NativeError{
-                    .domain = geosun::splat::ErrorDomain::CUDA,
-                    .code = static_cast<std::int64_t>(status),
-                    .name = cudaGetErrorName(status)});
-        }
-
-        struct CudaStreamOwner {
-            cudaStream_t stream = nullptr;
-
-            CudaStreamOwner() {
-                const cudaError_t status =
-                    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-                if (status != cudaSuccess) {
-                    stream = nullptr;
-                    throw_cuda_ply(status, "cudaStreamCreateWithFlags");
-                }
-            }
-
-            ~CudaStreamOwner() noexcept {
-                if (stream) {
-                    geosun::splat::core::CudaMemoryPool::instance().release_stream(stream);
-                    (void)cudaStreamDestroy(stream);
-                }
-            }
-
-            CudaStreamOwner(const CudaStreamOwner&) = delete;
-            CudaStreamOwner& operator=(const CudaStreamOwner&) = delete;
-        };
-
-        void encode_host_shN_to_q16(const HostBuffer& host_shN,
-                                    Tensor& codes,
-                                    Tensor& bounds,
-                                    const size_t n_prims,
-                                    const std::uint32_t rest) {
-            if (n_prims == 0 || rest == 0) {
-                return;
-            }
-
-            const size_t band_prims = ply_q16_band_prims();
-            LFS_ASSERT_MSG(band_prims >= 256 && (band_prims % 256u) == 0,
-                           "PLY q16 band must be a multiple of 256");
-            const size_t staging_prims = std::min(band_prims, n_prims);
-            const size_t staging_floats =
-                geosun::splat::core::sh_swizzled_float_count(staging_prims, rest);
-            CudaStreamOwner encode_stream;
-            const cudaStream_t stream = encode_stream.stream;
-            Tensor staging = Tensor::empty(
-                TensorShape({staging_floats}), Device::CUDA, DataType::Float32, false);
-            staging.set_name("ply.shN_q16_staging");
-            // The staging block comes from the current stream's cache; the encode
-            // stream waits for that stream's last users of it before overwriting it.
-            staging.sync_to_stream(stream);
-
-            auto* const codes_u16 = static_cast<std::uint16_t*>(
-                geosun::splat::core::resolve_exportable_device_ptr(codes));
-            auto* const bounds_f = static_cast<float*>(
-                geosun::splat::core::resolve_exportable_device_ptr(bounds));
-            if (!codes_u16 || !bounds_f || staging.ptr<float>() == nullptr) {
-                throw_ply_error(geosun::splat::ErrorCode::Internal,
-                                "PLY q16 encode missing device pointers");
-            }
-
-            for (size_t p0 = 0; p0 < n_prims; p0 += band_prims) {
-                const size_t n_band = std::min(band_prims, n_prims - p0);
-                const size_t src_off = geosun::splat::core::sh_swizzled_float_count(p0, rest);
-                const size_t src_n = geosun::splat::core::sh_swizzled_float_count(n_band, rest);
-                LFS_ASSERT_MSG(src_off + src_n <= host_shN.count,
-                               "PLY q16 band exceeds host shN staging");
-                const cudaError_t copy_status = cudaMemcpyAsync(
-                    staging.ptr<float>(),
-                    host_shN.ptr + src_off,
-                    src_n * sizeof(float),
-                    cudaMemcpyHostToDevice,
-                    stream);
-                if (copy_status != cudaSuccess) {
-                    throw_cuda_ply(copy_status, "cudaMemcpyAsync shN band");
-                }
-                geosun::splat::core::sh_value_quant::encode_shN_float4_to_u16(
-                    staging.ptr<float>(),
-                    codes_u16 + geosun::splat::core::sh_value_quant::sh_value_u16_count(p0, rest),
-                    bounds_f + geosun::splat::core::sh_value_quant::n_bounds_for_prims(p0) * 2,
-                    n_band,
-                    rest,
-                    stream);
-            }
-
-            const cudaError_t sync_status = cudaStreamSynchronize(stream);
-            if (sync_status != cudaSuccess) {
-                throw_cuda_ply(sync_status, "cudaStreamSynchronize q16 encode");
-            }
-        }
-    } // namespace
-
-    void set_ply_q16_band_prims_for_tests(const std::size_t band_prims) {
-        if (band_prims == 0) {
-            g_ply_q16_band_prims.store(kDefaultPlyQ16BandPrims, std::memory_order_relaxed);
-            return;
-        }
-        LFS_ASSERT_MSG((band_prims % 256u) == 0,
-                       "PLY q16 test band must be a multiple of 256");
-        g_ply_q16_band_prims.store(band_prims, std::memory_order_relaxed);
     }
 
     // Main function - returns SplatData
@@ -2085,11 +1950,10 @@ namespace geosun::splat::io {
                 if (layout_rest == 0) {
                     return size_t{0};
                 }
-                const size_t block_count = geosun::splat::core::sh_swizzled_block_count(gaussian_count);
-                const size_t slot_floats =
-                    static_cast<size_t>(geosun::splat::core::sh_float4_slots_for_rest(layout_rest)) *
-                    static_cast<size_t>(geosun::splat::core::kShReorderSize) * 4u;
-                return checked_float_count(block_count, slot_floats, "SplatData.shN");
+                return checked_float_count(
+                    checked_float_count(gaussian_count, static_cast<size_t>(layout_rest), "SplatData.shN"),
+                    static_cast<size_t>(ply_constants::COLOR_CHANNELS),
+                    "SplatData.shN");
             };
 
             const auto make_staging = [&](const size_t gaussian_count) {
@@ -2102,7 +1966,7 @@ namespace geosun::splat::io {
                                             "SplatData.sh0"),
                         static_cast<size_t>(sh0_dim2),
                         "SplatData.sh0")),
-                    .shN_swizzled = HostBuffer(shN_count_for(gaussian_count), true),
+                    .shN = HostBuffer(shN_count_for(gaussian_count), true),
                     .opacity = HostBuffer(gaussian_count),
                     .scaling = HostBuffer(checked_float_count(
                         gaussian_count, 3, "SplatData.scaling")),
@@ -2127,7 +1991,7 @@ namespace geosun::splat::io {
                 };
                 note(staging.means, "means");
                 note(staging.sh0, "sh0");
-                note(staging.shN_swizzled, "shN");
+                note(staging.shN, "shN");
                 note(staging.opacity, "opacity");
                 note(staging.scaling, "scaling");
                 note(staging.rotation, "rotation");
@@ -2201,8 +2065,8 @@ namespace geosun::splat::io {
                     std::fill(host.sh0.ptr, host.sh0.ptr + host.sh0.count, 0.0f);
                 }
 
-                if (host.shN_swizzled.count > 0) {
-                    extract_sh_coefficients_to_swizzled_host(
+                if (host.shN.count > 0) {
+                    extract_sh_coefficients_to_canonical_host(
                         vertex_data,
                         layout,
                         rows_to_load,
@@ -2210,7 +2074,7 @@ namespace geosun::splat::io {
                         layout.rest_count,
                         ply_constants::COLOR_CHANNELS,
                         layout_rest,
-                        host.shN_swizzled.ptr);
+                        host.shN.ptr);
                 }
 
                 if (layout.has_opacity()) {
@@ -2291,12 +2155,6 @@ namespace geosun::splat::io {
 
             LOG_DEBUG("Creating Tensor objects and uploading to CUDA");
 
-            const bool encode_shN_q16 =
-                options.shN_q16 &&
-                static_cast<bool>(options.splat_tensor_allocator) &&
-                layout_rest > 0 &&
-                host.shN_swizzled.count > 0;
-
             Tensor means = allocate_float_tensor(
                 host_span(host.means), {N, 3}, options, "SplatData.means");
             Tensor sh0 = allocate_float_tensor(
@@ -2305,29 +2163,13 @@ namespace geosun::splat::io {
                 options,
                 "SplatData.sh0");
             Tensor shN;
-            Tensor shN_bounds;
-            if (encode_shN_q16) {
-                const size_t cap = means.is_valid() ? std::max(means.capacity(), N) : N;
-                const size_t cells =
-                    geosun::splat::core::sh_value_quant::sh_value_u16_count(cap, layout_rest);
-                const size_t bounds_n =
-                    geosun::splat::core::sh_value_quant::n_bounds_for_prims(cap) * 2;
-                shN = options.splat_tensor_allocator(
-                    TensorShape({cells}), cells, DataType::Float16, "SplatData.shN");
-                shN.set_name("SplatData.shN");
-                shN_bounds = options.splat_tensor_allocator(
-                    TensorShape({bounds_n}),
-                    bounds_n,
-                    DataType::Float32,
-                    "SplatData.shN_value_bounds");
-                shN_bounds.set_name("SplatData.shN_value_bounds");
-            } else {
+            if (layout_rest > 0 && host.shN.count > 0) {
                 shN = allocate_float_tensor(
-                    host_span(host.shN_swizzled),
-                    {host.shN_swizzled.count},
+                    host_span(host.shN),
+                    {N, static_cast<size_t>(layout_rest), static_cast<size_t>(ply_constants::COLOR_CHANNELS)},
                     options,
                     "SplatData.shN",
-                    host.shN_swizzled.count);
+                    N);
             }
             Tensor scaling = allocate_float_tensor(
                 host_span(host.scaling), {N, 3}, options, "SplatData.scaling");
@@ -2347,8 +2189,8 @@ namespace geosun::splat::io {
             CudaUploadBatch uploads(geosun::splat::core::getCurrentCUDAStream());
             uploads.enqueue(means, host_span(host.means), "SplatData.means");
             uploads.enqueue(sh0, host_span(host.sh0), "SplatData.sh0");
-            if (!encode_shN_q16) {
-                uploads.enqueue(shN, host_span(host.shN_swizzled), "SplatData.shN");
+            if (shN.is_valid() && host.shN.count > 0) {
+                uploads.enqueue(shN, host_span(host.shN), "SplatData.shN");
             }
             uploads.enqueue(scaling, host_span(host.scaling), "SplatData.scaling");
             uploads.enqueue(rotation, host_span(host.rotation), "SplatData.rotation");
@@ -2357,10 +2199,6 @@ namespace geosun::splat::io {
                 uploads.enqueue(sb_params, host_span(host.sb_params), "SplatData.sb_params");
             }
             uploads.wait();
-            if (encode_shN_q16) {
-                encode_host_shN_to_q16(
-                    host.shN_swizzled, shN, shN_bounds, N, layout_rest);
-            }
             const auto upload_complete_at = std::chrono::steady_clock::now();
 
             // Calculate SH degree
@@ -2375,11 +2213,7 @@ namespace geosun::splat::io {
                 std::move(scaling),
                 std::move(rotation),
                 std::move(opacity),
-                ply_constants::SCENE_SCALE_FACTOR,
-                SplatData::ShNLayout::Swizzled);
-            if (encode_shN_q16) {
-                splat_data.set_active_sh_degree(sh_degree, std::move(shN_bounds));
-            }
+                ply_constants::SCENE_SCALE_FACTOR);
             if (layout.sb_count > 0) {
                 splat_data.set_sb_params(
                     std::move(sb_params),
@@ -2388,9 +2222,6 @@ namespace geosun::splat::io {
 
             splat_data.set_tensor_allocator(options.splat_tensor_allocator);
 
-            // One-shot pool trim after the model is fully in SplatData / exportable
-            // storage. q16 encode and H2D staging otherwise leave reserved_not_used
-            // in the CUDA async pool (E2E: ~1.75 GiB after a 2.4 GB PLY).
             Tensor::trim_memory_pool();
 
             const auto end_time = std::chrono::steady_clock::now();
