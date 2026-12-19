@@ -78,15 +78,15 @@ namespace geosun::splat::gui {
             std::snprintf(buf, sizeof(buf), "%s", utf8.c_str());
         }
 
-        std::string estimateExportSize(int64_t splats, int sh_degree, int sb_lobes, bool is_sog, bool include_sb, bool include_bg) {
+        std::string estimateExportSize(int64_t splats, int sb_lobes, bool is_sog, bool include_sb, bool include_bg) {
             if (splats <= 0)
                 return "—";
             const int64_t total_splats = splats + (include_bg ? 2048 : 0);
             double bytes_per_splat = 8.5;
             if (!is_sog) {
-                const int sh_floats = 3 * ((sh_degree + 1) * (sh_degree + 1) - 1);
+                // prepare_splat_for_export unconditionally strips exported PLY/SOG to SH0.
                 const int sb_floats = (include_sb && sb_lobes > 0) ? (sb_lobes * 6) : 0;
-                bytes_per_splat = static_cast<double>(17 + sh_floats + sb_floats) * 4.0;
+                bytes_per_splat = static_cast<double>(17 + sb_floats) * 4.0;
             }
             const double mb = (static_cast<double>(total_splats) * bytes_per_splat) / (1024.0 * 1024.0);
             if (mb >= 1024.0)
@@ -131,10 +131,10 @@ namespace geosun::splat::gui {
         const float kpi_gap = style.ItemSpacing.x;
         const float tile_w = (avail_w - kpi_gap * 2.0f) / 3.0f;
         const std::string cnt_s = theme::formatCount(ms.splat_count);
-        const std::string sh_s = eff_sb ? std::format("SH{} + SB {}", ms.sh_degree, ms.sb_lobes)
-                                        : std::format("SH{}", is_sog ? 0 : ms.sh_degree);
+        const std::string sh_s = eff_sb ? std::format("SH0 + SB {}", ms.sb_lobes)
+                                        : std::string("SH0");
         const std::string est_s = estimateExportSize(
-            ms.splat_count, ms.sh_degree, ms.sb_lobes, is_sog, eff_sb, ms.has_skybox && st.include_background);
+            ms.splat_count, ms.sb_lobes, is_sog, eff_sb, ms.has_skybox && st.include_background);
         theme::kpiTile("活跃高斯", cnt_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
         ImGui::SameLine(0.0f, kpi_gap);
         theme::kpiTile("光照表示", sh_s.c_str(), ctx.fonts.mono, theme::colors::kInfo, tile_w);
@@ -145,7 +145,7 @@ namespace geosun::splat::gui {
 
         // 2. Two Visual Format Cards (PLY vs SOG)
         constexpr const char* kPlyTitle = "标准 PLY (.ply)";
-        constexpr const char* kPlyDesc = "全精度通用格式，支持保留 SH / SB 高光属性";
+        constexpr const char* kPlyDesc = "全精度通用格式（导出为 SH0），支持保留 SB 高光属性";
         constexpr const char* kSogTitle = "压缩 SOG (.sog)";
         constexpr const char* kSogDesc = "体积缩小约 8x，适合网页与交付分发";
 
@@ -240,9 +240,11 @@ namespace geosun::splat::gui {
                 ImGui::AlignTextToFramePadding();
                 ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
                 if (ms.sb_lobes > 0) {
-                    ImGui::TextWrapped("SOG v2 仅存储标准 SH（完整 SB 状态请保存 .resume）");
+                    ImGui::TextWrapped("SOG v2 仅存储 SH0（完整 SB 状态请保存 .resume）");
+                } else if (ms.sh_degree > 0) {
+                    ImGui::TextWrapped("标准 SH0（导出自动剥离源 SH%d 高阶系数）", ms.sh_degree);
                 } else {
-                    ImGui::TextWrapped("标准 SH%d", ms.sh_degree);
+                    ImGui::TextWrapped("标准 SH0");
                 }
                 ImGui::PopStyleColor();
             }

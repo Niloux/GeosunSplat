@@ -83,6 +83,10 @@ namespace geosun::splat::gui {
                                           ctx.session.is_evaluating());
             ctx.run_options = st.options_backup;
             if (!training_locked) {
+                if (ctx.session.eval_mode() != ctx.run_options.eval_mode ||
+                    ctx.session.eval_interval() != ctx.run_options.eval_interval) {
+                    ctx.session.set_eval_policy(ctx.run_options.eval_mode, ctx.run_options.eval_interval);
+                }
                 ctx.resume_ckpt_path = st.resume_path_backup;
                 ctx.resume_ckpt_info = st.resume_info_backup;
                 ctx.pre_resume_params_backup = st.pre_resume_params_backup_snap;

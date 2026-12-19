@@ -1409,77 +1409,6 @@ namespace geosun::splat::gui {
                     }
                 }
 
-                const geosun::splat::core::Tensor& active_gt = out.calib_warp_applied ? out.gt_warped_chw_cuda : gt_on_stream;
-                const geosun::splat::core::Tensor& active_mask =
-                    (out.calib_warp_applied && out.mask_warped_hw_cuda.is_valid())
-                        ? out.mask_warped_hw_cuda
-                        : mask_on_stream;
-                const geosun::splat::core::Tensor& active_gt_depth =
-                    (out.calib_warp_applied && out.gt_depth_warped_hw_cuda.is_valid())
-                        ? out.gt_depth_warped_hw_cuda
-                        : gt_depth_on_stream;
-                const geosun::splat::core::Tensor& active_gt_normal =
-                    (out.calib_warp_applied && out.gt_normal_warped_chw_cuda.is_valid())
-                        ? out.gt_normal_warped_chw_cuda
-                        : gt_normal_on_stream;
-
-                geosun::splat::core::Tensor valid_mask;
-                if (active_mask.is_valid()) {
-                    const float thresh = out.mask_three_band ? 0.45f : 0.5f;
-                    auto cand = (active_mask >= thresh).to(geosun::splat::core::DataType::Float32);
-                    const float valid_px = cand.sum().item<float>();
-                    if (valid_px > 1.0f) {
-                        valid_mask = cand;
-                        const auto diff = (out.render_chw_cuda - active_gt).abs() * valid_mask.unsqueeze(0);
-                        out.mae_l1 = diff.sum().item<float>() / (valid_px * 3.0f);
-                    }
-                }
-                if (!valid_mask.is_valid()) {
-                    out.mae_l1 = (out.render_chw_cuda - active_gt).abs().mean().item<float>();
-                }
-                out.psnr = geosun::splat::training::PSNR(1.0f).compute(out.render_chw_cuda, active_gt, valid_mask);
-
-                const float* m_ptr = active_mask.is_valid() ? active_mask.ptr<float>() : nullptr;
-                cuda_kernels::launch_rgb_masked_to_rgba8(
-                    active_gt.ptr<float>(), m_ptr, out.tex_gt.deviceStagingPtr(),
-                    w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
-
-                if (out.has_gt_depth && out.gt_depth_loaded && active_gt_depth.is_valid() &&
-                    out.tex_gt_depth.ensureSize(d3d_device, w, h)) {
-                    const float gt_near = out.has_gt_depth_metric ? out.gt_depth_min_m : 0.0f;
-                    const float gt_far = out.has_gt_depth_metric ? out.gt_depth_max_m : 1.0f;
-                    cuda_kernels::launch_depth_to_turbo_rgba8(
-                        active_gt_depth.ptr<float>(),
-                        nullptr,
-                        m_ptr,
-                        out.tex_gt_depth.deviceStagingPtr(),
-                        w,
-                        h,
-                        gt_near,
-                        gt_far,
-                        mask_show_mode,
-                        out.mask_three_band,
-                        viewer_stream_);
-                }
-
-                if (out.has_gt_normal && out.gt_normal_loaded && active_gt_normal.is_valid() &&
-                    out.tex_gt_normal.ensureSize(d3d_device, w, h)) {
-                    cuda_kernels::launch_normal_chw_to_rgba8(
-                        active_gt_normal.ptr<float>(),
-                        nullptr,
-                        m_ptr,
-                        out.tex_gt_normal.deviceStagingPtr(),
-                        w,
-                        h,
-                        mask_show_mode,
-                        out.mask_three_band,
-                        viewer_stream_);
-                }
-
-                cuda_kernels::launch_rgb_masked_to_rgba8(
-                    out.render_chw_cuda.ptr<float>(), m_ptr, out.tex_render.deviceStagingPtr(),
-                    w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
-
                 out.depth_hw_cuda = geosun::splat::core::Tensor();
                 out.normal_chw_cuda = geosun::splat::core::Tensor();
                 out.alpha_hw_cuda = geosun::splat::core::Tensor();
@@ -1490,21 +1419,10 @@ namespace geosun::splat::gui {
                 out.flip_p95 = 0.0f;
 
                 if (rout.depth.is_valid() && rout.alpha.is_valid()) {
-                    auto exp_depth = rout.depth.div(rout.alpha.clamp_min(1e-10f)).contiguous();
-                    auto alpha_c = rout.alpha.contiguous();
-                    out.depth_hw_cuda = exp_depth;
-                    out.alpha_hw_cuda = alpha_c;
-                    cuda_kernels::launch_depth_to_turbo_rgba8(
-                        exp_depth.ptr<float>(), alpha_c.ptr<float>(), m_ptr,
-                        out.tex_depth.deviceStagingPtr(), w, h,
-                        out.depth_vis_near, out.depth_vis_far, mask_show_mode, out.mask_three_band, viewer_stream_);
-
+                    out.depth_hw_cuda = rout.depth.div(rout.alpha.clamp_min(1e-10f)).contiguous();
+                    out.alpha_hw_cuda = rout.alpha.contiguous();
                     if (rout.normal.is_valid()) {
-                        auto norm_c = rout.normal.contiguous();
-                        out.normal_chw_cuda = norm_c;
-                        cuda_kernels::launch_normal_chw_to_rgba8(
-                            norm_c.ptr<float>(), alpha_c.ptr<float>(), m_ptr,
-                            out.tex_normal.deviceStagingPtr(), w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
+                        out.normal_chw_cuda = rout.normal.contiguous();
                     }
                 }
 
@@ -1526,17 +1444,72 @@ namespace geosun::splat::gui {
                 out.captured_iter = 0;
             }
 
+            // All metric D2H readbacks (.item<float> / PSNR), D3D11/CUDA allocations (ensureSize),
+            // staging kernels, FLIP computation, and D3D11 uploads run strictly outside Trainer locks.
             if (ok) {
                 out.has_render = true;
                 geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
-                const auto& gt_t = (out.calib_warp_applied && out.gt_warped_chw_cuda.is_valid())
-                                       ? out.gt_warped_chw_cuda
-                                       : out.gt_chw_cuda;
-                const auto& mask_t = (out.calib_warp_applied && out.mask_warped_hw_cuda.is_valid())
-                                         ? out.mask_warped_hw_cuda
-                                         : out.mask_hw_cuda;
+
+                auto align_to_stream = [&](const geosun::splat::core::Tensor& t) -> geosun::splat::core::Tensor {
+                    if (!t.is_valid())
+                        return {};
+                    return (t.stream() == viewer_stream_) ? t : t.clone();
+                };
+                const auto active_gt = align_to_stream(
+                    (out.calib_warp_applied && out.gt_warped_chw_cuda.is_valid())
+                        ? out.gt_warped_chw_cuda
+                        : out.gt_chw_cuda);
+                const auto active_mask = align_to_stream(
+                    (out.calib_warp_applied && out.mask_warped_hw_cuda.is_valid())
+                        ? out.mask_warped_hw_cuda
+                        : out.mask_hw_cuda);
+                const auto active_gt_depth = align_to_stream(
+                    (out.calib_warp_applied && out.gt_depth_warped_hw_cuda.is_valid())
+                        ? out.gt_depth_warped_hw_cuda
+                        : out.gt_depth_hw_cuda);
+                const auto active_gt_normal = align_to_stream(
+                    (out.calib_warp_applied && out.gt_normal_warped_chw_cuda.is_valid())
+                        ? out.gt_normal_warped_chw_cuda
+                        : out.gt_normal_chw_cuda);
+
+                geosun::splat::core::Tensor valid_mask;
+                if (active_mask.is_valid()) {
+                    const float thresh = out.mask_three_band ? 0.45f : 0.5f;
+                    auto cand = (active_mask >= thresh).to(geosun::splat::core::DataType::Float32);
+                    const float valid_px = cand.sum().item<float>();
+                    if (valid_px > 1.0f) {
+                        valid_mask = cand;
+                        const auto diff = (out.render_chw_cuda - active_gt).abs() * valid_mask.unsqueeze(0);
+                        out.mae_l1 = diff.sum().item<float>() / (valid_px * 3.0f);
+                    }
+                }
+                if (!valid_mask.is_valid()) {
+                    out.mae_l1 = (out.render_chw_cuda - active_gt).abs().mean().item<float>();
+                }
+                out.psnr = geosun::splat::training::PSNR(1.0f).compute(out.render_chw_cuda, active_gt, valid_mask);
+
+                const float* m_ptr = active_mask.is_valid() ? active_mask.ptr<float>() : nullptr;
+                cuda_kernels::launch_rgb_masked_to_rgba8(
+                    active_gt.ptr<float>(), m_ptr, out.tex_gt.deviceStagingPtr(),
+                    w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
+                cuda_kernels::launch_rgb_masked_to_rgba8(
+                    out.render_chw_cuda.ptr<float>(), m_ptr, out.tex_render.deviceStagingPtr(),
+                    w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
+
+                if (out.depth_hw_cuda.is_valid() && out.alpha_hw_cuda.is_valid()) {
+                    cuda_kernels::launch_depth_to_turbo_rgba8(
+                        out.depth_hw_cuda.ptr<float>(), out.alpha_hw_cuda.ptr<float>(), m_ptr,
+                        out.tex_depth.deviceStagingPtr(), w, h,
+                        out.depth_vis_near, out.depth_vis_far, mask_show_mode, out.mask_three_band, viewer_stream_);
+                    if (out.normal_chw_cuda.is_valid()) {
+                        cuda_kernels::launch_normal_chw_to_rgba8(
+                            out.normal_chw_cuda.ptr<float>(), out.alpha_hw_cuda.ptr<float>(), m_ptr,
+                            out.tex_normal.deviceStagingPtr(), w, h, mask_show_mode, out.mask_three_band, viewer_stream_);
+                    }
+                }
+
                 encodeErrorHeatmapToStaging(
-                    out, gt_t, mask_t, error_gain, mask_show_mode, use_flip_error, viewer_stream_);
+                    out, active_gt, active_mask, error_gain, mask_show_mode, use_flip_error, viewer_stream_);
 
                 if (!out.tex_gt.uploadFromStaging(viewer_stream_) ||
                     !out.tex_render.uploadFromStaging(viewer_stream_) ||
@@ -1544,15 +1517,35 @@ namespace geosun::splat::gui {
                     error_out = "Comparison texture upload failed";
                     return false;
                 }
-                if (out.has_gt_depth && out.gt_depth_loaded && out.tex_gt_depth.valid() &&
-                    !out.tex_gt_depth.uploadFromStaging(viewer_stream_)) {
-                    error_out = "GT depth comparison texture upload failed";
-                    return false;
+                if (out.has_gt_depth && out.gt_depth_loaded && active_gt_depth.is_valid()) {
+                    if (!out.tex_gt_depth.ensureSize(d3d_device, w, h)) {
+                        error_out = "GT depth comparison texture allocation failed";
+                        return false;
+                    }
+                    const float gt_near = out.has_gt_depth_metric ? out.gt_depth_min_m : 0.0f;
+                    const float gt_far = out.has_gt_depth_metric ? out.gt_depth_max_m : 1.0f;
+                    cuda_kernels::launch_depth_to_turbo_rgba8(
+                        active_gt_depth.ptr<float>(), nullptr, m_ptr,
+                        out.tex_gt_depth.deviceStagingPtr(), w, h,
+                        gt_near, gt_far, mask_show_mode, out.mask_three_band, viewer_stream_);
+                    if (!out.tex_gt_depth.uploadFromStaging(viewer_stream_)) {
+                        error_out = "GT depth comparison texture upload failed";
+                        return false;
+                    }
                 }
-                if (out.has_gt_normal && out.gt_normal_loaded && out.tex_gt_normal.valid() &&
-                    !out.tex_gt_normal.uploadFromStaging(viewer_stream_)) {
-                    error_out = "GT normal comparison texture upload failed";
-                    return false;
+                if (out.has_gt_normal && out.gt_normal_loaded && active_gt_normal.is_valid()) {
+                    if (!out.tex_gt_normal.ensureSize(d3d_device, w, h)) {
+                        error_out = "GT normal comparison texture allocation failed";
+                        return false;
+                    }
+                    cuda_kernels::launch_normal_chw_to_rgba8(
+                        active_gt_normal.ptr<float>(), nullptr, m_ptr,
+                        out.tex_gt_normal.deviceStagingPtr(), w, h,
+                        mask_show_mode, out.mask_three_band, viewer_stream_);
+                    if (!out.tex_gt_normal.uploadFromStaging(viewer_stream_)) {
+                        error_out = "GT normal comparison texture upload failed";
+                        return false;
+                    }
                 }
                 if (out.depth_hw_cuda.is_valid() && out.alpha_hw_cuda.is_valid() &&
                     !out.tex_depth.uploadFromStaging(viewer_stream_)) {
