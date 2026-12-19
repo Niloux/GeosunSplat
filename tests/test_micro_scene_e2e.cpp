@@ -313,8 +313,8 @@ namespace {
             ASSERT_TRUE(ckpt_out.good());
             const auto ser = lfs::training::serialize_checkpoint(
                 ckpt_out, 10, trainer1.get_strategy(), params1,
-                trainer1.getBilateralGrid(), trainer1.getPPISP(), trainer1.getPPISPControllerPool(),
-                nullptr, nullptr, trainer1.getCalibrationCorrection(), trainer1.getSkybox());
+                trainer1.getBilateralGrid(), trainer1.getPPISP(),
+                trainer1.getCalibrationCorrection(), trainer1.getSkybox());
             ckpt_out.close();
             ASSERT_TRUE(ser.has_value()) << ser.error().detail();
             trainer1.shutdown();

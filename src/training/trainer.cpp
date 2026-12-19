@@ -13,6 +13,50 @@
 namespace lfs::training {
 
     using namespace trainer_detail;
+    lfs::core::PhotoExif read_photograph_exif(const lfs::core::Camera& camera,
+                                              const std::filesystem::path& data_path) {
+        const auto name = camera.is_undistort_prepared() && lfs::core::is_view(camera.undistort_params())
+                              ? lfs::core::photograph_image_name(camera.image_name())
+                              : camera.image_name();
+        return lfs::core::photo_exif_for_training_image(
+            camera.image_path(), data_path, lfs::core::utf8_to_path(name));
+    }
+
+    std::vector<lfs::core::PhotoExif> read_photograph_exif(
+        const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+        const std::filesystem::path& data_path) {
+        std::vector<lfs::core::PhotoExif> exif(cameras.size());
+        if (cameras.empty())
+            return exif;
+        std::atomic<size_t> next = 0;
+        const auto read = [&] {
+            for (size_t i = next++; i < cameras.size(); i = next++)
+                exif[i] = read_photograph_exif(*cameras[i], data_path);
+        };
+        {
+            const size_t helpers =
+                std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), cameras.size()) - 1;
+            std::vector<std::jthread> threads;
+            threads.reserve(helpers);
+            for (size_t t = 0; t < helpers; ++t)
+                threads.emplace_back(read);
+            read();
+        }
+        return exif;
+    }
+
+    std::optional<std::chrono::local_days> capture_day(const lfs::core::PhotoExif& exif) {
+        if (!exif.capture_time)
+            return std::nullopt;
+        return std::chrono::floor<std::chrono::days>(*exif.capture_time);
+    }
+
+    std::string format_capture_day(const std::chrono::local_days day) {
+        const std::chrono::year_month_day date{std::chrono::sys_days{day.time_since_epoch()}};
+        return std::format("{:04}-{:02}-{:02}", static_cast<int>(date.year()),
+                           static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()));
+    }
+
     lfs::Status expand_camera_views(const lfs::core::Scene& scene,
                                     std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
                                     std::unordered_map<int, int>* legacy_uids) {
@@ -710,7 +754,6 @@ namespace lfs::training {
         bg_mix_buffer_ = {};
         random_bg_buffer_ = {};
         sat_mask_buffer_ = {};
-        normal_target_grad_ = {};
         camera_mean_luma_.clear();
         skybox_bg_buffer_ = {};
         legacy_solid_mask_ = {};
@@ -839,9 +882,7 @@ namespace lfs::training {
         camera_light_slot_map_.clear();
         global_depth_bounds_ready_ = false;
         camera_light_depth_guide_ = {};
-        normal_bilateral_grid_.reset();
         ppisp_.reset();
-        ppisp_controller_pool_.reset();
         calibration_correction_.reset();
         photometric_weights_.clear();
         cached_dc_max_rgb_ = 1.0f;
@@ -857,10 +898,6 @@ namespace lfs::training {
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
-        popspa_controller_.reset();
-        popspa_optimizer_.reset();
-        popspa_dataset_validated_ = false;
-        popspa_completed_iteration_.store(-1);
         evaluator_.reset();
 
         // Clear datasets (will be recreated)
@@ -892,23 +929,11 @@ namespace lfs::training {
         return static_cast<int>(getParams().optimization.iterations);
     }
 
-    int Trainer::get_active_sparsify_steps() const {
-        const auto params = getParams();
-        return params.optimization.resolved_total_iterations() -
-               static_cast<int>(params.optimization.iterations);
-    }
-
-    int Trainer::get_sparsity_boundary_iteration() const {
+    int Trainer::get_total_iterations() const {
         return get_regular_iterations();
     }
 
-    int Trainer::get_total_iterations() const {
-        return get_regular_iterations() + get_active_sparsify_steps();
-    }
-
     lfs::core::param::OptimizationParameters Trainer::get_runtime_optimization_params() const {
-        // POPSpa runs after regular training with its own Adam, so the strategy
-        // keeps the regular horizon and its LR decay.
         return getParams().optimization;
     }
 
@@ -955,7 +980,6 @@ namespace lfs::training {
             nvtxNameCudaStreamA(callback_stream_, "lfs.train.callback");
             nvtxNameCudaStreamA(metrics_stream_, "lfs.metrics");
             createSyncPrimitives();
-            PerfBenchCollector::instance().set_timing_stream(training_stream_);
         } catch (...) {
             // A C++ destructor is not invoked when its constructor throws.
             // Roll back every member handle published by this transaction.
@@ -1301,7 +1325,7 @@ namespace lfs::training {
                 const auto& opt = source.optimization;
                 const bool legacy_geometry_unverified =
                     !saved_seed &&
-                    (opt.random || !source.add_splat_paths.empty() || !opt.noise_infill_mesh.empty() ||
+                    (opt.random || !source.add_splat_paths.empty() ||
                      (opt.max_cap > 0 && (*loaded)->size() > opt.max_cap));
                 if ((saved_seed && seed != saved_seed) || legacy_geometry_unverified) {
                     geometry = "source point cloud";
@@ -1662,40 +1686,6 @@ namespace lfs::training {
         if (const auto found = photograph_exif_.find(camera.photograph_uid()); found != photograph_exif_.end())
             return found->second;
         return read_photograph_exif(camera, params_.dataset.data_path);
-    }
-
-    std::vector<CaptureSession> Trainer::capture_sessions() const {
-        const auto heatmap = getCameraLossHeatmap();
-        std::vector<float> latest_loss;
-        if (heatmap && heatmap->latest_loss_gpu.is_valid())
-            latest_loss = heatmap->latest_loss_gpu.cpu().to_vector();
-        std::vector<SessionImage> images;
-        const auto add = [&](const std::shared_ptr<CameraDataset>& dataset, const bool training) {
-            if (!dataset)
-                return;
-            for (const auto& camera : dataset->get_cameras()) {
-                const auto day = capture_day(photograph_exif(*camera));
-                if (!day)
-                    continue;
-                std::optional<float> loss;
-                if (training && heatmap) {
-                    const auto slot = heatmap->uid_to_slot.find(camera->uid());
-                    if (slot != heatmap->uid_to_slot.end() && latest_loss[slot->second] >= 0.0f)
-                        loss = latest_loss[slot->second];
-                }
-                images.push_back({*day, training, loss});
-            }
-        };
-        add(train_dataset_, true);
-        if (params_.optimization.holds_out_eval_images())
-            add(val_dataset_, false);
-        return rank_capture_sessions(images);
-    }
-
-    lfs::Status Trainer::write_capture_sessions_report() const {
-        if (params_.dataset.output_path.empty())
-            return {};
-        return write_capture_sessions(params_.dataset.output_path / "sessions.tsv", capture_sessions());
     }
 
     void write_splat_model_health(
@@ -2241,9 +2231,8 @@ namespace lfs::training {
             return std::unexpected("Invalid training parameters: " + validation_error);
         }
         if (effective_params.optimization.gut_vis_opacity_entropy_reg > 0.0f &&
-            (!core::param::is_mrnf_strategy(effective_params.optimization.strategy) ||
-             !effective_params.optimization.use_error_map)) {
-            LOG_WARN("gut_vis_opacity_entropy_reg ({}) is inactive: requires MRNF strategy and use_error_map=true",
+            !effective_params.optimization.use_error_map) {
+            LOG_WARN("gut_vis_opacity_entropy_reg ({}) is inactive: requires use_error_map=true",
                      effective_params.optimization.gut_vis_opacity_entropy_reg);
         }
         if (effective_params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image) {
@@ -2283,22 +2272,6 @@ namespace lfs::training {
                 LOG_INFO("Colors only: geometry stays as loaded; the appearance model warms up for {} steps and fits its grid from step {}",
                          params_.optimization.ppisp_warmup_steps, params_.optimization.exposure_correction_grid_start_iter);
             depth_anchor_seed_.reset();
-
-            // Wire CLI instruments (replaces former env flags).
-            PerfBenchCollector::configure(
-                params_.optimization.perf_bench,
-                params_.optimization.perf_bench_warmup);
-
-            if (params_.optimization.enable_sparsity) {
-                const size_t stop_refine_limit = static_cast<size_t>(std::max(0, get_regular_iterations()));
-                if (params_.optimization.stop_refine > stop_refine_limit) {
-                    LOG_WARN("Sparsity: clamping stop_refine from {} to {} to freeze topology before pruning",
-                             params_.optimization.stop_refine, stop_refine_limit);
-                    params_.optimization.stop_refine = stop_refine_limit;
-                    params_.optimization.start_refine =
-                        std::min(params_.optimization.start_refine, stop_refine_limit);
-                }
-            }
 
             // Create DatasetConfig for lfs::training::CameraDataset
             lfs::training::DatasetConfig dataset_config;
@@ -2427,21 +2400,13 @@ namespace lfs::training {
                     return std::unexpected("Scene has no training model set");
                 }
 
-                auto result = StrategyFactory::instance().create(params.optimization.strategy, *model);
-                if (!result) {
-                    return std::unexpected(result.error());
-                }
-                strategy_ = std::move(*result);
-                LOG_DEBUG("Created {} strategy from Scene model", params.optimization.strategy);
+                strategy_ = std::make_unique<MRNF>(*model);
+                LOG_DEBUG("Created MRNF strategy from Scene model");
             }
 
             auto& splat = strategy_->get_model();
 
-            // Frozen rows share one learning-rate scale, and the noise must not move.
-            if (params.freeze_lr_scale != 0.0f && noise_infill_rows(splat) > 0)
-                return std::unexpected("--noise-infill-mesh needs --freeze-lr-scale 0");
-
-            const int max_cap = with_noise_outside_cap(params.optimization, &splat).max_cap;
+            const int max_cap = params.optimization.max_cap;
             if (max_cap > 0 && max_cap < splat.size()) {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
                          max_cap, splat.size(), max_cap);
@@ -2466,7 +2431,6 @@ namespace lfs::training {
                 splat,
                 strategy_->get_optimizer(),
                 params_.freeze_lr_scale);
-            noise_infill_row_count_.store(noise_infill_rows(splat), std::memory_order_relaxed);
             {
                 std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
                 if (auto result = ensureModelTensorAllocatorStorage(splat, "strategy initialization"); !result) {
@@ -2486,17 +2450,9 @@ namespace lfs::training {
             if (auto result = initialize_bilateral_grid(); !result) {
                 return std::unexpected(result.error());
             }
-            if (auto result = initialize_normal_bilateral_grid(); !result) {
-                return std::unexpected(result.error());
-            }
 
             // Initialize PPISP if enabled
             if (auto result = initialize_ppisp(); !result) {
-                return std::unexpected(result.error());
-            }
-
-            // Initialize PPISP controller if enabled
-            if (auto result = initialize_ppisp_controller(); !result) {
                 return std::unexpected(result.error());
             }
 
@@ -2933,8 +2889,7 @@ namespace lfs::training {
                     raw_image = output.image;
                     if (appearance.enabled) {
                         output.image = applyPPISPForViewport(
-                            output.image, render_camera.uid(), appearance.overrides,
-                            appearance.use_controller);
+                            output.image, render_camera.uid(), appearance.overrides);
                     }
                 } catch (const std::exception& e) {
                     try {
@@ -3102,7 +3057,6 @@ namespace lfs::training {
         bg_image_cache_.clear();
         random_bg_buffer_ = {};
         sat_mask_buffer_ = {};
-        normal_target_grad_ = {};
         camera_mean_luma_.clear();
         pipelined_mask_ = {};
         pipelined_depth_ = {};
@@ -3143,9 +3097,7 @@ namespace lfs::training {
         camera_light_slot_map_.clear();
         global_depth_bounds_ready_ = false;
         camera_light_depth_guide_ = {};
-        normal_bilateral_grid_.reset();
         ppisp_.reset();
-        ppisp_controller_pool_.reset();
         calibration_correction_.reset();
         skybox_.reset();
         clear_skybox_snapshot();
@@ -3159,12 +3111,8 @@ namespace lfs::training {
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
-        popspa_controller_.reset();
         last_morton_size_ = 0;
         last_morton_iter_ = 0;
-        popspa_optimizer_.reset();
-        popspa_dataset_validated_ = false;
-        popspa_completed_iteration_.store(-1);
         evaluator_.reset();
         progress_.reset();
         train_dataset_.reset();
@@ -3237,7 +3185,6 @@ namespace lfs::training {
                 pending_params_ = accepted;
                 return;
             }
-            preserve_active_popspa_parameters(accepted);
             const auto& current = pending_params_ ? *pending_params_ : params_;
             bg_image_path_changed =
                 accepted.optimization.bg_image_path != current.optimization.bg_image_path;
@@ -3263,7 +3210,6 @@ namespace lfs::training {
             }
             update = std::move(pending_params_);
             pending_params_.reset();
-            preserve_active_popspa_parameters(*update);
             bg_image_path_changed =
                 update->optimization.bg_image_path != params_.optimization.bg_image_path;
             params_ = *update;
@@ -3369,29 +3315,7 @@ namespace lfs::training {
         }
     }
 
-    TrainingProgress::Phase Trainer::get_progress_phase(
-        const int iter,
-        const bool in_controller_phase) const {
-
-        if (popspa_controller_.is_initialized() && iter >= get_regular_iterations()) {
-            switch (popspa_controller_.phase()) {
-            case POPSpaPhase::FirstScore:
-            case POPSpaPhase::SecondScore: return TrainingProgress::Phase::Score;
-            case POPSpaPhase::Recover:
-            case POPSpaPhase::Complete: return TrainingProgress::Phase::Recover;
-            default: return TrainingProgress::Phase::Sparse;
-            }
-        }
-        if (in_controller_phase) {
-            return TrainingProgress::Phase::Controller;
-        }
-
-        const bool in_sparsification = get_active_sparsify_steps() > 0 &&
-                                       iter > get_sparsity_boundary_iteration();
-        if (in_sparsification) {
-            return TrainingProgress::Phase::Sparse;
-        }
-
+    TrainingProgress::Phase Trainer::get_progress_phase(const int iter) const {
         if (strategy_ && strategy_->is_refining(iter)) {
             return TrainingProgress::Phase::Refine;
         }
@@ -3497,10 +3421,6 @@ namespace lfs::training {
             try {
                 LFS_VRAM_SCOPE("train.step");
                 LOG_VRAM_DIFF("train.step");
-                if (PerfBenchCollector::enabled()) {
-                    PerfBenchCollector::instance().on_step_begin(iter);
-                }
-                PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::StepBegin, iter);
                 if (live_vram_profiler_enabled()) {
                     auto& profiler = lfs::diagnostics::VramProfiler::instance();
                     profiler.beginIteration(iter);
@@ -3569,23 +3489,8 @@ namespace lfs::training {
                 ctx.current_phase = &current_phase;
                 ctx.persistent_commit = &persistent_commit;
                 ctx.refine_undone = &refine_undone;
-                ctx.in_popspa = popspa_optimizing();
-                ctx.popspa_params = ctx.in_popspa
-                                        ? std::optional{popspa_step_parameters()}
-                                        : std::nullopt;
-                ctx.step_params_ptr = ctx.popspa_params ? &*ctx.popspa_params : &params_.optimization;
-                ctx.gaussian_optimizer = &active_gaussian_optimizer();
-                if (ctx.in_popspa) {
-                    ctx.gaussian_optimizer->zero_grad(iter);
-                    if (ppisp_)
-                        ppisp_->zero_grad();
-                    if (bilateral_grid_)
-                        bilateral_grid_->zero_grad();
-                    if (camera_light_grid_)
-                        camera_light_grid_->zero_grad();
-                    if (camera_veiling_glare_)
-                        camera_veiling_glare_->zero_grad();
-                }
+                ctx.step_params_ptr = &params_.optimization;
+                ctx.gaussian_optimizer = &strategy_->get_optimizer();
 
                 if (auto bg_res = execute_step_prepare_background(ctx); !bg_res) {
                     return std::move(bg_res).error();
@@ -3606,17 +3511,11 @@ namespace lfs::training {
                     execute_step_roi_and_wedges(ctx);
 
                     current_phase = StepPhase::Loss;
-                    if (ctx.in_controller_phase) {
-                        if (auto ctrl_res = execute_step_controller_phase_tile(ctx); !ctrl_res) {
-                            return std::move(ctrl_res).error();
-                        }
-                    } else {
-                        if (auto loss_res = execute_step_normal_tile_loss_and_backward(ctx); !loss_res) {
-                            return std::move(loss_res).error();
-                        }
+                    if (auto loss_res = execute_step_normal_tile_loss_and_backward(ctx); !loss_res) {
+                        return std::move(loss_res).error();
                     }
                 }
-                if (ctx.update_gaussians_this_iter && strategy_ && !ctx.in_sparsification) {
+                if (ctx.update_gaussians_this_iter && strategy_) {
                     strategy_->post_render(iter, ctx.r_output);
                 }
 
@@ -3626,7 +3525,7 @@ namespace lfs::training {
                     CalibrationCorrection::report_due(iter, get_total_iterations(),
                                                       ctx.step_params().calibration_correction_start_iteration()))
                     calibration_correction_->report(iter);
-                if (ctx.tiles_processed == 0 && !ctx.in_popspa) {
+                if (ctx.tiles_processed == 0) {
                     if (auto degenerate = check_invisible_iteration(iter))
                         return std::move(*degenerate);
                     LOG_DEBUG("Skipping iteration {} - no visible primitives", iter);
@@ -3651,22 +3550,6 @@ namespace lfs::training {
                     publish_training_state_ledger(strategy_->get_model(), ctx.gaussian_optimizer);
                     lfs::diagnostics::VramProfiler::instance().sampleCudaMemory();
                 }
-                PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::StepEnd, iter);
-                if (PerfBenchCollector::enabled() && strategy_) {
-                    auto& bench = PerfBenchCollector::instance();
-                    const auto ledger = compute_training_state_ledger(
-                        strategy_->get_model(), ctx.gaussian_optimizer);
-                    bench.set_ledger(ledger);
-                    bench.set_training_state_reserved_bytes(
-                        compute_training_state_reserved_bytes(
-                            strategy_->get_model(), ctx.gaussian_optimizer));
-                    bench.on_step_end(iter,
-                                      current_loss_.load(),
-                                      strategy_->get_model().size());
-                }
-
-                if (auto advanced = advance_popspa_boundaries(iter, stop_token); !advanced)
-                    return std::move(advanced).error();
 
                 if (iter < get_total_iterations() && !stop_requested_.load() && !stop_token.stop_requested()) {
                     return StepDisposition::Continue;
@@ -3756,9 +3639,6 @@ namespace lfs::training {
             LOG_ERROR("{}", lfs::format_for_developer(error));
             if (!deferred_evaluation_error_)
                 deferred_evaluation_error_ = std::move(error);
-        }
-        if (PerfBenchCollector::enabled() && metrics.valid) {
-            PerfBenchCollector::instance().set_psnr(metrics.psnr);
         }
         log_eval_appearance();
         LOG_INFO("{}", metrics.to_string());
@@ -3882,9 +3762,6 @@ namespace lfs::training {
         }
         apply_pending_params_at_safe_point();
         lfs::diagnostics::VramProfiler::instance().mark("training_start");
-        if (PerfBenchCollector::enabled()) {
-            PerfBenchCollector::instance().on_training_start(get_total_iterations());
-        }
         auto& cache_loader = lfs::io::CacheLoader::getInstance();
         std::optional<lfs::Error> terminal_error;
         const auto append_terminal_error = [&terminal_error](lfs::Error error) {
@@ -4210,28 +4087,12 @@ namespace lfs::training {
             bool logged_epoch2_loader_cache = false;
             const size_t epoch2_loader_sample_count =
                 train_dataset_ ? train_dataset_->size() * size_t{2} : size_t{0};
-            std::optional<POPSpaPhase> popspa_sampler_phase;
             unsigned oom_steps_in_a_row = 0;
-            while (next_iter <= get_total_iterations() ||
-                   (popspa_enabled() && (!popspa_controller_.is_initialized() ||
-                                         popspa_controller_.phase() != POPSpaPhase::Complete))) {
+            while (next_iter <= get_total_iterations()) {
                 if (stop_token.stop_requested() || stop_requested_.load())
-                    break;
-                if (auto advanced = advance_popspa_boundaries(static_cast<int>(next_iter - 1), stop_token); !advanced) {
-                    terminal_error = std::move(advanced).error();
-                    break;
-                }
-                if (next_iter > get_total_iterations() || stop_token.stop_requested() || stop_requested_.load())
                     break;
                 const int iter = static_cast<int>(next_iter);
                 lfs::core::Tensor::set_memory_pool_iteration(iter);
-                if (popspa_optimizing() && popspa_sampler_phase != popspa_controller_.phase()) {
-                    popspa_sampler_phase = popspa_controller_.phase();
-                    const uint64_t seed = static_cast<uint64_t>(params_.optimization.popspa_seed) +
-                                          (*popspa_sampler_phase == POPSpaPhase::Recover ? 1 : 0);
-                    train_dataloader->restart(InfiniteRandomSampler(
-                        train_dataset_->size(), seed, popspa_controller_.phase_step()));
-                }
                 if (callback_busy_.load(std::memory_order_acquire)) {
                     const cudaError_t callback_status = cudaStreamQuery(callback_stream_);
                     if (callback_status == cudaSuccess) {
@@ -4253,9 +4114,6 @@ namespace lfs::training {
                 const auto dl_wait_t1 = std::chrono::steady_clock::now();
                 const double dl_wait_ms =
                     std::chrono::duration<double, std::milli>(dl_wait_t1 - dl_wait_t0).count();
-                if (PerfBenchCollector::enabled()) {
-                    PerfBenchCollector::instance().record_dataloader_wait(iter, dl_wait_ms);
-                }
                 if (!example_opt) {
                     const std::string detail = std::format(
                         "DataLoader ended unexpectedly at iteration {}",
@@ -4374,7 +4232,7 @@ namespace lfs::training {
                     ++oom_steps_in_a_row;
                     repeat_iteration = recovery == StepOomRecovery::RetryIteration;
                     // Backward may have written gradients no update consumed.
-                    active_gaussian_optimizer().zero_grad(iter);
+                    strategy_->get_optimizer().zero_grad(iter);
                     if (ppisp_)
                         ppisp_->zero_grad();
                     if (bilateral_grid_)
@@ -4436,18 +4294,12 @@ namespace lfs::training {
                     lfs::diagnostics::VramProfiler::instance().mark("densification_stop");
             }
 
-            // Evaluate the actual compacted model after all POPSpa boundaries,
-            // even if eval_steps lists only the regular training horizon. This also
-            // covers resuming an already completed POPSpa model.
-            const bool popspa_complete = popspa_enabled() && popspa_controller_.is_initialized() &&
-                                         popspa_controller_.phase() == POPSpaPhase::Complete &&
-                                         current_iteration_.load() >= get_total_iterations();
             // A resume at the terminal iteration starts at max+1, so there is no
             // training step in which to service an evaluation scheduled at max.
-            const bool terminal_eval_due = !popspa_enabled() && next_iter > get_total_iterations() &&
+            const bool terminal_eval_due = next_iter > get_total_iterations() &&
                                            evaluator_->should_evaluate(current_iteration_.load(), get_total_iterations());
             if (!terminal_error && !stop_token.stop_requested() && !stop_requested_.load() &&
-                evaluator_->is_enabled() && (popspa_complete || terminal_eval_due)) {
+                evaluator_->is_enabled() && terminal_eval_due) {
                 evaluate_at(current_iteration_.load(), stop_token);
             }
 
@@ -4457,7 +4309,7 @@ namespace lfs::training {
             maybe_publish_camera_loss_heatmap(current_iteration_.load(), true);
             flush_empty_ignore_mask_check();
 
-            if (auto harvested = harvestLossReadbacks(true, false); !harvested) {
+            if (auto harvested = harvestLossReadbacks(true); !harvested) {
                 auto typed = lfs::from_legacy_expected<void>(
                     std::move(harvested),
                     lfs::LegacyErrorContext{
@@ -4519,10 +4371,7 @@ namespace lfs::training {
             }
         }
 
-        const int terminal_iteration = popspa_completed_iteration_.load(std::memory_order_acquire) >= 0
-                                           ? popspa_completed_iteration_.load(std::memory_order_acquire)
-                                           : current_iteration_.load();
-        current_iteration_.store(terminal_iteration);
+        const int terminal_iteration = current_iteration_.load();
         const bool user_stopped = stop_requested_.load() || stop_token.stop_requested();
         apply_pending_params_at_safe_point();
 
@@ -4570,17 +4419,10 @@ namespace lfs::training {
             if (evaluator_) {
                 evaluator_->save_report();
             }
-            if (auto written = write_capture_sessions_report(); !written)
-                LOG_WARN("Capture sessions not written: {}", lfs::format_for_developer(written.error()));
             write_training_diagnostics_reports(terminal_iteration, user_stopped);
             if (progress_ && strategy_) {
                 progress_->print_final_summary(static_cast<int>(strategy_->get_model().size()),
                                                terminal_iteration, user_stopped);
-            }
-            if (PerfBenchCollector::enabled()) {
-                const auto report_path =
-                    params_.dataset.output_path / "perf_bench.json";
-                PerfBenchCollector::instance().finalize(report_path);
             }
         } catch (const std::exception& e) {
             append_terminal_error(lfs::make_error(lfs::ErrorInit{
@@ -4652,26 +4494,11 @@ namespace lfs::training {
     }
 
     int Trainer::completed_iteration_for_progress() const {
-        if (const int completed = popspa_completed_iteration_.load(std::memory_order_acquire); completed >= 0)
-            return completed;
         const int current = current_iteration_.load();
         if (is_paused_.load() && !evaluation_active_.load() && current > 0) {
             return current - 1;
         }
         return current;
-    }
-
-    PPISPControllerPool* Trainer::controller_pool_for_save(const int iteration) const {
-        if (!ppisp_controller_pool_) {
-            return nullptr;
-        }
-        if (is_ppisp_frozen()) {
-            return ppisp_controller_pool_.get();
-        }
-        const auto params = getParams();
-        return iteration >= params.optimization.resolved_ppisp_controller_activation_step(get_total_iterations())
-                   ? ppisp_controller_pool_.get()
-                   : nullptr;
     }
 
     std::expected<int, std::string> Trainer::load_checkpoint(
@@ -4734,34 +4561,6 @@ namespace lfs::training {
             }
         }
 
-        // Create PPISP controller pool before loading if needed
-        if (params_.optimization.ppisp_use_controller && !ppisp_controller_pool_) {
-            bool should_initialize_controller = true;
-            if (is_ppisp_frozen()) {
-                source.clear();
-                source.seekg(0, std::ios::beg);
-                const auto checkpoint_header =
-                    lfs::core::load_checkpoint_header(
-                        source, source_bytes);
-                if (!checkpoint_header) {
-                    LOG_WARN("Failed to inspect checkpoint header for PPISP controller state: {}",
-                             checkpoint_header.error());
-                    should_initialize_controller = false;
-                } else {
-                    should_initialize_controller =
-                        lfs::core::has_flag(checkpoint_header->flags, lfs::core::CheckpointFlags::HAS_PPISP_CONTROLLER);
-                    if (!should_initialize_controller) {
-                        LOG_INFO("Checkpoint has no PPISP controller pool; frozen controller state remains disabled");
-                    }
-                }
-            }
-            if (should_initialize_controller) {
-                if (auto init_result = initialize_ppisp_controller(); !init_result) {
-                    LOG_WARN("Failed to init PPISP controller pool for resume: {}", init_result.error());
-                }
-            }
-        }
-
         source.clear();
         source.seekg(0, std::ios::beg);
         if (!source) {
@@ -4778,23 +4577,17 @@ namespace lfs::training {
             if (auto init = initialize_calibration_correction(); !init)
                 return std::unexpected(std::string(init.error().user_message()));
         }
-        const bool restore_popspa = popspa_enabled() ||
-                                    core::has_flag(saved_header->flags, core::CheckpointFlags::HAS_POPSPA);
         const bool has_skybox_block = checkpoint_has_skybox(source, source_bytes, *saved_header);
         source.clear();
         source.seekg(0, std::ios::beg);
-        if (restore_popspa && !popspa_optimizer_)
-            initialize_popspa_optimizer();
         // Only allocate CUDA skybox buffers when loading a skybox checkpoint or Skybox mode is active.
         if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox || has_skybox_block)
             ensure_skybox();
         auto result = lfs::training::load_checkpoint(
             source, source_bytes, *strategy_, params_,
             bilateral_grid_.get(), ppisp_.get(),
-            ppisp_controller_pool_.get(),
             splat_tensor_allocator_, source_name, preloaded_model,
-            restore_popspa ? &popspa_controller_ : nullptr,
-            restore_popspa ? popspa_optimizer_.get() : nullptr, calibration_correction_.get(), skybox_.get(),
+            calibration_correction_.get(), skybox_.get(),
             camera_light_grid_.get(), camera_veiling_glare_.get());
         if (!result) {
             return result;
@@ -4863,25 +4656,12 @@ namespace lfs::training {
             strategy_->get_optimizer().set_sb_constraints(
                 params_.optimization.sb_start_iter, params_.optimization.sb_min_beta,
                 params_.optimization.sb_color_reg, params_.optimization.sb_chroma_reg);
-            if (popspa_optimizer_)
-                apply_frozen_ranges_to_optimizer(strategy_->get_model(), *popspa_optimizer_, 0.0f);
-            noise_infill_row_count_.store(noise_infill_rows(strategy_->get_model()), std::memory_order_relaxed);
-        }
-        popspa_dataset_validated_ = false;
-        if (params_.optimization.enable_sparsity) {
-            const size_t stop_refine_limit = static_cast<size_t>(std::max(0, get_regular_iterations()));
-            if (params_.optimization.stop_refine > stop_refine_limit) {
-                LOG_WARN("Sparsity: clamping stop_refine from {} to {} after checkpoint load",
-                         params_.optimization.stop_refine, stop_refine_limit);
-                params_.optimization.stop_refine = stop_refine_limit;
-            }
         }
         sync_strategy_optimization_params();
 
         // A lower --max-cap than the checkpoint holds: the random cut a fresh run makes, now that the rows' state is loaded.
-        if (!popspa_controller_.is_initialized()) {
-            if (const auto over = rows_over_cap(strategy_->get_model(),
-                                                with_noise_outside_cap(params_.optimization, &strategy_->get_model()).max_cap)) {
+        {
+            if (const auto over = rows_over_cap(strategy_->get_model(), params_.optimization.max_cap)) {
                 LOG_WARN("Max cap ({}) is less than the {} splats of the checkpoint, randomly removing the rest",
                          params_.optimization.max_cap, strategy_->get_model().visible_count());
                 std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
@@ -4906,7 +4686,6 @@ namespace lfs::training {
         }
 
         current_iteration_ = *result;
-        popspa_completed_iteration_.store(popspa_controller_.is_initialized() ? *result : -1, std::memory_order_release);
 
         LOG_INFO("Restored training state from checkpoint at iteration {}", *result);
         return result;

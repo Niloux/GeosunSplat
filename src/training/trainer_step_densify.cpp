@@ -259,9 +259,6 @@ namespace lfs::training {
         const auto& source_gt = ctx.source_gt;
         const auto& output = ctx.output;
         const auto& gsplat_ctx = ctx.gsplat_ctx;
-        const bool in_popspa = ctx.in_popspa;
-        const bool in_controller_phase = ctx.in_controller_phase;
-        const bool in_sparsification = ctx.in_sparsification;
         const bool update_gaussians_this_iter = ctx.update_gaussians_this_iter;
         const bool refining_this_step = ctx.refining_this_step;
         const bool morton_due = ctx.morton_due;
@@ -273,10 +270,9 @@ namespace lfs::training {
                     lfs::core::Tensor roi_weight;
                     lfs::core::Tensor opacity_roi_weight;
                     lfs::core::Tensor roi_report_weight;
-                    const bool fuse_gut_shN = !in_popspa && !in_controller_phase && !in_sparsification &&
-                                              update_gaussians_this_iter && strategy_ &&
+                    const bool fuse_gut_shN = update_gaussians_this_iter && strategy_ &&
                                               !refining_this_step && !morton_due;
-                    if (strategy_ && (in_popspa || fuse_gut_shN))
+                    if (strategy_ && fuse_gut_shN)
                         install_cropbox_view_damping(strategy_->get_model(), gaussian_optimizer, *cam);
                     const bool roi_loss_weighting = cropbox_ && step_params.cropbox_loss_weight < 1.0f;
                     const bool roi_loss_report = cropbox_ && is_loss_readback_iteration(iter);
@@ -443,14 +439,10 @@ namespace lfs::training {
         auto& loss_tensor_gpu = loss_accumulator_;
         auto& loss_breakdown = ctx.loss_breakdown;
         auto& r_output = ctx.r_output;
-        const bool in_popspa = ctx.in_popspa;
-        const bool in_controller_phase = ctx.in_controller_phase;
-        const bool in_sparsification = ctx.in_sparsification;
         const bool update_gaussians_this_iter = ctx.update_gaussians_this_iter;
         const bool refining_this_step = ctx.refining_this_step;
         const bool morton_due = ctx.morton_due;
         const bool ppisp_frozen = ctx.ppisp_frozen;
-        const int ppisp_cam_idx = ctx.ppisp_cam_idx;
         const bool has_segment_sky_mask = ctx.has_segment_sky_mask;
         const bool normal_supervision_started = ctx.normal_supervision_started;
         const float gut_visible_opacity_weight = ctx.gut_visible_opacity_weight;
@@ -466,30 +458,11 @@ namespace lfs::training {
         auto& fused_scale_reg_loss_gpu = ctx.fused_scale_reg_loss_gpu;
         auto& fused_erank_reg_loss_gpu = ctx.fused_erank_reg_loss_gpu;
         auto& fused_dc_reg_loss_gpu = ctx.fused_dc_reg_loss_gpu;
-        auto& sparsity_loss_gpu = ctx.sparsity_loss_gpu;
-        const bool normal_grid_step_pending = ctx.normal_grid_step_pending;
-        const cudaStream_t normal_grid_stream = ctx.normal_grid_stream;
         const auto accum_term = [&ctx](lfs::core::Tensor& dst, const lfs::core::Tensor& src) {
             ctx.accum_term(dst, src);
         };
 
-                if (in_controller_phase) {
-                    current_phase = StepPhase::OptimizerCommit;
-                    // Controller phase: only update controller weights
-                    nvtxRangePush("controller_optimizer_step");
-                    PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::OptBegin, iter);
-                    LFS_VRAM_SCOPE("train.optimizer.ppisp_controller_step");
-                    LOG_VRAM_DIFF("train.optimizer.ppisp_controller_step");
-                    ppisp_controller_pool_->optimizer_step(ppisp_cam_idx);
-                    ppisp_controller_pool_->zero_grad();
-                    ppisp_controller_pool_->scheduler_step(ppisp_cam_idx);
-                    ++mutation_epoch_;
-                    persistent_commit = true;
-                    nvtxRangePop();
-                } else {
-                    // Default path has no controller_optimizer_step NVTX; mark the
-                    // same OptBegin boundary at the start of the optimizer region.
-                    PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::OptBegin, iter);
+                {
                     // Normal phase: regularization losses + optimizer steps for all components
 
                     if (color_variance.loss.is_valid()) {
@@ -517,10 +490,9 @@ namespace lfs::training {
                         accum_term(loss_breakdown.scale_reg, *scale_loss_result);
                         nvtxRangePop();
                     }
-                    const bool fuse_gut_shN_step = !in_popspa && !in_controller_phase && !in_sparsification &&
-                                                   update_gaussians_this_iter && strategy_ &&
+                    const bool fuse_gut_shN_step = update_gaussians_this_iter && strategy_ &&
                                                    !refining_this_step && !morton_due;
-                    if (!in_popspa) {
+                    {
                         // GUT's backward leaves plain optimizer gradients: add the per-splat terms FastGS fuses.
                         auto& model = strategy_->get_model();
                         const int n = static_cast<int>(model.size());
@@ -640,7 +612,7 @@ namespace lfs::training {
                         const float gut_opacity_reg_weight =
                             gut_rendered_only && update_gaussians_this_iter ? step_params.opacity_reg : 0.0f;
                         const bool can_fold_gut_reg =
-                            update_gaussians_this_iter && !in_sparsification &&
+                            update_gaussians_this_iter &&
                             !refining_this_step && !morton_due && !is_loss_readback_iteration(iter);
                         const bool has_gut_reg_weights =
                             erank_weight > 0.0f || dc_weight > 0.0f || log_scale_weight > 0.0f ||
@@ -726,7 +698,7 @@ namespace lfs::training {
                                 }
                             }
                         }
-                        if (update_gaussians_this_iter && !in_controller_phase && !in_sparsification &&
+                        if (update_gaussians_this_iter &&
                             grazing_surfel_prior_ && grazing_surfel_prior_->is_ready() &&
                             n > 0 && iter >= grazing_surfel_start_iter_) {
                             const cudaStream_t gsp_stream = lfs::core::getCurrentCUDAStream();
@@ -789,7 +761,7 @@ namespace lfs::training {
                     // The shN step applies SH-rest regularization on the GUT path; its loss is not reported.
                     if (!fuse_gut_shN_step) {
                         gaussian_optimizer.set_sh_rest_regularization(
-                            !in_popspa && update_gaussians_this_iter &&
+                            update_gaussians_this_iter &&
                                     strategy_->get_model().get_active_sh_degree() > 0
                                 ? step_params.sh_rest_reg
                                 : 0.0f);
@@ -825,12 +797,7 @@ namespace lfs::training {
                         nvtxRangePop();
                     }
 
-                    if (!in_popspa && normal_grid_step_pending && normal_bilateral_grid_) {
-                        normal_bilateral_grid_->step_view(
-                            cam->uid(), step_params.normal_bilateral_grid_tv_weight, normal_grid_stream);
-                    }
-
-                    if (!in_popspa && camera_light_grid_ && step_params.use_exposure_correction) {
+                    if (camera_light_grid_ && step_params.use_exposure_correction) {
                         const int cam_light_slot = camera_light_slot_for(cam->camera_id());
                         if (cam_light_slot >= 0) {
                             current_phase = StepPhase::OptimizerCommit;
@@ -846,7 +813,7 @@ namespace lfs::training {
                         }
                     }
 
-                    if (!in_popspa && camera_veiling_glare_ && step_params.use_exposure_correction &&
+                    if (camera_veiling_glare_ && step_params.use_exposure_correction &&
                         iter >= camera_veiling_glare_start_iter()) {
                         const int cam_light_slot = camera_light_slot_for(cam->camera_id());
                         if (cam_light_slot >= 0) {
@@ -860,7 +827,7 @@ namespace lfs::training {
                         }
                     }
 
-                    if (!in_popspa && bilateral_grid_ && step_params.bilateral_grid_active()) {
+                    if (bilateral_grid_ && step_params.bilateral_grid_active()) {
                         const bool grid_active_this_iter =
                             !step_params.use_exposure_correction ||
                             iter >= step_params.exposure_correction_grid_start_iter;
@@ -906,32 +873,11 @@ namespace lfs::training {
                     }
                 }
 
-                if (in_popspa) {
-                    auto& model = strategy_->get_model();
-                    auto regularization = popspa_controller_.regularization(
-                        model.opacity_raw(), model.scaling_raw(),
-                        gaussian_optimizer.get_grad(ParamType::Opacity),
-                        gaussian_optimizer.get_grad(ParamType::Scaling));
-                    if (!regularization)
-                        return lfs::Status::failure(std::move(regularization).error());
-                    sparsity_loss_gpu = std::move(*regularization);
-                    if (ppisp_)
-                        ppisp_->zero_grad();
-                    if (bilateral_grid_)
-                        bilateral_grid_->zero_grad();
-                    if (camera_light_grid_)
-                        camera_light_grid_->zero_grad();
-                    if (camera_veiling_glare_)
-                        camera_veiling_glare_->zero_grad();
-                }
-
                 // Loss readback at intervals, async: enqueue the D2H into the
                 // pinned ring and report harvested samples from earlier iterations
                 // — no pipeline stall.
                 if (is_loss_readback_iteration(iter)) {
-                    lfs::core::Tensor total_loss = sparsity_loss_gpu.numel() > 0
-                                                       ? (loss_tensor_gpu + sparsity_loss_gpu)
-                                                       : loss_tensor_gpu;
+                    lfs::core::Tensor total_loss = loss_tensor_gpu;
                     // With a crop box, the image terms measure only the box, whatever weight the pixels
                     // outside it train with; the regularizers stay as they are.
                     lfs::core::Tensor region_weight;
@@ -939,7 +885,7 @@ namespace lfs::training {
                         total_loss = total_loss - reported_image_loss + region_image_loss;
                         region_weight = roi_report_loss_.mask_sum;
                     }
-                    if (auto harvested = harvestLossReadbacks(false, in_controller_phase); !harvested) {
+                    if (auto harvested = harvestLossReadbacks(false); !harvested) {
                         return lfs::Status::failure(lfs::from_legacy_expected<StepDisposition>(
                                    std::unexpected(harvested.error()),
                                    lfs::LegacyErrorContext{
@@ -953,7 +899,7 @@ namespace lfs::training {
                     submitLossReadback(total_loss, iter, region_weight, loss_breakdown);
                 }
 
-                if (update_gaussians_this_iter && !in_sparsification) {
+                if (update_gaussians_this_iter) {
                     strategy_->pre_step(iter, r_output);
                 }
 
@@ -965,7 +911,7 @@ namespace lfs::training {
                         std::unique_lock<std::shared_mutex> lock(render_mutex_, std::defer_lock);
                         std::unique_lock<std::shared_mutex> model_write_lock(model_access_mutex_, std::defer_lock);
                         const bool refining = update_gaussians_this_iter && strategy_->is_refining(iter);
-                        const bool morton_here = morton_due && !in_sparsification;
+                        const bool morton_here = morton_due;
                         const bool need_exclusive = refining || morton_here;
                         if (need_exclusive) {
                             lock.lock();
@@ -986,17 +932,16 @@ namespace lfs::training {
                         auto& model = strategy_->get_model();
                         const size_t model_size_before = static_cast<size_t>(model.size());
 
-                        if (update_gaussians_this_iter && !in_sparsification) {
+                        if (update_gaussians_this_iter) {
                             current_phase = StepPhase::RefinementCommit;
                             ++mutation_epoch_;
                             persistent_commit = true;
                             post_backward_or_undo(iter, r_output, refine_undone);
                         }
                         const bool fuse_gut_shN_here =
-                            !in_popspa && !in_controller_phase &&
-                            !in_sparsification && update_gaussians_this_iter && strategy_ &&
+                            update_gaussians_this_iter && strategy_ &&
                             !refining && !morton_due;
-                        if (!in_popspa && !fuse_gut_shN_here) {
+                        if (!fuse_gut_shN_here) {
                             // Refine may have changed the rows since the forward pass.
                             install_cropbox_view_damping(model, strategy_->get_optimizer(), *cam);
                         }
@@ -1007,28 +952,18 @@ namespace lfs::training {
                                                 : StepPhase::OptimizerCommit;
                             ++mutation_epoch_;
                             persistent_commit = true;
-                            if (in_popspa) {
-                                if (auto projected = popspa_controller_.after_backward(model.opacity_raw()); !projected)
-                                    return lfs::Status::failure(std::move(projected).error());
-                                gaussian_optimizer.step(iter, false);
-                                gaussian_optimizer.zero_grad(iter);
-                                if (auto advanced = popspa_controller_.finish_optimization_step(); !advanced)
-                                    return lfs::Status::failure(std::move(advanced).error());
-                                popspa_completed_iteration_.store(iter, std::memory_order_release);
-                            } else {
-                                strategy_->step(iter);
-                                gaussian_optimizer.release_grad(ParamType::Sh0);
-                                gaussian_optimizer.release_grad(ParamType::ShN);
-                                gaussian_optimizer.release_grad(ParamType::SbParams);
-                                if (skybox_grad_accumulated && skybox_) {
-                                    nvtxRangePush("skybox_step");
-                                    skybox_->step();
-                                    nvtxRangePop();
-                                }
+                            strategy_->step(iter);
+                            gaussian_optimizer.release_grad(ParamType::Sh0);
+                            gaussian_optimizer.release_grad(ParamType::ShN);
+                            gaussian_optimizer.release_grad(ParamType::SbParams);
+                            if (skybox_grad_accumulated && skybox_) {
+                                nvtxRangePush("skybox_step");
+                                skybox_->step();
+                                nvtxRangePop();
                             }
                         }
 
-                        if (update_gaussians_this_iter && !in_sparsification) {
+                        if (update_gaussians_this_iter) {
                             maybe_morton_reorder(iter, refining);
                         }
 
@@ -1075,10 +1010,7 @@ namespace lfs::training {
                     }
 
                     // Clean evaluation - let the evaluator handle everything
-                    // POPSpa may still compact at this iteration's boundary,
-                    // including a zero-step recovery. Evaluate after Complete.
-                    const bool defer_popspa_final_eval = popspa_enabled() && iter == get_total_iterations();
-                    if (!defer_popspa_final_eval && evaluator_->is_enabled() && evaluator_->should_evaluate(iter, get_total_iterations())) {
+                    if (evaluator_->is_enabled() && evaluator_->should_evaluate(iter, get_total_iterations())) {
                         lfs::diagnostics::VramProfiler::instance().mark("evaluation");
                         evaluator_->print_evaluation_header(iter);
                         eval_ppisp_applied_.store(0);
@@ -1110,9 +1042,6 @@ namespace lfs::training {
                             LOG_ERROR("{}", lfs::format_for_developer(error));
                             if (!deferred_evaluation_error_)
                                 deferred_evaluation_error_ = std::move(error);
-                        }
-                        if (PerfBenchCollector::enabled() && metrics.valid) {
-                            PerfBenchCollector::instance().set_psnr(metrics.psnr);
                         }
                         log_eval_appearance();
                         LOG_INFO("{}", metrics.to_string());
@@ -1154,9 +1083,6 @@ namespace lfs::training {
                                     cam_to_use->load_image_size(params_.dataset.resize_factor, params_.dataset.max_width);
                                 }
 
-                                std::optional<RowOverride> hidden_noise;
-                                if (const size_t noise_rows = noise_infill_rows(strategy_->get_model()); noise_rows > 0)
-                                    hidden_noise.emplace(strategy_->get_model().opacity_raw(), 0, noise_rows, kHiddenOpacity);
                                 lfs::core::Tensor timelapse_bg_image;
                                 if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox && skybox_ &&
                                     !(step_params.mask_mode == lfs::core::param::MaskMode::None &&
@@ -1181,9 +1107,7 @@ namespace lfs::training {
                                                                         : lfs::core::make_minimal_provenance_stamp();
                                 if (params_.include_provenance) {
                                     stamp.iteration = iter;
-                                    const auto strategy = lfs::core::param::canonical_strategy_name(step_params.strategy);
-                                    if (!strategy.empty())
-                                        stamp.strategy = std::string(strategy);
+                                    stamp.strategy = std::string(lfs::core::param::kStrategyMRNF);
                                 }
                                 lfs::core::image_io::save_image_async(output_path / std::format("{:06d}.jpg", iter),
                                                                       rendered_timelapse_output.image,

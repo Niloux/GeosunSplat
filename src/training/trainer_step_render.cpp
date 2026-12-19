@@ -466,12 +466,6 @@ namespace lfs::training {
         const auto& normal_loss_weight_now = ctx.normal_loss_weight_now;
         const bool normal_supervision_started = ctx.normal_supervision_started;
 
-                    if (auto& model = strategy_->get_model(); model.has_frozen_ranges()) {
-                        const std::unique_lock model_write_lock(model_access_mutex_);
-                        if (noise_infill_step(model, params_.optimization, iter))
-                            strategy_->restart_mean_lr();
-                    }
-
                     lfs::core::Tensor gt_tile = gt_image;
                     lfs::core::Tensor bg_tile;
                     if (bg_image.is_valid() && !bg_image.is_empty()) {
@@ -480,7 +474,6 @@ namespace lfs::training {
 
                     // Render the tile
                     nvtxRangePush("rasterize_forward");
-                    PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::FwdBegin, iter);
 
                     RenderOutput output;
                     std::optional<GsplatRasterizeContext> gsplat_ctx;

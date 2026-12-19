@@ -200,11 +200,7 @@ namespace lfs::core {
             Skybox      // Learned spherical-harmonics sky of the ray direction
         };
 
-        inline constexpr std::string_view kStrategyMCMC = "mcmc";
         inline constexpr std::string_view kStrategyMRNF = "mrnf";
-        inline constexpr std::string_view kStrategyMNRFLegacy = "mnrf";
-        inline constexpr std::string_view kStrategyLFSLegacy = "lfs";
-        inline constexpr std::string_view kStrategyIGSPlus = "igs+";
 
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
@@ -219,32 +215,8 @@ namespace lfs::core {
             return base_path / "output";
         }
 
-        [[nodiscard]] inline constexpr std::string_view canonical_strategy_name(const std::string_view strategy) noexcept {
-            if (strategy == kStrategyMCMC)
-                return kStrategyMCMC;
-            if (strategy == kStrategyMRNF || strategy == kStrategyMNRFLegacy || strategy == kStrategyLFSLegacy)
-                return kStrategyMRNF;
-            if (strategy == kStrategyIGSPlus)
-                return kStrategyIGSPlus;
-            return {};
-        }
-
-        [[nodiscard]] inline constexpr bool is_valid_strategy_name(const std::string_view strategy) noexcept {
-            return !canonical_strategy_name(strategy).empty();
-        }
-
         [[nodiscard]] inline constexpr bool is_mrnf_strategy(const std::string_view strategy) noexcept {
-            return canonical_strategy_name(strategy) == kStrategyMRNF;
-        }
-
-        [[nodiscard]] inline constexpr bool strategy_names_match(
-            const std::string_view lhs,
-            const std::string_view rhs) noexcept {
-            const auto lhs_canonical = canonical_strategy_name(lhs);
-            const auto rhs_canonical = canonical_strategy_name(rhs);
-            if (!lhs_canonical.empty() && !rhs_canonical.empty())
-                return lhs_canonical == rhs_canonical;
-            return lhs == rhs;
+            return strategy == kStrategyMRNF;
         }
 
         struct LFS_CORE_API OptimizationParameters {
@@ -326,7 +298,6 @@ namespace lfs::core {
             bool eval_photo_align = false;                     // Also score 1-DoF exposure-aligned PSNR
             bool full_budget_schedule = false;                 // Lock scene_policy budget to full registered image count
             std::optional<std::uint64_t> seed = std::nullopt;  // Deterministic training/MRNF seed
-            bool sync_blob_seeding = false;                    // Synchronously join blob seeding at refine boundaries
             bool eval_green_infill = false;                    // Also score with opaque green filling the inside of a mesh, see eval_green_infill_mesh
             EvalSpace eval_space = EvalSpace::Distorted;       // Reference image space used for evaluation
             EvalBitDepth eval_bit_depth = EvalBitDepth::Auto;  // Grid the render is quantized to for evaluation
@@ -336,7 +307,7 @@ namespace lfs::core {
             bool enable_save_eval_images = true;               // Save during evaluation images
             bool headless = false;                             // Disable visualization during training
             bool auto_train = false;                           // Start training immediately on startup
-            std::string strategy = std::string(kStrategyMRNF); // Optimization strategy: mcmc, mrnf, igs+.
+            std::string strategy = std::string(kStrategyMRNF); // Fixed optimization strategy: mrnf.
 
             // Mask parameters
             MaskMode mask_mode = MaskMode::None;      // Attention mask mode
@@ -354,7 +325,6 @@ namespace lfs::core {
 
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
-            bool normal_auto_generate = false;        // Expect pre-generated normal priors from GeosunPre (MoGe-2 runtime removed)
             float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
             float normal_consistency_weight = 0.0f; // Depth-normal consistency weight
             float depth_distortion_weight = 0.0f;     // Spread of depth along each ray (--gut); 0 = off
@@ -363,9 +333,6 @@ namespace lfs::core {
             float normal_end_fraction = 1.0f;         // Active while iter < end_fraction * total; 1.0 means until the end
             bool value_only_geometry_grad = true;     // Keep external depth/normal supervision gradients off opacity/transmittance
             NormalLossSpace normal_loss_space = NormalLossSpace::Auto;
-            bool use_normal_bilateral_grid = false;
-            float normal_bilateral_grid_lr = 1e-2f;
-            float normal_bilateral_grid_tv_weight = 1.0f;
 
             // Mip filter (anti-aliasing)
             bool mip_filter = false;
@@ -413,13 +380,7 @@ namespace lfs::core {
             float ppisp_adagrad_lr = 0.1f;
             float ppisp_reg_weight = 0.001f;
             int ppisp_warmup_steps = 500;
-            bool ppisp_freeze_from_sidecar = false;
-            std::filesystem::path ppisp_sidecar_path = {};
             PPISPHoldoutAppearance ppisp_holdout_appearance = PPISPHoldoutAppearance::Nearest;
-            bool ppisp_use_controller = false;
-            bool ppisp_freeze_gaussians_on_distill = true;
-            int ppisp_controller_activation_step = -1; // Negative values use the last-5000-steps default schedule
-            float ppisp_controller_lr = 2e-3f;
 
             // Shared densification thresholds and reset controls
             float prune_opacity = 0.005f;
@@ -452,38 +413,10 @@ namespace lfs::core {
             // Mesh2Splat raster resolution when the init file is a mesh
             int init_mesh_resolution = Mesh2SplatOptions{}.resolution_target;
 
-            // Noise guided splatting: a closed mesh whose interior opaque noise fills, re-coloured every step; empty: off
-            std::string noise_infill_mesh = "";
-
-            // The trainer applies freeze_all_but_colors() once its iteration count is final. Set by session colors.
+            // The trainer applies freeze_all_but_colors() once its iteration count is final.
             bool colors_only = false;
-            // After a run over two or more capture days, each day's colors are refit on the final geometry. A day that
-            // beats the main model on its held-out photos at 97.5 % confidence is written as sessions/<day>.ply.
-            bool session_colors = false;
-
-            // POPSpa post-training sparsification
-            bool enable_sparsity = false;
-            int popspa_target_count = 256000;
-            int popspa_first_prune_count = 0;
-            int popspa_sparsify_steps = 5000;
-            int popspa_refine_steps = 5000;
-            int popspa_projection_interval = 50;
-            int popspa_seed = 42;
-            float popspa_rho = 0.0005f;
-            float popspa_erank_weight = 0.01f;
-            float popspa_thin_scale_weight = 1.0f;
-            float popspa_erank_epsilon = 1e-7f;
-            float popspa_means_lr = 1.6e-6f;
-            float popspa_scales_lr = 0.005f;
-            float popspa_opacities_lr = 0.05f;
-            float popspa_quaternions_lr = 0.001f;
-            float popspa_sh0_lr = 0.0025f;
-            float popspa_shn_lr = 0.000125f;
-            float popspa_ssim_weight = 0.2f;
 
             // Perf / profiling instruments (CLI-only; no env toggles)
-            bool perf_bench = false;     // --perf-bench → write perf_bench.json
-            int perf_bench_warmup = 200; // --perf-bench-warmup=N
             int profile_start_iter = -1; // --profile-window=START:STOP
             int profile_stop_iter = -1;  // one-past-last profiled iteration
 
@@ -506,7 +439,6 @@ namespace lfs::core {
             void resolve_mrnf_capacity_defaults();
             // Every test_every-th image is withheld from training for evaluation.
             [[nodiscard]] bool holds_out_eval_images() const { return enable_eval && !eval_all; }
-            [[nodiscard]] int resolved_ppisp_controller_activation_step(int total_iterations) const;
 
             nlohmann::json to_json() const;
             // Reads stored parameters: a key left out takes the strategy's default, except that calibration
@@ -515,11 +447,8 @@ namespace lfs::core {
 
             [[nodiscard]] std::string validate() const;
 
-            // Factory methods for strategy presets
-            static OptimizationParameters mcmc_defaults();
+            // Factory method for the MRNF baseline preset.
             static OptimizationParameters mrnf_defaults();
-            static OptimizationParameters igs_plus_defaults();
-            static OptimizationParameters defaults_for_strategy(std::string_view strategy);
         };
 
         // eval_mask is a mesh path, "bbox:x0,y0,z0,x1,y1,z1" (a world-space box), "cropbox"
@@ -540,10 +469,10 @@ namespace lfs::core {
         // The PLY of a splat:<file> spec, whose rendered coverage selects the evaluated pixels.
         [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_splat_file(std::string_view spec);
         inline constexpr std::string_view kEvalGreenInfillNeedsMesh =
-            "--eval-green-infill needs a mesh: add --noise-infill-mesh <file> or --eval-mask mesh:<file>";
+            "--eval-green-infill needs a mesh: add --eval-mask mesh:<file>";
         // The mesh file of a spec that names one; nothing for the other sources.
         [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_mesh_file(std::string_view spec);
-        // The mesh whose inside the green infill of an evaluation fills: noise_infill_mesh, else the eval_mask mesh.
+        // The mesh whose inside the green infill of an evaluation fills.
         [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_green_infill_mesh(const OptimizationParameters& params);
         [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 6>> parse_eval_mask_box(std::string_view spec);
         // Three finite numbers rx,ry,rz, as --cropbox-rotation takes them.

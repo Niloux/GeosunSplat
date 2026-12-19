@@ -90,7 +90,7 @@ namespace lfs::training {
         }
         static_cast<void>(cudaGetLastError());
 
-        if (auto harvested = harvestLossReadbacks(true, false); !harvested) {
+        if (auto harvested = harvestLossReadbacks(true); !harvested) {
             auto typed = lfs::from_legacy_expected<void>(
                 std::move(harvested),
                 lfs::LegacyErrorContext{

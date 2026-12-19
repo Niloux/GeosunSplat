@@ -258,13 +258,7 @@ namespace lfs::gui {
         auto& opt = params.optimization;
         auto& ds = params.dataset;
         const auto app_def = lfs::app::default_training_parameters();
-        auto def_opt = lfs::core::param::OptimizationParameters::defaults_for_strategy(opt.strategy);
-        if (opt.strategy == app_def.optimization.strategy) {
-            def_opt = app_def.optimization;
-        } else {
-            def_opt.gut = app_def.optimization.gut;
-            def_opt.pose_opt = app_def.optimization.pose_opt;
-        }
+        const auto& def_opt = app_def.optimization;
         const auto& def_ds = app_def.dataset;
 
         // Sync editable step-list buffers when params change externally (e.g. JSON load)
@@ -486,7 +480,6 @@ namespace lfs::gui {
         // -----------------------------------------------------------------
         // 1. 核心设置 (default open)
         // -----------------------------------------------------------------
-        const bool strategy_mod = (opt.strategy != app_def.optimization.strategy);
         const bool bg_color_mod =
             floatDiff(opt.bg_color[0], def_opt.bg_color[0]) ||
             floatDiff(opt.bg_color[1], def_opt.bg_color[1]) ||
@@ -530,7 +523,6 @@ namespace lfs::gui {
         if (beginSection("##SecCore", "核心设置", true, {
                 {"总迭代数", "iterations", opt.iterations != def_opt.iterations},
                 {"联动缩放调度", "link_schedule iterations steps_scaler", !link_schedule_to_iterations_},
-                {"优化策略", "strategy mrnf mcmc", strategy_mod},
                 {"最大点数", "max_cap", opt.max_cap != def_opt.max_cap},
                 {"SH 阶数", "sh_degree", opt.sh_degree != def_opt.sh_degree},
                 {"背景模式", "bg_mode skybox solidcolor random modulation image", opt.bg_mode != def_opt.bg_mode},
@@ -570,23 +562,6 @@ namespace lfs::gui {
                      !link_schedule_to_iterations_,
                      [&]() { link_schedule_to_iterations_ = true; },
                      [&]() { theme::toggleSwitch("##link_schedule", &link_schedule_to_iterations_); });
-            propRow("优化策略", "strategy mrnf mcmc", "高斯加密与剪枝策略 (mrnf / mcmc)",
-                    strategy_mod,
-                    [&]() { opt.strategy = app_def.optimization.strategy; },
-                    [&]() {
-                        constexpr const char* kStrategies[] = {"mrnf", "mcmc"};
-                        int strat_idx = (opt.strategy == "mcmc") ? 1 : 0;
-                        if (theme::segmentedToggle("##strategy", kStrategies, 2, &strat_idx, 0.0f, nullptr, nullptr, ImGui::GetContentRegionAvail().x)) {
-                            opt.strategy = kStrategies[strat_idx];
-                            if (opt.strategy == "mcmc") {
-                                const auto mcmc_def = lfs::core::param::OptimizationParameters::mcmc_defaults();
-                                if (opt.shs_lr < 0.0f)
-                                    opt.shs_lr = mcmc_def.shs_lr;
-                                if (opt.grow_fraction < 0.0f)
-                                    opt.grow_fraction = mcmc_def.grow_fraction;
-                            }
-                        }
-                    });
             propRow("最大点数", "max_cap", "允许生成的最大高斯椭球数量上限",
                     opt.max_cap != def_opt.max_cap,
                     [&]() { opt.max_cap = def_opt.max_cap; },
@@ -852,12 +827,6 @@ namespace lfs::gui {
                 {"PPISP 预热步", "ppisp_warmup_steps", opt.ppisp_warmup_steps != def_opt.ppisp_warmup_steps},
                 {"EXIF 初始曝光", "ppisp_exposure_from_exif", opt.ppisp_exposure_from_exif != def_opt.ppisp_exposure_from_exif},
                 {"验证集外观策略", "ppisp_holdout_appearance", opt.ppisp_holdout_appearance != def_opt.ppisp_holdout_appearance},
-                {"PPISP 控制器", "ppisp_use_controller", opt.ppisp_use_controller != def_opt.ppisp_use_controller},
-                {"控制器 LR", "ppisp_controller_lr", floatDiff(opt.ppisp_controller_lr, def_opt.ppisp_controller_lr)},
-                {"控制器激活步", "ppisp_controller_activation_step", opt.ppisp_controller_activation_step != def_opt.ppisp_controller_activation_step},
-                {"蒸馏时冻结高斯", "ppisp_freeze_gaussians", opt.ppisp_freeze_gaussians_on_distill != def_opt.ppisp_freeze_gaussians_on_distill},
-                {"从 Sidecar 冻结 PPISP", "ppisp_freeze_from_sidecar", opt.ppisp_freeze_from_sidecar != def_opt.ppisp_freeze_from_sidecar},
-                {"PPISP Sidecar 路径", "ppisp_sidecar_path", opt.ppisp_sidecar_path != def_opt.ppisp_sidecar_path},
                 {"双边网格 AdaGrad LR", "bilateral_grid_adagrad_lr", floatDiff(opt.bilateral_grid_adagrad_lr, def_opt.bilateral_grid_adagrad_lr)},
                 {"双边网格 LR", "bilateral_grid_lr", floatDiff(opt.bilateral_grid_lr, def_opt.bilateral_grid_lr)},
                 {"TV 损失权重", "tv_loss_weight", floatDiff(opt.tv_loss_weight, def_opt.tv_loss_weight)},
@@ -877,10 +846,6 @@ namespace lfs::gui {
                 opt.use_exposure_correction = (idx == 1);
                 opt.use_ppisp = (idx == 2 || idx == 4);
                 opt.use_bilateral_grid = (idx == 3 || idx == 4);
-                if (!opt.use_ppisp) {
-                    opt.ppisp_use_controller = false;
-                    opt.ppisp_freeze_from_sidecar = false;
-                }
                 render_settings.apply_ppisp = opt.ppisp_active();
                 nav_dirty_out = true;
             };
@@ -891,10 +856,6 @@ namespace lfs::gui {
                         opt.use_exposure_correction = def_opt.use_exposure_correction;
                         opt.use_ppisp = def_opt.use_ppisp;
                         opt.use_bilateral_grid = def_opt.use_bilateral_grid;
-                        if (!opt.use_ppisp) {
-                            opt.ppisp_use_controller = false;
-                            opt.ppisp_freeze_from_sidecar = false;
-                        }
                         render_settings.apply_ppisp = opt.ppisp_active();
                         nav_dirty_out = true;
                     },
@@ -956,43 +917,6 @@ namespace lfs::gui {
                              if (theme::combo("##ppisp_holdout_appearance", &idx, kHoldout, IM_ARRAYSIZE(kHoldout)))
                                  opt.ppisp_holdout_appearance = static_cast<lfs::core::param::PPISPHoldoutAppearance>(idx);
                          });
-            }
-            if (opt.use_ppisp || show_conditional_matches) {
-                childRow("PPISP 控制器", "ppisp_use_controller", "使用神经网络控制器从图像预测新视角曝光 (仅独立 PPISP)",
-                         opt.ppisp_use_controller != def_opt.ppisp_use_controller,
-                         [&]() { opt.ppisp_use_controller = def_opt.ppisp_use_controller; },
-                         [&]() { theme::toggleSwitch("##ppisp_use_controller", &opt.ppisp_use_controller); });
-                if ((opt.use_ppisp && opt.ppisp_use_controller) || show_conditional_matches) {
-                    childRow("控制器 LR", "ppisp_controller_lr", "PPISP 预测控制器学习率",
-                             floatDiff(opt.ppisp_controller_lr, def_opt.ppisp_controller_lr),
-                             [&]() { opt.ppisp_controller_lr = def_opt.ppisp_controller_lr; },
-                             [&]() { ImGui::InputFloat("##ppisp_controller_lr", &opt.ppisp_controller_lr, 0.0f, 0.0f, "%.5f"); });
-                    childRow("控制器激活步", "ppisp_controller_activation_step",
-                             "开始蒸馏 PPISP 控制器的迭代步 (自动 = 末期 5000 步)",
-                             opt.ppisp_controller_activation_step != def_opt.ppisp_controller_activation_step,
-                             [&]() { opt.ppisp_controller_activation_step = def_opt.ppisp_controller_activation_step; },
-                             [&]() {
-                                 drawAutoInt("##ppisp_ctrl_act_auto", "##ppisp_ctrl_act_disp", "##ppisp_ctrl_act",
-                                             opt.ppisp_controller_activation_step, "自动 (最后 5000 步)", 25000, 100.0f, 0, 300000);
-                             });
-                    childRow("蒸馏时冻结高斯", "ppisp_freeze_gaussians", "激活控制器蒸馏阶段冻结高斯几何与颜色",
-                             opt.ppisp_freeze_gaussians_on_distill != def_opt.ppisp_freeze_gaussians_on_distill,
-                             [&]() { opt.ppisp_freeze_gaussians_on_distill = def_opt.ppisp_freeze_gaussians_on_distill; },
-                             [&]() { theme::toggleSwitch("##ppisp_freeze_gaussians", &opt.ppisp_freeze_gaussians_on_distill); });
-                }
-                childRow("从 Sidecar 冻结 PPISP", "ppisp_freeze_from_sidecar", "从预存 Sidecar 文件加载并冻结 PPISP 参数",
-                         opt.ppisp_freeze_from_sidecar != def_opt.ppisp_freeze_from_sidecar,
-                         [&]() { opt.ppisp_freeze_from_sidecar = def_opt.ppisp_freeze_from_sidecar; },
-                         [&]() { theme::toggleSwitch("##ppisp_freeze_from_sidecar", &opt.ppisp_freeze_from_sidecar); });
-                if ((opt.use_ppisp && opt.ppisp_freeze_from_sidecar) || show_conditional_matches) {
-                    childRow("PPISP Sidecar 路径", "ppisp_sidecar_path", "PPISP Sidecar 文件路径",
-                             opt.ppisp_sidecar_path != def_opt.ppisp_sidecar_path,
-                             [&]() { opt.ppisp_sidecar_path = def_opt.ppisp_sidecar_path; },
-                             [&]() {
-                                 drawPathPicker("##ppisp_sidecar_path", "...##PickPpispSidecar", "选择 PPISP Sidecar...",
-                                                opt.ppisp_sidecar_path, callbacks.on_pick_ppisp_sidecar, dpi_scale);
-                             });
-                }
             }
             if (bgrid_active || show_conditional_matches) {
                 if (opt.use_exposure_correction || show_conditional_matches) {
@@ -1110,10 +1034,6 @@ namespace lfs::gui {
                 {"法线 Loss 权重", "normal_loss_weight", floatDiff(opt.normal_loss_weight, def_opt.normal_loss_weight)},
                 {"法线坐标系", "normal_loss_space", opt.normal_loss_space != def_opt.normal_loss_space},
                 {"法线起止进度", "normal_start_fraction normal_end_fraction", normal_frac_mod},
-                {"自动生成法线图", "normal_auto_generate", opt.normal_auto_generate != def_opt.normal_auto_generate},
-                {"法线双边网格", "use_normal_bilateral_grid", opt.use_normal_bilateral_grid != def_opt.use_normal_bilateral_grid},
-                {"法线网格 LR", "normal_bilateral_grid_lr", floatDiff(opt.normal_bilateral_grid_lr, def_opt.normal_bilateral_grid_lr)},
-                {"法线网格 TV", "normal_bilateral_grid_tv_weight", floatDiff(opt.normal_bilateral_grid_tv_weight, def_opt.normal_bilateral_grid_tv_weight)},
                 {"去畸变", "undistort", opt.undistort != def_opt.undistort},
                 {"透明度正则", "opacity_reg", floatDiff(opt.opacity_reg, def_opt.opacity_reg)},
                 {"尺度正则", "scale_reg", floatDiff(opt.scale_reg, def_opt.scale_reg)},
@@ -1248,24 +1168,6 @@ namespace lfs::gui {
                                  opt.normal_end_fraction = std::clamp(opt.normal_end_fraction, opt.normal_start_fraction, 1.0f);
                              }
                          });
-                childRow("自动生成法线图", "normal_auto_generate", "缺少法线图时使用 MoGe-2 自动生成",
-                         opt.normal_auto_generate != def_opt.normal_auto_generate,
-                         [&]() { opt.normal_auto_generate = def_opt.normal_auto_generate; },
-                         [&]() { theme::toggleSwitch("##normal_auto_generate", &opt.normal_auto_generate); });
-                childRow("法线双边网格", "use_normal_bilateral_grid", "为法线监督启用局部双边平滑网格校正",
-                         opt.use_normal_bilateral_grid != def_opt.use_normal_bilateral_grid,
-                         [&]() { opt.use_normal_bilateral_grid = def_opt.use_normal_bilateral_grid; },
-                         [&]() { theme::toggleSwitch("##use_normal_bilateral_grid", &opt.use_normal_bilateral_grid); });
-                if ((opt.use_normal_loss && opt.use_normal_bilateral_grid) || show_conditional_matches) {
-                    childRow("法线网格 LR", "normal_bilateral_grid_lr", "法线双边网格学习率",
-                             floatDiff(opt.normal_bilateral_grid_lr, def_opt.normal_bilateral_grid_lr),
-                             [&]() { opt.normal_bilateral_grid_lr = def_opt.normal_bilateral_grid_lr; },
-                             [&]() { ImGui::InputFloat("##normal_bgrid_lr", &opt.normal_bilateral_grid_lr, 0.0f, 0.0f, "%.4f"); });
-                    childRow("法线网格 TV", "normal_bilateral_grid_tv_weight", "法线双边网格 TV 平滑权重",
-                             floatDiff(opt.normal_bilateral_grid_tv_weight, def_opt.normal_bilateral_grid_tv_weight),
-                             [&]() { opt.normal_bilateral_grid_tv_weight = def_opt.normal_bilateral_grid_tv_weight; },
-                             [&]() { ImGui::InputFloat("##normal_bgrid_tv", &opt.normal_bilateral_grid_tv_weight, 0.0f, 0.0f, "%.2f"); });
-                }
             }
 
             propRow("去畸变", "undistort", "对输入的畸变相机模型执行实时去畸变",
@@ -1519,7 +1421,7 @@ namespace lfs::gui {
                     floatDiff(opt.scale_decay, def_opt.scale_decay),
                     [&]() { opt.scale_decay = def_opt.scale_decay; },
                     [&]() { ImGui::InputFloat("##scale_decay", &opt.scale_decay, 0.0f, 0.0f, "%.5f"); });
-            propRow("位置噪声权重", "means_noise_weight", "MCMC / MRNF 探索性位置扰动噪声强度",
+            propRow("位置噪声权重", "means_noise_weight", "MRNF 探索性位置扰动噪声强度",
                     floatDiff(opt.means_noise_weight, def_opt.means_noise_weight),
                     [&]() { opt.means_noise_weight = def_opt.means_noise_weight; },
                     [&]() { ImGui::DragFloat("##means_noise_weight", &opt.means_noise_weight, 1.0f, 0.0f, 1000.0f, "%.1f"); });
@@ -1594,10 +1496,6 @@ namespace lfs::gui {
                 {"保存节点步数", "save_steps", opt.save_steps != def_opt.save_steps},
                 {"保留全部快照", "keep_all_checkpoints", opt.keep_all_checkpoints != def_opt.keep_all_checkpoints},
                 {"步数缩放系数", "steps_scaler", floatDiff(opt.steps_scaler, def_opt.steps_scaler)},
-                {"启用稀疏化 (POPSpa)", "enable_sparsity", opt.enable_sparsity != def_opt.enable_sparsity},
-                {"稀疏化目标点数", "popspa_target_count", opt.popspa_target_count != def_opt.popspa_target_count},
-                {"稀疏化步数", "popspa_sparsify_steps", opt.popspa_sparsify_steps != def_opt.popspa_sparsify_steps},
-                {"稀疏后微调步数", "popspa_refine_steps", opt.popspa_refine_steps != def_opt.popspa_refine_steps},
             }) &&
             beginPropTable("##TblEvalSpa")) {
             propRow("测试集评估", "enable_eval", "在评估节点自动计算验证集 PSNR / SSIM",
@@ -1701,33 +1599,6 @@ namespace lfs::gui {
                             editing_steps_scaler_ = false;
                         }
                     });
-            propRow("启用稀疏化 (POPSpa)", "enable_sparsity", "启用 POPSpa 高斯点数压缩稀疏化",
-                    opt.enable_sparsity != def_opt.enable_sparsity,
-                    [&]() { opt.enable_sparsity = def_opt.enable_sparsity; },
-                    [&]() { theme::toggleSwitch("##enable_sparsity", &opt.enable_sparsity); });
-            if (opt.enable_sparsity || show_conditional_matches) {
-                childRow("稀疏化目标点数", "popspa_target_count", "稀疏化压缩后的期望保留高斯数量",
-                         opt.popspa_target_count != def_opt.popspa_target_count,
-                         [&]() { opt.popspa_target_count = def_opt.popspa_target_count; },
-                         [&]() {
-                             if (ImGui::DragInt("##popspa_target_count", &opt.popspa_target_count, 4000.0f, 1000, 5000000))
-                                 opt.popspa_target_count = std::max(1000, opt.popspa_target_count);
-                         });
-                childRow("稀疏化步数", "popspa_sparsify_steps", "POPSpa ADMM 稀疏化压缩迭代步数",
-                         opt.popspa_sparsify_steps != def_opt.popspa_sparsify_steps,
-                         [&]() { opt.popspa_sparsify_steps = def_opt.popspa_sparsify_steps; },
-                         [&]() {
-                             if (ImGui::DragInt("##popspa_sparsify_steps", &opt.popspa_sparsify_steps, 100.0f, 0, 50000))
-                                 opt.popspa_sparsify_steps = std::max(0, opt.popspa_sparsify_steps);
-                         });
-                childRow("稀疏后微调步数", "popspa_refine_steps", "剪枝完成后恢复外观质量的微调步数",
-                         opt.popspa_refine_steps != def_opt.popspa_refine_steps,
-                         [&]() { opt.popspa_refine_steps = def_opt.popspa_refine_steps; },
-                         [&]() {
-                             if (ImGui::DragInt("##popspa_refine_steps", &opt.popspa_refine_steps, 100.0f, 0, 50000))
-                                 opt.popspa_refine_steps = std::max(0, opt.popspa_refine_steps);
-                         });
-            }
             ImGui::EndTable();
         }
 
@@ -1744,7 +1615,7 @@ namespace lfs::gui {
         }
         ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
         if (ImGui::BeginPopupModal("确认恢复策略默认##ConfirmStrategyDefaults", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextWrapped("将所有优化参数恢复为 %s 策略默认值？当前未保存的修改将会丢失。", opt.strategy.c_str());
+            ImGui::TextWrapped("将所有优化参数恢复为 MRNF 默认值？当前未保存的修改将会丢失。");
             ImGui::Spacing();
             const float modal_btn_w = 110.0f * dpi_scale;
             const float total_btns_w = modal_btn_w * 2.0f + style.ItemSpacing.x;

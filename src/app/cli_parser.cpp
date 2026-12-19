@@ -426,7 +426,6 @@ namespace lfs::app {
 
         constexpr std::array OPTIMIZATION_CLI_BINDINGS{
             OptimizationCliBinding{"--iter", "iterations", OptimizationCliParseType::Integer, false, "; cannot be combined with --steps-scaler"},
-            OptimizationCliBinding{"--strategy", "strategy", OptimizationCliParseType::String, false, "; legacy aliases: mnrf, lfs"},
             OptimizationCliBinding{"--sh-degree", "sh_degree", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--sh-degree-interval", "sh_degree_interval", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--sb-lobes", "sb_lobes", OptimizationCliParseType::Integer, false, " [0-8]; uses the gsplat rasterizer (--gut)"},
@@ -480,7 +479,6 @@ namespace lfs::app {
             OptimizationCliBinding{"--depth-loss-mode", "depth_loss_mode", OptimizationCliParseType::String},
             OptimizationCliBinding{"--no-depth-auto-generate", "depth_auto_generate", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--use-normal-loss", "use_normal_loss", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-normal-auto-generate", "normal_auto_generate", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--normal-loss-weight", "normal_loss_weight", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--normal-consistency-weight", "normal_consistency_weight", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--depth-distortion-weight", "depth_distortion_weight", OptimizationCliParseType::Float},
@@ -491,8 +489,6 @@ namespace lfs::app {
             OptimizationCliBinding{"--no-value-only-geometry-grad", "value_only_geometry_grad", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--ppisp-holdout-appearance", "ppisp_holdout_appearance", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--normal-loss-space", "normal_loss_space", OptimizationCliParseType::Enum},
-            OptimizationCliBinding{"--enable-sparsity", "enable_sparsity", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--popspa-target-count", "popspa_target_count", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--enable-mip", "mip_filter", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--bilateral-grid", "use_bilateral_grid", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--exposure-correction", "use_exposure_correction", OptimizationCliParseType::Bool},
@@ -504,13 +500,10 @@ namespace lfs::app {
             OptimizationCliBinding{"--ppisp", "ppisp", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--ppisp-exif-exposure", "ppisp_exposure_from_exif", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-ppisp-exif-exposure", "ppisp_exposure_from_exif", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--ppisp-controller", "ppisp_use_controller", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--ppisp-freeze", "ppisp_freeze_from_sidecar", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--gut", "gut", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval", "enable_eval", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--session-colors", "session_colors", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval-all", "eval_all", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval-green-infill", "eval_green_infill", OptimizationCliParseType::Bool},
@@ -592,8 +585,6 @@ namespace lfs::app {
                                binding->help_suffix,
                                optimization_default_display(*binding, *meta));
         }
-
-        const std::set<std::string> VALID_STRATEGIES = {"mcmc", "mrnf", "mnrf", "lfs", "igs+"};
 
         std::string to_lower_ascii(std::string s) {
             std::ranges::transform(s, s.begin(), [](const unsigned char c) {
@@ -987,17 +978,6 @@ namespace lfs::app {
             }
         };
 
-        void apply_ppisp_defaults(lfs::core::param::TrainingParameters& params) {
-            auto& opt = params.optimization;
-            if (!opt.ppisp_use_controller) {
-                return;
-            }
-            if (opt.ppisp_controller_activation_step < 0) {
-                opt.ppisp_controller_activation_step =
-                    opt.resolved_ppisp_controller_activation_step(opt.resolved_total_iterations());
-            }
-        }
-
         const std::unordered_map<std::string, lfs::core::param::EvalSpace> EVAL_SPACES{
             {"distorted", lfs::core::param::EvalSpace::Distorted},
             {"undistorted", lfs::core::param::EvalSpace::Undistorted}};
@@ -1127,8 +1107,6 @@ namespace lfs::app {
             ::args::Group training_group(parser, "TRAINING PARAMETERS:");
             ::args::ValueFlag<uint32_t> iterations(
                 training_group, "iterations", optimization_cli_help("--iter"), {'i', "iter"});
-            ::args::ValueFlag<std::string> strategy(
-                training_group, "strategy", optimization_cli_help("--strategy"), {"strategy"});
             ::args::ValueFlag<int> sh_degree(
                 training_group, "sh_degree", optimization_cli_help("--sh-degree"), {"sh-degree"});
             ::args::ValueFlag<int> sh_degree_interval(
@@ -1173,10 +1151,6 @@ namespace lfs::app {
                 training_group, "max_cap", optimization_cli_help("--max-cap"), {"max-cap"});
             ::args::ValueFlag<std::uint64_t> seed_flag(
                 training_group, "seed", "Deterministic training/MRNF seed", {"seed"});
-            ::args::Flag sync_blob_seeding_flag(
-                training_group, "sync_blob_seeding",
-                "Synchronously join blob seeding at refine boundaries for deterministic evaluation",
-                {"sync-blob-seeding"});
             ::args::Flag full_budget_schedule_flag(
                 training_group, "full_budget_schedule",
                 "Lock scene_policy iteration and max_cap budget to full registered image count",
@@ -1399,9 +1373,6 @@ namespace lfs::app {
             ::args::Flag use_normal_loss(
                 mask_group, "use_normal_loss",
                 optimization_cli_help("--use-normal-loss"), {"use-normal-loss"});
-            ::args::Flag no_normal_auto_generate(
-                mask_group, "no_normal_auto_generate",
-                optimization_cli_help("--no-normal-auto-generate"), {"no-normal-auto-generate"});
             ::args::ValueFlag<float> normal_loss_weight(
                 mask_group, "normal_loss_weight",
                 optimization_cli_help("--normal-loss-weight"), {"normal-loss-weight"});
@@ -1423,10 +1394,6 @@ namespace lfs::app {
             ::args::ValueFlag<std::string> normal_loss_space(
                 mask_group, "normal_loss_space",
                 optimization_cli_help("--normal-loss-space"), {"normal-loss-space"});
-            ::args::Flag use_normal_bilateral_grid(
-                mask_group, "use_normal_bilateral_grid",
-                "Refine per-view normal priors with a coarse 8x8x4 bilateral grid",
-                {"use-normal-bilateral-grid"});
             ::args::Flag value_only_geometry_grad(
                 mask_group, "value_only_geometry_grad",
                 optimization_cli_help("--value-only-geometry-grad"),
@@ -1435,27 +1402,10 @@ namespace lfs::app {
                 mask_group, "no_value_only_geometry_grad",
                 "Disable value-only geometry gradient isolation",
                 {"no-value-only-geometry-grad"});
-            ::args::ValueFlag<float> normal_bilateral_grid_lr(
-                mask_group, "lr", "Learning rate for normal bilateral grid", {"normal-bilateral-grid-lr"});
-            ::args::ValueFlag<float> normal_bilateral_grid_tv_weight(
-                mask_group, "weight", "Total-variation weight for normal bilateral grid",
-                {"normal-bilateral-grid-tv-weight"});
             ::args::ValueFlag<float> loss_saturation_threshold(
                 mask_group, "threshold",
                 "Mask pixels where both render and target max-channel >= threshold (0 disables)",
                 {"loss-saturation-threshold"});
-
-            // =========================================================================
-            // SPARSITY OPTIMIZATION
-            // =========================================================================
-            ::args::Group sparsity_sep(parser, " ");
-            ::args::Group sparsity_group(parser, "SPARSITY OPTIMIZATION:");
-            ::args::ValueFlag<int> popspa_target_count(
-                sparsity_group, "popspa_target_count",
-                optimization_cli_help("--popspa-target-count"), {"popspa-target-count"});
-            ::args::Flag enable_sparsity(
-                sparsity_group, "enable_sparsity",
-                optimization_cli_help("--enable-sparsity"), {"enable-sparsity"});
 
             // =========================================================================
             // RENDERING OPTIONS
@@ -1491,15 +1441,6 @@ namespace lfs::app {
             ::args::Flag no_ppisp_exif_exposure(
                 rendering_group, "no_ppisp_exif_exposure",
                 optimization_cli_help("--no-ppisp-exif-exposure"), {"no-ppisp-exif-exposure"});
-            ::args::Flag ppisp_controller(
-                rendering_group, "ppisp_controller",
-                optimization_cli_help("--ppisp-controller"), {"ppisp-controller"});
-            ::args::Flag ppisp_freeze_from_sidecar(
-                rendering_group, "ppisp_freeze",
-                optimization_cli_help("--ppisp-freeze"), {"ppisp-freeze"});
-            ::args::ValueFlag<std::string> ppisp_sidecar_path(
-                rendering_group, "path",
-                "Path to PPISP sidecar (.ppisp) used for frozen PPISP training", {"ppisp-sidecar"});
             ::args::Flag gut(
                 rendering_group, "gut", optimization_cli_help("--gut"), {"gut"});
 
@@ -1556,9 +1497,6 @@ namespace lfs::app {
             ::args::Flag no_keep_all_checkpoints(
                 output_group, "disabled",
                 "Replace the checkpoint superseded by each new training save", {"no-keep-all-checkpoints"});
-            ::args::Flag session_colors(
-                output_group, "session_colors",
-                optimization_cli_help("--session-colors"), {"session-colors"});
             ::args::ValueFlagList<std::string> timelapse_images(
                 output_group, "timelapse_images",
                 "Image filenames to render timelapse images for", {"timelapse-images"});
@@ -1571,12 +1509,6 @@ namespace lfs::app {
             // =========================================================================
             ::args::Group perf_sep(parser, " ");
             ::args::Group perf_group(parser, "PERF / PROFILING:");
-            ::args::Flag perf_bench(
-                perf_group, "perf_bench",
-                "Enable in-process perf bench collector (writes output/perf_bench.json)", {"perf-bench"});
-            ::args::ValueFlag<int> perf_bench_warmup(
-                perf_group, "N",
-                "Warmup iterations excluded from steady-state metrics (default: 200)", {"perf-bench-warmup"});
             ::args::ValueFlag<std::string> profile_window(
                 perf_group, "START:STOP",
                 "cudaProfilerStart/Stop window [START, STOP); enables per-iter NVTX ranges", {"profile-window"});
@@ -1941,17 +1873,6 @@ namespace lfs::app {
                 params->skip_export_on_cancel = true;
             }
 
-            std::string requested_strategy;
-            if (strategy) {
-                requested_strategy = ::args::get(strategy);
-                if (VALID_STRATEGIES.find(requested_strategy) == VALID_STRATEGIES.end()) {
-                    return std::unexpected(std::format(
-                        "ERROR: Invalid optimization strategy '{}'. Valid strategies are: mcmc, mrnf, igs+ (legacy aliases: mnrf, lfs)",
-                        requested_strategy));
-                }
-                requested_strategy = std::string(lfs::core::param::canonical_strategy_name(requested_strategy));
-            }
-
             if (max_width && ::args::get(max_width) < 0) {
                 return std::unexpected("ERROR: --max-width must be 0 or greater");
             }
@@ -2103,22 +2024,8 @@ namespace lfs::app {
                         params->cropbox_rotation = params->overrides.cropbox_rotation;
                     }
                 }
-                if (!requested_strategy.empty() &&
-                    !lfs::core::param::strategy_names_match(requested_strategy, params->optimization.strategy)) {
-                    if (config_explicit) {
-                        return std::unexpected("--strategy conflicts with config file");
-                    }
-                    params->optimization =
-                        lfs::core::param::OptimizationParameters::defaults_for_strategy(requested_strategy);
-                    params->optimization.config_file = lfs::core::path_to_utf8(resolved_config_path);
-                }
             } else {
-                if (!requested_strategy.empty()) {
-                    params->optimization =
-                        lfs::core::param::OptimizationParameters::defaults_for_strategy(requested_strategy);
-                } else {
-                    params->optimization = default_training_parameters().optimization;
-                }
+                params->optimization = default_training_parameters().optimization;
             }
 
             params->dataset.loading_params = lfs::core::param::LoadingParams{};
@@ -2253,8 +2160,6 @@ namespace lfs::app {
                 const bool init_extent_present = cli_option_present({"--init-extent"});
                 const bool timelapse_images_present = cli_option_present({"--timelapse-images"});
                 const bool timelapse_every_present = cli_option_present({"--timelapse-every"});
-                const bool popspa_present = cli_option_present({"--popspa-target-count"});
-                const bool perf_bench_warmup_present = cli_option_present({"--perf-bench-warmup"});
                 const bool mask_mode_present = cli_option_present({"--mask-mode"});
                 const bool depth_loss_weight_present = cli_option_present({"--depth-loss-weight"});
                 const bool depth_loss_mode_present = cli_option_present({"--depth-loss-mode"});
@@ -2266,10 +2171,7 @@ namespace lfs::app {
                 const bool normal_end_present = cli_option_present({"--normal-end-fraction"});
                 const bool ppisp_holdout_present = cli_option_present({"--ppisp-holdout-appearance"});
                 const bool loss_sat_present = cli_option_present({"--loss-saturation-threshold"});
-                const bool normal_bg_lr_present = cli_option_present({"--normal-bilateral-grid-lr"});
-                const bool normal_bg_tv_present = cli_option_present({"--normal-bilateral-grid-tv-weight"});
                 const bool centralize_present = cli_option_present({"--centralize"});
-                const bool ppisp_sidecar_present = cli_option_present({"--ppisp-sidecar"});
                 const bool bg_image_present = cli_option_present({"--bg-image-path", "--bg-image"});
                 const bool densify_error_map_present = cli_option_present({"--densify-error-map"});
                 const bool max_screen_share_present = cli_option_present({"--max-screen-share"});
@@ -2282,7 +2184,6 @@ namespace lfs::app {
 
                 if (max_cap_present) opt.max_cap = ::args::get(max_cap);
                 if (seed_present) opt.seed = ::args::get(seed_flag);
-                if (sync_blob_seeding_flag) opt.sync_blob_seeding = true;
                 if (full_budget_schedule_flag) opt.full_budget_schedule = true;
                 if (images_present) ds.images = ::args::get(images_folder);
                 if (test_every_present) ds.test_every = ::args::get(test_every);
@@ -2331,14 +2232,10 @@ namespace lfs::app {
                 if (cropbox_growth_present) opt.cropbox_growth_inside = ::args::get(cropbox_growth_inside);
                 if (init_num_pts_present) opt.init_num_pts = ::args::get(init_num_pts);
                 if (init_extent_present) opt.init_extent = ::args::get(init_extent);
-                if (!requested_strategy.empty()) opt.strategy = requested_strategy;
                 if (timelapse_images_present) ds.timelapse_images = ::args::get(timelapse_images);
                 if (timelapse_every_present) ds.timelapse_every = ::args::get(timelapse_every);
                 if (output_name_present) ds.output_name = ::args::get(output_name);
 
-                if (popspa_present) opt.popspa_target_count = ::args::get(popspa_target_count);
-                set_flag(bool(perf_bench), opt.perf_bench);
-                if (perf_bench_warmup_present) opt.perf_bench_warmup = ::args::get(perf_bench_warmup);
                 set_val(parsed_profile_start, opt.profile_start_iter);
                 set_val(parsed_profile_stop, opt.profile_stop_iter);
 
@@ -2351,14 +2248,6 @@ namespace lfs::app {
                 set_flag(bool(use_ppisp), opt.use_ppisp);
                 set_flag(bool(ppisp_exif_exposure), opt.ppisp_exposure_from_exif);
                 if (no_ppisp_exif_exposure) opt.ppisp_exposure_from_exif = false;
-                set_flag(bool(ppisp_controller), opt.ppisp_use_controller);
-                set_flag(bool(ppisp_freeze_from_sidecar), opt.ppisp_freeze_from_sidecar);
-                if (ppisp_sidecar_present) {
-                    opt.ppisp_sidecar_path = lfs::core::utf8_to_path(::args::get(ppisp_sidecar_path));
-                }
-                if (opt.ppisp_use_controller || opt.ppisp_freeze_from_sidecar) {
-                    opt.use_ppisp = true;
-                }
                 set_flag(bool(enable_eval) || is_eval_only, opt.enable_eval);
                 set_flag(bool(eval_all), opt.eval_all);
                 set_flag(bool(eval_all), opt.enable_eval);
@@ -2380,7 +2269,6 @@ namespace lfs::app {
                 if (no_save_eval_images) opt.enable_save_eval_images = false;
                 if (keep_all_checkpoints) opt.keep_all_checkpoints = true;
                 if (no_keep_all_checkpoints) opt.keep_all_checkpoints = false;
-                set_flag(bool(session_colors), opt.session_colors);
 
                 if (parsed_bg_mode) {
                     opt.bg_mode = *parsed_bg_mode;
@@ -2397,7 +2285,6 @@ namespace lfs::app {
                 set_flag(bool(random), opt.random);
                 set_flag(bool(gut), opt.gut);
                 set_flag(bool(undistort), opt.undistort);
-                set_flag(bool(enable_sparsity), opt.enable_sparsity);
                 if (no_error_map) opt.use_error_map = false;
                 if (densify_error_map_present) opt.densify_error_map = ::args::get(densify_error_map);
                 if (max_screen_share_present) opt.max_screen_share = ::args::get(max_screen_share);
@@ -2422,7 +2309,6 @@ namespace lfs::app {
                 if (depth_loss_mode_present) opt.depth_loss_mode = ::args::get(depth_loss_mode);
                 if (no_depth_auto_generate) opt.depth_auto_generate = false;
                 set_flag(bool(use_normal_loss), opt.use_normal_loss);
-                if (no_normal_auto_generate) opt.normal_auto_generate = false;
                 if (normal_loss_weight_present) opt.normal_loss_weight = ::args::get(normal_loss_weight);
                 if (normal_consistency_present) opt.normal_consistency_weight = ::args::get(normal_consistency_weight);
                 if (depth_distortion_present) opt.depth_distortion_weight = ::args::get(depth_distortion_weight);
@@ -2435,11 +2321,8 @@ namespace lfs::app {
                 }
                 set_val(parsed_normal_loss_space, opt.normal_loss_space);
                 if (loss_sat_present) opt.loss_saturation_threshold = ::args::get(loss_saturation_threshold);
-                set_flag(bool(use_normal_bilateral_grid), opt.use_normal_bilateral_grid);
                 if (value_only_geometry_grad) opt.value_only_geometry_grad = true;
                 if (no_value_only_geometry_grad) opt.value_only_geometry_grad = false;
-                if (normal_bg_lr_present) opt.normal_bilateral_grid_lr = ::args::get(normal_bilateral_grid_lr);
-                if (normal_bg_tv_present) opt.normal_bilateral_grid_tv_weight = ::args::get(normal_bilateral_grid_tv_weight);
                 opt.bg_modulation = (opt.bg_mode == lfs::core::param::BackgroundMode::Modulation);
                 ds.invert_masks = opt.invert_masks;
                 ds.mask_threshold = opt.mask_threshold;
@@ -2536,10 +2419,6 @@ namespace lfs::app {
                 note_opt("crop_to_cropbox", bool(crop));
                 note_opt("init_num_pts", init_num_pts_present);
                 note_opt("init_extent", init_extent_present);
-                note_opt("strategy", !requested_strategy.empty());
-                note_opt("popspa_target_count", popspa_present);
-                note_opt("perf_bench", bool(perf_bench));
-                note_opt("perf_bench_warmup", perf_bench_warmup_present);
                 note_opt("profile_start_iter", parsed_profile_start.has_value());
                 note_opt("profile_stop_iter", parsed_profile_stop.has_value());
                 note_opt("mip_filter", bool(enable_mip));
@@ -2548,13 +2427,9 @@ namespace lfs::app {
                          bool(use_exposure_correction) || bool(no_exposure_correction));
                 note_opt("pose_opt", bool(pose_opt));
                 note_opt("calibration_correction", bool(no_calibration_correction));
-                note_opt("use_ppisp",
-                         bool(use_ppisp) || bool(ppisp_controller) || bool(ppisp_freeze_from_sidecar));
+                note_opt("use_ppisp", bool(use_ppisp));
                 note_opt("ppisp_exposure_from_exif",
                          bool(ppisp_exif_exposure) || bool(no_ppisp_exif_exposure));
-                note_opt("ppisp_use_controller", bool(ppisp_controller));
-                note_opt("ppisp_freeze_from_sidecar", bool(ppisp_freeze_from_sidecar));
-                note_opt("ppisp_sidecar_path", ppisp_sidecar_present);
                 note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || bool(eval_green_infill) || is_eval_only);
                 note_opt("eval_all", bool(eval_all));
                 note_opt("eval_flip", bool(eval_flip));
@@ -2562,7 +2437,6 @@ namespace lfs::app {
                 note_opt("eval_photo_align", bool(eval_photo_align_flag));
                 note_opt("full_budget_schedule", bool(full_budget_schedule_flag));
                 note_opt("seed", seed_present);
-                note_opt("sync_blob_seeding", bool(sync_blob_seeding_flag));
                 note_opt("eval_green_infill", bool(eval_green_infill));
                 note_opt("eval_space", cli_option_present({"--eval-space"}));
                 note_opt("eval_bit_depth", cli_option_present({"--eval-bit-depth"}));
@@ -2574,7 +2448,6 @@ namespace lfs::app {
                 note_opt("enable_save_eval_images", bool(no_save_eval_images));
                 note_opt("keep_all_checkpoints",
                          bool(keep_all_checkpoints) || bool(no_keep_all_checkpoints));
-                note_opt("session_colors", bool(session_colors));
                 note_opt("bg_mode", parsed_bg_mode.has_value());
                 note_opt("bg_modulation", parsed_bg_mode.has_value());
                 note_opt("bg_color", parsed_bg_color.has_value());
@@ -2583,7 +2456,6 @@ namespace lfs::app {
                 note_opt("random", bool(random));
                 note_opt("gut", bool(gut));
                 note_opt("undistort", bool(undistort));
-                note_opt("enable_sparsity", bool(enable_sparsity));
                 note_opt("use_error_map", bool(no_error_map));
                 note_opt("densify_error_map", densify_error_map_present);
                 note_opt("max_screen_share", max_screen_share_present);
@@ -2599,7 +2471,6 @@ namespace lfs::app {
                 note_opt("depth_loss_mode", depth_loss_mode_present);
                 note_opt("depth_auto_generate", bool(no_depth_auto_generate));
                 note_opt("use_normal_loss", bool(use_normal_loss));
-                note_opt("normal_auto_generate", bool(no_normal_auto_generate));
                 note_opt("normal_loss_weight", normal_loss_weight_present);
                 note_opt("normal_consistency_weight", normal_consistency_present);
                 note_opt("depth_distortion_weight", depth_distortion_present);
@@ -2609,10 +2480,7 @@ namespace lfs::app {
                 note_opt("ppisp_holdout_appearance", ppisp_holdout_present);
                 note_opt("normal_loss_space", parsed_normal_loss_space.has_value());
                 note_opt("loss_saturation_threshold", loss_sat_present);
-                note_opt("use_normal_bilateral_grid", bool(use_normal_bilateral_grid));
                 note_opt("value_only_geometry_grad", bool(value_only_geometry_grad) || bool(no_value_only_geometry_grad));
-                note_opt("normal_bilateral_grid_lr", normal_bg_lr_present);
-                note_opt("normal_bilateral_grid_tv_weight", normal_bg_tv_present);
 
                 if (!opt_keys.empty()) {
                     const auto serialized = opt.to_json();
@@ -2764,8 +2632,6 @@ namespace lfs::app {
                 return std::unexpected(
                     "--test-every selects held-out images; --eval-all trains on every image and evaluates all of them");
             }
-
-            apply_ppisp_defaults(*params);
 
             if (const auto err = params->validate(); !err.empty()) {
                 return std::unexpected("ERROR: " + err);

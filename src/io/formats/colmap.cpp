@@ -3177,23 +3177,14 @@ namespace lfs::io {
                     auto [img_w, img_h, img_c] = get_image_info_cached();
                     auto [normal_w, normal_h, normal_c] = lfs::core::get_image_info(normal_path);
                     if (normal_c != 3 || !sidecar_dimensions_match_contract(normal_w, normal_h, img_w, img_h)) {
-                        if (options.normal_auto_generate) {
-                            LOG_WARN("Normal map '{}' is {}x{} but image '{}' is {}x{}; "
-                                     "ignoring it so auto-generate can overwrite that file",
-                                     lfs::core::path_to_utf8(normal_path.filename()),
-                                     normal_w, normal_h, img.name, img_w, img_h);
-                            output.normal_matched = false;
-                            normal_path.clear();
-                        } else {
-                            errors[i] = make_error(
-                                            ErrorCode::NORMAL_SIZE_MISMATCH,
-                                            std::format("Normal map '{}' is {}x{} but image '{}' is {}x{}; expected a 3-channel map with aspect ratio within 1%",
-                                                        lfs::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
-                                                        img.name, img_w, img_h),
-                                            normal_path)
-                                            .error();
-                            return;
-                        }
+                        errors[i] = make_error(
+                                        ErrorCode::NORMAL_SIZE_MISMATCH,
+                                        std::format("Normal map '{}' is {}x{} but image '{}' is {}x{}; expected a 3-channel map with aspect ratio within 1%",
+                                                    lfs::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
+                                                    img.name, img_w, img_h),
+                                        normal_path)
+                                        .error();
+                        return;
                     }
                     if (!normal_path.empty())
                         output.normal_sizes = {normal_w, normal_h, img_w, img_h};

@@ -475,7 +475,7 @@ namespace lfs::gui {
                 lfs::core::Tensor rgb = out.image;
                 if (settings.apply_ppisp && trainer != nullptr && trainer->hasPPISP()) {
                     const int uid = (locked_cam != nullptr && !nav.isGliding()) ? locked_cam->uid : -1;
-                    rgb = trainer->applyPPISPForViewport(rgb, uid, {}, trainer->hasPPISPController());
+                    rgb = trainer->applyPPISPForViewport(rgb, uid);
                 }
                 rgb = rgb.contiguous();
                 if (rgb.ndim() == 3 && rgb.shape()[0] == 3) {
@@ -1179,7 +1179,7 @@ namespace lfs::gui {
 
                 lfs::core::Tensor rgb = rout.image;
                 if (settings.apply_ppisp && tr != nullptr && tr->hasPPISP()) {
-                    rgb = tr->applyPPISPForViewport(rgb, gt_cam.uid(), {}, tr->hasPPISPController());
+                    rgb = tr->applyPPISPForViewport(rgb, gt_cam.uid());
                 }
                 rgb = rgb.contiguous();
                 if (rgb.ndim() == 3 && rgb.shape()[2] == 3) {

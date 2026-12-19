@@ -449,27 +449,16 @@ namespace lfs::io {
                 const auto [img_w, img_h, img_c] = *img_res;
                 auto normal_res = probe_image(normal_path);
                 if (!normal_res) {
-                    if (!options.normal_auto_generate)
-                        return std::unexpected(normal_res.error());
-                    LOG_WARN("Unreadable normal map '{}'; ignoring it so auto-generate can overwrite that file",
-                             lfs::core::path_to_utf8(normal_path.filename()));
-                    normal_path.clear();
+                    return std::unexpected(normal_res.error());
                 } else {
                     const auto [normal_w, normal_h, normal_c] = *normal_res;
                     if (normal_c != 3 || !sidecar_dimensions_match_contract(normal_w, normal_h, img_w, img_h)) {
-                        if (!options.normal_auto_generate) {
-                            return make_error(
-                                ErrorCode::NORMAL_SIZE_MISMATCH,
-                                std::format("Normal map '{}' is {}x{} but image '{}' is {}x{}; expected a 3-channel map with aspect ratio within 1%",
-                                            lfs::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
-                                            info._image_name, img_w, img_h),
-                                normal_path);
-                        }
-                        LOG_WARN("Normal map '{}' is {}x{} but image '{}' is {}x{}; "
-                                 "ignoring it so auto-generate can overwrite that file",
-                                 lfs::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
-                                 info._image_name, img_w, img_h);
-                        normal_path.clear();
+                        return make_error(
+                            ErrorCode::NORMAL_SIZE_MISMATCH,
+                            std::format("Normal map '{}' is {}x{} but image '{}' is {}x{}; expected a 3-channel map with aspect ratio within 1%",
+                                        lfs::core::path_to_utf8(normal_path.filename()), normal_w, normal_h,
+                                        info._image_name, img_w, img_h),
+                            normal_path);
                     } else {
                         prior_resolutions.add({normal_w, normal_h, img_w, img_h}, true);
                         normal_size = {normal_w, normal_h};

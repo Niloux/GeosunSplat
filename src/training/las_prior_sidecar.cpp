@@ -165,10 +165,6 @@ namespace lfs::training {
                 opt.normal_loss_space = NormalLossSpace::CameraOpenCV;
                 changes.emplace_back("normal_loss_space auto -> camera-opencv");
             }
-            if (opt.normal_auto_generate) {
-                opt.normal_auto_generate = false;
-                changes.emplace_back("normal_auto_generate off");
-            }
         }
         return changes;
     }

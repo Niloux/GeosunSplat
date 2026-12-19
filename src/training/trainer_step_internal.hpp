@@ -7,12 +7,8 @@
 #include "trainer.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
-#include "components/capture_sessions.hpp"
 #include "components/holdout_appearance.hpp"
-#include "components/normal_bilateral_grid.hpp"
 #include "components/ppisp.hpp"
-#include "components/ppisp_controller_pool.hpp"
-#include "components/ppisp_file.hpp"
 #include "components/rolling_shutter.hpp"
 #include "core/assert.hpp"
 #include "core/camera_frame_normalizer.hpp"
@@ -53,21 +49,17 @@
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/live_model_mutation_guard.hpp"
 #include "lfs/training/morton_reorder.hpp"
-#include "lfs/training/perf_bench.hpp"
 #include "lfs/training/screen_share.cuh"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/vram_ledger.hpp"
 #include "losses/losses.hpp"
 #include "metrics/eval_mask.hpp"
-#include "noise_infill.hpp"
-#include "normal_auto_generate.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "preprocessing/lens_priors.hpp"
 #include "rasterization/gsplat/GeometryFeatures.h"
 #include "rasterization/gsplat/Ops.h"
 #include "rasterization/gsplat_rasterizer.hpp"
-#include "strategies/mcmc.hpp"
-#include "strategies/strategy_factory.hpp"
+#include "strategies/mrnf.hpp"
 #include "strategies/strategy_utils.hpp"
 #include "training/kernels/background_sh.hpp"
 #include "training/kernels/camera_loss_heatmap.cuh"
@@ -106,6 +98,7 @@
 #include <nvtx3/nvToolsExt.h>
 #include <nvtx3/nvToolsExtCudaRt.h>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -115,6 +108,13 @@
 #include <vector>
 
 namespace lfs::training {
+
+    [[nodiscard]] lfs::core::PhotoExif read_photograph_exif(const lfs::core::Camera& camera,
+                                                            const std::filesystem::path& data_path);
+    [[nodiscard]] std::vector<lfs::core::PhotoExif> read_photograph_exif(
+        std::span<const std::shared_ptr<lfs::core::Camera>> cameras, const std::filesystem::path& data_path);
+    [[nodiscard]] std::optional<std::chrono::local_days> capture_day(const lfs::core::PhotoExif& exif);
+    [[nodiscard]] std::string format_capture_day(std::chrono::local_days day);
 
     namespace trainer_detail {
 
@@ -448,7 +448,7 @@ namespace lfs::training {
 
         inline size_t reported_gaussian_count(const lfs::core::SplatData& model) {
             const size_t count = model.size();
-            return count - std::min(count, model.deleted_count() + noise_infill_rows(model));
+            return count - std::min(count, model.deleted_count());
         }
 
         [[nodiscard]] inline std::array<float, 3> lerp_color(const std::array<float, 3>& a,
@@ -504,8 +504,6 @@ namespace lfs::training {
         bool* persistent_commit = nullptr;
         bool* refine_undone = nullptr;
 
-        bool in_popspa = false;
-        std::optional<lfs::core::param::OptimizationParameters> popspa_params;
         const lfs::core::param::OptimizationParameters* step_params_ptr = nullptr;
         AdamOptimizer* gaussian_optimizer = nullptr;
 
@@ -522,16 +520,10 @@ namespace lfs::training {
         CalibrationCorrection* fit = nullptr;
         CalibrationCorrection* learning_fit = nullptr;
         int tiles_processed = 0;
-        bool normal_grid_step_pending = false;
-        cudaStream_t normal_grid_stream = nullptr;
-        bool in_sparsification = false;
 
         bool known_ppisp_camera = false;
         int ppisp_cam_idx = -1;
-        int ppisp_activation_step = 0;
         bool ppisp_frozen = false;
-        bool in_controller_phase = false;
-        bool freeze_gaussians_this_iter = false;
         bool use_pixel_error_densification = false;
         bool use_ssim_error = false;
         bool update_gaussians_this_iter = false;

@@ -8,12 +8,9 @@
 #include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/camera_veiling_glare.hpp"
-#include "components/capture_sessions.hpp"
 #include "components/corner_wedges.hpp"
 #include "components/grazing_surfel_prior.hpp"
-#include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
-#include "components/ppisp_controller_pool.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
 #include "core/exif.hpp"
@@ -66,7 +63,6 @@ namespace lfs::training {
     struct TrainerHoldoutAppearanceTestAccess;
     struct TrainerRetryTestAccess;
     struct TrainerCropboxMaskTestAccess;
-    struct PPISPFileMetadata;
 
     // With --undistort: replaces each camera of `cameras` that is trained through pinhole views by its views.
     // `legacy_uids`, if given, receives for every view whose id changed the id earlier versions gave it
@@ -121,7 +117,6 @@ namespace lfs::training {
         struct CameraMetricsAppearanceConfig {
             bool enabled = false;
             PPISPViewportOverrides overrides{};
-            bool use_controller = true;
         };
 
         struct CameraMetricsSnapshot {
@@ -173,8 +168,6 @@ namespace lfs::training {
 
         // Check if trainer is initialized
         bool isInitialized() const { return initialized_.load(); }
-        // The leading rows of the model that are its noise infill, cached for the row count the UI polls.
-        std::size_t noise_infill_row_count() const { return noise_infill_row_count_.load(std::memory_order_relaxed); }
 
         // Main training method with stop token support
         [[nodiscard]] lfs::Status train(std::stop_token stop_token = {});
@@ -193,8 +186,6 @@ namespace lfs::training {
         bool has_stopped() const { return stop_requested_.load(); }
         bool is_saving_model() const { return saving_model_.load(std::memory_order_acquire); }
 
-        // The photos' capture days, neediest first by each day's mean latest training loss.
-        [[nodiscard]] std::vector<CaptureSession> capture_sessions() const;
         // The scores of the run's latest completed evaluation, each held-out view's among them.
         [[nodiscard]] const std::optional<EvalMetrics>& latest_evaluation() const { return latest_evaluation_; }
 
@@ -277,11 +268,9 @@ namespace lfs::training {
         /// @param rgb rendered image [C,H,W] or [H,W,C]
         /// @param camera_uid camera UID (-1 for novel view)
         /// @param overrides user-controlled adjustments (exposure, vignette, WB, gamma)
-        /// @param use_controller if true, use controller for novel views; if false, use learned params
         /// @return corrected image, or input if PPISP not enabled
         lfs::core::Tensor applyPPISPForViewport(const lfs::core::Tensor& rgb, int camera_uid,
-                                                const PPISPViewportOverrides& overrides = {},
-                                                bool use_controller = true) const;
+                                                const PPISPViewportOverrides& overrides = {}) const;
 
         /// Check if PPISP is enabled, initialized, and ready for rendering
         bool hasPPISP() const {
@@ -294,17 +283,10 @@ namespace lfs::training {
             return evaluator_ && evaluator_->has_appearance();
         }
 
-        /// Check if PPISP controller is enabled and ready for novel views
-        bool hasPPISPController() const {
-            const auto params = getParams();
-            return ppisp_controller_pool_ != nullptr && params.optimization.ppisp_use_controller;
-        }
-
         [[nodiscard]] core::Camera::NormalPriorDecode normalPriorDecode() const noexcept {
             return {normal_prior_srgb_, normal_prior_flip_yz_, normal_prior_world_space_, normal_prior_world_rotation_};
         }
 
-        PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
         const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
         const BilateralGrid* getBilateralGrid() const { return bilateral_grid_.get(); }
         const BilateralGrid* getCameraLightGrid() const { return camera_light_grid_.get(); }
@@ -317,7 +299,6 @@ namespace lfs::training {
         [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> capture_skybox_snapshot_locked() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
-        std::unique_ptr<PPISPControllerPool> takePPISPControllerPool() { return std::move(ppisp_controller_pool_); }
 
         void restore_current_loss(const float loss) {
             current_loss_.store(loss);
@@ -435,7 +416,6 @@ namespace lfs::training {
             const lfs::core::Tensor& rendered,
             lfs::core::Tensor& mask,
             bool use_mask);
-        [[nodiscard]] lfs::Result<void> execute_step_controller_phase_tile(TrainStepContext& ctx);
         [[nodiscard]] lfs::Result<void> execute_step_normal_tile_loss_and_backward(TrainStepContext& ctx);
         [[nodiscard]] lfs::Result<void> execute_step_regularize_and_commit(TrainStepContext& ctx);
 
@@ -448,25 +428,14 @@ namespace lfs::training {
 
         void setActiveImageLoader(std::shared_ptr<lfs::io::PipelinedImageLoader> loader);
         int get_regular_iterations() const;
-        int get_active_sparsify_steps() const;
-        int get_sparsity_boundary_iteration() const;
         lfs::core::param::OptimizationParameters get_runtime_optimization_params() const;
         void sync_strategy_optimization_params();
-        [[nodiscard]] bool popspa_enabled() const;
-        [[nodiscard]] bool popspa_optimizing() const noexcept;
-        [[nodiscard]] lfs::Status advance_popspa_boundaries(int completed_iteration, std::stop_token stop_token);
-        void initialize_popspa_optimizer();
-        AdamOptimizer& active_gaussian_optimizer();
-        [[nodiscard]] lfs::core::param::OptimizationParameters popspa_step_parameters() const;
-        void preserve_active_popspa_parameters(lfs::core::param::TrainingParameters& update) const;
         std::expected<void, std::string> initialize_camera_loss_heatmap(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
         void update_camera_loss_heatmap(const lfs::core::Camera& camera,
                                         const lfs::core::Tensor& image_loss);
         void maybe_publish_camera_loss_heatmap(int iter, bool force = false);
         void publish_camera_loss_heatmap_snapshot();
-        // sessions.tsv in the output folder when the photos span two or more capture days.
-        [[nodiscard]] lfs::Status write_capture_sessions_report() const;
         // Read once per photograph when training is set up; a camera the map lacks reads its own.
         [[nodiscard]] lfs::core::PhotoExif photograph_exif(const lfs::core::Camera& camera) const;
 
@@ -489,7 +458,7 @@ namespace lfs::training {
         // MRNF trains with blur-tolerant SSIM (kernels::blur_tolerant_loss) at the blur sigma of the photo's size;
         // sets blur_sigma_ for this step, 0 = plain SSIM, and logs each photo size's sigma once.
         void select_blur_tolerant_ssim(const lfs::core::param::OptimizationParameters& params,
-                                       const lfs::core::Tensor& gt_image, bool in_popspa);
+                                       const lfs::core::Tensor& gt_image);
 
         // Compute photometric loss AND gradient manually (no autograd)
         // Returns GPU tensors for loss and gradients (avoid sync!)
@@ -590,34 +559,9 @@ namespace lfs::training {
         [[nodiscard]] int camera_light_slot_for(int camera_id) const;
         [[nodiscard]] int camera_veiling_glare_start_iter() const;
         void resolve_global_depth_bounds();
-        std::expected<void, std::string> initialize_normal_bilateral_grid();
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_rolling_shutter(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
-        std::expected<void, std::string> initialize_ppisp_controller();
-        std::expected<void, std::string> apply_ppisp_sidecar_if_configured();
-        std::expected<PPISPFileMetadata, std::string> build_ppisp_sidecar_metadata() const;
-        struct PPISPSidecarMappings {
-            std::vector<int> frame_mapping;
-            std::vector<int> camera_mapping;
-        };
-        std::expected<PPISPSidecarMappings, std::string> build_ppisp_sidecar_mappings(
-            const PPISP& loaded_ppisp,
-            const PPISPFileMetadata& metadata,
-            const std::filesystem::path& sidecar_path) const;
-        [[nodiscard]] bool is_ppisp_frozen() const {
-            const auto params = getParams();
-            return params.optimization.ppisp_active() &&
-                   params.optimization.ppisp_freeze_from_sidecar;
-        }
-        [[nodiscard]] bool should_apply_ppisp_sidecar_on_init() const {
-            const auto params = getParams();
-            return params.optimization.ppisp_active() &&
-                   params.optimization.ppisp_freeze_from_sidecar &&
-                   !params.resume_checkpoint.has_value() &&
-                   !params.optimization.ppisp_sidecar_path.empty();
-        }
-        [[nodiscard]] PPISPControllerPool* controller_pool_for_save(int iteration) const;
         void refresh_dc_max_rgb();
         struct HoldoutAppearanceCache;
         void reset_evaluation_appearance();
@@ -633,9 +577,7 @@ namespace lfs::training {
         EvalMetrics evaluate_model(int iteration, lfs::io::PipelinedImageLoader* image_loader,
                                    std::function<bool()> on_view_boundary);
         bool service_evaluation_controls(int iteration, std::stop_token stop_token);
-        [[nodiscard]] TrainingProgress::Phase get_progress_phase(
-            int iter,
-            bool in_controller_phase = false) const;
+        [[nodiscard]] TrainingProgress::Phase get_progress_phase(int iter) const;
 
         // Handle control requests
         void handle_control_requests(int iter, std::stop_token stop_token = {});
@@ -740,8 +682,6 @@ namespace lfs::training {
         std::unique_ptr<BilateralGrid> camera_light_grid_;
         std::unique_ptr<CameraVeilingGlare> camera_veiling_glare_;
         std::unordered_map<int, int> camera_light_slot_map_;
-        std::unique_ptr<class NormalBilateralGrid> normal_bilateral_grid_;
-        core::Tensor normal_target_grad_;
 
         // PPISP for physically-plausible ISP appearance modeling (optional)
         std::unique_ptr<PPISP> ppisp_;
@@ -754,15 +694,6 @@ namespace lfs::training {
         mutable std::atomic<int> eval_ppisp_applied_{0};
         mutable std::atomic<int> eval_ppisp_exif_{0};
         mutable std::atomic<int> eval_ppisp_nearest_{0};
-
-        // PPISP controller pool for novel-view distillation.
-        // Shared CNN and per-camera FC weights for memory efficiency
-        std::unique_ptr<PPISPControllerPool> ppisp_controller_pool_;
-
-        POPSpaController popspa_controller_;
-        std::unique_ptr<AdamOptimizer> popspa_optimizer_;
-        bool popspa_dataset_validated_ = false;
-        std::atomic<int> popspa_completed_iteration_{-1};
 
         // Persistent photometric loss (workspace reuse across iterations)
         lfs::training::losses::PhotometricLoss photometric_loss_;
@@ -935,7 +866,6 @@ namespace lfs::training {
         std::atomic<bool> is_paused_{false};
         std::atomic<bool> is_running_{false};
         std::atomic<bool> evaluation_active_{false};
-        std::atomic<std::size_t> noise_infill_row_count_{0};
         std::atomic<bool> training_complete_{false};
         std::atomic<bool> saving_model_{false};
         std::atomic<bool> ready_to_start_{false};
@@ -1076,13 +1006,13 @@ namespace lfs::training {
         void submitLossReadback(const lfs::core::Tensor& total_loss, int iter,
                                 const lfs::core::Tensor& region_weight = {},
                                 const LossBreakdownTensors& breakdown = {});
-        void flushLossDiagWindow(int iter, bool force, bool in_controller_phase);
+        void flushLossDiagWindow(int iter, bool force);
         // Warns once when an ignore mask leaves a view no pixel. A zero host value means the
         // normalization is only on the device; it is then checked a step or more later.
         void check_empty_ignore_mask(float host_value, const lfs::core::Tensor& device_value);
         // Waits for the last normalization copy and checks it, for the end of a run.
         void flush_empty_ignore_mask_check();
-        std::expected<void, std::string> harvestLossReadbacks(bool drain, bool in_controller_phase);
+        std::expected<void, std::string> harvestLossReadbacks(bool drain);
 
         int invisible_iteration_streak_ = 0;
         [[nodiscard]] std::optional<lfs::Error> check_invisible_iteration(int iter);

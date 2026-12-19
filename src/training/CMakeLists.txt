@@ -13,7 +13,6 @@ set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/loss_tensor_contract.cpp
     kernels/camera_loss_heatmap.cu
     kernels/thin_structure.cu
-    kernels/blob_seeding.cu
     kernels/gradient_residual.cu
     kernels/ssim.cu
     kernels/l1_loss.cu
@@ -21,15 +20,12 @@ set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/regularization.cu
     kernels/effective_rank_regularization.cu
     kernels/gut_regularization.cu
-    kernels/popspa.cu
     kernels/bilateral_grid_forward.cu
     kernels/bilateral_grid_backward.cu
     kernels/bilateral_grid_tv.cu
-    kernels/normal_bilateral_grid.cu
     kernels/ppisp.cu
     kernels/camera_veiling_glare.cu
     kernels/pruning_kernels.cu
-    kernels/mcmc_kernels.cu
     kernels/mrnf_kernels.cu
     kernels/mrnf_growth_kernels.cu
     kernels/mrnf_retire_kernels.cu
@@ -109,29 +105,20 @@ set(TRAINING_NEW_SOURCES
     losses/mask_loss.cpp
     strategies/strategy_utils.cpp
     strategies/postprocess_compaction.cpp
-    strategies/mcmc.cpp
     strategies/mrnf.cpp
     strategies/mrnf_growth.cpp
     strategies/mrnf_retire.cpp
-    strategies/blob_seeding.cpp
-    strategies/strategy_factory.cpp
     rasterization/gsplat_rasterizer.cpp
     rasterization/pop_scores.cpp
     components/config_serialization.cpp
     components/bilateral_grid.cpp
     components/camera_veiling_glare.cpp
-    components/normal_bilateral_grid.cpp
     components/ppisp.cpp
     components/calibration_correction.cpp
     components/corner_wedges.cpp
     components/background_sh.cpp
     components/grazing_surfel_prior.cpp
-    components/capture_sessions.cpp
-    components/ppisp_controller.cu
-    components/ppisp_controller_pool.cu
-    components/ppisp_file.cpp
     components/rolling_shutter.cpp
-    components/popspa_controller.cpp
     metrics/compare_images.cpp
     metrics/eval_image_labels.cpp
     metrics/eval_mask.cpp
@@ -148,14 +135,9 @@ set(TRAINING_NEW_SOURCES
         trainer_step_appearance.cpp
         trainer_step_loss.cpp
         trainer_step_densify.cpp
-        trainer_popspa.cpp
-        noise_infill.cpp
-        normal_auto_generate.cpp
         las_prior_sidecar.cpp
         photometric_weights_sidecar.cpp
         vram_ledger.cpp
-        perf_bench.cpp
-    session_colors.cpp
     training_setup.cpp
 )
 

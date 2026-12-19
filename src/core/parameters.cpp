@@ -164,13 +164,11 @@ namespace lfs::core {
                     return error;
                 if (auto error = check("enable_save_eval_images", "boolean", [](const auto& value) { return value.is_boolean(); }))
                     return error;
-                if (auto error = check("ppisp_sidecar_path", "string", [](const auto& value) { return value.is_string(); }))
-                    return error;
                 if (auto error = check("bg_image_path", "string", [](const auto& value) { return value.is_string(); }))
                     return error;
                 if (auto error = check("seed", "non-negative integer", is_json_size_t))
                     return error;
-                for (const auto key : {"sync_blob_seeding", "eval_align", "eval_photo_align", "full_budget_schedule"}) {
+                for (const auto key : {"eval_align", "eval_photo_align", "full_budget_schedule"}) {
                     if (auto error = check(key, "boolean", [](const auto& value) { return value.is_boolean(); }))
                         return error;
                 }
@@ -405,10 +403,10 @@ namespace lfs::core {
                 const bool skip_missing = false) {
                 if (json.contains("strategy")) {
                     const auto strategy = json.at("strategy").get<std::string>();
-                    if (const auto canonical = canonical_strategy_name(strategy); !canonical.empty()) {
-                        params.strategy = std::string(canonical);
+                    if (is_mrnf_strategy(strategy)) {
+                        params.strategy = std::string(kStrategyMRNF);
                     } else {
-                        LOG_WARN("Invalid strategy '{}' in JSON, using default", strategy);
+                        LOG_WARN("Invalid strategy '{}' in JSON, using mrnf", strategy);
                     }
                 }
                 if (const auto removed = json.find("background_improvements");
@@ -441,10 +439,6 @@ namespace lfs::core {
                 }
                 if (json.contains("enable_save_eval_images"))
                     params.enable_save_eval_images = json.at("enable_save_eval_images");
-                if (json.contains("ppisp_sidecar_path")) {
-                    params.ppisp_sidecar_path =
-                        utf8_to_path(json.at("ppisp_sidecar_path").get<std::string>());
-                }
                 if (json.contains("bg_color") && json.at("bg_color").is_array() &&
                     json.at("bg_color").size() == 3) {
                     params.bg_color = {
@@ -458,8 +452,6 @@ namespace lfs::core {
                 }
                 if (json.contains("seed"))
                     params.seed = json.at("seed").get<std::uint64_t>();
-                if (json.contains("sync_blob_seeding"))
-                    params.sync_blob_seeding = json.at("sync_blob_seeding").get<bool>();
                 if (json.contains("eval_align"))
                     params.eval_align = json.at("eval_align").get<bool>();
                 if (json.contains("eval_photo_align"))
@@ -645,7 +637,6 @@ namespace lfs::core {
         }
 
         void OptimizationParameters::freeze_all_but_colors() {
-            enable_sparsity = false;
             means_lr = means_lr_end = 0.0f;
             scaling_lr = scaling_lr_end = 0.0f;
             rotation_lr = 0.0f;
@@ -669,10 +660,8 @@ namespace lfs::core {
         }
 
         int OptimizationParameters::resolved_total_iterations() const {
-            uint64_t total = std::min(uint64_t(iterations), uint64_t(std::numeric_limits<int>::max()));
-            if (enable_sparsity)
-                total += uint64_t(std::max(0, popspa_sparsify_steps)) + uint64_t(std::max(0, popspa_refine_steps));
-            return static_cast<int>(std::min(total, uint64_t(std::numeric_limits<int>::max())));
+            const uint64_t total = std::min(uint64_t(iterations), uint64_t(std::numeric_limits<int>::max()));
+            return static_cast<int>(total);
         }
 
         bool OptimizationParameters::normal_supervision_active(const int iter) const {
@@ -719,21 +708,10 @@ namespace lfs::core {
         }
 
         void OptimizationParameters::resolve_mrnf_capacity_defaults() {
-            if (canonical_strategy_name(strategy) != kStrategyMRNF)
-                return;
             if (grow_fraction < 0.0f)
                 grow_fraction = auto_mrnf_grow_fraction(max_cap);
             if (shs_lr < 0.0f)
                 shs_lr = auto_mrnf_shs_lr(max_cap);
-        }
-
-        int OptimizationParameters::resolved_ppisp_controller_activation_step(const int total_iterations) const {
-            if (ppisp_controller_activation_step >= 0)
-                return ppisp_controller_activation_step;
-
-            const float clamped_scaler = std::max(steps_scaler, 1.0f);
-            const double tail = std::round(static_cast<double>(5000.0f * clamped_scaler));
-            return tail >= total_iterations ? 0 : total_iterations - static_cast<int>(tail);
         }
 
         bool is_eval_mask_box(const std::string_view spec) {
@@ -851,8 +829,6 @@ namespace lfs::core {
         }
 
         std::optional<std::string_view> eval_green_infill_mesh(const OptimizationParameters& params) {
-            if (!params.noise_infill_mesh.empty())
-                return std::string_view{params.noise_infill_mesh};
             return eval_mask_mesh_file(params.eval_mask);
         }
 
@@ -921,8 +897,7 @@ namespace lfs::core {
             nlohmann::json opt_json;
             write_registered_optimization_properties(opt_json, *this);
 
-            const auto canonical_strategy = canonical_strategy_name(strategy);
-            opt_json["strategy"] = canonical_strategy.empty() ? strategy : std::string(canonical_strategy);
+            opt_json["strategy"] = std::string(kStrategyMRNF);
 
             // Residue not represented by scalar registry properties.
             opt_json["image_count_scaler"] = image_count_scaler;
@@ -930,14 +905,11 @@ namespace lfs::core {
             opt_json["eval_steps"] = eval_steps;
             opt_json["save_steps"] = save_steps;
             opt_json["enable_save_eval_images"] = enable_save_eval_images;
-            opt_json["ppisp_sidecar_path"] = path_to_utf8(ppisp_sidecar_path);
             opt_json["bg_color"] = {bg_color[0], bg_color[1], bg_color[2]};
             if (!bg_image_path.empty())
                 opt_json["bg_image_path"] = path_to_utf8(bg_image_path);
             if (seed.has_value())
                 opt_json["seed"] = *seed;
-            if (sync_blob_seeding)
-                opt_json["sync_blob_seeding"] = true;
             if (eval_align)
                 opt_json["eval_align"] = true;
             if (eval_photo_align)
@@ -963,8 +935,8 @@ namespace lfs::core {
             };
             constexpr size_t MAX_ITERATION_VALUE = static_cast<size_t>(std::numeric_limits<int>::max());
 
-            if (!is_valid_strategy_name(strategy))
-                return std::format("strategy must be one of mcmc, mrnf, or igs+ (got '{}')", strategy);
+            if (!is_mrnf_strategy(strategy))
+                return std::format("strategy must be 'mrnf' (got '{}')", strategy);
             if (const auto sets = parse_eval_pixel_sets(eval_mask_report); !sets)
                 return std::format("eval_mask_report must be a comma list of mask, unmasked and inverted ({}: '{}')",
                                    sets.error().user_message(), eval_mask_report);
@@ -1021,8 +993,8 @@ namespace lfs::core {
                 return std::format("sh_degree must be within [0, 3] (got {})", sh_degree);
             if (sb_lobes < 0 || sb_lobes > 8)
                 return std::format("sb_lobes must be within [0, 8] (got {})", sb_lobes);
-            if (sb_lobes > 0 && canonical_strategy_name(strategy) == kStrategyIGSPlus)
-                return "sb_lobes requires the mcmc or mrnf strategy";
+            if (sb_lobes > 0 && !is_mrnf_strategy(strategy))
+                return "sb_lobes requires the mrnf strategy";
             if (!std::isfinite(sb_params_lr) || sb_params_lr < 0.0f)
                 return std::format("sb_params_lr must be finite and nonnegative (got {})", sb_params_lr);
             if (!std::isfinite(sb_min_beta) || sb_min_beta < -4.0f || sb_min_beta > 4.0f)
@@ -1034,39 +1006,6 @@ namespace lfs::core {
             if (exposure_correction_grid_start_iter < -1)
                 return std::format("exposure_correction_grid_start_iter must be >= -1 (got {})",
                                    exposure_correction_grid_start_iter);
-            {
-                if (popspa_target_count <= 0 || popspa_first_prune_count < 0 ||
-                    (popspa_first_prune_count != 0 && popspa_first_prune_count < popspa_target_count))
-                    return "POPSpa first prune count must be zero (auto) or at least the positive target count";
-                if (popspa_sparsify_steps < 0 || popspa_refine_steps < 0 || popspa_projection_interval <= 0 || popspa_seed < 0)
-                    return "POPSpa steps and seed must be nonnegative and projection interval positive";
-                if (enable_sparsity && uint64_t(iterations) + uint64_t(popspa_sparsify_steps) + uint64_t(popspa_refine_steps) > MAX_ITERATION_VALUE)
-                    return "iterations plus POPSpa steps must fit in a signed int";
-                if (const auto error = invalid_nonnegative(popspa_rho, "popspa_rho"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_erank_weight, "popspa_erank_weight"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_thin_scale_weight, "popspa_thin_scale_weight"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_erank_epsilon, "popspa_erank_epsilon"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_means_lr, "popspa_means_lr"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_scales_lr, "popspa_scales_lr"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_opacities_lr, "popspa_opacities_lr"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_quaternions_lr, "popspa_quaternions_lr"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_sh0_lr, "popspa_sh0_lr"); !error.empty())
-                    return error;
-                if (const auto error = invalid_nonnegative(popspa_shn_lr, "popspa_shn_lr"); !error.empty())
-                    return error;
-                if (const auto error = invalid_probability(popspa_ssim_weight, "popspa_ssim_weight"); !error.empty())
-                    return error;
-                if (popspa_rho == 0.0f || popspa_erank_epsilon == 0.0f)
-                    return "POPSpa rho and effective-rank epsilon must be positive";
-            }
             if (init_num_pts <= 0)
                 return std::format("init_num_pts must be positive (got {})", init_num_pts);
             if (!std::isfinite(init_extent) || init_extent <= 0.0f)
@@ -1104,8 +1043,6 @@ namespace lfs::core {
                     return "Color variance does not yet support mip filtering";
                 if (!gut && mask_mode != MaskMode::None)
                     return "Color variance does not yet support masked training";
-                if (enable_sparsity)
-                    return "Color variance does not yet support POPSpa";
             }
             if (!std::isfinite(thin_structure_weight) || thin_structure_weight < 0.0f || thin_structure_weight > 4.0f)
                 return std::format("thin_structure_weight must be finite and within [0, 4] (got {})", thin_structure_weight);
@@ -1113,8 +1050,6 @@ namespace lfs::core {
                 return std::format("late_lr_anneal must be finite and within (0, 1] (got {})", late_lr_anneal);
             if (!std::isfinite(scale_reg_decay_power) || scale_reg_decay_power < -1.0f)
                 return std::format("scale_reg_decay_power must be finite and at least -1 (got {})", scale_reg_decay_power);
-            if (perf_bench_warmup < 0)
-                return std::format("perf_bench_warmup must be nonnegative (got {})", perf_bench_warmup);
             if (ppisp_warmup_steps < 0)
                 return std::format("ppisp_warmup_steps must be nonnegative (got {})", ppisp_warmup_steps);
 
@@ -1145,9 +1080,6 @@ namespace lfs::core {
                 std::pair{"ppisp_lr", ppisp_lr},
                 std::pair{"ppisp_adagrad_lr", ppisp_adagrad_lr},
                 std::pair{"ppisp_reg_weight", ppisp_reg_weight},
-                std::pair{"ppisp_controller_lr", ppisp_controller_lr},
-                std::pair{"normal_bilateral_grid_lr", normal_bilateral_grid_lr},
-                std::pair{"normal_bilateral_grid_tv_weight", normal_bilateral_grid_tv_weight},
                 std::pair{"means_noise_weight", means_noise_weight},
                 std::pair{"screen_share_penalty", screen_share_penalty},
             };
@@ -1195,18 +1127,12 @@ namespace lfs::core {
                                    static_cast<uint64_t>(bilateral_grid_W))
                 return std::format("bilateral grid dimensions are too large ({}x{}x{})",
                                    bilateral_grid_X, bilateral_grid_Y, bilateral_grid_W);
-            if (canonical_strategy_name(strategy) == kStrategyIGSPlus)
-                return "igs+ strategy is unavailable in this GUT-only build; use mrnf or mcmc";
             if (pose_opt)
                 return "pose_opt is unavailable in this GUT-only build (train distorted cameras with GUT or --undistort instead)";
-            if (use_exposure_correction &&
-                (use_bilateral_grid || use_ppisp || ppisp_use_controller || ppisp_freeze_from_sidecar)) {
-                return "use_exposure_correction cannot be combined with use_bilateral_grid, "
-                       "use_ppisp, ppisp_use_controller, or ppisp_freeze_from_sidecar; "
+            if (use_exposure_correction && (use_bilateral_grid || use_ppisp)) {
+                return "use_exposure_correction cannot be combined with use_bilateral_grid or use_ppisp; "
                        "exposure correction replaces the standalone bilateral grid and PPISP options";
             }
-            if (ppisp_freeze_from_sidecar && !use_ppisp)
-                return "PPISP sidecar freeze requires PPISP enabled";
             if (depth_loss_mode != "ssi" && depth_loss_mode != "ssi-disparity" && depth_loss_mode != "ssi-depth")
                 return "depth_loss_mode must be 'ssi', 'ssi-disparity', or 'ssi-depth'";
             if (normal_loss_space != NormalLossSpace::Auto &&
@@ -1270,16 +1196,6 @@ namespace lfs::core {
                         return std::format("Added splat does not exist: '{}'",
                                            lfs::core::path_to_utf8(path));
                     }
-                }
-            }
-            if (optimization.ppisp_freeze_from_sidecar &&
-                !resume_checkpoint.has_value()) {
-                if (optimization.ppisp_sidecar_path.empty()) {
-                    return "PPISP sidecar freeze requires a sidecar path";
-                }
-                if (!lfs::core::native_fs::exists(optimization.ppisp_sidecar_path)) {
-                    return std::format("PPISP sidecar does not exist: '{}'",
-                                       lfs::core::path_to_utf8(optimization.ppisp_sidecar_path));
                 }
             }
             return {};
@@ -1347,12 +1263,6 @@ namespace lfs::core {
             return lfs::core::path_to_utf8(std::filesystem::path(name).replace_extension());
         }
 
-        OptimizationParameters OptimizationParameters::mcmc_defaults() {
-            auto p = OptimizationParameters{};
-            p.strategy = std::string(kStrategyMCMC);
-            return p;
-        }
-
         OptimizationParameters OptimizationParameters::mrnf_defaults() {
             auto p = OptimizationParameters{};
             p.strategy = std::string(kStrategyMRNF);
@@ -1416,43 +1326,14 @@ namespace lfs::core {
             return p;
         }
 
-        OptimizationParameters OptimizationParameters::igs_plus_defaults() {
-            auto p = OptimizationParameters{};
-            p.strategy = "igs+";
-            p.means_lr = 0.000016f;
-            p.shs_lr = 0.005f;
-            p.scaling_lr = 0.02f;
-            p.rotation_lr = 0.0015f;
-            p.stop_refine = 15'000;
-            p.refine_every = 500;
-            p.opacity_reg = 0.0f;
-            p.scale_reg = 0.0f;
-            p.init_opacity = 0.1f;
-            p.init_scaling = 0.1f;
-            p.max_cap = 4'000'000;
-            p.tv_loss_weight = 5.0f;
-            return p;
-        }
-
-        OptimizationParameters OptimizationParameters::defaults_for_strategy(const std::string_view strategy) {
-            const auto canonical_strategy = canonical_strategy_name(strategy);
-            if (canonical_strategy == kStrategyMCMC)
-                return mcmc_defaults();
-            if (canonical_strategy == kStrategyIGSPlus)
-                return igs_plus_defaults();
-            return mrnf_defaults();
-        }
-
         namespace {
-            // The strategy's defaults with every stored value applied.
+            // The MRNF defaults with every stored value applied.
             OptimizationParameters optimization_from_json(const nlohmann::json& json) {
-                OptimizationParameters params;
+                OptimizationParameters params = OptimizationParameters::mrnf_defaults();
                 if (json.contains("strategy")) {
                     const auto strategy = json.at("strategy").get<std::string>();
-                    if (const auto canonical = canonical_strategy_name(strategy); !canonical.empty()) {
-                        params = OptimizationParameters::defaults_for_strategy(canonical);
-                    } else {
-                        LOG_WARN("Invalid strategy '{}' in JSON, using default", strategy);
+                    if (!is_mrnf_strategy(strategy)) {
+                        LOG_WARN("Invalid strategy '{}' in JSON, using mrnf", strategy);
                     }
                 }
                 apply_optimization_json_overlay(params, json, false);
@@ -1642,13 +1523,6 @@ namespace lfs::core {
 
                 TrainingParameters params = defaults;
                 params.optimization = OptimizationParameters::mrnf_defaults();
-                if (opt_json.contains("strategy")) {
-                    const auto strategy = opt_json.at("strategy").get<std::string>();
-                    const auto canonical = canonical_strategy_name(strategy);
-                    if (!canonical.empty()) {
-                        params.optimization = OptimizationParameters::defaults_for_strategy(canonical);
-                    }
-                }
                 apply_optimization_json_overlay(params.optimization, opt_json, true);
 
                 if (json.contains("dataset")) {

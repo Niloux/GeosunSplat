@@ -3832,7 +3832,7 @@ TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilin
     std::stringstream ckpt_stream(std::ios::in | std::ios::out | std::ios::binary);
     const auto ser = serialize_checkpoint(
         ckpt_stream, 250, mrnf_src, params_src,
-        &img_grid_src, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        &img_grid_src, nullptr, nullptr, nullptr,
         &cam_light_src, &glare_src);
     ASSERT_TRUE(ser.has_value()) << ser.error().detail();
 
@@ -3849,8 +3849,8 @@ TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilin
     ckpt_stream.seekg(0, std::ios::beg);
     const auto loaded = load_checkpoint(
         ckpt_stream, ser->bytes, mrnf_dst, params_dst,
-        &img_grid_dst, nullptr, nullptr, {}, "mem_ckpt", nullptr,
-        nullptr, nullptr, nullptr, nullptr, &cam_light_dst, &glare_dst);
+        &img_grid_dst, nullptr, {}, "mem_ckpt", nullptr,
+        nullptr, nullptr, &cam_light_dst, &glare_dst);
     ASSERT_TRUE(loaded.has_value()) << loaded.error();
     EXPECT_EQ(*loaded, 250);
 
@@ -3892,8 +3892,8 @@ TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilin
     legacy_stream.seekg(0, std::ios::beg);
     const auto loaded_legacy = load_checkpoint(
         legacy_stream, ser_legacy->bytes, mrnf_dst, params_dst,
-        &img_grid_dst, nullptr, nullptr, {}, "legacy_ckpt", nullptr,
-        nullptr, nullptr, nullptr, nullptr, &cam_light_dst, &glare_dst);
+        &img_grid_dst, nullptr, {}, "legacy_ckpt", nullptr,
+        nullptr, nullptr, &cam_light_dst, &glare_dst);
     ASSERT_TRUE(loaded_legacy.has_value()) << loaded_legacy.error();
     EXPECT_EQ(*loaded_legacy, 100);
     EXPECT_LT(cam_light_dst.max_abs_channel_mean_deviation(), 1e-6f);

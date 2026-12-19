@@ -46,33 +46,33 @@ namespace lfs::core::param {
                       "sb_lobes", "Spherical Beta Lobes", d.sb_lobes, 0, 8,
                       "Spherical Beta specular lobes per splat, added on top of the SH color; 0 turns it off")
             .flags(PROP_ADVANCED)
-            .strategies({"mcmc", "mrnf"})
+            .strategies({"mrnf"})
             .float_prop(&OptimizationParameters::sb_params_lr,
                         "sb_params_lr", "Spherical Beta LR", d.sb_params_lr, 0.0f, 0.1f,
                         "Learning rate for Spherical Beta lobe parameters")
             .precision(4)
             .ui_step(1e-4)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
-            .strategies({"mcmc", "mrnf"})
+            .strategies({"mrnf"})
             .int_prop(&OptimizationParameters::sb_start_iter,
                       "sb_start_iter", "Spherical Beta Start Iteration", d.sb_start_iter, 0, 100000,
                       "Iteration at which Spherical Beta lobes activate")
             .precision(0)
             .ui_step(100)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
-            .strategies({"mcmc", "mrnf"})
+            .strategies({"mrnf"})
             .float_prop(&OptimizationParameters::sb_min_beta,
                         "sb_min_beta", "Spherical Beta Min Sharpness", d.sb_min_beta, -4.0f, 4.0f,
                         "Minimum sharpness parameter beta (exponent = 4 * exp(beta)) preventing wide diffuse lobes")
             .precision(2)
             .ui_step(0.1)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
-            .strategies({"mcmc", "mrnf"})
+            .strategies({"mrnf"})
             .bool_prop(&OptimizationParameters::sb_strip_on_export,
                        "sb_strip_on_export", "Strip SB on Export", d.sb_strip_on_export,
                        "Remove Spherical Beta lobes from final exported splats to deliver pure diffuse SH0")
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
-            .strategies({"mcmc", "mrnf"})
+            .strategies({"mrnf"})
             .all_strategies()
             .int_prop(&OptimizationParameters::export_sh_degree,
                       "export_sh_degree", "Export SH Degree", d.export_sh_degree, -1, 3,
@@ -406,7 +406,6 @@ namespace lfs::core::param {
             .precision(4)
             .ui_step(0.001)
             .flags(PROP_ADVANCED)
-            .strategies({"mcmc"})
             .all_strategies()
             .float_prop(&OptimizationParameters::init_opacity,
                         "init_opacity", "Init Opacity", d.init_opacity, 0.0f, 1.0f,
@@ -504,17 +503,6 @@ namespace lfs::core::param {
             .locale("training_params.use_normal_loss")
             .tooltip("training.tooltip.use_normal_loss")
             .all_strategies()
-            .bool_prop(&OptimizationParameters::normal_auto_generate,
-                       "normal_auto_generate", "Auto-generate Normals", d.normal_auto_generate,
-#ifdef GSPLAT_DELIVERY_MODE
-                       "Auto-generate missing normal maps"
-#else
-                       "Generate missing or size-mismatched maps with MoGe-2 from the full-resolution images/ folder so they work at every training resolution"
-#endif
-                       )
-            .locale("training_params.normal_auto_generate")
-            .tooltip("training.tooltip.normal_auto_generate")
-            .all_strategies()
             .float_prop(&OptimizationParameters::normal_loss_weight,
                         "normal_loss_weight", "Normal Loss Weight", d.normal_loss_weight, 0.0f, 100.0f,
                         "Weight for prior normal supervision")
@@ -579,25 +567,6 @@ namespace lfs::core::param {
                        "Normal prior coordinate space: auto, camera-opencv, camera-opengl, or world")
             .locale("training.advanced.normal_loss_space")
             .tooltip("training.tooltip.normal_loss_space")
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::use_normal_bilateral_grid,
-                       "use_normal_bilateral_grid", "Normal Bilateral Grid", d.use_normal_bilateral_grid,
-                       "Refine per-view normal priors with a coarse SE(3) bilateral grid")
-            .flags(PROP_NEEDS_RESTART | PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::normal_bilateral_grid_lr,
-                        "normal_bilateral_grid_lr", "Normal Grid LR", d.normal_bilateral_grid_lr, 0.0f, 1.0f,
-                        "Learning rate for per-view normal bilateral grid")
-            .precision(4)
-            .ui_step(0.001)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::normal_bilateral_grid_tv_weight,
-                        "normal_bilateral_grid_tv_weight", "Normal Grid TV", d.normal_bilateral_grid_tv_weight, 0.0f, 100.0f,
-                        "3D total-variation smoothness weight for normal bilateral grid")
-            .precision(3)
-            .ui_step(0.1)
             .flags(PROP_ADVANCED)
             .all_strategies()
 
@@ -681,28 +650,9 @@ namespace lfs::core::param {
             .all_strategies()
             .string_prop(&OptimizationParameters::strategy,
                          "strategy", "Strategy", d.strategy,
-                         "Optimization strategy: mcmc, mrnf, or igs+")
-            .flags(PROP_NEEDS_RESTART)
+                         "Optimization strategy (mrnf)")
+            .flags(PROP_READONLY)
 
-            // Shared densification parameters
-            .all_strategies()
-            .float_prop(&OptimizationParameters::prune_opacity,
-                        "prune_opacity", "Prune Opacity", d.prune_opacity, 0.0f, std::numeric_limits<float>::infinity(),
-                        "Opacity threshold for pruning")
-            .locale("training.thresholds.prune_opacity")
-            .tooltip("training.tooltip.prune_opacity")
-            .precision(4)
-            .ui_step(0.001)
-            .strategies({"igs+"})
-            .all_strategies()
-            .size_prop(&OptimizationParameters::reset_every,
-                       "reset_every", "Reset Every", d.reset_every, 100, 10000,
-                       "Iteration interval for opacity reset")
-            .locale("training.refinement.reset_every")
-            .tooltip("training.tooltip.reset_every")
-            .precision(0)
-            .ui_step(100)
-            .strategies({"igs+"})
             // MRNF strategy parameters
             .all_strategies()
             .float_prop(&OptimizationParameters::grow_fraction,
@@ -894,37 +844,6 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.ppisp_holdout_appearance")
             .flags(PROP_ADVANCED)
             .all_strategies()
-            .bool_prop(&OptimizationParameters::ppisp_use_controller,
-                       "ppisp_use_controller", "Controller", d.ppisp_use_controller,
-                       "Enable PPISP controller for novel view synthesis")
-            .locale("training_params.ppisp_controller")
-            .tooltip("training.tooltip.ppisp_controller")
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::ppisp_freeze_from_sidecar,
-                       "ppisp_freeze_from_sidecar", "Freeze From Sidecar", d.ppisp_freeze_from_sidecar,
-                       "Load PPISP weights from a sidecar and freeze PPISP learning during training")
-            .locale("training_params.ppisp_freeze_from_sidecar")
-            .tooltip("training.tooltip.ppisp_freeze_from_sidecar")
-            .all_strategies()
-            .int_prop(&OptimizationParameters::ppisp_controller_activation_step,
-                      "ppisp_controller_activation_step", "Controller Step", d.ppisp_controller_activation_step, -1, 100000,
-                      "Iteration to start controller distillation (negative = final 5000 planned steps)")
-            .all_strategies()
-            .float_prop(&OptimizationParameters::ppisp_controller_lr,
-                        "ppisp_controller_lr", "Controller LR", d.ppisp_controller_lr, 1e-5f, 1e-1f,
-                        "Learning rate for PPISP controller")
-            .locale("training_params.ppisp_controller_lr")
-            .tooltip("training.tooltip.ppisp_controller_lr")
-            .precision(5)
-            .ui_step(0.0001)
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::ppisp_freeze_gaussians_on_distill,
-                       "ppisp_freeze_gaussians", "Freeze Gaussians", d.ppisp_freeze_gaussians_on_distill,
-                       "Freeze Gaussians during controller distillation")
-            .json_key("ppisp_freeze_gaussians_on_distill")
-            .locale("training_params.ppisp_freeze_gaussians")
-            .tooltip("training.tooltip.ppisp_freeze_gaussians")
-            .all_strategies()
             .bool_prop(&OptimizationParameters::bg_modulation,
                        "bg_modulation", "BG Modulation", d.bg_modulation,
                        "Enable sinusoidal background modulation")
@@ -945,12 +864,6 @@ namespace lfs::core::param {
                        "Keep every saved training checkpoint. By default, each new checkpoint replaces the previous one.")
             .locale("training.save.keep_all_checkpoints")
             .tooltip("training.tooltip.keep_all_checkpoints")
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::session_colors,
-                       "session_colors", "Per-day colors", d.session_colors,
-                       "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence.")
-            .locale("training.save.session_colors")
-            .tooltip("training.tooltip.session_colors")
             .all_strategies()
             .bool_prop(&OptimizationParameters::eval_all,
                        "eval_all", "Eval All", d.eval_all,
@@ -1049,164 +962,6 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.mesh_resolution")
             .precision(0)
             .ui_step(128)
-            .all_strategies()
-            .string_prop(&OptimizationParameters::noise_infill_mesh,
-                         "noise_infill_mesh", "Noise Infill Mesh", d.noise_infill_mesh,
-                         "Closed mesh whose interior opaque noise Gaussians fill during training, re-coloured every step, so "
-                         "transparent surfaces become opaque (noise guided splatting); left out of exports")
-            .locale("training.init.noise_infill_mesh")
-            .tooltip("training.tooltip.noise_infill_mesh")
-            .flags(PROP_NEEDS_RESTART)
-
-            // Sparsity
-            .all_strategies()
-            .int_prop(&OptimizationParameters::popspa_target_count,
-                      "popspa_target_count", "Target Gaussians", d.popspa_target_count, 1, 2147483647,
-                      "Exact final Gaussian count.")
-            .locale("training_params.popspa_target_count")
-            .tooltip("training.tooltip.popspa_target_count")
-            .precision(0)
-            .ui_step(1000)
-            .all_strategies()
-            .int_prop(&OptimizationParameters::popspa_first_prune_count,
-                      "popspa_first_prune_count", "First Prune Count", d.popspa_first_prune_count, 0, 2147483647,
-                      "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.")
-            .locale("training_params.popspa_first_prune_count")
-            .tooltip("training.tooltip.popspa_first_prune_count")
-            .precision(0)
-            .ui_step(1000)
-            .all_strategies()
-            .int_prop(&OptimizationParameters::popspa_sparsify_steps,
-                      "popspa_sparsify_steps", "Sparsify Steps", d.popspa_sparsify_steps, 0, 2147483647,
-                      "GaussianSpa and shape optimization steps after the first prune.")
-            .locale("training_params.popspa_sparsify_steps")
-            .tooltip("training.tooltip.popspa_sparsify_steps")
-            .precision(0)
-            .ui_step(100)
-            .all_strategies()
-            .int_prop(&OptimizationParameters::popspa_refine_steps,
-                      "popspa_refine_steps", "Recovery Steps", d.popspa_refine_steps, 0, 2147483647,
-                      "Photometric recovery steps after the final prune.")
-            .locale("training_params.popspa_refine_steps")
-            .tooltip("training.tooltip.popspa_refine_steps")
-            .precision(0)
-            .ui_step(100)
-            .all_strategies()
-            .int_prop(&OptimizationParameters::popspa_projection_interval,
-                      "popspa_projection_interval", "Projection Interval", d.popspa_projection_interval, 1, 2147483647,
-                      "Number of sparse steps between projection and dual updates.")
-            .locale("training_params.popspa_projection_interval")
-            .tooltip("training.tooltip.popspa_projection_interval")
-            .precision(0)
-            .ui_step(1)
-            .all_strategies()
-            .int_prop(&OptimizationParameters::popspa_seed,
-                      "popspa_seed", "Seed", d.popspa_seed, 0, 2147483647,
-                      "Random seed for POPSpa optimization.")
-            .locale("training_params.popspa_seed")
-            .tooltip("training.tooltip.popspa_seed")
-            .precision(0)
-            .ui_step(1)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_rho,
-                        "popspa_rho", "ADMM Penalty", d.popspa_rho, 1e-12f, 1.0f,
-                        "GaussianSpa penalty coefficient.")
-            .locale("training_params.popspa_rho")
-            .tooltip("training.tooltip.popspa_rho")
-            .precision(8)
-            .ui_step(0.00005)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_erank_weight,
-                        "popspa_erank_weight", "Effective Rank Weight", d.popspa_erank_weight, 0.0f, 100.0f,
-                        "Weight of the effective-rank shape regularizer.")
-            .locale("training_params.popspa_erank_weight")
-            .tooltip("training.tooltip.popspa_erank_weight")
-            .precision(8)
-            .ui_step(0.001)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_thin_scale_weight,
-                        "popspa_thin_scale_weight", "Thin Scale Weight", d.popspa_thin_scale_weight, 0.0f, 100.0f,
-                        "Weight of the thin-scale shape regularizer.")
-            .locale("training_params.popspa_thin_scale_weight")
-            .tooltip("training.tooltip.popspa_thin_scale_weight")
-            .precision(8)
-            .ui_step(0.1)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_erank_epsilon,
-                        "popspa_erank_epsilon", "Effective Rank Epsilon", d.popspa_erank_epsilon, 1e-12f, 1.0f,
-                        "Positive numerical epsilon for effective-rank normalization.")
-            .locale("training_params.popspa_erank_epsilon")
-            .tooltip("training.tooltip.popspa_erank_epsilon")
-            .precision(8)
-            .ui_step(1e-8)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_means_lr,
-                        "popspa_means_lr", "Position Learning Rate", d.popspa_means_lr, 0.0f, 1.0f,
-                        "Position learning rate for POPSpa optimization.")
-            .locale("training_params.popspa_means_lr")
-            .tooltip("training.tooltip.popspa_means_lr")
-            .precision(8)
-            .ui_step(1.6e-7)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_scales_lr,
-                        "popspa_scales_lr", "Scale Learning Rate", d.popspa_scales_lr, 0.0f, 1.0f,
-                        "Scale learning rate for POPSpa optimization.")
-            .locale("training_params.popspa_scales_lr")
-            .tooltip("training.tooltip.popspa_scales_lr")
-            .precision(8)
-            .ui_step(0.0005)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_opacities_lr,
-                        "popspa_opacities_lr", "Opacity Learning Rate", d.popspa_opacities_lr, 0.0f, 1.0f,
-                        "Opacity learning rate for POPSpa optimization.")
-            .locale("training_params.popspa_opacities_lr")
-            .tooltip("training.tooltip.popspa_opacities_lr")
-            .precision(8)
-            .ui_step(0.005)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_quaternions_lr,
-                        "popspa_quaternions_lr", "Rotation Learning Rate", d.popspa_quaternions_lr, 0.0f, 1.0f,
-                        "Quaternion learning rate for POPSpa optimization.")
-            .locale("training_params.popspa_quaternions_lr")
-            .tooltip("training.tooltip.popspa_quaternions_lr")
-            .precision(8)
-            .ui_step(0.0001)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_sh0_lr,
-                        "popspa_sh0_lr", "Base Color Learning Rate", d.popspa_sh0_lr, 0.0f, 1.0f,
-                        "Degree-zero spherical-harmonic learning rate.")
-            .locale("training_params.popspa_sh0_lr")
-            .tooltip("training.tooltip.popspa_sh0_lr")
-            .precision(8)
-            .ui_step(0.00025)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_shn_lr,
-                        "popspa_shn_lr", "Higher Color Learning Rate", d.popspa_shn_lr, 0.0f, 1.0f,
-                        "Higher-degree spherical-harmonic learning rate.")
-            .locale("training_params.popspa_shn_lr")
-            .tooltip("training.tooltip.popspa_shn_lr")
-            .precision(8)
-            .ui_step(0.0000125)
-            .flags(PROP_ADVANCED)
-            .all_strategies()
-            .float_prop(&OptimizationParameters::popspa_ssim_weight,
-                        "popspa_ssim_weight", "SSIM Weight", d.popspa_ssim_weight, 0.0f, 1.0f,
-                        "SSIM fraction in the POPSpa photometric loss; the remainder uses L1.")
-            .locale("training_params.popspa_ssim_weight")
-            .tooltip("training.tooltip.popspa_ssim_weight")
-            .precision(8)
-            .ui_step(0.02)
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::enable_sparsity,
-                       "enable_sparsity", "Enable Sparsity", d.enable_sparsity,
-                       "Run POPSpa sparsification after training")
-            .locale("training_params.sparsity")
-            .tooltip("training.tooltip.sparsity")
             .all_strategies()
             .float_prop(&OptimizationParameters::steps_scaler,
                         "steps_scaler", "Steps Scaler", d.steps_scaler, 0.0f, 10.0f,

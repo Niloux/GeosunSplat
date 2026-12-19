@@ -191,13 +191,6 @@ namespace lfs::gui {
                                 L"图像文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)",
                                 L"*.png;*.jpg;*.jpeg;*.bmp;*.webp");
                         },
-                        .on_pick_ppisp_sidecar = [&]() {
-                            return D3D11Host::pickOpenFile(
-                                ctx.host.hwnd(),
-                                L"选择 PPISP Sidecar 文件",
-                                L"PPISP / JSON 文件 (*.ppisp;*.json;*.*)",
-                                L"*.ppisp;*.json;*.*");
-                        },
                     },
                     params_nav_dirty);
                 if (params_nav_dirty)

@@ -18,10 +18,8 @@
 #include "kernels/densification_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
 #include "lfs/training/mean_step_scale.cuh"
-#include "lfs/training/perf_bench.hpp"
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/sh_value_storage.hpp"
-#include "noise_infill.hpp"
 #include "strategy_utils.hpp"
 #include "training/dataset.hpp"
 #include <algorithm>
@@ -533,8 +531,7 @@ namespace lfs::training {
         _densify_child_allocated_peak_bytes = 0;
         auto resolved_params = optimParams;
         resolved_params.resolve_mrnf_capacity_defaults();
-        _params = std::make_unique<const lfs::core::param::OptimizationParameters>(
-            with_noise_outside_cap(resolved_params, _splat_data));
+        _params = std::make_unique<const lfs::core::param::OptimizationParameters>(resolved_params);
 
         if (_params->max_cap > 0) {
             const size_t capacity = static_cast<size_t>(_params->max_cap);
@@ -648,11 +645,6 @@ namespace lfs::training {
         _camera_free_space_capsules = {};
         build_camera_free_space_envelope();
         sync_ray_depth();
-
-        cancel_blob_seeding();
-        // A point cloud that already fills the capacity leaves no room for seeds, so skip capturing views for them.
-        if (n > 0 && (_params->max_cap <= 0 || static_cast<int64_t>(n) < int64_t{_params->max_cap}))
-            _blob_seeder = std::make_unique<BlobSeeder>(_splat_data->means());
     }
 
     void MRNF::set_training_dataset(std::shared_ptr<CameraDataset> views) {
@@ -883,8 +875,7 @@ namespace lfs::training {
         try {
             auto& profiler = lfs::diagnostics::VramProfiler::instance();
             const bool publish_live = profiler.enabled();
-            const bool publish_bench = PerfBenchCollector::enabled();
-            if (!publish_live && !publish_bench) {
+            if (!publish_live) {
                 return;
             }
 
@@ -896,9 +887,7 @@ namespace lfs::training {
                 const auto allocated = tensor_vram_allocated_bytes(tensor);
                 strategy_required += required;
                 strategy_allocated += allocated;
-                if (publish_live) {
-                    publish_required_allocated_pair(profiler, name, required, allocated);
-                }
+                publish_required_allocated_pair(profiler, name, required, allocated);
             };
 
             account_tensor("refine_weight_max", _refine_weight_max);
@@ -928,39 +917,21 @@ namespace lfs::training {
                 _densify_n_required_peak_bytes, _densify_n_scratch.required_bytes());
             _densify_n_allocated_peak_bytes = std::max(
                 _densify_n_allocated_peak_bytes, _densify_n_scratch.resident_bytes());
-            if (publish_live) {
-                publish_required_allocated_pair(
-                    profiler, "strategy_peak", _strategy_required_peak_bytes,
-                    _strategy_allocated_peak_bytes);
-                publish_required_allocated_pair(
-                    profiler, "densify_n_scratch", _densify_n_required_peak_bytes,
-                    _densify_n_allocated_peak_bytes);
-                publish_required_allocated_pair(
-                    profiler, "densify_child", _densify_child_required_peak_bytes,
-                    _densify_child_allocated_peak_bytes);
-            }
-
-            if (publish_bench) {
-                auto& bench = PerfBenchCollector::instance();
-                bench.set_mrnf_strategy_bytes(_strategy_required_peak_bytes,
-                                              _strategy_allocated_peak_bytes);
-                bench.set_mrnf_densify_n_bytes(_densify_n_required_peak_bytes,
-                                               _densify_n_allocated_peak_bytes);
-                bench.set_mrnf_densify_child_bytes(_densify_child_required_peak_bytes,
-                                                   _densify_child_allocated_peak_bytes);
-            }
+            publish_required_allocated_pair(
+                profiler, "strategy_peak", _strategy_required_peak_bytes,
+                _strategy_allocated_peak_bytes);
+            publish_required_allocated_pair(
+                profiler, "densify_n_scratch", _densify_n_required_peak_bytes,
+                _densify_n_allocated_peak_bytes);
+            publish_required_allocated_pair(
+                profiler, "densify_child", _densify_child_required_peak_bytes,
+                _densify_child_allocated_peak_bytes);
         } catch (...) {
             // Attribution must never alter the training control path.
         }
     }
 
-    void MRNF::post_render(int iter, RenderOutput& render_output) {
-        const auto& seed_image = render_output.stable_target_image.is_valid() ? render_output.stable_target_image
-                                                                              : render_output.target_image;
-        if (_blob_seeder && render_output.camera && iter < static_cast<int>(_params->grow_until_iter) &&
-            is_cuda_image(seed_image)) {
-            _blob_seeder->capture(*render_output.camera, squeeze_leading_ones(seed_image));
-        }
+    void MRNF::post_render(int /*iter*/, RenderOutput& /*render_output*/) {
     }
 
     void MRNF::post_backward(int iter, RenderOutput& render_output) {
@@ -1489,23 +1460,6 @@ namespace lfs::training {
             iter, pruned_count, std::move(refine_candidates),
             exchanging && exchange_ready ? quota : 0);
         const size_t victims_deleted = growth.exchange_victims;
-        bool blob_seeds_appended = false;
-        if (iter >= static_cast<int>(_params->grow_until_iter)) {
-            cancel_blob_seeding();
-        } else if (_blob_seeds.valid()) {
-            const bool sync_join = _params->sync_blob_seeding;
-            if (sync_join) {
-                _blob_seeds.wait();
-            }
-            if (sync_join || _blob_seeds.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                _blob_seed_worker.join();
-                append_blob_seeds(_blob_seeds.get());
-                blob_seeds_appended = true;
-            }
-        } else if (_blob_seeder && (_blob_seeder->budget_exhausted() ||
-                                    iter > static_cast<int>(_views ? _views->size() : 0))) {
-            start_blob_seeding();
-        }
         if (exchanging) {
             record_exchange_births(growth.split_indices);
         }
@@ -1573,11 +1527,10 @@ namespace lfs::training {
                                       new_n >= static_cast<size_t>(_params->max_cap);
         const bool first_exchange_refine =
             exchange_ready && _exchange_windows == exchange_warmup_windows() + 1;
-        if (blob_seeds_appended || just_reached_cap || first_exchange_refine) {
-            // One-shot trims right after background blob-seed ingestion, when
-            // growth first hits max_cap, and on the first growth-exchange refine
-            // so transient startup/growth OS chunks do not stay pinned through
-            // steady state.
+        if (just_reached_cap || first_exchange_refine) {
+            // One-shot trims when growth first hits max_cap and on the first
+            // growth-exchange refine so transient startup/growth OS chunks do
+            // not stay pinned through steady state.
             lfs::core::Tensor::trim_memory_pool();
         } else if (!morton_next) {
             constexpr std::size_t REFINE_TRIM_UNUSED_THRESHOLD = 32ULL << 20;
@@ -2041,10 +1994,6 @@ namespace lfs::training {
         const size_t n = static_cast<size_t>(_splat_data->size());
         const size_t current_active = active_count();
         _densify_n_scratch.ensure_n(n, Device::CUDA);
-        if (PerfBenchCollector::enabled()) {
-            PerfBenchCollector::instance().set_densify_workspace_bytes(
-                _densify_n_scratch.resident_bytes());
-        }
         publish_vram_attribution();
 
         lfs::core::Tensor active_mask;
@@ -3312,88 +3261,6 @@ namespace lfs::training {
             ensure_ray_depth_rows(target_size);
     }
 
-    void MRNF::start_blob_seeding() {
-        std::promise<BlobSeeds> promise;
-        _blob_seeds = promise.get_future();
-        _blob_seed_worker = std::jthread(
-            [seeder = std::move(_blob_seeder), promise = std::move(promise)](const std::stop_token stop) mutable {
-                BlobSeeds seeds;
-                cudaStream_t stream = nullptr;
-                try {
-                    LFS_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-                    const lfs::core::CUDAStreamGuard guard(stream);
-                    seeds = seeder->triangulate(stop);
-                    seeder.reset();
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Blob seeding failed: {}", e.what());
-                    seeds = {};
-                }
-                if (stream) {
-                    LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(stream), stream, "blob seeding: synchronize worker stream");
-                    lfs::core::CudaMemoryPool::instance().release_stream(stream);
-                    LFS_CUDA_LOG_STREAM_DESTROY(stream, "blob seeding: destroy worker stream");
-                }
-                promise.set_value(std::move(seeds));
-            });
-    }
-
-    void MRNF::cancel_blob_seeding() {
-        _blob_seeder.reset();
-        _blob_seed_worker = {};
-        _blob_seeds = {};
-    }
-
-    void MRNF::append_blob_seeds(BlobSeeds seeds) {
-        using namespace lfs::core;
-        LOG_TIMER("MRNF::append_blob_seeds");
-        const size_t budget = _params->max_cap > 0
-                                  ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
-                                             static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
-                                  : seeds.size();
-        const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get());
-        if (count == 0) {
-            return;
-        }
-
-        std::vector<float> means(seeds.means.begin(), seeds.means.begin() + static_cast<std::ptrdiff_t>(count * 3));
-        std::vector<float> sh0(count * 3);
-        std::vector<float> scales(count * 3);
-        std::vector<float> rotations(count * 4, 0.0f);
-        for (size_t i = 0; i < count; ++i) {
-            for (int c = 0; c < 3; ++c) {
-                sh0[i * 3 + c] = (seeds.colors[i * 3 + c] - 0.5f) / MRNF_SH_C0;
-                scales[i * 3 + c] = seeds.log_scales[i];
-            }
-            rotations[i * 4] = 1.0f;
-        }
-        auto pos = Tensor::from_vector(means, TensorShape({count, 3}), Device::CUDA);
-        auto rot = Tensor::from_vector(rotations, TensorShape({count, 4}), Device::CUDA);
-        auto scl = Tensor::from_vector(scales, TensorShape({count, 3}), Device::CUDA);
-        auto sh0_t = Tensor::from_vector(sh0, TensorShape({count, 1, 3}), Device::CUDA);
-        auto opa = Tensor::full({count}, logit_clamped(kBlobSeedOpacity), Device::CUDA);
-        Tensor shN;
-        if (const size_t sh_rest = _splat_data->max_sh_coeffs_rest(); sh_rest > 0) {
-            shN = Tensor::zeros({count, sh_rest, 3}, Device::CUDA);
-        }
-
-        lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
-        Tensor seed_sb;
-        const lfs::core::Tensor* seed_sb_ptr = nullptr;
-        if (_splat_data->has_spherical_beta()) {
-            seed_sb = SplatData::make_spherical_beta_rows(
-                count, _splat_data->get_sb_lobes(),
-                static_cast<uint32_t>(_splat_data->size()), _params->sb_min_beta);
-            seed_sb_ptr = &seed_sb;
-        }
-        auto [filled, remaining_after_fill] = fill_free_slots_with_data(
-            pos, rot, scl, sh0_t, shN, opa, static_cast<int64_t>(count), &shn_batch, seed_sb_ptr);
-        const size_t append_start = count - static_cast<size_t>(remaining_after_fill);
-        append_child_rows(pos, rot, scl, sh0_t, shN, opa, append_start, count, &shn_batch, seed_sb_ptr);
-        shn_batch.flush();
-        LOG_INFO("MRNF: added {} blob seeds", count);
-        LFS_COUNTER_ADD("strategy.mrnf.blob_seed", count);
-    }
-
     void MRNF::compute_bounds() {
         const size_t current_size = static_cast<size_t>(_splat_data->size());
         lfs::core::Tensor active_indices;
@@ -3958,7 +3825,6 @@ namespace lfs::training {
     }
 
     void MRNF::deserialize(std::istream& is) {
-        cancel_blob_seeding();
         _ray_depth_state = lfs::core::Tensor();
         _blend_peak = lfs::core::Tensor();
         _step_blend_peak = lfs::core::Tensor();
@@ -4100,7 +3966,6 @@ namespace lfs::training {
 
     void MRNF::adopt_checkpoint_state(IStrategy& loaded) noexcept {
         auto& source = checked_checkpoint_source<MRNF>(loaded);
-        cancel_blob_seeding();
         if (_optimizer)
             _optimizer->adopt_checkpoint_state(*source._optimizer);
         if (_scheduler)
@@ -4165,7 +4030,7 @@ namespace lfs::training {
         const bool support_changed = !_params || _params->opacity_decay_rendered_only != params.opacity_decay_rendered_only;
         auto resolved_params = params;
         resolved_params.resolve_mrnf_capacity_defaults();
-        _params = std::make_unique<const lfs::core::param::OptimizationParameters>(with_noise_outside_cap(resolved_params, _splat_data));
+        _params = std::make_unique<const lfs::core::param::OptimizationParameters>(resolved_params);
         if (renderer_changed) {
             reset_exchange_state();
             _blend_peak = {};

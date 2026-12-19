@@ -742,7 +742,6 @@ namespace lfs::app {
             .load_depths = (opt.use_depth_loss && opt.depth_loss_weight > 0.0f),
             .load_normals = ((opt.use_normal_loss && opt.normal_loss_weight > 0.0f) || opt.enable_eval),
             .depth_auto_generate = opt.depth_auto_generate,
-            .normal_auto_generate = opt.normal_auto_generate,
             .holds_out_eval_images = opt.holds_out_eval_images(),
             .enable_eval = opt.enable_eval,
             .eval_all = opt.eval_all,
@@ -773,7 +772,6 @@ namespace lfs::app {
                fp.load_depths != load_depths ||
                fp.load_normals != load_normals ||
                fp.depth_auto_generate != opt.depth_auto_generate ||
-               fp.normal_auto_generate != opt.normal_auto_generate ||
                fp.holds_out_eval_images != opt.holds_out_eval_images() ||
                fp.enable_eval != opt.enable_eval ||
                fp.eval_all != opt.eval_all;
@@ -1338,9 +1336,6 @@ namespace lfs::app {
             params_,
             trainer_->getBilateralGrid(),
             trainer_->getPPISP(),
-            trainer_->getPPISPControllerPool(),
-            nullptr,
-            nullptr,
             trainer_->getCalibrationCorrection(),
             trainer_->getSkybox(),
             trainer_->getCameraLightGrid(),

@@ -8,7 +8,7 @@
 #include "core/cuda_error.hpp"
 #include "istrategy.hpp"
 #include "lfs/training/sh_value_storage.hpp"
-#include "strategy_factory.hpp"
+#include "mrnf.hpp"
 #include "strategy_utils.hpp"
 
 #include <algorithm>
@@ -89,17 +89,7 @@ namespace lfs::training {
             staged_model.set_frozen_ranges(model.frozen_ranges());
             remap_frozen_ranges_after_compaction(staged_model, keep_indices, old_size);
 
-            auto staged_result = StrategyFactory::instance().create(strategy.strategy_type(), staged_model);
-            if (!staged_result) {
-                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
-                    .code = lfs::ErrorCode::FailedPrecondition,
-                    .domain = lfs::ErrorDomain::Training,
-                    .user_message = "Cannot create the strategy for POPSpa compaction.",
-                    .detail = staged_result.error(),
-                    .detection = LFS_SOURCE_SITE_CURRENT(),
-                }));
-            }
-            auto staged_strategy = std::move(*staged_result);
+            auto staged_strategy = std::make_unique<MRNF>(staged_model);
             auto compact_params = params;
             compact_params.max_cap = static_cast<int>(count);
             staged_strategy->initialize(compact_params);

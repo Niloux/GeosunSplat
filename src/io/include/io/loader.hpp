@@ -76,11 +76,8 @@ namespace lfs::io {
         // Export needs every splat, including the leaves of a streamed RAD.
         // Other formats already load their complete payload.
         bool full_detail = false;
-        // When true, a normal map that fails the size contract is ignored (one
-        // warning naming the file) so auto-generate can overwrite it. When false,
-        // the load fails with NORMAL_SIZE_MISMATCH as before.
-        bool normal_auto_generate = false;
-        // Same contract for depth maps when depth auto-generate is on.
+        // When true, a depth map that fails the size contract is ignored (one
+        // warning naming the file) so auto-generate can overwrite it.
         bool depth_auto_generate = false;
         CentralizeDataset centralize = CentralizeDataset::Off;
         ProgressCallback progress = nullptr;

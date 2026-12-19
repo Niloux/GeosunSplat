@@ -5,6 +5,7 @@
 #define GLM_ENABLE_EXPERIMENTAL
 
 #include "training_setup.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/error.hpp"
 #include "core/logger.hpp"
@@ -25,14 +26,14 @@
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 #include "lfs/training/sh_value_storage.hpp"
-#include "noise_infill.hpp"
-#include "normal_auto_generate.hpp"
 #include "strategies/strategy_utils.hpp"
 #include "trainer.hpp"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <unordered_set>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -561,37 +562,6 @@ namespace lfs::training {
             return true;
         }
 
-        // Noise guided splatting: the noise infill of the mesh's interior leads the model, frozen. Frozen rows are never
-        // removed and compaction keeps the order, so the noise stays rows [0, count).
-        lfs::Result<void> prependNoiseInfill(
-            const lfs::core::param::TrainingParameters& params,
-            lfs::core::SplatData& model,
-            const glm::vec3& dataset_origin) {
-            const auto& opt = params.optimization;
-            // A scored model needs no noise of its own: with --eval-green-infill the evaluator builds its own.
-            if (opt.noise_infill_mesh.empty() || noise_infill_rows(model) > 0) {
-                return {};
-            }
-            auto noise = load_noise_infill(lfs::core::utf8_to_path(opt.noise_infill_mesh),
-                                           {dataset_origin.x, dataset_origin.y, dataset_origin.z});
-            if (!noise) {
-                return lfs::Result<void>::failure(std::move(noise.error()));
-            }
-            if (noise_infill_start_iteration(opt) > 0) {
-                noise->opacity_raw().fill_(kHiddenOpacity);
-            }
-            const size_t count = static_cast<size_t>(noise->size());
-            std::vector<lfs::core::SplatData::FrozenRange> frozen_ranges{{0, count}};
-            for (const auto& range : model.frozen_ranges()) {
-                frozen_ranges.push_back({range.start + count, range.count});
-            }
-            if (!replaceWithMerged(model, {{&*noise, glm::mat4{1.0f}}, {&model, glm::mat4{1.0f}}},
-                                   std::move(frozen_ranges), opt.sh_degree)) {
-                return lfs::Result<void>::failure(initFileError("Failed to merge the noise infill into the training model"));
-            }
-            return {};
-        }
-
         lfs::Result<std::vector<std::unique_ptr<lfs::core::SplatData>>> loadAddedSplats(
             const lfs::core::param::TrainingParameters& params) {
             std::vector<std::unique_ptr<lfs::core::SplatData>> added;
@@ -985,7 +955,6 @@ namespace lfs::training {
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization) ||
                             params.optimization.enable_eval,
-            .normal_auto_generate = params.optimization.normal_auto_generate,
             .depth_auto_generate = params.optimization.depth_auto_generate,
             .centralize = parse_centralize(params.dataset.centralize_dataset),
             .progress = [](float percentage, const std::string& message) {
@@ -1180,9 +1149,6 @@ namespace lfs::training {
             if (auto result = appendAddedSplats(params, model, dataset_origin); !result) {
                 return result;
             }
-            if (auto result = prependNoiseInfill(params, model, dataset_origin); !result) {
-                return std::unexpected(std::string(result.error().user_message()));
-            }
             if (auto result = migrateTrainingModelToAllocator(params, model, tensor_allocator); !result) {
                 return result;
             }
@@ -1213,9 +1179,6 @@ namespace lfs::training {
                              max_cap, loaded->model->size(), max_cap);
                     lfs::core::random_choose(*loaded->model, max_cap);
                 }
-                if (auto result = prependNoiseInfill(params, *loaded->model, dataset_origin); !result) {
-                    return std::unexpected(std::string(result.error().user_message()));
-                }
                 if (auto result = migrateTrainingModelToAllocator(
                         params, *loaded->model, tensor_allocator);
                     !result) {
@@ -1232,14 +1195,11 @@ namespace lfs::training {
                 return std::unexpected(std::move(result.error()));
             }
 
-            const int max_cap = with_noise_outside_cap(params.optimization, model).max_cap;
+            const int max_cap = params.optimization.max_cap;
             if (max_cap > 0 && model->size() > max_cap) {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
                          max_cap, model->size(), max_cap);
                 lfs::core::random_choose(*model, max_cap);
-            }
-            if (auto result = prependNoiseInfill(params, *model, dataset_origin); !result) {
-                return std::unexpected(std::string(result.error().user_message()));
             }
 
             if (auto result = migrateTrainingModelToAllocator(params, *model, tensor_allocator); !result) {
@@ -1455,7 +1415,6 @@ namespace lfs::training {
             .load_depths = params.optimization.use_depth_loss &&
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization),
-            .normal_auto_generate = params.optimization.normal_auto_generate,
             .depth_auto_generate = params.optimization.depth_auto_generate};
 
         auto result = data_loader->load(params.dataset.data_path, load_options);
@@ -1657,8 +1616,6 @@ namespace lfs::training {
             if (!kept)
                 return lfs::Status::failure(std::move(kept).error());
             without_frozen = std::move(*kept);
-        } else {
-            without_frozen = without_noise_infill(trained);
         }
         const auto& unfrozen = without_frozen ? *without_frozen : trained;
         // A stopped run keeps every splat so it can resume; its exports still hold only the crop box.
@@ -1912,6 +1869,47 @@ namespace lfs::training {
             }
         }
         return counts;
+    }
+
+    bool training_depth_priors_enabled(const lfs::core::param::OptimizationParameters& opt) {
+        return opt.use_depth_loss && opt.depth_loss_weight > 0.0f;
+    }
+
+    bool training_normal_priors_enabled(const lfs::core::param::OptimizationParameters& opt) {
+        return opt.use_normal_loss && opt.normal_loss_weight > 0.0f;
+    }
+
+    lfs::Result<std::vector<std::shared_ptr<lfs::core::Camera>>> prepare_training_prior_maps(
+        const lfs::core::param::TrainingParameters& /*params*/,
+        const std::span<const std::shared_ptr<lfs::core::Camera>> train,
+        const std::span<const std::shared_ptr<lfs::core::Camera>> val,
+        const std::span<const std::shared_ptr<lfs::core::Camera>> scene) {
+        using Camera = lfs::core::Camera;
+        std::vector<std::shared_ptr<Camera>> photographs;
+        std::unordered_set<const Camera*> included;
+        std::vector<std::pair<Camera*, Camera*>> views;
+        size_t training_count = 0;
+        const std::array splits{train, val};
+        for (size_t i = 0; i < splits.size(); ++i) {
+            auto groups = lfs::core::group_camera_views(splits[i], scene);
+            if (!groups)
+                return std::move(groups).error();
+            for (const auto& [photo, drawn] : *groups) {
+                if (included.insert(photo.get()).second)
+                    photographs.push_back(photo);
+                for (const auto& camera : drawn)
+                    if (camera != photo)
+                        views.emplace_back(camera.get(), photo.get());
+            }
+            if (i == 0)
+                training_count = photographs.size();
+        }
+        for (const auto& [view, source] : views) {
+            view->set_depth_path(source->depth_path());
+            view->set_normal_path(source->normal_path());
+        }
+        photographs.resize(training_count);
+        return photographs;
     }
 
 } // namespace lfs::training

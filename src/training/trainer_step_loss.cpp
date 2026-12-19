@@ -75,10 +75,9 @@ namespace lfs::training {
     }
 
     void Trainer::select_blur_tolerant_ssim(const core::param::OptimizationParameters& params,
-                                            const core::Tensor& gt_image, const bool in_popspa) {
+                                            const core::Tensor& gt_image) {
         blur_sigma_ = 0.0f;
-        if (in_popspa || !core::param::is_mrnf_strategy(params.strategy) || !(params.lambda_dssim > 0.0f) ||
-            gt_image.ndim() < 2)
+        if (!(params.lambda_dssim > 0.0f) || gt_image.ndim() < 2)
             return;
         const int height = static_cast<int>(gt_image.shape()[gt_image.ndim() - 2]);
         const int width = static_cast<int>(gt_image.shape()[gt_image.ndim() - 1]);
@@ -654,7 +653,7 @@ namespace lfs::training {
         }
     }
 
-    void Trainer::flushLossDiagWindow(const int iter, const bool force, const bool in_controller_phase) {
+    void Trainer::flushLossDiagWindow(const int iter, const bool force) {
         if (loss_diag_window_.count == 0 && (!force || loss_diag_window_.missed_cropbox == 0))
             return;
         const auto now = std::chrono::steady_clock::now();
@@ -740,7 +739,6 @@ namespace lfs::training {
                     {"means_lr", means_lr},
                     {"iter_per_sec", it_per_sec},
                     {"elapsed_s", elapsed_s},
-                    {"in_controller_phase", in_controller_phase},
                 };
                 out << row.dump() << '\n';
             }
@@ -754,7 +752,6 @@ namespace lfs::training {
         (void)means_lr;
         (void)it_per_sec;
         (void)elapsed_s;
-        (void)in_controller_phase;
 #endif
 
         loss_diag_window_.count = 0;
@@ -765,7 +762,7 @@ namespace lfs::training {
         loss_diag_window_.window_start = now;
     }
 
-    std::expected<void, std::string> Trainer::harvestLossReadbacks(bool drain, bool in_controller_phase) {
+    std::expected<void, std::string> Trainer::harvestLossReadbacks(bool drain) {
         for (size_t i = 0; i < LOSS_RING; ++i) {
             LossReadbackSlot& slot = loss_slots_[(loss_slot_head_ + i) % LOSS_RING];
             if (!slot.in_flight) {
@@ -814,15 +811,15 @@ namespace lfs::training {
                     slot.iter,
                     loss_value,
                     static_cast<int>(reported_gaussian_count(strategy_->get_model())),
-                    get_progress_phase(slot.iter, in_controller_phase));
+                    get_progress_phase(slot.iter));
             }
 
             if (slot.iter == 1 || (slot.iter - loss_diag_window_.last_logged_iter) >= 500) {
-                flushLossDiagWindow(slot.iter, false, in_controller_phase);
+                flushLossDiagWindow(slot.iter, false);
             }
         }
         if (drain) {
-            flushLossDiagWindow(current_iteration_.load(), true, in_controller_phase);
+            flushLossDiagWindow(current_iteration_.load(), true);
         }
         return {};
     }
@@ -835,7 +832,6 @@ namespace lfs::training {
         const auto& gt_image = ctx.gt_image;
         const auto& source_gt = ctx.source_gt;
         const auto& stable_gt = ctx.stable_gt;
-        const bool in_popspa = ctx.in_popspa;
         const bool closed_black_skybox = ctx.closed_black_skybox;
 
                 if (!loss_accumulator_.is_valid()) {
@@ -874,45 +870,24 @@ namespace lfs::training {
                                 ? calibration_correction_.get()
                                 : nullptr;
                 int tiles_processed = 0;
-                bool normal_grid_step_pending = false;
-                cudaStream_t normal_grid_stream = nullptr;
-                const bool in_sparsification = get_active_sparsify_steps() > 0 &&
-                                               iter > get_sparsity_boundary_iteration();
 
-                // Determine controller phase before render (does not depend on render results)
                 const bool known_ppisp_camera = ppisp_ && ppisp_->is_known_camera(cam->camera_id());
                 const int ppisp_cam_idx = known_ppisp_camera ? ppisp_->camera_index(cam->camera_id()) : -1;
-                const int ppisp_activation_step = step_params.resolved_ppisp_controller_activation_step(get_total_iterations());
-                const bool ppisp_frozen = in_popspa || is_ppisp_frozen();
-                const bool in_controller_phase = ppisp_controller_pool_ && known_ppisp_camera &&
-                                                 step_params.ppisp_use_controller &&
-                                                 !ppisp_frozen &&
-                                                 step_params.ppisp_freeze_gaussians_on_distill &&
-                                                 iter >= ppisp_activation_step &&
-                                                 ppisp_cam_idx >= 0 &&
-                                                 ppisp_cam_idx < ppisp_controller_pool_->num_cameras();
-                const bool freeze_gaussians_this_iter = ppisp_controller_pool_ &&
-                                                        step_params.ppisp_use_controller &&
-                                                        step_params.ppisp_freeze_gaussians_on_distill &&
-                                                        iter >= ppisp_activation_step;
-                const bool use_pixel_error_densification = !in_popspa && ((step_params.strategy == "mcmc") ||
-                                                                          (core::param::is_mrnf_strategy(step_params.strategy) &&
-                                                                           step_params.use_error_map));
+                const bool ppisp_frozen = false;
+                const bool use_pixel_error_densification = step_params.use_error_map;
                 const bool use_ssim_error = use_pixel_error_densification;
-                select_blur_tolerant_ssim(step_params, gt_image, in_popspa);
-                const bool update_gaussians_this_iter = !freeze_gaussians_this_iter;
-                // The field is applied whenever it is active, but follows the photos only while the splats do: while
-                // they are frozen for the controller distillation or sparsified, it would absorb their error instead.
-                auto* const learning_fit = update_gaussians_this_iter && !in_sparsification ? fit : nullptr;
+                select_blur_tolerant_ssim(step_params, gt_image);
+                const bool update_gaussians_this_iter = true;
+                auto* const learning_fit = fit;
                 // The sky follows the photos under the same rule (closed-black locks are invariant).
-                const bool skybox_learns = update_gaussians_this_iter && !in_sparsification && !in_popspa &&
+                const bool skybox_learns = update_gaussians_this_iter &&
                                            step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
                                            !closed_black_skybox;
                 const bool refining_this_step =
                     update_gaussians_this_iter && strategy_ && strategy_->is_refining(iter);
                 const bool morton_due = update_gaussians_this_iter && morton_reorder_due(iter);
 
-                const bool normal_supervision_started = !in_popspa && normal_supervision_active(iter);
+                const bool normal_supervision_started = normal_supervision_active(iter);
                 const float normal_loss_weight_now =
                     (normal_supervision_started && normal_prior_usable_) ? step_params.normal_loss_weight : 0.0f;
                 bool skybox_grad_accumulated = false;
@@ -930,9 +905,8 @@ namespace lfs::training {
                 const float vis_ramp = std::clamp(
                     static_cast<float>(iter - kVisRegStartIter) / (kVisRegEndIter - kVisRegStartIter), 0.0f, 1.0f);
                 const float gut_visible_opacity_weight =
-                    run_gut_gaussian_backward && !in_popspa &&
-                            core::param::is_mrnf_strategy(step_params.strategy) &&
-                            use_pixel_error_densification && !in_sparsification && !step_params.colors_only &&
+                    run_gut_gaussian_backward &&
+                            use_pixel_error_densification && !step_params.colors_only &&
                             iter < static_cast<int>(step_params.stop_refine)
                         ? step_params.gut_vis_opacity_entropy_reg * vis_ramp
                         : 0.0f;
@@ -950,8 +924,7 @@ namespace lfs::training {
                                                       0.0f, 1.0f)
                                                 : vis_ramp;
                 const float gut_sky_nullspace_weight =
-                    run_gut_gaussian_backward && !in_popspa && !in_sparsification &&
-                            core::param::is_mrnf_strategy(step_params.strategy) &&
+                    run_gut_gaussian_backward &&
                             !step_params.colors_only &&
                             iter < static_cast<int>(step_params.stop_refine) &&
                             skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
@@ -991,14 +964,14 @@ namespace lfs::training {
                     color_variance_loss_.zero_();
                     color_variance = {color_variance_loss_, step_params.color_variance_weight_at(iter)};
                 }
-                const bool regularize_rendered_only = !in_popspa && strategy_->regularize_rendered_only();
+                const bool regularize_rendered_only = strategy_->regularize_rendered_only();
                 const bool gut_rendered_only = run_gut_gaussian_backward && regularize_rendered_only;
                 lfs::core::Tensor blend_peak_rows;
                 lfs::core::Tensor behind_distrust_rows;
                 lfs::core::Tensor behind_step_front_rows;
                 lfs::core::Tensor behind_step_back_rows;
                 lfs::core::Tensor behind_step_confirm_rows;
-                if (!in_popspa && run_gut_gaussian_backward) {
+                if (run_gut_gaussian_backward) {
                     blend_peak_rows = strategy_->blend_peak_scratch(iter);
                     if (blend_peak_rows.is_valid()) {
                         // One peak across all tiles; also clear any partial view left by a retry.
@@ -1051,7 +1024,7 @@ namespace lfs::training {
                 lfs::core::Tensor sparsity_loss_gpu;
                 if (run_gut_gaussian_backward) {
                     auto& model = strategy_->get_model();
-                    edge_score_scratch = in_popspa ? lfs::core::Tensor{} : strategy_->edge_score_scratch(iter);
+                    edge_score_scratch = strategy_->edge_score_scratch(iter);
                     if (edge_score_scratch.is_valid() &&
                         edge_score_scratch.dtype() == lfs::core::DataType::Float32 &&
                         edge_score_scratch.numel() == static_cast<size_t>(model.size())) {
@@ -1090,15 +1063,9 @@ namespace lfs::training {
         ctx.fit = fit;
         ctx.learning_fit = learning_fit;
         ctx.tiles_processed = tiles_processed;
-        ctx.normal_grid_step_pending = normal_grid_step_pending;
-        ctx.normal_grid_stream = normal_grid_stream;
-        ctx.in_sparsification = in_sparsification;
         ctx.known_ppisp_camera = known_ppisp_camera;
         ctx.ppisp_cam_idx = ppisp_cam_idx;
-        ctx.ppisp_activation_step = ppisp_activation_step;
         ctx.ppisp_frozen = ppisp_frozen;
-        ctx.in_controller_phase = in_controller_phase;
-        ctx.freeze_gaussians_this_iter = freeze_gaussians_this_iter;
         ctx.use_pixel_error_densification = use_pixel_error_densification;
         ctx.use_ssim_error = use_ssim_error;
         ctx.update_gaussians_this_iter = update_gaussians_this_iter;
@@ -1207,9 +1174,7 @@ namespace lfs::training {
         const auto& roi_weight = ctx.roi_weight;
         const auto& opacity_roi_weight = ctx.opacity_roi_weight;
         const auto& roi_report_weight = ctx.roi_report_weight;
-        const bool in_popspa = ctx.in_popspa;
         const bool ppisp_frozen = ctx.ppisp_frozen;
-        const bool in_sparsification = ctx.in_sparsification;
         const bool update_gaussians_this_iter = ctx.update_gaussians_this_iter;
         const bool run_gut_gaussian_backward = ctx.run_gut_gaussian_backward;
         const bool normal_supervision_started = ctx.normal_supervision_started;
@@ -1234,8 +1199,6 @@ namespace lfs::training {
         auto& loss_tensor_gpu = loss_accumulator_;
         auto& loss_breakdown = ctx.loss_breakdown;
         auto& tiles_processed = ctx.tiles_processed;
-        auto& normal_grid_step_pending = ctx.normal_grid_step_pending;
-        auto& normal_grid_stream = ctx.normal_grid_stream;
         auto& skybox_grad_accumulated = ctx.skybox_grad_accumulated;
         auto& reported_image_loss = ctx.reported_image_loss;
         auto& region_image_loss = ctx.region_image_loss;
@@ -1590,7 +1553,6 @@ namespace lfs::training {
                         }
 
                         nvtxRangePush("compute_photometric_loss");
-                        PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::LossBegin, iter);
                         lfs::core::Tensor tile_loss;
                         lfs::core::Tensor tile_grad;
                         lfs::core::Tensor tile_mask_regularization_loss;
@@ -2117,24 +2079,6 @@ namespace lfs::training {
                                         }
                                         normal_loss_partials_.set_stream(normal_stream);
 
-                                        lfs::core::Tensor raw_normal_for_grid;
-                                        const bool use_normal_grid_step =
-                                            normal_bilateral_grid_ && step_params.use_normal_bilateral_grid &&
-                                            cam->uid() >= 0 && cam->uid() < normal_bilateral_grid_->num_views();
-                                        float* normal_target_grad_ptr = nullptr;
-                                        if (use_normal_grid_step) {
-                                            raw_normal_for_grid = target_normal;
-                                            target_normal = normal_bilateral_grid_->apply(
-                                                raw_normal_for_grid, cam->uid(), normal_stream);
-                                            if (!normal_target_grad_.is_valid() ||
-                                                normal_target_grad_.shape() != rendered_normal.shape()) {
-                                                normal_target_grad_ = lfs::core::Tensor::empty(
-                                                    rendered_normal.shape(), lfs::core::Device::CUDA);
-                                            }
-                                            normal_target_grad_.set_stream(normal_stream);
-                                            normal_target_grad_ptr = normal_target_grad_.ptr<float>();
-                                        }
-
                                         lfs::core::pin_operands({&rendered_normal, &rendered_alpha, &target_normal});
                                         lfs::training::kernels::launch_normal_loss(
                                             rendered_normal.ptr<float>(),
@@ -2148,14 +2092,7 @@ namespace lfs::training {
                                             normal_loss_weight_now,
                                             normal_stream,
                                             normal_pixel_weight,
-                                            normal_target_grad_ptr);
-                                        if (use_normal_grid_step) {
-                                            normal_bilateral_grid_->zero_grad(normal_stream);
-                                            normal_bilateral_grid_->backward(
-                                                raw_normal_for_grid, normal_target_grad_, cam->uid(), normal_stream);
-                                            normal_grid_step_pending = true;
-                                            normal_grid_stream = normal_stream;
-                                        }
+                                            nullptr);
                                         tile_grad_normal = normal_loss_grad_;
                                         tile_loss = tile_loss + normal_loss_scalar_;
                                         accum_term(loss_breakdown.normal, normal_loss_scalar_);
@@ -2818,8 +2755,7 @@ namespace lfs::training {
                                                                     params_.optimization.densify_structure_weight);
                         }
 
-                        if (tile_error_map.is_valid() && core::param::is_mrnf_strategy(step_params.strategy) &&
-                            !(blur_sigma_ > 0.0f)) {
+                        if (tile_error_map.is_valid() && !(blur_sigma_ > 0.0f)) {
                             LFS_VRAM_SCOPE("train.densification_error_map");
                             LOG_VRAM_DIFF("train.densification_error_map.normalize");
                             const auto map_mean = tile_error_map.mean();
@@ -2851,10 +2787,6 @@ namespace lfs::training {
                                                   static_cast<double>(loss_ws.required));
                                 profiler.setGauge("vram.audit.loss_workspace.allocated_bytes",
                                                   static_cast<double>(loss_ws.allocated));
-                                if (PerfBenchCollector::enabled()) {
-                                    PerfBenchCollector::instance().set_loss_workspace_bytes(
-                                        loss_ws.required, loss_ws.allocated);
-                                }
                             }
                             record_vram_current("train.losses", "densification_ssim.workspace",
                                                 ssim_map_workspace_bytes(densification_ssim_workspace_));
@@ -3072,7 +3004,6 @@ namespace lfs::training {
 
                         current_phase = StepPhase::Backward;
                         nvtxRangePush("rasterize_backward");
-                        PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::BwdBegin, iter);
                         {
                             LFS_VRAM_SCOPE("train.rasterize_backward");
                             LOG_VRAM_DIFF("train.rasterize_backward");

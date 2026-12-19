@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -61,8 +62,16 @@ namespace lfs::training {
     [[nodiscard]] lfs::Result<std::optional<lfs::core::SplatData>> exclude_frozen_rows(
         const lfs::core::SplatData& model);
 
-    /// Calls `use` with the rows the final export writes: the trained model without frozen --add-splat rows or
-    /// noise infill, inside the training crop box when --crop was given.
+    [[nodiscard]] bool training_depth_priors_enabled(const lfs::core::param::OptimizationParameters& opt);
+    [[nodiscard]] bool training_normal_priors_enabled(const lfs::core::param::OptimizationParameters& opt);
+    [[nodiscard]] lfs::Result<std::vector<std::shared_ptr<lfs::core::Camera>>> prepare_training_prior_maps(
+        const lfs::core::param::TrainingParameters& params,
+        std::span<const std::shared_ptr<lfs::core::Camera>> train,
+        std::span<const std::shared_ptr<lfs::core::Camera>> val,
+        std::span<const std::shared_ptr<lfs::core::Camera>> scene);
+
+    /// Calls `use` with the rows the final export writes: the trained model without frozen --add-splat rows,
+    /// inside the training crop box when --crop was given.
     [[nodiscard]] lfs::Status with_final_export_model(
         const Trainer& trainer,
         const lfs::core::param::TrainingParameters& params,

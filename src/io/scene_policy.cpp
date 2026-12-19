@@ -157,7 +157,6 @@ namespace lfs::io {
                 opt.use_normal_loss = false;
             }
             opt.depth_auto_generate = false;
-            opt.normal_auto_generate = false;
         }
         // Mask training needs mask files; the bundle states whether GeosunPre delivered them.
         if ((bundle.flags & SceneBundle::kFlagHasMasks) == 0) {

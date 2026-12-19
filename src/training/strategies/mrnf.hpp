@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include "blob_seeding.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "istrategy.hpp"
@@ -13,10 +12,8 @@
 #include "optimizer/scheduler.hpp"
 #include "strategy_utils.hpp"
 #include <cassert>
-#include <future>
 #include <limits>
 #include <memory>
-#include <thread>
 
 namespace lfs::training::sh_value {
     class ShNMutationBatch;
@@ -78,8 +75,6 @@ class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWide
 
 namespace lfs::training {
 
-    inline constexpr float kBlobSeedOpacity = 0.5f;
-    inline constexpr double kBlobSeedCapacityFraction = 0.01;
     inline constexpr float kFarMaskOrbits = 2.0f;
 
     // Child rows of one split chunk in parent order: the reused free slots, then the appended rows.
@@ -285,9 +280,6 @@ namespace lfs::training {
         void enforce_max_cap();
         void refresh_decay_schedule_from_current_state();
         void reset_edge_accumulator();
-        void start_blob_seeding();
-        void cancel_blob_seeding();
-        void append_blob_seeds(BlobSeeds seeds);
         [[nodiscard]] lfs::core::Tensor visibility_accumulator() const;
         void refresh_camera_hull();
         void build_camera_free_space_envelope();
@@ -354,10 +346,6 @@ namespace lfs::training {
         lfs::core::Tensor _edge_view_scores;
         int _edge_sample_count = 0;
         bool _edge_view_scores_clean = false;
-        std::unique_ptr<BlobSeeder> _blob_seeder;
-        // Triangulation runs off the training thread; its seeds join at the first refine after it finishes.
-        std::future<BlobSeeds> _blob_seeds;
-        std::jthread _blob_seed_worker;
         lfs::core::Tensor _far_field_mask;
         lfs::core::Tensor _camera_free_space_capsules; // [K, 8]: (ax, ay, az, r_sq, bx, by, bz, 0)
         // [N, ray_depth::kStateStride] ray-depth rows; transient (fresh after a resume).

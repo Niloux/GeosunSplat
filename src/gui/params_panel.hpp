@@ -16,7 +16,6 @@ namespace lfs::gui {
     struct ParamsPanelCallbacks {
         std::function<void()> on_save_json;
         std::function<std::filesystem::path()> on_pick_bg_image;
-        std::function<std::filesystem::path()> on_pick_ppisp_sidecar;
     };
 
     class ParamsPanel {
