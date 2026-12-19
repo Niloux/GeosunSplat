@@ -12,8 +12,15 @@
 #include <glm/glm.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <iostream>
+#include <limits>
 #include <optional>
+#include <random>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -822,4 +829,432 @@ TEST(GrazingSurfelPriorTest, FrontFacingSurfelAppliesOnlyThicknessAndSparesSmall
     for (int k = 0; k < 3; ++k) {
         EXPECT_FLOAT_EQ(sg_v[3 + k], 0.0f);
     }
+}
+
+namespace {
+
+    struct RefVoxelAccum {
+        double p0x = 0.0, p0y = 0.0, p0z = 0.0;
+        double sx = 0.0, sy = 0.0, sz = 0.0;
+        double sxx = 0.0, sxy = 0.0, sxz = 0.0;
+        double syy = 0.0, syz = 0.0, szz = 0.0;
+        int32_t count = 0;
+    };
+
+    struct RefSurfel {
+        uint64_t key = 0;
+        std::array<float, 3> centroid{};
+        std::array<float, 3> normal{};
+        int32_t count = 0;
+    };
+
+    void ref_jacobi_eigen_3x3(double A[3][3], std::array<double, 3>& evals, double V[3][3]) noexcept {
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                V[r][c] = (r == c) ? 1.0 : 0.0;
+            }
+        }
+        for (int iter = 0; iter < 48; ++iter) {
+            int p = 0, q = 1;
+            double max_off = std::abs(A[0][1]);
+            if (std::abs(A[0][2]) > max_off) {
+                max_off = std::abs(A[0][2]);
+                p = 0;
+                q = 2;
+            }
+            if (std::abs(A[1][2]) > max_off) {
+                max_off = std::abs(A[1][2]);
+                p = 1;
+                q = 2;
+            }
+            if (max_off < 1.0e-15) {
+                break;
+            }
+            const double app = A[p][p], aqq = A[q][q], apq = A[p][q];
+            const double tau = (aqq - app) / (2.0 * apq);
+            const double t = (tau >= 0.0)
+                                 ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                 : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+            const double c = 1.0 / std::sqrt(1.0 + t * t);
+            const double s = t * c;
+            A[p][p] = app - t * apq;
+            A[q][q] = aqq + t * apq;
+            A[p][q] = 0.0;
+            A[q][p] = 0.0;
+            const int r = 3 - p - q;
+            const double arp = A[r][p], arq = A[r][q];
+            A[r][p] = c * arp - s * arq;
+            A[p][r] = A[r][p];
+            A[r][q] = s * arp + c * arq;
+            A[q][r] = A[r][q];
+            for (int i = 0; i < 3; ++i) {
+                const double vip = V[i][p], viq = V[i][q];
+                V[i][p] = c * vip - s * viq;
+                V[i][q] = s * vip + c * viq;
+            }
+        }
+        std::array<int, 3> order = {0, 1, 2};
+        std::array<double, 3> raw_evals = {
+            std::max(0.0, A[0][0]),
+            std::max(0.0, A[1][1]),
+            std::max(0.0, A[2][2]),
+        };
+        std::ranges::sort(order, [&](const int a, const int b) {
+            return raw_evals[a] < raw_evals[b];
+        });
+        double V_sorted[3][3]{};
+        for (int col = 0; col < 3; ++col) {
+            const int src = order[col];
+            evals[col] = raw_evals[src];
+            for (int row = 0; row < 3; ++row) {
+                V_sorted[row][col] = V[row][src];
+            }
+        }
+        for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                V[row][col] = V_sorted[row][col];
+            }
+        }
+    }
+
+    [[nodiscard]] bool ref_inside_any_capsule(
+        const double px,
+        const double py,
+        const double pz,
+        const std::vector<float>& caps,
+        const size_t num_caps) noexcept {
+        for (size_t k = 0; k < num_caps; ++k) {
+            const float* const c = caps.data() + k * 8;
+            const double ax = c[0], ay = c[1], az = c[2], r_sq = c[3];
+            const double bx = c[4], by = c[5], bz = c[6];
+            const double abx = bx - ax, aby = by - ay, abz = bz - az;
+            const double apx = px - ax, apy = py - ay, apz = pz - az;
+            const double ab_len_sq = abx * abx + aby * aby + abz * abz;
+            double t = 0.0;
+            if (ab_len_sq > 1.0e-12) {
+                t = std::clamp((apx * abx + apy * aby + apz * abz) / ab_len_sq, 0.0, 1.0);
+            }
+            const double dx = apx - t * abx;
+            const double dy = apy - t * aby;
+            const double dz = apz - t * abz;
+            if (dx * dx + dy * dy + dz * dz <= r_sq) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::vector<RefSurfel> build_reference_surfels(
+        const std::vector<float>& pts,
+        const size_t num_pts,
+        const TrainingCropBoxGeometry& cropbox,
+        const std::vector<float>& caps,
+        const size_t num_caps,
+        const float voxel_size) {
+        const double inv_v = 1.0 / static_cast<double>(voxel_size);
+        std::unordered_map<uint64_t, RefVoxelAccum> voxels;
+        for (size_t i = 0; i < num_pts; ++i) {
+            const float fx = pts[i * 3 + 0];
+            const float fy = pts[i * 3 + 1];
+            const float fz = pts[i * 3 + 2];
+            if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
+                continue;
+            }
+            const glm::vec3 local_pt =
+                glm::vec3(cropbox.model_to_cropbox * glm::vec4(fx, fy, fz, 1.0f));
+            bool inside = geosun::splat::training::training_crop_region_contains(cropbox, local_pt);
+            if (cropbox.inverse) {
+                inside = !inside;
+            }
+            if (!inside) {
+                continue;
+            }
+            const double px = static_cast<double>(fx);
+            const double py = static_cast<double>(fy);
+            const double pz = static_cast<double>(fz);
+            if (ref_inside_any_capsule(px, py, pz, caps, num_caps)) {
+                continue;
+            }
+            const int64_t ix = static_cast<int64_t>(std::floor(px * inv_v));
+            const int64_t iy = static_cast<int64_t>(std::floor(py * inv_v));
+            const int64_t iz = static_cast<int64_t>(std::floor(pz * inv_v));
+            const uint64_t key = kernels::pack_surfel_voxel_key(ix, iy, iz);
+            if (key == kernels::kEmptySurfelKey) {
+                continue;
+            }
+            auto [it, inserted] = voxels.try_emplace(key);
+            RefVoxelAccum& acc = it->second;
+            if (inserted) {
+                acc.p0x = px;
+                acc.p0y = py;
+                acc.p0z = pz;
+            }
+            const double dx = px - acc.p0x;
+            const double dy = py - acc.p0y;
+            const double dz = pz - acc.p0z;
+            acc.sx += dx;
+            acc.sy += dy;
+            acc.sz += dz;
+            acc.sxx += dx * dx;
+            acc.sxy += dx * dy;
+            acc.sxz += dx * dz;
+            acc.syy += dy * dy;
+            acc.syz += dy * dz;
+            acc.szz += dz * dz;
+            ++acc.count;
+        }
+
+        std::vector<std::pair<uint64_t, RefVoxelAccum>> sorted_voxels;
+        sorted_voxels.reserve(voxels.size());
+        for (const auto& [key, acc] : voxels) {
+            if (acc.count >= 5) {
+                sorted_voxels.emplace_back(key, acc);
+            }
+        }
+        std::sort(sorted_voxels.begin(), sorted_voxels.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        std::vector<RefSurfel> out;
+        for (const auto& [key, acc] : sorted_voxels) {
+            const double inv_n = 1.0 / static_cast<double>(acc.count);
+            const double mx = acc.sx * inv_n;
+            const double my = acc.sy * inv_n;
+            const double mz = acc.sz * inv_n;
+            double cov[3][3] = {
+                {acc.sxx * inv_n - mx * mx, acc.sxy * inv_n - mx * my, acc.sxz * inv_n - mx * mz},
+                {acc.sxy * inv_n - mx * my, acc.syy * inv_n - my * my, acc.syz * inv_n - my * mz},
+                {acc.sxz * inv_n - mx * mz, acc.syz * inv_n - my * mz, acc.szz * inv_n - mz * mz},
+            };
+            std::array<double, 3> evals{};
+            double V[3][3]{};
+            ref_jacobi_eigen_3x3(cov, evals, V);
+            const double l0 = evals[0], l1 = evals[1], l2 = evals[2];
+            if (!(l1 > 1.0e-8) || !(l2 > 1.0e-8)) {
+                continue;
+            }
+            if ((l0 / l1) >= 0.04 || (l1 / l2) <= 0.25 || std::sqrt(l1) < 0.015) {
+                continue;
+            }
+            double nx = V[0][0], ny = V[1][0], nz = V[2][0];
+            const double n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (!(n_len > 1.0e-12) || !std::isfinite(n_len)) {
+                continue;
+            }
+            nx /= n_len;
+            ny /= n_len;
+            nz /= n_len;
+            double dom = nx;
+            if (std::abs(ny) > std::abs(dom)) {
+                dom = ny;
+            }
+            if (std::abs(nz) > std::abs(dom)) {
+                dom = nz;
+            }
+            if (dom < 0.0) {
+                nx = -nx;
+                ny = -ny;
+                nz = -nz;
+            }
+            RefSurfel s{};
+            s.key = key;
+            s.centroid = {static_cast<float>(acc.p0x + mx),
+                          static_cast<float>(acc.p0y + my),
+                          static_cast<float>(acc.p0z + mz)};
+            s.normal = {static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz)};
+            s.count = acc.count;
+            out.push_back(s);
+        }
+        return out;
+    }
+
+} // namespace
+
+TEST(GrazingSurfelPriorTest, ParallelBuildDeterministicAndMatchesExactCapsuleFiltering) {
+    constexpr float kVoxelSize = 0.25f;
+    constexpr size_t kNumPoints = 100000;
+    constexpr size_t kNumCapsules = 256;
+
+    std::mt19937 rng(20261219u);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    std::uniform_real_distribution<float> jitter(-0.002f, 0.002f);
+
+    std::vector<float> pts;
+    pts.reserve(kNumPoints * 3);
+    auto push_pt = [&](const float x, const float y, const float z) {
+        if (pts.size() < kNumPoints * 3) {
+            pts.push_back(x);
+            pts.push_back(y);
+            pts.push_back(z);
+        }
+    };
+
+    // 1) Multi-plane dense patches (floor z=0, wall x=0.12, wall y=0.12, tilted plane z=0.4x+0.2y+1.0).
+    // Include patches both inside and outside the global capsule AABB [0.2..9.5].
+    for (int vx = 0; vx < 64 && pts.size() < 35000 * 3; ++vx) {
+        for (int vy = 0; vy < 40 && pts.size() < 35000 * 3; ++vy) {
+            const float bx = 0.02f + 0.25f * static_cast<float>(vx);
+            const float by = 0.02f + 0.25f * static_cast<float>(vy);
+            for (int sy = 0; sy < 3; ++sy) {
+                for (int sx = 0; sx < 3; ++sx) {
+                    push_pt(bx + 0.06f * sx + jitter(rng), by + 0.06f * sy + jitter(rng), 0.0f);
+                }
+            }
+        }
+    }
+    for (int vy = 0; vy < 40 && pts.size() < 55000 * 3; ++vy) {
+        for (int vz = 1; vz < 24 && pts.size() < 55000 * 3; ++vz) {
+            const float by = 0.02f + 0.25f * static_cast<float>(vy);
+            const float bz = 0.02f + 0.25f * static_cast<float>(vz);
+            for (int sz = 0; sz < 3; ++sz) {
+                for (int sy = 0; sy < 3; ++sy) {
+                    push_pt(0.12f, by + 0.06f * sy + jitter(rng), bz + 0.06f * sz + jitter(rng));
+                }
+            }
+        }
+    }
+    for (int vx = 1; vx < 56 && pts.size() < 75000 * 3; ++vx) {
+        for (int vz = 1; vz < 20 && pts.size() < 75000 * 3; ++vz) {
+            const float bx = 0.02f + 0.25f * static_cast<float>(vx);
+            const float bz = 0.02f + 0.25f * static_cast<float>(vz);
+            for (int sz = 0; sz < 3; ++sz) {
+                for (int sx = 0; sx < 3; ++sx) {
+                    const float px = bx + 0.06f * sx;
+                    const float py = 1.0f + 0.05f * sz;
+                    const float pz = 0.4f * px + 0.2f * py + 1.0f + (bz - 0.02f) * 0.0f;
+                    push_pt(px + jitter(rng), py + jitter(rng), pz);
+                }
+            }
+        }
+    }
+
+    // 2) Boundary noise near voxel edges (0.25 * k +/- 1e-4), 3D isotropic blobs, outside-cropbox points, and NaNs/Infs.
+    for (int i = 0; i < 4000; ++i) {
+        const float gx = 0.25f * static_cast<float>(i % 40) + ((i % 2 == 0) ? 1.0e-4f : -1.0e-4f);
+        const float gy = 0.25f * static_cast<float>((i / 40) % 20) + 0.12f;
+        const float gz = 2.0f + 0.05f * (u01(rng) - 0.5f);
+        push_pt(gx, gy, gz);
+    }
+    for (int i = 0; i < 4000; ++i) {
+        // Points outside cropbox (x > 20.0).
+        push_pt(22.0f + 3.0f * u01(rng), 2.0f * u01(rng), 0.0f);
+    }
+    for (int i = 0; i < 500; ++i) {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        push_pt((i % 3 == 0) ? qnan : 1.0f, (i % 3 == 1) ? inf : 2.0f, (i % 3 == 2) ? -inf : 0.0f);
+    }
+    // Fill remaining points up to exact 100,000 with isotropic 3D noise + additional planar patches.
+    while (pts.size() < kNumPoints * 3) {
+        const size_t idx = pts.size() / 3;
+        const float x = 10.0f + 5.0f * u01(rng);
+        const float y = 5.0f + 5.0f * u01(rng);
+        const float z = (idx % 4 == 0) ? 3.5f : (0.5f + 1.5f * u01(rng));
+        push_pt(x, y, z);
+    }
+    ASSERT_EQ(pts.size(), kNumPoints * 3);
+
+    // 256 capsules concentrated in [0.5..9.0] so some planes are inside capsules, some inside AABB-corner but outside capsule,
+    // and planes at x > 10 are outside the global capsule AABB.
+    std::vector<float> caps(kNumCapsules * 8, 0.0f);
+    for (size_t k = 0; k < kNumCapsules; ++k) {
+        const float ax = 0.6f + 0.35f * static_cast<float>(k % 24);
+        const float ay = 0.6f + 0.80f * static_cast<float>((k / 24) % 10);
+        const float az = (k % 5 == 0) ? -0.15f : (0.25f + 0.3f * static_cast<float>(k % 6));
+        const bool degenerate = (k == kNumCapsules - 1);
+        const float bx = degenerate ? ax : (ax + 0.45f);
+        const float by = degenerate ? ay : (ay + 0.25f);
+        const float bz = degenerate ? az : (az + 0.35f);
+        const float r = (k % 17 == 0) ? 0.0f : (0.18f + 0.04f * static_cast<float>(k % 8));
+        caps[k * 8 + 0] = ax;
+        caps[k * 8 + 1] = ay;
+        caps[k * 8 + 2] = az;
+        caps[k * 8 + 3] = r * r;
+        caps[k * 8 + 4] = bx;
+        caps[k * 8 + 5] = by;
+        caps[k * 8 + 6] = bz;
+        caps[k * 8 + 7] = 0.0f;
+    }
+
+    TrainingCropBoxGeometry cropbox{};
+    cropbox.min = glm::vec3(-1.0f, -1.0f, -1.0f);
+    cropbox.max = glm::vec3(18.0f, 18.0f, 8.0f);
+    cropbox.world_to_cropbox = glm::mat4(1.0f);
+    cropbox.model_to_cropbox = glm::mat4(1.0f);
+    cropbox.inverse = false;
+
+    const auto ref_surfels = build_reference_surfels(
+        pts, kNumPoints, cropbox, caps, kNumCapsules, kVoxelSize);
+    ASSERT_GT(ref_surfels.size(), 50u);
+
+    const Tensor means_gpu = Tensor::from_vector(pts, {kNumPoints, 3}, Device::CUDA);
+    const Tensor caps_gpu = Tensor::from_vector(caps, {kNumCapsules, 8}, Device::CUDA);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    GrazingSurfelPrior gsp1;
+    const auto t1_start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(gsp1.build_from_initial_points(means_gpu, cropbox, caps_gpu, kVoxelSize));
+    const double ms1 = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t1_start)
+                           .count();
+
+    GrazingSurfelPrior gsp2;
+    const auto t2_start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(gsp2.build_from_initial_points(means_gpu, cropbox, caps_gpu, kVoxelSize));
+    const double ms2 = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t2_start)
+                           .count();
+
+    std::cout << "[Timing] GrazingSurfelPrior::build_from_initial_points (100k pts, 256 caps): "
+              << "run1=" << ms1 << " ms, run2=" << ms2 << " ms, surfels=" << gsp1.num_surfels()
+              << "\n";
+
+    // Exact deterministic equality across repeated runs.
+    ASSERT_EQ(gsp1.num_surfels(), gsp2.num_surfels());
+    const auto c1 = gsp1.centroids().cpu().to_vector();
+    const auto c2 = gsp2.centroids().cpu().to_vector();
+    const auto n1 = gsp1.normals().cpu().to_vector();
+    const auto n2 = gsp2.normals().cpu().to_vector();
+    const auto cnt1 = gsp1.las_counts().cpu().to_vector_int();
+    const auto cnt2 = gsp2.las_counts().cpu().to_vector_int();
+    const auto tv1 = gsp1.table_vals().cpu().to_vector_int();
+    const auto tv2 = gsp2.table_vals().cpu().to_vector_int();
+    std::vector<uint64_t> tk1(gsp1.table_keys().numel());
+    std::vector<uint64_t> tk2(gsp2.table_keys().numel());
+    ASSERT_EQ(cudaMemcpy(tk1.data(), gsp1.table_keys().ptr<int64_t>(),
+                         tk1.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(tk2.data(), gsp2.table_keys().ptr<int64_t>(),
+                         tk2.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    EXPECT_EQ(c1, c2);
+    EXPECT_EQ(n1, n2);
+    EXPECT_EQ(cnt1, cnt2);
+    EXPECT_EQ(tk1, tk2);
+    EXPECT_EQ(tv1, tv2);
+
+    // Exact parity and deterministic key-ascending order against direct brute-force reference.
+    ASSERT_EQ(gsp1.num_surfels(), ref_surfels.size());
+    const uint32_t mask = gsp1.table_mask();
+    for (size_t i = 0; i < ref_surfels.size(); ++i) {
+        const auto& r = ref_surfels[i];
+        uint32_t slot = kernels::hash_surfel_key(r.key) & mask;
+        int32_t val = -1;
+        while (tk1[slot] != kernels::kEmptySurfelKey) {
+            if (tk1[slot] == r.key) {
+                val = tv1[slot];
+                break;
+            }
+            slot = (slot + 1u) & mask;
+        }
+        ASSERT_EQ(val, static_cast<int32_t>(i)) << "Surfel order/key mismatch at index " << i;
+        EXPECT_EQ(cnt1[i], r.count);
+        for (int d = 0; d < 3; ++d) {
+            EXPECT_NEAR(c1[3 * i + d], r.centroid[d], 1.0e-5f);
+            EXPECT_NEAR(n1[3 * i + d], r.normal[d], 1.0e-5f);
+        }
+    }
+
+    EXPECT_LT(ms1, 500.0);
+    EXPECT_LT(ms2, 500.0);
 }

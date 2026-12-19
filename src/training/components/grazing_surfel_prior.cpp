@@ -12,6 +12,10 @@
 #include <chrono>
 #include <cmath>
 #include <glm/glm.hpp>
+#include <limits>
+#include <tbb/blocked_range.h>
+#include <tbb/enumerable_thread_specific.h>
+#include <tbb/parallel_for.h>
 #include <unordered_map>
 #include <vector>
 
@@ -124,38 +128,64 @@ namespace geosun::splat::training {
             }
         }
 
-        [[nodiscard]] bool inside_any_capsule(
+        struct PrecompCapsule {
+            double minx = 0.0;
+            double miny = 0.0;
+            double minz = 0.0;
+            double maxx = 0.0;
+            double maxy = 0.0;
+            double maxz = 0.0;
+            double ax = 0.0;
+            double ay = 0.0;
+            double az = 0.0;
+            double dx = 0.0;
+            double dy = 0.0;
+            double dz = 0.0;
+            double inv_len2 = 0.0;
+            double r2 = 0.0;
+        };
+
+        void merge_voxel_accum(VoxelAccum& dst, const VoxelAccum& other) noexcept {
+            const double dx = other.p0x - dst.p0x;
+            const double dy = other.p0y - dst.p0y;
+            const double dz = other.p0z - dst.p0z;
+            const double nb = static_cast<double>(other.count);
+
+            dst.sxx += other.sxx + 2.0 * other.sx * dx + nb * dx * dx;
+            dst.syy += other.syy + 2.0 * other.sy * dy + nb * dy * dy;
+            dst.szz += other.szz + 2.0 * other.sz * dz + nb * dz * dz;
+            dst.sxy += other.sxy + other.sx * dy + other.sy * dx + nb * dx * dy;
+            dst.sxz += other.sxz + other.sx * dz + other.sz * dx + nb * dx * dz;
+            dst.syz += other.syz + other.sy * dz + other.sz * dy + nb * dy * dz;
+
+            dst.sx += other.sx + nb * dx;
+            dst.sy += other.sy + nb * dy;
+            dst.sz += other.sz + nb * dz;
+            dst.count += other.count;
+        }
+
+        [[nodiscard]] bool inside_any_capsule_pruned(
             const double px,
             const double py,
             const double pz,
-            const float* const caps,
-            const size_t num_caps,
-            const size_t cap_stride) noexcept {
-            for (size_t k = 0; k < num_caps; ++k) {
-                const float* const c = caps + k * cap_stride;
-                const double ax = c[0];
-                const double ay = c[1];
-                const double az = c[2];
-                const double r_sq = c[3];
-                const double bx = c[4];
-                const double by = c[5];
-                const double bz = c[6];
-
-                const double abx = bx - ax;
-                const double aby = by - ay;
-                const double abz = bz - az;
-                const double apx = px - ax;
-                const double apy = py - ay;
-                const double apz = pz - az;
-                const double ab_len_sq = abx * abx + aby * aby + abz * abz;
-                double t = 0.0;
-                if (ab_len_sq > 1.0e-12) {
-                    t = std::clamp((apx * abx + apy * aby + apz * abz) / ab_len_sq, 0.0, 1.0);
+            const std::vector<PrecompCapsule>& caps) noexcept {
+            for (const auto& cap : caps) {
+                if (px < cap.minx || px > cap.maxx ||
+                    py < cap.miny || py > cap.maxy ||
+                    pz < cap.minz || pz > cap.maxz) {
+                    continue;
                 }
-                const double dx = apx - t * abx;
-                const double dy = apy - t * aby;
-                const double dz = apz - t * abz;
-                if (dx * dx + dy * dy + dz * dz <= r_sq) {
+                const double apx = px - cap.ax;
+                const double apy = py - cap.ay;
+                const double apz = pz - cap.az;
+                double t = 0.0;
+                if (cap.inv_len2 > 0.0) {
+                    t = std::clamp((apx * cap.dx + apy * cap.dy + apz * cap.dz) * cap.inv_len2, 0.0, 1.0);
+                }
+                const double rx = apx - t * cap.dx;
+                const double ry = apy - t * cap.dy;
+                const double rz = apz - t * cap.dz;
+                if (rx * rx + ry * ry + rz * rz <= cap.r2) {
                     return true;
                 }
             }
@@ -209,134 +239,263 @@ namespace geosun::splat::training {
             cap_stride = caps_cpu.shape()[1];
         }
 
-        const double inv_v = 1.0 / static_cast<double>(voxel_size);
-        std::unordered_map<uint64_t, VoxelAccum> voxels;
-        voxels.reserve(std::min<size_t>(num_pts / 8 + 1, 262144));
-
-        for (size_t i = 0; i < num_pts; ++i) {
-            const float fx = pts[i * pts_stride + 0];
-            const float fy = pts[i * pts_stride + 1];
-            const float fz = pts[i * pts_stride + 2];
-            if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
-                continue;
-            }
-
-            if (cropbox.has_value()) {
-                const glm::vec3 local_pt =
-                    glm::vec3(cropbox->model_to_cropbox * glm::vec4(fx, fy, fz, 1.0f));
-                bool inside = training_crop_region_contains(*cropbox, local_pt);
-                if (cropbox->inverse) {
-                    inside = !inside;
-                }
-                if (!inside) {
+        std::vector<PrecompCapsule> precomp_caps;
+        double gminx = std::numeric_limits<double>::infinity();
+        double gminy = std::numeric_limits<double>::infinity();
+        double gminz = std::numeric_limits<double>::infinity();
+        double gmaxx = -std::numeric_limits<double>::infinity();
+        double gmaxy = -std::numeric_limits<double>::infinity();
+        double gmaxz = -std::numeric_limits<double>::infinity();
+        if (caps_ptr != nullptr) {
+            precomp_caps.reserve(num_caps);
+            for (size_t k = 0; k < num_caps; ++k) {
+                const float* const c = caps_ptr + k * cap_stride;
+                const double ax = c[0];
+                const double ay = c[1];
+                const double az = c[2];
+                const double r_sq = c[3];
+                const double bx = c[4];
+                const double by = c[5];
+                const double bz = c[6];
+                if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az) ||
+                    !std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz) ||
+                    !std::isfinite(r_sq) || r_sq < 0.0) {
                     continue;
                 }
-            }
+                const double dx = bx - ax;
+                const double dy = by - ay;
+                const double dz = bz - az;
+                const double ab_len_sq = dx * dx + dy * dy + dz * dz;
+                const double r_pad = std::sqrt(r_sq) + 1.0e-9;
 
-            const double px = static_cast<double>(fx);
-            const double py = static_cast<double>(fy);
-            const double pz = static_cast<double>(fz);
-            if (caps_ptr != nullptr && inside_any_capsule(px, py, pz, caps_ptr, num_caps, cap_stride)) {
-                continue;
-            }
+                PrecompCapsule pc{};
+                pc.minx = std::min(ax, bx) - r_pad;
+                pc.miny = std::min(ay, by) - r_pad;
+                pc.minz = std::min(az, bz) - r_pad;
+                pc.maxx = std::max(ax, bx) + r_pad;
+                pc.maxy = std::max(ay, by) + r_pad;
+                pc.maxz = std::max(az, bz) + r_pad;
+                pc.ax = ax;
+                pc.ay = ay;
+                pc.az = az;
+                pc.dx = dx;
+                pc.dy = dy;
+                pc.dz = dz;
+                pc.inv_len2 = (ab_len_sq > 1.0e-12) ? (1.0 / ab_len_sq) : 0.0;
+                pc.r2 = r_sq;
+                precomp_caps.push_back(pc);
 
-            const int64_t ix = static_cast<int64_t>(std::floor(px * inv_v));
-            const int64_t iy = static_cast<int64_t>(std::floor(py * inv_v));
-            const int64_t iz = static_cast<int64_t>(std::floor(pz * inv_v));
-            const uint64_t key = kernels::pack_surfel_voxel_key(ix, iy, iz);
-            if (key == kernels::kEmptySurfelKey) {
-                continue;
+                gminx = std::min(gminx, pc.minx);
+                gminy = std::min(gminy, pc.miny);
+                gminz = std::min(gminz, pc.minz);
+                gmaxx = std::max(gmaxx, pc.maxx);
+                gmaxy = std::max(gmaxy, pc.maxy);
+                gmaxz = std::max(gmaxz, pc.maxz);
             }
-
-            auto [it, inserted] = voxels.try_emplace(key);
-            VoxelAccum& acc = it->second;
-            if (inserted) {
-                acc.p0x = px;
-                acc.p0y = py;
-                acc.p0z = pz;
-            }
-            const double dx = px - acc.p0x;
-            const double dy = py - acc.p0y;
-            const double dz = pz - acc.p0z;
-            acc.sx += dx;
-            acc.sy += dy;
-            acc.sz += dz;
-            acc.sxx += dx * dx;
-            acc.sxy += dx * dy;
-            acc.sxz += dx * dz;
-            acc.syy += dy * dy;
-            acc.syz += dy * dz;
-            acc.szz += dz * dz;
-            ++acc.count;
         }
+        const bool has_caps = !precomp_caps.empty();
+        const bool has_cropbox = cropbox.has_value();
+        const TrainingCropBoxGeometry* const crop_ptr = has_cropbox ? &(*cropbox) : nullptr;
+
+        const double inv_v = 1.0 / static_cast<double>(voxel_size);
+        tbb::enumerable_thread_specific<std::unordered_map<uint64_t, VoxelAccum>> tls_voxels;
+
+        tbb::parallel_for(
+            tbb::blocked_range<size_t>(0, num_pts, 8192),
+            [&](const tbb::blocked_range<size_t>& range) {
+                auto& local_voxels = tls_voxels.local();
+                if (local_voxels.empty()) {
+                    local_voxels.reserve(std::min<size_t>(num_pts / 16 + 64, 65536));
+                }
+
+                for (size_t i = range.begin(); i != range.end(); ++i) {
+                    const float fx = pts[i * pts_stride + 0];
+                    const float fy = pts[i * pts_stride + 1];
+                    const float fz = pts[i * pts_stride + 2];
+                    if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
+                        continue;
+                    }
+
+                    if (crop_ptr != nullptr) {
+                        const glm::vec3 local_pt =
+                            glm::vec3(crop_ptr->model_to_cropbox * glm::vec4(fx, fy, fz, 1.0f));
+                        bool inside = training_crop_region_contains(*crop_ptr, local_pt);
+                        if (crop_ptr->inverse) {
+                            inside = !inside;
+                        }
+                        if (!inside) {
+                            continue;
+                        }
+                    }
+
+                    const double px = static_cast<double>(fx);
+                    const double py = static_cast<double>(fy);
+                    const double pz = static_cast<double>(fz);
+                    if (has_caps &&
+                        px >= gminx && px <= gmaxx &&
+                        py >= gminy && py <= gmaxy &&
+                        pz >= gminz && pz <= gmaxz &&
+                        inside_any_capsule_pruned(px, py, pz, precomp_caps)) {
+                        continue;
+                    }
+
+                    const int64_t ix = static_cast<int64_t>(std::floor(px * inv_v));
+                    const int64_t iy = static_cast<int64_t>(std::floor(py * inv_v));
+                    const int64_t iz = static_cast<int64_t>(std::floor(pz * inv_v));
+                    const uint64_t key = kernels::pack_surfel_voxel_key(ix, iy, iz);
+                    if (key == kernels::kEmptySurfelKey) {
+                        continue;
+                    }
+
+                    auto [it, inserted] = local_voxels.try_emplace(key);
+                    VoxelAccum& acc = it->second;
+                    if (inserted) {
+                        acc.p0x = px;
+                        acc.p0y = py;
+                        acc.p0z = pz;
+                    }
+                    const double dx = px - acc.p0x;
+                    const double dy = py - acc.p0y;
+                    const double dz = pz - acc.p0z;
+                    acc.sx += dx;
+                    acc.sy += dy;
+                    acc.sz += dz;
+                    acc.sxx += dx * dx;
+                    acc.sxy += dx * dy;
+                    acc.sxz += dx * dz;
+                    acc.syy += dy * dy;
+                    acc.syz += dy * dz;
+                    acc.szz += dz * dz;
+                    ++acc.count;
+                }
+            });
+
+        std::unordered_map<uint64_t, VoxelAccum> merged_voxels;
+        size_t max_local_size = 0;
+        for (const auto& local_map : tls_voxels) {
+            max_local_size = std::max(max_local_size, local_map.size());
+        }
+        merged_voxels.reserve(std::min<size_t>(max_local_size * 2 + 64, num_pts / 4 + 64));
+        for (const auto& local_map : tls_voxels) {
+            for (const auto& [key, acc] : local_map) {
+                auto [it, inserted] = merged_voxels.try_emplace(key, acc);
+                if (!inserted) {
+                    merge_voxel_accum(it->second, acc);
+                }
+            }
+        }
+
+        std::vector<std::pair<uint64_t, VoxelAccum>> candidates;
+        candidates.reserve(merged_voxels.size());
+        for (const auto& [key, acc] : merged_voxels) {
+            if (acc.count >= 5) {
+                candidates.emplace_back(key, acc);
+            }
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        struct SurfelEvalResult {
+            float cx = 0.0f;
+            float cy = 0.0f;
+            float cz = 0.0f;
+            float nx = 0.0f;
+            float ny = 0.0f;
+            float nz = 0.0f;
+            int32_t count = 0;
+            uint8_t valid = 0;
+        };
+
+        std::vector<SurfelEvalResult> eval_results(candidates.size());
+        tbb::parallel_for(
+            tbb::blocked_range<size_t>(0, candidates.size(), 1024),
+            [&](const tbb::blocked_range<size_t>& range) {
+                for (size_t idx = range.begin(); idx != range.end(); ++idx) {
+                    const VoxelAccum& acc = candidates[idx].second;
+                    const double inv_n = 1.0 / static_cast<double>(acc.count);
+                    const double mx = acc.sx * inv_n;
+                    const double my = acc.sy * inv_n;
+                    const double mz = acc.sz * inv_n;
+
+                    double cov[3][3] = {
+                        {acc.sxx * inv_n - mx * mx, acc.sxy * inv_n - mx * my, acc.sxz * inv_n - mx * mz},
+                        {acc.sxy * inv_n - mx * my, acc.syy * inv_n - my * my, acc.syz * inv_n - my * mz},
+                        {acc.sxz * inv_n - mx * mz, acc.syz * inv_n - my * mz, acc.szz * inv_n - mz * mz},
+                    };
+
+                    std::array<double, 3> evals{};
+                    double V[3][3]{};
+                    jacobi_eigen_3x3(cov, evals, V);
+
+                    const double l0 = evals[0];
+                    const double l1 = evals[1];
+                    const double l2 = evals[2];
+                    if (!(l1 > 1.0e-8) || !(l2 > 1.0e-8)) {
+                        continue;
+                    }
+                    if ((l0 / l1) >= 0.04 || (l1 / l2) <= 0.25 || std::sqrt(l1) < 0.015) {
+                        continue;
+                    }
+
+                    double nx = V[0][0];
+                    double ny = V[1][0];
+                    double nz = V[2][0];
+                    const double n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (!(n_len > 1.0e-12) || !std::isfinite(n_len)) {
+                        continue;
+                    }
+                    nx /= n_len;
+                    ny /= n_len;
+                    nz /= n_len;
+
+                    // Canonicalize normal sign deterministically using largest-magnitude axis.
+                    double dom = nx;
+                    if (std::abs(ny) > std::abs(dom)) {
+                        dom = ny;
+                    }
+                    if (std::abs(nz) > std::abs(dom)) {
+                        dom = nz;
+                    }
+                    if (dom < 0.0) {
+                        nx = -nx;
+                        ny = -ny;
+                        nz = -nz;
+                    }
+
+                    SurfelEvalResult& out = eval_results[idx];
+                    out.cx = static_cast<float>(acc.p0x + mx);
+                    out.cy = static_cast<float>(acc.p0y + my);
+                    out.cz = static_cast<float>(acc.p0z + mz);
+                    out.nx = static_cast<float>(nx);
+                    out.ny = static_cast<float>(ny);
+                    out.nz = static_cast<float>(nz);
+                    out.count = acc.count;
+                    out.valid = 1;
+                }
+            });
 
         std::vector<uint64_t> accepted_keys;
         std::vector<float> centroids_h;
         std::vector<float> normals_h;
         std::vector<int32_t> counts_h;
+        accepted_keys.reserve(candidates.size());
+        centroids_h.reserve(candidates.size() * 3);
+        normals_h.reserve(candidates.size() * 3);
+        counts_h.reserve(candidates.size());
 
-        for (const auto& [key, acc] : voxels) {
-            if (acc.count < 5) {
+        for (size_t idx = 0; idx < candidates.size(); ++idx) {
+            const SurfelEvalResult& r = eval_results[idx];
+            if (r.valid == 0) {
                 continue;
             }
-            const double inv_n = 1.0 / static_cast<double>(acc.count);
-            const double mx = acc.sx * inv_n;
-            const double my = acc.sy * inv_n;
-            const double mz = acc.sz * inv_n;
-
-            double cov[3][3] = {
-                {acc.sxx * inv_n - mx * mx, acc.sxy * inv_n - mx * my, acc.sxz * inv_n - mx * mz},
-                {acc.sxy * inv_n - mx * my, acc.syy * inv_n - my * my, acc.syz * inv_n - my * mz},
-                {acc.sxz * inv_n - mx * mz, acc.syz * inv_n - my * mz, acc.szz * inv_n - mz * mz},
-            };
-
-            std::array<double, 3> evals{};
-            double V[3][3]{};
-            jacobi_eigen_3x3(cov, evals, V);
-
-            const double l0 = evals[0];
-            const double l1 = evals[1];
-            const double l2 = evals[2];
-            if (!(l1 > 1.0e-8) || !(l2 > 1.0e-8)) {
-                continue;
-            }
-            if ((l0 / l1) >= 0.04 || (l1 / l2) <= 0.25 || std::sqrt(l1) < 0.015) {
-                continue;
-            }
-
-            double nx = V[0][0];
-            double ny = V[1][0];
-            double nz = V[2][0];
-            const double n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
-            if (!(n_len > 1.0e-12) || !std::isfinite(n_len)) {
-                continue;
-            }
-            nx /= n_len;
-            ny /= n_len;
-            nz /= n_len;
-
-            // Canonicalize normal sign deterministically using largest-magnitude axis.
-            double dom = nx;
-            if (std::abs(ny) > std::abs(dom)) {
-                dom = ny;
-            }
-            if (std::abs(nz) > std::abs(dom)) {
-                dom = nz;
-            }
-            if (dom < 0.0) {
-                nx = -nx;
-                ny = -ny;
-                nz = -nz;
-            }
-
-            accepted_keys.push_back(key);
-            centroids_h.push_back(static_cast<float>(acc.p0x + mx));
-            centroids_h.push_back(static_cast<float>(acc.p0y + my));
-            centroids_h.push_back(static_cast<float>(acc.p0z + mz));
-            normals_h.push_back(static_cast<float>(nx));
-            normals_h.push_back(static_cast<float>(ny));
-            normals_h.push_back(static_cast<float>(nz));
-            counts_h.push_back(acc.count);
+            accepted_keys.push_back(candidates[idx].first);
+            centroids_h.push_back(r.cx);
+            centroids_h.push_back(r.cy);
+            centroids_h.push_back(r.cz);
+            normals_h.push_back(r.nx);
+            normals_h.push_back(r.ny);
+            normals_h.push_back(r.nz);
+            counts_h.push_back(r.count);
         }
 
         if (accepted_keys.empty()) {
