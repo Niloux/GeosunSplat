@@ -229,7 +229,8 @@ namespace geosun::splat::training {
         [[nodiscard]] geosun::splat::Status evaluate_current_model(
             std::stop_token stop_token,
             bool save_report = true,
-            std::optional<EvalMetrics>* metrics_out = nullptr);
+            std::optional<EvalMetrics>* metrics_out = nullptr,
+            bool write_summary = true);
 
         // Control methods for GUI interaction
         void request_pause() { pause_requested_ = true; }
@@ -642,7 +643,8 @@ namespace geosun::splat::training {
         void evaluate_at(int iteration, std::stop_token stop_token = {});
         // With --pose-opt each held-out camera is refitted to the model first (RefittedCameraPoses).
         EvalMetrics evaluate_model(int iteration, geosun::splat::io::PipelinedImageLoader* image_loader,
-                                   std::function<bool()> on_view_boundary);
+                                   std::function<bool()> on_view_boundary,
+                                   bool write_summary = true);
         bool service_evaluation_controls(int iteration, std::stop_token stop_token);
         [[nodiscard]] TrainingProgress::Phase get_progress_phase(int iter) const;
 

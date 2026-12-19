@@ -1678,7 +1678,8 @@ namespace geosun::splat::training {
                                            std::shared_ptr<CameraDataset> val_dataset,
                                            geosun::splat::core::Tensor& background,
                                            geosun::splat::io::PipelinedImageLoader* image_loader,
-                                           std::function<bool()> on_view_boundary) {
+                                           std::function<bool()> on_view_boundary,
+                                           const bool write_summary) {
         auto& splatData_mutable = const_cast<geosun::splat::core::SplatData&>(splatData);
         EvaluationViewSource source{.num_gaussians = static_cast<int>(splatData.size())};
         geosun::splat::core::SplatData* rendered = &splatData_mutable;
@@ -1752,7 +1753,9 @@ namespace geosun::splat::training {
             }
             write_json_file(summary_path, summary);
         };
-        write_eval_summary();
+        if (write_summary) {
+            write_eval_summary();
+        }
         return metrics;
     }
 

@@ -218,12 +218,26 @@ TEST(RunArtifactsTest, StepTimingProfilerIsReadOnlyAndNonNegative) {
     EXPECT_EQ(defaults.arena_bytes, 0u);
     EXPECT_EQ(defaults.other_bytes, 0u);
 
-    // Verify 3-state eval schedule generation.
+    // Verify 3-state eval schedule generation and RunOptions::apply_eval_policy default.
     EXPECT_TRUE(TrainingSession::build_eval_steps(EvalMode::Off, 5000, 30000).empty());
     EXPECT_TRUE(TrainingSession::build_eval_steps(EvalMode::FinalOnly, 5000, 30000).empty());
     const auto periodic = TrainingSession::build_eval_steps(EvalMode::Periodic, 5000, 16000);
     const std::vector<size_t> expected = {5000u, 10000u, 15000u};
     EXPECT_EQ(periodic, expected);
+    geosun::splat::app::RunOptions default_opts{};
+    EXPECT_TRUE(default_opts.apply_eval_policy);
+
+    // Compile-time contract check: MetricsEvaluator::evaluate supports write_summary flag.
+    using EvaluateFn = geosun::splat::training::EvalMetrics (geosun::splat::training::MetricsEvaluator::*)(
+        int,
+        const geosun::splat::core::SplatData&,
+        std::shared_ptr<geosun::splat::training::CameraDataset>,
+        geosun::splat::core::Tensor&,
+        geosun::splat::io::PipelinedImageLoader*,
+        std::function<bool()>,
+        bool);
+    const EvaluateFn eval_fn = &geosun::splat::training::MetricsEvaluator::evaluate;
+    EXPECT_NE(eval_fn, nullptr);
 
     // Verify freeze-safe steady-clock tracker and ETA computation.
     TrainingClockTracker clk;

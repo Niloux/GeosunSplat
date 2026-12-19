@@ -3717,8 +3717,11 @@ namespace geosun::splat::training {
                 // Read-only, non-blocking CUDA Event step timing observer.
                 poll_step_timing_ring();
                 active_timing_slot_ = -1;
+                const bool eval_due_this_step =
+                    evaluator_ && evaluator_->is_enabled() &&
+                    evaluator_->should_evaluate(iter, get_total_iterations());
                 const bool should_sample_timing =
-                    timing_events_ready_ &&
+                    timing_events_ready_ && !eval_due_this_step &&
                     (iter == 1 || (iter % 5 == 0) || (strategy_ && strategy_->is_refining(iter)));
                 if (should_sample_timing) {
                     const size_t candidate = timing_slot_head_ % TIMING_RING;
@@ -3853,10 +3856,11 @@ namespace geosun::splat::training {
         return result;
     }
     EvalMetrics Trainer::evaluate_model(const int iteration, geosun::splat::io::PipelinedImageLoader* image_loader,
-                                        std::function<bool()> on_view_boundary) {
+                                        std::function<bool()> on_view_boundary,
+                                        const bool write_summary) {
         strategy_->get_optimizer().flush_lazy_steps();
         return evaluator_->evaluate(iteration, strategy_->get_model(), val_dataset_, background_, image_loader,
-                                    std::move(on_view_boundary));
+                                    std::move(on_view_boundary), write_summary);
     }
 
     void Trainer::evaluate_at(const int iteration, std::stop_token stop_token) {
@@ -3908,13 +3912,14 @@ namespace geosun::splat::training {
     }
 
     geosun::splat::Status Trainer::evaluate_current_model() {
-        return evaluate_current_model({}, /*save_report=*/true, nullptr);
+        return evaluate_current_model({}, /*save_report=*/true, nullptr, /*write_summary=*/true);
     }
 
     geosun::splat::Status Trainer::evaluate_current_model(
         std::stop_token stop_token,
         const bool save_report,
-        std::optional<EvalMetrics>* metrics_out) {
+        std::optional<EvalMetrics>* metrics_out,
+        const bool write_summary) {
         if (!evaluator_ || !evaluator_->is_enabled()) {
             return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = geosun::splat::ErrorCode::FailedPrecondition,
@@ -3947,10 +3952,10 @@ namespace geosun::splat::training {
         });
         auto metrics = evaluate_model(eval_iter,
                                       evaluation_image_loader.get(),
-                                      [this, stop_token] {
-                                          return !stop_token.stop_requested() &&
-                                                 !stop_requested_.load(std::memory_order_acquire);
-                                      });
+                                      [stop_token] {
+                                          return !stop_token.stop_requested();
+                                      },
+                                      write_summary);
         if (metrics.cancelled) {
             LOG_INFO("Evaluation cancelled at iteration {}", eval_iter);
             if (metrics_out) {

@@ -593,7 +593,8 @@ namespace geosun::splat::training {
                              std::shared_ptr<CameraDataset> val_dataset,
                              geosun::splat::core::Tensor& background,
                              geosun::splat::io::PipelinedImageLoader* image_loader = nullptr,
-                             std::function<bool()> on_view_boundary = {});
+                             std::function<bool()> on_view_boundary = {},
+                             bool write_summary = true);
 
         // Where a green infill's mesh sits relative to the training model.
         void set_training_origin(const std::array<float, 3>& origin) { _training_origin = origin; }

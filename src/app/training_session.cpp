@@ -1220,6 +1220,7 @@ namespace geosun::splat::app {
         opts.checkpoint_every = 0;
         opts.auto_export_sog = false;
         opts.auto_export_ply = false;
+        opts.apply_eval_policy = false; // preserve custom eval_steps from config/params_
         opts.export_background_variants = params_.export_background_variants;
         return start_run(opts, error_out);
     }
@@ -1269,7 +1270,19 @@ namespace geosun::splat::app {
         params_.dataset.output_path = opts.output_dir;
         params_.dataset.output_path_explicit = true;
 
-        set_eval_policy(opts.eval_mode, opts.eval_interval);
+        if (opts.apply_eval_policy) {
+            set_eval_policy(opts.eval_mode, opts.eval_interval);
+        } else {
+            const EvalMode inferred_mode = params_.optimization.enable_eval
+                                               ? (params_.optimization.eval_steps.empty() ? EvalMode::FinalOnly
+                                                                                          : EvalMode::Periodic)
+                                               : EvalMode::Off;
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            eval_mode_ = inferred_mode;
+            if (opts.eval_interval > 0) {
+                eval_interval_ = opts.eval_interval;
+            }
+        }
         if (is_resume) {
             params_.resume_checkpoint = opts.resume_checkpoint;
         } else {
@@ -1292,16 +1305,31 @@ namespace geosun::splat::app {
             if (reload_for_params) {
                 LOG_INFO("Reloading dataset because load-time parameters changed");
             }
-            if (!loadDataset(params_.dataset.data_path, error_out)) {
+            // Snapshot caller-edited params before reload so dataset load never discards
+            // user edits (e.g., iterations, max_cap, custom eval_steps, output_path).
+            const auto caller_params = params_;
+            if (!loadDataset(caller_params.dataset.data_path, error_out, /*auto_load_config=*/false)) {
                 return false;
             }
-            // Re-apply run-specific settings after dataset reload
+            params_ = caller_params;
             params_.dataset.output_path = opts.output_dir;
             params_.dataset.output_path_explicit = true;
-            set_eval_policy(opts.eval_mode, opts.eval_interval);
+            if (opts.apply_eval_policy) {
+                set_eval_policy(opts.eval_mode, opts.eval_interval);
+            } else {
+                const EvalMode inferred_mode = params_.optimization.enable_eval
+                                                   ? (params_.optimization.eval_steps.empty() ? EvalMode::FinalOnly
+                                                                                              : EvalMode::Periodic)
+                                                   : EvalMode::Off;
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                eval_mode_ = inferred_mode;
+            }
             if (is_resume) {
                 params_.resume_checkpoint = opts.resume_checkpoint;
+            } else {
+                params_.resume_checkpoint.reset();
             }
+            loaded_dataset_fingerprint_ = captureDatasetLoadFingerprint(params_);
         }
 
         joinWorker();
@@ -1540,6 +1568,7 @@ namespace geosun::splat::app {
     }
 
     void TrainingSession::stopTraining() {
+        cancel_manual_eval();
         if (trainer_) {
             trainer_->request_stop();
         }
@@ -1635,8 +1664,10 @@ namespace geosun::splat::app {
                     std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
                     std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
                     std::optional<geosun::splat::training::EvalMetrics> metrics_opt;
+                    // RunArtifacts::save_eval_summary() is the single writer for manual eval so
+                    // save_summary_json=false never overwrites eval_summary.json and true writes once.
                     const auto st = trainer_->evaluate_current_model(
-                        stop_tok, save_summary_json, &metrics_opt);
+                        stop_tok, save_summary_json, &metrics_opt, /*write_summary=*/false);
                     if (tr_stream != nullptr) {
                         (void)cudaStreamSynchronize(tr_stream);
                     }
@@ -2092,6 +2123,10 @@ namespace geosun::splat::app {
             error_out = "训练进行中无法导出，请先暂停或停止训练";
             return false;
         }
+        if (is_evaluating()) {
+            error_out = "正在执行手动评估，请等待或取消评估后再导出模型";
+            return false;
+        }
         if (request.path.empty()) {
             error_out = "导出路径为空";
             return false;
@@ -2324,6 +2359,10 @@ namespace geosun::splat::app {
     bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
         if (isLoading()) {
             error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        if (is_evaluating()) {
+            error_out = "正在执行手动评估，请等待或取消评估后再保存 Checkpoint";
             return false;
         }
         if (path.empty()) {

@@ -62,6 +62,7 @@ namespace geosun::splat::app {
         bool auto_export_ply = false;
         bool export_background_variants = true;
         bool overwrite_output = false;
+        bool apply_eval_policy = true; // false preserves caller-configured params_.optimization.eval_steps
         std::filesystem::path resume_checkpoint;
     };
 
