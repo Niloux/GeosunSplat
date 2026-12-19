@@ -42,6 +42,45 @@ namespace lfs::io {
             0x00, 0x3f, 0x00, 0x9f, 0xa3, 0x05, 0x94, 0x13, 0x21, 0x05, 0x94, 0x12, 0xa1, 0x05, 0x94, 0x13,
             0xa3, 0x05, 0x94, 0x29, 0x2d, 0xaf, 0x42, 0xbe, 0xef, 0x59, 0x3f, 0xff, 0xd9};
 
+        class ScopedCudaDevice {
+        public:
+            explicit ScopedCudaDevice(const int target_device) {
+                const cudaError_t get_err = cudaGetDevice(&prev_device_);
+                if (get_err != cudaSuccess) {
+                    error_ = std::string("cudaGetDevice failed: ") + cudaGetErrorString(get_err);
+                    return;
+                }
+                if (prev_device_ != target_device) {
+                    const cudaError_t set_err = cudaSetDevice(target_device);
+                    if (set_err != cudaSuccess) {
+                        error_ = std::string("cudaSetDevice(") + std::to_string(target_device) +
+                                 ") failed: " + cudaGetErrorString(set_err);
+                        return;
+                    }
+                    switched_ = true;
+                }
+                ok_ = true;
+            }
+
+            ~ScopedCudaDevice() {
+                if (switched_) {
+                    (void)cudaSetDevice(prev_device_);
+                }
+            }
+
+            ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+            ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+            [[nodiscard]] bool ok() const noexcept { return ok_; }
+            [[nodiscard]] const std::string& error() const noexcept { return error_; }
+
+        private:
+            int prev_device_ = -1;
+            bool switched_ = false;
+            bool ok_ = false;
+            std::string error_;
+        };
+
         std::atomic<size_t>& live_decoder_count() {
             static std::atomic<size_t> count{0};
             return count;
@@ -116,6 +155,8 @@ namespace lfs::io {
     } // namespace
 
     struct NvJpegDecoder::Impl {
+        static constexpr size_t kMaxPooledContexts = 8;
+
         int device_id = -1;
         bool enable_fallback = true;
         nvjpegHandle_t handle = nullptr;
@@ -138,7 +179,8 @@ namespace lfs::io {
                     device_id = 0;
                 }
             }
-            if (cudaSetDevice(device_id) == cudaSuccess) {
+            const ScopedCudaDevice dev_guard(device_id);
+            if (dev_guard.ok()) {
                 if (nvjpegCreateSimple(&handle) == NVJPEG_STATUS_SUCCESS && handle) {
                     nvjpeg_ready = true;
                     if (options.create_eagerly) {
@@ -155,9 +197,19 @@ namespace lfs::io {
         }
 
         ~Impl() {
-            const cudaError_t err = cudaGetLastError();
-            const bool poisoned = is_fatal_cuda_error(err);
+            const ScopedCudaDevice dev_guard(device_id);
+            const cudaError_t err = cudaPeekAtLastError();
+            const bool poisoned = !dev_guard.ok() || is_fatal_cuda_error(err);
             for (auto& ctx : all_contexts) {
+                if (!poisoned && ctx->ready_event) {
+                    auto ev = static_cast<cudaEvent_t>(ctx->ready_event);
+                    if (ctx->event_pending) {
+                        (void)cudaEventSynchronize(ev);
+                        ctx->event_pending = false;
+                    }
+                    (void)cudaEventDestroy(ev);
+                    ctx->ready_event = nullptr;
+                }
                 if (!poisoned && ctx->nvjpeg_state) {
                     nvjpegJpegStateDestroy(static_cast<nvjpegJpegState_t>(ctx->nvjpeg_state));
                     ctx->nvjpeg_state = nullptr;
@@ -176,17 +228,41 @@ namespace lfs::io {
             live_decoder_count().fetch_sub(1, std::memory_order_relaxed);
         }
 
+        // Caller must hold ScopedCudaDevice(device_id).
+        // Prefers an idle context (no pending GPU event) to avoid cross-stream nvjpegJpegState_t races;
+        // allocates up to kMaxPooledContexts before waiting host-side on the oldest busy context.
         DecodeContext* acquire_context() {
-            std::lock_guard<std::mutex> lock(pool_mutex);
-            if (!free_contexts.empty()) {
-                DecodeContext* ctx = free_contexts.back();
-                free_contexts.pop_back();
-                return ctx;
+            DecodeContext* busy_ctx = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(pool_mutex);
+                for (auto it = free_contexts.begin(); it != free_contexts.end(); ++it) {
+                    DecodeContext* candidate = *it;
+                    if (!candidate->event_pending || !candidate->ready_event) {
+                        free_contexts.erase(it);
+                        return candidate;
+                    }
+                    const cudaError_t q = cudaEventQuery(static_cast<cudaEvent_t>(candidate->ready_event));
+                    if (q == cudaSuccess) {
+                        candidate->event_pending = false;
+                        free_contexts.erase(it);
+                        return candidate;
+                    }
+                }
+                if (all_contexts.size() < kMaxPooledContexts || free_contexts.empty()) {
+                    auto created = std::make_unique<DecodeContext>();
+                    DecodeContext* raw = created.get();
+                    all_contexts.push_back(std::move(created));
+                    return raw;
+                }
+                // FIFO: wait on the oldest returned context outside pool_mutex.
+                busy_ctx = free_contexts.front();
+                free_contexts.erase(free_contexts.begin());
             }
-            auto created = std::make_unique<DecodeContext>();
-            DecodeContext* raw = created.get();
-            all_contexts.push_back(std::move(created));
-            return raw;
+            if (busy_ctx->event_pending && busy_ctx->ready_event) {
+                (void)cudaEventSynchronize(static_cast<cudaEvent_t>(busy_ctx->ready_event));
+                busy_ctx->event_pending = false;
+            }
+            return busy_ctx;
         }
 
         void release_context(DecodeContext* ctx) noexcept {
@@ -195,6 +271,23 @@ namespace lfs::io {
             }
             std::lock_guard<std::mutex> lock(pool_mutex);
             free_contexts.push_back(ctx);
+        }
+
+        void mark_context_in_flight(DecodeContext& ctx, const cudaStream_t stream) noexcept {
+            if (!ctx.ready_event) {
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess && ev) {
+                    ctx.ready_event = static_cast<void*>(ev);
+                }
+            }
+            if (ctx.ready_event &&
+                cudaEventRecord(static_cast<cudaEvent_t>(ctx.ready_event), stream) == cudaSuccess) {
+                ctx.event_pending = true;
+                return;
+            }
+            // Fallback: guarantee nvjpegJpegState_t is idle before returning it to the pool.
+            (void)cudaStreamSynchronize(stream);
+            ctx.event_pending = false;
         }
 
         bool ensure_nvjpeg_state(DecodeContext& ctx) const {
@@ -263,6 +356,12 @@ namespace lfs::io {
             return false;
         }
 
+        const ScopedCudaDevice dev_guard(impl_->device_id);
+        if (!dev_guard.ok()) {
+            out_error = dev_guard.error();
+            return false;
+        }
+
         struct ContextGuard {
             Impl* impl;
             DecodeContext* ctx;
@@ -273,7 +372,6 @@ namespace lfs::io {
 
         if (impl_->nvjpeg_ready) {
             std::lock_guard<std::mutex> lock(impl_->nvjpeg_mutex);
-            cudaSetDevice(impl_->device_id);
             if (impl_->ensure_nvjpeg_state(*ctx)) {
                 int n_components = 0;
                 nvjpegChromaSubsampling_t subsampling = NVJPEG_CSS_UNKNOWN;
@@ -320,6 +418,8 @@ namespace lfs::io {
                         impl_->handle, static_cast<nvjpegJpegState_t>(ctx->nvjpeg_state),
                         jpeg_bytes.data(), jpeg_bytes.size(),
                         output_fmt, &nv_img, stream);
+                    // Track stream completion even on failure in case partial async work was enqueued.
+                    impl_->mark_context_in_flight(*ctx, stream);
                     if (dec_st == NVJPEG_STATUS_SUCCESS) {
                         out_info.width = w;
                         out_info.height = h;
@@ -376,7 +476,6 @@ namespace lfs::io {
             return false;
         }
 
-        cudaSetDevice(impl_->device_id);
         uint8_t* const dev_ptr = alloc(alloc_user, total_bytes, stream);
         if (!dev_ptr) {
             out_error = "Device allocation failed for libjpeg-turbo fallback";

@@ -58,6 +58,8 @@ namespace lfs::io {
         struct DecodeContext {
             void* nvjpeg_state = nullptr;
             void* tj_handle = nullptr;
+            void* ready_event = nullptr;
+            bool event_pending = false;
             std::vector<uint8_t> host_buf;
 
             DecodeContext() = default;

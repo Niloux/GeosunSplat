@@ -5,14 +5,17 @@
 #include "core/tensor.hpp"
 #include "io/nvjpeg_decoder.hpp"
 
+#include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <turbojpeg.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -150,6 +153,11 @@ TEST(NvJpegIo, NvJpegDecodeMatchesLibjpegTurboParity) {
         EXPECT_LE(max_abs_diff, 2.0f / 255.0f) << "resized max_abs_diff=" << max_abs_diff;
     }
 
+    if (lfs::io::NvJpegDecoder::is_available()) {
+        EXPECT_EQ(decoder.nvjpeg_decode_count(), 2u);
+        EXPECT_EQ(decoder.fallback_decode_count(), 0u);
+    }
+
     // 3. Re-encode through libjpeg-turbo derived-cache helper produces valid JPEG.
     {
         auto decoded_u8 = decoder.load_image_from_memory_gpu(
@@ -158,6 +166,100 @@ TEST(NvJpegIo, NvJpegDecodeMatchesLibjpegTurboParity) {
         ASSERT_GT(reencoded.size(), 100u);
         EXPECT_EQ(reencoded[0], 0xFFu);
         EXPECT_EQ(reencoded[1], 0xD8u);
+    }
+
+    if (lfs::io::NvJpegDecoder::is_available()) {
+        EXPECT_EQ(decoder.nvjpeg_decode_count(), 3u);
+        EXPECT_EQ(decoder.fallback_decode_count(), 0u);
+    }
+}
+
+TEST(NvJpegIo, ConcurrentNonBlockingStreamsAreRaceFree) {
+    using namespace lfs::core;
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 480;
+    constexpr int kIterations = 24;
+
+    // Two strongly contrasting images so any cross-stream state corruption produces large pixel errors.
+    const auto rgb_a = make_test_rgb_image(kWidth, kHeight);
+    std::vector<uint8_t> rgb_b(rgb_a.size());
+    for (int y = 0; y < kHeight; ++y) {
+        for (int x = 0; x < kWidth; ++x) {
+            const bool stripe = (x / 8) % 2 == 0;
+            const size_t idx = (static_cast<size_t>(y) * kWidth + x) * 3;
+            rgb_b[idx + 0] = stripe ? 245u : 15u;
+            rgb_b[idx + 1] = static_cast<uint8_t>(255u - rgb_a[idx + 1]);
+            rgb_b[idx + 2] = static_cast<uint8_t>(255u - rgb_a[idx + 0]);
+        }
+    }
+
+    const auto jpeg_a = compress_jpeg_turbo(rgb_a, kWidth, kHeight, 95);
+    const auto jpeg_b = compress_jpeg_turbo(rgb_b, kWidth, kHeight, 95);
+    int wa = 0, ha = 0, wb = 0, hb = 0;
+    const auto ref_a = decompress_jpeg_turbo(jpeg_a, wa, ha);
+    const auto ref_b = decompress_jpeg_turbo(jpeg_b, wb, hb);
+    ASSERT_EQ(wa, kWidth);
+    ASSERT_EQ(ha, kHeight);
+    ASSERT_EQ(wb, kWidth);
+    ASSERT_EQ(hb, kHeight);
+
+    cudaStream_t stream_a = nullptr;
+    cudaStream_t stream_b = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream_a, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream_b, cudaStreamNonBlocking), cudaSuccess);
+
+    lfs::io::NvJpegDecoder decoder;
+    std::atomic<bool> failed{false};
+    std::atomic<float> worst_diff{0.0f};
+
+    auto check_batch = [&](const std::vector<uint8_t>& jpeg,
+                           const std::vector<uint8_t>& ref,
+                           const cudaStream_t stream) {
+        const std::vector<std::pair<const uint8_t*, size_t>> spans{
+            {jpeg.data(), jpeg.size()},
+            {jpeg.data(), jpeg.size()}};
+        for (int iter = 0; iter < kIterations; ++iter) {
+            auto batch = decoder.decode_jpeg_batch_from_spans(
+                spans, stream, /*output_uint8=*/false, /*synchronize=*/false);
+            if (batch.size() != 2 || cudaStreamSynchronize(stream) != cudaSuccess) {
+                failed.store(true);
+                return;
+            }
+            for (const auto& tensor : batch) {
+                const auto cpu = tensor.cpu().contiguous();
+                const float* data = cpu.ptr<float>();
+                const size_t plane = static_cast<size_t>(kWidth) * kHeight;
+                float local_max = 0.0f;
+                for (int px = 0; px < kWidth * kHeight; ++px) {
+                    for (int c = 0; c < 3; ++c) {
+                        const float expected = static_cast<float>(ref[static_cast<size_t>(px) * 3 + c]) / 255.0f;
+                        const float got = data[static_cast<size_t>(c) * plane + px];
+                        local_max = std::max(local_max, std::fabs(got - expected));
+                    }
+                }
+                float prev = worst_diff.load();
+                while (local_max > prev && !worst_diff.compare_exchange_weak(prev, local_max)) {
+                }
+                if (local_max > 2.0f / 255.0f) {
+                    failed.store(true);
+                    return;
+                }
+            }
+        }
+    };
+
+    std::thread t_a(check_batch, std::cref(jpeg_a), std::cref(ref_a), stream_a);
+    std::thread t_b(check_batch, std::cref(jpeg_b), std::cref(ref_b), stream_b);
+    t_a.join();
+    t_b.join();
+
+    EXPECT_EQ(cudaStreamDestroy(stream_a), cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream_b), cudaSuccess);
+    EXPECT_FALSE(failed.load()) << "Cross-stream decode mismatch, worst_diff=" << worst_diff.load();
+    EXPECT_LE(worst_diff.load(), 2.0f / 255.0f);
+    if (lfs::io::NvJpegDecoder::is_available()) {
+        EXPECT_EQ(decoder.nvjpeg_decode_count(), static_cast<uint64_t>(kIterations * 4));
+        EXPECT_EQ(decoder.fallback_decode_count(), 0u);
     }
 }
 
