@@ -657,7 +657,8 @@ namespace gsplat_lfs {
         const int32_t* vis_gids,
         uint32_t nnz,
         const float* sh0_clamp_ref,
-        const VisibleSplat* visible_splats) {
+        const VisibleSplat* visible_splats,
+        const PersistentGidToVis* persistent_gid_to_vis) {
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -853,35 +854,56 @@ namespace gsplat_lfs {
                 }
                 if (on_sh_colors_ready) {
                     if (compact && N > 0) {
-                        const size_t map_bytes = static_cast<size_t>(N) * sizeof(int32_t);
-                        int32_t* gid_to_vis = nullptr;
-                        bool used_arena = false;
-                        size_t saved_mark = 0;
-                        if (arena_hooks != nullptr) {
-                            saved_mark = arena_hooks->mark();
-                            gid_to_vis = reinterpret_cast<int32_t*>(arena_hooks->allocate(map_bytes));
-                            used_arena = true;
+                        const bool use_persistent =
+                            persistent_gid_to_vis != nullptr &&
+                            persistent_gid_to_vis->buffer != nullptr &&
+                            persistent_gid_to_vis->size == N &&
+                            persistent_gid_to_vis->dirty != nullptr &&
+                            persistent_gid_to_vis->clear_fn != nullptr;
+                        if (use_persistent) {
+                            int32_t* const gid_to_vis = persistent_gid_to_vis->buffer;
+                            if (nnz > 0 && active_vis_gids != nullptr) {
+                                // Leave dirty=true if scattering, callback, or sparse restore throws.
+                                *persistent_gid_to_vis->dirty = true;
+                                launch_scatter_gid_to_vis(
+                                    active_vis_gids, nnz, N, gid_to_vis, stream, /*skip_fill=*/true);
+                                on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
+                                persistent_gid_to_vis->clear_fn(active_vis_gids, nnz, gid_to_vis, stream);
+                                *persistent_gid_to_vis->dirty = false;
+                            } else {
+                                on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
+                            }
                         } else {
-                            LFS_CUDA_CHECK_MSG(
-                                cudaMallocAsync(&gid_to_vis, map_bytes, stream),
-                                "gsplat backward gid_to_vis alloc");
-                        }
-                        struct GidToVisGuard {
-                            const IntersectArenaHooks* hooks = nullptr;
+                            const size_t map_bytes = static_cast<size_t>(N) * sizeof(int32_t);
+                            int32_t* gid_to_vis = nullptr;
                             bool used_arena = false;
                             size_t saved_mark = 0;
-                            int32_t* ptr = nullptr;
-                            cudaStream_t stream = nullptr;
-                            ~GidToVisGuard() {
-                                if (used_arena && hooks != nullptr) {
-                                    hooks->rewind(saved_mark);
-                                } else if (ptr != nullptr) {
-                                    (void)cudaFreeAsync(ptr, stream);
-                                }
+                            if (arena_hooks != nullptr) {
+                                saved_mark = arena_hooks->mark();
+                                gid_to_vis = reinterpret_cast<int32_t*>(arena_hooks->allocate(map_bytes));
+                                used_arena = true;
+                            } else {
+                                LFS_CUDA_CHECK_MSG(
+                                    cudaMallocAsync(&gid_to_vis, map_bytes, stream),
+                                    "gsplat backward gid_to_vis alloc");
                             }
-                        } guard{arena_hooks, used_arena, saved_mark, gid_to_vis, stream};
-                        launch_scatter_gid_to_vis(active_vis_gids, nnz, N, gid_to_vis, stream);
-                        on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
+                            struct GidToVisGuard {
+                                const IntersectArenaHooks* hooks = nullptr;
+                                bool used_arena = false;
+                                size_t saved_mark = 0;
+                                int32_t* ptr = nullptr;
+                                cudaStream_t stream = nullptr;
+                                ~GidToVisGuard() {
+                                    if (used_arena && hooks != nullptr) {
+                                        hooks->rewind(saved_mark);
+                                    } else if (ptr != nullptr) {
+                                        (void)cudaFreeAsync(ptr, stream);
+                                    }
+                                }
+                            } guard{arena_hooks, used_arena, saved_mark, gid_to_vis, stream};
+                            launch_scatter_gid_to_vis(active_vis_gids, nnz, N, gid_to_vis, stream);
+                            on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
+                        }
                     } else {
                         on_sh_colors_ready(v_colors, dirs, channels, nullptr, stream);
                     }

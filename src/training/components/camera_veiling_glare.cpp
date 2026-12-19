@@ -109,6 +109,40 @@ namespace geosun::splat::training {
         reg_loss_buf_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
     }
 
+    void CameraVeilingGlare::apply_to(const geosun::splat::core::Tensor& rgb_chw,
+                                      geosun::splat::core::Tensor& out_chw,
+                                      const int cam_slot) const {
+        assert(rgb_chw.is_valid() && rgb_chw.ndim() == 3 && rgb_chw.shape()[0] == 3);
+        const auto rgb_cont = rgb_chw.is_contiguous() ? rgb_chw : rgb_chw.contiguous();
+        if (!out_chw.is_valid() ||
+            out_chw.device() != geosun::splat::core::Device::CUDA ||
+            out_chw.dtype() != geosun::splat::core::DataType::Float32 ||
+            out_chw.shape() != rgb_cont.shape() ||
+            !out_chw.is_contiguous()) {
+            out_chw = geosun::splat::core::Tensor::empty(
+                rgb_cont.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        }
+        const cudaStream_t cur = geosun::splat::core::getCurrentCUDAStream();
+        const cudaStream_t stream = cur ? cur : rgb_cont.stream();
+        rgb_cont.sync_to_stream(stream);
+        out_chw.sync_to_stream(stream);
+        if (cam_slot < 0 || cam_slot >= num_cameras_) {
+            if (out_chw.data_ptr() != rgb_cont.data_ptr()) {
+                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                    out_chw.data_ptr(), rgb_cont.data_ptr(), rgb_cont.bytes(),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+            out_chw.set_stream(stream);
+            return;
+        }
+        const int h = static_cast<int>(rgb_cont.shape()[1]);
+        const int w = static_cast<int>(rgb_cont.shape()[2]);
+        const float* grid_ptr = grid_.ptr<float>() + static_cast<size_t>(cam_slot) * slice_elems_;
+        kernels::launch_veiling_glare_forward_to_chw(
+            grid_ptr, rgb_cont.ptr<float>(), out_chw.ptr<float>(), config_.height, config_.width, h, w, stream);
+        out_chw.set_stream(stream);
+    }
+
     void CameraVeilingGlare::apply_in_place(geosun::splat::core::Tensor& rgb_chw, const int cam_slot) const {
         if (cam_slot < 0 || cam_slot >= num_cameras_)
             return;

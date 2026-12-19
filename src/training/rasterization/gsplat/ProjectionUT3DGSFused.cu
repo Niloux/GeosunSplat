@@ -757,13 +757,16 @@ namespace gsplat_lfs {
         uint32_t nnz,
         uint32_t N,
         int32_t* gid_to_vis,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        bool skip_fill) {
         if (N == 0 || gid_to_vis == nullptr) {
             return;
         }
-        LFS_CUDA_CHECK_MSG(
-            cudaMemsetAsync(gid_to_vis, 0xff, static_cast<size_t>(N) * sizeof(int32_t), stream),
-            "gsplat scatter_gid_to_vis fill -1");
+        if (!skip_fill) {
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(gid_to_vis, 0xff, static_cast<size_t>(N) * sizeof(int32_t), stream),
+                "gsplat scatter_gid_to_vis fill -1");
+        }
         if (nnz == 0 || vis_gids == nullptr) {
             return;
         }

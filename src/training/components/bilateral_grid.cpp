@@ -305,6 +305,25 @@ namespace geosun::splat::training {
         return output;
     }
 
+    void BilateralGrid::apply_to(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& output,
+                                 int image_idx, const geosun::splat::core::Tensor& guidance) {
+        (void)validate_image_tensor(rgb, "BilateralGrid::apply_to");
+        const auto rgb_cont = rgb.is_contiguous() ? rgb : rgb.contiguous();
+        if (!output.is_valid() ||
+            output.device() != geosun::splat::core::Device::CUDA ||
+            output.dtype() != geosun::splat::core::DataType::Float32 ||
+            output.shape() != rgb_cont.shape() ||
+            !output.is_contiguous()) {
+            output = geosun::splat::core::Tensor::empty(
+                rgb_cont.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        }
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+        rgb_cont.sync_to_stream(stream);
+        output.sync_to_stream(stream);
+        apply_into(rgb_cont, output, image_idx, guidance);
+        output.set_stream(stream);
+    }
+
     void BilateralGrid::apply_in_place(geosun::splat::core::Tensor& rgb, int image_idx,
                                        const geosun::splat::core::Tensor& guidance) {
         LFS_ASSERT(rgb.is_contiguous());

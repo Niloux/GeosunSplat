@@ -54,6 +54,9 @@ namespace geosun::splat::training {
         /// Forward pass: apply color correction
         geosun::splat::core::Tensor apply(const geosun::splat::core::Tensor& rgb, int image_idx,
                                 const geosun::splat::core::Tensor& guidance = {});
+        /// Forward pass: apply color correction into a caller-owned reusable output buffer.
+        void apply_to(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& output, int image_idx,
+                      const geosun::splat::core::Tensor& guidance = {});
         /// Forward pass that overwrites the contiguous rgb with its corrected colors.
         void apply_in_place(geosun::splat::core::Tensor& rgb, int image_idx,
                             const geosun::splat::core::Tensor& guidance = {});

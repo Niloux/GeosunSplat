@@ -103,6 +103,7 @@ namespace geosun::splat::training {
                 std::move(typed).error().with_suppressed(cause));
         }
 
+        release_step_scratch();
         clearEdgeWeightCache();
         clear_thin_structure_cache();
         host_camera_map_cache_.release_all();

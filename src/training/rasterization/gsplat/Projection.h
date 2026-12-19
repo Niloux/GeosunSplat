@@ -117,6 +117,7 @@ namespace gsplat_lfs {
         uint32_t nnz,
         uint32_t N,
         int32_t* gid_to_vis,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        bool skip_fill);
 
 } // namespace gsplat_lfs

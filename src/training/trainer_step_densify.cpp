@@ -31,6 +31,7 @@ namespace geosun::splat::training {
             model, &strategy_->get_optimizer(), nullptr,
             [this](const morton::RowVisitor& visit) { strategy_->for_each_gaussian_row(visit); });
         if (res.applied) {
+            sparse_row_reset_.invalidate();
             last_morton_size_ = n;
             last_morton_iter_ = iter;
         }
@@ -163,6 +164,7 @@ namespace geosun::splat::training {
                 CropMutationGuard& operator=(const CropMutationGuard&) = delete;
             } mutation_guard;
             ++mutation_epoch_;
+            sparse_row_reset_.invalidate();
             strategy_->remove_gaussians(*outside);
             strategy_->get_model().refresh_deleted_count();
             recordParamsReady();
@@ -896,6 +898,7 @@ namespace geosun::splat::training {
                             ++mutation_epoch_;
                             persistent_commit = true;
                             if (refining) {
+                                sparse_row_reset_.invalidate();
                                 record_timing_densify_start();
                             }
                             post_backward_or_undo(iter, r_output, refine_undone);
@@ -934,6 +937,7 @@ namespace geosun::splat::training {
                         const bool topology_changed =
                             static_cast<size_t>(model.size()) != model_size_before;
                         if (topology_changed || refining) {
+                            sparse_row_reset_.invalidate();
                             // Reclaim genuine pool tails after densify/prune/refine spikes
                             // without stalling every step on a device-wide sync.
                             constexpr std::size_t TOPOLOGY_TRIM_UNUSED_THRESHOLD = 16ULL << 20;

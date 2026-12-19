@@ -172,6 +172,8 @@ namespace geosun::splat::training {
             core::Tensor geometry_bg;
             core::Tensor tile_sub_masks;
             core::Tensor vis_gids;
+            core::Tensor gid_to_vis_buf;
+            bool gid_to_vis_dirty = true;
             std::unordered_map<int, CachedShutterWindowPose> shutter_poses;
             std::vector<UnitRayCacheEntry> unit_rays_cache;
             uint64_t unit_rays_clock = 0;
@@ -1813,6 +1815,35 @@ namespace geosun::splat::training {
                 };
             }
 
+            gsplat_lfs::PersistentGidToVis persistent_gid_to_vis{};
+            if (on_sh_colors_ready && ctx.vis_gids_ptr != nullptr && N > 0) {
+                auto& gid_buf = gsplat_thread_caches.gid_to_vis_buf;
+                if (!gid_buf.is_valid() || gid_buf.numel() != static_cast<size_t>(N) ||
+                    gid_buf.dtype() != core::DataType::Int32 || gid_buf.device() != core::Device::CUDA ||
+                    !gid_buf.is_contiguous()) {
+                    gid_buf = core::Tensor::empty({static_cast<size_t>(N)}, core::Device::CUDA, core::DataType::Int32);
+                    gsplat_thread_caches.gid_to_vis_dirty = true;
+                }
+                gid_buf.sync_to_stream(stream);
+                if (gsplat_thread_caches.gid_to_vis_dirty) {
+                    LFS_CUDA_CHECK_MSG(
+                        cudaMemsetAsync(gid_buf.ptr<int32_t>(), 0xff,
+                                        static_cast<size_t>(N) * sizeof(int32_t), stream),
+                        "gsplat persistent gid_to_vis fill -1");
+                    gsplat_thread_caches.gid_to_vis_dirty = false;
+                }
+                gid_buf.set_stream(stream);
+                persistent_gid_to_vis = gsplat_lfs::PersistentGidToVis{
+                    .buffer = gid_buf.ptr<int32_t>(),
+                    .size = N,
+                    .dirty = &gsplat_thread_caches.gid_to_vis_dirty,
+                    .clear_fn = [](const int32_t* vis_gids, uint32_t nnz, int32_t* gid_to_vis, cudaStream_t s) {
+                        kernels::launch_zero_rows_at_indices(
+                            vis_gids, nnz, nullptr, nullptr, nullptr, nullptr, gid_to_vis, -1, s);
+                    },
+                };
+            }
+
             // Call backward with raw pointers
             gsplat_lfs::rasterize_from_world_with_sh_bwd(
                 ctx.means.ptr<float>(),
@@ -1892,7 +1923,8 @@ namespace geosun::splat::training {
                 ctx.vis_gids_ptr,
                 ctx.nnz,
                 sh0_clamp_ref_ptr,
-                ctx.visible_splats_ptr);
+                ctx.visible_splats_ptr,
+                persistent_gid_to_vis.buffer ? &persistent_gid_to_vis : nullptr);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
@@ -1971,6 +2003,8 @@ namespace geosun::splat::training {
         gsplat_thread_caches.geometry_bg = {};
         gsplat_thread_caches.tile_sub_masks = {};
         gsplat_thread_caches.vis_gids = {};
+        gsplat_thread_caches.gid_to_vis_buf = {};
+        gsplat_thread_caches.gid_to_vis_dirty = true;
         gsplat_thread_caches.unit_rays_cache.clear();
         gsplat_thread_caches.shutter_poses.clear();
         return !gsplat_thread_caches.K.is_valid() &&

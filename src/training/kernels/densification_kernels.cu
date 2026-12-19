@@ -1100,4 +1100,110 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.decay_screen_share");
     }
 
+    namespace {
+        __global__ void mask_grad_open_unit_interval_inplace_kernel(
+            const float* __restrict__ val,
+            float* __restrict__ grad,
+            const size_t n) {
+            const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+            for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+                const float v = val[i];
+                if (!(v > 0.0f && v < 1.0f)) {
+                    grad[i] = 0.0f;
+                }
+            }
+        }
+
+        __global__ void mask_grad_lt_one_inplace_kernel(
+            const float* __restrict__ val,
+            float* __restrict__ grad,
+            const size_t n) {
+            const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+            for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+                if (!(val[i] < 1.0f)) {
+                    grad[i] = 0.0f;
+                }
+            }
+        }
+
+        __global__ void zero_rows_at_indices_kernel(
+            const int32_t* __restrict__ indices,
+            const uint32_t count,
+            float* __restrict__ p0,
+            float* __restrict__ p1,
+            float* __restrict__ p2,
+            float* __restrict__ p3,
+            int32_t* __restrict__ gid_to_vis,
+            const int32_t gid_fill_val) {
+            const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= count)
+                return;
+            const int32_t idx = indices[i];
+            if (idx < 0)
+                return;
+            if (p0)
+                p0[idx] = 0.0f;
+            if (p1)
+                p1[idx] = 0.0f;
+            if (p2)
+                p2[idx] = 0.0f;
+            if (p3)
+                p3[idx] = 0.0f;
+            if (gid_to_vis)
+                gid_to_vis[idx] = gid_fill_val;
+        }
+    } // namespace
+
+    void launch_mask_grad_open_unit_interval_inplace(
+        const float* val,
+        float* grad,
+        const size_t n,
+        cudaStream_t stream) {
+        if (n == 0 || val == nullptr || grad == nullptr)
+            return;
+        stream = geosun::splat::resolve_stream(stream);
+        constexpr int kBlock = 256;
+        const size_t wanted = (n + kBlock - 1) / kBlock;
+        const int blocks = static_cast<int>(std::clamp<size_t>(wanted, 1u, 65535u));
+        mask_grad_open_unit_interval_inplace_kernel<<<blocks, kBlock, 0, stream>>>(val, grad, n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.loss.mask_grad_open_unit_interval_inplace");
+    }
+
+    void launch_mask_grad_lt_one_inplace(
+        const float* val,
+        float* grad,
+        const size_t n,
+        cudaStream_t stream) {
+        if (n == 0 || val == nullptr || grad == nullptr)
+            return;
+        stream = geosun::splat::resolve_stream(stream);
+        constexpr int kBlock = 256;
+        const size_t wanted = (n + kBlock - 1) / kBlock;
+        const int blocks = static_cast<int>(std::clamp<size_t>(wanted, 1u, 65535u));
+        mask_grad_lt_one_inplace_kernel<<<blocks, kBlock, 0, stream>>>(val, grad, n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.loss.mask_grad_lt_one_inplace");
+    }
+
+    void launch_zero_rows_at_indices(
+        const int32_t* indices,
+        const uint32_t count,
+        float* p0,
+        float* p1,
+        float* p2,
+        float* p3,
+        int32_t* gid_to_vis,
+        const int32_t gid_fill_val,
+        cudaStream_t stream) {
+        if (count == 0u || indices == nullptr)
+            return;
+        if (!p0 && !p1 && !p2 && !p3 && !gid_to_vis)
+            return;
+        stream = geosun::splat::resolve_stream(stream);
+        constexpr uint32_t kBlock = 256u;
+        const uint32_t blocks = (count + kBlock - 1u) / kBlock;
+        zero_rows_at_indices_kernel<<<blocks, kBlock, 0, stream>>>(
+            indices, count, p0, p1, p2, p3, gid_to_vis, gid_fill_val);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.zero_rows_at_indices");
+    }
+
 } // namespace geosun::splat::training::kernels

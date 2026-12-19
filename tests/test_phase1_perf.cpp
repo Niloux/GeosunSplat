@@ -7,8 +7,12 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "training/components/bilateral_grid.hpp"
+#include "training/components/camera_veiling_glare.hpp"
 #include "training/components/host_camera_map_cache.hpp"
 #include "training/joint_adam_codec.hpp"
+#include "training/kernels/bilateral_grid.cuh"
+#include "training/kernels/densification_kernels.hpp"
 #include "training/morton_reorder.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/optimizer/cuda/include/adam_api.h"
@@ -19,6 +23,7 @@
 #include "training/rasterization/gsplat/TileBatch.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 #include "training/strategies/mrnf.hpp"
+#include "training/trainer.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -3411,6 +3416,320 @@ namespace {
         }
         const size_t arena_used_after = global_arena.get_memory_info().current_usage;
         EXPECT_EQ(arena_used_after, arena_used_before);
+    }
+
+    TEST(Phase1PerfTest, DualMetricDepthGuidanceAndAppearanceApplyToParity) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        auto bitwise_eq_vec = [](const std::vector<float>& got, const std::vector<float>& exp, const char* label) {
+            ASSERT_EQ(got.size(), exp.size()) << label;
+            for (size_t i = 0; i < exp.size(); ++i) {
+                uint32_t a = 0, b = 0;
+                std::memcpy(&a, &got[i], sizeof(a));
+                std::memcpy(&b, &exp[i], sizeof(b));
+                ASSERT_EQ(a, b) << label << "[" << i << "] got=" << got[i] << " exp=" << exp[i];
+            }
+        };
+
+        // 1) Dual metric depth guidance vs two single-output launches
+        constexpr int kH = 16;
+        constexpr int kW = 24;
+        constexpr int kHW = kH * kW;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> h_target(kHW), h_rdepth(kHW), h_ralpha(kHW);
+        for (int i = 0; i < kHW; ++i) {
+            if (i % 7 == 0) {
+                h_target[i] = 0.0f; // below 0.02 -> fallback to rendered depth
+                h_rdepth[i] = 0.8f + 0.05f * static_cast<float>(i % 19);
+                h_ralpha[i] = 0.9f;
+            } else if (i % 7 == 1) {
+                h_target[i] = qnan; // NaN -> fallback to rendered depth -> low alpha -> fallback_a/b
+                h_rdepth[i] = 5.0f;
+                h_ralpha[i] = 0.05f;
+            } else if (i % 7 == 2) {
+                h_target[i] = 0.021f; // near min -> tests fmaxf(d, 0.05f)
+                h_rdepth[i] = 2.0f;
+                h_ralpha[i] = 0.5f;
+            } else {
+                h_target[i] = 0.05f + 0.95f * static_cast<float>(i % 41) / 40.0f;
+                h_rdepth[i] = 1.5f;
+                h_ralpha[i] = 0.8f;
+            }
+        }
+        const Tensor d_target = Tensor::from_vector(h_target, {kH, kW}, Device::CUDA);
+        const Tensor d_rdepth = Tensor::from_vector(h_rdepth, {kH, kW}, Device::CUDA);
+        const Tensor d_ralpha = Tensor::from_vector(h_ralpha, {kH, kW}, Device::CUDA);
+        Tensor ref_a = Tensor::empty({kH, kW}, Device::CUDA);
+        Tensor ref_b = Tensor::empty({kH, kW}, Device::CUDA);
+        Tensor dual_a = Tensor::empty({kH, kW}, Device::CUDA);
+        Tensor dual_b = Tensor::empty({kH, kW}, Device::CUDA);
+
+        const float anchor_scale = 12.0f;
+        const float anchor_shift = 0.1f;
+        const float lo_a = -1.2f, hi_a = 2.7f, fb_a = 15.0f;
+        const float lo_b = -0.3f, hi_b = 1.9f, fb_b = 4.5f;
+        kernels::launch_build_metric_depth_guidance(
+            d_target.ptr<float>(), d_rdepth.ptr<float>(), d_ralpha.ptr<float>(),
+            ref_a.ptr<float>(), kH, kW, anchor_scale, anchor_shift, lo_a, hi_a, fb_a, nullptr);
+        kernels::launch_build_metric_depth_guidance(
+            d_target.ptr<float>(), d_rdepth.ptr<float>(), d_ralpha.ptr<float>(),
+            ref_b.ptr<float>(), kH, kW, anchor_scale, anchor_shift, lo_b, hi_b, fb_b, nullptr);
+        kernels::launch_build_metric_depth_guidance_dual(
+            d_target.ptr<float>(), d_rdepth.ptr<float>(), d_ralpha.ptr<float>(),
+            dual_a.ptr<float>(), dual_b.ptr<float>(), kH, kW, anchor_scale, anchor_shift,
+            lo_a, hi_a, fb_a, lo_b, hi_b, fb_b, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        bitwise_eq_vec(dual_a.cpu().to_vector(), ref_a.cpu().to_vector(), "depth_guidance_dual_a");
+        bitwise_eq_vec(dual_b.cpu().to_vector(), ref_b.cpu().to_vector(), "depth_guidance_dual_b");
+
+        // 2) BilateralGrid::apply_to vs clone() + apply_in_place (CHW and HWC, with and without guidance)
+        std::mt19937 rng(20261221u);
+        std::uniform_real_distribution<float> dist_g(-0.25f, 0.25f);
+        std::uniform_real_distribution<float> dist_rgb(0.05f, 0.95f);
+
+        BilateralGrid bg(2, 4, 4, 4, 100);
+        {
+            auto& g_host = bg.grids();
+            float* gp = g_host.ptr<float>();
+            for (size_t i = 0; i < g_host.numel(); ++i) {
+                gp[i] = dist_g(rng);
+            }
+        }
+        std::vector<float> h_rgb_chw(3 * kHW);
+        for (float& v : h_rgb_chw) {
+            v = dist_rgb(rng);
+        }
+        const Tensor src_chw = Tensor::from_vector(h_rgb_chw, {3, kH, kW}, Device::CUDA);
+        const Tensor src_hwc = Tensor::from_vector(h_rgb_chw, {kH, kW, 3}, Device::CUDA);
+        Tensor bilat_out;
+
+        for (const bool with_guidance : {false, true}) {
+            const Tensor guide = with_guidance ? ref_a : Tensor{};
+            Tensor ref_chw = src_chw.clone();
+            bg.apply_in_place(ref_chw, 1, guide);
+            bg.apply_to(src_chw, bilat_out, 1, guide);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const void* ptr_first = bilat_out.data_ptr();
+            bitwise_eq_vec(bilat_out.cpu().to_vector(), ref_chw.cpu().to_vector(),
+                           with_guidance ? "bilat_chw_guided" : "bilat_chw");
+            bitwise_eq_vec(src_chw.cpu().to_vector(), h_rgb_chw, "bilat_src_chw_untouched");
+
+            // Reuse same output buffer on repeated call with same shape.
+            bg.apply_to(src_chw, bilat_out, 0, guide);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_EQ(bilat_out.data_ptr(), ptr_first);
+            Tensor ref_chw0 = src_chw.clone();
+            bg.apply_in_place(ref_chw0, 0, guide);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            bitwise_eq_vec(bilat_out.cpu().to_vector(), ref_chw0.cpu().to_vector(), "bilat_chw_reuse");
+
+            // HWC path
+            Tensor ref_hwc = src_hwc.clone();
+            bg.apply_in_place(ref_hwc, 1, guide);
+            Tensor bilat_hwc_out;
+            bg.apply_to(src_hwc, bilat_hwc_out, 1, guide);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            bitwise_eq_vec(bilat_hwc_out.cpu().to_vector(), ref_hwc.cpu().to_vector(),
+                           with_guidance ? "bilat_hwc_guided" : "bilat_hwc");
+            bitwise_eq_vec(src_hwc.cpu().to_vector(), h_rgb_chw, "bilat_src_hwc_untouched");
+        }
+
+        // 3) CameraVeilingGlare::apply_to vs clone() + apply_in_place
+        CameraVeilingGlare::Config glare_cfg{};
+        glare_cfg.height = 8;
+        glare_cfg.width = 8;
+        CameraVeilingGlare glare(2, 100, glare_cfg);
+        std::vector<float> h_glare(glare.grid().numel());
+        for (size_t i = 0; i < h_glare.size(); ++i) {
+            h_glare[i] = (i % 3 == 0) ? -0.05f : (0.02f + 0.08f * static_cast<float>(i % 7) / 6.0f);
+        }
+        ASSERT_EQ(cudaMemcpy(glare.grid().data_ptr(), h_glare.data(),
+                             h_glare.size() * sizeof(float), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        Tensor glare_ref = src_chw.clone();
+        glare.apply_in_place(glare_ref, 1);
+        Tensor glare_out;
+        glare.apply_to(src_chw, glare_out, 1);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const void* glare_ptr_first = glare_out.data_ptr();
+        bitwise_eq_vec(glare_out.cpu().to_vector(), glare_ref.cpu().to_vector(), "glare_apply_to");
+        bitwise_eq_vec(src_chw.cpu().to_vector(), h_rgb_chw, "glare_src_untouched");
+
+        glare.apply_to(src_chw, glare_out, -1); // invalid slot copies source without mutating source
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(glare_out.data_ptr(), glare_ptr_first);
+        bitwise_eq_vec(glare_out.cpu().to_vector(), h_rgb_chw, "glare_invalid_slot_copy");
+        bitwise_eq_vec(src_chw.cpu().to_vector(), h_rgb_chw, "glare_src_untouched_invalid");
+
+        // 4) NaN-safe zero-alloc mask kernels
+        const std::vector<float> base_vals = {
+            -0.1f, 0.0f, 0.5f, 1.0f, 1.2f, qnan,
+            -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+        constexpr size_t kMaskN = 512;
+        std::vector<float> h_vals(kMaskN), h_grad_init(kMaskN);
+        std::vector<float> exp_open(kMaskN), exp_lt1(kMaskN);
+        for (size_t i = 0; i < kMaskN; ++i) {
+            const float v = base_vals[i % base_vals.size()];
+            const float g = 1.5f + static_cast<float>(i) * 0.25f;
+            h_vals[i] = v;
+            h_grad_init[i] = g;
+            exp_open[i] = (v > 0.0f && v < 1.0f) ? g : 0.0f;
+            exp_lt1[i] = (v < 1.0f) ? g : 0.0f;
+        }
+        const Tensor d_vals = Tensor::from_vector(h_vals, {kMaskN}, Device::CUDA);
+        Tensor d_grad_open = Tensor::from_vector(h_grad_init, {kMaskN}, Device::CUDA);
+        Tensor d_grad_lt1 = Tensor::from_vector(h_grad_init, {kMaskN}, Device::CUDA);
+        kernels::launch_mask_grad_open_unit_interval_inplace(
+            d_vals.ptr<float>(), d_grad_open.ptr<float>(), kMaskN, nullptr);
+        kernels::launch_mask_grad_lt_one_inplace(
+            d_vals.ptr<float>(), d_grad_lt1.ptr<float>(), kMaskN, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        bitwise_eq_vec(d_grad_open.cpu().to_vector(), exp_open, "mask_open_unit_interval");
+        bitwise_eq_vec(d_grad_lt1.cpu().to_vector(), exp_lt1, "mask_lt_one");
+    }
+
+    TEST(Phase1PerfTest, SparseRowZeroingAndFullFallbackOnMutation) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        constexpr size_t kN = 1024;
+        constexpr uint32_t kVisCount = 128;
+
+        std::vector<float> h_p0(kN), h_p1(kN), h_p2(kN), h_p3(kN);
+        std::vector<int32_t> h_gid(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            h_p0[i] = 10.0f + static_cast<float>(i);
+            h_p1[i] = 20.0f + static_cast<float>(i);
+            h_p2[i] = 30.0f + static_cast<float>(i);
+            h_p3[i] = 40.0f + static_cast<float>(i);
+            h_gid[i] = static_cast<int32_t>(i + 7);
+        }
+        std::vector<int32_t> h_vis(kVisCount);
+        std::vector<uint8_t> is_vis(kN, 0u);
+        for (uint32_t i = 0; i < kVisCount; ++i) {
+            const int32_t idx = static_cast<int32_t>((i * 7u + 3u) % kN);
+            h_vis[i] = idx;
+            is_vis[static_cast<size_t>(idx)] = 1u;
+        }
+        // Negative index must be safely ignored.
+        std::vector<int32_t> h_vis_with_neg = h_vis;
+        h_vis_with_neg.push_back(-1);
+
+        Tensor p0 = Tensor::from_vector(h_p0, {kN}, Device::CUDA);
+        Tensor p1 = Tensor::from_vector(h_p1, {kN}, Device::CUDA);
+        Tensor p2 = Tensor::from_vector(h_p2, {kN}, Device::CUDA);
+        Tensor p3 = Tensor::from_vector(h_p3, {kN}, Device::CUDA);
+        Tensor gid = Tensor::from_vector(h_gid, {kN}, Device::CUDA);
+        Tensor vis = Tensor::from_vector(h_vis_with_neg, {h_vis_with_neg.size()}, Device::CUDA);
+
+        // count == 0 is a no-op
+        kernels::launch_zero_rows_at_indices(
+            vis.ptr<int32_t>(), 0u,
+            p0.ptr<float>(), p1.ptr<float>(), p2.ptr<float>(), p3.ptr<float>(),
+            gid.ptr<int32_t>(), -1, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(p0.cpu().to_vector(), h_p0);
+        EXPECT_EQ(gid.cpu().to_vector_int(), h_gid);
+
+        // Partial null pointers allowed
+        kernels::launch_zero_rows_at_indices(
+            vis.ptr<int32_t>(), static_cast<uint32_t>(h_vis_with_neg.size()),
+            p0.ptr<float>(), nullptr, p2.ptr<float>(), nullptr,
+            nullptr, -1, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        {
+            const auto v0 = p0.cpu().to_vector();
+            const auto v1 = p1.cpu().to_vector();
+            const auto v2 = p2.cpu().to_vector();
+            const auto v3 = p3.cpu().to_vector();
+            const auto vg = gid.cpu().to_vector_int();
+            for (size_t i = 0; i < kN; ++i) {
+                EXPECT_FLOAT_EQ(v0[i], is_vis[i] ? 0.0f : h_p0[i]);
+                EXPECT_FLOAT_EQ(v1[i], h_p1[i]);
+                EXPECT_FLOAT_EQ(v2[i], is_vis[i] ? 0.0f : h_p2[i]);
+                EXPECT_FLOAT_EQ(v3[i], h_p3[i]);
+                EXPECT_EQ(vg[i], h_gid[i]);
+            }
+        }
+
+        // All 4 float arrays + gid_to_vis
+        kernels::launch_zero_rows_at_indices(
+            vis.ptr<int32_t>(), static_cast<uint32_t>(h_vis_with_neg.size()),
+            p0.ptr<float>(), p1.ptr<float>(), p2.ptr<float>(), p3.ptr<float>(),
+            gid.ptr<int32_t>(), -1, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        {
+            const auto v0 = p0.cpu().to_vector();
+            const auto v1 = p1.cpu().to_vector();
+            const auto v2 = p2.cpu().to_vector();
+            const auto v3 = p3.cpu().to_vector();
+            const auto vg = gid.cpu().to_vector_int();
+            for (size_t i = 0; i < kN; ++i) {
+                EXPECT_FLOAT_EQ(v0[i], is_vis[i] ? 0.0f : h_p0[i]);
+                EXPECT_FLOAT_EQ(v1[i], is_vis[i] ? 0.0f : h_p1[i]);
+                EXPECT_FLOAT_EQ(v2[i], is_vis[i] ? 0.0f : h_p2[i]);
+                EXPECT_FLOAT_EQ(v3[i], is_vis[i] ? 0.0f : h_p3[i]);
+                EXPECT_EQ(vg[i], is_vis[i] ? -1 : h_gid[i]);
+            }
+        }
+
+        // Production sparse-reset invalidation state machine
+        SparseRowResetState state;
+        const std::array<const void*, 4> ptrs_a = {p0.data_ptr(), p1.data_ptr(), p2.data_ptr(), p3.data_ptr()};
+        const std::array<const void*, 4> ptrs_b = {p0.data_ptr(), p1.data_ptr(), p2.data_ptr(), p0.data_ptr()};
+        constexpr uint32_t kPeak = SparseRowResetState::kBlendPeak;
+        constexpr uint32_t kAll = SparseRowResetState::kBlendPeak |
+                                  SparseRowResetState::kBehindFront |
+                                  SparseRowResetState::kBehindBack |
+                                  SparseRowResetState::kBehindConfirm;
+
+        // First step: full clear
+        auto plan = state.plan(kN, kPeak, ptrs_a);
+        EXPECT_FALSE(plan.use_sparse);
+        EXPECT_EQ(plan.full_zero_mask, kPeak);
+
+        // Normal consecutive step: sparse clear
+        state.record_step(kN, kPeak, ptrs_a, kVisCount);
+        plan = state.plan(kN, kPeak, ptrs_a);
+        EXPECT_TRUE(plan.use_sparse);
+        EXPECT_EQ(plan.sparse_mask, kPeak);
+        EXPECT_EQ(plan.full_zero_mask, 0u);
+        EXPECT_EQ(state.prev_vis_count(), kVisCount);
+
+        // Model size change: full clear
+        plan = state.plan(kN + 1u, kPeak, ptrs_a);
+        EXPECT_FALSE(plan.use_sparse);
+        EXPECT_EQ(plan.full_zero_mask, kPeak);
+
+        // Newly activated behind buffers: full clear
+        plan = state.plan(kN, kAll, ptrs_a);
+        EXPECT_FALSE(plan.use_sparse);
+        EXPECT_EQ(plan.full_zero_mask, kAll);
+
+        // Record all 4 active -> consecutive step uses sparse clear for all 4
+        state.record_step(kN, kAll, ptrs_a, kVisCount);
+        plan = state.plan(kN, kAll, ptrs_a);
+        EXPECT_TRUE(plan.use_sparse);
+        EXPECT_EQ(plan.sparse_mask, kAll);
+        EXPECT_EQ(plan.full_zero_mask, 0u);
+
+        // Buffer reallocation (pointer changed): full clear
+        plan = state.plan(kN, kAll, ptrs_b);
+        EXPECT_FALSE(plan.use_sparse);
+        EXPECT_EQ(plan.full_zero_mask, kAll);
+
+        // Mutation invalidation (refine / Morton / OOM retry): full clear
+        state.invalidate();
+        plan = state.plan(kN, kAll, ptrs_a);
+        EXPECT_FALSE(plan.use_sparse);
+        EXPECT_EQ(plan.full_zero_mask, kAll);
     }
 
 } // namespace

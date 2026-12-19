@@ -53,6 +53,18 @@ namespace geosun::splat::training::kernels {
         int w,
         cudaStream_t stream = nullptr);
 
+    // Out-of-place (or in-place when rgb_out_chw == rgb_in_chw) veiling-glare forward:
+    //   rgb_out[c, y, x] = rgb_in[c, y, x] + max(0, bilinear(grid_cam[c], y, x))
+    void launch_veiling_glare_forward_to_chw(
+        const float* grid_cam,
+        const float* rgb_in_chw,
+        float* rgb_out_chw,
+        int H_g,
+        int W_g,
+        int h,
+        int w,
+        cudaStream_t stream = nullptr);
+
     // Deterministic gather reduction for veiling-glare backward:
     // accumulates dL/d(grid_cam) into grad_grid_cam [3, H_g, W_g].
     void launch_veiling_glare_backward_chw(

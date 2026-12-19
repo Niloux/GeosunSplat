@@ -636,6 +636,21 @@ namespace geosun::splat::training {
 
     } // namespace
 
+    void Trainer::release_step_scratch() {
+        bilateral_depth_guide_ = {};
+        bilateral_depth_reduce_buf_ = {};
+        bilateral_depth_bounds_buf_ = {};
+        camera_light_depth_guide_ = {};
+        fg_base_buf_ = {};
+        cam_light_out_buf_ = {};
+        bilat_out_buf_ = {};
+        scene_lit_buf_ = {};
+        grad_scene_total_buf_ = {};
+        raw_grad_buf_ = {};
+        prev_vis_gids_ = {};
+        sparse_row_reset_.invalidate();
+    }
+
     void Trainer::release_training_transient_state_at_boundary() {
         // These tensors are recreated lazily by train_step. Keep the model,
         // optimizer, and evaluator for resume.
@@ -678,9 +693,7 @@ namespace geosun::splat::training {
         free_space_weight_ = {};
         behind_surface_limit_ = {};
         behind_surface_weight_ = {};
-        bilateral_depth_guide_ = {};
-        bilateral_depth_reduce_buf_ = {};
-        bilateral_depth_bounds_buf_ = {};
+        release_step_scratch();
         roi_weight_map_ = {};
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
@@ -763,7 +776,7 @@ namespace geosun::splat::training {
         camera_veiling_glare_.reset();
         camera_light_slot_map_.clear();
         global_depth_bounds_ready_ = false;
-        camera_light_depth_guide_ = {};
+        release_step_scratch();
         ppisp_.reset();
         calibration_correction_.reset();
         photometric_weights_.clear();
@@ -2778,7 +2791,7 @@ namespace geosun::splat::training {
         camera_veiling_glare_.reset();
         camera_light_slot_map_.clear();
         global_depth_bounds_ready_ = false;
-        camera_light_depth_guide_ = {};
+        release_step_scratch();
         ppisp_.reset();
         calibration_correction_.reset();
         skybox_.reset();

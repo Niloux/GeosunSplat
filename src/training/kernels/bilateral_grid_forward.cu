@@ -241,6 +241,16 @@ namespace geosun::splat::training::kernels {
         return false;
     }
 
+    __device__ __forceinline__ float normalize_metric_depth_log(
+        const float log_depth,
+        const float log_lo,
+        const float inv_log_span) {
+        // Explicit rounding barriers prevent -use_fast_math from reassociating differently
+        // between single-output and dual-output kernels.
+        const float norm = __fmul_rn(__fsub_rn(log_depth, log_lo), inv_log_span);
+        return isfinite(norm) ? fminf(1.0f, fmaxf(0.0f, norm)) : 0.5f;
+    }
+
     __global__ void build_metric_depth_guidance_kernel(
         const float* __restrict__ target_depth,
         const float* __restrict__ rendered_depth,
@@ -260,8 +270,40 @@ namespace geosun::splat::training::kernels {
             idx, target_depth, rendered_depth, rendered_alpha,
             anchor_scale, anchor_shift, target_depth != nullptr, d);
         d = fmaxf(d, 0.05f);
-        const float norm = (logf(d) - log_lo) * inv_log_span;
-        guidance_out[idx] = isfinite(norm) ? fminf(1.0f, fmaxf(0.0f, norm)) : 0.5f;
+        guidance_out[idx] = normalize_metric_depth_log(logf(d), log_lo, inv_log_span);
+    }
+
+    __global__ void build_metric_depth_guidance_dual_kernel(
+        const float* __restrict__ target_depth,
+        const float* __restrict__ rendered_depth,
+        const float* __restrict__ rendered_alpha,
+        float* __restrict__ guidance_out_a,
+        float* __restrict__ guidance_out_b,
+        const int hw,
+        const float anchor_scale,
+        const float anchor_shift,
+        const float log_lo_a,
+        const float inv_log_span_a,
+        const float fallback_a,
+        const float log_lo_b,
+        const float inv_log_span_b,
+        const float fallback_b) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= hw)
+            return;
+        float resolved = 0.0f;
+        const bool has_sample = resolve_depth_guidance_sample(
+            idx, target_depth, rendered_depth, rendered_alpha,
+            anchor_scale, anchor_shift, target_depth != nullptr, resolved);
+        const float log_resolved = has_sample ? logf(fmaxf(resolved, 0.05f)) : 0.0f;
+        if (guidance_out_a) {
+            const float ld = has_sample ? log_resolved : logf(fmaxf(fallback_a, 0.05f));
+            guidance_out_a[idx] = normalize_metric_depth_log(ld, log_lo_a, inv_log_span_a);
+        }
+        if (guidance_out_b) {
+            const float ld = has_sample ? log_resolved : logf(fmaxf(fallback_b, 0.05f));
+            guidance_out_b[idx] = normalize_metric_depth_log(ld, log_lo_b, inv_log_span_b);
+        }
     }
 
     __global__ void auto_depth_stats_stage1_kernel(
@@ -403,6 +445,39 @@ namespace geosun::splat::training::kernels {
             target_depth, rendered_depth, rendered_alpha, guidance_out,
             hw, anchor_scale, anchor_shift, log_lo, inv_log_span, fallback_depth);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.build_metric_depth_guidance");
+    }
+
+    void launch_build_metric_depth_guidance_dual(
+        const float* target_depth,
+        const float* rendered_depth,
+        const float* rendered_alpha,
+        float* guidance_out_a,
+        float* guidance_out_b,
+        const int h,
+        const int w,
+        const float anchor_scale,
+        const float anchor_shift,
+        const float log_lo_a,
+        const float log_hi_a,
+        const float fallback_a,
+        const float log_lo_b,
+        const float log_hi_b,
+        const float fallback_b,
+        cudaStream_t stream) {
+        assert(h > 0 && w > 0);
+        if (!guidance_out_a && !guidance_out_b)
+            return;
+        stream = resolve_stream(stream);
+        const int hw = h * w;
+        const int blocks = (hw + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        const float inv_log_span_a = 1.0f / fmaxf(log_hi_a - log_lo_a, 0.25f);
+        const float inv_log_span_b = 1.0f / fmaxf(log_hi_b - log_lo_b, 0.25f);
+        build_metric_depth_guidance_dual_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
+            target_depth, rendered_depth, rendered_alpha, guidance_out_a, guidance_out_b,
+            hw, anchor_scale, anchor_shift,
+            log_lo_a, inv_log_span_a, fallback_a,
+            log_lo_b, inv_log_span_b, fallback_b);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.build_metric_depth_guidance_dual");
     }
 
     void launch_build_auto_depth_guidance(

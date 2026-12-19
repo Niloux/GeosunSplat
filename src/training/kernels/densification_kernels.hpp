@@ -209,4 +209,32 @@ namespace geosun::splat::training::kernels {
         size_t n,
         cudaStream_t stream = nullptr);
 
+    /// Zero grad[i] wherever !(val[i] > 0.0f && val[i] < 1.0f) (NaN-safe, zero allocation).
+    void launch_mask_grad_open_unit_interval_inplace(
+        const float* val,
+        float* grad,
+        size_t n,
+        cudaStream_t stream = nullptr);
+
+    /// Zero grad[i] wherever !(val[i] < 1.0f) (NaN-safe, zero allocation).
+    void launch_mask_grad_lt_one_inplace(
+        const float* val,
+        float* grad,
+        size_t n,
+        cudaStream_t stream = nullptr);
+
+    /// Sparsely clear up to 4 float row buffers (to 0.0f) and an optional int32 gid_to_vis
+    /// table (to gid_fill_val) at the given indices. Any subset of pointers may be null;
+    /// count == 0 is a no-op; negative indices are ignored.
+    void launch_zero_rows_at_indices(
+        const int32_t* indices,
+        uint32_t count,
+        float* p0,
+        float* p1,
+        float* p2,
+        float* p3,
+        int32_t* gid_to_vis,
+        int32_t gid_fill_val,
+        cudaStream_t stream = nullptr);
+
 } // namespace geosun::splat::training::kernels

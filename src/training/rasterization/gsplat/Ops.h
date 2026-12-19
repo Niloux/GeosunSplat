@@ -339,12 +339,20 @@ namespace gsplat_lfs {
         uint32_t* d_nnz_out,
         cudaStream_t stream = nullptr);
 
+    struct PersistentGidToVis {
+        int32_t* buffer = nullptr;
+        uint32_t size = 0;
+        bool* dirty = nullptr;
+        void (*clear_fn)(const int32_t* vis_gids, uint32_t nnz, int32_t* gid_to_vis, cudaStream_t stream) = nullptr;
+    };
+
     void launch_scatter_gid_to_vis(
         const int32_t* vis_gids,
         uint32_t nnz,
         uint32_t N,
         int32_t* gid_to_vis,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        bool skip_fill = false);
 
     //=========================================================================
     // Rasterization - Forward
@@ -795,6 +803,7 @@ namespace gsplat_lfs {
         const int32_t* vis_gids = nullptr,
         uint32_t nnz = 0,
         const float* sh0_clamp_ref = nullptr,
-        const VisibleSplat* visible_splats = nullptr);
+        const VisibleSplat* visible_splats = nullptr,
+        const PersistentGidToVis* persistent_gid_to_vis = nullptr);
 
 } // namespace gsplat_lfs

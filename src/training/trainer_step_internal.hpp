@@ -329,6 +329,8 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor behind_step_front_rows;
         geosun::splat::core::Tensor behind_step_back_rows;
         geosun::splat::core::Tensor behind_step_confirm_rows;
+        uint32_t sparse_reset_active_mask = 0u;
+        std::array<const void*, 4> sparse_reset_ptrs{};
         geosun::splat::core::Tensor edge_score_scratch;
         geosun::splat::core::Tensor edge_weight_map;
         geosun::splat::core::Tensor fused_scale_reg_loss_gpu;

@@ -73,6 +73,23 @@ namespace geosun::splat::training::kernels {
         float fallback_depth,
         cudaStream_t stream = nullptr);
 
+    void launch_build_metric_depth_guidance_dual(
+        const float* target_depth,
+        const float* rendered_depth,
+        const float* rendered_alpha,
+        float* guidance_out_a,
+        float* guidance_out_b,
+        int h, int w,
+        float anchor_scale,
+        float anchor_shift,
+        float log_lo_a,
+        float log_hi_a,
+        float fallback_a,
+        float log_lo_b,
+        float log_hi_b,
+        float fallback_b,
+        cudaStream_t stream = nullptr);
+
     void launch_build_auto_depth_guidance(
         const float* rendered_depth,
         const float* rendered_alpha,

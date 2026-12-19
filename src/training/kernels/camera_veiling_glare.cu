@@ -70,7 +70,8 @@ namespace geosun::splat::training::kernels {
 
         __global__ void veiling_glare_forward_chw_kernel(
             const float* __restrict__ grid_cam,
-            float* __restrict__ rgb_chw,
+            const float* rgb_in_chw,
+            float* rgb_out_chw,
             const int H_g,
             const int W_g,
             const int h,
@@ -105,7 +106,8 @@ namespace geosun::splat::training::kernels {
                 const float c0 = g[i00] * (1.0f - fx) + g[i01] * fx;
                 const float c1 = g[i10] * (1.0f - fx) + g[i11] * fx;
                 const float glare = fmaxf(0.0f, c0 * (1.0f - fy) + c1 * fy);
-                rgb_chw[c * hw + idx] += glare;
+                const int off = c * hw + idx;
+                rgb_out_chw[off] = rgb_in_chw[off] + glare;
             }
         }
 
@@ -343,9 +345,10 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.veiling_glare.bg_alpha_grad_corr");
     }
 
-    void launch_veiling_glare_forward_chw(
+    void launch_veiling_glare_forward_to_chw(
         const float* grid_cam,
-        float* rgb_chw,
+        const float* rgb_in_chw,
+        float* rgb_out_chw,
         const int H_g,
         const int W_g,
         const int h,
@@ -356,8 +359,19 @@ namespace geosun::splat::training::kernels {
         const int hw = h * w;
         const int blocks = (hw + kBlockSize - 1) / kBlockSize;
         veiling_glare_forward_chw_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            grid_cam, rgb_chw, H_g, W_g, h, w);
+            grid_cam, rgb_in_chw, rgb_out_chw, H_g, W_g, h, w);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.veiling_glare.forward");
+    }
+
+    void launch_veiling_glare_forward_chw(
+        const float* grid_cam,
+        float* rgb_chw,
+        const int H_g,
+        const int W_g,
+        const int h,
+        const int w,
+        cudaStream_t stream) {
+        launch_veiling_glare_forward_to_chw(grid_cam, rgb_chw, rgb_chw, H_g, W_g, h, w, stream);
     }
 
     void launch_veiling_glare_backward_chw(

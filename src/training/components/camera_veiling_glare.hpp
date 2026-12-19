@@ -36,6 +36,7 @@ namespace geosun::splat::training {
         CameraVeilingGlare() = default;
         CameraVeilingGlare(int num_cameras, int total_steps, Config config = {});
 
+        void apply_to(const geosun::splat::core::Tensor& rgb_chw, geosun::splat::core::Tensor& out_chw, int cam_slot) const;
         void apply_in_place(geosun::splat::core::Tensor& rgb_chw, int cam_slot) const;
         void backward(const geosun::splat::core::Tensor& grad_rgb_chw, int cam_slot);
         geosun::splat::core::Tensor step_camera(int cam_slot);

@@ -151,6 +151,79 @@ namespace geosun::splat::training {
         }
     };
 
+    // Tracks whether per-step Gaussian row buffers (blend_peak / behind_step_*) were
+    // written strictly at prev_vis_gids_ on the immediately preceding completed step.
+    // Any mutation (first step, model size change, refine, Morton reorder, OOM retry,
+    // buffer reallocation, or newly activated buffer) forces a full zero_() fallback.
+    struct SparseRowResetPlan {
+        bool use_sparse = false;
+        uint32_t sparse_mask = 0u;
+        uint32_t full_zero_mask = 0u;
+    };
+
+    class SparseRowResetState {
+    public:
+        static constexpr uint32_t kBlendPeak = 1u << 0;
+        static constexpr uint32_t kBehindFront = 1u << 1;
+        static constexpr uint32_t kBehindBack = 1u << 2;
+        static constexpr uint32_t kBehindConfirm = 1u << 3;
+
+        [[nodiscard]] SparseRowResetPlan plan(
+            const size_t model_size,
+            const uint32_t active_mask,
+            const std::array<const void*, 4>& ptrs) const noexcept {
+            if (active_mask == 0u) {
+                return {};
+            }
+            if (!valid_ || model_size == 0u || model_size != model_size_) {
+                return {.use_sparse = false, .sparse_mask = 0u, .full_zero_mask = active_mask};
+            }
+            if ((active_mask & ~prev_active_mask_) != 0u) {
+                return {.use_sparse = false, .sparse_mask = 0u, .full_zero_mask = active_mask};
+            }
+            for (size_t i = 0; i < 4; ++i) {
+                if ((active_mask & (1u << i)) != 0u && ptrs[i] != prev_ptrs_[i]) {
+                    return {.use_sparse = false, .sparse_mask = 0u, .full_zero_mask = active_mask};
+                }
+            }
+            return {.use_sparse = true, .sparse_mask = active_mask, .full_zero_mask = 0u};
+        }
+
+        void record_step(
+            const size_t model_size,
+            const uint32_t active_mask,
+            const std::array<const void*, 4>& ptrs,
+            const uint32_t vis_count) noexcept {
+            if (model_size == 0u || active_mask == 0u) {
+                invalidate();
+                return;
+            }
+            valid_ = true;
+            model_size_ = model_size;
+            prev_active_mask_ = active_mask;
+            prev_ptrs_ = ptrs;
+            prev_vis_count_ = vis_count;
+        }
+
+        void invalidate() noexcept {
+            valid_ = false;
+            model_size_ = 0u;
+            prev_active_mask_ = 0u;
+            prev_ptrs_ = {};
+            prev_vis_count_ = 0u;
+        }
+
+        [[nodiscard]] bool is_valid() const noexcept { return valid_; }
+        [[nodiscard]] uint32_t prev_vis_count() const noexcept { return prev_vis_count_; }
+
+    private:
+        bool valid_ = false;
+        size_t model_size_ = 0u;
+        uint32_t prev_active_mask_ = 0u;
+        std::array<const void*, 4> prev_ptrs_{};
+        uint32_t prev_vis_count_ = 0u;
+    };
+
     class Trainer {
     public:
         struct GTLoadConfigSnapshot {
@@ -448,6 +521,7 @@ namespace geosun::splat::training {
         // The model, optimizer, and source background image remain resident so
         // a finished/stopped trainer can be resumed without reinitialization.
         void release_training_transient_state_at_boundary();
+        void release_step_scratch();
 
         BackgroundSH& ensure_skybox();
         void publish_skybox_snapshot();
@@ -783,6 +857,14 @@ namespace geosun::splat::training {
         core::Tensor bilateral_depth_reduce_buf_;
         core::Tensor bilateral_depth_bounds_buf_;
         core::Tensor camera_light_depth_guide_;
+        core::Tensor fg_base_buf_;
+        core::Tensor cam_light_out_buf_;
+        core::Tensor bilat_out_buf_;
+        core::Tensor scene_lit_buf_;
+        core::Tensor grad_scene_total_buf_;
+        core::Tensor raw_grad_buf_;
+        core::Tensor prev_vis_gids_;
+        SparseRowResetState sparse_row_reset_{};
         bool global_depth_bounds_ready_ = false;
         float global_depth_log_lo_ = -1.6f;
         float global_depth_log_hi_ = 2.3f;
