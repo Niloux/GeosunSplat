@@ -80,14 +80,6 @@ namespace geosun::splat::training::morton {
     using RowVisitor = std::function<void(geosun::splat::core::Tensor&)>;
     using RowSource = std::function<void(const RowVisitor&)>;
 
-    /// dest[i] <- src[perm[i]] for shN. q16 gather-decodes each dest 256-block
-    /// in one launch (no full fp32 expansion). fp32 / IEEE-f16 keep the
-    /// swizzled gather path.
-    void permute_shN(
-        core::SplatData& splat,
-        const geosun::splat::core::Tensor& perm,
-        cudaStream_t stream = nullptr);
-
     /// Apply Morton ordering to all per-Gaussian model parameters, optimizer
     /// moments, row-indexed aux tensors on `splat` and `extra_rows`. Skips
     /// (and logs at debug) when FrozenRange spans are active, and leaves

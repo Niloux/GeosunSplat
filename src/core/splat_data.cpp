@@ -232,10 +232,14 @@ namespace {
             return Tensor{};
         }
         const size_t cap = std::max(capacity, n);
+        const TensorShape target_shape({n, static_cast<size_t>(layout_coeffs_rest), SH_CHANNELS});
+        auto make_zeros = [&]() {
+            return device == Device::CUDA
+                       ? Tensor::zeros_direct(target_shape, cap, device, DataType::Float32)
+                       : Tensor::zeros(target_shape, device, DataType::Float32);
+        };
         if (!src.is_valid() || src.numel() == 0) {
-            Tensor out = Tensor::zeros_direct(
-                TensorShape({n, static_cast<size_t>(layout_coeffs_rest), SH_CHANNELS}),
-                cap, device, DataType::Float32);
+            Tensor out = make_zeros();
             out.set_name("splat.shN");
             return out;
         }
@@ -260,9 +264,7 @@ namespace {
                 src.set_name("splat.shN");
                 return src;
             }
-            Tensor out = Tensor::zeros_direct(
-                TensorShape({n, static_cast<size_t>(layout_coeffs_rest), SH_CHANNELS}),
-                cap, device, DataType::Float32);
+            Tensor out = make_zeros();
             const size_t copy_k = std::min(src_k, static_cast<size_t>(layout_coeffs_rest));
             if (n > 0 && copy_k > 0) {
                 out.slice(1, 0, static_cast<int>(copy_k))

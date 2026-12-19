@@ -111,16 +111,6 @@ namespace geosun::splat::training::morton {
             Tensor perm32 = perm.dtype() == DataType::Int32 ? perm : perm.to(DataType::Int32);
             permute_rows_in_place(shN, perm32, scratch, stream);
         }
-    } // namespace
-
-    void permute_shN(core::SplatData& splat, const geosun::splat::core::Tensor& perm, cudaStream_t stream) {
-        if (stream == nullptr) {
-            stream = core::getCurrentCUDAStream();
-        }
-        permute_shN_impl(splat, perm, stream, IdleArenaScratch(0, 0, stream));
-    }
-
-    namespace {
 
         void permute_optimizer(AdamOptimizer& optimizer, const Tensor& perm, const Tensor& perm32,
                                cudaStream_t stream, const IdleArenaScratch& borrow, BoundsScratch& bounds_scratch) {

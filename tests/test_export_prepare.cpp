@@ -790,6 +790,52 @@ namespace {
             cam, *loaded_ply, bg, 1.0f, false, geosun::splat::training::GsplatRenderMode::RGB, true);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         EXPECT_EQ(rendered.image.numel(), static_cast<size_t>(3 * kSize * kSize));
+
+        // 5. CPU SplatData with max_sh_degree=3 must handle empty and mismatched shN without hitting CUDA zeros_direct.
+        {
+            const auto dev_cpu = geosun::splat::core::Device::CPU;
+            auto cpu_means = geosun::splat::core::Tensor::zeros({kN, 3}, dev_cpu);
+            auto cpu_sh0 = geosun::splat::core::Tensor::zeros({kN, 1, 3}, dev_cpu);
+            auto cpu_scale = geosun::splat::core::Tensor::zeros({kN, 3}, dev_cpu);
+            auto cpu_rot = geosun::splat::core::Tensor::zeros({kN, 4}, dev_cpu);
+            auto cpu_opacity = geosun::splat::core::Tensor::zeros({kN, 1}, dev_cpu);
+
+            geosun::splat::core::SplatData cpu_empty_sh3(
+                3, cpu_means.clone(), cpu_sh0.clone(), geosun::splat::core::Tensor{},
+                cpu_scale.clone(), cpu_rot.clone(), cpu_opacity.clone(), 1.0f);
+            ASSERT_TRUE(cpu_empty_sh3.shN().is_valid());
+            EXPECT_EQ(cpu_empty_sh3.shN().device(), dev_cpu);
+            EXPECT_EQ(cpu_empty_sh3.shN().shape().dims(), (std::vector<size_t>{kN, 15, 3}));
+            const auto empty_host = cpu_empty_sh3.shN_canonical_cpu();
+            EXPECT_EQ(empty_host.shape().dims(), (std::vector<size_t>{kN, 15, 3}));
+            for (size_t i = 0; i < empty_host.numel(); ++i) {
+                EXPECT_FLOAT_EQ(empty_host.ptr<float>()[i], 0.0f);
+            }
+
+            // Mismatched SH1 [kN, 3, 3] padded to SH3 [kN, 15, 3] on CPU, both in ctor and shN_canonical_cpu().
+            std::vector<float> sh1_v(kN * 3 * 3, 0.25f);
+            auto sh1_cpu = geosun::splat::core::Tensor::from_vector(
+                sh1_v, geosun::splat::core::TensorShape({kN, 3, 3}), dev_cpu);
+            geosun::splat::core::SplatData cpu_padded_sh3(
+                3, cpu_means.clone(), cpu_sh0.clone(), sh1_cpu.clone(),
+                cpu_scale.clone(), cpu_rot.clone(), cpu_opacity.clone(), 1.0f);
+            EXPECT_EQ(cpu_padded_sh3.shN().device(), dev_cpu);
+            EXPECT_EQ(cpu_padded_sh3.shN().shape().dims(), (std::vector<size_t>{kN, 15, 3}));
+
+            // Trigger shN_canonical_cpu()'s mismatched-K normalize_canonical_shN(..., Device::CPU) branch directly.
+            cpu_padded_sh3.shN() = sh1_cpu.clone();
+            const auto padded_host = cpu_padded_sh3.shN_canonical_cpu();
+            ASSERT_EQ(padded_host.shape().dims(), (std::vector<size_t>{kN, 15, 3}));
+            EXPECT_EQ(padded_host.device(), dev_cpu);
+            for (size_t i = 0; i < kN; ++i) {
+                for (size_t k = 0; k < 15; ++k) {
+                    const float expected = (k < 3) ? 0.25f : 0.0f;
+                    for (size_t c = 0; c < 3; ++c) {
+                        EXPECT_FLOAT_EQ(padded_host.ptr<float>()[(i * 15 + k) * 3 + c], expected);
+                    }
+                }
+            }
+        }
     }
 
 } // namespace
