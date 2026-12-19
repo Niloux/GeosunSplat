@@ -222,7 +222,6 @@ namespace lfs::app {
             bool load_masks = false;
             bool load_depths = false;
             bool load_normals = false;
-            bool depth_auto_generate = true;
             bool holds_out_eval_images = false;
             bool enable_eval = false;
             bool eval_all = false;

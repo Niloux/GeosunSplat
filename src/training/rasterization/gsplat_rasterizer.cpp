@@ -1386,16 +1386,6 @@ namespace lfs::training {
                     dst_sh0 = sh0_grad.ptr<float>();
                 }
             }
-            const bool fuse_shN = fuse_shN_iteration >= 0 && ctx.sh_degree > 0 &&
-                                  optimizer.can_fuse_gut_shN(fuse_shN_iteration);
-            float* dst_shN = nullptr;
-            if (ctx.sh_degree > 0 && !fuse_shN) {
-                auto& shN_grad = optimizer.get_grad(ParamType::ShN);
-                if (shN_grad.is_valid() && shN_grad.numel() > 0) {
-                    shN_grad.set_stream(stream);
-                    dst_shN = shN_grad.ptr<float>();
-                }
-            }
             const bool sb_eval_active = ctx.sb_active && ctx.sb_lobes > 0 &&
                                         ctx.sb_params.is_valid() && ctx.sb_params.numel() > 0;
             const bool fuse_sb = sb_eval_active && fuse_shN_iteration >= 0 &&
@@ -1421,8 +1411,8 @@ namespace lfs::training {
             const float* const sh0_clamp_ref_ptr =
                 (clamp_sh0_nonneg && ctx.sh0.is_valid() && ctx.sh0.numel() > 0) ? ctx.sh0.ptr<float>() : nullptr;
             std::function<void(const float*, const float*, uint32_t, const int32_t*, cudaStream_t)> on_sh_colors_ready;
-            if (fuse_sh0 || fuse_sb || fuse_shN) {
-                on_sh_colors_ready = [&, fuse_sh0, fuse_sb, fuse_shN, blend_peak_ptr, clamp_sh0_nonneg](
+            if (fuse_sh0 || fuse_sb) {
+                on_sh_colors_ready = [&, fuse_sh0, fuse_sb, blend_peak_ptr, clamp_sh0_nonneg](
                                          const float* v_colors_ptr, const float* dirs_ptr,
                                          const uint32_t color_stride, const int32_t* gid_to_vis,
                                          const cudaStream_t exec_stream) {
@@ -1440,13 +1430,6 @@ namespace lfs::training {
                                 static_cast<int>(color_stride), blend_peak_ptr, exec_stream, gid_to_vis,
                                 /*trust_blend_peak=*/blend_peak_ptr != nullptr)) {
                             throw std::runtime_error("gsplat_rasterize_backward: fused sb step failed after can_fuse_gut_sb succeeded");
-                        }
-                    }
-                    if (fuse_shN) {
-                        if (!optimizer.step_gut_fused_shN(
-                                fuse_shN_iteration, v_colors_ptr, dirs_ptr,
-                                static_cast<int>(color_stride), exec_stream, gid_to_vis)) {
-                            throw std::runtime_error("gsplat_rasterize_backward: fused shN step failed after can_fuse_gut_shN succeeded");
                         }
                     }
                 };
@@ -1669,7 +1652,7 @@ namespace lfs::training {
                 v_scales_ptr,
                 v_opacities_ptr,
                 dst_sh0,
-                dst_shN,
+                nullptr,
                 densification_rows.weight,
                 densification_rows.error,
                 pixel_error_map_ptr,

@@ -47,11 +47,8 @@ namespace lfs::app {
         }
 
         void try_attach_rolling_shutter(const std::filesystem::path& dir,
-                                        const lfs::core::param::OptimizationParameters& opt,
+                                        const lfs::core::param::OptimizationParameters& /*opt*/,
                                         lfs::core::Scene& scene) {
-            if (opt.undistort) {
-                return;
-            }
             auto table = lfs::training::read_rolling_shutter(dir);
             if (table && table->has_value()) {
                 auto cams = scene.getAllCameras();
@@ -741,7 +738,6 @@ namespace lfs::app {
             .load_masks = (opt.mask_mode != lfs::core::param::MaskMode::None),
             .load_depths = (opt.use_depth_loss && opt.depth_loss_weight > 0.0f),
             .load_normals = ((opt.use_normal_loss && opt.normal_loss_weight > 0.0f) || opt.enable_eval),
-            .depth_auto_generate = opt.depth_auto_generate,
             .holds_out_eval_images = opt.holds_out_eval_images(),
             .enable_eval = opt.enable_eval,
             .eval_all = opt.eval_all,
@@ -771,7 +767,6 @@ namespace lfs::app {
                fp.load_masks != load_masks ||
                fp.load_depths != load_depths ||
                fp.load_normals != load_normals ||
-               fp.depth_auto_generate != opt.depth_auto_generate ||
                fp.holds_out_eval_images != opt.holds_out_eval_images() ||
                fp.enable_eval != opt.enable_eval ||
                fp.eval_all != opt.eval_all;
@@ -1280,7 +1275,6 @@ namespace lfs::app {
                 .format = lfs::core::param::OutputFormat::PLY,
                 .path = path,
                 .options = {
-                    .sh_degree = params_.optimization.export_sh_degree,
                     .include_sb = !params_.optimization.sb_strip_on_export,
                     .include_background = params_.optimization.export_background,
                 },
@@ -1295,7 +1289,6 @@ namespace lfs::app {
                 .format = lfs::core::param::OutputFormat::SOG,
                 .path = path,
                 .options = {
-                    .sh_degree = params_.optimization.export_sh_degree,
                     .include_sb = false,
                     .include_background = params_.optimization.export_background,
                 },

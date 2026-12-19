@@ -16,35 +16,8 @@ namespace lfs::training {
         constexpr int BG_PERIOD_B = 43;
     } // anonymous namespace
 
-    lfs::core::Tensor& Trainer::background_for_step(int iter) {
-        if (!params_.optimization.bg_modulation) {
-            return background_;
-        }
-
-        const float w = inv_weight_piecewise(iter, get_total_iterations());
-        if (w <= 0.0f) {
-            return background_;
-        }
-
-        // Sine-based RGB with prime periods for color diversity
-        const float pr = TWO_PI * static_cast<float>(iter % BG_PERIOD_R) / BG_PERIOD_R;
-        const float pg = TWO_PI * static_cast<float>(iter % BG_PERIOD_G) / BG_PERIOD_G;
-        const float pb = TWO_PI * static_cast<float>(iter % BG_PERIOD_B) / BG_PERIOD_B;
-
-        const float result[3] = {
-            std::clamp(0.5f * (1.0f + std::sin(pr)) * w, CLAMP_EPS, 1.0f - CLAMP_EPS),
-            std::clamp(0.5f * (1.0f + std::sin(pg + PHASE_OFFSET_G)) * w, CLAMP_EPS, 1.0f - CLAMP_EPS),
-            std::clamp(0.5f * (1.0f + std::sin(pb + PHASE_OFFSET_B)) * w, CLAMP_EPS, 1.0f - CLAMP_EPS)};
-
-        if (bg_mix_buffer_.is_empty()) {
-            bg_mix_buffer_ = lfs::core::Tensor::empty({3}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        }
-
-        LFS_CUDA_TRY(
-            cudaMemcpyAsync(bg_mix_buffer_.ptr<float>(), result, sizeof(result),
-                            cudaMemcpyHostToDevice, bg_mix_buffer_.stream()),
-            bg_mix_buffer_.stream(), "background modulation: upload mix color");
-        return bg_mix_buffer_;
+    lfs::core::Tensor& Trainer::background_for_step(int /*iter*/) {
+        return background_;
     }
 
     void Trainer::clearBackgroundImageCache() {

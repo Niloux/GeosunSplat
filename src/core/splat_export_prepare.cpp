@@ -3,25 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/splat_export_prepare.hpp"
-#include "core/cuda/sh_layout.cuh"
 
-#include <algorithm>
-#include <cstdint>
 #include <utility>
 
 namespace lfs::core {
-
-    int resolve_export_sh_degree(const SplatData& model, const int requested_sh_degree) noexcept {
-        constexpr int kMaxExportShDegree = 3;
-        const int model_effective = std::clamp(
-            std::min(model.get_active_sh_degree(), model.get_max_sh_degree()),
-            0,
-            kMaxExportShDegree);
-        if (requested_sh_degree < 0) {
-            return model_effective;
-        }
-        return std::clamp(requested_sh_degree, 0, model_effective);
-    }
 
     PreparedExportSplat prepare_splat_for_export(
         const SplatData& foreground,
@@ -34,7 +19,8 @@ namespace lfs::core {
             fg.apply_deleted();
         }
 
-        const int target_sh = resolve_export_sh_degree(fg, options.sh_degree);
+        // Training and export are locked to SH0 (standalone viewer keeps SH-3 reading/rendering).
+        constexpr int target_sh = 0;
         const bool keep_sb = options.include_sb && fg.has_spherical_beta();
         if (!keep_sb && fg.has_spherical_beta()) {
             fg.clear_spherical_beta();
@@ -88,46 +74,7 @@ namespace lfs::core {
         Tensor opacity = Tensor::cat({fg.opacity_raw(), bg_ptr->opacity_raw()}, 0);
 
         Tensor merged_shN;
-        SplatData::ShNLayout shN_layout = SplatData::ShNLayout::Swizzled;
-        if (target_sh > 0) {
-            const auto dst_rest = static_cast<std::uint32_t>(sh_rest_coefficients_for_degree(target_sh));
-            const bool fg_sh_is_cuda_f32 =
-                fg.shN_raw().is_valid() &&
-                fg.shN_raw().numel() > 0 &&
-                fg.shN_raw().device() == Device::CUDA;
-            if (fg_sh_is_cuda_f32) {
-                if (fg.shN_raw().dtype() != DataType::Float32 ||
-                    fg.shN_value_quantized() ||
-                    fg.shN_ieee_f16()) {
-                    Tensor canon = fg.shN_canonical();
-                    fg.shN_set_from_canonical(canon, fg_n);
-                }
-                const size_t float_count = sh_swizzled_float_count(total_n, dst_rest);
-                merged_shN = Tensor::zeros_direct(
-                    TensorShape({float_count}),
-                    float_count,
-                    Device::CUDA);
-                const auto src_rest = static_cast<std::uint32_t>(fg.max_sh_coeffs_rest());
-                if (src_rest > 0 && fg.shN_raw().is_valid() && fg.shN_raw().numel() > 0) {
-                    shN_swizzled_copy_contiguous(
-                        fg.shN_raw().ptr<float>(),
-                        merged_shN.ptr<float>(),
-                        fg_n,
-                        0,
-                        src_rest,
-                        dst_rest,
-                        merged_shN.stream());
-                }
-            } else {
-                Tensor fg_canon = fg.shN_canonical();
-                if (fg_canon.device() != device) {
-                    fg_canon = fg_canon.to(device);
-                }
-                Tensor bg_canon = Tensor::zeros({bg_n, static_cast<size_t>(dst_rest), 3}, device);
-                merged_shN = Tensor::cat({fg_canon, bg_canon}, 0);
-                shN_layout = SplatData::ShNLayout::Canonical;
-            }
-        }
+        constexpr SplatData::ShNLayout shN_layout = SplatData::ShNLayout::Swizzled;
 
         SplatData merged(
             target_sh,

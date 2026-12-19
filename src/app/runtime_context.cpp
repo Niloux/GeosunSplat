@@ -168,8 +168,6 @@ namespace lfs::app {
         if (apply_step_scaling) {
             params.optimization.apply_step_scaling();
         }
-        params.optimization.bg_modulation =
-            (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
         params.dataset.invert_masks = params.optimization.invert_masks;
         params.dataset.mask_threshold = params.optimization.mask_threshold;
         if (const std::string err = params.validate(); !err.empty()) {

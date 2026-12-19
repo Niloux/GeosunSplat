@@ -557,10 +557,8 @@ namespace lfs::core {
                 p.iterations = scale(p.iterations);
                 p.start_refine = scale(p.start_refine);
                 p.stop_refine = scale(p.stop_refine);
-                p.reset_every = interval(p.reset_every);
                 p.refine_every = interval(p.refine_every);
                 p.morton_reorder_interval = scale(p.morton_reorder_interval);
-                p.sh_degree_interval = interval(p.sh_degree_interval);
                 p.grow_until_iter = scale(p.grow_until_iter);
                 p.color_variance_warmup_iters = scale(p.color_variance_warmup_iters);
                 scale_nonnegative_int(p.sb_start_iter);
@@ -634,23 +632,6 @@ namespace lfs::core {
                 return;
             LOG_INFO("Scaling training steps by factor: {}", steps_scaler);
             scale_steps(steps_scaler);
-        }
-
-        void OptimizationParameters::freeze_all_but_colors() {
-            means_lr = means_lr_end = 0.0f;
-            scaling_lr = scaling_lr_end = 0.0f;
-            rotation_lr = 0.0f;
-            opacity_lr = 0.0f;
-            start_refine = stop_refine = grow_until_iter = 0;
-            reset_every = iterations + 1;
-            opacity_decay = scale_decay = 0.0f;
-            opacity_reg = scale_reg = 0.0f;
-            sb_start_iter = 0;
-            const auto share = [this](const double fraction) {
-                return static_cast<int>(std::lround(static_cast<double>(iterations) * fraction));
-            };
-            ppisp_warmup_steps = share(1.0 / 3.0);
-            exposure_correction_grid_start_iter = share(2.0 / 3.0);
         }
 
         void OptimizationParameters::remove_step_scaling() {
@@ -828,10 +809,6 @@ namespace lfs::core {
             return spec.starts_with("mesh:") ? spec.substr(5) : spec;
         }
 
-        std::optional<std::string_view> eval_green_infill_mesh(const OptimizationParameters& params) {
-            return eval_mask_mesh_file(params.eval_mask);
-        }
-
         std::string normalize_eval_mask(const std::string_view spec) {
             if (spec.empty())
                 return {};
@@ -978,10 +955,6 @@ namespace lfs::core {
             if (morton_reorder_interval > MAX_ITERATION_VALUE)
                 return std::format("morton_reorder_interval must be within [0, {}] (got {})",
                                    MAX_ITERATION_VALUE, morton_reorder_interval);
-            if (reset_every == 0 || reset_every > MAX_ITERATION_VALUE)
-                return std::format("reset_every must be within [1, {}] (got {})", MAX_ITERATION_VALUE, reset_every);
-            if (sh_degree_interval == 0 || sh_degree_interval > MAX_ITERATION_VALUE)
-                return std::format("sh_degree_interval must be within [1, {}] (got {})", MAX_ITERATION_VALUE, sh_degree_interval);
             if (start_refine > stop_refine)
                 return std::format("start_refine must not exceed stop_refine ({} > {})", start_refine, stop_refine);
             if (start_refine > MAX_ITERATION_VALUE || stop_refine > MAX_ITERATION_VALUE ||
@@ -989,8 +962,6 @@ namespace lfs::core {
                 return "refinement iteration fields must fit in a signed int";
             if (max_cap < 0)
                 return std::format("max_cap must be nonnegative (got {})", max_cap);
-            if (sh_degree < 0 || sh_degree > 3)
-                return std::format("sh_degree must be within [0, 3] (got {})", sh_degree);
             if (sb_lobes < 0 || sb_lobes > 8)
                 return std::format("sb_lobes must be within [0, 8] (got {})", sb_lobes);
             if (sb_lobes > 0 && !is_mrnf_strategy(strategy))
@@ -1001,8 +972,6 @@ namespace lfs::core {
                 return std::format("sb_min_beta must be finite and within [-4, 4] (got {})", sb_min_beta);
             if (sb_start_iter < 0)
                 return std::format("sb_start_iter must be nonnegative (got {})", sb_start_iter);
-            if (export_sh_degree < -1 || export_sh_degree > 3)
-                return std::format("export_sh_degree must be within [-1, 3] (got {})", export_sh_degree);
             if (exposure_correction_grid_start_iter < -1)
                 return std::format("exposure_correction_grid_start_iter must be >= -1 (got {})",
                                    exposure_correction_grid_start_iter);
@@ -1041,8 +1010,6 @@ namespace lfs::core {
                     return "color_variance_warmup_iters must be less than iterations when color variance is enabled";
                 if (mip_filter)
                     return "Color variance does not yet support mip filtering";
-                if (!gut && mask_mode != MaskMode::None)
-                    return "Color variance does not yet support masked training";
             }
             if (!std::isfinite(thin_structure_weight) || thin_structure_weight < 0.0f || thin_structure_weight > 4.0f)
                 return std::format("thin_structure_weight must be finite and within [0, 4] (got {})", thin_structure_weight);
@@ -1066,7 +1033,6 @@ namespace lfs::core {
                 std::pair{"scale_reg", scale_reg},
                 std::pair{"erank_reg", erank_reg},
                 std::pair{"dc_reg", dc_reg},
-                std::pair{"sh_rest_reg", sh_rest_reg},
                 std::pair{"sb_color_reg", sb_color_reg},
                 std::pair{"sb_chroma_reg", sb_chroma_reg},
                 std::pair{"vis_opacity_entropy_reg", vis_opacity_entropy_reg},
@@ -1099,7 +1065,6 @@ namespace lfs::core {
                 std::pair{"cropbox_loss_weight", cropbox_loss_weight},
                 std::pair{"cropbox_growth_inside", cropbox_growth_inside},
                 std::pair{"mask_threshold", mask_threshold},
-                std::pair{"prune_opacity", prune_opacity},
                 std::pair{"grow_fraction", grow_fraction},
                 std::pair{"opacity_decay", opacity_decay},
                 std::pair{"scale_decay", scale_decay},
@@ -1154,7 +1119,7 @@ namespace lfs::core {
 
         std::optional<std::string> TrainingParameters::mrnf_iteration_warning() const {
             const auto& opt = optimization;
-            if (!is_mrnf_strategy(opt.strategy) || opt.colors_only)
+            if (!is_mrnf_strategy(opt.strategy))
                 return std::nullopt;
             const bool refine_active = opt.start_refine < opt.stop_refine;
             const bool refine_exceeds = refine_active && opt.iterations < opt.stop_refine;
@@ -1293,7 +1258,6 @@ namespace lfs::core {
             p.scale_reg_decay_power = 0.4f;
             p.erank_reg = 0.001f;
             p.dc_reg = 0.001f;
-            p.sh_rest_reg = 0.375f;
             p.sb_params_lr = 0.0025f;
             p.sb_start_iter = 300;
             p.sb_color_reg = 0.15f;
@@ -1305,10 +1269,7 @@ namespace lfs::core {
             p.use_edge_map = true;
             p.growth_exchange = true;
             // Tuned GeosunPre baseline (fisheye + LAS priors); scene_policy adapts iterations, max_cap and cropbox.
-            p.gut = true;
             p.max_cap = 3'000'000;
-            p.sh_degree = 0;
-            p.sh_degree_interval = 1'000;
             p.sb_lobes = 2;
             p.sb_strip_on_export = true;
             p.bg_mode = BackgroundMode::Skybox;
@@ -1330,12 +1291,6 @@ namespace lfs::core {
             // The MRNF defaults with every stored value applied.
             OptimizationParameters optimization_from_json(const nlohmann::json& json) {
                 OptimizationParameters params = OptimizationParameters::mrnf_defaults();
-                if (json.contains("strategy")) {
-                    const auto strategy = json.at("strategy").get<std::string>();
-                    if (!is_mrnf_strategy(strategy)) {
-                        LOG_WARN("Invalid strategy '{}' in JSON, using mrnf", strategy);
-                    }
-                }
                 apply_optimization_json_overlay(params, json, false);
                 params.eval_mask = normalize_eval_mask(params.eval_mask);
                 // Legacy GUI saves recorded the image factor in steps_scaler.

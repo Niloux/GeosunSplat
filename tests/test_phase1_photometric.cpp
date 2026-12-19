@@ -10,6 +10,7 @@
 #include "training/checkpoint.hpp"
 #include "training/components/bilateral_grid.hpp"
 #include "training/components/camera_veiling_glare.hpp"
+#include "training/components/corner_wedges.hpp"
 #include "training/dataset.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/depth_distortion_loss.hpp"
@@ -1816,7 +1817,6 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
             Tensor::zeros({4, 1}, Device::CUDA),
             1.0f);
         auto mrnf_opt = param::OptimizationParameters::mrnf_defaults();
-        mrnf_opt.gut = true;
         mrnf_opt.iterations = 1000;
         MRNF mrnf(mrnf_splats);
         mrnf.initialize(mrnf_opt);
@@ -2009,7 +2009,6 @@ TEST(Phase1PhotometricTest, MrnfBehindStateCheckpointRoundTrip) {
 
     param::TrainingParameters params;
     params.optimization = param::OptimizationParameters::mrnf_defaults();
-    params.optimization.gut = true;
     params.optimization.iterations = 2000;
 
     auto s1 = make_splats();
@@ -3902,4 +3901,48 @@ TEST(Phase1PhotometricTest, CheckpointRoundTripPreservesCameraLightGridAndVeilin
         EXPECT_FLOAT_EQ(glare_reset.ptr<float>()[i], 0.0f);
     }
     EXPECT_EQ(glare_dst.cam_steps(), (std::vector<int>{0, 0}));
+}
+
+TEST(Phase1PhotometricTest, CornerWedgesActiveOnNonAlphaJpeg) {
+    using namespace lfs::core;
+    using namespace lfs::training;
+
+    constexpr int H = 100;
+    constexpr int W = 100;
+    constexpr int kLeg = 14; // 2 * (14 * 15 / 2) = 210 px = 2.1% of 10000 px (in [0.1%, 10%])
+
+    std::vector<float> rgb(static_cast<size_t>(3 * H * W), 0.5f);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const bool top_left_wedge = (x + y) < kLeg;
+            const bool top_right_wedge = ((W - 1 - x) + y) < kLeg;
+            const size_t p = static_cast<size_t>(y * W + x);
+            if (top_left_wedge || top_right_wedge) {
+                rgb[0 * H * W + p] = 0.0f;
+                rgb[1 * H * W + p] = 0.0f;
+                rgb[2 * H * W + p] = 0.0f;
+            } else {
+                rgb[0 * H * W + p] = 0.6f;
+                rgb[1 * H * W + p] = 0.5f;
+                rgb[2 * H * W + p] = 0.4f;
+            }
+        }
+    }
+
+    const Tensor img = Tensor::from_vector(
+        rgb, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    const auto wedges = find_corner_wedges(img, kResampledPhotoReach);
+    ASSERT_TRUE(wedges.has_value());
+
+    const Tensor weight = corner_wedge_weight(*wedges, 0, 0, W, H).cpu().contiguous();
+    ASSERT_EQ(weight.shape(), TensorShape({static_cast<size_t>(H), static_cast<size_t>(W)}));
+    const float* w_ptr = weight.ptr<float>();
+
+    EXPECT_LT(w_ptr[0 * W + 0], 1.0f);
+    EXPECT_LT(w_ptr[2 * W + 3], 1.0f);
+    EXPECT_LT(w_ptr[0 * W + (W - 1)], 1.0f);
+    EXPECT_LT(w_ptr[2 * W + (W - 4)], 1.0f);
+    EXPECT_FLOAT_EQ(w_ptr[(H / 2) * W + (W / 2)], 1.0f);
+    EXPECT_FLOAT_EQ(w_ptr[(H - 1) * W + 0], 1.0f);
+    EXPECT_FLOAT_EQ(w_ptr[(H - 1) * W + (W - 1)], 1.0f);
 }

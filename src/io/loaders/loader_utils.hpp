@@ -415,27 +415,16 @@ namespace lfs::io {
                 const auto [img_w, img_h, img_c] = *img_res;
                 auto depth_res = probe_image(depth_path);
                 if (!depth_res) {
-                    if (!options.depth_auto_generate)
-                        return std::unexpected(depth_res.error());
-                    LOG_WARN("Unreadable depth map '{}'; ignoring it so auto-generate can overwrite that file",
-                             lfs::core::path_to_utf8(depth_path.filename()));
-                    depth_path.clear();
+                    return std::unexpected(depth_res.error());
                 } else {
                     const auto [depth_w, depth_h, depth_c] = *depth_res;
                     if (depth_c != 1 || !sidecar_dimensions_match_contract(depth_w, depth_h, img_w, img_h)) {
-                        if (!options.depth_auto_generate) {
-                            return make_error(
-                                ErrorCode::DEPTH_SIZE_MISMATCH,
-                                std::format("Depth map '{}' is {}x{} but image '{}' is {}x{}; expected a 1-channel map with aspect ratio within 1%",
-                                            lfs::core::path_to_utf8(depth_path.filename()), depth_w, depth_h,
-                                            info._image_name, img_w, img_h),
-                                depth_path);
-                        }
-                        LOG_WARN("Depth map '{}' is {}x{} but image '{}' is {}x{}; "
-                                 "ignoring it so auto-generate can overwrite that file",
-                                 lfs::core::path_to_utf8(depth_path.filename()), depth_w, depth_h,
-                                 info._image_name, img_w, img_h);
-                        depth_path.clear();
+                        return make_error(
+                            ErrorCode::DEPTH_SIZE_MISMATCH,
+                            std::format("Depth map '{}' is {}x{} but image '{}' is {}x{}; expected a 1-channel map with aspect ratio within 1%",
+                                        lfs::core::path_to_utf8(depth_path.filename()), depth_w, depth_h,
+                                        info._image_name, img_w, img_h),
+                            depth_path);
                     } else {
                         prior_resolutions.add({depth_w, depth_h, img_w, img_h}, false);
                         depth_size = {depth_w, depth_h};

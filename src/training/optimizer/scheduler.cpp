@@ -37,7 +37,6 @@ namespace lfs::training {
         static const std::unordered_map<ParamType, std::string> param_names = {
             {ParamType::Means, "means"},
             {ParamType::Sh0, "sh0"},
-            {ParamType::ShN, "shN"},
             {ParamType::Scaling, "scaling"},
             {ParamType::Rotation, "rotation"},
             {ParamType::Opacity, "opacity"},
@@ -107,7 +106,6 @@ namespace lfs::training {
         static const std::unordered_map<ParamType, std::string> param_names = {
             {ParamType::Means, "means"},
             {ParamType::Sh0, "sh0"},
-            {ParamType::ShN, "shN"},
             {ParamType::Scaling, "scaling"},
             {ParamType::Rotation, "rotation"},
             {ParamType::Opacity, "opacity"},

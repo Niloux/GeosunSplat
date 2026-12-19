@@ -123,12 +123,12 @@ namespace lfs::training {
             return lfs::io::CentralizeDataset::Off;
         }
 
-        void applyTrainingSHDegree(lfs::core::SplatData& splat, const int target_degree) {
+        void applyTrainingSHDegree(lfs::core::SplatData& splat) {
             const int before = splat.get_max_sh_degree();
-            if (splat.set_sh_degree(target_degree)) {
+            if (splat.set_sh_degree(0)) {
                 LOG_INFO("Adjusted training model SH degree: {} -> {}", before, splat.get_max_sh_degree());
             }
-            if (splat.get_max_sh_degree() > 0 && splat.get_active_sh_degree() != 0) {
+            if (splat.get_active_sh_degree() != 0) {
                 splat.set_active_sh_degree(0);
             }
         }
@@ -494,7 +494,7 @@ namespace lfs::training {
                     ? graph_capture->scene_center
                     : scene.getSceneCenter();
             recomputeInitSplatSceneScale(*model, scene_center, init_file);
-            applyTrainingSHDegree(*model, params.optimization.sh_degree);
+            applyTrainingSHDegree(*model);
             LOG_INFO("Loaded {} gaussians from {} (sh={})",
                      model->size(),
                      lfs::core::path_to_utf8(init_file.filename()),
@@ -505,8 +505,7 @@ namespace lfs::training {
         }
 
         std::expected<std::unique_ptr<lfs::core::SplatData>, std::string> loadAddedSplat(
-            const std::filesystem::path& path,
-            const int target_degree) {
+            const std::filesystem::path& path) {
             auto loader = lfs::io::Loader::create();
             auto load_result = loader->load(path);
             if (!load_result) {
@@ -522,7 +521,7 @@ namespace lfs::training {
             }
 
             auto model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
-            applyTrainingSHDegree(*model, target_degree);
+            applyTrainingSHDegree(*model);
             LOG_INFO("Loaded added splat {}: {} Gaussians (sh={})",
                      lfs::core::path_to_utf8(path.filename()),
                      model->size(),
@@ -535,8 +534,7 @@ namespace lfs::training {
         [[nodiscard]] bool replaceWithMerged(
             lfs::core::SplatData& model,
             const std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>>& parts,
-            std::vector<lfs::core::SplatData::FrozenRange> frozen_ranges,
-            const int sh_degree) {
+            std::vector<lfs::core::SplatData::FrozenRange> frozen_ranges) {
             auto merged = lfs::core::Scene::mergeSplatsWithTransforms(parts);
             if (!merged) {
                 return false;
@@ -552,7 +550,7 @@ namespace lfs::training {
                 model.get_scene_scale(),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
-            applyTrainingSHDegree(merged_with_base_scale, sh_degree);
+            applyTrainingSHDegree(merged_with_base_scale);
             if (merged->has_spherical_beta()) {
                 merged_with_base_scale.set_sb_params(
                     std::move(merged->sb_params_raw()), merged->get_sb_lobes());
@@ -568,7 +566,7 @@ namespace lfs::training {
             if (params.add_splats_applied)
                 return added;
             for (const auto& path : params.add_splat_paths) {
-                auto splat = loadAddedSplat(path, params.optimization.sh_degree);
+                auto splat = loadAddedSplat(path);
                 if (!splat)
                     return initFileError(std::move(splat.error()));
                 added.push_back(std::move(*splat));
@@ -585,7 +583,7 @@ namespace lfs::training {
                 return {};
             }
 
-            applyTrainingSHDegree(model, params.optimization.sh_degree);
+            applyTrainingSHDegree(model);
 
             const size_t base_count = static_cast<size_t>(model.size());
             size_t added_count = 0;
@@ -603,7 +601,7 @@ namespace lfs::training {
                 if (i < preloaded.size()) {
                     added = std::move(preloaded[i]);
                 } else {
-                    auto loaded = loadAddedSplat(params.add_splat_paths[i], params.optimization.sh_degree);
+                    auto loaded = loadAddedSplat(params.add_splat_paths[i]);
                     if (!loaded) {
                         return std::unexpected(loaded.error());
                     }
@@ -630,7 +628,7 @@ namespace lfs::training {
                     added_count, merged_count, max_cap));
             }
 
-            if (!replaceWithMerged(model, splats, std::move(frozen_ranges), params.optimization.sh_degree)) {
+            if (!replaceWithMerged(model, splats, std::move(frozen_ranges))) {
                 return std::unexpected("Failed to merge added splats into training model");
             }
 
@@ -955,7 +953,6 @@ namespace lfs::training {
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization) ||
                             params.optimization.enable_eval,
-            .depth_auto_generate = params.optimization.depth_auto_generate,
             .centralize = parse_centralize(params.dataset.centralize_dataset),
             .progress = [](float percentage, const std::string& message) {
                 LOG_DEBUG("[{:5.1f}%] {}", percentage, message);
@@ -979,7 +976,7 @@ namespace lfs::training {
 
             if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::SplatData>>) {
                 auto model = std::make_unique<lfs::core::SplatData>(std::move(*data));
-                applyTrainingSHDegree(*model, params.optimization.sh_degree);
+                applyTrainingSHDegree(*model);
                 const auto model_id = scene.addSplat("loaded_model", std::move(model));
                 if (model_id == lfs::core::NULL_NODE) {
                     return std::unexpected("Failed to add loaded training model to scene");
@@ -1145,7 +1142,7 @@ namespace lfs::training {
                                              : scene.getTrainingDataOrigin();
         const auto finalize_new_model = [&](lfs::core::SplatData& model)
             -> std::expected<void, std::string> {
-            applyTrainingSHDegree(model, params.optimization.sh_degree);
+            applyTrainingSHDegree(model);
             if (auto result = appendAddedSplats(params, model, dataset_origin); !result) {
                 return result;
             }
@@ -1190,7 +1187,7 @@ namespace lfs::training {
         }
 
         if (auto* model = graph_capture ? graph_capture->training_model : localTrainingModel(scene)) {
-            applyTrainingSHDegree(*model, params.optimization.sh_degree);
+            applyTrainingSHDegree(*model);
             if (auto result = appendAddedSplats(params, *model, dataset_origin); !result) {
                 return std::unexpected(std::move(result.error()));
             }
@@ -1414,8 +1411,7 @@ namespace lfs::training {
             .load_masks = params.optimization.mask_mode != lfs::core::param::MaskMode::None,
             .load_depths = params.optimization.use_depth_loss &&
                            params.optimization.depth_loss_weight > 0.0f,
-            .load_normals = training_normal_priors_enabled(params.optimization),
-            .depth_auto_generate = params.optimization.depth_auto_generate};
+            .load_normals = training_normal_priors_enabled(params.optimization)};
 
         auto result = data_loader->load(params.dataset.data_path, load_options);
         if (!result) {
@@ -1434,7 +1430,7 @@ namespace lfs::training {
 
             if constexpr (std::is_same_v<T, std::shared_ptr<lfs::core::SplatData>>) {
                 auto model = std::make_unique<lfs::core::SplatData>(std::move(*data));
-                applyTrainingSHDegree(*model, params.optimization.sh_degree);
+                applyTrainingSHDegree(*model);
                 const auto model_id = scene.addSplat("loaded_model", std::move(model));
                 if (model_id == lfs::core::NULL_NODE) {
                     return std::unexpected("Failed to add loaded training model to scene");
@@ -1704,7 +1700,6 @@ namespace lfs::training {
                     }));
                 }
                 lfs::core::SplatExportOptions fmt_opts{
-                    .sh_degree = params.optimization.export_sh_degree,
                     .include_sb = !params.optimization.sb_strip_on_export,
                     .include_background = include_bg,
                 };

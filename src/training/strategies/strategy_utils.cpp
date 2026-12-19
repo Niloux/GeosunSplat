@@ -325,15 +325,12 @@ namespace lfs::training {
         // Set per-parameter learning rates (matching legacy MCMC strategy)
         config.param_lrs["means"] = params.means_lr * splat_data.get_scene_scale();
         config.param_lrs["sh0"] = params.shs_lr;
-        config.param_lrs["shN"] = params.shs_lr / 20.0f; // ShN uses reduced LR (1/20 of SH0)
         config.param_lrs["scaling"] = params.scaling_lr;
         config.param_lrs["rotation"] = params.rotation_lr;
         config.param_lrs["opacity"] = params.opacity_lr;
         if (splat_data.has_spherical_beta() || params.sb_lobes > 0) {
             config.param_lrs["sb_params"] = params.sb_params_lr;
         }
-        config.sh_warmup = !lfs::core::param::is_mrnf_strategy(params.strategy);
-        config.fixed_geometry = params.colors_only;
 
         // Pre-allocate optimizer state capacity to avoid reallocations during training
         // This dramatically reduces peak memory usage by avoiding double-buffering during growth
@@ -345,7 +342,6 @@ namespace lfs::training {
         LOG_DEBUG("Creating optimizer with per-parameter LRs:");
         LOG_DEBUG("  means: {:.2e}", config.param_lrs["means"]);
         LOG_DEBUG("  sh0: {:.2e}", config.param_lrs["sh0"]);
-        LOG_DEBUG("  shN: {:.2e}", config.param_lrs["shN"]);
         LOG_DEBUG("  scaling: {:.2e}", config.param_lrs["scaling"]);
         LOG_DEBUG("  rotation: {:.2e}", config.param_lrs["rotation"]);
         LOG_DEBUG("  opacity: {:.2e}", config.param_lrs["opacity"]);
@@ -1115,13 +1111,13 @@ namespace lfs::training {
     void zero_adam_grads_at_indices(
         AdamOptimizer& optimizer,
         const lfs::core::Tensor& indices,
-        const uint32_t shN_layout_rest) {
+        const uint32_t /*shN_layout_rest*/) {
         using namespace lfs::core;
         if (!indices.is_valid() || indices.numel() == 0)
             return;
 
         const ParamType types[] = {
-            ParamType::Means, ParamType::Sh0, ParamType::ShN,
+            ParamType::Means, ParamType::Sh0,
             ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
             ParamType::SbParams};
 
@@ -1129,18 +1125,6 @@ namespace lfs::training {
             auto* state = optimizer.get_state_mutable(pt);
             if (!state || !state->grad.is_valid() || state->grad.numel() == 0)
                 continue;
-
-            if (pt == ParamType::ShN) {
-                if (shN_layout_rest != 0) {
-                    auto idx_i32 = indices.dtype() == DataType::Int32
-                                       ? indices
-                                       : indices.to(DataType::Int32);
-                    shN_swizzled_zero_at_indices(
-                        state->grad.ptr<float>(), idx_i32.ptr<int>(),
-                        idx_i32.numel(), shN_layout_rest);
-                }
-                continue;
-            }
 
             const auto& shape = state->grad.shape();
             if (shape.rank() == 0)

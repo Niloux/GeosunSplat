@@ -442,7 +442,6 @@ namespace lfs::training {
         const bool update_gaussians_this_iter = ctx.update_gaussians_this_iter;
         const bool refining_this_step = ctx.refining_this_step;
         const bool morton_due = ctx.morton_due;
-        const bool ppisp_frozen = ctx.ppisp_frozen;
         const bool has_segment_sky_mask = ctx.has_segment_sky_mask;
         const bool normal_supervision_started = ctx.normal_supervision_started;
         const float gut_visible_opacity_weight = ctx.gut_visible_opacity_weight;
@@ -758,14 +757,6 @@ namespace lfs::training {
                             }
                         }
                     }
-                    // The shN step applies SH-rest regularization on the GUT path; its loss is not reported.
-                    if (!fuse_gut_shN_step) {
-                        gaussian_optimizer.set_sh_rest_regularization(
-                            update_gaussians_this_iter &&
-                                    strategy_->get_model().get_active_sh_degree() > 0
-                                ? step_params.sh_rest_reg
-                                : 0.0f);
-                    }
                     if (fused_erank_reg_loss_gpu.is_valid()) {
                         loss_tensor_gpu = loss_tensor_gpu + fused_erank_reg_loss_gpu;
                         accum_term(loss_breakdown.erank_reg, fused_erank_reg_loss_gpu);
@@ -845,7 +836,7 @@ namespace lfs::training {
                         }
                     }
 
-                    if (ppisp_ && step_params.ppisp_active() && !ppisp_frozen) {
+                    if (ppisp_ && step_params.ppisp_active()) {
                         current_phase = StepPhase::OptimizerCommit;
                         nvtxRangePush("ppisp_reg_and_step");
                         LFS_VRAM_SCOPE("train.ppisp.reg_and_step");
@@ -954,7 +945,6 @@ namespace lfs::training {
                             persistent_commit = true;
                             strategy_->step(iter);
                             gaussian_optimizer.release_grad(ParamType::Sh0);
-                            gaussian_optimizer.release_grad(ParamType::ShN);
                             gaussian_optimizer.release_grad(ParamType::SbParams);
                             if (skybox_grad_accumulated && skybox_) {
                                 nvtxRangePush("skybox_step");

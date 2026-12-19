@@ -240,7 +240,6 @@ namespace {
         params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
         params.optimization.enable_eval = true;
         params.optimization.eval_all = true;
-        params.optimization.gut = true;
         params.optimization.eval_flip = true;
         params.optimization.eval_align = true;
         params.optimization.eval_photo_align = true;

@@ -1137,7 +1137,7 @@ namespace lfs::gui {
                 w,
                 h,
                 gt_cam.uid());
-            if (!opt.undistort && gt_cam.rolling_shutter().has_value()) {
+            if (gt_cam.rolling_shutter().has_value()) {
                 render_cam.set_rolling_shutter(gt_cam.rolling_shutter());
             }
 

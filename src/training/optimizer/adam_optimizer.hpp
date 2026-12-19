@@ -42,13 +42,6 @@ namespace lfs::training {
 
         float growth_factor = 1.5f;  // Capacity growth factor
         size_t initial_capacity = 0; // Pre-allocation size (0 = auto)
-
-        // The higher SH coefficients take no step during the first 1,000 iterations. MRNF trains them from
-        // the first step. A property of the strategy, not stored in checkpoints.
-        bool sh_warmup = true;
-
-        // Colors-only runs: positions, scales, rotations and opacities hold no moments and take no step.
-        bool fixed_geometry = false;
     };
 
     struct AdamParamState {
@@ -85,7 +78,6 @@ namespace lfs::training {
     enum class ParamType {
         Means,
         Sh0,
-        ShN,
         Scaling,
         Rotation,
         Opacity,
@@ -111,21 +103,12 @@ namespace lfs::training {
         void raise_vram_growth_reserve(size_t bytes);
         [[nodiscard]] size_t vram_growth_reserve() const { return vram_growth_reserve_.load(std::memory_order_relaxed); }
 
-        // Post-training refinement can update resident SH coefficients immediately.
-        void step(int iteration, bool apply_sh_warmup = true);
+        // Run a single optimization step.
+        void step(int iteration);
         void flush_lazy_steps();
         void set_frozen_mask(lfs::core::Tensor mask);
         [[nodiscard]] const lfs::core::Tensor& frozen_mask() const { return frozen_mask_; }
         void set_frozen_lr_scale(float scale);
-        // SH-rest L2 regularizer applied inside the standalone shN step (the GUT path); FastGS fuses its own.
-        void set_sh_rest_regularization(float weight, float* loss_out = nullptr) {
-            sh_rest_reg_weight_ = weight;
-            sh_rest_reg_loss_out_ = loss_out;
-        }
-        [[nodiscard]] bool can_fuse_gut_shN(int iteration) const;
-        bool step_gut_fused_shN(int iteration, const float* v_colors, const float* dirs,
-                                int color_stride, cudaStream_t stream,
-                                const int32_t* gid_to_vis = nullptr);
         void set_gut_sh0_fusion(const bool enabled, const float dc_weight = 0.0f,
                                 const float dc_max_rgb = 1.0f) noexcept {
             gut_sh0_fusion_enabled_ = enabled;
@@ -219,8 +202,8 @@ namespace lfs::training {
             return (it != config_.param_lrs.end()) ? it->second : static_cast<double>(config_.lr);
         }
 
-        static constexpr std::array<ParamType, 7> all_param_types() {
-            return {ParamType::Means, ParamType::Sh0, ParamType::ShN,
+        static constexpr std::array<ParamType, 6> all_param_types() {
+            return {ParamType::Means, ParamType::Sh0,
                     ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
                     ParamType::SbParams};
         }
@@ -270,10 +253,6 @@ namespace lfs::training {
         static void reset_slow_path_grow_count() noexcept;
 
     private:
-        [[nodiscard]] bool is_fixed(ParamType type) const noexcept {
-            return config_.fixed_geometry &&
-                   type != ParamType::Sh0 && type != ParamType::ShN && type != ParamType::SbParams;
-        }
         static void note_slow_path_grow(const char* site, const std::string& name);
         std::atomic<size_t> vram_growth_reserve_{0};
         AdamConfig config_;
@@ -281,8 +260,6 @@ namespace lfs::training {
         std::unordered_map<std::string, AdamParamState> states_;
         lfs::core::Tensor frozen_mask_;
         float frozen_lr_scale_ = 0.0f;
-        float sh_rest_reg_weight_ = 0.0f;
-        float* sh_rest_reg_loss_out_ = nullptr;
         lfs::core::Tensor crop_damping_mask_;
         lfs::core::Tensor crop_score_mask_;
         lfs::core::Tensor crop_roi_rows_;
@@ -305,7 +282,6 @@ namespace lfs::training {
         float screen_share_limit_ = 0.0f;
         float screen_share_penalty_ = 0.0f;
         bool collect_projected_screen_share_ = false;
-        int64_t fused_shN_iteration_ = -1;
         int64_t fused_sh0_iteration_ = -1;
         int64_t fused_sb_iteration_ = -1;
         bool gut_sh0_fusion_enabled_ = false;
@@ -323,7 +299,7 @@ namespace lfs::training {
         std::string param_name(ParamType type) const;
         void init_state(ParamType type, bool allocate_grad = false);
         void ensure_grad(ParamType type);
-        void step_param(ParamType type, int iteration, bool apply_sh_warmup);
+        void step_param(ParamType type, int iteration);
         void validate_mean_step_far_mask();
         [[nodiscard]] bool ray_depth_bound();
         size_t compute_new_capacity(size_t current_capacity, size_t required_size) const;

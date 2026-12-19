@@ -7,10 +7,8 @@
 #include "core/alloc_counter.hpp"
 #include "core/assert.hpp"
 #include "core/checkpoint_format.hpp"
-#include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
-#include "core/sh_value_quant.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
@@ -18,7 +16,6 @@
 #include "lfs/kernels/gut_regularization.cuh"
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/ray_depth_step.cuh"
-#include "lfs/training/sh_value_storage.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -35,7 +32,6 @@
 namespace lfs::training {
 
     namespace {
-        constexpr int SH_WARMUP_ITERATIONS = 1000;
         constexpr float DEFAULT_GROWTH_MULTIPLIER = 1.5f;
 
         std::atomic<uint64_t> g_adam_slow_path_grow_count{0};
@@ -60,22 +56,6 @@ namespace lfs::training {
                 return 0;
             }
             return (tensor.capacity() > 0 ? tensor.capacity() : tensor.shape()[0]) * row_size;
-        }
-
-        // SH-rest moment capacity is counted in float-layout cells; the joint
-        // codec stores each cell in bytes_per_cell(bits) bytes.
-        size_t sh_moment_cells(const size_t packed_bytes, const int bits) {
-            const auto bpc = static_cast<size_t>(joint_adam::bytes_per_cell(bits));
-            LFS_DEBUG_ASSERT_MSG(bpc > 0 && packed_bytes % bpc == 0,
-                                 "SH moment capacity must contain whole packed cells");
-            return packed_bytes / bpc;
-        }
-
-        // Primitives that fit in `cells` float-layout cells. Only complete
-        // swizzle blocks can hold additional primitives.
-        size_t sh_cell_primitives(const size_t cells, const uint32_t rest) {
-            const size_t block = lfs::core::sh_swizzled_float_count(lfs::core::kShReorderSize, rest);
-            return block > 0 ? cells / block * lfs::core::kShReorderSize : 0;
         }
 
         // Grow a 1D/2D tensor to `cap_rows` along dim0 (or total elems for 1D packed),
@@ -108,7 +88,7 @@ namespace lfs::training {
         }
 
         [[nodiscard]] constexpr bool is_pooled_grad_param(const ParamType type) noexcept {
-            return type == ParamType::Sh0 || type == ParamType::ShN || type == ParamType::SbParams;
+            return type == ParamType::Sh0 || type == ParamType::SbParams;
         }
 
         void grow_grad_rows(lfs::core::Tensor& grad, const std::string& name,
@@ -473,7 +453,7 @@ namespace lfs::training {
         screen_share_n_ = static_cast<int>(splat_data_._max_screen_share.numel());
     }
 
-    void AdamOptimizer::step(const int iteration, const bool apply_sh_warmup) {
+    void AdamOptimizer::step(const int iteration) {
         LFS_TRACE("kernel.adam.step");
         validate_mean_step_far_mask();
         refresh_screen_share_buffer();
@@ -692,11 +672,10 @@ namespace lfs::training {
             if (ray_depth_proposed)
                 fast_lfs::optimizer::ray_depth_commit(ray_depth, batch_stream);
         }
-        step_param(ParamType::ShN, iteration, apply_sh_warmup);
         if (fused_sb_iteration_ == iteration) {
             zeroed_in_step_mask_ |= static_cast<uint8_t>(1u << static_cast<int>(ParamType::SbParams));
-        } else if (splat_data_.has_spherical_beta() && !is_fixed(ParamType::SbParams) && iteration >= sb_start_iter_) {
-            step_param(ParamType::SbParams, iteration, false);
+        } else if (splat_data_.has_spherical_beta() && iteration >= sb_start_iter_) {
+            step_param(ParamType::SbParams, iteration);
             auto& sb = splat_data_.sb_params();
             if (sb.is_valid() && sb.numel() > 0) {
                 if (gut_cfg.blend_peak != nullptr) {
@@ -894,20 +873,8 @@ namespace lfs::training {
         has_lazy_pending_ = false;
     }
 
-    size_t AdamOptimizer::compute_state_growth(ParamType type, size_t n_new) const {
-        if (type != ParamType::ShN)
-            return n_new;
-        const auto layout_rest = static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-        if (layout_rest == 0)
-            return 0;
-        const size_t n_old = static_cast<size_t>(splat_data_.size());
-        // splat_data_.size() reflects the post-growth N at this point; the caller already
-        // resized the SplatData. So n_old here is the new total, and the old N was n_old - n_new.
-        if (n_old < n_new)
-            return lfs::core::sh_swizzled_float_count(n_old, layout_rest);
-        const size_t prev = n_old - n_new;
-        return lfs::core::sh_swizzled_float_count(n_old, layout_rest) -
-               lfs::core::sh_swizzled_float_count(prev, layout_rest);
+    size_t AdamOptimizer::compute_state_growth(ParamType /*type*/, size_t n_new) const {
+        return n_new;
     }
 
     void AdamOptimizer::allocate_gradients() {
@@ -918,10 +885,6 @@ namespace lfs::training {
         for (const auto type : all_param_types()) {
             auto& param = get_param(type);
             const auto name = param_name(type);
-            if (is_fixed(type)) {
-                states_.erase(name);
-                continue;
-            }
             auto& state = states_[name];
 
             if (!param.is_valid() || param.numel() == 0) {
@@ -931,40 +894,12 @@ namespace lfs::training {
             }
 
             const size_t param_size = param.shape()[0];
-            const auto layout_rest =
-                static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-            if (type == ParamType::ShN && layout_rest == 0) {
-                state = AdamParamState{};
-                state.size = 0;
-                LOG_INFO("AdamOptimizer: no SH-rest optimizer state for max SH degree 0");
-                continue;
-            }
-
-            // moments always track the float4-swizzle layout. Under q16, param.shape()[0]
-            // is the pad-dropped u16 cell count (45/prim for SH3), not the float cell count
-            // (48/prim). Never seed state.size / moment tensors from the u16 shape.
-            const size_t logical_size =
-                (type == ParamType::ShN)
-                    ? lfs::core::sh_swizzled_float_count(
-                          static_cast<size_t>(splat_data_.size()), layout_rest)
-                    : param_size;
-            const size_t effective_capacity =
-                (type == ParamType::ShN)
-                    ? lfs::core::sh_swizzled_float_count(capacity, layout_rest)
-                    : capacity;
-            const size_t alloc_cap = std::max(effective_capacity, logical_size);
-
-            // Force the direct/reserved allocator for shN so capacity is recorded even when
-            // N already fits in the current swizzled block. Without this, the fast path in
-            // extend_state_for_new_params trips on capacity()==0.
-            const size_t prim_capacity = (type == ParamType::ShN)
-                                             ? std::max(capacity, static_cast<size_t>(splat_data_.size()))
-                                             : alloc_cap;
-            alloc_quantized_state(type, state, param, alloc_cap, prim_capacity);
+            const size_t alloc_cap = std::max(capacity, param_size);
+            alloc_quantized_state(type, state, param, alloc_cap, alloc_cap);
             state.exp_avg.set_name("adam." + name + ".exp_avg");
             state.grad = {};
             state.capacity = alloc_cap;
-            state.size = logical_size;
+            state.size = param_size;
             state.step_count = 0;
             LOG_DEBUG("allocate_gradients({}): cap={}", name, state.capacity);
         }
@@ -1003,7 +938,6 @@ namespace lfs::training {
         switch (type) {
         case ParamType::Means: return splat_data_.means();
         case ParamType::Sh0: return splat_data_.sh0();
-        case ParamType::ShN: return splat_data_.shN();
         case ParamType::Scaling: return splat_data_.scaling_raw();
         case ParamType::Rotation: return splat_data_.rotation_raw();
         case ParamType::Opacity: return splat_data_.opacity_raw();
@@ -1033,7 +967,6 @@ namespace lfs::training {
         switch (type) {
         case ParamType::Means: return "means";
         case ParamType::Sh0: return "sh0";
-        case ParamType::ShN: return "shN";
         case ParamType::Scaling: return "scaling";
         case ParamType::Rotation: return "rotation";
         case ParamType::Opacity: return "opacity";
@@ -1080,41 +1013,24 @@ namespace lfs::training {
         const size_t prim_rows = scale_row_count(type);
         prim_capacity = std::max(prim_capacity, prim_rows);
 
-        // shN moments are always float4-swizzle cells, never pad-dropped q16 cells.
-        const auto layout_rest =
-            static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-        const size_t shN_float_rows =
-            (type == ParamType::ShN)
-                ? lfs::core::sh_swizzled_float_count(prim_rows, layout_rest)
-                : 0;
-        const size_t moment_rows =
-            (type == ParamType::ShN) ? shN_float_rows : shape[0];
+        const size_t moment_rows = shape[0];
         moment_capacity = std::max(moment_capacity, moment_rows);
 
         // Joint (u, log_s) is the only Adam codec.
-        // Non-SH geometry/DC: 16-bit (4 B/cell), shape [N, n_attr * 4] uint8.
-        // View-dependent SH-rest / SphericalBeta: 8-bit (2 B/cell).
-        const int bits = (type == ParamType::ShN || type == ParamType::SbParams) ? 8 : 16;
+        // Geometry/DC: 16-bit (4 B/cell), shape [N, n_attr * 4] uint8.
+        // SphericalBeta: 8-bit (2 B/cell).
+        const int bits = (type == ParamType::SbParams) ? 8 : 16;
         const int bpc = bytes_per_cell(bits);
         state.joint_bits = bits;
 
-        lfs::core::TensorShape packed_shape;
-        size_t packed_cap_rows = 0;
-        if (type == ParamType::ShN) {
-            // 1D: one packed cell per swizzled float element (float layout, not q16).
-            packed_shape = lfs::core::TensorShape(
-                {joint_adam::packed_bytes(shN_float_rows, bits)});
-            packed_cap_rows = joint_adam::packed_bytes(moment_capacity, bits);
-        } else {
-            // Contiguous [N, C] → [N, C * bpc]
-            size_t row_elems = 1;
-            for (size_t d = 1; d < shape.rank(); ++d)
-                row_elems *= shape[d];
-            packed_shape = lfs::core::TensorShape({shape[0], row_elems * static_cast<size_t>(bpc)});
-            packed_cap_rows = moment_capacity;
-        }
+        // Contiguous [N, C] → [N, C * bpc]
+        size_t row_elems = 1;
+        for (size_t d = 1; d < shape.rank(); ++d)
+            row_elems *= shape[d];
+        const lfs::core::TensorShape packed_shape({shape[0], row_elems * static_cast<size_t>(bpc)});
+        const size_t packed_cap_rows = moment_capacity;
 
-        const bool moment_direct = (packed_cap_rows > packed_shape[0]) || type == ParamType::ShN;
+        const bool moment_direct = packed_cap_rows > packed_shape[0];
         if (moment_direct && packed_cap_rows > 0) {
             state.exp_avg = lfs::core::Tensor::zeros_direct(
                 packed_shape, packed_cap_rows, param.device(), lfs::core::DataType::UInt8);
@@ -1147,28 +1063,11 @@ namespace lfs::training {
 
         auto& state = states_[name];
         const size_t param_size = param.shape()[0];
-        const auto layout_rest =
-            static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-        // Moments track float layout even when param is q16 (u16 cells).
-        const size_t logical_size =
-            (type == ParamType::ShN)
-                ? lfs::core::sh_swizzled_float_count(
-                      static_cast<size_t>(splat_data_.size()), layout_rest)
-                : param_size;
-        const size_t initial_cap = type == ParamType::ShN
-                                       ? std::max(
-                                             logical_size,
-                                             lfs::core::sh_swizzled_float_count(
-                                                 config_.initial_capacity,
-                                                 layout_rest))
-                                       : compute_new_capacity(0, param_size);
+        const size_t initial_cap = compute_new_capacity(0, param_size);
 
         if (allocate_grad && (!state.grad.is_valid() || state.grad.numel() == 0)) {
             // Color/SB grads stay pooled & exact-sized so transient reads do not pin max_cap VRAM.
-            if (type == ParamType::ShN) {
-                const auto gshape = lfs::core::TensorShape({logical_size});
-                state.grad = lfs::core::Tensor::zeros(gshape, param.device());
-            } else if (is_pooled_grad_param(type)) {
+            if (is_pooled_grad_param(type)) {
                 state.grad = lfs::core::Tensor::zeros(param.shape(), param.device());
             } else {
                 state.grad = (initial_cap > param_size)
@@ -1177,25 +1076,11 @@ namespace lfs::training {
             }
         }
 
-        if (is_fixed(type)) {
-            state.capacity = std::max(initial_cap, logical_size);
-            state.size = logical_size;
-            return;
-        }
-        const size_t prim_capacity = (type == ParamType::ShN)
-                                         ? std::max(static_cast<size_t>(splat_data_.size()), config_.initial_capacity)
-                                         : std::max(initial_cap, param_size);
+        const size_t prim_capacity = std::max(initial_cap, param_size);
         alloc_quantized_state(type, state, param, initial_cap, prim_capacity);
-        state.capacity = std::max(initial_cap, logical_size);
-        state.size = logical_size;
+        state.capacity = prim_capacity;
+        state.size = param_size;
         state.step_count = 0;
-        if (type == ParamType::ShN) {
-            const double mib = (2.0 * static_cast<double>(state.capacity) * sizeof(uint8_t) +
-                                2.0 * static_cast<double>(prim_capacity) * sizeof(float)) /
-                               (1024.0 * 1024.0);
-            LOG_INFO("AdamOptimizer: allocated SH-rest optimizer state at max SH degree {} ({:.2f} MiB)",
-                     splat_data_.get_max_sh_degree(), mib);
-        }
         LOG_DEBUG("Initialized optimizer state for {}: size={}, capacity={}", name, param_size, state.capacity);
     }
 
@@ -1229,21 +1114,6 @@ namespace lfs::training {
             throw std::runtime_error("ensure_grad: " + name + " param invalid");
         }
 
-        if (type == ParamType::ShN) {
-            const auto layout_rest =
-                static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-            const size_t float_layout = lfs::core::sh_swizzled_float_count(
-                static_cast<size_t>(splat_data_.size()), layout_rest);
-            // Pooled exact allocation: avoids persistent direct reserve at max_cap for transient shN grads.
-            state.grad = lfs::core::Tensor::zeros(lfs::core::TensorShape({float_layout}), param.device());
-            state.grad.set_name("adam." + name + ".grad");
-            if (state.size == 0) {
-                state.size = float_layout;
-            }
-            state.capacity = std::max(state.capacity, float_layout);
-            return;
-        }
-
         if (is_pooled_grad_param(type)) {
             // Pooled exact allocation: fused GUT color/SB steps avoid materializing max_cap grads.
             state.grad = lfs::core::Tensor::zeros(param.shape(), param.device());
@@ -1265,21 +1135,11 @@ namespace lfs::training {
         state.capacity = std::max(state.capacity, alloc_cap);
     }
 
-    void AdamOptimizer::step_param(ParamType type, const int iteration, const bool apply_sh_warmup) {
-        if (type != ParamType::ShN) {
-            flush_lazy_steps();
-        }
+    void AdamOptimizer::step_param(ParamType type, const int iteration) {
+        (void)iteration;
+        flush_lazy_steps();
         auto& param = get_param(type);
-        if (type == ParamType::ShN && fused_shN_iteration_ == iteration) {
-            zeroed_in_step_mask_ |= static_cast<uint8_t>(1u << static_cast<int>(ParamType::ShN));
-            return;
-        }
         if (!param.is_valid() || param.numel() == 0) {
-            return;
-        }
-        if (type == ParamType::ShN &&
-            ((apply_sh_warmup && config_.sh_warmup && iteration <= SH_WARMUP_ITERATIONS) ||
-             splat_data_.active_sh_coeffs_rest() == 0)) {
             return;
         }
 
@@ -1321,84 +1181,8 @@ namespace lfs::training {
             crop_damping_mask_.sync_to_stream(execution_stream);
         }
 
-        // Contiguous params use adam_step_joint_contiguous_raw. shN uses the
-        // standalone joint kernel that shares apply_shN_grads_packed_joint with FastGS.
+        // Contiguous params use adam_step_joint_contiguous_raw.
         if (state.is_joint()) {
-            if (type == ParamType::ShN) {
-                if (!state.joint_bounds.is_valid()) {
-                    throw std::runtime_error("AdamOptimizer::step_param: joint state missing bounds");
-                }
-                const auto layout_rest =
-                    static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-                const auto active_rest =
-                    static_cast<uint32_t>(splat_data_.active_sh_coeffs_rest());
-                const size_t n_live = static_cast<size_t>(splat_data_.size());
-                const size_t float_layout =
-                    lfs::core::sh_swizzled_float_count(n_live, layout_rest);
-                if (state.size != float_layout) {
-                    throw std::runtime_error("Optimizer state desync: shN");
-                }
-                const int sh_layout_slots = static_cast<int>(
-                    lfs::core::sh_float4_slots_for_rest(layout_rest));
-                const int active_sh_bases = static_cast<int>(active_rest + 1u);
-
-                float* param_ptr = nullptr;
-                float* sh_value_bounds = nullptr;
-                int sh_value_bits = 0;
-                int sh_value_n_cells = 0;
-                if (splat_data_.shN_value_quantized() &&
-                    splat_data_.shN_value_bounds().is_valid()) {
-                    const auto q16 = lfs::core::resolve_q16_bind_ptrs(splat_data_);
-                    param_ptr = const_cast<float*>(q16.codes);
-                    sh_value_bounds = const_cast<float*>(q16.bounds);
-                    sh_value_bits = 16;
-                    sh_value_n_cells = static_cast<int>(q16.n_cells_per_prim);
-                } else if (splat_data_.shN_ieee_f16()) {
-                    param_ptr = static_cast<float*>(
-                        lfs::core::resolve_exportable_device_ptr(param_live));
-                    sh_value_bits = 16;
-                } else {
-                    param_ptr = static_cast<float*>(
-                        lfs::core::resolve_exportable_device_ptr(param_live));
-                }
-
-                const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
-                                             ? static_cast<uint32_t>(state.step_count)
-                                             : 0u;
-                fast_lfs::optimizer::adam_step_shN_joint_from_grad(
-                    param_ptr,
-                    state.exp_avg.ptr<uint8_t>(),
-                    state.joint_bounds.ptr<float>(),
-                    sh_value_bounds,
-                    state.grad.ptr<float>(),
-                    frozen_mask_ptr(),
-                    frozen_mask_size(),
-                    frozen_lr_scale_,
-                    crop_damping_mask_ptr(),
-                    crop_damping_mask_size(),
-                    cropbox_lr_scale_,
-                    static_cast<int>(n_live),
-                    sh_layout_slots,
-                    active_sh_bases,
-                    sh_value_bits,
-                    sh_value_n_cells,
-                    param_lr * static_cast<float>(bias_correction1_rcp),
-                    static_cast<float>(config_.beta1),
-                    static_cast<float>(config_.beta2),
-                    static_cast<float>(config_.eps),
-                    static_cast<float>(bias_correction2_sqrt_rcp),
-                    execution_stream,
-                    sh_rest_reg_weight_,
-                    sh_rest_reg_loss_out_,
-                    true,
-                    sr_seed);
-                zeroed_in_step_mask_ |= static_cast<uint8_t>(1u << static_cast<int>(ParamType::ShN));
-                param_live.set_stream(execution_stream);
-                state.exp_avg.set_stream(execution_stream);
-                state.joint_bounds.set_stream(execution_stream);
-                state.grad.set_stream(execution_stream);
-                return;
-            }
             if (!state.joint_bounds.is_valid()) {
                 throw std::runtime_error("AdamOptimizer::step_param: joint state missing bounds");
             }
@@ -1465,132 +1249,8 @@ namespace lfs::training {
             "(joint (u,log_s) is the only Adam codec)");
     }
 
-    bool AdamOptimizer::can_fuse_gut_shN(const int iteration) const {
-        if (config_.sh_warmup && iteration <= SH_WARMUP_ITERATIONS) {
-            return false;
-        }
-        if (splat_data_.active_sh_coeffs_rest() <= 0 ||
-            splat_data_.max_sh_coeffs_rest() <= 0) {
-            return false;
-        }
-        const auto& param = const_cast<AdamOptimizer*>(this)->get_param(ParamType::ShN);
-        return param.is_valid() && param.numel() > 0 && splat_data_.size() > 0;
-    }
-
-    bool AdamOptimizer::step_gut_fused_shN(
-        const int iteration,
-        const float* v_colors,
-        const float* dirs,
-        const int color_stride,
-        const cudaStream_t execution_stream,
-        const int32_t* gid_to_vis) {
-        if (!can_fuse_gut_shN(iteration) || v_colors == nullptr || dirs == nullptr) {
-            return false;
-        }
-        const auto type = ParamType::ShN;
-        const auto name = param_name(type);
-        if (!states_.contains(name) || !states_[name].exp_avg.is_valid() || states_[name].exp_avg.numel() == 0) {
-            init_state(type, false);
-        }
-        auto& state = states_[name];
-        if (!state.exp_avg.is_valid() || state.exp_avg.numel() == 0 ||
-            !state.is_joint() || !state.joint_bounds.is_valid()) {
-            return false;
-        }
-        auto& param_live = get_param(type);
-        const auto layout_rest = static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-        const auto active_rest = static_cast<uint32_t>(splat_data_.active_sh_coeffs_rest());
-        const size_t n_live = static_cast<size_t>(splat_data_.size());
-        const size_t float_layout = lfs::core::sh_swizzled_float_count(n_live, layout_rest);
-        if (state.size != float_layout) {
-            throw std::runtime_error("Optimizer state desync: shN (step_gut_fused_shN)");
-        }
-        const int sh_layout_slots =
-            static_cast<int>(lfs::core::sh_float4_slots_for_rest(layout_rest));
-        const int active_sh_bases = static_cast<int>(active_rest + 1u);
-
-        state.step_count++;
-        const double bias_correction1_rcp = 1.0 / (1.0 - std::pow(config_.beta1, state.step_count));
-        const double bias_correction2_sqrt_rcp = 1.0 / std::sqrt(1.0 - std::pow(config_.beta2, state.step_count));
-        const float param_lr = static_cast<float>(get_param_lr(type));
-        const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
-                                     ? static_cast<uint32_t>(state.step_count)
-                                     : 0u;
-
-        lfs::core::waitForCUDAStream(execution_stream, param_live.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
-        lfs::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
-        if (frozen_mask_.is_valid()) {
-            lfs::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
-        }
-        if (crop_damping_mask_.is_valid()) {
-            crop_damping_mask_.sync_to_stream(execution_stream);
-        }
-
-        float* param_ptr = nullptr;
-        float* sh_value_bounds = nullptr;
-        int sh_value_bits = 0;
-        int sh_value_n_cells = 0;
-        if (splat_data_.shN_value_quantized() &&
-            splat_data_.shN_value_bounds().is_valid()) {
-            const auto q16 = lfs::core::resolve_q16_bind_ptrs(splat_data_);
-            param_ptr = const_cast<float*>(q16.codes);
-            sh_value_bounds = const_cast<float*>(q16.bounds);
-            sh_value_bits = 16;
-            sh_value_n_cells = static_cast<int>(q16.n_cells_per_prim);
-        } else if (splat_data_.shN_ieee_f16()) {
-            param_ptr = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(param_live));
-            sh_value_bits = 16;
-        } else {
-            param_ptr = static_cast<float*>(
-                lfs::core::resolve_exportable_device_ptr(param_live));
-        }
-
-        fast_lfs::optimizer::adam_step_shN_joint_from_color(
-            param_ptr,
-            state.exp_avg.ptr<uint8_t>(),
-            state.joint_bounds.ptr<float>(),
-            sh_value_bounds,
-            v_colors,
-            dirs,
-            color_stride,
-            frozen_mask_ptr(),
-            frozen_mask_size(),
-            frozen_lr_scale_,
-            crop_damping_mask_ptr(),
-            crop_damping_mask_size(),
-            cropbox_lr_scale_,
-            static_cast<int>(n_live),
-            sh_layout_slots,
-            active_sh_bases,
-            sh_value_bits,
-            sh_value_n_cells,
-            param_lr * static_cast<float>(bias_correction1_rcp),
-            static_cast<float>(config_.beta1),
-            static_cast<float>(config_.beta2),
-            static_cast<float>(config_.eps),
-            static_cast<float>(bias_correction2_sqrt_rcp),
-            execution_stream,
-            sh_rest_reg_weight_,
-            sh_rest_reg_loss_out_,
-            sr_seed,
-            gid_to_vis);
-
-        param_live.set_stream(execution_stream);
-        state.exp_avg.set_stream(execution_stream);
-        state.joint_bounds.set_stream(execution_stream);
-        if (state.grad.is_valid()) {
-            state.grad = {};
-        }
-        sh_rest_reg_weight_ = 0.0f;
-        sh_rest_reg_loss_out_ = nullptr;
-        fused_shN_iteration_ = iteration;
-        return true;
-    }
-
     bool AdamOptimizer::can_fuse_gut_sh0(const int /*iteration*/) const {
-        if (!gut_sh0_fusion_enabled_ || is_fixed(ParamType::Sh0) || splat_data_.size() <= 0) {
+        if (!gut_sh0_fusion_enabled_ || splat_data_.size() <= 0) {
             return false;
         }
         const auto& param = const_cast<AdamOptimizer*>(this)->get_param(ParamType::Sh0);
@@ -1706,7 +1366,7 @@ namespace lfs::training {
     }
 
     bool AdamOptimizer::can_fuse_gut_sb(const int iteration) const {
-        if (is_fixed(ParamType::SbParams) || !splat_data_.has_spherical_beta() ||
+        if (!splat_data_.has_spherical_beta() ||
             iteration < sb_start_iter_ || splat_data_.size() <= 0 ||
             splat_data_.get_sb_lobes() <= 0) {
             return false;
@@ -1827,15 +1487,6 @@ namespace lfs::training {
         if (!states_.contains(name))
             return;
 
-        // Skip ShN when not initialized (sh_degree=0 case)
-        if (type == ParamType::ShN) {
-            const auto& param = get_param(type);
-            if (!param.is_valid() || param.numel() == 0 ||
-                splat_data_.max_sh_coeffs_rest() == 0) {
-                return; // ShN is empty at max sh-degree 0, nothing to reset
-            }
-        }
-
         auto& state = states_[name];
 
         if (!state.is_joint() || !state.exp_avg.is_valid() || !state.joint_bounds.is_valid()) {
@@ -1850,35 +1501,19 @@ namespace lfs::training {
         LFS_CUDA_CHECK(cudaMemcpyAsync(d_indices, indices.data(), idx_bytes, cudaMemcpyHostToDevice, stream));
         lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
         lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-        if (type == ParamType::ShN) {
-            const int slots = static_cast<int>(lfs::core::sh_float4_slots_for_rest(
-                static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest())));
-            if (slots > 0) {
-                fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
-                    state.exp_avg.ptr<uint8_t>(),
-                    state.joint_bounds.ptr<float>(),
-                    d_indices,
-                    static_cast<int>(indices.size()),
-                    slots,
-                    state.joint_bits,
-                    static_cast<int>(splat_data_.size()),
-                    stream);
-            }
-        } else {
-            const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
-            const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
-            const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
-            if (n_attr > 0) {
-                fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-                    state.exp_avg.ptr<uint8_t>(),
-                    state.joint_bounds.ptr<float>(),
-                    d_indices,
-                    static_cast<int>(indices.size()),
-                    n_attr,
-                    state.joint_bits,
-                    static_cast<int>(splat_data_.size()),
-                    stream);
-            }
+        const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
+        const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
+        const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
+        if (n_attr > 0) {
+            fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
+                state.exp_avg.ptr<uint8_t>(),
+                state.joint_bounds.ptr<float>(),
+                d_indices,
+                static_cast<int>(indices.size()),
+                n_attr,
+                state.joint_bits,
+                static_cast<int>(splat_data_.size()),
+                stream);
         }
         state.exp_avg.set_stream(stream);
         LFS_CUDA_CHECK(cudaFreeAsync(d_indices, stream));
@@ -1936,11 +1571,6 @@ namespace lfs::training {
         auto& state = states_[name];
         const size_t new_size = state.size + n_new;
 
-        if (type == ParamType::ShN &&
-            (splat_data_.max_sh_coeffs_rest() == 0 ||
-             !state.exp_avg.is_valid())) {
-            return;
-        }
         if (type == ParamType::SbParams &&
             (!param.is_valid() || param.numel() == 0 || !state.exp_avg.is_valid())) {
             return;
@@ -1952,13 +1582,6 @@ namespace lfs::training {
         }
         if (!state.exp_avg.is_valid() || state.exp_avg.ndim() == 0) {
             LOG_WARN("extend_state_by_gather: {} state invalid", name);
-            return;
-        }
-
-        // Contiguous params only: moment rows == primitive rows == scale rows, so moments and
-        // scales grow with the same indices. (shN duplication goes through add_new_params_gather.)
-        if (type == ParamType::ShN) {
-            LOG_WARN("extend_state_by_gather: shN handled via add_new_params_gather; skipping");
             return;
         }
 
@@ -2048,38 +1671,14 @@ namespace lfs::training {
             return;
         }
 
-        // Skip zero-coefficient ShN (sh-degree 0): with swizzled storage the tensor is
-        // 1D and may be empty when allocated for SH degree 0.
-        if (type == ParamType::ShN) {
-            const auto& shN_param = get_param(type);
-            if (!shN_param.is_valid() || shN_param.numel() == 0 ||
-                splat_data_.max_sh_coeffs_rest() == 0) {
-                return;
-            }
-        }
-
         auto& param = get_param(type);
         auto& state = states_[name];
-        if (type == ParamType::ShN &&
-            (splat_data_.max_sh_coeffs_rest() == 0 || !state.exp_avg.is_valid())) {
-            return;
-        }
         if (type == ParamType::SbParams &&
             (!param.is_valid() || param.numel() == 0 || !state.exp_avg.is_valid())) {
             return;
         }
 
-        // For swizzled shN, moment growth is measured in floats: (swizzled_floats(N+n_new) -
-        // swizzled_floats(N)). For everything else it is n_new rows. First-moment bytes must
-        // use the signed zero-point (128), not byte zero: inactive shN slots can share a
-        // nonzero per-primitive scale once lower SH bands start training.
         const size_t growth = compute_state_growth(type, n_new);
-        // Joint SH packed is 1D with bpc bytes per float — growth is in float cells * bpc
-        // for append along the 1D dim when shape is [floats*bpc].
-        size_t packed_growth = growth;
-        if (state.is_joint() && type == ParamType::ShN) {
-            packed_growth = joint_adam::packed_bytes(growth, state.joint_bits);
-        }
         const size_t new_size = state.size + growth;
 
         if (!param.is_valid() || param.shape().rank() == 0) {
@@ -2092,46 +1691,26 @@ namespace lfs::training {
         if (state.is_joint()) {
             const bool pooled_grad = is_pooled_grad_param(type);
             const bool defer_pooled_grad = (type == ParamType::SbParams || type == ParamType::Sh0);
-            const size_t packed_new_rows = type == ParamType::ShN
-                                               ? state.exp_avg.shape()[0] + packed_growth
-                                               : new_size;
             const bool fits = state.exp_avg.capacity() > 0 &&
-                              packed_new_rows <= state.exp_avg.capacity() &&
+                              new_size <= state.exp_avg.capacity() &&
                               (!state.grad.is_valid() || pooled_grad || new_size <= state.grad.capacity());
             if (fits) {
                 if (!defer_pooled_grad) {
                     grow_grad_rows(state.grad, name, state.size, new_size, new_size, pooled_grad);
                 }
-                if (type == ParamType::ShN) {
-                    state.exp_avg.append_zeros(packed_growth);
-                } else {
-                    state.exp_avg.append_zeros(growth);
-                }
+                state.exp_avg.append_zeros(growth);
             } else {
                 note_slow_path_grow("extend_state_for_new_params(joint)", name);
-                // Re-alloc with growth_factor headroom and restore capacity invariant.
-                // alloc_quantized_state zeros the new packed buffer — copy the live
-                // prefix so existing moments survive (otherwise a 1.5× grow would
-                // reset Adam state).
                 auto old_packed = std::move(state.exp_avg);
                 const size_t prim_cap = compute_new_capacity(
                     static_cast<size_t>(splat_data_.size()),
                     static_cast<size_t>(splat_data_.size()));
-                const size_t moment_cap = type == ParamType::ShN
-                                              ? lfs::core::sh_swizzled_float_count(
-                                                    prim_cap,
-                                                    static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest()))
-                                              : prim_cap;
-                alloc_quantized_state(type, state, param, moment_cap, prim_cap);
-                // Ensure tensor capacity is recorded (zeros_direct path).
-                const size_t packed_cap = type == ParamType::ShN
-                                              ? joint_adam::packed_bytes(moment_cap, state.joint_bits)
-                                              : moment_cap;
-                if (state.exp_avg.is_valid() && state.exp_avg.capacity() < packed_cap) {
-                    state.exp_avg.reserve(packed_cap);
+                alloc_quantized_state(type, state, param, prim_cap, prim_cap);
+                if (state.exp_avg.is_valid() && state.exp_avg.capacity() < prim_cap) {
+                    state.exp_avg.reserve(prim_cap);
                 }
                 if (!defer_pooled_grad) {
-                    grow_grad_rows(state.grad, name, state.size, new_size, moment_cap, pooled_grad);
+                    grow_grad_rows(state.grad, name, state.size, new_size, prim_cap, pooled_grad);
                 }
                 if (old_packed.is_valid() && old_packed.numel() > 0 &&
                     state.exp_avg.is_valid() && state.exp_avg.numel() > 0) {
@@ -2147,15 +1726,11 @@ namespace lfs::training {
             }
             const size_t prim_n = static_cast<size_t>(splat_data_.size());
             const size_t packed_cap = std::max(state.exp_avg.capacity(), state.exp_avg.shape()[0]);
-            state.capacity = type == ParamType::ShN ? sh_moment_cells(packed_cap, state.joint_bits) : packed_cap;
-            const size_t prim_cap = std::max(
-                prim_n, type == ParamType::ShN
-                            ? sh_cell_primitives(state.capacity,
-                                                 static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest()))
-                            : state.capacity);
+            state.capacity = packed_cap;
+            const size_t prim_cap = std::max(prim_n, state.capacity);
             ensure_joint_bounds_capacity(state.joint_bounds, prim_n, prim_cap,
                                          param.device(), /*zero_all=*/false);
-            if (type != ParamType::ShN && state.lazy_step.is_valid()) {
+            if (state.lazy_step.is_valid()) {
                 ensure_lazy_step_capacity(state.lazy_step, prim_n, prim_cap,
                                           param.device(), static_cast<int32_t>(state.step_count),
                                           /*reset_all=*/false);
@@ -2172,35 +1747,19 @@ namespace lfs::training {
                 const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
                 lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
                 lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-                if (type == ParamType::ShN) {
-                    const int slots = static_cast<int>(lfs::core::sh_float4_slots_for_rest(
-                        static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest())));
-                    if (slots > 0) {
-                        fast_lfs::optimizer::joint_encode_zero_shN_range(
-                            state.exp_avg.ptr<uint8_t>(),
-                            state.joint_bounds.ptr<float>(),
-                            static_cast<int>(old_prims),
-                            static_cast<int>(prim_n),
-                            slots,
-                            state.joint_bits,
-                            static_cast<int>(prim_n),
-                            stream);
-                    }
-                } else {
-                    const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
-                    const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
-                    const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
-                    if (n_attr > 0) {
-                        fast_lfs::optimizer::joint_encode_zero_rows_range(
-                            state.exp_avg.ptr<uint8_t>(),
-                            state.joint_bounds.ptr<float>(),
-                            static_cast<int>(old_prims),
-                            static_cast<int>(prim_n),
-                            n_attr,
-                            state.joint_bits,
-                            static_cast<int>(prim_n),
-                            stream);
-                    }
+                const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
+                const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
+                const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
+                if (n_attr > 0) {
+                    fast_lfs::optimizer::joint_encode_zero_rows_range(
+                        state.exp_avg.ptr<uint8_t>(),
+                        state.joint_bounds.ptr<float>(),
+                        static_cast<int>(old_prims),
+                        static_cast<int>(prim_n),
+                        n_attr,
+                        state.joint_bits,
+                        static_cast<int>(prim_n),
+                        stream);
                 }
                 state.exp_avg.set_stream(stream);
                 state.joint_bounds.set_stream(stream);
@@ -2341,182 +1900,6 @@ namespace lfs::training {
         flush_lazy_steps();
         auto& param = get_param(type);
 
-        // ShN: swizzled 1D buffer. append_gather doesn't apply; do swizzle-aware gather.
-        if (type == ParamType::ShN) {
-            if (!param.is_valid() || param.numel() == 0) {
-                // SH degree 0 — no shN data to extend. The param length tracks via sh0.
-                return;
-            }
-            const auto layout_rest = static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-            if (layout_rest == 0)
-                return;
-            const size_t n_new = indices.numel();
-            if (n_new == 0)
-                return;
-            const size_t old_N = static_cast<size_t>(splat_data_.size()) - n_new;
-            const size_t new_N = old_N + n_new;
-            const size_t old_floats = lfs::core::sh_swizzled_float_count(old_N, layout_rest);
-            const size_t new_floats = lfs::core::sh_swizzled_float_count(new_N, layout_rest);
-            const size_t growth = new_floats - old_floats;
-            const bool q16_param = splat_data_.shN_value_quantized() &&
-                                   param.dtype() == lfs::core::DataType::Float16;
-
-            if (!q16_param) {
-                // Extend the swizzled fp32 param buffer by `growth` zero floats.
-                // q16 append is handled below (cell counts are not float4 slots).
-                if (param.capacity() < new_floats) {
-                    const size_t target = std::max(
-                        compute_new_capacity(new_floats, new_floats), new_floats);
-                    auto fresh = lfs::core::Tensor::zeros_direct(
-                        lfs::core::TensorShape({old_floats}), target, param.device(),
-                        param.dtype());
-                    if (old_floats > 0 && param.is_valid() && param.numel() > 0) {
-                        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                        lfs::core::waitForCUDAStream(stream, param.stream());
-                        const size_t nbytes = old_floats * lfs::core::dtype_size(param.dtype());
-                        LFS_CUDA_CHECK(cudaMemcpyAsync(
-                            fresh.data_ptr(), param.data_ptr(), nbytes,
-                            cudaMemcpyDeviceToDevice, stream));
-                        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-                    }
-                    param = std::move(fresh);
-                }
-                param.append_zeros(growth);
-            }
-
-            const bool indices_are_i64 = indices.dtype() == lfs::core::DataType::Int64;
-            lfs::core::Tensor indices_i32;
-            const int* indices_i32_ptr = nullptr;
-            if (!indices_are_i64) {
-                indices_i32 = indices.dtype() == lfs::core::DataType::Int32
-                                  ? indices
-                                  : indices.to(lfs::core::DataType::Int32);
-                indices_i32_ptr = indices_i32.ptr<int>();
-            }
-
-            auto gather_new_swizzled_rows = [&](lfs::core::Tensor& tensor) {
-                float* ptr = tensor.ptr<float>();
-                if (indices_are_i64) {
-                    lfs::core::shN_swizzled_gather_self_i64(
-                        ptr, ptr, indices.ptr<int64_t>(), n_new, old_N, layout_rest);
-                } else {
-                    lfs::core::shN_swizzled_gather_self(
-                        ptr, ptr, indices_i32_ptr, n_new, old_N, layout_rest);
-                }
-            };
-            auto gather_new_swizzled_rows_u8 = [&](lfs::core::Tensor& tensor) {
-                uint8_t* ptr = tensor.ptr<uint8_t>();
-                if (indices_are_i64) {
-                    lfs::core::shN_swizzled_gather_self_u8_i64(
-                        ptr, ptr, indices.ptr<int64_t>(), n_new, old_N, layout_rest);
-                } else {
-                    lfs::core::shN_swizzled_gather_self_u8(
-                        ptr, ptr, indices_i32_ptr, n_new, old_N, layout_rest);
-                }
-            };
-
-            // q16: gather-decode sources and encode only the appended 256-splat
-            // blocks. fp32: in-swizzle gather into the grown tail.
-            if (q16_param) {
-                // The fp32 staging takes 180 B per new row at SH3, so it goes
-                // a few whole 256-splat blocks at a time. Pieces end on block
-                // starts so each block is encoded once, and append from the
-                // last one back so every gather still reads the source blocks
-                // as they were before this growth.
-                constexpr size_t kStageBytes = size_t{64} << 20;
-                constexpr size_t kBlock = static_cast<size_t>(lfs::core::sh_value_quant::kBlockSize);
-                const size_t row_bytes = static_cast<size_t>(layout_rest) * 3 * sizeof(float);
-                const size_t stage_rows = std::max(kBlock, kStageBytes / row_bytes / kBlock * kBlock);
-                std::vector<size_t> starts{0};
-                for (size_t next = (old_N + stage_rows) / kBlock * kBlock; next < new_N; next += stage_rows) {
-                    starts.push_back(next - old_N);
-                }
-                for (size_t piece = starts.size(); piece-- > 0;) {
-                    const size_t begin = starts[piece];
-                    const size_t end = piece + 1 < starts.size() ? starts[piece + 1] : n_new;
-                    lfs::core::Tensor canonical = lfs::core::Tensor::zeros(
-                        {end - begin, static_cast<size_t>(layout_rest), size_t{3}},
-                        param.device());
-                    lfs::training::sh_value::gather_shN_to_canonical(
-                        splat_data_, indices.slice(0, begin, end), canonical, old_N);
-                    lfs::training::sh_value::append_canonical_to_shN(
-                        splat_data_, canonical, old_N + begin);
-                }
-            } else if (param.dtype() == lfs::core::DataType::Float32) {
-                gather_new_swizzled_rows(param);
-            }
-
-            // q16 grow may replace splat.shN(); re-fetch before using param.
-            auto& param_now = get_param(type);
-
-            // Extend the Adam state.
-            const auto name = param_name(type);
-            if (states_.contains(name)) {
-                auto& state = states_[name];
-
-                // Joint states grow packed exp_avg directly.
-                if (state.is_joint() && state.exp_avg.is_valid()) {
-                    const size_t packed_growth = joint_adam::packed_bytes(growth, state.joint_bits);
-                    const size_t packed_new = state.exp_avg.shape()[0] + packed_growth;
-                    const bool fits = state.exp_avg.capacity() > 0 &&
-                                      packed_new <= state.exp_avg.capacity();
-                    if (fits) {
-                        state.exp_avg.append_zeros(packed_growth);
-                    } else {
-                        note_slow_path_grow("add_new_params_gather(shN,joint)", name);
-                        const size_t prim_cap = compute_new_capacity(new_N, new_N);
-                        const size_t moment_cap =
-                            lfs::core::sh_swizzled_float_count(prim_cap, layout_rest);
-                        // Preserve existing packed codes then grow.
-                        auto old_packed = std::move(state.exp_avg);
-                        alloc_quantized_state(type, state, param_now, moment_cap, prim_cap);
-                        if (old_packed.is_valid() && old_packed.numel() > 0 &&
-                            state.exp_avg.is_valid()) {
-                            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                            lfs::core::waitForCUDAStream(stream, old_packed.stream());
-                            const size_t copy_n =
-                                std::min(old_packed.numel(), state.exp_avg.numel());
-                            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                                state.exp_avg.ptr<uint8_t>(), old_packed.ptr<uint8_t>(),
-                                copy_n * sizeof(uint8_t), cudaMemcpyDeviceToDevice, stream));
-                            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-                        }
-                    }
-                    state.capacity = sh_moment_cells(
-                        std::max(state.exp_avg.capacity(), state.exp_avg.numel()), state.joint_bits);
-                    grow_grad_rows(state.grad, name, state.size, new_floats, state.capacity, true);
-                    ensure_joint_bounds_capacity(state.joint_bounds, new_N,
-                                                 std::max(new_N, sh_cell_primitives(state.capacity, layout_rest)),
-                                                 param_now.device(), /*zero_all=*/false);
-                    state.size = new_floats;
-                    // Zero-encode new prim rows under (possibly non-zero) block bounds.
-                    if (n_new > 0 && state.joint_bounds.is_valid()) {
-                        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                        const int slots = static_cast<int>(
-                            lfs::core::sh_float4_slots_for_rest(layout_rest));
-                        if (slots > 0) {
-                            lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
-                            lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-                            fast_lfs::optimizer::joint_encode_zero_shN_range(
-                                state.exp_avg.ptr<uint8_t>(),
-                                state.joint_bounds.ptr<float>(),
-                                static_cast<int>(old_N),
-                                static_cast<int>(new_N),
-                                slots,
-                                state.joint_bits,
-                                static_cast<int>(new_N),
-                                stream);
-                            state.exp_avg.set_stream(stream);
-                            state.joint_bounds.set_stream(stream);
-                        }
-                    }
-                    LFS_DEBUG_ASSERT_MSG(state.capacity >= state.size,
-                                         "add_new_params_gather(shN,joint): capacity < size");
-                }
-            }
-            return;
-        }
-
         if (!param.is_valid()) {
             LOG_ERROR("add_new_params_gather: {} not initialized", param_name(type));
             return;
@@ -2547,15 +1930,6 @@ namespace lfs::training {
         if (!states_.contains(name))
             return;
 
-        // Skip ShN when not initialized (sh_degree=0 case): swizzled storage is 1D.
-        if (type == ParamType::ShN) {
-            const auto& param = get_param(type);
-            if (!param.is_valid() || param.numel() == 0 ||
-                splat_data_.max_sh_coeffs_rest() == 0) {
-                return;
-            }
-        }
-
         auto& state = states_[name];
 
         if (state.is_joint()) {
@@ -2570,35 +1944,19 @@ namespace lfs::training {
             const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
             lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
             lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-            if (type == ParamType::ShN) {
-                const int slots = static_cast<int>(lfs::core::sh_float4_slots_for_rest(
-                    static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest())));
-                if (slots > 0) {
-                    fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
-                        state.exp_avg.ptr<uint8_t>(),
-                        state.joint_bounds.ptr<float>(),
-                        indices_device,
-                        static_cast<int>(n_indices),
-                        slots,
-                        state.joint_bits,
-                        static_cast<int>(splat_data_.size()),
-                        stream);
-                }
-            } else {
-                const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
-                const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
-                const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
-                if (n_attr > 0) {
-                    fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-                        state.exp_avg.ptr<uint8_t>(),
-                        state.joint_bounds.ptr<float>(),
-                        indices_device,
-                        static_cast<int>(n_indices),
-                        n_attr,
-                        state.joint_bits,
-                        static_cast<int>(splat_data_.size()),
-                        stream);
-                }
+            const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
+            const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
+            const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
+            if (n_attr > 0) {
+                fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
+                    state.exp_avg.ptr<uint8_t>(),
+                    state.joint_bounds.ptr<float>(),
+                    indices_device,
+                    static_cast<int>(n_indices),
+                    n_attr,
+                    state.joint_bits,
+                    static_cast<int>(splat_data_.size()),
+                    stream);
             }
             state.exp_avg.set_stream(stream);
             return;
@@ -2736,8 +2094,6 @@ namespace lfs::training {
                 return ParamType::Means;
             if (name == "sh0")
                 return ParamType::Sh0;
-            if (name == "shN")
-                return ParamType::ShN;
             if (name == "scaling")
                 return ParamType::Scaling;
             if (name == "rotation")
@@ -2804,24 +2160,9 @@ namespace lfs::training {
             }
             state.joint_bits = joint_bits;
 
-            const bool is_shN = (name == "shN");
             const ParamType ptype = *maybe_type;
             const auto& parameter = get_param(ptype);
-            // shN state.size is always float4-swizzle cells, never q16 u16 cells.
-            // After a fused step the heal sets state.size = float_layout; strategy re-quant
-            // before deserialize leaves parameter.shape()[0] as u16 count — do not compare
-            // those units.
-            const auto layout_rest =
-                static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-            size_t expected_state_size = parameter.shape()[0];
-            if (is_shN) {
-                if (version == 1) {
-                    expected_state_size = static_cast<size_t>(splat_data_.size());
-                } else {
-                    expected_state_size = lfs::core::sh_swizzled_float_count(
-                        static_cast<size_t>(splat_data_.size()), layout_rest);
-                }
-            }
+            const size_t expected_state_size = parameter.shape()[0];
             if (!parameter.is_valid() || state.size != expected_state_size)
                 throw std::runtime_error("Invalid AdamOptimizer checkpoint: state size does not match model");
 
@@ -2849,29 +2190,18 @@ namespace lfs::training {
                     state.joint_bounds.shape()[0] < expected_bounds) {
                     throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint bounds size mismatch");
                 }
-                if (is_shN) {
-                    // Packed 1D: one cell per float4-swizzle float, bpc bytes each.
-                    const size_t expected_bytes =
-                        joint_adam::packed_bytes(
-                            lfs::core::sh_swizzled_float_count(primitive_rows, layout_rest), state.joint_bits);
-                    if (state.exp_avg.ndim() != 1 || state.exp_avg.numel() != expected_bytes ||
-                        state.joint_bits != 8) {
-                        throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint shN packed shape mismatch");
-                    }
-                } else {
-                    // Contiguous [N, C*bpc]; geometry/DC use 16-bit cells, SbParams supports 8-bit (current) or 16-bit (legacy checkpoints).
-                    size_t row_elems = 1;
-                    for (size_t d = 1; d < parameter.shape().rank(); ++d)
-                        row_elems *= parameter.shape()[d];
-                    const bool bits_ok = (ptype == ParamType::SbParams)
-                                             ? (state.joint_bits == 8 || state.joint_bits == 16)
-                                             : (state.joint_bits == 16);
-                    if (!bits_ok ||
-                        state.exp_avg.ndim() != 2 ||
-                        state.exp_avg.shape()[0] != parameter.shape()[0] ||
-                        state.exp_avg.shape()[1] != row_elems * static_cast<size_t>(bpc)) {
-                        throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint packed shape mismatch");
-                    }
+                // Contiguous [N, C*bpc]; geometry/DC use 16-bit cells, SbParams supports 8-bit (current) or 16-bit (legacy checkpoints).
+                size_t row_elems = 1;
+                for (size_t d = 1; d < parameter.shape().rank(); ++d)
+                    row_elems *= parameter.shape()[d];
+                const bool bits_ok = (ptype == ParamType::SbParams)
+                                         ? (state.joint_bits == 8 || state.joint_bits == 16)
+                                         : (state.joint_bits == 16);
+                if (!bits_ok ||
+                    state.exp_avg.ndim() != 2 ||
+                    state.exp_avg.shape()[0] != parameter.shape()[0] ||
+                    state.exp_avg.shape()[1] != row_elems * static_cast<size_t>(bpc)) {
+                    throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint packed shape mismatch");
                 }
             }
 
@@ -2908,7 +2238,6 @@ namespace lfs::training {
         }
         const auto gpu_upload_finished = std::chrono::steady_clock::now();
 
-        loaded_config.sh_warmup = config_.sh_warmup;
         config_ = std::move(loaded_config);
         states_ = std::move(loaded_states);
         has_lazy_pending_ = false;
@@ -2944,32 +2273,19 @@ namespace lfs::training {
                 (!splat_data_.sb_params().is_valid() || splat_data_.sb_params().numel() == 0)) {
                 continue;
             }
-            const bool is_shN = (name == "shN");
-            // Moments use float-count capacity for swizzled shN, primitive rows otherwise.
-            // Scales / joint_bounds are always per-primitive (bounds table is ceil(N/256)).
-            const size_t target_capacity =
-                is_shN ? lfs::core::sh_swizzled_float_count(
-                             capacity,
-                             static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest()))
-                       : capacity;
+            const size_t target_capacity = capacity;
 
             if (target_capacity > 0) {
                 if (state.is_joint()) {
                     const int bpc = bytes_per_cell(state.joint_bits);
                     if (state.exp_avg.is_valid() && bpc > 0) {
-                        if (is_shN) {
-                            // Packed 1D: capacity is in packed bytes (floats * bpc).
-                            reserve_tensor_rows(state.exp_avg, joint_adam::packed_bytes(target_capacity, state.joint_bits));
-                        } else {
-                            // Contiguous [N, C*bpc]: capacity is in rows.
-                            reserve_tensor_rows(state.exp_avg, target_capacity);
-                        }
+                        reserve_tensor_rows(state.exp_avg, target_capacity);
                     }
                 } else {
                     if (state.exp_avg.is_valid())
                         reserve_tensor_rows(state.exp_avg, target_capacity);
                 }
-                if (state.grad.is_valid() && !is_shN && name != "sb_params" && name != "sh0")
+                if (state.grad.is_valid() && name != "sb_params" && name != "sh0")
                     reserve_tensor_rows(state.grad, target_capacity);
                 state.capacity = std::max(state.capacity, target_capacity);
             }

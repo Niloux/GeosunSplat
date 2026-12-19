@@ -216,9 +216,6 @@ namespace lfs::training {
             load_params.decode_float = !exact_uint8;
             load_params.skip_blob_cache = true;
             load_params.cuda_stream = lfs::core::getCurrentCUDAStream();
-            if (params.optimization.undistort && camera.is_undistort_prepared() &&
-                !score_distorted_grid(camera, params))
-                load_params.undistort = &camera.undistort_params();
             return load_params;
         }
     } // namespace
@@ -627,9 +624,7 @@ namespace lfs::training {
         std::optional<lfs::core::UndistortParams> scaled_undistort;
         std::unique_ptr<lfs::io::PipelinedImageLoader> fallback_image_loader;
         try {
-            const bool undistorted_reference =
-                params.optimization.undistort && camera.is_undistort_prepared() &&
-                !score_distorted_grid(camera, params);
+            constexpr bool undistorted_reference = false;
             if (cached_inputs) {
                 inputs = *cached_inputs;
                 if (!inputs.gt_image.is_valid() || inputs.source_width <= 0 ||
@@ -661,12 +656,6 @@ namespace lfs::training {
                     inputs.source_height = static_cast<int>(inputs.gt_image.shape()[1]);
                     inputs.source_width = static_cast<int>(inputs.gt_image.shape()[2]);
                 }
-            }
-
-            if (params.optimization.undistort && camera.is_undistort_prepared()) {
-                scaled_undistort = lfs::core::prepare_undistort_params(
-                    camera.undistort_params(), inputs.source_width, inputs.source_height,
-                    params.dataset.resize_factor, params.dataset.max_width);
             }
 
             if (undistorted_reference && scaled_undistort) {
@@ -1055,7 +1044,6 @@ namespace lfs::training {
                                            ? render_height
                                            : render_width;
             const bool rolling_shutter_active =
-                params.optimization.gut &&
                 shutter_motion.has_value() &&
                 !render_camera->is_undistort_prepared() &&
                 render_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
@@ -1755,10 +1743,6 @@ namespace lfs::training {
             write_json_file(_params.dataset.output_path / "eval_summary.json", summary);
         };
         write_eval_summary();
-        if (!_params.optimization.eval_green_infill || metrics.cancelled)
-            return metrics;
-
-        LOG_WARN("Eval: green infill not scored: noise infill from a mesh requires Mesh2Splat, which is unavailable in this build");
         return metrics;
     }
 
@@ -1954,9 +1938,7 @@ namespace lfs::training {
             const bool erode_ssim_mask = prepared->erode_ssim_mask;
             const bool user_mask_applied = prepared->user_mask_applied;
             const auto prepared_validity = prepared->validity_mask;
-            const bool distorted_coordinates =
-                _params.optimization.undistort && cam->is_undistort_prepared() &&
-                score_distorted_grid(*cam, _params);
+            constexpr bool distorted_coordinates = false;
             view.height = static_cast<int>(gt_image.shape()[1]);
             view.width = static_cast<int>(gt_image.shape()[2]);
             view.validity_mask_applied = prepared->validity_mask_applied;

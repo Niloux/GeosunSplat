@@ -378,7 +378,6 @@ namespace lfs::training {
                 const std::string prefix =
                     type == ParamType::Means      ? "means"
                     : type == ParamType::Sh0      ? "sh0"
-                    : type == ParamType::ShN      ? "shN"
                     : type == ParamType::Scaling  ? "scaling"
                     : type == ParamType::Rotation ? "rotation"
                     : type == ParamType::Opacity  ? "opacity"
@@ -523,7 +522,6 @@ namespace lfs::training {
 
         bool known_ppisp_camera = false;
         int ppisp_cam_idx = -1;
-        bool ppisp_frozen = false;
         bool use_pixel_error_densification = false;
         bool use_ssim_error = false;
         bool update_gaussians_this_iter = false;
@@ -557,7 +555,6 @@ namespace lfs::training {
         lfs::core::Tensor fused_scale_reg_loss_gpu;
         lfs::core::Tensor fused_erank_reg_loss_gpu;
         lfs::core::Tensor fused_dc_reg_loss_gpu;
-        lfs::core::Tensor sparsity_loss_gpu;
 
         RenderOutput output{};
         std::optional<GsplatRasterizeContext> gsplat_ctx;

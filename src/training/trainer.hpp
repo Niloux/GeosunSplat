@@ -636,7 +636,6 @@ namespace lfs::training {
         lfs::core::SplatTensorAllocator splat_tensor_allocator_;
 
         lfs::core::Tensor background_{};
-        lfs::core::Tensor bg_mix_buffer_;
         lfs::core::Tensor bg_image_base_{}; // Original background image [C, H, W]
         struct BackgroundImageCacheEntry {
             lfs::core::Tensor tensor;

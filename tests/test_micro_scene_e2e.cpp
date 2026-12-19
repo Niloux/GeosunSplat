@@ -273,7 +273,6 @@ namespace {
         params1.dataset.output_path = out_dir1;
         params1.dataset.output_path_explicit = true;
         params1.dataset.images = "images";
-        params1.optimization.sh_degree = 1;
         params1.optimization.enable_eval = false;
         params1.optimization.headless = true;
         params1.optimization.use_bilateral_grid = false;
@@ -487,11 +486,8 @@ namespace {
 
         {
             nlohmann::json opt_j = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
-            opt_j["gut"] = false;
-            opt_j["mask_mode"] = "none"; // color variance needs gut for masked training
+            opt_j["mask_mode"] = "none";
             opt_j["pose_opt"] = false;
-            opt_j["sh_degree"] = 2;
-            opt_j["bg_mode"] = "modulation";
             opt_j["invert_masks"] = true;
             opt_j["mask_threshold"] = 0.4f;
             std::ofstream out(cfg_path);
@@ -499,17 +495,13 @@ namespace {
             out << opt_j.dump(2);
         }
 
-        // Direct JSON + normalize_loaded_training_parameters must preserve explicit gut=false
-        // and synchronize bg_modulation & mask settings identically to CLI parsing.
+        // Direct JSON + normalize_loaded_training_parameters synchronizes mask settings identically to CLI parsing.
         auto direct_params = lfs::app::default_training_parameters();
         auto opt_res = lfs::core::param::read_optim_params_from_json(cfg_path);
         ASSERT_TRUE(opt_res.has_value()) << opt_res.error();
         direct_params.optimization = *opt_res;
         ASSERT_TRUE(lfs::app::normalize_loaded_training_parameters(direct_params).has_value());
-        EXPECT_FALSE(direct_params.optimization.gut);
         EXPECT_FALSE(direct_params.optimization.pose_opt);
-        EXPECT_EQ(direct_params.optimization.sh_degree, 2);
-        EXPECT_TRUE(direct_params.optimization.bg_modulation);
         EXPECT_TRUE(direct_params.dataset.invert_masks);
         EXPECT_FLOAT_EQ(direct_params.dataset.mask_threshold, 0.4f);
 
@@ -517,7 +509,7 @@ namespace {
         const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
         const std::string cfg_utf8 = lfs::core::path_to_utf8(cfg_path);
 
-        // Both headless and GUI CLI invocations with --config preserve explicit gut=false.
+        // Both headless and GUI CLI invocations with --config preserve mask settings and --gpu.
         for (const bool gui_mode : {false, true}) {
             if (!gui_mode) {
                 const char* argv[] = {
@@ -526,10 +518,7 @@ namespace {
                 auto parsed = lfs::app::parse_cli(10, argv, false);
                 ASSERT_TRUE(parsed.has_value()) << parsed.error();
                 ASSERT_TRUE(parsed->params != nullptr);
-                EXPECT_FALSE(parsed->params->optimization.gut);
                 EXPECT_FALSE(parsed->params->optimization.pose_opt);
-                EXPECT_EQ(parsed->params->optimization.sh_degree, 2);
-                EXPECT_TRUE(parsed->params->optimization.bg_modulation);
                 EXPECT_TRUE(parsed->params->dataset.invert_masks);
                 EXPECT_FLOAT_EQ(parsed->params->dataset.mask_threshold, 0.4f);
                 ASSERT_TRUE(parsed->params->gpu_device.has_value());
@@ -541,10 +530,7 @@ namespace {
                 auto parsed = lfs::app::parse_cli(9, argv, true);
                 ASSERT_TRUE(parsed.has_value()) << parsed.error();
                 ASSERT_TRUE(parsed->params != nullptr);
-                EXPECT_FALSE(parsed->params->optimization.gut);
                 EXPECT_FALSE(parsed->params->optimization.pose_opt);
-                EXPECT_EQ(parsed->params->optimization.sh_degree, 2);
-                EXPECT_TRUE(parsed->params->optimization.bg_modulation);
                 EXPECT_TRUE(parsed->params->dataset.invert_masks);
                 EXPECT_FLOAT_EQ(parsed->params->dataset.mask_threshold, 0.4f);
                 ASSERT_TRUE(parsed->params->gpu_device.has_value());
@@ -552,14 +538,13 @@ namespace {
             }
         }
 
-        // Fresh GUI launch without --config or --strategy keeps gut=true and pose_opt=false.
+        // Fresh GUI launch without --config keeps pose_opt=false and default gpu_device unset.
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
             auto parsed = lfs::app::parse_cli(5, argv, true);
             ASSERT_TRUE(parsed.has_value()) << parsed.error();
             ASSERT_TRUE(parsed->params != nullptr);
-            EXPECT_TRUE(parsed->params->optimization.gut);
             EXPECT_FALSE(parsed->params->optimization.pose_opt);
             EXPECT_FALSE(parsed->params->gpu_device.has_value());
         }
@@ -609,12 +594,10 @@ namespace {
             const auto& p = *parsed->params;
             // Tuned baseline is the trainer default, not a dataset-dependent template.
             EXPECT_EQ(p.dataset.resize_factor, 2);
-            EXPECT_TRUE(p.optimization.gut);
             EXPECT_TRUE(p.optimization.use_depth_loss);
             EXPECT_TRUE(p.optimization.use_normal_loss);
             EXPECT_EQ(p.optimization.mask_mode, lfs::core::param::MaskMode::SegmentAndIgnore);
             EXPECT_EQ(p.optimization.bg_mode, lfs::core::param::BackgroundMode::Skybox);
-            EXPECT_EQ(p.optimization.sh_degree, 0);
             EXPECT_EQ(p.optimization.sb_lobes, 2);
             // scene_policy adapts the schedule to the scene: 30000 * (588 / 550)^0.6 -> 31000.
             EXPECT_EQ(p.optimization.iterations, 31'000u);

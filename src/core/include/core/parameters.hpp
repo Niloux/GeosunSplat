@@ -221,7 +221,6 @@ namespace lfs::core {
 
         struct LFS_CORE_API OptimizationParameters {
             size_t iterations = 30'000;
-            size_t sh_degree_interval = 1'000;
             float means_lr = 0.000016f;
             float means_lr_end = 0.00000016f;
             // Bound of the per-step ray-depth move (fraction of the distance to the observing cameras),
@@ -255,9 +254,8 @@ namespace lfs::core {
             size_t stop_refine = 25'000;
             // 0 disables. Applied until stop_refine, at the densify-safe mutation point.
             size_t morton_reorder_interval = 1'000;
-            int sh_degree = 3;
             // Spherical Beta view-dependent color (Beta Splatting, Liu et al.). Additive lobes on
-            // top of the SH base color; orthogonal to sh_degree. 0 disables.
+            // top of the SH0 base color. 0 disables.
             int sb_lobes = 0;
             float sb_params_lr = 0.0025f;
             float opacity_reg = 0.01f;
@@ -265,7 +263,6 @@ namespace lfs::core {
             float scale_reg_decay_power = -1.0f;
             float erank_reg = 0.0f;
             float dc_reg = 0.0f;
-            float sh_rest_reg = 0.0f;
             // Constrained Spherical Beta controls (diffuse extraction on 3DGUT): L1 penalty on
             // lobe colors, achromatic channel-variance penalty, minimum sharpness beta, activation
             // iteration, and stripping lobes on export.
@@ -274,7 +271,6 @@ namespace lfs::core {
             float sb_min_beta = 0.0f;
             int sb_start_iter = 300;
             bool sb_strip_on_export = false;
-            int export_sh_degree = -1;     // -1 = follow model's active SH degree, 0..3 = cap exported SH degree
             bool export_background = true; // Merge non-black skybox shell into exported splat
             float vis_opacity_entropy_reg = 0.0f;
             float gut_vis_opacity_entropy_reg = 0.0f;
@@ -290,7 +286,6 @@ namespace lfs::core {
             std::vector<size_t> eval_steps = {7'000, 30'000}; // Steps to evaluate the model
             std::vector<size_t> save_steps = {7'000, 30'000}; // Steps at which to save checkpoints/exports
             bool keep_all_checkpoints = false;
-            bool bg_modulation = false;                        // Enable sinusoidal background modulation
             bool enable_eval = false;                          // Only evaluate when explicitly enabled
             bool eval_all = false;                             // Train on every image and evaluate all of them
             bool eval_flip = false;                            // Also compute FLIP and save its error maps
@@ -298,7 +293,6 @@ namespace lfs::core {
             bool eval_photo_align = false;                     // Also score 1-DoF exposure-aligned PSNR
             bool full_budget_schedule = false;                 // Lock scene_policy budget to full registered image count
             std::optional<std::uint64_t> seed = std::nullopt;  // Deterministic training/MRNF seed
-            bool eval_green_infill = false;                    // Also score with opaque green filling the inside of a mesh, see eval_green_infill_mesh
             EvalSpace eval_space = EvalSpace::Distorted;       // Reference image space used for evaluation
             EvalBitDepth eval_bit_depth = EvalBitDepth::Auto;  // Grid the render is quantized to for evaluation
             std::string eval_mask = "";                        // Mesh path, bbox:..., cropbox, masks:<folder>, depth:near,far, points:radius,close or points:<file>; empty disables
@@ -321,7 +315,6 @@ namespace lfs::core {
             bool use_depth_loss = false;         // Use dataset depth maps when available
             float depth_loss_weight = 2.0f;      // Depth supervision weight (decays over training)
             std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, or ssi-depth
-            bool depth_auto_generate = false;    // Expect pre-generated depth priors from GeosunPre (MoGe-2 runtime removed)
 
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
@@ -382,11 +375,7 @@ namespace lfs::core {
             int ppisp_warmup_steps = 500;
             PPISPHoldoutAppearance ppisp_holdout_appearance = PPISPHoldoutAppearance::Nearest;
 
-            // Shared densification thresholds and reset controls
-            float prune_opacity = 0.005f;
-            size_t reset_every = 3'000;
-            bool gut = false;
-            bool undistort = false;
+            // Step scaling controls
             float steps_scaler = 1.f;       // Scales training step counts; values <= 0 disable scaling
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
 
@@ -413,9 +402,6 @@ namespace lfs::core {
             // Mesh2Splat raster resolution when the init file is a mesh
             int init_mesh_resolution = Mesh2SplatOptions{}.resolution_target;
 
-            // The trainer applies freeze_all_but_colors() once its iteration count is final.
-            bool colors_only = false;
-
             // Perf / profiling instruments (CLI-only; no env toggles)
             int profile_start_iter = -1; // --profile-window=START:STOP
             int profile_stop_iter = -1;  // one-past-last profiled iteration
@@ -426,10 +412,6 @@ namespace lfs::core {
             [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
-            // Trains only the colors of an initial splat: positions, scales, rotations, opacities and the row order stay
-            // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
-            // of the run and fits its grid over the last third. Call once the iteration count is final.
-            void freeze_all_but_colors();
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
@@ -468,12 +450,8 @@ namespace lfs::core {
         [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_points_file(std::string_view spec);
         // The PLY of a splat:<file> spec, whose rendered coverage selects the evaluated pixels.
         [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_splat_file(std::string_view spec);
-        inline constexpr std::string_view kEvalGreenInfillNeedsMesh =
-            "--eval-green-infill needs a mesh: add --eval-mask mesh:<file>";
         // The mesh file of a spec that names one; nothing for the other sources.
         [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_mesh_file(std::string_view spec);
-        // The mesh whose inside the green infill of an evaluation fills.
-        [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_green_infill_mesh(const OptimizationParameters& params);
         [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 6>> parse_eval_mask_box(std::string_view spec);
         // Three finite numbers rx,ry,rz, as --cropbox-rotation takes them.
         [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 3>> parse_cropbox_rotation(std::string_view spec);

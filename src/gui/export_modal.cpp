@@ -97,11 +97,7 @@ namespace lfs::gui {
         const auto& params = ctx.session.params();
         auto& st = ctx.export_modal;
 
-        const int max_eff_sh = std::clamp(std::min(ms.active_sh_degree, ms.sh_degree), 0, 3);
         st.format_idx = std::clamp(initial_format_idx, 0, 1);
-        st.sh_degree = (params.optimization.export_sh_degree < 0)
-                           ? max_eff_sh
-                           : std::clamp(params.optimization.export_sh_degree, 0, max_eff_sh);
         st.include_sb = (ms.sb_lobes > 0) && !params.optimization.sb_strip_on_export;
         st.include_background = ms.has_skybox && params.optimization.export_background;
         st.sog_iterations = std::clamp(params.sog_iterations, 1, 50);
@@ -128,8 +124,6 @@ namespace lfs::gui {
         }
 
         const auto ms = ctx.session.modelSummary();
-        const int max_eff_sh = std::clamp(std::min(ms.active_sh_degree, ms.sh_degree), 0, 3);
-        st.sh_degree = std::clamp(st.sh_degree, 0, max_eff_sh);
         const bool is_sog = (st.format_idx == 1);
         const float label_col_w = 98.0f * dpi;
         const ImGuiStyle& style = ImGui::GetStyle();
@@ -154,30 +148,14 @@ namespace lfs::gui {
                 st.inline_error.clear();
             }
 
-            // 2. SH degree
+            // 2. SH degree (locked to SH0 on export)
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
             ImGui::TextColored(theme::colors::kTextSecondary, "SH 阶数");
             ImGui::TableSetColumnIndex(1);
-            constexpr const char* kShLabels[4] = {"0", "1", "2", "3"};
-            const bool sh_enabled[4] = {
-                true,
-                max_eff_sh >= 1,
-                max_eff_sh >= 2,
-                max_eff_sh >= 3,
-            };
-            const std::string sh_disabled_tip = std::format("当前模型有效 SH 阶数为 {}", max_eff_sh);
-            const char* const sh_tips[4] = {
-                nullptr,
-                sh_enabled[1] ? nullptr : sh_disabled_tip.c_str(),
-                sh_enabled[2] ? nullptr : sh_disabled_tip.c_str(),
-                sh_enabled[3] ? nullptr : sh_disabled_tip.c_str(),
-            };
-            theme::segmentedToggle("##ExportSh", kShLabels, 4, &st.sh_degree, 0.0f, sh_enabled, sh_tips);
-            ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(theme::colors::kTextMuted, "(当前模型有效 SH %d)", max_eff_sh);
+            ImGui::TextColored(theme::colors::kTextMuted, "SH 0（导出已锁定为 SH0）");
 
             // 3. Spherical Beta (SB)
             ImGui::TableNextRow();
@@ -309,7 +287,6 @@ namespace lfs::gui {
                                      : lfs::core::param::OutputFormat::PLY,
                     .path = std::move(out_path),
                     .options = {
-                        .sh_degree = st.sh_degree,
                         .include_sb = !is_sog && (ms.sb_lobes > 0) && st.include_sb,
                         .include_background = ms.has_skybox && st.include_background,
                     },

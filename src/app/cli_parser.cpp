@@ -426,9 +426,7 @@ namespace lfs::app {
 
         constexpr std::array OPTIMIZATION_CLI_BINDINGS{
             OptimizationCliBinding{"--iter", "iterations", OptimizationCliParseType::Integer, false, "; cannot be combined with --steps-scaler"},
-            OptimizationCliBinding{"--sh-degree", "sh_degree", OptimizationCliParseType::Integer},
-            OptimizationCliBinding{"--sh-degree-interval", "sh_degree_interval", OptimizationCliParseType::Integer},
-            OptimizationCliBinding{"--sb-lobes", "sb_lobes", OptimizationCliParseType::Integer, false, " [0-8]; uses the gsplat rasterizer (--gut)"},
+            OptimizationCliBinding{"--sb-lobes", "sb_lobes", OptimizationCliParseType::Integer, false, " [0-8]; uses the gsplat rasterizer"},
             OptimizationCliBinding{"--sb-params-lr", "sb_params_lr", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--sb-color-reg", "sb_color_reg", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--sb-chroma-reg", "sb_chroma_reg", OptimizationCliParseType::Float},
@@ -436,8 +434,6 @@ namespace lfs::app {
             OptimizationCliBinding{"--sb-start-iter", "sb_start_iter", OptimizationCliParseType::Integer},
             OptimizationCliBinding{"--sb-strip-on-export", "sb_strip_on_export", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-sb-strip-on-export", "sb_strip_on_export", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--export-sh-degree", "export_sh_degree", OptimizationCliParseType::Integer, false,
-                                   " [-1..3]; -1 keeps model SH degree"},
             OptimizationCliBinding{"--export-background", "export_background", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-export-background", "export_background", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--morton-reorder-interval", "morton_reorder_interval", OptimizationCliParseType::Integer},
@@ -477,7 +473,6 @@ namespace lfs::app {
             OptimizationCliBinding{"--use-depth-loss", "use_depth_loss", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--depth-loss-weight", "depth_loss_weight", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--depth-loss-mode", "depth_loss_mode", OptimizationCliParseType::String},
-            OptimizationCliBinding{"--no-depth-auto-generate", "depth_auto_generate", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--use-normal-loss", "use_normal_loss", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--normal-loss-weight", "normal_loss_weight", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--normal-consistency-weight", "normal_consistency_weight", OptimizationCliParseType::Float},
@@ -500,13 +495,11 @@ namespace lfs::app {
             OptimizationCliBinding{"--ppisp", "ppisp", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--ppisp-exif-exposure", "ppisp_exposure_from_exif", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-ppisp-exif-exposure", "ppisp_exposure_from_exif", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--gut", "gut", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval", "enable_eval", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--eval-all", "eval_all", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--eval-green-infill", "eval_green_infill", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval-space", "eval_space", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--eval-bit-depth", "eval_bit_depth", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--eval-mask", "eval_mask", OptimizationCliParseType::String, false,
@@ -514,7 +507,6 @@ namespace lfs::app {
             OptimizationCliBinding{"--eval-mask-opacity", "eval_mask_opacity", OptimizationCliParseType::Float, false,
                                    ". Applies to splat:<file> masks. A splat's edges fade out gradually, so the rendered opacity drops from 1 inside the subject to 0 outside over a few pixels; the cutoff picks where along that falloff the mask boundary lies. 0.5 includes a thin rim of background around the outline, 0.85 follows the outline of opaque subjects closely, and values near 1 start trimming the subject's edges"},
             OptimizationCliBinding{"--headless", "headless", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--undistort", "undistort", OptimizationCliParseType::Bool},
         };
 
         std::string optimization_default_display(
@@ -1107,11 +1099,6 @@ namespace lfs::app {
             ::args::Group training_group(parser, "TRAINING PARAMETERS:");
             ::args::ValueFlag<uint32_t> iterations(
                 training_group, "iterations", optimization_cli_help("--iter"), {'i', "iter"});
-            ::args::ValueFlag<int> sh_degree(
-                training_group, "sh_degree", optimization_cli_help("--sh-degree"), {"sh-degree"});
-            ::args::ValueFlag<int> sh_degree_interval(
-                training_group, "sh_degree_interval",
-                optimization_cli_help("--sh-degree-interval"), {"sh-degree-interval"});
             ::args::ValueFlag<int> sb_lobes(
                 training_group, "sb_lobes", optimization_cli_help("--sb-lobes"), {"sb-lobes"});
             ::args::ValueFlag<float> sb_params_lr(
@@ -1135,9 +1122,6 @@ namespace lfs::app {
             ::args::Flag no_sb_strip_on_export(
                 training_group, "no_sb_strip_on_export",
                 optimization_cli_help("--no-sb-strip-on-export"), {"no-sb-strip-on-export"});
-            ::args::ValueFlag<int> export_sh_degree(
-                training_group, "export_sh_degree",
-                optimization_cli_help("--export-sh-degree"), {"export-sh-degree"});
             ::args::Flag export_background(
                 training_group, "export_background",
                 optimization_cli_help("--export-background"), {"export-background"});
@@ -1326,8 +1310,6 @@ namespace lfs::app {
                 dataset_group, "threshold",
                 "Leave brightness differences below this value (0 to 1) unsharpened (default: 0)",
                 {"sharpen-threshold"});
-            ::args::Flag undistort(
-                dataset_group, "undistort", optimization_cli_help("--undistort"), {"undistort"});
             ::args::MapFlag<std::string, std::string> centralize(
                 dataset_group, "mode",
                 "Centralize dataset origin: off, by_pointcloud, by_cameras (default: off)",
@@ -1367,9 +1349,6 @@ namespace lfs::app {
             ::args::ValueFlag<std::string> depth_loss_mode(
                 mask_group, "depth_loss_mode",
                 optimization_cli_help("--depth-loss-mode"), {"depth-loss-mode"});
-            ::args::Flag no_depth_auto_generate(
-                mask_group, "no_depth_auto_generate",
-                optimization_cli_help("--no-depth-auto-generate"), {"no-depth-auto-generate"});
             ::args::Flag use_normal_loss(
                 mask_group, "use_normal_loss",
                 optimization_cli_help("--use-normal-loss"), {"use-normal-loss"});
@@ -1441,8 +1420,6 @@ namespace lfs::app {
             ::args::Flag no_ppisp_exif_exposure(
                 rendering_group, "no_ppisp_exif_exposure",
                 optimization_cli_help("--no-ppisp-exif-exposure"), {"no-ppisp-exif-exposure"});
-            ::args::Flag gut(
-                rendering_group, "gut", optimization_cli_help("--gut"), {"gut"});
 
             // =========================================================================
             // OUTPUT / EVAL / TIMELAPSE
@@ -1467,9 +1444,6 @@ namespace lfs::app {
                 output_group, "model_path",
                 "Offline evaluation mode: score an exported .ply or .sog model without training",
                 {"eval-only"});
-            ::args::Flag eval_green_infill(
-                output_group, "eval_green_infill",
-                optimization_cli_help("--eval-green-infill"), {"eval-green-infill"});
             ::args::MapFlag<std::string, lfs::core::param::EvalSpace> eval_space(
                 output_group, "eval_space",
                 optimization_cli_help("--eval-space"), {"eval-space"}, EVAL_SPACES);
@@ -1879,12 +1853,6 @@ namespace lfs::app {
             if (min_track_length && ::args::get(min_track_length) < 0) {
                 return std::unexpected("ERROR: --min-track-length must be 0 or greater");
             }
-            if (sh_degree) {
-                const int degree = ::args::get(sh_degree);
-                if (degree < 0 || degree > 3) {
-                    return std::unexpected("ERROR: --sh-degree must be 0, 1, 2, or 3");
-                }
-            }
             if (sb_lobes) {
                 const int lobes = ::args::get(sb_lobes);
                 if (lobes < 0 || lobes > 8) {
@@ -1916,12 +1884,6 @@ namespace lfs::app {
             }
             if (sb_strip_on_export && no_sb_strip_on_export) {
                 return std::unexpected("ERROR: --sb-strip-on-export and --no-sb-strip-on-export cannot be used together");
-            }
-            if (export_sh_degree) {
-                const int degree = ::args::get(export_sh_degree);
-                if (degree < -1 || degree > 3) {
-                    return std::unexpected("ERROR: --export-sh-degree must be between -1 and 3");
-                }
             }
             if (export_background && no_export_background) {
                 return std::unexpected("ERROR: --export-background and --no-export-background cannot be used together");
@@ -2003,11 +1965,6 @@ namespace lfs::app {
                 }
             }
 
-            if (const auto value = flag_value("--sh-degree-interval");
-                value && !value->empty() && value->front() == '-') {
-                return std::unexpected(std::format("sh_degree_interval must be positive (got {})", *value));
-            }
-
             // Load --config or apply base defaults
             if (!resolved_config_path.empty()) {
                 params->optimization.config_file = lfs::core::path_to_utf8(resolved_config_path);
@@ -2077,13 +2034,12 @@ namespace lfs::app {
                 const bool iterations_present = cli_option_present({"-i", "--iter"});
                 const std::optional<size_t> cli_iterations_val =
                     iterations_present ? std::optional<size_t>(::args::get(iterations)) : std::nullopt;
-                const bool sh_degree_interval_present = cli_option_present({"--sh-degree-interval"});
                 const bool morton_reorder_present = cli_option_present({"--morton-reorder-interval"});
                 const bool color_var_warmup_present = cli_option_present({"--color-variance-warmup-iters"});
 
                 params->cli_iterations_set = iterations_present;
                 params->cli_step_values_set =
-                    iterations_present || sh_degree_interval_present || morton_reorder_present ||
+                    iterations_present || morton_reorder_present ||
                     color_var_warmup_present || (eval_steps_val && !eval_steps_val->empty());
                 note_opt("iterations", iterations_present);
 
@@ -2141,7 +2097,6 @@ namespace lfs::app {
                 const bool grad_loss_present = cli_option_present({"--gradient-loss-weight"});
                 const bool densify_struct_present = cli_option_present({"--densify-structure-weight"});
                 const bool color_var_present = cli_option_present({"--color-variance-weight"});
-                const bool sh_degree_present = cli_option_present({"--sh-degree"});
                 const bool sb_lobes_present = cli_option_present({"--sb-lobes"});
                 const bool sb_params_lr_present = cli_option_present({"--sb-params-lr"});
                 const bool sb_color_reg_present = cli_option_present({"--sb-color-reg"});
@@ -2150,7 +2105,6 @@ namespace lfs::app {
                 const bool bilateral_grid_adagrad_lr_present = cli_option_present({"--bilateral-grid-adagrad-lr"});
                 const bool sb_min_beta_present = cli_option_present({"--sb-min-beta"});
                 const bool sb_start_iter_present = cli_option_present({"--sb-start-iter"});
-                const bool export_sh_degree_present = cli_option_present({"--export-sh-degree"});
                 const bool min_opacity_present = cli_option_present({"--min-opacity"});
                 const bool eval_mask_opacity_present = cli_option_present({"--eval-mask-opacity"});
                 const bool cropbox_lr_present = cli_option_present({"--cropbox-lr-scale"});
@@ -2206,11 +2160,9 @@ namespace lfs::app {
                 if (opacity_decay_rendered_only) opt.opacity_decay_rendered_only = true;
                 if (no_opacity_decay_rendered_only) opt.opacity_decay_rendered_only = false;
                 if (crop) opt.crop_to_cropbox = true;
-                if (sh_degree_interval_present) opt.sh_degree_interval = ::args::get(sh_degree_interval);
                 if (morton_reorder_present) {
                     opt.morton_reorder_interval = static_cast<size_t>(::args::get(morton_reorder_interval));
                 }
-                if (sh_degree_present) opt.sh_degree = ::args::get(sh_degree);
                 if (sb_lobes_present) opt.sb_lobes = ::args::get(sb_lobes);
                 if (sb_params_lr_present) opt.sb_params_lr = ::args::get(sb_params_lr);
                 if (sb_color_reg_present) opt.sb_color_reg = ::args::get(sb_color_reg);
@@ -2223,7 +2175,6 @@ namespace lfs::app {
                 if (sb_start_iter_present) opt.sb_start_iter = ::args::get(sb_start_iter);
                 if (sb_strip_on_export) opt.sb_strip_on_export = true;
                 if (no_sb_strip_on_export) opt.sb_strip_on_export = false;
-                if (export_sh_degree_present) opt.export_sh_degree = ::args::get(export_sh_degree);
                 if (export_background) opt.export_background = true;
                 if (no_export_background) opt.export_background = false;
                 if (min_opacity_present) opt.min_opacity = ::args::get(min_opacity);
@@ -2254,8 +2205,6 @@ namespace lfs::app {
                 set_flag(bool(eval_flip), opt.eval_flip);
                 set_flag(bool(eval_align_flag), opt.eval_align);
                 set_flag(bool(eval_photo_align_flag), opt.eval_photo_align);
-                set_flag(bool(eval_green_infill), opt.eval_green_infill);
-                set_flag(bool(eval_green_infill), opt.enable_eval);
                 if (cli_option_present({"--eval-space"})) opt.eval_space = ::args::get(eval_space);
                 if (cli_option_present({"--eval-bit-depth"})) opt.eval_bit_depth = ::args::get(eval_bit_depth);
                 set_val(eval_mask_val, opt.eval_mask);
@@ -2272,7 +2221,6 @@ namespace lfs::app {
 
                 if (parsed_bg_mode) {
                     opt.bg_mode = *parsed_bg_mode;
-                    opt.bg_modulation = (*parsed_bg_mode == lfs::core::param::BackgroundMode::Modulation);
                 }
                 set_val(parsed_bg_color, opt.bg_color);
                 if (parsed_bg_color) {
@@ -2283,8 +2231,6 @@ namespace lfs::app {
                 }
                 set_flag(bool(bg_match_luminance), opt.bg_match_luminance);
                 set_flag(bool(random), opt.random);
-                set_flag(bool(gut), opt.gut);
-                set_flag(bool(undistort), opt.undistort);
                 if (no_error_map) opt.use_error_map = false;
                 if (densify_error_map_present) opt.densify_error_map = ::args::get(densify_error_map);
                 if (max_screen_share_present) opt.max_screen_share = ::args::get(max_screen_share);
@@ -2307,7 +2253,6 @@ namespace lfs::app {
                 set_flag(bool(use_depth_loss), opt.use_depth_loss);
                 if (depth_loss_weight_present) opt.depth_loss_weight = ::args::get(depth_loss_weight);
                 if (depth_loss_mode_present) opt.depth_loss_mode = ::args::get(depth_loss_mode);
-                if (no_depth_auto_generate) opt.depth_auto_generate = false;
                 set_flag(bool(use_normal_loss), opt.use_normal_loss);
                 if (normal_loss_weight_present) opt.normal_loss_weight = ::args::get(normal_loss_weight);
                 if (normal_consistency_present) opt.normal_consistency_weight = ::args::get(normal_consistency_weight);
@@ -2323,7 +2268,6 @@ namespace lfs::app {
                 if (loss_sat_present) opt.loss_saturation_threshold = ::args::get(loss_saturation_threshold);
                 if (value_only_geometry_grad) opt.value_only_geometry_grad = true;
                 if (no_value_only_geometry_grad) opt.value_only_geometry_grad = false;
-                opt.bg_modulation = (opt.bg_mode == lfs::core::param::BackgroundMode::Modulation);
                 ds.invert_masks = opt.invert_masks;
                 ds.mask_threshold = opt.mask_threshold;
                 if (centralize_present) ds.centralize_dataset = ::args::get(centralize);
@@ -2360,7 +2304,7 @@ namespace lfs::app {
                         }
                     } else if (cli_iterations_val) {
                         const bool custom_steps_given =
-                            steps_scaler_present || sh_degree_interval_present ||
+                            steps_scaler_present ||
                             morton_reorder_present || color_var_warmup_present ||
                             (eval_steps_val && !eval_steps_val->empty());
                         if (!custom_steps_given && opt.iterations != *cli_iterations_val) {
@@ -2398,9 +2342,7 @@ namespace lfs::app {
                 note_opt("opacity_decay_rendered_only",
                          bool(opacity_decay_rendered_only) || bool(no_opacity_decay_rendered_only));
                 note_opt("steps_scaler", steps_scaler_present);
-                note_opt("sh_degree_interval", sh_degree_interval_present);
                 note_opt("morton_reorder_interval", morton_reorder_present);
-                note_opt("sh_degree", sh_degree_present);
                 note_opt("sb_lobes", sb_lobes_present);
                 note_opt("sb_params_lr", sb_params_lr_present);
                 note_opt("sb_color_reg", sb_color_reg_present);
@@ -2410,7 +2352,6 @@ namespace lfs::app {
                 note_opt("sb_min_beta", sb_min_beta_present);
                 note_opt("sb_start_iter", sb_start_iter_present);
                 note_opt("sb_strip_on_export", bool(sb_strip_on_export) || bool(no_sb_strip_on_export));
-                note_opt("export_sh_degree", export_sh_degree_present);
                 note_opt("export_background", bool(export_background) || bool(no_export_background));
                 note_opt("min_opacity", min_opacity_present);
                 note_opt("cropbox_lr_scale", cropbox_lr_present);
@@ -2430,14 +2371,13 @@ namespace lfs::app {
                 note_opt("use_ppisp", bool(use_ppisp));
                 note_opt("ppisp_exposure_from_exif",
                          bool(ppisp_exif_exposure) || bool(no_ppisp_exif_exposure));
-                note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || bool(eval_green_infill) || is_eval_only);
+                note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || is_eval_only);
                 note_opt("eval_all", bool(eval_all));
                 note_opt("eval_flip", bool(eval_flip));
                 note_opt("eval_align", bool(eval_align_flag));
                 note_opt("eval_photo_align", bool(eval_photo_align_flag));
                 note_opt("full_budget_schedule", bool(full_budget_schedule_flag));
                 note_opt("seed", seed_present);
-                note_opt("eval_green_infill", bool(eval_green_infill));
                 note_opt("eval_space", cli_option_present({"--eval-space"}));
                 note_opt("eval_bit_depth", cli_option_present({"--eval-bit-depth"}));
                 note_opt("eval_mask", eval_mask_val.has_value());
@@ -2449,13 +2389,10 @@ namespace lfs::app {
                 note_opt("keep_all_checkpoints",
                          bool(keep_all_checkpoints) || bool(no_keep_all_checkpoints));
                 note_opt("bg_mode", parsed_bg_mode.has_value());
-                note_opt("bg_modulation", parsed_bg_mode.has_value());
                 note_opt("bg_color", parsed_bg_color.has_value());
                 note_opt("bg_image_path", bg_image_present);
                 note_opt("bg_match_luminance", bool(bg_match_luminance));
                 note_opt("random", bool(random));
-                note_opt("gut", bool(gut));
-                note_opt("undistort", bool(undistort));
                 note_opt("use_error_map", bool(no_error_map));
                 note_opt("densify_error_map", densify_error_map_present);
                 note_opt("max_screen_share", max_screen_share_present);
@@ -2469,7 +2406,6 @@ namespace lfs::app {
                 note_opt("use_depth_loss", bool(use_depth_loss));
                 note_opt("depth_loss_weight", depth_loss_weight_present);
                 note_opt("depth_loss_mode", depth_loss_mode_present);
-                note_opt("depth_auto_generate", bool(no_depth_auto_generate));
                 note_opt("use_normal_loss", bool(use_normal_loss));
                 note_opt("normal_loss_weight", normal_loss_weight_present);
                 note_opt("normal_consistency_weight", normal_consistency_present);
@@ -2542,10 +2478,6 @@ namespace lfs::app {
                     "--crop removes the splats outside the training crop box when training completes and when exporting: "
                     "it needs --cropbox");
             }
-            if (params->optimization.eval_green_infill &&
-                !lfs::core::param::eval_green_infill_mesh(params->optimization)) {
-                return std::unexpected(std::string(lfs::core::param::kEvalGreenInfillNeedsMesh));
-            }
             const auto validate_cli_nonnegative = [&flag_given](
                                                       const std::string_view flag,
                                                       const std::string_view name,
@@ -2597,9 +2529,6 @@ namespace lfs::app {
             }
             if (flag_given("--eval-steps") && !params->optimization.enable_eval) {
                 return std::unexpected("--eval-steps needs --eval or --eval-all; without them no evaluation runs");
-            }
-            if (flag_given("--eval-space") && !params->optimization.undistort) {
-                return std::unexpected("--eval-space needs --undistort; without it both spaces are identical");
             }
             if (flag_given("--eval-mask") && !params->optimization.enable_eval) {
                 return std::unexpected("--eval-mask needs --eval or --eval-all; without them no evaluation runs");

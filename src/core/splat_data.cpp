@@ -3077,8 +3077,8 @@ namespace lfs::core {
 
         try {
             LOG_DEBUG("=== init_model_from_pointcloud starting ===");
-            LOG_DEBUG("  capacity={}, random={}, sh_degree={}",
-                      capacity, params.optimization.random, params.optimization.sh_degree);
+            LOG_DEBUG("  capacity={}, random={}, sh_degree=0",
+                      capacity, params.optimization.random);
             LOG_DEBUG("  scene_center: is_valid={}, device={}, shape={}",
                       scene_center.is_valid(),
                       scene_center.device() == Device::CUDA ? "CUDA" : "CPU",
@@ -3163,8 +3163,7 @@ namespace lfs::core {
             };
 
             const size_t num_points = positions.size(0);
-            const int64_t feature_shape = static_cast<int64_t>(
-                std::pow(params.optimization.sh_degree + 1, 2));
+            const int64_t feature_shape = 1; // Training is locked to SH0
 
             // Create final tensors first to avoid pool allocations
             Tensor means_, scaling_, rotation_, opacity_, sh0_, shN_, shN_bounds_;
@@ -3344,7 +3343,7 @@ namespace lfs::core {
             LOG_INFO("Scene scale: {}", scene_scale);
 
             auto result = SplatData(
-                params.optimization.sh_degree,
+                0,
                 std::move(means_),
                 std::move(sh0_),
                 std::move(shN_),

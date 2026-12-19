@@ -282,15 +282,6 @@ namespace lfs::training {
             return evaluation_error("Mesh, box, point and splat masks need the cameras of the reference images: "
                                     "compare COLMAP datasets or pass --colmap",
                                     LFS_SOURCE_SITE_CURRENT());
-        if (reference_sparse.empty() && params.evaluation.undistort)
-            return evaluation_error("--undistort needs the cameras of the reference images: compare COLMAP datasets "
-                                    "or pass --colmap",
-                                    LFS_SOURCE_SITE_CURRENT());
-        if (!test_set.sparse.empty() && params.evaluation.undistort)
-            return evaluation_error("The test dataset's cameras already tell whether it was rendered undistorted; "
-                                    "drop --undistort",
-                                    LFS_SOURCE_SITE_CURRENT());
-
         // COLMAP image names can include folders, such as one folder per camera.
         const auto pairing = pair_images_by_name(reference_set.images, test_set.images,
                                                  reference_set.recursive || test_set.recursive || !reference_sparse.empty());
@@ -329,7 +320,7 @@ namespace lfs::training {
                                         "use a masks:<folder> mask",
                                         LFS_SOURCE_SITE_CURRENT());
 
-            auto lens = params.evaluation.undistort && camera->has_distortion() ? TestLens::Pinhole : TestLens::Reference;
+            auto lens = TestLens::Reference;
             const lfs::core::Camera* test_camera = nullptr;
             if (!test_sparse.empty()) {
                 const auto found = test_cameras->find(pair.test_key);
@@ -426,11 +417,6 @@ namespace lfs::training {
                      "resized to its reference");
         evaluation.optimization = params.evaluation;
         evaluation.optimization.enable_eval = true;
-        evaluation.optimization.undistort = std::ranges::any_of(cameras, [](const auto& c) {
-            return c->is_undistort_prepared();
-        });
-        // Test images in a distorted reference lens are scored like native GUT renders: masks follow that lens.
-        evaluation.optimization.gut = native_distorted_tests > 0;
         lfs::core::native_fs::create_directories(params.output_path);
         const auto report_path = params.output_path / "compare_report.txt";
         const auto json_path = params.output_path / "compare.json";

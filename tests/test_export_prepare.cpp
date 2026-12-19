@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "app/training_session.hpp"
+#include "core/camera.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/skybox_sh_snapshot.hpp"
@@ -13,6 +14,7 @@
 #include "core/tensor/internal/size_bucketed_pool.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
+#include "training/rasterization/gsplat_rasterizer.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -21,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -129,69 +132,27 @@ namespace {
         return sky;
     }
 
-    TEST(ExportPrepareTest, ShDegreeTruncationAndClamping) {
+    TEST(ExportPrepareTest, ShExportLockedToSh0) {
         auto splat = make_synthetic_splat(32, /*max_sh=*/3, /*active_sh=*/2, /*sb_lobes=*/0);
-        const auto orig_shN_cpu = splat.shN_canonical().cpu().contiguous();
-        const float* orig_ptr = orig_shN_cpu.ptr<float>();
-
-        // -1 follows active effective degree (min(2, 3) == 2).
-        {
-            const auto prep = lfs::core::prepare_splat_for_export(
-                splat, nullptr, {.sh_degree = -1, .include_sb = false, .include_background = false});
-            EXPECT_EQ(prep.effective_sh_degree, 2);
-            EXPECT_EQ(prep.splat.get_max_sh_degree(), 2);
-            EXPECT_EQ(prep.splat.get_active_sh_degree(), 2);
-            EXPECT_EQ(prep.splat.max_sh_coeffs_rest(), 8u);
-
-            const auto trunc_cpu = prep.splat.shN_canonical().cpu().contiguous();
-            const float* trunc_ptr = trunc_cpu.ptr<float>();
-            for (size_t i = 0; i < 32; ++i) {
-                for (size_t k = 0; k < 8; ++k) {
-                    for (size_t c = 0; c < 3; ++c) {
-                        EXPECT_NEAR(trunc_ptr[(i * 8 + k) * 3 + c], orig_ptr[(i * 15 + k) * 3 + c], 1e-6f);
-                    }
-                }
-            }
-        }
-
-        // Requesting degree 3 clamps down to active degree 2 (no zero padding).
-        {
-            const auto prep = lfs::core::prepare_splat_for_export(
-                splat, nullptr, {.sh_degree = 3, .include_sb = false, .include_background = false});
-            EXPECT_EQ(prep.effective_sh_degree, 2);
-            EXPECT_EQ(prep.splat.get_max_sh_degree(), 2);
-        }
-
-        // Requesting degree 1 truncates to 1 (3 rest coeffs).
-        {
-            const auto prep = lfs::core::prepare_splat_for_export(
-                splat, nullptr, {.sh_degree = 1, .include_sb = false, .include_background = false});
-            EXPECT_EQ(prep.effective_sh_degree, 1);
-            EXPECT_EQ(prep.splat.get_max_sh_degree(), 1);
-            EXPECT_EQ(prep.splat.max_sh_coeffs_rest(), 3u);
-        }
-
-        // Requesting degree 0 drops shN.
-        {
-            const auto prep = lfs::core::prepare_splat_for_export(
-                splat, nullptr, {.sh_degree = 0, .include_sb = false, .include_background = false});
-            EXPECT_EQ(prep.effective_sh_degree, 0);
-            EXPECT_EQ(prep.splat.get_max_sh_degree(), 0);
-            EXPECT_EQ(prep.splat.max_sh_coeffs_rest(), 0u);
-        }
+        const auto prep = lfs::core::prepare_splat_for_export(
+            splat, nullptr, {.include_sb = false, .include_background = false});
+        EXPECT_EQ(prep.effective_sh_degree, 0);
+        EXPECT_EQ(prep.splat.get_max_sh_degree(), 0);
+        EXPECT_EQ(prep.splat.get_active_sh_degree(), 0);
+        EXPECT_EQ(prep.splat.max_sh_coeffs_rest(), 0u);
     }
 
     TEST(ExportPrepareTest, SbRetainAndStrip) {
         auto splat = make_synthetic_splat(16, /*max_sh=*/2, /*active_sh=*/2, /*sb_lobes=*/2);
 
         const auto kept = lfs::core::prepare_splat_for_export(
-            splat, nullptr, {.sh_degree = -1, .include_sb = true, .include_background = false});
+            splat, nullptr, {.include_sb = true, .include_background = false});
         EXPECT_TRUE(kept.splat.has_spherical_beta());
         EXPECT_EQ(kept.exported_sb_lobes, 2);
         EXPECT_EQ(kept.splat.get_sb_lobes(), 2);
 
         const auto stripped = lfs::core::prepare_splat_for_export(
-            splat, nullptr, {.sh_degree = -1, .include_sb = false, .include_background = false});
+            splat, nullptr, {.include_sb = false, .include_background = false});
         EXPECT_FALSE(stripped.splat.has_spherical_beta());
         EXPECT_EQ(stripped.exported_sb_lobes, 0);
         EXPECT_EQ(stripped.splat.get_sb_lobes(), 0);
@@ -208,7 +169,7 @@ namespace {
         // Background disabled
         {
             const auto no_bg = lfs::core::prepare_splat_for_export(
-                splat, &sky, {.sh_degree = 1, .include_sb = true, .include_background = false}, shell_opts);
+                splat, &sky, {.include_sb = true, .include_background = false}, shell_opts);
             EXPECT_FALSE(no_bg.merged_background);
             EXPECT_EQ(no_bg.foreground_count, kFgRows);
             EXPECT_EQ(no_bg.background_count, 0u);
@@ -224,7 +185,7 @@ namespace {
             black_sky.coeffs[1] = kBlackDc;
             black_sky.coeffs[2] = kBlackDc;
             const auto black_res = lfs::core::prepare_splat_for_export(
-                splat, &black_sky, {.sh_degree = 1, .include_sb = true, .include_background = true}, shell_opts);
+                splat, &black_sky, {.include_sb = true, .include_background = true}, shell_opts);
             EXPECT_FALSE(black_res.merged_background);
             EXPECT_EQ(black_res.splat.size(), kFgRows);
         }
@@ -232,12 +193,12 @@ namespace {
         // Merged with SB retained: foreground SB preserved, background SB silenced (-10 in RGB, 0 in dir/beta)
         {
             const auto merged = lfs::core::prepare_splat_for_export(
-                splat, &sky, {.sh_degree = 1, .include_sb = true, .include_background = true}, shell_opts);
+                splat, &sky, {.include_sb = true, .include_background = true}, shell_opts);
             EXPECT_TRUE(merged.merged_background);
             EXPECT_EQ(merged.foreground_count, kFgRows);
             EXPECT_GT(merged.background_count, 0u);
             EXPECT_EQ(merged.splat.size(), merged.foreground_count + merged.background_count);
-            EXPECT_EQ(merged.effective_sh_degree, 1);
+            EXPECT_EQ(merged.effective_sh_degree, 0);
             EXPECT_TRUE(merged.splat.has_spherical_beta());
             EXPECT_EQ(merged.exported_sb_lobes, 2);
 
@@ -266,7 +227,7 @@ namespace {
         // Merged with SB stripped
         {
             const auto merged_no_sb = lfs::core::prepare_splat_for_export(
-                splat, &sky, {.sh_degree = 1, .include_sb = false, .include_background = true}, shell_opts);
+                splat, &sky, {.include_sb = false, .include_background = true}, shell_opts);
             EXPECT_TRUE(merged_no_sb.merged_background);
             EXPECT_FALSE(merged_no_sb.splat.has_spherical_beta());
             EXPECT_EQ(merged_no_sb.exported_sb_lobes, 0);
@@ -284,11 +245,11 @@ namespace {
         auto loader = lfs::io::Loader::create();
         ASSERT_TRUE(loader != nullptr);
 
-        // PLY round-trip: SH=1, SB=2, merged background
+        // PLY round-trip: SH=0 (locked on export), SB=2, merged background
         {
             const auto prep = lfs::core::prepare_splat_for_export(
-                splat, &sky, {.sh_degree = 1, .include_sb = true, .include_background = true}, shell_opts);
-            const fs::path ply_path = tmp.path / "merged_sh1_sb2.ply";
+                splat, &sky, {.include_sb = true, .include_background = true}, shell_opts);
+            const fs::path ply_path = tmp.path / "merged_sh0_sb2.ply";
             const auto save_res = lfs::io::save_ply(prep.splat, {.output_path = ply_path, .binary = true});
             ASSERT_TRUE(save_res.has_value()) << save_res.error().format();
 
@@ -297,16 +258,16 @@ namespace {
             ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(load_res->data));
             const auto& loaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
             EXPECT_EQ(loaded.size(), prep.splat.size());
-            EXPECT_EQ(loaded.get_max_sh_degree(), 1);
+            EXPECT_EQ(loaded.get_max_sh_degree(), 0);
             EXPECT_TRUE(loaded.has_spherical_beta());
             EXPECT_EQ(loaded.get_sb_lobes(), 2);
         }
 
-        // SOG round-trip: SH=1, SB stripped (SOG v2), merged background
+        // SOG round-trip: SH=0 (locked on export), SB stripped (SOG v2), merged background
         {
             const auto prep = lfs::core::prepare_splat_for_export(
-                splat, &sky, {.sh_degree = 1, .include_sb = false, .include_background = true}, shell_opts);
-            const fs::path sog_path = tmp.path / "merged_sh1.sog";
+                splat, &sky, {.include_sb = false, .include_background = true}, shell_opts);
+            const fs::path sog_path = tmp.path / "merged_sh0.sog";
             const auto save_res = lfs::io::save_sog(
                 prep.splat, {.output_path = sog_path, .kmeans_iterations = 4, .use_gpu = true});
             ASSERT_TRUE(save_res.has_value()) << save_res.error().format();
@@ -316,7 +277,7 @@ namespace {
             ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(load_res->data));
             const auto& loaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
             EXPECT_EQ(loaded.size(), prep.splat.size());
-            EXPECT_EQ(loaded.get_max_sh_degree(), 1);
+            EXPECT_EQ(loaded.get_max_sh_degree(), 0);
             EXPECT_FALSE(loaded.has_spherical_beta());
         }
     }
@@ -381,7 +342,7 @@ namespace {
         EXPECT_LT(max_r, 330.0);
 
         const auto prep = lfs::core::prepare_splat_for_export(
-            splat, &sky, {.sh_degree = 0, .include_sb = false, .include_background = true}, default_shell);
+            splat, &sky, {.include_sb = false, .include_background = true}, default_shell);
         const fs::path sog_path = tmp.path / "tail_sky.sog";
         ASSERT_TRUE(lfs::io::save_sog(
                         prep.splat, {.output_path = sog_path, .kmeans_iterations = 10, .use_gpu = true})
@@ -583,7 +544,7 @@ namespace {
             lfs::app::ExportRequest{
                 .format = lfs::core::param::OutputFormat::PLY,
                 .path = exported_ply,
-                .options = {.sh_degree = 0, .include_sb = false, .include_background = false},
+                .options = {.include_sb = false, .include_background = false},
             },
             err))
             << err;
@@ -623,6 +584,131 @@ namespace {
         ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(reload_res->data));
         const auto& reloaded = *std::get<std::shared_ptr<lfs::core::SplatData>>(reload_res->data);
         EXPECT_EQ(reloaded.size(), kRows - 1);
+    }
+
+    TEST(ExportPrepareTest, StandaloneViewerLoadsAndRendersExternalSh3Ply) {
+        ScopedTempDir tmp("external_sh3_ply");
+        const fs::path ply_path = tmp.path / "external_sh3.ply";
+
+        // Write a minimal valid binary little-endian 3DGS SH-3 PLY (1 Gaussian at z=5).
+        {
+            std::ofstream ofs(ply_path, std::ios::binary);
+            ASSERT_TRUE(ofs.is_open());
+            ofs << "ply\n"
+                   "format binary_little_endian 1.0\n"
+                   "element vertex 1\n"
+                   "property float x\n"
+                   "property float y\n"
+                   "property float z\n"
+                   "property float nx\n"
+                   "property float ny\n"
+                   "property float nz\n"
+                   "property float f_dc_0\n"
+                   "property float f_dc_1\n"
+                   "property float f_dc_2\n";
+            for (int i = 0; i < 45; ++i) {
+                ofs << "property float f_rest_" << i << "\n";
+            }
+            ofs << "property float opacity\n"
+                   "property float scale_0\n"
+                   "property float scale_1\n"
+                   "property float scale_2\n"
+                   "property float rot_0\n"
+                   "property float rot_1\n"
+                   "property float rot_2\n"
+                   "property float rot_3\n"
+                   "end_header\n";
+
+            auto write_f = [&](const float v) { ofs.write(reinterpret_cast<const char*>(&v), sizeof(float)); };
+            // x, y, z, nx, ny, nz
+            write_f(0.0f);
+            write_f(0.0f);
+            write_f(5.0f);
+            write_f(0.0f);
+            write_f(0.0f);
+            write_f(-1.0f);
+            // f_dc_0..2 (mid-gray)
+            write_f(0.0f);
+            write_f(0.0f);
+            write_f(0.0f);
+            // f_rest_0..44 (channel-major: 15 R, 15 G, 15 B) with strong directional SH-1/2/3 terms
+            for (int c = 0; c < 3; ++c) {
+                const float sign = (c == 0) ? 1.0f : (c == 1 ? -1.0f : 0.7f);
+                for (int k = 0; k < 15; ++k) {
+                    const float mag = (k == 1 || k == 5 || k == 11) ? 0.8f : 0.25f;
+                    write_f(sign * mag);
+                }
+            }
+            // opacity (high logit), scale (exp(-0.5) ~ 0.6m), rot (identity quat)
+            write_f(4.0f);
+            write_f(-0.5f);
+            write_f(-0.5f);
+            write_f(-0.5f);
+            write_f(1.0f);
+            write_f(0.0f);
+            write_f(0.0f);
+            write_f(0.0f);
+        }
+
+        auto loader = lfs::io::Loader::create();
+        ASSERT_TRUE(loader != nullptr);
+        const auto load_res = loader->load(ply_path);
+        ASSERT_TRUE(load_res.has_value()) << load_res.error().format();
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<lfs::core::SplatData>>(load_res->data));
+        auto splat_sh3 = std::get<std::shared_ptr<lfs::core::SplatData>>(load_res->data);
+        ASSERT_NE(splat_sh3, nullptr);
+        EXPECT_EQ(splat_sh3->size(), 1u);
+        EXPECT_EQ(splat_sh3->get_max_sh_degree(), 3);
+        EXPECT_EQ(splat_sh3->get_active_sh_degree(), 3);
+        ASSERT_TRUE(splat_sh3->shN().is_valid());
+
+        lfs::core::SplatData splat_sh0(
+            0,
+            splat_sh3->means().clone(),
+            splat_sh3->sh0().clone(),
+            lfs::core::Tensor{},
+            splat_sh3->scaling_raw().clone(),
+            splat_sh3->rotation_raw().clone(),
+            splat_sh3->opacity_raw().clone(),
+            splat_sh3->get_scene_scale(),
+            lfs::core::SplatData::ShNLayout::Canonical);
+
+        constexpr int kSize = 64;
+        lfs::core::Camera cam(
+            lfs::core::Tensor::eye(3, lfs::core::Device::CPU),
+            lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+            64.0f, 64.0f, 32.0f, 32.0f,
+            lfs::core::Tensor{}, lfs::core::Tensor{},
+            lfs::core::CameraModelType::PINHOLE,
+            "viewer_sh3.png",
+            fs::path{"viewer_sh3.png"},
+            fs::path{},
+            kSize, kSize, 0, 0);
+        auto bg = lfs::core::Tensor::zeros({3}, lfs::core::Device::CUDA);
+
+        const auto out_sh3 = lfs::training::gsplat_rasterize(
+            cam, *splat_sh3, bg, 1.0f, false, lfs::training::GsplatRenderMode::RGB, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        // gsplat_rasterize reuses a thread-local output buffer; copy img3 before rendering img0.
+        const auto img3 = out_sh3.image.cpu().contiguous().clone();
+
+        const auto out_sh0 = lfs::training::gsplat_rasterize(
+            cam, splat_sh0, bg, 1.0f, false, lfs::training::GsplatRenderMode::RGB, true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto img0 = out_sh0.image.cpu().contiguous().clone();
+        ASSERT_EQ(img3.numel(), static_cast<size_t>(3 * kSize * kSize));
+        ASSERT_EQ(img0.numel(), img3.numel());
+        const float* p3 = img3.ptr<float>();
+        const float* p0 = img0.ptr<float>();
+        float max_diff = 0.0f;
+        double sum_diff = 0.0;
+        for (size_t i = 0; i < img3.numel(); ++i) {
+            const float d = std::abs(p3[i] - p0[i]);
+            max_diff = std::max(max_diff, d);
+            sum_diff += d;
+        }
+        EXPECT_GT(max_diff, 0.1f);
+        EXPECT_GT(sum_diff / static_cast<double>(img3.numel()), 0.01);
     }
 
 } // namespace

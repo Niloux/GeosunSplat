@@ -154,12 +154,6 @@ namespace lfs::training {
         const LasPriorSidecar& sidecar) {
         using lfs::core::param::NormalLossSpace;
         std::vector<std::string> changes;
-        if (sidecar.ssi_depth) {
-            if (opt.depth_auto_generate) {
-                opt.depth_auto_generate = false;
-                changes.emplace_back("depth_auto_generate off");
-            }
-        }
         if (sidecar.normals_camera_opencv) {
             if (opt.normal_loss_space == NormalLossSpace::Auto) {
                 opt.normal_loss_space = NormalLossSpace::CameraOpenCV;

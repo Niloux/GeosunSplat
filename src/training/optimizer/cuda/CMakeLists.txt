@@ -7,7 +7,6 @@ cmake_minimum_required(VERSION 3.30)
 set(GSPLAT_ADAM_CUDA_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/adam_api.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/src/adam_sb_joint.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/adam_shN_joint.cu
 )
 
 add_library(gsplat_adam_cuda STATIC ${GSPLAT_ADAM_CUDA_SOURCES})

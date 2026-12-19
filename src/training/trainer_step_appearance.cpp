@@ -333,7 +333,7 @@ namespace lfs::training {
     std::expected<void, std::string> Trainer::initialize_rolling_shutter(
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
         return attach_rolling_shutter_from_dataset(
-            params_.dataset.data_path, params_.optimization.undistort, cameras);
+            params_.dataset.data_path, false, cameras);
     }
 
     namespace trainer_detail {

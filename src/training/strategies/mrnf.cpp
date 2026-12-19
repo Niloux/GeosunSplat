@@ -260,8 +260,7 @@ namespace lfs::training {
         void reset_optimizer_state_at_indices(
             AdamOptimizer& optimizer,
             const ParamType param_type,
-            const lfs::core::Tensor& indices,
-            const uint32_t shN_layout_rest = 0) {
+            const lfs::core::Tensor& indices) {
             if (!indices.is_valid() || indices.numel() == 0) {
                 return;
             }
@@ -272,20 +271,9 @@ namespace lfs::training {
             }
 
             // Joint codec: zero packed moment rows via optimizer GPU path (uint8
-            // index_put_ is not supported). Grad zero still runs below for non-SH.
+            // index_put_ is not supported). Grad zero still runs below.
             if (state->is_joint()) {
                 optimizer.reset_state_at_indices(param_type, indices);
-                if (param_type == ParamType::ShN) {
-                    const auto layout_rest = shN_layout_rest;
-                    if (layout_rest != 0 && state->grad.is_valid() && state->grad.numel() > 0) {
-                        auto idx_i32 = indices.dtype() == lfs::core::DataType::Int32
-                                           ? indices
-                                           : indices.to(lfs::core::DataType::Int32);
-                        lfs::core::shN_swizzled_zero_at_indices(
-                            state->grad.ptr<float>(), idx_i32.ptr<int>(), idx_i32.numel(), layout_rest);
-                    }
-                    return;
-                }
                 // continue to grad zero for non-SH
             }
 
@@ -858,7 +846,7 @@ namespace lfs::training {
             publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
             if (_optimizer) {
                 _optimizer->set_collect_projected_screen_share(
-                    _params->gut && screen_share_cap_active(_params->max_screen_share));
+                    screen_share_cap_active(_params->max_screen_share));
             }
         }
     }
@@ -941,17 +929,11 @@ namespace lfs::training {
         _step_vis_gids_model_size = render_output.vis_gids_model_size;
         _step_vis_gids = render_output.has_vis_gids ? render_output.vis_gids : Tensor{};
 
-        // The only degree-bump site is post-commit when refining,
-        // otherwise immediately. Same cadence as before — bump when
-        // iter % sh_degree_interval == 0 — but never duplicated across branches.
-        // On refining steps, bump after refine() so densify/commit sees the prior
-        // degree and the next forward first samples rest SH on a stable model.
         const bool refining_this_iter = is_refining(iter);
-        const bool degree_bump_due = (iter % _params->sh_degree_interval == 0);
 
         const auto clip_and_decay_screen_share = [&]() {
             const size_t n = static_cast<size_t>(_splat_data->size());
-            if (!_params || _params->colors_only || !screen_share_cap_active(_params->max_screen_share) ||
+            if (!_params || !screen_share_cap_active(_params->max_screen_share) ||
                 !_splat_data->_max_screen_share.is_valid() || _splat_data->_max_screen_share.numel() != n || n == 0) {
                 return;
             }
@@ -1046,7 +1028,7 @@ namespace lfs::training {
                 if (polish_clip_due) {
                     clip_and_decay_screen_share();
                 }
-                if (!_params->colors_only && final_iter) {
+                if (final_iter) {
                     fold_behind_distrust();
                     behind_folded = true;
                     prune_at_step(iter, /*flush_peaks=*/false);
@@ -1063,11 +1045,6 @@ namespace lfs::training {
                     _step_behind_back = {};
                     _step_behind_confirm = {};
                 }
-            }
-            // Still honor a late degree schedule after topology freeze (no-op
-            // once at max). Metadata-only on q16.
-            if (degree_bump_due) {
-                _splat_data->increment_sh_degree();
             }
             if (!behind_folded) {
                 fold_behind_distrust();
@@ -1110,9 +1087,6 @@ namespace lfs::training {
             _precomputed_edge_scores = Tensor();
             _edge_precompute_valid = false;
         }
-        if (degree_bump_due) {
-            _splat_data->increment_sh_degree();
-        }
         publish_vram_attribution();
     }
 
@@ -1133,8 +1107,6 @@ namespace lfs::training {
     }
 
     bool MRNF::is_refining(int iter) const {
-        if (_params->colors_only)
-            return false;
         const int stop_refine = static_cast<int>(_params->stop_refine);
         if (iter == stop_refine ||
             (iter == static_cast<int>(_params->iterations) && iter > stop_refine)) {
@@ -1146,7 +1118,7 @@ namespace lfs::training {
     }
 
     void MRNF::prune_at_step(const int iter, const bool flush_peaks) {
-        if (!_splat_data || _splat_data->size() == 0 || !_optimizer || _params->colors_only)
+        if (!_splat_data || _splat_data->size() == 0 || !_optimizer)
             return;
         if (flush_peaks)
             flush_blend_peak_scale();
@@ -1560,10 +1532,8 @@ namespace lfs::training {
         auto zero_rotation = Tensor::zeros({static_cast<size_t>(indices.numel()), 4}, _splat_data->rotation_raw().device());
         _splat_data->rotation_raw().index_put_(indices, zero_rotation);
 
-        const auto layout_rest = static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest());
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Means, indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Sh0, indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::ShN, indices, layout_rest);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, indices);
@@ -2311,7 +2281,6 @@ namespace lfs::training {
 
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Means, split_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Sh0, split_indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::ShN, split_indices, layout_rest);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, split_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, split_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, split_indices);
@@ -2646,7 +2615,7 @@ namespace lfs::training {
         }
 
         static constexpr ParamType ALL_PARAMS[] = {
-            ParamType::Means, ParamType::Sh0, ParamType::ShN,
+            ParamType::Means, ParamType::Sh0,
             ParamType::Scaling, ParamType::Rotation, ParamType::Opacity,
             ParamType::SbParams};
 
@@ -2659,27 +2628,9 @@ namespace lfs::training {
             if (state->is_joint()) {
                 // Compact packed rows + rebuild zero bounds → free-zero moments
                 // (decode under zero bounds is (m,v)=(0,0) regardless of codes).
-                if (pt == ParamType::ShN) {
-                    // 1D packed [n_floats * bpc]: allocate correct size (zero free-init).
-                    // Swizzled gather of multi-byte cells is not needed when bounds are
-                    // zeroed — moments restart clean after compact.
-                    const int bpc = state->joint_bits == 16 ? 4 : 2;
-                    const size_t logical_floats =
-                        lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
-                    const size_t cap_floats = cap > 0
-                                                  ? lfs::core::sh_swizzled_float_count(cap, layout_rest_u32)
-                                                  : logical_floats;
-                    const size_t logical_bytes = logical_floats * static_cast<size_t>(bpc);
-                    const size_t cap_bytes = cap_floats * static_cast<size_t>(bpc);
-                    state->exp_avg = Tensor::zeros_direct(
-                        TensorShape({logical_bytes}), cap_bytes, Device::CUDA, DataType::UInt8);
-                    state->size = logical_floats;
-                    state->capacity = cap_floats;
-                } else {
-                    compact(state->exp_avg);
-                    state->size = new_size;
-                    state->capacity = cap > 0 ? cap : new_size;
-                }
+                compact(state->exp_avg);
+                state->size = new_size;
+                state->capacity = cap > 0 ? cap : new_size;
                 // grow-only zero bounds (free-zero moments after compact).
                 ensure_joint_bounds_capacity(state->joint_bounds, new_size, cap,
                                              Device::CUDA, /*zero_all=*/true);
@@ -2687,30 +2638,15 @@ namespace lfs::training {
                     ensure_lazy_step_capacity(state->lazy_step, new_size, cap, Device::CUDA,
                                               static_cast<int32_t>(state->step_count), /*reset_all=*/true);
                 }
-            } else if (pt == ParamType::ShN) {
-                compact_shN_swizzled(state->exp_avg, cap, 128);
-                state->size = lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
-                state->capacity = cap > 0 ? lfs::core::sh_swizzled_float_count(cap, layout_rest_u32)
-                                          : lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
             } else {
                 compact(state->exp_avg);
                 state->size = new_size;
                 state->capacity = cap > 0 ? cap : new_size;
             }
             // Grad buffers match param dtype/shape (fp32), not joint packed bytes.
-            // Fused FastGS leaves grads empty; rebuilding them here would be a
-            // 2.48 GiB spike. Preserve the allocated-grad path unchanged.
+            // Fused steps leave grads empty; preserve the allocated-grad path unchanged.
             if (!(state->grad.is_valid() && state->grad.numel() > 0)) {
                 state->grad = {};
-            } else if (pt == ParamType::ShN) {
-                if (layout_rest_u32 > 0 && state->capacity > 0) {
-                    const size_t logical_floats =
-                        lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
-                    state->grad = Tensor::zeros(
-                        TensorShape({logical_floats}), Device::CUDA);
-                } else {
-                    state->grad = {};
-                }
             } else if (state->exp_avg.is_valid()) {
                 // Param shape for this type (means/sh0/etc.)
                 Tensor* param_t = nullptr;
@@ -3201,9 +3137,6 @@ namespace lfs::training {
                 lfs::training::sh_value::append_canonical_to_shN(
                     *_splat_data, append_shN, old_size);
             }
-            _optimizer->extend_state_for_new_params(ParamType::ShN, n_append);
-        } else {
-            _optimizer->extend_state_for_new_params(ParamType::ShN, n_append);
         }
         _optimizer->add_new_params(ParamType::Scaling, append_scaling, true);
         _optimizer->add_new_params(ParamType::Rotation, append_rotation, true);
@@ -3421,10 +3354,8 @@ namespace lfs::training {
     void MRNF::step(int iter) {
         LOG_TIMER("MRNF::step");
         if (iter < _params->iterations) {
-            if (_params->gut) {
-                publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params,
-                                         screen_share_shrink_active(iter) ? 1.f : 0.f);
-            }
+            publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params,
+                                     screen_share_shrink_active(iter) ? 1.f : 0.f);
             if (!_ray_depth_state.is_valid() && _params &&
                 _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f &&
                 _optimizer->will_run_ray_depth_step()) {
@@ -3487,7 +3418,6 @@ namespace lfs::training {
         const double factor = std::pow(static_cast<double>(_params->late_lr_anneal), progress);
         _optimizer->set_param_lr(ParamType::Opacity, static_cast<double>(_params->opacity_lr) * factor);
         _optimizer->set_param_lr(ParamType::Sh0, static_cast<double>(_params->shs_lr) * factor);
-        _optimizer->set_param_lr(ParamType::ShN, static_cast<double>(_params->shs_lr / 20.0f) * factor);
         if (_splat_data->has_spherical_beta()) {
             _optimizer->set_param_lr(ParamType::SbParams, static_cast<double>(_params->sb_params_lr) * factor);
         }
@@ -3792,7 +3722,7 @@ namespace lfs::training {
             front_confirm = read_vector("behind_front_confirm");
         }
 
-        if (!_splat_data || model_size == 0 || !_params || !_params->gut ||
+        if (!_splat_data || model_size == 0 || !_params ||
             _splat_data->means().device() != lfs::core::Device::CUDA) {
             return;
         }
@@ -3973,7 +3903,7 @@ namespace lfs::training {
         _params.swap(source._params);
         if (_optimizer && _params) {
             _optimizer->set_collect_projected_screen_share(
-                _params->gut && screen_share_cap_active(_params->max_screen_share));
+                screen_share_cap_active(_params->max_screen_share));
         }
         std::swap(_refine_weight_max, source._refine_weight_max);
         std::swap(_rendered_count, source._rendered_count);
@@ -4026,27 +3956,11 @@ namespace lfs::training {
     }
 
     void MRNF::set_optimization_params(const lfs::core::param::OptimizationParameters& params) {
-        const bool renderer_changed = _params && _params->gut != params.gut;
         const bool support_changed = !_params || _params->opacity_decay_rendered_only != params.opacity_decay_rendered_only;
         auto resolved_params = params;
         resolved_params.resolve_mrnf_capacity_defaults();
         _params = std::make_unique<const lfs::core::param::OptimizationParameters>(resolved_params);
-        if (renderer_changed) {
-            reset_exchange_state();
-            _blend_peak = {};
-            _step_blend_peak = {};
-            _renders = {};
-            _behind_distrust = {};
-            _behind_front_ema = {};
-            _behind_back_ema = {};
-            _behind_obs_ema = {};
-            _behind_front_confirm = {};
-            _step_behind_front = {};
-            _step_behind_back = {};
-            _step_behind_confirm = {};
-            _retire_first_iter = -1;
-        }
-        if (_splat_data && (support_changed || renderer_changed)) {
+        if (_splat_data && support_changed) {
             if (params.opacity_decay_rendered_only)
                 reset_vector_buffer(_rendered_count, _splat_data->size(), _splat_data->means().device(), splat_reserved_capacity(*_splat_data));
             else
@@ -4063,11 +3977,6 @@ namespace lfs::training {
         refresh_decay_schedule_from_current_state();
         if (_splat_data) {
             ensure_densification_info_shape();
-            if (renderer_changed && _splat_data->_max_screen_share.is_valid()) {
-                // FastGS angular measurements and GUT projected areas have
-                // different units; begin a fresh window when switching renderers.
-                _splat_data->_max_screen_share.zero_();
-            }
         }
 
         if (_optimizer) {

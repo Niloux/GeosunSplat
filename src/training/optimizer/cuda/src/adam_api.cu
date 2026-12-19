@@ -237,56 +237,6 @@ namespace fast_lfs::optimizer {
         LFS_CUDA_CHECK(cudaFreeAsync(block_touched, stream));
     }
 
-    void joint_encode_zero_shN_at_indices(
-        std::uint8_t* packed,
-        float* bounds,
-        const int64_t* indices_device,
-        const int n_indices,
-        const int slots_per_primitive,
-        const int bits,
-        const int n_prims,
-        cudaStream_t stream) {
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "packed");
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(bounds, "bounds");
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(indices_device, "indices_device");
-        if (n_indices <= 0)
-            return;
-        if (slots_per_primitive <= 0)
-            return;
-        if (n_prims <= 0)
-            throw std::runtime_error("joint_encode_zero_shN: n_prims must be positive");
-        if (bits != 8 && bits != 16)
-            throw std::runtime_error("joint_encode_zero_shN: bits must be 8 or 16");
-
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        const int n_blocks = (n_prims + kBS - 1) / kBS;
-        const std::size_t touched_bytes =
-            (static_cast<std::size_t>(n_blocks) + 3u) & ~static_cast<std::size_t>(3u);
-        std::uint8_t* flags = nullptr;
-        std::uint8_t* block_touched = nullptr;
-        LFS_CUDA_CHECK(cudaMallocAsync(&flags, static_cast<std::size_t>(n_prims), stream));
-        LFS_CUDA_CHECK(cudaMallocAsync(&block_touched, touched_bytes, stream));
-        LFS_CUDA_CHECK(cudaMemsetAsync(flags, 0, static_cast<std::size_t>(n_prims), stream));
-        LFS_CUDA_CHECK(cudaMemsetAsync(block_touched, 0, touched_bytes, stream));
-
-        const dim3 mark_grid(div_round_up(n_indices, config::block_size_adam_step));
-        const dim3 mark_block(config::block_size_adam_step);
-        kernels::adam::joint_encode_zero_mark_cu<<<mark_grid, mark_block, 0, stream>>>(
-            flags, block_touched, indices_device, n_indices, n_prims);
-        LFS_CUDA_LAUNCH_CHECK(stream, "joint_encode_zero_mark");
-
-        if (bits == 16) {
-            kernels::adam::joint_encode_zero_shN_cu<16><<<n_blocks, kBS, 0, stream>>>(
-                packed, bounds, flags, block_touched, slots_per_primitive, n_prims);
-        } else {
-            kernels::adam::joint_encode_zero_shN_cu<8><<<n_blocks, kBS, 0, stream>>>(
-                packed, bounds, flags, block_touched, slots_per_primitive, n_prims);
-        }
-        LFS_CUDA_LAUNCH_CHECK(stream, "joint_encode_zero_shN_at_indices");
-        LFS_CUDA_CHECK(cudaFreeAsync(flags, stream));
-        LFS_CUDA_CHECK(cudaFreeAsync(block_touched, stream));
-    }
-
     void joint_encode_zero_rows_range(
         std::uint8_t* packed,
         float* bounds,
@@ -320,39 +270,6 @@ namespace fast_lfs::optimizer {
                 packed, bounds, start_prim, end_prim, n_attr, n_prims);
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "joint_encode_zero_rows_range");
-    }
-
-    void joint_encode_zero_shN_range(
-        std::uint8_t* packed,
-        float* bounds,
-        const int start_prim,
-        const int end_prim,
-        const int slots_per_primitive,
-        const int bits,
-        const int n_prims,
-        cudaStream_t stream) {
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "packed");
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(bounds, "bounds");
-        if (end_prim <= start_prim || slots_per_primitive <= 0)
-            return;
-        if (n_prims <= 0)
-            throw std::runtime_error("joint_encode_zero_shN_range: n_prims must be positive");
-        if (bits != 8 && bits != 16)
-            throw std::runtime_error("joint_encode_zero_shN_range: bits must be 8 or 16");
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        const int b_start = start_prim / kBS;
-        const int b_end = (end_prim + kBS - 1) / kBS;
-        const int n_blocks = b_end - b_start;
-        if (n_blocks <= 0)
-            return;
-        if (bits == 16) {
-            kernels::adam::joint_encode_zero_shN_range_cu<16><<<n_blocks, kBS, 0, stream>>>(
-                packed, bounds, start_prim, end_prim, slots_per_primitive, n_prims);
-        } else {
-            kernels::adam::joint_encode_zero_shN_range_cu<8><<<n_blocks, kBS, 0, stream>>>(
-                packed, bounds, start_prim, end_prim, slots_per_primitive, n_prims);
-        }
-        LFS_CUDA_LAUNCH_CHECK(stream, "joint_encode_zero_shN_range");
     }
 
     namespace {

@@ -29,19 +29,6 @@ namespace lfs::core::param {
             .precision(0)
             .ui_step(100)
             .all_strategies()
-            .int_prop(&OptimizationParameters::sh_degree,
-                      "sh_degree", "SH Degree", d.sh_degree, 0, 3,
-                      "Spherical harmonics degree (0-3)")
-            .json_required()
-            .all_strategies()
-            .size_prop(&OptimizationParameters::sh_degree_interval,
-                       "sh_degree_interval", "SH Interval", d.sh_degree_interval, 1, 10000,
-                       "Iterations between SH degree increases")
-            .locale("training.refinement.sh_upgrade_every")
-            .tooltip("training.tooltip.sh_upgrade_every")
-            .precision(0)
-            .ui_step(100)
-            .all_strategies()
             .int_prop(&OptimizationParameters::sb_lobes,
                       "sb_lobes", "Spherical Beta Lobes", d.sb_lobes, 0, 8,
                       "Spherical Beta specular lobes per splat, added on top of the SH color; 0 turns it off")
@@ -73,13 +60,6 @@ namespace lfs::core::param {
                        "Remove Spherical Beta lobes from final exported splats to deliver pure diffuse SH0")
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
             .strategies({"mrnf"})
-            .all_strategies()
-            .int_prop(&OptimizationParameters::export_sh_degree,
-                      "export_sh_degree", "Export SH Degree", d.export_sh_degree, -1, 3,
-                      "SH degree to export (-1 keeps the model's current SH degree; clamped to trained degree)")
-            .precision(0)
-            .ui_step(1)
-            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
             .all_strategies()
             .bool_prop(&OptimizationParameters::export_background,
                        "export_background", "Export Merged Background", d.export_background,
@@ -292,15 +272,6 @@ namespace lfs::core::param {
             .precision(4)
             .ui_step(0.001)
             .strategies({"mrnf"})
-            .float_prop(&OptimizationParameters::sh_rest_reg,
-                        "sh_rest_reg", "View-Dependent Color Penalty", d.sh_rest_reg, 0.0f, 1.0f,
-                        "Keeps the angle-dependent part of each color small so splats cannot fake detail by changing color with the view; 0 turns it off")
-            .strategies({"mrnf"})
-            .locale("training.losses.sh_rest_reg")
-            .tooltip("training.tooltip.sh_rest_reg")
-            .precision(4)
-            .ui_step(0.001)
-            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
             .float_prop(&OptimizationParameters::sb_color_reg,
                         "sb_color_reg", "Spherical Beta Color Penalty", d.sb_color_reg, 0.0f, 10.0f,
                         "Keeps the Spherical Beta lobe colors small so lobes cannot flare in colors from new viewpoints; 0 turns it off")
@@ -485,17 +456,6 @@ namespace lfs::core::param {
             .string_prop(&OptimizationParameters::depth_loss_mode,
                          "depth_loss_mode", "Depth Loss Mode", d.depth_loss_mode,
                          "Depth prior convention: ssi (auto-detect), ssi-disparity, or ssi-depth")
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::depth_auto_generate,
-                       "depth_auto_generate", "Auto-generate Depth", d.depth_auto_generate,
-#ifdef GSPLAT_DELIVERY_MODE
-                       "Auto-generate missing depth maps"
-#else
-                       "Generate missing or size-mismatched depth maps with MoGe-2 from the full-resolution images/ folder"
-#endif
-                       )
-            .locale("training_params.depth_auto_generate")
-            .tooltip("training.tooltip.depth_auto_generate")
             .all_strategies()
             .bool_prop(&OptimizationParameters::use_normal_loss,
                        "use_normal_loss", "Use Normal Loss", d.use_normal_loss,
@@ -844,10 +804,6 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.ppisp_holdout_appearance")
             .flags(PROP_ADVANCED)
             .all_strategies()
-            .bool_prop(&OptimizationParameters::bg_modulation,
-                       "bg_modulation", "BG Modulation", d.bg_modulation,
-                       "Enable sinusoidal background modulation")
-            .all_strategies()
             .bool_prop(&OptimizationParameters::headless,
                        "headless", "Headless", d.headless,
                        "Run without visualization")
@@ -876,14 +832,6 @@ namespace lfs::core::param {
                        "Also compute FLIP per evaluated image and save its error map next to the evaluation images")
             .locale("training_params.eval_flip")
             .tooltip("training.tooltip.eval_flip")
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::eval_green_infill,
-                       "eval_green_infill", "Eval Green Infill", d.eval_green_infill,
-                       "Also score with opaque green filling the inside of a mesh, --noise-infill-mesh or else the --eval-mask mesh: "
-                       "a see-through surface loses score. Adds a second pass over the views, saved next to the evaluation images, "
-                       "and the share of the green that shows through the surface")
-            .locale("training_params.eval_green_infill")
-            .tooltip("training.tooltip.eval_green_infill")
             .all_strategies()
             .enum_prop(&OptimizationParameters::eval_space,
                        "eval_space", "Eval Space", d.eval_space,
@@ -972,26 +920,9 @@ namespace lfs::core::param {
             .ui_step(0.1)
             .flags(PROP_ADVANCED)
             .all_strategies()
-            .bool_prop(&OptimizationParameters::gut,
-                       "gut", "GUT", d.gut,
-                       "Gaussian Unscented Transform")
-            .locale("training_params.gut")
-            .tooltip("training.tooltip.gut")
-            .all_strategies()
-            .bool_prop(&OptimizationParameters::undistort,
-                       "undistort", "Undistort", d.undistort,
-                       "Remove lens distortion before training: each image and its mask, depth and "
-                       "normal map are resampled once from full resolution into a distortion-free "
-                       "pinhole camera, which training then uses. Alternative to --gut for distorted "
-                       "or non-pinhole cameras")
-            .locale("training_params.undistort")
-            .tooltip("training.tooltip.undistort")
-            .flags(PROP_NEEDS_RESTART)
-            .all_strategies()
             .enum_prop(&OptimizationParameters::bg_mode,
                        "bg_mode", "Background Mode", d.bg_mode,
                        {{"SolidColor", BackgroundMode::SolidColor, "training.options.bg.color", "solid_color"},
-                        {"Modulation", BackgroundMode::Modulation, "training.options.bg.modulation", "modulation"},
                         {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
                         {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
                         {"Skybox", BackgroundMode::Skybox, "training.options.bg.skybox", "skybox"}},

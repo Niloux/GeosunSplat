@@ -524,8 +524,7 @@ namespace lfs::gui {
                 {"总迭代数", "iterations", opt.iterations != def_opt.iterations},
                 {"联动缩放调度", "link_schedule iterations steps_scaler", !link_schedule_to_iterations_},
                 {"最大点数", "max_cap", opt.max_cap != def_opt.max_cap},
-                {"SH 阶数", "sh_degree", opt.sh_degree != def_opt.sh_degree},
-                {"背景模式", "bg_mode skybox solidcolor random modulation image", opt.bg_mode != def_opt.bg_mode},
+                {"背景模式", "bg_mode skybox solidcolor random image", opt.bg_mode != def_opt.bg_mode},
                 {"训练背景色", "bg_color", bg_color_mod},
                 {"随机背景亮度匹配", "bg_match_luminance random", opt.bg_match_luminance != def_opt.bg_match_luminance},
                 {"背景图像路径", "bg_image_path image", opt.bg_image_path != def_opt.bg_image_path},
@@ -571,15 +570,6 @@ namespace lfs::gui {
                         if (ImGui::IsItemHovered())
                             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
                     });
-            propRow("SH 阶数", "sh_degree", "球谐函数最高阶数 (0~3)",
-                    opt.sh_degree != def_opt.sh_degree,
-                    [&]() { opt.sh_degree = def_opt.sh_degree; },
-                    [&]() {
-                        constexpr const char* kShOpts[] = {"0", "1", "2", "3"};
-                        opt.sh_degree = std::clamp(opt.sh_degree, 0, 3);
-                        theme::segmentedToggle("##sh_degree", kShOpts, 4, &opt.sh_degree, 0.0f, nullptr, nullptr, ImGui::GetContentRegionAvail().x);
-                    });
-
             using BgMode = lfs::core::param::BackgroundMode;
             static_assert(static_cast<int>(BgMode::SolidColor) == 0);
             static_assert(static_cast<int>(BgMode::Modulation) == 1);
@@ -587,12 +577,11 @@ namespace lfs::gui {
             static_assert(static_cast<int>(BgMode::Random) == 3);
             static_assert(static_cast<int>(BgMode::Skybox) == 4);
             auto sync_bg_state = [&]() {
-                opt.bg_modulation = (opt.bg_mode == BgMode::Modulation);
                 render_settings.show_skybox = (opt.bg_mode == BgMode::Skybox);
                 nav_dirty_out = true;
             };
-            propRow("背景模式", "bg_mode skybox solidcolor random modulation image",
-                    "训练背景合成模式：纯色 / 正弦调制 / 自定义图像 / 逐像素随机 / 可学习天空球 (Skybox)",
+            propRow("背景模式", "bg_mode skybox solidcolor random image",
+                    "训练背景合成模式：纯色 / 自定义图像 / 逐像素随机 / 可学习天空球 (Skybox)",
                     opt.bg_mode != def_opt.bg_mode,
                     [&]() {
                         opt.bg_mode = def_opt.bg_mode;
@@ -838,7 +827,6 @@ namespace lfs::gui {
                 {"SB 最小 Beta", "sb_min_beta", floatDiff(opt.sb_min_beta, def_opt.sb_min_beta)},
                 {"SB 启用步数", "sb_start_iter", opt.sb_start_iter != def_opt.sb_start_iter},
                 {"导出剔除 SB", "sb_strip_on_export", opt.sb_strip_on_export != def_opt.sb_strip_on_export},
-                {"导出 SH 阶数", "export_sh_degree", opt.export_sh_degree != def_opt.export_sh_degree},
                 {"合并导出背景", "export_background", opt.export_background != def_opt.export_background},
             }) &&
             beginPropTable("##TblAppearance")) {
@@ -992,17 +980,6 @@ namespace lfs::gui {
                          [&]() { opt.sb_strip_on_export = def_opt.sb_strip_on_export; },
                          [&]() { theme::toggleSwitch("##sb_strip_on_export", &opt.sb_strip_on_export); });
             }
-            propRow("导出 SH 阶数", "export_sh_degree",
-                    "自动导出时限制导出的 SH 阶数 (-1 跟随模型当前阶数，0~3 向下钳制)",
-                    opt.export_sh_degree != def_opt.export_sh_degree,
-                    [&]() { opt.export_sh_degree = def_opt.export_sh_degree; },
-                    [&]() {
-                        constexpr const char* kExportShOpts[] = {"自动 (跟随模型)", "SH 0", "SH 1", "SH 2", "SH 3"};
-                        int idx = std::clamp(opt.export_sh_degree + 1, 0, 4);
-                        if (theme::combo("##export_sh_degree", &idx, kExportShOpts, IM_ARRAYSIZE(kExportShOpts))) {
-                            opt.export_sh_degree = idx - 1;
-                        }
-                    });
             propRow("合并导出背景", "export_background",
                     "存在非黑天空背景时，将天空穹顶壳与前景合并导出到同一文件",
                     opt.export_background != def_opt.export_background,
@@ -1029,18 +1006,15 @@ namespace lfs::gui {
                 {"深度先验 Loss", "use_depth_loss", opt.use_depth_loss != def_opt.use_depth_loss},
                 {"深度 Loss 权重", "depth_loss_weight", floatDiff(opt.depth_loss_weight, def_opt.depth_loss_weight)},
                 {"深度 Loss 模式", "depth_loss_mode", opt.depth_loss_mode != def_opt.depth_loss_mode},
-                {"自动生成深度图", "depth_auto_generate", opt.depth_auto_generate != def_opt.depth_auto_generate},
                 {"法线先验 Loss", "use_normal_loss", opt.use_normal_loss != def_opt.use_normal_loss},
                 {"法线 Loss 权重", "normal_loss_weight", floatDiff(opt.normal_loss_weight, def_opt.normal_loss_weight)},
                 {"法线坐标系", "normal_loss_space", opt.normal_loss_space != def_opt.normal_loss_space},
                 {"法线起止进度", "normal_start_fraction normal_end_fraction", normal_frac_mod},
-                {"去畸变", "undistort", opt.undistort != def_opt.undistort},
                 {"透明度正则", "opacity_reg", floatDiff(opt.opacity_reg, def_opt.opacity_reg)},
                 {"尺度正则", "scale_reg", floatDiff(opt.scale_reg, def_opt.scale_reg)},
                 {"尺度衰减幂", "scale_reg_decay_power", floatDiff(opt.scale_reg_decay_power, def_opt.scale_reg_decay_power)},
                 {"有效秩正则", "erank_reg", floatDiff(opt.erank_reg, def_opt.erank_reg)},
                 {"DC 颜色正则", "dc_reg", floatDiff(opt.dc_reg, def_opt.dc_reg)},
-                {"SH 高阶正则", "sh_rest_reg", floatDiff(opt.sh_rest_reg, def_opt.sh_rest_reg)},
                 {"天空零空间正则", "sky_nullspace_reg", floatDiff(opt.sky_nullspace_reg, def_opt.sky_nullspace_reg)},
                 {"深度畸变正则", "depth_distortion_weight", floatDiff(opt.depth_distortion_weight, def_opt.depth_distortion_weight)},
                 {"深度法线一致性", "normal_consistency_weight", floatDiff(opt.normal_consistency_weight, def_opt.normal_consistency_weight)},
@@ -1124,10 +1098,6 @@ namespace lfs::gui {
                              if (theme::combo("##depth_loss_mode", &idx, kDepthModes, IM_ARRAYSIZE(kDepthModes)))
                                  opt.depth_loss_mode = kDepthModes[idx];
                          });
-                childRow("自动生成深度图", "depth_auto_generate", "缺少深度图时使用 MoGe-2 自动生成",
-                         opt.depth_auto_generate != def_opt.depth_auto_generate,
-                         [&]() { opt.depth_auto_generate = def_opt.depth_auto_generate; },
-                         [&]() { theme::toggleSwitch("##depth_auto_generate", &opt.depth_auto_generate); });
             }
 
             propRow("法线先验 Loss", "use_normal_loss", "使用外部法线先验图监督表面朝向",
@@ -1170,10 +1140,6 @@ namespace lfs::gui {
                          });
             }
 
-            propRow("去畸变", "undistort", "对输入的畸变相机模型执行实时去畸变",
-                    opt.undistort != def_opt.undistort,
-                    [&]() { opt.undistort = def_opt.undistort; },
-                    [&]() { theme::toggleSwitch("##undistort", &opt.undistort); });
             propRow("透明度正则", "opacity_reg", "抑制低贡献透明飘浮物的 L1 正则权重",
                     floatDiff(opt.opacity_reg, def_opt.opacity_reg),
                     [&]() { opt.opacity_reg = def_opt.opacity_reg; },
@@ -1194,10 +1160,6 @@ namespace lfs::gui {
                     floatDiff(opt.dc_reg, def_opt.dc_reg),
                     [&]() { opt.dc_reg = def_opt.dc_reg; },
                     [&]() { ImGui::InputFloat("##dc_reg", &opt.dc_reg, 0.0f, 0.0f, "%.4f"); });
-            propRow("SH 高阶正则", "sh_rest_reg", "抑制高频视角依赖颜色过拟合",
-                    floatDiff(opt.sh_rest_reg, def_opt.sh_rest_reg),
-                    [&]() { opt.sh_rest_reg = def_opt.sh_rest_reg; },
-                    [&]() { ImGui::InputFloat("##sh_rest_reg", &opt.sh_rest_reg, 0.0f, 0.0f, "%.4f"); });
             propRow("天空零空间正则", "sky_nullspace_reg", "约束天空球与前景高斯之间的正交分离",
                     floatDiff(opt.sky_nullspace_reg, def_opt.sky_nullspace_reg),
                     [&]() { opt.sky_nullspace_reg = def_opt.sky_nullspace_reg; },
@@ -1258,14 +1220,11 @@ namespace lfs::gui {
                 {"旋转 LR", "rotation_lr", floatDiff(opt.rotation_lr, def_opt.rotation_lr)},
                 {"后期 LR 退火", "late_lr_anneal", floatDiff(opt.late_lr_anneal, def_opt.late_lr_anneal)},
                 {"DSSIM 权重", "lambda_dssim", floatDiff(opt.lambda_dssim, def_opt.lambda_dssim)},
-                {"SH 升阶间隔", "sh_degree_interval", opt.sh_degree_interval != def_opt.sh_degree_interval},
                 {"过曝忽略阈值", "loss_saturation_threshold", floatDiff(opt.loss_saturation_threshold, def_opt.loss_saturation_threshold)},
                 {"开始加密步", "start_refine", opt.start_refine != def_opt.start_refine},
                 {"结束加密步", "stop_refine", opt.stop_refine != def_opt.stop_refine},
                 {"加密频率", "refine_every", opt.refine_every != def_opt.refine_every},
-                {"重置频率", "reset_every", opt.reset_every != def_opt.reset_every},
                 {"最小透明度", "min_opacity", floatDiff(opt.min_opacity, def_opt.min_opacity)},
-                {"剪枝阈值", "prune_opacity", floatDiff(opt.prune_opacity, def_opt.prune_opacity)},
                 {"初始透明度", "init_opacity", floatDiff(opt.init_opacity, def_opt.init_opacity)},
                 {"初始尺度", "init_scaling", floatDiff(opt.init_scaling, def_opt.init_scaling)},
                 {"Morton 重排", "morton_reorder_interval", opt.morton_reorder_interval != def_opt.morton_reorder_interval},
@@ -1342,14 +1301,6 @@ namespace lfs::gui {
                     floatDiff(opt.lambda_dssim, def_opt.lambda_dssim),
                     [&]() { opt.lambda_dssim = def_opt.lambda_dssim; },
                     [&]() { ImGui::SliderFloat("##lambda_dssim", &opt.lambda_dssim, 0.0f, 1.0f, "%.2f"); });
-            propRow("SH 升阶间隔", "sh_degree_interval", "每隔多少步开放更高一阶的球谐系数",
-                    opt.sh_degree_interval != def_opt.sh_degree_interval,
-                    [&]() { opt.sh_degree_interval = def_opt.sh_degree_interval; },
-                    [&]() {
-                        int v = static_cast<int>(opt.sh_degree_interval);
-                        if (ImGui::DragInt("##sh_degree_interval", &v, 50.0f, 100, 10000))
-                            opt.sh_degree_interval = static_cast<size_t>(std::max(100, v));
-                    });
             propRow("过曝忽略阈值", "loss_saturation_threshold", "高于该亮度的过曝像素不计入重建损失",
                     floatDiff(opt.loss_saturation_threshold, def_opt.loss_saturation_threshold),
                     [&]() { opt.loss_saturation_threshold = def_opt.loss_saturation_threshold; },
@@ -1367,18 +1318,10 @@ namespace lfs::gui {
                     opt.refine_every != def_opt.refine_every,
                     [&]() { opt.refine_every = def_opt.refine_every; },
                     [&]() { sizeField("##refine_every", opt.refine_every, 10, 10.0f); });
-            propRow("重置频率", "reset_every", "周期性重置高透明度的步数间隔",
-                    opt.reset_every != def_opt.reset_every,
-                    [&]() { opt.reset_every = def_opt.reset_every; },
-                    [&]() { sizeField("##reset_every", opt.reset_every, 1, 100.0f); });
             propRow("最小透明度", "min_opacity", "低于此不透明度的高斯将被剪枝剔除",
                     floatDiff(opt.min_opacity, def_opt.min_opacity),
                     [&]() { opt.min_opacity = def_opt.min_opacity; },
                     [&]() { ImGui::InputFloat("##min_opacity", &opt.min_opacity, 0.0f, 0.0f, "%.4f"); });
-            propRow("剪枝阈值", "prune_opacity", "策略剪枝阶段使用的不透明度阈值",
-                    floatDiff(opt.prune_opacity, def_opt.prune_opacity),
-                    [&]() { opt.prune_opacity = def_opt.prune_opacity; },
-                    [&]() { ImGui::InputFloat("##prune_opacity", &opt.prune_opacity, 0.0f, 0.0f, "%.4f"); });
             propRow("初始透明度", "init_opacity", "新建高斯点的初始不透明度",
                     floatDiff(opt.init_opacity, def_opt.init_opacity),
                     [&]() { opt.init_opacity = def_opt.init_opacity; },

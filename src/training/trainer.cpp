@@ -751,7 +751,6 @@ namespace lfs::training {
     void Trainer::release_training_transient_state_at_boundary() {
         // These tensors are recreated lazily by train_step. Keep the model,
         // optimizer, evaluator, and source background image for resume.
-        bg_mix_buffer_ = {};
         random_bg_buffer_ = {};
         sat_mask_buffer_ = {};
         camera_mean_luma_.clear();
@@ -2202,12 +2201,6 @@ namespace lfs::training {
     }
 
     namespace {
-        lfs::core::param::TrainingParameters with_colors_only(lfs::core::param::TrainingParameters params) {
-            if (params.optimization.colors_only)
-                params.optimization.freeze_all_but_colors();
-            return params;
-        }
-
         // The split is drawn over every photo before this, so the day keeps the full run's held-out photos.
         void keep_capture_day(std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
                               const std::unordered_map<int, lfs::core::PhotoExif>& exif,
@@ -2225,8 +2218,7 @@ namespace lfs::training {
     } // namespace
 
     std::expected<void, std::string> Trainer::initialize(const lfs::core::param::TrainingParameters& params) {
-        auto effective_params = with_colors_only(params);
-        effective_params.optimization.gut = true;
+        auto effective_params = params;
         if (const auto validation_error = effective_params.validate(); !validation_error.empty()) {
             return std::unexpected("Invalid training parameters: " + validation_error);
         }
@@ -2268,9 +2260,6 @@ namespace lfs::training {
 
         try {
             params_ = std::move(effective_params);
-            if (params_.optimization.colors_only)
-                LOG_INFO("Colors only: geometry stays as loaded; the appearance model warms up for {} steps and fits its grid from step {}",
-                         params_.optimization.ppisp_warmup_steps, params_.optimization.exposure_correction_grid_start_iter);
             depth_anchor_seed_.reset();
 
             // Create DatasetConfig for lfs::training::CameraDataset
@@ -2333,11 +2322,6 @@ namespace lfs::training {
 
                 train_frame_scale_ = camera_derived_frame_scale(source_cameras);
                 legacy_view_uids_.clear();
-                if (params.optimization.undistort) {
-                    auto expanded = expand_camera_views(*scene_, source_cameras, &legacy_view_uids_);
-                    if (!expanded)
-                        return std::unexpected(std::string(expanded.error().user_message()));
-                }
 
                 if (params.optimization.holds_out_eval_images()) {
                     for (const auto& camera : source_cameras) {
@@ -2493,27 +2477,6 @@ namespace lfs::training {
                 publish_skybox_snapshot();
             }
 
-            // Apply undistortion to camera intrinsics (params already precomputed at load time)
-            if (params.optimization.undistort) {
-                int prepared = 0;
-                for (auto& cam : train_dataset_->get_cameras()) {
-                    if (cam && cam->has_distortion()) {
-                        cam->prepare_undistortion();
-                        ++prepared;
-                    }
-                }
-                if (val_dataset_) {
-                    for (auto& cam : val_dataset_->get_cameras()) {
-                        if (cam && cam->has_distortion()) {
-                            cam->prepare_undistortion();
-                        }
-                    }
-                }
-                if (prepared > 0) {
-                    LOG_INFO("Prepared undistortion for {} cameras", prepared);
-                }
-            }
-
             // Initialize background color tensor from params
             {
                 const auto& bg_color = params.optimization.bg_color;
@@ -2576,8 +2539,6 @@ namespace lfs::training {
             }
 
             // Initialize the evaluator - it handles all metrics internally
-            if (params_.optimization.eval_green_infill && !lfs::core::param::eval_green_infill_mesh(params_.optimization))
-                return std::unexpected(std::string(lfs::core::param::kEvalGreenInfillNeedsMesh));
             evaluator_ = std::make_unique<lfs::training::MetricsEvaluator>(params_);
             if (lpips_weights_preparer_)
                 evaluator_->set_lpips_weights_preparer(lpips_weights_preparer_);
@@ -3052,7 +3013,6 @@ namespace lfs::training {
             strategy_->set_image_loader(nullptr);
         }
         background_ = {};
-        bg_mix_buffer_ = {};
         bg_image_base_ = {};
         bg_image_cache_.clear();
         random_bg_buffer_ = {};
@@ -3172,8 +3132,7 @@ namespace lfs::training {
     }
 
     void Trainer::setParams(const lfs::core::param::TrainingParameters& params) {
-        auto accepted = with_colors_only(params);
-        accepted.optimization.gut = true;
+        auto accepted = params;
         if (const auto validation_error = accepted.validate(); !validation_error.empty()) {
             LOG_ERROR("Rejected invalid training parameter update: {}", validation_error);
             return;
@@ -3872,7 +3831,7 @@ namespace lfs::training {
                     LOG_INFO("Depth maps available for {}/{} training cameras",
                              cameras_with_depth, train_dataset_->get_cameras().size());
                     fitDepthAnchors(cameras_with_depth);
-                    if (params_.optimization.gut && current_iteration_.load() == 0 && strategy_) {
+                    if (current_iteration_.load() == 0 && strategy_) {
                         const bool has_exact_metric_anchor = std::ranges::any_of(
                             depth_anchors_,
                             [](const auto& entry) {
@@ -4641,7 +4600,6 @@ namespace lfs::training {
                 return std::unexpected(storage_result.error());
             }
             apply_frozen_ranges_to_optimizer(strategy_->get_model(), strategy_->get_optimizer());
-            params_.optimization.gut = true;
             if (params_.optimization.sb_lobes > 0) {
                 auto& resumed_model = strategy_->get_model();
                 if (!resumed_model.has_spherical_beta()) {

@@ -849,7 +849,6 @@ namespace lfs::training {
                     record_vram_tensor("train.persistent", "pipelined_depth", pipelined_depth_);
                     record_vram_tensor("train.persistent", "pipelined_normal", pipelined_normal_);
                     record_vram_tensor("train.persistent", "background", background_);
-                    record_vram_tensor("train.persistent", "background_mix_buffer", bg_mix_buffer_);
                     record_vram_tensor("train.persistent", "background_image_base", bg_image_base_);
                     record_vram_tensor("train.persistent", "background_skybox", skybox_bg_buffer_);
                     record_vram_current("train.persistent", "background_image_cache", bg_image_cache_bytes_);
@@ -873,7 +872,6 @@ namespace lfs::training {
 
                 const bool known_ppisp_camera = ppisp_ && ppisp_->is_known_camera(cam->camera_id());
                 const int ppisp_cam_idx = known_ppisp_camera ? ppisp_->camera_index(cam->camera_id()) : -1;
-                const bool ppisp_frozen = false;
                 const bool use_pixel_error_densification = step_params.use_error_map;
                 const bool use_ssim_error = use_pixel_error_densification;
                 select_blur_tolerant_ssim(step_params, gt_image);
@@ -906,7 +904,7 @@ namespace lfs::training {
                     static_cast<float>(iter - kVisRegStartIter) / (kVisRegEndIter - kVisRegStartIter), 0.0f, 1.0f);
                 const float gut_visible_opacity_weight =
                     run_gut_gaussian_backward &&
-                            use_pixel_error_densification && !step_params.colors_only &&
+                            use_pixel_error_densification &&
                             iter < static_cast<int>(step_params.stop_refine)
                         ? step_params.gut_vis_opacity_entropy_reg * vis_ramp
                         : 0.0f;
@@ -925,7 +923,6 @@ namespace lfs::training {
                                                 : vis_ramp;
                 const float gut_sky_nullspace_weight =
                     run_gut_gaussian_backward &&
-                            !step_params.colors_only &&
                             iter < static_cast<int>(step_params.stop_refine) &&
                             skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
                             skybox_->values().is_valid()
@@ -1021,7 +1018,6 @@ namespace lfs::training {
                 lfs::core::Tensor fused_scale_reg_loss_gpu;
                 lfs::core::Tensor fused_erank_reg_loss_gpu;
                 lfs::core::Tensor fused_dc_reg_loss_gpu;
-                lfs::core::Tensor sparsity_loss_gpu;
                 if (run_gut_gaussian_backward) {
                     auto& model = strategy_->get_model();
                     edge_score_scratch = strategy_->edge_score_scratch(iter);
@@ -1065,7 +1061,6 @@ namespace lfs::training {
         ctx.tiles_processed = tiles_processed;
         ctx.known_ppisp_camera = known_ppisp_camera;
         ctx.ppisp_cam_idx = ppisp_cam_idx;
-        ctx.ppisp_frozen = ppisp_frozen;
         ctx.use_pixel_error_densification = use_pixel_error_densification;
         ctx.use_ssim_error = use_ssim_error;
         ctx.update_gaussians_this_iter = update_gaussians_this_iter;
@@ -1096,7 +1091,6 @@ namespace lfs::training {
         ctx.fused_scale_reg_loss_gpu = std::move(fused_scale_reg_loss_gpu);
         ctx.fused_erank_reg_loss_gpu = std::move(fused_erank_reg_loss_gpu);
         ctx.fused_dc_reg_loss_gpu = std::move(fused_dc_reg_loss_gpu);
-        ctx.sparsity_loss_gpu = std::move(sparsity_loss_gpu);
     }
 
     lfs::core::Tensor Trainer::prepare_step_target(
@@ -1174,7 +1168,6 @@ namespace lfs::training {
         const auto& roi_weight = ctx.roi_weight;
         const auto& opacity_roi_weight = ctx.opacity_roi_weight;
         const auto& roi_report_weight = ctx.roi_report_weight;
-        const bool ppisp_frozen = ctx.ppisp_frozen;
         const bool update_gaussians_this_iter = ctx.update_gaussians_this_iter;
         const bool run_gut_gaussian_backward = ctx.run_gut_gaussian_backward;
         const bool normal_supervision_started = ctx.normal_supervision_started;
@@ -2816,9 +2809,6 @@ namespace lfs::training {
                                 LOG_VRAM_DIFF("train.ppisp.backward");
                                 ppisp_->backward_in_place(
                                     scene_lit, raster_grad, cam->camera_id(), cam->uid(), true);
-                                if (ppisp_frozen) {
-                                    ppisp_->zero_grad();
-                                }
                                 nvtxRangePop();
                             } else if (any_spatial_grid || glare_active) {
                                 const auto in_range_end = (scene_lit > 0.0f)
@@ -2931,9 +2921,6 @@ namespace lfs::training {
                                 LOG_VRAM_DIFF("train.ppisp.backward");
                                 ppisp_->backward_in_place(ppisp_input, raster_grad, cam->camera_id(), cam->uid());
                                 ppisp_input = {};
-                                if (ppisp_frozen) {
-                                    ppisp_->zero_grad();
-                                }
                                 nvtxRangePop();
                             }
 
@@ -3113,10 +3100,6 @@ namespace lfs::training {
                                 }
                                 ctx.release_tile_context_guard();
                                 if (fuse_gut_shN) {
-                                    gaussian_optimizer.set_sh_rest_regularization(
-                                        strategy_->get_model().get_active_sh_degree() > 0
-                                            ? step_params.sh_rest_reg
-                                            : 0.0f);
                                     gaussian_optimizer.set_gut_sh0_fusion(
                                         step_params.dc_reg == 0.0f || !is_loss_readback_iteration(iter),
                                         step_params.dc_reg,

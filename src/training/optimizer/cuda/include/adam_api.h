@@ -91,8 +91,7 @@ namespace fast_lfs::optimizer {
 
     // Non-fused joint (u,log_s) Adam step for contiguous [n_prims, n_attr] parameters.
     // Launches one 256-thread block per joint-bounds block (blockIdx.x is the bounds row).
-    // bits is the joint codec cell width (8 or 16). Swizzled shN uses
-    // adam_step_shN_joint_from_grad instead of this contiguous step.
+    // bits is the joint codec cell width (8 or 16).
     void adam_step_joint_contiguous_raw(
         float* param,
         std::uint8_t* packed,
@@ -149,72 +148,6 @@ namespace fast_lfs::optimizer {
         const GutRegularizationArgs& gut_reg = {},
         bool flush_only = false);
 
-    // Standalone joint 8-bit shN Adam over a swizzled fp32 gradient buffer.
-    // Reuses apply_shN_grads_packed_joint (same device code as fused FastGS).
-    // Grid is ceil(n_prims/256) blocks of 256 threads; blockIdx.x is the bounds row.
-    // active_sh_bases is 4/9/16 for SH degree 1/2/3. sh_value_bits is 0 (fp32),
-    // 16 with bounds (q16), or 16 without bounds (IEEE f16 swizzle).
-    void adam_step_shN_joint_from_grad(
-        float* param,
-        std::uint8_t* packed,
-        float* bounds,
-        float* sh_value_bounds,
-        float* shN_grad,
-        const bool* frozen_mask,
-        int frozen_mask_size,
-        float frozen_lr_scale,
-        const bool* crop_damping_mask,
-        int crop_damping_mask_size,
-        float cropbox_lr_scale,
-        int n_prims,
-        int sh_layout_slots,
-        int active_sh_bases,
-        int sh_value_bits,
-        int sh_value_n_cells,
-        float step_size,
-        float beta1,
-        float beta2,
-        float eps,
-        float bias_correction2_sqrt_rcp,
-        cudaStream_t stream = nullptr,
-        // L2 pull of the active rest coefficients toward zero, normalized like the fused FastGS term.
-        float sh_rest_reg_weight = 0.0f,
-        float* sh_rest_reg_loss_out = nullptr,
-        bool zero_grad = false,
-        std::uint32_t sr_seed = 0);
-
-    // Zero-materialization GUT shN Adam: derives per-coeff SH-rest gradients directly
-    // from v_colors [N, color_stride] and dirs [N, 3] without materializing v_shN.
-    void adam_step_shN_joint_from_color(
-        float* param,
-        std::uint8_t* packed,
-        float* bounds,
-        float* sh_value_bounds,
-        const float* v_colors,
-        const float* dirs,
-        int color_stride,
-        const bool* frozen_mask,
-        int frozen_mask_size,
-        float frozen_lr_scale,
-        const bool* crop_damping_mask,
-        int crop_damping_mask_size,
-        float cropbox_lr_scale,
-        int n_prims,
-        int sh_layout_slots,
-        int active_sh_bases,
-        int sh_value_bits,
-        int sh_value_n_cells,
-        float step_size,
-        float beta1,
-        float beta2,
-        float eps,
-        float bias_correction2_sqrt_rcp,
-        cudaStream_t stream = nullptr,
-        float sh_rest_reg_weight = 0.0f,
-        float* sh_rest_reg_loss_out = nullptr,
-        std::uint32_t sr_seed = 0,
-        const std::int32_t* gid_to_vis = nullptr);
-
     // Zero-materialization GUT Spherical Beta Adam: derives v_sb_params directly
     // from v_colors [n_prims, color_stride] and dirs [n_prims, 3], adds v_means
     // contribution, updates joint (u,log_s) moments + sb_params, and applies post-step
@@ -269,33 +202,12 @@ namespace fast_lfs::optimizer {
         const int n_prims,
         cudaStream_t stream = nullptr);
 
-    // Same for swizzled shN: walks float4 slots via shAt layout.
-    void joint_encode_zero_shN_at_indices(
-        std::uint8_t* packed,
-        float* bounds,
-        const int64_t* indices_device,
-        const int n_indices,
-        const int slots_per_primitive,
-        const int bits,
-        const int n_prims,
-        cudaStream_t stream = nullptr);
-
     void joint_encode_zero_rows_range(
         std::uint8_t* packed,
         float* bounds,
         int start_prim,
         int end_prim,
         int n_attr,
-        int bits,
-        int n_prims,
-        cudaStream_t stream = nullptr);
-
-    void joint_encode_zero_shN_range(
-        std::uint8_t* packed,
-        float* bounds,
-        int start_prim,
-        int end_prim,
-        int slots_per_primitive,
         int bits,
         int n_prims,
         cudaStream_t stream = nullptr);

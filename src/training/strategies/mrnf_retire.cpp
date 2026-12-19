@@ -85,7 +85,7 @@ namespace lfs::training {
         const size_t capacity = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
         for (auto* row : {&_blend_peak, &_step_blend_peak, &_renders}) {
             // GUT still needs the current view's visibility for shape regularization after refinement.
-            const bool track_step = row == &_step_blend_peak && _params && _params->gut;
+            const bool track_step = row == &_step_blend_peak && _params != nullptr;
             if (!track_history && !track_step) {
                 *row = Tensor();
             } else if (!row->is_valid() || row->ndim() != 1 || row->numel() > n) {
@@ -108,7 +108,7 @@ namespace lfs::training {
     void MRNF::ensure_behind_distrust_rows() {
         using namespace lfs::core;
         const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
-        if (n == 0 || !_params || !_params->gut ||
+        if (n == 0 || !_params ||
             _splat_data->means().device() != Device::CUDA) {
             _behind_distrust = {};
             _behind_front_ema = {};
@@ -140,7 +140,7 @@ namespace lfs::training {
     }
 
     IStrategy::BehindDistrustBuffers MRNF::behind_distrust_buffers(const int /*iter*/) {
-        if (!_params || !_splat_data || _splat_data->size() == 0 || !_params->gut) {
+        if (!_params || !_splat_data || _splat_data->size() == 0) {
             return {};
         }
         ensure_behind_distrust_rows();
@@ -240,7 +240,7 @@ namespace lfs::training {
                 _blend_peak.sync_to_stream(cur_stream);
                 _renders.sync_to_stream(cur_stream);
                 float* rendered_count_ptr = nullptr;
-                if (_params->gut && _params->opacity_decay_rendered_only &&
+                if (_params->opacity_decay_rendered_only &&
                     _rendered_count.is_valid() && _rendered_count.numel() == n) {
                     _rendered_count.sync_to_stream(cur_stream);
                     rendered_count_ptr = _rendered_count.ptr<float>();
@@ -271,7 +271,7 @@ namespace lfs::training {
         mrnf_strategy::launch_blend_peak_update(_step_blend_peak.ptr<float>(), _blend_peak.ptr<float>(),
                                                 _renders.ptr<float>(),
                                                 decay, n, nullptr,
-                                                _params->gut && _params->opacity_decay_rendered_only
+                                                _params->opacity_decay_rendered_only
                                                     ? _rendered_count.ptr<float>()
                                                     : nullptr,
                                                 clear_step_peak);

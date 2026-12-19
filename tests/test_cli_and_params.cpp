@@ -192,40 +192,27 @@ namespace {
         // Default values and missing-key backward compatibility
         {
             const auto def = lfs::core::param::OptimizationParameters::mrnf_defaults();
-            EXPECT_EQ(def.export_sh_degree, -1);
             EXPECT_TRUE(def.export_background);
             EXPECT_TRUE(def.sb_strip_on_export);
 
             nlohmann::json legacy_json = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
-            legacy_json.erase("export_sh_degree");
             legacy_json.erase("export_background");
             legacy_json.erase("sb_strip_on_export");
             const auto loaded = lfs::core::param::OptimizationParameters::from_json(legacy_json);
-            EXPECT_EQ(loaded.export_sh_degree, -1);
             EXPECT_TRUE(loaded.export_background);
             EXPECT_TRUE(loaded.sb_strip_on_export);
         }
 
-        // JSON round-trip and validation bounds
+        // JSON round-trip
         {
             auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
-            opt.export_sh_degree = 1;
             opt.export_background = false;
             opt.sb_strip_on_export = true;
             EXPECT_TRUE(opt.validate().empty());
 
             const auto parsed = lfs::core::param::OptimizationParameters::from_json(opt.to_json());
-            EXPECT_EQ(parsed.export_sh_degree, 1);
             EXPECT_FALSE(parsed.export_background);
             EXPECT_TRUE(parsed.sb_strip_on_export);
-
-            auto bad_hi = opt;
-            bad_hi.export_sh_degree = 4;
-            EXPECT_FALSE(bad_hi.validate().empty());
-
-            auto bad_lo = opt;
-            bad_lo.export_sh_degree = -2;
-            EXPECT_FALSE(bad_lo.validate().empty());
         }
 
         ScopedTempDir root("export_cli");
@@ -237,7 +224,6 @@ namespace {
         {
             auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
             opt.sb_strip_on_export = true;
-            opt.export_sh_degree = 2;
             opt.export_background = false;
             nlohmann::json cfg;
             cfg["optimization"] = opt.to_json();
@@ -252,16 +238,15 @@ namespace {
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
-                "--export-sh-degree", "0", "--export-background", "--no-sb-strip-on-export"};
-            auto res = lfs::app::parse_cli(10, argv, true);
+                "--export-background", "--no-sb-strip-on-export"};
+            auto res = lfs::app::parse_cli(8, argv, true);
             ASSERT_TRUE(res.has_value()) << res.error();
             ASSERT_TRUE(res->params != nullptr);
-            EXPECT_EQ(res->params->optimization.export_sh_degree, 0);
             EXPECT_TRUE(res->params->optimization.export_background);
             EXPECT_FALSE(res->params->optimization.sb_strip_on_export);
         }
 
-        // Negative flags and out-of-range rejection
+        // Negative flags and mutual exclusion
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
@@ -270,13 +255,6 @@ namespace {
             ASSERT_TRUE(res.has_value()) << res.error();
             EXPECT_FALSE(res->params->optimization.export_background);
             EXPECT_TRUE(res->params->optimization.sb_strip_on_export);
-        }
-        {
-            const char* argv[] = {
-                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
-                "--export-sh-degree", "4"};
-            auto res = lfs::app::parse_cli(8, argv, true);
-            EXPECT_FALSE(res.has_value());
         }
         {
             const char* argv[] = {
@@ -410,6 +388,58 @@ namespace {
     TEST(CliAndParamsTest, MaxScreenShareDefaultIs008) {
         EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters{}.max_screen_share, 0.08f);
         EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::mrnf_defaults().max_screen_share, 0.08f);
+    }
+
+    TEST(CliAndParamsTest, TrainingLocksSh0AndDeliveryRejectsRemovedFlags) {
+        ScopedTempDir root("m1b_removed_flags");
+        const auto data_dir = root.path / "dataset";
+        const auto out_dir = root.path / "output";
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+        const std::string data_utf8 = lfs::core::path_to_utf8(data_dir);
+        const std::string out_utf8 = lfs::core::path_to_utf8(out_dir);
+
+        auto expect_rejected = [&](const std::vector<const char*>& extra, const char* label) {
+            std::vector<const char*> argv = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
+            argv.insert(argv.end(), extra.begin(), extra.end());
+            auto res = lfs::app::parse_cli(static_cast<int>(argv.size()), argv.data(), true);
+            EXPECT_FALSE(res.has_value()) << "Expected CLI rejection for: " << label;
+        };
+
+        expect_rejected({"--sh-degree", "3"}, "--sh-degree 3");
+        expect_rejected({"--sh-degree-interval", "500"}, "--sh-degree-interval 500");
+        expect_rejected({"--strategy", "mcmc"}, "--strategy mcmc");
+        expect_rejected({"--use-normal-bilateral-grid"}, "--use-normal-bilateral-grid");
+        expect_rejected({"--enable-sparsity"}, "--enable-sparsity");
+        expect_rejected({"--colors-only"}, "--colors-only");
+        expect_rejected({"--undistort"}, "--undistort");
+        expect_rejected({"--bg-modulation"}, "--bg-modulation");
+        expect_rejected({"--eval-green-infill"}, "--eval-green-infill");
+        expect_rejected({"--export-sh-degree", "0"}, "--export-sh-degree 0");
+        expect_rejected({"--no-gut"}, "--no-gut");
+        expect_rejected({"--gut"}, "--gut");
+
+        // Serialized optimization defaults must not expose removed training/export fields.
+        const auto json = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
+        for (const char* key : {"sh_degree", "sh_degree_interval", "sh_rest_reg", "export_sh_degree",
+                                "gut", "bg_modulation", "colors_only", "undistort",
+                                "eval_green_infill", "depth_auto_generate"}) {
+            EXPECT_FALSE(json.contains(key)) << "Removed JSON key still present: " << key;
+        }
+
+        // Active v1.2.4 Delivery/training flags remain accepted.
+        {
+            const char* argv[] = {
+                "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),
+                "--iter", "1000", "--max-cap", "500000", "-r", "2"};
+            auto res = lfs::app::parse_cli(12, argv, true);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            ASSERT_TRUE(res->params != nullptr);
+            EXPECT_EQ(res->params->optimization.iterations, 1000u);
+            EXPECT_EQ(res->params->optimization.max_cap, 500000);
+            EXPECT_EQ(res->params->dataset.resize_factor, 2);
+        }
     }
 
 } // namespace

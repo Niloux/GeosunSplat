@@ -453,7 +453,6 @@ namespace {
             EXPECT_EQ(params.optimization.max_cap, 2400000);
             EXPECT_FALSE(params.optimization.use_depth_loss);
             EXPECT_FALSE(params.optimization.use_normal_loss);
-            EXPECT_FALSE(params.optimization.depth_auto_generate);
 
             // Holdout eval (test_every = 8) -> train_images = 259 -> iterations == 20000.
             TrainingParameters eval_params;

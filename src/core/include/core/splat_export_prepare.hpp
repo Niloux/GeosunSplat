@@ -14,7 +14,6 @@
 namespace lfs::core {
 
     struct SplatExportOptions {
-        int sh_degree = -1;             // -1 = follow effective SH degree; 0..3 clamped to model's effective degree
         bool include_sb = true;         // true = retain trained SB lobes; false = strip SB
         bool include_background = true; // true = merge non-black skybox shell into single SplatData
     };
@@ -27,10 +26,6 @@ namespace lfs::core {
         size_t foreground_count = 0;
         size_t background_count = 0;
     };
-
-    [[nodiscard]] LFS_CORE_API int resolve_export_sh_degree(
-        const SplatData& model,
-        int requested_sh_degree) noexcept;
 
     [[nodiscard]] LFS_CORE_API PreparedExportSplat prepare_splat_for_export(
         const SplatData& foreground,

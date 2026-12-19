@@ -72,7 +72,6 @@ namespace lfs::gui {
         struct ExportModalState {
             bool open_requested = false;
             int format_idx = 0; // 0 = PLY, 1 = SOG
-            int sh_degree = 3;  // 0..3
             bool include_sb = true;
             bool include_background = true;
             int sog_iterations = 10;

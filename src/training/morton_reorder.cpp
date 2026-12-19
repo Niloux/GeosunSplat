@@ -306,9 +306,6 @@ namespace lfs::training::morton {
             }
 
             for (const auto type : AdamOptimizer::all_param_types()) {
-                if (type == ParamType::ShN) {
-                    continue;
-                }
                 auto* state = optimizer.get_state_mutable(type);
                 if (state == nullptr) {
                     continue;
@@ -355,88 +352,10 @@ namespace lfs::training::morton {
                 lfs::core::waitForCUDAStream(stream, state->exp_avg.stream());
             }
         }
-
-        void permute_optimizer_shN(
-            AdamOptimizer& optimizer,
-            const core::SplatData& splat,
-            const Tensor& perm,
-            cudaStream_t stream,
-            const IdleArenaScratch& scratch,
-            BoundsScratch& bounds_scratch) {
-            auto* state = optimizer.get_state_mutable(ParamType::ShN);
-            if (state == nullptr || !state->is_joint() || !state->exp_avg.is_valid() ||
-                !state->joint_bounds.is_valid()) {
-                return;
-            }
-            const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
-            const int slots = static_cast<int>(core::sh_float4_slots_for_rest(rest));
-            const std::size_t n = perm.numel();
-            if (slots <= 0 || n == 0) {
-                return;
-            }
-            if (state->grad.is_valid() && state->grad.dtype() == DataType::Float32 &&
-                state->grad.numel() > 0) {
-                const std::size_t logical = core::sh_swizzled_float_count(n, rest);
-                auto* gathered = static_cast<float*>(scratch.zeroed(logical * sizeof(float)));
-                LFS_ASSERT_MSG(gathered != nullptr, "Morton reorder scratch does not cover SH gradients");
-                core::shN_swizzled_gather_self_i64(
-                    state->grad.ptr<float>(),
-                    gathered,
-                    perm.ptr<std::int64_t>(),
-                    n,
-                    0,
-                    rest,
-                    stream);
-                copy_back(state->grad, gathered, logical * sizeof(float), stream);
-                LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream), "morton SH gradient permute");
-            }
-
-            lfs::core::waitForCUDAStream(stream, state->exp_avg.stream());
-            lfs::core::waitForCUDAStream(stream, state->joint_bounds.stream());
-            const std::size_t packed_bytes = state->exp_avg.bytes();
-            const std::size_t nb = joint_adam::n_bounds_for_prims(n);
-            Tensor dest_bounds = bounds_scratch.take({nb, std::size_t{4}}, stream);
-            dest_bounds.zero_();
-            if (auto* packed = static_cast<std::uint8_t*>(scratch.zeroed(packed_bytes))) {
-                kernels::launch_joint_permute_shN(
-                    state->exp_avg.ptr<std::uint8_t>(),
-                    state->joint_bounds.ptr<float>(),
-                    packed,
-                    dest_bounds.ptr<float>(),
-                    perm.ptr<std::int64_t>(),
-                    static_cast<int>(n),
-                    slots,
-                    state->joint_bits,
-                    stream);
-                copy_back(state->exp_avg, packed, packed_bytes, stream);
-            } else {
-                constexpr std::size_t R = core::kShReorderSize;
-                const std::size_t tiles = (n + R - 1) / R;
-                const std::size_t slot_bytes =
-                    tiles * R * 4 * static_cast<std::size_t>(joint_adam::bytes_per_cell(state->joint_bits));
-                const auto group = group_scratch(scratch, slot_bytes, static_cast<std::size_t>(slots), stream);
-                kernels::launch_joint_permute_shN_grouped(
-                    state->exp_avg.ptr<std::uint8_t>(),
-                    state->joint_bounds.ptr<float>(),
-                    dest_bounds.ptr<float>(),
-                    perm.ptr<std::int64_t>(),
-                    static_cast<int>(n),
-                    slots,
-                    state->joint_bits,
-                    static_cast<std::uint8_t*>(group.ptr),
-                    group.bytes,
-                    stream);
-                if (state->exp_avg.stream() != stream) {
-                    lfs::core::waitForCUDAStream(state->exp_avg.stream(), stream);
-                }
-            }
-            state->joint_bounds.copy_from(dest_bounds);
-        }
     } // namespace
 
     namespace {
-        [[nodiscard]] std::size_t morton_scratch_bytes(const core::SplatData& splat,
-                                                       const AdamOptimizer* optimizer) {
+        [[nodiscard]] std::size_t morton_scratch_bytes(const core::SplatData& splat) {
             const auto n = static_cast<std::size_t>(splat.size());
             const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
             std::size_t bytes = 0;
@@ -445,21 +364,13 @@ namespace lfs::training::morton {
                             ? core::sh_value_quant::sh_value_u16_count(n, rest) * sizeof(std::uint16_t)
                             : core::sh_swizzled_float_count(n, rest) * sizeof(float);
             }
-            if (optimizer != nullptr) {
-                const auto* state = optimizer->get_state(ParamType::ShN);
-                if (state != nullptr && state->is_joint() && state->exp_avg.is_valid()) {
-                    bytes = std::max(bytes, state->exp_avg.bytes());
-                }
-            }
             return bytes;
         }
 
         // Minimum scratch that guarantees zero private allocations during the
-        // permutation phase. Quantized SH values and joint SH moments stream in
-        // cell/slot groups when the borrowed idle arena is smaller than a full
-        // copy, so they only require one group unit instead of the full SH size.
+        // permutation phase. Quantized SH values stream in cell groups when
+        // the borrowed idle arena is smaller than a full copy.
         [[nodiscard]] std::size_t morton_required_scratch_bytes(const core::SplatData& splat,
-                                                                const AdamOptimizer* optimizer,
                                                                 const std::size_t row_bytes) {
             const auto n = static_cast<std::size_t>(splat.size());
             const auto rest = static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
@@ -471,23 +382,6 @@ namespace lfs::training::morton {
                     bytes = std::max(bytes, tiles * R * sizeof(std::uint16_t));
                 } else {
                     bytes = std::max(bytes, core::sh_swizzled_float_count(n, rest) * sizeof(float));
-                }
-            }
-            if (optimizer != nullptr && rest > 0) {
-                const auto* state = optimizer->get_state(ParamType::ShN);
-                if (state != nullptr && state->is_joint() && state->exp_avg.is_valid() &&
-                    state->joint_bounds.is_valid()) {
-                    if (state->grad.is_valid() && state->grad.dtype() == DataType::Float32 &&
-                        state->grad.numel() > 0) {
-                        bytes = std::max(bytes, core::sh_swizzled_float_count(n, rest) * sizeof(float));
-                    }
-                    if (core::sh_float4_slots_for_rest(rest) > 0) {
-                        const std::size_t tiles = (n + R - 1) / R;
-                        const std::size_t slot_bytes =
-                            tiles * R * 4 *
-                            static_cast<std::size_t>(joint_adam::bytes_per_cell(state->joint_bits));
-                        bytes = std::max(bytes, slot_bytes);
-                    }
                 }
             }
             return bytes;
@@ -517,7 +411,7 @@ namespace lfs::training::morton {
                     continue;
                 }
                 visit(state->grad, false);
-                if (type != ParamType::ShN && state->is_joint()) {
+                if (state->is_joint()) {
                     visit(state->exp_avg, true);
                 }
             }
@@ -598,9 +492,9 @@ namespace lfs::training::morton {
         // enough, but only require the grouped-SH minimum before falling back
         // to a private pool allocation.
         const std::size_t required_scratch_bytes =
-            morton_required_scratch_bytes(splat, optimizer, *row_bytes);
+            morton_required_scratch_bytes(splat, *row_bytes);
         const std::size_t wanted_scratch_bytes =
-            std::max(morton_scratch_bytes(splat, optimizer), required_scratch_bytes);
+            std::max(morton_scratch_bytes(splat), required_scratch_bytes);
         IdleArenaScratch scratch(wanted_scratch_bytes,
                                  std::min(required_scratch_bytes, MIN_MORTON_ARENA_BYTES), stream);
 
@@ -664,7 +558,6 @@ namespace lfs::training::morton {
 
         if (optimizer != nullptr) {
             permute_optimizer(*optimizer, result.permutation, perm32, stream, scratch, bounds);
-            permute_optimizer_shN(*optimizer, splat, result.permutation, stream, scratch, bounds);
         }
         if (extra_rows) {
             extra_rows([&](Tensor& rows) { permute_row_tensor(rows, perm32, scratch, stream); });

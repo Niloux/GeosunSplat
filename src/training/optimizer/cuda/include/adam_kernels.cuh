@@ -631,68 +631,6 @@ namespace fast_lfs::optimizer::kernels::adam {
         }
     }
 
-    // Each thread owns primitive p = blockIdx.x * 256 + threadIdx.x and only
-    // that primitive's swizzled shN cells; no cross-thread overlap on packed data.
-    template <int BITS>
-    __global__ void joint_encode_zero_shN_cu(
-        uint8_t* packed,
-        float* bounds,
-        const uint8_t* flags,
-        const uint8_t* block_touched,
-        const int slots_per_primitive,
-        const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        constexpr uint32_t R = 32u;
-        const int bidx = static_cast<int>(blockIdx.x);
-        if (!block_touched[bidx])
-            return;
-
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
-        const bool valid = p < n_prims;
-        const uint32_t slots = static_cast<uint32_t>(slots_per_primitive);
-
-        auto sh_cell = [&](const uint32_t prim, const uint32_t k, const int c) -> int64_t {
-            const uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
-            return static_cast<int64_t>(slot) * 4 + c;
-        };
-
-        __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
-        __syncthreads();
-
-        const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
-        if (!joint_bounds_equal(old_mm, new_mm) && valid && slots > 0u) {
-            for (uint32_t k = 0; k < slots; ++k) {
-                for (int c = 0; c < 4; ++c) {
-                    const int64_t cell = sh_cell(static_cast<uint32_t>(p), k, c);
-                    const float2 us = C::decode_us(packed, cell, old_mm);
-                    C::encode_us(packed, cell, us.x, us.y, new_mm);
-                }
-            }
-        }
-        __syncthreads();
-
-        if (valid && flags[p] != 0 && slots > 0u) {
-            for (uint32_t k = 0; k < slots; ++k) {
-                for (int c = 0; c < 4; ++c) {
-                    C::encode_us(packed, sh_cell(static_cast<uint32_t>(p), k, c),
-                                 0.0f, 0.0f, new_mm);
-                }
-            }
-        }
-        if (t == 0) {
-            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
-        }
-    }
-
     // after raw gather of packed codes across blocks, re-encode each new
     // row under its destination block bounds (decode under source bounds).
     template <int BITS>
@@ -771,68 +709,6 @@ namespace fast_lfs::optimizer::kernels::adam {
         if (valid && is_new) {
             for (int a = 0; a < n_attr; ++a) {
                 C::encode_us(packed, static_cast<int64_t>(p) * n_attr + a, 0.0f, 0.0f, new_mm);
-            }
-        }
-        if (t == 0) {
-            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
-        }
-    }
-
-    template <int BITS>
-    __global__ void joint_encode_zero_shN_range_cu(
-        uint8_t* packed,
-        float* bounds,
-        const int start_prim,
-        const int end_prim,
-        const int slots_per_primitive,
-        const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        constexpr uint32_t R = 32u;
-        const int bidx = (start_prim / kBS) + static_cast<int>(blockIdx.x);
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
-        if (bidx * kBS >= end_prim || slots_per_primitive <= 0)
-            return;
-
-        const uint32_t slots = static_cast<uint32_t>(slots_per_primitive);
-        auto sh_cell = [&](const uint32_t prim, const uint32_t k, const int c) -> int64_t {
-            const uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
-            return static_cast<int64_t>(slot) * 4 + c;
-        };
-
-        __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
-        __syncthreads();
-
-        const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
-        if (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f &&
-            joint_bounds_equal(old_mm, new_mm)) {
-            return;
-        }
-        const bool valid = p < n_prims;
-        const bool is_new = (p >= start_prim && p < end_prim);
-        if (valid && !is_new && !joint_bounds_equal(old_mm, new_mm)) {
-            for (uint32_t k = 0; k < slots; ++k) {
-                for (int c = 0; c < 4; ++c) {
-                    const int64_t cell = sh_cell(static_cast<uint32_t>(p), k, c);
-                    const float2 us = C::decode_us(packed, cell, old_mm);
-                    C::encode_us(packed, cell, us.x, us.y, new_mm);
-                }
-            }
-        }
-        __syncthreads();
-        if (valid && is_new) {
-            for (uint32_t k = 0; k < slots; ++k) {
-                for (int c = 0; c < 4; ++c) {
-                    C::encode_us(packed, sh_cell(static_cast<uint32_t>(p), k, c), 0.0f, 0.0f, new_mm);
-                }
             }
         }
         if (t == 0) {

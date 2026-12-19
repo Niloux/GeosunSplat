@@ -237,7 +237,6 @@ namespace {
         auto splat_ref = make_splats();
         auto splat_opt = make_splats();
         AdamConfig cfg;
-        cfg.sh_warmup = false;
         AdamOptimizer opt_ref(splat_ref, cfg);
         AdamOptimizer opt_fast(splat_opt, cfg);
         opt_ref.allocate_gradients();
