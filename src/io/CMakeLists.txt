@@ -42,20 +42,13 @@ set_target_properties(gsplat_io_cuda PROPERTIES
 
 # CUDA compiler options for gsplat_io_cuda
 target_compile_options(gsplat_io_cuda PRIVATE
-        # CUDA device code + MSVC host compiler flags (Windows only)
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
-
-        # CUDA device code for non-Windows
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr>
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
 )
 
-if(MSVC)
-    target_compile_definitions(gsplat_io_cuda PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
-    )
-endif()
+target_compile_definitions(gsplat_io_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
+)
 
 add_library(gsplat_io STATIC
     sharpness_score.hpp
@@ -181,22 +174,8 @@ set_target_properties(gsplat_io PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Compiler options
 target_compile_options(gsplat_io PRIVATE
-        $<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall -Wextra -Wpedantic>
-        $<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>
+        $<$<COMPILE_LANGUAGE:CXX>:/W4>
 )
-
-# AVX2 support for ply.cpp
-if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    include(CheckCXXCompilerFlag)
-    check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
-
-    if (COMPILER_SUPPORTS_AVX2)
-        target_compile_options(gsplat_io PRIVATE
-                $<$<COMPILE_LANGUAGE:CXX>:-mavx2 -mfma>
-        )
-        target_compile_definitions(gsplat_io PRIVATE HAS_AVX2_SUPPORT)
-    endif ()
-endif ()
 
 message(STATUS "I/O module configured with SOG support")
 message(STATUS "  IO CUDA library: gsplat_io_cuda (morton, e-means)")

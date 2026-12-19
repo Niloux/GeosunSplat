@@ -7,7 +7,6 @@
 #include "core/error.hpp"
 #include "core/export.hpp"
 #include "core/image_sharpen.hpp"
-#include "core/mesh2splat.hpp"
 #include "core/path_utils.hpp"
 
 #include <algorithm>
@@ -87,9 +86,6 @@ namespace geosun::splat::core {
             Inverted,
         };
         inline constexpr std::array kEvalPixelSets{EvalPixelSet::Mask, EvalPixelSet::Unmasked, EvalPixelSet::Inverted};
-
-        // Mesh2Splat allocates resolution^2 * 6 output splats up front: 2048 is already a 2.4 GB buffer.
-        inline constexpr int kMaxInitMeshResolution = 2048;
 
         // The set's name in eval_mask_report.
         [[nodiscard]] inline constexpr std::string_view eval_pixel_set_name(const EvalPixelSet set) noexcept {
@@ -356,9 +352,6 @@ namespace geosun::splat::core {
                 return use_ppisp || use_exposure_correction;
             }
 
-            // Refines every training camera's pose with the model (training/components/camera_pose_refinement.hpp).
-            bool pose_opt = false;
-
             // Aligns each training photo to the render with a smooth per-photo displacement field before the loss
             // (training/components/calibration_correction.hpp), from calibration_correction_start_iteration() on.
             bool calibration_correction = true;
@@ -397,9 +390,6 @@ namespace geosun::splat::core {
             bool random = false;        // Use random initialization instead of SfM
             int init_num_pts = 100'000; // Number of random points to initialize
             float init_extent = 3.0f;   // Extent of random point cloud
-
-            // Mesh2Splat raster resolution when the init file is a mesh
-            int init_mesh_resolution = Mesh2SplatOptions{}.resolution_target;
 
             // Perf / profiling instruments (CLI-only; no env toggles)
             int profile_start_iter = -1; // --profile-window=START:STOP
@@ -539,8 +529,6 @@ namespace geosun::splat::core {
             DatasetConfig dataset;
             OptimizationParameters optimization;
 
-            // Process-local startup flag.
-            bool no_download = false;
             std::optional<int> gpu_device = std::nullopt;
             std::filesystem::path eval_only_model_path = {};
 
@@ -574,11 +562,6 @@ namespace geosun::splat::core {
             // Final-splat exports written to output_path after training completes.
             std::vector<OutputFormat> export_formats;
             int sog_iterations = 10;
-            int lod_levels = 4;
-            float lod_ratio = 0.5f;
-            int lod_chunk_count = 512;
-            float lod_chunk_extent = 16.0f;
-            int lod_chunk_min = 8;
 
             // Process-local headless SDK integration controls.
             std::string cancel_event_name;
@@ -605,15 +588,7 @@ namespace geosun::splat::core {
 
         // Output format for conversion tool
         enum class OutputFormat { PLY,
-                                  SOG,
-                                  SPZ,
-                                  HTML,
-                                  USD,
-                                  USDA,
-                                  USDC,
-                                  RAD,
-                                  SSOG,
-                                  GLB };
+                                  SOG };
 
         // Inline so that tools compiled without lfs_core, such as the standalone path tests, can use it.
         [[nodiscard]] constexpr std::string_view output_format_extension(
@@ -621,14 +596,6 @@ namespace geosun::splat::core {
             switch (format) {
             case OutputFormat::PLY: return ".ply";
             case OutputFormat::SOG: return ".sog";
-            case OutputFormat::SSOG: return ".ssog";
-            case OutputFormat::SPZ: return ".spz";
-            case OutputFormat::GLB: return ".glb";
-            case OutputFormat::HTML: return ".html";
-            case OutputFormat::USD: return ".usd";
-            case OutputFormat::USDA: return ".usda";
-            case OutputFormat::USDC: return ".usdc";
-            case OutputFormat::RAD: return ".rad";
             }
             return ".ply";
         }
@@ -643,7 +610,6 @@ namespace geosun::splat::core {
             // without cameras of their own were rendered with the undistorted reference cameras. The test images
             // are scored as given, without calibration correction's aligned scores.
             OptimizationParameters evaluation{.enable_save_eval_images = false, .calibration_correction = false};
-            bool no_download = false;
         };
 
         // Modern C++23 functions returning expected values

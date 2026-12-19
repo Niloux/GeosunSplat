@@ -5,9 +5,8 @@ rem   test         Also build geosunsplat_tests (reusing all objects) and run ct
 rem   clean        Clean build outputs and reconfigure before building
 rem   reconfigure  Force CMake reconfiguration before building
 rem
-rem With Chinese MSVC, cl reports its /showIncludes notes in UTF-8 and compiler
-rem caches garble them. CMake must configure under code page 65001 with
-rem ENABLE_COMPILER_CACHE=OFF so ninja tracks header dependencies reliably.
+rem With Chinese MSVC, cl reports its /showIncludes notes in UTF-8. CMake must
+rem configure under code page 65001 so ninja tracks header dependencies reliably.
 setlocal EnableExtensions
 
 chcp 65001 >nul
@@ -65,7 +64,7 @@ if not exist "%BUILD%\CMakeFiles\rules.ninja" set "NEED_CONFIGURE=1"
 
 if "%NEED_CONFIGURE%"=="1" goto :do_configure
 
-powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $rules = '%BUILD%\CMakeFiles\rules.ninja'; $cache = '%BUILD%\CMakeCache.txt'; $utf8 = [System.Text.UTF8Encoding]::new($false, $true); try { [void]$utf8.GetString([System.IO.File]::ReadAllBytes($rules)) } catch { Remove-Item -Force $rules, '%BUILD%\.ninja_deps' -ErrorAction SilentlyContinue; Write-Host 'Regenerating rules.ninja under UTF-8 (65001)...'; exit 2 }; $c = [System.IO.File]::ReadAllText($cache); if ($c -notmatch '(?m)^ENABLE_COMPILER_CACHE:BOOL=OFF\r?$' -or $c -notmatch '(?m)^GSPLAT_BUILD_TESTS:BOOL=ON\r?$') { exit 2 }"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $rules = '%BUILD%\CMakeFiles\rules.ninja'; $cache = '%BUILD%\CMakeCache.txt'; $utf8 = [System.Text.UTF8Encoding]::new($false, $true); try { [void]$utf8.GetString([System.IO.File]::ReadAllBytes($rules)) } catch { Remove-Item -Force $rules, '%BUILD%\.ninja_deps' -ErrorAction SilentlyContinue; Write-Host 'Regenerating rules.ninja under UTF-8 (65001)...'; exit 2 }; $c = [System.IO.File]::ReadAllText($cache); if ($c -notmatch '(?m)^GSPLAT_BUILD_TESTS:BOOL=ON\r?$') { exit 2 }"
 if errorlevel 2 goto :do_configure
 if errorlevel 1 exit /b 1
 goto :build

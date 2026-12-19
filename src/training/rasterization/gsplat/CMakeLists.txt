@@ -21,7 +21,6 @@ set(GSPLAT_SOURCES
         Projection.cpp
         QuatToRotmat.cpp
         Rasterization.cpp
-        Relocation.cpp
         SphericalHarmonics.cpp
 
         # CUDA files (heavy Bwd/Fwd kernels split per-CDIM for parallel nvcc compilation)
@@ -40,7 +39,6 @@ set(GSPLAT_SOURCES
         GeometryFeatures.cu
         QuatToRotmatCUDA.cu
         PopScores.cu
-        RelocationCUDA.cu
         SphericalBetaCUDA.cu
         SphericalHarmonicsCUDA.cu
 )
@@ -75,21 +73,13 @@ target_link_libraries(gsplat_raster_backend
 )
 
 target_compile_options(gsplat_raster_backend PRIVATE
-  # CUDA device code + MSVC host compiler flags (Windows only)
-  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --expt-relaxed-constexpr>
-  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 --use_fast_math --expt-relaxed-constexpr --diag-suppress=20012,186,221 -Xcompiler=/DNDEBUG>
-
-  # CUDA device code for non-Windows
-  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Debug>>:-O0 -g --expt-relaxed-constexpr>
-  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-O3 --use_fast_math --expt-relaxed-constexpr --diag-suppress=20012,186,221>
+  # CUDA device code + MSVC host compiler flags (Windows x64)
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0 -g --expt-relaxed-constexpr>
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-O3 --use_fast_math --expt-relaxed-constexpr --diag-suppress=20012,186,221 -Xcompiler=/DNDEBUG>
 
   # C++ MSVC
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:/Od>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:/O2 /DNDEBUG>
-
-  # C++ no-MSVC (GCC/Clang/AppleClang/IntelLLVM)
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Debug>>:-O0 -g>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-O3 -DNDEBUG>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:/Od>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O2 /DNDEBUG>
 )
 
 # GLM_COMPILER must not be set externally — platform.h redefines it unconditionally (C4005)

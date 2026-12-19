@@ -102,7 +102,7 @@ namespace geosun::splat::training {
                 optimizer.set_crop_damping_mask({});
             return;
         }
-        if (!params_.optimization.pose_opt && !cropbox_->inverse) {
+        if (!cropbox_->inverse) {
             const auto& R = camera.R();
             const auto& T = camera.T();
             if (R.is_valid() && T.is_valid() && R.device() == geosun::splat::core::Device::CPU &&

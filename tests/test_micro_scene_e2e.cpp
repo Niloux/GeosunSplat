@@ -487,7 +487,6 @@ namespace {
         {
             nlohmann::json opt_j = geosun::splat::core::param::OptimizationParameters::mrnf_defaults().to_json();
             opt_j["mask_mode"] = "none";
-            opt_j["pose_opt"] = false;
             opt_j["invert_masks"] = true;
             opt_j["mask_threshold"] = 0.4f;
             std::ofstream out(cfg_path);
@@ -501,7 +500,6 @@ namespace {
         ASSERT_TRUE(opt_res.has_value()) << opt_res.error();
         direct_params.optimization = *opt_res;
         ASSERT_TRUE(geosun::splat::app::normalize_loaded_training_parameters(direct_params).has_value());
-        EXPECT_FALSE(direct_params.optimization.pose_opt);
         EXPECT_TRUE(direct_params.dataset.invert_masks);
         EXPECT_FLOAT_EQ(direct_params.dataset.mask_threshold, 0.4f);
 
@@ -518,7 +516,6 @@ namespace {
                 auto parsed = geosun::splat::app::parse_cli(10, argv, false);
                 ASSERT_TRUE(parsed.has_value()) << parsed.error();
                 ASSERT_TRUE(parsed->params != nullptr);
-                EXPECT_FALSE(parsed->params->optimization.pose_opt);
                 EXPECT_TRUE(parsed->params->dataset.invert_masks);
                 EXPECT_FLOAT_EQ(parsed->params->dataset.mask_threshold, 0.4f);
                 ASSERT_TRUE(parsed->params->gpu_device.has_value());
@@ -530,7 +527,6 @@ namespace {
                 auto parsed = geosun::splat::app::parse_cli(9, argv, true);
                 ASSERT_TRUE(parsed.has_value()) << parsed.error();
                 ASSERT_TRUE(parsed->params != nullptr);
-                EXPECT_FALSE(parsed->params->optimization.pose_opt);
                 EXPECT_TRUE(parsed->params->dataset.invert_masks);
                 EXPECT_FLOAT_EQ(parsed->params->dataset.mask_threshold, 0.4f);
                 ASSERT_TRUE(parsed->params->gpu_device.has_value());
@@ -538,14 +534,13 @@ namespace {
             }
         }
 
-        // Fresh GUI launch without --config keeps pose_opt=false and default gpu_device unset.
+        // Fresh GUI launch without --config keeps default gpu_device unset.
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "-d", data_utf8.c_str(), "-o", out_utf8.c_str()};
             auto parsed = geosun::splat::app::parse_cli(5, argv, true);
             ASSERT_TRUE(parsed.has_value()) << parsed.error();
             ASSERT_TRUE(parsed->params != nullptr);
-            EXPECT_FALSE(parsed->params->optimization.pose_opt);
             EXPECT_FALSE(parsed->params->gpu_device.has_value());
         }
 

@@ -94,8 +94,8 @@ namespace geosun::splat::app {
             switch (fmt) {
             case geosun::splat::core::param::OutputFormat::PLY: return "ply";
             case geosun::splat::core::param::OutputFormat::SOG: return "sog";
-            default: return "other";
             }
+            return "other";
         }
 
 #ifdef GSPLAT_DELIVERY_MODE

@@ -72,7 +72,7 @@ if not exist "%BUILD%\CMakeFiles\rules.ninja" set "NEED_CONFIGURE=1"
 
 if "%NEED_CONFIGURE%"=="1" goto :do_configure
 
-powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $rules = '%BUILD%\CMakeFiles\rules.ninja'; $cache = '%BUILD%\CMakeCache.txt'; $utf8 = [System.Text.UTF8Encoding]::new($false, $true); try { [void]$utf8.GetString([System.IO.File]::ReadAllBytes($rules)) } catch { Remove-Item -Force $rules, '%BUILD%\.ninja_deps' -ErrorAction SilentlyContinue; exit 2 }; $c = [System.IO.File]::ReadAllText($cache); if ($c -notmatch '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$' -or $c -notmatch '(?m)^GSPLAT_ENABLE_GUI:BOOL=OFF\r?$' -or $c -notmatch '(?m)^ENABLE_COMPILER_CACHE:BOOL=OFF\r?$' -or $c -notmatch '(?m)^CMAKE_CUDA_ARCHITECTURES:STRING=80-virtual(;[0-9]+-real)*\r?$') { exit 2 }"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $rules = '%BUILD%\CMakeFiles\rules.ninja'; $cache = '%BUILD%\CMakeCache.txt'; $utf8 = [System.Text.UTF8Encoding]::new($false, $true); try { [void]$utf8.GetString([System.IO.File]::ReadAllBytes($rules)) } catch { Remove-Item -Force $rules, '%BUILD%\.ninja_deps' -ErrorAction SilentlyContinue; exit 2 }; $c = [System.IO.File]::ReadAllText($cache); if ($c -notmatch '(?m)^GSPLAT_DELIVERY_MODE:BOOL=ON\r?$' -or $c -notmatch '(?m)^GSPLAT_ENABLE_GUI:BOOL=OFF\r?$' -or $c -notmatch '(?m)^CMAKE_CUDA_ARCHITECTURES:STRING=80-virtual(;[0-9]+-real)*\r?$') { exit 2 }"
 if errorlevel 2 goto :do_configure
 if errorlevel 1 exit /b 1
 goto :build

@@ -731,12 +731,6 @@ namespace geosun::splat::core::param {
             .locale("training_params.mip_filter")
             .tooltip("training.tooltip.mip_filter")
             .all_strategies()
-            .bool_prop(&OptimizationParameters::pose_opt,
-                       "pose_opt", "Pose Refinement", d.pose_opt,
-                       "Refine the training camera poses during training; the refined poses replace the cameras' own")
-            .locale("training_params.pose_opt")
-            .tooltip("training.tooltip.pose_opt")
-            .all_strategies()
             .bool_prop(&OptimizationParameters::calibration_correction,
                        "calibration_correction", "Calibration Correction", d.calibration_correction,
                        "Fits a small, smooth warp to every training photo that absorbs what the calibration missed "
@@ -901,15 +895,6 @@ namespace geosun::splat::core::param {
             .tooltip("training.tooltip.extent")
             .precision(1)
             .ui_step(0.5)
-            .all_strategies()
-            .int_prop(&OptimizationParameters::init_mesh_resolution,
-                      "init_mesh_resolution", "Mesh Init Resolution", d.init_mesh_resolution,
-                      Mesh2SplatOptions::kMinResolution, kMaxInitMeshResolution,
-                      "Mesh2Splat raster resolution when the init file is a mesh; lowered automatically to fit the splat budget")
-            .locale("training.init.mesh_resolution")
-            .tooltip("training.tooltip.mesh_resolution")
-            .precision(0)
-            .ui_step(128)
             .all_strategies()
             .float_prop(&OptimizationParameters::steps_scaler,
                         "steps_scaler", "Steps Scaler", d.steps_scaler, 0.0f, 10.0f,

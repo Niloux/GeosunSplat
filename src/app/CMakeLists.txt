@@ -74,7 +74,6 @@ target_include_directories(GeosunSplat PRIVATE
 target_link_libraries(GeosunSplat PRIVATE
     gsplat_app
     $<$<BOOL:${GSPLAT_ENABLE_GUI}>:gsplat_gui>
-    $<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_GREATER_EQUAL:$<CXX_COMPILER_VERSION>,12>>:stdc++exp>
 )
 
 target_compile_definitions(GeosunSplat PRIVATE

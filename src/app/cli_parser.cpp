@@ -490,7 +490,6 @@ namespace geosun::splat::app {
             OptimizationCliBinding{"--no-exposure-correction", "use_exposure_correction", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--ppisp-adagrad-lr", "ppisp_adagrad_lr", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--bilateral-grid-adagrad-lr", "bilateral_grid_adagrad_lr", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--pose-opt", "pose_opt", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-calibration-correction", "calibration_correction", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--ppisp", "ppisp", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--ppisp-exif-exposure", "ppisp_exposure_from_exif", OptimizationCliParseType::Bool},
@@ -936,35 +935,15 @@ namespace geosun::splat::app {
         }
 
         struct SogFlags {
-            ::args::ValueFlag<int> iterations, levels, chunk_count, chunk_min;
-            ::args::ValueFlag<float> ratio, chunk_extent;
+            ::args::ValueFlag<int> iterations;
 
             explicit SogFlags(::args::Group& group)
-                : iterations(group, "iterations", "SOG k-means iterations (default: 10)", {"sog-iterations"}),
-                  levels(group, "value", "LOD levels including finest [1-8] (default: 4)", {"lod-levels"}),
-                  chunk_count(group, "value", "Target unit size in K gaussians (default: 512)", {"lod-chunk-count"}),
-                  chunk_min(group, "value", "Minimum extent split size in K gaussians (default: 8)", {"lod-chunk-min"}),
-                  ratio(group, "value", "LOD keep ratio (default: 0.5)", {"lod-ratio"}),
-                  chunk_extent(group, "value", "Leaf extent in world units (default: 16)", {"lod-chunk-extent"}) {}
+                : iterations(group, "iterations", "SOG k-means iterations (default: 10)", {"sog-iterations"}) {}
 
             bool read(geosun::splat::core::param::TrainingParameters& params) {
                 if (iterations)
                     params.sog_iterations = ::args::get(iterations);
-                if (levels)
-                    params.lod_levels = ::args::get(levels);
-                if (ratio)
-                    params.lod_ratio = ::args::get(ratio);
-                if (chunk_count)
-                    params.lod_chunk_count = ::args::get(chunk_count);
-                if (chunk_extent)
-                    params.lod_chunk_extent = ::args::get(chunk_extent);
-                if (chunk_min)
-                    params.lod_chunk_min = ::args::get(chunk_min);
-                return params.lod_levels >= 1 && params.lod_levels <= 8 &&
-                       std::isfinite(params.lod_ratio) && params.lod_ratio > 0.0f && params.lod_ratio < 1.0f &&
-                       params.lod_chunk_count > 0 && params.lod_chunk_min >= 0 &&
-                       std::isfinite(params.lod_chunk_extent) && params.lod_chunk_extent > 0.0f &&
-                       params.sog_iterations >= 1;
+                return params.sog_iterations >= 1;
             }
         };
 
@@ -1186,8 +1165,6 @@ namespace geosun::splat::app {
             ::args::ValueFlag<float> steps_scaler(
                 training_group, "steps_scaler",
                 optimization_cli_help("--steps-scaler"), {"steps-scaler"});
-            ::args::Flag pose_opt(
-                training_group, "pose_opt", optimization_cli_help("--pose-opt"), {"pose-opt"});
             ::args::Flag no_calibration_correction(
                 training_group, "no_calibration_correction",
                 optimization_cli_help("--no-calibration-correction"),
@@ -1455,8 +1432,6 @@ namespace geosun::splat::app {
                 optimization_cli_help("--eval-mask-opacity"), {"eval-mask-opacity"});
             ::args::ValueFlag<std::string> eval_mask_report(
                 output_group, "sets", std::string(EVAL_MASK_REPORT_HELP), {"eval-mask-report"});
-            ::args::Flag no_download(
-                output_group, "no_download", "Do not download optional model weights", {"no-download"});
             ::args::ValueFlagList<std::string> eval_steps(
                 output_group, "eval_steps",
                 "Evaluation iterations as a comma list, e.g. 1000,7000,30000", {"eval-steps"});
@@ -1823,7 +1798,7 @@ namespace geosun::splat::app {
             }
 
             if (!sog_flags.read(*params)) {
-                return std::unexpected("Invalid SOG LOD options");
+                return std::unexpected("Invalid SOG options");
             }
             if (export_formats) {
                 auto formats = parse_export_format_list(::args::get(export_formats));
@@ -2192,7 +2167,6 @@ namespace geosun::splat::app {
                 set_flag(bool(use_bilateral_grid), opt.use_bilateral_grid);
                 set_flag(bool(use_exposure_correction), opt.use_exposure_correction);
                 if (no_exposure_correction) opt.use_exposure_correction = false;
-                set_flag(bool(pose_opt), opt.pose_opt);
                 if (no_calibration_correction) opt.calibration_correction = false;
                 set_flag(bool(use_ppisp), opt.use_ppisp);
                 set_flag(bool(ppisp_exif_exposure), opt.ppisp_exposure_from_exif);
@@ -2211,7 +2185,6 @@ namespace geosun::splat::app {
                 if (eval_mask_val && eval_mask_val->empty()) {
                     opt.eval_mask_report.clear();
                 }
-                set_flag(bool(no_download), params->no_download);
                 opt.headless = is_headless;
                 if (no_save_eval_images) opt.enable_save_eval_images = false;
                 if (keep_all_checkpoints) opt.keep_all_checkpoints = true;
@@ -2364,7 +2337,6 @@ namespace geosun::splat::app {
                 note_opt("use_bilateral_grid", bool(use_bilateral_grid));
                 note_opt("use_exposure_correction",
                          bool(use_exposure_correction) || bool(no_exposure_correction));
-                note_opt("pose_opt", bool(pose_opt));
                 note_opt("calibration_correction", bool(no_calibration_correction));
                 note_opt("use_ppisp", bool(use_ppisp));
                 note_opt("ppisp_exposure_from_exif",

@@ -2,7 +2,7 @@
 
 Native C++23 / CUDA 3D Gaussian Splatting trainer and interactive D3D11 viewer (`GeosunSplat`).
 
-Derived from [LichtFeld Studio](https://github.com/MrNeRF/LichtFeld-Studio) and slimmed/customized for fast GUT + MRNF/MCMC 3DGS training and visualization on Windows (GUI + headless CLI) and Linux (headless CLI).
+Derived from [LichtFeld Studio](https://github.com/MrNeRF/LichtFeld-Studio) and slimmed/customized for fast GUT + MRNF 3DGS training and visualization on Windows x64 (GUI + headless CLI).
 
 ## Workflow
 
@@ -29,7 +29,7 @@ Session and crash logs never write to `%USERPROFILE%/.lichtfeld` or `%LOCALAPPDA
 
 ## Building (Windows)
 
-Initialize an MSVC x64 UTF-8 environment (`chcp 65001`) with `VCPKG_ROOT` set. Both Windows presets disable compiler caching (`ENABLE_COMPILER_CACHE=OFF`) so Ninja tracks `/showIncludes` header dependencies reliably:
+Initialize an MSVC x64 UTF-8 environment (`chcp 65001`) with `VCPKG_ROOT` set so Ninja tracks `/showIncludes` header dependencies reliably:
 
 ```cmd
 :: Build GUI + headless executable (build-windows-release\GeosunSplat.exe)

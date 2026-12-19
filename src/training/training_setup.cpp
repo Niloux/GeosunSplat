@@ -250,26 +250,6 @@ namespace geosun::splat::training {
             return std::make_shared<geosun::splat::core::PointCloud>(std::move(means), std::move(colors));
         }
 
-        // Mesh2Splat emits one splat per texel of a square raster over the mesh bounds, so the
-        // count grows with the square of the resolution. Refitting the resolution keeps the
-        // whole surface covered within the budget, where dropping random splats leaves holes.
-        geosun::splat::Result<std::unique_ptr<geosun::splat::core::SplatData>> splatsFromInitMesh(
-            const geosun::splat::core::MeshData&,
-            const std::filesystem::path& init_file,
-            const int,
-            const int64_t) {
-            return initFileError(std::format("Cannot initialize from mesh '{}': Mesh2Splat is not "
-                                             "available in this slim build",
-                                             geosun::splat::core::path_to_utf8(init_file)));
-        }
-
-        void warnIfMeshResolutionIgnored(const geosun::splat::core::param::OptimizationParameters& opt) {
-            if (opt.init_mesh_resolution != geosun::splat::core::Mesh2SplatOptions{}.resolution_target) {
-                LOG_WARN("init_mesh_resolution {} is ignored: it only applies when the init file is a mesh",
-                         opt.init_mesh_resolution);
-            }
-        }
-
         // The init mesh is parsed once, by the import worker or the preview, and kept until training
         // start converts it; a changed write time means the file was edited in between.
         class PendingInitMesh {
@@ -448,7 +428,7 @@ namespace geosun::splat::training {
             geosun::splat::core::Scene& scene,
             const std::filesystem::path& init_file,
             const TrainingModelGraphCapture* graph_capture,
-            const int64_t added_splat_count) {
+            const int64_t) {
             std::unique_ptr<geosun::splat::core::SplatData> model;
             auto mesh = pendingInitMesh().take(init_file);
             if (!mesh) {
@@ -472,18 +452,14 @@ namespace geosun::splat::training {
                                                                              geosun::splat::core::path_to_utf8(init_file)))
                                                                .user_message()));
                     }
-                    warnIfMeshResolutionIgnored(params.optimization);
                     model = std::make_unique<geosun::splat::core::SplatData>(std::move(**splat_ptr));
                 }
             }
             if (mesh) {
-                const int max_cap = params.optimization.max_cap;
-                auto converted = splatsFromInitMesh(*mesh, init_file, params.optimization.init_mesh_resolution,
-                                                    max_cap > 0 ? max_cap - added_splat_count : 0);
-                if (!converted) {
-                    return std::unexpected(std::string(converted.error().user_message()));
-                }
-                model = std::move(*converted);
+                return std::unexpected(std::string(initFileError(std::format(
+                                                                     "Cannot initialize from mesh '{}': mesh initialization is not supported",
+                                                                     geosun::splat::core::path_to_utf8(init_file)))
+                                                       .user_message()));
             }
 
             centerInitializationMeans(model->means(), graph_capture
@@ -1212,7 +1188,6 @@ namespace geosun::splat::training {
         const TrainingModelGraphCapture owned_capture =
             graph_capture ? TrainingModelGraphCapture{} : captureTrainingModelGraph(scene);
         const TrainingModelGraphCapture& context = graph_capture ? *graph_capture : owned_capture;
-        warnIfMeshResolutionIgnored(params.optimization);
         const geosun::splat::core::PointCloud* point_cloud =
             context.point_cloud ? &*context.point_cloud : nullptr;
         geosun::splat::core::PointCloud point_cloud_to_use;
@@ -1515,14 +1490,6 @@ namespace geosun::splat::training {
             switch (format) {
             case OutputFormat::PLY: return ".ply";
             case OutputFormat::SOG: return ".sog";
-            case OutputFormat::SSOG: return ".ssog";
-            case OutputFormat::SPZ: return ".spz";
-            case OutputFormat::GLB: return ".glb";
-            case OutputFormat::HTML: return ".html";
-            case OutputFormat::USD: return ".usd";
-            case OutputFormat::USDA: return ".usda";
-            case OutputFormat::USDC: return ".usdc";
-            case OutputFormat::RAD: return ".rad";
             }
             return ".ply";
         }
@@ -1557,18 +1524,6 @@ namespace geosun::splat::training {
                         .progress_callback = cb,
                         .provenance = provenance,
                     });
-            case OutputFormat::SSOG:
-            case OutputFormat::SPZ:
-            case OutputFormat::GLB:
-            case OutputFormat::HTML:
-            case OutputFormat::USD:
-            case OutputFormat::USDA:
-            case OutputFormat::USDC:
-            case OutputFormat::RAD:
-                return geosun::splat::io::make_error(
-                    geosun::splat::io::ErrorCode::UNSUPPORTED_FORMAT,
-                    "Unsupported export format in slim build (only PLY and SOG are supported)",
-                    output);
             }
             return geosun::splat::io::save_ply(splat, {
                                                 .output_path = output,

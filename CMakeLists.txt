@@ -20,12 +20,7 @@ file(GLOB_RECURSE GSPLAT_VCPKG_OVERLAY_FILES CONFIGURE_DEPENDS LIST_DIRECTORIES 
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/vcpkg-overlays/*")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GSPLAT_VCPKG_OVERLAY_FILES})
 
-set(_gsplat_enable_gui_default OFF)
-if(CMAKE_HOST_WIN32 AND NOT (DEFINED CMAKE_SYSTEM_NAME AND NOT CMAKE_SYSTEM_NAME STREQUAL "Windows"))
-    set(_gsplat_enable_gui_default ON)
-endif()
-option(GSPLAT_ENABLE_GUI "Build the Win32/D3D11/ImGui graphical interface (WIN32 only)" ${_gsplat_enable_gui_default})
-unset(_gsplat_enable_gui_default)
+option(GSPLAT_ENABLE_GUI "Build the Win32/D3D11/ImGui graphical interface" ON)
 option(GSPLAT_BUILD_TESTS "Build tests" OFF)
 option(GSPLAT_DELIVERY_MODE "Build delivery binary without sensitive logging/metadata/plaintext configs" OFF)
 
@@ -152,7 +147,6 @@ endif()
 # the selected CMAKE_BUILD_TYPE is baked in at configure time, so no subdirectory
 # is needed; each target's per-target RUNTIME_OUTPUT_DIRECTORY (set to
 # ${CMAKE_BINARY_DIR}) ensures a flat layout under build/.
-# Linux: same per-target convention applies; no override needed here.
 # The else() branch explicitly sets to "" to override any stale cached value.
 get_property(_IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(WIN32 AND _IS_MULTI_CONFIG)
@@ -199,113 +193,6 @@ if(BUILD_PORTABLE)
     message(STATUS "Portable: PTX-only, tests disabled")
 endif()
 
-# Compiler caching is part of the default developer loop. Disable it for clean
-# compiler benchmarks or when diagnosing a launcher-specific problem.
-option(ENABLE_COMPILER_CACHE "Auto-detect and use sccache/ccache compiler launchers" ON)
-set(GSPLAT_CUDA_COMPILER_CACHE "" CACHE STRING
-    "Compiler cache for CUDA only: empty follows the auto-detected launcher, OFF disables CUDA caching, or name/path of a launcher such as ccache")
-if(ENABLE_COMPILER_CACHE)
-    if(NOT WIN32 AND
-       NOT MSVC AND
-       CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-        option(COMPILER_CACHE_PATH_INDEPENDENT
-            "Normalize checkout-local compiler paths for cross-worktree cache hits in Release/MinSizeRel builds"
-            ON)
-    endif()
-
-    # CUDA caching disabled on Windows due to nvcc compatibility issues.
-    find_program(SCCACHE_PROGRAM sccache)
-    find_program(CCACHE_PROGRAM ccache)
-    if(SCCACHE_PROGRAM)
-        set(_gsplat_compiler_cache_program "${SCCACHE_PROGRAM}")
-        set(_gsplat_compiler_cache_name "sccache")
-    elseif(CCACHE_PROGRAM)
-        set(_gsplat_compiler_cache_program "${CCACHE_PROGRAM}")
-        set(_gsplat_compiler_cache_name "ccache")
-    else()
-        message(STATUS "Compiler cache: requested, but no launcher was found")
-    endif()
-
-    if(_gsplat_compiler_cache_program)
-        set(_gsplat_compiler_cache_launcher "${_gsplat_compiler_cache_program}")
-        set(_gsplat_compiler_cache_paths_normalized OFF)
-
-        # MSVC has no equivalent prefix-map support, and the existing Windows
-        # launcher behavior (including uncached CUDA) must remain unchanged.
-        if(NOT WIN32 AND
-           NOT MSVC AND
-           CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND
-           COMPILER_CACHE_PATH_INDEPENDENT AND
-           CMAKE_GENERATOR MATCHES "^Ninja" AND
-           NOT _IS_MULTI_CONFIG AND
-           CMAKE_BUILD_TYPE MATCHES "^(Release|MinSizeRel)$")
-            # Prefix maps normalize __FILE__, but older cache versions still
-            # hash absolute input paths and the map argument itself.
-            set(_gsplat_compiler_cache_source_alias "${CMAKE_BINARY_DIR}/.gsplat-cache-source")
-            if(EXISTS "${_gsplat_compiler_cache_source_alias}" OR
-               IS_SYMLINK "${_gsplat_compiler_cache_source_alias}")
-                file(REMOVE "${_gsplat_compiler_cache_source_alias}")
-            endif()
-            file(CREATE_LINK
-                "${CMAKE_SOURCE_DIR}"
-                "${_gsplat_compiler_cache_source_alias}"
-                SYMBOLIC
-                RESULT _gsplat_compiler_cache_link_result)
-            if(NOT _gsplat_compiler_cache_link_result STREQUAL "0")
-                message(FATAL_ERROR
-                    "Failed to create compiler-cache source alias: ${_gsplat_compiler_cache_link_result}")
-            endif()
-
-            set(_gsplat_compiler_cache_launcher
-                "${CMAKE_COMMAND}"
-                "-DLFS_COMPILER_CACHE_PROGRAM=${_gsplat_compiler_cache_program}"
-                "-DLFS_COMPILER_CACHE_SOURCE_ROOT=${CMAKE_SOURCE_DIR}"
-                "-DLFS_COMPILER_CACHE_BINARY_ROOT=${CMAKE_BINARY_DIR}"
-                -P "${CMAKE_SOURCE_DIR}/cmake/CompilerCacheLauncher.cmake"
-                --)
-
-            add_compile_options(
-                "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-ffile-prefix-map=.gsplat-cache-source=.>"
-                "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffile-prefix-map=.gsplat-cache-source=.>")
-            set(_gsplat_compiler_cache_paths_normalized ON)
-        endif()
-
-        set(CMAKE_C_COMPILER_LAUNCHER ${_gsplat_compiler_cache_launcher})
-        set(CMAKE_CXX_COMPILER_LAUNCHER ${_gsplat_compiler_cache_launcher})
-        if(WIN32)
-            message(STATUS "Compiler cache: ${_gsplat_compiler_cache_name} (C/C++ only, CUDA uncached)")
-        else()
-            if(GSPLAT_CUDA_COMPILER_CACHE STREQUAL "")
-                set(CMAKE_CUDA_COMPILER_LAUNCHER "${_gsplat_compiler_cache_program}")
-            elseif(GSPLAT_CUDA_COMPILER_CACHE MATCHES "^(OFF|NO|FALSE|0)$")
-                unset(CMAKE_CUDA_COMPILER_LAUNCHER)
-                message(STATUS "Compiler cache: CUDA uncached (GSPLAT_CUDA_COMPILER_CACHE=${GSPLAT_CUDA_COMPILER_CACHE})")
-            else()
-                find_program(GSPLAT_CUDA_COMPILER_CACHE_PROGRAM NAMES "${GSPLAT_CUDA_COMPILER_CACHE}")
-                if(NOT GSPLAT_CUDA_COMPILER_CACHE_PROGRAM)
-                    message(FATAL_ERROR
-                        "GSPLAT_CUDA_COMPILER_CACHE=${GSPLAT_CUDA_COMPILER_CACHE} was not found")
-                endif()
-                set(CMAKE_CUDA_COMPILER_LAUNCHER "${GSPLAT_CUDA_COMPILER_CACHE_PROGRAM}")
-                message(STATUS "Compiler cache: CUDA via ${GSPLAT_CUDA_COMPILER_CACHE_PROGRAM}")
-            endif()
-            message(STATUS "Compiler cache: ${_gsplat_compiler_cache_name}")
-            if(_gsplat_compiler_cache_paths_normalized)
-                message(STATUS "Compiler cache: C/C++ checkout-local paths normalized")
-            endif()
-        endif()
-
-        unset(_gsplat_compiler_cache_launcher)
-        unset(_gsplat_compiler_cache_link_result)
-        unset(_gsplat_compiler_cache_name)
-        unset(_gsplat_compiler_cache_paths_normalized)
-        unset(_gsplat_compiler_cache_program)
-        unset(_gsplat_compiler_cache_source_alias)
-    endif()
-else()
-    message(STATUS "Compiler cache: disabled")
-endif()
-
 if(MSVC)
     foreach(_gsplat_language IN ITEMS C CXX CUDA)
         set(CMAKE_${_gsplat_language}_COMPILER_LAUNCHER
@@ -342,8 +229,6 @@ if(WIN32)
     if(NOT NVIDIA_SMI)
         find_program(NVIDIA_SMI nvidia-smi)
     endif()
-else()
-    find_program(NVIDIA_SMI nvidia-smi)
 endif()
 if(NVIDIA_SMI)
     execute_process(
@@ -570,9 +455,6 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(NOT MSVC)
-        set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g -O0")
-    endif()
     set(CMAKE_CUDA_FLAGS_DEBUG "${CMAKE_CUDA_FLAGS_DEBUG} -g -O0")
 endif()
 

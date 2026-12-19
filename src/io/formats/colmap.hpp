@@ -190,39 +190,6 @@ namespace geosun::splat::io {
         ColmapPointCloudRecords* point_records = nullptr);
 
     /**
-     * @brief Read COLMAP cameras only (no image file validation required)
-     * @param sparse_path Path to COLMAP sparse reconstruction folder
-     * @param scale_factor Scale factor for camera intrinsics (default: 1.0)
-     * @param first_uid Uid of the first imported camera; the rest follow consecutively
-     * @return Result containing tuple of (vector of Camera, scene_center tensor [3])
-     *
-     * Unlike read_colmap_cameras_and_images, this function:
-     * - Does not require actual image files to exist
-     * - Skips mask file lookup
-     * - Sets empty image_path and mask_path on cameras
-     * - Computes scene center from camera positions
-     */
-    Result<std::tuple<std::vector<std::shared_ptr<Camera>>, Tensor>>
-    read_colmap_cameras_only(const std::filesystem::path& sparse_path,
-                             float scale_factor = 1.0f,
-                             int first_uid = 0);
-
-    enum class ColmapWriteFormat {
-        Auto,
-        Binary,
-        Text
-    };
-
-    struct ColmapCameraWriteData {
-        std::shared_ptr<const Camera> camera;
-        glm::mat4 data_world_transform{1.0f};
-    };
-
-    struct ColmapWriteOptions {
-        ColmapWriteFormat format = ColmapWriteFormat::Auto;
-    };
-
-    /**
      * @brief Find the COLMAP sparse model directory for a dataset or sparse path.
      * @param source_base Existing COLMAP dataset/sparse directory.
      * @return Directory containing cameras/images sparse metadata.
@@ -231,24 +198,5 @@ namespace geosun::splat::io {
      */
     Result<std::filesystem::path> find_colmap_sparse_model_path(
         const std::filesystem::path& source_base);
-
-    /**
-     * @brief Write transformed cameras and point cloud back to COLMAP sparse files
-     * @param source_base Existing COLMAP dataset/sparse directory to preserve camera models,
-     *        image ids, 2D observations, point ids, tracks, and reprojection errors.
-     * @param output_sparse_path Directory where cameras/images/points3D files are written.
-     * @param cameras Current camera objects with their scene data-world transforms.
-     * @param point_cloud Optional current sparse point cloud.
-     * @param point_cloud_transform Scene data-world transform for point_cloud.
-     * @param options Output format. Auto follows the source sparse model format.
-     * @return Success or structured error.
-     */
-    Result<void> write_colmap_reconstruction(
-        const std::filesystem::path& source_base,
-        const std::filesystem::path& output_sparse_path,
-        const std::vector<ColmapCameraWriteData>& cameras,
-        const PointCloud* point_cloud,
-        const glm::mat4& point_cloud_transform = glm::mat4(1.0f),
-        const ColmapWriteOptions& options = {});
 
 } // namespace geosun::splat::io

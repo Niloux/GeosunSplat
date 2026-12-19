@@ -142,19 +142,11 @@ if(OpenMP_CXX_FOUND)
 endif()
 
 # Platform-specific settings
-if(UNIX)
-    target_link_libraries(gsplat_core PUBLIC dl)
-endif()
-
 if(WIN32)
     target_link_libraries(gsplat_core PRIVATE bcrypt)
 endif()
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
-    target_link_libraries(gsplat_core PRIVATE stdc++exp)
-endif()
-
-# Compiler options
+# Compiler options (Windows MSVC + CUDA)
 if(MSVC)
     target_compile_options(gsplat_core PRIVATE
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:/Od>
@@ -165,29 +157,6 @@ if(MSVC)
     target_compile_definitions(gsplat_core PRIVATE _USE_MATH_DEFINES NOMINMAX
         $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
     )
-else()
-    # Release binaries and compiler-cache entries must not depend on the build
-    # host's CPU. Keep the explicit AVX2/FMA baseline below instead of enabling
-    # every instruction detected by -march=native on a hosted runner.
-    target_compile_options(gsplat_core PRIVATE
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:-O0 -g -fno-omit-frame-pointer -DDEBUG>
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:-O3 -DNDEBUG>
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr>
-        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr>
-    )
-endif()
-
-# AVX2 support
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    include(CheckCXXCompilerFlag)
-    check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
-
-    if(COMPILER_SUPPORTS_AVX2)
-        target_compile_options(gsplat_core PRIVATE
-            $<$<COMPILE_LANGUAGE:CXX>:-mavx2 -mfma>
-        )
-        target_compile_definitions(gsplat_core PRIVATE HAS_AVX2_SUPPORT)
-    endif()
 endif()
 
 # Visibility: hide by default, export only LFS_CORE_API symbols

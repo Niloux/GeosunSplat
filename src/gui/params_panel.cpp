@@ -326,7 +326,6 @@ namespace geosun::splat::gui {
                    (opt.random != def_opt.random) +
                    (opt.init_num_pts != def_opt.init_num_pts) +
                    floatDiff(opt.init_extent, def_opt.init_extent) +
-                   (opt.init_mesh_resolution != def_opt.init_mesh_resolution) +
                    (ds.loading_params.use_16bit_color != def_ds.loading_params.use_16bit_color) +
                    floatDiff(sh.amount, def_sh.amount) +
                    (sh.kernel != def_sh.kernel) +
@@ -931,8 +930,6 @@ namespace geosun::splat::gui {
                     float_row("初始范围", "init_extent random", opt.init_extent, def_opt.init_extent,
                               0.1f, 0.1f, 100.0f, "%.2f", "随机点云包围盒半径尺度", true);
                 }
-                int_row("Mesh 初始化分辨率", "init_mesh_resolution mesh", opt.init_mesh_resolution, def_opt.init_mesh_resolution,
-                        32.0f, 64, geosun::splat::core::param::kMaxInitMeshResolution, "使用 Mesh 初始化时的光栅分辨率上限");
                 bool_row("16-bit 色彩管线", "use_16bit_color", ds.loading_params.use_16bit_color, def_ds.loading_params.use_16bit_color,
                          "以 16-bit 精度加载训练图像 (显存开销翻倍)");
 

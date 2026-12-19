@@ -979,10 +979,6 @@ namespace geosun::splat::core {
                 return std::format("init_num_pts must be positive (got {})", init_num_pts);
             if (!std::isfinite(init_extent) || init_extent <= 0.0f)
                 return std::format("init_extent must be finite and positive (got {})", init_extent);
-            if (init_mesh_resolution < Mesh2SplatOptions::kMinResolution ||
-                init_mesh_resolution > kMaxInitMeshResolution)
-                return std::format("init_mesh_resolution must be within [{}, {}] (got {})",
-                                   Mesh2SplatOptions::kMinResolution, kMaxInitMeshResolution, init_mesh_resolution);
             if (!std::isfinite(init_scaling) || init_scaling <= 0.0f)
                 return std::format("init_scaling must be finite and positive (got {})", init_scaling);
             if (!std::isfinite(init_opacity) || init_opacity <= 0.0f || init_opacity >= 1.0f)
@@ -1092,8 +1088,6 @@ namespace geosun::splat::core {
                                    static_cast<uint64_t>(bilateral_grid_W))
                 return std::format("bilateral grid dimensions are too large ({}x{}x{})",
                                    bilateral_grid_X, bilateral_grid_Y, bilateral_grid_W);
-            if (pose_opt)
-                return "pose_opt is unavailable in this GUT-only build (train distorted cameras with GUT or --undistort instead)";
             if (use_exposure_correction && (use_bilateral_grid || use_ppisp)) {
                 return "use_exposure_correction cannot be combined with use_bilateral_grid or use_ppisp; "
                        "exposure correction replaces the standalone bilateral grid and PPISP options";
@@ -1214,10 +1208,7 @@ namespace geosun::splat::core {
         }
 
         std::string DatasetConfig::output_stem() const {
-            constexpr std::array kNamedFormats{OutputFormat::PLY, OutputFormat::SOG, OutputFormat::SSOG,
-                                               OutputFormat::SPZ, OutputFormat::GLB, OutputFormat::HTML,
-                                               OutputFormat::USD, OutputFormat::USDA, OutputFormat::USDC,
-                                               OutputFormat::RAD};
+            constexpr std::array kNamedFormats{OutputFormat::PLY, OutputFormat::SOG};
             const auto name = geosun::splat::core::utf8_to_path(output_name);
             const bool names_a_file_type =
                 std::ranges::any_of(kNamedFormats, [&](const OutputFormat format) {

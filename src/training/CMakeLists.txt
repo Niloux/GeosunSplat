@@ -69,20 +69,13 @@ set_target_properties(gsplat_training_kernels PROPERTIES
 
 # CUDA compiler options for gsplat_training_kernels
 target_compile_options(gsplat_training_kernels PRIVATE
-    # CUDA device code + MSVC host compiler flags (Windows only)
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
-
-    # CUDA device code for non-Windows
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
 )
 
-if(MSVC)
-    target_compile_definitions(gsplat_training_kernels PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
-    )
-endif()
+target_compile_definitions(gsplat_training_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:FMT_UNICODE=0>
+)
 
 # Shared depth-anchor fit + sidecar cache (reused by the preprocess CLI)
 add_subdirectory(depth_anchor)
@@ -115,7 +108,6 @@ set(TRAINING_NEW_SOURCES
     components/background_sh.cpp
     components/grazing_surfel_prior.cpp
     components/rolling_shutter.cpp
-    metrics/compare_images.cpp
     metrics/eval_image_labels.cpp
     metrics/eval_mask.cpp
     metrics/eval_mask_kernels.cu
