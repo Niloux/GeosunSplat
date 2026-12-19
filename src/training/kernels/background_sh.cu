@@ -7,7 +7,7 @@
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
-#include "lfs/core/warp_reduce.cuh"
+#include "training/core/warp_reduce.cuh"
 #include "mask_preprocess.hpp"
 
 #include <algorithm>

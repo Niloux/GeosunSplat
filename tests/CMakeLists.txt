@@ -26,9 +26,6 @@ add_dependencies(geosunsplat_tests gsplat_git_version)
 
 target_include_directories(geosunsplat_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/src/app/include
-    ${CMAKE_SOURCE_DIR}/src/core/include
-    ${CMAKE_SOURCE_DIR}/src/io/include
     ${CMAKE_SOURCE_DIR}/src/training
     ${CMAKE_BINARY_DIR}/include
 )

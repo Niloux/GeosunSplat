@@ -5,7 +5,7 @@
 #pragma once
 
 #include "core/tensor.hpp"
-#include "lfs/kernels/ssim.cuh"
+#include "training/kernels/ssim.cuh"
 #include <expected>
 #include <string>
 

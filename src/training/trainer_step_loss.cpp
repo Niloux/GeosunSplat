@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "trainer_step_internal.hpp"
-#include "lfs/kernels/camera_veiling_glare.cuh"
+#include "training/kernels/camera_veiling_glare.cuh"
 
 namespace lfs::training {
     using namespace trainer_detail;

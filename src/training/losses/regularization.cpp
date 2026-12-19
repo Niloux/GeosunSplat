@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "regularization.hpp"
-#include "lfs/kernels/regularization.cuh" // LibTorch-free CUDA kernels
+#include "training/kernels/regularization.cuh" // LibTorch-free CUDA kernels
 #include <format>
 
 namespace lfs::training::losses {

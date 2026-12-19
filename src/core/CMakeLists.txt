@@ -103,11 +103,10 @@ target_compile_definitions(gsplat_core PUBLIC LFS_STATIC_BUILD)
 
 target_include_directories(gsplat_core
     PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_BINARY_DIR}/include
         ${CUDAToolkit_INCLUDE_DIRS}
     PRIVATE
-        ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/tensor  # For internal/ headers
         ${CMAKE_CURRENT_SOURCE_DIR}/nn
 )

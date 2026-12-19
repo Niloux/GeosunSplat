@@ -1,7 +1,7 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "lfs/training/sh_value_storage.hpp"
+#include "training/sh_value_storage.hpp"
 
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
@@ -11,10 +11,10 @@
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
-#include "lfs/cuda_scratch.hpp"
-#include "lfs/training/idle_arena_scratch.hpp"
-#include "lfs/training/live_model_mutation_guard.hpp"
-#include "lfs/training/sh_value_codec.hpp"
+#include "training/cuda_scratch.hpp"
+#include "training/idle_arena_scratch.hpp"
+#include "training/live_model_mutation_guard.hpp"
+#include "training/sh_value_codec.hpp"
 
 #include <algorithm>
 #include <cassert>

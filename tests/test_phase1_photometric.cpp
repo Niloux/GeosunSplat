@@ -6,7 +6,7 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
-#include "lfs/kernels/camera_veiling_glare.cuh"
+#include "training/kernels/camera_veiling_glare.cuh"
 #include "training/checkpoint.hpp"
 #include "training/components/bilateral_grid.hpp"
 #include "training/components/camera_veiling_glare.hpp"

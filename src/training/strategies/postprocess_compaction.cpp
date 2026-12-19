@@ -7,7 +7,7 @@
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "istrategy.hpp"
-#include "lfs/training/sh_value_storage.hpp"
+#include "training/sh_value_storage.hpp"
 #include "mrnf.hpp"
 #include "strategy_utils.hpp"
 

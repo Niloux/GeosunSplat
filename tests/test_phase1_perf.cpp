@@ -7,7 +7,7 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
-#include "training/include/lfs/training/joint_adam_codec.hpp"
+#include "training/joint_adam_codec.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/optimizer/cuda/include/adam_api.h"
 #include "training/rasterization/gsplat/Common.h"

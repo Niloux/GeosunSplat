@@ -8,7 +8,7 @@
 
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
-#include "lfs/training/screen_share.cuh"
+#include "training/screen_share.cuh"
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/scheduler.hpp"
 #include <cstdint>

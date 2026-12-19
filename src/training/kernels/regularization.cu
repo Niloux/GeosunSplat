@@ -4,8 +4,8 @@
 
 #include "core/cuda/sigmoid.cuh"
 #include "core/cuda_error.hpp"
-#include "lfs/core/warp_reduce.cuh"
-#include "lfs/kernels/regularization.cuh"
+#include "training/core/warp_reduce.cuh"
+#include "training/kernels/regularization.cuh"
 
 #include "kernel_stream.hpp"
 

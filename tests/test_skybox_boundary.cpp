@@ -6,7 +6,7 @@
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/tensor.hpp"
 #include "io/cuda/masked_image_fill.hpp"
-#include "lfs/kernels/gut_regularization.cuh"
+#include "training/kernels/gut_regularization.cuh"
 #include "training/components/background_sh.hpp"
 #include "training/kernels/mask_preprocess.hpp"
 #include "training/kernels/roi_weight_map.hpp"

@@ -14,7 +14,7 @@
 #include "gsplat/GeometryFeatures.h"
 #include "gsplat/Intersect.h"
 #include "gsplat/Ops.h"
-#include "lfs/training/splat_dilation.hpp"
+#include "training/splat_dilation.hpp"
 #include "phase_arena.hpp"
 #include "training/components/rolling_shutter.hpp"
 #include "training/kernels/densification_kernels.hpp"

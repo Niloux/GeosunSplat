@@ -6,10 +6,10 @@
 #include "core/cuda_error.hpp"
 #include "core/skybox_sh_snapshot.hpp"
 #include "kernel_stream.hpp"
-#include "lfs/core/warp_reduce.cuh"
-#include "lfs/kernels/gut_regularization.cuh"
-#include "lfs/training/effective_rank.cuh"
-#include "lfs/training/opacity_regularization.cuh"
+#include "training/core/warp_reduce.cuh"
+#include "training/kernels/gut_regularization.cuh"
+#include "training/effective_rank.cuh"
+#include "training/opacity_regularization.cuh"
 #include "mask_preprocess.hpp"
 
 namespace lfs::training::kernels {

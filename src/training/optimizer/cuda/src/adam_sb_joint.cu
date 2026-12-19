@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "adam_api.h"
-#include "lfs/core/warp_reduce.cuh"
-#include "lfs/training/joint_adam_codec.cuh"
+#include "training/core/warp_reduce.cuh"
+#include "training/joint_adam_codec.cuh"
 #include "utils.h"
 
 #include <cmath>

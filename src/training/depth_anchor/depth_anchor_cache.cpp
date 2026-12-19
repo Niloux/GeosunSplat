@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "depth_anchor_cache.hpp"
-#include "preprocessing/lens_priors.hpp"
+#include "training/depth_anchor/lens_priors.hpp"
 #include "core/native_fs.hpp"
 
 #include "core/camera.hpp"

@@ -25,8 +25,7 @@ add_library(gsplat_core_cuda STATIC ${GSPLAT_CORE_CUDA_SOURCES})
 target_include_directories(gsplat_core_cuda
     PUBLIC
         ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/src  # For core/cuda/* path
-        ${CMAKE_SOURCE_DIR}/src/core/include  # For core headers (tensor, logger, etc.)
+        ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_BINARY_DIR}/include
         ${CUDAToolkit_INCLUDE_DIRS}
     PRIVATE

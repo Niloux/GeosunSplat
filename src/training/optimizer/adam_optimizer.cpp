@@ -13,9 +13,9 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "diagnostics/vram_profiler.hpp"
-#include "lfs/kernels/gut_regularization.cuh"
-#include "lfs/training/joint_adam_codec.hpp"
-#include "lfs/training/ray_depth_step.cuh"
+#include "training/kernels/gut_regularization.cuh"
+#include "training/joint_adam_codec.hpp"
+#include "training/ray_depth_step.cuh"
 #include <algorithm>
 #include <atomic>
 #include <chrono>

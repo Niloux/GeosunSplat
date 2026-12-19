@@ -11,7 +11,7 @@
 #include "core/logger.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
-#include "lfs/kernels/camera_veiling_glare.cuh"
+#include "training/kernels/camera_veiling_glare.cuh"
 #include <algorithm>
 #include <cassert>
 #include <cmath>

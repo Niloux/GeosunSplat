@@ -26,7 +26,7 @@
 #include "io/nvjpeg_decoder.hpp"
 #include "io/pipelined_image_loader.hpp"
 #include "kernels/image_kernels.hpp"
-#include "lfs/kernels/ssim.cuh"
+#include "training/kernels/ssim.cuh"
 #include "mesh_mask_kernels.cuh"
 #include "training/components/calibration_correction.hpp"
 #include "training/kernels/background_sh_math.hpp"

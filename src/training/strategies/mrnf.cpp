@@ -17,9 +17,9 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
-#include "lfs/training/mean_step_scale.cuh"
-#include "lfs/training/ray_depth_step.cuh"
-#include "lfs/training/sh_value_storage.hpp"
+#include "training/mean_step_scale.cuh"
+#include "training/ray_depth_step.cuh"
+#include "training/sh_value_storage.hpp"
 #include "strategy_utils.hpp"
 #include "training/dataset.hpp"
 #include <algorithm>

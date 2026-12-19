@@ -22,10 +22,7 @@ target_include_directories(gsplat_adam_cuda
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/src
-        ${CMAKE_SOURCE_DIR}/src/core/include
         ${CUDAToolkit_INCLUDE_DIRS}
-    PRIVATE
-        ${CMAKE_SOURCE_DIR}/src/training/include
 )
 
 target_link_libraries(gsplat_adam_cuda

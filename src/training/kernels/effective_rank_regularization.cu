@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
-#include "lfs/kernels/effective_rank_regularization.cuh"
+#include "training/kernels/effective_rank_regularization.cuh"
 #include <cmath>
 
 namespace lfs::training::kernels {

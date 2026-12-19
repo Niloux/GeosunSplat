@@ -48,10 +48,7 @@ target_include_directories(gsplat_gui
         ${CMAKE_SOURCE_DIR}/src
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/src/core/include
         ${CMAKE_SOURCE_DIR}/src/training
-        ${CMAKE_SOURCE_DIR}/src/io/include
-        ${CMAKE_SOURCE_DIR}/src/geometry/include
         ${CUDAToolkit_INCLUDE_DIRS}
 )
 

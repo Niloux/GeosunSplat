@@ -10,7 +10,7 @@
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "io/loader.hpp"
-#include "lfs/kernels/ssim.cuh"
+#include "training/kernels/ssim.cuh"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 

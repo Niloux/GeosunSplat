@@ -4,8 +4,8 @@
 
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
-#include "lfs/core/warp_reduce.cuh"
-#include "lfs/kernels/camera_veiling_glare.cuh"
+#include "training/core/warp_reduce.cuh"
+#include "training/kernels/camera_veiling_glare.cuh"
 #include <cassert>
 #include <cmath>
 #include <cuda_runtime.h>

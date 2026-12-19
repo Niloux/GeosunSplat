@@ -25,7 +25,7 @@
 #include "dataset.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
-#include "lfs/training/sh_value_storage.hpp"
+#include "training/sh_value_storage.hpp"
 #include "strategies/strategy_utils.hpp"
 #include "trainer.hpp"
 #include <algorithm>

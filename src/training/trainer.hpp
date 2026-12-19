@@ -23,7 +23,7 @@
 #include "kernels/gradient_residual.hpp"
 #include "kernels/thin_structure.hpp"
 #include "las_prior_sidecar.hpp"
-#include "lfs/kernels/ssim.cuh"
+#include "training/kernels/ssim.cuh"
 #include "losses/mask_loss.hpp"
 #include "losses/photometric_loss.hpp"
 #include "metrics/metrics.hpp"

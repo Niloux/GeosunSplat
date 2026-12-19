@@ -3,7 +3,7 @@
 
 #pragma once
 #include "core/tensor.hpp"
-#include "lfs/kernels/ppisp.cuh"
+#include "training/kernels/ppisp.cuh"
 #include <cassert>
 #include <cmath>
 #include <expected>

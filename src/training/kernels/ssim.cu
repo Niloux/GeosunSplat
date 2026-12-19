@@ -6,9 +6,9 @@
 #include "core/cuda_safe_format.hpp"
 #include "core/memory_pressure.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
-#include "lfs/kernels/loss_tensor_contract.hpp"
-#include "lfs/kernels/ssim.cuh"
-#include "lfs/kernels/ssim_reduction.cuh"
+#include "training/kernels/loss_tensor_contract.hpp"
+#include "training/kernels/ssim.cuh"
+#include "training/kernels/ssim_reduction.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cooperative_groups.h>

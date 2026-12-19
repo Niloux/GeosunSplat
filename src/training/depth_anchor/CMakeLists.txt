@@ -12,10 +12,8 @@ add_library(gsplat_depth_anchor STATIC
 
 target_include_directories(gsplat_depth_anchor
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-    PRIVATE
-        ${CMAKE_SOURCE_DIR}/src          # For training/kernels/depth_loss.hpp
 )
 
 target_include_directories(gsplat_depth_anchor SYSTEM PRIVATE

@@ -12,9 +12,8 @@ add_library(gsplat_logger STATIC
 
 target_include_directories(gsplat_logger
     PUBLIC
-        ${CMAKE_SOURCE_DIR}/src/core/include
-    PRIVATE
         ${CMAKE_SOURCE_DIR}/src
+    PRIVATE
         ${CMAKE_BINARY_DIR}/include
 )
 

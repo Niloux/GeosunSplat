@@ -5,7 +5,7 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
-#include "lfs/kernels/gut_regularization.cuh"
+#include "training/kernels/gut_regularization.cuh"
 #include "optimizer/cuda/include/adam_api.h"
 #include "rasterization/gsplat/SphericalBeta.h"
 

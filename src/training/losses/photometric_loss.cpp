@@ -4,9 +4,9 @@
 
 #include "photometric_loss.hpp"
 #include "diagnostics/vram_profiler.hpp"
-#include "lfs/kernels/l1_loss.cuh"
-#include "lfs/kernels/loss_tensor_contract.hpp"
-#include "lfs/kernels/ssim.cuh"
+#include "training/kernels/l1_loss.cuh"
+#include "training/kernels/loss_tensor_contract.hpp"
+#include "training/kernels/ssim.cuh"
 #include <cstdint>
 #include <format>
 

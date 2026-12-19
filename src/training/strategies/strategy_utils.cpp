@@ -10,8 +10,8 @@
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "kernels/pruning_kernels.hpp"
-#include "lfs/training/sh_value_storage.hpp"
-#include "lfs/training/vram_ledger.hpp"
+#include "training/sh_value_storage.hpp"
+#include "training/vram_ledger.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>

@@ -51,11 +51,10 @@ add_library(gsplat_training_kernels STATIC ${GSPLAT_TRAINING_KERNEL_SOURCES})
 
 target_include_directories(gsplat_training_kernels
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src>
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/src
 )
 
 target_link_libraries(gsplat_training_kernels
@@ -146,12 +145,10 @@ add_library(gsplat_training STATIC ${TRAINING_NEW_SOURCES})
 
 target_include_directories(gsplat_training
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:include>
     PRIVATE
-        ${CMAKE_SOURCE_DIR}/src                   # For old training components (TODO: port)
-        ${CMAKE_SOURCE_DIR}/src/training          # For old training components (TODO: port)
         ${CMAKE_CURRENT_SOURCE_DIR}/optimizer/cuda/include
         ${CMAKE_CURRENT_SOURCE_DIR}/rasterization  # For gsplat headers
 )

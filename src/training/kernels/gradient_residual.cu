@@ -4,7 +4,7 @@
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "gradient_residual.hpp"
-#include "lfs/core/warp_reduce.cuh"
+#include "training/core/warp_reduce.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

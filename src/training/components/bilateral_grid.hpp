@@ -3,7 +3,7 @@
 
 #pragma once
 #include "core/tensor.hpp"
-#include "lfs/kernels/bilateral_grid.cuh"
+#include "training/kernels/bilateral_grid.cuh"
 #include <array>
 #include <cmath>
 #include <cstdint>

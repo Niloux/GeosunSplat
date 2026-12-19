@@ -5,7 +5,7 @@
 #pragma once
 
 #include "helper_math.h"
-#include "lfs/training/splat_dilation.hpp"
+#include "training/splat_dilation.hpp"
 
 #define DEF inline constexpr
 

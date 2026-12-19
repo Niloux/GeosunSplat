@@ -20,7 +20,6 @@ target_include_directories(gsplat_io_cuda
         PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
         PRIVATE
-        ${CMAKE_SOURCE_DIR}/src/core/include
         ${CMAKE_SOURCE_DIR}/src
 )
 
@@ -71,8 +70,8 @@ add_library(gsplat_io STATIC
         loader_registry.hpp
         loader_service.hpp
         loader_service.cpp
-        include/io/sidecar_discovery.hpp
-        include/io/scene_policy.hpp
+        sidecar_discovery.hpp
+        scene_policy.hpp
         sidecar_discovery.cpp
         scene_policy.cpp
 
@@ -106,10 +105,9 @@ add_library(gsplat_io STATIC
 # Set include directories
 target_include_directories(gsplat_io
         PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src>
         $<INSTALL_INTERFACE:include>
         PRIVATE
-        ${CMAKE_SOURCE_DIR}/src
         # Project-container sources include core CUDA runtime declarations.
         # Keep the toolkit include explicit for MSVC compile-database entries;
         # relying on gsplat_core's transitive include is not sufficient there.
@@ -199,11 +197,6 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_definitions(gsplat_io PRIVATE HAS_AVX2_SUPPORT)
     endif ()
 endif ()
-
-if(NOT BUILD_PORTABLE)
-    install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/io
-            DESTINATION include)
-endif()
 
 message(STATUS "I/O module configured with SOG support")
 message(STATUS "  IO CUDA library: gsplat_io_cuda (morton, e-means)")

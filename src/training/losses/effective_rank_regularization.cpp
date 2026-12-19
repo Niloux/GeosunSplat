@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "effective_rank_regularization.hpp"
 #include "kernels/kernel_stream.hpp"
-#include "lfs/kernels/effective_rank_regularization.cuh"
+#include "training/kernels/effective_rank_regularization.cuh"
 #include <cmath>
 #include <format>
 namespace lfs::training::losses {

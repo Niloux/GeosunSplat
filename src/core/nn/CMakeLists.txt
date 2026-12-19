@@ -21,7 +21,7 @@ set_target_properties(gsplat_nn_kernels PROPERTIES
 
 target_include_directories(gsplat_nn_kernels
     PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_BINARY_DIR}/include
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}

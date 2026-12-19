@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "preprocessing/lens_priors.hpp"
+#include "training/depth_anchor/lens_priors.hpp"
 
 #include <cuda_runtime.h>
 

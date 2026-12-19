@@ -3,7 +3,7 @@
 
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
-#include "lfs/core/warp_reduce.cuh"
+#include "training/core/warp_reduce.cuh"
 #include "thin_structure.hpp"
 #include <algorithm>
 #include <array>

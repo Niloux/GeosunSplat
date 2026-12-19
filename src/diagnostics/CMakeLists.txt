@@ -11,7 +11,7 @@ target_compile_definitions(gsplat_diagnostics PUBLIC LFS_STATIC_BUILD)
 
 target_include_directories(gsplat_diagnostics
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src>
         $<INSTALL_INTERFACE:include>
         ${CUDAToolkit_INCLUDE_DIRS}
 )

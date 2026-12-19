@@ -3,7 +3,7 @@
 #include "core/cuda_error.hpp"
 #include "core/memory_pressure.hpp"
 #include "kernel_stream.hpp"
-#include "lfs/kernels/ssim.cuh"
+#include "training/kernels/ssim.cuh"
 #include "mask_preprocess.hpp"
 #include "normal_loss.hpp"
 #include <algorithm>

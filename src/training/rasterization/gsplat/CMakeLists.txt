@@ -55,10 +55,8 @@ target_include_directories(gsplat_raster_backend
         ${CUDAToolkit_INCLUDE_DIRS}
         PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/src/core/include
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/src/core/tensor/internal
-        ${CMAKE_SOURCE_DIR}/src/diagnostics/include
 )
 
 target_link_libraries(gsplat_raster_backend
