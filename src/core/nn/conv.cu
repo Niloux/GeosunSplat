@@ -59,50 +59,6 @@ namespace lfs::core::nn::kernels {
             }
         }
 
-        __global__ void col2im_kernel(const void* __restrict__ col, void* __restrict__ output,
-                                      int n, int c, int h, int w, int k_h, int k_w, int in_h,
-                                      int in_w, int stride_h, int stride_w, int pad_h, int pad_w,
-                                      int dil_h, int dil_w, int c_start, int c_count, bool is_half) {
-            const int total = n * c_count * h * w;
-            for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < total;
-                 idx += static_cast<int>(blockDim.x * gridDim.x)) {
-                const int ow = idx % w;
-                const int oh = (idx / w) % h;
-                const int ci = (idx / (w * h)) % c_count;
-                const int ni = idx / (w * h * c_count);
-                const int oc = c_start + ci;
-                float sum = 0.0f;
-                for (int kh = 0; kh < k_h; ++kh) {
-                    const int ih_num = oh + pad_h - kh * dil_h;
-                    if (ih_num < 0 || (stride_h > 0 && ih_num % stride_h != 0)) {
-                        continue;
-                    }
-                    const int ih = stride_h ? ih_num / stride_h : 0;
-                    if (ih < 0 || ih >= in_h) {
-                        continue;
-                    }
-                    for (int kw = 0; kw < k_w; ++kw) {
-                        const int iw_num = ow + pad_w - kw * dil_w;
-                        if (iw_num < 0 || (stride_w > 0 && iw_num % stride_w != 0)) {
-                            continue;
-                        }
-                        const int iw = stride_w ? iw_num / stride_w : 0;
-                        if (iw < 0 || iw >= in_w) {
-                            continue;
-                        }
-                        const int row = ni * in_h * in_w + ih * in_w + iw;
-                        const int col_i = (ci * k_h + kh) * k_w + kw;
-                        const int kk = c_count * k_h * k_w;
-                        const long long col_idx = static_cast<long long>(row) * kk + col_i;
-                        sum += device::ld_strided(col, col_idx, is_half);
-                    }
-                }
-                const long long out_i =
-                    (((static_cast<long long>(ni) * c + oc) * h + oh) * w + ow);
-                device::st_strided(output, out_i, sum, is_half);
-            }
-        }
-
         __global__ void max_pool_kernel(const void* __restrict__ input, void* __restrict__ output,
                                         int n, int c, int in_h, int in_w, int out_h, int out_w,
                                         int k_h, int k_w, int stride_h, int stride_w, int pad_h,
@@ -728,21 +684,6 @@ namespace lfs::core::nn::kernels {
                                                             out_w, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
                                                             pad_mode, padded_k);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.conv.depthwise_conv2d");
-    }
-
-    void col2im(const void* col, void* output, int n, int c, int h, int w, int k_h, int k_w,
-                int in_h, int in_w, int stride_h, int stride_w, int pad_h, int pad_w,
-                int dil_h, int dil_w, int c_start, int c_count, DataType dtype,
-                cudaStream_t stream) {
-        NvtxRange nvtx("nn.op/col2im");
-        const int total = n * c_count * h * w;
-        if (total <= 0) {
-            return;
-        }
-        col2im_kernel<<<grid_for(total), 256, 0, stream>>>(
-            col, output, n, c, h, w, k_h, k_w, in_h, in_w, stride_h, stride_w, pad_h, pad_w,
-            dil_h, dil_w, c_start, c_count, dtype == DataType::Float16);
-        LFS_CUDA_LAUNCH_CHECK(stream, "nn.conv.col2im");
     }
 
     void max_pool2d(const void* input, void* output, int n, int c, int in_h, int in_w,
