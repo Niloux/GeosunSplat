@@ -313,7 +313,7 @@ namespace geosun::splat::training {
                         ? pipelined_mask_
                         : camera.load_and_get_mask(params_.dataset.resize_factor, params_.dataset.max_width,
                                                    opt.invert_masks, opt.mask_threshold,
-                                                   !is_seg_ignore, true, is_seg_ignore);
+                                                   !is_seg_ignore, is_seg_ignore);
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
         return BackgroundSHMask{

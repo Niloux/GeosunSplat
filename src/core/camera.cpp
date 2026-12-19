@@ -5,7 +5,6 @@
 #include "core/camera.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
-#include "core/cuda/undistort/undistort.hpp"
 #include "core/cuda_error_typed.hpp"
 #include "core/image_io.hpp"
 #include "core/image_loader.hpp"
@@ -67,17 +66,11 @@ namespace geosun::splat::core {
 
     std::optional<std::array<float, 9>> normal_prior_rotation(
         const Camera& camera, const bool world_space, const std::array<float, 9>& prior_world_rotation) {
-        std::array<float, 9> result{};
         if (!world_space) {
-            if (!camera.is_undistort_prepared() || !is_view(camera.undistort_params()))
-                return std::nullopt;
-            const auto& view_to_source = camera.undistort_params().view_rotation;
-            for (size_t row = 0; row < 3; ++row)
-                for (size_t col = 0; col < 3; ++col)
-                    result[row * 3 + col] = view_to_source[col * 3 + row];
-            return result;
+            return std::nullopt;
         }
 
+        std::array<float, 9> result{};
         const auto w2c = camera_rotation_to_cpu_array(camera.R());
         for (size_t row = 0; row < 3; ++row)
             for (size_t col = 0; col < 3; ++col)
@@ -192,39 +185,6 @@ namespace geosun::splat::core {
         }
     }
 
-    std::shared_ptr<Camera> Camera::make_pinhole_view(const UndistortParams& params, const int uid,
-                                                      const std::string& image_name) const {
-        const auto rotation = Tensor::from_vector(
-                                  std::vector<float>(std::begin(params.view_rotation), std::end(params.view_rotation)),
-                                  {3, 3}, Device::CPU)
-                                  .transpose(0, 1)
-                                  .contiguous();
-        auto view = std::make_shared<Camera>(
-            rotation.matmul(_R.cpu()), rotation.matmul(_T.cpu().reshape({3, 1})).reshape({3}),
-            params.dst_fx, params.dst_fy, params.dst_cx, params.dst_cy, Tensor{}, Tensor{},
-            CameraModelType::PINHOLE, image_name, _image_path, mask_path(),
-            params.dst_width, params.dst_height, uid, _camera_id, _depth_path, _normal_path);
-        view->_photograph_uid = _uid;
-        view->_split = _split;
-        view->_has_alpha = _has_alpha;
-        view->_has_image = _has_image;
-        {
-            const std::lock_guard lock(_mask_mutex);
-            view->_mask_asset_uuid = _mask_asset_uuid;
-            view->_mask_asset_owner = _mask_asset_owner;
-            view->_in_memory_mask_raw = _in_memory_mask_raw;
-            view->_mask_revision = _mask_revision;
-        }
-        view->_sfm_observations = _sfm_observations;
-        view->_sfm_observation_source = _sfm_observation_source;
-        view->_sfm_observation_node = _sfm_observation_node;
-        view->_sfm_observation_count = _sfm_observation_count;
-        view->adopt_undistortion(params, UndistortDestination::Calibration);
-        view->prepare_undistortion();
-        view->restore_image_dimensions(view->camera_width(), view->camera_height(), false);
-        return view;
-    }
-
     Camera::~Camera() {
         // Destroy CUDA stream if it was created
         if (_stream) {
@@ -239,7 +199,6 @@ namespace geosun::splat::core {
           _FoVy(other._FoVy),
           _uid(other._uid),
           _camera_id(other._camera_id),
-          _photograph_uid(other._photograph_uid),
           _focal_x(other._focal_x),
           _focal_y(other._focal_y),
           _center_x(other._center_x),
@@ -276,7 +235,6 @@ namespace geosun::splat::core {
           _cached_mask_invert(other._cached_mask_invert),
           _cached_mask_threshold(other._cached_mask_threshold),
           _cached_mask_binarize(other._cached_mask_binarize),
-          _cached_mask_was_undistorted(other._cached_mask_was_undistorted),
           _cached_mask_nearest_resize(other._cached_mask_nearest_resize),
           _in_memory_mask_raw(std::move(other._in_memory_mask_raw)),
           _mask_revision(other._mask_revision),
@@ -287,10 +245,6 @@ namespace geosun::splat::core {
           _depth_quantization_step(other._depth_quantization_step),
           _cached_normal(std::move(other._cached_normal)),
           _normal_loaded(other._normal_loaded),
-          _undistort_precomputed(other._undistort_precomputed),
-          _undistort_prepared(other._undistort_prepared),
-          _undistort_destination(other._undistort_destination),
-          _undistort_params(other._undistort_params),
           _rolling_shutter(other._rolling_shutter),
           _stream(other._stream),
           _sfm_observations(std::move(other._sfm_observations)),
@@ -302,9 +256,6 @@ namespace geosun::splat::core {
         other._mask_loaded = false;
         other._depth_loaded = false;
         other._normal_loaded = false;
-        other._undistort_precomputed = false;
-        other._undistort_prepared = false;
-        other._undistort_destination = UndistortDestination::Calibration;
     }
 
     Camera& Camera::operator=(Camera&& other) noexcept {
@@ -320,7 +271,6 @@ namespace geosun::splat::core {
             _FoVy = other._FoVy;
             _uid = other._uid;
             _camera_id = other._camera_id;
-            _photograph_uid = other._photograph_uid;
             _focal_x = other._focal_x;
             _focal_y = other._focal_y;
             _center_x = other._center_x;
@@ -357,7 +307,6 @@ namespace geosun::splat::core {
             _cached_mask_invert = other._cached_mask_invert;
             _cached_mask_threshold = other._cached_mask_threshold;
             _cached_mask_binarize = other._cached_mask_binarize;
-            _cached_mask_was_undistorted = other._cached_mask_was_undistorted;
             _cached_mask_nearest_resize = other._cached_mask_nearest_resize;
             _in_memory_mask_raw = std::move(other._in_memory_mask_raw);
             _mask_revision = other._mask_revision;
@@ -368,10 +317,6 @@ namespace geosun::splat::core {
             _depth_quantization_step = other._depth_quantization_step;
             _cached_normal = std::move(other._cached_normal);
             _normal_loaded = other._normal_loaded;
-            _undistort_precomputed = other._undistort_precomputed;
-            _undistort_prepared = other._undistort_prepared;
-            _undistort_destination = other._undistort_destination;
-            _undistort_params = other._undistort_params;
             _rolling_shutter = other._rolling_shutter;
             _sfm_observations = std::move(other._sfm_observations);
             _sfm_observation_source = std::move(other._sfm_observation_source);
@@ -384,9 +329,6 @@ namespace geosun::splat::core {
             other._mask_loaded = false;
             other._depth_loaded = false;
             other._normal_loaded = false;
-            other._undistort_precomputed = false;
-            other._undistort_prepared = false;
-            other._undistort_destination = UndistortDestination::Calibration;
         }
         return *this;
     }
@@ -394,7 +336,6 @@ namespace geosun::splat::core {
     Camera::Camera(const Camera& other, const Tensor& transform)
         : _uid(other._uid),
           _camera_id(other._camera_id),
-          _photograph_uid(other._photograph_uid),
           _focal_x(other._focal_x),
           _focal_y(other._focal_y),
           _center_x(other._center_x),
@@ -435,10 +376,6 @@ namespace geosun::splat::core {
         _sfm_observation_source = other._sfm_observation_source;
         _sfm_observation_node = other._sfm_observation_node;
         _sfm_observation_count = other._sfm_observation_count;
-        _undistort_precomputed = other._undistort_precomputed;
-        _undistort_prepared = other._undistort_prepared;
-        _undistort_destination = other._undistort_destination;
-        _undistort_params = other._undistort_params;
         _rolling_shutter = other._rolling_shutter;
 
         // Non-blocking so image loading doesn't serialize with the legacy stream.
@@ -529,14 +466,6 @@ namespace geosun::splat::core {
     }
 
     void Camera::load_image_size(int resize_factor, int max_width) {
-        if (_undistort_prepared) {
-            const auto grid = compute_undistort_grid(_undistort_params, resize_factor, max_width);
-            _image_width = grid.width;
-            _image_height = grid.height;
-            _image_size_loaded = true;
-            return;
-        }
-
         int w, h;
         if (!_has_image) {
             w = _camera_width;
@@ -595,11 +524,6 @@ namespace geosun::splat::core {
         int w = std::get<0>(result);
         int h = std::get<1>(result);
         int c = std::get<2>(result);
-
-        if (_undistort_prepared) {
-            const auto grid = compute_undistort_grid(_undistort_params, resize_factor, max_width);
-            return static_cast<size_t>(grid.width) * grid.height * c * sizeof(uint8_t);
-        }
 
         if (resize_factor > 0) {
             w = w / resize_factor;
@@ -765,17 +689,16 @@ namespace geosun::splat::core {
     }
 
     Tensor Camera::read_mask_image(const std::filesystem::path& path, const bool keep_cached, const int resize_factor, const int max_width,
-                                   const bool apply_undistortion, const bool nearest_resize) const {
+                                   const bool nearest_resize) const {
         Tensor mask;
-        const bool warp_full_resolution = _undistort_prepared && apply_undistortion;
         const ImageLoadParams params{
             .path = path,
-            .resize_factor = warp_full_resolution ? 1 : resize_factor,
-            .max_width = warp_full_resolution ? 0 : max_width,
+            .resize_factor = resize_factor,
+            .max_width = max_width,
             .stream = _stream,
             .skip_blob_cache = !keep_cached,
             .mask_grayscale = true,
-            .mask_nearest = !warp_full_resolution && nearest_resize};
+            .mask_nearest = nearest_resize};
 
         mask = load_image_cached(params);
 
@@ -795,31 +718,15 @@ namespace geosun::splat::core {
         } else if (mask.ndim() == 3 && mask.shape()[0] == 1) {
             mask = mask.squeeze(0);
         }
-        if (warp_full_resolution) {
-            const auto scaled = prepare_undistort_params(
-                _undistort_params, static_cast<int>(mask.shape()[1]), static_cast<int>(mask.shape()[0]),
-                resize_factor, max_width);
-            mask = undistort_mask_area(mask, scaled, _stream);
-        }
         // Match the sidecar training cache before inversion and classification.
         cuda::quantize_mask_to_byte_grid(mask, false);
         return mask;
     }
 
-    Tensor Camera::finish_mask(Tensor mask, const int resize_factor, const int max_width, const bool invert_mask,
-                               const float mask_threshold, const bool binarize, const bool apply_undistortion) const {
+    Tensor Camera::finish_mask(Tensor mask, const bool invert_mask,
+                               const float mask_threshold, const bool binarize) const {
         if (invert_mask) {
             mask = Tensor::full(mask.shape(), 1.0f, mask.device()) - mask;
-        }
-
-        if (_undistort_prepared && apply_undistortion) {
-            const auto scaled = prepare_undistort_params(
-                _undistort_params,
-                static_cast<int>(mask.shape()[1]),
-                static_cast<int>(mask.shape()[0]),
-                resize_factor,
-                max_width);
-            mask = undistort_mask_area(mask, scaled, _stream);
         }
 
         if (binarize) {
@@ -828,9 +735,7 @@ namespace geosun::splat::core {
                                               : 0.5f;
             mask = cuda::threshold_mask(mask, final_threshold);
         } else {
-            // Keep Float32 [0,1] so undistorted samples match the pipelined
-            // loader / fused-kernel domain (kMaskKeepMin). Rounding through
-            // UInt8 truncates interpolated values such as 250.6 → 250.
+            // Keep Float32 [0,1] so samples match the pipelined loader / fused-kernel domain (kMaskKeepMin).
             mask = mask.contiguous();
         }
         if (_stream) {
@@ -841,17 +746,15 @@ namespace geosun::splat::core {
 
     Tensor Camera::load_mask_file(const std::filesystem::path& path, const int resize_factor, const int max_width,
                                   const bool invert_mask, const float mask_threshold, const bool binarize,
-                                  const bool apply_undistortion, const bool keep_cached,
-                                  const bool nearest_resize) const {
+                                  const bool keep_cached, const bool nearest_resize) const {
         const CUDAStreamGuard stream_guard(_stream);
-        return finish_mask(read_mask_image(path, keep_cached, resize_factor, max_width, apply_undistortion, nearest_resize),
-                           resize_factor, max_width, invert_mask, mask_threshold, binarize, false);
+        return finish_mask(read_mask_image(path, keep_cached, resize_factor, max_width, nearest_resize),
+                           invert_mask, mask_threshold, binarize);
     }
 
     Tensor Camera::load_and_get_mask(const int resize_factor, const int max_width,
                                      const bool invert_mask, const float mask_threshold,
-                                     const bool binarize, const bool apply_undistortion,
-                                     const bool nearest_resize) {
+                                     const bool binarize, const bool nearest_resize) {
         Tensor raw;
         std::filesystem::path path;
         std::uint64_t revision = 0;
@@ -863,7 +766,6 @@ namespace geosun::splat::core {
                 _cached_mask_invert == invert_mask &&
                 _cached_mask_threshold == mask_threshold &&
                 _cached_mask_binarize == binarize &&
-                _cached_mask_was_undistorted == (_undistort_prepared && apply_undistortion) &&
                 _cached_mask_nearest_resize == nearest_resize) {
                 return _cached_mask;
             }
@@ -897,8 +799,7 @@ namespace geosun::splat::core {
             } else if (mask.ndim() == 3 && mask.shape()[2] == 1) {
                 mask = mask.squeeze(2);
             }
-            if (mask.ndim() == 2 && !(_undistort_prepared && apply_undistortion) &&
-                (resize_factor > 1 || max_width > 0)) {
+            if (mask.ndim() == 2 && (resize_factor > 1 || max_width > 0)) {
                 if (_source_image_width <= 0 || _source_image_height <= 0) {
                     if (_has_image && !_image_path.empty()) {
                         std::error_code error;
@@ -932,13 +833,12 @@ namespace geosun::splat::core {
                 }
             }
         } else if (!path.empty() && geosun::splat::core::native_fs::exists(path)) {
-            mask = read_mask_image(path, true, resize_factor, max_width, apply_undistortion, nearest_resize);
+            mask = read_mask_image(path, true, resize_factor, max_width, nearest_resize);
         } else {
             return Tensor();
         }
 
-        mask = finish_mask(std::move(mask), resize_factor, max_width, invert_mask, mask_threshold, binarize,
-                           apply_undistortion && raw.is_valid());
+        mask = finish_mask(std::move(mask), invert_mask, mask_threshold, binarize);
         LOG_DEBUG("Loaded mask for {}: [{},{}]", _image_name, mask.shape()[0], mask.shape()[1]);
 
         const std::lock_guard lock(_mask_mutex);
@@ -950,7 +850,6 @@ namespace geosun::splat::core {
             _cached_mask_invert = invert_mask;
             _cached_mask_threshold = mask_threshold;
             _cached_mask_binarize = binarize;
-            _cached_mask_was_undistorted = _undistort_prepared && apply_undistortion;
             _cached_mask_nearest_resize = nearest_resize;
         }
         return mask;
@@ -1011,19 +910,9 @@ namespace geosun::splat::core {
             depth = depth.squeeze(2);
         }
 
-        if (_undistort_prepared) {
-            const auto scaled = prepare_undistort_params(
-                _undistort_params,
-                static_cast<int>(depth.shape()[1]),
-                static_cast<int>(depth.shape()[0]),
-                resize_factor,
-                max_width);
-            depth = undistort_depth_area(depth.contiguous(), scaled, _stream);
-        } else {
-            if (!_image_size_loaded)
-                load_image_size(resize_factor, max_width);
-            depth = resize_depth_prior(depth.contiguous(), _image_height, _image_width, _stream);
-        }
+        if (!_image_size_loaded)
+            load_image_size(resize_factor, max_width);
+        depth = resize_depth_prior(depth.contiguous(), _image_height, _image_width, _stream);
 
         _cached_depth = depth.contiguous();
         if (_stream) {
@@ -1037,8 +926,7 @@ namespace geosun::splat::core {
     }
 
     Tensor Camera::load_and_get_normal(const int resize_factor, const int max_width,
-                                       const NormalPriorDecode& decode,
-                                       const bool apply_undistortion) {
+                                       const NormalPriorDecode& decode) {
         if (_normal_loaded && _cached_normal.is_valid()) {
             return _cached_normal;
         }
@@ -1128,19 +1016,9 @@ namespace geosun::splat::core {
                                 : normal_present.to(normal.device(), _stream))
                      .contiguous();
 
-        if (_undistort_prepared && apply_undistortion) {
-            const auto scaled = prepare_undistort_params(
-                _undistort_params,
-                static_cast<int>(normal.shape()[2]),
-                static_cast<int>(normal.shape()[1]),
-                resize_factor,
-                max_width);
-            normal = undistort_normal_area(normal.contiguous(), scaled, _stream);
-        } else {
-            if (!_image_size_loaded)
-                load_image_size(resize_factor, max_width);
-            normal = resize_normal_prior(normal.contiguous(), _image_height, _image_width, _stream);
-        }
+        if (!_image_size_loaded)
+            load_image_size(resize_factor, max_width);
+        normal = resize_normal_prior(normal.contiguous(), _image_height, _image_width, _stream);
 
         _cached_normal = normal.contiguous();
         if (_stream) {
@@ -1159,71 +1037,6 @@ namespace geosun::splat::core {
             _depth_quantization_step = has_depth() ? image_quantization_step(_depth_path) : 0.0f;
         }
         return _depth_quantization_step;
-    }
-
-    void Camera::precompute_undistortion(float blank_pixels) {
-        if (_undistort_precomputed)
-            return;
-        if (!has_distortion())
-            return;
-
-        _undistort_params = compute_undistort_params(
-            _focal_x, _focal_y, _center_x, _center_y,
-            _camera_width, _camera_height,
-            _radial_distortion, _tangential_distortion,
-            _camera_model_type, blank_pixels);
-
-        _undistort_precomputed = true;
-    }
-
-    void Camera::adopt_undistortion(const UndistortParams& params, const UndistortDestination destination) noexcept {
-        _undistort_params = params;
-        _undistort_destination = destination;
-        _undistort_precomputed = true;
-    }
-
-    void Camera::prepare_undistortion(float blank_pixels) {
-        if (_undistort_prepared)
-            return;
-
-        precompute_undistortion(blank_pixels);
-        if (!_undistort_precomputed)
-            return;
-
-        // The calibration can describe a larger image than the selected image folder.
-        // Keep the source calibration intact, but size the shared destination grid
-        // at the file's resolution before applying the training resize and cap.
-        if (_undistort_destination == UndistortDestination::Calibration &&
-            _has_image && geosun::splat::core::native_fs::exists(_image_path)) {
-            const auto [width, height, channels] = get_image_info(_image_path);
-            auto& params = _undistort_params;
-            if (width < params.src_width || height < params.src_height) {
-                const int dst_width = std::max(1, static_cast<int>(std::lround(
-                                                      static_cast<double>(params.dst_width) *
-                                                      std::min(width, params.src_width) / params.src_width)));
-                const int dst_height = std::max(1, static_cast<int>(std::lround(
-                                                       static_cast<double>(params.dst_height) *
-                                                       std::min(height, params.src_height) / params.src_height)));
-                const float scale_x = static_cast<float>(dst_width) / params.dst_width;
-                const float scale_y = static_cast<float>(dst_height) / params.dst_height;
-                params.dst_fx *= scale_x;
-                params.dst_fy *= scale_y;
-                params.dst_cx *= scale_x;
-                params.dst_cy *= scale_y;
-                params.dst_width = dst_width;
-                params.dst_height = dst_height;
-            }
-        }
-
-        _focal_x = _undistort_params.dst_fx;
-        _focal_y = _undistort_params.dst_fy;
-        _center_x = _undistort_params.dst_cx;
-        _center_y = _undistort_params.dst_cy;
-        _camera_width = _undistort_params.dst_width;
-        _camera_height = _undistort_params.dst_height;
-        _FoVx = focal2fov(_focal_x, _camera_width);
-        _FoVy = focal2fov(_focal_y, _camera_height);
-        _undistort_prepared = true;
     }
 
     void Camera::translate(const Tensor& trans) {
@@ -1311,19 +1124,6 @@ namespace geosun::splat::core {
             _cam_position.sync_to_stream(stream);
             _cam_position.set_stream(stream);
         }
-    }
-
-    bool Camera::has_distortion() const noexcept {
-        // A panorama has no lens correction of its own.
-        if (_camera_model_type == CameraModelType::EQUIRECTANGULAR)
-            return false;
-        if (_radial_distortion.is_valid() && _radial_distortion.numel() > 0)
-            return true;
-        if (_tangential_distortion.is_valid() && _tangential_distortion.numel() > 0)
-            return true;
-        if (_camera_model_type != CameraModelType::PINHOLE)
-            return true;
-        return false;
     }
 
 } // namespace geosun::splat::core

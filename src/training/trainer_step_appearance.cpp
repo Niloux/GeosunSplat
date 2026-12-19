@@ -305,7 +305,6 @@ namespace geosun::splat::training {
 
     std::expected<void, std::string> attach_rolling_shutter_from_dataset(
         const std::filesystem::path& data_path,
-        const bool undistort,
         const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
         clear_rolling_shutter(cameras);
         auto table = read_rolling_shutter(data_path);
@@ -313,12 +312,6 @@ namespace geosun::splat::training {
             return std::unexpected(table.error());
         }
         if (!*table) {
-            return {};
-        }
-        if (undistort) {
-            LOG_WARN("{} found but Undistort is enabled; undistorted images have no readout lines, "
-                     "training treats them as global shutter",
-                     ROLLING_SHUTTER_SIDECAR);
             return {};
         }
         if (auto attached = attach_rolling_shutter(**table, cameras); !attached) {
@@ -332,76 +325,11 @@ namespace geosun::splat::training {
 
     std::expected<void, std::string> Trainer::initialize_rolling_shutter(
         const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
-        return attach_rolling_shutter_from_dataset(
-            params_.dataset.data_path, false, cameras);
+        return attach_rolling_shutter_from_dataset(params_.dataset.data_path, cameras);
     }
 
-    namespace trainer_detail {
-        std::vector<std::pair<int, float>> collect_ppisp_exif_evs(
-            const CameraDataset& dataset,
-            const PPISP& ppisp,
-            const std::filesystem::path& data_path) {
-            std::vector<int> uids;
-            std::vector<std::filesystem::path> paths;
-            std::vector<std::filesystem::path> rel_names;
-            for (const auto& cam : dataset.get_cameras()) {
-                if (cam && ppisp.is_known_frame(cam->uid())) {
-                    uids.push_back(cam->uid());
-                    paths.push_back(cam->image_path());
-                    rel_names.push_back(geosun::splat::core::utf8_to_path(cam->image_name()));
-                }
-            }
-            const auto exifs = geosun::splat::core::photo_exif_for_training_images(paths, data_path, rel_names);
-            struct Entry {
-                int uid;
-                double ev;
-                std::string group_key;
-                uint8_t factor_mask;
-            };
-            std::vector<Entry> entries;
-            entries.reserve(exifs.size());
-            std::unordered_map<std::string, std::pair<double, size_t>> group_sums;
-            bool any_incomplete = false;
-            for (size_t i = 0; i < exifs.size(); ++i) {
-                if (!exifs[i].exposure_ev) {
-                    continue;
-                }
-                const auto mask = exifs[i].exposure_factor_mask;
-                any_incomplete = any_incomplete || (mask != 0x7u);
-                const std::string key =
-                    geosun::splat::core::path_to_utf8(rel_names[i].parent_path()) + "#" + std::to_string(mask);
-                entries.push_back({uids[i], *exifs[i].exposure_ev, key, mask});
-                auto& acc = group_sums[key];
-                acc.first += *exifs[i].exposure_ev;
-                acc.second += 1;
-            }
-            // Partial factor masks (missing N or ISO) shift the raw log2 baseline across cameras/subfolders.
-            // Center each (parent_folder, factor_mask) group around zero when partial tags mix with other groups.
-            const bool recenter_groups = any_incomplete && group_sums.size() > 1;
-            std::vector<std::pair<int, float>> uid_ev;
-            uid_ev.reserve(entries.size());
-            for (const auto& entry : entries) {
-                double ev = entry.ev;
-                if (recenter_groups) {
-                    const auto& [sum, count] = group_sums.at(entry.group_key);
-                    ev -= sum / static_cast<double>(count);
-                }
-                uid_ev.emplace_back(entry.uid, static_cast<float>(ev));
-            }
-            return uid_ev;
-        }
-    } // namespace trainer_detail
-
     void Trainer::refresh_dc_max_rgb() {
-        if (ppisp_ && params_.optimization.ppisp_active() &&
-            params_.optimization.ppisp_exposure_from_exif && ppisp_->isFinalized()) {
-            const float min_exp = ppisp_->min_exposure_ev();
-            cached_dc_max_rgb_ = std::isfinite(min_exp)
-                                     ? std::clamp(std::exp2(-min_exp) * 1.15f, 1.0f, 8.0f)
-                                     : 1.0f;
-        } else {
-            cached_dc_max_rgb_ = 1.0f;
-        }
+        cached_dc_max_rgb_ = 1.0f;
     }
 
     std::expected<void, std::string> Trainer::initialize_ppisp() {
@@ -435,7 +363,6 @@ namespace geosun::splat::training {
                 config.vig_non_pos = 0.0f;
                 config.vig_channel = 0.0f;
                 config.vig_alpha_l2 = 0.0f;
-                config.exposure_prior = params_.optimization.ppisp_exposure_from_exif ? 0.02f : 0.0f;
                 config.color_l2 = 0.0f;
             } else {
                 const float reg_weight = params_.optimization.ppisp_reg_weight;
@@ -461,28 +388,6 @@ namespace geosun::splat::training {
                      config.lr,
                      config.warmup_steps, config.train_crf, config.train_vignetting);
 
-            const bool resume = params_.resume_checkpoint.has_value();
-            if (params_.optimization.ppisp_exposure_from_exif && !resume) {
-                const auto uid_ev = collect_ppisp_exif_evs(
-                    *train_dataset_, *ppisp_, params_.dataset.data_path);
-                const int n = static_cast<int>(uid_ev.size());
-                const int m = ppisp_->num_frames();
-                if (n == 0) {
-                    LOG_DEBUG("PPISP exposure EXIF seed skipped: no tags in {} frames", m);
-                } else {
-                    double sum = 0.0;
-                    for (const auto& item : uid_ev) {
-                        sum += static_cast<double>(item.second);
-                    }
-                    const double mean = sum / static_cast<double>(n);
-                    ppisp_exif_exposure_mean_ = static_cast<float>(mean);
-                    ppisp_->set_exif_exposure_mean(ppisp_exif_exposure_mean_);
-                    ppisp_->seed_exposure(uid_ev);
-                    LOG_INFO("PPISP exposure seeded from EXIF for {} of {} frames (mean {:.2f} EV)",
-                             n, m, mean);
-                }
-            }
-
             refresh_dc_max_rgb();
 
             return {};
@@ -494,22 +399,12 @@ namespace geosun::splat::training {
     struct Trainer::HoldoutAppearanceCache {
         std::mutex mutex;
         std::optional<HoldoutAppearanceIndex> index;
-        struct PhotoExposure {
-            int photo_uid;
-            double ev;
-        };
-        std::unordered_map<int, PhotoExposure> training_exif;
         const PPISP* model = nullptr;
         int model_frames = 0;
-        std::map<int, ExposureFit> fits;
-        int64_t fitted_step = -1;
 
         void build(const Trainer& trainer) {
             model = trainer.ppisp_.get();
             model_frames = model->num_frames();
-            training_exif.clear();
-            fits.clear();
-            fitted_step = -1;
             std::vector<HoldoutAppearanceFrame> frames;
             const auto add = [&](const auto& dataset, bool training) {
                 if (!dataset)
@@ -518,10 +413,7 @@ namespace geosun::splat::training {
                     if (training && (!model->is_known_frame(camera->uid()) ||
                                      model->camera_for_frame(camera->uid()) != camera->camera_id()))
                         continue;
-                    const auto exif = trainer.photograph_exif(*camera);
-                    frames.push_back({camera.get(), training, exif});
-                    if (training && exif.complete_exposure)
-                        training_exif.emplace(camera->uid(), PhotoExposure{camera->photograph_uid(), *exif.exposure_ev});
+                    frames.push_back({camera.get(), training});
                 }
             };
             add(trainer.train_dataset_, true);
@@ -529,39 +421,7 @@ namespace geosun::splat::training {
             index.emplace(frames);
         }
 
-        void fit(const PPISP& ppisp, float seed_mean) {
-            fits.clear();
-            // A photograph expanded into several pinhole views contributes once.
-            struct Photograph {
-                double exif = 0, learned_sum = 0;
-                int views = 0;
-            };
-            std::map<std::pair<int, int>, Photograph> photos;
-            for (const auto& [uid, learned] : ppisp.frame_exposures_by_uid()) {
-                const auto tag = training_exif.find(uid);
-                if (tag == training_exif.end() || !std::isfinite(learned))
-                    continue;
-                auto& photo = photos[{ppisp.camera_for_frame(uid), tag->second.photo_uid}];
-                photo.exif = tag->second.ev;
-                photo.learned_sum += learned;
-                ++photo.views;
-            }
-            for (const auto& [key, photo] : photos) {
-                const double learned = photo.learned_sum / photo.views;
-                fits[key.first].add(photo.exif, learned);
-                LOG_DEBUG("PPISP training photograph camera={} uid={} exif_ev={:.12g} learned_ev={:.12g} seed_mean={:.9g}",
-                          key.first, key.second, photo.exif, learned, seed_mean);
-            }
-            for (const auto& [camera, fit] : fits) {
-                const auto format = [](std::optional<double> v) { return v ? std::format("{:.6f}", *v) : "unavailable"; };
-                LOG_INFO("Held-out exposure fit camera={} training_photos={} slope={} r_squared={}",
-                         camera, fit.count, format(fit.slope()), format(fit.r_squared()));
-            }
-            fitted_step = ppisp.get_step();
-        }
-
-        std::pair<std::optional<HoldoutAppearanceSelection>, float> select(
-            const Trainer& trainer, const core::Camera& camera, bool use_exif_exposure) {
+        std::optional<HoldoutAppearanceSelection> select(const Trainer& trainer, const core::Camera& camera) {
             std::lock_guard lock(mutex);
             if (!index || model != trainer.ppisp_.get() || model_frames != trainer.ppisp_->num_frames())
                 build(trainer);
@@ -570,17 +430,7 @@ namespace geosun::splat::training {
                 build(trainer);
                 selection = index->lookup(camera.uid());
             }
-            float delta = 0.0f;
-            if (use_exif_exposure && trainer.ppisp_exif_exposure_mean_ && !training_exif.empty()) {
-                if (fitted_step != trainer.ppisp_->get_step())
-                    fit(*trainer.ppisp_, *trainer.ppisp_exif_exposure_mean_);
-                const auto found = fits.find(camera.camera_id());
-                if (selection && selection->exif_difference && found != fits.end()) {
-                    if (const auto slope = found->second.slope())
-                        delta = static_cast<float>(*slope * *selection->exif_difference);
-                }
-            }
-            return {selection, delta};
+            return selection;
         }
     };
 
@@ -602,9 +452,8 @@ namespace geosun::splat::training {
             return;
         const int n = eval_ppisp_applied_.load();
         const int nearest = eval_ppisp_nearest_.load();
-        const int exif = eval_ppisp_exif_.load();
-        LOG_INFO("Eval: PPISP applied to {} frames ({} from the nearest training frames, {} with EXIF exposure)",
-                 n, nearest, exif);
+        LOG_INFO("Eval: PPISP applied to {} frames ({} from the nearest training frames)",
+                 n, nearest);
     }
 
     geosun::splat::core::Tensor Trainer::applyPPISPForEval(const geosun::splat::core::Tensor& rgb,
@@ -637,26 +486,15 @@ namespace geosun::splat::training {
             std::optional<HoldoutAppearanceCache> temporary;
             if (!cache)
                 cache = &temporary.emplace();
-            const auto [selection, delta] = cache->select(*this, cam, params.optimization.ppisp_exposure_from_exif);
+            const auto selection = cache->select(*this, cam);
             if (selection) {
                 eval_ppisp_nearest_.fetch_add(1, std::memory_order_relaxed);
                 return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id, selection->left_uid,
-                                                         selection->right_uid, selection->fraction, delta);
+                                                         selection->right_uid, selection->fraction, 0.0f);
             }
         }
 
-        float exposure = 0.0f;
-        if (ppisp_exif_exposure_mean_) {
-            const auto ev = geosun::splat::core::exif_exposure_ev_for_training_image(
-                cam.image_path(), params.dataset.data_path);
-            if (ev) {
-                exposure = std::clamp(0.5f * (static_cast<float>(*ev) - *ppisp_exif_exposure_mean_),
-                                      -16.0f, 16.0f);
-                eval_ppisp_exif_.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-
-        return ppisp_->apply_with_exposure(rgb_chw, camera_id, exposure);
+        return ppisp_->apply_with_exposure(rgb_chw, camera_id, 0.0f);
     }
 
     int Trainer::ppisp_camera_index(const int camera_uid, const int camera_id) const {

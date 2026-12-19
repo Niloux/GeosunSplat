@@ -348,7 +348,6 @@ namespace geosun::splat::training {
         float fy = 0.0f;
         float cx = 0.0f;
         float cy = 0.0f;
-        bool undistorted = false;
     };
 
     struct PreparedEvaluationView {
@@ -412,7 +411,7 @@ namespace geosun::splat::training {
 
     using EvaluationRenderFn =
         std::function<geosun::splat::Result<EvaluationRenderResult>(geosun::splat::core::Camera&, float)>;
-    // Receives the dataset view and the camera to render it with, which differs once undistorted or resized.
+    // Receives the dataset view and the camera to render it with, which may differ when resized.
     using EvaluationViewRenderFn =
         std::function<geosun::splat::Result<EvaluationRenderResult>(geosun::splat::core::Camera&, geosun::splat::core::Camera&, float)>;
 
@@ -451,12 +450,6 @@ namespace geosun::splat::training {
     // A loader sized for decoding one evaluation image at a time.
     [[nodiscard]] std::unique_ptr<geosun::splat::io::PipelinedImageLoader> make_eval_image_loader(
         const geosun::splat::core::param::TrainingParameters& params);
-
-    // Load parameters that decode path the way camera's reference image is decoded for evaluation, so identical
-    // files score identically. undistort=false keeps the image in its own lens when the reference is undistorted.
-    [[nodiscard]] geosun::splat::io::LoadParams evaluation_load_params_like_reference(
-        const std::filesystem::path& path, const geosun::splat::core::Camera& camera,
-        const geosun::splat::core::param::TrainingParameters& params, bool undistort);
 
     struct NormalMetricsSummary {
         float mean_angle_deg = 0.0f;

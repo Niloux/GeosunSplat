@@ -749,12 +749,6 @@ namespace geosun::splat::core::param {
             .locale("training_params.ppisp")
             .tooltip("training.tooltip.ppisp")
             .all_strategies()
-            .bool_prop(&OptimizationParameters::ppisp_exposure_from_exif,
-                       "ppisp_exposure_from_exif", "EXIF Exposure", d.ppisp_exposure_from_exif,
-                       "Seed per-frame PPISP exposure from image EXIF")
-            .locale("training_params.ppisp_exposure_from_exif")
-            .tooltip("training.tooltip.ppisp_exposure_from_exif")
-            .all_strategies()
             .float_prop(&OptimizationParameters::ppisp_lr,
                         "ppisp_lr", "PPISP Learning Rate", d.ppisp_lr, 0.0f, 0.1f,
                         "Learning rate for PPISP parameters")
@@ -793,7 +787,7 @@ namespace geosun::splat::core::param {
                        "ppisp_holdout_appearance", "Held-Out Photo Appearance", d.ppisp_holdout_appearance,
                        {{"Mean", PPISPHoldoutAppearance::Mean, "training.options.ppisp_holdout_appearance.mean", "mean"},
                         {"Nearest", PPISPHoldoutAppearance::Nearest, "training.options.ppisp_holdout_appearance.nearest", "nearest"}},
-                       "Nearest uses bracketing training photos from the same camera and capture day, or photo folder for undated photos. Complete EXIF exposure tags can refine its exposure")
+                       "Nearest uses bracketing training photos from the same camera and photo folder")
             .locale("training_params.ppisp_holdout_appearance")
             .tooltip("training.tooltip.ppisp_holdout_appearance")
             .flags(PROP_ADVANCED)
@@ -826,16 +820,6 @@ namespace geosun::splat::core::param {
                        "Also compute FLIP per evaluated image and save its error map next to the evaluation images")
             .locale("training_params.eval_flip")
             .tooltip("training.tooltip.eval_flip")
-            .all_strategies()
-            .enum_prop(&OptimizationParameters::eval_space,
-                       "eval_space", "Eval Space", d.eval_space,
-                       {{"Distorted", EvalSpace::Distorted, "training.options.eval_space.distorted", "distorted"},
-                        {"Undistorted", EvalSpace::Undistorted, "training.options.eval_space.undistorted", "undistorted"}},
-                       "Reference images for evaluation with --undistort: distorted = the original "
-                       "images, with the render warped into the original lens; undistorted = the "
-                       "undistorted training images")
-            .locale("training_params.eval_space")
-            .tooltip("training.tooltip.eval_space")
             .all_strategies()
             .enum_prop(&OptimizationParameters::eval_bit_depth,
                        "eval_bit_depth", "Eval Bit Depth", d.eval_bit_depth,

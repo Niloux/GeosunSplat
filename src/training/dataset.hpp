@@ -6,7 +6,6 @@
 
 #include "core/alloc_counter.hpp"
 #include "core/camera.hpp"
-#include "core/image_sharpen.hpp"
 #include "core/logger.hpp"
 #include "core/normal_prior_rotation.hpp"
 #include "core/path_utils.hpp"
@@ -212,7 +211,6 @@ namespace geosun::splat::training {
         int resize_factor = 1;
         int max_width = 0;
         int test_every = 8;
-        geosun::splat::core::SharpenParams sharpen;
     };
 
     /// Camera dataset - loads images from cameras
@@ -353,7 +351,6 @@ namespace geosun::splat::training {
 
         int get_resize_factor() const { return config_.resize_factor; }
         int get_max_width() const { return config_.max_width; }
-        const geosun::splat::core::SharpenParams& get_sharpen() const { return config_.sharpen; }
 
         /// Returns fraction of non-JPEG images (0.0 = all JPEG, 1.0 = none)
         [[nodiscard]] float get_non_jpeg_ratio() const { return non_jpeg_ratio(cameras_); }
@@ -385,13 +382,13 @@ namespace geosun::splat::training {
         bool mask_keep_segment_band = false;
     };
 
-    // A depth or normal prior travels at its own size only when that size is known, the camera is not
-    // undistorted and the prior holds no more pixels than the target it would be resized to; every
+    // A depth or normal prior travels at its own size only when that size is known
+    // and the prior holds no more pixels than the target it would be resized to; every
     // other prior is resized to the target by the pipelined loader.
-    [[nodiscard]] inline bool prior_keeps_own_size(const geosun::splat::core::Camera& cam,
+    [[nodiscard]] inline bool prior_keeps_own_size(const geosun::splat::core::Camera& /*cam*/,
                                                    const geosun::splat::core::Camera::PriorSize prior,
                                                    const int target_width, const int target_height) {
-        return !cam.is_undistort_prepared() && prior.width > 0 && prior.height > 0 &&
+        return prior.width > 0 && prior.height > 0 &&
                target_width > 0 && target_height > 0 &&
                static_cast<int64_t>(prior.width) * prior.height <= static_cast<int64_t>(target_width) * target_height;
     }
@@ -482,7 +479,6 @@ namespace geosun::splat::training {
                         aux_config_.invert_masks,
                         aux_config_.mask_threshold,
                         !segment_and_ignore,
-                        true,
                         aux_config_.mask_keep_high_band);
                     if (m.is_valid()) {
                         example.mask = std::move(m);
@@ -555,8 +551,7 @@ namespace geosun::splat::training {
             request.path = cam->image_path();
             request.params.resize_factor = dataset_->get_resize_factor();
             request.params.max_width = dataset_->get_max_width();
-            request.params.output_uint8 = !config_.use_16bit_color;
-            request.params.sharpen = dataset_->get_sharpen();
+            request.params.output_uint8 = true;
             if (!cam->image_size_loaded() ||
                 (dataset_->get_max_width() > 0 &&
                  (cam->image_height() > dataset_->get_max_width() ||
@@ -565,10 +560,6 @@ namespace geosun::splat::training {
             }
             request.aux_target_width = cam->image_width();
             request.aux_target_height = cam->image_height();
-            if (cam->is_undistort_prepared()) {
-                request.undistort = &cam->undistort_params();
-                request.params.undistort = request.undistort;
-            }
 
             request.fill_masked_rgb = aux_config_.fill_masked_rgb;
             request.mask_keep_high_band = aux_config_.mask_keep_high_band;

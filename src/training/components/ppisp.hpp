@@ -64,7 +64,6 @@ namespace geosun::splat::training {
         float crf_channel = 0.1f;   // Encourage similar CRF across RGB channels
         bool train_crf = true;      // When false, CRF stays at identity and is not stepped
         float vig_alpha_l2 = 0.0f;   // L2 penalty on vignetting alpha coefficients
-        float exposure_prior = 0.0f; // Affine-invariant L2 anchor to EXIF relative EV prior
         float color_l2 = 0.0f;       // Per-frame L2 penalty on ZCA color latents
         bool train_vignetting = true; // When false, vignetting stays at zero/identity and is not stepped
         bool use_adagrad = false;    // When true, use unscheduled AdaGrad accumulator (exp_avg_sq_)
@@ -92,14 +91,6 @@ namespace geosun::splat::training {
         /// Finalize registration and allocate tensors (must call after all register_frame calls)
         void finalize();
 
-        /// Write 0.5 * (ev - mean) into exposure_params_ for known UIDs. Moments unchanged.
-        void seed_exposure(const std::vector<std::pair<int, float>>& uid_ev);
-
-        /// Install zero-centered per-frame EXIF prior without modifying exposure_params_.
-        void set_exposure_prior(const std::vector<std::pair<int, float>>& uid_ev);
-
-        void set_exif_exposure_mean(std::optional<float> mean) { exif_exposure_mean_ = mean; }
-        [[nodiscard]] std::optional<float> exif_exposure_mean() const { return exif_exposure_mean_; }
         void set_train_crf(bool train) { config_.train_crf = train; }
         [[nodiscard]] bool train_crf() const { return config_.train_crf; }
         void set_train_vignetting(bool train) { config_.train_vignetting = train; }
@@ -230,12 +221,6 @@ namespace geosun::splat::training {
 
         /// Mean per-frame exposure EV (CPU; for eval diagnostics).
         [[nodiscard]] float mean_exposure_ev() const;
-        /// Minimum per-frame exposure EV across finalized frames (CPU).
-        [[nodiscard]] float min_exposure_ev() const;
-        /// Fitted affine EXIF prior slope clamped to [0.0, 0.60], or 0.5f when unavailable (CPU).
-        [[nodiscard]] float exposure_prior_slope() const;
-        /// RMS residual of exposure_params_ against the affine EXIF prior over valid frames (CPU).
-        [[nodiscard]] float exposure_prior_rms() const;
         /// RMS of per-frame ZCA color latents (CPU).
         [[nodiscard]] float color_latent_rms() const;
         /// Max absolute mean of the 8 colour offsets after ZCA (CPU; for eval diagnostics).
@@ -366,17 +351,10 @@ namespace geosun::splat::training {
         std::unordered_map<int, int> uid_to_frame_idx_;
         std::unordered_map<int, int> uid_to_camera_id_;
         bool finalized_ = false;
-        std::optional<float> exif_exposure_mean_;
 
         // ZCA pinv block-diagonal matrix for color mean regularization [8x8]
         geosun::splat::core::Tensor color_pinv_block_diag_;
 
-        // EXIF relative exposure prior over training frames [num_frames]
-        geosun::splat::core::Tensor exif_ev_centered_;
-        geosun::splat::core::Tensor exif_ev_valid_;
-        int exif_ev_count_ = 0;
-        float exif_ev_ss_ = 0.0f;
-        bool has_exif_prior_ = false;
         std::vector<int64_t> frame_steps_;
     };
 

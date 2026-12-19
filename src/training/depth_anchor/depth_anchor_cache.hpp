@@ -40,7 +40,7 @@ namespace geosun::splat::training {
     // disparity and depth candidates), so the caller resolves the dataset prior.
     // The optional progress callback fires once per depth camera as it is
     // projected, with (done, total_depth_cameras).
-    // The camera's lens as the GPU projection models it; pinhole once undistortion is prepared.
+    // The camera's lens as the GPU projection models it.
     [[nodiscard]] kernels::DepthCameraProjection depth_camera_projection(
         const geosun::splat::core::Camera& cam, bool prior_is_ray_distance = false);
     [[nodiscard]] kernels::DepthCameraProjection photograph_projection(const geosun::splat::core::Camera& cam);

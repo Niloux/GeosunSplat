@@ -26,8 +26,8 @@ namespace geosun::splat::training {
 
     namespace {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C465050; // "LFPP"
-        constexpr uint32_t CHECKPOINT_MIN_VERSION = 2;
-        constexpr uint32_t CHECKPOINT_VERSION = 4;
+        constexpr uint32_t CHECKPOINT_MIN_VERSION = 5;
+        constexpr uint32_t CHECKPOINT_VERSION = 5;
         constexpr uint32_t CONFIG_SCHEMA_VERSION = 6;
         constexpr uint32_t CONFIG_SCHEMA_V1_BYTES = 76;
         constexpr uint32_t CONFIG_SCHEMA_V2_BYTES = 80;
@@ -35,22 +35,6 @@ namespace geosun::splat::training {
         constexpr uint32_t CONFIG_SCHEMA_V4_BYTES = 96;
         constexpr uint32_t CONFIG_SCHEMA_V5_BYTES = 100;
         constexpr uint32_t CONFIG_SCHEMA_V6_BYTES = 104;
-
-        struct LegacyConfigV2 {
-            double lr;
-            double beta1;
-            double beta2;
-            double eps;
-            int warmup_steps;
-            double warmup_start_factor;
-            double final_lr_factor;
-            float exposure_mean;
-            float vig_center;
-            float vig_channel;
-            float vig_non_pos;
-            float color_mean;
-            float crf_channel;
-        };
 
         void serialize_config(std::ostream& os, const PPISP::Config& config) {
             using config_serialization_detail::write_little_endian;
@@ -74,7 +58,7 @@ namespace geosun::splat::training {
             write_little_endian(os, config.crf_channel, "PPISP config crf_channel");
             write_little_endian(os, static_cast<int32_t>(config.train_crf ? 1 : 0), "PPISP config train_crf");
             write_little_endian(os, config.vig_alpha_l2, "PPISP config vig_alpha_l2");
-            write_little_endian(os, config.exposure_prior, "PPISP config exposure_prior");
+            write_little_endian(os, 0.0f, "PPISP config reserved");
             write_little_endian(os, config.color_l2, "PPISP config color_l2");
             write_little_endian(os, static_cast<int32_t>(config.train_vignetting ? 1 : 0),
                                 "PPISP config train_vignetting");
@@ -122,7 +106,7 @@ namespace geosun::splat::training {
             }
             if (payload_bytes >= CONFIG_SCHEMA_V3_BYTES) {
                 config.vig_alpha_l2 = read_little_endian<float>(is, "PPISP config vig_alpha_l2");
-                config.exposure_prior = read_little_endian<float>(is, "PPISP config exposure_prior");
+                (void)read_little_endian<float>(is, "PPISP config reserved");
                 config.color_l2 = read_little_endian<float>(is, "PPISP config color_l2");
                 consumed = CONFIG_SCHEMA_V3_BYTES;
             }
@@ -147,43 +131,6 @@ namespace geosun::splat::training {
             config_serialization_detail::skip_bytes(
                 is, payload_bytes - consumed, "PPISP config");
             return config;
-        }
-
-        [[nodiscard]] PPISP::Config deserialize_legacy_config(std::istream& is) {
-            static_assert(std::is_standard_layout_v<LegacyConfigV2>);
-            static_assert(sizeof(LegacyConfigV2) == 80);
-            static_assert(offsetof(LegacyConfigV2, lr) == 0);
-            static_assert(offsetof(LegacyConfigV2, beta1) == 8);
-            static_assert(offsetof(LegacyConfigV2, beta2) == 16);
-            static_assert(offsetof(LegacyConfigV2, eps) == 24);
-            static_assert(offsetof(LegacyConfigV2, warmup_steps) == 32);
-            static_assert(offsetof(LegacyConfigV2, warmup_start_factor) == 40);
-            static_assert(offsetof(LegacyConfigV2, final_lr_factor) == 48);
-            static_assert(offsetof(LegacyConfigV2, exposure_mean) == 56);
-            static_assert(offsetof(LegacyConfigV2, vig_center) == 60);
-            static_assert(offsetof(LegacyConfigV2, vig_channel) == 64);
-            static_assert(offsetof(LegacyConfigV2, vig_non_pos) == 68);
-            static_assert(offsetof(LegacyConfigV2, color_mean) == 72);
-            static_assert(offsetof(LegacyConfigV2, crf_channel) == 76);
-
-            LegacyConfigV2 legacy{};
-            geosun::splat::core::serialization_detail::read_exact(
-                is, &legacy, sizeof(legacy), "legacy PPISP configuration");
-            return {
-                .lr = legacy.lr,
-                .beta1 = legacy.beta1,
-                .beta2 = legacy.beta2,
-                .eps = legacy.eps,
-                .warmup_steps = legacy.warmup_steps,
-                .warmup_start_factor = legacy.warmup_start_factor,
-                .final_lr_factor = legacy.final_lr_factor,
-                .exposure_mean = legacy.exposure_mean,
-                .vig_center = legacy.vig_center,
-                .vig_channel = legacy.vig_channel,
-                .vig_non_pos = legacy.vig_non_pos,
-                .color_mean = legacy.color_mean,
-                .crf_channel = legacy.crf_channel,
-            };
         }
 
         void serialize_int_map(std::ostream& os, const std::unordered_map<int, int>& m) {
@@ -248,103 +195,6 @@ namespace geosun::splat::training {
         finalized_ = true;
 
         LOG_DEBUG("PPISP: {} cameras, {} frames, lr={:.2e}", num_cameras_, num_frames_, config_.lr);
-    }
-
-    void PPISP::seed_exposure(const std::vector<std::pair<int, float>>& uid_ev) {
-        assert(finalized_ && "Must call finalize() before seed_exposure()");
-        if (uid_ev.empty() || num_frames_ <= 0) {
-            set_exposure_prior(uid_ev);
-            return;
-        }
-
-        double sum = 0.0;
-        int n = 0;
-        for (const auto& [uid, ev] : uid_ev) {
-            if (!std::isfinite(ev) || !is_known_frame(uid)) {
-                continue;
-            }
-            sum += static_cast<double>(ev);
-            ++n;
-        }
-        if (n == 0) {
-            set_exposure_prior(uid_ev);
-            return;
-        }
-        const float mean = static_cast<float>(sum / static_cast<double>(n));
-
-        auto host = exposure_params_.cpu();
-        float* const ptr = host.ptr<float>();
-        for (const auto& [uid, ev] : uid_ev) {
-            if (!std::isfinite(ev)) {
-                continue;
-            }
-            const auto it = uid_to_frame_idx_.find(uid);
-            if (it == uid_to_frame_idx_.end()) {
-                continue;
-            }
-            ptr[it->second] = std::clamp(0.5f * (ev - mean), -16.0f, 16.0f); // PPISP_MIN/MAX_EXPOSURE_EV
-        }
-        exposure_params_.copy_from(host);
-        set_exposure_prior(uid_ev);
-    }
-
-    void PPISP::set_exposure_prior(const std::vector<std::pair<int, float>>& uid_ev) {
-        assert(finalized_ && "Must call finalize() before set_exposure_prior()");
-        if (uid_ev.empty() || num_frames_ <= 0) {
-            has_exif_prior_ = false;
-            exif_ev_count_ = 0;
-            exif_ev_ss_ = 0.0f;
-            return;
-        }
-
-        std::vector<float> raw(static_cast<size_t>(num_frames_), 0.0f);
-        std::vector<uint8_t> seen(static_cast<size_t>(num_frames_), 0);
-        for (const auto& [uid, ev] : uid_ev) {
-            if (!std::isfinite(ev)) {
-                continue;
-            }
-            const auto it = uid_to_frame_idx_.find(uid);
-            if (it == uid_to_frame_idx_.end()) {
-                continue;
-            }
-            const size_t idx = static_cast<size_t>(it->second);
-            raw[idx] = ev;
-            seen[idx] = 1;
-        }
-
-        double sum = 0.0;
-        int n = 0;
-        for (int f = 0; f < num_frames_; ++f) {
-            if (seen[static_cast<size_t>(f)]) {
-                sum += static_cast<double>(raw[static_cast<size_t>(f)]);
-                ++n;
-            }
-        }
-        if (n == 0) {
-            has_exif_prior_ = false;
-            exif_ev_count_ = 0;
-            exif_ev_ss_ = 0.0f;
-            return;
-        }
-
-        const double mean = sum / static_cast<double>(n);
-        std::vector<float> centered(static_cast<size_t>(num_frames_), 0.0f);
-        std::vector<float> valid(static_cast<size_t>(num_frames_), 0.0f);
-        double ss = 0.0;
-        for (int f = 0; f < num_frames_; ++f) {
-            if (seen[static_cast<size_t>(f)]) {
-                const float x = static_cast<float>(static_cast<double>(raw[static_cast<size_t>(f)]) - mean);
-                centered[static_cast<size_t>(f)] = x;
-                valid[static_cast<size_t>(f)] = 1.0f;
-                ss += static_cast<double>(x) * static_cast<double>(x);
-            }
-        }
-
-        exif_ev_centered_ = geosun::splat::core::Tensor::from_vector(centered, {static_cast<size_t>(num_frames_)}, geosun::splat::core::Device::CUDA);
-        exif_ev_valid_ = geosun::splat::core::Tensor::from_vector(valid, {static_cast<size_t>(num_frames_)}, geosun::splat::core::Device::CUDA);
-        exif_ev_count_ = n;
-        exif_ev_ss_ = static_cast<float>(ss);
-        has_exif_prior_ = true;
     }
 
     bool PPISP::is_known_frame(int uid) const { return uid_to_frame_idx_.find(uid) != uid_to_frame_idx_.end(); }
@@ -995,45 +845,6 @@ namespace geosun::splat::training {
             return (x > 0.0f) ? 1.0f : -1.0f;
         }
 
-        struct ExposurePriorFit {
-            float mean_e = 0.0f;
-            float slope = 0.0f;
-            float rms = 0.0f;
-        };
-
-        ExposurePriorFit fit_exposure_prior_cpu(const float* exp_ptr, const float* centered_ptr,
-                                                const float* valid_ptr, const int num_frames,
-                                                const int exif_ev_count, const float exif_ev_ss) {
-            ExposurePriorFit fit{};
-            if (!exp_ptr || !centered_ptr || !valid_ptr || num_frames <= 0 || exif_ev_count <= 0)
-                return fit;
-            double sum_e = 0.0;
-            double sum_xe = 0.0;
-            for (int f = 0; f < num_frames; ++f) {
-                if (valid_ptr[f] > 0.0f) {
-                    const float e = std::isfinite(exp_ptr[f]) ? exp_ptr[f] : 0.0f;
-                    const float x = std::isfinite(centered_ptr[f]) ? centered_ptr[f] : 0.0f;
-                    sum_e += static_cast<double>(e);
-                    sum_xe += static_cast<double>(x) * static_cast<double>(e);
-                }
-            }
-            fit.mean_e = static_cast<float>(sum_e / static_cast<double>(exif_ev_count));
-            fit.slope = (exif_ev_ss > 1.0e-4f)
-                            ? std::clamp(static_cast<float>(sum_xe / static_cast<double>(exif_ev_ss)), 0.0f, 0.60f)
-                            : 0.0f;
-            double sq_sum = 0.0;
-            for (int f = 0; f < num_frames; ++f) {
-                if (valid_ptr[f] > 0.0f) {
-                    const float e = std::isfinite(exp_ptr[f]) ? exp_ptr[f] : 0.0f;
-                    const float x = std::isfinite(centered_ptr[f]) ? centered_ptr[f] : 0.0f;
-                    const double r = static_cast<double>(e) - (static_cast<double>(fit.mean_e) +
-                                                                static_cast<double>(fit.slope) * static_cast<double>(x));
-                    sq_sum += r * r;
-                }
-            }
-            fit.rms = static_cast<float>(std::sqrt(sq_sum / static_cast<double>(exif_ev_count)));
-            return fit;
-        }
     } // namespace
 
     geosun::splat::core::Tensor PPISP::reg_loss_gpu() {
@@ -1049,15 +860,10 @@ namespace geosun::splat::training {
                     num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
                     stream, config_.vig_alpha_l2);
             }
-            if ((config_.exposure_prior > 0.0f && has_exif_prior_) || config_.color_l2 > 0.0f) {
+            if (config_.color_l2 > 0.0f) {
                 kernels::launch_ppisp_frame_reg(
-                    exposure_params_.ptr<float>(), nullptr,
                     color_params_.ptr<float>(), nullptr,
-                    has_exif_prior_ ? exif_ev_centered_.ptr<float>() : nullptr,
-                    has_exif_prior_ ? exif_ev_valid_.ptr<float>() : nullptr,
-                    exif_ev_count_, exif_ev_ss_,
                     vig_reg_loss_.ptr<float>(), num_frames_,
-                    has_exif_prior_ ? config_.exposure_prior : 0.0f,
                     config_.color_l2, stream);
             }
             return vig_reg_loss_;
@@ -1203,17 +1009,7 @@ namespace geosun::splat::training {
             total_loss += config_.crf_channel * crf_var_sum / static_cast<float>(num_cameras_ * 4);
         }
 
-        // 7. Affine-invariant EXIF exposure prior L2
-        if (config_.exposure_prior > 0.0f && has_exif_prior_ && exif_ev_count_ > 0) {
-            auto centered_cpu = exif_ev_centered_.cpu();
-            auto valid_cpu = exif_ev_valid_.cpu();
-            const auto fit = fit_exposure_prior_cpu(
-                exp_ptr, centered_cpu.ptr<float>(), valid_cpu.ptr<float>(),
-                num_frames_, exif_ev_count_, exif_ev_ss_);
-            total_loss += config_.exposure_prior * fit.rms * fit.rms;
-        }
-
-        // 8. Per-frame ZCA color latent L2
+        // 7. Per-frame ZCA color latent L2
         if (config_.color_l2 > 0.0f && num_frames_ > 0) {
             const int total = num_frames_ * 8;
             float color_sq_sum = 0.0f;
@@ -1241,15 +1037,10 @@ namespace geosun::splat::training {
                     num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
                     stream, config_.vig_alpha_l2);
             }
-            if ((config_.exposure_prior > 0.0f && has_exif_prior_) || config_.color_l2 > 0.0f) {
+            if (config_.color_l2 > 0.0f) {
                 kernels::launch_ppisp_frame_reg(
-                    exposure_params_.ptr<float>(), exposure_grad_.ptr<float>(),
                     color_params_.ptr<float>(), color_grad_.ptr<float>(),
-                    has_exif_prior_ ? exif_ev_centered_.ptr<float>() : nullptr,
-                    has_exif_prior_ ? exif_ev_valid_.ptr<float>() : nullptr,
-                    exif_ev_count_, exif_ev_ss_,
                     nullptr, num_frames_,
-                    has_exif_prior_ ? config_.exposure_prior : 0.0f,
                     config_.color_l2, stream, active_frame_idx);
             }
             return;
@@ -1396,35 +1187,7 @@ namespace geosun::splat::training {
             }
         }
 
-        // 7. Affine-invariant EXIF exposure prior gradient
-        if (config_.exposure_prior > 0.0f && has_exif_prior_ && exif_ev_count_ > 0) {
-            auto centered_cpu = exif_ev_centered_.cpu();
-            auto valid_cpu = exif_ev_valid_.cpu();
-            const float* centered_ptr = centered_cpu.ptr<float>();
-            const float* valid_ptr = valid_cpu.ptr<float>();
-            const auto fit = fit_exposure_prior_cpu(
-                exp_ptr, centered_ptr, valid_ptr,
-                num_frames_, exif_ev_count_, exif_ev_ss_);
-            if (active_frame_idx >= 0) {
-                if (active_frame_idx < num_frames_ && valid_ptr[active_frame_idx] > 0.0f) {
-                    const float e = std::isfinite(exp_ptr[active_frame_idx]) ? exp_ptr[active_frame_idx] : 0.0f;
-                    const float x = std::isfinite(centered_ptr[active_frame_idx]) ? centered_ptr[active_frame_idx] : 0.0f;
-                    exp_grad[static_cast<size_t>(active_frame_idx)] +=
-                        2.0f * config_.exposure_prior * (e - (fit.mean_e + fit.slope * x));
-                }
-            } else {
-                const float g_scale = 2.0f * config_.exposure_prior / static_cast<float>(exif_ev_count_);
-                for (int f = 0; f < num_frames_; ++f) {
-                    if (valid_ptr[f] > 0.0f) {
-                        const float e = std::isfinite(exp_ptr[f]) ? exp_ptr[f] : 0.0f;
-                        const float x = std::isfinite(centered_ptr[f]) ? centered_ptr[f] : 0.0f;
-                        exp_grad[static_cast<size_t>(f)] += g_scale * (e - (fit.mean_e + fit.slope * x));
-                    }
-                }
-            }
-        }
-
-        // 8. Per-frame ZCA color latent L2 gradient
+        // 7. Per-frame ZCA color latent L2 gradient
         if (config_.color_l2 > 0.0f && num_frames_ > 0) {
             if (active_frame_idx >= 0) {
                 if (active_frame_idx < num_frames_) {
@@ -1597,52 +1360,6 @@ namespace geosun::splat::training {
         return exp_sum / static_cast<float>(num_frames_);
     }
 
-    float PPISP::min_exposure_ev() const {
-        assert(finalized_);
-        if (!exposure_params_.is_valid() || num_frames_ <= 0)
-            return 0.0f;
-        auto exposure_cpu = exposure_params_.cpu();
-        const float* exp_ptr = exposure_cpu.ptr<float>();
-        float min_ev = 0.0f;
-        bool found = false;
-        for (int i = 0; i < num_frames_; ++i) {
-            if (!std::isfinite(exp_ptr[i]))
-                continue;
-            min_ev = found ? std::min(min_ev, exp_ptr[i]) : exp_ptr[i];
-            found = true;
-        }
-        return found ? min_ev : 0.0f;
-    }
-
-    float PPISP::exposure_prior_slope() const {
-        assert(finalized_);
-        if (!has_exif_prior_ || !exposure_params_.is_valid() || num_frames_ <= 0 ||
-            exif_ev_count_ <= 0 || exif_ev_ss_ <= 1.0e-4f) {
-            return 0.5f;
-        }
-        auto exposure_cpu = exposure_params_.cpu();
-        auto centered_cpu = exif_ev_centered_.cpu();
-        auto valid_cpu = exif_ev_valid_.cpu();
-        return fit_exposure_prior_cpu(
-                   exposure_cpu.ptr<float>(), centered_cpu.ptr<float>(), valid_cpu.ptr<float>(),
-                   num_frames_, exif_ev_count_, exif_ev_ss_)
-            .slope;
-    }
-
-    float PPISP::exposure_prior_rms() const {
-        assert(finalized_);
-        if (!has_exif_prior_ || !exposure_params_.is_valid() || num_frames_ <= 0 || exif_ev_count_ <= 0) {
-            return 0.0f;
-        }
-        auto exposure_cpu = exposure_params_.cpu();
-        auto centered_cpu = exif_ev_centered_.cpu();
-        auto valid_cpu = exif_ev_valid_.cpu();
-        return fit_exposure_prior_cpu(
-                   exposure_cpu.ptr<float>(), centered_cpu.ptr<float>(), valid_cpu.ptr<float>(),
-                   num_frames_, exif_ev_count_, exif_ev_ss_)
-            .rms;
-    }
-
     float PPISP::color_latent_rms() const {
         assert(finalized_);
         if (!color_params_.is_valid() || num_frames_ <= 0)
@@ -1688,9 +1405,8 @@ namespace geosun::splat::training {
         if (!finalized_)
             return;
         LOG_INFO("PPISP drift: mean_exposure_ev={:.6f} max_abs_color_offset_mean={:.6f} "
-                 "exp_prior_slope={:.4f} exp_prior_rms={:.4f} color_rms={:.4f}",
-                 mean_exposure_ev(), max_abs_color_offset_mean(),
-                 exposure_prior_slope(), exposure_prior_rms(), color_latent_rms());
+                 "color_rms={:.4f}",
+                 mean_exposure_ev(), max_abs_color_offset_mean(), color_latent_rms());
 
         auto vig_cpu = vignetting_params_.cpu();
         auto crf_cpu = crf_params_.cpu();
@@ -1841,9 +1557,6 @@ namespace geosun::splat::training {
         current_lr_ = (!config_.use_adagrad && config_.warmup_steps > 0)
                           ? initial_lr_ * config_.warmup_start_factor
                           : initial_lr_;
-        has_exif_prior_ = false;
-        exif_ev_count_ = 0;
-        exif_ev_ss_ = 0.0f;
 
         return {};
     }
@@ -1868,13 +1581,6 @@ namespace geosun::splat::training {
         serialize_int_map(os, camera_id_to_idx_);
         serialize_int_map(os, uid_to_frame_idx_);
         serialize_int_map(os, uid_to_camera_id_);
-
-        const uint8_t has_exif = exif_exposure_mean_.has_value() ? 1 : 0;
-        os.write(reinterpret_cast<const char*>(&has_exif), sizeof(has_exif));
-        if (has_exif) {
-            const float mean = *exif_exposure_mean_;
-            os.write(reinterpret_cast<const char*>(&mean), sizeof(mean));
-        }
     }
 
     void PPISP::deserialize(std::istream& is) {
@@ -1899,9 +1605,7 @@ namespace geosun::splat::training {
         int total_iterations = 0;
         geosun::splat::core::serialization_detail::read_exact(is, &num_cameras, sizeof(num_cameras), "PPISP camera count");
         geosun::splat::core::serialization_detail::read_exact(is, &num_frames, sizeof(num_frames), "PPISP frame count");
-        config = version == CHECKPOINT_MIN_VERSION
-                     ? deserialize_legacy_config(is)
-                     : deserialize_config(is);
+        config = deserialize_config(is);
         geosun::splat::core::serialization_detail::read_exact(is, &step, sizeof(step), "PPISP step");
         geosun::splat::core::serialization_detail::read_exact(is, &current_lr, sizeof(current_lr), "PPISP learning rate");
         geosun::splat::core::serialization_detail::read_exact(is, &initial_lr, sizeof(initial_lr), "PPISP initial learning rate");
@@ -1914,7 +1618,6 @@ namespace geosun::splat::training {
             config.color_mean,
             config.crf_channel,
             config.vig_alpha_l2,
-            config.exposure_prior,
             config.color_l2,
         };
         if (num_cameras <= 0 || num_frames <= 0 || num_cameras > 10'000'000 || num_frames > 10'000'000 ||
@@ -1988,18 +1691,6 @@ namespace geosun::splat::training {
         auto camera_id_to_idx = deserialize_int_map(is, static_cast<uint32_t>(num_cameras), "PPISP camera map");
         auto uid_to_frame_idx = deserialize_int_map(is, static_cast<uint32_t>(num_frames), "PPISP frame map");
         auto uid_to_camera_id = deserialize_int_map(is, static_cast<uint32_t>(num_frames), "PPISP frame-camera map");
-        std::optional<float> exif_mean;
-        if (version >= 4) {
-            uint8_t has_exif = 0;
-            geosun::splat::core::serialization_detail::read_exact(is, &has_exif, sizeof(has_exif), "PPISP exif mean flag");
-            if (has_exif) {
-                float mean = 0.0f;
-                geosun::splat::core::serialization_detail::read_exact(is, &mean, sizeof(mean), "PPISP exif mean");
-                if (std::isfinite(mean)) {
-                    exif_mean = mean;
-                }
-            }
-        }
         if (camera_id_to_idx.size() != static_cast<size_t>(num_cameras) ||
             uid_to_frame_idx.size() != static_cast<size_t>(num_frames) ||
             uid_to_camera_id.size() != static_cast<size_t>(num_frames)) {
@@ -2066,7 +1757,6 @@ namespace geosun::splat::training {
         camera_id_to_idx_ = std::move(camera_id_to_idx);
         uid_to_frame_idx_ = std::move(uid_to_frame_idx);
         uid_to_camera_id_ = std::move(uid_to_camera_id);
-        exif_exposure_mean_ = exif_mean;
         exposure_grad_ = std::move(exposure_grad);
         vignetting_grad_ = std::move(vignetting_grad);
         color_grad_ = std::move(color_grad);
@@ -2122,12 +1812,6 @@ namespace geosun::splat::training {
         uid_to_frame_idx_.swap(loaded.uid_to_frame_idx_);
         uid_to_camera_id_.swap(loaded.uid_to_camera_id_);
         std::swap(finalized_, loaded.finalized_);
-        std::swap(exif_exposure_mean_, loaded.exif_exposure_mean_);
-        std::swap(exif_ev_centered_, loaded.exif_ev_centered_);
-        std::swap(exif_ev_valid_, loaded.exif_ev_valid_);
-        std::swap(exif_ev_count_, loaded.exif_ev_count_);
-        std::swap(exif_ev_ss_, loaded.exif_ev_ss_);
-        std::swap(has_exif_prior_, loaded.has_exif_prior_);
         std::swap(frame_steps_, loaded.frame_steps_);
     }
 

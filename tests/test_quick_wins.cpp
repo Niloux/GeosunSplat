@@ -92,6 +92,45 @@ namespace {
         ASSERT_TRUE(out.good()) << p;
     }
 
+    void write_cameras_bin_pinhole(const fs::path& p, uint32_t camera_id, uint64_t width, uint64_t height,
+                                   double fx, double fy, double cx, double cy) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream out(p, std::ios::binary);
+        ASSERT_TRUE(out.is_open()) << p;
+        const uint64_t num_cameras = 1;
+        const int32_t model_id = 1; // PINHOLE
+        const double params[4] = {fx, fy, cx, cy};
+        out.write(reinterpret_cast<const char*>(&num_cameras), sizeof(num_cameras));
+        out.write(reinterpret_cast<const char*>(&camera_id), sizeof(camera_id));
+        out.write(reinterpret_cast<const char*>(&model_id), sizeof(model_id));
+        out.write(reinterpret_cast<const char*>(&width), sizeof(width));
+        out.write(reinterpret_cast<const char*>(&height), sizeof(height));
+        out.write(reinterpret_cast<const char*>(params), sizeof(params));
+        out.close();
+        ASSERT_TRUE(out.good()) << p;
+    }
+
+    void write_images_bin_single(const fs::path& p, uint32_t image_id, uint32_t camera_id, const std::string& name) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream out(p, std::ios::binary);
+        ASSERT_TRUE(out.is_open()) << p;
+        const uint64_t num_images = 1;
+        const double q[4] = {1.0, 0.0, 0.0, 0.0};
+        const double t[3] = {0.0, 0.0, 0.0};
+        const uint64_t num_points2d = 0;
+        out.write(reinterpret_cast<const char*>(&num_images), sizeof(num_images));
+        out.write(reinterpret_cast<const char*>(&image_id), sizeof(image_id));
+        out.write(reinterpret_cast<const char*>(q), sizeof(q));
+        out.write(reinterpret_cast<const char*>(t), sizeof(t));
+        out.write(reinterpret_cast<const char*>(&camera_id), sizeof(camera_id));
+        out.write(name.c_str(), static_cast<std::streamsize>(name.size() + 1));
+        out.write(reinterpret_cast<const char*>(&num_points2d), sizeof(num_points2d));
+        out.close();
+        ASSERT_TRUE(out.good()) << p;
+    }
+
     TEST(QuickWinsTest, ColmapLoaderPreservesTracklessPointsAndPlyNormals) {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
@@ -105,8 +144,8 @@ namespace {
 
         const std::vector<uint8_t> rgb(16 * 16 * 3, 128);
         ASSERT_TRUE(geosun::splat::core::save_png(dataset / "images" / "a.png", rgb.data(), 16, 16, 3, 8, 1));
-        write_text_file(dataset / "sparse" / "0" / "cameras.txt", "1 PINHOLE 16 16 100 100 8.0 8.0\n");
-        write_text_file(dataset / "sparse" / "0" / "images.txt", "1 1 0 0 0 0 0 0 1 a.png\n\n");
+        write_cameras_bin_pinhole(dataset / "sparse" / "0" / "cameras.bin", 1, 16, 16, 100.0, 100.0, 8.0, 8.0);
+        write_images_bin_single(dataset / "sparse" / "0" / "images.bin", 1, 1, "a.png");
         write_points3d_bin(dataset / "sparse" / "0" / "points3D.bin", {0, 0, 0});
         write_text_file(
             dataset / "sparse" / "0" / "points3D.ply",

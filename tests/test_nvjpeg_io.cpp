@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/image_codecs.hpp"
+#include "core/image_io.hpp"
 #include "core/tensor.hpp"
 #include "io/nvjpeg_decoder.hpp"
 
@@ -15,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <thread>
 #include <vector>
 
@@ -357,4 +360,75 @@ TEST(NvJpegIo, Sidecar16BitCacheRoundtripIsBitExact) {
         }
         EXPECT_EQ(max_diff, 0u);
     }
+}
+
+TEST(NvJpegIoTest, Uint16GrayscalePngDepthDecodeExact) {
+    namespace fs = std::filesystem;
+    using namespace geosun::splat::core;
+
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    constexpr size_t kPixels = static_cast<size_t>(kWidth) * kHeight;
+
+    std::vector<uint16_t> src(kPixels);
+    constexpr std::array<uint16_t, 4> kSentinels{0u, 1311u, 32768u, 65535u};
+    for (size_t i = 0; i < kSentinels.size(); ++i) {
+        src[i] = kSentinels[i];
+    }
+    for (size_t i = kSentinels.size(); i < kPixels; ++i) {
+        src[i] = static_cast<uint16_t>((i * 65535u) / (kPixels - 1));
+    }
+
+    const fs::path temp_dir = fs::temp_directory_path() / "geosunsplat_u16_png_depth_test";
+    std::error_code ec;
+    fs::create_directories(temp_dir, ec);
+    ASSERT_FALSE(ec);
+    const fs::path png_path = temp_dir / "depth.png";
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{temp_dir};
+
+    std::string write_error;
+    ASSERT_TRUE(image_codecs::write_png(png_path, src.data(), kWidth, kHeight,
+                                        /*channels=*/1, /*bit_depth=*/16,
+                                        /*compression_level=*/0, std::nullopt, write_error))
+        << write_error;
+
+    image_codecs::Probe probe{};
+    std::string probe_error;
+    ASSERT_TRUE(image_codecs::probe(png_path, probe, probe_error)) << probe_error;
+    EXPECT_EQ(probe.width, kWidth);
+    EXPECT_EQ(probe.height, kHeight);
+    EXPECT_EQ(probe.channels, 1);
+    EXPECT_EQ(probe.sample_type, image_codecs::SampleType::UInt16);
+
+    image_codecs::Image decoded{};
+    std::string decode_error;
+    ASSERT_TRUE(image_codecs::decode(png_path, decoded, decode_error)) << decode_error;
+    ASSERT_EQ(decoded.width, kWidth);
+    ASSERT_EQ(decoded.height, kHeight);
+    ASSERT_EQ(decoded.channels, 1);
+    ASSERT_EQ(decoded.sample_type, image_codecs::SampleType::UInt16);
+    ASSERT_EQ(decoded.data.size(), kPixels * sizeof(uint16_t));
+
+    std::vector<uint16_t> got(kPixels);
+    std::memcpy(got.data(), decoded.data.data(), kPixels * sizeof(uint16_t));
+    for (size_t i = 0; i < kPixels; ++i) {
+        EXPECT_EQ(got[i], src[i]) << "Mismatch at pixel " << i;
+    }
+
+    auto [gray_f32, gw, gh] = load_image_gray_high_bitdepth(png_path);
+    ASSERT_NE(gray_f32, nullptr);
+    ASSERT_EQ(gw, kWidth);
+    ASSERT_EQ(gh, kHeight);
+    for (size_t i = 0; i < kPixels; ++i) {
+        const uint16_t recovered = static_cast<uint16_t>(
+            std::llround(std::clamp(gray_f32[i], 0.0f, 1.0f) * 65535.0f));
+        EXPECT_EQ(recovered, src[i]) << "Float depth mismatch at pixel " << i;
+    }
+    free_image_float(gray_f32);
 }

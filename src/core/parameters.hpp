@@ -6,13 +6,11 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
-#include "core/image_sharpen.hpp"
 #include "core/path_utils.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -43,31 +41,6 @@ namespace geosun::splat::core {
                 return PPISPHoldoutAppearance::Mean;
             if (value == "nearest")
                 return PPISPHoldoutAppearance::Nearest;
-            return std::nullopt;
-        }
-
-        enum class EvalSpace {
-            Distorted,
-            Undistorted,
-        };
-
-        [[nodiscard]] inline constexpr std::string_view eval_space_name(
-            const EvalSpace space) noexcept {
-            switch (space) {
-            case EvalSpace::Distorted:
-                return "distorted";
-            case EvalSpace::Undistorted:
-                return "undistorted";
-            }
-            return "distorted";
-        }
-
-        [[nodiscard]] inline constexpr std::optional<EvalSpace> eval_space_from_string(
-            const std::string_view value) noexcept {
-            if (value == "distorted")
-                return EvalSpace::Distorted;
-            if (value == "undistorted")
-                return EvalSpace::Undistorted;
             return std::nullopt;
         }
 
@@ -288,7 +261,6 @@ namespace geosun::splat::core {
             bool eval_photo_align = false;                     // Also score 1-DoF exposure-aligned PSNR
             bool full_budget_schedule = false;                 // Lock scene_policy budget to full registered image count
             std::optional<std::uint64_t> seed = std::nullopt;  // Deterministic training/MRNF seed
-            EvalSpace eval_space = EvalSpace::Distorted;       // Reference image space used for evaluation
             EvalBitDepth eval_bit_depth = EvalBitDepth::Auto;  // Grid the render is quantized to for evaluation
             std::string eval_mask = "";                        // Mesh path, bbox:..., cropbox, masks:<folder>, depth:near,far, points:radius,close or points:<file>; empty disables
             std::string eval_mask_report = "";                 // Pixel sets scored with the mask, comma list of mask, unmasked and inverted; the first is the headline. Empty: the mask
@@ -360,7 +332,6 @@ namespace geosun::splat::core {
 
             // PPISP (Physically-Plausible ISP) parameters
             bool use_ppisp = false;
-            bool ppisp_exposure_from_exif = false;
             float ppisp_lr = 2e-3f;
             float ppisp_adagrad_lr = 0.1f;
             float ppisp_reg_weight = 0.001f;
@@ -454,13 +425,10 @@ namespace geosun::splat::core {
             float min_cpu_free_GB = 1.0f;           // min GB we want to be free
             bool print_cache_status = true;
             int print_status_freq_num = 500; // every print_status_freq_num calls for load print cache status
-            bool use_16bit_color = false;
             // Share of physical RAM the training loader may fill with decoded pixels, which
             // a cache hit copies to the GPU instead of decoding again; the rest stays
             // compressed. 0 keeps every cached image compressed.
             float raw_cache_memory_ratio = 0.35f;
-            // Training images only; evaluation and the GT view load the photos unchanged.
-            SharpenParams sharpen;
             nlohmann::json to_json() const;
             static LoadingParams from_json(const nlohmann::json& j);
         };
@@ -475,9 +443,6 @@ namespace geosun::splat::core {
             std::string images = "images";
             int resize_factor = 2; // -1 keeps the photos' native size
             int test_every = 8;
-            // Train and evaluate only the photos whose EXIF capture time falls on this local day. The held-out split
-            // is drawn over all photos first, so the day keeps the full run's held-out photos. Set by session colors.
-            std::optional<std::chrono::local_days> capture_day;
             std::vector<std::string> timelapse_images = {};
             int timelapse_every = 50;
             int max_width = 3840;
@@ -606,8 +571,7 @@ namespace geosun::splat::core {
             std::filesystem::path test_path;      // The same kind as reference_path
             std::filesystem::path output_path;
             std::filesystem::path colmap_path; // Cameras of a reference folder that is no COLMAP dataset
-            // The eval_* options and enable_save_eval_images as in training; undistort says that test images
-            // without cameras of their own were rendered with the undistorted reference cameras. The test images
+            // The eval_* options and enable_save_eval_images as in training. The test images
             // are scored as given, without calibration correction's aligned scores.
             OptimizationParameters evaluation{.enable_save_eval_images = false, .calibration_correction = false};
         };

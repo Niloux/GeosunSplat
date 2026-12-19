@@ -5,7 +5,6 @@
 #include "eval_mask.hpp"
 
 #include "core/cuda/mask_normalization.hpp"
-#include "core/cuda/undistort/undistort.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/cuda/image_format_kernels.cuh"
 #include "training/kernels/mask_preprocess.hpp"
@@ -30,12 +29,11 @@ namespace geosun::splat::training {
             const geosun::splat::core::Camera& camera,
             const MetricsMaskLoadConfig& config) {
             try {
-                const bool undistort = camera.is_undistort_prepared() && config.apply_undistortion;
                 const bool sai = is_segment_and_ignore(config.mask_mode);
                 const auto rgba = geosun::splat::io::load_rgba_image_cpu_decoded(
                     camera.image_path(),
-                    undistort ? 1 : config.resize_factor,
-                    undistort ? 0 : config.max_width, nullptr, false, true, nullptr, !undistort && sai);
+                    config.resize_factor,
+                    config.max_width, nullptr, true, nullptr, sai);
                 const auto H = rgba.shape()[1];
                 const auto W = rgba.shape()[2];
                 const auto rgb_float = rgba.slice(0, 0, 3).contiguous();
@@ -51,40 +49,15 @@ namespace geosun::splat::training {
                 if (config.invert_masks) {
                     geosun::splat::io::cuda::launch_mask_invert(mask.ptr<float>(), H, W, nullptr);
                 }
-                if (!sai && !undistort && config.mask_threshold > 0.0f) {
+                if (!sai && config.mask_threshold > 0.0f) {
                     geosun::splat::io::cuda::launch_mask_threshold(
                         mask.ptr<float>(), H, W, config.mask_threshold, nullptr);
-                }
-
-                if (undistort) {
-                    const auto scaled = geosun::splat::core::prepare_undistort_params(
-                        camera.undistort_params(),
-                        static_cast<int>(W), static_cast<int>(H),
-                        config.resize_factor,
-                        config.max_width);
-                    auto rgb_float = rgb.to(geosun::splat::core::DataType::Float32) / 255.0f;
-                    rgb_float = geosun::splat::core::undistort_image(
-                        rgb_float, scaled, nullptr);
-                    auto rgb_uint8 = geosun::splat::core::Tensor::empty(
-                        rgb_float.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
-                    geosun::splat::io::cuda::launch_float32_chw_to_uint8_chw(
-                        rgb_float.ptr<float>(),
-                        rgb_uint8.ptr<uint8_t>(),
-                        rgb_float.shape()[1],
-                        rgb_float.shape()[2],
-                        rgb_float.shape()[0],
-                        nullptr);
-                    rgb = std::move(rgb_uint8);
-                    mask = geosun::splat::core::undistort_mask_area(mask, scaled, nullptr);
                 }
 
                 if (sai) {
                     mask = classify_keep_mask_for_metrics(mask);
                 } else {
-                    const float threshold = undistort && config.mask_threshold > 0.0f
-                                                ? config.mask_threshold
-                                                : 0.5f;
-                    mask = finalize_binary_metrics_mask(std::move(mask), threshold);
+                    mask = finalize_binary_metrics_mask(std::move(mask), 0.5f);
                 }
                 return LoadedMetricsMask{.gt_image = std::move(rgb), .mask = std::move(mask)};
             } catch (const std::exception& e) {
@@ -112,7 +85,6 @@ namespace geosun::splat::training {
                 config.invert_masks,
                 config.mask_threshold,
                 !sai,
-                config.apply_undistortion,
                 sai);
             // The caller holds its own reference, so a mask cached only for this load does not stay on the camera.
             if (!cached_before)
@@ -176,7 +148,6 @@ namespace geosun::splat::training {
                 config.invert_masks,
                 0.0f,
                 false,
-                config.apply_undistortion,
                 true);
             if (!cached_before)
                 cam->release_cached_mask();
@@ -218,7 +189,6 @@ namespace geosun::splat::training {
             config.invert_masks,
             config.mask_threshold,
             !sai,
-            config.apply_undistortion,
             true,
             sai);
         return finish_keep_mask(std::move(mask), sai);
@@ -250,22 +220,12 @@ namespace geosun::splat::training {
     geosun::splat::core::Tensor load_eval_alpha(
         const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config) {
-        const bool undistort = camera.is_undistort_prepared() && config.apply_undistortion;
         const auto rgba = geosun::splat::io::load_rgba_image_cpu_decoded(
             camera.image_path(),
-            undistort ? 1 : config.resize_factor,
-            undistort ? 0 : config.max_width);
+            config.resize_factor,
+            config.max_width);
         assert(rgba.ndim() == 3 && rgba.shape()[0] == 4 && rgba.dtype() == geosun::splat::core::DataType::Float32);
-        auto alpha = rgba.slice(0, 3, 4).squeeze(0).contiguous();
-        if (undistort) {
-            const auto scaled = geosun::splat::core::prepare_undistort_params(
-                camera.undistort_params(),
-                static_cast<int>(rgba.shape()[2]), static_cast<int>(rgba.shape()[1]),
-                config.resize_factor,
-                config.max_width);
-            alpha = geosun::splat::core::undistort_mask_area(alpha, scaled, nullptr);
-        }
-        return alpha;
+        return rgba.slice(0, 3, 4).squeeze(0).contiguous();
     }
 
 } // namespace geosun::splat::training

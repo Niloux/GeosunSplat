@@ -13,7 +13,7 @@
 #define LFS_DISTORTION_HD
 #endif
 
-// Forward lens models shared by geometry, undistortion and mesh evaluation.
+// Forward lens models shared by geometry and mesh evaluation.
 namespace geosun::splat::core::detail {
 
     // COLMAP sensor/models.h (BSD-3 licensed formulas)

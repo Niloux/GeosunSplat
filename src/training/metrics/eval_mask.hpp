@@ -22,7 +22,6 @@ namespace geosun::splat::training {
         bool invert_masks = false;
         float mask_threshold = 0.5f;
         geosun::splat::core::param::MaskMode mask_mode = geosun::splat::core::param::MaskMode::None;
-        bool apply_undistortion = true;
         bool replace_gt_image = true;
     };
 
@@ -85,8 +84,8 @@ namespace geosun::splat::training {
         const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config);
 
-    /// Soft Float32 [H, W] alpha of an RGBA camera image at the evaluation size, undistorted like the
-    /// training alpha. Throws when the image cannot be decoded.
+    /// Soft Float32 [H, W] alpha of an RGBA camera image at the evaluation size.
+    /// Throws when the image cannot be decoded.
     [[nodiscard]] geosun::splat::core::Tensor load_eval_alpha(
         const geosun::splat::core::Camera& camera,
         const MetricsMaskLoadConfig& config);

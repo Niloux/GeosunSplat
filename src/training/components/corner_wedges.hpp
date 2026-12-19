@@ -24,7 +24,7 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor bottom; // Int32 [width] CUDA
     };
 
-    // Training and evaluation read photos resampled to their size, by a Lanczos kernel of size 2 or by undistortion,
+    // Training and evaluation read photos resampled to their size by a Lanczos kernel of size 2,
     // so the pixels along a wedge's edge mix its black with the scene. The kernel reaches 2 pixels, but its outer
     // lobe carries little: one pixel of growth takes nearly all of the wedge's black out while masking little scene.
     inline constexpr int kResampledPhotoReach = 1;

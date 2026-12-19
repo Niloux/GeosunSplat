@@ -15,7 +15,6 @@
     "spdlog",
     "stb",
     "tbb",
-    "tiff",
     "xxhash",
     "zlib"
   ],
@@ -86,10 +85,6 @@
     {
       "name": "libpng",
       "version": "1.6.59"
-    },
-    {
-      "name": "tiff",
-      "version": "4.7.2"
     }
   ]
 }

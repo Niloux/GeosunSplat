@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include "core/cuda/undistort/undistort.hpp"
 #include "core/tensor.hpp"
 
 #include <array>
@@ -25,13 +24,12 @@ namespace geosun::splat::training {
     };
 
     // Pixels within `radius` of each projected point, closed by `close` pixels so gaps between
-    // neighbouring points fill in. `distortion` projects through the source lens for distorted evaluation.
+    // neighbouring points fill in.
     [[nodiscard]] geosun::splat::core::Tensor splat_point_coverage(
         const geosun::splat::core::Tensor& means,
         const MeshMaskCamera& camera,
         int radius,
         int close,
-        const geosun::splat::core::UndistortParams* distortion = nullptr,
         cudaStream_t stream = nullptr);
 
 } // namespace geosun::splat::training

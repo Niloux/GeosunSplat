@@ -90,7 +90,7 @@ namespace geosun::splat::training {
         float min_weight = 1.0f;
         double weight_sum = 0.0;
         for (const auto& cam : cameras) {
-            if (!cam || cam->is_undistort_prepared())
+            if (!cam)
                 continue;
             const auto it = by_name.find(normalize_rel_name(cam->image_name()));
             if (it == by_name.end())

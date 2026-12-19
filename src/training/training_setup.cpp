@@ -5,7 +5,6 @@
 #define GLM_ENABLE_EXPERIMENTAL
 
 #include "training_setup.hpp"
-#include "core/camera_views.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/error.hpp"
 #include "core/logger.hpp"
@@ -1832,33 +1831,16 @@ namespace geosun::splat::training {
     geosun::splat::Result<std::vector<std::shared_ptr<geosun::splat::core::Camera>>> prepare_training_prior_maps(
         const geosun::splat::core::param::TrainingParameters& /*params*/,
         const std::span<const std::shared_ptr<geosun::splat::core::Camera>> train,
-        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> val,
-        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> scene) {
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> /*val*/,
+        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> /*scene*/) {
         using Camera = geosun::splat::core::Camera;
         std::vector<std::shared_ptr<Camera>> photographs;
         std::unordered_set<const Camera*> included;
-        std::vector<std::pair<Camera*, Camera*>> views;
-        size_t training_count = 0;
-        const std::array splits{train, val};
-        for (size_t i = 0; i < splits.size(); ++i) {
-            auto groups = geosun::splat::core::group_camera_views(splits[i], scene);
-            if (!groups)
-                return std::move(groups).error();
-            for (const auto& [photo, drawn] : *groups) {
-                if (included.insert(photo.get()).second)
-                    photographs.push_back(photo);
-                for (const auto& camera : drawn)
-                    if (camera != photo)
-                        views.emplace_back(camera.get(), photo.get());
-            }
-            if (i == 0)
-                training_count = photographs.size();
+        photographs.reserve(train.size());
+        for (const auto& photo : train) {
+            if (photo && included.insert(photo.get()).second)
+                photographs.push_back(photo);
         }
-        for (const auto& [view, source] : views) {
-            view->set_depth_path(source->depth_path());
-            view->set_normal_path(source->normal_path());
-        }
-        photographs.resize(training_count);
         return photographs;
     }
 

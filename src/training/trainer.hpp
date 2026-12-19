@@ -13,7 +13,6 @@
 #include "components/ppisp.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
-#include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
@@ -63,13 +62,6 @@ namespace geosun::splat::training {
     struct TrainerHoldoutAppearanceTestAccess;
     struct TrainerRetryTestAccess;
     struct TrainerCropboxMaskTestAccess;
-
-    // With --undistort: replaces each camera of `cameras` that is trained through pinhole views by its views.
-    // `legacy_uids`, if given, receives for every view whose id changed the id earlier versions gave it
-    // (largest scene uid + 1 + 6 * photograph uid + view), by which their checkpoints index per-camera state.
-    geosun::splat::Status expand_camera_views(const geosun::splat::core::Scene& scene,
-                                    std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
-                                    std::unordered_map<int, int>* legacy_uids = nullptr);
 
     struct LossTermsSnapshot {
         bool valid = false;
@@ -163,7 +155,6 @@ namespace geosun::splat::training {
         struct GTLoadConfigSnapshot {
             int resize_factor = 1;
             int max_width = 0;
-            bool undistort = false;
         };
 
         struct CameraMetricsAppearanceConfig {
@@ -186,8 +177,6 @@ namespace geosun::splat::training {
             bool use_alpha_as_mask = false;
             bool invert_masks = false;
             float mask_threshold = 0.0f;
-            bool undistort_prepared = false;
-            int eval_space = 0;
             int eval_bit_depth = 0;
             std::array<float, 3> bg_color{};
             EvaluationViewInputs inputs;
@@ -522,8 +511,6 @@ namespace geosun::splat::training {
                                         const geosun::splat::core::Tensor& image_loss);
         void maybe_publish_camera_loss_heatmap(int iter, bool force = false);
         void publish_camera_loss_heatmap_snapshot();
-        // Read once per photograph when training is set up; a camera the map lacks reads its own.
-        [[nodiscard]] geosun::splat::core::PhotoExif photograph_exif(const geosun::splat::core::Camera& camera) const;
 
         // The gradient residual on the raw render. It is added into the render gradient after the appearance
         // backward, so it needs no image-sized gradient of its own.
@@ -709,7 +696,6 @@ namespace geosun::splat::training {
         geosun::splat::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
         std::shared_ptr<CameraDataset> val_dataset_;
-        std::unordered_map<int, geosun::splat::core::PhotoExif> photograph_exif_;
         std::shared_ptr<geosun::splat::io::PipelinedImageLoader> active_image_loader_;
         // Released once train() has built its loader, which then holds the decoders.
         std::future<std::unique_ptr<geosun::splat::io::ImageDecoderWarmup>> image_decoder_warmup_;
@@ -772,9 +758,6 @@ namespace geosun::splat::training {
         // PPISP for physically-plausible ISP appearance modeling (optional)
         std::unique_ptr<PPISP> ppisp_;
         std::unique_ptr<CalibrationCorrection> calibration_correction_;
-        // Train-set EXIF EV mean used by seed_exposure (0.5 * (ev - mean)). Unset
-        // when the seed was skipped or disabled; eval then uses exposure 0.
-        std::optional<float> ppisp_exif_exposure_mean_;
         float cached_dc_max_rgb_ = 1.0f;
         mutable std::mutex latest_evaluation_mutex_;
         std::optional<EvalMetrics> latest_evaluation_;
@@ -782,7 +765,6 @@ namespace geosun::splat::training {
         bool write_eval_summary_on_eval_ = true;
         bool write_eval_report_on_finish_ = true;
         mutable std::atomic<int> eval_ppisp_applied_{0};
-        mutable std::atomic<int> eval_ppisp_exif_{0};
         mutable std::atomic<int> eval_ppisp_nearest_{0};
 
         // Persistent photometric loss (workspace reuse across iterations)

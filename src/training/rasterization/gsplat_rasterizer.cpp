@@ -187,10 +187,7 @@ namespace geosun::splat::training {
 
             const float* viewmat_ptr = viewpoint_camera.world_view_transform_ptr();
 
-            // Prepared undistortion already supplies pinhole intrinsics and undistorted images.
-            // Ignore the retained camera model and coefficients to avoid applying distortion twice.
-            const bool undistorted = viewpoint_camera.is_undistort_prepared();
-            const ::CameraModelType camera_model = undistorted ? CameraModelType::PINHOLE : static_cast<::CameraModelType>(static_cast<int>(viewpoint_camera.camera_model_type()));
+            const ::CameraModelType camera_model = static_cast<::CameraModelType>(static_cast<int>(viewpoint_camera.camera_model_type()));
 
             // Build K directly from intrinsics to avoid extra CUDA->CPU->CUDA roundtrips.
             const auto [fx, fy, cx, cy] = viewpoint_camera.get_intrinsics();
@@ -372,7 +369,7 @@ namespace geosun::splat::training {
                     dest, padded.data(), fixed_size, fwd_stream);
             };
 
-            if (!undistorted) {
+            {
                 switch (camera_model) {
                 case CameraModelType::THIN_PRISM_FISHEYE:
                     if (radial_dist.is_valid() && radial_dist.numel() > 0) {
@@ -434,13 +431,12 @@ namespace geosun::splat::training {
 
             // Rolling shutter: gsplat interpolates between the first and last readout line
             // of the render window, and the reference pose keeps view directions and per-splat
-            // features. Undistorted images have no readout lines, and the equirectangular
-            // projection has no shutter type.
+            // features. The equirectangular projection has no shutter type.
             const auto& shutter_motion = viewpoint_camera.rolling_shutter();
             core::Tensor shutter_viewmats;
             const float* shutter_viewmats_ptr = nullptr;
             ShutterType shutter_type = ShutterType::GLOBAL;
-            if (shutter_motion && !undistorted && camera_model != CameraModelType::EQUIRECTANGULAR) {
+            if (shutter_motion && camera_model != CameraModelType::EQUIRECTANGULAR) {
                 const bool rows = shutter_motion->readout_rows;
                 const int full_extent = static_cast<int>(rows ? full_image_height : full_image_width);
                 const int offset = rows ? tile_y_offset : tile_x_offset;

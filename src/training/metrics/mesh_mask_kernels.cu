@@ -3,8 +3,6 @@
 
 #include "mesh_mask_kernels.cuh"
 
-#include "core/cuda/undistort/distortion_model.cuh"
-
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
@@ -22,17 +20,8 @@ namespace geosun::splat::training {
     namespace {
         constexpr int POINT_THREADS = 256;
 
-        __device__ __forceinline__ void apply_distortion(
-            const float x, const float y,
-            const geosun::splat::core::UndistortParams& params,
-            float& dx, float& dy) {
-            geosun::splat::core::detail::apply_distortion(
-                x, y, params.model_type, params.distortion, params.num_distortion, dx, dy);
-        }
-
         __global__ void splat_points_kernel(const float* __restrict__ means, const int count,
                                             const MeshMaskCamera camera, const int radius,
-                                            const bool distorted, const geosun::splat::core::UndistortParams distortion,
                                             uint8_t* __restrict__ mask) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= count)
@@ -44,14 +33,8 @@ namespace geosun::splat::training {
             const float z = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
             if (!(z > 1.0e-6f))
                 return;
-            float nx = x / z;
-            float ny = y / z;
-            if (distorted) {
-                float dx, dy;
-                apply_distortion(nx, ny, distortion, dx, dy);
-                nx = dx;
-                ny = dy;
-            }
+            const float nx = x / z;
+            const float ny = y / z;
             const float u = camera.fx * nx + camera.cx;
             const float v = camera.fy * ny + camera.cy;
             if (!isfinite(u) || !isfinite(v) || u < -radius || v < -radius ||
@@ -95,8 +78,7 @@ namespace geosun::splat::training {
     } // namespace
 
     geosun::splat::core::Tensor splat_point_coverage(const geosun::splat::core::Tensor& means, const MeshMaskCamera& camera, const int radius,
-                                           const int close, const geosun::splat::core::UndistortParams* distortion,
-                                           cudaStream_t stream) {
+                                           const int close, cudaStream_t stream) {
         LFS_ASSERT_MSG(means.device() == geosun::splat::core::Device::CUDA && means.dtype() == geosun::splat::core::DataType::Float32 &&
                            means.ndim() == 2 && means.shape()[1] == 3,
                        "Point mask means must be a CUDA Float32 [N,3] tensor");
@@ -113,8 +95,7 @@ namespace geosun::splat::training {
         const int count = static_cast<int>(points.shape()[0]);
         if (count > 0) {
             splat_points_kernel<<<(count + POINT_THREADS - 1) / POINT_THREADS, POINT_THREADS, 0, stream>>>(
-                points.ptr<float>(), count, camera, radius, distortion != nullptr,
-                distortion ? *distortion : geosun::splat::core::UndistortParams{}, mask.ptr<uint8_t>());
+                points.ptr<float>(), count, camera, radius, mask.ptr<uint8_t>());
             LFS_CUDA_LAUNCH_CHECK(stream, "training.point_mask.splat");
         }
         if (close > 0) {

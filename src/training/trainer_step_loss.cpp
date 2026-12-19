@@ -283,16 +283,6 @@ namespace geosun::splat::training {
             return {};
         }
 
-        // A day of a masked capture can have no masked photo; it trains unmasked, as it did in the run over all days.
-        if (params_.dataset.capture_day && scene_ &&
-            std::ranges::any_of(scene_->getAllCameras(), [&](const auto& cam) {
-                return cam && (cam->has_mask() || (opt.use_alpha_as_mask && cam->has_alpha()));
-            })) {
-            LOG_INFO("No photo of {} has a mask; they train unmasked, as in the run over all days",
-                     format_capture_day(*params_.dataset.capture_day));
-            return {};
-        }
-
         const auto path_str = geosun::splat::core::path_to_utf8(params_.dataset.data_path);
         if (opt.use_alpha_as_mask) {
             return std::unexpected(std::format(
@@ -1059,7 +1049,6 @@ namespace geosun::splat::training {
                                           params_.optimization.invert_masks,
                                           params_.optimization.mask_threshold,
                                           mask_mode != geosun::splat::core::param::MaskMode::SegmentAndIgnore,
-                                          true,
                                           mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore);
                         }
                         edge_weight_map = get_edge_weight_map(cam->uid(), source_gt, photometric_mask);
@@ -1653,8 +1642,7 @@ namespace geosun::splat::training {
                         const bool use_mask = step_params.mask_mode != geosun::splat::core::param::MaskMode::None &&
                                               (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
                         const auto diffuse_sidecar =
-                            (cam && !cam->is_undistort_prepared())
-                                ? photometric_weights_.weight_for_camera(cam->uid())
+                            cam ? photometric_weights_.weight_for_camera(cam->uid())
                                 : std::optional<float>{};
                         const bool has_blur_weight =
                             diffuse_sidecar.has_value() && *diffuse_sidecar < 0.9999f;
@@ -1680,7 +1668,6 @@ namespace geosun::splat::training {
                                         step_params.invert_masks,
                                         step_params.mask_threshold,
                                         step_params.mask_mode != geosun::splat::core::param::MaskMode::SegmentAndIgnore,
-                                        true,
                                         step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore);
                                 }
                             }

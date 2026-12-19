@@ -180,10 +180,7 @@ namespace geosun::splat::io {
             return false;
         }
 
-        const bool has_cameras = safe_exists(path / "cameras.bin") || safe_exists(path / "cameras.txt");
-        const bool has_images_bin = safe_exists(path / "images.bin") || safe_exists(path / "images.txt");
-
-        return has_cameras && has_images_bin;
+        return safe_exists(path / "cameras.bin") && safe_exists(path / "images.bin");
     }
 
     // Static method to determine dataset type

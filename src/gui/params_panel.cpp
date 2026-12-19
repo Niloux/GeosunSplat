@@ -33,12 +33,10 @@ namespace geosun::splat::gui {
         using TrainParams = geosun::splat::core::param::TrainingParameters;
         using BgMode = geosun::splat::core::param::BackgroundMode;
         using MaskMode = geosun::splat::core::param::MaskMode;
-        using EvalSpace = geosun::splat::core::param::EvalSpace;
         using EvalBitDepth = geosun::splat::core::param::EvalBitDepth;
         using NormalLossSpace = geosun::splat::core::param::NormalLossSpace;
         using DensifyErrorMap = geosun::splat::core::param::DensifyErrorMap;
         using PPISPHoldoutAppearance = geosun::splat::core::param::PPISPHoldoutAppearance;
-        using SharpenKernel = geosun::splat::core::SharpenKernel;
 
         bool icontains(std::string_view hay, std::string_view needle) {
             if (needle.empty())
@@ -308,8 +306,6 @@ namespace geosun::splat::gui {
         const auto& def_opt = defaults.optimization;
         const auto& ds = params.dataset;
         const auto& def_ds = defaults.dataset;
-        const auto& sh = ds.loading_params.sharpen;
-        const auto& def_sh = def_ds.loading_params.sharpen;
 
         switch (page) {
         case LabParamPage::RunData:
@@ -326,11 +322,6 @@ namespace geosun::splat::gui {
                    (opt.random != def_opt.random) +
                    (opt.init_num_pts != def_opt.init_num_pts) +
                    floatDiff(opt.init_extent, def_opt.init_extent) +
-                   (ds.loading_params.use_16bit_color != def_ds.loading_params.use_16bit_color) +
-                   floatDiff(sh.amount, def_sh.amount) +
-                   (sh.kernel != def_sh.kernel) +
-                   floatDiff(sh.radius, def_sh.radius) +
-                   floatDiff(sh.threshold, def_sh.threshold) +
                    (ds.loading_params.use_cpu_memory != def_ds.loading_params.use_cpu_memory) +
                    floatDiff(ds.loading_params.raw_cache_memory_ratio, def_ds.loading_params.raw_cache_memory_ratio) +
                    (opt.enable_eval != def_opt.enable_eval) +
@@ -338,7 +329,6 @@ namespace geosun::splat::gui {
                    (opt.eval_all != def_opt.eval_all) +
                    (opt.eval_steps != def_opt.eval_steps) +
                    (opt.enable_save_eval_images != def_opt.enable_save_eval_images) +
-                   (opt.eval_space != def_opt.eval_space) +
                    (opt.eval_bit_depth != def_opt.eval_bit_depth) +
                    (opt.eval_flip != def_opt.eval_flip) +
                    (opt.eval_align != def_opt.eval_align) +
@@ -383,7 +373,6 @@ namespace geosun::splat::gui {
                    floatDiff(opt.ppisp_lr, def_opt.ppisp_lr) +
                    floatDiff(opt.ppisp_reg_weight, def_opt.ppisp_reg_weight) +
                    (opt.ppisp_warmup_steps != def_opt.ppisp_warmup_steps) +
-                   (opt.ppisp_exposure_from_exif != def_opt.ppisp_exposure_from_exif) +
                    (opt.ppisp_holdout_appearance != def_opt.ppisp_holdout_appearance) +
                    floatDiff(opt.bilateral_grid_adagrad_lr, def_opt.bilateral_grid_adagrad_lr) +
                    floatDiff(opt.bilateral_grid_lr, def_opt.bilateral_grid_lr) +
@@ -930,36 +919,6 @@ namespace geosun::splat::gui {
                     float_row("初始范围", "init_extent random", opt.init_extent, def_opt.init_extent,
                               0.1f, 0.1f, 100.0f, "%.2f", "随机点云包围盒半径尺度", true);
                 }
-                bool_row("16-bit 色彩管线", "use_16bit_color", ds.loading_params.use_16bit_color, def_ds.loading_params.use_16bit_color,
-                         "以 16-bit 精度加载训练图像 (显存开销翻倍)");
-
-                auto& sharpen = ds.loading_params.sharpen;
-                const auto& def_sharpen = def_ds.loading_params.sharpen;
-                slider_float_row("训练图锐化强度", "sharpen_amount sharpen", sharpen.amount, def_sharpen.amount,
-                                 0.0f, geosun::splat::core::kMaxSharpenAmount, "%.2f", "训练图像预处理亮度锐化强度 (0 为关闭)");
-                if (sharpen.amount > 0.0f || show_cond) {
-                    const bool kmod = (sharpen.kernel != def_sharpen.kernel);
-                    if (matchFilter("锐化核", "sharpen_kernel sharpen", query, only_modified_, kmod)) {
-                        any_rendered = true;
-                        drawPropertyLabel("锐化核", "训练图锐化滤波核类型", kmod, dpi_scale, true);
-                        drawPropertyControl(
-                            "sharpen_kernel", kmod, lock_training_params, true,
-                            [&]() {
-                                constexpr const char* kKernels[] = {"USM", "Laplacian 4", "Laplacian 8"};
-                                int idx = std::clamp(static_cast<int>(sharpen.kernel), 0, 2);
-                                if (theme::combo("##ctrl", &idx, kKernels, 3))
-                                    sharpen.kernel = static_cast<SharpenKernel>(idx);
-                            },
-                            [&]() { sharpen.kernel = def_sharpen.kernel; });
-                    }
-                    if ((sharpen.amount > 0.0f && sharpen.kernel == SharpenKernel::Usm) || show_cond) {
-                        slider_float_row("锐化半径", "sharpen_radius sharpen", sharpen.radius, def_sharpen.radius,
-                                         geosun::splat::core::kMinSharpenRadius, geosun::splat::core::kMaxSharpenRadius,
-                                         "%.2f", "USM 高斯核标准差半径 (输出像素)", true);
-                    }
-                    slider_float_row("锐化阈值", "sharpen_threshold sharpen", sharpen.threshold, def_sharpen.threshold,
-                                     0.0f, 0.5f, "%.3f", "仅对高于此亮度梯度的边缘执行锐化", true);
-                }
                 bool_row("CPU 图像缓存", "use_cpu_memory", ds.loading_params.use_cpu_memory, def_ds.loading_params.use_cpu_memory,
                          "将解码后的图像常驻 CPU 内存以加速迭代");
                 if (ds.loading_params.use_cpu_memory || show_cond) {
@@ -1042,22 +1001,6 @@ namespace geosun::splat::gui {
                     }
                     bool_row("保存评估对比图", "enable_save_eval_images", opt.enable_save_eval_images, def_opt.enable_save_eval_images,
                              "评估时将渲染结果保存到输出目录", true);
-                    {
-                        const bool mod = (opt.eval_space != def_opt.eval_space);
-                        if (matchFilter("评估图像空间", "eval_space", query, only_modified_, mod)) {
-                            any_rendered = true;
-                            drawPropertyLabel("评估图像空间", "评估指标对齐的参考图像空间", mod, dpi_scale, true);
-                            drawPropertyControl(
-                                "eval_space", mod, lock_training_params, true,
-                                [&]() {
-                                    constexpr const char* kSpaces[] = {"畸变原图 (distorted)", "去畸变 (undistorted)"};
-                                    int idx = std::clamp(static_cast<int>(opt.eval_space), 0, 1);
-                                    if (theme::combo("##ctrl", &idx, kSpaces, 2))
-                                        opt.eval_space = static_cast<EvalSpace>(idx);
-                                },
-                                [&]() { opt.eval_space = def_opt.eval_space; });
-                        }
-                    }
                     {
                         const bool mod = (opt.eval_bit_depth != def_opt.eval_bit_depth);
                         if (matchFilter("评估量化位深", "eval_bit_depth", query, only_modified_, mod)) {
@@ -1403,9 +1346,6 @@ namespace geosun::splat::gui {
                               0.0005f, 0.0f, 10.0f, "%.5f", "防止外观校正过度漂移的正则权重", true, true);
                     int_row("PPISP 预热步", "ppisp_warmup_steps", opt.ppisp_warmup_steps, def_opt.ppisp_warmup_steps,
                             50.0f, 0, 50000, "开启 PPISP 优化前的预热迭代步数", true);
-                    bool_row("EXIF 初始曝光", "ppisp_exposure_from_exif",
-                             opt.ppisp_exposure_from_exif, def_opt.ppisp_exposure_from_exif,
-                             "从照片 EXIF 元数据初始化曝光参数", true);
                     {
                         const bool mod = (opt.ppisp_holdout_appearance != def_opt.ppisp_holdout_appearance);
                         if (matchFilter("验证集外观策略", "ppisp_holdout_appearance", query, only_modified_, mod)) {

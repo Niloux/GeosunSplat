@@ -3,9 +3,7 @@
 #pragma once
 
 #include "core/camera.hpp"
-#include "core/exif.hpp"
 #include <algorithm>
-#include <cmath>
 #include <map>
 #include <optional>
 #include <unordered_map>
@@ -15,7 +13,6 @@ namespace geosun::splat::training {
     struct HoldoutAppearanceFrame {
         const geosun::splat::core::Camera* camera;
         bool training;
-        geosun::splat::core::PhotoExif exif{};
     };
 
     struct HoldoutAppearanceSelection {
@@ -23,26 +20,19 @@ namespace geosun::splat::training {
         int right_uid;
         int camera_id;
         float fraction;
-        std::optional<double> exif_difference;
     };
 
     class HoldoutAppearanceIndex {
     public:
         explicit HoldoutAppearanceIndex(const std::vector<HoldoutAppearanceFrame>& capture) {
-            using namespace std::chrono;
-            std::map<std::pair<int, local_days>, Group> days;
             std::map<std::pair<int, std::filesystem::path>, Group> folders;
             for (const auto& frame : capture) {
                 const int id = frame.camera->camera_id();
-                if (frame.exif.capture_time)
-                    days[{id, floor<std::chrono::days>(*frame.exif.capture_time)}].push_back(&frame);
                 // The positions of all frames contribute to filename-based interpolation.
                 folders[{id, frame.camera->image_path().parent_path().lexically_normal()}].push_back(&frame);
             }
-            for (auto& [_, group] : days)
-                index_group(group, true);
             for (auto& [_, group] : folders)
-                index_group(group, false);
+                index_group(group);
         }
 
         [[nodiscard]] std::optional<HoldoutAppearanceSelection> lookup(int uid) const {
@@ -56,10 +46,8 @@ namespace geosun::splat::training {
         using Group = std::vector<const HoldoutAppearanceFrame*>;
         std::unordered_map<int, HoldoutAppearanceSelection> selections_;
 
-        void index_group(Group& group, bool timed) {
-            std::sort(group.begin(), group.end(), [timed](const auto* a, const auto* b) {
-                if (timed && a->exif.capture_time != b->exif.capture_time)
-                    return a->exif.capture_time < b->exif.capture_time;
+        void index_group(Group& group) {
+            std::sort(group.begin(), group.end(), [](const auto* a, const auto* b) {
                 if (a->camera->image_name() != b->camera->image_name())
                     return a->camera->image_name() < b->camera->image_name();
                 return a->camera->uid() < b->camera->uid();
@@ -73,8 +61,6 @@ namespace geosun::splat::training {
                     left = i;
                     continue;
                 }
-                if (timed != query.exif.capture_time.has_value())
-                    continue;
                 if (right <= i) {
                     right = i + 1;
                     while (right < end && !group[right]->training)
@@ -82,29 +68,16 @@ namespace geosun::splat::training {
                 }
                 if (left == end && right == end)
                     continue;
-                auto a = left == end ? right : left;
-                auto b = right == end ? left : right;
-                float fraction = 0.0f;
-                if (a != b && timed) {
-                    const auto time = *query.exif.capture_time;
-                    const auto ta = *group[a]->exif.capture_time, tb = *group[b]->exif.capture_time;
-                    if (time == ta)
-                        b = a;
-                    else if (time == tb)
-                        a = b;
-                    else
-                        fraction = static_cast<float>((time - ta).count()) / static_cast<float>((tb - ta).count());
-                } else if (a != b) {
-                    fraction = static_cast<float>(i - a) / static_cast<float>(b - a);
-                }
+                const auto a = left == end ? right : left;
+                const auto b = right == end ? left : right;
+                const float fraction = (a != b)
+                                           ? static_cast<float>(i - a) / static_cast<float>(b - a)
+                                           : 0.0f;
                 const auto& before = *group[a];
                 const auto& after = *group[b];
-                std::optional<double> difference;
-                if (query.exif.complete_exposure && before.exif.complete_exposure && after.exif.complete_exposure)
-                    difference = *query.exif.exposure_ev - std::lerp(*before.exif.exposure_ev, *after.exif.exposure_ev,
-                                                                     static_cast<double>(fraction));
                 selections_.emplace(query.camera->uid(), HoldoutAppearanceSelection{
-                                                             before.camera->uid(), after.camera->uid(), query.camera->camera_id(), fraction, difference});
+                                                             before.camera->uid(), after.camera->uid(),
+                                                             query.camera->camera_id(), fraction});
             }
         }
     };
@@ -113,34 +86,4 @@ namespace geosun::splat::training {
         const std::vector<HoldoutAppearanceFrame>& capture, const geosun::splat::core::Camera& query) {
         return HoldoutAppearanceIndex(capture).lookup(query.uid());
     }
-
-    // Regression of learned training exposures on complete EXIF exposure values.
-    struct ExposureFit {
-        int count = 0;
-        double mean_exif = 0, mean_learned = 0, exif_variance = 0, learned_variance = 0, covariance = 0;
-
-        void add(double exif, double learned) {
-            if (!std::isfinite(exif) || !std::isfinite(learned))
-                return;
-            ++count;
-            const double dx = exif - mean_exif, dy = learned - mean_learned;
-            mean_exif += dx / count;
-            mean_learned += dy / count;
-            exif_variance += dx * (exif - mean_exif);
-            learned_variance += dy * (learned - mean_learned);
-            covariance += dx * (learned - mean_learned);
-        }
-
-        [[nodiscard]] std::optional<double> slope() const {
-            if (count < 3 || exif_variance <= 1e-10)
-                return std::nullopt;
-            return covariance / exif_variance;
-        }
-
-        [[nodiscard]] std::optional<double> r_squared() const {
-            if (!slope() || learned_variance <= 1e-10)
-                return std::nullopt;
-            return std::clamp(covariance * covariance / (exif_variance * learned_variance), 0., 1.);
-        }
-    };
 } // namespace geosun::splat::training

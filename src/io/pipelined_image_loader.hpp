@@ -88,7 +88,6 @@ namespace geosun::splat::io {
         std::uintmax_t min_spill_free_bytes = config::DEFAULT_MIN_SPILL_FREE_BYTES;
         std::chrono::milliseconds batch_collect_timeout{config::DEFAULT_BATCH_TIMEOUT_MS};
         std::chrono::milliseconds output_wait_timeout{config::DEFAULT_OUTPUT_TIMEOUT_MS};
-        bool use_16bit_color = false;
         // Share of physical RAM cached images may occupy as decoded pixels; 0 caches them
         // compressed only.
         float raw_cache_memory_ratio = 0.0f;
@@ -135,8 +134,7 @@ namespace geosun::splat::io {
         int aux_target_height = 0;
         // The depth or normal prior travels at its file's size and the consumer
         // fits it to aux_target_* (geosun::splat::core::fit_depth_prior / fit_normal_prior);
-        // otherwise the loader resizes it to aux_target_*. Undistorted requests
-        // always resize.
+        // otherwise the loader resizes it to aux_target_*.
         bool depth_own_size = false;
         bool normal_own_size = false;
         MaskParams mask_params;
@@ -148,7 +146,6 @@ namespace geosun::splat::io {
         bool mask_keep_segment_band = false;
         std::optional<geosun::splat::core::Tensor> rgb_mask;
         std::uint64_t rgb_mask_revision = 0;
-        const geosun::splat::core::UndistortParams* undistort = nullptr;
     };
 
     struct ReadyImage {
@@ -338,7 +335,6 @@ namespace geosun::splat::io {
             // is queued first so a single cold worker can satisfy the future.
             std::shared_ptr<std::promise<geosun::splat::core::Tensor>> mask_source_promise;
             std::shared_future<geosun::splat::core::Tensor> rgb_mask_source;
-            const geosun::splat::core::UndistortParams* undistort = nullptr;
         };
 
         // Pairing buffer: wait for the image and requested auxiliary images before output
@@ -478,7 +474,6 @@ namespace geosun::splat::io {
         void cold_process_thread_func();
 
         std::string make_cache_key(const std::filesystem::path& path, const LoadParams& params) const;
-        bool decodes_16bit(const LoadParams& params) const { return config_.use_16bit_color || params.decode_16bit; }
         bool is_jpeg_data(const std::vector<uint8_t>& data) const;
         std::vector<uint8_t> read_file(const std::filesystem::path& path) const;
         std::shared_ptr<std::vector<uint8_t>> load_cached_jpeg_blob(const std::string& cache_key);
@@ -487,7 +482,6 @@ namespace geosun::splat::io {
 
         enum class HostDecodeKind : uint8_t {
             UInt8,
-            UInt16,
             Float32
         };
         struct HostPixels {
@@ -511,7 +505,7 @@ namespace geosun::splat::io {
                                  const LoadParams& params);
 
         // Priors resized to the request's target are cached at that size after their
-        // transform and undistortion (Depth, DepthFloat, Normal). Priors at their own
+        // transform (Depth, DepthFloat, Normal). Priors at their own
         // size keep the file's samples (Depth8, NormalSamples*, before the normal
         // transform, which every cached visit runs again), 16-bit and float depth
         // as Depth and DepthFloat.

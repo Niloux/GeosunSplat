@@ -12,7 +12,6 @@
 #include "components/rolling_shutter.hpp"
 #include "core/assert.hpp"
 #include "core/camera_frame_normalizer.hpp"
-#include "core/camera_views.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
@@ -21,7 +20,6 @@
 #include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
 #include "core/environment.hpp"
-#include "core/exif.hpp"
 #include "core/image_io.hpp"
 #include "core/lazy_direct_storage.hpp"
 #include "core/logger.hpp"
@@ -108,13 +106,6 @@
 #include <vector>
 
 namespace geosun::splat::training {
-
-    [[nodiscard]] geosun::splat::core::PhotoExif read_photograph_exif(const geosun::splat::core::Camera& camera,
-                                                            const std::filesystem::path& data_path);
-    [[nodiscard]] std::vector<geosun::splat::core::PhotoExif> read_photograph_exif(
-        std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras, const std::filesystem::path& data_path);
-    [[nodiscard]] std::optional<std::chrono::local_days> capture_day(const geosun::splat::core::PhotoExif& exif);
-    [[nodiscard]] std::string format_capture_day(std::chrono::local_days day);
 
     namespace trainer_detail {
 
@@ -483,11 +474,6 @@ namespace geosun::splat::training {
                 return weight_mid + (weight_lo - weight_mid) * t;
             }
         }
-
-        [[nodiscard]] std::vector<std::pair<int, float>> collect_ppisp_exif_evs(
-            const CameraDataset& dataset,
-            const PPISP& ppisp,
-            const std::filesystem::path& data_path);
 
     } // namespace trainer_detail
 

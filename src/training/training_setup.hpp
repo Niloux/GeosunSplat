@@ -219,6 +219,5 @@ namespace geosun::splat::training {
 
     [[nodiscard]] std::expected<void, std::string> attach_rolling_shutter_from_dataset(
         const std::filesystem::path& data_path,
-        bool undistort,
         const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
 } // namespace geosun::splat::training

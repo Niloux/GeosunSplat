@@ -14,116 +14,6 @@
 namespace geosun::splat::training {
 
     using namespace trainer_detail;
-    geosun::splat::core::PhotoExif read_photograph_exif(const geosun::splat::core::Camera& camera,
-                                              const std::filesystem::path& data_path) {
-        const auto name = camera.is_undistort_prepared() && geosun::splat::core::is_view(camera.undistort_params())
-                              ? geosun::splat::core::photograph_image_name(camera.image_name())
-                              : camera.image_name();
-        return geosun::splat::core::photo_exif_for_training_image(
-            camera.image_path(), data_path, geosun::splat::core::utf8_to_path(name));
-    }
-
-    std::vector<geosun::splat::core::PhotoExif> read_photograph_exif(
-        const std::span<const std::shared_ptr<geosun::splat::core::Camera>> cameras,
-        const std::filesystem::path& data_path) {
-        std::vector<geosun::splat::core::PhotoExif> exif(cameras.size());
-        if (cameras.empty())
-            return exif;
-        std::atomic<size_t> next = 0;
-        const auto read = [&] {
-            for (size_t i = next++; i < cameras.size(); i = next++)
-                exif[i] = read_photograph_exif(*cameras[i], data_path);
-        };
-        {
-            const size_t helpers =
-                std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), cameras.size()) - 1;
-            std::vector<std::jthread> threads;
-            threads.reserve(helpers);
-            for (size_t t = 0; t < helpers; ++t)
-                threads.emplace_back(read);
-            read();
-        }
-        return exif;
-    }
-
-    std::optional<std::chrono::local_days> capture_day(const geosun::splat::core::PhotoExif& exif) {
-        if (!exif.capture_time)
-            return std::nullopt;
-        return std::chrono::floor<std::chrono::days>(*exif.capture_time);
-    }
-
-    std::string format_capture_day(const std::chrono::local_days day) {
-        const std::chrono::year_month_day date{std::chrono::sys_days{day.time_since_epoch()}};
-        return std::format("{:04}-{:02}-{:02}", static_cast<int>(date.year()),
-                           static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()));
-    }
-
-    geosun::splat::Status expand_camera_views(const geosun::splat::core::Scene& scene,
-                                    std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
-                                    std::unordered_map<int, int>* legacy_uids) {
-        using geosun::splat::core::Camera;
-        using geosun::splat::core::kPanoramaViewCount;
-        auto photographs = scene.getAllCameras();
-        int64_t first = 0;
-        for (const auto& camera : photographs)
-            first = std::max(first, int64_t{camera->uid()} + 1);
-        // Every scene photograph that is split, trained or not, takes a block of exactly its view count after the
-        // largest scene uid, in ascending uid order: the ids depend on the scene alone, so a resumed run rebuilds them.
-        std::ranges::sort(photographs, {}, [](const auto& camera) { return camera->uid(); });
-        std::unordered_map<const Camera*, std::pair<int64_t, std::vector<geosun::splat::core::PinholeView>>> blocks;
-        int64_t next = first;
-        for (const auto& camera : photographs) {
-            const auto model = camera->camera_model_type();
-            float lens_limit = 0;
-            if (model == core::CameraModelType::FISHEYE || model == core::CameraModelType::THIN_PRISM_FISHEYE)
-                lens_limit = preprocessing::lens_max_angle(preprocessing::make_lens_camera(*camera));
-            auto plan = plan_camera_views(*camera, lens_limit);
-            if (plan.empty())
-                continue;
-            if (camera->uid() < 0 || next + static_cast<int64_t>(plan.size()) - 1 > std::numeric_limits<int>::max())
-                return geosun::splat::Status::failure(geosun::splat::make_error({.code = geosun::splat::ErrorCode::BoundsViolation,
-                                                             .domain = geosun::splat::ErrorDomain::Training,
-                                                             .user_message = "View camera UIDs exceed the supported range.",
-                                                             .detection = LFS_SOURCE_SITE_CURRENT()}));
-            const auto count = static_cast<int64_t>(plan.size());
-            blocks.emplace(camera.get(), std::pair{next, std::move(plan)});
-            next += count;
-        }
-        std::vector<std::shared_ptr<Camera>> expanded;
-        expanded.reserve(cameras.size());
-        size_t sources = 0, faces = 0;
-        int min_size = std::numeric_limits<int>::max(), max_size = 0;
-        for (const auto& camera : cameras) {
-            const auto block = blocks.find(camera.get());
-            if (block == blocks.end()) {
-                expanded.push_back(camera);
-                continue;
-            }
-            const auto& [uid, plan] = block->second;
-            const auto views = make_camera_views(*camera, plan, static_cast<int>(uid));
-            if (legacy_uids) {
-                // The ids checkpoints of earlier versions index the per-camera state of these views by.
-                const int64_t legacy = first + int64_t{kPanoramaViewCount} * camera->uid();
-                for (const auto& view : views)
-                    if (const int64_t id = legacy + (view->uid() - uid);
-                        id != view->uid() && id <= std::numeric_limits<int>::max())
-                        legacy_uids->emplace(view->uid(), static_cast<int>(id));
-            }
-            expanded.insert(expanded.end(), views.begin(), views.end());
-            for (const auto& view : views) {
-                min_size = std::min({min_size, view->camera_width(), view->camera_height()});
-                max_size = std::max({max_size, view->camera_width(), view->camera_height()});
-            }
-            ++sources;
-            faces += views.size();
-        }
-        if (sources) {
-            cameras = std::move(expanded);
-            const auto size = min_size == max_size ? std::to_string(min_size) : std::format("{}-{}", min_size, max_size);
-            LOG_INFO("Split {} photographs into {} pinhole views (face size {} px)", sources, faces, size);
-        }
-        return {};
-    }
 
     namespace {
         [[nodiscard]] float camera_derived_frame_scale(
@@ -147,14 +37,13 @@ namespace geosun::splat::training {
         constexpr size_t JPEG_HOT_DECODER_POOL_SIZE = 1;
         // Compact 8-bit JPEG datasets decode fast enough on CPU threads without
         // holding a GPU nvJPEG decoder context and ring buffers.
-        // Keep GPU decode for high-res (>2.5 MP), 16-bit, or sidecar-cached datasets.
+        // Keep GPU decode for high-res (>2.5 MP) or sidecar-cached datasets.
         constexpr size_t GPU_JPEG_DECODE_MIN_PIXELS = 2'500'000;
 
         [[nodiscard]] bool dataset_wants_gpu_jpeg_decode(
             const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
-            const bool use_16bit_color,
             const bool uses_sidecars) {
-            if (use_16bit_color || uses_sidecars || cameras.empty()) {
+            if (uses_sidecars || cameras.empty()) {
                 return true;
             }
             size_t max_pixels = 0;
@@ -638,11 +527,9 @@ namespace geosun::splat::training {
                     continue;
                 }
 
-                // One in-flight cold request can hold the decoded output beside its
-                // upload staging. Sixteen-bit sources become float32 RGB (12 B/px)
-                // while retaining a uint16 RGB staging image (6 B/px). Eight-bit
-                // requests retain uint8 RGB output and staging (3 B/px each).
-                size_t bytes_per_pixel = config.use_16bit_color ? size_t{18} : size_t{6};
+                // One in-flight cold request can hold the decoded uint8 RGB output
+                // beside its upload staging (3 B/px each).
+                size_t bytes_per_pixel = size_t{6};
                 const bool loads_mask =
                     (aux_config.load_masks && cam->has_mask()) ||
                     (aux_config.use_alpha_as_mask && cam->has_alpha());
@@ -893,13 +780,11 @@ namespace geosun::splat::training {
         mask_solid_band_authored_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
-        ppisp_exif_exposure_mean_.reset();
         {
             std::lock_guard<std::mutex> lock(latest_evaluation_mutex_);
             latest_evaluation_.reset();
         }
         eval_ppisp_applied_.store(0);
-        eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
         evaluator_.reset();
 
@@ -1223,15 +1108,12 @@ namespace geosun::splat::training {
         resolved_depth_prior_ = configured_depth_prior;
         // Prefer a precomputed sidecar (written by `preprocess` or a prior run);
         // fall back to fitting here and write it through so the next run is fast.
-        // Anchors belong to photographs: a view's prior is resampled from its photograph's map, which the estimator
-        // scaled as a whole, so a view takes its photograph's anchor. Fitting the photographs also keeps the sidecar
-        // the one `preprocess` writes and a run without views reads.
-        std::vector<geosun::splat::core::CameraViewGroup> photographs;
-        if (auto grouped = geosun::splat::core::group_camera_views(train_dataset_->get_cameras(), scene_->getAllCameras())) {
-            photographs = std::move(*grouped);
-        } else {
-            for (const auto& cam : train_dataset_->get_cameras())
-                photographs.push_back({cam, {cam}});
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> photographs;
+        photographs.reserve(train_dataset_->get_cameras().size());
+        for (const auto& cam : train_dataset_->get_cameras()) {
+            if (cam) {
+                photographs.push_back(cam);
+            }
         }
 
         if (!las_prior_sidecar_ && !params_.dataset.data_path.empty()) {
@@ -1242,10 +1124,8 @@ namespace geosun::splat::training {
         if (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&
             !las_prior_sidecar_->metric_depth_ranges.empty()) {
             size_t matched_photographs = 0;
-            std::vector<geosun::splat::core::CameraViewGroup> remaining_photographs;
-            for (auto& group : photographs) {
-                const auto& photograph = group.photograph;
-                const auto& drawn = group.drawn;
+            std::vector<std::shared_ptr<geosun::splat::core::Camera>> remaining_photographs;
+            for (const auto& photograph : photographs) {
                 std::string key = photograph->image_name();
                 std::replace(key.begin(), key.end(), '\\', '/');
                 const auto it = las_prior_sidecar_->metric_depth_ranges.find(key);
@@ -1273,28 +1153,16 @@ namespace geosun::splat::training {
                         anchor.depth.corr = 1.0f;
                         anchor.depth.samples = 1;
 
-                        bool any_view_has_depth = false;
-                        for (const auto& cam : drawn) {
-                            if (!cam || !cam->has_depth()) {
-                                continue;
-                            }
-                            metric_anchors[cam->uid()] = anchor;
+                        if (photograph->has_depth()) {
+                            metric_anchors[photograph->uid()] = anchor;
                             ++matched_views;
-                            any_view_has_depth = true;
-                        }
-                        if (any_view_has_depth) {
                             ++matched_photographs;
                             matched_this_photo = true;
                         }
                     }
                 }
-                if (!matched_this_photo) {
-                    const bool has_unmatched_depth = std::any_of(
-                        drawn.begin(), drawn.end(),
-                        [](const auto& cam) { return cam && cam->has_depth(); });
-                    if (has_unmatched_depth) {
-                        remaining_photographs.push_back(std::move(group));
-                    }
+                if (!matched_this_photo && photograph->has_depth()) {
+                    remaining_photographs.push_back(photograph);
                 }
             }
             if (matched_views > 0 && remaining_photographs.empty()) {
@@ -1343,10 +1211,7 @@ namespace geosun::splat::training {
             seed = computeAnchorSeedFingerprint(means);
         }
 
-        std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras;
-        cameras.reserve(photographs.size());
-        for (const auto& group : photographs)
-            cameras.push_back(group.photograph);
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> cameras = photographs;
         const auto sidecar = depthAnchorSidecarPath(cameras);
 
         const bool prior_is_ray_distance = las_prior_sidecar_ && las_prior_sidecar_->ray_distance;
@@ -1450,16 +1315,14 @@ namespace geosun::splat::training {
 
         nvtxRangePush("depth_anchors/resolve");
         size_t processed = 0;
-        for (const auto& [photograph, drawn] : photographs) {
+        for (const auto& photograph : photographs) {
+            if (!photograph || !photograph->has_depth()) {
+                continue;
+            }
             const auto it = raw.find(photograph->image_name());
-            for (const auto& cam : drawn) {
-                if (!cam || !cam->has_depth()) {
-                    continue;
-                }
-                ++processed;
-                if (it != raw.end()) {
-                    depth_anchors_[cam->uid()] = it->second;
-                }
+            ++processed;
+            if (it != raw.end()) {
+                depth_anchors_[photograph->uid()] = it->second;
             }
         }
 
@@ -1572,7 +1435,7 @@ namespace geosun::splat::training {
                 continue;
             }
 
-            const auto it = heatmap->photograph_to_entry.find(camera->photograph_uid());
+            const auto it = heatmap->photograph_to_entry.find(camera->uid());
             if (it == heatmap->photograph_to_entry.end()) {
                 continue;
             }
@@ -1621,7 +1484,7 @@ namespace geosun::splat::training {
             heatmap->camera_uids.push_back(uid);
             heatmap->uid_to_slot.emplace(uid, slot);
             const auto entry = heatmap->photograph_to_entry.try_emplace(
-                camera->photograph_uid(), heatmap->photograph_to_entry.size());
+                camera->uid(), heatmap->photograph_to_entry.size());
             heatmap->slot_entry.push_back(entry.first->second);
         }
 
@@ -1746,12 +1609,6 @@ namespace geosun::splat::training {
         heatmap->published_colors = std::move(colors);
         heatmap->published_valid = std::move(valid);
         ++heatmap->published_generation;
-    }
-
-    geosun::splat::core::PhotoExif Trainer::photograph_exif(const geosun::splat::core::Camera& camera) const {
-        if (const auto found = photograph_exif_.find(camera.photograph_uid()); found != photograph_exif_.end())
-            return found->second;
-        return read_photograph_exif(camera, params_.dataset.data_path);
     }
 
     void write_splat_model_health(
@@ -2267,23 +2124,6 @@ namespace geosun::splat::training {
         }
     }
 
-    namespace {
-        // The split is drawn over every photo before this, so the day keeps the full run's held-out photos.
-        void keep_capture_day(std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras,
-                              const std::unordered_map<int, geosun::splat::core::PhotoExif>& exif,
-                              const std::chrono::local_days day) {
-            const size_t photos = cameras.size();
-            std::erase_if(cameras, [&](const auto& camera) {
-                const auto found = exif.find(camera->photograph_uid());
-                return found == exif.end() || capture_day(found->second) != day;
-            });
-            LOG_INFO("{} of the {} photos were taken on {}, {} of them held out", cameras.size(), photos,
-                     format_capture_day(day), std::ranges::count_if(cameras, [](const auto& camera) {
-                         return camera->split() == geosun::splat::core::CameraSplit::Eval;
-                     }));
-        }
-    } // namespace
-
     std::expected<void, std::string> Trainer::initialize(const geosun::splat::core::param::TrainingParameters& params) {
         auto effective_params = params;
         if (const auto validation_error = effective_params.validate(); !validation_error.empty()) {
@@ -2334,7 +2174,6 @@ namespace geosun::splat::training {
             dataset_config.resize_factor = params.dataset.resize_factor;
             dataset_config.max_width = params.dataset.max_width;
             dataset_config.test_every = params.dataset.test_every;
-            dataset_config.sharpen = params.dataset.loading_params.sharpen;
 
             // Get enabled cameras with images from the scene
             std::vector<std::shared_ptr<geosun::splat::core::Camera>> source_cameras;
@@ -2369,22 +2208,6 @@ namespace geosun::splat::training {
 
                 if (auto result = initialize_rolling_shutter(source_cameras); !result) {
                     return std::unexpected(result.error());
-                }
-
-                photograph_exif_.clear();
-                const auto exif_start = std::chrono::steady_clock::now();
-                auto exif = read_photograph_exif(source_cameras, params.dataset.data_path);
-                for (size_t i = 0; i < source_cameras.size(); ++i)
-                    photograph_exif_.emplace(source_cameras[i]->photograph_uid(), std::move(exif[i]));
-                LOG_DEBUG("Read the EXIF of {} photographs in {:.1f} ms", photograph_exif_.size(),
-                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - exif_start).count());
-
-                if (const auto day = params.dataset.capture_day) {
-                    const size_t photos = source_cameras.size();
-                    keep_capture_day(source_cameras, photograph_exif_, *day);
-                    if (source_cameras.empty())
-                        return std::unexpected(std::format("None of the {} photos was taken on {} (EXIF capture time)",
-                                                           photos, format_capture_day(*day)));
                 }
 
                 train_frame_scale_ = camera_derived_frame_scale(source_cameras);
@@ -2785,7 +2608,7 @@ namespace geosun::splat::training {
             params_.optimization.mask_mode != geosun::splat::core::param::MaskMode::None ||
             (params_.optimization.use_alpha_as_mask && scene_->imagesHaveAlpha());
         if (non_jpeg_ratio(cameras) > NON_JPEG_THRESHOLD ||
-            !dataset_wants_gpu_jpeg_decode(cameras, params_.dataset.loading_params.use_16bit_color, uses_sidecars))
+            !dataset_wants_gpu_jpeg_decode(cameras, uses_sidecars))
             return;
         image_decoder_warmup_ = std::async(std::launch::async, [] {
             return std::make_unique<geosun::splat::io::ImageDecoderWarmup>(JPEG_HOT_DECODER_POOL_SIZE);
@@ -2850,13 +2673,10 @@ namespace geosun::splat::training {
                    entry.mask_path == camera.mask_path() &&
                    entry.gt_config.resize_factor == gt_config.resize_factor &&
                    entry.gt_config.max_width == gt_config.max_width &&
-                   entry.gt_config.undistort == gt_config.undistort &&
                    entry.mask_mode == static_cast<int>(opt_params.mask_mode) &&
                    entry.use_alpha_as_mask == opt_params.use_alpha_as_mask &&
                    entry.invert_masks == opt_params.invert_masks &&
                    entry.mask_threshold == opt_params.mask_threshold &&
-                   entry.undistort_prepared == camera.is_undistort_prepared() &&
-                   entry.eval_space == static_cast<int>(opt_params.eval_space) &&
                    entry.eval_bit_depth == static_cast<int>(opt_params.eval_bit_depth) &&
                    entry.bg_color == opt_params.bg_color &&
                    entry.inputs.gt_image.is_valid();
@@ -2963,8 +2783,6 @@ namespace geosun::splat::training {
                 .use_alpha_as_mask = opt_params.use_alpha_as_mask,
                 .invert_masks = opt_params.invert_masks,
                 .mask_threshold = opt_params.mask_threshold,
-                .undistort_prepared = camera.is_undistort_prepared(),
-                .eval_space = static_cast<int>(opt_params.eval_space),
                 .eval_bit_depth = static_cast<int>(opt_params.eval_bit_depth),
                 .bg_color = opt_params.bg_color,
                 .inputs = prepared->inputs,
@@ -3013,13 +2831,6 @@ namespace geosun::splat::training {
         if (train_dataset_) {
             snapshot.resize_factor = std::max(1, train_dataset_->get_resize_factor());
             snapshot.max_width = train_dataset_->get_max_width();
-
-            for (const auto& cam : train_dataset_->get_cameras()) {
-                if (cam && cam->is_undistort_prepared()) {
-                    snapshot.undistort = true;
-                    break;
-                }
-            }
         }
 
         std::lock_guard<std::mutex> lock(gt_load_config_mutex_);
@@ -3138,10 +2949,8 @@ namespace geosun::splat::training {
         mask_solid_band_authored_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
-        ppisp_exif_exposure_mean_.reset();
         cached_dc_max_rgb_ = 1.0f;
         eval_ppisp_applied_.store(0);
-        eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
         last_morton_size_ = 0;
         last_morton_iter_ = 0;
@@ -3890,7 +3699,6 @@ namespace geosun::splat::training {
         evaluator_->print_evaluation_header(iteration);
         geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
         eval_ppisp_applied_.store(0);
-        eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
         const auto evaluation_image_loader = getActiveImageLoader();
         evaluation_active_.store(true, std::memory_order_release);
@@ -3971,7 +3779,6 @@ namespace geosun::splat::training {
         evaluator_->print_evaluation_header(eval_iter);
         geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
         eval_ppisp_applied_.store(0);
-        eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
         const auto evaluation_image_loader = getActiveImageLoader();
         evaluation_active_.store(true, std::memory_order_release);
@@ -4168,11 +3975,10 @@ namespace geosun::splat::training {
             pipelined_config.prefetch_count = 6;
             pipelined_config.output_queue_size = 3;
             pipelined_config.io_threads = 2;
-            pipelined_config.use_16bit_color = params_.dataset.loading_params.use_16bit_color;
             if (params_.dataset.loading_params.use_cpu_memory)
                 pipelined_config.raw_cache_memory_ratio = params_.dataset.loading_params.raw_cache_memory_ratio;
 
-            // Non-JPEG images (PNG, WebP) need CPU decoding - use more threads until cache warms
+            // Non-JPEG images (PNG) need CPU decoding - use more threads until cache warms
             constexpr size_t MIN_COLD_THREADS = 4;
             constexpr size_t COLD_PREFETCH_COUNT = 16;
             const float non_jpeg_ratio = train_dataset_->get_non_jpeg_ratio();
@@ -4391,7 +4197,7 @@ namespace geosun::splat::training {
                 aux_pipeline_config.load_masks || aux_pipeline_config.use_alpha_as_mask ||
                 aux_pipeline_config.load_depths || aux_pipeline_config.load_normals;
             pipelined_config.use_gpu_jpeg_decode = dataset_wants_gpu_jpeg_decode(
-                train_dataset_->get_cameras(), pipelined_config.use_16bit_color, uses_sidecars);
+                train_dataset_->get_cameras(), uses_sidecars);
             if (!pipelined_config.use_gpu_jpeg_decode && non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
                 pipelined_config.cold_process_threads = std::max(
                     pipelined_config.cold_process_threads, MIN_COLD_THREADS);
@@ -5089,16 +4895,10 @@ namespace geosun::splat::training {
             if (params_.optimization.use_exposure_correction) {
                 ppisp_->set_train_crf(false);
                 ppisp_->set_train_vignetting(false);
-                if (params_.optimization.ppisp_exposure_from_exif && train_dataset_) {
-                    const auto uid_ev = collect_ppisp_exif_evs(
-                        *train_dataset_, *ppisp_, params_.dataset.data_path);
-                    ppisp_->set_exposure_prior(uid_ev);
-                }
             } else {
                 ppisp_->set_train_crf(true);
                 ppisp_->set_train_vignetting(true);
             }
-            ppisp_exif_exposure_mean_ = ppisp_->exif_exposure_mean();
             refresh_dc_max_rgb();
         }
         {

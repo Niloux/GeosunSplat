@@ -1010,7 +1010,6 @@ namespace geosun::splat::training {
                         geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
                         evaluator_->print_evaluation_header(iter);
                         eval_ppisp_applied_.store(0);
-                        eval_ppisp_exif_.store(0);
                         eval_ppisp_nearest_.store(0);
                         const auto evaluation_image_loader = getActiveImageLoader();
                         evaluation_active_.store(true, std::memory_order_release);

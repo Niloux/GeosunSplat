@@ -111,8 +111,6 @@ namespace geosun::splat::training {
 
     kernels::DepthCameraProjection depth_camera_projection(const geosun::splat::core::Camera& cam,
                                                            const bool prior_is_ray_distance) {
-        if (cam.is_undistort_prepared())
-            return {.pinhole_ray_distance = is_view(cam.undistort_params()) || prior_is_ray_distance};
         auto p = photograph_projection(cam);
         if (prior_is_ray_distance && cam.camera_model_type() == geosun::splat::core::CameraModelType::PINHOLE)
             p.pinhole_ray_distance = true;
@@ -121,10 +119,8 @@ namespace geosun::splat::training {
 
     std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
         const geosun::splat::core::Camera& cam, const int tile_x, const int tile_y, const bool prior_is_ray_distance) {
-        const bool derived_view = cam.is_undistort_prepared() && is_view(cam.undistort_params());
-        const bool is_pinhole = cam.is_undistort_prepared() ||
-                                cam.camera_model_type() == geosun::splat::core::CameraModelType::PINHOLE;
-        if (!derived_view && !(prior_is_ray_distance && is_pinhole))
+        const bool is_pinhole = cam.camera_model_type() == geosun::splat::core::CameraModelType::PINHOLE;
+        if (!(prior_is_ray_distance && is_pinhole))
             return std::nullopt;
         const auto [fx, fy, cx, cy] = cam.get_intrinsics();
         return kernels::DepthRayGrid{fx, fy, cx - tile_x, cy - tile_y};
@@ -402,11 +398,6 @@ namespace geosun::splat::training {
             hash_scalar(hash, projection.model);
             if (projection.pinhole_ray_distance) {
                 hash_scalar(hash, projection.pinhole_ray_distance);
-                if (cam->is_undistort_prepared() && is_view(cam->undistort_params())) {
-                    const auto& params = cam->undistort_params();
-                    for (const float v : params.view_rotation)
-                        hash_scalar(hash, v);
-                }
             }
             for (float v : projection.radial)
                 hash_scalar(hash, v);
@@ -540,11 +531,6 @@ namespace geosun::splat::training {
 namespace geosun::splat::preprocessing {
     LensCamera make_lens_camera(const core::Camera& photograph) {
         const auto projection = training::photograph_projection(photograph);
-        // Prepared cameras expose the destination grid, while maps still use the photograph's grid.
-        if (photograph.is_undistort_prepared()) {
-            const auto& p = photograph.undistort_params();
-            return {projection, p.src_fx, p.src_fy, p.src_cx, p.src_cy, p.src_width, p.src_height};
-        }
         return {projection, photograph.focal_x(), photograph.focal_y(), photograph.center_x(), photograph.center_y(),
                 photograph.camera_width(), photograph.camera_height()};
     }

@@ -80,12 +80,10 @@ namespace geosun::splat::io {
         ".gs/c1",
     };
 
-    inline constexpr std::array<const char*, 6> DEPTH_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 4> DEPTH_SEARCH_EXTENSIONS = {
         ".png",
         ".jpg",
         ".jpeg",
-        ".tif",
-        ".tiff",
         ".depth.png",
     };
 
@@ -114,12 +112,10 @@ namespace geosun::splat::io {
         ".gs/c1",
     };
 
-    inline constexpr std::array<const char*, 6> DEPTH_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 4> DEPTH_SEARCH_EXTENSIONS = {
         ".png",
         ".jpg",
         ".jpeg",
-        ".tif",
-        ".tiff",
         ".depth.png",
     };
 
@@ -130,10 +126,8 @@ namespace geosun::splat::io {
     };
 #endif
 
-    inline constexpr std::array<const char*, 3> NORMAL_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 1> NORMAL_SEARCH_EXTENSIONS = {
         ".png",
-        ".tif",
-        ".tiff",
     };
 
     // Priors may use any resolution, with up to 1% aspect-ratio rounding error.
@@ -442,7 +436,7 @@ namespace geosun::splat::io {
     // Check if a file has an image extension
     inline bool is_image_file(const std::filesystem::path& path) {
         static const std::vector<std::string> image_extensions = {
-            ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"};
+            ".jpg", ".jpeg", ".png"};
 
         std::string ext = geosun::splat::core::path_to_utf8(path.extension());
         detail::ascii_lower_inplace(ext);

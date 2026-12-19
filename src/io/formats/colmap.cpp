@@ -152,131 +152,9 @@ namespace geosun::splat::io {
         }
 
         constexpr size_t CANCEL_POLL_INTERVAL = 64;
-        constexpr size_t IMAGE_METADATA_PROBE_LIMIT = 8192;
-        constexpr size_t POINTS3D_PARALLEL_MIN_BYTES = 16ull * 1024ull * 1024ull;
-        constexpr size_t POINTS3D_TARGET_CHUNK_BYTES = 8ull * 1024ull * 1024ull;
 
         [[nodiscard]] bool should_poll_cancel(const size_t index) {
             return (index % CANCEL_POLL_INTERVAL) == 0;
-        }
-
-        [[nodiscard]] double elapsed_ms(const std::chrono::high_resolution_clock::time_point start) {
-            return std::chrono::duration<double, std::milli>(
-                       std::chrono::high_resolution_clock::now() - start)
-                .count();
-        }
-
-        void skip_ascii_spaces(const char*& cur, const char* end) {
-            while (cur < end && (*cur == ' ' || *cur == '\t')) {
-                ++cur;
-            }
-        }
-
-        template <typename T>
-        bool parse_next_number(const char*& cur, const char* end, T& value) {
-            skip_ascii_spaces(cur, end);
-            if (cur >= end) {
-                return false;
-            }
-
-            const auto parsed = std::from_chars(cur, end, value);
-            if (parsed.ec != std::errc{}) {
-                return false;
-            }
-
-            cur = parsed.ptr;
-            return true;
-        }
-
-        enum class TrackParseMode {
-            None,
-            CountOnly,
-            Full
-        };
-
-        std::optional<size_t> count_remaining_track_pairs(const char* cur, const char* end) {
-            size_t pairs = 0;
-            while (true) {
-                skip_ascii_spaces(cur, end);
-                if (cur == end) {
-                    return pairs;
-                }
-
-                uint32_t image_id = 0;
-                uint32_t point2D_idx = 0;
-                if (!parse_next_number(cur, end, image_id) ||
-                    !parse_next_number(cur, end, point2D_idx)) {
-                    return std::nullopt;
-                }
-                (void)point2D_idx;
-                ++pairs;
-            }
-        }
-
-        struct TextChunk {
-            const char* begin = nullptr;
-            const char* end = nullptr;
-        };
-
-        std::vector<TextChunk> split_line_aligned_chunks(std::span<const char> buffer,
-                                                         const size_t target_chunk_bytes = POINTS3D_TARGET_CHUNK_BYTES) {
-            std::vector<TextChunk> chunks;
-            if (buffer.empty()) {
-                return chunks;
-            }
-
-            const char* base = buffer.data();
-            const char* end = base + buffer.size();
-            const size_t nominal_chunks = std::max<size_t>(1, buffer.size() / std::max<size_t>(target_chunk_bytes, 1));
-            chunks.reserve(nominal_chunks + 1);
-
-            const char* chunk_begin = base;
-            while (chunk_begin < end) {
-                const char* nominal_end = chunk_begin + std::min<size_t>(target_chunk_bytes, static_cast<size_t>(end - chunk_begin));
-                const char* chunk_end = end;
-                if (nominal_end < end) {
-                    const void* newline = std::memchr(nominal_end, '\n', static_cast<size_t>(end - nominal_end));
-                    chunk_end = newline ? static_cast<const char*>(newline) + 1 : end;
-                }
-
-                chunks.push_back(TextChunk{.begin = chunk_begin, .end = chunk_end});
-                chunk_begin = chunk_end;
-            }
-
-            return chunks;
-        }
-
-        template <typename LineFn>
-        size_t for_each_data_line(std::span<const char> buffer,
-                                  const LoadOptions& options,
-                                  const char* cancel_msg,
-                                  LineFn&& fn) {
-            const char* cur = buffer.data();
-            const char* end = cur + buffer.size();
-            size_t line_count = 0;
-
-            while (cur < end) {
-                if (should_poll_cancel(line_count)) {
-                    throw_if_load_cancel_requested(options, cancel_msg);
-                }
-
-                const char* line_begin = cur;
-                const void* newline = std::memchr(cur, '\n', static_cast<size_t>(end - cur));
-                const char* line_end = newline ? static_cast<const char*>(newline) : end;
-                cur = newline ? line_end + 1 : end;
-                ++line_count;
-
-                if (line_end > line_begin && *(line_end - 1) == '\r') {
-                    --line_end;
-                }
-                if (line_begin == line_end || *line_begin == '#') {
-                    continue;
-                }
-
-                fn(std::string_view(line_begin, static_cast<size_t>(line_end - line_begin)), line_count);
-            }
-
-            return line_count;
         }
     } // namespace
 
@@ -319,136 +197,6 @@ namespace geosun::splat::io {
         const auto values = qvec2rotmat_values(q_raw);
         return Tensor::from_vector(std::vector<float>(values.begin(), values.end()), {3, 3}, Device::CPU);
     }
-
-    namespace {
-        struct Point3DTextPointCloudData {
-            std::vector<float> positions;
-            std::vector<std::uint8_t> colors;
-            std::vector<std::uint64_t> point_ids;
-            std::size_t point_count = 0;
-            std::size_t track_elements = 0;
-            std::size_t file_lines = 0;
-            std::uintmax_t byte_size = 0;
-        };
-
-        bool parse_point3D_header(const std::string_view line,
-                                  Point3DData& point,
-                                  const char*& cur,
-                                  const char*& end) {
-            cur = line.data();
-            end = cur + line.size();
-            int red = 255;
-            int green = 255;
-            int blue = 255;
-            if (!parse_next_number(cur, end, point.point3D_id) ||
-                !parse_next_number(cur, end, point.xyz[0]) ||
-                !parse_next_number(cur, end, point.xyz[1]) ||
-                !parse_next_number(cur, end, point.xyz[2]) ||
-                !parse_next_number(cur, end, red) ||
-                !parse_next_number(cur, end, green) ||
-                !parse_next_number(cur, end, blue) ||
-                !parse_next_number(cur, end, point.error)) {
-                return false;
-            }
-
-            if (!std::ranges::all_of(point.xyz, [](const double value) { return std::isfinite(value); }) ||
-                red < 0 || red > 255 || green < 0 || green > 255 || blue < 0 || blue > 255 ||
-                !std::isfinite(point.error)) {
-                return false;
-            }
-
-            point.color[0] = static_cast<uint8_t>(red);
-            point.color[1] = static_cast<uint8_t>(green);
-            point.color[2] = static_cast<uint8_t>(blue);
-            return true;
-        }
-
-        bool parse_point3D_record_line(const std::string_view line,
-                                       const TrackParseMode track_mode,
-                                       Point3DData& point) {
-            const char* cur = nullptr;
-            const char* end = nullptr;
-            if (!parse_point3D_header(line, point, cur, end)) {
-                return false;
-            }
-
-            if (track_mode == TrackParseMode::CountOnly) {
-                const auto count = count_remaining_track_pairs(cur, end);
-                if (!count) {
-                    return false;
-                }
-                point.track_count = *count;
-            } else if (track_mode == TrackParseMode::Full) {
-                const size_t estimated_pairs = static_cast<size_t>(std::max<std::ptrdiff_t>((end - cur) / 12, 0));
-                point.track.reserve(estimated_pairs);
-                while (true) {
-                    skip_ascii_spaces(cur, end);
-                    if (cur == end) {
-                        break;
-                    }
-                    Point3DTrackElement track;
-                    if (!parse_next_number(cur, end, track.image_id) ||
-                        !parse_next_number(cur, end, track.point2D_idx)) {
-                        return false;
-                    }
-                    point.track.push_back(track);
-                }
-                point.track_count = point.track.size();
-            }
-            return true;
-        }
-
-        bool parse_point3D_point_cloud_line(const std::string_view line,
-                                            std::vector<float>& positions,
-                                            std::vector<uint8_t>& colors,
-                                            std::vector<uint64_t>& point_ids,
-                                            size_t& point_count,
-                                            size_t& total_track_elements) {
-            const char* cur = line.data();
-            const char* end = cur + line.size();
-            uint64_t point_id = 0;
-            float x = 0.0f;
-            float y = 0.0f;
-            float z = 0.0f;
-            int red = 255;
-            int green = 255;
-            int blue = 255;
-            double error = 0.0;
-            if (!parse_next_number(cur, end, point_id) ||
-                !parse_next_number(cur, end, x) ||
-                !parse_next_number(cur, end, y) ||
-                !parse_next_number(cur, end, z) ||
-                !parse_next_number(cur, end, red) ||
-                !parse_next_number(cur, end, green) ||
-                !parse_next_number(cur, end, blue) ||
-                !parse_next_number(cur, end, error)) {
-                return false;
-            }
-            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-                red < 0 || red > 255 || green < 0 || green > 255 || blue < 0 || blue > 255 ||
-                !std::isfinite(error)) {
-                return false;
-            }
-
-            // Even the point-cloud-only fast path must validate the complete record;
-            // otherwise malformed tracks silently survive when filtering is disabled.
-            const auto track_count = count_remaining_track_pairs(cur, end);
-            if (!track_count) {
-                return false;
-            }
-
-            positions.push_back(x);
-            positions.push_back(y);
-            positions.push_back(z);
-            colors.push_back(static_cast<uint8_t>(red));
-            colors.push_back(static_cast<uint8_t>(green));
-            colors.push_back(static_cast<uint8_t>(blue));
-            point_ids.push_back(point_id);
-            ++point_count;
-            total_track_elements += *track_count;
-            return true;
-        }
-    } // namespace
 
     // -----------------------------------------------------------------------------
     //  Camera data structure (intermediate)
@@ -613,8 +361,7 @@ namespace geosun::splat::io {
     // Placeholder focal length for equirectangular/spherical cameras. They carry
     // no real intrinsics; the rasterizer reinterprets K for EQUIRECTANGULAR
     // (focal := full image dimensions, principal point := tile offsets). This
-    // value only keeps the FoV/intrinsics bookkeeping non-degenerate and mirrors
-    // the convention used by the transforms.json loader.
+    // value only keeps the FoV/intrinsics bookkeeping non-degenerate.
     static constexpr float EQUIRECTANGULAR_DUMMY_FOCAL = 20.0f;
 
     constexpr float DISTORTION_ZERO_EPSILON = 1e-8f;
@@ -1711,672 +1458,6 @@ namespace geosun::splat::io {
         }
     }
 
-    // -----------------------------------------------------------------------------
-    //  Text-file helpers
-    // -----------------------------------------------------------------------------
-    std::vector<std::string> read_text_file(const std::filesystem::path& file_path,
-                                            const LoadOptions& options = {}) {
-        LOG_TRACE("Reading text file: {}", geosun::splat::core::path_to_utf8(file_path));
-        std::ifstream file;
-        if (!geosun::splat::core::open_file_for_read(file_path, file)) {
-            throw_colmap_error(geosun::splat::ErrorCode::Internal,
-                               "Failed to open " + geosun::splat::core::path_to_utf8(file_path));
-        }
-
-        std::vector<std::string> lines;
-        std::string line;
-        while (std::getline(file, line)) {
-            if (should_poll_cancel(lines.size())) {
-                throw_if_load_cancel_requested(options, "COLMAP text metadata load cancelled");
-            }
-            if (line.starts_with("#"))
-                continue;
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            // Skip empty lines
-            if (line.empty())
-                continue;
-            lines.push_back(line);
-        }
-
-        if (!lines.empty() && lines.back().empty())
-            lines.pop_back();
-
-        LOG_TRACE("Read {} lines from text file", lines.size());
-        return lines;
-    }
-
-    std::vector<std::string> split_string(const std::string& s, char delimiter) {
-        std::vector<std::string> tokens;
-        size_t start = 0;
-        size_t end = s.find(delimiter);
-
-        while (end != std::string::npos) {
-            tokens.push_back(s.substr(start, end - start));
-            start = end + 1;
-            end = s.find(delimiter, start);
-        }
-        tokens.push_back(s.substr(start));
-
-        return tokens;
-    }
-
-    bool has_image_extension(const std::string& name) {
-        const auto dot_pos = name.rfind('.');
-        return dot_pos != std::string::npos && dot_pos + 1 < name.size() &&
-               std::isalpha(static_cast<unsigned char>(name[dot_pos + 1]));
-    }
-
-    bool parse_image_metadata_line(const std::string& line, ImageData& img) {
-        std::istringstream iss(line);
-        if (!(iss >> img.image_id >> img.qvec[0] >> img.qvec[1] >> img.qvec[2] >> img.qvec[3] >> img.tvec[0] >> img.tvec[1] >> img.tvec[2] >> img.camera_id)) {
-            return false;
-        }
-
-        iss >> std::ws;
-        if (!std::getline(iss, img.name) || !has_image_extension(img.name)) {
-            return false;
-        }
-
-        const double qnorm = std::sqrt(
-            static_cast<double>(img.qvec[0]) * img.qvec[0] +
-            static_cast<double>(img.qvec[1]) * img.qvec[1] +
-            static_cast<double>(img.qvec[2]) * img.qvec[2] +
-            static_cast<double>(img.qvec[3]) * img.qvec[3]);
-        return std::isfinite(qnorm) && std::abs(qnorm - 1.0) <= 1e-4 &&
-               std::ranges::all_of(img.tvec, [](const float value) { return std::isfinite(value); });
-    }
-
-    bool looks_like_image_metadata_line(const std::string& line) {
-        if (line.size() > IMAGE_METADATA_PROBE_LIMIT) {
-            return false;
-        }
-
-        // Points2D lines (X Y POINT3D_ID ...) read as numbers too; a header has integer ids and an image name.
-        const auto is_id = [](const std::string& token) {
-            return !token.empty() && std::ranges::all_of(token, [](const unsigned char c) { return std::isdigit(c); });
-        };
-        std::istringstream iss(line);
-        std::string image_id;
-        float qvec[4]{};
-        float tvec[3]{};
-        std::string camera_id;
-        std::string name;
-        if (!(iss >> image_id >> qvec[0] >> qvec[1] >> qvec[2] >> qvec[3] >>
-              tvec[0] >> tvec[1] >> tvec[2] >> camera_id) ||
-            !is_id(image_id) || !is_id(camera_id)) {
-            return false;
-        }
-        iss >> std::ws;
-        return static_cast<bool>(std::getline(iss, name)) && has_image_extension(name);
-    }
-
-    bool read_next_short_metadata_line_or_skip(std::ifstream& file,
-                                               std::string& pending_line,
-                                               size_t& file_lines) {
-        pending_line.clear();
-
-        std::string probe;
-        probe.reserve(256);
-
-        char ch = '\0';
-        bool read_any = false;
-        while (file.get(ch)) {
-            read_any = true;
-            if (ch == '\n') {
-                break;
-            }
-            if (probe.size() >= IMAGE_METADATA_PROBE_LIMIT) {
-                file.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-                break;
-            }
-            probe.push_back(ch);
-        }
-
-        if (!read_any) {
-            return false;
-        }
-
-        ++file_lines;
-        if (!probe.empty() && probe.back() == '\r') {
-            probe.pop_back();
-        }
-
-        if (probe.empty() || probe.starts_with("#") || !looks_like_image_metadata_line(probe)) {
-            return false;
-        }
-
-        pending_line = std::move(probe);
-        return true;
-    }
-
-    uint64_t parse_point3D_id_token(const std::string& token) {
-        if (token == "-1") {
-            return INVALID_POINT3D_ID;
-        }
-        return std::stoull(token);
-    }
-
-    std::vector<ImagePoint2D> parse_points2D_text_line(const std::string& line) {
-        std::istringstream iss(line);
-        std::vector<ImagePoint2D> points;
-        while (true) {
-            double x = 0.0;
-            if (!(iss >> x)) {
-                break;
-            }
-            double y = 0.0;
-            std::string point_id;
-            LFS_ASSERT_MSG(static_cast<bool>(iss >> y >> point_id),
-                           std::format("COLMAP points2D line must contain x/y/id triples "
-                                       "(parsed_x={}, line='{}')",
-                                       x, line));
-            LFS_ASSERT_MSG(std::isfinite(x) && std::isfinite(y),
-                           std::format("COLMAP points2D coordinates must be finite "
-                                       "(point_index={}, x={}, y={}, point3D_id_token='{}')",
-                                       points.size(), x, y, point_id));
-            points.push_back(ImagePoint2D{
-                .x = x,
-                .y = y,
-                .point3D_id = parse_point3D_id_token(point_id),
-            });
-        }
-        return points;
-    }
-
-    // -----------------------------------------------------------------------------
-    //  images.txt
-    // -----------------------------------------------------------------------------
-    std::vector<ImageData> read_images_text(const std::filesystem::path& file_path,
-                                            const LoadOptions& options = {},
-                                            const bool parse_points2d = true) {
-        LOG_TIMER_TRACE("Read images.txt");
-        auto lines = read_text_file(file_path, options);
-        const auto parse_start = std::chrono::high_resolution_clock::now();
-
-        std::vector<ImageData> images;
-        images.reserve(lines.size());
-        std::unordered_set<uint32_t> image_ids;
-        std::unordered_set<std::string> image_names;
-        size_t total_points2d = 0;
-
-        for (size_t line_idx = 0; line_idx < lines.size(); ++line_idx) {
-            if (should_poll_cancel(line_idx)) {
-                throw_if_load_cancel_requested(options, "COLMAP image metadata parse cancelled");
-            }
-            const auto& line = lines[line_idx];
-
-            ImageData img;
-            if (!parse_image_metadata_line(line, img)) {
-                continue;
-            }
-
-            if (line_idx + 1 < lines.size()) {
-                if (!parse_points2d) {
-                    if (!looks_like_image_metadata_line(lines[line_idx + 1])) {
-                        ++line_idx;
-                    }
-                } else {
-                    ImageData maybe_next_image;
-                    if (!parse_image_metadata_line(lines[line_idx + 1], maybe_next_image)) {
-                        img.points2D = parse_points2D_text_line(lines[line_idx + 1]);
-                        total_points2d += img.points2D.size();
-                        ++line_idx;
-                    }
-                }
-            }
-
-            LFS_ASSERT_MSG(image_ids.insert(img.image_id).second,
-                           std::format("images.txt image ids must be unique "
-                                       "(image_id={}, name='{}', source_record={})",
-                                       img.image_id, img.name, line_idx + 1));
-            LFS_ASSERT_MSG(image_names.insert(img.name).second,
-                           std::format("images.txt image names must be unique "
-                                       "(name='{}', image_id={}, source_record={})",
-                                       img.name, img.image_id, line_idx + 1));
-            images.push_back(std::move(img));
-        }
-
-        if (images.empty()) {
-            LOG_ERROR("No valid images found in {}", geosun::splat::core::path_to_utf8(file_path));
-            throw std::runtime_error("No valid images in images.txt");
-        }
-
-        LOG_INFO("[COLMAP_LOAD] parse images.txt images={} points2D={} parse_points2D={} source_lines={} elapsed_ms={:.2f}",
-                 images.size(),
-                 total_points2d,
-                 parse_points2d,
-                 lines.size(),
-                 elapsed_ms(parse_start));
-        LOG_DEBUG("Read {} images from text file", images.size());
-        return images;
-    }
-
-    std::vector<ImageData> read_images_text_camera_metadata_only(
-        const std::filesystem::path& file_path,
-        const LoadOptions& options = {},
-        SkipTally* pose_tally = nullptr) {
-        LOG_TIMER_TRACE("Read images.txt camera metadata");
-
-        std::ifstream file;
-        if (!geosun::splat::core::open_file_for_read(file_path, file)) {
-            throw_colmap_error(geosun::splat::ErrorCode::Internal,
-                               "Failed to open " + geosun::splat::core::path_to_utf8(file_path));
-        }
-
-        std::vector<ImageData> images;
-        std::unordered_set<uint32_t> image_ids;
-        std::unordered_set<std::string> image_names;
-        std::string line;
-        std::string pending_line;
-        bool has_pending_line = false;
-        size_t file_lines = 0;
-
-        auto read_next_line = [&]() {
-            if (has_pending_line) {
-                line = std::move(pending_line);
-                pending_line.clear();
-                has_pending_line = false;
-                return true;
-            }
-
-            if (!std::getline(file, line)) {
-                return false;
-            }
-
-            ++file_lines;
-            return true;
-        };
-
-        while (read_next_line()) {
-            if (should_poll_cancel(file_lines)) {
-                throw_if_load_cancel_requested(options, "COLMAP image metadata parse cancelled");
-            }
-
-            if (line.starts_with("#")) {
-                continue;
-            }
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            if (line.empty()) {
-                continue;
-            }
-
-            ImageData img;
-            if (!parse_image_metadata_line(line, img)) {
-                if (pose_tally) {
-                    pose_tally->record(std::format("source_line={}", file_lines));
-                }
-                continue;
-            }
-
-            if (!image_ids.insert(img.image_id).second) {
-                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
-                                   std::format("images.txt image ids must be unique "
-                                               "(image_id={}, name='{}', source_line={})",
-                                               img.image_id, img.name, file_lines),
-                                   geosun::splat::SmallFields{}.add("image_id", static_cast<std::uint64_t>(img.image_id)));
-            }
-            if (!image_names.insert(img.name).second) {
-                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
-                                   std::format("images.txt image names must be unique "
-                                               "(name='{}', image_id={}, source_line={})",
-                                               img.name, img.image_id, file_lines),
-                                   geosun::splat::SmallFields{}.add("name", img.name));
-            }
-            images.push_back(std::move(img));
-            has_pending_line = read_next_short_metadata_line_or_skip(file, pending_line, file_lines);
-        }
-
-        if (images.empty()) {
-            throw_colmap_error(geosun::splat::ErrorCode::DataLoss, "No valid images in images.txt");
-        }
-
-        LOG_DEBUG("Read {} images from text file", images.size());
-        return images;
-    }
-
-    // -----------------------------------------------------------------------------
-    //  cameras.txt
-    // -----------------------------------------------------------------------------
-    std::unordered_map<uint32_t, CameraDataIntermediate>
-    read_cameras_text(const std::filesystem::path& file_path,
-                      float scale_factor = 1.0f,
-                      const LoadOptions& options = {},
-                      SkipTally* tally = nullptr) {
-        LOG_TIMER_TRACE("Read cameras.txt");
-        LFS_ASSERT_MSG(std::isfinite(scale_factor) && scale_factor > 0.0f,
-                       std::format("COLMAP camera scale factor must be finite and positive "
-                                   "(scale_factor={}, path='{}')",
-                                   scale_factor, geosun::splat::core::path_to_utf8(file_path)));
-        auto lines = read_text_file(file_path, options);
-
-        LOG_DEBUG("Reading {} cameras from text file{}", lines.size(),
-                  scale_factor != 1.0f ? std::format(" with scale factor {}", scale_factor) : "");
-
-        std::unordered_map<uint32_t, CameraDataIntermediate> cams;
-
-        for (size_t line_idx = 0; line_idx < lines.size(); ++line_idx) {
-            if (should_poll_cancel(line_idx)) {
-                throw_if_load_cancel_requested(options, "COLMAP camera metadata parse cancelled");
-            }
-            const auto& line = lines[line_idx];
-            CameraDataIntermediate cam;
-            std::string model_name;
-            uint64_t camera_id = 0;
-            uint64_t width = 0;
-            uint64_t height = 0;
-            std::istringstream camera_line(line);
-            if (!(camera_line >> camera_id >> model_name >> width >> height) ||
-                camera_id > std::numeric_limits<uint32_t>::max() || width == 0 || height == 0 ||
-                width > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
-                height > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-                if (tally) {
-                    tally->record(std::format("source_line={}", line_idx + 1));
-                }
-                continue;
-            }
-            if (!camera_model_names.contains(model_name)) {
-                throw_colmap_error(geosun::splat::ErrorCode::Unsupported,
-                                   std::format("Unknown COLMAP camera model '{}'", model_name),
-                                   geosun::splat::SmallFields{}.add("model_name", model_name));
-            }
-
-            cam.camera_id = static_cast<uint32_t>(camera_id);
-            cam.model_id = static_cast<int>(camera_model_names.at(model_name));
-            cam.width = static_cast<int>(width);
-            cam.height = static_cast<int>(height);
-            cam.original_width = cam.width;
-            cam.original_height = cam.height;
-
-            bool valid = true;
-            double parameter = 0.0;
-            const auto [focal_x_index, focal_y_index] = focal_parameter_indices(
-                static_cast<CAMERA_MODEL>(cam.model_id));
-            size_t parameter_index = 0;
-            while (camera_line >> parameter) {
-                const bool is_focal = parameter_index == focal_x_index || parameter_index == focal_y_index;
-                const bool representable = std::isfinite(parameter) &&
-                                           std::abs(parameter) <= std::numeric_limits<float>::max();
-                valid = valid && (representable || is_focal);
-                cam.params.push_back(representable ? static_cast<float>(parameter)
-                                                   : std::numeric_limits<float>::quiet_NaN());
-                ++parameter_index;
-            }
-            valid = valid && camera_line.eof();
-
-            if (scale_factor != 1.0f) {
-                cam.width = static_cast<int>(cam.width / scale_factor);
-                cam.height = static_cast<int>(cam.height / scale_factor);
-            }
-            valid = valid && cam.width > 0 && cam.height > 0;
-
-            auto it = camera_model_ids.find(cam.model_id);
-            if (it == camera_model_ids.end() || it->second.second < 0) {
-                throw_colmap_error(geosun::splat::ErrorCode::Unsupported,
-                                   std::format("cameras.txt camera model must have a parameter contract "
-                                               "(camera_id={}, model_name='{}', model_id={}, source_line={})",
-                                               cam.camera_id, model_name, cam.model_id, line_idx + 1),
-                                   geosun::splat::SmallFields{}.add("model_id", static_cast<std::int64_t>(cam.model_id)));
-            }
-            valid = valid && cam.params.size() == static_cast<size_t>(it->second.second);
-            if (!valid) {
-                if (tally) {
-                    tally->record(std::format("camera_id={}", cam.camera_id));
-                }
-                continue;
-            }
-            const auto [_, inserted] = cams.emplace(cam.camera_id, std::move(cam));
-            if (!inserted) {
-                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
-                                   std::format("cameras.txt camera ids must be unique "
-                                               "(camera_id={}, source_line={})",
-                                               camera_id, line_idx + 1),
-                                   geosun::splat::SmallFields{}.add("camera_id", static_cast<std::uint64_t>(camera_id)));
-            }
-        }
-
-        if (cams.empty()) {
-            throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
-                               std::format("cameras.txt must contain at least one camera record "
-                                           "(parsed_camera_count={}, source_line_count={}, path='{}')",
-                                           cams.size(), lines.size(), geosun::splat::core::path_to_utf8(file_path)));
-        }
-        return cams;
-    }
-
-    // -----------------------------------------------------------------------------
-    //  points3D.txt
-    // -----------------------------------------------------------------------------
-    std::vector<Point3DData> read_point3D_text_records(const std::filesystem::path& file_path,
-                                                       const LoadOptions& options = {},
-                                                       const TrackParseMode track_mode = TrackParseMode::Full,
-                                                       SkipTally* tally = nullptr) {
-        LOG_TIMER_TRACE("Read points3D.txt");
-        auto buffer = read_binary(file_path);
-
-        std::vector<Point3DData> points;
-
-        if (buffer->size() < POINTS3D_PARALLEL_MIN_BYTES) {
-            points.reserve(std::max<size_t>(buffer->size() / 96, 1));
-            for_each_data_line(
-                std::span<const char>(buffer->data(), buffer->size()),
-                options,
-                "COLMAP point cloud parse cancelled",
-                [&](const std::string_view line, const size_t source_line) {
-                    Point3DData point;
-                    if (parse_point3D_record_line(line, track_mode, point)) {
-                        points.push_back(std::move(point));
-                    } else if (tally) {
-                        tally->record(std::format("source_line={}", source_line));
-                    }
-                });
-        } else {
-            struct RecordChunkResult {
-                std::vector<Point3DData> points;
-                SkipTally tally;
-            };
-
-            const auto chunks = split_line_aligned_chunks(
-                std::span<const char>(buffer->data(), buffer->size()));
-            std::vector<RecordChunkResult> results(chunks.size());
-            // oneTBB propagates parse/cancellation exceptions to the caller and cancels sibling work.
-            tbb::parallel_for(size_t{0}, chunks.size(), [&](const size_t chunk_index) {
-                const auto& chunk = chunks[chunk_index];
-                auto& result = results[chunk_index];
-                result.points.reserve(std::max<size_t>(static_cast<size_t>(chunk.end - chunk.begin) / 96, 1));
-                for_each_data_line(
-                    std::span<const char>(chunk.begin, static_cast<size_t>(chunk.end - chunk.begin)),
-                    options,
-                    "COLMAP point cloud parse cancelled",
-                    [&](const std::string_view line, const size_t source_line) {
-                        Point3DData point;
-                        if (parse_point3D_record_line(line, track_mode, point)) {
-                            result.points.push_back(std::move(point));
-                        } else {
-                            result.tally.record(std::format("source_line={}", source_line));
-                        }
-                    });
-            });
-
-            size_t total_points = 0;
-            for (const auto& result : results) {
-                total_points += result.points.size();
-                if (tally) {
-                    tally->merge(result.tally);
-                }
-            }
-
-            points.reserve(total_points);
-            for (auto& result : results) {
-                std::move(result.points.begin(), result.points.end(), std::back_inserter(points));
-            }
-        }
-        buffer.reset();
-
-        std::unordered_set<uint64_t> point_ids;
-        point_ids.reserve(points.size());
-        for (size_t point_index = 0; point_index < points.size(); ++point_index) {
-            const auto& point = points[point_index];
-            if (!point_ids.insert(point.point3D_id).second) {
-                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
-                                   std::format("points3D.txt point ids must be unique "
-                                               "(point_id={}, record_index={}, point_count={}, unique_count={})",
-                                               point.point3D_id, point_index, points.size(), point_ids.size()),
-                                   geosun::splat::SmallFields{}.add("point_id", point.point3D_id));
-            }
-        }
-
-        LOG_DEBUG("Reading {} 3D points from text file", points.size());
-        return points;
-    }
-
-    static Point3DTextPointCloudData parse_points3D_text_point_cloud_fast(
-        const std::filesystem::path& file_path,
-        const LoadOptions& options,
-        SkipTally* tally = nullptr) {
-        const auto start = std::chrono::high_resolution_clock::now();
-        std::error_code file_size_ec;
-        const auto byte_size = geosun::splat::core::native_fs::file_size(file_path, file_size_ec);
-
-        Point3DTextPointCloudData data;
-        data.byte_size = file_size_ec ? 0 : byte_size;
-
-        auto buffer = read_binary(file_path);
-        if (buffer->size() < POINTS3D_PARALLEL_MIN_BYTES) {
-            if (!file_size_ec) {
-                const auto estimated_points = static_cast<size_t>(std::max<uintmax_t>(byte_size / 96, 1));
-                data.positions.reserve(estimated_points * 3);
-                data.colors.reserve(estimated_points * 3);
-            }
-
-            data.file_lines = for_each_data_line(
-                std::span<const char>(buffer->data(), buffer->size()),
-                options,
-                "COLMAP point cloud parse cancelled",
-                [&](const std::string_view line, const size_t source_line) {
-                    if (!parse_point3D_point_cloud_line(
-                            line, data.positions, data.colors, data.point_ids, data.point_count,
-                            data.track_elements) &&
-                        tally) {
-                        tally->record(std::format("source_line={}", source_line));
-                    }
-                });
-        } else {
-            struct PointCloudChunkResult {
-                std::vector<float> positions;
-                std::vector<uint8_t> colors;
-                std::vector<uint64_t> point_ids;
-                size_t point_count = 0;
-                size_t track_elements = 0;
-                size_t file_lines = 0;
-                SkipTally tally;
-            };
-
-            const auto chunks = split_line_aligned_chunks(
-                std::span<const char>(buffer->data(), buffer->size()));
-            std::vector<PointCloudChunkResult> results(chunks.size());
-            // oneTBB propagates parse/cancellation exceptions to the caller and cancels sibling work.
-            tbb::parallel_for(size_t{0}, chunks.size(), [&](const size_t chunk_index) {
-                const auto& chunk = chunks[chunk_index];
-                auto& result = results[chunk_index];
-                const auto estimated_points = std::max<size_t>(static_cast<size_t>(chunk.end - chunk.begin) / 96, 1);
-                result.positions.reserve(estimated_points * 3);
-                result.colors.reserve(estimated_points * 3);
-                result.point_ids.reserve(estimated_points);
-                result.file_lines = for_each_data_line(
-                    std::span<const char>(chunk.begin, static_cast<size_t>(chunk.end - chunk.begin)),
-                    options,
-                    "COLMAP point cloud parse cancelled",
-                    [&](const std::string_view line, const size_t source_line) {
-                        if (!parse_point3D_point_cloud_line(
-                                line, result.positions, result.colors, result.point_ids, result.point_count,
-                                result.track_elements)) {
-                            result.tally.record(std::format("source_line={}", source_line));
-                        }
-                    });
-            });
-
-            size_t total_position_values = 0;
-            size_t total_color_values = 0;
-            size_t total_point_ids = 0;
-            for (const auto& result : results) {
-                data.point_count += result.point_count;
-                data.track_elements += result.track_elements;
-                data.file_lines += result.file_lines;
-                total_position_values += result.positions.size();
-                total_color_values += result.colors.size();
-                total_point_ids += result.point_ids.size();
-                if (tally) {
-                    tally->merge(result.tally);
-                }
-            }
-
-            data.positions.clear();
-            data.colors.clear();
-            data.positions.reserve(total_position_values);
-            data.colors.reserve(total_color_values);
-            data.point_ids.reserve(total_point_ids);
-            for (auto& result : results) {
-                std::move(result.positions.begin(), result.positions.end(), std::back_inserter(data.positions));
-                std::move(result.colors.begin(), result.colors.end(), std::back_inserter(data.colors));
-                std::move(result.point_ids.begin(), result.point_ids.end(), std::back_inserter(data.point_ids));
-            }
-        }
-        buffer.reset();
-
-        LFS_ASSERT_MSG(data.positions.size() == data.point_count * 3 &&
-                           data.colors.size() == data.point_count * 3 &&
-                           data.point_ids.size() == data.point_count,
-                       std::format("points3D.txt parsed field counts must match the point count "
-                                   "(point_count={}, position_values={}, expected_position_values={}, "
-                                   "color_values={}, expected_color_values={}, point_id_count={})",
-                                   data.point_count, data.positions.size(), data.point_count * 3,
-                                   data.colors.size(), data.point_count * 3, data.point_ids.size()));
-        std::unordered_set<uint64_t> unique_point_ids;
-        unique_point_ids.reserve(data.point_ids.size());
-        for (size_t point_index = 0; point_index < data.point_ids.size(); ++point_index) {
-            const uint64_t point_id = data.point_ids[point_index];
-            if (!unique_point_ids.insert(point_id).second) {
-                throw_colmap_error(geosun::splat::ErrorCode::DataLoss,
-                                   std::format("points3D.txt point ids must be unique "
-                                               "(point_id={}, record_index={}, point_count={}, unique_count={})",
-                                               point_id, point_index, data.point_ids.size(),
-                                               unique_point_ids.size()),
-                                   geosun::splat::SmallFields{}.add("point_id", point_id));
-            }
-        }
-
-        LOG_INFO("[COLMAP_LOAD] parse points3D.txt point_cloud_fast points={} track_elements={} file_lines={} bytes={} elapsed_ms={:.2f}",
-                 data.point_count,
-                 data.track_elements,
-                 data.file_lines,
-                 file_size_ec ? std::string("unknown") : std::format("{}", byte_size),
-                 elapsed_ms(start));
-
-        return data;
-    }
-
-    PointCloud read_point3D_text(const std::filesystem::path& file_path,
-                                 const LoadOptions& options = {},
-                                 SkipTally* tally = nullptr) {
-        LOG_TIMER_TRACE("Read points3D.txt point cloud");
-        auto data = parse_points3D_text_point_cloud_fast(file_path, options, tally);
-
-        if (data.point_count == 0) {
-            return {};
-        }
-
-        Tensor means = Tensor::from_vector(data.positions, {data.point_count, 3}, Device::CUDA);
-        Tensor colors_tensor = Tensor::from_blob(data.colors.data(), {data.point_count, 3}, Device::CPU, DataType::UInt8)
-                                   .to(Device::CUDA)
-                                   .contiguous();
-
-        PointCloud cloud(std::move(means), std::move(colors_tensor));
-        return cloud;
-    }
-
     struct ColmapPointPositions {
         std::unordered_map<uint64_t, std::array<float, 3>> sparse;
         std::vector<std::array<float, 3>> dense;
@@ -2464,7 +1545,6 @@ namespace geosun::splat::io {
         try {
             const auto search_paths = get_colmap_search_paths(base);
             const fs::path points_bin = find_file_in_paths(search_paths, "points3D.bin");
-            const fs::path points_txt = find_file_in_paths(search_paths, "points3D.txt");
             std::vector<Point3DData> records;
             const std::vector<Point3DData>* records_ptr = nullptr;
             if (shared_records && shared_records->loaded) {
@@ -2478,9 +1558,6 @@ namespace geosun::splat::io {
                 } else {
                     records_ptr = &records;
                 }
-            } else if (!points_txt.empty()) {
-                records = read_point3D_text_records(points_txt, options, TrackParseMode::CountOnly);
-                records_ptr = &records;
             }
             if (records_ptr) {
                 points_xyz = make_colmap_point_positions(*records_ptr);
@@ -2672,19 +1749,6 @@ namespace geosun::splat::io {
         return calibration;
     }
 
-    static bool colmap_calibration_has_distortion(const ColmapCameraCalibration& calibration) {
-        if (calibration.camera_model_type == geosun::splat::core::CameraModelType::EQUIRECTANGULAR) {
-            return false;
-        }
-        if (calibration.radial_distortion.is_valid() && calibration.radial_distortion.numel() > 0) {
-            return true;
-        }
-        if (calibration.tangential_distortion.is_valid() && calibration.tangential_distortion.numel() > 0) {
-            return true;
-        }
-        return calibration.camera_model_type != geosun::splat::core::CameraModelType::PINHOLE;
-    }
-
     // -----------------------------------------------------------------------------
     //  Assemble cameras with dimension verification
     // -----------------------------------------------------------------------------
@@ -2729,8 +1793,6 @@ namespace geosun::splat::io {
             bool normal_matched = false;
             std::array<int, 4> depth_sizes{}, normal_sizes{};
             std::optional<Diagnostic> image_aspect_warning;
-            size_t undistort_crop_failures = 0;
-            size_t undistort_fisheye_crop_failures = 0;
         };
         std::vector<CameraAssemblyEntry> assembled(images.size());
         std::vector<SkipTally> image_tallies(images.size());
@@ -2744,18 +1806,10 @@ namespace geosun::splat::io {
         const auto& normal_cache = *caches.normals;
         size_t depth_matched_count = 0;
         size_t normal_matched_count = 0;
-        size_t undistort_crop_failures = 0;
-        size_t undistort_camera_count = 0;
-        size_t undistort_fisheye_crop_failures = 0;
-        std::unordered_map<uint32_t, std::optional<geosun::splat::core::UndistortParams>> undistort_cache;
-        undistort_cache.reserve(cam_map.size());
         std::unordered_map<uint32_t, ColmapCameraCalibration> calibrations;
         calibrations.reserve(cam_map.size());
         std::unordered_set<uint32_t> invalid_focal_camera_ids;
 
-        // Undistortion depends only on the COLMAP camera calibration, not on
-        // the image pose. Compute it once per camera before workers start so
-        // the image loop only installs an immutable memoized value.
         for (const auto& [camera_id, cam_data] : cam_map) {
             auto calibration = make_colmap_camera_calibration(cam_data);
             if (!calibration) {
@@ -2766,20 +1820,6 @@ namespace geosun::splat::io {
                  calibration->focal_x <= 0.0f || calibration->focal_y <= 0.0f)) {
                 invalid_focal_camera_ids.insert(camera_id);
                 continue;
-            }
-            if (colmap_calibration_has_distortion(*calibration)) {
-                LOG_TIMER_DEBUG("COLMAP assemble: undistort");
-                undistort_cache.emplace(
-                    camera_id,
-                    geosun::splat::core::compute_undistort_params(
-                        calibration->focal_x, calibration->focal_y,
-                        calibration->center_x, calibration->center_y,
-                        cam_data.width, cam_data.height,
-                        calibration->radial_distortion,
-                        calibration->tangential_distortion,
-                        calibration->camera_model_type));
-            } else {
-                undistort_cache.emplace(camera_id, std::nullopt);
             }
             calibrations.emplace(camera_id, std::move(*calibration));
         }
@@ -3048,17 +2088,6 @@ namespace geosun::splat::io {
                 camera->set_prior_sizes({output.depth_sizes[0], output.depth_sizes[1]},
                                         {output.normal_sizes[0], output.normal_sizes[1]});
 
-                const auto undistort_it = undistort_cache.find(img.camera_id);
-                if (undistort_it != undistort_cache.end() && undistort_it->second) {
-                    camera->adopt_undistortion(*undistort_it->second);
-                }
-                if (camera->undistort_params().crop_solve_failed) {
-                    output.undistort_crop_failures = 1;
-                    if (calibration.camera_model_type == geosun::splat::core::CameraModelType::FISHEYE ||
-                        calibration.camera_model_type == geosun::splat::core::CameraModelType::THIN_PRISM_FISHEYE) {
-                        output.undistort_fisheye_crop_failures = 1;
-                    }
-                }
                 if (!image_file_present) {
                     camera->set_has_image(false);
                     output.missing_image = true;
@@ -3103,9 +2132,6 @@ namespace geosun::splat::io {
                 prior_resolutions.add(output.normal_sizes, true);
                 depth_matched_count += output.depth_matched ? 1 : 0;
                 normal_matched_count += output.normal_matched ? 1 : 0;
-                undistort_camera_count += 1;
-                undistort_crop_failures += output.undistort_crop_failures;
-                undistort_fisheye_crop_failures += output.undistort_fisheye_crop_failures;
             }
         }
 
@@ -3128,17 +2154,6 @@ namespace geosun::splat::io {
         }
         if (observation_cancelled.load(std::memory_order_relaxed)) {
             throw_if_load_cancel_requested(options, "COLMAP camera assembly cancelled");
-        }
-
-        if (undistort_crop_failures > 0) {
-            if (undistort_fisheye_crop_failures > 0) {
-                LOG_WARN("Undistort crop solve failed for {} of {} cameras; original intrinsics kept; "
-                         "fisheye-family lenses cannot be rectified to pinhole and are handled natively by GUT",
-                         undistort_crop_failures, undistort_camera_count);
-            } else {
-                LOG_WARN("Undistort crop solve failed for {} of {} cameras; original intrinsics kept",
-                         undistort_crop_failures, undistort_camera_count);
-            }
         }
 
         std::vector<std::string> invalid_focal_names;
@@ -3287,14 +2302,8 @@ namespace geosun::splat::io {
                 return absolute_sparse_directory(cameras_bin.parent_path());
             }
 
-            const fs::path cameras_txt = find_file_in_paths(search_paths, "cameras.txt");
-            const fs::path images_txt = find_file_in_paths(search_paths, "images.txt");
-            if (!cameras_txt.empty() && !images_txt.empty()) {
-                return absolute_sparse_directory(cameras_txt.parent_path());
-            }
-
             return make_error(ErrorCode::MISSING_REQUIRED_FILES,
-                              "Missing required COLMAP metadata pair (cameras.bin/images.bin or cameras.txt/images.txt)",
+                              "Binary COLMAP metadata required (cameras.bin and images.bin)",
                               source_base);
         } catch (const std::exception& e) {
             return make_error(ErrorCode::READ_FAILURE,
@@ -3401,28 +2410,17 @@ namespace geosun::splat::io {
             const auto search_paths = get_colmap_search_paths(base);
             const fs::path cameras_bin = find_file_in_paths(search_paths, "cameras.bin");
             const fs::path images_bin = find_file_in_paths(search_paths, "images.bin");
-            const fs::path cameras_txt = find_file_in_paths(search_paths, "cameras.txt");
-            const fs::path images_txt = find_file_in_paths(search_paths, "images.txt");
 
             const bool has_binary_pair = !cameras_bin.empty() && !images_bin.empty();
-            const bool has_text_pair = !cameras_txt.empty() && !images_txt.empty();
-
-            if (!has_binary_pair && !has_text_pair) {
+            if (!has_binary_pair) {
                 return make_error(ErrorCode::MISSING_REQUIRED_FILES,
-                                  "Missing required COLMAP metadata pair (cameras.bin/images.bin or cameras.txt/images.txt)",
+                                  "Binary COLMAP metadata required (cameras.bin and images.bin); text-only sparse folders are not supported",
                                   base);
             }
 
-            std::vector<ImageData> images;
-            std::unordered_map<uint32_t, CameraDataIntermediate> cameras;
             const float scale_factor = extract_scale_from_folder(images_folder);
-            if (has_binary_pair) {
-                cameras = read_cameras_binary(cameras_bin, scale_factor, options);
-                images = read_images_binary(images_bin, options);
-            } else {
-                cameras = read_cameras_text(cameras_txt, scale_factor, options);
-                images = read_images_text_camera_metadata_only(images_txt, options);
-            }
+            auto cameras = read_cameras_binary(cameras_bin, scale_factor, options);
+            auto images = read_images_binary(images_bin, options);
 
             auto validation = validate_colmap_dataset_layout_impl(base, images_folder, images, cameras, options);
             if (!validation) {
@@ -3502,121 +2500,6 @@ namespace geosun::splat::io {
         } catch (const std::exception& e) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to read COLMAP cameras and images: {}", e.what()), base);
-        }
-    }
-
-    Result<LoadOutcome<PointCloud>> read_colmap_point_cloud_text(
-        const std::filesystem::path& filepath,
-        const LoadOptions& options,
-        ColmapPointCloudRecords* point_records) {
-        LOG_TIMER_TRACE("Read COLMAP point cloud (text)");
-        try {
-            const fs::path points3d_file = get_sparse_file_path(filepath, "points3D.txt");
-            SkipTally tally;
-            PointCloud cloud;
-            if (point_records && !point_records->views.empty()) {
-                auto records = read_point3D_text_records(points3d_file, options, TrackParseMode::Full, &tally);
-                clamp_unresolved_depths(records, point_records->views);
-                cloud = point3D_records_to_point_cloud(records);
-            } else {
-                cloud = read_point3D_text(points3d_file, options, &tally);
-            }
-            std::vector<Diagnostic> warnings;
-            if (auto diagnostic = tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "point(s)")) {
-                warnings.push_back(std::move(*diagnostic));
-            }
-            return LoadOutcome<PointCloud>{std::move(cloud), std::move(warnings)};
-        } catch (const LoadCancelledError& e) {
-            return make_error(ErrorCode::CANCELLED, e.what(), filepath);
-        } catch (const geosun::splat::Exception& e) {
-            return std::unexpected(from_lfs_error(
-                geosun::splat::Error(e.error()).with_context(
-                    "read COLMAP text point cloud", LFS_SOURCE_SITE_CURRENT(),
-                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)))));
-        } catch (const std::exception& e) {
-            return make_error(ErrorCode::CORRUPTED_DATA,
-                              std::format("Failed to read COLMAP text point cloud: {}", e.what()), filepath);
-        }
-    }
-
-    Result<LoadOutcome<ColmapPointCloudLoadStats>> read_colmap_point_cloud_text_with_stats(
-        const std::filesystem::path& filepath,
-        const LoadOptions& options,
-        ColmapPointCloudRecords* point_records) {
-        LOG_TIMER_TRACE("Read COLMAP point cloud (text)");
-        try {
-            const fs::path points3d_file = get_sparse_file_path(filepath, "points3D.txt");
-            SkipTally tally;
-            const bool clamping = point_records && !point_records->views.empty();
-            auto records = read_point3D_text_records(
-                points3d_file, options, clamping ? TrackParseMode::Full : TrackParseMode::CountOnly, &tally);
-            if (clamping)
-                clamp_unresolved_depths(records, point_records->views);
-            auto stats = point3D_records_to_point_cloud_with_stats(std::move(records), options);
-            std::vector<Diagnostic> warnings;
-            if (auto diagnostic = tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "point(s)")) {
-                warnings.push_back(std::move(*diagnostic));
-            }
-            return LoadOutcome<ColmapPointCloudLoadStats>{std::move(stats), std::move(warnings)};
-        } catch (const LoadCancelledError& e) {
-            return make_error(ErrorCode::CANCELLED, e.what(), filepath);
-        } catch (const geosun::splat::Exception& e) {
-            return std::unexpected(from_lfs_error(
-                geosun::splat::Error(e.error()).with_context(
-                    "read COLMAP text point cloud with stats", LFS_SOURCE_SITE_CURRENT(),
-                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(filepath)))));
-        } catch (const std::exception& e) {
-            return make_error(ErrorCode::CORRUPTED_DATA,
-                              std::format("Failed to read COLMAP text point cloud with stats: {}", e.what()), filepath);
-        }
-    }
-
-    Result<LoadOutcome<std::tuple<std::vector<std::shared_ptr<Camera>>, Tensor>>>
-    read_colmap_cameras_and_images_text(const std::filesystem::path& base,
-                                        const std::string& images_folder,
-                                        const LoadOptions& options,
-                                        ColmapPointCloudRecords* point_records) {
-
-        LOG_TIMER_TRACE("Read COLMAP cameras and images (text)");
-
-        try {
-            const float scale_factor = extract_scale_from_folder(images_folder);
-            const fs::path cams_file = get_sparse_file_path(base, "cameras.txt");
-            const fs::path images_file = get_sparse_file_path(base, "images.txt");
-
-            SkipTally camera_tally;
-            SkipTally pose_tally;
-            auto cam_map = read_cameras_text(cams_file, scale_factor, options, &camera_tally);
-            auto images = read_images_text_camera_metadata_only(images_file, options, &pose_tally);
-            if (point_records)
-                record_views(images, cam_map, *point_records);
-
-            auto validation = validate_colmap_dataset_layout_impl(base, images_folder, images, cam_map, options);
-            if (!validation) {
-                return std::unexpected(validation.error());
-            }
-            auto points_xyz = load_colmap_point_positions_if_needed(base, images, options);
-            auto assembled = assemble_colmap_cameras(
-                base, cam_map, images, images_folder, options, std::move(*validation), points_xyz);
-            if (!assembled) {
-                return std::unexpected(assembled.error());
-            }
-            auto outcome = std::move(*assembled);
-            if (auto diagnostic = camera_tally.to_diagnostic(geosun::splat::ErrorCode::DataLoss, "camera(s)")) {
-                outcome.warnings.push_back(std::move(*diagnostic));
-            }
-            append_invalid_pose_warning(pose_tally, outcome.warnings);
-            return outcome;
-        } catch (const LoadCancelledError& e) {
-            return make_error(ErrorCode::CANCELLED, e.what(), base);
-        } catch (const geosun::splat::Exception& e) {
-            return std::unexpected(from_lfs_error(
-                geosun::splat::Error(e.error()).with_context(
-                    "read COLMAP cameras and images from text", LFS_SOURCE_SITE_CURRENT(),
-                    geosun::splat::SmallFields{}.add("path", geosun::splat::core::path_to_utf8(base)))));
-        } catch (const std::exception& e) {
-            return make_error(ErrorCode::CORRUPTED_DATA,
-                              std::format("Failed to read COLMAP cameras and images from text: {}", e.what()), base);
         }
     }
 

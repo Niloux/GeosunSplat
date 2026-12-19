@@ -59,9 +59,6 @@ namespace geosun::splat::core::image_codecs {
 
     bool probe(const std::filesystem::path& path, Probe& result, std::string& error);
     bool probe_bounded_header(const std::filesystem::path& path, std::string& error);
-    // Walk Radiance RLE and flat scanlines. False when the file is missing or ends
-    // before every scanline is present. Does not expand pixels or allocate an image.
-    LFS_CORE_API bool radiance_scanlines_complete(const std::filesystem::path& path);
     bool decode(const std::filesystem::path& path, Image& result, std::string& error);
     bool decode_to_buffer(const std::filesystem::path& path, DecodeTarget& target, Probe& result, std::string& error);
     bool decode_memory(const std::uint8_t* data, size_t size, Image& result, std::string& error);
@@ -82,7 +79,5 @@ namespace geosun::splat::core::image_codecs {
                                 std::string& error);
     LFS_CORE_API std::vector<std::byte> encode_png(std::span<const std::uint8_t> pixels,
                                                    int width, int height, int channels);
-    bool write_tiff(const std::filesystem::path& path, const std::uint8_t* data,
-                    int width, int height, int channels, std::string& error);
 
 } // namespace geosun::splat::core::image_codecs

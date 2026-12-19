@@ -492,14 +492,11 @@ namespace geosun::splat::app {
             OptimizationCliBinding{"--bilateral-grid-adagrad-lr", "bilateral_grid_adagrad_lr", OptimizationCliParseType::Float},
             OptimizationCliBinding{"--no-calibration-correction", "calibration_correction", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--ppisp", "ppisp", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--ppisp-exif-exposure", "ppisp_exposure_from_exif", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-ppisp-exif-exposure", "ppisp_exposure_from_exif", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--eval", "enable_eval", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--eval-all", "eval_all", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--eval-space", "eval_space", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--eval-bit-depth", "eval_bit_depth", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--eval-mask", "eval_mask", OptimizationCliParseType::String, false,
                                    ". Sources: mesh:<file> pixels covered by the mesh; bbox:x0,y0,z0,x1,y1,z1 pixels covered by the axis-aligned box with that minimum and maximum corner; cropbox pixels covered by the training model's crop box; masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); depth:near,far solid rendered pixels whose depth lies between near and far; points or points:radius,close pixels around the initial point cloud, each point drawn as a disk of radius pixels (default 2) with gaps up to twice close pixels filled (default 3); points:<file> the same around the points of a splat or point cloud PLY; splat:<file> pixels a splat PLY covers when rendered with its positions, sizes, rotations and opacities, counting pixels whose rendered opacity reaches --eval-mask-opacity; none clears a mask stored in a resumed checkpoint. Meshes, boxes, point files and splats use the dataset's coordinates"},
@@ -947,9 +944,6 @@ namespace geosun::splat::app {
             }
         };
 
-        const std::unordered_map<std::string, geosun::splat::core::param::EvalSpace> EVAL_SPACES{
-            {"distorted", geosun::splat::core::param::EvalSpace::Distorted},
-            {"undistorted", geosun::splat::core::param::EvalSpace::Undistorted}};
         const std::unordered_map<std::string, geosun::splat::core::param::EvalBitDepth> EVAL_BIT_DEPTHS{
             {"auto", geosun::splat::core::param::EvalBitDepth::Auto},
             {"8", geosun::splat::core::param::EvalBitDepth::Eight},
@@ -1261,30 +1255,6 @@ namespace geosun::splat::app {
                 {"min-track-length"});
             ::args::Flag no_cpu_cache(
                 dataset_group, "no_cpu_cache", "Disable CPU memory caching (default: enabled)", {"no-cpu-cache"});
-            ::args::Flag use_16bit(
-                dataset_group, "use_16bit",
-                "Train with 16-bit color images (HDR); caches losslessly as JPEG 2000 (default: 8-bit)",
-                {"use-16bit"});
-            ::args::ValueFlag<float> sharpen_amount(
-                dataset_group, "amount",
-                "Sharpen training images once as they are loaded and cached, 0 to 5 (default: 0)",
-                {"sharpen-amount"});
-            ::args::MapFlag<std::string, geosun::splat::core::SharpenKernel> sharpen_kernel(
-                dataset_group, "kernel",
-                "Sharpening filter used when --sharpen-amount is above 0: usm, laplacian4, laplacian8 (default: usm)",
-                {"sharpen-kernel"},
-                std::unordered_map<std::string, geosun::splat::core::SharpenKernel>{
-                    {"usm", geosun::splat::core::SharpenKernel::Usm},
-                    {"laplacian4", geosun::splat::core::SharpenKernel::Laplacian4},
-                    {"laplacian8", geosun::splat::core::SharpenKernel::Laplacian8}});
-            ::args::ValueFlag<float> sharpen_radius(
-                dataset_group, "px",
-                "Unsharp mask blur radius in pixels, 0.3 to 10; usm only (default: 1)",
-                {"sharpen-radius"});
-            ::args::ValueFlag<float> sharpen_threshold(
-                dataset_group, "threshold",
-                "Leave brightness differences below this value (0 to 1) unsharpened (default: 0)",
-                {"sharpen-threshold"});
             ::args::MapFlag<std::string, std::string> centralize(
                 dataset_group, "mode",
                 "Centralize dataset origin: off, by_pointcloud, by_cameras (default: off)",
@@ -1389,12 +1359,6 @@ namespace geosun::splat::app {
                 optimization_cli_help("--ppisp-holdout-appearance"), {"ppisp-holdout-appearance"});
             ::args::Flag use_ppisp(
                 rendering_group, "ppisp", optimization_cli_help("--ppisp"), {"ppisp"});
-            ::args::Flag ppisp_exif_exposure(
-                rendering_group, "ppisp_exif_exposure",
-                optimization_cli_help("--ppisp-exif-exposure"), {"ppisp-exif-exposure"});
-            ::args::Flag no_ppisp_exif_exposure(
-                rendering_group, "no_ppisp_exif_exposure",
-                optimization_cli_help("--no-ppisp-exif-exposure"), {"no-ppisp-exif-exposure"});
 
             // =========================================================================
             // OUTPUT / EVAL / TIMELAPSE
@@ -1419,9 +1383,6 @@ namespace geosun::splat::app {
                 output_group, "model_path",
                 "Offline evaluation mode: score an exported .ply or .sog model without training",
                 {"eval-only"});
-            ::args::MapFlag<std::string, geosun::splat::core::param::EvalSpace> eval_space(
-                output_group, "eval_space",
-                optimization_cli_help("--eval-space"), {"eval-space"}, EVAL_SPACES);
             ::args::MapFlag<std::string, geosun::splat::core::param::EvalBitDepth> eval_bit_depth(
                 output_group, "eval_bit_depth",
                 optimization_cli_help("--eval-bit-depth"), {"eval-bit-depth"}, EVAL_BIT_DEPTHS);
@@ -2040,25 +2001,6 @@ namespace geosun::splat::app {
                 if (no_cpu_cache_flag) {
                     ds.loading_params.use_cpu_memory = false;
                 }
-                const bool use_16bit_flag = static_cast<bool>(use_16bit);
-                set_flag(use_16bit_flag, ds.loading_params.use_16bit_color);
-
-                const bool sharpen_kernel_present = cli_option_present({"--sharpen-kernel"});
-                const bool sharpen_amount_present = cli_option_present({"--sharpen-amount"});
-                const bool sharpen_radius_present = cli_option_present({"--sharpen-radius"});
-                const bool sharpen_threshold_present = cli_option_present({"--sharpen-threshold"});
-                if (sharpen_kernel_present)
-                    ds.loading_params.sharpen.kernel = ::args::get(sharpen_kernel);
-                if (sharpen_amount_present)
-                    ds.loading_params.sharpen.amount = ::args::get(sharpen_amount);
-                if (sharpen_radius_present)
-                    ds.loading_params.sharpen.radius = ::args::get(sharpen_radius);
-                if (sharpen_threshold_present)
-                    ds.loading_params.sharpen.threshold = ::args::get(sharpen_threshold);
-                if (sharpen_radius_present && ds.loading_params.sharpen.kernel != geosun::splat::core::SharpenKernel::Usm) {
-                    LOG_WARN("--sharpen-radius only applies to the usm kernel; {} ignores it",
-                             geosun::splat::core::sharpen_kernel_name(ds.loading_params.sharpen.kernel));
-                }
 
                 const bool max_cap_present = cli_option_present({"--max-cap"});
                 const bool images_present = cli_option_present({"--images"});
@@ -2169,15 +2111,12 @@ namespace geosun::splat::app {
                 if (no_exposure_correction) opt.use_exposure_correction = false;
                 if (no_calibration_correction) opt.calibration_correction = false;
                 set_flag(bool(use_ppisp), opt.use_ppisp);
-                set_flag(bool(ppisp_exif_exposure), opt.ppisp_exposure_from_exif);
-                if (no_ppisp_exif_exposure) opt.ppisp_exposure_from_exif = false;
                 set_flag(bool(enable_eval) || is_eval_only, opt.enable_eval);
                 set_flag(bool(eval_all), opt.eval_all);
                 set_flag(bool(eval_all), opt.enable_eval);
                 set_flag(bool(eval_flip), opt.eval_flip);
                 set_flag(bool(eval_align_flag), opt.eval_align);
                 set_flag(bool(eval_photo_align_flag), opt.eval_photo_align);
-                if (cli_option_present({"--eval-space"})) opt.eval_space = ::args::get(eval_space);
                 if (cli_option_present({"--eval-bit-depth"})) opt.eval_bit_depth = ::args::get(eval_bit_depth);
                 set_val(eval_mask_val, opt.eval_mask);
                 if (eval_mask_opacity_present) opt.eval_mask_opacity = ::args::get(eval_mask_opacity);
@@ -2339,8 +2278,6 @@ namespace geosun::splat::app {
                          bool(use_exposure_correction) || bool(no_exposure_correction));
                 note_opt("calibration_correction", bool(no_calibration_correction));
                 note_opt("use_ppisp", bool(use_ppisp));
-                note_opt("ppisp_exposure_from_exif",
-                         bool(ppisp_exif_exposure) || bool(no_ppisp_exif_exposure));
                 note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || is_eval_only);
                 note_opt("eval_all", bool(eval_all));
                 note_opt("eval_flip", bool(eval_flip));
@@ -2348,7 +2285,6 @@ namespace geosun::splat::app {
                 note_opt("eval_photo_align", bool(eval_photo_align_flag));
                 note_opt("full_budget_schedule", bool(full_budget_schedule_flag));
                 note_opt("seed", seed_present);
-                note_opt("eval_space", cli_option_present({"--eval-space"}));
                 note_opt("eval_bit_depth", cli_option_present({"--eval-bit-depth"}));
                 note_opt("eval_mask", eval_mask_val.has_value());
                 note_opt("eval_mask_opacity", eval_mask_opacity_present);
@@ -2406,9 +2342,7 @@ namespace geosun::splat::app {
                     }
                 }
 
-                const bool sharpen_given = sharpen_kernel_present || sharpen_amount_present ||
-                                           sharpen_radius_present || sharpen_threshold_present;
-                if (!ds_keys.empty() || sharpen_given || no_cpu_cache_flag || use_16bit_flag) {
+                if (!ds_keys.empty() || no_cpu_cache_flag) {
                     const auto serialized = ds.to_json();
                     nlohmann::json cli_ds;
                     for (const char* key : ds_keys) {
@@ -2420,17 +2354,6 @@ namespace geosun::splat::app {
                     }
                     if (no_cpu_cache_flag)
                         cli_ds["loading_params"]["use_cpu_memory"] = false;
-                    if (use_16bit_flag)
-                        cli_ds["loading_params"]["use_16bit_color"] = true;
-                    const auto& loading = serialized["loading_params"];
-                    if (sharpen_kernel_present)
-                        cli_ds["loading_params"]["sharpen_kernel"] = loading["sharpen_kernel"];
-                    if (sharpen_amount_present)
-                        cli_ds["loading_params"]["sharpen_amount"] = loading["sharpen_amount"];
-                    if (sharpen_radius_present)
-                        cli_ds["loading_params"]["sharpen_radius"] = loading["sharpen_radius"];
-                    if (sharpen_threshold_present)
-                        cli_ds["loading_params"]["sharpen_threshold"] = loading["sharpen_threshold"];
                     if (!cli_ds.empty()) {
                         geosun::splat::core::param::merge_explicit_json_overlay(
                             params->overrides.dataset_json, cli_ds.dump());

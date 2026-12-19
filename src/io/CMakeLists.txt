@@ -11,7 +11,6 @@ add_library(gsplat_io_cuda STATIC
         cuda/image_format_kernels.cuh
         cuda/image_format_kernels.cu
         cuda/masked_image_fill.cu
-        cuda/image_sharpen.cu
         nvjpeg_decoder.hpp
         nvjpeg_decoder.cu
 )

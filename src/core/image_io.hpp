@@ -38,28 +38,16 @@ namespace geosun::splat::core {
     resized_image_dimensions(int source_width, int source_height, int resize_factor, int max_width);
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image_with_alpha(std::filesystem::path p, int res_div = -1, int max_width = 0);
-    LFS_CORE_API std::tuple<uint16_t*, int, int, int>
-    load_image_with_alpha_u16(std::filesystem::path p, int res_div = -1, int max_width = 0);
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image_from_memory(const uint8_t* data, size_t size);
 
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image(std::filesystem::path p, int res_div = -1, int max_width = 0);
 
-    // Loads an RGB thumbnail. JPEG input uses an embedded EXIF thumbnail when
-    // its larger side is at least max_width, otherwise libjpeg DCT scaling
-    // before the final resample; other formats retain their full-decode path.
-    LFS_CORE_API std::tuple<unsigned char*, int, int, int>
-    load_image_thumbnail(std::filesystem::path p, int max_width,
-                         bool* used_exif_thumbnail = nullptr);
-
     // Loads an RGB preview downscaled to max_width using libjpeg DCT scaling on
-    // the full image (never an EXIF thumbnail, so framing matches camera rays).
+    // the full image so framing matches camera rays.
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image_dct_preview(std::filesystem::path p, int max_width);
-
-    LFS_CORE_API std::tuple<uint16_t*, int, int, int>
-    load_image_u16(std::filesystem::path p, int res_div = -1, int max_width = 0);
 
     // Native resolution and native channel count (1-4). Integer formats normalized
     // to [0,1], float formats passed through. No gamma conversion. nullptr on failure.
@@ -84,9 +72,9 @@ namespace geosun::splat::core {
 
     LFS_CORE_API void free_image(void* image);
 
-    // Loads channel 0 of a >8-bit image (16-bit PNG, float TIFF/EXR) at native
-    // resolution as float32; integer formats are normalized to [0,1].
-    // Returns {nullptr, 0, 0} for 8-bit files so callers use the uint8 path.
+    // Loads channel 0 of a 16-bit PNG image at native resolution as float32
+    // normalized to [0,1]. Returns {nullptr, 0, 0} for 8-bit files so callers
+    // use the uint8 path.
     LFS_CORE_API std::tuple<float*, int, int>
     load_image_gray_high_bitdepth(std::filesystem::path p);
 

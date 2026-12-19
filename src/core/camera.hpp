@@ -5,7 +5,6 @@
 #pragma once
 
 #include "core/camera_types.h"
-#include "core/cuda/undistort/undistort.hpp"
 #include "core/export.hpp"
 #include "core/image_loader.hpp"
 #include "core/native_fs.hpp"
@@ -62,9 +61,6 @@ namespace geosun::splat::core {
                const std::filesystem::path& normal_path = {});
         Camera(const Camera&, const Tensor& transform);
 
-        std::shared_ptr<Camera> make_pinhole_view(const UndistortParams& params, int uid,
-                                                  const std::string& image_name) const;
-
         // Destructor to clean up CUDA stream
         ~Camera();
 
@@ -86,7 +82,7 @@ namespace geosun::splat::core {
         // Load mask from disk, process it, and return it (cached)
         Tensor load_and_get_mask(int resize_factor = -1, int max_width = 0,
                                  bool invert_mask = false, float mask_threshold = 0.5f, bool binarize = true,
-                                 bool apply_undistortion = true, bool nearest_resize = false);
+                                 bool nearest_resize = false);
 
         [[nodiscard]] bool has_cached_mask() const;
         // The next load_and_get_mask loads and processes the mask again.
@@ -95,7 +91,7 @@ namespace geosun::splat::core {
         // Same processing as load_and_get_mask for an explicit mask file, without caching.
         // keep_cached leaves the decoded file in the loader's cache, which grows until RAM runs short.
         Tensor load_mask_file(const std::filesystem::path& path, int resize_factor, int max_width,
-                              bool invert_mask, float mask_threshold, bool binarize, bool apply_undistortion,
+                              bool invert_mask, float mask_threshold, bool binarize,
                               bool keep_cached = true, bool nearest_resize = false) const;
 
         // Load depth map from disk, convert to [H,W] float32 [0,1], and return it (cached)
@@ -116,8 +112,7 @@ namespace geosun::splat::core {
         // Load normal map from disk, decode unit normals as [3,H,W]
         // float32 in [-1,1] (file encoding v = n*0.5+0.5), and return it (cached).
         Tensor load_and_get_normal(int resize_factor, int max_width,
-                                   const NormalPriorDecode& decode,
-                                   bool apply_undistortion = true);
+                                   const NormalPriorDecode& decode);
 
         // Quantization step of the depth prior's file encoding in target units
         // (1/255 for 8-bit, 1/65535 for 16-bit, 0 for float). Header probe on
@@ -290,8 +285,6 @@ namespace geosun::splat::core {
         }
         int uid() const noexcept { return _uid; }
         int camera_id() const noexcept { return _camera_id; }
-        // The scene camera a pinhole view is cut from; any other camera is its own photograph.
-        int photograph_uid() const noexcept { return _photograph_uid.value_or(_uid); }
 
         float FoVx() const noexcept { return _FoVx; }
         float FoVy() const noexcept { return _FoVy; }
@@ -308,21 +301,6 @@ namespace geosun::splat::core {
         void set_device_pose(const float* w2c, const float* cam_position, cudaStream_t stream);
         void sync_pose_to_stream(cudaStream_t stream);
 
-        void precompute_undistortion(float blank_pixels = 0.0f);
-        enum class UndistortDestination { Calibration,
-                                          Explicit };
-
-        // Install parameters computed for an equivalent camera record without
-        // repeating the distortion solve or its device-to-host copies.
-        // An explicit destination keeps its grid regardless of the source file resolution.
-        void adopt_undistortion(const UndistortParams& params,
-                                UndistortDestination destination = UndistortDestination::Calibration) noexcept;
-        bool is_undistort_precomputed() const noexcept { return _undistort_precomputed; }
-        void prepare_undistortion(float blank_pixels = 0.0f);
-        bool is_undistort_prepared() const noexcept { return _undistort_prepared; }
-        bool has_distortion() const noexcept;
-        const UndistortParams& undistort_params() const noexcept { return _undistort_params; }
-
         const std::optional<RollingShutterMotion>& rolling_shutter() const noexcept { return _rolling_shutter; }
         void set_rolling_shutter(std::optional<RollingShutterMotion> motion) noexcept {
             _rolling_shutter = motion;
@@ -336,7 +314,6 @@ namespace geosun::splat::core {
         friend class Scene;
         int _uid = -1;
         int _camera_id = 0;
-        std::optional<int> _photograph_uid;
         float _focal_x = 0.f;
         float _focal_y = 0.f;
         float _center_x = 0.f;
@@ -355,9 +332,8 @@ namespace geosun::splat::core {
         std::string _image_name;
         std::filesystem::path _image_path;
         Tensor read_mask_image(const std::filesystem::path& path, bool keep_cached, int resize_factor, int max_width,
-                               bool apply_undistortion, bool nearest_resize = false) const;
-        Tensor finish_mask(Tensor mask, int resize_factor, int max_width, bool invert_mask, float mask_threshold,
-                           bool binarize, bool apply_undistortion) const;
+                               bool nearest_resize = false) const;
+        Tensor finish_mask(Tensor mask, bool invert_mask, float mask_threshold, bool binarize) const;
         std::filesystem::path _mask_path;
         std::filesystem::path _depth_path;
         std::filesystem::path _normal_path;
@@ -391,7 +367,6 @@ namespace geosun::splat::core {
         bool _cached_mask_invert = false;
         float _cached_mask_threshold = 0.5f;
         bool _cached_mask_binarize = true;
-        bool _cached_mask_was_undistorted = false;
         bool _cached_mask_nearest_resize = false;
         // Raw, pre-supplied in-memory mask (used by direct-scene plugins) —
         // takes precedence over _mask_path when set. Processed on first use.
@@ -408,12 +383,6 @@ namespace geosun::splat::core {
         // Normal caching (decoded camera-space normals stored on GPU)
         Tensor _cached_normal;
         bool _normal_loaded = false;
-
-        // Undistortion state
-        bool _undistort_precomputed = false;
-        bool _undistort_prepared = false;
-        UndistortDestination _undistort_destination = UndistortDestination::Calibration;
-        UndistortParams _undistort_params{};
 
         std::optional<RollingShutterMotion> _rolling_shutter;
 

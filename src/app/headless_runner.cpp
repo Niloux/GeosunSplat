@@ -415,7 +415,7 @@ namespace geosun::splat::app {
         LOG_INFO("Offline evaluation cameras: {} / {}", eval_cameras.size(), cameras.size());
 
         if (const auto rs = geosun::splat::training::attach_rolling_shutter_from_dataset(
-                params->dataset.data_path, false, eval_cameras);
+                params->dataset.data_path, eval_cameras);
             !rs) {
             LOG_ERROR("Failed to attach rolling shutter metadata: {}", rs.error());
             teardown_and_exit(1, false);

@@ -59,48 +59,34 @@ namespace geosun::splat::io {
         // Get search paths for COLMAP files
         auto search_paths = get_colmap_search_paths(path);
 
-        // Check for required COLMAP files in any of the search paths
+        // Check for required binary COLMAP files in any of the search paths
         auto cameras_bin = find_file_in_paths(search_paths, "cameras.bin");
         auto images_bin = find_file_in_paths(search_paths, "images.bin");
         auto points_bin = find_file_in_paths(search_paths, "points3D.bin");
-
-        auto cameras_txt = find_file_in_paths(search_paths, "cameras.txt");
-        auto images_txt = find_file_in_paths(search_paths, "images.txt");
-        auto points_txt = find_file_in_paths(search_paths, "points3D.txt");
-
         auto points_ply = find_file_in_paths(search_paths, "points3D.ply");
 
-        bool has_cameras = !cameras_bin.empty();
-        bool has_images = !images_bin.empty();
-        bool has_points = !points_bin.empty();
+        const bool has_cameras = !cameras_bin.empty();
+        const bool has_images = !images_bin.empty();
+        const bool has_points = !points_bin.empty();
+        const bool has_points_ply = !points_ply.empty();
 
-        bool has_cameras_text = !cameras_txt.empty();
-        bool has_images_text = !images_txt.empty();
-        bool has_points_text = !points_txt.empty();
-
-        bool has_points_ply = !points_ply.empty();
-
-        if ((has_cameras || has_images || has_points) &&
-            (has_cameras_text || has_images_text || has_points_text)) {
-            LOG_WARN("Found both binary and text COLMAP files. Prioritizing binary files.");
+        const bool has_text_only =
+            (!has_cameras || !has_images) &&
+            (!find_file_in_paths(search_paths, "cameras.txt").empty() ||
+             !find_file_in_paths(search_paths, "images.txt").empty());
+        if (has_text_only) {
+            return make_error(
+                ErrorCode::MISSING_REQUIRED_FILES,
+                "Binary COLMAP format required (cameras.bin, images.bin); text-only COLMAP sparse folders are not supported",
+                path);
         }
 
-        bool trying_text = !(has_cameras && has_images) && (has_cameras_text && has_images_text);
-
-        // Validate we have required files
-        if ((!has_cameras || !has_images) && !trying_text) {
+        // Validate we have required binary files
+        if (!has_cameras || !has_images) {
             return make_error(ErrorCode::MISSING_REQUIRED_FILES,
-                              std::format("Missing required COLMAP files. cameras.bin: {}, images.bin: {}",
+                              std::format("Missing required binary COLMAP files. cameras.bin: {}, images.bin: {}",
                                           has_cameras ? "found" : "missing",
                                           has_images ? "found" : "missing"),
-                              path);
-        }
-
-        if ((!has_cameras_text || !has_images_text) && trying_text) {
-            return make_error(ErrorCode::MISSING_REQUIRED_FILES,
-                              std::format("Missing required COLMAP text files. cameras.txt: {}, images.txt: {}",
-                                          has_cameras_text ? "found" : "missing",
-                                          has_images_text ? "found" : "missing"),
                               path);
         }
 
@@ -138,13 +124,10 @@ namespace geosun::splat::io {
         // If specified folder doesn't exist, check for flat structure
         if (!geosun::splat::core::native_fs::exists(image_dir)) {
             LOG_TIMER_DEBUG("COLMAP resolve image directory");
-            const auto cameras_txt_parent =
-                cameras_txt.empty() ? std::filesystem::path{} : cameras_txt.parent_path();
             const auto cameras_bin_parent =
                 cameras_bin.empty() ? std::filesystem::path{} : cameras_bin.parent_path();
 
-            bool is_flat_structure = is_dataset_root(cameras_txt_parent) ||
-                                     is_dataset_root(cameras_bin_parent);
+            bool is_flat_structure = is_dataset_root(cameras_bin_parent);
 
             if (is_flat_structure) {
                 bool has_images_in_root = false;
@@ -201,7 +184,7 @@ namespace geosun::splat::io {
                     .scene_center = Tensor::zeros({3}, Device::CPU),
                     .loader_used = name(),
                     .load_time = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time),
-                    .warnings = (has_points || has_points_text || has_points_ply) ? std::vector<std::string>{} : std::vector<std::string>{"No sparse point cloud found (points3D.bin|txt|ply) - will use random initialization"},
+                    .warnings = (has_points || has_points_ply) ? std::vector<std::string>{} : std::vector<std::string>{"No sparse point cloud found (points3D.bin|ply) - will use random initialization"},
                     .georeference = std::nullopt};
             }
 
@@ -215,33 +198,16 @@ namespace geosun::splat::io {
             std::vector<std::string> warnings;
             ColmapPointCloudRecords binary_point_records;
 
-            if (has_cameras && has_images) {
-                LOG_DEBUG("Reading binary COLMAP data");
-                LOG_TIMER_DEBUG("COLMAP read binary cameras and images");
-                auto result = read_colmap_cameras_and_images(
-                    path, actual_images_folder, options, &binary_point_records);
-                if (!result) {
-                    return std::unexpected(result.error());
-                }
-                std::tie(cameras, scene_center) = std::move(result->value);
-                for (auto& diagnostic : result->warnings) {
-                    warnings.push_back(diagnostic.message);
-                }
-            } else if (has_cameras_text && has_images_text) {
-                LOG_DEBUG("Reading text COLMAP data");
-                LOG_TIMER_DEBUG("COLMAP read text cameras and images");
-                auto result = read_colmap_cameras_and_images_text(path, actual_images_folder, options,
-                                                                  &binary_point_records);
-                if (!result) {
-                    return std::unexpected(result.error());
-                }
-                std::tie(cameras, scene_center) = std::move(result->value);
-                for (auto& diagnostic : result->warnings) {
-                    warnings.push_back(diagnostic.message);
-                }
-            } else {
-                return make_error(ErrorCode::MISSING_REQUIRED_FILES,
-                                  "No valid COLMAP camera and image data found", path);
+            LOG_DEBUG("Reading binary COLMAP data");
+            LOG_TIMER_DEBUG("COLMAP read binary cameras and images");
+            auto result = read_colmap_cameras_and_images(
+                path, actual_images_folder, options, &binary_point_records);
+            if (!result) {
+                return std::unexpected(result.error());
+            }
+            std::tie(cameras, scene_center) = std::move(result->value);
+            for (auto& diagnostic : result->warnings) {
+                warnings.push_back(diagnostic.message);
             }
 
             if (options.progress) {
@@ -262,8 +228,8 @@ namespace geosun::splat::io {
 
             throw_if_load_cancel_requested(options, "COLMAP point cloud load cancelled");
 
-            // Load point cloud: points3D.ply > points3D.bin > points3D.txt.
-            // Track filtering requires COLMAP sparse records, so prefer .bin/.txt when enabled.
+            // Load point cloud: points3D.ply > points3D.bin.
+            // Track filtering requires COLMAP sparse records, so prefer .bin when enabled.
             std::shared_ptr<PointCloud> point_cloud;
             const bool use_colmap_track_filter = options.min_track_length > 0;
             if (has_points_ply && !use_colmap_track_filter) {
@@ -280,7 +246,7 @@ namespace geosun::splat::io {
                     LOG_WARN("Failed to load points3D.ply: {}, falling back", pc_result.error());
                 }
             } else if (has_points_ply && use_colmap_track_filter) {
-                if (has_points || has_points_text) {
+                if (has_points) {
                     LOG_INFO("Skipping points3D.ply because COLMAP min track length filter is enabled");
                 } else {
                     LOG_WARN("COLMAP min track length filter requested, but only points3D.ply is available; loading unfiltered PLY");
@@ -368,31 +334,6 @@ namespace geosun::splat::io {
                     }
                 }
                 LOG_INFO("Loaded {} points from COLMAP", point_cloud->size());
-            } else if (!point_cloud && has_points_text) {
-                LOG_DEBUG("Loading text point cloud");
-                LOG_TIMER_DEBUG("COLMAP load text point cloud");
-                if (use_colmap_track_filter) {
-                    auto pc_result = read_colmap_point_cloud_text_with_stats(path, options, &binary_point_records);
-                    if (!pc_result) {
-                        return std::unexpected(pc_result.error());
-                    }
-                    if (auto finalize_res = finalize_track_filtered_cloud(std::move(pc_result->value)); !finalize_res) {
-                        return std::unexpected(finalize_res.error());
-                    }
-                    for (auto& diagnostic : pc_result->warnings) {
-                        warnings.push_back(diagnostic.message);
-                    }
-                } else {
-                    auto pc_result = read_colmap_point_cloud_text(path, options, &binary_point_records);
-                    if (!pc_result) {
-                        return std::unexpected(pc_result.error());
-                    }
-                    point_cloud = std::make_shared<PointCloud>(std::move(pc_result->value));
-                    for (auto& diagnostic : pc_result->warnings) {
-                        warnings.push_back(diagnostic.message);
-                    }
-                }
-                LOG_INFO("Loaded {} points from COLMAP text file", point_cloud->size());
             } else if (!point_cloud) {
                 LOG_WARN("No point cloud found - will use random initialization");
                 point_cloud = std::make_shared<PointCloud>();
@@ -423,7 +364,7 @@ namespace geosun::splat::io {
             auto scene_center_cpu = scene_center.cpu();
             const float* sc_ptr = scene_center_cpu.ptr<float>();
 
-            LoadResult result{
+            LoadResult load_result{
                 .data = LoadedScene{
                     .cameras = std::move(cameras),
                     .point_cloud = std::move(point_cloud)},
@@ -437,7 +378,7 @@ namespace geosun::splat::io {
             LOG_DEBUG("  - Scene center: [{:.3f}, {:.3f}, {:.3f}]",
                       sc_ptr[0], sc_ptr[1], sc_ptr[2]);
 
-            return result;
+            return load_result;
 
         } catch (const LoadCancelledError& e) {
             return make_error(ErrorCode::CANCELLED, e.what(), path);

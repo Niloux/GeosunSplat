@@ -88,7 +88,7 @@ namespace geosun::splat::io {
 
     // Camera data structure used for intermediate loading before Camera creation
     struct CameraData {
-        // Static data loaded from COLMAP/transforms
+        // Static data loaded from binary COLMAP
         uint32_t _camera_ID = 0;
         Tensor _R;
         Tensor _T;
@@ -98,7 +98,6 @@ namespace geosun::splat::io {
         float _center_y = 0.f;
         std::string _image_name;
         std::filesystem::path _image_path;
-        // Explicit transforms.json mask_path, resolved against the JSON directory.
         std::filesystem::path _mask_path;
         bool _has_image = true;
         geosun::splat::core::CameraModelType _camera_model_type = geosun::splat::core::CameraModelType::PINHOLE;
@@ -146,19 +145,6 @@ namespace geosun::splat::io {
         ColmapPointCloudRecords* point_records = nullptr);
 
     /**
-     * @brief Read COLMAP cameras and images from text files
-     * @param base Base directory containing COLMAP data
-     * @param images_folder Folder containing images (default: "images")
-     * @return Result containing tuple of (vector of Camera, scene_center tensor [3])
-     */
-    Result<LoadOutcome<std::tuple<std::vector<std::shared_ptr<Camera>>, Tensor>>>
-    read_colmap_cameras_and_images_text(
-        const std::filesystem::path& base,
-        const std::string& images_folder = "images",
-        const LoadOptions& options = {},
-        ColmapPointCloudRecords* point_records = nullptr);
-
-    /**
      * @brief Validate COLMAP dataset image and mask layout against metadata
      * @param base Base directory containing COLMAP data
      * @param images_folder Folder containing images (default: "images")
@@ -166,7 +152,7 @@ namespace geosun::splat::io {
      *
      * For nested image folders, COLMAP metadata must preserve the relative path
      * under the images root. Duplicate basenames across subdirectories are valid
-     * only when images.bin/images.txt stores entries like "cam_a/frame.png"
+     * only when images.bin stores entries like "cam_a/frame.png"
      * instead of just "frame.png". Masks follow the same relative-path contract.
      */
     Result<void> validate_colmap_dataset_layout(
@@ -175,26 +161,9 @@ namespace geosun::splat::io {
         const LoadOptions& options = {});
 
     /**
-     * @brief Read COLMAP point cloud from text file
-     * @param filepath Base directory containing points3D.txt
-     * @return PointCloud
-     */
-    Result<LoadOutcome<PointCloud>> read_colmap_point_cloud_text(
-        const std::filesystem::path& filepath,
-        const LoadOptions& options = {},
-        ColmapPointCloudRecords* point_records = nullptr);
-
-    Result<LoadOutcome<ColmapPointCloudLoadStats>> read_colmap_point_cloud_text_with_stats(
-        const std::filesystem::path& filepath,
-        const LoadOptions& options = {},
-        ColmapPointCloudRecords* point_records = nullptr);
-
-    /**
-     * @brief Find the COLMAP sparse model directory for a dataset or sparse path.
+     * @brief Find the binary COLMAP sparse model directory for a dataset or sparse path.
      * @param source_base Existing COLMAP dataset/sparse directory.
-     * @return Directory containing cameras/images sparse metadata.
-     *
-     * Binary sparse metadata is preferred when both binary and text files exist.
+     * @return Directory containing cameras.bin and images.bin sparse metadata.
      */
     Result<std::filesystem::path> find_colmap_sparse_model_path(
         const std::filesystem::path& source_base);

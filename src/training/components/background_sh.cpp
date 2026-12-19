@@ -824,10 +824,6 @@ namespace geosun::splat::training {
 
         [[nodiscard]] kernels::BackgroundShCamera sky_camera(const geosun::splat::core::Camera& camera) {
             const auto [fx, fy, cx, cy] = camera.get_intrinsics();
-            const bool undistorted = camera.is_undistort_prepared();
-            const auto effective_model = undistorted
-                                             ? geosun::splat::core::CameraModelType::PINHOLE
-                                             : camera.camera_model_type();
             kernels::BackgroundShCamera out{
                 .world_to_camera = camera.world_view_transform_ptr(),
                 .fx = fx,
@@ -836,17 +832,15 @@ namespace geosun::splat::training {
                 .cy = cy,
                 .width = camera.image_width(),
                 .height = camera.image_height(),
-                .model = static_cast<int>(effective_model)};
-            if (!undistorted) {
-                out.has_distortion = extract_camera_distortion(
-                    camera, out.model, out.radial, out.tangential);
-                if (camera.rolling_shutter().has_value() && out.model != sky::kModelEquirectangular) {
-                    const auto& rs = *camera.rolling_shutter();
-                    out.has_rolling_shutter = true;
-                    out.rolling_shutter_rows = rs.readout_rows;
-                    for (int i = 0; i < 3; ++i)
-                        out.rolling_shutter_rot[i] = rs.rotation[i];
-                }
+                .model = static_cast<int>(camera.camera_model_type())};
+            out.has_distortion = extract_camera_distortion(
+                camera, out.model, out.radial, out.tangential);
+            if (camera.rolling_shutter().has_value() && out.model != sky::kModelEquirectangular) {
+                const auto& rs = *camera.rolling_shutter();
+                out.has_rolling_shutter = true;
+                out.rolling_shutter_rows = rs.readout_rows;
+                for (int i = 0; i < 3; ++i)
+                    out.rolling_shutter_rot[i] = rs.rotation[i];
             }
             return out;
         }
@@ -1026,14 +1020,8 @@ namespace geosun::splat::training {
         for (const auto& cam : cameras) {
             if (!cam || !cam->has_image() || cam->image_path().empty() || !geosun::splat::core::native_fs::exists(cam->image_path()))
                 continue;
-            const auto& up = cam->undistort_params();
-            const bool use_src_intrinsics = cam->is_undistort_prepared() && up.src_width > 0 && up.src_height > 0;
-            const int ref_w = use_src_intrinsics
-                                  ? up.src_width
-                                  : (cam->camera_width() > 0 ? cam->camera_width() : cam->image_width());
-            const int ref_h = use_src_intrinsics
-                                  ? up.src_height
-                                  : (cam->camera_height() > 0 ? cam->camera_height() : cam->image_height());
+            const int ref_w = cam->camera_width() > 0 ? cam->camera_width() : cam->image_width();
+            const int ref_h = cam->camera_height() > 0 ? cam->camera_height() : cam->image_height();
             if (ref_w <= 0 || ref_h <= 0)
                 continue;
             const auto r_vec = cam->R().cpu().contiguous().to_vector();
@@ -1046,18 +1034,16 @@ namespace geosun::splat::training {
             CameraJob job{.image_path = cam->image_path(),
                           .mask_path = use_mask_file ? cam->mask_path() : std::filesystem::path{},
                           .use_image_alpha = use_alpha_mask,
-                          .fx = use_src_intrinsics ? static_cast<double>(up.src_fx) : cam->focal_x(),
-                          .fy = use_src_intrinsics ? static_cast<double>(up.src_fy) : cam->focal_y(),
-                          .cx = use_src_intrinsics ? static_cast<double>(up.src_cx) : cam->center_x(),
-                          .cy = use_src_intrinsics ? static_cast<double>(up.src_cy) : cam->center_y(),
+                          .fx = cam->focal_x(),
+                          .fy = cam->focal_y(),
+                          .cx = cam->center_x(),
+                          .cy = cam->center_y(),
                           .ref_width = ref_w,
                           .ref_height = ref_h,
-                          .model = use_src_intrinsics ? static_cast<int>(up.model_type)
-                                                      : static_cast<int>(cam->camera_model_type())};
-            // Prepared undistortion decodes source pixels, so extract source distortion in both cases.
+                          .model = static_cast<int>(cam->camera_model_type())};
             job.has_distortion = extract_camera_distortion(
                 *cam, job.model, job.radial.data(), job.tangential.data());
-            if (!cam->is_undistort_prepared() && cam->rolling_shutter().has_value() &&
+            if (cam->rolling_shutter().has_value() &&
                 job.model != sky::kModelEquirectangular) {
                 const auto& rs = *cam->rolling_shutter();
                 job.has_rolling_shutter = true;

@@ -11,7 +11,6 @@ set(GSPLAT_CORE_CUDA_SOURCES
     memory_arena.cu
     exportable_storage.cpp
     lanczos_resize/lanczos_resize.cu
-    undistort/undistort.cu
     kernels/splat_transform.cu
     kernels/sh_layout.cu
     kernels/initial_scales.cu
@@ -58,8 +57,6 @@ set_target_properties(gsplat_core_cuda PROPERTIES
 target_compile_options(gsplat_core_cuda PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Debug>>:-O0 -g --extended-lambda --expt-relaxed-constexpr -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-O3 -use_fast_math --extended-lambda --expt-relaxed-constexpr -Xcompiler=/DNDEBUG -Xcompiler=/utf-8 -Xcompiler=/D_CRT_SECURE_NO_WARNINGS --diag-suppress=27>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU>>:-use_fast_math --extended-lambda --expt-relaxed-constexpr>
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-O0 -g --extended-lambda --expt-relaxed-constexpr>
 )
 
 # Windows: Disable fmt Unicode check for CUDA files

@@ -249,21 +249,13 @@ namespace geosun::splat::core {
                     return error;
                 if (json.contains("loading_params")) {
                     const auto& loading = json.at("loading_params");
-                    for (const auto key : {"use_cpu_memory", "print_cache_status", "use_16bit_color", "use_8bit_color"}) {
+                    for (const auto key : {"use_cpu_memory", "print_cache_status"}) {
                         if (loading.contains(key) && !loading.at(key).is_boolean())
                             return std::format("Invalid type for dataset.loading_params.{}; expected boolean", key);
                     }
-                    for (const auto key : {"min_cpu_free_memory_ratio", "min_cpu_free_GB", "sharpen_amount",
-                                           "sharpen_radius", "sharpen_threshold", "raw_cache_memory_ratio"}) {
+                    for (const auto key : {"min_cpu_free_memory_ratio", "min_cpu_free_GB", "raw_cache_memory_ratio"}) {
                         if (loading.contains(key) && !loading.at(key).is_number())
                             return std::format("Invalid type for dataset.loading_params.{}; expected number", key);
-                    }
-                    if (loading.contains("sharpen_kernel")) {
-                        const auto& kernel = loading.at("sharpen_kernel");
-                        if (!kernel.is_string() || !sharpen_kernel_from_string(kernel.get<std::string>()))
-                            return std::format("Invalid value {} for dataset.loading_params.sharpen_kernel; expected "
-                                               "usm, laplacian4 or laplacian8",
-                                               kernel.dump());
                     }
                     if (loading.contains("print_status_freq_num") && !is_json_int32(loading.at("print_status_freq_num")))
                         return "Invalid type for dataset.loading_params.print_status_freq_num; expected integer";
@@ -1099,8 +1091,6 @@ namespace geosun::splat::core {
                 normal_loss_space != NormalLossSpace::CameraOpenGL &&
                 normal_loss_space != NormalLossSpace::World)
                 return "normal_loss_space must be 'auto', 'camera-opencv', 'camera-opengl', or 'world'";
-            if (eval_space != EvalSpace::Distorted && eval_space != EvalSpace::Undistorted)
-                return "eval_space must be 'distorted' or 'undistorted'";
             if (eval_bit_depth != EvalBitDepth::Auto && eval_bit_depth != EvalBitDepth::Eight &&
                 eval_bit_depth != EvalBitDepth::Sixteen && eval_bit_depth != EvalBitDepth::Float)
                 return "eval_bit_depth must be 'auto', '8', '16' or 'float'";
@@ -1195,15 +1185,6 @@ namespace geosun::splat::core {
             if (loading_params.print_status_freq_num <= 0)
                 return std::format("print_status_freq_num must be positive (got {})",
                                    loading_params.print_status_freq_num);
-            const auto& sharpen = loading_params.sharpen;
-            if (!std::isfinite(sharpen.amount) || sharpen.amount < 0.0f || sharpen.amount > kMaxSharpenAmount)
-                return std::format("sharpen_amount must be finite and within [0, {}] (got {})", kMaxSharpenAmount,
-                                   sharpen.amount);
-            if (!std::isfinite(sharpen.radius) || sharpen.radius < kMinSharpenRadius || sharpen.radius > kMaxSharpenRadius)
-                return std::format("sharpen_radius must be finite and within [{}, {}] (got {})", kMinSharpenRadius,
-                                   kMaxSharpenRadius, sharpen.radius);
-            if (!std::isfinite(sharpen.threshold) || sharpen.threshold < 0.0f || sharpen.threshold > 1.0f)
-                return std::format("sharpen_threshold must be finite and within [0, 1] (got {})", sharpen.threshold);
             return {};
         }
 
@@ -1562,24 +1543,6 @@ namespace geosun::splat::core {
             if (j.contains("raw_cache_memory_ratio")) {
                 params.raw_cache_memory_ratio = j["raw_cache_memory_ratio"].get<float>();
             }
-            if (j.contains("use_16bit_color")) {
-                params.use_16bit_color = j["use_16bit_color"];
-            } else if (j.contains("use_8bit_color")) {
-                params.use_16bit_color = !j["use_8bit_color"].get<bool>();
-            }
-            if (j.contains("sharpen_kernel")) {
-                const auto name = j["sharpen_kernel"].get<std::string>();
-                if (const auto kernel = sharpen_kernel_from_string(name))
-                    params.sharpen.kernel = *kernel;
-                else
-                    LOG_WARN("Unknown sharpen kernel '{}' in loading parameters; using usm", name);
-            }
-            if (j.contains("sharpen_amount"))
-                params.sharpen.amount = j["sharpen_amount"].get<float>();
-            if (j.contains("sharpen_radius"))
-                params.sharpen.radius = j["sharpen_radius"].get<float>();
-            if (j.contains("sharpen_threshold"))
-                params.sharpen.threshold = j["sharpen_threshold"].get<float>();
 
             return params;
         }
@@ -1591,12 +1554,7 @@ namespace geosun::splat::core {
             loading_json["min_cpu_free_GB"] = min_cpu_free_GB;
             loading_json["print_cache_status"] = print_cache_status;
             loading_json["print_status_freq_num"] = print_status_freq_num;
-            loading_json["use_16bit_color"] = use_16bit_color;
             loading_json["raw_cache_memory_ratio"] = raw_cache_memory_ratio;
-            loading_json["sharpen_kernel"] = std::string(sharpen_kernel_name(sharpen.kernel));
-            loading_json["sharpen_amount"] = sharpen.amount;
-            loading_json["sharpen_radius"] = sharpen.radius;
-            loading_json["sharpen_threshold"] = sharpen.threshold;
 
             return loading_json;
         }

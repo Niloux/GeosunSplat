@@ -63,7 +63,6 @@ set(CORE_SOURCES
         device_fault.cpp
         error.cpp
         error_bus.cpp
-        exif.cpp
         error_envelope.cpp
         error_reporter.cpp
         failure_report.cpp
@@ -72,7 +71,6 @@ set(CORE_SOURCES
         memory_pressure.cpp
         memory_domain.cpp
         camera.cpp
-        camera_views.cpp
         checkpoint_format.cpp
         image_loader.cpp
         cuda_version.cpp
@@ -132,8 +130,6 @@ target_link_libraries(gsplat_core
         gsplat_nn_kernels
         JPEG::JPEG
         PNG::PNG
-        TIFF::TIFF
-        WebP::webp
 )
 # Link OpenMP if found at top of core module
 if(OpenMP_CXX_FOUND)

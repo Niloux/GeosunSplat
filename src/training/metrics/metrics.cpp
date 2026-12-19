@@ -7,9 +7,7 @@
 #include "../components/corner_wedges.hpp"
 #include "../kernels/normal_loss.hpp"
 #include "../rasterization/gsplat_rasterizer.hpp"
-#include "core/camera_views.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
-#include "core/cuda/undistort/undistort.hpp"
 #include "core/filename_key.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
@@ -194,12 +192,6 @@ namespace geosun::splat::training {
             }
         };
 
-        bool score_distorted_grid(const geosun::splat::core::Camera& camera,
-                                  const geosun::splat::core::param::TrainingParameters& params) {
-            return params.optimization.eval_space == geosun::splat::core::param::EvalSpace::Distorted &&
-                   !is_view(camera.undistort_params());
-        }
-
         geosun::splat::io::LoadParams evaluation_load_params(const geosun::splat::core::Camera& camera,
                                                    const geosun::splat::core::param::TrainingParameters& params) {
             geosun::splat::io::LoadParams load_params;
@@ -212,7 +204,6 @@ namespace geosun::splat::training {
                 evaluation_bit_depth(camera.image_path(), params.optimization.eval_bit_depth) == 8 &&
                 evaluation_bit_depth(camera.image_path(), geosun::splat::core::param::EvalBitDepth::Auto) == 8;
             load_params.output_uint8 = exact_uint8;
-            load_params.decode_16bit = !exact_uint8;
             load_params.decode_float = !exact_uint8;
             load_params.skip_blob_cache = true;
             load_params.cuda_stream = geosun::splat::core::getCurrentCUDAStream();
@@ -221,7 +212,7 @@ namespace geosun::splat::training {
     } // namespace
 
     std::unique_ptr<geosun::splat::io::PipelinedImageLoader> make_eval_image_loader(
-        const geosun::splat::core::param::TrainingParameters& params) {
+        const geosun::splat::core::param::TrainingParameters& /*params*/) {
         geosun::splat::io::PipelinedLoaderConfig config;
         config.jpeg_batch_size = 1;
         config.prefetch_count = 1;
@@ -230,24 +221,7 @@ namespace geosun::splat::training {
         config.decoder_pool_size = 1;
         config.io_threads = 1;
         config.cold_process_threads = 1;
-        config.use_16bit_color = params.dataset.loading_params.use_16bit_color;
         return std::make_unique<geosun::splat::io::PipelinedImageLoader>(config);
-    }
-
-    geosun::splat::io::LoadParams evaluation_load_params_like_reference(const std::filesystem::path& path,
-                                                              const geosun::splat::core::Camera& camera,
-                                                              const geosun::splat::core::param::TrainingParameters& params,
-                                                              const bool undistort) {
-        auto load_params = evaluation_load_params(camera, params);
-        if (!undistort)
-            load_params.undistort = nullptr;
-        if (load_params.output_uint8 &&
-            evaluation_bit_depth(path, geosun::splat::core::param::EvalBitDepth::Auto) != 8) {
-            load_params.output_uint8 = false;
-            load_params.decode_16bit = true;
-            load_params.decode_float = true;
-        }
-        return load_params;
     }
 
     geosun::splat::core::Tensor image_for_metrics_and_save(const geosun::splat::core::Tensor& image) {
@@ -621,10 +595,8 @@ namespace geosun::splat::training {
             camera, camera.image_width(), camera.image_height(), camera.image_size_loaded()};
 
         EvaluationViewInputs inputs;
-        std::optional<geosun::splat::core::UndistortParams> scaled_undistort;
         std::unique_ptr<geosun::splat::io::PipelinedImageLoader> fallback_image_loader;
         try {
-            constexpr bool undistorted_reference = false;
             if (cached_inputs) {
                 inputs = *cached_inputs;
                 if (!inputs.gt_image.is_valid() || inputs.source_width <= 0 ||
@@ -645,41 +617,19 @@ namespace geosun::splat::training {
                 if (!load_params.output_uint8)
                     inputs.gt_image = image_for_metrics(inputs.gt_image.to(geosun::splat::core::DataType::Float32), inputs.bit_depth);
 
-                if (undistorted_reference) {
-                    auto [source_width, source_height, source_channels] =
-                        geosun::splat::core::get_image_info(camera.image_path());
-                    if (source_width <= 0 || source_height <= 0 || source_channels <= 0)
-                        return evaluation_error("failed to read evaluation image dimensions", LFS_SOURCE_SITE_CURRENT());
-                    inputs.source_width = source_width;
-                    inputs.source_height = source_height;
-                } else {
-                    inputs.source_height = static_cast<int>(inputs.gt_image.shape()[1]);
-                    inputs.source_width = static_cast<int>(inputs.gt_image.shape()[2]);
-                }
-            }
-
-            if (undistorted_reference && scaled_undistort) {
-                if (inputs.gt_image.ndim() != 3 || inputs.gt_image.shape()[0] != 3 ||
-                    static_cast<int>(inputs.gt_image.shape()[1]) != scaled_undistort->dst_height ||
-                    static_cast<int>(inputs.gt_image.shape()[2]) != scaled_undistort->dst_width) {
-                    return evaluation_error("undistorted evaluation image does not match the training grid",
-                                            LFS_SOURCE_SITE_CURRENT());
-                }
+                inputs.source_height = static_cast<int>(inputs.gt_image.shape()[1]);
+                inputs.source_width = static_cast<int>(inputs.gt_image.shape()[2]);
             }
 
             if (!cached_inputs) {
                 if (mask_folder) {
-                    const auto mask_path = mask_folder->find(
-                        scaled_undistort && is_view(*scaled_undistort)
-                            ? geosun::splat::core::photograph_image_name(camera.image_name())
-                            : camera.image_name());
+                    const auto mask_path = mask_folder->find(camera.image_name());
                     if (mask_path.empty())
                         return evaluation_error(std::format("no evaluation mask for '{}' in the mask folder",
                                                             camera.image_name()),
                                                 LFS_SOURCE_SITE_CURRENT());
                     auto mask_config = metrics_mask_config_from(params);
                     mask_config.invert_masks = false;
-                    mask_config.apply_undistortion = undistorted_reference;
                     inputs.user_mask = geosun::splat::training::load_eval_mask_file(camera, mask_path, mask_config);
                     if (!inputs.user_mask.is_valid() ||
                         inputs.user_mask.shape() != geosun::splat::core::TensorShape({inputs.gt_image.shape()[1], inputs.gt_image.shape()[2]}))
@@ -688,7 +638,6 @@ namespace geosun::splat::training {
                                                 LFS_SOURCE_SITE_CURRENT());
                 } else if (!mesh && eval_uses_masks(params.optimization.mask_mode)) {
                     auto mask_config = metrics_mask_config_from(params);
-                    mask_config.apply_undistortion = undistorted_reference;
                     mask_config.replace_gt_image = false;
                     const bool alpha_as_mask = params.optimization.use_alpha_as_mask &&
                                                camera.has_alpha();
@@ -700,7 +649,6 @@ namespace geosun::splat::training {
                 if (params.optimization.mask_mode == geosun::splat::core::param::MaskMode::None &&
                     params.optimization.use_alpha_as_mask && camera.has_alpha()) {
                     auto alpha_config = metrics_mask_config_from(params);
-                    alpha_config.apply_undistortion = undistorted_reference;
                     const auto alpha = geosun::splat::training::load_eval_alpha(camera, alpha_config);
                     if (alpha.numel() != inputs.gt_image.shape()[1] * inputs.gt_image.shape()[2])
                         return evaluation_error("evaluation alpha does not match the evaluation image",
@@ -715,104 +663,19 @@ namespace geosun::splat::training {
                 }
             }
 
-            EvaluationRenderGeometry geometry;
-            std::optional<geosun::splat::core::UndistortParams> inverse_warp;
-            std::optional<geosun::splat::core::Camera> scoped_camera;
             geosun::splat::core::Camera* render_camera = &camera;
-            int render_width = inputs.source_width;
-            int render_height = inputs.source_height;
-            float dilation_scale = 1.0f;
-            const bool distorted_evaluation =
-                scaled_undistort && !undistorted_reference;
-            const bool native_gut_evaluation = distorted_evaluation;
-            const bool warp_to_distorted = false;
-            // Geometric masks follow the lens the scored image was taken with: the source lens when
-            // evaluating distorted images, and the camera's own lens when GUT renders it without --undistort.
-            std::optional<geosun::splat::core::UndistortParams> mask_lens;
-            if (distorted_evaluation) {
-                mask_lens = scaled_undistort;
-            } else if (!camera.is_undistort_prepared() && camera.has_distortion()) {
-                camera.precompute_undistortion();
-                if (camera.is_undistort_precomputed())
-                    mask_lens = geosun::splat::core::prepare_undistort_params(
-                        camera.undistort_params(), inputs.source_width, inputs.source_height,
-                        params.dataset.resize_factor, params.dataset.max_width);
-            }
-
-            if (native_gut_evaluation) {
-                const auto& native = camera.undistort_params();
-                const float source_scale_x = static_cast<float>(inputs.source_width) /
-                                             static_cast<float>(native.src_width);
-                const float source_scale_y = static_cast<float>(inputs.source_height) /
-                                             static_cast<float>(native.src_height);
-                scoped_camera.emplace(
-                    camera.R(), camera.T(),
-                    native.src_fx * source_scale_x, native.src_fy * source_scale_y,
-                    native.src_cx * source_scale_x, native.src_cy * source_scale_y,
-                    camera.radial_distortion(), camera.tangential_distortion(),
-                    camera.camera_model_type(), camera.image_name(), camera.image_path(),
-                    camera.mask_path(), inputs.source_width, inputs.source_height,
-                    camera.uid(), camera.camera_id(), camera.depth_path(), camera.normal_path());
-                scoped_camera->set_rolling_shutter(camera.rolling_shutter());
-                render_camera = &*scoped_camera;
-                const auto [fx, fy, cx, cy] = render_camera->get_intrinsics();
-                geometry = {
-                    .width = inputs.source_width,
-                    .height = inputs.source_height,
-                    .fx = fx,
-                    .fy = fy,
-                    .cx = cx,
-                    .cy = cy,
-                    .undistorted = false};
-            } else if (scaled_undistort) {
-                const int factor = warp_to_distorted ? warp_supersample : 1;
-                scoped_camera.emplace(camera, camera.world_view_transform());
-                scoped_camera->set_image_dimensions(
-                    scaled_undistort->dst_width * factor,
-                    scaled_undistort->dst_height * factor);
-                render_camera = &*scoped_camera;
-                render_width = render_camera->image_width();
-                render_height = render_camera->image_height();
-                const auto [fx, fy, cx, cy] = render_camera->get_intrinsics();
-                if (warp_to_distorted) {
-                    inverse_warp = *scaled_undistort;
-                    inverse_warp->dst_width = render_width;
-                    inverse_warp->dst_height = render_height;
-                    inverse_warp->dst_fx = fx;
-                    inverse_warp->dst_fy = fy;
-                    inverse_warp->dst_cx = cx;
-                    inverse_warp->dst_cy = cy;
-                    dilation_scale = static_cast<float>(factor * factor);
-                    geometry = {
-                        .width = inputs.source_width,
-                        .height = inputs.source_height,
-                        .fx = inverse_warp->src_fx,
-                        .fy = inverse_warp->src_fy,
-                        .cx = inverse_warp->src_cx,
-                        .cy = inverse_warp->src_cy,
-                        .undistorted = false};
-                } else {
-                    geometry = {
-                        .width = render_width,
-                        .height = render_height,
-                        .fx = fx,
-                        .fy = fy,
-                        .cx = cx,
-                        .cy = cy,
-                        .undistorted = true};
-                }
-            } else {
-                restore_dimensions.set(inputs.source_width, inputs.source_height);
-                const auto [fx, fy, cx, cy] = camera.get_intrinsics();
-                geometry = {
-                    .width = inputs.source_width,
-                    .height = inputs.source_height,
-                    .fx = fx,
-                    .fy = fy,
-                    .cx = cx,
-                    .cy = cy,
-                    .undistorted = false};
-            }
+            const int render_width = inputs.source_width;
+            const int render_height = inputs.source_height;
+            constexpr float dilation_scale = 1.0f;
+            restore_dimensions.set(inputs.source_width, inputs.source_height);
+            const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+            const EvaluationRenderGeometry geometry{
+                .width = inputs.source_width,
+                .height = inputs.source_height,
+                .fx = fx,
+                .fy = fy,
+                .cx = cx,
+                .cy = cy};
 
             const cudaStream_t consumer = geosun::splat::core::getCurrentCUDAStream();
             // The rasterizers hand out per-thread output buffers that the next render overwrites, so the splat mask
@@ -836,8 +699,6 @@ namespace geosun::splat::training {
                 if (!alpha.is_valid())
                     return evaluation_error("splat mask render has no alpha", LFS_SOURCE_SITE_CURRENT());
                 alpha.sync_to_stream(consumer);
-                if (warp_to_distorted)
-                    alpha = geosun::splat::core::distort_mask_to_source_area(alpha, *inverse_warp, consumer);
                 splat_coverage = squeeze_to_hw(alpha).ge(mask_splat->opacity).to(geosun::splat::core::DataType::UInt8);
             }
 
@@ -866,64 +727,6 @@ namespace geosun::splat::training {
 
             auto metric_mask = inputs.user_mask;
             geosun::splat::core::Tensor validity_mask;
-            if (warp_to_distorted) {
-                rendered->output.image = geosun::splat::core::distort_image_to_source(
-                    rendered->output.image, *inverse_warp, validity_mask,
-                    consumer);
-                assert(validity_mask.ndim() == 2);
-                assert(validity_mask.shape()[0] == static_cast<size_t>(inputs.source_height));
-                assert(validity_mask.shape()[1] == static_cast<size_t>(inputs.source_width));
-                if (rendered->raw_image.is_valid()) {
-                    geosun::splat::core::Tensor raw_validity;
-                    rendered->raw_image = geosun::splat::core::distort_image_to_source(
-                        rendered->raw_image, *inverse_warp, raw_validity,
-                        consumer);
-                }
-                if (rendered->output.alpha.is_valid()) {
-                    rendered->output.alpha = geosun::splat::core::distort_mask_to_source_area(
-                        rendered->output.alpha, *inverse_warp,
-                        consumer);
-                }
-                if (rendered->output.depth.is_valid()) {
-                    rendered->output.depth = geosun::splat::core::distort_depth_to_source_area(
-                        rendered->output.depth, *inverse_warp,
-                        consumer);
-                }
-                if (rendered->output.normal.is_valid()) {
-                    rendered->output.normal = geosun::splat::core::distort_normal_to_source_area(
-                        rendered->output.normal, *inverse_warp,
-                        consumer);
-                }
-                const auto validity_float = validity_mask.to(geosun::splat::core::DataType::Float32);
-                const auto apply_validity = [&validity_float](geosun::splat::core::Tensor& value) {
-                    if (!value.is_valid())
-                        return;
-                    if (value.ndim() == 2) {
-                        value = value * validity_float;
-                    } else if (value.ndim() == 3) {
-                        value = value * validity_float.unsqueeze(0).expand(
-                                            {static_cast<int>(value.shape()[0]),
-                                             static_cast<int>(validity_float.shape()[0]),
-                                             static_cast<int>(validity_float.shape()[1])});
-                    }
-                };
-                apply_validity(rendered->output.alpha);
-                apply_validity(rendered->output.depth);
-                apply_validity(rendered->output.normal);
-                rendered->output.width = inputs.source_width;
-                rendered->output.height = inputs.source_height;
-                if (metric_mask.is_valid()) {
-                    assert(metric_mask.ndim() == 2);
-                    assert(metric_mask.shape() == validity_mask.shape());
-                    metric_mask = (metric_mask.to(geosun::splat::core::DataType::Float32) *
-                                   validity_mask.to(geosun::splat::core::DataType::Float32))
-                                      .gt(0.5f)
-                                      .to(geosun::splat::core::DataType::UInt8)
-                                      .contiguous();
-                } else {
-                    metric_mask = validity_mask;
-                }
-            }
 
             const auto corner_wedges =
                 camera.has_alpha() ? std::optional<CornerWedges>{}
@@ -982,23 +785,14 @@ namespace geosun::splat::training {
                 point_camera.world_to_camera = {R[0], R[1], R[2], T[0],
                                                 R[3], R[4], R[5], T[1],
                                                 R[6], R[7], R[8], T[2]};
-                if (mask_lens) {
-                    point_camera.fx = mask_lens->src_fx;
-                    point_camera.fy = mask_lens->src_fy;
-                    point_camera.cx = mask_lens->src_cx;
-                    point_camera.cy = mask_lens->src_cy;
-                    point_camera.width = inputs.source_width;
-                    point_camera.height = inputs.source_height;
-                } else {
-                    point_camera.fx = geometry.fx;
-                    point_camera.fy = geometry.fy;
-                    point_camera.cx = geometry.cx;
-                    point_camera.cy = geometry.cy;
-                    point_camera.width = geometry.width;
-                    point_camera.height = geometry.height;
-                }
+                point_camera.fx = geometry.fx;
+                point_camera.fy = geometry.fy;
+                point_camera.cx = geometry.cx;
+                point_camera.cy = geometry.cy;
+                point_camera.width = geometry.width;
+                point_camera.height = geometry.height;
                 auto coverage = splat_point_coverage(points->means, point_camera, points->radius, points->close,
-                                                     mask_lens ? &*mask_lens : nullptr, stream);
+                                                     stream);
                 metric_mask = validity_mask.is_valid()
                                   ? (coverage.to(geosun::splat::core::DataType::Float32) *
                                      validity_mask.to(geosun::splat::core::DataType::Float32))
@@ -1045,7 +839,6 @@ namespace geosun::splat::training {
                                            : render_width;
             const bool rolling_shutter_active =
                 shutter_motion.has_value() &&
-                !render_camera->is_undistort_prepared() &&
                 render_camera->camera_model_type() != geosun::splat::core::CameraModelType::EQUIRECTANGULAR &&
                 shutter_extent > 1;
             auto semantic_mask = std::move(inputs.semantic_mask);
@@ -1058,8 +851,8 @@ namespace geosun::splat::training {
                 .semantic_mask = std::move(semantic_mask),
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
-                .validity_mask_applied = warp_to_distorted || corner_wedges.has_value(),
-                .erode_ssim_mask = warp_to_distorted || mesh != nullptr || points != nullptr || mask_folder != nullptr ||
+                .validity_mask_applied = corner_wedges.has_value(),
+                .erode_ssim_mask = mesh != nullptr || points != nullptr || mask_folder != nullptr ||
                                    mask_splat != nullptr || corner_wedges.has_value() ||
                                    geosun::splat::core::param::is_eval_mask_depth(params.optimization.eval_mask),
                 .user_mask_applied = user_mask_applied,
@@ -2343,17 +2136,8 @@ namespace geosun::splat::training {
                             key.w = aw;
                             key.h = ah;
                             sky::CameraDistortion<double> dist{};
-                            const bool use_undist = render_geometry.undistorted && !distorted_coordinates;
                             bool key_valid = false;
-                            if (use_undist && render_geometry.width > 0 && render_geometry.height > 0 &&
-                                render_geometry.fx > 0.0f && render_geometry.fy > 0.0f) {
-                                key.model = sky::kModelPinhole;
-                                key.fx = static_cast<double>(render_geometry.fx) * (static_cast<double>(aw) / render_geometry.width);
-                                key.fy = static_cast<double>(render_geometry.fy) * (static_cast<double>(ah) / render_geometry.height);
-                                key.cx = static_cast<double>(render_geometry.cx) * (static_cast<double>(aw) / render_geometry.width);
-                                key.cy = static_cast<double>(render_geometry.cy) * (static_cast<double>(ah) / render_geometry.height);
-                                key_valid = true;
-                            } else if (cam->camera_width() > 0 && cam->camera_height() > 0) {
+                            if (cam->camera_width() > 0 && cam->camera_height() > 0) {
                                 const auto cm = cam->camera_model_type();
                                 key.model = static_cast<int>(cm);
                                 key.fx = static_cast<double>(cam->focal_x()) * (static_cast<double>(aw) / cam->camera_width());
@@ -2586,8 +2370,7 @@ namespace geosun::splat::training {
                         geosun::splat::core::Tensor prior = cam->load_and_get_normal(
                             _params.dataset.resize_factor,
                             _params.dataset.max_width,
-                            _normal_prior_decode,
-                            !distorted_coordinates);
+                            _normal_prior_decode);
                         cam->release_normal_cache();
                         if (!prior.is_valid() || prior.ndim() != 3 || prior.shape()[0] != 3) {
                             LOG_DEBUG("Eval: normal_angle_deg skipped for '{}': prior normal is missing",
@@ -2640,12 +2423,8 @@ namespace geosun::splat::training {
                         const int depth_w = static_cast<int>(depth.shape()[1]);
                         assert(depth_h == render_geometry.height);
                         assert(depth_w == render_geometry.width);
-                        const int observation_width = distorted_coordinates
-                                                          ? cam->undistort_params().src_width
-                                                          : cam->camera_width();
-                        const int observation_height = distorted_coordinates
-                                                           ? cam->undistort_params().src_height
-                                                           : cam->camera_height();
+                        const int observation_width = cam->camera_width();
+                        const int observation_height = cam->camera_height();
                         const float u_scale = static_cast<float>(depth_w) /
                                               static_cast<float>(observation_width);
                         const float v_scale = static_cast<float>(depth_h) /
@@ -2655,10 +2434,8 @@ namespace geosun::splat::training {
                         const float* const R = R_cpu.ptr<float>();
                         const float* const T = T_cpu.ptr<float>();
                         // GUT renders radial depth for non-pinhole lenses it rasterizes natively.
-                        const bool radial_depth = !render_geometry.undistorted &&
-                                                  cam->camera_model_type() != geosun::splat::core::CameraModelType::PINHOLE;
-                        // Observed pixels live in the distorted source image; the undistorted
-                        // render is sampled at the point's projection through its own camera.
+                        const bool radial_depth =
+                            cam->camera_model_type() != geosun::splat::core::CameraModelType::PINHOLE;
                         std::vector<DepthAbsRelSample> samples;
                         samples.reserve(observations.size());
                         const auto& shutter_motion = cam->rolling_shutter();
@@ -2692,13 +2469,6 @@ namespace geosun::splat::training {
                                 if (!std::isfinite(z) || z <= 1.0e-6f) {
                                     continue;
                                 }
-                            }
-                            if (render_geometry.undistorted) {
-                                samples.push_back(DepthAbsRelSample{
-                                    .u = render_geometry.fx * x / z + render_geometry.cx,
-                                    .v = render_geometry.fy * y / z + render_geometry.cy,
-                                    .true_depth = z});
-                                continue;
                             }
                             samples.push_back(DepthAbsRelSample{
                                 .u = observation.u * u_scale,
