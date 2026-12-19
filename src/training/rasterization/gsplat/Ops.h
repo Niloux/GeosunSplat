@@ -57,6 +57,15 @@ namespace gsplat_lfs {
     // Tile Intersection
     //=========================================================================
 
+    struct IntersectSpeculativePending {
+        cudaEvent_t count_event = nullptr;
+        const int64_t* h_n_isects = nullptr;
+        int64_t spec_cap = 0;
+        size_t rewind_mark = 0;
+        size_t retain_mark = 0;
+        bool active = false;
+    };
+
     struct IntersectTileResult {
         int32_t* tiles_per_gauss;        // [C, N] - output buffer provided by caller
         int64_t* isect_ids;              // [n_sort] sorted keys (sentinel-padded)
@@ -66,6 +75,7 @@ namespace gsplat_lfs {
         int32_t n_sort;                  // Sorted key count (high-water capacity)
         bool sub_tile_masks;             // Keys hold sub-tile masks in place of depths
         const int32_t* tile_order = nullptr; // [n_tiles] optional descending LPT tile order
+        IntersectSpeculativePending speculative{};
     };
 
     // Called with a pair list that is sorted and has tile offsets but whose count the host has
@@ -105,7 +115,18 @@ namespace gsplat_lfs {
         const float* conics = nullptr,                          // [C, N, 3] optional: cull missed tiles
         const uint32_t* tile_sub_masks = nullptr,               // [C, tile_h, tile_w] optional: live sub-tiles
         const IntersectQueuedFn& before_count_wait = {},
-        const IntersectArenaHooks* arena_hooks = nullptr);
+        const IntersectArenaHooks* arena_hooks = nullptr,
+        bool allow_speculative = false,
+        int64_t spec_cap_override = 0);
+
+    void launch_gather_band_counts_kernel(
+        const int32_t* tiles_per_gauss,
+        const int32_t* depth_order,
+        int32_t* band_counts_out,
+        uint32_t n_elements,
+        cudaStream_t stream = nullptr);
+
+    void finalize_speculative_intersect_count(int64_t n_isects);
 
     struct IntersectCacheStats {
         size_t total_committed_bytes = 0;
@@ -628,6 +649,7 @@ namespace gsplat_lfs {
         bool sub_tile_masks = false;         // isect_ids/isect_keys32 hold sub-tile masks
         const int32_t* tile_order = nullptr; // [n_tiles] optional LPT tile order
         std::vector<TileBatch> batches;      // Empty on the ordinary single-batch path
+        IntersectSpeculativePending speculative{};
     };
 
     void rasterize_from_world_with_sh_fwd(
@@ -684,7 +706,9 @@ namespace gsplat_lfs {
         const IntersectArenaHooks* arena_hooks = nullptr,
         const int32_t* vis_gids = nullptr,
         uint32_t nnz = 0,
-        float ring_width = 0.0f);
+        float ring_width = 0.0f,
+        bool allow_speculative = false,
+        int64_t spec_cap_override = 0);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters

@@ -173,7 +173,9 @@ namespace geosun::splat::training {
         float* median_depth = nullptr,
         uint32_t cull_margin = 8,
         bool enable_sb = true,
-        float ring_width = 0.0f);
+        float ring_width = 0.0f,
+        bool allow_speculative = true,
+        int64_t spec_cap_override = 0);
 
     struct GsplatColorVarianceLoss {
         geosun::splat::core::Tensor loss;

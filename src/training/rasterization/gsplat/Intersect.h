@@ -70,6 +70,13 @@ namespace gsplat_lfs {
         cudaStream_t stream,
         uint32_t margin = kCullSubTile);
 
+    void launch_gather_band_counts_kernel(
+        const int32_t* tiles_per_gauss,
+        const int32_t* depth_order,
+        int32_t* band_counts_out,
+        uint32_t n_elements,
+        cudaStream_t stream);
+
     void launch_fill_isect_sentinels_kernel(
         int64_t* isect_ids,
         int32_t* flatten_ids,
@@ -81,6 +88,22 @@ namespace gsplat_lfs {
         uint32_t* isect_keys32,
         int32_t* flatten_ids,
         int64_t n,
+        uint32_t sentinel_key,
+        cudaStream_t stream);
+
+    void launch_fill_isect_sentinels_tail_kernel(
+        const int64_t* d_n_isects,
+        int64_t* isect_ids,
+        int32_t* flatten_ids,
+        int64_t spec_cap,
+        int64_t sentinel_key,
+        cudaStream_t stream);
+
+    void launch_fill_isect_sentinels_tail_u32_kernel(
+        const int64_t* d_n_isects,
+        uint32_t* isect_keys32,
+        int32_t* flatten_ids,
+        int64_t spec_cap,
         uint32_t sentinel_key,
         cudaStream_t stream);
 

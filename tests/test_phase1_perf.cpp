@@ -2894,4 +2894,523 @@ namespace {
         }
     }
 
+    TEST(Phase1PerfTest, IntersectSingleBandGatherMatchesFullCount) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        constexpr uint32_t kN = 192;
+        constexpr uint32_t kW = 64;
+        constexpr uint32_t kH = 64;
+        constexpr uint32_t kTileSize = 16;
+        constexpr uint32_t kTileW = kW / kTileSize;
+        constexpr uint32_t kTileH = kH / kTileSize;
+        constexpr uint32_t kNTiles = kTileW * kTileH;
+
+        std::mt19937 rng(20261219u);
+        std::uniform_real_distribution<float> u_pos(0.0f, static_cast<float>(kW));
+        std::uniform_real_distribution<float> u_depth(1.0f, 20.0f);
+        std::uniform_int_distribution<int32_t> u_rad(2, 20);
+        std::uniform_real_distribution<float> u_cov(0.5f, 40.0f);
+
+        std::vector<float> h_means2d(kN * 2u);
+        std::vector<int32_t> h_radii(kN * 2u);
+        std::vector<float> h_depths(kN);
+        std::vector<float> h_conics(kN * 3u);
+        std::vector<uint32_t> h_sub_masks(kNTiles, 0xFu);
+        h_sub_masks[0] = 0u;
+        h_sub_masks[3] = 0x5u;
+
+        for (uint32_t i = 0; i < kN; ++i) {
+            h_means2d[i * 2u + 0u] = u_pos(rng);
+            h_means2d[i * 2u + 1u] = u_pos(rng);
+            if (i % 7u == 0u) {
+                h_radii[i * 2u + 0u] = 0;
+                h_radii[i * 2u + 1u] = 0;
+            } else {
+                h_radii[i * 2u + 0u] = u_rad(rng);
+                h_radii[i * 2u + 1u] = u_rad(rng);
+            }
+            h_depths[i] = u_depth(rng);
+            const float a = u_cov(rng);
+            const float c = u_cov(rng);
+            h_conics[i * 3u + 0u] = a;
+            h_conics[i * 3u + 1u] = 0.1f * std::sqrt(a * c);
+            h_conics[i * 3u + 2u] = c;
+        }
+
+        const Tensor d_means2d = Tensor::from_vector(h_means2d, {kN, 2}, Device::CUDA);
+        const Tensor d_radii = Tensor::from_vector(h_radii, {kN, 2}, Device::CUDA);
+        const Tensor d_depths = Tensor::from_vector(h_depths, {kN}, Device::CUDA);
+        const Tensor d_conics = Tensor::from_vector(h_conics, {kN, 3}, Device::CUDA);
+        Tensor d_sub_masks = Tensor::empty({kNTiles}, Device::CUDA, DataType::Int32);
+        ASSERT_EQ(cudaMemcpy(d_sub_masks.data_ptr(), h_sub_masks.data(),
+                             kNTiles * sizeof(uint32_t), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+
+        // Direct kernel verification: launch_gather_band_counts_kernel vs full count pass.
+        Tensor d_tpg_nat = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_row_counts = Tensor::zeros({kTileH * 2u}, Device::CUDA, DataType::Int32);
+        gsplat_lfs::launch_intersect_count_rows_kernel(
+            d_means2d.ptr<float>(), d_radii.ptr<int32_t>(), nullptr,
+            1u, kN, 0u, false, kTileSize, kTileW, kTileH,
+            true, {}, d_conics.ptr<float>(),
+            reinterpret_cast<const uint32_t*>(d_sub_masks.data_ptr()),
+            reinterpret_cast<unsigned long long*>(d_row_counts.data_ptr()),
+            d_tpg_nat.ptr<int32_t>(), nullptr);
+
+        Tensor d_dk_a = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_dk_b = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_dv_a = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_dv_b = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        const int32_t* d_depth_order = gsplat_lfs::sort_by_depth(
+            d_depths.ptr<float>(), kN,
+            reinterpret_cast<uint32_t*>(d_dk_a.data_ptr()),
+            reinterpret_cast<uint32_t*>(d_dk_b.data_ptr()),
+            d_dv_a.ptr<int32_t>(), d_dv_b.ptr<int32_t>(),
+            nullptr, d_radii.ptr<int32_t>());
+
+        Tensor d_counts_ref = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_counts_gather = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        gsplat_lfs::launch_intersect_tile_kernel(
+            d_means2d.ptr<float>(), d_radii.ptr<int32_t>(), d_depths.ptr<float>(),
+            nullptr, nullptr, 1u, kN, 0u, false, kTileSize, kTileW, kTileH,
+            nullptr, d_counts_ref.ptr<int32_t>(), nullptr, nullptr,
+            nullptr, -1, {}, d_depth_order, d_conics.ptr<float>(),
+            reinterpret_cast<const uint32_t*>(d_sub_masks.data_ptr()));
+        gsplat_lfs::launch_gather_band_counts_kernel(
+            d_tpg_nat.ptr<int32_t>(), d_depth_order,
+            d_counts_gather.ptr<int32_t>(), kN, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(d_counts_gather.cpu().to_vector_int(), d_counts_ref.cpu().to_vector_int());
+
+        // End-to-end intersect_tile comparison: arena single-band gather (allow_speculative=false)
+        // vs TLS full count pass.
+        Tensor d_tpg_tls = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_off_tls = Tensor::zeros({kNTiles + 1u}, Device::CUDA, DataType::Int32);
+        const auto tls_res = gsplat_lfs::intersect_tile(
+            d_means2d.ptr<float>(), d_radii.ptr<int32_t>(), d_depths.ptr<float>(),
+            nullptr, nullptr, 1u, kN, kTileSize, kTileW, kTileH,
+            true, d_tpg_tls.ptr<int32_t>(), nullptr, d_off_tls.ptr<int32_t>(),
+            {}, d_conics.ptr<float>(),
+            reinterpret_cast<const uint32_t*>(d_sub_masks.data_ptr()));
+        ASSERT_GT(tls_res.n_isects, 0);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<int32_t> tls_flatten(static_cast<size_t>(tls_res.n_isects));
+        std::vector<uint32_t> tls_keys32(tls_res.isect_keys32 ? static_cast<size_t>(tls_res.n_isects) : 0u);
+        std::vector<int64_t> tls_keys64(tls_res.isect_ids ? static_cast<size_t>(tls_res.n_isects) : 0u);
+        std::vector<int32_t> tls_order(tls_res.tile_order ? kNTiles : 0u);
+        ASSERT_EQ(cudaMemcpy(tls_flatten.data(), tls_res.flatten_ids,
+                             tls_flatten.size() * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        if (tls_res.isect_keys32) {
+            ASSERT_EQ(cudaMemcpy(tls_keys32.data(), tls_res.isect_keys32,
+                                 tls_keys32.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+        } else {
+            ASSERT_EQ(cudaMemcpy(tls_keys64.data(), tls_res.isect_ids,
+                                 tls_keys64.size() * sizeof(int64_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+        }
+        if (tls_res.tile_order) {
+            ASSERT_EQ(cudaMemcpy(tls_order.data(), tls_res.tile_order,
+                                 tls_order.size() * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+        }
+
+        constexpr size_t kArenaCap = size_t{16} << 20;
+        Tensor arena_backing = Tensor::empty({kArenaCap}, Device::CUDA, DataType::UInt8);
+        size_t cursor = 0;
+        size_t retained = 0;
+        auto align256 = [](const size_t n) { return (n + 255u) & ~size_t{255}; };
+        gsplat_lfs::IntersectArenaHooks hooks{
+            .allocate = [&](const size_t bytes) -> char* {
+                if (bytes == 0)
+                    return nullptr;
+                const size_t aligned = align256(bytes);
+                if (cursor + aligned > kArenaCap)
+                    return nullptr;
+                char* p = static_cast<char*>(arena_backing.data_ptr()) + cursor;
+                cursor += aligned;
+                return p;
+            },
+            .mark = [&]() { return cursor; },
+            .rewind = [&](const size_t m) {
+                EXPECT_GE(m, retained);
+                EXPECT_LE(m, cursor);
+                cursor = m;
+            },
+            .retain_current = [&]() { retained = cursor; },
+            .reserve = [&](const size_t bytes) { EXPECT_LE(cursor + align256(bytes), kArenaCap); },
+            .available_bytes = [&]() { return kArenaCap - cursor; },
+            .retain_outputs = true,
+        };
+
+        Tensor d_tpg_arena = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_off_arena = Tensor::zeros({kNTiles + 1u}, Device::CUDA, DataType::Int32);
+        const auto arena_res = gsplat_lfs::intersect_tile(
+            d_means2d.ptr<float>(), d_radii.ptr<int32_t>(), d_depths.ptr<float>(),
+            nullptr, nullptr, 1u, kN, kTileSize, kTileW, kTileH,
+            true, d_tpg_arena.ptr<int32_t>(), nullptr, d_off_arena.ptr<int32_t>(),
+            {}, d_conics.ptr<float>(),
+            reinterpret_cast<const uint32_t*>(d_sub_masks.data_ptr()),
+            {}, &hooks, /*allow_speculative=*/false, /*spec_cap_override=*/0);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        ASSERT_EQ(arena_res.n_isects, tls_res.n_isects);
+        ASSERT_EQ(arena_res.n_sort, tls_res.n_sort);
+        ASSERT_EQ(arena_res.isect_keys32 != nullptr, tls_res.isect_keys32 != nullptr);
+        ASSERT_EQ(arena_res.tile_order != nullptr, tls_res.tile_order != nullptr);
+        EXPECT_EQ(d_off_arena.cpu().to_vector_int(), d_off_tls.cpu().to_vector_int());
+
+        std::vector<int32_t> arena_flatten(static_cast<size_t>(arena_res.n_isects));
+        ASSERT_EQ(cudaMemcpy(arena_flatten.data(), arena_res.flatten_ids,
+                             arena_flatten.size() * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_EQ(arena_flatten, tls_flatten);
+        if (arena_res.isect_keys32) {
+            std::vector<uint32_t> arena_keys32(static_cast<size_t>(arena_res.n_isects));
+            ASSERT_EQ(cudaMemcpy(arena_keys32.data(), arena_res.isect_keys32,
+                                 arena_keys32.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            EXPECT_EQ(arena_keys32, tls_keys32);
+        } else {
+            std::vector<int64_t> arena_keys64(static_cast<size_t>(arena_res.n_isects));
+            ASSERT_EQ(cudaMemcpy(arena_keys64.data(), arena_res.isect_ids,
+                                 arena_keys64.size() * sizeof(int64_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            EXPECT_EQ(arena_keys64, tls_keys64);
+        }
+        if (arena_res.tile_order) {
+            std::vector<int32_t> arena_order(kNTiles);
+            ASSERT_EQ(cudaMemcpy(arena_order.data(), arena_res.tile_order,
+                                 arena_order.size() * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            EXPECT_EQ(arena_order, tls_order);
+        }
+    }
+
+    TEST(Phase1PerfTest, SpeculativeIntersectOverflowFallbackBeforeRetain) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        constexpr int kW = 64;
+        constexpr int kH = 64;
+        constexpr uint32_t kTileSize = 16;
+        constexpr uint32_t kTileW = kW / kTileSize;
+        constexpr uint32_t kTileH = kH / kTileSize;
+        constexpr uint32_t kNTiles = kTileW * kTileH;
+        constexpr uint32_t kN = 128;
+
+        Camera cam(
+            Tensor::eye(3, Device::CPU),
+            Tensor::zeros({3}, Device::CPU),
+            48.0f, 48.0f, 32.0f, 32.0f,
+            Tensor{}, Tensor{},
+            geosun::splat::core::CameraModelType::PINHOLE,
+            "spec_isect_test.png",
+            {}, {}, kW, kH, 0, 0);
+
+        std::mt19937 rng(20261220u);
+        std::uniform_real_distribution<float> u_xy(-1.4f, 1.4f);
+        std::uniform_real_distribution<float> u_z(2.0f, 6.0f);
+        std::uniform_real_distribution<float> u_s(-1.9f, -0.7f);
+        std::uniform_real_distribution<float> u_q(-0.3f, 0.3f);
+        std::uniform_real_distribution<float> u_op(-0.5f, 1.2f);
+        std::uniform_real_distribution<float> u_c(-0.5f, 0.5f);
+
+        std::vector<float> h_means(kN * 3u), h_sh0(kN * 3u), h_scales(kN * 3u);
+        std::vector<float> h_quats(kN * 4u), h_opac(kN);
+        for (uint32_t i = 0; i < kN; ++i) {
+            h_means[i * 3u + 0u] = u_xy(rng);
+            h_means[i * 3u + 1u] = u_xy(rng);
+            h_means[i * 3u + 2u] = u_z(rng);
+            h_sh0[i * 3u + 0u] = u_c(rng);
+            h_sh0[i * 3u + 1u] = u_c(rng);
+            h_sh0[i * 3u + 2u] = u_c(rng);
+            h_scales[i * 3u + 0u] = u_s(rng);
+            h_scales[i * 3u + 1u] = u_s(rng);
+            h_scales[i * 3u + 2u] = u_s(rng);
+            h_quats[i * 4u + 0u] = 1.0f;
+            h_quats[i * 4u + 1u] = u_q(rng);
+            h_quats[i * 4u + 2u] = u_q(rng);
+            h_quats[i * 4u + 3u] = u_q(rng);
+            h_opac[i] = u_op(rng);
+        }
+
+        auto make_splats = [&]() {
+            return SplatData(
+                0,
+                Tensor::from_vector(h_means, {kN, 3}, Device::CUDA),
+                Tensor::from_vector(h_sh0, {kN, 1, 3}, Device::CUDA),
+                Tensor::empty({kN, 0, 3}, Device::CUDA),
+                Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA),
+                Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA),
+                Tensor::from_vector(h_opac, {kN, 1}, Device::CUDA),
+                1.0f);
+        };
+
+        Tensor bg = Tensor::from_vector({0.05f, 0.1f, 0.15f}, {3}, Device::CUDA);
+        const Tensor g_img = Tensor::full({3, kH, kW}, 0.1f, Device::CUDA);
+        const Tensor g_alpha = Tensor::full({kH, kW}, 0.05f, Device::CUDA);
+
+        struct RunOut {
+            std::vector<float> img, alpha;
+            std::vector<float> vm, vq, vs, vo, vsh0;
+            int64_t n_isects = 0;
+            int32_t n_sort = 0;
+        };
+
+        auto run_e2e = [&](const bool allow_spec, const int64_t spec_cap_override) -> RunOut {
+            auto splats = make_splats();
+            AdamOptimizer opt(splats, AdamConfig{});
+            opt.allocate_gradients();
+            opt.zero_grad(0);
+            auto fwd = gsplat_rasterize_forward(
+                cam, splats, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB, true,
+                {}, {}, nullptr, 8, true, 0.0f,
+                allow_spec, spec_cap_override);
+            if (!fwd) {
+                ADD_FAILURE() << fwd.error();
+                return {};
+            }
+            RunOut out;
+            out.n_isects = fwd->second.n_isects;
+            out.n_sort = fwd->second.n_sort;
+            out.img = fwd->first.image.cpu().to_vector();
+            out.alpha = fwd->first.alpha.cpu().to_vector();
+            gsplat_rasterize_backward(fwd->second, g_img, g_alpha, splats, opt);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            out.vm = opt.get_grad(ParamType::Means).cpu().to_vector();
+            out.vq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+            out.vs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+            out.vo = opt.get_grad(ParamType::Opacity).cpu().to_vector();
+            out.vsh0 = opt.get_grad(ParamType::Sh0).cpu().to_vector();
+            return out;
+        };
+
+        // Baseline sync run
+        const auto ref = run_e2e(/*allow_spec=*/false, /*spec_cap_override=*/0);
+        ASSERT_GT(ref.n_isects, 32);
+        ASSERT_EQ(ref.n_sort, ref.n_isects);
+
+        // Capture geometry once for direct intersect_tile sentinel & guard-byte tests.
+        Tensor d_radii = Tensor::zeros({kN, 2}, Device::CUDA, DataType::Int32);
+        Tensor d_means2d = Tensor::zeros({kN, 2}, Device::CUDA);
+        Tensor d_depths = Tensor::zeros({kN}, Device::CUDA);
+        Tensor d_conics = Tensor::zeros({kN, 3}, Device::CUDA);
+        Tensor d_vm = Tensor::eye(4, Device::CUDA);
+        Tensor d_K = Tensor::from_vector(
+            {48.0f, 0.0f, 32.0f, 0.0f, 48.0f, 32.0f, 0.0f, 0.0f, 1.0f}, {3, 3}, Device::CUDA);
+        Tensor d_means = Tensor::from_vector(h_means, {kN, 3}, Device::CUDA);
+        Tensor d_quats = Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA);
+        Tensor d_scales = Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA);
+        Tensor d_opac = Tensor::from_vector(h_opac, {kN}, Device::CUDA);
+        gsplat_lfs::projection_ut_3dgs_fused(
+            d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opac.ptr<float>(),
+            d_vm.ptr<float>(), nullptr, d_K.ptr<float>(),
+            kN, 1u, kW, kH, 0.3f, 0.01f, 10000.0f, 0.0f,
+            false, ::CameraModelType::PINHOLE, ::UnscentedTransformParameters{}, ::ShutterType::GLOBAL,
+            nullptr, nullptr, nullptr,
+            d_radii.ptr<int32_t>(), d_means2d.ptr<float>(), d_depths.ptr<float>(), d_conics.ptr<float>(),
+            nullptr, nullptr, nullptr, kN, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // Guarded arena verifying zero OOB writes past each allocation & no premature retain_current().
+        struct GuardSpan {
+            size_t offset = 0;
+            size_t bytes = 0;
+        };
+        constexpr size_t kArenaCap = size_t{16} << 20;
+        constexpr size_t kGuardBytes = 256;
+        constexpr uint8_t kCanary = 0xA5u;
+        Tensor arena_buf = Tensor::empty({kArenaCap}, Device::CUDA, DataType::UInt8);
+        size_t cursor = 0;
+        size_t retained = 0;
+        int retain_calls = 0;
+        std::vector<GuardSpan> guards;
+        auto check_and_pop_guards = [&](const size_t min_offset, const char* label) {
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<uint8_t> host(kArenaCap);
+            ASSERT_EQ(cudaMemcpy(host.data(), arena_buf.data_ptr(), kArenaCap, cudaMemcpyDeviceToHost), cudaSuccess);
+            size_t keep = 0;
+            for (const auto& g : guards) {
+                if (g.offset >= min_offset) {
+                    for (size_t i = 0; i < g.bytes; ++i) {
+                        ASSERT_EQ(host[g.offset + i], kCanary)
+                            << label << " OOB write at offset " << (g.offset + i);
+                    }
+                } else {
+                    guards[keep++] = g;
+                }
+            }
+            guards.resize(keep);
+        };
+        auto check_guards = [&](const char* label) {
+            check_and_pop_guards(0u, label);
+        };
+        auto align256 = [](const size_t n) { return (n + 255u) & ~size_t{255}; };
+        gsplat_lfs::IntersectArenaHooks guarded_hooks{
+            .allocate = [&](const size_t bytes) -> char* {
+                if (bytes == 0)
+                    return nullptr;
+                const size_t payload = align256(bytes);
+                EXPECT_LE(cursor + payload + kGuardBytes, kArenaCap);
+                char* base = static_cast<char*>(arena_buf.data_ptr()) + cursor;
+                // Fill the guard band immediately after the requested bytes (including alignment slack >= 0).
+                const size_t guard_off = cursor + bytes;
+                const size_t guard_len = (payload + kGuardBytes) - bytes;
+                EXPECT_EQ(cudaMemset(static_cast<char*>(arena_buf.data_ptr()) + guard_off, kCanary, guard_len), cudaSuccess);
+                guards.push_back({guard_off, guard_len});
+                cursor += payload + kGuardBytes;
+                return base;
+            },
+            .mark = [&]() { return cursor; },
+            .rewind = [&](const size_t m) {
+                EXPECT_GE(m, retained);
+                EXPECT_LE(m, cursor);
+                check_and_pop_guards(m, "rewind_scratch");
+                cursor = m;
+            },
+            .retain_current = [&]() {
+                ++retain_calls;
+                retained = cursor;
+            },
+            .reserve = [&](const size_t bytes) { EXPECT_LE(cursor + align256(bytes) + 64u * kGuardBytes, kArenaCap); },
+            .available_bytes = [&]() { return kArenaCap - cursor; },
+            .retain_outputs = true,
+        };
+
+        // 1) Normal speculative hit (spec_cap = n_isects + 64): sentinel keys sort to end cleanly.
+        const int64_t hit_cap = ref.n_isects + 64;
+        Tensor d_tpg = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+        Tensor d_off_sync = Tensor::zeros({kNTiles + 1u}, Device::CUDA, DataType::Int32);
+        Tensor d_off_hit = Tensor::zeros({kNTiles + 1u}, Device::CUDA, DataType::Int32);
+        const auto sync_isect = gsplat_lfs::intersect_tile(
+            d_means2d.ptr<float>(), d_radii.ptr<int32_t>(), d_depths.ptr<float>(),
+            nullptr, nullptr, 1u, kN, kTileSize, kTileW, kTileH,
+            true, d_tpg.ptr<int32_t>(), nullptr, d_off_sync.ptr<int32_t>(),
+            {}, d_conics.ptr<float>(), nullptr, {}, &guarded_hooks, false, 0);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_EQ(sync_isect.n_isects, ref.n_isects);
+        std::vector<int32_t> sync_order(kNTiles);
+        ASSERT_EQ(cudaMemcpy(sync_order.data(), sync_isect.tile_order,
+                             kNTiles * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+
+        cursor = 0;
+        retained = 0;
+        retain_calls = 0;
+        guards.clear();
+        const auto hit_isect = gsplat_lfs::intersect_tile(
+            d_means2d.ptr<float>(), d_radii.ptr<int32_t>(), d_depths.ptr<float>(),
+            nullptr, nullptr, 1u, kN, kTileSize, kTileW, kTileH,
+            true, d_tpg.ptr<int32_t>(), nullptr, d_off_hit.ptr<int32_t>(),
+            {}, d_conics.ptr<float>(), nullptr, {}, &guarded_hooks, true, hit_cap);
+        ASSERT_TRUE(hit_isect.speculative.active);
+        ASSERT_NE(hit_isect.speculative.count_event, nullptr);
+        ASSERT_NE(hit_isect.speculative.h_n_isects, nullptr);
+        EXPECT_EQ(retain_calls, 0);
+        ASSERT_EQ(cudaEventSynchronize(hit_isect.speculative.count_event), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(*hit_isect.speculative.h_n_isects, ref.n_isects);
+        EXPECT_EQ(d_off_hit.cpu().to_vector_int(), d_off_sync.cpu().to_vector_int());
+        EXPECT_EQ(d_off_hit.cpu().to_vector_int()[kNTiles], ref.n_isects);
+
+        std::vector<int32_t> hit_flatten(static_cast<size_t>(hit_cap));
+        ASSERT_EQ(cudaMemcpy(hit_flatten.data(), hit_isect.flatten_ids,
+                             hit_flatten.size() * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        for (int64_t i = ref.n_isects; i < hit_cap; ++i) {
+            EXPECT_EQ(hit_flatten[static_cast<size_t>(i)], -1) << "tail flatten_id at " << i;
+        }
+        if (hit_isect.isect_keys32) {
+            std::vector<uint32_t> hit_keys(static_cast<size_t>(hit_cap));
+            ASSERT_EQ(cudaMemcpy(hit_keys.data(), hit_isect.isect_keys32,
+                                 hit_keys.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            for (int64_t i = ref.n_isects; i < hit_cap; ++i) {
+                EXPECT_EQ(hit_keys[static_cast<size_t>(i)], std::numeric_limits<uint32_t>::max())
+                    << "tail sentinel key32 at " << i;
+            }
+        } else {
+            std::vector<int64_t> hit_keys(static_cast<size_t>(hit_cap));
+            ASSERT_EQ(cudaMemcpy(hit_keys.data(), hit_isect.isect_ids,
+                                 hit_keys.size() * sizeof(int64_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            for (int64_t i = ref.n_isects; i < hit_cap; ++i) {
+                EXPECT_EQ(hit_keys[static_cast<size_t>(i)], std::numeric_limits<int64_t>::max())
+                    << "tail sentinel key64 at " << i;
+            }
+        }
+        std::vector<int32_t> hit_order(kNTiles);
+        ASSERT_EQ(cudaMemcpy(hit_order.data(), hit_isect.tile_order,
+                             kNTiles * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_EQ(hit_order, sync_order);
+        check_guards("speculative_hit");
+
+        const auto hit_e2e = run_e2e(/*allow_spec=*/true, hit_cap);
+        EXPECT_EQ(hit_e2e.n_isects, ref.n_isects);
+        EXPECT_EQ(hit_e2e.n_sort, ref.n_sort);
+        for (size_t i = 0; i < ref.img.size(); ++i)
+            EXPECT_NEAR(hit_e2e.img[i], ref.img[i], 1e-6f);
+        for (size_t i = 0; i < ref.alpha.size(); ++i)
+            EXPECT_NEAR(hit_e2e.alpha[i], ref.alpha[i], 1e-6f);
+
+        // 2) Forced speculative overflow (spec_cap = n_isects / 2): zero OOB writes + exact fallback before retain.
+        const int64_t ovf_cap = std::max<int64_t>(1, ref.n_isects / 2);
+        cursor = 0;
+        retained = 0;
+        retain_calls = 0;
+        guards.clear();
+        Tensor d_off_ovf = Tensor::zeros({kNTiles + 1u}, Device::CUDA, DataType::Int32);
+        const auto ovf_isect = gsplat_lfs::intersect_tile(
+            d_means2d.ptr<float>(), d_radii.ptr<int32_t>(), d_depths.ptr<float>(),
+            nullptr, nullptr, 1u, kN, kTileSize, kTileW, kTileH,
+            true, d_tpg.ptr<int32_t>(), nullptr, d_off_ovf.ptr<int32_t>(),
+            {}, d_conics.ptr<float>(), nullptr, {}, &guarded_hooks, true, ovf_cap);
+        ASSERT_TRUE(ovf_isect.speculative.active);
+        EXPECT_EQ(retain_calls, 0);
+        ASSERT_EQ(cudaEventSynchronize(ovf_isect.speculative.count_event), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(*ovf_isect.speculative.h_n_isects, ref.n_isects);
+        EXPECT_GT(*ovf_isect.speculative.h_n_isects, ovf_cap);
+        EXPECT_EQ(d_off_ovf.cpu().to_vector_int()[kNTiles], ovf_cap);
+        check_guards("speculative_overflow");
+
+        // E2E overflow fallback through gsplat_rasterize_forward + backward + zero VRAM leak across repeats.
+        auto& global_arena = GlobalArenaManager::instance().get_arena();
+        (void)run_e2e(/*allow_spec=*/true, ovf_cap);
+        const size_t arena_used_before = global_arena.get_memory_info().current_usage;
+        for (int iter = 0; iter < 3; ++iter) {
+            const auto ovf_e2e = run_e2e(/*allow_spec=*/true, ovf_cap);
+            EXPECT_EQ(ovf_e2e.n_isects, ref.n_isects);
+            EXPECT_EQ(ovf_e2e.n_sort, ref.n_sort);
+            for (size_t i = 0; i < ref.img.size(); ++i)
+                EXPECT_NEAR(ovf_e2e.img[i], ref.img[i], 1e-6f);
+            for (size_t i = 0; i < ref.alpha.size(); ++i)
+                EXPECT_NEAR(ovf_e2e.alpha[i], ref.alpha[i], 1e-6f);
+            auto check_grad = [&](const std::vector<float>& got, const std::vector<float>& exp, const char* name) {
+                ASSERT_EQ(got.size(), exp.size());
+                for (size_t i = 0; i < exp.size(); ++i) {
+                    EXPECT_NEAR(got[i], exp[i], 1e-5f * std::max(1.0f, std::fabs(exp[i])))
+                        << name << "[" << i << "]";
+                }
+            };
+            check_grad(ovf_e2e.vm, ref.vm, "v_means");
+            check_grad(ovf_e2e.vq, ref.vq, "v_quats");
+            check_grad(ovf_e2e.vs, ref.vs, "v_scales");
+            check_grad(ovf_e2e.vo, ref.vo, "v_opacities");
+            check_grad(ovf_e2e.vsh0, ref.vsh0, "v_sh0");
+        }
+        const size_t arena_used_after = global_arena.get_memory_info().current_usage;
+        EXPECT_EQ(arena_used_after, arena_used_before);
+    }
+
 } // namespace

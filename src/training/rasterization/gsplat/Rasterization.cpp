@@ -314,7 +314,9 @@ namespace gsplat_lfs {
         const IntersectArenaHooks* arena_hooks,
         const int32_t* vis_gids,
         uint32_t nnz,
-        const float ring_width) {
+        const float ring_width,
+        const bool allow_speculative,
+        const int64_t spec_cap_override) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -484,14 +486,19 @@ namespace gsplat_lfs {
 
         // Step 3: Tile intersection.
         auto intersect = [&](TileRange tiles, const IntersectQueuedFn& before_count_wait = {},
-                             const IntersectArenaHooks* hooks = nullptr) {
+                             const IntersectArenaHooks* hooks = nullptr,
+                             const bool use_speculative = false,
+                             const int64_t cap_override = 0) {
             return intersect_tile(result.means2d, result.radii, result.depths,
                                   nullptr, nullptr, C, active_n, tile_size, tile_width, tile_height,
                                   true, result.tiles_per_gauss, stream, result.tile_offsets, tiles,
-                                  result.conics, tile_sub_masks, before_count_wait, hooks);
+                                  result.conics, tile_sub_masks, before_count_wait, hooks,
+                                  use_speculative, cap_override);
         };
-        // When using the TLS cache fallback, a warm cache queues pairs before count wait;
-        // when using the phase arena, Pass 0 sizes and partitions into bands upfront.
+        // When using the phase arena on a single-camera whole-image frame, speculative
+        // intersect queues count + async D2H + bounded fill/sort/offsets without stalling,
+        // overlapping fwd rasterization with the count readback before caller checks overflow.
+        const size_t spec_rewind_mark = arena_hooks != nullptr ? arena_hooks->mark() : 0;
         IntersectTileResult speculative{};
         const auto whole = intersect(
             {},
@@ -499,16 +506,33 @@ namespace gsplat_lfs {
                 speculative = queued;
                 render(queued, {});
             },
-            arena_hooks);
+            arena_hooks,
+            allow_speculative,
+            spec_cap_override);
         result.n_isects = whole.n_isects;
+        result.speculative = whole.speculative;
+        if (result.speculative.active) {
+            result.speculative.rewind_mark = spec_rewind_mark;
+        }
         result.batches.clear();
-        if (whole.n_isects == 0 || whole.n_sort > 0) {
+        if (whole.speculative.active || whole.n_isects == 0 || whole.n_sort > 0) {
             const bool rendered = (speculative.isect_ids != nullptr || speculative.isect_keys32 != nullptr) &&
                                   speculative.isect_ids == whole.isect_ids &&
                                   speculative.isect_keys32 == whole.isect_keys32 &&
                                   speculative.n_sort == whole.n_sort;
             if (!rendered) {
-                render(whole, {});
+                if (whole.speculative.active) {
+                    try {
+                        render(whole, {});
+                    } catch (...) {
+                        if (whole.speculative.count_event != nullptr) {
+                            (void)cudaEventSynchronize(whole.speculative.count_event);
+                        }
+                        throw;
+                    }
+                } else {
+                    render(whole, {});
+                }
             }
             return;
         }

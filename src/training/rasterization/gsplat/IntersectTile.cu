@@ -526,6 +526,35 @@ namespace gsplat_lfs {
         }
     }
 
+    __global__ void gather_band_counts_kernel(
+        const int32_t* __restrict__ tiles_per_gauss,
+        const int32_t* __restrict__ depth_order,
+        int32_t* __restrict__ band_counts_out,
+        const uint32_t n_elements) {
+        const uint32_t k = cg::this_grid().thread_rank();
+        if (k >= n_elements) {
+            return;
+        }
+        const uint32_t idx = depth_order != nullptr ? static_cast<uint32_t>(depth_order[k]) : k;
+        band_counts_out[k] = tiles_per_gauss[idx];
+    }
+
+    void launch_gather_band_counts_kernel(
+        const int32_t* tiles_per_gauss,
+        const int32_t* depth_order,
+        int32_t* band_counts_out,
+        uint32_t n_elements,
+        cudaStream_t stream) {
+        if (n_elements == 0) {
+            return;
+        }
+        constexpr uint32_t kThreads = 256;
+        const uint32_t blocks = (n_elements + kThreads - 1u) / kThreads;
+        gather_band_counts_kernel<<<blocks, kThreads, 0, stream>>>(
+            tiles_per_gauss, depth_order, band_counts_out, n_elements);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.gather_band_counts");
+    }
+
     __global__ void fill_isect_sentinels_kernel(
         int64_t* __restrict__ isect_ids,
         int32_t* __restrict__ flatten_ids,
@@ -582,6 +611,72 @@ namespace gsplat_lfs {
         fill_isect_sentinels_u32_kernel<<<grid, threads, 0, stream>>>(
             isect_keys32, flatten_ids, n, sentinel_key);
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.fill_isect_sentinels_u32");
+    }
+
+    __global__ void fill_isect_sentinels_tail_kernel(
+        const int64_t* __restrict__ d_n_isects,
+        int64_t* __restrict__ isect_ids,
+        int32_t* __restrict__ flatten_ids,
+        const int64_t spec_cap,
+        const int64_t sentinel_key) {
+        const int64_t raw_n = *d_n_isects;
+        const int64_t start = raw_n > 0 ? raw_n : 0;
+        const int64_t idx = start + static_cast<int64_t>(cg::this_grid().thread_rank());
+        if (idx >= spec_cap) {
+            return;
+        }
+        isect_ids[idx] = sentinel_key;
+        flatten_ids[idx] = -1;
+    }
+
+    void launch_fill_isect_sentinels_tail_kernel(
+        const int64_t* d_n_isects,
+        int64_t* isect_ids,
+        int32_t* flatten_ids,
+        int64_t spec_cap,
+        int64_t sentinel_key,
+        cudaStream_t stream) {
+        if (spec_cap <= 0) {
+            return;
+        }
+        dim3 threads(256);
+        dim3 grid(static_cast<unsigned>((spec_cap + 255) / 256));
+        fill_isect_sentinels_tail_kernel<<<grid, threads, 0, stream>>>(
+            d_n_isects, isect_ids, flatten_ids, spec_cap, sentinel_key);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.fill_isect_sentinels_tail");
+    }
+
+    __global__ void fill_isect_sentinels_tail_u32_kernel(
+        const int64_t* __restrict__ d_n_isects,
+        uint32_t* __restrict__ isect_keys32,
+        int32_t* __restrict__ flatten_ids,
+        const int64_t spec_cap,
+        const uint32_t sentinel_key) {
+        const int64_t raw_n = *d_n_isects;
+        const int64_t start = raw_n > 0 ? raw_n : 0;
+        const int64_t idx = start + static_cast<int64_t>(cg::this_grid().thread_rank());
+        if (idx >= spec_cap) {
+            return;
+        }
+        isect_keys32[idx] = sentinel_key;
+        flatten_ids[idx] = -1;
+    }
+
+    void launch_fill_isect_sentinels_tail_u32_kernel(
+        const int64_t* d_n_isects,
+        uint32_t* isect_keys32,
+        int32_t* flatten_ids,
+        int64_t spec_cap,
+        uint32_t sentinel_key,
+        cudaStream_t stream) {
+        if (spec_cap <= 0) {
+            return;
+        }
+        dim3 threads(256);
+        dim3 grid(static_cast<unsigned>((spec_cap + 255) / 256));
+        fill_isect_sentinels_tail_u32_kernel<<<grid, threads, 0, stream>>>(
+            d_n_isects, isect_keys32, flatten_ids, spec_cap, sentinel_key);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.fill_isect_sentinels_tail_u32");
     }
 
     __global__ void intersect_offset_kernel(

@@ -205,7 +205,9 @@ namespace geosun::splat::training {
         float* median_depth_in,
         uint32_t cull_margin,
         bool enable_sb,
-        const float ring_width) {
+        const float ring_width,
+        const bool allow_speculative,
+        const int64_t spec_cap_override) {
 
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -1007,7 +1009,94 @@ namespace geosun::splat::training {
                 &arena_hooks,
                 vis_gids_ptr_out,
                 nnz,
-                ring_width);
+                ring_width,
+                allow_speculative,
+                spec_cap_override);
+            if (result.speculative.active) {
+                const auto spec = result.speculative;
+                result.speculative = {};
+                LFS_CUDA_CHECK_MSG(
+                    cudaEventSynchronize(spec.count_event),
+                    "gsplat speculative intersection-count sync");
+                const int64_t actual_n_isects = *spec.h_n_isects;
+                gsplat_lfs::finalize_speculative_intersect_count(actual_n_isects);
+                if (actual_n_isects <= spec.spec_cap) {
+                    result.n_isects = actual_n_isects;
+                    result.n_sort = static_cast<int32_t>(actual_n_isects);
+                    if (actual_n_isects == 0) {
+                        phase_arena->rewind(spec.rewind_mark);
+                        result.isect_ids = nullptr;
+                        result.isect_keys32 = nullptr;
+                        result.flatten_ids = nullptr;
+                        result.tile_order = nullptr;
+                    } else {
+                        if (phase_arena->mark() > spec.retain_mark) {
+                            phase_arena->rewind(spec.retain_mark);
+                        }
+                        phase_arena->retain_current();
+                    }
+                } else {
+                    phase_arena->rewind(spec.rewind_mark);
+                    result.skip_projection = true;
+                    result.isect_ids = nullptr;
+                    result.isect_keys32 = nullptr;
+                    result.flatten_ids = nullptr;
+                    result.n_isects = 0;
+                    result.n_sort = 0;
+                    result.sub_tile_masks = false;
+                    result.tile_order = nullptr;
+                    result.batches.clear();
+                    gsplat_lfs::rasterize_from_world_with_sh_fwd(
+                        means_ptr,
+                        quats_ptr,
+                        scales_ptr,
+                        opacities_ptr,
+                        sh0_ptr,
+                        shN_source,
+                        sh_degree,
+                        bg_color_ptr,
+                        bg_image_ptr,
+                        nullptr,
+                        N,
+                        C,
+                        K,
+                        image_width,
+                        image_height,
+                        tile_size,
+                        shutter_viewmats_ptr ? shutter_viewmats_ptr : viewmat_ptr,
+                        shutter_viewmats_ptr ? shutter_viewmats_ptr + 16 : nullptr,
+                        K_ptr,
+                        camera_model,
+                        eps2d,
+                        near_plane,
+                        far_plane,
+                        radius_clip,
+                        scaling_modifier,
+                        calc_compensations,
+                        static_cast<int>(render_mode),
+                        ut_params,
+                        shutter_type,
+                        radial_ptr,
+                        tangential_ptr,
+                        thin_prism_ptr,
+                        result,
+                        fwd_stream,
+                        viewmat_ptr,
+                        median_depth,
+                        tile_sub_masks_ptr,
+                        cached_unit_rays_ptr,
+                        median_ids_ptr,
+                        sb_active ? sb_params.ptr<float>() : nullptr,
+                        sb_lobes,
+                        median_deltas_ptr,
+                        &arena_hooks,
+                        vis_gids_ptr_out,
+                        nnz,
+                        ring_width,
+                        /*allow_speculative=*/false,
+                        /*spec_cap_override=*/0);
+                }
+            }
             // isect_ids / flatten_ids live in the frame's phase_arena prefix and
             // are released when arena.end_frame(...) finishes the frame.
 
