@@ -39,7 +39,6 @@ GSPLAT_FLOAT_FIELD(solid_opacity_entropy_weight, 0.0018f, "--solid-opacity-entro
 GSPLAT_FLOAT_FIELD(solid_flat_weight, 0.6f, "--solid-flat-weight", 0.0f, 100.0f, "Universal opaque-Solid shortest-axis flattening weight")
 GSPLAT_BOOL_FIELD(value_only_geometry_grad, true, "--value-only-geometry-grad", "Block external depth/normal gradient into alpha/opacity")
 GSPLAT_BOOL_FIELD(use_mip_filter, false, "--use-mip-filter", "Enable GOFish calibrated transverse Mip anti-aliasing filter")
-GSPLAT_BOOL_FIELD(raster_tile_ray_sort, true, "--raster-tile-ray-sort", "Sort per-tile splats by exact tile-center ray peak depth tau")
 GSPLAT_BOOL_FIELD(raster_conservative_bounds, true, "--raster-conservative-bounds", "Enable fisheye rim recovery, curvature pad, and 3D frustum culling")
 GSPLAT_BOOL_FIELD(use_exposure_correction, true, "--use-exposure-correction", "Enable 4-stage physical appearance chain")
 GSPLAT_INT_FIELD(exposure_grid_start_iter, 200, "--exposure-grid-start-iter", 0, 500000, "Iteration to activate per-frame bilateral grid")

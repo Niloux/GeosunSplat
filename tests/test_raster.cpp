@@ -101,7 +101,6 @@ struct HostGaussians {
     int num_sb_lobes = 0;
     float sb_min_beta = 0.25f;
     bool mip_filter = false;
-    bool tile_ray_sort = true;
     bool conservative_bounds = true;
     std::vector<float> means;
     std::vector<float> quats;
@@ -119,7 +118,6 @@ struct DevGaussians {
     int num_sb_lobes = 0;
     float sb_min_beta = 0.25f;
     bool mip_filter = false;
-    bool tile_ray_sort = true;
     bool conservative_bounds = true;
     bool has_free_mask = false;
 
@@ -128,7 +126,6 @@ struct DevGaussians {
         num_sb_lobes = h.num_sb_lobes;
         sb_min_beta = h.sb_min_beta;
         mip_filter = h.mip_filter;
-        tile_ray_sort = h.tile_ray_sort;
         conservative_bounds = h.conservative_bounds;
         means.upload(h.means);
         quats.upload(h.quats);
@@ -153,7 +150,6 @@ struct DevGaussians {
         v.sb_min_beta = sb_min_beta;
         v.free_mask = has_free_mask ? free_mask.ptr : nullptr;
         v.mip_filter = mip_filter;
-        v.tile_ray_sort = tile_ray_sort;
         v.conservative_bounds = conservative_bounds;
         return v;
     }
@@ -248,10 +244,9 @@ TEST(RasterTest, RotationInvariantRadialSortPinholeAndFisheye) {
     // Better: Splat 0 at (0.0, 0.0, 3.00) -> r = 3.000, z = 3.00
     //         Splat 1 at (1.8, 0.0, 2.50) -> r = sqrt(3.24 + 6.25) = 3.0806 > 3.00, EVEN THOUGH z = 2.50 < 3.00!
     // Give Splat 1 a wide enough scale in X so it overlaps the optical axis (0,0,z) ray too!
-    // Legacy global radial-center sort contract (tile_ray_sort = false)
+    // Global rotation-invariant radial-center sort contract
     HostGaussians hg;
     hg.count = 2;
-    hg.tile_ray_sort = false;
     hg.means = {
         0.0f, 0.0f, 3.00f,
         1.8f, 0.0f, 2.50f
@@ -1945,96 +1940,73 @@ TEST(RasterTest, CameraSpaceUtLargeWorldCoordsAndRimCloseRange) {
     }
 }
 
-TEST(RasterTest, TileRaySortFixesGrazingInversionAndIsRotationInvariant) {
+TEST(RasterTest, GrazingFlatBackgroundSurfelNeverTeleportsAcrossTileBoundary) {
     LinearArena arena;
     ASSERT_NE(arena.base, nullptr);
 
-    // Same 2-splat grazing configuration as RotationInvariantRadialSortPinholeAndFisheye:
-    //   Splat 0 (Red):  mean (0.0, 0.0, 3.00) -> r_center = 3.000, ray tau along (0,0,1) = 3.00
-    //   Splat 1 (Blue): mean (1.8, 0.0, 2.50), wide in X (2.5m) -> r_center = 3.081 > 3.00,
-    //                   BUT physically in FRONT along (0,0,1) at ray tau = 2.50 < 3.00!
-    // With tile_ray_sort = true, Blue MUST composite in front of Red across ALL rotations.
+    // Regression test for the removed 16x16 per-tile ray-sort bug:
+    //   Splat 0 (Bright floor): compact surfel at (0, 1.17, 2.30), r = 2.580 m, projecting onto
+    //                           the top edge of tile row ty=6 (y = 96, local_y = 0).
+    //   Splat 1 (Dark sub-floor): ultra-flat horizontal pancake (s_min = 1e-4 m) physically
+    //                             behind the floor at (0, 1.24, 2.45), r = 2.746 m.
+    // With per-tile center-ray extrapolation, tile ty=6's steeper center ray (y=104) extrapolated
+    // Splat 1's infinite tangent plane closer than Splat 0, creating black 16x16 tile-edge blocks.
+    // Under radial r_sort, Splat 0 MUST remain strictly in front of Splat 1 at every pixel it covers.
     HostGaussians hg;
     hg.count = 2;
-    hg.tile_ray_sort = true;
     hg.means = {
-        0.0f, 0.0f, 3.00f,
-        1.8f, 0.0f, 2.50f
+        0.0f, 1.17f, 2.30f,
+        0.0f, 1.24f, 2.45f
     };
     hg.quats = {
         1.0f, 0.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 0.0f
     };
     hg.log_scales = {
-        std::log(0.8f), std::log(0.8f), std::log(0.2f),
-        std::log(2.5f), std::log(0.8f), std::log(0.2f)
+        std::log(0.08f), std::log(0.01f),  std::log(0.08f),
+        std::log(0.25f), std::log(1e-4f),  std::log(0.25f)
     };
-    hg.logit_opacities = {2.0f, 2.0f};
-    const float hi = (1.0f - 0.5f) / 0.28209479f;
-    const float lo = (0.0f - 0.5f) / 0.28209479f;
+    hg.logit_opacities = {3.0f, 3.0f};
+    const float bright = (0.75f - 0.5f) / 0.28209479f;
+    const float dark = (0.01f - 0.5f) / 0.28209479f;
     hg.sh0 = {
-        hi, lo, lo, // Red (physically behind at tau=3.00)
-        lo, lo, hi  // Blue (physically in front at tau=2.50)
+        bright, bright, bright,
+        dark,   dark,   dark
     };
 
     DevGaussians dg;
     dg.upload(hg);
 
-    const int W = 64, H = 64;
+    const int W = 128, H = 128;
+    CameraViewPod cam{};
+    cam.model_id = 1;
+    cam.width = W;
+    cam.height = H;
+    cam.fx = 64.0f;
+    cam.fy = 64.0f;
+    cam.cx = 64.0f;
+    cam.cy = 64.0f;
+    cam.near_plane = 0.05f;
+    cam.far_plane = 100.0f;
+
     DevBuf<float> rgb(3 * W * H), alpha(W * H), depth(W * H);
+    RasterForwardOut out{};
+    out.rgb = rgb.ptr;
+    out.alpha = alpha.ptr;
+    out.expected_depth = depth.ptr;
 
-    std::vector<Mat3> rotations = {
-        {{1, 0, 0, 0, 1, 0, 0, 0, 1}},
-        rot_y(0.25f),
-        mul_mat3(rot_x(0.20f), rot_y(-0.30f))
-    };
+    arena.reset();
+    ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), out, nullptr, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
 
-    for (uint8_t model_id : {uint8_t(1), uint8_t(5)}) {
-        for (size_t ri = 0; ri < rotations.size(); ++ri) {
-            CameraViewPod cam{};
-            cam.model_id = model_id;
-            cam.width = W;
-            cam.height = H;
-            cam.fx = 60.0f;
-            cam.fy = 60.0f;
-            cam.cx = 32.0f;
-            cam.cy = 32.0f;
-            std::memcpy(cam.R_w2c, rotations[ri].m, sizeof(cam.R_w2c));
-            cam.near_plane = 0.05f;
-            cam.far_plane = 100.0f;
-            if (model_id == 5 && ri == 2) {
-                cam.dist[0] = -0.06f;
-                cam.has_rolling_shutter = true;
-                cam.rs_rot[1] = 0.02f;
-                cam.rs_trans[0] = 0.03f;
-            }
-
-            float u = 0.0f, v = 0.0f, d = 0.0f;
-            const float target[3] = {0.0f, 0.0f, 2.50f};
-            project_rs_fisheye_host(cam, target, u, v, d);
-            const int px = std::clamp(int(std::floor(u)), 0, W - 1);
-            const int py = std::clamp(int(std::floor(v)), 0, H - 1);
-
-            RasterForwardOut out{};
-            out.rgb = rgb.ptr;
-            out.alpha = alpha.ptr;
-            out.expected_depth = depth.ptr;
-
-            arena.reset();
-            ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), out, nullptr, nullptr));
-            CUDA_CHECK(cudaDeviceSynchronize());
-
-            auto h_rgb = rgb.download();
-            auto h_depth = depth.download();
-            const int pix = py * W + px;
-            const float r_val = h_rgb[0 * W * H + pix];
-            const float b_val = h_rgb[2 * W * H + pix];
-
-            EXPECT_GT(b_val, 0.55f) << "model=" << int(model_id) << " rot=" << ri;
-            EXPECT_GT(b_val, r_val * 2.0f) << "model=" << int(model_id) << " rot=" << ri;
-            EXPECT_LT(h_depth[pix], 2.75f) << "model=" << int(model_id) << " rot=" << ri;
-        }
-    }
+    auto h_rgb = rgb.download();
+    auto h_depth = depth.download();
+    // Pixel (64, 96) sits at tile=(4, 6), local=(0, 0) where Splat 0 projects at v = 64 + 64*(1.17/2.30) = 96.56
+    const int pix = 96 * W + 64;
+    EXPECT_GT(h_rgb[0 * W * H + pix], 0.65f);
+    EXPECT_GT(h_rgb[1 * W * H + pix], 0.65f);
+    EXPECT_GT(h_rgb[2 * W * H + pix], 0.65f);
+    EXPECT_LT(h_depth[pix], 2.65f);
 }
 
 TEST(RasterTest, CalibratedFisheyeMipAnisotropyZeroDepthThickeningAndFdParity) {
@@ -2194,7 +2166,6 @@ TEST(RasterTest, CalibratedFisheyeMipAnisotropyZeroDepthThickeningAndFdParity) {
 
         setup.hg.count = 1;
         setup.hg.mip_filter = true;
-        setup.hg.tile_ray_sort = true;
         setup.hg.conservative_bounds = true;
         setup.hg.means = {1.90f, 0.15f, 1.10f}; // theta ~ 60 deg
         setup.hg.quats = {0.88f, 0.25f, -0.30f, 0.27f};
@@ -2382,7 +2353,7 @@ TEST(RasterTest, RgbFastAndSplitKParityWith3dgutV2) {
     LinearArena arena(256ULL << 20);
     ASSERT_NE(arena.base, nullptr);
 
-    // 1. RGB-fast matches full forward with ALL 3DGUT 2.0 flags enabled (mip + tile_ray_sort + conservative_bounds)
+    // 1. RGB-fast matches full forward with ALL 3DGUT 2.0 flags enabled (mip + conservative_bounds)
     {
         const int W = 128, H = 96;
         const int P = W * H;
@@ -2399,7 +2370,6 @@ TEST(RasterTest, RgbFastAndSplitKParityWith3dgutV2) {
         HostGaussians hg;
         hg.count = 4;
         hg.mip_filter = true;
-        hg.tile_ray_sort = true;
         hg.conservative_bounds = true;
         hg.means = {
             -0.3f, -0.1f, 2.2f,
@@ -2452,7 +2422,7 @@ TEST(RasterTest, RgbFastAndSplitKParityWith3dgutV2) {
         EXPECT_LT(max_diff, 1e-5f);
     }
 
-    // 2. Heavy-tile Split-K (> 4096 splats) runs cleanly with mip_filter + tile_ray_sort + conservative_bounds:
+    // 2. Heavy-tile Split-K (> 4096 splats) runs cleanly with mip_filter + conservative_bounds:
     {
         const int W = 32, H = 32;
         const int P = W * H;
@@ -2469,7 +2439,6 @@ TEST(RasterTest, RgbFastAndSplitKParityWith3dgutV2) {
         HostGaussians hg;
         hg.count = N;
         hg.mip_filter = true;
-        hg.tile_ray_sort = true;
         hg.conservative_bounds = true;
         hg.means.resize(3 * N);
         hg.quats.resize(4 * N);

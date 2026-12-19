@@ -173,7 +173,6 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.solid_flat_weight, 0.6f);
   EXPECT_TRUE(cfg.value_only_geometry_grad);
   EXPECT_FALSE(cfg.use_mip_filter);
-  EXPECT_TRUE(cfg.raster_tile_ray_sort);
   EXPECT_TRUE(cfg.raster_conservative_bounds);
   EXPECT_TRUE(cfg.use_exposure_correction);
   EXPECT_EQ(cfg.exposure_grid_start_iter, 200);
@@ -204,13 +203,13 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
     EXPECT_NE(s.name, "color_variance_weight");
     EXPECT_NE(s.name, "color_variance_warmup");
     EXPECT_NE(s.name, "depth_normal_weight");
+    EXPECT_NE(s.name, "raster_tile_ray_sort");
   }
 
   cfg.iterations = 12345;
   cfg.depth_loss_weight = 1.25f;
   cfg.use_skybox = false;
   cfg.use_mip_filter = true;
-  cfg.raster_tile_ray_sort = false;
   cfg.raster_conservative_bounds = false;
   const std::string json = train_config_to_json(cfg);
   auto parsed = train_config_from_json(json);
@@ -224,6 +223,7 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FALSE(train_config_from_json(R"({"iterations": 12.5})").has_value());
   EXPECT_FALSE(train_config_from_json(R"({"max_screen_share": 1.5})").has_value());
   EXPECT_FALSE(train_config_from_json(R"({"sh_degree": 1})").has_value());
+  EXPECT_FALSE(train_config_from_json(R"({"raster_tile_ray_sort": true})").has_value());
 
   TrainConfig cli_cfg;
   EXPECT_TRUE(apply_train_config_cli_arg(cli_cfg, "--iterations", "20000").has_value());

@@ -187,7 +187,6 @@ raster::GaussianViewPod makeGaussianViewPod(
   g.sb_min_beta = 0.25f;
   g.free_mask = model.free_mask.empty() ? nullptr : model.free_mask.data();
   g.mip_filter = settings.mip_filter;
-  g.tile_ray_sort = settings.tile_ray_sort;
   g.conservative_bounds = settings.conservative_bounds;
   return g;
 }

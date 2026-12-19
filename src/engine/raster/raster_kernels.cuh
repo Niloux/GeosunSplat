@@ -28,13 +28,13 @@ struct TileEllipse {
     float k_sigma_sq;
 };
 
-// Precomputed per-tile world-space center ray & 4 conservative outward frustum planes (80B = 5 x float4).
-// Shared by Per-Tile exact ray-peak depth sorting (Module 1) and 3D ellipsoid-frustum culling (Module 3).
+// Precomputed per-tile 4 conservative outward frustum planes (80B = 5 x float4).
+// Used by conservative 3D ellipsoid-frustum tile culling (conservative_bounds).
 struct alignas(16) TileFrustum {
     float o_w[3];
     float rs_origin_pad;
-    float d_w[3];
     uint32_t valid_mask; // bit m (0..3) = 1 iff planes[m] is a valid outward separating plane
+    uint32_t _pad[3];
     float planes[4][3];
 };
 

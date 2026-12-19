@@ -1076,7 +1076,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   gpod.sb_min_beta = cfg_.sb_min_beta;
   gpod.free_mask = model_.free_mask.data();
   gpod.mip_filter = cfg_.use_mip_filter;
-  gpod.tile_ray_sort = cfg_.raster_tile_ray_sort;
   gpod.conservative_bounds = cfg_.raster_conservative_bounds;
 
   // =========================================================================
@@ -1746,7 +1745,6 @@ Result<EvalSummary> Trainer::evaluate(
   const SkyboxSH* eval_sky = (cfg_.use_skybox && !skybox_.locked_closed_black) ? &skybox_ : nullptr;
   EvalOptions opts{};
   opts.mip_filter = cfg_.use_mip_filter;
-  opts.tile_ray_sort = cfg_.raster_tile_ray_sort;
   opts.conservative_bounds = cfg_.raster_conservative_bounds;
   auto res = evaluate_dataset_views(
       evaluator_, prefetcher, frames_, eval_indices_, train_indices_,

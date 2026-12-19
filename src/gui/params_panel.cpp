@@ -224,7 +224,6 @@ int ParamsPanel::countModifiedOnPage(
              floatModified(cfg.dc_reg, defaults.dc_reg) +
              floatModified(cfg.max_screen_share, defaults.max_screen_share) +
              (cfg.use_mip_filter != defaults.use_mip_filter) +
-             (cfg.raster_tile_ray_sort != defaults.raster_tile_ray_sort) +
              (cfg.raster_conservative_bounds != defaults.raster_conservative_bounds) +
              floatModified(cfg.means_lr, defaults.means_lr) +
              floatModified(cfg.sh0_lr, defaults.sh0_lr) +
@@ -842,8 +841,6 @@ bool ParamsPanel::drawLabInspectorPage(
       float_row("最大屏幕占比", "--max-screen-share", cfg.max_screen_share, defaults.max_screen_share, 0.001f, 1.0f, 0.005f, "%.3f", "单个高斯覆盖屏幕比例上限阈值。");
       bool_row("3DGUT 标定 Mip 滤波", "--use-mip-filter", cfg.use_mip_filter, defaults.use_mip_filter,
                "启用 GOFish 鱼眼/针孔雅可比标定 2D 横向抗锯齿滤波（零深度吹厚）。");
-      bool_row("Per-Tile 射线深度排序", "--raster-tile-ray-sort", cfg.raster_tile_ray_sort, defaults.raster_tile_ray_sort,
-               "按每个 Tile 中心精确射线交点 tau 排序，抑制斜视角扁平高斯排序倒挂。");
       bool_row("保守边缘与 3D 视锥剔除", "--raster-conservative-bounds", cfg.raster_conservative_bounds, defaults.raster_conservative_bounds,
                "恢复中心越界鱼眼边缘高斯，补充曲率余量并用 4 平面 3D 椭球视锥剔除空 Tile。");
       ImGui::EndTable();
@@ -1082,7 +1079,6 @@ bool ParamsPanel::drawViewportParams(
     if (has_splats) {
       toggle_row("SB 镜面高光", "vp_sb", render_settings.enable_sb, true);
       toggle_row("3DGUT 标定 Mip 抗锯齿", "vp_mip", render_settings.mip_filter, true);
-      toggle_row("Per-Tile 射线排序", "vp_tile_ray_sort", render_settings.tile_ray_sort, true);
       toggle_row("保守边缘与 3D 视锥剔除", "vp_cons_bounds", render_settings.conservative_bounds, true);
     }
     if (has_appearance) toggle_row("对比外观校正", "vp_app", render_settings.apply_appearance, true);

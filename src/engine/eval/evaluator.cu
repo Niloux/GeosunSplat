@@ -471,7 +471,6 @@ bool DiffuseEvaluator::evaluate_view_checked(
   gpod.sb_min_beta = sb_min_beta;
   gpod.free_mask = model.free_mask.data();
   gpod.mip_filter = opts.mip_filter;
-  gpod.tile_ray_sort = opts.tile_ray_sort;
   gpod.conservative_bounds = opts.conservative_bounds;
 
   raster::RasterForwardOut fout{};

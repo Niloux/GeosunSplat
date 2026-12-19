@@ -682,7 +682,6 @@ int run_headless_eval_only(const ParsedCli& cli, int min_sm) {
   PhaseArena arena;
   EvalOptions eval_opts{};
   eval_opts.mip_filter = loaded.config.use_mip_filter;
-  eval_opts.tile_ray_sort = loaded.config.raster_tile_ray_sort;
   eval_opts.conservative_bounds = loaded.config.raster_conservative_bounds;
   auto ev_res = evaluate_dataset_views(
       evaluator, prefetcher, loaded.dataset.frames, eval_indices, train_indices,

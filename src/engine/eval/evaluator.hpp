@@ -36,7 +36,6 @@ struct EvalOptions {
   float flip_ppd = kDefaultFlipPpd;
   int perceptual_max_side = kDefaultPerceptualMaxSide;
   bool mip_filter = false;
-  bool tile_ray_sort = true;
   bool conservative_bounds = true;
 };
 

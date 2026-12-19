@@ -51,14 +51,8 @@ struct alignas(16) TileFrustum {
 
 ---
 
-### 3.2 模块 1：Per-Tile 精确射线峰值深度 $\tau_{\text{tile}}$ 排序（`tile_ray_sort`）
-在 `bake_vis_splats_and_emit_keys_kernel` 发射 `(tile_id, depth_bits)` 时，若 `gaussians.tile_ray_sort == true`：
-1. 读取 L2 缓存的 `tf = tile_frustums[tile_id]`；
-2. 利用已烘焙的 `ps.M` 与 `ps.mean_w` 计算：
-   $$\mathbf{o}_g = \mathbf{M}(\mathbf{o}_t - \boldsymbol{\mu}_w), \qquad \mathbf{d}_g = \mathbf{M}\mathbf{d}_t, \qquad \tau_{\text{tile}} = -\frac{\mathbf{o}_g \cdot \mathbf{d}_g}{\max(\mathbf{d}_g \cdot \mathbf{d}_g,\ k_{\text{MinRaySq}})}$$
-   （全局快门下 $\mathbf{o}_g$ 在 Tile 循环外只算一次）；
-3. **物理范围安全钳制（防掠射平行射线产生负值或无穷大）**：
-   任何真实穿过 $k_\sigma$ 椭球的交点必然满足三角不等式 $\tau \in [\max(\text{near\_plane},\ r_{\text{sort}} - r_{\text{bound}}),\ r_{\text{sort}} + r_{\text{bound}}]$。若 $\tau_{\text{tile}}$ 非有限或 $\le 0$，回退为沿中心射线投影距离 $\max(\text{near\_plane}, (\boldsymbol{\mu}_w - \mathbf{o}_t)\cdot \mathbf{d}_t)$ 再钳制入该区间，确保写入 `uint32_t` 基数排序键的浮点值严格非负有限、绝对单调。
+### 3.2 模块 1：Per-Tile 精确射线峰值深度 $\tau_{\text{tile}}$ 排序（已于 2026-12-19 移除）
+> **移除说明（2026-12-19）**：实景 `展厅`（`2.999M` 点）验证发现，16×16 Tile 中心射线在掠射平面/深度边缘处对未击中的超薄 surfel（$s_{\min}\sim 10^{-5}\,\text{m}$）会退化为无限切平面求交外推，将地板/桌面后方 `8~17 cm` 的暗色遮挡高斯强行拉到前景表面之前，造成明显的 16×16 Tile 边界黑块与桌沿锯齿方格，并在 74 视角鱼眼评测中拉低 SSIM。已彻底移除 `tile_ray_sort` / `--raster-tile-ray-sort` 及 `TileFrustum::d_w`，统一回归全局旋转不变径向排序 `r_sort`；模块 2（标定横向 Mip）与模块 3（保守边缘 + 3D 椭球视锥剔除）完整保留。
 
 ---
 
@@ -104,7 +98,7 @@ struct alignas(16) TileFrustum {
 | `TrainConfig` 字段 | CLI 参数 | 默认值 | `GaussianViewPod` | GUI `RenderSettings` |
 | --- | --- | :---: | --- | --- |
 | `use_mip_filter` | `--use-mip-filter` | `false`（待实景 A/B 后决定是否默认开启） | `mip_filter` | `mip_filter`（复用现有 `vp_mip`） |
-| `raster_tile_ray_sort` | `--raster-tile-ray-sort` | `true` | `tile_ray_sort` | `tile_ray_sort` |
+| `raster_tile_ray_sort` | `--raster-tile-ray-sort` | *已移除* | *已移除* | *已移除* |
 | `raster_conservative_bounds` | `--raster-conservative-bounds` | `true` | `conservative_bounds` | `conservative_bounds` |
 
 三项全部透传至 `Trainer::step_frame()`、`Trainer::evaluate()`、`DiffuseEvaluator::evaluate_view()`、`run_headless_eval_only()` 与 `CudaViewportRenderer`。

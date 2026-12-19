@@ -45,7 +45,7 @@ struct SplitKHeavyTile {
     uint32_t chunk_base;
 };
 
-// Precompute per-tile world-space center ray & 4 conservative outward frustum planes ONCE per frame.
+// Precompute per-tile 4 conservative outward frustum planes ONCE per frame.
 __global__ void precompute_tile_frustums_kernel(
     const CameraViewPod cam,
     int num_tiles_x,
@@ -99,9 +99,6 @@ __global__ void precompute_tile_frustums_kernel(
     tf.o_w[1] = o_c.y;
     tf.o_w[2] = o_c.z;
     tf.rs_origin_pad = rs_pad;
-    tf.d_w[0] = d_c.x;
-    tf.d_w[1] = d_c.y;
-    tf.d_w[2] = d_c.z;
     tf.valid_mask = 0u;
 
     constexpr int kEdgeA[4] = {1, 2, 3, 4};
@@ -765,14 +762,9 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
         gaussians.log_scales[g * 3 + 2]
     };
     float s_raw[3];
-    float max_scale = 0.0f;
     #pragma unroll
     for (int k = 0; k < 3; ++k) {
         s_raw[k] = fmaxf(expf(ls[k]), kMinScale);
-        max_scale = fmaxf(max_scale, s_raw[k]);
-    }
-    if (!isfinite(max_scale)) {
-        max_scale = 1e6f;
     }
 
     const float q_raw[4] = {
@@ -795,6 +787,7 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
 
     if (gaussians.mip_filter) {
         compute_calibrated_mip_cov_and_scale(cam, mean_c_s, s_splat, R_g, s_raw, C6_d, m_iv, f_max_eig);
+        (void)f_max_eig;
         chol_inv_sym3(C6_d, M0, M1, M2, M3, M4, M5, M6, M7, M8);
     } else {
         C6_d = compute_raw_world_cov6(R_g, s_raw);
@@ -812,11 +805,11 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
     const float opac_eff = opac * m_iv;
 
     // View-dependent color: max(sh0 * C0 + 0.5, 0) + Spherical Beta specular lobes
-    const f3 cam_o_w = mul_mat3_t(cam.R_w2c, -t0);
     float cr = fmaxf(gaussians.sh0[g * 3 + 0] * kShC0 + 0.5f, 0.0f);
     float cg = fmaxf(gaussians.sh0[g * 3 + 1] * kShC0 + 0.5f, 0.0f);
     float cb = fmaxf(gaussians.sh0[g * 3 + 2] * kShC0 + 0.5f, 0.0f);
     if (gaussians.num_sb_lobes > 0 && gaussians.sb_lobes != nullptr) {
+        const f3 cam_o_w = mul_mat3_t(cam.R_w2c, -t0);
         const f3 diff_cam = mean_w - cam_o_w;
         const float dist_sq = dot3(diff_cam, diff_cam);
         if (dist_sq > 1e-12f) {
@@ -876,7 +869,7 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
     dst_ps._pad = 0u;
 
     // 2) Emit (tile_id | depth_bits, quad_mask | vid) using exact analytic row-span
-    //    + matching 4-plane 3D frustum culling + optional Per-Tile exact ray depth tau_tile.
+    //    + matching 4-plane 3D frustum culling with rotation-invariant radial depth r_sort.
     const uint32_t n = tile_counts[g];
     const TileBbox bb = tile_bboxes[g];
     const TileEllipse ellipse = tile_ellipses[g];
@@ -887,36 +880,10 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
     const bool pack_mask = (visible_count < (1 << 28));
 
     const float k_sigma = sqrtf(2.0f * logf(fmaxf(255.0f * opac_eff, 1.0f)));
-    const float s_eff_max = gaussians.mip_filter
-                                ? sqrtf(max_scale * max_scale + fmaxf(f_max_eig, 0.0f))
-                                : max_scale;
-    float rs_trans_pad = 0.0f;
-    if (cam.has_rolling_shutter) {
-        rs_trans_pad = 0.65f * sqrtf(
-            cam.rs_trans[0] * cam.rs_trans[0] +
-            cam.rs_trans[1] * cam.rs_trans[1] +
-            cam.rs_trans[2] * cam.rs_trans[2]);
-    }
-    const float r_bound = k_sigma * s_eff_max + rs_trans_pad;
-    const float tau_lo = fmaxf(cam.near_plane, r_sort - r_bound);
-    const float tau_hi = fmaxf(tau_lo, r_sort + r_bound);
-
     const bool check_frustum =
         gaussians.conservative_bounds && (tile_frustums != nullptr) &&
         ((int(bb.tx_max) - int(bb.tx_min)) * (int(bb.ty_max) - int(bb.ty_min)) > 1);
     const float k_sigma_frustum = k_sigma * 1.02f;
-    const bool use_tile_ray_sort = gaussians.tile_ray_sort && (tile_frustums != nullptr);
-
-    // Precompute global-shutter o_g = M * (cam_o_w - mean_w) ONCE outside the tile loop
-    f3 o_g_gs = {0.0f, 0.0f, 0.0f};
-    if (use_tile_ray_sort && !cam.has_rolling_shutter) {
-        const f3 delta_o = cam_o_w - mean_w;
-        o_g_gs = {
-            M0 * delta_o.x + M1 * delta_o.y + M2 * delta_o.z,
-            M3 * delta_o.x + M4 * delta_o.y + M5 * delta_o.z,
-            M6 * delta_o.x + M7 * delta_o.y + M8 * delta_o.z
-        };
-    }
 
     for (uint16_t ty = bb.ty_min; ty < bb.ty_max; ++ty) {
         const float y0_rel = float(ty * kTileSize) - ellipse.mu_v;
@@ -936,41 +903,7 @@ __global__ void bake_vis_splats_and_emit_keys_kernel(
                         continue;
                     }
                 }
-                uint32_t depth_bits = r_sort_bits;
-                if (use_tile_ray_sort) {
-                    const TileFrustum& tf = tile_frustums[tile_id];
-                    f3 o_g = o_g_gs;
-                    if (cam.has_rolling_shutter) {
-                        const f3 delta_o = {
-                            tf.o_w[0] - mean_w.x,
-                            tf.o_w[1] - mean_w.y,
-                            tf.o_w[2] - mean_w.z
-                        };
-                        o_g = {
-                            M0 * delta_o.x + M1 * delta_o.y + M2 * delta_o.z,
-                            M3 * delta_o.x + M4 * delta_o.y + M5 * delta_o.z,
-                            M6 * delta_o.x + M7 * delta_o.y + M8 * delta_o.z
-                        };
-                    }
-                    const f3 d_g = {
-                        M0 * tf.d_w[0] + M1 * tf.d_w[1] + M2 * tf.d_w[2],
-                        M3 * tf.d_w[0] + M4 * tf.d_w[1] + M5 * tf.d_w[2],
-                        M6 * tf.d_w[0] + M7 * tf.d_w[1] + M8 * tf.d_w[2]
-                    };
-                    const float a = fmaxf(dot3(d_g, d_g), kMinRaySq);
-                    const float tau_raw = -dot3(o_g, d_g) / a;
-                    float tau_sort = tau_raw;
-                    if (!isfinite(tau_sort) || tau_sort <= 0.0f) {
-                        const float tau_proj =
-                            (mean_w.x - tf.o_w[0]) * tf.d_w[0] +
-                            (mean_w.y - tf.o_w[1]) * tf.d_w[1] +
-                            (mean_w.z - tf.o_w[2]) * tf.d_w[2];
-                        tau_sort = isfinite(tau_proj) ? tau_proj : r_sort;
-                    }
-                    tau_sort = fminf(fmaxf(tau_sort, tau_lo), tau_hi);
-                    depth_bits = __float_as_uint(tau_sort);
-                }
-                keys_out[cur] = (uint64_t(tile_id) << 32) | uint64_t(depth_bits);
+                keys_out[cur] = (uint64_t(tile_id) << 32) | uint64_t(r_sort_bits);
                 vals_out[cur] = pack_mask ? int32_t((qm << 28) | uint32_t(vid)) : int32_t(vid);
                 ++cur;
             }
@@ -2338,7 +2271,7 @@ bool rasterize_forward(
     }
 
     const int N = gaussians.count;
-    const bool need_tile_frustums = gaussians.tile_ray_sort || gaussians.conservative_bounds;
+    const bool need_tile_frustums = gaussians.conservative_bounds;
     TileFrustum* tile_frustums = need_tile_frustums ? alloc_scratch<TileFrustum>(scratch, size_t(num_tiles)) : nullptr;
     uint32_t* tile_counts = alloc_scratch<uint32_t>(scratch, size_t(N) + 1);
     uint32_t* tile_offsets = alloc_scratch<uint32_t>(scratch, size_t(N) + 1);
