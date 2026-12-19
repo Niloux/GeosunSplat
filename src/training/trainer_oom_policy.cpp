@@ -105,6 +105,7 @@ namespace geosun::splat::training {
 
         clearEdgeWeightCache();
         clear_thin_structure_cache();
+        host_camera_map_cache_.release_all();
         geosun::splat::core::GlobalArenaManager::instance().get_arena().full_reset();
         if (auto loader = getActiveImageLoader())
             loader->reclaim_idle_decoded_frames();

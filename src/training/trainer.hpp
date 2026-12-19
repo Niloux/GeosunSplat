@@ -10,6 +10,7 @@
 #include "components/camera_veiling_glare.hpp"
 #include "components/corner_wedges.hpp"
 #include "components/grazing_surfel_prior.hpp"
+#include "components/host_camera_map_cache.hpp"
 #include "components/ppisp.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
@@ -842,8 +843,10 @@ namespace geosun::splat::training {
         int grazing_surfel_last_count_iter_ = -1;
         bool grazing_surfel_logged_active_ = false;
 
-        // Reusable buffer for Sobel edge map (lfs edge-importance densification)
+        // Reusable buffers for Canny edge map (FP16 output + Float32 intermediate scratch).
         core::Tensor edge_map_buffer_;
+        core::Tensor edge_map_f32_scratch_;
+        HostCameraMapCache host_camera_map_cache_;
         struct EdgeWeightMapKey {
             int camera_uid = -1;
             size_t height = 0;

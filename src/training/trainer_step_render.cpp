@@ -25,6 +25,7 @@ namespace geosun::splat::training {
         thin_structure_workspace_ = {};
         thin_structure_map_buffer_ = {};
         thin_structure_weight_buffer_ = {};
+        host_camera_map_cache_.clear_thin_structure_maps();
     }
 
     core::Tensor Trainer::get_thin_structure_map(const int camera_uid, const core::Tensor& image, const float weight,
@@ -38,6 +39,10 @@ namespace geosun::splat::training {
         const auto mask_mode = masked && params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
                                    ? kernels::MaskPhotoMode::SegmentAndIgnore
                                    : kernels::MaskPhotoMode::BinaryGt0;
+        const float mask_threshold =
+            (masked && params_.optimization.mask_threshold != 0.0f) ? params_.optimization.mask_threshold : 0.0f;
+        const bool invert_masks = masked && params_.optimization.invert_masks;
+        const cudaStream_t stream = image.stream();
         const ThinStructureMapKey key{camera_uid,
                                       height,
                                       width,
@@ -45,14 +50,14 @@ namespace geosun::splat::training {
                                       masked,
                                       composite_target_alpha_,
                                       mask_mode,
-                                      masked ? params_.optimization.mask_threshold : 0.0f,
-                                      masked && params_.optimization.invert_masks,
+                                      mask_threshold,
+                                      invert_masks,
                                       image.data_ptr(),
                                       masked ? photometric_mask.data_ptr() : nullptr};
         if (thin_structure_last_key_ == key && thin_structure_map_buffer_.is_valid() &&
             thin_structure_map_buffer_.dtype() == DataType::UInt8 &&
             thin_structure_map_buffer_.shape() == TensorShape{height, width}) {
-            thin_structure_map_buffer_.sync_to_stream(image.stream());
+            thin_structure_map_buffer_.sync_to_stream(stream);
             return thin_structure_map_buffer_;
         }
 
@@ -61,13 +66,40 @@ namespace geosun::splat::training {
             thin_structure_map_buffer_.dtype() != DataType::UInt8) {
             thin_structure_map_buffer_ = Tensor::empty_exact({height, width}, DataType::UInt8);
         }
-        thin_structure_map_buffer_.set_stream(image.stream());
+        if (thin_structure_map_buffer_.stream() != stream) {
+            thin_structure_map_buffer_.sync_to_stream(stream);
+        }
+        thin_structure_map_buffer_.set_stream(stream);
+
+        const bool use_skybox = params_.optimization.bg_mode == core::param::BackgroundMode::Skybox;
+        const bool allow_host_cache =
+            can_cache_thin_structure_across_steps(composite_target_alpha_, /*random_bg=*/false, use_skybox) &&
+            thin_structure_map_buffer_.bytes() > 0;
+        const ThinStructureCacheKey cache_key{camera_uid,
+                                              height,
+                                              width,
+                                              edge_weight_preprocessing_generation_,
+                                              masked,
+                                              composite_target_alpha_,
+                                              mask_mode,
+                                              mask_threshold,
+                                              invert_masks};
+        if (allow_host_cache &&
+            host_camera_map_cache_.try_copy_thin_to_device(
+                cache_key, thin_structure_map_buffer_.data_ptr(), thin_structure_map_buffer_.bytes(), stream)) {
+            thin_structure_last_key_ = key;
+            return thin_structure_map_buffer_;
+        }
 
         if (masked)
             kernels::ridge_structure_map(image, thin_structure_map_buffer_, thin_structure_workspace_, photometric_mask, mask_mode);
         else
             kernels::ridge_structure_map(image, thin_structure_map_buffer_, thin_structure_workspace_);
 
+        if (allow_host_cache) {
+            static_cast<void>(host_camera_map_cache_.try_insert_thin_from_device(
+                cache_key, thin_structure_map_buffer_.data_ptr(), thin_structure_map_buffer_.bytes(), stream));
+        }
         thin_structure_last_key_ = key;
         return thin_structure_map_buffer_;
     }
@@ -77,6 +109,11 @@ namespace geosun::splat::training {
         ++edge_weight_preprocessing_generation_;
         edge_weight_scoring_active_ = false;
         edge_map_buffer_ = {};
+        edge_map_f32_scratch_ = {};
+        host_camera_map_cache_.clear_edge_maps();
+        // Thin-structure keys share edge_weight_preprocessing_generation_, so existing entries are now unreachable.
+        thin_structure_last_key_ = {};
+        host_camera_map_cache_.clear_thin_structure_maps();
     }
 
     geosun::splat::core::Tensor Trainer::get_edge_weight_map(
@@ -92,34 +129,54 @@ namespace geosun::splat::training {
 
         const size_t height = gt_image.shape()[1];
         const size_t width = gt_image.shape()[2];
-        LFS_ASSERT_MSG(width == 0 || height <= std::numeric_limits<size_t>::max() / width / sizeof(float),
+        LFS_ASSERT_MSG(width == 0 || height <= std::numeric_limits<size_t>::max() / width / sizeof(uint16_t),
                        "edge-weight map byte size overflow");
         const geosun::splat::core::TensorShape map_shape{height, width};
         const cudaStream_t stream = gt_image.stream();
         const bool masked = photometric_mask.is_valid() && photometric_mask.numel() > 0;
+        const auto mask_mode = masked && params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
+                                   ? kernels::MaskPhotoMode::SegmentAndIgnore
+                                   : kernels::MaskPhotoMode::BinaryGt0;
+        const float mask_threshold =
+            (masked && params_.optimization.mask_threshold != 0.0f) ? params_.optimization.mask_threshold : 0.0f;
+        const bool invert_masks = masked && params_.optimization.invert_masks;
         const EdgeWeightMapKey key{
             camera_uid, height, width, edge_weight_preprocessing_generation_,
             gt_image.data_ptr(), masked ? photometric_mask.data_ptr() : nullptr};
         if (edge_weight_last_key_ == key && edge_map_buffer_.is_valid() &&
             edge_map_buffer_.shape() == map_shape &&
-            edge_map_buffer_.dtype() == geosun::splat::core::DataType::Float32) {
+            edge_map_buffer_.dtype() == geosun::splat::core::DataType::Float16) {
             edge_map_buffer_.sync_to_stream(stream);
             return edge_map_buffer_;
         }
 
         if (!edge_map_buffer_.is_valid() || edge_map_buffer_.shape() != map_shape ||
-            edge_map_buffer_.dtype() != geosun::splat::core::DataType::Float32) {
-            edge_map_buffer_ = geosun::splat::core::Tensor::empty_exact(map_shape, geosun::splat::core::DataType::Float32);
+            edge_map_buffer_.dtype() != geosun::splat::core::DataType::Float16) {
+            edge_map_buffer_ = geosun::splat::core::Tensor::empty_exact(map_shape, geosun::splat::core::DataType::Float16);
+        }
+        if (edge_map_buffer_.stream() != stream) {
+            edge_map_buffer_.sync_to_stream(stream);
         }
         edge_map_buffer_.set_stream(stream);
 
-        kernels::compute_edge_weight_map(
-            gt_image, photometric_mask,
-            params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
-                ? kernels::MaskPhotoMode::SegmentAndIgnore
-                : kernels::MaskPhotoMode::BinaryGt0,
-            edge_map_buffer_, stream, nullptr);
+        const EdgeMapCacheKey cache_key{
+            camera_uid, height, width, edge_weight_preprocessing_generation_,
+            masked, mask_mode, mask_threshold, invert_masks};
+        if (edge_map_buffer_.bytes() > 0 &&
+            host_camera_map_cache_.try_copy_edge_to_device(
+                cache_key, edge_map_buffer_.data_ptr(), edge_map_buffer_.bytes(), stream)) {
+            edge_weight_last_key_ = key;
+            return edge_map_buffer_;
+        }
 
+        kernels::compute_edge_weight_map(
+            gt_image, photometric_mask, mask_mode,
+            edge_map_buffer_, stream, &edge_map_f32_scratch_);
+
+        if (edge_map_buffer_.bytes() > 0) {
+            static_cast<void>(host_camera_map_cache_.try_insert_edge_from_device(
+                cache_key, edge_map_buffer_.data_ptr(), edge_map_buffer_.bytes(), stream));
+        }
         edge_weight_last_key_ = key;
         return edge_map_buffer_;
     }

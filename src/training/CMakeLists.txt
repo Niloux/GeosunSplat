@@ -104,6 +104,7 @@ set(TRAINING_NEW_SOURCES
     components/corner_wedges.cpp
     components/background_sh.cpp
     components/grazing_surfel_prior.cpp
+    components/host_camera_map_cache.cpp
     components/rolling_shutter.cpp
     metrics/eval_image_labels.cpp
     metrics/eval_mask.cpp

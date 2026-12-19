@@ -7,6 +7,7 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "training/components/host_camera_map_cache.hpp"
 #include "training/joint_adam_codec.hpp"
 #include "training/morton_reorder.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
@@ -1481,6 +1482,172 @@ namespace {
         EXPECT_EQ(read_u8(s_st->sh0_oob_block)[0], 1u);
         EXPECT_LT(s_splats.sh0().cpu().to_vector()[10 * 3], 2.5f);
         expect_bitwise_eq(s_splats.sh0(), s_ref.sh0(), "tighten dc_max_rgb step()");
+    }
+
+    TEST(Phase1PerfTest, HostCameraMapCachePinOnFillAndDynamicBgBypass) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        // 1) Truth table for all 8 (composite_target_alpha, random_bg, use_skybox) combinations.
+        for (const bool composite : {false, true}) {
+            for (const bool random_bg : {false, true}) {
+                for (const bool use_skybox : {false, true}) {
+                    const bool expected = !(composite && (random_bg || use_skybox));
+                    EXPECT_EQ(can_cache_thin_structure_across_steps(composite, random_bg, use_skybox), expected)
+                        << "composite=" << composite << " random_bg=" << random_bg << " use_skybox=" << use_skybox;
+                }
+            }
+        }
+
+        // 2) Default budget is bounded by min(4096 MiB, 12% total_phys) and non-zero.
+        const size_t default_budget = HostCameraMapCache::default_budget_bytes();
+        EXPECT_GT(default_budget, 0u);
+        EXPECT_LE(default_budget, size_t{4096} * 1024u * 1024u);
+
+        // 3) Same EdgeMapCacheKey hits across distinct GPU data_ptr() allocations and copies exact FP16 bytes.
+        constexpr size_t kBudget = 4096u;
+        constexpr size_t kElems = 512u; // 512 * sizeof(__half) == 1024 B
+        constexpr size_t kEntryBytes = kElems * sizeof(__half);
+        HostCameraMapCache cache(kBudget);
+        EXPECT_EQ(cache.budget_bytes(), kBudget);
+        EXPECT_EQ(cache.used_bytes(), 0u);
+
+        auto make_edge_pattern = [&](const uint16_t seed) {
+            std::vector<__half> v(kElems);
+            for (size_t i = 0; i < kElems; ++i) {
+                v[i] = __float2half(0.25f * static_cast<float>((i + seed) % 17u) + 0.01f * static_cast<float>(seed));
+            }
+            return v;
+        };
+        auto upload_half = [&](const std::vector<__half>& host) {
+            Tensor t = Tensor::empty({16u, 32u}, Device::CUDA, DataType::Float16);
+            EXPECT_EQ(cudaMemcpy(t.data_ptr(), host.data(), host.size() * sizeof(__half), cudaMemcpyHostToDevice),
+                      cudaSuccess);
+            return t;
+        };
+        auto download_half = [&](const Tensor& t) {
+            std::vector<uint16_t> out(kElems, 0u);
+            EXPECT_EQ(cudaMemcpy(out.data(), t.data_ptr(), out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            return out;
+        };
+        auto half_bits = [&](const std::vector<__half>& v) {
+            std::vector<uint16_t> bits(v.size());
+            std::memcpy(bits.data(), v.data(), v.size() * sizeof(uint16_t));
+            return bits;
+        };
+
+        auto make_edge_key = [&](const int uid, const uint64_t gen = 0, const float thr = 0.0f) {
+            return EdgeMapCacheKey{
+                uid, 16u, 32u, gen, false, kernels::MaskPhotoMode::BinaryGt0, thr, false};
+        };
+        auto make_thin_key = [&](const int uid, const uint64_t gen = 0) {
+            return ThinStructureCacheKey{
+                uid, 32u, 32u, gen, false, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+        };
+
+        const auto edge0_host = make_edge_pattern(1u);
+        const Tensor edge0_src = upload_half(edge0_host);
+        Tensor edge0_dst = Tensor::zeros({16u, 32u}, Device::CUDA, DataType::Float16);
+        ASSERT_NE(edge0_src.data_ptr(), edge0_dst.data_ptr());
+
+        const auto edge_key0 = make_edge_key(0, 0, +0.0f);
+        ASSERT_TRUE(cache.try_insert_edge_from_device(edge_key0, edge0_src.data_ptr(), kEntryBytes, nullptr));
+        EXPECT_EQ(cache.used_bytes(), kEntryBytes);
+
+        // Hit with distinct dst pointer and -0.0f mask threshold normalization.
+        ASSERT_TRUE(cache.try_copy_edge_to_device(make_edge_key(0, 0, -0.0f), edge0_dst.data_ptr(), kEntryBytes, nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(download_half(edge0_dst), half_bits(edge0_host));
+
+        // 4) Pin-on-Fill: fill remaining 3 slots (total 4 * 1024 B == 4096 B).
+        std::vector<std::vector<__half>> edge_hosts{edge0_host};
+        for (int uid = 1; uid < 4; ++uid) {
+            const auto h = make_edge_pattern(static_cast<uint16_t>(uid + 1));
+            const Tensor src = upload_half(h);
+            ASSERT_TRUE(cache.try_insert_edge_from_device(make_edge_key(uid), src.data_ptr(), kEntryBytes, nullptr));
+            edge_hosts.push_back(h);
+        }
+        EXPECT_EQ(cache.used_bytes(), kBudget);
+
+        // 5th edge must be refused without evicting any existing edge entry.
+        const auto edge4_host = make_edge_pattern(99u);
+        const Tensor edge4_src = upload_half(edge4_host);
+        EXPECT_FALSE(cache.try_insert_edge_from_device(make_edge_key(4), edge4_src.data_ptr(), kEntryBytes, nullptr));
+        EXPECT_EQ(cache.used_bytes(), kBudget);
+
+        Tensor readback = Tensor::zeros({16u, 32u}, Device::CUDA, DataType::Float16);
+        for (int uid = 0; uid < 4; ++uid) {
+            readback.zero_();
+            ASSERT_TRUE(cache.try_copy_edge_to_device(make_edge_key(uid), readback.data_ptr(), kEntryBytes, nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_EQ(download_half(readback), half_bits(edge_hosts[static_cast<size_t>(uid)])) << "edge uid " << uid;
+        }
+        EXPECT_FALSE(cache.try_copy_edge_to_device(make_edge_key(4), readback.data_ptr(), kEntryBytes, nullptr));
+
+        // 5) thin_structure priority evicts edge when needed; edge never evicts thin_structure.
+        auto make_thin_pattern = [&](const uint8_t seed) {
+            std::vector<uint8_t> v(kEntryBytes);
+            for (size_t i = 0; i < kEntryBytes; ++i) {
+                v[i] = static_cast<uint8_t>((i * 7u + seed * 31u) & 0xFFu);
+            }
+            return v;
+        };
+        auto upload_u8 = [&](const std::vector<uint8_t>& host) {
+            Tensor t = Tensor::empty({32u, 32u}, Device::CUDA, DataType::UInt8);
+            EXPECT_EQ(cudaMemcpy(t.data_ptr(), host.data(), host.size(), cudaMemcpyHostToDevice), cudaSuccess);
+            return t;
+        };
+        auto download_u8 = [&](const Tensor& t) {
+            std::vector<uint8_t> out(kEntryBytes, 0u);
+            EXPECT_EQ(cudaMemcpy(out.data(), t.data_ptr(), out.size(), cudaMemcpyDeviceToHost), cudaSuccess);
+            return out;
+        };
+
+        const auto thin0_host = make_thin_pattern(10u);
+        const Tensor thin0_src = upload_u8(thin0_host);
+        ASSERT_TRUE(cache.try_insert_thin_from_device(make_thin_key(10), thin0_src.data_ptr(), kEntryBytes, nullptr));
+        EXPECT_LE(cache.used_bytes(), kBudget);
+
+        // Edge must still be refused when full (must never evict thin or edge).
+        EXPECT_FALSE(cache.try_insert_edge_from_device(make_edge_key(5), edge4_src.data_ptr(), kEntryBytes, nullptr));
+        Tensor thin_readback = Tensor::zeros({32u, 32u}, Device::CUDA, DataType::UInt8);
+        ASSERT_TRUE(cache.try_copy_thin_to_device(make_thin_key(10), thin_readback.data_ptr(), kEntryBytes, nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(download_u8(thin_readback), thin0_host);
+
+        // Fill remaining 3 slots with thin_structure -> evicts all remaining edge entries.
+        std::vector<std::vector<uint8_t>> thin_hosts{thin0_host};
+        for (int i = 1; i < 4; ++i) {
+            const auto h = make_thin_pattern(static_cast<uint8_t>(10 + i));
+            const Tensor src = upload_u8(h);
+            ASSERT_TRUE(cache.try_insert_thin_from_device(make_thin_key(10 + i), src.data_ptr(), kEntryBytes, nullptr));
+            thin_hosts.push_back(h);
+        }
+        EXPECT_EQ(cache.used_bytes(), kBudget);
+        // 5th thin cannot evict existing thin; edge also cannot evict thin.
+        const Tensor thin4_src = upload_u8(make_thin_pattern(99u));
+        EXPECT_FALSE(cache.try_insert_thin_from_device(make_thin_key(14), thin4_src.data_ptr(), kEntryBytes, nullptr));
+        EXPECT_FALSE(cache.try_insert_edge_from_device(make_edge_key(6), edge4_src.data_ptr(), kEntryBytes, nullptr));
+        for (int i = 0; i < 4; ++i) {
+            thin_readback.zero_();
+            ASSERT_TRUE(cache.try_copy_thin_to_device(make_thin_key(10 + i), thin_readback.data_ptr(), kEntryBytes, nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_EQ(download_u8(thin_readback), thin_hosts[static_cast<size_t>(i)]) << "thin uid " << (10 + i);
+        }
+
+        // 6) preprocessing_generation bump misses.
+        EXPECT_FALSE(cache.try_copy_thin_to_device(make_thin_key(10, 1u), thin_readback.data_ptr(), kEntryBytes, nullptr));
+        EXPECT_FALSE(cache.try_copy_edge_to_device(make_edge_key(0, 1u), readback.data_ptr(), kEntryBytes, nullptr));
+
+        // 7) release_all() resets used_bytes() == 0 and clears residency.
+        cache.release_all();
+        EXPECT_EQ(cache.used_bytes(), 0u);
+        EXPECT_FALSE(cache.try_copy_thin_to_device(make_thin_key(10), thin_readback.data_ptr(), kEntryBytes, nullptr));
+        EXPECT_FALSE(cache.try_copy_edge_to_device(make_edge_key(0), readback.data_ptr(), kEntryBytes, nullptr));
     }
 
 } // namespace
