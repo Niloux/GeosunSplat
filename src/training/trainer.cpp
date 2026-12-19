@@ -4687,6 +4687,7 @@ namespace geosun::splat::training {
                     CheckpointTrimMutationGuard& operator=(const CheckpointTrimMutationGuard&) = delete;
                 } mutation_guard;
                 ++mutation_epoch_;
+                release_step_scratch();
                 strategy_->remove_gaussians(*over);
                 recordParamsReady();
             }

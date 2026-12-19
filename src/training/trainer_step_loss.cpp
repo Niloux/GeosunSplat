@@ -1024,6 +1024,7 @@ namespace geosun::splat::training {
                                 prev_vis_gids_.ptr<int32_t>(), prev_vis_count,
                                 z_ptrs[0], z_ptrs[1], z_ptrs[2], z_ptrs[3],
                                 nullptr, 0, z_stream);
+                            prev_vis_gids_.set_stream(z_stream);
                         }
                     } else {
                         for (size_t bi = 0; bi < 4; ++bi) {
