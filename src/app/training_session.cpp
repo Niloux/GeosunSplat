@@ -15,6 +15,7 @@
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 #include "io/scene_bundle.hpp"
@@ -107,6 +108,31 @@ namespace geosun::splat::app {
                 }
             }
         };
+
+        bool atomic_replace_checkpoint_file(const std::filesystem::path& tmp_path,
+                                            const std::filesystem::path& dst_path,
+                                            std::string& error_out) {
+            std::error_code ec;
+#ifdef _WIN32
+            const auto tmp_native = geosun::splat::core::native_fs::native_path(tmp_path);
+            const auto dst_native = geosun::splat::core::native_fs::native_path(dst_path);
+            if (!MoveFileExW(tmp_native.c_str(), dst_native.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                const DWORD err = GetLastError();
+                geosun::splat::core::native_fs::remove(tmp_path, ec);
+                error_out = std::format("原子替换 Checkpoint 失败 (err={})", err);
+                return false;
+            }
+#else
+            geosun::splat::core::native_fs::rename(tmp_path, dst_path, ec);
+            if (ec) {
+                geosun::splat::core::native_fs::remove(tmp_path, ec);
+                error_out = "原子替换 Checkpoint 失败: " + ec.message();
+                return false;
+            }
+#endif
+            return true;
+        }
 
         void downsample_in_place(std::vector<float>& xs, std::vector<float>& ys) {
             if (xs.size() != ys.size() || xs.size() < 4) {
@@ -351,6 +377,7 @@ namespace geosun::splat::app {
         if (train_thread_.joinable()) {
             train_thread_.join();
         }
+        waitPendingCheckpointWriter();
     }
 
     void TrainingSession::joinLoadWorker() {
@@ -420,6 +447,7 @@ namespace geosun::splat::app {
     void TrainingSession::shutdown() {
         joinLoadWorker();
         joinWorker();
+        waitPendingCheckpointWriter();
         if (export_thread_.joinable()) {
             export_thread_.request_stop();
             export_thread_.join();
@@ -1425,10 +1453,7 @@ namespace geosun::splat::app {
                         return;
                     }
                     std::string ckpt_err;
-                    if (saveCheckpointAtomicLocked(ckpt_path, ckpt_err)) {
-                        std::lock_guard<std::mutex> lk(state_mutex_);
-                        last_checkpoint_path_ = ckpt_path;
-                    } else {
+                    if (!saveCheckpointAsyncPeriodic(ckpt_path, ckpt_err)) {
                         LOG_WARN("Periodic checkpoint save failed at iter {}: {}", iter, ckpt_err);
                     }
                 });
@@ -1469,6 +1494,8 @@ namespace geosun::splat::app {
                 }
 
                 auto result = trainer_->train(stop_tok);
+                // Ensure any in-flight periodic checkpoint finishes before final checkpoint, exports, or log detach.
+                waitPendingCheckpointWriter();
                 const int final_iter = trainer_ ? trainer_->get_progress_iteration() : 0;
                 const bool user_stopped = stop_tok.stop_requested() || (trainer_ && trainer_->has_stopped());
                 const bool completed = result.has_value() && !user_stopped && trainer_ && trainer_->is_training_complete();
@@ -2368,27 +2395,212 @@ namespace geosun::splat::app {
                 return false;
             }
         }
-#ifdef _WIN32
-        const auto tmp_native = geosun::splat::core::native_fs::native_path(tmp_path);
-        const auto dst_native = geosun::splat::core::native_fs::native_path(dst_path);
-        if (!MoveFileExW(tmp_native.c_str(), dst_native.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            const DWORD err = GetLastError();
-            geosun::splat::core::native_fs::remove(tmp_path, ec);
-            error_out = std::format("原子替换 Checkpoint 失败 (err={})", err);
+        if (!atomic_replace_checkpoint_file(tmp_path, dst_path, error_out)) {
             return false;
         }
-#else
-        geosun::splat::core::native_fs::rename(tmp_path, dst_path, ec);
-        if (ec) {
-            geosun::splat::core::native_fs::remove(tmp_path, ec);
-            error_out = "原子替换 Checkpoint 失败: " + ec.message();
-            return false;
-        }
-#endif
         LOG_INFO("Saved checkpoint '{}' (iter={})",
                  geosun::splat::core::path_to_utf8(dst_path), trainer_->get_progress_iteration());
         return true;
+    }
+
+    bool TrainingSession::should_use_async_checkpoint_write(const size_t available_ram_bytes) noexcept {
+        return available_ram_bytes >= kAsyncCkptMinFreeRamBytes;
+    }
+
+    bool TrainingSession::writeSerializedCheckpointAtomic(
+        const std::filesystem::path& dst_path,
+        const std::vector<char>& payload,
+        std::string& error_out) {
+        if (dst_path.empty()) {
+            error_out = "Checkpoint 路径为空";
+            return false;
+        }
+        std::error_code ec;
+        if (const auto parent = dst_path.parent_path(); !parent.empty()) {
+            geosun::splat::core::native_fs::create_directories(parent, ec);
+            if (ec) {
+                error_out = "无法创建 Checkpoint 目录: " + geosun::splat::core::path_to_utf8(parent);
+                return false;
+            }
+        }
+
+        std::filesystem::path tmp_path = dst_path;
+        tmp_path += ".tmp";
+        {
+            std::ofstream ofs;
+            if (!geosun::splat::core::open_file_for_write(
+                    tmp_path, std::ios::out | std::ios::binary | std::ios::trunc, ofs)) {
+                error_out = "无法打开临时文件: " + geosun::splat::core::path_to_utf8(tmp_path);
+                return false;
+            }
+            constexpr std::size_t kWriteChunkBytes = 64ULL << 20;
+            std::size_t written = 0;
+            while (written < payload.size()) {
+                const std::size_t chunk = std::min(kWriteChunkBytes, payload.size() - written);
+                ofs.write(payload.data() + written, static_cast<std::streamsize>(chunk));
+                if (!ofs) {
+                    break;
+                }
+                written += chunk;
+            }
+            ofs.flush();
+            if (!ofs) {
+                ofs.close();
+                geosun::splat::core::native_fs::remove(tmp_path, ec);
+                error_out = "写入 Checkpoint 临时文件失败: " + geosun::splat::core::path_to_utf8(tmp_path);
+                return false;
+            }
+        }
+        return atomic_replace_checkpoint_file(tmp_path, dst_path, error_out);
+    }
+
+    void TrainingSession::waitPendingCheckpointWriter() {
+        std::lock_guard<std::mutex> join_lk(ckpt_writer_join_mutex_);
+        if (ckpt_writer_thread_.joinable()) {
+            ckpt_writer_thread_.join();
+        }
+    }
+
+    bool TrainingSession::enqueueAsyncCheckpointWrite(
+        const std::filesystem::path& dst_path,
+        std::vector<char>&& payload,
+        std::string& error_out) {
+        if (dst_path.empty()) {
+            error_out = "Checkpoint 路径为空";
+            return false;
+        }
+        // Strict join barrier before touching the shared payload buffer or .tmp path.
+        // The background writer never acquires ckpt_writer_join_mutex_.
+        std::lock_guard<std::mutex> join_lk(ckpt_writer_join_mutex_);
+        if (ckpt_writer_thread_.joinable()) {
+            ckpt_writer_thread_.join();
+        }
+        std::vector<char>{}.swap(ckpt_writer_payload_);
+        ckpt_writer_payload_ = std::move(payload);
+        try {
+            ckpt_writer_thread_ = std::thread([this, dst_path]() {
+                const std::size_t payload_bytes = ckpt_writer_payload_.size();
+                std::string write_err;
+                const bool ok = writeSerializedCheckpointAtomic(dst_path, ckpt_writer_payload_, write_err);
+                // Release serialized snapshot RAM immediately after disk commit or failure.
+                std::vector<char>{}.swap(ckpt_writer_payload_);
+                if (ok) {
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        last_checkpoint_path_ = dst_path;
+                    }
+                    LOG_INFO("Saved async checkpoint '{}' ({} bytes)",
+                             geosun::splat::core::path_to_utf8(dst_path), payload_bytes);
+                } else {
+                    LOG_WARN("Async periodic checkpoint save failed for '{}': {}",
+                             geosun::splat::core::path_to_utf8(dst_path), write_err);
+                }
+            });
+            return true;
+        } catch (const std::exception& ex) {
+            LOG_WARN("Failed to spawn async checkpoint writer ({}); falling back to sync write", ex.what());
+            const bool ok = writeSerializedCheckpointAtomic(dst_path, ckpt_writer_payload_, error_out);
+            std::vector<char>{}.swap(ckpt_writer_payload_);
+            if (ok) {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                last_checkpoint_path_ = dst_path;
+            }
+            return ok;
+        }
+    }
+
+    bool TrainingSession::saveCheckpointAsyncPeriodic(
+        const std::filesystem::path& dst_path,
+        std::string& error_out) {
+        if (!trainer_) {
+            error_out = "需要先初始化或运行训练，才能保存训练 Checkpoint (.resume)";
+            return false;
+        }
+        if (dst_path.empty()) {
+            error_out = "Checkpoint 路径为空";
+            return false;
+        }
+
+        // Strict join barrier BEFORE checking available RAM or acquiring trainer locks.
+        // Ensures any prior async snapshot frees its RAM and completes its .tmp commit first.
+        waitPendingCheckpointWriter();
+
+        const size_t available_ram = geosun::splat::io::get_available_physical_memory();
+        if (!should_use_async_checkpoint_write(available_ram)) {
+            LOG_INFO("Low available RAM ({} MiB < {} MiB); falling back to sync checkpoint write for '{}'",
+                     available_ram >> 20,
+                     kAsyncCkptMinFreeRamBytes >> 20,
+                     geosun::splat::core::path_to_utf8(dst_path));
+            if (!saveCheckpointAtomicLocked(dst_path, error_out)) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            last_checkpoint_path_ = dst_path;
+            return true;
+        }
+
+        std::vector<char> payload;
+        bool need_sync_fallback = false;
+        std::string serialize_err;
+        int saved_iter = 0;
+        {
+            // Preserve lock order: render_mutex_ before model_access_mutex_.
+            std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+            // Flush pending lazy Adam updates exclusively before reading model/optimizer state.
+            trainer_->flush_optimizer_lazy_steps();
+            std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+            cudaStreamSynchronize(trainer_->trainingStream());
+
+            try {
+                VectorOstreamBuf buf;
+                std::ostream os(&buf);
+                const auto snap_params = trainer_->getParams();
+                saved_iter = trainer_->get_progress_iteration();
+                const auto res = geosun::splat::training::serialize_checkpoint(
+                    os,
+                    saved_iter,
+                    trainer_->get_strategy(),
+                    snap_params,
+                    trainer_->getBilateralGrid(),
+                    trainer_->getPPISP(),
+                    trainer_->getCalibrationCorrection(),
+                    trainer_->getSkybox(),
+                    trainer_->getCameraLightGrid(),
+                    trainer_->getCameraVeilingGlare());
+                os.flush();
+                if (buf.oom()) {
+                    need_sync_fallback = true;
+                } else if (!res) {
+                    serialize_err = geosun::splat::format_for_developer(res.error());
+                } else if (!os) {
+                    serialize_err = "内存序列化 Checkpoint 失败";
+                } else {
+                    payload = buf.take_buffer();
+                }
+            } catch (const std::bad_alloc&) {
+                need_sync_fallback = true;
+            }
+            // Release rlock, mlock, and any partial staging buffer before fallback or disk I/O.
+        }
+
+        if (need_sync_fallback) {
+            std::vector<char>{}.swap(payload);
+            LOG_WARN("Out of memory staging async checkpoint at iter {}; falling back to sync write", saved_iter);
+            if (!saveCheckpointAtomicLocked(dst_path, error_out)) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            last_checkpoint_path_ = dst_path;
+            return true;
+        }
+        if (!serialize_err.empty()) {
+            error_out = std::move(serialize_err);
+            return false;
+        }
+
+        LOG_INFO("Queued async periodic checkpoint '{}' (iter={}, {} bytes)",
+                 geosun::splat::core::path_to_utf8(dst_path), saved_iter, payload.size());
+        return enqueueAsyncCheckpointWrite(dst_path, std::move(payload), error_out);
     }
 
     bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
@@ -2408,6 +2620,7 @@ namespace geosun::splat::app {
             error_out = "Checkpoint 路径为空";
             return false;
         }
+        waitPendingCheckpointWriter();
         if (!saveCheckpointAtomicLocked(path, error_out)) {
             return false;
         }

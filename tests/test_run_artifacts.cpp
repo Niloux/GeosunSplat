@@ -7,7 +7,11 @@
 #include "core/checkpoint_format.hpp"
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
+#include "core/splat_data.hpp"
+#include "core/tensor.hpp"
+#include "training/checkpoint.hpp"
 #include "training/metrics/metrics.hpp"
+#include "training/strategies/mrnf.hpp"
 #include "training/trainer.hpp"
 
 #include <gtest/gtest.h>
@@ -17,6 +21,8 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <ostream>
 #include <string>
 #include <vector>
 
@@ -273,4 +279,112 @@ TEST(RunArtifactsTest, StepTimingProfilerIsReadOnlyAndNonNegative) {
     EXPECT_TRUE(std::isfinite(snap.total_ms) && snap.total_ms >= 0.0f);
     EXPECT_TRUE(std::isfinite(snap.wall_step_ms) && snap.wall_step_ms >= 0.0);
     EXPECT_TRUE(std::isfinite(snap.prefetch_wait_ms) && snap.prefetch_wait_ms >= 0.0);
+}
+
+TEST(RunArtifactsTest, AsyncCheckpointJoinOrderAndLowRamSyncFallback) {
+    using geosun::splat::app::TrainingSession;
+    using geosun::splat::app::VectorOstreamBuf;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t kGiB = size_t{1} << 30;
+    EXPECT_EQ(TrainingSession::kAsyncCkptMinFreeRamBytes, 2ULL * kGiB);
+    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(kGiB));
+    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(2ULL * kGiB - 1));
+    EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(2ULL * kGiB));
+    EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(4ULL * kGiB));
+
+    TempDirGuard tmp("async_ckpt");
+    const auto read_all = [](const std::filesystem::path& p) {
+        std::ifstream ifs(p, std::ios::binary);
+        EXPECT_TRUE(ifs.is_open());
+        return std::vector<char>(std::istreambuf_iterator<char>(ifs),
+                                 std::istreambuf_iterator<char>());
+    };
+
+    // 1. Two consecutive async writes to the same target path: strict join barrier guarantees
+    // no .tmp collision, final file bytes strictly equal payload B, and zero leftover .tmp.
+    const auto ckpt_path = tmp.path / "ckpt.resume";
+    auto tmp_path = ckpt_path;
+    tmp_path += ".tmp";
+
+    TrainingSession session;
+    std::vector<char> payload_a(8ULL << 20, 'A');
+    std::vector<char> payload_b(1ULL << 20, 'B');
+    payload_b.front() = 'Z';
+    payload_b.back() = 'Y';
+
+    std::string err_a;
+    std::string err_b;
+    ASSERT_TRUE(session.enqueueAsyncCheckpointWrite(ckpt_path, std::vector<char>(payload_a), err_a)) << err_a;
+    ASSERT_TRUE(session.enqueueAsyncCheckpointWrite(ckpt_path, std::vector<char>(payload_b), err_b)) << err_b;
+    session.waitPendingCheckpointWriter();
+
+    EXPECT_FALSE(std::filesystem::exists(tmp_path));
+    ASSERT_TRUE(std::filesystem::exists(ckpt_path));
+    EXPECT_EQ(read_all(ckpt_path), payload_b);
+    EXPECT_EQ(session.last_checkpoint_path(), ckpt_path);
+
+    // 2. Real micro-checkpoint serialized via VectorOstreamBuf + writeSerializedCheckpointAtomic
+    // must be byte-for-byte identical to direct std::ofstream and pass load_checkpoint round-trip.
+    auto make_splats = []() {
+        return SplatData(
+            0,
+            Tensor::zeros({4, 3}, Device::CUDA),
+            Tensor::zeros({4, 1, 3}, Device::CUDA),
+            Tensor::empty({4, 0, 3}, Device::CUDA),
+            Tensor::full({4, 3}, -3.0f, Device::CUDA),
+            Tensor::from_vector(
+                {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f},
+                {4, 4}, Device::CUDA),
+            Tensor::zeros({4, 1}, Device::CUDA),
+            1.0f);
+    };
+
+    param::TrainingParameters params;
+    params.optimization = param::OptimizationParameters::mrnf_defaults();
+    params.optimization.iterations = 2000;
+
+    auto s_src = make_splats();
+    MRNF mrnf_src(s_src);
+    mrnf_src.initialize(params.optimization);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto ref_path = tmp.path / "ref.resume";
+    const auto vec_path = tmp.path / "vec.resume";
+    constexpr int kSavedIter = 42;
+
+    {
+        std::ofstream ofs(ref_path, std::ios::out | std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.is_open());
+        const auto ser_ref = serialize_checkpoint(ofs, kSavedIter, mrnf_src, params, nullptr, nullptr);
+        ASSERT_TRUE(ser_ref.has_value()) << ser_ref.error().detail();
+        ofs.flush();
+        ASSERT_TRUE(ofs.good());
+    }
+
+    VectorOstreamBuf vec_buf;
+    std::ostream vec_os(&vec_buf);
+    const auto ser_vec = serialize_checkpoint(vec_os, kSavedIter, mrnf_src, params, nullptr, nullptr);
+    ASSERT_TRUE(ser_vec.has_value()) << ser_vec.error().detail();
+    vec_os.flush();
+    ASSERT_TRUE(vec_os.good());
+    ASSERT_FALSE(vec_buf.oom());
+
+    std::string write_err;
+    ASSERT_TRUE(TrainingSession::writeSerializedCheckpointAtomic(vec_path, vec_buf.buffer(), write_err)) << write_err;
+    auto vec_tmp_path = vec_path;
+    vec_tmp_path += ".tmp";
+    EXPECT_FALSE(std::filesystem::exists(vec_tmp_path));
+    EXPECT_EQ(read_all(vec_path), read_all(ref_path));
+
+    auto s_dst = make_splats();
+    MRNF mrnf_dst(s_dst);
+    param::TrainingParameters params_dst = params;
+    mrnf_dst.initialize(params_dst.optimization);
+    const auto loaded = load_checkpoint(vec_path, mrnf_dst, params_dst, nullptr, nullptr);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    EXPECT_EQ(*loaded, kSavedIter);
+    EXPECT_EQ(mrnf_dst.get_model().size(), 4);
+    EXPECT_EQ(mrnf_dst.get_model().get_max_sh_degree(), 0);
 }

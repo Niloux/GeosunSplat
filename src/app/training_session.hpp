@@ -16,13 +16,19 @@
 #include "training/trainer.hpp"
 #include "training/training_cropbox_mask.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stop_token>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <utility>
@@ -217,6 +223,124 @@ namespace geosun::splat::app {
         std::deque<std::pair<double, int>> speed_samples_;
     };
 
+    // Seekable in-memory ostream buffer backed by std::vector<char> for single-copy
+    // checkpoint staging (supports header/block length seekp backpatching and flags OOM).
+    class VectorOstreamBuf final : public std::streambuf {
+    public:
+        VectorOstreamBuf() = default;
+        explicit VectorOstreamBuf(const std::size_t initial_capacity) {
+            data_.reserve(initial_capacity);
+        }
+
+        [[nodiscard]] const std::vector<char>& buffer() const noexcept { return data_; }
+        [[nodiscard]] std::vector<char> take_buffer() noexcept {
+            pos_ = 0;
+            return std::move(data_);
+        }
+        [[nodiscard]] bool oom() const noexcept { return oom_; }
+        [[nodiscard]] std::size_t size() const noexcept { return data_.size(); }
+
+    protected:
+        int_type overflow(const int_type ch) override {
+            if (traits_type::eq_int_type(ch, traits_type::eof())) {
+                return traits_type::not_eof(ch);
+            }
+            if (oom_) {
+                return traits_type::eof();
+            }
+            const char byte = traits_type::to_char_type(ch);
+            if (!write_bytes(&byte, 1)) {
+                return traits_type::eof();
+            }
+            return traits_type::to_int_type(byte);
+        }
+
+        std::streamsize xsputn(const char* const s, const std::streamsize count) override {
+            if (count <= 0) {
+                return 0;
+            }
+            if (oom_ || s == nullptr) {
+                return 0;
+            }
+            if (!write_bytes(s, static_cast<std::size_t>(count))) {
+                return 0;
+            }
+            return count;
+        }
+
+        pos_type seekoff(const off_type off,
+                         const std::ios_base::seekdir dir,
+                         const std::ios_base::openmode which) override {
+            if ((which & std::ios_base::out) == 0 || oom_) {
+                return pos_type(off_type(-1));
+            }
+            std::size_t base = 0;
+            if (dir == std::ios_base::beg) {
+                if (off < 0) {
+                    return pos_type(off_type(-1));
+                }
+                base = 0;
+            } else if (dir == std::ios_base::cur) {
+                base = pos_;
+            } else if (dir == std::ios_base::end) {
+                base = data_.size();
+            } else {
+                return pos_type(off_type(-1));
+            }
+            if (off < 0) {
+                const auto neg = static_cast<std::uint64_t>(-(off + 1)) + 1ULL;
+                if (neg > base) {
+                    return pos_type(off_type(-1));
+                }
+                pos_ = base - static_cast<std::size_t>(neg);
+            } else {
+                const auto delta = static_cast<std::size_t>(off);
+                if (delta > std::numeric_limits<std::size_t>::max() - base ||
+                    base + delta > static_cast<std::size_t>(std::numeric_limits<off_type>::max())) {
+                    return pos_type(off_type(-1));
+                }
+                pos_ = base + delta;
+            }
+            return pos_type(static_cast<off_type>(pos_));
+        }
+
+        pos_type seekpos(const pos_type pos, const std::ios_base::openmode which) override {
+            return seekoff(off_type(pos), std::ios_base::beg, which);
+        }
+
+    private:
+        bool write_bytes(const char* const src, const std::size_t n) noexcept {
+            try {
+                if (n > std::numeric_limits<std::size_t>::max() - pos_) {
+                    oom_ = true;
+                    return false;
+                }
+                if (pos_ > data_.size()) {
+                    data_.resize(pos_);
+                }
+                const std::size_t overwrite = std::min(n, data_.size() - pos_);
+                if (overwrite > 0) {
+                    std::memcpy(data_.data() + pos_, src, overwrite);
+                }
+                if (n > overwrite) {
+                    data_.insert(data_.end(), src + overwrite, src + n);
+                }
+                pos_ += n;
+                return true;
+            } catch (const std::bad_alloc&) {
+                oom_ = true;
+                return false;
+            } catch (const std::length_error&) {
+                oom_ = true;
+                return false;
+            }
+        }
+
+        std::vector<char> data_;
+        std::size_t pos_ = 0;
+        bool oom_ = false;
+    };
+
     class TrainingSession {
     public:
         TrainingSession();
@@ -302,6 +426,16 @@ namespace geosun::splat::app {
         bool startExportPly(const std::filesystem::path& path, std::string& error_out);
         bool startExportSog(const std::filesystem::path& path, std::string& error_out);
         bool saveCheckpoint(const std::filesystem::path& path, std::string& error_out);
+        static constexpr size_t kAsyncCkptMinFreeRamBytes = 2ULL << 30;
+        [[nodiscard]] static bool should_use_async_checkpoint_write(size_t available_ram_bytes) noexcept;
+        static bool writeSerializedCheckpointAtomic(const std::filesystem::path& dst_path,
+                                                    const std::vector<char>& payload,
+                                                    std::string& error_out);
+        bool enqueueAsyncCheckpointWrite(const std::filesystem::path& dst_path,
+                                         std::vector<char>&& payload,
+                                         std::string& error_out);
+        bool saveCheckpointAsyncPeriodic(const std::filesystem::path& dst_path, std::string& error_out);
+        void waitPendingCheckpointWriter();
         ExportStatus exportStatus() const;
 
         geosun::splat::core::param::TrainingParameters& params() noexcept { return params_; }
@@ -423,6 +557,10 @@ namespace geosun::splat::app {
         std::jthread eval_thread_;
         std::stop_source eval_stop_source_;
         std::atomic<bool> eval_in_progress_{false};
+
+        std::mutex ckpt_writer_join_mutex_;
+        std::thread ckpt_writer_thread_;
+        std::vector<char> ckpt_writer_payload_;
 
         mutable std::mutex state_mutex_;
         SessionState state_ = SessionState::Idle;
