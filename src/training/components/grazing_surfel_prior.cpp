@@ -14,7 +14,6 @@
 #include <glm/glm.hpp>
 #include <limits>
 #include <tbb/blocked_range.h>
-#include <tbb/enumerable_thread_specific.h>
 #include <tbb/parallel_for.h>
 #include <unordered_map>
 #include <vector>
@@ -298,86 +297,90 @@ namespace geosun::splat::training {
         const TrainingCropBoxGeometry* const crop_ptr = has_cropbox ? &(*cropbox) : nullptr;
 
         const double inv_v = 1.0 / static_cast<double>(voxel_size);
-        tbb::enumerable_thread_specific<std::unordered_map<uint64_t, VoxelAccum>> tls_voxels;
+        const size_t chunk_size = std::max<size_t>(8192, (num_pts + 63) / 64);
+        const size_t num_chunks = (num_pts + chunk_size - 1) / chunk_size;
+        std::vector<std::unordered_map<uint64_t, VoxelAccum>> chunk_voxels(num_chunks);
 
         tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, num_pts, 8192),
-            [&](const tbb::blocked_range<size_t>& range) {
-                auto& local_voxels = tls_voxels.local();
-                if (local_voxels.empty()) {
-                    local_voxels.reserve(std::min<size_t>(num_pts / 16 + 64, 65536));
-                }
+            tbb::blocked_range<size_t>(0, num_chunks, 1),
+            [&](const tbb::blocked_range<size_t>& chunk_range) {
+                for (size_t c = chunk_range.begin(); c != chunk_range.end(); ++c) {
+                    const size_t begin_i = c * chunk_size;
+                    const size_t end_i = std::min(num_pts, begin_i + chunk_size);
+                    auto& local_voxels = chunk_voxels[c];
+                    local_voxels.reserve(std::min<size_t>((end_i - begin_i) / 4 + 16, 32768));
 
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    const float fx = pts[i * pts_stride + 0];
-                    const float fy = pts[i * pts_stride + 1];
-                    const float fz = pts[i * pts_stride + 2];
-                    if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
-                        continue;
-                    }
-
-                    if (crop_ptr != nullptr) {
-                        const glm::vec3 local_pt =
-                            glm::vec3(crop_ptr->model_to_cropbox * glm::vec4(fx, fy, fz, 1.0f));
-                        bool inside = training_crop_region_contains(*crop_ptr, local_pt);
-                        if (crop_ptr->inverse) {
-                            inside = !inside;
-                        }
-                        if (!inside) {
+                    for (size_t i = begin_i; i < end_i; ++i) {
+                        const float fx = pts[i * pts_stride + 0];
+                        const float fy = pts[i * pts_stride + 1];
+                        const float fz = pts[i * pts_stride + 2];
+                        if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
                             continue;
                         }
-                    }
 
-                    const double px = static_cast<double>(fx);
-                    const double py = static_cast<double>(fy);
-                    const double pz = static_cast<double>(fz);
-                    if (has_caps &&
-                        px >= gminx && px <= gmaxx &&
-                        py >= gminy && py <= gmaxy &&
-                        pz >= gminz && pz <= gmaxz &&
-                        inside_any_capsule_pruned(px, py, pz, precomp_caps)) {
-                        continue;
-                    }
+                        if (crop_ptr != nullptr) {
+                            const glm::vec3 local_pt =
+                                glm::vec3(crop_ptr->model_to_cropbox * glm::vec4(fx, fy, fz, 1.0f));
+                            bool inside = training_crop_region_contains(*crop_ptr, local_pt);
+                            if (crop_ptr->inverse) {
+                                inside = !inside;
+                            }
+                            if (!inside) {
+                                continue;
+                            }
+                        }
 
-                    const int64_t ix = static_cast<int64_t>(std::floor(px * inv_v));
-                    const int64_t iy = static_cast<int64_t>(std::floor(py * inv_v));
-                    const int64_t iz = static_cast<int64_t>(std::floor(pz * inv_v));
-                    const uint64_t key = kernels::pack_surfel_voxel_key(ix, iy, iz);
-                    if (key == kernels::kEmptySurfelKey) {
-                        continue;
-                    }
+                        const double px = static_cast<double>(fx);
+                        const double py = static_cast<double>(fy);
+                        const double pz = static_cast<double>(fz);
+                        if (has_caps &&
+                            px >= gminx && px <= gmaxx &&
+                            py >= gminy && py <= gmaxy &&
+                            pz >= gminz && pz <= gmaxz &&
+                            inside_any_capsule_pruned(px, py, pz, precomp_caps)) {
+                            continue;
+                        }
 
-                    auto [it, inserted] = local_voxels.try_emplace(key);
-                    VoxelAccum& acc = it->second;
-                    if (inserted) {
-                        acc.p0x = px;
-                        acc.p0y = py;
-                        acc.p0z = pz;
+                        const int64_t ix = static_cast<int64_t>(std::floor(px * inv_v));
+                        const int64_t iy = static_cast<int64_t>(std::floor(py * inv_v));
+                        const int64_t iz = static_cast<int64_t>(std::floor(pz * inv_v));
+                        const uint64_t key = kernels::pack_surfel_voxel_key(ix, iy, iz);
+                        if (key == kernels::kEmptySurfelKey) {
+                            continue;
+                        }
+
+                        auto [it, inserted] = local_voxels.try_emplace(key);
+                        VoxelAccum& acc = it->second;
+                        if (inserted) {
+                            acc.p0x = px;
+                            acc.p0y = py;
+                            acc.p0z = pz;
+                        }
+                        const double dx = px - acc.p0x;
+                        const double dy = py - acc.p0y;
+                        const double dz = pz - acc.p0z;
+                        acc.sx += dx;
+                        acc.sy += dy;
+                        acc.sz += dz;
+                        acc.sxx += dx * dx;
+                        acc.sxy += dx * dy;
+                        acc.sxz += dx * dz;
+                        acc.syy += dy * dy;
+                        acc.syz += dy * dz;
+                        acc.szz += dz * dz;
+                        ++acc.count;
                     }
-                    const double dx = px - acc.p0x;
-                    const double dy = py - acc.p0y;
-                    const double dz = pz - acc.p0z;
-                    acc.sx += dx;
-                    acc.sy += dy;
-                    acc.sz += dz;
-                    acc.sxx += dx * dx;
-                    acc.sxy += dx * dy;
-                    acc.sxz += dx * dz;
-                    acc.syy += dy * dy;
-                    acc.syz += dy * dz;
-                    acc.szz += dz * dz;
-                    ++acc.count;
                 }
             });
 
         std::unordered_map<uint64_t, VoxelAccum> merged_voxels;
         size_t max_local_size = 0;
-        for (const auto& local_map : tls_voxels) {
+        for (const auto& local_map : chunk_voxels) {
             max_local_size = std::max(max_local_size, local_map.size());
         }
         merged_voxels.reserve(std::min<size_t>(max_local_size * 2 + 64, num_pts / 4 + 64));
-        for (const auto& local_map : tls_voxels) {
-            for (const auto& [key, acc] : local_map) {
+        for (size_t c = 0; c < num_chunks; ++c) {
+            for (const auto& [key, acc] : chunk_voxels[c]) {
                 auto [it, inserted] = merged_voxels.try_emplace(key, acc);
                 if (!inserted) {
                     merge_voxel_accum(it->second, acc);
