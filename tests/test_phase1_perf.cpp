@@ -1650,4 +1650,64 @@ namespace {
         EXPECT_FALSE(cache.try_copy_edge_to_device(make_edge_key(0), readback.data_ptr(), kEntryBytes, nullptr));
     }
 
+    TEST(Phase1PerfTest, HostCameraMapCacheMultiChunkRoundTrip) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        // 1536 x 1536 FP16 = 4.5 MiB > kMaxStagingBytesPerKind (4 MiB) -> forces 2-chunk transfer.
+        constexpr size_t kH = 1536u;
+        constexpr size_t kW = 1536u;
+        constexpr size_t kElems = kH * kW;
+        constexpr size_t kBytes = kElems * sizeof(uint16_t);
+        static_assert(kBytes > HostCameraMapCache::kMaxStagingBytesPerKind);
+        static_assert(kBytes < size_t{8} * 1024u * 1024u);
+
+        HostCameraMapCache cache(size_t{8} * 1024u * 1024u);
+        std::vector<uint16_t> edge_host(kElems);
+        for (size_t i = 0; i < kElems; ++i) {
+            edge_host[i] = static_cast<uint16_t>((i * 2654435761u >> 16u) & 0xFFFFu);
+        }
+        Tensor edge_src = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float16);
+        Tensor edge_dst = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float16);
+        ASSERT_EQ(cudaMemcpy(edge_src.data_ptr(), edge_host.data(), kBytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+        const EdgeMapCacheKey edge_key{
+            42, kH, kW, 0u, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+        ASSERT_TRUE(cache.try_insert_edge_from_device(edge_key, edge_src.data_ptr(), kBytes, nullptr));
+        EXPECT_EQ(cache.used_bytes(), kBytes);
+        ASSERT_TRUE(cache.try_copy_edge_to_device(edge_key, edge_dst.data_ptr(), kBytes, nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<uint16_t> edge_got(kElems, 0u);
+        ASSERT_EQ(cudaMemcpy(edge_got.data(), edge_dst.data_ptr(), kBytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(std::memcmp(edge_got.data(), edge_host.data(), kBytes), 0);
+
+        // Multi-chunk thin_structure (4.5 MiB UInt8) must evict the 4.5 MiB edge entry and round-trip identically.
+        constexpr size_t kThinH = 1536u;
+        constexpr size_t kThinW = 3072u;
+        static_assert(kThinH * kThinW == kBytes);
+        std::vector<uint8_t> thin_host(kBytes);
+        for (size_t i = 0; i < kBytes; ++i) {
+            thin_host[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        }
+        Tensor thin_src = Tensor::empty({kThinH, kThinW}, Device::CUDA, DataType::UInt8);
+        Tensor thin_dst = Tensor::zeros({kThinH, kThinW}, Device::CUDA, DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(thin_src.data_ptr(), thin_host.data(), kBytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+        const ThinStructureCacheKey thin_key{
+            42, kThinH, kThinW, 0u, false, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+        ASSERT_TRUE(cache.try_insert_thin_from_device(thin_key, thin_src.data_ptr(), kBytes, nullptr));
+        EXPECT_EQ(cache.used_bytes(), kBytes);
+        EXPECT_FALSE(cache.try_copy_edge_to_device(edge_key, edge_dst.data_ptr(), kBytes, nullptr));
+        ASSERT_TRUE(cache.try_copy_thin_to_device(thin_key, thin_dst.data_ptr(), kBytes, nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<uint8_t> thin_got(kBytes, 0u);
+        ASSERT_EQ(cudaMemcpy(thin_got.data(), thin_dst.data_ptr(), kBytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(std::memcmp(thin_got.data(), thin_host.data(), kBytes), 0);
+    }
+
 } // namespace

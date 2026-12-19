@@ -4,6 +4,7 @@
 
 #include "host_camera_map_cache.hpp"
 
+#include "core/cuda_error_typed.hpp"
 #include "io/cache_image_loader.hpp"
 
 #include <algorithm>
@@ -24,6 +25,21 @@ namespace geosun::splat::training {
 
         size_t percent_of(const size_t total, const size_t percent) noexcept {
             return (total / 100u) * percent + ((total % 100u) * percent) / 100u;
+        }
+
+        // Consume non-sticky CUDA failures (e.g. cudaErrorMemoryAllocation) left in
+        // thread-local error state so fallback kernels do not trip LFS_CUDA_LAUNCH_CHECK.
+        void clear_soft_cuda_error(const cudaError_t status) noexcept {
+            if (status == cudaSuccess || status == cudaErrorDeviceUninitialized) {
+                return;
+            }
+            const auto code = core::cuda_status_to_error_code(status);
+            if (code == ErrorCode::DeviceLost || code == ErrorCode::Unavailable) {
+                return;
+            }
+            if (cudaPeekAtLastError() == status) {
+                static_cast<void>(cudaGetLastError());
+            }
         }
 
     } // namespace
@@ -90,7 +106,8 @@ namespace geosun::splat::training {
             slot.in_flight = false;
             return false;
         }
-        if (cudaEventSynchronize(slot.event) != cudaSuccess) {
+        if (const cudaError_t err = cudaEventSynchronize(slot.event); err != cudaSuccess) {
+            clear_soft_cuda_error(err);
             slot.in_flight = false;
             return false;
         }
@@ -110,7 +127,9 @@ namespace geosun::splat::training {
             return false;
         }
         if (slot.event == nullptr) {
-            if (cudaEventCreateWithFlags(&slot.event, cudaEventDisableTiming) != cudaSuccess) {
+            if (const cudaError_t err = cudaEventCreateWithFlags(&slot.event, cudaEventDisableTiming);
+                err != cudaSuccess) {
+                clear_soft_cuda_error(err);
                 slot.event = nullptr;
                 return false;
             }
@@ -123,7 +142,9 @@ namespace geosun::splat::training {
             slot.capacity = 0;
         }
         void* new_ptr = nullptr;
-        if (cudaHostAlloc(&new_ptr, alloc_bytes, cudaHostAllocDefault) != cudaSuccess || new_ptr == nullptr) {
+        if (const cudaError_t err = cudaHostAlloc(&new_ptr, alloc_bytes, cudaHostAllocDefault);
+            err != cudaSuccess || new_ptr == nullptr) {
+            clear_soft_cuda_error(err);
             return false;
         }
         slot.ptr = new_ptr;
@@ -167,12 +188,20 @@ namespace geosun::splat::training {
             }
             const size_t chunk = std::min(bytes - offset, slot.capacity);
             std::memcpy(slot.ptr, host.data() + offset, chunk);
-            if (cudaMemcpyAsync(dst + offset, slot.ptr, chunk, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                static_cast<void>(cudaStreamSynchronize(stream));
+            if (const cudaError_t err =
+                    cudaMemcpyAsync(dst + offset, slot.ptr, chunk, cudaMemcpyHostToDevice, stream);
+                err != cudaSuccess) {
+                clear_soft_cuda_error(err);
+                if (const cudaError_t sync_err = cudaStreamSynchronize(stream); sync_err != cudaSuccess) {
+                    clear_soft_cuda_error(sync_err);
+                }
                 return false;
             }
-            if (cudaEventRecord(slot.event, stream) != cudaSuccess) {
-                static_cast<void>(cudaStreamSynchronize(stream));
+            if (const cudaError_t err = cudaEventRecord(slot.event, stream); err != cudaSuccess) {
+                clear_soft_cuda_error(err);
+                if (const cudaError_t sync_err = cudaStreamSynchronize(stream); sync_err != cudaSuccess) {
+                    clear_soft_cuda_error(sync_err);
+                }
                 return false;
             }
             slot.in_flight = true;
@@ -206,14 +235,20 @@ namespace geosun::splat::training {
                 return false;
             }
             const size_t chunk = std::min(bytes - offset, slot.capacity);
-            if (cudaMemcpyAsync(slot.ptr, src + offset, chunk, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            if (const cudaError_t err =
+                    cudaMemcpyAsync(slot.ptr, src + offset, chunk, cudaMemcpyDeviceToHost, stream);
+                err != cudaSuccess) {
+                clear_soft_cuda_error(err);
                 return false;
             }
-            if (cudaEventRecord(slot.event, stream) != cudaSuccess) {
-                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            if (const cudaError_t rec_err = cudaEventRecord(slot.event, stream); rec_err != cudaSuccess) {
+                clear_soft_cuda_error(rec_err);
+                if (const cudaError_t sync_err = cudaStreamSynchronize(stream); sync_err != cudaSuccess) {
+                    clear_soft_cuda_error(sync_err);
                     return false;
                 }
-            } else if (cudaEventSynchronize(slot.event) != cudaSuccess) {
+            } else if (const cudaError_t sync_err = cudaEventSynchronize(slot.event); sync_err != cudaSuccess) {
+                clear_soft_cuda_error(sync_err);
                 return false;
             }
             slot.in_flight = false;
