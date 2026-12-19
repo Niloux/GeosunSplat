@@ -218,10 +218,6 @@ namespace geosun::splat::training {
         }
         Tensor eligible = _free_mask.is_valid() ? _free_mask.slice(0, 0, n).logical_not()
                                                 : Tensor::ones_bool({n}, Device::CUDA);
-        if (auto trainable = make_trainable_mask(*_splat_data, n, _splat_data->means().device());
-            trainable.is_valid()) {
-            eligible = eligible.logical_and(trainable);
-        }
         if (excluded.is_valid()) {
             LFS_ASSERT_MSG(excluded.numel() == n && excluded.dtype() == DataType::Bool,
                            "MRNF growth exchange: exclusion mask does not match the splat count");

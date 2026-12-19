@@ -57,9 +57,6 @@ namespace fast_lfs::optimizer {
             const float* __restrict__ dirs,
             float* __restrict__ v_means,
             const int color_stride,
-            const bool* __restrict__ frozen_mask,
-            const int frozen_mask_size,
-            const float frozen_lr_scale,
             const bool* __restrict__ crop_damping_mask,
             const int crop_damping_mask_size,
             const float cropbox_lr_scale,
@@ -243,13 +240,6 @@ namespace fast_lfs::optimizer {
 
             float row_lr = lr;
             bool apply_step = in_range;
-            if (in_range && frozen_mask != nullptr && prim < frozen_mask_size && frozen_mask[prim]) {
-                if (frozen_lr_scale == 0.0f) {
-                    apply_step = false;
-                } else {
-                    row_lr *= frozen_lr_scale;
-                }
-            }
             if (in_range && crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
                 crop_damping_mask[prim]) {
                 if (cropbox_lr_scale == 0.0f) {
@@ -403,9 +393,6 @@ namespace fast_lfs::optimizer {
         const float* dirs,
         float* v_means,
         const int color_stride,
-        const bool* frozen_mask,
-        const int frozen_mask_size,
-        const float frozen_lr_scale,
         const bool* crop_damping_mask,
         const int crop_damping_mask_size,
         const float cropbox_lr_scale,
@@ -472,7 +459,6 @@ namespace fast_lfs::optimizer {
             adam_step_sb_joint_from_color_cu<BITS, MAX_LOBES><<<n_blocks, kBS, 0, stream>>>(
                 sb_params, packed, bounds, lazy_step,
                 v_colors, dirs, v_means, color_stride,
-                frozen_mask, frozen_mask_size, frozen_lr_scale,
                 crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
                 n_prims, sb_lobes, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,

@@ -487,11 +487,8 @@ namespace geosun::splat::app {
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool, true},
             OptimizationCliBinding{"--eval-all", "eval_all", OptimizationCliParseType::Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--eval-bit-depth", "eval_bit_depth", OptimizationCliParseType::Enum},
             OptimizationCliBinding{"--eval-mask", "eval_mask", OptimizationCliParseType::String, false,
-                                   ". Sources: mesh:<file> pixels covered by the mesh; bbox:x0,y0,z0,x1,y1,z1 pixels covered by the axis-aligned box with that minimum and maximum corner; cropbox pixels covered by the training model's crop box; masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); depth:near,far solid rendered pixels whose depth lies between near and far; points or points:radius,close pixels around the initial point cloud, each point drawn as a disk of radius pixels (default 2) with gaps up to twice close pixels filled (default 3); points:<file> the same around the points of a splat or point cloud PLY; splat:<file> pixels a splat PLY covers when rendered with its positions, sizes, rotations and opacities, counting pixels whose rendered opacity reaches --eval-mask-opacity; none clears a mask stored in a resumed checkpoint. Meshes, boxes, point files and splats use the dataset's coordinates"},
-            OptimizationCliBinding{"--eval-mask-opacity", "eval_mask_opacity", OptimizationCliParseType::Float, false,
-                                   ". Applies to splat:<file> masks. A splat's edges fade out gradually, so the rendered opacity drops from 1 inside the subject to 0 outside over a few pixels; the cutoff picks where along that falloff the mask boundary lies. 0.5 includes a thin rim of background around the outline, 0.85 follows the outline of opaque subjects closely, and values near 1 start trimming the subject's edges"},
+                                   ". Sources: masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); none clears a mask stored in a resumed checkpoint"},
             OptimizationCliBinding{"--headless", "headless", OptimizationCliParseType::Bool},
         };
 
@@ -651,50 +648,9 @@ namespace geosun::splat::app {
         }
 
         std::expected<std::string, std::string> parse_eval_mask(const std::string_view spec) {
-            constexpr std::string_view expected =
-                "Expected mesh:<file>, bbox:x0,y0,z0,x1,y1,z1, cropbox, masks:<folder>, depth:near,far, "
-                "points:radius,close, points:<file>, splat:<file> or none";
+            constexpr std::string_view expected = "Expected masks:<folder> or none";
             if (spec == "none") {
                 return std::string{};
-            }
-            if (geosun::splat::core::param::is_eval_mask_cropbox(spec)) {
-                return std::string(spec);
-            }
-            if (const auto file = geosun::splat::core::param::eval_mask_splat_file(spec)) {
-                const auto normalized = geosun::splat::core::param::normalize_eval_mask(spec);
-                std::error_code error;
-                if (!geosun::splat::core::native_fs::is_regular_file(
-                        geosun::splat::core::utf8_to_path(std::string(*geosun::splat::core::param::eval_mask_splat_file(normalized))),
-                        error)) {
-                    return std::unexpected(std::format("Evaluation splat file does not exist: {}", *file));
-                }
-                return normalized;
-            }
-            if (const auto file = geosun::splat::core::param::eval_mask_points_file(spec)) {
-                const auto normalized = geosun::splat::core::param::normalize_eval_mask(spec);
-                std::error_code error;
-                if (!geosun::splat::core::native_fs::is_regular_file(
-                        geosun::splat::core::utf8_to_path(std::string(*geosun::splat::core::param::eval_mask_points_file(normalized))),
-                        error)) {
-                    return std::unexpected(std::format("Evaluation points file does not exist: {}", *file));
-                }
-                return normalized;
-            }
-            if (geosun::splat::core::param::is_eval_mask_points(spec)) {
-                if (!geosun::splat::core::param::parse_eval_mask_points(spec)) {
-                    return std::unexpected(std::format(
-                        "Invalid --eval-mask '{}'. Points need whole numbers radius,close with radius 0..32 and close 0..64",
-                        spec));
-                }
-                return geosun::splat::core::param::normalize_eval_mask(spec);
-            }
-            if (geosun::splat::core::param::is_eval_mask_depth(spec)) {
-                if (!geosun::splat::core::param::parse_eval_mask_depth(spec)) {
-                    return std::unexpected(std::format(
-                        "Invalid --eval-mask '{}'. A depth range needs near,far with 0 <= near < far",
-                        spec));
-                }
-                return geosun::splat::core::param::normalize_eval_mask(spec);
             }
             if (geosun::splat::core::param::is_eval_mask_folder(spec)) {
                 const auto normalized = geosun::splat::core::param::normalize_eval_mask(spec);
@@ -707,28 +663,7 @@ namespace geosun::splat::app {
                 }
                 return normalized;
             }
-            if (geosun::splat::core::param::is_eval_mask_box(spec)) {
-                if (!geosun::splat::core::param::parse_eval_mask_box(spec)) {
-                    return std::unexpected(std::format(
-                        "Invalid --eval-mask '{}'. A box needs six numbers x0,y0,z0,x1,y1,z1 with each minimum below its maximum",
-                        spec));
-                }
-                return geosun::splat::core::param::normalize_eval_mask(spec);
-            }
-            const auto separator = spec.find(':');
-            const auto source = separator == std::string_view::npos ? spec : spec.substr(0, separator);
-            if (source != "mesh") {
-                return std::unexpected(std::format("Invalid --eval-mask source '{}'. {}", source, expected));
-            }
-            if (separator == std::string_view::npos || separator + 1 == spec.size()) {
-                return std::unexpected(std::format("Invalid --eval-mask. {}", expected));
-            }
-            const auto path = geosun::splat::core::param::normalize_eval_mask(spec.substr(separator + 1));
-            std::error_code error;
-            if (!geosun::splat::core::native_fs::is_regular_file(geosun::splat::core::utf8_to_path(path), error)) {
-                return std::unexpected(std::format("Evaluation mesh file does not exist: {}", path));
-            }
-            return path;
+            return std::unexpected(std::format("Invalid --eval-mask '{}'. {}", spec, expected));
         }
 
         std::optional<geosun::splat::core::param::BackgroundMode> parse_bg_mode(const std::string& mode) {
@@ -791,35 +726,6 @@ namespace geosun::splat::app {
                 return value;
             }
             return parse_bg_rgb_color(trimmed);
-        }
-
-        std::expected<std::vector<bool>, std::string> parse_add_splat_freeze_modifiers(
-            const std::vector<std::string>& args) {
-            std::vector<bool> freeze;
-            for (size_t i = 1; i < args.size(); ++i) {
-                const auto& arg = args[i];
-                if (arg == "--add-splat") {
-                    if (i + 1 >= args.size()) {
-                        return std::unexpected("--add-splat requires a path");
-                    }
-                    const bool frozen = (i + 2 < args.size() && args[i + 2] == "--freeze");
-                    freeze.push_back(frozen);
-                    i += frozen ? 2 : 1;
-                    continue;
-                }
-                if (arg.starts_with("--add-splat=")) {
-                    const bool frozen = (i + 1 < args.size() && args[i + 1] == "--freeze");
-                    freeze.push_back(frozen);
-                    if (frozen) {
-                        ++i;
-                    }
-                    continue;
-                }
-                if (arg == "--freeze") {
-                    return std::unexpected("--freeze must immediately follow --add-splat <path>");
-                }
-            }
-            return freeze;
         }
 
         bool parse_log_level(const std::string& level_str, geosun::splat::core::LogLevel& level, std::string& error) {
@@ -930,12 +836,6 @@ namespace geosun::splat::app {
             }
         };
 
-        const std::unordered_map<std::string, geosun::splat::core::param::EvalBitDepth> EVAL_BIT_DEPTHS{
-            {"auto", geosun::splat::core::param::EvalBitDepth::Auto},
-            {"8", geosun::splat::core::param::EvalBitDepth::Eight},
-            {"16", geosun::splat::core::param::EvalBitDepth::Sixteen},
-            {"float", geosun::splat::core::param::EvalBitDepth::Float}};
-
     } // namespace
 
     std::expected<ParsedCli, std::string> parse_cli(
@@ -1005,20 +905,6 @@ namespace geosun::splat::app {
                 paths_group, "config_file", "Training configuration file (JSON)", {'c', "config"});
             ::args::ValueFlag<std::string> init_path(
                 paths_group, "path", "Initialize from a splat or point cloud file", {"init"});
-            ::args::ValueFlagList<std::string> add_splats(
-                paths_group, "path", "Append trained splat file(s) to the training model before optimizer initialization",
-                {"add-splat"});
-            ::args::CounterFlag freeze(
-                paths_group, "freeze",
-                "Freeze the immediately preceding --add-splat rows from optimizer gradients and densification",
-                {"freeze"});
-            ::args::ValueFlag<float> freeze_lr_scale(
-                paths_group, "scale",
-                "Learning-rate scale for frozen splats (0 = fully frozen, default)",
-                {"freeze-lr-scale"});
-            ::args::Flag exclude_export(
-                paths_group, "exclude_export", "Exclude frozen --add-splat rows from PLY exports",
-                {"exclude-export"});
             ::args::Flag no_provenance(
                 paths_group, "no-provenance",
                 "Strip identifying metadata (export id, timestamps, training info) from outputs",
@@ -1319,14 +1205,8 @@ namespace geosun::splat::app {
                 output_group, "model_path",
                 "Offline evaluation mode: score an exported .ply or .sog model without training",
                 {"eval-only"});
-            ::args::MapFlag<std::string, geosun::splat::core::param::EvalBitDepth> eval_bit_depth(
-                output_group, "eval_bit_depth",
-                optimization_cli_help("--eval-bit-depth"), {"eval-bit-depth"}, EVAL_BIT_DEPTHS);
             ::args::ValueFlag<std::string> eval_mask(
                 output_group, "source", optimization_cli_help("--eval-mask"), {"eval-mask"});
-            ::args::ValueFlag<float> eval_mask_opacity(
-                output_group, "opacity",
-                optimization_cli_help("--eval-mask-opacity"), {"eval-mask-opacity"});
             ::args::ValueFlag<std::string> eval_mask_report(
                 output_group, "sets", std::string(EVAL_MASK_REPORT_HELP), {"eval-mask-report"});
             ::args::ValueFlagList<std::string> eval_steps(
@@ -1644,7 +1524,7 @@ namespace geosun::splat::app {
             }
 
             if (cropbox) {
-                const auto box = geosun::splat::core::param::parse_eval_mask_box("bbox:" + ::args::get(cropbox));
+                const auto box = geosun::splat::core::param::parse_cropbox_bounds(::args::get(cropbox));
                 if (!box) {
                     return std::unexpected(std::format(
                         "Invalid --cropbox '{}'. A box needs six numbers x0,y0,z0,x1,y1,z1 with each minimum below its maximum",
@@ -1663,26 +1543,6 @@ namespace geosun::splat::app {
                         ::args::get(cropbox_rotation)));
                 }
                 params->cropbox_rotation = *rotation;
-            }
-
-            auto add_splat_freeze = parse_add_splat_freeze_modifiers(args);
-            if (!add_splat_freeze) {
-                return std::unexpected(add_splat_freeze.error());
-            }
-            if (add_splats) {
-                const auto add_splat_values = ::args::get(add_splats);
-                if (add_splat_freeze->size() != add_splat_values.size()) {
-                    return std::unexpected("--add-splat parser metadata is inconsistent");
-                }
-                for (size_t i = 0; i < add_splat_values.size(); ++i) {
-                    const auto& path_str = add_splat_values[i];
-                    const auto splat_path = absolute_input_path(path_str);
-                    if (!geosun::splat::core::native_fs::exists(splat_path)) {
-                        return std::unexpected(std::format("Added splat does not exist: {}", path_str));
-                    }
-                    params->add_splat_paths.push_back(splat_path);
-                    params->add_splat_freeze.push_back((*add_splat_freeze)[i]);
-                }
             }
 
             if (!sog_flags.read(*params)) {
@@ -1932,7 +1792,6 @@ namespace geosun::splat::app {
                 const bool sb_min_beta_present = cli_option_present({"--sb-min-beta"});
                 const bool sb_start_iter_present = cli_option_present({"--sb-start-iter"});
                 const bool min_opacity_present = cli_option_present({"--min-opacity"});
-                const bool eval_mask_opacity_present = cli_option_present({"--eval-mask-opacity"});
                 const bool cropbox_lr_present = cli_option_present({"--cropbox-lr-scale"});
                 const bool cropbox_loss_present = cli_option_present({"--cropbox-loss-weight"});
                 const bool cropbox_growth_present = cli_option_present({"--cropbox-growth-inside"});
@@ -1951,7 +1810,6 @@ namespace geosun::splat::app {
                 const bool vis_opacity_present = cli_option_present({"--vis-opacity-entropy-reg"});
                 const bool gut_vis_opacity_present = cli_option_present({"--gut-vis-opacity-entropy-reg"});
                 const bool sky_nullspace_present = cli_option_present({"--sky-nullspace-reg"});
-                const bool freeze_lr_present = cli_option_present({"--freeze-lr-scale"});
                 const bool output_name_present = cli_option_present({"--output-name"});
 
                 if (max_cap_present) opt.max_cap = ::args::get(max_cap);
@@ -2009,9 +1867,7 @@ namespace geosun::splat::app {
                 set_flag(bool(eval_flip), opt.eval_flip);
                 set_flag(bool(eval_align_flag), opt.eval_align);
                 set_flag(bool(eval_photo_align_flag), opt.eval_photo_align);
-                if (cli_option_present({"--eval-bit-depth"})) opt.eval_bit_depth = ::args::get(eval_bit_depth);
                 set_val(eval_mask_val, opt.eval_mask);
-                if (eval_mask_opacity_present) opt.eval_mask_opacity = ::args::get(eval_mask_opacity);
                 set_val(eval_mask_report_val, opt.eval_mask_report);
                 if (eval_mask_val && eval_mask_val->empty()) {
                     opt.eval_mask_report.clear();
@@ -2041,8 +1897,6 @@ namespace geosun::splat::app {
                 if (eval_steps_val && !eval_steps_val->empty()) {
                     opt.eval_steps = *eval_steps_val;
                 }
-                if (freeze_lr_present) params->freeze_lr_scale = ::args::get(freeze_lr_scale);
-                set_flag(bool(exclude_export), params->exclude_frozen_add_splats_from_export);
 
                 if (mask_mode_present) opt.mask_mode = ::args::get(mask_mode);
                 set_flag(bool(invert_masks), opt.invert_masks);
@@ -2159,9 +2013,7 @@ namespace geosun::splat::app {
                 note_opt("eval_photo_align", bool(eval_photo_align_flag));
                 note_opt("full_budget_schedule", bool(full_budget_schedule_flag));
                 note_opt("seed", seed_present);
-                note_opt("eval_bit_depth", cli_option_present({"--eval-bit-depth"}));
                 note_opt("eval_mask", eval_mask_val.has_value());
-                note_opt("eval_mask_opacity", eval_mask_opacity_present);
                 note_opt("eval_mask_report",
                          eval_mask_report_val.has_value() || (eval_mask_val && eval_mask_val->empty()));
                 note_opt("headless", bool(headless));

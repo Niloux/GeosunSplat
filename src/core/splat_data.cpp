@@ -44,61 +44,6 @@ namespace {
     constexpr int MAX_SUPPORTED_SH_DEGREE = 3;
     constexpr size_t SH_CHANNELS = 3;
 
-    template <typename Index>
-    [[nodiscard]] std::vector<geosun::splat::core::SplatData::FrozenRange> remap_frozen_ranges_after_keep(
-        const std::vector<geosun::splat::core::SplatData::FrozenRange>& ranges,
-        const size_t old_size,
-        const std::vector<Index>& kept_indices) {
-        if (ranges.empty() || old_size == 0 || kept_indices.empty()) {
-            return {};
-        }
-
-        std::vector<unsigned char> old_frozen(old_size, 0);
-        for (const auto& range : ranges) {
-            if (range.count == 0 || range.start >= old_size) {
-                continue;
-            }
-            const size_t end = range.count > old_size - range.start
-                                   ? old_size
-                                   : range.start + range.count;
-            std::fill(old_frozen.begin() + static_cast<std::ptrdiff_t>(range.start),
-                      old_frozen.begin() + static_cast<std::ptrdiff_t>(end),
-                      1);
-        }
-
-        std::vector<geosun::splat::core::SplatData::FrozenRange> remapped;
-        size_t range_start = 0;
-        while (range_start < kept_indices.size()) {
-            while (range_start < kept_indices.size()) {
-                const auto old_index = kept_indices[range_start];
-                if (old_index >= 0 &&
-                    static_cast<size_t>(old_index) < old_frozen.size() &&
-                    old_frozen[static_cast<size_t>(old_index)]) {
-                    break;
-                }
-                ++range_start;
-            }
-            if (range_start >= kept_indices.size()) {
-                break;
-            }
-
-            size_t range_end = range_start + 1;
-            while (range_end < kept_indices.size()) {
-                const auto old_index = kept_indices[range_end];
-                if (old_index < 0 ||
-                    static_cast<size_t>(old_index) >= old_frozen.size() ||
-                    !old_frozen[static_cast<size_t>(old_index)]) {
-                    break;
-                }
-                ++range_end;
-            }
-
-            remapped.push_back({range_start, range_end - range_start});
-            range_start = range_end;
-        }
-        return remapped;
-    }
-
     // Point cloud adaptor for nanoflann
     struct PointCloudAdaptor {
         const float* points;
@@ -408,7 +353,6 @@ namespace geosun::splat::core {
         copy._deleted_mask_version.store(
             _deleted_mask_version.load(std::memory_order_relaxed),
             std::memory_order_relaxed);
-        copy._frozen_ranges = _frozen_ranges;
         return copy;
     }
 
@@ -434,8 +378,7 @@ namespace geosun::splat::core {
           _tensor_allocator(std::move(other._tensor_allocator)),
           _capacity_ensure(std::move(other._capacity_ensure)),
           _param_layout_generation(other._param_layout_generation),
-          lod_tree(std::move(other.lod_tree)),
-          _frozen_ranges(std::move(other._frozen_ranges)) {
+          lod_tree(std::move(other.lod_tree)) {
         // Reset the moved-from object
         other._active_sh_degree = 0;
         other._max_sh_degree = 0;
@@ -444,7 +387,6 @@ namespace geosun::splat::core {
         other._deleted_count.store(0, std::memory_order_relaxed);
         other._deleted_mask_version.store(0, std::memory_order_relaxed);
         other._param_layout_generation = 0;
-        other._frozen_ranges.clear();
     }
 
     SplatData& SplatData::operator=(SplatData&& other) noexcept {
@@ -477,31 +419,11 @@ namespace geosun::splat::core {
             _tensor_allocator = std::move(other._tensor_allocator);
             _capacity_ensure = std::move(other._capacity_ensure);
             _param_layout_generation = other._param_layout_generation;
-            _frozen_ranges = std::move(other._frozen_ranges);
             other._deleted_count.store(0, std::memory_order_relaxed);
             other._deleted_mask_version.store(0, std::memory_order_relaxed);
             other._param_layout_generation = 0;
-            other._frozen_ranges.clear();
         }
         return *this;
-    }
-
-    void SplatData::remap_frozen_ranges_after_keep(
-        const size_t old_size,
-        const std::vector<int>& kept_old_indices) {
-        _frozen_ranges = ::remap_frozen_ranges_after_keep(
-            _frozen_ranges,
-            old_size,
-            kept_old_indices);
-    }
-
-    void SplatData::remap_frozen_ranges_after_keep(
-        const size_t old_size,
-        const std::vector<int64_t>& kept_old_indices) {
-        _frozen_ranges = ::remap_frozen_ranges_after_keep(
-            _frozen_ranges,
-            old_size,
-            kept_old_indices);
     }
 
     // ========== COMPUTED GETTERS ==========
@@ -1172,9 +1094,6 @@ namespace geosun::splat::core {
         if (kept_indices.ndim() > 1)
             kept_indices = kept_indices.reshape({kept_numel});
         kept_indices = kept_indices.to(DataType::Int32);
-        const auto kept_indices_host = _frozen_ranges.empty()
-                                           ? std::vector<int>{}
-                                           : kept_indices.to_vector_int();
 
         Tensor saved_means = _means;
         Tensor saved_sh0 = _sh0;
@@ -1187,7 +1106,6 @@ namespace geosun::splat::core {
         Tensor saved_deleted = _deleted;
         Tensor saved_densify = _densification_info;
         Tensor saved_max_share = _max_screen_share;
-        auto saved_frozen = _frozen_ranges;
 
         auto restore = [&]() {
             _means = saved_means;
@@ -1201,7 +1119,6 @@ namespace geosun::splat::core {
             _deleted = saved_deleted;
             _densification_info = saved_densify;
             _max_screen_share = saved_max_share;
-            _frozen_ranges = saved_frozen;
         };
 
         try {
@@ -1271,9 +1188,6 @@ namespace geosun::splat::core {
 
             _densification_info = Tensor();
             _max_screen_share = Tensor();
-            if (!_frozen_ranges.empty()) {
-                remap_frozen_ranges_after_keep(old_size, kept_indices_host);
-            }
             clear_deleted();
 
             const size_t removed = old_size - new_size;
@@ -1290,36 +1204,15 @@ namespace geosun::splat::core {
 
     namespace {
         constexpr uint32_t SPLAT_DATA_MAGIC = 0x4C465350; // "LFSP"
-        // v4: frozen ranges. v5: Spherical Beta lobes (written only when present, so
-        // models without lobes keep the v4 byte layout).
+        // v4: legacy 1-byte frozen-ranges flag (always written as 0; nonzero rejected on load).
+        // v5: Spherical Beta lobes (written only when present, so models without lobes keep the v4 byte layout).
         constexpr uint32_t SPLAT_DATA_VERSION = 5;
         constexpr uint32_t SPLAT_DATA_VERSION_NO_SPHERICAL_BETA = 4;
         constexpr uint32_t SPLAT_DATA_MIN_VERSION_FROZEN_RANGES = 4;
         constexpr uint32_t SPLAT_DATA_MIN_VERSION_SPHERICAL_BETA = 5;
-
-        void validate_frozen_ranges(
-            const std::vector<SplatData::FrozenRange>& ranges,
-            const size_t gaussian_count) {
-            for (size_t i = 0; i < ranges.size(); ++i) {
-                const auto& range = ranges[i];
-                if (range.count == 0 || range.start >= gaussian_count ||
-                    range.count > gaussian_count - range.start) {
-                    throw std::runtime_error("Invalid SplatData: frozen range exceeds Gaussian count");
-                }
-                const size_t range_end = range.start + range.count;
-                for (size_t j = 0; j < i; ++j) {
-                    const auto& previous = ranges[j];
-                    const size_t previous_end = previous.start + previous.count;
-                    if (range.start < previous_end && previous.start < range_end) {
-                        throw std::runtime_error("Invalid SplatData: frozen ranges overlap");
-                    }
-                }
-            }
-        }
     } // namespace
 
     void SplatData::serialize(std::ostream& os) const {
-        validate_frozen_ranges(_frozen_ranges, size());
         const bool write_spherical_beta = has_spherical_beta();
         const uint32_t version =
             write_spherical_beta ? SPLAT_DATA_VERSION : SPLAT_DATA_VERSION_NO_SPHERICAL_BETA;
@@ -1364,18 +1257,8 @@ namespace geosun::splat::core {
         if (has_densification)
             os << _densification_info;
 
-        const uint8_t has_frozen_ranges = _frozen_ranges.empty() ? 0 : 1;
+        const uint8_t has_frozen_ranges = 0;
         os.write(reinterpret_cast<const char*>(&has_frozen_ranges), sizeof(has_frozen_ranges));
-        if (has_frozen_ranges) {
-            const uint64_t range_count = _frozen_ranges.size();
-            os.write(reinterpret_cast<const char*>(&range_count), sizeof(range_count));
-            for (const auto& range : _frozen_ranges) {
-                const uint64_t start = range.start;
-                const uint64_t count = range.count;
-                os.write(reinterpret_cast<const char*>(&start), sizeof(start));
-                os.write(reinterpret_cast<const char*>(&count), sizeof(count));
-            }
-        }
 
         if (write_spherical_beta) {
             const int32_t sb_lobes = _sb_lobes;
@@ -1454,32 +1337,15 @@ namespace geosun::splat::core {
         if (has_densification)
             is >> densification;
 
-        std::vector<FrozenRange> loaded_frozen_ranges;
         if (version >= SPLAT_DATA_MIN_VERSION_FROZEN_RANGES) {
             uint8_t has_frozen_ranges = 0;
             serialization_detail::read_exact(
                 is, &has_frozen_ranges, sizeof(has_frozen_ranges), "SplatData frozen-ranges flag");
             if (has_frozen_ranges > 1)
                 throw std::runtime_error("Invalid SplatData: frozen-ranges flag must be boolean");
-            if (has_frozen_ranges) {
-                uint64_t range_count = 0;
-                serialization_detail::read_exact(
-                    is, &range_count, sizeof(range_count), "SplatData frozen-range count");
-                if (range_count == 0)
-                    throw std::runtime_error("Invalid SplatData: frozen-range count must be positive");
-                if (range_count > std::numeric_limits<uint32_t>::max())
-                    throw std::runtime_error("Invalid SplatData: frozen-range count exceeds supported range");
-                serialization_detail::require_remaining_bytes(
-                    is, range_count * 2 * sizeof(uint64_t), "SplatData frozen ranges");
-                loaded_frozen_ranges.reserve(range_count);
-                for (uint64_t i = 0; i < range_count; ++i) {
-                    uint64_t start = 0, count = 0;
-                    serialization_detail::read_exact(is, &start, sizeof(start), "SplatData frozen-range start");
-                    serialization_detail::read_exact(is, &count, sizeof(count), "SplatData frozen-range count");
-                    loaded_frozen_ranges.push_back({static_cast<std::size_t>(start),
-                                                    static_cast<std::size_t>(count)});
-                }
-            }
+            if (has_frozen_ranges != 0)
+                throw std::runtime_error(
+                    "Unsupported SplatData: legacy frozen ranges are no longer supported");
         }
 
         int32_t sb_lobes = 0;
@@ -1544,7 +1410,6 @@ namespace geosun::splat::core {
                 {n, static_cast<size_t>(sb_lobes * SB_PARAMS_PER_LOBE)},
                 "sb_params");
         }
-        validate_frozen_ranges(loaded_frozen_ranges, n);
         const auto gpu_upload_started =
             std::chrono::steady_clock::now();
 
@@ -1673,7 +1538,6 @@ namespace geosun::splat::core {
         _deleted = std::move(loaded_deleted);
         _deleted_count.store(loaded_deleted_count, std::memory_order_relaxed);
         _densification_info = std::move(loaded_densification);
-        _frozen_ranges = std::move(loaded_frozen_ranges);
         _max_sh_degree = max_sh;
         _active_sh_degree = active_sh;
         _scene_scale = scene_scale;
@@ -1753,24 +1617,9 @@ namespace geosun::splat::core {
                 is, &has_frozen_ranges, sizeof(has_frozen_ranges), "SplatData frozen-ranges flag");
             if (has_frozen_ranges > 1)
                 throw std::runtime_error("Invalid SplatData: frozen-ranges flag must be boolean");
-            if (has_frozen_ranges) {
-                uint64_t range_count = 0;
-                serialization_detail::read_exact(
-                    is, &range_count, sizeof(range_count), "SplatData frozen-range count");
-                if (range_count == 0)
-                    throw std::runtime_error("Invalid SplatData: frozen-range count must be positive");
-                if (range_count > std::numeric_limits<uint32_t>::max())
-                    throw std::runtime_error("Invalid SplatData: frozen-range count exceeds supported range");
-                serialization_detail::require_remaining_bytes(
-                    is, range_count * 2 * sizeof(uint64_t), "SplatData frozen ranges");
-                const auto skip_bytes = range_count * 2 * sizeof(uint64_t);
-                if (skip_bytes > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
-                    throw std::runtime_error("SplatData frozen ranges exceed streamoff");
-                }
-                is.seekg(static_cast<std::streamoff>(skip_bytes), std::ios::cur);
-                if (!is)
-                    throw std::runtime_error("Failed to skip SplatData frozen ranges");
-            }
+            if (has_frozen_ranges != 0)
+                throw std::runtime_error(
+                    "Unsupported SplatData: legacy frozen ranges are no longer supported");
         }
         if (version >= SPLAT_DATA_MIN_VERSION_SPHERICAL_BETA) {
             int32_t sb_lobes = 0;
@@ -1796,8 +1645,7 @@ namespace geosun::splat::core {
         const int active_sh_degree, const int max_sh_degree,
         const float scene_scale, Tensor means, Tensor sh0, Tensor shN_canonical,
         Tensor scaling, Tensor rotation, Tensor opacity, Tensor deleted,
-        Tensor densification, std::vector<FrozenRange> frozen_ranges,
-        SplatTensorAllocator tensor_allocator) {
+        Tensor densification, SplatTensorAllocator tensor_allocator) {
         try {
             if (max_sh_degree < 0 || max_sh_degree > MAX_SUPPORTED_SH_DEGREE ||
                 active_sh_degree < 0 || active_sh_degree > max_sh_degree ||
@@ -1870,7 +1718,6 @@ namespace geosun::splat::core {
                     });
                 }
             }
-            validate_frozen_ranges(frozen_ranges, n);
             auto result = std::make_unique<SplatData>();
             result->_tensor_allocator = std::move(tensor_allocator);
             const auto copy_param = [&](Tensor source, const std::string_view name) {
@@ -1904,7 +1751,6 @@ namespace geosun::splat::core {
             }
             if (densification.is_valid() && densification.numel() > 0)
                 result->_densification_info = std::move(densification).cuda();
-            result->_frozen_ranges = std::move(frozen_ranges);
             return result;
         } catch (const std::exception& error) {
             return geosun::splat::make_error(geosun::splat::ErrorInit{

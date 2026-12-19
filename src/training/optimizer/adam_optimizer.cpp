@@ -271,29 +271,6 @@ namespace geosun::splat::training {
         : config_(config),
           splat_data_(splat_data) {}
 
-    void AdamOptimizer::set_frozen_mask(geosun::splat::core::Tensor mask) {
-        if (mask.is_valid()) {
-            if (mask.dtype() != geosun::splat::core::DataType::Bool || mask.ndim() != 1) {
-                throw std::runtime_error("AdamOptimizer frozen mask must be a 1D bool tensor");
-            }
-            if (mask.device() != geosun::splat::core::Device::CUDA) {
-                mask = mask.cuda();
-            }
-            if (!mask.is_contiguous()) {
-                mask = mask.contiguous();
-            }
-            mask.set_name("adam.frozen_mask");
-        }
-        frozen_mask_ = std::move(mask);
-    }
-
-    void AdamOptimizer::set_frozen_lr_scale(const float scale) {
-        if (!std::isfinite(scale) || scale < 0.0f || scale > 1.0f) {
-            throw std::runtime_error("AdamOptimizer frozen LR scale must be within [0, 1]");
-        }
-        frozen_lr_scale_ = scale;
-    }
-
     void AdamOptimizer::set_crop_damping_mask(geosun::splat::core::Tensor mask) {
         if (mask.is_valid()) {
             LFS_ASSERT_MSG(
@@ -572,9 +549,6 @@ namespace geosun::splat::training {
             if (mean_step_far_mask_storage_.is_valid()) {
                 mean_step_far_mask_storage_.sync_to_stream(batch_stream);
             }
-            if (frozen_mask_.is_valid()) {
-                geosun::splat::core::waitForCUDAStream(batch_stream, frozen_mask_.stream());
-            }
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
             }
@@ -602,9 +576,6 @@ namespace geosun::splat::training {
                 ray_depth.n = static_cast<int>(n);
                 ray_depth.lr = ray_depth_lr_;
                 ray_depth.mean_lr = static_cast<float>(get_param_lr(ParamType::Means));
-                ray_depth.frozen_mask = frozen_mask_ptr();
-                ray_depth.frozen_mask_size = frozen_mask_size();
-                ray_depth.frozen_lr_scale = frozen_lr_scale_;
                 ray_depth.crop_damping_mask = crop_damping_mask_ptr();
                 ray_depth.crop_damping_mask_size = crop_damping_mask_size();
                 ray_depth.cropbox_lr_scale = cropbox_lr_scale_;
@@ -659,7 +630,6 @@ namespace geosun::splat::training {
                 gut_cfg.opacity_reg_weight};
             fast_lfs::optimizer::adam_step_joint_contiguous_batched(
                 entries, n_entries,
-                frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
                 crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
                 static_cast<float>(config_.beta1),
                 static_cast<float>(config_.beta2),
@@ -782,15 +752,11 @@ namespace geosun::splat::training {
             if (need_mean_step_far && mean_step_far_mask_storage_.is_valid()) {
                 mean_step_far_mask_storage_.sync_to_stream(batch_stream);
             }
-            if (frozen_mask_.is_valid()) {
-                geosun::splat::core::waitForCUDAStream(batch_stream, frozen_mask_.stream());
-            }
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
             }
             fast_lfs::optimizer::adam_step_joint_contiguous_batched(
                 entries, n_entries,
-                frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
                 crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
                 static_cast<float>(config_.beta1),
                 static_cast<float>(config_.beta2),
@@ -818,8 +784,6 @@ namespace geosun::splat::training {
                     geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.exp_avg.stream());
                     geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.joint_bounds.stream());
                     geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.lazy_step.stream());
-                    if (frozen_mask_.is_valid())
-                        geosun::splat::core::waitForCUDAStream(sb_stream, frozen_mask_.stream());
                     if (crop_damping_mask_.is_valid())
                         crop_damping_mask_.sync_to_stream(sb_stream);
                     const double bias_correction1_rcp =
@@ -838,9 +802,6 @@ namespace geosun::splat::training {
                         nullptr,
                         nullptr,
                         0,
-                        frozen_mask_ptr(),
-                        frozen_mask_size(),
-                        frozen_lr_scale_,
                         crop_damping_mask_ptr(),
                         crop_damping_mask_size(),
                         cropbox_lr_scale_,
@@ -979,18 +940,6 @@ namespace geosun::splat::training {
     // contiguous params (shape[0] == N) and swizzled shN (separate 1D moment buffer, scale = N).
     size_t AdamOptimizer::scale_row_count(ParamType /*type*/) const {
         return static_cast<size_t>(splat_data_.size());
-    }
-
-    const bool* AdamOptimizer::frozen_mask_ptr() const {
-        return frozen_mask_.is_valid() && frozen_mask_.numel() > 0
-                   ? frozen_mask_.ptr<bool>()
-                   : nullptr;
-    }
-
-    int AdamOptimizer::frozen_mask_size() const {
-        return frozen_mask_.is_valid()
-                   ? static_cast<int>(frozen_mask_.numel())
-                   : 0;
     }
 
     const bool* AdamOptimizer::crop_damping_mask_ptr() const {
@@ -1174,9 +1123,6 @@ namespace geosun::splat::training {
         if (state.joint_bounds.is_valid())
             geosun::splat::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
         geosun::splat::core::waitForCUDAStream(execution_stream, state.grad.stream());
-        if (frozen_mask_.is_valid()) {
-            geosun::splat::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
-        }
         if (crop_damping_mask_.is_valid()) {
             crop_damping_mask_.sync_to_stream(execution_stream);
         }
@@ -1209,9 +1155,6 @@ namespace geosun::splat::training {
                 state.exp_avg.ptr<uint8_t>(),
                 state.joint_bounds.ptr<float>(),
                 state.grad.ptr<float>(),
-                frozen_mask_ptr(),
-                frozen_mask_size(),
-                frozen_lr_scale_,
                 crop_damping_mask_ptr(),
                 crop_damping_mask_size(),
                 cropbox_lr_scale_,
@@ -1298,9 +1241,6 @@ namespace geosun::splat::training {
         geosun::splat::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
         geosun::splat::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
         geosun::splat::core::waitForCUDAStream(execution_stream, state.lazy_step.stream());
-        if (frozen_mask_.is_valid()) {
-            geosun::splat::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
-        }
         if (crop_damping_mask_.is_valid()) {
             crop_damping_mask_.sync_to_stream(execution_stream);
         }
@@ -1341,7 +1281,6 @@ namespace geosun::splat::training {
             0.0f};
         fast_lfs::optimizer::adam_step_joint_contiguous_batched(
             &entry, 1,
-            frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
             crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
             static_cast<float>(config_.beta1),
             static_cast<float>(config_.beta2),
@@ -1418,9 +1357,6 @@ namespace geosun::splat::training {
         geosun::splat::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
         geosun::splat::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
         geosun::splat::core::waitForCUDAStream(execution_stream, state.lazy_step.stream());
-        if (frozen_mask_.is_valid()) {
-            geosun::splat::core::waitForCUDAStream(execution_stream, frozen_mask_.stream());
-        }
         if (crop_damping_mask_.is_valid()) {
             crop_damping_mask_.sync_to_stream(execution_stream);
         }
@@ -1439,9 +1375,6 @@ namespace geosun::splat::training {
             dirs,
             v_means,
             color_stride,
-            frozen_mask_ptr(),
-            frozen_mask_size(),
-            frozen_lr_scale_,
             crop_damping_mask_ptr(),
             crop_damping_mask_size(),
             cropbox_lr_scale_,
@@ -2260,7 +2193,6 @@ namespace geosun::splat::training {
         static_assert(std::is_nothrow_move_assignable_v<decltype(states_)>);
         config_ = std::move(loaded.config_);
         states_ = std::move(loaded.states_);
-        frozen_lr_scale_ = loaded.frozen_lr_scale_;
         has_lazy_pending_ = loaded.has_lazy_pending_;
     }
 

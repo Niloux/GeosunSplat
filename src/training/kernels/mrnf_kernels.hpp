@@ -31,7 +31,6 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* raw_opacities,
         const float* visibility,
         const bool* active_mask,
-        const bool* trainable_mask,
         EdgeGuidance edge_guidance,
         float* output,
         size_t N,
@@ -66,8 +65,6 @@ namespace geosun::splat::training::mrnf_strategy {
      * @param means [N, 3] — positions (modified in-place)
      * @param raw_opacities [N] — raw opacity values
      * @param vis_count [N] — visibility counts (> 0 means visible)
-     * @param frozen_mask [N] — optional mask of rows that must not be modified
-     * @param frozen_mask_size — number of entries in frozen_mask
      * @param lr_mean — current mean learning rate
      * @param noise_weight — exploration noise multiplier
      * @param median_scale — clamp range for noise
@@ -79,8 +76,6 @@ namespace geosun::splat::training::mrnf_strategy {
         float* means,
         const float* raw_opacities,
         const float* vis_count,
-        const bool* frozen_mask,
-        size_t frozen_mask_size,
         float lr_mean,
         float noise_weight,
         float median_scale,
@@ -96,8 +91,6 @@ namespace geosun::splat::training::mrnf_strategy {
      *
      * @param raw_opacities [N] — raw opacities (modified in-place)
      * @param log_scales [N, 3] — log scales (modified in-place)
-     * @param frozen_mask [N] — optional mask of rows that must not be modified
-     * @param frozen_mask_size — number of entries in frozen_mask
      * @param opacity_decay — opacity decay rate
      * @param scale_decay — scale decay rate
      * @param train_t — current training progress [0, 1]
@@ -109,8 +102,6 @@ namespace geosun::splat::training::mrnf_strategy {
     void launch_mrnf_decay(
         float* raw_opacities,
         float* log_scales,
-        const bool* frozen_mask,
-        size_t frozen_mask_size,
         float opacity_decay,
         float scale_decay,
         float train_t,
@@ -406,8 +397,6 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* blend_peak,
         const float* renders,
         const bool* free_mask,
-        const bool* frozen_mask,
-        size_t frozen_mask_size,
         float raw_opacity_thresh,
         float log_min_scale_thresh,
         bool prune_ghost_unconditional,
@@ -428,9 +417,7 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t num_splats,
         bool* prune_mask,
         void* stream = nullptr,
-        const bool* free_mask = nullptr,
-        const bool* frozen_mask = nullptr,
-        size_t frozen_mask_size = 0);
+        const bool* free_mask = nullptr);
 
     void launch_mark_behind_ghost_prune(
         const float* distrust,
@@ -440,7 +427,5 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t num_splats,
         bool* prune_mask,
         void* stream = nullptr,
-        const bool* free_mask = nullptr,
-        const bool* frozen_mask = nullptr,
-        size_t frozen_mask_size = 0);
+        const bool* free_mask = nullptr);
 } // namespace geosun::splat::training::mrnf_strategy

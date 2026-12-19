@@ -611,7 +611,6 @@ namespace geosun::splat::core {
             const int max_sh = model.get_max_sh_degree();
             const int active_sh = model.get_active_sh_degree();
             const float scene_scale = model.get_scene_scale();
-            auto frozen_ranges = model.frozen_ranges();
             Tensor deleted = model.has_deleted_mask() ? model.deleted() : Tensor{};
             Tensor densification_info = model._densification_info;
             Tensor max_screen_share = model._max_screen_share;
@@ -687,7 +686,6 @@ namespace geosun::splat::core {
             if (sb_lobes > 0 && sb_params.is_valid()) {
                 rebound.set_sb_params(std::move(sb_params), sb_lobes);
             }
-            rebound.set_frozen_ranges(std::move(frozen_ranges));
             rebound.set_tensor_allocator(allocator);
             // capacity_ensure cannot be transferred here: rebind is often called
             // FROM inside the hook (growExportableForDensify), and moving the

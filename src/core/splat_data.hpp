@@ -214,11 +214,6 @@ namespace geosun::splat::core {
      */
     class LFS_CORE_API SplatData {
     public:
-        struct FrozenRange {
-            std::size_t start = 0;
-            std::size_t count = 0;
-        };
-
         SplatData() = default;
         ~SplatData();
 
@@ -241,7 +236,7 @@ namespace geosun::splat::core {
                   float scene_scale);
 
         // Deep-copies scalars and tensors. Skips allocator, capacity hook,
-        // LOD tree, frozen ranges, and layout generation.
+        // LOD tree, and layout generation.
         [[nodiscard]] SplatData clone() const;
 
         // Deep-copy tensor state onto an already-created CUDA stream. Device
@@ -375,13 +370,6 @@ namespace geosun::splat::core {
         }
         void refresh_deleted_count();
 
-        [[nodiscard]] const std::vector<FrozenRange>& frozen_ranges() const { return _frozen_ranges; }
-        [[nodiscard]] bool has_frozen_ranges() const { return !_frozen_ranges.empty(); }
-        void set_frozen_ranges(std::vector<FrozenRange> ranges) { _frozen_ranges = std::move(ranges); }
-        void clear_frozen_ranges() { _frozen_ranges.clear(); }
-        void remap_frozen_ranges_after_keep(size_t old_size, const std::vector<int>& kept_old_indices);
-        void remap_frozen_ranges_after_keep(size_t old_size, const std::vector<int64_t>& kept_old_indices);
-
         // Mark gaussians as deleted, returns newly deleted mask for undo
         Tensor soft_delete(const Tensor& mask);
         void undelete(const Tensor& mask);
@@ -429,7 +417,6 @@ namespace geosun::splat::core {
                          float scene_scale, Tensor means, Tensor sh0,
                          Tensor shN_canonical, Tensor scaling, Tensor rotation,
                          Tensor opacity, Tensor deleted, Tensor densification,
-                         std::vector<FrozenRange> frozen_ranges,
                          SplatTensorAllocator tensor_allocator = {});
 
         // Allocator used to back the parameter tensors (e.g. Vulkan-external interop
@@ -550,7 +537,6 @@ namespace geosun::splat::core {
         CapacityEnsureFn _capacity_ensure;
         // Monotonic; advanced when exportable rebind rewrites param tensor VAs.
         std::uint64_t _param_layout_generation = 0;
-        std::vector<FrozenRange> _frozen_ranges;
 
         // Allow free functions in splat_data_transform.cpp to access private members
         friend LFS_CORE_API SplatData& transform(SplatData&, const glm::mat4&);

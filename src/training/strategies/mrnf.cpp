@@ -683,7 +683,6 @@ namespace geosun::splat::training {
             }
 
             normalize_by_positive_median_inplace(_edge_view_scores);
-            zero_frozen_scores_inplace(*_splat_data, _edge_view_scores);
             _edge_view_scores.sync_to_stream(cur_stream);
 
             const float* visibility_ptr = has_view_coverage
@@ -711,7 +710,6 @@ namespace geosun::splat::training {
                 }
             }
             normalize_by_positive_median_inplace(_edge_view_scores);
-            zero_frozen_scores_inplace(*_splat_data, _edge_view_scores);
             const auto* scores = _edge_view_scores.ptr<float>();
             const float* visibility = has_view_coverage
                                           ? _splat_data->_densification_info.ptr<float>()
@@ -789,7 +787,6 @@ namespace geosun::splat::training {
                 scores[i] /= c;
             }
         }
-        zero_frozen_scores_inplace(*_splat_data, _precomputed_edge_scores);
         _edge_precompute_valid = true;
         publish_vram_attribution();
     }
@@ -908,21 +905,9 @@ namespace geosun::splat::training {
             auto& log_scales = _splat_data->scaling_raw();
             log_scales.sync_to_stream(cur_stream);
             _splat_data->_max_screen_share.sync_to_stream(cur_stream);
-            const bool* frozen = nullptr;
-            size_t frozen_n = 0;
-            if (_optimizer) {
-                const auto& mask = _optimizer->frozen_mask();
-                if (mask.is_valid()) {
-                    mask.sync_to_stream(cur_stream);
-                    frozen = mask.ptr<bool>();
-                    frozen_n = mask.numel();
-                }
-            }
             kernels::launch_clip_log_scale_by_screen_share(
                 log_scales.ptr<float>(),
                 _splat_data->_max_screen_share.ptr<float>(),
-                frozen,
-                frozen_n,
                 _params->max_screen_share,
                 n,
                 cur_stream);
@@ -1023,9 +1008,6 @@ namespace geosun::splat::training {
 
         if (_refine_weight_max.numel() == n) {
             fold_step_error(iter);
-            zero_frozen_scores_inplace(*_splat_data, _refine_weight_max);
-            auto vis = visibility_accumulator();
-            zero_frozen_scores_inplace(*_splat_data, vis);
         } else if (info.is_valid() && info.numel() > 0) {
             _splat_data->_densification_info.zero_();
         }
@@ -1130,15 +1112,10 @@ namespace geosun::splat::training {
                 (_free_mask.is_valid() && _free_mask.numel() >= n) ? _free_mask.slice(0, 0, n) : Tensor();
             if (free_slice.is_valid())
                 free_slice.sync_to_stream(cur_stream);
-            const Tensor frozen_mask = make_frozen_mask(*_splat_data, n, Device::CUDA);
-            if (frozen_mask.is_valid())
-                frozen_mask.sync_to_stream(cur_stream);
 
             Tensor prune_mask = Tensor::empty({n}, Device::CUDA, DataType::Bool);
             prune_mask.set_stream(cur_stream);
             const bool* free_ptr = free_slice.is_valid() ? free_slice.ptr<bool>() : nullptr;
-            const bool* frozen_ptr = frozen_mask.is_valid() ? frozen_mask.ptr<bool>() : nullptr;
-            const size_t frozen_n = frozen_mask.is_valid() ? frozen_mask.numel() : 0;
 
             mrnf_strategy::launch_build_mrnf_prune_mask(
                 raw_opacities.ptr<float>(),
@@ -1147,8 +1124,6 @@ namespace geosun::splat::training {
                 ghost_by_peak ? _blend_peak.ptr<float>() : nullptr,
                 ghost_by_peak ? _renders.ptr<float>() : nullptr,
                 free_ptr,
-                frozen_ptr,
-                frozen_n,
                 MRNF_RAW_OPACITY_PRUNE_THRESHOLD,
                 MRNF_LOG_MIN_SCALE_THRESHOLD,
                 ghost_unconditional,
@@ -1175,9 +1150,7 @@ namespace geosun::splat::training {
                     n,
                     prune_mask.ptr<bool>(),
                     cur_stream,
-                    free_ptr,
-                    frozen_ptr,
-                    frozen_n);
+                    free_ptr);
             }
             if (_behind_distrust.is_valid() && _behind_distrust.numel() == n &&
                 _behind_obs_ema.is_valid() && _behind_obs_ema.numel() == n) {
@@ -1191,9 +1164,7 @@ namespace geosun::splat::training {
                     n,
                     prune_mask.ptr<bool>(),
                     cur_stream,
-                    free_ptr,
-                    frozen_ptr,
-                    frozen_n);
+                    free_ptr);
             }
             return prune_mask;
         }
@@ -1255,7 +1226,6 @@ namespace geosun::splat::training {
             active_mask = _free_mask.slice(0, 0, n).logical_not();
             prune_mask = prune_mask.logical_and(active_mask);
         }
-        prune_mask = exclude_frozen_from_mask(*_splat_data, prune_mask);
         return prune_mask;
     }
 
@@ -1298,9 +1268,6 @@ namespace geosun::splat::training {
             if (_splat_data->scaling_raw().is_valid()) {
                 _splat_data->scaling_raw().sync_to_stream(cur_stream);
             }
-            if (_optimizer && _optimizer->frozen_mask().is_valid()) {
-                _optimizer->frozen_mask().sync_to_stream(cur_stream);
-            }
         }
 
         if (_params && screen_share_cap_active(_params->max_screen_share) &&
@@ -1308,20 +1275,9 @@ namespace geosun::splat::training {
             _splat_data->_max_screen_share.numel() == n) {
             auto& log_scales = _splat_data->scaling_raw();
             assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
-            const bool* frozen = nullptr;
-            size_t frozen_n = 0;
-            if (_optimizer) {
-                const auto& mask = _optimizer->frozen_mask();
-                if (mask.is_valid()) {
-                    frozen = mask.ptr<bool>();
-                    frozen_n = mask.numel();
-                }
-            }
             kernels::launch_clip_log_scale_by_screen_share(
                 log_scales.ptr<float>(),
                 _splat_data->_max_screen_share.ptr<float>(),
-                frozen,
-                frozen_n,
                 _params->max_screen_share,
                 n,
                 cur_stream);
@@ -1442,8 +1398,7 @@ namespace geosun::splat::training {
         // (trainer acquires exclusive for refining steps around post_backward).
         const auto reorder_interval = _params ? _params->morton_reorder_interval : 0;
         const bool morton_next = reorder_interval > 0 &&
-                                 static_cast<size_t>(iter) % reorder_interval == 0 &&
-                                 !_splat_data->has_frozen_ranges();
+                                 static_cast<size_t>(iter) % reorder_interval == 0;
         const bool just_reached_cap = _params && _params->max_cap > 0 &&
                                       n < static_cast<size_t>(_params->max_cap) &&
                                       new_n >= static_cast<size_t>(_params->max_cap);
@@ -1920,15 +1875,11 @@ namespace geosun::splat::training {
         if (_free_mask.is_valid() && n > 0) {
             active_mask = _free_mask.slice(0, 0, n).logical_not();
         }
-        geosun::splat::core::Tensor trainable_mask = make_trainable_mask(*_splat_data, n, _splat_data->means().device());
         if (!refine_candidates.is_valid()) {
             refine_candidates = compute_refine_candidates();
         }
         if (active_mask.is_valid()) {
             refine_candidates = refine_candidates.logical_and(active_mask);
-        }
-        if (trainable_mask.is_valid()) {
-            refine_candidates = refine_candidates.logical_and(trainable_mask);
         }
         fold_need_into_refine_weights();
 
@@ -1986,9 +1937,6 @@ namespace geosun::splat::training {
             if (active_mask.is_valid()) {
                 oversize_weights.masked_fill_(active_mask.logical_not(), 0.0f);
             }
-            if (trainable_mask.is_valid()) {
-                oversize_weights.masked_fill_(trainable_mask.logical_not(), 0.0f);
-            }
             kernels::launch_packed_refine_counts(
                 refine_candidates.ptr<bool>(), n,
                 nullptr, 0,
@@ -2029,7 +1977,7 @@ namespace geosun::splat::training {
         // share one D2H transfer. Store the final weights in grow-only scratch.
         Tensor replace_weights;
         if (requested_replace > 0) {
-            replace_weights = build_replace_parent_weights(n, active_mask, trainable_mask, edge_guidance,
+            replace_weights = build_replace_parent_weights(n, active_mask, edge_guidance,
                                                            _refine_weight_max);
             if (oversize_mask.is_valid()) {
                 replace_weights.masked_fill_(oversize_mask, 0.0f);
@@ -2135,7 +2083,6 @@ namespace geosun::splat::training {
 
         // Release per-splat sampling intermediates before exchange ranking and child staging.
         active_mask = Tensor();
-        trainable_mask = Tensor();
         refine_candidates = Tensor();
         above_threshold = Tensor();
         oversize_mask = Tensor();
@@ -2382,7 +2329,6 @@ namespace geosun::splat::training {
     geosun::splat::core::Tensor MRNF::build_replace_parent_weights(
         const size_t n,
         const geosun::splat::core::Tensor& active_mask,
-        const geosun::splat::core::Tensor& trainable_mask,
         const mrnf_strategy::EdgeGuidance& edge_guidance,
         const geosun::splat::core::Tensor& need) const {
         using namespace geosun::splat::core;
@@ -2392,12 +2338,10 @@ namespace geosun::splat::training {
         assert(raw_opacities.is_contiguous() && raw_opacities.numel() == n);
         assert(visibility.ndim() == 1 && visibility.numel() == n);
         assert(!active_mask.is_valid() || (active_mask.ndim() == 1 && active_mask.numel() == n));
-        assert(!trainable_mask.is_valid() || (trainable_mask.ndim() == 1 && trainable_mask.numel() == n));
         auto w_view = _densify_n_scratch.f32_a_view(n);
         mrnf_strategy::launch_replace_parent_weights(
             raw_opacities.ptr<float>(), visibility.ptr<float>(),
             active_mask.is_valid() ? active_mask.ptr<bool>() : nullptr,
-            trainable_mask.is_valid() ? trainable_mask.ptr<bool>() : nullptr,
             edge_guidance, w_view.ptr<float>(), n);
         if (need.is_valid()) {
             assert(need.ndim() == 1 && need.numel() == n);
@@ -2663,8 +2607,6 @@ namespace geosun::splat::training {
         _edge_view_scores = Tensor();
         _edge_view_scores_clean = false;
 
-        remap_frozen_ranges_after_compaction(*_splat_data, valid_indices, old_size);
-        apply_frozen_ranges_to_optimizer(*_splat_data, *_optimizer);
         ensure_mean_step_far_mask();
         sync_ray_depth();
     }
@@ -2678,7 +2620,6 @@ namespace geosun::splat::training {
 
         const uint64_t seed = derive_mrnf_seed(
             _params ? _params->seed : std::nullopt, iter, 0x2222222222222222ULL);
-        const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
         auto vis = visibility_accumulator();
         if (vis.is_valid()) {
             vis.sync_to_stream(geosun::splat::core::getCurrentCUDAStream());
@@ -2688,8 +2629,6 @@ namespace geosun::splat::training {
             _splat_data->means().ptr<float>(),
             _splat_data->opacity_raw().ptr<float>(),
             vis.ptr<float>(),
-            frozen_mask.is_valid() ? frozen_mask.ptr<bool>() : nullptr,
-            frozen_mask.is_valid() ? frozen_mask.numel() : 0,
             lr_mean,
             _params->means_noise_weight,
             _bounds.median_size,
@@ -2707,7 +2646,6 @@ namespace geosun::splat::training {
             return;
 
         const float train_t = static_cast<float>(iter) / static_cast<float>(_params->iterations);
-        const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
 
         assert(!_params->opacity_decay_rendered_only || _rendered_count.numel() == n);
         geosun::splat::core::Tensor reach;
@@ -2719,8 +2657,6 @@ namespace geosun::splat::training {
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),
-            frozen_mask.is_valid() ? frozen_mask.ptr<bool>() : nullptr,
-            frozen_mask.is_valid() ? frozen_mask.numel() : 0,
             _params->opacity_decay,
             _params->scale_decay,
             train_t,
@@ -2751,18 +2687,7 @@ namespace geosun::splat::training {
             _params ? _params->seed : std::nullopt, _cap_seed_step++, 0x3333333333333333ULL);
 
         auto keep_mask = Tensor::zeros_bool({n}, opacities.device());
-        const auto frozen_mask = make_frozen_mask(*_splat_data, n, opacities.device());
-        size_t keep_budget = cap;
-        if (frozen_mask.is_valid()) {
-            const size_t frozen_count = frozen_row_count(*_splat_data, n);
-            if (frozen_count > cap) {
-                LOG_WARN("MRNF: {} frozen splats exceed max_cap {}; preserving frozen rows", frozen_count, cap);
-                return;
-            }
-            keep_mask = frozen_mask.clone();
-            keep_budget = cap - frozen_count;
-            opacities = opacities.masked_fill(frozen_mask, 0.0f);
-        }
+        const size_t keep_budget = cap;
 
         if (keep_budget > 0) {
             auto keep_indices = Tensor::empty({keep_budget}, Device::CUDA, DataType::Int64);
@@ -2824,18 +2749,8 @@ namespace geosun::splat::training {
             return;
         }
 
-        auto target_indices = indices;
-        if (auto frozen_mask = make_frozen_mask(*_splat_data, _splat_data->size(), indices.device());
-            frozen_mask.is_valid()) {
-            auto trainable = frozen_mask.index_select(0, indices).logical_not();
-            target_indices = indices.index_select(0, trainable.nonzero().squeeze(-1));
-            if (target_indices.numel() == 0) {
-                return;
-            }
-        }
-
-        auto true_vals = geosun::splat::core::Tensor::ones_bool({static_cast<size_t>(target_indices.numel())}, target_indices.device());
-        _free_mask.index_put_(target_indices, true_vals);
+        auto true_vals = geosun::splat::core::Tensor::ones_bool({static_cast<size_t>(indices.numel())}, indices.device());
+        _free_mask.index_put_(indices, true_vals);
     }
 
     std::pair<geosun::splat::core::Tensor, int64_t> MRNF::fill_free_slots_with_data(
@@ -2858,11 +2773,6 @@ namespace geosun::splat::training {
         auto active_region = _free_mask.slice(0, 0, current_size);
         auto free_indices = compact_bool_indices(active_region,
                                                  active_region.count_nonzero());
-        if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, free_indices.device());
-            frozen_mask.is_valid() && free_indices.numel() > 0) {
-            auto trainable = frozen_mask.index_select(0, free_indices).logical_not();
-            free_indices = free_indices.index_select(0, trainable.nonzero().squeeze(-1));
-        }
         const int64_t num_free = free_indices.numel();
 
         if (num_free == 0) {
@@ -3009,9 +2919,6 @@ namespace geosun::splat::training {
             !_splat_data->deleted_mask_matches_size()) {
             _splat_data->reconcile_deleted_mask();
         }
-        if (_splat_data->has_frozen_ranges()) {
-            apply_frozen_ranges_to_optimizer(*_splat_data, *_optimizer);
-        }
 
         return n_append;
     }
@@ -3047,23 +2954,12 @@ namespace geosun::splat::training {
     }
 
     void MRNF::compute_bounds() {
-        const size_t current_size = static_cast<size_t>(_splat_data->size());
         geosun::splat::core::Tensor active_indices;
         geosun::splat::core::Tensor active_means = _splat_data->means();
         size_t n = active_count();
 
         if (_free_mask.is_valid() && free_count() > 0) {
             active_indices = get_active_indices();
-        }
-        if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, _splat_data->means().device());
-            frozen_mask.is_valid()) {
-            if (!active_indices.is_valid()) {
-                active_indices = get_active_indices();
-            }
-            if (active_indices.numel() > 0) {
-                auto trainable = frozen_mask.index_select(0, active_indices).logical_not();
-                active_indices = active_indices.index_select(0, trainable.nonzero().squeeze(-1));
-            }
         }
         if (active_indices.is_valid()) {
             n = active_indices.numel();
@@ -3278,8 +3174,7 @@ namespace geosun::splat::training {
     void MRNF::remove_gaussians(const geosun::splat::core::Tensor& mask) {
         using namespace geosun::splat::core;
 
-        const Tensor prune_mask = exclude_frozen_from_mask(*_splat_data, mask);
-        Tensor keep_mask = prune_mask.logical_not();
+        Tensor keep_mask = mask.logical_not();
         const size_t old_size = static_cast<size_t>(_splat_data->size());
         const int n_remove = static_cast<int>(old_size - keep_mask.to(DataType::Int32).sum().template item<int>());
 

@@ -177,7 +177,6 @@ namespace geosun::splat::training {
             bool use_alpha_as_mask = false;
             bool invert_masks = false;
             float mask_threshold = 0.0f;
-            int eval_bit_depth = 0;
             std::array<float, 3> bg_color{};
             EvaluationViewInputs inputs;
             std::uint64_t last_used = 0;

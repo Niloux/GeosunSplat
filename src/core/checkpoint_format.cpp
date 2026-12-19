@@ -224,8 +224,6 @@ namespace geosun::splat::core {
                 return std::unexpected("Invalid checkpoint parameters: " + validation_error);
             if (const auto validation_error = params.dataset.validate(); !validation_error.empty())
                 return std::unexpected("Invalid checkpoint dataset parameters: " + validation_error);
-            if (!(params.freeze_lr_scale >= 0.0f && params.freeze_lr_scale <= 1.0f))
-                return std::unexpected("Invalid checkpoint parameters: freeze_lr_scale must be within [0, 1]");
             LOG_DEBUG("Params loaded from checkpoint: {}", path_to_utf8(params.dataset.data_path));
             return params;
 
@@ -262,8 +260,6 @@ namespace geosun::splat::core {
                 return std::unexpected("Invalid checkpoint parameters: " + validation_error);
             if (const auto validation_error = params.dataset.validate(); !validation_error.empty())
                 return std::unexpected("Invalid checkpoint dataset parameters: " + validation_error);
-            if (!(params.freeze_lr_scale >= 0.0f && params.freeze_lr_scale <= 1.0f))
-                return std::unexpected("Invalid checkpoint parameters: freeze_lr_scale must be within [0, 1]");
             return params;
         } catch (const std::exception& e) {
             return std::unexpected(std::string("Load params failed: ") + e.what());
@@ -274,13 +270,6 @@ namespace geosun::splat::core {
         const std::string_view json_text,
         param::TrainingParameters base_params) {
         const auto params_json = nlohmann::json::parse(json_text);
-        const auto validate_splat_composition = [](const param::TrainingParameters& params) {
-            if (!params.add_splat_paths.empty() && !params.add_splat_freeze.empty() &&
-                params.add_splat_paths.size() != params.add_splat_freeze.size()) {
-                throw std::runtime_error(
-                    "Invalid checkpoint parameters: add_splat_freeze count does not match add_splat_paths");
-            }
-        };
         base_params.depth_anchor_seed_v1.reset();
         base_params.cropbox.reset();
         base_params.cropbox_rotation.reset();
@@ -291,7 +280,6 @@ namespace geosun::splat::core {
         }
         if (!params_json.contains("optimization")) {
             base_params.optimization = param::OptimizationParameters::from_json(params_json);
-            validate_splat_composition(base_params);
             return base_params;
         }
 
@@ -344,13 +332,6 @@ namespace geosun::splat::core {
             }
             base_params.cropbox_rotation = rot;
         }
-        if (params_json.contains("exclude_frozen_add_splats_from_export")) {
-            base_params.exclude_frozen_add_splats_from_export =
-                params_json["exclude_frozen_add_splats_from_export"].get<bool>();
-        }
-        if (params_json.contains("freeze_lr_scale")) {
-            base_params.freeze_lr_scale = params_json["freeze_lr_scale"].get<float>();
-        }
         if (params_json.contains("disabled_camera_uids")) {
             base_params.disabled_camera_uids = params_json["disabled_camera_uids"].get<std::vector<int>>();
         }
@@ -366,14 +347,6 @@ namespace geosun::splat::core {
         if (params_json.contains("view_paths")) {
             base_params.view_paths = utf8_to_paths(params_json["view_paths"]);
         }
-        if (params_json.contains("add_splat_paths")) {
-            base_params.add_splat_paths = utf8_to_paths(params_json["add_splat_paths"]);
-            base_params.add_splats_applied = true;
-        }
-        if (params_json.contains("add_splat_freeze")) {
-            base_params.add_splat_freeze = params_json["add_splat_freeze"].get<std::vector<bool>>();
-        }
-        validate_splat_composition(base_params);
         return base_params;
     }
 

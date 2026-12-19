@@ -42,14 +42,6 @@ namespace geosun::splat::core {
             return std::nullopt;
         }
 
-        // Grid the render is quantized to before metrics; Auto follows each reference image's encoding.
-        enum class EvalBitDepth {
-            Auto,
-            Eight,
-            Sixteen,
-            Float,
-        };
-
         // Pixel sets scored with an evaluation mask: the mask, every valid pixel, the valid pixels outside the mask.
         enum class EvalPixelSet : uint8_t {
             Mask,
@@ -69,33 +61,6 @@ namespace geosun::splat::core {
                 return "inverted";
             }
             return "mask";
-        }
-
-        [[nodiscard]] inline constexpr std::string_view eval_bit_depth_name(const EvalBitDepth depth) noexcept {
-            switch (depth) {
-            case EvalBitDepth::Auto:
-                return "auto";
-            case EvalBitDepth::Eight:
-                return "8";
-            case EvalBitDepth::Sixteen:
-                return "16";
-            case EvalBitDepth::Float:
-                return "float";
-            }
-            return "auto";
-        }
-
-        [[nodiscard]] inline constexpr std::optional<EvalBitDepth> eval_bit_depth_from_string(
-            const std::string_view value) noexcept {
-            if (value == "auto")
-                return EvalBitDepth::Auto;
-            if (value == "8")
-                return EvalBitDepth::Eight;
-            if (value == "16")
-                return EvalBitDepth::Sixteen;
-            if (value == "float")
-                return EvalBitDepth::Float;
-            return std::nullopt;
         }
 
         enum class DensifyErrorMap {
@@ -257,10 +222,8 @@ namespace geosun::splat::core {
             bool eval_photo_align = false;                     // Also score 1-DoF exposure-aligned PSNR
             bool full_budget_schedule = false;                 // Lock scene_policy budget to full registered image count
             std::optional<std::uint64_t> seed = std::nullopt;  // Deterministic training/MRNF seed
-            EvalBitDepth eval_bit_depth = EvalBitDepth::Auto;  // Grid the render is quantized to for evaluation
-            std::string eval_mask = "";                        // Mesh path, bbox:..., cropbox, masks:<folder>, depth:near,far, points:radius,close or points:<file>; empty disables
+            std::string eval_mask = "";                        // "masks:<folder>" (one mask per image); empty or "none" disables
             std::string eval_mask_report = "";                 // Pixel sets scored with the mask, comma list of mask, unmasked and inverted; the first is the headline. Empty: the mask
-            float eval_mask_opacity = 0.85f;                   // Rendered opacity a pixel needs to count as covered by a splat mask
             bool enable_save_eval_images = true;               // Save during evaluation images
             bool headless = false;                             // Disable visualization during training
             std::string strategy = std::string(kStrategyMRNF); // Fixed optimization strategy: mrnf.
@@ -367,26 +330,11 @@ namespace geosun::splat::core {
             static OptimizationParameters mrnf_defaults();
         };
 
-        // eval_mask is a mesh path, "bbox:x0,y0,z0,x1,y1,z1" (a world-space box), "cropbox"
-        // (the training model's crop box when training starts), "masks:<folder>" (one mask per image),
-        // "depth:near,far" (rendered pixels whose expected depth lies in the range), "points:radius,close"
-        // (the initial point cloud splatted with a pixel radius and closed by `close` pixels) or "points:<file>"
-        // (the positions of a splat or point cloud PLY, with the default radius and closing).
-        [[nodiscard]] LFS_CORE_API bool is_eval_mask_box(std::string_view spec);
-        [[nodiscard]] LFS_CORE_API bool is_eval_mask_cropbox(std::string_view spec);
+        // eval_mask is "masks:<folder>" (one mask per image); empty or "none" disables evaluation masking.
         [[nodiscard]] LFS_CORE_API bool is_eval_mask_folder(std::string_view spec);
         [[nodiscard]] LFS_CORE_API std::string_view eval_mask_folder(std::string_view spec);
-        [[nodiscard]] LFS_CORE_API bool is_eval_mask_depth(std::string_view spec);
-        [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 2>> parse_eval_mask_depth(std::string_view spec);
-        [[nodiscard]] LFS_CORE_API bool is_eval_mask_points(std::string_view spec);
-        [[nodiscard]] LFS_CORE_API std::optional<std::array<int, 2>> parse_eval_mask_points(std::string_view spec);
-        // The PLY of a points:<file> spec, whose positions replace the initial point cloud.
-        [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_points_file(std::string_view spec);
-        // The PLY of a splat:<file> spec, whose rendered coverage selects the evaluated pixels.
-        [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_splat_file(std::string_view spec);
-        // The mesh file of a spec that names one; nothing for the other sources.
-        [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_mesh_file(std::string_view spec);
-        [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 6>> parse_eval_mask_box(std::string_view spec);
+        // Six finite numbers x0,y0,z0,x1,y1,z1 with min < max per axis, as --cropbox takes them.
+        [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 6>> parse_cropbox_bounds(std::string_view spec);
         // Three finite numbers rx,ry,rz, as --cropbox-rotation takes them.
         [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 3>> parse_cropbox_rotation(std::string_view spec);
         [[nodiscard]] LFS_CORE_API std::string normalize_eval_mask(std::string_view spec);
@@ -480,12 +428,6 @@ namespace geosun::splat::core {
             // Unset keeps the box axis-aligned with its corners stored as given.
             std::optional<std::array<float, 3>> cropbox_rotation = std::nullopt;
 
-            // Optional trained splats to append to the training model before optimizer initialization
-            std::vector<std::filesystem::path> add_splat_paths;
-            std::vector<bool> add_splat_freeze;
-            bool add_splats_applied = false;
-            float freeze_lr_scale = 0.0f;
-            bool exclude_frozen_add_splats_from_export = false;
             bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
 
             // Internal checkpoint metadata. Hash of the original depth-anchor geometry.

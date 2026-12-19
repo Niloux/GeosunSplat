@@ -387,14 +387,14 @@ namespace {
             fast_lfs::optimizer::adam_step_sb_joint_from_color(
                 sb_ref.ptr<float>(), packed_ref.ptr<uint8_t>(), bounds_ref.ptr<float>(), lazy_ref.ptr<int32_t>(),
                 vc.ptr<float>(), dirs.ptr<float>(), vm_ref.ptr<float>(), 3,
-                nullptr, 0, 0.0f, nullptr, 0, 1.0f,
+                nullptr, 0, 1.0f,
                 kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f, bc1, bc2,
                 0.0f, 4.0f, 0.005f, 0.002f, bp.ptr<float>(),
                 step, false, false, nullptr, 0u, gid_to_vis.ptr<int32_t>(), false);
             fast_lfs::optimizer::adam_step_sb_joint_from_color(
                 sb_fast.ptr<float>(), packed_fast.ptr<uint8_t>(), bounds_fast.ptr<float>(), lazy_fast.ptr<int32_t>(),
                 vc.ptr<float>(), dirs.ptr<float>(), vm_fast.ptr<float>(), 3,
-                nullptr, 0, 0.0f, nullptr, 0, 1.0f,
+                nullptr, 0, 1.0f,
                 kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f, bc1, bc2,
                 0.0f, 4.0f, 0.005f, 0.002f, bp.ptr<float>(),
                 step, allow_lazy_fast, false, nullptr, 0u, gid_to_vis.ptr<int32_t>(), allow_lazy_fast);
@@ -403,7 +403,7 @@ namespace {
         fast_lfs::optimizer::adam_step_sb_joint_from_color(
             sb_fast.ptr<float>(), packed_fast.ptr<uint8_t>(), bounds_fast.ptr<float>(), lazy_fast.ptr<int32_t>(),
             nullptr, nullptr, nullptr, 3,
-            nullptr, 0, 0.0f, nullptr, 0, 1.0f,
+            nullptr, 0, 1.0f,
             kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f,
             static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(kBeta1), 115))),
             static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(static_cast<double>(kBeta2), 115))),
@@ -517,14 +517,14 @@ namespace {
         expect_vec_near(di_sparse, di_dense, 1e-5f);
     }
 
-    TEST(Phase2PerfTest, FusedBuildPruneMaskMatchesReferenceAndRespectsFreeFrozenCapsules) {
+    TEST(Phase2PerfTest, FusedBuildPruneMaskMatchesReferenceAndRespectsFreeCapsules) {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
         }
         using namespace geosun::splat::core;
         using namespace geosun::splat::training::mrnf_strategy;
 
-        constexpr size_t kN = 10;
+        constexpr size_t kN = 8;
         // 0: low opacity (-6.0) -> prune
         // 1: zero quat -> prune
         // 2: all 3 scales collapsed (-24) -> prune
@@ -532,11 +532,9 @@ namespace {
         // 4: dead ghost (op=-4.0, peak=0.01, renders=40) -> prune
         // 5: newborn ghost (op=-4.0, peak=0.01, renders=10) -> keep
         // 6: free slot with low opacity -> false (already free)
-        // 7: frozen slot with low opacity -> false (frozen excluded)
-        // 8: healthy splat inside camera capsule -> prune by capsule
-        // 9: frozen splat inside camera capsule -> false (frozen excluded)
+        // 7: healthy splat inside camera capsule -> prune by capsule
         const std::vector<float> opacities = {
-            -6.0f, 1.0f, 1.0f, 1.0f, -4.0f, -4.0f, -6.0f, -6.0f, 1.0f, 1.0f};
+            -6.0f, 1.0f, 1.0f, 1.0f, -4.0f, -4.0f, -6.0f, 1.0f};
         std::vector<float> rots(kN * 4, 0.0f);
         for (size_t i = 0; i < kN; ++i) {
             rots[i * 4 + 0] = (i == 1) ? 0.0f : 1.0f;
@@ -553,17 +551,11 @@ namespace {
 
         std::vector<uint8_t> free_h(kN, 0);
         free_h[6] = 1;
-        std::vector<uint8_t> frozen_h(kN, 0);
-        frozen_h[7] = 1;
-        frozen_h[9] = 1;
 
         std::vector<float> means_h(kN * 3, 10.0f);
-        means_h[8 * 3 + 0] = 0.0f;
-        means_h[8 * 3 + 1] = 0.0f;
-        means_h[8 * 3 + 2] = 0.0f;
-        means_h[9 * 3 + 0] = 0.0f;
-        means_h[9 * 3 + 1] = 0.0f;
-        means_h[9 * 3 + 2] = 0.0f;
+        means_h[7 * 3 + 0] = 0.0f;
+        means_h[7 * 3 + 1] = 0.0f;
+        means_h[7 * 3 + 2] = 0.0f;
 
         const Tensor t_op = Tensor::from_vector(opacities, {kN}, Device::CUDA);
         const Tensor t_rot = Tensor::from_vector(rots, {kN, 4}, Device::CUDA);
@@ -575,26 +567,24 @@ namespace {
             std::vector<float>{0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {1, 8}, Device::CUDA);
 
         Tensor t_free = Tensor::empty({kN}, Device::CUDA, DataType::Bool);
-        Tensor t_frozen = Tensor::empty({kN}, Device::CUDA, DataType::Bool);
         ASSERT_EQ(cudaMemcpy(t_free.ptr<bool>(), free_h.data(), kN, cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(t_frozen.ptr<bool>(), frozen_h.data(), kN, cudaMemcpyHostToDevice), cudaSuccess);
 
         Tensor t_mask = Tensor::empty({kN}, Device::CUDA, DataType::Bool);
         launch_build_mrnf_prune_mask(
             t_op.ptr<float>(), t_rot.ptr<float>(), t_sc.ptr<float>(),
             t_pk.ptr<float>(), t_rnd.ptr<float>(),
-            t_free.ptr<bool>(), t_frozen.ptr<bool>(), kN,
+            t_free.ptr<bool>(),
             -5.54126358f, -23.0258509f,
             false, true, -3.17805383f, 0.04f, 30.0f,
             kN, t_mask.ptr<bool>());
         launch_mark_camera_free_space_prune(
             t_means.ptr<float>(), t_caps.ptr<float>(), 1, kN,
-            t_mask.ptr<bool>(), nullptr, t_free.ptr<bool>(), t_frozen.ptr<bool>(), kN);
+            t_mask.ptr<bool>(), nullptr, t_free.ptr<bool>());
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         uint8_t got[kN]{};
         ASSERT_EQ(cudaMemcpy(got, t_mask.ptr<bool>(), kN, cudaMemcpyDeviceToHost), cudaSuccess);
-        const uint8_t expected[kN] = {1, 1, 1, 0, 1, 0, 0, 0, 1, 0};
+        const uint8_t expected[kN] = {1, 1, 1, 0, 1, 0, 0, 1};
         for (size_t i = 0; i < kN; ++i) {
             EXPECT_EQ(got[i] != 0, expected[i] != 0) << "prune mask mismatch at " << i;
         }

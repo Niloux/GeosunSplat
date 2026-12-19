@@ -414,14 +414,11 @@ namespace geosun::splat::training::mrnf_strategy {
         const float min_obs,
         const size_t N,
         const bool* __restrict__ free_mask,
-        const bool* __restrict__ frozen_mask,
-        const size_t frozen_mask_size,
         bool* __restrict__ prune_mask) {
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N || prune_mask[idx])
             return;
-        if ((free_mask && free_mask[idx]) ||
-            (frozen_mask && idx < frozen_mask_size && frozen_mask[idx])) {
+        if (free_mask && free_mask[idx]) {
             return;
         }
         if (distrust[idx] >= min_distrust && obs_ema[idx] >= min_obs) {
@@ -489,9 +486,7 @@ namespace geosun::splat::training::mrnf_strategy {
         const size_t num_splats,
         bool* prune_mask,
         void* stream,
-        const bool* free_mask,
-        const bool* frozen_mask,
-        const size_t frozen_mask_size) {
+        const bool* free_mask) {
         if (num_splats == 0 || !distrust || !obs_ema || !prune_mask)
             return;
         constexpr int threads = 256;
@@ -499,7 +494,7 @@ namespace geosun::splat::training::mrnf_strategy {
         cudaStream_t s = resolve_stream(stream);
         mark_behind_ghost_prune_kernel<<<blocks, threads, 0, s>>>(
             distrust, obs_ema, min_distrust, min_obs, num_splats,
-            free_mask, frozen_mask, frozen_mask_size, prune_mask);
+            free_mask, prune_mask);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.mark_behind_ghost_prune");
     }
 

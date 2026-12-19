@@ -737,10 +737,6 @@ namespace geosun::splat::training {
                                      blend_peak_rows.numel() == static_cast<size_t>(n))
                                         ? &blend_peak_rows
                                         : nullptr;
-                                const geosun::splat::core::Tensor* const gsp_frozen_mask =
-                                    gaussian_optimizer.frozen_mask().is_valid()
-                                        ? &gaussian_optimizer.frozen_mask()
-                                        : nullptr;
                                 geosun::splat::core::Tensor* const gsp_means_grad =
                                     &gaussian_optimizer.get_grad(ParamType::Means);
                                 geosun::splat::core::Tensor* const gsp_quats_grad =
@@ -750,7 +746,7 @@ namespace geosun::splat::training {
                                 geosun::splat::core::Tensor* const gsp_opacity_grad =
                                     &gaussian_optimizer.get_grad(ParamType::Opacity);
                                 grazing_surfel_prior_->apply_regularization(
-                                    model, gsp_blend_peak, gsp_vis_gids, gsp_frozen_mask,
+                                    model, gsp_blend_peak, gsp_vis_gids,
                                     gsp_means_grad, gsp_quats_grad, gsp_scales_grad, gsp_opacity_grad,
                                     gsp_inv_pixels, gsp_ramp, gsp_stream);
                             }

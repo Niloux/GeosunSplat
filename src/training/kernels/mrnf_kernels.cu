@@ -64,7 +64,6 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* __restrict__ raw_opacities,
         const float* __restrict__ visibility,
         const bool* __restrict__ active_mask,
-        const bool* __restrict__ trainable_mask,
         const EdgeGuidance edge_guidance,
         float* __restrict__ output,
         size_t N) {
@@ -75,8 +74,6 @@ namespace geosun::splat::training::mrnf_strategy {
         float weight = opacity * static_cast<float>(visibility[i] > 0.0f);
         if (active_mask)
             weight = weight * static_cast<float>(active_mask[i]);
-        if (trainable_mask)
-            weight = weight * static_cast<float>(trainable_mask[i]);
         if (edge_guidance.scores)
             weight = weight * edge_guidance_factor(edge_guidance, i);
         output[i] = weight;
@@ -86,7 +83,6 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* raw_opacities,
         const float* visibility,
         const bool* active_mask,
-        const bool* trainable_mask,
         const EdgeGuidance edge_guidance,
         float* output,
         size_t N,
@@ -97,7 +93,7 @@ namespace geosun::splat::training::mrnf_strategy {
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
         replace_parent_weights_kernel<<<blocks, threads, 0, s>>>(
-            raw_opacities, visibility, active_mask, trainable_mask, edge_guidance, output, N);
+            raw_opacities, visibility, active_mask, edge_guidance, output, N);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.replace_parent_weights");
     }
 
@@ -171,8 +167,6 @@ namespace geosun::splat::training::mrnf_strategy {
         float* __restrict__ means,
         const float* __restrict__ raw_opacities,
         const float* __restrict__ vis_count,
-        const bool* __restrict__ frozen_mask,
-        size_t frozen_mask_size,
         float lr_mean,
         float noise_weight,
         float median_scale,
@@ -188,8 +182,6 @@ namespace geosun::splat::training::mrnf_strategy {
         // strictly holds; exits after one coalesced float load for high-opacity splats.
         const float raw_opac = raw_opacities[idx];
         if (raw_opac > max_logit)
-            return;
-        if (frozen_mask != nullptr && idx < frozen_mask_size && frozen_mask[idx])
             return;
 
         if (vis_count[idx] <= 0.0f)
@@ -218,8 +210,6 @@ namespace geosun::splat::training::mrnf_strategy {
         float* means,
         const float* raw_opacities,
         const float* vis_count,
-        const bool* frozen_mask,
-        size_t frozen_mask_size,
         float lr_mean,
         float noise_weight,
         float median_scale,
@@ -248,7 +238,6 @@ namespace geosun::splat::training::mrnf_strategy {
 
         mrnf_noise_injection_kernel<<<blocks, threads, 0, s>>>(
             means, raw_opacities, vis_count,
-            frozen_mask, frozen_mask_size,
             lr_mean, noise_weight, median_scale, max_logit, N, seed);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.noise_injection");
     }
@@ -257,8 +246,6 @@ namespace geosun::splat::training::mrnf_strategy {
     __global__ void mrnf_decay_kernel(
         float* __restrict__ raw_opacities,
         float* __restrict__ log_scales,
-        const bool* __restrict__ frozen_mask,
-        size_t frozen_mask_size,
         float opacity_decay,
         float scale_decay,
         float train_t,
@@ -268,8 +255,6 @@ namespace geosun::splat::training::mrnf_strategy {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
-            return;
-        if (frozen_mask != nullptr && idx < frozen_mask_size && frozen_mask[idx])
             return;
 
         // Opacity decay scales by reach so covered surfaces fade slowly; scale decay
@@ -295,8 +280,6 @@ namespace geosun::splat::training::mrnf_strategy {
     void launch_mrnf_decay(
         float* raw_opacities,
         float* log_scales,
-        const bool* frozen_mask,
-        size_t frozen_mask_size,
         float opacity_decay,
         float scale_decay,
         float train_t,
@@ -314,12 +297,12 @@ namespace geosun::splat::training::mrnf_strategy {
 
         if (rendered_count != nullptr) {
             mrnf_decay_kernel<true><<<blocks, threads, 0, s>>>(
-                raw_opacities, log_scales, frozen_mask, frozen_mask_size,
+                raw_opacities, log_scales,
                 opacity_decay, scale_decay, train_t, N, rendered_count, reach);
             LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
         } else {
             mrnf_decay_kernel<false><<<blocks, threads, 0, s>>>(
-                raw_opacities, log_scales, frozen_mask, frozen_mask_size,
+                raw_opacities, log_scales,
                 opacity_decay, scale_decay, train_t, N, nullptr, reach);
             LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
         }
@@ -1075,8 +1058,6 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* __restrict__ blend_peak,
         const float* __restrict__ renders,
         const bool* __restrict__ free_mask,
-        const bool* __restrict__ frozen_mask,
-        const size_t frozen_mask_size,
         const float raw_opacity_thresh,
         const float log_min_scale_thresh,
         const bool prune_ghost_unconditional,
@@ -1091,8 +1072,7 @@ namespace geosun::splat::training::mrnf_strategy {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (i >= N)
             return;
-        if ((free_mask != nullptr && free_mask[i]) ||
-            (frozen_mask != nullptr && i < frozen_mask_size && frozen_mask[i])) {
+        if (free_mask != nullptr && free_mask[i]) {
             prune_mask_out[i] = false;
             return;
         }
@@ -1126,8 +1106,6 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* blend_peak,
         const float* renders,
         const bool* free_mask,
-        const bool* frozen_mask,
-        const size_t frozen_mask_size,
         const float raw_opacity_thresh,
         const float log_min_scale_thresh,
         const bool prune_ghost_unconditional,
@@ -1152,7 +1130,7 @@ namespace geosun::splat::training::mrnf_strategy {
         cudaStream_t s = resolve_stream(stream);
         build_mrnf_prune_mask_kernel<<<blocks, threads, 0, s>>>(
             raw_opacities, rotation_raw, log_scales, blend_peak, renders,
-            free_mask, frozen_mask, frozen_mask_size,
+            free_mask,
             raw_opacity_thresh, log_min_scale_thresh,
             prune_ghost_unconditional, prune_ghost_by_peak,
             ghost_raw_opacity_thresh, ghost_peak_thresh, ghost_min_renders,
@@ -1167,14 +1145,11 @@ namespace geosun::splat::training::mrnf_strategy {
         const int num_capsules,
         const size_t num_splats,
         bool* __restrict__ prune_mask,
-        const bool* __restrict__ free_mask,
-        const bool* __restrict__ frozen_mask,
-        const size_t frozen_mask_size) {
+        const bool* __restrict__ free_mask) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         const bool active =
             i < num_splats && !prune_mask[i] &&
-            !(free_mask != nullptr && free_mask[i]) &&
-            !(frozen_mask != nullptr && i < frozen_mask_size && frozen_mask[i]);
+            !(free_mask != nullptr && free_mask[i]);
         float px = 0.0f, py = 0.0f, pz = 0.0f;
         if (active) {
             px = means[i * 3 + 0];
@@ -1268,16 +1243,14 @@ namespace geosun::splat::training::mrnf_strategy {
         const size_t num_splats,
         bool* prune_mask,
         void* stream,
-        const bool* free_mask,
-        const bool* frozen_mask,
-        const size_t frozen_mask_size) {
+        const bool* free_mask) {
         if (num_capsules <= 0 || num_splats == 0)
             return;
         LFS_ASSERT(means != nullptr && capsules != nullptr && prune_mask != nullptr);
         const int blocks = static_cast<int>((num_splats + kFreeSpaceThreads - 1) / kFreeSpaceThreads);
         cudaStream_t s = resolve_stream(stream);
         mark_camera_free_space_prune_kernel<<<blocks, kFreeSpaceThreads, 0, s>>>(
-            means, capsules, num_capsules, num_splats, prune_mask, free_mask, frozen_mask, frozen_mask_size);
+            means, capsules, num_capsules, num_splats, prune_mask, free_mask);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.mark_camera_free_space_prune");
     }
 

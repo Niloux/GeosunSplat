@@ -81,8 +81,7 @@ namespace geosun::splat::training::morton {
     using RowSource = std::function<void(const RowVisitor&)>;
 
     /// Apply Morton ordering to all per-Gaussian model parameters, optimizer
-    /// moments, row-indexed aux tensors on `splat` and `extra_rows`. Skips
-    /// (and logs at debug) when FrozenRange spans are active, and leaves
+    /// moments, row-indexed aux tensors on `splat` and `extra_rows`. Leaves
     /// everything untouched when its buffers do not fit in VRAM.
     [[nodiscard]] ReorderResult apply_morton_reorder(
         geosun::splat::core::SplatData& splat,

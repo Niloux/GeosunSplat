@@ -26,13 +26,11 @@ namespace geosun::splat::core {
     class Camera;
     class SplatData;
     struct PointCloud;
-    struct MeshData;
 } // namespace geosun::splat::core
 
 namespace geosun::splat::io {
 
     // Import types from geosun::splat::core for convenience
-    using geosun::splat::core::MeshData;
     using geosun::splat::core::PointCloud;
     using geosun::splat::core::SplatData;
     using geosun::splat::core::Tensor;
@@ -72,7 +70,6 @@ namespace geosun::splat::io {
         bool load_masks = false;
         bool load_depths = false;
         bool load_normals = false;
-        bool mesh_geometry_only = false;
         // Export needs every splat, including the leaves of a streamed RAD.
         // Other formats already load their complete payload.
         bool full_detail = false;
@@ -128,7 +125,7 @@ namespace geosun::splat::io {
     };
 
     struct LoadResult {
-        std::variant<std::shared_ptr<SplatData>, LoadedScene, std::shared_ptr<MeshData>> data;
+        std::variant<std::shared_ptr<SplatData>, LoadedScene> data;
         Tensor scene_center;
         bool images_have_alpha = false;
         std::string loader_used;

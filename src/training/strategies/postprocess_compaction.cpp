@@ -41,13 +41,6 @@ namespace geosun::splat::training {
                                std::format("retained indices must be unique, ascending and in [0,N) (position={}, index={}, N={})",
                                            i, kept[i], old_size));
             }
-            for (const auto& range : model.frozen_ranges()) {
-                const size_t end = range.start + std::min(range.count, old_size - std::min(range.start, old_size));
-                for (size_t row = range.start; row < end; ++row) {
-                    LFS_ASSERT_MSG(std::binary_search(kept, kept + count, static_cast<int64_t>(row)),
-                                   std::format("postprocess compaction must retain frozen rows (missing row={}, K={})", row, count));
-                }
-            }
             if (model.has_deleted_mask()) {
                 LFS_ASSERT_MSG(model.deleted_mask_matches_size(),
                                std::format("postprocess deleted mask must match model rows (mask={}, N={})", model.deleted().numel(), old_size));
@@ -75,15 +68,12 @@ namespace geosun::splat::training {
                 model.opacity_raw().index_select(0, keep_indices),
                 model.get_scene_scale());
             staged_model.set_active_sh_degree(model.get_active_sh_degree());
-            staged_model.set_frozen_ranges(model.frozen_ranges());
-            remap_frozen_ranges_after_compaction(staged_model, keep_indices, old_size);
 
             auto staged_strategy = std::make_unique<MRNF>(staged_model);
             auto compact_params = params;
             compact_params.max_cap = static_cast<int>(count);
             staged_strategy->initialize(compact_params);
             staged_strategy->set_optimization_params(params);
-            apply_frozen_ranges_to_optimizer(staged_model, staged_strategy->get_optimizer(), 0.0f);
             LFS_ASSERT_MSG(adopter->can_adopt_checkpoint_state(*staged_strategy),
                            std::format("strategy must accept staged compaction state (strategy={}, K={})", strategy.strategy_type(), count));
             if (prepare_state) {
@@ -98,9 +88,6 @@ namespace geosun::splat::training {
                     LFS_CUDA_CHECK(cudaStreamSynchronize(tensor->stream()));
             }
             static_assert(std::is_nothrow_move_assignable_v<core::SplatData>);
-            // Strategy adoption only transfers serialized Adam state. Install
-            // the already-prepared runtime mask before the no-throw commit.
-            strategy.get_optimizer().set_frozen_mask(staged_strategy->get_optimizer().frozen_mask());
             staged_model.set_capacity_ensure(model.release_capacity_ensure());
             model = std::move(staged_model);
             adopter->adopt_checkpoint_state(*staged_strategy);

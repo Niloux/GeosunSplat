@@ -243,7 +243,7 @@ TEST(GrazingSurfelPriorTest, PlanarityAndCapsuleFiltering) {
     Tensor opacity_grad = Tensor::zeros({3}, Device::CUDA);
 
     gsp.apply_regularization(
-        model, nullptr, nullptr, nullptr,
+        model, nullptr, nullptr,
         &means_grad, &quats_grad, &scales_grad, &opacity_grad,
         1.0f / 1000.0f, 1.0f);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -382,7 +382,6 @@ TEST(GrazingSurfelPriorTest, AnalyticalGradientsMatchFiniteDifferences) {
                           const float w_op,
                           const float w_plane,
                           bool is_deleted = false,
-                          bool is_frozen = false,
                           float blend_peak_val = 1.0f) {
         const Tensor fov_gpu = Tensor::from_vector({fov_hit}, {1}, Device::CUDA);
         const Tensor cos_gpu = Tensor::from_vector({cos_inc}, {1}, Device::CUDA);
@@ -392,7 +391,6 @@ TEST(GrazingSurfelPriorTest, AnalyticalGradientsMatchFiniteDifferences) {
         const Tensor o_gpu = Tensor::from_vector({op_raw}, {1}, Device::CUDA);
         const Tensor bp_gpu = Tensor::from_vector({blend_peak_val}, {1}, Device::CUDA);
         const Tensor del_gpu = Tensor::from_vector(std::vector<bool>{is_deleted}, {1}, Device::CUDA);
-        const Tensor frz_gpu = Tensor::from_vector(std::vector<bool>{is_frozen}, {1}, Device::CUDA);
 
         Tensor mg = Tensor::zeros({1, 3}, Device::CUDA);
         Tensor qg = Tensor::zeros({1, 4}, Device::CUDA);
@@ -416,8 +414,6 @@ TEST(GrazingSurfelPriorTest, AnalyticalGradientsMatchFiniteDifferences) {
         p.opacity_raw = o_gpu.ptr<float>();
         p.blend_peak = bp_gpu.ptr<float>();
         p.deleted_mask = del_gpu.ptr<bool>();
-        p.frozen_mask = frz_gpu.ptr<bool>();
-        p.frozen_n = 1;
         p.num_splats = 1;
         p.means_grad = mg.ptr<float>();
         p.quats_grad = qg.ptr<float>();
@@ -592,9 +588,8 @@ TEST(GrazingSurfelPriorTest, AnalyticalGradientsMatchFiniteDifferences) {
         EXPECT_GT(std::abs(sg_nf[0]) + std::abs(sg_nf[1]) + std::abs(sg_nf[2]), 0.0f);
     }
     expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 0, 4.f, 4.f, 5.f, 6.f));
-    expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 3, 4.f, 4.f, 5.f, 6.f, true, false, 1.0f));
-    expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 3, 4.f, 4.f, 5.f, 6.f, false, true, 1.0f));
-    expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 3, 4.f, 4.f, 5.f, 6.f, false, false, 0.0f));
+    expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 3, 4.f, 4.f, 5.f, 6.f, true, 1.0f));
+    expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, 0.0f, 0.12f, 3, 4.f, 4.f, 5.f, 6.f, false, 0.0f));
     expect_all_zero(run_kernel(pos_out, q_tilt, ls_aniso, -3.0f, 0.12f, 3, 4.f, 4.f, 5.f, 6.f));
 
     // Giant guard: s_max = exp(-0.5) = 0.6065m > 0.30m -> zero L_cov and zero L_op.

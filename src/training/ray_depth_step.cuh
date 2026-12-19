@@ -67,7 +67,7 @@ namespace geosun::splat::training::ray_depth {
 
     // Steps 1 to 7 for one splat whose data gradient on its mean, g_x, is nonzero. lr is the
     // coordinate's step bound for this row; step_bound is the row's position learning rate in
-    // world units times kSidewaysSteps (both zero for a frozen row). Updates the moments.
+    // world units times kSidewaysSteps. Updates the moments.
     LFS_RAY_DEPTH_FN Proposal propose(float* row, const float* x, const float* log_scale, const float* quat,
                                       const float* camera, const float* g_x, const float lr,
                                       const float step_bound) {
@@ -173,16 +173,12 @@ namespace geosun::splat::training::ray_depth {
             row[k] += (camera[k] - row[k]) * kObserverRate;
     }
 
-    // The coordinate's share of the position step of a row with the given frozen / crop-box
+    // The coordinate's share of the position step of a row with the given crop-box
     // damping; zero when the row takes no ordinary step.
     LFS_RAY_DEPTH_FN float row_lr_scale(const unsigned row,
-                                        const bool* frozen_mask, const int frozen_mask_size,
-                                        const float frozen_lr_scale,
                                         const bool* crop_mask, const int crop_mask_size,
                                         const float crop_lr_scale) {
         float scale = 1.0f;
-        if (frozen_mask != nullptr && row < static_cast<unsigned>(frozen_mask_size) && frozen_mask[row])
-            scale *= frozen_lr_scale;
         if (crop_mask != nullptr && row < static_cast<unsigned>(crop_mask_size) && crop_mask[row])
             scale *= crop_lr_scale;
         return scale;

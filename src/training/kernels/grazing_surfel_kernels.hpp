@@ -92,8 +92,6 @@ namespace geosun::splat::training::kernels {
         const float* opacity_raw = nullptr; // [N]
         const float* blend_peak = nullptr;  // [N], nullable
         const bool* deleted_mask = nullptr; // [N], nullable
-        const bool* frozen_mask = nullptr;  // [frozen_n], nullable
-        size_t frozen_n = 0;
         const int32_t* vis_gids = nullptr;  // [work_n], nullable
         size_t num_splats = 0;
         size_t work_n = 0;

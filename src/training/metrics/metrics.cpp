@@ -25,7 +25,6 @@
 #include "io/pipelined_image_loader.hpp"
 #include "kernels/image_kernels.hpp"
 #include "training/kernels/ssim.cuh"
-#include "mesh_mask_kernels.cuh"
 #include "training/components/calibration_correction.hpp"
 #include "training/kernels/background_sh_math.hpp"
 #include <algorithm>
@@ -197,12 +196,10 @@ namespace geosun::splat::training {
             geosun::splat::io::LoadParams load_params;
             load_params.resize_factor = params.dataset.resize_factor;
             load_params.max_width = params.dataset.max_width;
-            // Only an 8-bit reference evaluated on the 8-bit grid loads as bytes. Other references are decoded at the
-            // file's full precision and put on the requested grid after resizing, so both images are rounded once
+            // Only an 8-bit reference loads as bytes. Other references are decoded at the
+            // file's full precision and put on their grid after resizing, so both images are rounded once
             // and alike.
-            const bool exact_uint8 =
-                evaluation_bit_depth(camera.image_path(), params.optimization.eval_bit_depth) == 8 &&
-                evaluation_bit_depth(camera.image_path(), geosun::splat::core::param::EvalBitDepth::Auto) == 8;
+            const bool exact_uint8 = evaluation_bit_depth(camera.image_path()) == 8;
             load_params.output_uint8 = exact_uint8;
             load_params.decode_float = !exact_uint8;
             load_params.skip_blob_cache = true;
@@ -247,18 +244,7 @@ namespace geosun::splat::training {
         return image.clamp(0.0f, 1.0f).contiguous();
     }
 
-    int evaluation_bit_depth(const std::filesystem::path& reference, const geosun::splat::core::param::EvalBitDepth setting) {
-        using geosun::splat::core::param::EvalBitDepth;
-        switch (setting) {
-        case EvalBitDepth::Eight:
-            return 8;
-        case EvalBitDepth::Sixteen:
-            return 16;
-        case EvalBitDepth::Float:
-            return 32;
-        case EvalBitDepth::Auto:
-            break;
-        }
+    int evaluation_bit_depth(const std::filesystem::path& reference) {
         const float step = geosun::splat::core::image_quantization_step(reference);
         if (step == 1.0f / 255.0f)
             return 8;
@@ -494,88 +480,6 @@ namespace geosun::splat::training {
         });
     }
 
-    geosun::splat::Result<EvaluationMesh> load_evaluation_mesh(
-        const std::filesystem::path&, const std::array<float, 3>&) {
-        return evaluation_error("Mesh evaluation masks are unavailable in this slim build",
-                                LFS_SOURCE_SITE_CURRENT());
-    }
-
-    geosun::splat::Result<geosun::splat::core::SplatData> load_evaluation_splat(
-        const std::filesystem::path& path, const std::array<float, 3>& training_origin) {
-        if (!geosun::splat::io::is_gaussian_splat_ply(path))
-            return evaluation_error("the file is not a splat PLY", LFS_SOURCE_SITE_CURRENT());
-        auto loaded = geosun::splat::io::Loader::create()->load(path);
-        if (!loaded)
-            return evaluation_error(loaded.error().format(), LFS_SOURCE_SITE_CURRENT());
-        auto* const splat = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded->data);
-        if (!splat || !*splat || (*splat)->size() == 0)
-            return evaluation_error("the file does not contain splats", LFS_SOURCE_SITE_CURRENT());
-        auto model = std::move(**splat);
-        model.set_sh_degree(0);
-        assert(model.means().ndim() == 2 && model.means().shape()[1] == 3);
-        const auto origin = geosun::splat::core::Tensor::from_vector(
-            {training_origin[0], training_origin[1], training_origin[2]},
-            geosun::splat::core::TensorShape({1, 3}), model.means().device());
-        model.means() = (model.means() - origin).contiguous();
-        return model;
-    }
-
-    geosun::splat::Result<geosun::splat::core::Tensor> load_evaluation_points(
-        const std::filesystem::path& path, const std::array<float, 3>& training_origin) {
-        geosun::splat::core::Tensor means;
-        if (geosun::splat::io::is_gaussian_splat_ply(path)) {
-            auto loaded = geosun::splat::io::Loader::create()->load(path);
-            if (!loaded)
-                return evaluation_error(loaded.error().format(), LFS_SOURCE_SITE_CURRENT());
-            const auto* splat = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded->data);
-            if (!splat || !*splat)
-                return evaluation_error("the file does not contain splats", LFS_SOURCE_SITE_CURRENT());
-            means = (*splat)->means();
-        } else {
-            auto cloud = geosun::splat::io::load_ply_point_cloud(path);
-            if (!cloud)
-                return evaluation_error(cloud.error(), LFS_SOURCE_SITE_CURRENT());
-            means = cloud->means;
-        }
-        if (!means.is_valid() || means.numel() == 0)
-            return evaluation_error("the file has no points", LFS_SOURCE_SITE_CURRENT());
-        assert(means.ndim() == 2 && means.shape()[1] == 3);
-        const auto origin = geosun::splat::core::Tensor::from_vector(
-            {training_origin[0], training_origin[1], training_origin[2]},
-            geosun::splat::core::TensorShape({1, 3}), geosun::splat::core::Device::CUDA);
-        return (means.to(geosun::splat::core::Device::CUDA).to(geosun::splat::core::DataType::Float32) - origin).contiguous();
-    }
-
-    std::array<std::array<float, 3>, 8> axis_aligned_box_corners(
-        const std::array<float, 6>& box, const std::array<float, 3>& training_origin) {
-        std::array<std::array<float, 3>, 8> corners{};
-        for (size_t corner = 0; corner < corners.size(); ++corner) {
-            for (size_t axis = 0; axis < 3; ++axis) {
-                assert(box[axis] < box[axis + 3]);
-                corners[corner][axis] = box[(corner >> axis) & 1 ? axis + 3 : axis] - training_origin[axis];
-            }
-        }
-        return corners;
-    }
-
-    EvaluationMesh make_evaluation_box(const std::array<std::array<float, 3>, 8>& corners, const bool invert) {
-        std::vector<float> vertices;
-        vertices.reserve(8 * 3);
-        for (const auto& corner : corners)
-            vertices.insert(vertices.end(), corner.begin(), corner.end());
-        static const std::vector<int> faces{0, 2, 6, 0, 6, 4, 1, 3, 7, 1, 7, 5,
-                                            0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
-                                            0, 1, 3, 0, 3, 2, 4, 5, 7, 4, 7, 6};
-        const auto& a = corners[0];
-        const auto& b = corners[7];
-        const float diagonal = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-        return EvaluationMesh{
-            .vertices = geosun::splat::core::Tensor::from_vector(vertices, geosun::splat::core::TensorShape({8, 3}), geosun::splat::core::Device::CUDA),
-            .indices = geosun::splat::core::Tensor::from_vector(faces, geosun::splat::core::TensorShape({12, 3}), geosun::splat::core::Device::CUDA),
-            .z_near = std::max(1.0e-6f, 1.0e-4f * diagonal),
-            .invert = invert};
-    }
-
     geosun::splat::Result<PreparedEvaluationView> prepare_evaluation_view(
         geosun::splat::core::Camera& camera,
         const geosun::splat::core::param::TrainingParameters& params,
@@ -586,10 +490,7 @@ namespace geosun::splat::training {
         const geosun::splat::core::Tensor& background,
         const int warp_supersample) {
         assert(warp_supersample >= 1);
-        const auto* mesh = mask_sources.mesh;
-        const auto* points = mask_sources.points;
         const auto* mask_folder = mask_sources.folder;
-        const auto* mask_splat = mask_sources.splat;
         RestoreCameraImageDimensions restore_dimensions{
             camera, camera.image_width(), camera.image_height(), camera.image_size_loaded()};
 
@@ -607,7 +508,7 @@ namespace geosun::splat::training {
                     fallback_image_loader = make_eval_image_loader(params);
                     image_loader = fallback_image_loader.get();
                 }
-                inputs.bit_depth = evaluation_bit_depth(camera.image_path(), params.optimization.eval_bit_depth);
+                inputs.bit_depth = evaluation_bit_depth(camera.image_path());
                 const auto load_params = evaluation_load_params(camera, params);
                 inputs.gt_image = image_loader->load_image_immediate(camera.image_path(), load_params);
                 if (!inputs.gt_image.is_valid() || inputs.gt_image.ndim() != 3 ||
@@ -635,7 +536,7 @@ namespace geosun::splat::training {
                         return evaluation_error(std::format("evaluation mask '{}' does not match the image size",
                                                             geosun::splat::core::path_to_utf8(mask_path)),
                                                 LFS_SOURCE_SITE_CURRENT());
-                } else if (!mesh && eval_uses_masks(params.optimization.mask_mode)) {
+                } else if (eval_uses_masks(params.optimization.mask_mode)) {
                     auto mask_config = metrics_mask_config_from(params);
                     mask_config.replace_gt_image = false;
                     const bool alpha_as_mask = params.optimization.use_alpha_as_mask &&
@@ -677,30 +578,6 @@ namespace geosun::splat::training {
                 .cy = cy};
 
             const cudaStream_t consumer = geosun::splat::core::getCurrentCUDAStream();
-            // The rasterizers hand out per-thread output buffers that the next render overwrites, so the splat mask
-            // renders before the scored image and keeps only its coverage. Same camera and rasterizer as the scored
-            // image, so it follows the same lens.
-            geosun::splat::core::Tensor splat_coverage;
-            if (mask_splat) {
-                auto& model = const_cast<geosun::splat::core::SplatData&>(mask_splat->model);
-                auto mask_background =
-                    background.is_valid() ? background : geosun::splat::core::Tensor::zeros({3}, geosun::splat::core::Device::CUDA);
-                geosun::splat::core::Tensor alpha;
-                try {
-                    alpha = gsplat_rasterize(*render_camera, model, mask_background, 1.0f,
-                                             GsplatRenderMode::RGB, true)
-                                .alpha;
-                } catch (const std::exception& e) {
-                    // LFS-CENSUS-OK(empty-catch): converted into a typed evaluation error
-                    return evaluation_error(std::string("splat mask render failed: ") + e.what(),
-                                            LFS_SOURCE_SITE_CURRENT());
-                }
-                if (!alpha.is_valid())
-                    return evaluation_error("splat mask render has no alpha", LFS_SOURCE_SITE_CURRENT());
-                alpha.sync_to_stream(consumer);
-                splat_coverage = squeeze_to_hw(alpha).ge(mask_splat->opacity).to(geosun::splat::core::DataType::UInt8);
-            }
-
             auto rendered = render(*render_camera, dilation_scale);
             if (!rendered)
                 return std::move(rendered.error());
@@ -742,72 +619,6 @@ namespace geosun::splat::training {
                 metric_mask = without_wedges(metric_mask);
             }
 
-            if (const auto range = geosun::splat::core::param::parse_eval_mask_depth(params.optimization.eval_mask)) {
-                if (!rendered->output.depth.is_valid() || !rendered->output.alpha.is_valid())
-                    return evaluation_error("a depth evaluation mask needs rendered depth and alpha",
-                                            LFS_SOURCE_SITE_CURRENT());
-                const auto alpha = squeeze_to_hw(rendered->output.alpha);
-                const auto depth = squeeze_to_hw(rendered->output.depth);
-                assert(alpha.ndim() == 2 && alpha.shape() == depth.shape());
-                // Both rasterizers return alpha-weighted accumulated depth.
-                const auto expected = depth / alpha.clamp_min(1.0e-6f);
-                const auto coverage = (alpha.gt(0.5f) && expected.ge((*range)[0]) && expected.le((*range)[1]))
-                                          .to(geosun::splat::core::DataType::UInt8);
-                metric_mask = validity_mask.is_valid()
-                                  ? (coverage.to(geosun::splat::core::DataType::Float32) *
-                                     validity_mask.to(geosun::splat::core::DataType::Float32))
-                                        .gt(0.5f)
-                                        .to(geosun::splat::core::DataType::UInt8)
-                                        .contiguous()
-                                  : coverage.contiguous();
-                if (metric_mask.to(geosun::splat::core::DataType::Float32).sum().item<float>() <= 0.0f)
-                    return evaluation_error("depth mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
-            }
-
-            if (splat_coverage.is_valid()) {
-                metric_mask = validity_mask.is_valid()
-                                  ? (splat_coverage.to(geosun::splat::core::DataType::Float32) *
-                                     validity_mask.to(geosun::splat::core::DataType::Float32))
-                                        .gt(0.5f)
-                                        .to(geosun::splat::core::DataType::UInt8)
-                                        .contiguous()
-                                  : splat_coverage.contiguous();
-                if (metric_mask.to(geosun::splat::core::DataType::Float32).sum().item<float>() <= 0.0f)
-                    return evaluation_error("splat mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
-            }
-
-            if (points) {
-                const auto stream = rendered->output.image.stream();
-                const auto R = camera.R().cpu().contiguous().to_vector();
-                const auto T = camera.T().cpu().contiguous().to_vector();
-                MeshMaskCamera point_camera;
-                point_camera.world_to_camera = {R[0], R[1], R[2], T[0],
-                                                R[3], R[4], R[5], T[1],
-                                                R[6], R[7], R[8], T[2]};
-                point_camera.fx = geometry.fx;
-                point_camera.fy = geometry.fy;
-                point_camera.cx = geometry.cx;
-                point_camera.cy = geometry.cy;
-                point_camera.width = geometry.width;
-                point_camera.height = geometry.height;
-                auto coverage = splat_point_coverage(points->means, point_camera, points->radius, points->close,
-                                                     stream);
-                metric_mask = validity_mask.is_valid()
-                                  ? (coverage.to(geosun::splat::core::DataType::Float32) *
-                                     validity_mask.to(geosun::splat::core::DataType::Float32))
-                                        .gt(0.5f)
-                                        .to(geosun::splat::core::DataType::UInt8)
-                                        .contiguous()
-                                  : coverage;
-                if (metric_mask.to(geosun::splat::core::DataType::Float32).sum().item<float>() <= 0.0f)
-                    return evaluation_error("point mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
-            }
-
-            if (mesh) {
-                return evaluation_error("Mesh evaluation masks are unavailable in this slim build",
-                                        LFS_SOURCE_SITE_CURRENT());
-            }
-
             if (rendered->raw_image.is_valid())
                 rendered->raw_image = rendered->raw_image.clamp(0.0f, 1.0f);
             const bool want_aligned =
@@ -829,9 +640,7 @@ namespace geosun::splat::training {
                 assert(metric_mask.shape()[1] == inputs.gt_image.shape()[2]);
             }
 
-            const bool user_mask_applied = inputs.user_mask.is_valid() || mesh != nullptr || points != nullptr ||
-                                           mask_splat != nullptr ||
-                                           geosun::splat::core::param::is_eval_mask_depth(params.optimization.eval_mask);
+            const bool user_mask_applied = inputs.user_mask.is_valid();
             const auto& shutter_motion = render_camera->rolling_shutter();
             const int shutter_extent = shutter_motion && shutter_motion->readout_rows
                                            ? render_height
@@ -851,9 +660,7 @@ namespace geosun::splat::training {
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
                 .validity_mask_applied = corner_wedges.has_value(),
-                .erode_ssim_mask = mesh != nullptr || points != nullptr || mask_folder != nullptr ||
-                                   mask_splat != nullptr || corner_wedges.has_value() ||
-                                   geosun::splat::core::param::is_eval_mask_depth(params.optimization.eval_mask),
+                .erode_ssim_mask = mask_folder != nullptr || corner_wedges.has_value(),
                 .user_mask_applied = user_mask_applied,
                 .rolling_shutter_active = rolling_shutter_active};
         } catch (const std::exception& e) {
@@ -1367,50 +1174,24 @@ namespace geosun::splat::training {
                _params.optimization.eval_steps.cend();
     }
 
-    geosun::splat::Result<bool> MetricsEvaluator::install_eval_mask_source(const std::array<float, 3>& training_origin) {
+    geosun::splat::Result<bool> MetricsEvaluator::install_eval_mask_source() {
         namespace param = geosun::splat::core::param;
         const auto& spec = _params.optimization.eval_mask;
-        if (const auto file = param::eval_mask_splat_file(spec)) {
-            auto splat = load_evaluation_splat(geosun::splat::core::utf8_to_path(std::string(*file)), training_origin);
-            if (!splat)
-                return evaluation_error(std::format("Failed to load evaluation splat '{}': {}", *file,
-                                                    splat.error().detail()),
-                                        LFS_SOURCE_SITE_CURRENT());
-            LOG_INFO("Evaluation mask: {} splats from {} at opacity {}", splat->size(), *file,
-                     _params.optimization.eval_mask_opacity);
-            set_eval_splat(EvaluationSplat{.model = std::move(*splat), .opacity = _params.optimization.eval_mask_opacity});
-        } else if (const auto file = param::eval_mask_points_file(spec)) {
-            auto means = load_evaluation_points(geosun::splat::core::utf8_to_path(std::string(*file)), training_origin);
-            if (!means)
-                return evaluation_error(std::format("Failed to load evaluation points '{}': {}", *file,
-                                                    means.error().detail()),
-                                        LFS_SOURCE_SITE_CURRENT());
-            LOG_INFO("Evaluation mask: {} points from {}", means->shape()[0], *file);
-            set_eval_points(EvaluationPoints{.means = std::move(*means)});
-        } else if (param::is_eval_mask_folder(spec)) {
-            const auto folder = geosun::splat::core::utf8_to_path(std::string(param::eval_mask_folder(spec)));
-            std::error_code folder_error;
-            if (!geosun::splat::core::native_fs::is_directory(folder, folder_error))
-                return evaluation_error(std::format("Evaluation mask folder '{}' does not exist",
-                                                    geosun::splat::core::path_to_utf8(folder)),
-                                        LFS_SOURCE_SITE_CURRENT());
-            set_eval_mask_folder(std::make_shared<const geosun::splat::io::MaskDirCache>(geosun::splat::io::MaskDirCache::for_folder(folder)));
-            LOG_INFO("Evaluation mask: masks from {}", geosun::splat::core::path_to_utf8(folder));
-        } else if (const auto box = param::parse_eval_mask_box(spec)) {
-            set_eval_mesh(make_evaluation_box(axis_aligned_box_corners(*box, training_origin), false));
-            LOG_INFO("Evaluation mask: {}", spec);
-        } else if (param::is_eval_mask_cropbox(spec) || param::is_eval_mask_points(spec) ||
-                   param::is_eval_mask_depth(spec)) {
+        if (spec.empty() || spec == "none")
             return false;
-        } else {
-            auto mesh = load_evaluation_mesh(geosun::splat::core::utf8_to_path(spec), training_origin);
-            if (!mesh)
-                return evaluation_error(std::format("Failed to load evaluation mesh '{}': {}", spec,
-                                                    mesh.error().detail()),
-                                        LFS_SOURCE_SITE_CURRENT());
-            LOG_INFO("Evaluation mask: {} triangles from {}", mesh->indices.shape()[0], spec);
-            set_eval_mesh(std::move(*mesh));
+        if (!param::is_eval_mask_folder(spec)) {
+            return evaluation_error(
+                std::format("Unsupported eval_mask '{}'; only empty, 'none', or masks:<folder> is supported", spec),
+                LFS_SOURCE_SITE_CURRENT());
         }
+        const auto folder = geosun::splat::core::utf8_to_path(std::string(param::eval_mask_folder(spec)));
+        std::error_code folder_error;
+        if (!geosun::splat::core::native_fs::is_directory(folder, folder_error))
+            return evaluation_error(std::format("Evaluation mask folder '{}' does not exist",
+                                                geosun::splat::core::path_to_utf8(folder)),
+                                    LFS_SOURCE_SITE_CURRENT());
+        set_eval_mask_folder(std::make_shared<const geosun::splat::io::MaskDirCache>(geosun::splat::io::MaskDirCache::for_folder(folder)));
+        LOG_INFO("Evaluation mask: masks from {}", geosun::splat::core::path_to_utf8(folder));
         return true;
     }
 

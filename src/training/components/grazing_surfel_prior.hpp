@@ -44,7 +44,6 @@ namespace geosun::splat::training {
             const core::SplatData& model,
             const core::Tensor* blend_peak,
             const core::Tensor* vis_gids,
-            const core::Tensor* frozen_mask,
             core::Tensor* means_grad,
             core::Tensor* quats_grad,
             core::Tensor* scales_grad,

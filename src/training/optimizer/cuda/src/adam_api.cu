@@ -18,9 +18,6 @@ namespace fast_lfs::optimizer {
         std::uint8_t* packed,
         float* bounds,
         const float* param_grad,
-        const bool* frozen_mask,
-        const int frozen_mask_size,
-        const float frozen_lr_scale,
         const bool* crop_damping_mask,
         const int crop_damping_mask_size,
         const float cropbox_lr_scale,
@@ -59,7 +56,6 @@ namespace fast_lfs::optimizer {
         auto launch_contiguous = [&]<int BITS, int MAX_ATTR>() {
             kernels::adam::adam_step_joint_contiguous_cu<BITS, MAX_ATTR><<<n_blocks, kBS, 0, stream>>>(
                 param, packed, bounds, param_grad,
-                frozen_mask, frozen_mask_size, frozen_lr_scale,
                 crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
                 n_prims, n_attr, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,
@@ -85,9 +81,6 @@ namespace fast_lfs::optimizer {
     void adam_step_joint_contiguous_batched(
         const JointContiguousBatchEntry* host_entries,
         const int n_entries,
-        const bool* frozen_mask,
-        const int frozen_mask_size,
-        const float frozen_lr_scale,
         const bool* crop_damping_mask,
         const int crop_damping_mask_size,
         const float cropbox_lr_scale,
@@ -152,7 +145,6 @@ namespace fast_lfs::optimizer {
             kernels::adam::adam_step_joint_contiguous_batched_cu<16, MEAN_STEP_ENABLED>
                 <<<grid, kBS, 0, stream>>>(
                     batch,
-                    frozen_mask, frozen_mask_size, frozen_lr_scale,
                     crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
                     beta1, beta2, eps,
                     mean_step_scale_raw, mean_step_scale_n, mean_step_median_extent,

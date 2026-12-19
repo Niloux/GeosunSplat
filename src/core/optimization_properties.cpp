@@ -734,20 +734,9 @@ namespace geosun::splat::core::param {
             .locale("training_params.eval_flip")
             .tooltip("training.tooltip.eval_flip")
             .all_strategies()
-            .enum_prop(&OptimizationParameters::eval_bit_depth,
-                       "eval_bit_depth", "Eval Bit Depth", d.eval_bit_depth,
-                       {{"Auto", EvalBitDepth::Auto, "training.options.eval_bit_depth.auto", "auto"},
-                        {"8-bit", EvalBitDepth::Eight, "training.options.eval_bit_depth.eight", "8"},
-                        {"16-bit", EvalBitDepth::Sixteen, "training.options.eval_bit_depth.sixteen", "16"},
-                        {"Float", EvalBitDepth::Float, "training.options.eval_bit_depth.float", "float"}},
-                       "Grid the render is quantized to before evaluation metrics: auto = each reference "
-                       "image's own encoding (8-bit, 16-bit or float)")
-            .locale("training_params.eval_bit_depth")
-            .tooltip("training.tooltip.eval_bit_depth")
-            .all_strategies()
             .string_prop(&OptimizationParameters::eval_mask,
                          "eval_mask", "Evaluation Mask", d.eval_mask,
-                         "Scores only part of each evaluated image (a mesh, a box, the crop box, a mask folder, a depth range, points or a splat); training is not affected")
+                         "Scores only part of each evaluated image using a mask folder (masks:<folder>); training is not affected")
             .locale("training_params.eval_mask")
             .tooltip("training.tooltip.eval_mask")
             .flags(PROP_NEEDS_RESTART)
@@ -758,15 +747,6 @@ namespace geosun::splat::core::param {
                          "first is the headline set, whose scores go to metrics.csv, the log and this panel")
             .locale("training_params.eval_mask_report")
             .tooltip("training.tooltip.eval_mask_report")
-            .all_strategies()
-            .float_prop(&OptimizationParameters::eval_mask_opacity,
-                        "eval_mask_opacity", "Splat Mask Opacity", d.eval_mask_opacity, 0.01f, 1.0f,
-                        "Rendered opacity a pixel needs to count as covered by a splat mask; lower widens the mask past the outline, higher pulls it in")
-            .locale("training_params.eval_mask_opacity")
-            .tooltip("training.tooltip.eval_mask_opacity")
-            .precision(2)
-            .ui_step(0.05)
-            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .float_prop(&OptimizationParameters::steps_scaler,
                         "steps_scaler", "Steps Scaler", d.steps_scaler, 0.0f, 10.0f,

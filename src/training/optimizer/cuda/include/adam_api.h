@@ -70,9 +70,6 @@ namespace fast_lfs::optimizer {
         int n = 0;
         float lr = 0.0f;
         float mean_lr = 0.0f; // position learning rate, world units
-        const bool* frozen_mask = nullptr;
-        int frozen_mask_size = 0;
-        float frozen_lr_scale = 0.0f;
         const bool* crop_damping_mask = nullptr;
         int crop_damping_mask_size = 0;
         float cropbox_lr_scale = 1.0f;
@@ -97,9 +94,6 @@ namespace fast_lfs::optimizer {
         std::uint8_t* packed,
         float* bounds,
         const float* param_grad,
-        const bool* frozen_mask,
-        int frozen_mask_size,
-        float frozen_lr_scale,
         const bool* crop_damping_mask,
         int crop_damping_mask_size,
         float cropbox_lr_scale,
@@ -126,9 +120,6 @@ namespace fast_lfs::optimizer {
     void adam_step_joint_contiguous_batched(
         const JointContiguousBatchEntry* host_entries,
         int n_entries,
-        const bool* frozen_mask,
-        int frozen_mask_size,
-        float frozen_lr_scale,
         const bool* crop_damping_mask,
         int crop_damping_mask_size,
         float cropbox_lr_scale,
@@ -161,9 +152,6 @@ namespace fast_lfs::optimizer {
         const float* dirs,
         float* v_means,
         int color_stride,
-        const bool* frozen_mask,
-        int frozen_mask_size,
-        float frozen_lr_scale,
         const bool* crop_damping_mask,
         int crop_damping_mask_size,
         float cropbox_lr_scale,

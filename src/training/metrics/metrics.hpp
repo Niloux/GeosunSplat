@@ -324,8 +324,7 @@ namespace geosun::splat::training {
     [[nodiscard]] geosun::splat::core::Tensor image_for_metrics_and_save(const geosun::splat::core::Tensor& image);
     // 8 or 16 quantizes to that integer grid, 32 (float references) only clamps to [0, 1].
     [[nodiscard]] geosun::splat::core::Tensor image_for_metrics(const geosun::splat::core::Tensor& image, int bit_depth);
-    [[nodiscard]] int evaluation_bit_depth(const std::filesystem::path& reference,
-                                           geosun::splat::core::param::EvalBitDepth setting);
+    [[nodiscard]] int evaluation_bit_depth(const std::filesystem::path& reference);
 
     struct EvaluationViewInputs {
         geosun::splat::core::Tensor gt_image;
@@ -367,47 +366,9 @@ namespace geosun::splat::training {
         bool rolling_shutter_active = false;
     };
 
-    struct EvaluationMesh {
-        geosun::splat::core::Tensor vertices; // [V,3] CUDA Float32 in the training world frame
-        geosun::splat::core::Tensor indices;  // [F,3] CUDA Int32
-        float z_near = 0.0f;
-        bool invert = false;
-    };
-
-    struct EvaluationPoints {
-        geosun::splat::core::Tensor means; // [N,3] CUDA Float32 in the training world frame
-        int radius = 2;
-        int close = 3;
-    };
-
-    // A splat whose rendered coverage selects the evaluated pixels.
-    struct EvaluationSplat {
-        geosun::splat::core::SplatData model; // CUDA, SH degree 0, in the training world frame
-        float opacity = 0.85f;      // rendered opacity a pixel needs to count as covered
-    };
-
     struct EvaluationMaskSources {
-        const EvaluationMesh* mesh = nullptr;
-        const EvaluationPoints* points = nullptr;
         const geosun::splat::io::MaskDirCache* folder = nullptr;
-        const EvaluationSplat* splat = nullptr;
     };
-
-    [[nodiscard]] geosun::splat::Result<EvaluationMesh> load_evaluation_mesh(
-        const std::filesystem::path& path, const std::array<float, 3>& training_origin);
-
-    // A splat PLY moved into the training frame, kept with its geometry and opacity only.
-    [[nodiscard]] geosun::splat::Result<geosun::splat::core::SplatData> load_evaluation_splat(
-        const std::filesystem::path& path, const std::array<float, 3>& training_origin);
-
-    // Positions [N,3] of a splat or point cloud PLY, moved into the training frame.
-    [[nodiscard]] geosun::splat::Result<geosun::splat::core::Tensor> load_evaluation_points(
-        const std::filesystem::path& path, const std::array<float, 3>& training_origin);
-
-    // Closed box from 8 corners in the training frame, corner index bits = (x, y, z) side; selected exactly like a mesh.
-    [[nodiscard]] EvaluationMesh make_evaluation_box(const std::array<std::array<float, 3>, 8>& corners, bool invert);
-    [[nodiscard]] std::array<std::array<float, 3>, 8> axis_aligned_box_corners(
-        const std::array<float, 6>& box, const std::array<float, 3>& training_origin);
 
     using EvaluationRenderFn =
         std::function<geosun::splat::Result<EvaluationRenderResult>(geosun::splat::core::Camera&, float)>;
@@ -548,23 +509,13 @@ namespace geosun::splat::training {
             _lpips_load_attempted = false;
         }
 
-        void set_eval_mesh(EvaluationMesh mesh) { _eval_mesh = std::move(mesh); }
-        [[nodiscard]] const EvaluationMesh* eval_mesh() const { return _eval_mesh ? &*_eval_mesh : nullptr; }
-
         void set_eval_mask_folder(std::shared_ptr<const geosun::splat::io::MaskDirCache> folder) {
             _eval_mask_folder = std::move(folder);
         }
-        void set_eval_points(EvaluationPoints points) { _eval_points = std::move(points); }
-        void set_eval_splat(EvaluationSplat splat) { _eval_splat = std::move(splat); }
-        // Installs the configured eval_mask when it is a splat or point PLY, a mask folder, a box or a mesh, with
-        // files in a frame whose origin is training_origin. False for masks that need the trained scene: the crop
-        // box, the initial points and depth.
-        [[nodiscard]] geosun::splat::Result<bool> install_eval_mask_source(const std::array<float, 3>& training_origin);
+        // Installs the configured eval_mask when it is a mask folder (masks:<folder>).
+        [[nodiscard]] geosun::splat::Result<bool> install_eval_mask_source();
         [[nodiscard]] EvaluationMaskSources mask_sources() const {
-            return {.mesh = eval_mesh(),
-                    .points = _eval_points ? &*_eval_points : nullptr,
-                    .folder = _eval_mask_folder.get(),
-                    .splat = _eval_splat ? &*_eval_splat : nullptr};
+            return {.folder = _eval_mask_folder.get()};
         }
 
         void set_normal_prior_decode(const geosun::splat::core::Camera::NormalPriorDecode& decode) {
@@ -631,9 +582,6 @@ namespace geosun::splat::training {
         std::unique_ptr<MetricsReporter> _reporter;
         AppearanceFn appearance_;
         BackgroundImageFn background_image_;
-        std::optional<EvaluationMesh> _eval_mesh;
         std::shared_ptr<const geosun::splat::io::MaskDirCache> _eval_mask_folder;
-        std::optional<EvaluationPoints> _eval_points;
-        std::optional<EvaluationSplat> _eval_splat;
     };
 } // namespace geosun::splat::training

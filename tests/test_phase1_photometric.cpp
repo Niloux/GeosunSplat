@@ -26,7 +26,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <sstream>
+#include <stdexcept>
 #include <vector>
 
 TEST(Phase1PhotometricTest, BilateralGridDepthGuidanceAndRgbOnlyBackward) {
@@ -1149,24 +1151,21 @@ TEST(Phase1PhotometricTest, ScreenShareClipShrinksBothPancakeAxesPreservesThinAx
     using namespace geosun::splat::core;
     using namespace geosun::splat::training::kernels;
 
-    constexpr size_t N = 4;
+    constexpr size_t N = 3;
     constexpr float kLimit = 0.30f;
 
     const std::vector<float> scales_h = {
         std::log(0.40f), std::log(0.35f), std::log(0.001f), // 0: flat 2D pancake, share=1.00
         std::log(0.40f), std::log(0.02f), std::log(0.010f), // 1: 1D needle, share=0.50
         std::log(0.05f), std::log(0.05f), std::log(0.010f), // 2: normal splat, share=0.25
-        std::log(0.40f), std::log(0.35f), std::log(0.001f), // 3: frozen pancake, share=1.00
     };
-    const std::vector<float> shares_h = {1.00f, 0.50f, 0.25f, 1.00f};
-    const auto frozen_h = Tensor::from_vector(std::vector<bool>{false, false, false, true}, {N}, Device::CUDA);
+    const std::vector<float> shares_h = {1.00f, 0.50f, 0.25f};
 
     Tensor log_scales = Tensor::from_vector(scales_h, {N, 3}, Device::CUDA);
     Tensor shares = Tensor::from_vector(shares_h, {N}, Device::CUDA);
 
     launch_clip_log_scale_by_screen_share(
-        log_scales.ptr<float>(), shares.ptr<float>(),
-        frozen_h.ptr<bool>(), N, kLimit, N);
+        log_scales.ptr<float>(), shares.ptr<float>(), kLimit, N);
     launch_decay_screen_share_after_clip(
         shares.ptr<float>(), kLimit, N);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -1193,11 +1192,6 @@ TEST(Phase1PhotometricTest, ScreenShareClipShrinksBothPancakeAxesPreservesThinAx
     EXPECT_NEAR(std::exp(ls[2 * 3 + 1]), 0.05f, 1e-5f);
     EXPECT_NEAR(std::exp(ls[2 * 3 + 2]), 0.010f, 1e-5f);
     EXPECT_FLOAT_EQ(sh[2], 0.0f);
-
-    // [3] Frozen pancake: scales untouched.
-    EXPECT_NEAR(std::exp(ls[3 * 3 + 0]), 0.40f, 1e-4f);
-    EXPECT_NEAR(std::exp(ls[3 * 3 + 1]), 0.35f, 1e-4f);
-    EXPECT_NEAR(std::exp(ls[3 * 3 + 2]), 0.001f, 1e-6f);
 }
 
 TEST(Phase1PhotometricTest, FreeSpaceMacroAirGapAndWideFloaterCarvingGate) {
@@ -1700,7 +1694,7 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
         //    row 0: double-sided pillar (alternating s_front=50 / s_back=2) -> distrust == 0, spared.
         //    row 1: behind ghost with 1% fringe (s_front=0.05, s_back=5.0 x12) -> distrust >= 0.92, pruned.
         //    row 2: behind ghost marked free -> prune skipped.
-        //    row 3: behind ghost marked frozen -> prune skipped.
+        //    row 3: second behind ghost (not free) -> pruned.
         //    row 4: unseen -> distrust == 0, spared.
         constexpr size_t kN = 5;
         Tensor mv_sf = Tensor::zeros({kN}, Device::CUDA);
@@ -1785,21 +1779,18 @@ TEST(Phase1PhotometricTest, BehindSurfaceBackwardExactAndDualKernelParity) {
 
         Tensor prune_mask = Tensor::zeros_bool({kN}, Device::CUDA);
         Tensor free_mask = Tensor::zeros_bool({kN}, Device::CUDA);
-        Tensor frozen_mask = Tensor::zeros_bool({kN}, Device::CUDA);
         const uint8_t free_host[kN] = {0, 0, 1, 0, 0};
-        const uint8_t frozen_host[kN] = {0, 0, 0, 1, 0};
         ASSERT_EQ(cudaMemcpy(free_mask.ptr<bool>(), free_host, kN, cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(frozen_mask.ptr<bool>(), frozen_host, kN, cudaMemcpyHostToDevice), cudaSuccess);
         mrnf_strategy::launch_mark_behind_ghost_prune(
             mv_d.ptr<float>(), mv_oe.ptr<float>(), 0.92f, 0.82f, kN, prune_mask.ptr<bool>(),
-            nullptr, free_mask.ptr<bool>(), frozen_mask.ptr<bool>(), kN);
+            nullptr, free_mask.ptr<bool>());
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         uint8_t pruned_host[kN] = {};
         ASSERT_EQ(cudaMemcpy(pruned_host, prune_mask.ptr<bool>(), kN, cudaMemcpyDeviceToHost), cudaSuccess);
         EXPECT_EQ(pruned_host[0], 0u);
         EXPECT_EQ(pruned_host[1], 1u);
         EXPECT_EQ(pruned_host[2], 0u);
-        EXPECT_EQ(pruned_host[3], 0u);
+        EXPECT_EQ(pruned_host[3], 1u);
         EXPECT_EQ(pruned_host[4], 0u);
 
         // 5) RefineRowSnapshot order regression: for_each_gaussian_row() runs immediately BEFORE
@@ -3945,4 +3936,71 @@ TEST(Phase1PhotometricTest, CornerWedgesActiveOnNonAlphaJpeg) {
     EXPECT_FLOAT_EQ(w_ptr[(H / 2) * W + (W / 2)], 1.0f);
     EXPECT_FLOAT_EQ(w_ptr[(H - 1) * W + 0], 1.0f);
     EXPECT_FLOAT_EQ(w_ptr[(H - 1) * W + (W - 1)], 1.0f);
+}
+
+TEST(Phase1PhotometricTest, RejectsLegacyCheckpointWithFrozenRanges) {
+    using namespace geosun::splat::core;
+
+    SplatData model(
+        0,
+        Tensor::zeros({1, 3}, Device::CUDA),
+        Tensor::zeros({1, 1, 3}, Device::CUDA),
+        Tensor::empty({1, 0, 3}, Device::CUDA),
+        Tensor::zeros({1, 3}, Device::CUDA),
+        Tensor::from_vector(std::vector<float>{1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA),
+        Tensor::zeros({1, 1}, Device::CUDA),
+        1.0f);
+
+    std::ostringstream out(std::ios::binary);
+    model.serialize(out);
+    std::string v4_bytes = out.str();
+    ASSERT_GT(v4_bytes.size(), 8u);
+    ASSERT_EQ(static_cast<uint8_t>(v4_bytes.back()), 0u);
+
+    // Non-frozen v4 round-trips cleanly.
+    {
+        std::istringstream in(v4_bytes, std::ios::binary);
+        SplatData loaded;
+        EXPECT_NO_THROW(loaded.deserialize(in));
+        EXPECT_EQ(loaded.size(), 1);
+    }
+
+    // Legacy v4 with has_frozen_ranges == 1 is rejected cleanly by both deserialize and skip_serialized.
+    v4_bytes.back() = static_cast<char>(1);
+    {
+        std::istringstream in(v4_bytes, std::ios::binary);
+        SplatData loaded;
+        try {
+            loaded.deserialize(in);
+            FAIL() << "Expected deserialize to reject legacy v4 payload with has_frozen_ranges=1";
+        } catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("frozen"), std::string::npos) << e.what();
+        }
+    }
+    {
+        std::istringstream in(v4_bytes, std::ios::binary);
+        try {
+            SplatData::skip_serialized(in);
+            FAIL() << "Expected skip_serialized to reject legacy v4 payload with has_frozen_ranges=1";
+        } catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("frozen"), std::string::npos) << e.what();
+        }
+    }
+
+    // Legacy v5 with has_frozen_ranges == 1 is also rejected cleanly.
+    std::string v5_bytes = v4_bytes;
+    const uint32_t v5 = 5;
+    std::memcpy(v5_bytes.data() + sizeof(uint32_t), &v5, sizeof(v5));
+    const int32_t zero_lobes = 0;
+    v5_bytes.append(reinterpret_cast<const char*>(&zero_lobes), sizeof(zero_lobes));
+    {
+        std::istringstream in(v5_bytes, std::ios::binary);
+        SplatData loaded;
+        try {
+            loaded.deserialize(in);
+            FAIL() << "Expected deserialize to reject legacy v5 payload with has_frozen_ranges=1";
+        } catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("frozen"), std::string::npos) << e.what();
+        }
+    }
 }

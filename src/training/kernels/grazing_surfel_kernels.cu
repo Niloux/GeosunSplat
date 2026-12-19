@@ -317,8 +317,6 @@ namespace geosun::splat::training::kernels {
                 return;
             if (params.deleted_mask != nullptr && params.deleted_mask[g])
                 return;
-            if (params.frozen_mask != nullptr && g < params.frozen_n && params.frozen_mask[g])
-                return;
             if (params.blend_peak != nullptr && !(params.blend_peak[g] > 0.0f))
                 return;
 

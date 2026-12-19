@@ -1250,9 +1250,7 @@ namespace geosun::splat::training {
                 seed = computeAnchorSeedFingerprint(means);
                 const auto& opt = source.optimization;
                 const bool legacy_geometry_unverified =
-                    !saved_seed &&
-                    (!source.add_splat_paths.empty() ||
-                     (opt.max_cap > 0 && (*loaded)->size() > opt.max_cap));
+                    !saved_seed && opt.max_cap > 0 && (*loaded)->size() > opt.max_cap;
                 if ((saved_seed && seed != saved_seed) || legacy_geometry_unverified) {
                     geometry = "source point cloud";
                     LOG_WARN("Depth anchors: the original anchor geometry could not be verified; "
@@ -2282,10 +2280,6 @@ namespace geosun::splat::training {
             // Re-initialize strategy with new parameters
             strategy_->set_training_dataset(train_dataset_);
             strategy_->initialize(get_runtime_optimization_params());
-            apply_frozen_ranges_to_optimizer(
-                splat,
-                strategy_->get_optimizer(),
-                params_.freeze_lr_scale);
             {
                 std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
                 if (auto result = ensureModelTensorAllocatorStorage(splat, "strategy initialization"); !result) {
@@ -2382,37 +2376,12 @@ namespace geosun::splat::training {
                 evaluator_->set_lpips_weights_preparer(lpips_weights_preparer_);
             const glm::vec3 origin = scene_ ? scene_->getTrainingDataOrigin() : glm::vec3{0.0f};
             evaluator_->set_training_origin({origin.x, origin.y, origin.z});
-            if (!params_.optimization.eval_mask.empty()) {
-                auto installed = evaluator_->install_eval_mask_source({origin.x, origin.y, origin.z});
+            if (!params_.optimization.eval_mask.empty() && params_.optimization.eval_mask != "none") {
+                auto installed = evaluator_->install_eval_mask_source();
                 if (!installed)
                     return std::unexpected(std::string(installed.error().user_message()));
-                if (!*installed) {
-                    if (const auto splat = geosun::splat::core::param::parse_eval_mask_points(params_.optimization.eval_mask)) {
-                        auto cloud = scene_ ? scene_->getInitialPointCloud() : nullptr;
-                        if (!cloud || !cloud->means.is_valid() || cloud->means.numel() == 0) {
-                            auto reloaded = geosun::splat::training::loadInitialPointCloud(params_, origin);
-                            if (!reloaded)
-                                return std::unexpected(std::format("Evaluation mask 'points' needs the points training "
-                                                                   "started from: {}",
-                                                                   reloaded.error().user_message()));
-                            cloud = std::move(*reloaded);
-                        }
-                        evaluator_->set_eval_points(geosun::splat::training::EvaluationPoints{
-                            .means = cloud->means.to(geosun::splat::core::Device::CUDA).to(geosun::splat::core::DataType::Float32).contiguous(),
-                            .radius = (*splat)[0],
-                            .close = (*splat)[1]});
-                        LOG_INFO("Evaluation mask: {} initial points, radius {} px, closed by {} px",
-                                 cloud->means.shape()[0], (*splat)[0], (*splat)[1]);
-                    } else if (geosun::splat::core::param::is_eval_mask_cropbox(params_.optimization.eval_mask)) {
-                        const auto cropbox = scene_ ? geosun::splat::training::resolve_training_cropbox_geom(*scene_) : std::nullopt;
-                        if (!cropbox)
-                            return std::unexpected("Evaluation mask 'cropbox' needs an enabled crop box on the training model");
-                        evaluator_->set_eval_mesh(geosun::splat::training::make_evaluation_box(
-                            geosun::splat::training::training_cropbox_model_corners(*cropbox), cropbox->inverse));
-                        LOG_INFO("Evaluation mask: crop box{}", cropbox->inverse ? " (inverted)" : "");
-                    } else {
-                        LOG_INFO("Evaluation mask: {}", params_.optimization.eval_mask);
-                    }
+                if (*installed) {
+                    LOG_INFO("Evaluation mask: {}", params_.optimization.eval_mask);
                 }
             }
             reset_evaluation_appearance();
@@ -2584,7 +2553,6 @@ namespace geosun::splat::training {
                    entry.use_alpha_as_mask == opt_params.use_alpha_as_mask &&
                    entry.invert_masks == opt_params.invert_masks &&
                    entry.mask_threshold == opt_params.mask_threshold &&
-                   entry.eval_bit_depth == static_cast<int>(opt_params.eval_bit_depth) &&
                    entry.bg_color == opt_params.bg_color &&
                    entry.inputs.gt_image.is_valid();
         };
@@ -2640,9 +2608,7 @@ namespace geosun::splat::training {
                     output = gsplat_rasterize(
                         render_camera, model, background,
                         1.0f,
-                        geosun::splat::core::param::is_eval_mask_depth(params.optimization.eval_mask)
-                            ? GsplatRenderMode::RGB_D
-                            : GsplatRenderMode::RGB,
+                        GsplatRenderMode::RGB,
                         true, true, metric_bg_image);
                     (void)dilation_scale;
 
@@ -2690,7 +2656,6 @@ namespace geosun::splat::training {
                 .use_alpha_as_mask = opt_params.use_alpha_as_mask,
                 .invert_masks = opt_params.invert_masks,
                 .mask_threshold = opt_params.mask_threshold,
-                .eval_bit_depth = static_cast<int>(opt_params.eval_bit_depth),
                 .bg_color = opt_params.bg_color,
                 .inputs = prepared->inputs,
                 .last_used = ++camera_metrics_input_cache_clock_});
@@ -4732,7 +4697,6 @@ namespace geosun::splat::training {
                 !storage_result) {
                 return std::unexpected(storage_result.error());
             }
-            apply_frozen_ranges_to_optimizer(strategy_->get_model(), strategy_->get_optimizer());
             if (params_.optimization.sb_lobes > 0) {
                 auto& resumed_model = strategy_->get_model();
                 if (!resumed_model.has_spherical_beta()) {

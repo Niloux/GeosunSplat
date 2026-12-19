@@ -438,16 +438,6 @@ namespace geosun::splat::training {
                     "Cannot serialize checkpoint: iteration is negative",
                     LFS_SOURCE_SITE_CURRENT());
             }
-            if (!params.add_splat_paths.empty() &&
-                !params.add_splat_freeze.empty() &&
-                params.add_splat_paths.size() !=
-                    params.add_splat_freeze.size()) {
-                return checkpoint_stream_error(
-                    geosun::splat::ErrorCode::InvalidArgument,
-                    "Cannot serialize checkpoint: add_splat_freeze count "
-                    "does not match add_splat_paths",
-                    LFS_SOURCE_SITE_CURRENT());
-            }
 
             const auto& model = strategy.get_model();
             if (model.size() <= 0 ||
@@ -540,14 +530,6 @@ namespace geosun::splat::training {
                     params_json["cropbox_rotation"] = *params.cropbox_rotation;
                 }
             }
-            if (params.exclude_frozen_add_splats_from_export) {
-                params_json["exclude_frozen_add_splats_from_export"] =
-                    true;
-            }
-            if (params.freeze_lr_scale != 0.0f) {
-                params_json["freeze_lr_scale"] =
-                    params.freeze_lr_scale;
-            }
             if (!params.disabled_camera_uids.empty()) {
                 params_json["disabled_camera_uids"] =
                     params.disabled_camera_uids;
@@ -564,14 +546,6 @@ namespace geosun::splat::training {
             if (!params.view_paths.empty()) {
                 params_json["view_paths"] =
                     paths_to_utf8(params.view_paths);
-            }
-            if (!params.add_splat_paths.empty()) {
-                params_json["add_splat_paths"] =
-                    paths_to_utf8(params.add_splat_paths);
-            }
-            if (!params.add_splat_freeze.empty()) {
-                params_json["add_splat_freeze"] =
-                    params.add_splat_freeze;
             }
 
             const std::string params_text = params_json.dump();
@@ -809,9 +783,6 @@ namespace geosun::splat::training {
                 return std::unexpected("Invalid checkpoint parameters: " + parameter_error);
             if (const auto parameter_error = loaded_params.dataset.validate(); !parameter_error.empty())
                 return std::unexpected("Invalid checkpoint dataset parameters: " + parameter_error);
-            if (!(loaded_params.freeze_lr_scale >= 0.0f && loaded_params.freeze_lr_scale <= 1.0f)) {
-                return std::unexpected("Invalid checkpoint parameters: freeze_lr_scale must be within [0, 1]");
-            }
             file.clear();
             file.seekg(strategy_state_pos);
             if (!file)
@@ -874,13 +845,6 @@ namespace geosun::splat::training {
             if (!checkpoint_adopter || !checkpoint_adopter->can_adopt_checkpoint_state(*loaded_strategy)) {
                 throw std::runtime_error(
                     "Strategy does not support transactional checkpoint state adoption");
-            }
-            // Cold load (model-only, no optimizer constructed) is valid: the regression
-            // allocator path and early resume scaffolding never call initialize(). Do not
-            // dereference get_optimizer() unless the loaded strategy actually owns one.
-            if (auto* loaded_adopter = dynamic_cast<ICheckpointStateAdopter*>(loaded_strategy.get());
-                loaded_adopter && loaded_adopter->has_checkpoint_runtime_state()) {
-                loaded_strategy->get_optimizer().set_frozen_lr_scale(loaded_params.freeze_lr_scale);
             }
 
             std::unique_ptr<BilateralGrid> loaded_bilateral_grid;

@@ -119,11 +119,6 @@ namespace geosun::splat::training::morton {
                 return;
             }
 
-            if (optimizer.frozen_mask().is_valid() && optimizer.frozen_mask().numel() >= n) {
-                Tensor frozen = optimizer.frozen_mask();
-                permute_rows_in_place(frozen, perm32, borrow, stream);
-                optimizer.set_frozen_mask(std::move(frozen));
-            }
             if (optimizer.crop_damping_mask().is_valid() &&
                 optimizer.crop_damping_mask().numel() >= n) {
                 Tensor crop = optimizer.crop_damping_mask();
@@ -214,7 +209,6 @@ namespace geosun::splat::training::morton {
             if (optimizer == nullptr) {
                 return;
             }
-            visit(optimizer->frozen_mask(), false);
             visit(optimizer->crop_damping_mask(), false);
             for (const auto type : AdamOptimizer::all_param_types()) {
                 const auto* state = optimizer->get_state(type);
@@ -273,11 +267,6 @@ namespace geosun::splat::training::morton {
         cudaStream_t stream,
         const RowSource& extra_rows) {
         ReorderResult result;
-        if (splat.has_frozen_ranges()) {
-            LOG_DEBUG("Skipping Morton reorder: {} frozen-range span(s) are active",
-                      splat.frozen_ranges().size());
-            return result;
-        }
         const auto n = static_cast<std::size_t>(splat.size());
         if (n == 0 || !splat.means().is_valid()) {
             return result;

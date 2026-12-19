@@ -25,7 +25,7 @@ namespace fast_lfs::optimizer::kernels::adam {
     // Non-fused joint Adam step for contiguous [n_prims, n_attr] params.
     // Grid = ceil(n_prims/256), block = 256 so blockIdx.x == bounds block index
     // (matches fused preprocess_backward / joint_adam::kBlockSizeDevice).
-    // Frozen / crop-damped rows with zero lr skip the Adam update but still
+    // Crop-damped rows with zero lr skip the Adam update but still
     // re-encode under the new block bounds (same as fused adam_step_row_joint).
     template <int BITS, int MAX_ATTR = 16>
     __global__ void adam_step_joint_contiguous_cu(
@@ -33,9 +33,6 @@ namespace fast_lfs::optimizer::kernels::adam {
         uint8_t* packed,
         float* bounds, // float4 per 256-splat block
         const float* param_grad,
-        const bool* frozen_mask,
-        const int frozen_mask_size,
-        const float frozen_lr_scale,
         const bool* crop_damping_mask,
         const int crop_damping_mask_size,
         const float cropbox_lr_scale,
@@ -63,12 +60,6 @@ namespace fast_lfs::optimizer::kernels::adam {
 
         float row_lr = lr;
         bool apply_step = in_range;
-        if (in_range && frozen_mask != nullptr && prim < frozen_mask_size && frozen_mask[prim]) {
-            if (frozen_lr_scale == 0.0f)
-                apply_step = false;
-            else
-                row_lr *= frozen_lr_scale;
-        }
         if (in_range && crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
             crop_damping_mask[prim]) {
             if (cropbox_lr_scale == 0.0f)
@@ -181,9 +172,6 @@ namespace fast_lfs::optimizer::kernels::adam {
     template <int BITS, bool MEAN_STEP_ENABLED = true>
     __global__ void adam_step_joint_contiguous_batched_cu(
         const __grid_constant__ JointContiguousBatch batch,
-        const bool* frozen_mask,
-        const int frozen_mask_size,
-        const float frozen_lr_scale,
         const bool* crop_damping_mask,
         const int crop_damping_mask_size,
         const float cropbox_lr_scale,
@@ -309,12 +297,6 @@ namespace fast_lfs::optimizer::kernels::adam {
 
         float row_lr = lr;
         bool apply_step = in_range;
-        if (in_range && frozen_mask != nullptr && prim < frozen_mask_size && frozen_mask[prim]) {
-            if (frozen_lr_scale == 0.0f)
-                apply_step = false;
-            else
-                row_lr *= frozen_lr_scale;
-        }
         if (in_range && crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
             crop_damping_mask[prim]) {
             if (cropbox_lr_scale == 0.0f)
@@ -521,7 +503,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             return;
         const int64_t b3 = static_cast<int64_t>(prim) * 3;
         const float lr_scale = rd::row_lr_scale(
-            static_cast<unsigned>(prim), args.frozen_mask, args.frozen_mask_size, args.frozen_lr_scale,
+            static_cast<unsigned>(prim),
             args.crop_damping_mask, args.crop_damping_mask_size, args.cropbox_lr_scale);
         float row_mean_lr = args.mean_lr * lr_scale;
         if (args.mean_step_far_mask != nullptr && prim < args.mean_step_far_mask_n &&

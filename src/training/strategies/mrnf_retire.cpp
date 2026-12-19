@@ -312,13 +312,10 @@ namespace geosun::splat::training {
         if (count == 0 || n == 0 || _blend_peak.numel() != n || _renders.numel() != n) {
             return 0;
         }
-        // Rows that can retire: rendered past the grace, not pruned, free or frozen.
+        // Rows that can retire: rendered past the grace, not pruned or free.
         Tensor eligible = (_renders >= MRNF_RETIRE_GRACE).logical_and(prune_mask.logical_not());
         if (_free_mask.is_valid()) {
             eligible = eligible.logical_and(_free_mask.slice(0, 0, n).logical_not());
-        }
-        if (auto trainable = make_trainable_mask(*_splat_data, n, _splat_data->means().device()); trainable.is_valid()) {
-            eligible = eligible.logical_and(trainable);
         }
         if (const Tensor factor = covered_factor(); factor.is_valid()) {
             // Kept rows leave the pool before the pick; the quota is taken from the others.

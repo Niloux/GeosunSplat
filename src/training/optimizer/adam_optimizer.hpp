@@ -106,9 +106,6 @@ namespace geosun::splat::training {
         // Run a single optimization step.
         void step(int iteration);
         void flush_lazy_steps();
-        void set_frozen_mask(geosun::splat::core::Tensor mask);
-        [[nodiscard]] const geosun::splat::core::Tensor& frozen_mask() const { return frozen_mask_; }
-        void set_frozen_lr_scale(float scale);
         void set_gut_sh0_fusion(const bool enabled, const float dc_weight = 0.0f,
                                 const float dc_max_rgb = 1.0f) noexcept {
             gut_sh0_fusion_enabled_ = enabled;
@@ -258,8 +255,6 @@ namespace geosun::splat::training {
         AdamConfig config_;
         geosun::splat::core::SplatData& splat_data_;
         std::unordered_map<std::string, AdamParamState> states_;
-        geosun::splat::core::Tensor frozen_mask_;
-        float frozen_lr_scale_ = 0.0f;
         geosun::splat::core::Tensor crop_damping_mask_;
         geosun::splat::core::Tensor crop_score_mask_;
         geosun::splat::core::Tensor crop_roi_rows_;
@@ -312,8 +307,6 @@ namespace geosun::splat::training {
         void alloc_quantized_state(ParamType type, AdamParamState& state, const geosun::splat::core::Tensor& param,
                                    size_t moment_capacity, size_t prim_capacity);
         size_t scale_row_count(ParamType type) const;
-        const bool* frozen_mask_ptr() const;
-        int frozen_mask_size() const;
         const bool* crop_damping_mask_ptr() const;
         int crop_damping_mask_size() const;
 

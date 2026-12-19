@@ -33,8 +33,6 @@ namespace geosun::splat::training {
         geosun::splat::core::NodeId parent_id = geosun::splat::core::NULL_NODE;
         geosun::splat::core::NodeId point_cloud_node_id = geosun::splat::core::NULL_NODE;
         glm::mat4 node_transform{1.0f};
-        // Removing the point cloud node drops the scene's initial point cloud; the points eval mask still needs it.
-        bool keep_initial_point_cloud = false;
         bool has_preserved_cropbox = false;
         geosun::splat::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
@@ -57,11 +55,6 @@ namespace geosun::splat::training {
 
     [[nodiscard]] TrainingModelGraphCapture captureTrainingModelGraph(geosun::splat::core::Scene& scene);
 
-    /// Rows of model without its frozen --add-splat ranges and soft-deleted rows;
-    /// nullopt when model has no frozen ranges.
-    [[nodiscard]] geosun::splat::Result<std::optional<geosun::splat::core::SplatData>> exclude_frozen_rows(
-        const geosun::splat::core::SplatData& model);
-
     [[nodiscard]] bool training_depth_priors_enabled(const geosun::splat::core::param::OptimizationParameters& opt);
     [[nodiscard]] bool training_normal_priors_enabled(const geosun::splat::core::param::OptimizationParameters& opt);
     [[nodiscard]] geosun::splat::Result<std::vector<std::shared_ptr<geosun::splat::core::Camera>>> prepare_training_prior_maps(
@@ -70,8 +63,8 @@ namespace geosun::splat::training {
         std::span<const std::shared_ptr<geosun::splat::core::Camera>> val,
         std::span<const std::shared_ptr<geosun::splat::core::Camera>> scene);
 
-    /// Calls `use` with the rows the final export writes: the trained model without frozen --add-splat rows,
-    /// inside the training crop box when --crop was given.
+    /// Calls `use` with the rows the final export writes: the trained model inside the training
+    /// crop box when --crop was given.
     [[nodiscard]] geosun::splat::Status with_final_export_model(
         const Trainer& trainer,
         const geosun::splat::core::param::TrainingParameters& params,
@@ -94,8 +87,7 @@ namespace geosun::splat::training {
     };
 
     /// Write `--export` formats into `params.dataset.output_path` after training
-    /// completes. No-op when `params.export_formats` is empty. Frozen --add-splat rows
-    /// are left out when --exclude-export was given or restored from the checkpoint.
+    /// completes. No-op when `params.export_formats` is empty.
     /// With --crop, the files hold only the splats inside the training crop box,
     /// also after a stop, which leaves the model whole.
     [[nodiscard]] geosun::splat::Status export_final_splats(

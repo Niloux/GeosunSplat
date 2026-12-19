@@ -482,7 +482,6 @@ namespace geosun::splat::training {
         const core::SplatData& model,
         const core::Tensor* const blend_peak,
         const core::Tensor* const vis_gids,
-        const core::Tensor* const frozen_mask,
         core::Tensor* const means_grad,
         core::Tensor* const quats_grad,
         core::Tensor* const scales_grad,
@@ -559,13 +558,6 @@ namespace geosun::splat::training {
             model.deleted().numel() == n) {
             model.deleted().sync_to_stream(op_stream);
             params.deleted_mask = model.deleted().ptr<bool>();
-        }
-
-        if (frozen_mask && frozen_mask->is_valid() && frozen_mask->device() == Device::CUDA &&
-            frozen_mask->dtype() == DataType::Bool && frozen_mask->numel() > 0) {
-            frozen_mask->sync_to_stream(op_stream);
-            params.frozen_mask = frozen_mask->ptr<bool>();
-            params.frozen_n = frozen_mask->numel();
         }
 
         if (vis_gids && vis_gids->is_valid()) {

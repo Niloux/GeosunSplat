@@ -161,7 +161,7 @@ TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
         fast_lfs::optimizer::adam_step_sb_joint_from_color(
             sb.ptr<float>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr,
             v_colors.ptr<float>(), dirs.ptr<float>(), nullptr, 3,
-            nullptr, 0, 0.0f, nullptr, 0, 1.0f,
+            nullptr, 0, 1.0f,
             3, 1, 8, 0.0025f, 0.9f, 0.999f, 1e-15f,
             1.0f / (1.0f - 0.9f), 1.0f / std::sqrt(1.0f - 0.999f),
             0.0f, 4.0f, 0.1f, 0.0f, nullptr, 1, false, false, nullptr, 0u, nullptr);
@@ -192,7 +192,7 @@ TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
         fast_lfs::optimizer::adam_step_sb_joint_from_color(
             sb.ptr<float>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr,
             v_colors.ptr<float>(), dirs.ptr<float>(), nullptr, 3,
-            nullptr, 0, 0.0f, nullptr, 0, 1.0f,
+            nullptr, 0, 1.0f,
             1, 1, 8, kLr, kBeta1, kBeta2, 1e-15f,
             1.0f / (1.0f - kBeta1), 1.0f / std::sqrt(1.0f - kBeta2),
             -4.0f, 4.0f, 0.0f, 0.0f, nullptr, 1, false, false, nullptr, 0u, nullptr);
@@ -231,7 +231,7 @@ TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
     fast_lfs::optimizer::adam_step_sb_joint_from_color(
         sb_fused.ptr<float>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr,
         v_colors.ptr<float>(), dirs.ptr<float>(), nullptr, 3,
-        nullptr, 0, 0.0f, nullptr, 0, 1.0f,
+        nullptr, 0, 1.0f,
         2, 1, 8, 0.0025f, 0.9f, 0.999f, 1e-15f,
         1.0f / (1.0f - 0.9f), 1.0f / std::sqrt(1.0f - 0.999f),
         0.0f, 4.0f, kColorDecay, kChromaDecay, nullptr, 1, false, false, nullptr, 0u, nullptr);

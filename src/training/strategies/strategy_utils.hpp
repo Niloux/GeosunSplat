@@ -62,7 +62,7 @@ namespace geosun::splat::training {
         double final_fraction);
 
     // Rows to remove at random so the live rows fit `max_cap`, as a run whose model starts above its cap keeps a random
-    // subset; never a frozen or deleted row. None when they fit.
+    // subset; never a deleted row. None when they fit.
     [[nodiscard]] std::optional<geosun::splat::core::Tensor> rows_over_cap(const geosun::splat::core::SplatData& splat_data, int max_cap);
 
     // Gaussians the device can still add without running the rasterizer out
@@ -137,36 +137,6 @@ namespace geosun::splat::training {
                                               const AdamOptimizer* optimizer,
                                               size_t transient_bytes_per_gaussian = 0);
 
-    // Build the row mask for splats loaded via --add-splat ... --freeze.
-    // Invalid/empty means no frozen rows for the requested size.
-    // GPU mask is cached and rebuilt only when frozen ranges or N change
-    // (no host vector + H2D on the steady inject_noise path).
-    geosun::splat::core::Tensor make_frozen_mask(
-        const geosun::splat::core::SplatData& splat_data,
-        size_t n,
-        geosun::splat::core::Device device);
-
-    /// Test/telemetry: times make_frozen_mask rebuilt the GPU cache.
-    [[nodiscard]] std::uint64_t frozen_mask_rebuild_count() noexcept;
-    void reset_frozen_mask_rebuild_count() noexcept;
-
-    geosun::splat::core::Tensor make_trainable_mask(
-        const geosun::splat::core::SplatData& splat_data,
-        size_t n,
-        geosun::splat::core::Device device);
-
-    geosun::splat::core::Tensor exclude_frozen_from_mask(
-        const geosun::splat::core::SplatData& splat_data,
-        const geosun::splat::core::Tensor& mask);
-
-    geosun::splat::core::Tensor zero_frozen_scores(
-        const geosun::splat::core::SplatData& splat_data,
-        const geosun::splat::core::Tensor& scores);
-
-    void zero_frozen_scores_inplace(
-        const geosun::splat::core::SplatData& splat_data,
-        geosun::splat::core::Tensor& scores);
-
     // Scale crop-rejected row signals without mutating accumulated statistics.
     // Invalid crop mask and scale 1 return the original tensor without device work.
     geosun::splat::core::Tensor apply_crop_damping_to_scores(
@@ -190,8 +160,7 @@ namespace geosun::splat::training {
         const geosun::splat::core::Tensor& weights,
         int64_t k);
 
-    // Whether zero_frozen_scores, apply_crop_damping_to_scores or
-    // roi_share_sampling_weights can change a score.
+    // Whether apply_crop_damping_to_scores or roi_share_sampling_weights can change a score.
     [[nodiscard]] bool reshapes_sampling_scores(const geosun::splat::core::SplatData& splat_data,
                                                 const AdamOptimizer& optimizer);
 
@@ -200,24 +169,6 @@ namespace geosun::splat::training {
     [[nodiscard]] geosun::splat::core::Tensor roi_share_sampling_weights(
         const AdamOptimizer& optimizer,
         const geosun::splat::core::Tensor& weights);
-
-    size_t frozen_row_count(const geosun::splat::core::SplatData& splat_data, size_t n);
-
-    // Refresh the topology-derived mask without changing the configured LR scale.
-    void apply_frozen_ranges_to_optimizer(
-        const geosun::splat::core::SplatData& splat_data,
-        AdamOptimizer& optimizer);
-
-    // Configure the LR scale and refresh the topology-derived mask.
-    void apply_frozen_ranges_to_optimizer(
-        const geosun::splat::core::SplatData& splat_data,
-        AdamOptimizer& optimizer,
-        float freeze_lr_scale);
-
-    void remap_frozen_ranges_after_compaction(
-        geosun::splat::core::SplatData& splat_data,
-        const geosun::splat::core::Tensor& kept_old_indices,
-        size_t old_size);
 
     // Returns the fused MCMC-style dead mask:
     // opacity <= min_opacity OR ||rotation||^2 < 1e-8.

@@ -1031,14 +1031,10 @@ namespace geosun::splat::training::kernels {
         __global__ void clip_log_scale_by_screen_share_kernel(
             float* __restrict__ log_scales,
             const float* __restrict__ max_share,
-            const bool* __restrict__ frozen_mask,
-            size_t frozen_n,
             float limit,
             size_t n) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n)
-                return;
-            if (frozen_mask != nullptr && i < frozen_n && frozen_mask[i])
                 return;
             const float share = max_share[i];
             if (!(share > limit))
@@ -1060,8 +1056,6 @@ namespace geosun::splat::training::kernels {
     void launch_clip_log_scale_by_screen_share(
         float* log_scales,
         const float* max_share,
-        const bool* frozen_mask,
-        size_t frozen_n,
         float limit,
         size_t n,
         cudaStream_t stream) {
@@ -1073,7 +1067,7 @@ namespace geosun::splat::training::kernels {
         constexpr int kBlock = 256;
         const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
         clip_log_scale_by_screen_share_kernel<<<blocks, kBlock, 0, stream>>>(
-            log_scales, max_share, frozen_mask, frozen_n, limit, n);
+            log_scales, max_share, limit, n);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.clip_screen_share");
     }
 

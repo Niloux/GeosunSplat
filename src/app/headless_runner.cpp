@@ -490,8 +490,8 @@ namespace geosun::splat::app {
         }
         evaluator.set_normal_prior_decode(normal_decode);
 
-        if (!params->optimization.eval_mask.empty()) {
-            auto installed = evaluator.install_eval_mask_source({origin.x, origin.y, origin.z});
+        if (!params->optimization.eval_mask.empty() && params->optimization.eval_mask != "none") {
+            auto installed = evaluator.install_eval_mask_source();
             if (!installed) {
                 LOG_ERROR("Failed to install eval mask: {}", installed.error().user_message());
                 teardown_and_exit(1, false);

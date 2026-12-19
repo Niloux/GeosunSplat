@@ -33,7 +33,6 @@ namespace geosun::splat::gui {
         using TrainParams = geosun::splat::core::param::TrainingParameters;
         using BgMode = geosun::splat::core::param::BackgroundMode;
         using MaskMode = geosun::splat::core::param::MaskMode;
-        using EvalBitDepth = geosun::splat::core::param::EvalBitDepth;
         using NormalLossSpace = geosun::splat::core::param::NormalLossSpace;
         using DensifyErrorMap = geosun::splat::core::param::DensifyErrorMap;
         using PPISPHoldoutAppearance = geosun::splat::core::param::PPISPHoldoutAppearance;
@@ -316,13 +315,11 @@ namespace geosun::splat::gui {
                    (opt.eval_all != def_opt.eval_all) +
                    (opt.eval_steps != def_opt.eval_steps) +
                    (opt.enable_save_eval_images != def_opt.enable_save_eval_images) +
-                   (opt.eval_bit_depth != def_opt.eval_bit_depth) +
                    (opt.eval_flip != def_opt.eval_flip) +
                    (opt.eval_align != def_opt.eval_align) +
                    (opt.eval_photo_align != def_opt.eval_photo_align) +
                    (opt.eval_mask != def_opt.eval_mask) +
                    (opt.eval_mask_report != def_opt.eval_mask_report) +
-                   floatDiff(opt.eval_mask_opacity, def_opt.eval_mask_opacity) +
                    (opt.save_steps != def_opt.save_steps) +
                    (opt.keep_all_checkpoints != def_opt.keep_all_checkpoints);
 
@@ -951,22 +948,6 @@ namespace geosun::splat::gui {
                     }
                     bool_row("保存评估对比图", "enable_save_eval_images", opt.enable_save_eval_images, def_opt.enable_save_eval_images,
                              "评估时将渲染结果保存到输出目录", true);
-                    {
-                        const bool mod = (opt.eval_bit_depth != def_opt.eval_bit_depth);
-                        if (matchFilter("评估量化位深", "eval_bit_depth", query, only_modified_, mod)) {
-                            any_rendered = true;
-                            drawPropertyLabel("评估量化位深", "计算指标前对渲染图像的量化位深", mod, dpi_scale, true);
-                            drawPropertyControl(
-                                "eval_bit_depth", mod, lock_training_params, true,
-                                [&]() {
-                                    constexpr const char* kBits[] = {"自动 (auto)", "8-bit", "16-bit", "Float"};
-                                    int idx = std::clamp(static_cast<int>(opt.eval_bit_depth), 0, 3);
-                                    if (theme::combo("##ctrl", &idx, kBits, 4))
-                                        opt.eval_bit_depth = static_cast<EvalBitDepth>(idx);
-                                },
-                                [&]() { opt.eval_bit_depth = def_opt.eval_bit_depth; });
-                        }
-                    }
                     bool_row("计算 FLIP 误差", "eval_flip", opt.eval_flip, def_opt.eval_flip,
                              "评估时同步计算 NVIDIA FLIP 感知误差并输出误差图", true);
                     bool_row("评估校准对齐", "eval_align", opt.eval_align, def_opt.eval_align,
@@ -977,7 +958,7 @@ namespace geosun::splat::gui {
                         const bool mod = (opt.eval_mask != def_opt.eval_mask);
                         if (matchFilter("评估掩码", "eval_mask", query, only_modified_, mod)) {
                             any_rendered = true;
-                            drawPropertyLabel("评估掩码", "cropbox / masks:<dir> / bbox:... / depth:n,f 等；留空禁用", mod, dpi_scale, true);
+                            drawPropertyLabel("评估掩码", "masks:<dir>；留空禁用", mod, dpi_scale, true);
                             drawPropertyControl("eval_mask", mod, lock_training_params, true,
                                                 [&]() { drawStringInput("##ctrl", opt.eval_mask, 256); },
                                                 [&]() { opt.eval_mask = def_opt.eval_mask; });
@@ -992,8 +973,6 @@ namespace geosun::splat::gui {
                                                 [&]() { drawStringInput("##ctrl", opt.eval_mask_report, 128); },
                                                 [&]() { opt.eval_mask_report = def_opt.eval_mask_report; });
                         }
-                        slider_float_row("掩码覆盖不透明度", "eval_mask_opacity", opt.eval_mask_opacity, def_opt.eval_mask_opacity,
-                                         0.0f, 1.0f, "%.2f", "判定像素被 splat 掩码覆盖的渲染不透明度阈值", true);
                     }
                 }
                 {

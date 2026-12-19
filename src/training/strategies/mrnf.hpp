@@ -50,7 +50,6 @@ class CropDampingStrategyTest_RoiGrowthShareSplitsPicksAndSpillsLeftovers_Test;
 class CropDampingStrategyTest_RoiGrowthSplitCountsOnlySelectableWeights_Test;
 class MRNFStrategyTest_CompactSplatsCorrectAndPeakBelowThreeX_Test;
 class MRNFStrategyTest_CompactSplatsFusedPathLeavesGradsEmpty_Test;
-class MRNFStrategyTest_ApplyDecaySkipsFrozenRows_Test;
 class MRNFStrategyTest_DensificationInfoShapeIsFourRows_Test;
 class MRNFStrategyTest_ZeroVisibilityProducesNoGrowth_Test;
 class MRNFStrategyTest_DirectAuxiliaryGrowthPreservesPrefix_Test;
@@ -160,7 +159,6 @@ namespace geosun::splat::training {
         friend class ::CropDampingStrategyTest_RoiGrowthSplitCountsOnlySelectableWeights_Test;
         friend class ::MRNFStrategyTest_CompactSplatsCorrectAndPeakBelowThreeX_Test;
         friend class ::MRNFStrategyTest_CompactSplatsFusedPathLeavesGradsEmpty_Test;
-        friend class ::MRNFStrategyTest_ApplyDecaySkipsFrozenRows_Test;
         friend class ::MRNFStrategyTest_DensificationInfoShapeIsFourRows_Test;
         friend class ::MRNFStrategyTest_ZeroVisibilityProducesNoGrowth_Test;
         friend class ::MRNFStrategyTest_DirectAuxiliaryGrowthPreservesPrefix_Test;
@@ -398,7 +396,6 @@ namespace geosun::splat::training {
         [[nodiscard]] geosun::splat::core::Tensor build_replace_parent_weights(
             size_t n,
             const geosun::splat::core::Tensor& active_mask,
-            const geosun::splat::core::Tensor& trainable_mask,
             const mrnf_strategy::EdgeGuidance& edge_guidance,
             const geosun::splat::core::Tensor& need = {}) const;
 

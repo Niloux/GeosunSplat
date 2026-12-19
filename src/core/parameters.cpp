@@ -668,14 +668,6 @@ namespace geosun::splat::core {
                 shs_lr = auto_mrnf_shs_lr(max_cap);
         }
 
-        bool is_eval_mask_box(const std::string_view spec) {
-            return spec.starts_with("bbox:");
-        }
-
-        bool is_eval_mask_cropbox(const std::string_view spec) {
-            return spec == "cropbox";
-        }
-
         bool is_eval_mask_folder(const std::string_view spec) {
             return spec.starts_with("masks:");
         }
@@ -709,10 +701,8 @@ namespace geosun::splat::core {
             }
         } // namespace
 
-        std::optional<std::array<float, 6>> parse_eval_mask_box(const std::string_view spec) {
-            if (!is_eval_mask_box(spec))
-                return std::nullopt;
-            const auto box = parse_float_list<6>(spec.substr(5));
+        std::optional<std::array<float, 6>> parse_cropbox_bounds(const std::string_view spec) {
+            const auto box = parse_float_list<6>(spec);
             if (!box)
                 return std::nullopt;
             for (size_t axis = 0; axis < 3; ++axis) {
@@ -726,89 +716,18 @@ namespace geosun::splat::core {
             return parse_float_list<3>(spec);
         }
 
-        bool is_eval_mask_depth(const std::string_view spec) {
-            return spec.starts_with("depth:");
-        }
-
-        bool is_eval_mask_points(const std::string_view spec) {
-            return spec == "points" || spec.starts_with("points:");
-        }
-
-        std::optional<std::string_view> eval_mask_splat_file(const std::string_view spec) {
-            if (!spec.starts_with("splat:") || spec.size() == 6)
-                return std::nullopt;
-            return spec.substr(6);
-        }
-
-        std::optional<std::string_view> eval_mask_points_file(const std::string_view spec) {
-            if (!spec.starts_with("points:") || parse_float_list<2>(spec.substr(7)))
-                return std::nullopt;
-            return spec.substr(7);
-        }
-
-        std::optional<std::array<int, 2>> parse_eval_mask_points(const std::string_view spec) {
-            if (!is_eval_mask_points(spec))
-                return std::nullopt;
-            if (spec == "points" || eval_mask_points_file(spec))
-                return std::array<int, 2>{2, 3};
-            const auto values = parse_float_list<2>(spec.substr(7));
-            if (!values)
-                return std::nullopt;
-            const std::array<int, 2> limits{32, 64};
-            std::array<int, 2> result{};
-            for (size_t i = 0; i < 2; ++i) {
-                const float value = (*values)[i];
-                if (value != std::floor(value) || value < 0.0f || value > static_cast<float>(limits[i]))
-                    return std::nullopt;
-                result[i] = static_cast<int>(value);
-            }
-            return result;
-        }
-
-        std::optional<std::array<float, 2>> parse_eval_mask_depth(const std::string_view spec) {
-            if (!is_eval_mask_depth(spec))
-                return std::nullopt;
-            const auto range = parse_float_list<2>(spec.substr(6));
-            if (!range || !((*range)[0] >= 0.0f) || !((*range)[0] < (*range)[1]))
-                return std::nullopt;
-            return range;
-        }
-
-        std::optional<std::string_view> eval_mask_mesh_file(const std::string_view spec) {
-            if (spec.empty() || spec == "none" || is_eval_mask_box(spec) || is_eval_mask_cropbox(spec) || is_eval_mask_folder(spec) ||
-                is_eval_mask_depth(spec) || is_eval_mask_points(spec) || eval_mask_points_file(spec) ||
-                eval_mask_splat_file(spec))
-                return std::nullopt;
-            return spec.starts_with("mesh:") ? spec.substr(5) : spec;
-        }
-
         std::string normalize_eval_mask(const std::string_view spec) {
-            if (spec.empty())
+            if (spec.empty() || spec == "none")
                 return {};
-            if (const auto box = parse_eval_mask_box(spec))
-                return std::format("bbox:{},{},{},{},{},{}", (*box)[0], (*box)[1], (*box)[2], (*box)[3], (*box)[4], (*box)[5]);
-            if (const auto range = parse_eval_mask_depth(spec))
-                return std::format("depth:{},{}", (*range)[0], (*range)[1]);
-            const auto normalize_path = [](const std::string_view path) {
+            if (is_eval_mask_folder(spec)) {
                 std::error_code error;
-                auto absolute = std::filesystem::absolute(utf8_to_path(std::string(path)), error);
+                auto absolute = std::filesystem::absolute(utf8_to_path(std::string(eval_mask_folder(spec))), error);
                 if (error)
-                    return std::string(path);
+                    return std::string(spec);
                 auto canonical = geosun::splat::core::native_fs::weakly_canonical(absolute, error);
-                return path_to_utf8((error ? absolute : canonical).lexically_normal());
-            };
-            if (const auto file = eval_mask_splat_file(spec))
-                return "splat:" + normalize_path(*file);
-            if (const auto file = eval_mask_points_file(spec))
-                return "points:" + normalize_path(*file);
-            if (const auto points = parse_eval_mask_points(spec))
-                return std::format("points:{},{}", (*points)[0], (*points)[1]);
-            if (is_eval_mask_box(spec) || is_eval_mask_depth(spec) || is_eval_mask_points(spec) ||
-                is_eval_mask_cropbox(spec))
-                return std::string(spec);
-            if (is_eval_mask_folder(spec))
-                return "masks:" + normalize_path(eval_mask_folder(spec));
-            return normalize_path(spec);
+                return "masks:" + path_to_utf8((error ? absolute : canonical).lexically_normal());
+            }
+            return std::string(spec);
         }
 
         geosun::splat::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(const std::string_view list) {
@@ -888,32 +807,14 @@ namespace geosun::splat::core {
             if (const auto sets = parse_eval_pixel_sets(eval_mask_report); !sets)
                 return std::format("eval_mask_report must be a comma list of mask, unmasked and inverted ({}: '{}')",
                                    sets.error().user_message(), eval_mask_report);
-            if (!(eval_mask_opacity > 0.0f && eval_mask_opacity <= 1.0f))
-                return std::format("eval_mask_opacity must be greater than 0 and at most 1 (got {})", eval_mask_opacity);
-            if (!eval_mask.empty() && !enable_eval)
-                return "eval_mask requires evaluation to be enabled";
-            // The mask file is checked where it is read, so settings stored in a project stay valid
-            // when the file moves.
-            if (is_eval_mask_box(eval_mask)) {
-                if (!parse_eval_mask_box(eval_mask))
-                    return std::format("eval_mask box must be bbox:x0,y0,z0,x1,y1,z1 with each minimum below its maximum (got '{}')", eval_mask);
-            } else if (const auto file = eval_mask_splat_file(eval_mask)) {
-                if (!utf8_to_path(std::string(*file)).is_absolute())
-                    return std::format("eval_mask splat file must be an absolute path (got '{}')", eval_mask);
-            } else if (const auto file = eval_mask_points_file(eval_mask)) {
-                if (!utf8_to_path(std::string(*file)).is_absolute())
-                    return std::format("eval_mask points file must be an absolute path (got '{}')", eval_mask);
-            } else if (is_eval_mask_points(eval_mask)) {
-                if (!parse_eval_mask_points(eval_mask))
-                    return std::format("eval_mask points must be points or points:radius,close with whole radius 0..32 and close 0..64 (got '{}')", eval_mask);
-            } else if (is_eval_mask_depth(eval_mask)) {
-                if (!parse_eval_mask_depth(eval_mask))
-                    return std::format("eval_mask depth range must be depth:near,far with 0 <= near < far (got '{}')", eval_mask);
-            } else if (is_eval_mask_folder(eval_mask)) {
-                if (!utf8_to_path(std::string(eval_mask_folder(eval_mask))).is_absolute())
+            if (!eval_mask.empty() && eval_mask != "none") {
+                if (!enable_eval)
+                    return "eval_mask requires evaluation to be enabled";
+                if (!is_eval_mask_folder(eval_mask))
+                    return std::format("eval_mask must be empty, 'none', or masks:<absolute_folder> (got '{}')", eval_mask);
+                if (eval_mask_folder(eval_mask).empty() ||
+                    !utf8_to_path(std::string(eval_mask_folder(eval_mask))).is_absolute())
                     return std::format("eval_mask folder must be an absolute path: {}", eval_mask);
-            } else if (!eval_mask.empty() && !is_eval_mask_cropbox(eval_mask) && !utf8_to_path(eval_mask).is_absolute()) {
-                return "eval_mask must be an absolute path";
             }
             if (iterations == 0 || iterations > MAX_ITERATION_VALUE)
                 return std::format("iterations must be within [1, {}] (got {})", MAX_ITERATION_VALUE, iterations);
@@ -1053,9 +954,6 @@ namespace geosun::splat::core {
                 normal_loss_space != NormalLossSpace::CameraOpenGL &&
                 normal_loss_space != NormalLossSpace::World)
                 return "normal_loss_space must be 'auto', 'camera-opencv', 'camera-opengl', or 'world'";
-            if (eval_bit_depth != EvalBitDepth::Auto && eval_bit_depth != EvalBitDepth::Eight &&
-                eval_bit_depth != EvalBitDepth::Sixteen && eval_bit_depth != EvalBitDepth::Float)
-                return "eval_bit_depth must be 'auto', '8', '16' or 'float'";
             if (normal_start_fraction > normal_end_fraction)
                 return std::format(
                     "normal_start_fraction must not exceed normal_end_fraction ({} > {})",
@@ -1088,26 +986,6 @@ namespace geosun::splat::core {
             }
             if (auto error = dataset.validate(); !error.empty()) {
                 return error;
-            }
-            if (!std::isfinite(freeze_lr_scale) || freeze_lr_scale < 0.0f || freeze_lr_scale > 1.0f) {
-                return std::format("freeze_lr_scale must be within [0, 1] (got {})", freeze_lr_scale);
-            }
-            if (!add_splat_paths.empty()) {
-                if (!add_splats_applied && resume_checkpoint.has_value()) {
-                    return "--add-splat cannot be used together with --resume";
-                }
-                if (!add_splat_freeze.empty() && add_splat_freeze.size() != add_splat_paths.size()) {
-                    return "--add-splat freeze metadata is inconsistent";
-                }
-                for (const auto& path : add_splat_paths) {
-                    if (path.empty()) {
-                        return "--add-splat path cannot be empty";
-                    }
-                    if (!add_splats_applied && !geosun::splat::core::native_fs::exists(path)) {
-                        return std::format("Added splat does not exist: '{}'",
-                                           geosun::splat::core::path_to_utf8(path));
-                    }
-                }
             }
             return {};
         }

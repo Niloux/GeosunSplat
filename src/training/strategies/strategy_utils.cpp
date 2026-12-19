@@ -27,56 +27,6 @@
 namespace geosun::splat::training {
 
     namespace {
-        std::atomic<std::uint64_t> g_frozen_mask_rebuilds{0};
-
-        [[nodiscard]] std::vector<bool> build_frozen_vector(
-            const geosun::splat::core::SplatData& splat_data,
-            const size_t n,
-            size_t* frozen_count = nullptr) {
-            std::vector<bool> mask(n, false);
-            size_t count = 0;
-
-            for (const auto& range : splat_data.frozen_ranges()) {
-                if (range.count == 0 || range.start >= n) {
-                    continue;
-                }
-                const size_t end = range.count > n - range.start ? n : range.start + range.count;
-                for (size_t i = range.start; i < end; ++i) {
-                    if (!mask[i]) {
-                        mask[i] = true;
-                        ++count;
-                    }
-                }
-            }
-
-            if (frozen_count) {
-                *frozen_count = count;
-            }
-            return mask;
-        }
-
-        [[nodiscard]] size_t frozen_ranges_fingerprint(const geosun::splat::core::SplatData& splat_data) {
-            size_t h = 1469598103934665603ull; // FNV-1a offset
-            for (const auto& range : splat_data.frozen_ranges()) {
-                h ^= range.start + 0x9e3779b97f4a7c15ull;
-                h *= 1099511628211ull;
-                h ^= range.count + 0x9e3779b97f4a7c15ull;
-                h *= 1099511628211ull;
-            }
-            return h;
-        }
-
-        // This process-wide cache avoids rebuilding the frozen mask when its
-        // model, size, ranges, and device are unchanged.
-        struct FrozenMaskCache {
-            const void* key = nullptr;
-            size_t n = 0;
-            size_t ranges_fp = 0;
-            geosun::splat::core::Device device = geosun::splat::core::Device::CUDA;
-            geosun::splat::core::Tensor mask;
-        };
-        FrozenMaskCache g_frozen_mask_cache;
-
         void grow_score_preserving_prefix(
             geosun::splat::core::Tensor& scores,
             const size_t desired_capacity,
@@ -107,14 +57,6 @@ namespace geosun::splat::training {
         }
 
     } // namespace
-
-    std::uint64_t frozen_mask_rebuild_count() noexcept {
-        return g_frozen_mask_rebuilds.load(std::memory_order_relaxed);
-    }
-
-    void reset_frozen_mask_rebuild_count() noexcept {
-        g_frozen_mask_rebuilds.store(0, std::memory_order_relaxed);
-    }
 
     namespace {
         std::atomic<size_t> g_vram_limit_logged_n{0};
@@ -371,13 +313,11 @@ namespace geosun::splat::training {
         const size_t live = rows - std::min(rows, splat_data.deleted_count());
         if (max_cap <= 0 || live <= static_cast<size_t>(max_cap))
             return std::nullopt;
-        const auto frozen = make_frozen_mask(splat_data, rows, geosun::splat::core::Device::CPU);
-        const auto frozen_rows = frozen.is_valid() ? frozen.to_vector_bool() : std::vector<bool>(rows, false);
         const auto deleted_rows = splat_data.deleted_mask_matches_size() ? splat_data.deleted().cpu().to_vector_bool()
                                                                          : std::vector<bool>(rows, false);
         std::vector<size_t> candidates;
         for (size_t row = 0; row < rows; ++row)
-            if (!frozen_rows[row] && !deleted_rows[row])
+            if (!deleted_rows[row])
                 candidates.push_back(row);
         std::mt19937 rng(0);
         std::shuffle(candidates.begin(), candidates.end(), rng);
@@ -546,95 +486,6 @@ namespace geosun::splat::training {
         return limit;
     }
 
-    geosun::splat::core::Tensor make_frozen_mask(
-        const geosun::splat::core::SplatData& splat_data,
-        const size_t n,
-        const geosun::splat::core::Device device) {
-        if (!splat_data.has_frozen_ranges() || n == 0) {
-            return {};
-        }
-
-        const size_t ranges_fp = frozen_ranges_fingerprint(splat_data);
-        const void* key = static_cast<const void*>(&splat_data);
-        if (g_frozen_mask_cache.key == key &&
-            g_frozen_mask_cache.n == n &&
-            g_frozen_mask_cache.ranges_fp == ranges_fp &&
-            g_frozen_mask_cache.device == device &&
-            g_frozen_mask_cache.mask.is_valid() &&
-            g_frozen_mask_cache.mask.numel() == n) {
-            return g_frozen_mask_cache.mask; // share persistent GPU tensor
-        }
-
-        size_t frozen_count = 0;
-        auto mask = build_frozen_vector(splat_data, n, &frozen_count);
-        if (frozen_count == 0) {
-            g_frozen_mask_cache = {};
-            return {};
-        }
-
-        auto tensor = geosun::splat::core::Tensor::from_vector(
-            mask,
-            geosun::splat::core::TensorShape({n}),
-            device);
-        tensor.set_name("splat.frozen_mask");
-        g_frozen_mask_cache.key = key;
-        g_frozen_mask_cache.n = n;
-        g_frozen_mask_cache.ranges_fp = ranges_fp;
-        g_frozen_mask_cache.device = device;
-        g_frozen_mask_cache.mask = tensor;
-        g_frozen_mask_rebuilds.fetch_add(1, std::memory_order_relaxed);
-        return tensor;
-    }
-
-    geosun::splat::core::Tensor make_trainable_mask(
-        const geosun::splat::core::SplatData& splat_data,
-        const size_t n,
-        const geosun::splat::core::Device device) {
-        auto frozen_mask = make_frozen_mask(splat_data, n, device);
-        return frozen_mask.is_valid()
-                   ? frozen_mask.logical_not()
-                   : geosun::splat::core::Tensor();
-    }
-
-    geosun::splat::core::Tensor exclude_frozen_from_mask(
-        const geosun::splat::core::SplatData& splat_data,
-        const geosun::splat::core::Tensor& mask) {
-        if (!mask.is_valid() || mask.numel() == 0 || !splat_data.has_frozen_ranges()) {
-            return mask;
-        }
-
-        auto frozen_mask = make_frozen_mask(splat_data, mask.numel(), mask.device());
-        return frozen_mask.is_valid()
-                   ? mask.logical_and(frozen_mask.logical_not())
-                   : mask;
-    }
-
-    geosun::splat::core::Tensor zero_frozen_scores(
-        const geosun::splat::core::SplatData& splat_data,
-        const geosun::splat::core::Tensor& scores) {
-        if (!scores.is_valid() || scores.numel() == 0 || !splat_data.has_frozen_ranges()) {
-            return scores;
-        }
-
-        auto frozen_mask = make_frozen_mask(splat_data, scores.numel(), scores.device());
-        return frozen_mask.is_valid()
-                   ? scores.masked_fill(frozen_mask, 0.0f)
-                   : scores;
-    }
-
-    void zero_frozen_scores_inplace(
-        const geosun::splat::core::SplatData& splat_data,
-        geosun::splat::core::Tensor& scores) {
-        if (!scores.is_valid() || scores.numel() == 0 || !splat_data.has_frozen_ranges()) {
-            return;
-        }
-
-        auto frozen_mask = make_frozen_mask(splat_data, scores.numel(), scores.device());
-        if (frozen_mask.is_valid()) {
-            scores.masked_fill_(frozen_mask, 0.0f);
-        }
-    }
-
     geosun::splat::core::Tensor apply_crop_damping_to_scores(
         const AdamOptimizer& optimizer,
         const geosun::splat::core::Tensor& scores) {
@@ -702,11 +553,10 @@ namespace geosun::splat::training {
         return split;
     }
 
-    bool reshapes_sampling_scores(const geosun::splat::core::SplatData& splat_data,
+    bool reshapes_sampling_scores(const geosun::splat::core::SplatData& /*splat_data*/,
                                   const AdamOptimizer& optimizer) {
         const auto& crop_mask = optimizer.crop_score_mask();
-        return splat_data.has_frozen_ranges() ||
-               (crop_mask.is_valid() && crop_mask.numel() > 0 && optimizer.cropbox_lr_scale() != 1.0f) ||
+        return (crop_mask.is_valid() && crop_mask.numel() > 0 && optimizer.cropbox_lr_scale() != 1.0f) ||
                optimizer.crop_roi_rows().is_valid();
     }
 
@@ -724,72 +574,6 @@ namespace geosun::splat::training {
         const float roi_scale = roi_sum > 0.0f ? (rest_sum > 0.0f ? share / roi_sum : (share > 0.0f ? 1.0f : 0.0f)) : 0.0f;
         const float rest_scale = rest_sum > 0.0f ? (roi_sum > 0.0f ? (1.0f - share) / rest_sum : (share < 1.0f ? 1.0f : 0.0f)) : 0.0f;
         return geosun::splat::core::Tensor::where(in_roi, weights * roi_scale, weights * rest_scale);
-    }
-
-    size_t frozen_row_count(const geosun::splat::core::SplatData& splat_data, const size_t n) {
-        size_t frozen_count = 0;
-        (void)build_frozen_vector(splat_data, n, &frozen_count);
-        return frozen_count;
-    }
-
-    namespace {
-        void apply_frozen_ranges_to_optimizer_impl(
-            const geosun::splat::core::SplatData& splat_data,
-            AdamOptimizer& optimizer,
-            const float* freeze_lr_scale) {
-            if (freeze_lr_scale != nullptr) {
-                optimizer.set_frozen_lr_scale(*freeze_lr_scale);
-            }
-
-            const size_t n = static_cast<size_t>(splat_data.size());
-            auto mask = make_frozen_mask(splat_data, n, geosun::splat::core::Device::CUDA);
-            if (!mask.is_valid()) {
-                optimizer.set_frozen_mask({});
-                return;
-            }
-
-            const size_t frozen_count = frozen_row_count(splat_data, n);
-            optimizer.set_frozen_mask(std::move(mask));
-            if (freeze_lr_scale != nullptr && *freeze_lr_scale > 0.0f) {
-                LOG_INFO("Frozen training mask: {} / {} Gaussians frozen (LR scale: {})",
-                         frozen_count,
-                         n,
-                         *freeze_lr_scale);
-            } else {
-                LOG_INFO("Frozen training mask: {} / {} Gaussians frozen", frozen_count, n);
-            }
-        }
-    } // namespace
-
-    void apply_frozen_ranges_to_optimizer(
-        const geosun::splat::core::SplatData& splat_data,
-        AdamOptimizer& optimizer) {
-        apply_frozen_ranges_to_optimizer_impl(splat_data, optimizer, nullptr);
-    }
-
-    void apply_frozen_ranges_to_optimizer(
-        const geosun::splat::core::SplatData& splat_data,
-        AdamOptimizer& optimizer,
-        const float freeze_lr_scale) {
-        apply_frozen_ranges_to_optimizer_impl(splat_data, optimizer, &freeze_lr_scale);
-    }
-
-    void remap_frozen_ranges_after_compaction(
-        geosun::splat::core::SplatData& splat_data,
-        const geosun::splat::core::Tensor& kept_old_indices,
-        const size_t old_size) {
-        if (!splat_data.has_frozen_ranges()) {
-            return;
-        }
-        if (!kept_old_indices.is_valid() || kept_old_indices.numel() == 0) {
-            splat_data.clear_frozen_ranges();
-            return;
-        }
-
-        auto kept_i64 = kept_old_indices.dtype() == geosun::splat::core::DataType::Int64
-                            ? kept_old_indices
-                            : kept_old_indices.to(geosun::splat::core::DataType::Int64);
-        splat_data.remap_frozen_ranges_after_keep(old_size, kept_i64.to_vector_int64());
     }
 
     geosun::splat::core::Tensor compute_dead_mask_from_opacity_and_rotation(
