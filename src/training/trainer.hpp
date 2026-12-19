@@ -275,6 +275,9 @@ namespace geosun::splat::training {
 
         // Mutable access for controlled callbacks (e.g., Python control layer)
         IStrategy& get_strategy_mutable() { return *strategy_; }
+        // Materializes pending lazy Adam updates before checkpoint serialization or reads.
+        // Must be called from the training thread at a step boundary or while training is paused/stopped.
+        void flush_optimizer_lazy_steps();
         // The cameras it trains on, without held-out views.
         [[nodiscard]] const std::shared_ptr<CameraDataset>& train_dataset() const { return train_dataset_; }
 

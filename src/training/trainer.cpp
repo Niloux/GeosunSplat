@@ -1186,6 +1186,16 @@ namespace geosun::splat::training {
         }
     }
 
+    void Trainer::flush_optimizer_lazy_steps() {
+        if (!strategy_) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> model_write_lock(model_access_mutex_);
+        waitForModelReaders();
+        strategy_->get_optimizer().flush_lazy_steps();
+        recordParamsReady();
+    }
+
     // Fits each camera's depth-prior alignment against the initial point
     // cloud once, so the supervision target is absolute and multi-view
     // consistent instead of chasing the current render.

@@ -740,7 +740,7 @@ namespace geosun::splat::gui {
                     const int eval_iv = active_or_finished ? ctx.stats.eval_interval : ctx.run_options.eval_interval;
                     std::string msg;
                     if (em == app::EvalMode::Off)
-                        msg = "当前已跳过自动评估（训练后可手动评估）";
+                        msg = "当前已关闭评估（如需训练后手动评估，请改选“仅最终评估”或在启动前开启评估）";
                     else if (em == app::EvalMode::FinalOnly || eval_iv <= 0)
                         msg = "将在训练结束时记录最终 Eval 指标";
                     else

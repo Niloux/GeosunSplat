@@ -379,7 +379,7 @@ namespace geosun::splat::app {
                                     bool& out_auto_loaded,
                                     std::string& error_out);
         static void countSceneCameras(const geosun::splat::core::Scene& scene, int& out_train_count, int& out_val_count);
-        bool saveCheckpointAtomicLocked(const std::filesystem::path& dst_path, std::string& error_out) const;
+        bool saveCheckpointAtomicLocked(const std::filesystem::path& dst_path, std::string& error_out);
         std::vector<std::filesystem::path> runAutoExports(
             const RunOptions& opts,
             std::stop_token stop_tok,

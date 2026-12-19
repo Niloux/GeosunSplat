@@ -342,11 +342,13 @@ namespace geosun::splat::app {
 
     void TrainingSession::joinWorker() {
         joinEvalWorker();
+        if (train_thread_.joinable()) {
+            train_thread_.request_stop();
+        }
         if (trainer_) {
             trainer_->request_stop();
         }
         if (train_thread_.joinable()) {
-            train_thread_.request_stop();
             train_thread_.join();
         }
     }
@@ -1470,8 +1472,9 @@ namespace geosun::splat::app {
 
                 auto result = trainer_->train(stop_tok);
                 const int final_iter = trainer_ ? trainer_->get_current_iteration() : 0;
-                const bool completed = result.has_value() && trainer_ && trainer_->is_training_complete();
-                const bool stopped = result.has_value() && !completed;
+                const bool user_stopped = stop_tok.stop_requested() || (trainer_ && trainer_->has_stopped());
+                const bool completed = result.has_value() && !user_stopped && trainer_ && trainer_->is_training_complete();
+                const bool stopped = result.has_value() && user_stopped;
                 std::string err_msg;
                 if (!result) {
                     err_msg = geosun::splat::format_for_developer(result.error());
@@ -1495,7 +1498,8 @@ namespace geosun::splat::app {
                     }
                 }
 
-                if (completed && !stop_tok.stop_requested() && (opts.auto_export_sog || opts.auto_export_ply)) {
+                if (completed && !stop_tok.stop_requested() && !(trainer_ && trainer_->has_stopped()) &&
+                    (opts.auto_export_sog || opts.auto_export_ply)) {
                     {
                         std::lock_guard<std::mutex> lk(state_mutex_);
                         finalizing_stage_ = "正在自动导出模型...";
@@ -1569,6 +1573,9 @@ namespace geosun::splat::app {
 
     void TrainingSession::stopTraining() {
         cancel_manual_eval();
+        if (train_thread_.joinable()) {
+            train_thread_.request_stop();
+        }
         if (trainer_) {
             trainer_->request_stop();
         }
@@ -2279,7 +2286,7 @@ namespace geosun::splat::app {
 
     bool TrainingSession::saveCheckpointAtomicLocked(
         const std::filesystem::path& dst_path,
-        std::string& error_out) const {
+        std::string& error_out) {
         if (!trainer_) {
             error_out = "需要先初始化或运行训练，才能保存训练 Checkpoint (.resume)";
             return false;
@@ -2295,6 +2302,9 @@ namespace geosun::splat::app {
 
         // Preserve lock order: render_mutex_ before model_access_mutex_.
         std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+        // Flush pending lazy Adam updates exclusively before reading model/optimizer state.
+        // Callers run on the training thread at a step boundary/finalization or while paused/stopped.
+        trainer_->flush_optimizer_lazy_steps();
         std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
         cudaStreamSynchronize(trainer_->trainingStream());
 
@@ -2359,6 +2369,10 @@ namespace geosun::splat::app {
     bool TrainingSession::saveCheckpoint(const std::filesystem::path& path, std::string& error_out) {
         if (isLoading()) {
             error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        if (isTraining() || (trainer_ && trainer_->is_running() && !trainer_->is_paused())) {
+            error_out = "请先暂停或停止训练后再保存 Checkpoint";
             return false;
         }
         if (is_evaluating()) {
