@@ -696,8 +696,6 @@ namespace geosun::splat::app {
                     }
                     train_cam_count_ = static_cast<int>(standalone_cameras_.size());
                     val_cam_count_ = 0;
-                } else {
-                    error_out = "精简查看器暂不支持 Mesh 文件显示";
                 }
             },
             loaded->data);

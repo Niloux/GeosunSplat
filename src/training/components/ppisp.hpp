@@ -315,7 +315,6 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor ctrl_bwd_exposure_;
         geosun::splat::core::Tensor ctrl_bwd_color_;
         geosun::splat::core::Tensor ctrl_bwd_vignetting_;
-        geosun::splat::core::Tensor ctrl_bwd_crf_;
         geosun::splat::core::Tensor ctrl_bwd_rgb_;
         geosun::splat::core::Tensor ctrl_bwd_output_;
         size_t ctrl_bwd_rgb_h_ = 0;
@@ -325,7 +324,6 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor rgb_only_bwd_exposure_;
         geosun::splat::core::Tensor rgb_only_bwd_color_;
         geosun::splat::core::Tensor rgb_only_bwd_vignetting_;
-        geosun::splat::core::Tensor rgb_only_bwd_crf_;
 
         // Persistent GPU scalar for the fused vignetting regulariser (EC path).
         geosun::splat::core::Tensor vig_reg_loss_;

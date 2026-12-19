@@ -477,17 +477,6 @@ namespace geosun::splat::core {
             return ".ply";
         }
 
-        // Parameters for the compare command
-        struct LFS_CORE_API CompareParameters {
-            std::filesystem::path reference_path; // An image, a folder of images or a COLMAP dataset folder
-            std::filesystem::path test_path;      // The same kind as reference_path
-            std::filesystem::path output_path;
-            std::filesystem::path colmap_path; // Cameras of a reference folder that is no COLMAP dataset
-            // The eval_* options and enable_save_eval_images as in training. The test images
-            // are scored as given, without calibration correction's aligned scores.
-            OptimizationParameters evaluation{.enable_save_eval_images = false, .calibration_correction = false};
-        };
-
         // Modern C++23 functions returning expected values
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(const std::filesystem::path& path);
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(

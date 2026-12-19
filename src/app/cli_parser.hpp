@@ -34,7 +34,6 @@ namespace geosun::splat::app {
         bool output_path_explicit = false;
         geosun::splat::core::LogLevel log_level = geosun::splat::core::LogLevel::Info;
         std::filesystem::path log_file;
-        std::string log_filter;
     };
 
     [[nodiscard]] std::expected<ParsedCli, std::string> parse_cli(

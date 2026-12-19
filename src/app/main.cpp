@@ -75,7 +75,7 @@ int main(int argc, char* argv[]) {
     geosun::splat::core::Logger::get().init(
         cli.log_level,
         geosun::splat::core::path_to_utf8(cli.log_file),
-        cli.log_filter,
+        {},
         false);
     geosun::splat::app::initialize_process_diagnostics();
 

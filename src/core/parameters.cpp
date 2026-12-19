@@ -106,7 +106,7 @@ namespace geosun::splat::core {
                 std::string_view key;
                 bool (*validate)(const nlohmann::json& value, std::string_view key, std::string& error_out);
                 void (*write)(nlohmann::json& out, const OptimizationParameters& params, std::string_view key);
-                void (*read)(OptimizationParameters& params, const nlohmann::json& value);
+                void (*read)(OptimizationParameters& params, const nlohmann::json& value, std::string_view key);
             };
 
             template <bool OptimizationParameters::* Member>
@@ -123,7 +123,7 @@ namespace geosun::splat::core {
                     [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
                         out[std::string(k)] = p.*Member;
                     },
-                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                    [](OptimizationParameters& p, const nlohmann::json& value, std::string_view) {
                         p.*Member = value.get<bool>();
                     },
                 };
@@ -143,7 +143,7 @@ namespace geosun::splat::core {
                     [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
                         out[std::string(k)] = p.*Member;
                     },
-                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                    [](OptimizationParameters& p, const nlohmann::json& value, std::string_view) {
                         p.*Member = value.get<int>();
                     },
                 };
@@ -163,7 +163,7 @@ namespace geosun::splat::core {
                     [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
                         out[std::string(k)] = p.*Member;
                     },
-                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                    [](OptimizationParameters& p, const nlohmann::json& value, std::string_view) {
                         p.*Member = value.get<float>();
                     },
                 };
@@ -183,7 +183,7 @@ namespace geosun::splat::core {
                     [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
                         out[std::string(k)] = p.*Member;
                     },
-                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                    [](OptimizationParameters& p, const nlohmann::json& value, std::string_view) {
                         p.*Member = value.get<size_t>();
                     },
                 };
@@ -203,7 +203,7 @@ namespace geosun::splat::core {
                     [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
                         out[std::string(k)] = p.*Member;
                     },
-                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                    [](OptimizationParameters& p, const nlohmann::json& value, std::string_view) {
                         p.*Member = value.get<std::string>();
                     },
                 };
@@ -236,11 +236,13 @@ namespace geosun::splat::core {
                         }
                         out[std::string(k)] = it->wire;
                     },
-                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                    [](OptimizationParameters& p, const nlohmann::json& value, const std::string_view k) {
                         const auto wire_value = value.get<std::string>();
                         const auto it = std::ranges::find(Items, wire_value, &EnumWireItem<Enum>::wire);
                         if (it != Items.end()) {
                             p.*Member = it->value;
+                        } else {
+                            LOG_WARN("Invalid value '{}' for optimization.{}; keeping default", wire_value, k);
                         }
                     },
                 };
@@ -540,7 +542,7 @@ namespace geosun::splat::core {
                 OptimizationParameters& params) {
                 for (auto it = json.begin(); it != json.end(); ++it) {
                     if (const auto* field = find_optimization_field(it.key())) {
-                        field->read(params, it.value());
+                        field->read(params, it.value(), field->key);
                     } else if (std::ranges::find(kExtraOptimizationKeys, it.key()) == kExtraOptimizationKeys.end()) {
                         LOG_WARN("Ignoring unknown parameter '{}'", it.key());
                     }
@@ -1060,6 +1062,8 @@ namespace geosun::splat::core {
                 std::pair{"sky_nullspace_reg", sky_nullspace_reg},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
+                std::pair{"normal_loss_weight", normal_loss_weight},
+                std::pair{"depth_distortion_weight", depth_distortion_weight},
                 std::pair{"tv_loss_weight", tv_loss_weight},
                 std::pair{"means_noise_weight", means_noise_weight},
                 std::pair{"screen_share_penalty", screen_share_penalty},

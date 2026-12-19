@@ -55,8 +55,8 @@ namespace geosun::splat::io {
                 message = std::format(
                     "The folder '{}' is not a recognized dataset.\n\n"
                     "For COLMAP datasets, ensure the folder contains:\n"
-                    "  - cameras.bin (or cameras.txt)\n"
-                    "  - images.bin (or images.txt)\n"
+                    "  - cameras.bin\n"
+                    "  - images.bin\n"
                     "  - An 'images' folder with your photos",
                     filename);
             } else {

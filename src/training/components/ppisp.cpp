@@ -286,7 +286,6 @@ namespace geosun::splat::training {
         ctrl_bwd_exposure_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
         ctrl_bwd_color_ = geosun::splat::core::Tensor::zeros({8}, geosun::splat::core::Device::CUDA);
         ctrl_bwd_vignetting_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
-        ctrl_bwd_crf_ = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
         ctrl_bwd_output_ = geosun::splat::core::Tensor::empty({9}, geosun::splat::core::Device::CUDA);
 
         kernels::launch_ppisp_init_identity(exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(),
@@ -764,15 +763,12 @@ namespace geosun::splat::training {
         const size_t exp_size = static_cast<size_t>(num_frames_);
         const size_t color_size = static_cast<size_t>(num_frames_) * 8;
         const size_t vig_size = static_cast<size_t>(num_cameras_) * 3 * 5;
-        const size_t crf_size = static_cast<size_t>(num_cameras_) * 3 * 4;
         if (!rgb_only_bwd_exposure_.is_valid() || rgb_only_bwd_exposure_.numel() < exp_size)
             rgb_only_bwd_exposure_ = geosun::splat::core::Tensor::zeros({exp_size}, geosun::splat::core::Device::CUDA);
         if (!rgb_only_bwd_color_.is_valid() || rgb_only_bwd_color_.numel() < color_size)
             rgb_only_bwd_color_ = geosun::splat::core::Tensor::zeros({color_size}, geosun::splat::core::Device::CUDA);
         if (!rgb_only_bwd_vignetting_.is_valid() || rgb_only_bwd_vignetting_.numel() < vig_size)
             rgb_only_bwd_vignetting_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
-        if (!rgb_only_bwd_crf_.is_valid() || rgb_only_bwd_crf_.numel() < crf_size)
-            rgb_only_bwd_crf_ = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
 
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
@@ -813,8 +809,6 @@ namespace geosun::splat::training {
         LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_color_.ptr<float>(), 0, 8 * sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(
             ctrl_bwd_vignetting_.ptr<float>(), 0, ctrl_bwd_vignetting_.numel() * sizeof(float), stream));
-        LFS_CUDA_CHECK(cudaMemsetAsync(
-            ctrl_bwd_crf_.ptr<float>(), 0, ctrl_bwd_crf_.numel() * sizeof(float), stream));
 
         kernels::launch_ppisp_backward_chw(exposure_temp.ptr<float>(), vignetting_params_.ptr<float>(),
                                            color_temp.ptr<float>(), rgb.ptr<float>(),
@@ -1499,7 +1493,6 @@ namespace geosun::splat::training {
         auto ctrl_bwd_exposure = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
         auto ctrl_bwd_color = geosun::splat::core::Tensor::zeros({8}, geosun::splat::core::Device::CUDA);
         auto ctrl_bwd_vignetting = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
-        auto ctrl_bwd_crf = geosun::splat::core::Tensor::zeros({crf_size}, geosun::splat::core::Device::CUDA);
         auto ctrl_bwd_output = geosun::splat::core::Tensor::empty({9}, geosun::splat::core::Device::CUDA);
         auto vig_reg_loss = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
 
@@ -1532,7 +1525,6 @@ namespace geosun::splat::training {
         ctrl_bwd_exposure_ = std::move(ctrl_bwd_exposure);
         ctrl_bwd_color_ = std::move(ctrl_bwd_color);
         ctrl_bwd_vignetting_ = std::move(ctrl_bwd_vignetting);
-        ctrl_bwd_crf_ = std::move(ctrl_bwd_crf);
         ctrl_bwd_output_ = std::move(ctrl_bwd_output);
         vig_reg_loss_ = std::move(vig_reg_loss);
         ctrl_bwd_rgb_h_ = 0;
@@ -1563,7 +1555,6 @@ namespace geosun::splat::training {
         std::swap(ctrl_bwd_exposure_, loaded.ctrl_bwd_exposure_);
         std::swap(ctrl_bwd_color_, loaded.ctrl_bwd_color_);
         std::swap(ctrl_bwd_vignetting_, loaded.ctrl_bwd_vignetting_);
-        std::swap(ctrl_bwd_crf_, loaded.ctrl_bwd_crf_);
         std::swap(ctrl_bwd_rgb_, loaded.ctrl_bwd_rgb_);
         std::swap(ctrl_bwd_output_, loaded.ctrl_bwd_output_);
         std::swap(ctrl_bwd_rgb_h_, loaded.ctrl_bwd_rgb_h_);

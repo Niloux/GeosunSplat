@@ -17,6 +17,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,7 @@ namespace {
             EXPECT_NE(res->help_text.find("Geosun Splat"), std::string::npos);
             EXPECT_EQ(res->help_text.find("LichtFeld"), std::string::npos);
             EXPECT_EQ(res->help_text.find(".licht"), std::string::npos);
+            EXPECT_NE(res->help_text.find("auto (1), 1, 2, 4, 8 (default: 2)"), std::string::npos);
             EXPECT_FALSE(geosun::splat::core::Logger::get().is_ready());
         }
 
@@ -857,6 +859,55 @@ namespace {
         }
         auto bad_enum = geosun::splat::core::param::read_optim_params_from_json(bad_enum_cfg);
         EXPECT_FALSE(bad_enum.has_value());
+    }
+
+    TEST(CliAndParamsTest, NormalLossAndDepthDistortionWeightsRejectNegativeAndNonFinite) {
+        ScopedTempDir root("weight_validation");
+
+        const auto expect_json_rejected = [&](const char* key, const double value) {
+            const auto cfg_path = root.path / (std::string(key) + "_neg.json");
+            {
+                nlohmann::json cfg = {
+                    {"optimization", {{key, value}}},
+                };
+                std::ofstream ofs(cfg_path, std::ios::binary);
+                ofs << cfg.dump(2);
+            }
+            const auto res = geosun::splat::core::param::read_optim_params_from_json(cfg_path);
+            EXPECT_FALSE(res.has_value()) << key << "=" << value << " should be rejected via JSON";
+            if (!res.has_value()) {
+                EXPECT_NE(res.error().find(key), std::string::npos) << res.error();
+            }
+        };
+
+        expect_json_rejected("normal_loss_weight", -0.01);
+        expect_json_rejected("depth_distortion_weight", -0.01);
+
+        const float bad_values[] = {
+            -1.0f,
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+        };
+        for (const float bad : bad_values) {
+            auto opt_normal = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
+            opt_normal.normal_loss_weight = bad;
+            EXPECT_NE(opt_normal.validate().find("normal_loss_weight"), std::string::npos)
+                << "normal_loss_weight=" << bad << " should fail validate()";
+
+            auto opt_dist = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
+            opt_dist.depth_distortion_weight = bad;
+            EXPECT_NE(opt_dist.validate().find("depth_distortion_weight"), std::string::npos)
+                << "depth_distortion_weight=" << bad << " should fail validate()";
+        }
+
+        auto valid_opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
+        valid_opt.normal_loss_weight = 0.0f;
+        valid_opt.depth_distortion_weight = 0.0f;
+        EXPECT_TRUE(valid_opt.validate().empty()) << valid_opt.validate();
+        valid_opt.normal_loss_weight = 0.05f;
+        valid_opt.depth_distortion_weight = 0.02f;
+        EXPECT_TRUE(valid_opt.validate().empty()) << valid_opt.validate();
     }
 
 } // namespace

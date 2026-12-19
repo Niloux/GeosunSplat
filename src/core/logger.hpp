@@ -316,5 +316,3 @@ namespace geosun::splat::core {
     ::geosun::splat::core::ScopedTimer _LOG_TIMER_MACRO_CONCAT(_timer_, __COUNTER__)( \
         (name), ::geosun::splat::core::LogLevel::Debug, LFS_SOURCE_SITE_CURRENT())
 #endif
-
-// Memory logging: use LOG_DEBUG("[MEM] ...") and filter with --log-filter "*MEM*"

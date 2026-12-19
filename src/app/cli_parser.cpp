@@ -873,7 +873,7 @@ namespace geosun::splat::app {
                 {"full-budget-schedule"});
             ::args::MapFlag<std::string, int> resize_factor(
                 training_group, "resize_factor",
-                "Resize resolution by factor: auto, 1, 2, 4, 8 (default: auto)",
+                "Resize resolution by factor: auto (1), 1, 2, 4, 8 (default: 2)",
                 {'r', "resize-factor"},
                 std::unordered_map<std::string, int>{
                     {"auto", 1}, {"1", 1}, {"2", 2}, {"4", 4}, {"8", 8}});
