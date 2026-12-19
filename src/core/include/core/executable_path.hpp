@@ -116,27 +116,4 @@ namespace lfs::core {
         return exe_dir;
     }
 
-    // nvImageCodec extensions directory
-    inline std::filesystem::path getExtensionsDir() {
-        const auto exe_dir = getRuntimeDir();
-
-        // Distribution: exe in bin/, extensions in ../extensions/ (sibling directories)
-        if (const auto ext = exe_dir.parent_path() / "extensions"; lfs::core::native_fs::exists(ext)) {
-            return ext;
-        }
-
-        // Standard location: lib/extensions/
-        const auto lib_dir = getLibDir();
-        if (const auto ext = lib_dir / "extensions"; lfs::core::native_fs::exists(ext)) {
-            return ext;
-        }
-
-        // Fallback: extensions/ in exe directory (development)
-        if (const auto ext = exe_dir / "extensions"; lfs::core::native_fs::exists(ext)) {
-            return ext;
-        }
-
-        return {};
-    }
-
 } // namespace lfs::core

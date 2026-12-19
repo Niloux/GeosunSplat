@@ -33,7 +33,7 @@ struct CUevent_st;
 
 namespace lfs::io {
 
-    class NvCodecImageLoader;
+    class NvJpegDecoder;
 
     namespace config {
         constexpr size_t DEFAULT_BATCH_SIZE = 8;
@@ -92,8 +92,8 @@ namespace lfs::io {
         // Share of physical RAM cached images may occupy as decoded pixels; 0 caches them
         // compressed only.
         float raw_cache_memory_ratio = 0.0f;
-        // Disable nvImageCodec GPU decode on compact <=2.5MP datasets where CPU
-        // libjpeg-turbo outpaces training and avoids ~40 MiB GPU codec VRAM.
+        // Disable GPU nvJPEG decode on compact <=2.5MP datasets where CPU
+        // libjpeg-turbo outpaces training and avoids GPU decoder VRAM overhead.
         bool use_gpu_jpeg_decode = true;
 
         // Default preserves today's unconditional "skip and continue" behavior
@@ -505,8 +505,7 @@ namespace lfs::io {
         std::optional<HostDecodeKind> host_decode_kind(const std::filesystem::path& path, const LoadParams& params);
         static HostPixels decode_on_host(const std::filesystem::path& path, HostDecodeKind kind);
         std::optional<HostPixels> take_decoded_ahead(const std::filesystem::path& path, HostDecodeKind kind) const;
-        void write_derived_cache(NvCodecImageLoader& nvcodec,
-                                 const lfs::core::Tensor& tensor,
+        void write_derived_cache(const lfs::core::Tensor& tensor,
                                  const std::string& cache_key,
                                  void* cuda_stream,
                                  const LoadParams& params);
@@ -517,23 +516,21 @@ namespace lfs::io {
         // transform, which every cached visit runs again), 16-bit and float depth
         // as Depth and DepthFloat.
         enum class SidecarCacheFormat : uint8_t {
-            Depth,              // lossless 16-bit J2K of [0,1] depth
+            Depth,              // lossless 16-bit sidecar of [0,1] depth
             DepthFloat,         // raw float32 depth
-            Normal,             // lossless 16-bit J2K of normals as (n+1)/2
-            Depth8,             // lossless 8-bit J2K of the depth file's samples
-            NormalSamples8,     // raw RGB bytes of an 8-bit normal file (nvJPEG2000 can hang on 8-bit RGB)
-            NormalSamples16,    // lossless 16-bit J2K of the normal file's RGB samples
+            Normal,             // lossless 16-bit sidecar of normals as (n+1)/2
+            Depth8,             // lossless 8-bit sidecar of the depth file's samples
+            NormalSamples8,     // raw RGB bytes of an 8-bit normal file
+            NormalSamples16,    // lossless 16-bit sidecar of the normal file's RGB samples
             NormalSamplesFloat, // raw float32 RGB samples of the normal file
         };
 
         std::string make_sidecar_key(const PrefetchedImage& item, SidecarCacheFormat kind) const;
-        void write_sidecar_cache(NvCodecImageLoader& nvcodec,
-                                 const lfs::core::Tensor& tensor,
+        void write_sidecar_cache(const lfs::core::Tensor& tensor,
                                  const PrefetchedImage& item,
                                  SidecarCacheFormat kind,
                                  void* cuda_stream);
-        lfs::core::Tensor decode_cached_sidecar(NvCodecImageLoader& nvcodec,
-                                                const PrefetchedImage& item,
+        lfs::core::Tensor decode_cached_sidecar(const PrefetchedImage& item,
                                                 void* cuda_stream);
         // A decoded depth or normal cache entry, as the first visit delivered it.
         lfs::core::Tensor finish_cached_sidecar(const PrefetchedImage& item,
@@ -642,9 +639,6 @@ namespace lfs::io {
         std::shared_ptr<DecodedFrameRing> decoded_frame_ring_;
         std::vector<lfs::core::Tensor> decode_hwc_workspace_;
 
-        // Cleared on the first failed JPEG 2000 encode (e.g. nvjpeg2k extension not
-        // built) so 16-bit runs degrade to uncached decoding with a single error.
-        std::atomic<bool> jpeg2k_cache_available_{true};
         // Decoded-pixel cache entries reserve their bytes here against the budget.
         size_t raw_cache_budget_bytes_ = 0;
         std::atomic<size_t> raw_cache_bytes_{0};
@@ -692,8 +686,8 @@ namespace lfs::io {
         std::atomic<std::uint64_t> failed_sequences_{0};
         std::atomic<std::uint64_t> cancelled_sequences_{0};
         std::atomic<std::uint64_t> loader_generation_{0};
-        bool nvcodec_retained_ = false;
-        [[nodiscard]] bool use_nvcodec() const;
+        bool jpeg_decoder_retained_ = false;
+        [[nodiscard]] bool use_gpu_jpeg_decoder() const;
     };
 
 } // namespace lfs::io

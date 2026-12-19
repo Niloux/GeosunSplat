@@ -12,6 +12,8 @@ add_library(gsplat_io_cuda STATIC
         cuda/image_format_kernels.cu
         cuda/masked_image_fill.cu
         cuda/image_sharpen.cu
+        nvjpeg_decoder.hpp
+        nvjpeg_decoder.cu
 )
 
 target_include_directories(gsplat_io_cuda
@@ -28,6 +30,8 @@ target_link_libraries(gsplat_io_cuda
         PRIVATE
         gsplat_diagnostics
         CUDA::cudart
+        CUDA::nvjpeg
+        $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
 )
 
 set_target_properties(gsplat_io_cuda PROPERTIES
@@ -92,8 +96,7 @@ add_library(gsplat_io STATIC
         loaders/checkpoint_loader.hpp
         loaders/checkpoint_loader.cpp
         cache_image_loader.cpp
-        nvcodec_image_loader.hpp
-        nvcodec_image_loader.cpp
+        image_cache_codec.cpp
         pipelined_image_loader.cpp
         stb_image_impl.cpp
         tinyply.cpp
@@ -114,7 +117,6 @@ target_include_directories(gsplat_io
 )
 target_include_directories(gsplat_io SYSTEM PRIVATE
     ${CMAKE_SOURCE_DIR}/external
-    ${CMAKE_SOURCE_DIR}/external/nvImageCodec/include
 )
 
 # Find the actual WebP library targets
@@ -166,33 +168,12 @@ target_link_libraries(gsplat_io
         ${WEBP_DECODE_LIB}     # WebP for SOG decompression
         ${WEBP_ENCODE_LIB}     # WebP for SOG export
         ${ARCHIVE_LIB}         # LibArchive for SOG bundle support
-        CUDA::cudart           # CUDA runtime for nvImageCodec
-        CUDA::cuda_driver      # CUDA driver API for nvcodec context handoff
-        gsplat_io_cuda         # IO-specific CUDA kernels (morton, e-means)
+        CUDA::cudart           # CUDA runtime for nvJPEG & image kernels
+        $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
+        ZLIB::ZLIB             # Lossless sidecar cache compression
+        gsplat_io_cuda         # IO-specific CUDA kernels (morton, e-means, nvJPEG)
 )
 target_compile_definitions(gsplat_io PRIVATE nsel_CONFIG_SELECT_EXPECTED=1)
-
-# Link nvImageCodec if available
-if(TARGET nvimgcodec)
-    target_link_libraries(gsplat_io PRIVATE nvimgcodec)
-    add_dependencies(gsplat_io nvimgcodec)
-    message(STATUS "Linking nvImageCodec to gsplat_io")
-else()
-    message(WARNING "nvImageCodec target not found - JPEG hardware decode will not work")
-endif()
-
-if(TARGET nvimgcodec_imgproc_static)
-    target_compile_options(nvimgcodec_imgproc_static PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--diag-suppress=860,3004>
-        "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Xcompiler=/wd4834>"
-    )
-endif()
-
-if(TARGET nvimgcodec)
-    target_compile_options(nvimgcodec PRIVATE
-        $<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/wd4267>
-    )
-endif()
 
 # Set C++ standard
 target_compile_features(gsplat_io PUBLIC cxx_std_23)

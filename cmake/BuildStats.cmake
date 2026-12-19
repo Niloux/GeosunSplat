@@ -38,11 +38,8 @@ foreach(LINE ${LINES})
         set(MAX_END ${END})
     endif()
 
-    # Determine module from path (more granular)
-    if(OBJ_FILE MATCHES "external/nvImageCodec")
-        set(MODULE "nvImageCodec")
     # training submodules
-    elseif(OBJ_FILE MATCHES "src/training/rasterization")
+    if(OBJ_FILE MATCHES "src/training/rasterization")
         set(MODULE "training/rasterizer")
     elseif(OBJ_FILE MATCHES "src/training/kernels")
         set(MODULE "training/kernels")

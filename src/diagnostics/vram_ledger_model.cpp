@@ -37,14 +37,6 @@ namespace lfs::diagnostics {
                    row.scope != "vulkan.external.semaphore";
         }
 
-        // nvImageCodec's viewer decoder probe reports driver/direct CUDA bytes as a
-        // Static External row.  They are real per-process device allocations, but do
-        // not flow through the CUDA pool/direct accounting counters.
-        [[nodiscard]] bool is_viewer_cuda_external_row(const VramMetricSnapshot& row) {
-            return starts_with(row.scope, "io.nvimagecodec") &&
-                   row.method == VramAllocationMethod::External;
-        }
-
         // recordStaticBytes SPIR-V estimates — not VMA allocations. Group under root H.
         [[nodiscard]] bool is_shader_bytecode_row(const VramMetricSnapshot& row) {
             return starts_with(row.scope, "vksplat.shaders.") ||
@@ -317,7 +309,6 @@ namespace lfs::diagnostics {
         // coverage ceiling for root G, never an independently summable reservation.
         const std::size_t vulkan_budget_external =
             proc.vulkan_vma_used > vma_blocks ? proc.vulkan_vma_used - vma_blocks : 0;
-        std::size_t viewer_cuda_external = 0;
         std::size_t hooked_pool_bytes = 0;
         std::size_t hooked_slab_bytes = 0;
         std::size_t hooked_direct_bytes = 0;
@@ -331,9 +322,6 @@ namespace lfs::diagnostics {
                 // recordCurrentBytes rows are Sampled, while direct Vulkan imports
                 // may be Hooked. Both are genuine root-G attribution.
                 vulkan_named_external += row.live_bytes;
-            }
-            if (is_viewer_cuda_external_row(row)) {
-                viewer_cuda_external += row.live_bytes;
             }
             if (row.kind == VramRowKind::Hooked) {
                 switch (row.method) {
@@ -449,7 +437,7 @@ namespace lfs::diagnostics {
         }
         apply_closure(root_b, ledger_epsilon(root_b.measured_bytes, policy));
 
-        const std::size_t cuda_direct_measured = direct_live + viewer_cuda_external;
+        const std::size_t cuda_direct_measured = direct_live;
         auto root_c = make_root(VramLedgerRootId::CudaDirect, cuda_direct_measured, "cuda_direct");
         add_child(root_c, "hooked_direct_live", hooked_direct_bytes, AttributionState::Justified,
                   VramRowKind::Hooked);
@@ -459,21 +447,8 @@ namespace lfs::diagnostics {
             add_child(root_c, "standalone_vmm", standalone_vmm, AttributionState::Justified,
                       VramRowKind::Sampled, "independent CUDA VMM reservations");
         }
-        if (viewer_cuda_external > 0) {
-            for (const auto& row : snapshot.rows) {
-                if (row.live_bytes == 0 || !is_viewer_cuda_external_row(row)) {
-                    continue;
-                }
-                add_child(root_c,
-                          row.scope + (row.label.empty() ? "" : "." + row.label),
-                          row.live_bytes,
-                          AttributionState::Justified,
-                          row.kind,
-                          "viewer decoder driver/direct allocation");
-            }
-        }
         root_c.attributed_bytes =
-            hooked_direct_bytes + tensor_direct + standalone_vmm + viewer_cuda_external;
+            hooked_direct_bytes + tensor_direct + standalone_vmm;
         apply_closure(root_c, ledger_epsilon(root_c.measured_bytes, policy));
 
         auto root_d = make_root(VramLedgerRootId::RasterizerArena, arena_live, "rasterizer");

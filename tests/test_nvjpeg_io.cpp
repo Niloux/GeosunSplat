@@ -1,0 +1,258 @@
+/* SPDX-FileCopyrightText: 2026 Geosun
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/tensor.hpp"
+#include "io/nvjpeg_decoder.hpp"
+
+#include <gtest/gtest.h>
+#include <turbojpeg.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+    std::vector<uint8_t> make_test_rgb_image(const int width, const int height) {
+        std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const bool checker = ((x / 16) + (y / 16)) % 2 == 0;
+                const uint8_t r = static_cast<uint8_t>((x * 255) / std::max(1, width - 1));
+                const uint8_t g = static_cast<uint8_t>((y * 255) / std::max(1, height - 1));
+                const uint8_t b = checker ? 220u : 35u;
+                const size_t idx = (static_cast<size_t>(y) * width + x) * 3;
+                rgb[idx + 0] = r;
+                rgb[idx + 1] = g;
+                rgb[idx + 2] = b;
+            }
+        }
+        return rgb;
+    }
+
+    std::vector<uint8_t> compress_jpeg_turbo(const std::vector<uint8_t>& rgb,
+                                             const int width,
+                                             const int height,
+                                             const int quality) {
+        tjhandle handle = tjInitCompress();
+        EXPECT_NE(handle, nullptr);
+        unsigned char* jpeg_buf = nullptr;
+        unsigned long jpeg_size = 0;
+        const int rc = tjCompress2(
+            handle, rgb.data(), width, width * 3, height, TJPF_RGB,
+            &jpeg_buf, &jpeg_size, TJSAMP_444, quality, TJFLAG_ACCURATEDCT);
+        EXPECT_EQ(rc, 0) << (handle ? tjGetErrorStr2(handle) : "null handle");
+        std::vector<uint8_t> out(jpeg_buf, jpeg_buf + jpeg_size);
+        tjFree(jpeg_buf);
+        tjDestroy(handle);
+        return out;
+    }
+
+    std::vector<uint8_t> decompress_jpeg_turbo(const std::vector<uint8_t>& jpeg,
+                                               int& out_width,
+                                               int& out_height) {
+        tjhandle handle = tjInitDecompress();
+        EXPECT_NE(handle, nullptr);
+        int subsamp = 0;
+        int colorspace = 0;
+        const int rc_hdr = tjDecompressHeader3(
+            handle, jpeg.data(), static_cast<unsigned long>(jpeg.size()),
+            &out_width, &out_height, &subsamp, &colorspace);
+        EXPECT_EQ(rc_hdr, 0) << (handle ? tjGetErrorStr2(handle) : "null handle");
+        std::vector<uint8_t> rgb(static_cast<size_t>(out_width) * out_height * 3);
+        const int rc = tjDecompress2(
+            handle, jpeg.data(), static_cast<unsigned long>(jpeg.size()),
+            rgb.data(), out_width, out_width * 3, out_height, TJPF_RGB, TJFLAG_ACCURATEDCT);
+        EXPECT_EQ(rc, 0) << (handle ? tjGetErrorStr2(handle) : "null handle");
+        tjDestroy(handle);
+        return rgb;
+    }
+
+} // namespace
+
+TEST(NvJpegIo, NvJpegDecodeMatchesLibjpegTurboParity) {
+    using namespace lfs::core;
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 480;
+
+    const auto src_rgb = make_test_rgb_image(kWidth, kHeight);
+    const auto jpeg = compress_jpeg_turbo(src_rgb, kWidth, kHeight, 95);
+    ASSERT_GT(jpeg.size(), 100u);
+
+    int ref_w = 0;
+    int ref_h = 0;
+    const auto ref_rgb = decompress_jpeg_turbo(jpeg, ref_w, ref_h);
+    ASSERT_EQ(ref_w, kWidth);
+    ASSERT_EQ(ref_h, kHeight);
+
+    lfs::io::NvJpegDecoder decoder;
+
+    // 1. Full-resolution float32 CHW [0, 1] parity against libjpeg-turbo CPU reference.
+    {
+        auto decoded = decoder.load_image_from_memory_gpu(
+            jpeg, /*resize_factor=*/1, /*max_width=*/0,
+            /*cuda_stream=*/nullptr, lfs::io::DecodeFormat::RGB, /*output_uint8=*/false);
+        ASSERT_TRUE(decoded.is_valid());
+        ASSERT_EQ(decoded.device(), Device::CUDA);
+        ASSERT_EQ(decoded.dtype(), DataType::Float32);
+        ASSERT_EQ(decoded.ndim(), 3u);
+        ASSERT_EQ(decoded.shape()[0], 3u);
+        ASSERT_EQ(decoded.shape()[1], static_cast<size_t>(kHeight));
+        ASSERT_EQ(decoded.shape()[2], static_cast<size_t>(kWidth));
+
+        const auto cpu = decoded.cpu().contiguous();
+        const float* data = cpu.ptr<float>();
+        const size_t plane = static_cast<size_t>(kWidth) * kHeight;
+        float max_abs_diff = 0.0f;
+        for (int y = 0; y < kHeight; ++y) {
+            for (int x = 0; x < kWidth; ++x) {
+                const size_t px = static_cast<size_t>(y) * kWidth + x;
+                for (int c = 0; c < 3; ++c) {
+                    const float ref_v = static_cast<float>(ref_rgb[px * 3 + c]) / 255.0f;
+                    const float got_v = data[static_cast<size_t>(c) * plane + px];
+                    max_abs_diff = std::max(max_abs_diff, std::fabs(got_v - ref_v));
+                }
+            }
+        }
+        EXPECT_LE(max_abs_diff, 2.0f / 255.0f) << "max_abs_diff=" << max_abs_diff;
+    }
+
+    // 2. Half-resolution (resize_factor = 2) parity against Lanczos resize of libjpeg-turbo reference.
+    {
+        auto decoded = decoder.load_image_from_memory_gpu(
+            jpeg, /*resize_factor=*/2, /*max_width=*/0,
+            /*cuda_stream=*/nullptr, lfs::io::DecodeFormat::RGB, /*output_uint8=*/false);
+        ASSERT_TRUE(decoded.is_valid());
+        ASSERT_EQ(decoded.shape()[0], 3u);
+        ASSERT_EQ(decoded.shape()[1], static_cast<size_t>(kHeight / 2));
+        ASSERT_EQ(decoded.shape()[2], static_cast<size_t>(kWidth / 2));
+
+        auto ref_cpu = Tensor::from_blob(
+            const_cast<uint8_t*>(ref_rgb.data()),
+            TensorShape({static_cast<size_t>(kHeight), static_cast<size_t>(kWidth), 3}),
+            Device::CPU, DataType::UInt8);
+        auto ref_gpu = ref_cpu.to(Device::CUDA);
+        auto ref_resized = lanczos_resize(ref_gpu, kHeight / 2, kWidth / 2, /*kernel_size=*/2);
+        ASSERT_TRUE(ref_resized.is_valid());
+
+        const auto got_cpu = decoded.cpu().contiguous();
+        const auto ref_resized_cpu = ref_resized.cpu().contiguous();
+        const float* got_ptr = got_cpu.ptr<float>();
+        const float* ref_ptr = ref_resized_cpu.ptr<float>();
+        float max_abs_diff = 0.0f;
+        for (size_t i = 0; i < got_cpu.numel(); ++i) {
+            max_abs_diff = std::max(max_abs_diff, std::fabs(got_ptr[i] - ref_ptr[i]));
+        }
+        EXPECT_LE(max_abs_diff, 2.0f / 255.0f) << "resized max_abs_diff=" << max_abs_diff;
+    }
+
+    // 3. Re-encode through libjpeg-turbo derived-cache helper produces valid JPEG.
+    {
+        auto decoded_u8 = decoder.load_image_from_memory_gpu(
+            jpeg, 1, 0, nullptr, lfs::io::DecodeFormat::RGB, /*output_uint8=*/true);
+        const auto reencoded = lfs::io::encode_rgb_to_jpeg(decoded_u8, 95, nullptr);
+        ASSERT_GT(reencoded.size(), 100u);
+        EXPECT_EQ(reencoded[0], 0xFFu);
+        EXPECT_EQ(reencoded[1], 0xD8u);
+    }
+}
+
+TEST(NvJpegIo, Sidecar16BitCacheRoundtripIsBitExact) {
+    using namespace lfs::core;
+    constexpr size_t kHeight = 64;
+    constexpr size_t kWidth = 64;
+    constexpr size_t kPixels = kHeight * kWidth;
+
+    // 1. 16-bit depth tensor with sentinels (0, 1311, 32768, 65535) + full-range ramp.
+    {
+        std::vector<uint16_t> depth_src(kPixels);
+        constexpr std::array<uint16_t, 4> kSentinels{0u, 1311u, 32768u, 65535u};
+        for (size_t i = 0; i < kSentinels.size(); ++i) {
+            depth_src[i] = kSentinels[i];
+        }
+        for (size_t i = kSentinels.size(); i < kPixels; ++i) {
+            depth_src[i] = static_cast<uint16_t>((i * 65535u) / (kPixels - 1));
+        }
+
+        // Raw UInt16 container (Float16 storage used across GeosunSplat).
+        auto depth_cpu = Tensor::from_blob(
+            depth_src.data(), TensorShape({kHeight, kWidth}), Device::CPU, DataType::Float16);
+        auto depth_gpu = depth_cpu.to(Device::CUDA);
+
+        const auto encoded = lfs::io::encode_grayscale_to_lossless_sidecar(
+            depth_gpu, /*cuda_stream=*/nullptr, /*eight_bit=*/false);
+        ASSERT_FALSE(encoded.empty());
+        ASSERT_TRUE(lfs::io::is_lossless_sidecar_cache(encoded));
+
+        const auto decoded_raw = lfs::io::decode_lossless_sidecar_raw_to_gpu(encoded, nullptr);
+        ASSERT_TRUE(decoded_raw.is_valid());
+        ASSERT_EQ(decoded_raw.dtype(), DataType::Float16);
+        ASSERT_EQ(decoded_raw.shape(), TensorShape({kHeight, kWidth}));
+        const auto decoded_raw_cpu = decoded_raw.cpu().contiguous();
+        const auto* got_u16 = static_cast<const uint16_t*>(decoded_raw_cpu.data_ptr());
+        uint16_t max_u16_diff = 0;
+        for (size_t i = 0; i < kPixels; ++i) {
+            const uint16_t diff = got_u16[i] > depth_src[i]
+                                      ? static_cast<uint16_t>(got_u16[i] - depth_src[i])
+                                      : static_cast<uint16_t>(depth_src[i] - got_u16[i]);
+            max_u16_diff = std::max(max_u16_diff, diff);
+        }
+        EXPECT_EQ(max_u16_diff, 0u);
+
+        // Also check Float32 normalized roundtrip (float -> uint16 sidecar -> float -> uint16).
+        std::vector<float> depth_f32(kPixels);
+        for (size_t i = 0; i < kPixels; ++i) {
+            depth_f32[i] = static_cast<float>(depth_src[i]) / 65535.0f;
+        }
+        auto f32_gpu = Tensor::from_blob(
+                           depth_f32.data(), TensorShape({kHeight, kWidth}), Device::CPU, DataType::Float32)
+                           .to(Device::CUDA);
+        const auto encoded_f32 = lfs::io::encode_grayscale_to_lossless_sidecar(
+            f32_gpu, /*cuda_stream=*/nullptr, /*eight_bit=*/false);
+        const auto decoded_f32 = lfs::io::decode_lossless_sidecar_to_gpu(
+            encoded_f32, /*cuda_stream=*/nullptr, /*synchronize=*/true, /*allow_uint8=*/false, /*exact_mask=*/false);
+        ASSERT_EQ(decoded_f32.dtype(), DataType::Float32);
+        const auto decoded_f32_cpu = decoded_f32.cpu().contiguous();
+        const float* got_f32 = decoded_f32_cpu.ptr<float>();
+        for (size_t i = 0; i < kPixels; ++i) {
+            const uint16_t recovered = static_cast<uint16_t>(std::llround(std::clamp(got_f32[i], 0.0f, 1.0f) * 65535.0f));
+            EXPECT_EQ(recovered, depth_src[i]) << "Mismatch at pixel " << i;
+        }
+    }
+
+    // 2. 8-bit 4-band mask tensor ({0, 128, 192, 255}) bit-exact roundtrip.
+    {
+        constexpr std::array<uint8_t, 4> kBands{0u, 128u, 192u, 255u};
+        std::vector<uint8_t> mask_src(kPixels);
+        for (size_t i = 0; i < kPixels; ++i) {
+            mask_src[i] = kBands[i % kBands.size()];
+        }
+        auto mask_gpu = Tensor::from_blob(
+                            mask_src.data(), TensorShape({kHeight, kWidth}), Device::CPU, DataType::UInt8)
+                            .to(Device::CUDA);
+        const auto encoded = lfs::io::encode_grayscale_to_lossless_sidecar(
+            mask_gpu, /*cuda_stream=*/nullptr, /*eight_bit=*/true);
+        ASSERT_FALSE(encoded.empty());
+        ASSERT_TRUE(lfs::io::is_lossless_sidecar_cache(encoded));
+
+        const auto decoded = lfs::io::decode_lossless_sidecar_to_gpu(
+            encoded, /*cuda_stream=*/nullptr, /*synchronize=*/true, /*allow_uint8=*/true, /*exact_mask=*/true);
+        ASSERT_TRUE(decoded.is_valid());
+        ASSERT_EQ(decoded.dtype(), DataType::UInt8);
+        ASSERT_EQ(decoded.shape(), TensorShape({kHeight, kWidth}));
+        const auto decoded_cpu = decoded.cpu().contiguous();
+        const uint8_t* got = decoded_cpu.ptr<uint8_t>();
+        uint8_t max_diff = 0;
+        for (size_t i = 0; i < kPixels; ++i) {
+            const uint8_t diff = got[i] > mask_src[i]
+                                     ? static_cast<uint8_t>(got[i] - mask_src[i])
+                                     : static_cast<uint8_t>(mask_src[i] - got[i]);
+            max_diff = std::max(max_diff, diff);
+        }
+        EXPECT_EQ(max_diff, 0u);
+    }
+}

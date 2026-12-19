@@ -13,6 +13,7 @@ add_executable(geosunsplat_tests
     test_grazing_surfel_prior.cpp
     test_micro_scene_e2e.cpp
     test_mrnf_fixes.cpp
+    test_nvjpeg_io.cpp
     test_phase1_perf.cpp
     test_phase1_photometric.cpp
     test_phase2_perf.cpp
@@ -39,6 +40,7 @@ target_link_libraries(geosunsplat_tests PRIVATE
     gsplat_training
     GTest::gtest_main
     nlohmann_json::nlohmann_json
+    $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
 )
 
 target_compile_features(geosunsplat_tests PRIVATE cxx_std_23)

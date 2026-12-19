@@ -145,7 +145,7 @@ namespace lfs::training {
         constexpr float NON_JPEG_THRESHOLD = 0.1f;
         constexpr size_t JPEG_HOT_DECODER_POOL_SIZE = 1;
         // Compact 8-bit JPEG datasets decode fast enough on CPU threads without
-        // holding the ~45 MiB GPU nvImageCodec decoder context and ring buffers.
+        // holding a GPU nvJPEG decoder context and ring buffers.
         // Keep GPU decode for high-res (>2.5 MP), 16-bit, or sidecar-cached datasets.
         constexpr size_t GPU_JPEG_DECODE_MIN_PIXELS = 2'500'000;
 
@@ -3763,7 +3763,7 @@ namespace lfs::training {
 
             // Slim GPU prefetch ring: compact 8-bit JPEG datasets decode on CPU
             // threads with zero GPU codec overhead; high-res/16-bit/sidecar
-            // datasets keep nvImageCodec with a slim ring.
+            // datasets keep nvJPEG with a slim ring.
             lfs::io::PipelinedLoaderConfig pipelined_config;
             pipelined_config.jpeg_batch_size = 4;
             pipelined_config.prefetch_count = 6;

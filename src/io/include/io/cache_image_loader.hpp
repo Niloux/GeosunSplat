@@ -57,7 +57,7 @@ namespace lfs::io {
         const MaskedImageFill* masked_fill = nullptr;
     };
 
-    // CPU decode at native resolution, then the same GPU Lanczos downscale the nvImageCodec
+    // CPU decode at native resolution, then the same GPU Lanczos downscale the GPU JPEG
     // path uses. Returns [3, H, W] in the requested dtype; decode_16bit keeps 16-bit samples
     // until the GPU conversion.
     LFS_IO_API lfs::core::Tensor load_rgb_image_cpu_decoded(
@@ -101,9 +101,9 @@ namespace lfs::io {
         enum class CacheMode { Undetermined,
                                NoCache,
                                CPU_memory };
-        enum class NvImageCodecMode { Undetermined,
-                                      Available,
-                                      UnAvailable };
+        enum class GpuJpegDecoderMode { Undetermined,
+                                          Available,
+                                          UnAvailable };
 
         CacheLoader(const CacheLoader&) = delete;
         CacheLoader& operator=(const CacheLoader&) = delete;
@@ -143,7 +143,7 @@ namespace lfs::io {
         void evict_jpeg_blobs_if_needed(std::size_t required_bytes);
         void print_cache_status() const;
         void determine_cache_mode(const std::filesystem::path& path, const LoadParams& params);
-        void determine_nv_image_codec();
+        void determine_gpu_jpeg_decoder();
 
         // Singleton
         static std::unique_ptr<CacheLoader> instance_;
@@ -171,8 +171,8 @@ namespace lfs::io {
         CacheMode cache_mode_ = CacheMode::Undetermined;
         std::mutex cache_mode_mutex_;
         int num_expected_images_ = 0;
-        NvImageCodecMode nv_image_codec_available_ = NvImageCodecMode::Undetermined;
-        std::mutex nvcodec_mutex_;
+        GpuJpegDecoderMode gpu_jpeg_decoder_available_ = GpuJpegDecoderMode::Undetermined;
+        std::mutex jpeg_decoder_mutex_;
     };
 
 } // namespace lfs::io

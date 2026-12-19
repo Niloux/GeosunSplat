@@ -16,7 +16,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "cuda/masked_image_fill.hpp"
 #include "io/cuda/image_format_kernels.cuh"
-#include "io/nvcodec_image_loader.hpp"
+#include "io/nvjpeg_decoder.hpp"
 #include <stb_image.h>
 
 #include <algorithm>
@@ -725,9 +725,9 @@ namespace lfs::io {
     lfs::core::Tensor CacheLoader::load_cached_image(const std::filesystem::path& path, const LoadParams& params) {
         using namespace lfs::core;
 
-        determine_nv_image_codec();
+        determine_gpu_jpeg_decoder();
 
-        if (nv_image_codec_available_ == NvImageCodecMode::Available && is_jpeg_format(path)) {
+        if (gpu_jpeg_decoder_available_ == GpuJpegDecoderMode::Available && is_jpeg_format(path)) {
             return load_jpeg_with_hardware_decode(path, params);
         }
 
@@ -761,7 +761,7 @@ namespace lfs::io {
     bool CacheLoader::is_jpeg_format(const std::filesystem::path& path) const {
         std::string ext = lfs::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-        return ext == ".jpg" || ext == ".jpeg" || ext == ".jp2";
+        return ext == ".jpg" || ext == ".jpeg";
     }
 
     std::size_t CacheLoader::get_jpeg_blob_cache_size() const {
@@ -784,18 +784,17 @@ namespace lfs::io {
 
     namespace {
 
-        NvCodecImageLoader& get_nvcodec_loader() {
+        NvJpegDecoder& get_jpeg_decoder() {
             static std::once_flag init_flag;
-            // nvImageCodec can throw during process shutdown after CUDA/nvJPEG teardown.
-            // Keep this singleton alive for process lifetime; pipeline loaders still own their normal instances.
-            static NvCodecImageLoader* instance = nullptr;
+            // Keep process-lifetime singleton alive; pipeline loaders own their normal instances.
+            static NvJpegDecoder* instance = nullptr;
 
             std::call_once(init_flag, [] {
-                NvCodecImageLoader::Options opts;
+                NvJpegDecoder::Options opts;
                 opts.device_id = lfs::core::active_cuda_device();
                 opts.decoder_pool_size = DEFAULT_DECODER_POOL_SIZE;
                 opts.enable_fallback = true;
-                instance = new NvCodecImageLoader(opts);
+                instance = new NvJpegDecoder(opts);
             });
             return *instance;
         }
@@ -841,14 +840,14 @@ namespace lfs::io {
         }
 
         const bool is_jpeg = jpeg_bytes.size() >= 2 && jpeg_bytes[0] == 0xFF && jpeg_bytes[1] == 0xD8;
-        const bool is_jpeg2k = jpeg_bytes.size() >= 2 && jpeg_bytes[0] == 0xFF && jpeg_bytes[1] == 0x4F;
+        const bool is_sidecar = is_lossless_sidecar_cache(jpeg_bytes);
 
-        if (is_jpeg || is_jpeg2k) {
+        if (is_jpeg || is_sidecar) {
             try {
-                auto& nvcodec = get_nvcodec_loader();
+                auto& decoder = get_jpeg_decoder();
 
-                if (params.mask_grayscale) {
-                    auto mask = nvcodec.load_image_from_memory_gpu(
+                if (params.mask_grayscale && is_jpeg) {
+                    auto mask = decoder.load_image_from_memory_gpu(
                         jpeg_bytes, params.resize_factor, params.max_width, params.cuda_stream,
                         params.mask_nearest ? DecodeFormat::MaskNearest : DecodeFormat::Mask);
                     if (!from_cache && !params.skip_blob_cache) {
@@ -865,11 +864,11 @@ namespace lfs::io {
                 }
 
                 if (from_cache) {
-                    if (is_jpeg2k) {
-                        // An undistorted image cached losslessly: the decode and the conversions all run on the
+                    if (is_sidecar) {
+                        // An undistorted image cached losslessly: the decode and conversions all run on the
                         // caller's stream, which the result carries.
                         const CUDAStreamGuard guard(static_cast<cudaStream_t>(params.cuda_stream));
-                        auto tensor = nvcodec.decode_jpeg2k_16bit_from_memory_gpu(
+                        auto tensor = decode_lossless_sidecar_to_gpu(
                             jpeg_bytes, params.cuda_stream);
                         tensor = tensor.permute({2, 0, 1}).contiguous();
                         if (params.output_uint8) {
@@ -883,12 +882,16 @@ namespace lfs::io {
                         }
                         return tensor;
                     }
-                    return nvcodec.load_image_from_memory_gpu(
+                    return decoder.load_image_from_memory_gpu(
                         jpeg_bytes, 1, 0, params.cuda_stream, DecodeFormat::RGB, params.output_uint8);
                 }
 
+                if (!is_jpeg) {
+                    return decode_with_cpu_fallback(path, params);
+                }
+
                 const bool needs_resize = (params.resize_factor > 1 || params.max_width > 0);
-                auto tensor = nvcodec.load_image_from_memory_gpu(
+                auto tensor = decoder.load_image_from_memory_gpu(
                     jpeg_bytes,
                     params.undistort ? 1 : params.resize_factor,
                     params.undistort ? 0 : params.max_width,
@@ -912,21 +915,20 @@ namespace lfs::io {
                         std::vector<uint8_t> cache_bytes;
                         if (params.undistort) {
                             try {
-                                // The encoder reads its input on the caller's stream, where the conversion runs too.
                                 const CUDAStreamGuard guard(static_cast<cudaStream_t>(params.cuda_stream));
                                 const auto encode_tensor = tensor.dtype() == DataType::UInt8
                                                                ? tensor.to(DataType::Float32) / 255.0f
                                                                : tensor;
-                                cache_bytes = nvcodec.encode_to_jpeg2k(
+                                cache_bytes = encode_rgb_to_lossless_sidecar(
                                     encode_tensor, RgbLayout::CHW, params.cuda_stream);
                             } catch (const std::exception& enc_err) {
-                                LOG_DEBUG("[CacheLoader] JPEG 2000 encode failed: {}", enc_err.what());
+                                LOG_DEBUG("[CacheLoader] Lossless sidecar encode failed: {}", enc_err.what());
                             } catch (...) {
-                                LOG_DEBUG("[CacheLoader] JPEG 2000 encode failed with unknown error");
+                                LOG_DEBUG("[CacheLoader] Lossless sidecar encode failed with unknown error");
                             }
                         } else if (needs_resize) {
                             try {
-                                cache_bytes = nvcodec.encode_to_jpeg(
+                                cache_bytes = encode_rgb_to_jpeg(
                                     tensor, CACHE_JPEG_QUALITY, params.cuda_stream);
                             } catch (const std::exception& enc_err) {
                                 LOG_DEBUG("[CacheLoader] JPEG re-encode failed: {}, using original bytes", enc_err.what());
@@ -965,27 +967,23 @@ namespace lfs::io {
         return decode_with_cpu_fallback(path, params);
     }
 
-    void CacheLoader::determine_nv_image_codec() {
-        if (nv_image_codec_available_ != NvImageCodecMode::Undetermined)
+    void CacheLoader::determine_gpu_jpeg_decoder() {
+        if (gpu_jpeg_decoder_available_ != GpuJpegDecoderMode::Undetermined)
             return;
 
-        std::lock_guard lock(nvcodec_mutex_);
-        if (nv_image_codec_available_ != NvImageCodecMode::Undetermined)
+        std::lock_guard lock(jpeg_decoder_mutex_);
+        if (gpu_jpeg_decoder_available_ != GpuJpegDecoderMode::Undetermined)
             return;
 
-        LOG_INFO("[CacheLoader] Checking nvImageCodec availability...");
-
-        // is_available() now runs comprehensive diagnostics and logs detailed info
-        bool available = NvCodecImageLoader::is_available();
-        nv_image_codec_available_ = available
-                                        ? NvImageCodecMode::Available
-                                        : NvImageCodecMode::UnAvailable;
+        const bool available = NvJpegDecoder::is_available();
+        gpu_jpeg_decoder_available_ = available
+                                          ? GpuJpegDecoderMode::Available
+                                          : GpuJpegDecoderMode::UnAvailable;
 
         if (available) {
-            LOG_INFO("[CacheLoader] nvImageCodec: AVAILABLE - GPU-accelerated JPEG decoding enabled");
+            LOG_INFO("[CacheLoader] JPEG decoder: nvJPEG (GPU) enabled");
         } else {
-            LOG_WARN("[CacheLoader] nvImageCodec: UNAVAILABLE - will use CPU fallback for all images");
-            LOG_WARN("[CacheLoader] Check diagnostic logs above for details on why nvImageCodec is unavailable");
+            LOG_WARN("[CacheLoader] nvJPEG unavailable - using libjpeg-turbo CPU fallback");
         }
     }
 

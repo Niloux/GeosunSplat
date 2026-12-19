@@ -8,7 +8,7 @@
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/tensor.hpp"
-#include "io/nvcodec_image_loader.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
 #include "training/components/rolling_shutter.hpp"
@@ -373,41 +373,6 @@ namespace {
         const auto w = weights.weight_for_camera(7);
         ASSERT_TRUE(w.has_value());
         EXPECT_FLOAT_EQ(*w, 0.42f);
-    }
-
-    TEST(CrossRepoContracts, NvImageCodecExtensionsPathResolution) {
-        EXPECT_TRUE(lfs::io::resolve_nvimgcodec_extensions_path({}).empty());
-
-        ScopedTempDir root("nvcodec_ext");
-        EXPECT_TRUE(lfs::io::resolve_nvimgcodec_extensions_path(root.path / "missing").empty());
-
-        const fs::path ascii_dir = root.path / "ascii_ext";
-        std::error_code ec;
-        lfs::core::native_fs::create_directories(ascii_dir, ec);
-        ASSERT_FALSE(ec);
-        const std::string resolved_ascii = lfs::io::resolve_nvimgcodec_extensions_path(ascii_dir);
-        EXPECT_FALSE(resolved_ascii.empty());
-
-        const fs::path zh_dir =
-            root.path / lfs::core::utf8_to_path("\xe6\xb5\x8b\xe8\xaf\x95\xe7\x9b\xae\xe5\xbd\x95") / "extensions";
-        lfs::core::native_fs::create_directories(zh_dir, ec);
-        ASSERT_FALSE(ec);
-        {
-            std::ofstream dummy(zh_dir / "nvjpeg_ext.dll", std::ios::binary);
-            dummy << "stub";
-        }
-        const std::string resolved_zh = lfs::io::resolve_nvimgcodec_extensions_path(zh_dir);
-        EXPECT_FALSE(resolved_zh.empty());
-
-#ifdef _WIN32
-        const DWORD ascii_attrs = GetFileAttributesA(resolved_ascii.c_str());
-        EXPECT_NE(ascii_attrs, INVALID_FILE_ATTRIBUTES);
-        EXPECT_NE(ascii_attrs & FILE_ATTRIBUTE_DIRECTORY, 0u);
-
-        const DWORD zh_attrs = GetFileAttributesA(resolved_zh.c_str());
-        EXPECT_NE(zh_attrs, INVALID_FILE_ATTRIBUTES);
-        EXPECT_NE(zh_attrs & FILE_ATTRIBUTE_DIRECTORY, 0u);
-#endif
     }
 
     TEST(CrossRepoContracts, ScenePolicyAdaptiveVramAndUnifiedScaling) {

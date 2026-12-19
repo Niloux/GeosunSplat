@@ -19,7 +19,7 @@
 #include "cuda/image_sharpen.hpp"
 #include "cuda/masked_image_fill.hpp"
 #include "diagnostics/vram_profiler.hpp"
-#include "io/nvcodec_image_loader.hpp"
+#include "io/nvjpeg_decoder.hpp"
 
 #include <cuda_runtime.h>
 #include <stb_image.h>
@@ -137,8 +137,7 @@ namespace lfs::io {
         }
 
         // Run-local cache payloads: a normal file's RGB samples [H,W,3] as read, before the prior
-        // transform, raw. Float files keep float32; 8-bit files keep their bytes, since nvJPEG2000 can
-        // hang decoding 8-bit RGB codestreams (a 37x53 noise image does), and 16-bit files use J2K.
+        // transform, raw. Float files keep float32; 8-bit files keep their bytes; 16-bit files use lossless zlib sidecar.
         constexpr std::array<uint8_t, 8> FLOAT_NORMAL_MAGIC{'L', 'F', 'N', 'O', 'R', 'M', 'F', 1};
         constexpr std::array<uint8_t, 8> U8_NORMAL_MAGIC{'L', 'F', 'N', 'O', 'R', 'M', '8', 1};
         constexpr size_t RAW_NORMAL_HEADER_BYTES = 16;
@@ -162,18 +161,6 @@ namespace lfs::io {
             auto cpu = lfs::core::Tensor::empty({size_t(height), size_t(width), size_t{3}}, lfs::core::Device::CPU, dtype);
             std::memcpy(cpu.data_ptr(), bytes.data() + RAW_NORMAL_HEADER_BYTES, cpu.bytes());
             return cpu.to(lfs::core::Device::CUDA, stream);
-        }
-
-        // Sample precision of a J2K codestream's first component, from its SIZ
-        // marker (SOC, SIZ, Lsiz, Rsiz, eight 4-byte sizes and offsets, Csiz,
-        // then Ssiz), or 0 for anything else.
-        int jpeg2k_sample_bits(const std::vector<uint8_t>& bytes) {
-            constexpr size_t SSIZ_OFFSET = 2 + 2 + 2 + 2 + 8 * 4 + 2;
-            if (bytes.size() <= SSIZ_OFFSET || bytes[0] != 0xFF || bytes[1] != 0x4F ||
-                bytes[2] != 0xFF || bytes[3] != 0x51) {
-                return 0;
-            }
-            return (bytes[SSIZ_OFFSET] & 0x7F) + 1;
         }
 
         template <typename Item>
@@ -313,21 +300,20 @@ namespace lfs::io {
 
     namespace {
 
-        // Cold workers scale with sidecar decode demand, but their nvimagecodec
-        // decodes run GPU work on the default stream, which serializes with the
-        // blocking training stream. Cap concurrency so GPU decode pressure stays
-        // at pre-sidecar levels regardless of the cold pool size.
-        std::counting_semaphore<>& nvcodec_decode_slots() {
+        // Cold workers scale with sidecar decode demand, but their GPU JPEG
+        // decodes run GPU work on the sidecar stream. Cap concurrency so GPU
+        // decode pressure stays bounded regardless of the cold pool size.
+        std::counting_semaphore<>& gpu_jpeg_decode_slots() {
             static std::counting_semaphore<> slots{2};
             return slots;
         }
 
-        class NvcodecSlotGuard {
+        class GpuJpegSlotGuard {
         public:
-            NvcodecSlotGuard() { nvcodec_decode_slots().acquire(); }
-            ~NvcodecSlotGuard() { nvcodec_decode_slots().release(); }
-            NvcodecSlotGuard(const NvcodecSlotGuard&) = delete;
-            NvcodecSlotGuard& operator=(const NvcodecSlotGuard&) = delete;
+            GpuJpegSlotGuard() { gpu_jpeg_decode_slots().acquire(); }
+            ~GpuJpegSlotGuard() { gpu_jpeg_decode_slots().release(); }
+            GpuJpegSlotGuard(const GpuJpegSlotGuard&) = delete;
+            GpuJpegSlotGuard& operator=(const GpuJpegSlotGuard&) = delete;
         };
 
         std::counting_semaphore<>& undistort_slots() {
@@ -382,12 +368,12 @@ namespace lfs::io {
                                                 : std::string(error.user_message());
         }
 
-        struct NvCodecLoaderCacheEntry {
-            std::shared_ptr<NvCodecImageLoader> instance;
+        struct JpegDecoderCacheEntry {
+            std::shared_ptr<NvJpegDecoder> instance;
             size_t owner_count = 0;
         };
 
-        [[nodiscard]] size_t normalize_nvcodec_pool_size(size_t decoder_pool_size) {
+        [[nodiscard]] size_t normalize_decoder_pool_size(size_t decoder_pool_size) {
             return decoder_pool_size > 0 ? decoder_pool_size : DEFAULT_DECODER_POOL_SIZE;
         }
 
@@ -467,21 +453,21 @@ namespace lfs::io {
             }
         }
 
-        std::mutex& get_nvcodec_mutex() {
+        std::mutex& get_jpeg_decoder_mutex() {
             static std::mutex mtx;
             return mtx;
         }
 
-        std::unordered_map<size_t, NvCodecLoaderCacheEntry>& get_nvcodec_loader_cache() {
-            static std::unordered_map<size_t, NvCodecLoaderCacheEntry> instances;
+        std::unordered_map<size_t, JpegDecoderCacheEntry>& get_jpeg_decoder_cache() {
+            static std::unordered_map<size_t, JpegDecoderCacheEntry> instances;
             return instances;
         }
 
-        std::shared_ptr<NvCodecImageLoader> acquire_nvcodec_loader(size_t decoder_pool_size,
-                                                                   const bool create_eagerly = false) {
-            std::lock_guard<std::mutex> lock(get_nvcodec_mutex());
-            auto& instances = get_nvcodec_loader_cache();
-            const size_t requested_pool_size = normalize_nvcodec_pool_size(decoder_pool_size);
+        std::shared_ptr<NvJpegDecoder> acquire_jpeg_decoder(size_t decoder_pool_size,
+                                                            const bool create_eagerly = false) {
+            std::lock_guard<std::mutex> lock(get_jpeg_decoder_mutex());
+            auto& instances = get_jpeg_decoder_cache();
+            const size_t requested_pool_size = normalize_decoder_pool_size(decoder_pool_size);
 
             if (auto it = instances.find(requested_pool_size);
                 it != instances.end() && it->second.instance) {
@@ -489,30 +475,30 @@ namespace lfs::io {
             }
 
             auto instance = [&requested_pool_size, create_eagerly] {
-                NvCodecImageLoader::Options opts;
+                NvJpegDecoder::Options opts;
                 opts.device_id = lfs::core::active_cuda_device();
                 opts.decoder_pool_size = requested_pool_size;
                 opts.enable_fallback = true;
                 opts.create_eagerly = create_eagerly;
-                return std::make_shared<NvCodecImageLoader>(opts);
+                return std::make_shared<NvJpegDecoder>(opts);
             }();
 
             instances[requested_pool_size].instance = instance;
             return instance;
         }
 
-        void retain_nvcodec_loader_cache(size_t decoder_pool_size) {
-            std::lock_guard<std::mutex> lock(get_nvcodec_mutex());
-            ++get_nvcodec_loader_cache()[normalize_nvcodec_pool_size(decoder_pool_size)].owner_count;
+        void retain_jpeg_decoder_cache(size_t decoder_pool_size) {
+            std::lock_guard<std::mutex> lock(get_jpeg_decoder_mutex());
+            ++get_jpeg_decoder_cache()[normalize_decoder_pool_size(decoder_pool_size)].owner_count;
         }
 
-        void release_nvcodec_loader_cache(size_t decoder_pool_size) {
-            std::shared_ptr<NvCodecImageLoader> released_instance;
+        void release_jpeg_decoder_cache(size_t decoder_pool_size) {
+            std::shared_ptr<NvJpegDecoder> released_instance;
 
             {
-                std::lock_guard<std::mutex> lock(get_nvcodec_mutex());
-                auto& instances = get_nvcodec_loader_cache();
-                const size_t requested_pool_size = normalize_nvcodec_pool_size(decoder_pool_size);
+                std::lock_guard<std::mutex> lock(get_jpeg_decoder_mutex());
+                auto& instances = get_jpeg_decoder_cache();
+                const size_t requested_pool_size = normalize_decoder_pool_size(decoder_pool_size);
                 const auto it = instances.find(requested_pool_size);
                 if (it == instances.end() || it->second.owner_count == 0)
                     return;
@@ -529,10 +515,10 @@ namespace lfs::io {
             released_instance.reset();
         }
 
-        bool is_nvcodec_available() {
+        bool is_gpu_jpeg_decoder_available() {
             static std::once_flag flag;
             static bool available = false;
-            std::call_once(flag, [] { available = NvCodecImageLoader::is_available(); });
+            std::call_once(flag, [] { available = NvJpegDecoder::is_available(); });
             return available;
         }
 
@@ -755,11 +741,11 @@ namespace lfs::io {
         }
 
         [[nodiscard]] lfs::core::Tensor decode_cached_rgb_tensor(
-            const std::shared_ptr<NvCodecImageLoader>& nvcodec,
+            const std::shared_ptr<NvJpegDecoder>& decoder,
             const std::shared_ptr<std::vector<uint8_t>>& jpeg_data,
             const LoadParams& params,
             const bool apply_processing) {
-            auto tensor = nvcodec->load_image_from_memory_gpu(
+            auto tensor = decoder->load_image_from_memory_gpu(
                 *jpeg_data,
                 apply_processing && !params.undistort ? params.resize_factor : 1,
                 apply_processing && !params.undistort ? params.max_width : 0,
@@ -797,8 +783,8 @@ namespace lfs::io {
 
     } // namespace
 
-    bool PipelinedImageLoader::use_nvcodec() const {
-        return config_.use_gpu_jpeg_decode && is_nvcodec_available();
+    bool PipelinedImageLoader::use_gpu_jpeg_decoder() const {
+        return config_.use_gpu_jpeg_decode && is_gpu_jpeg_decoder_available();
     }
 
     PipelinedImageLoader::PipelinedImageLoader(PipelinedLoaderConfig config)
@@ -828,7 +814,7 @@ namespace lfs::io {
 
         ledger_.reserve(std::max(config_.prefetch_count, config_.output_queue_size) * 2);
 
-        const bool nvcodec_available = use_nvcodec();
+        const bool gpu_jpeg_available = use_gpu_jpeg_decoder();
 
         {
             const auto base = run_spill_base();
@@ -850,7 +836,7 @@ namespace lfs::io {
         decoded_frame_ring_ = std::make_shared<DecodedFrameRing>(
             config_.decode_frame_ring_capacity, &running_);
         decoded_frame_ring_->set_capacity(adaptive_target_ + 2);
-        if (nvcodec_available) {
+        if (gpu_jpeg_available) {
             decode_hwc_workspace_.resize(config_.jpeg_batch_size);
         }
 
@@ -858,7 +844,7 @@ namespace lfs::io {
             io_threads_.emplace_back([this] { prefetch_thread_func(); });
         }
 
-        if (nvcodec_available) {
+        if (gpu_jpeg_available) {
             // On failure fall back to the default stream rather than a bad handle.
             if (const cudaError_t err = cudaStreamCreateWithFlags(&decode_stream_, cudaStreamNonBlocking); err != cudaSuccess) {
                 LOG_WARN("[PipelinedImageLoader] cudaStreamCreateWithFlags failed ({}), GPU decode falls back to default stream", cudaGetErrorString(err));
@@ -882,9 +868,9 @@ namespace lfs::io {
             }
         }
 
-        if (nvcodec_available) {
-            retain_nvcodec_loader_cache(config_.decoder_pool_size);
-            nvcodec_retained_ = true;
+        if (gpu_jpeg_available) {
+            retain_jpeg_decoder_cache(config_.decoder_pool_size);
+            jpeg_decoder_retained_ = true;
         }
     }
 
@@ -894,12 +880,12 @@ namespace lfs::io {
 
     ImageDecoderWarmup::ImageDecoderWarmup(const size_t decoder_pool_size)
         : decoder_pool_size_(decoder_pool_size) {
-        if (!is_nvcodec_available())
+        if (!is_gpu_jpeg_decoder_available())
             return;
-        retain_nvcodec_loader_cache(decoder_pool_size_);
+        retain_jpeg_decoder_cache(decoder_pool_size_);
         retained_ = true;
         try {
-            acquire_nvcodec_loader(decoder_pool_size_, true);
+            acquire_jpeg_decoder(decoder_pool_size_, true);
         } catch (const std::exception& error) {
             LOG_WARN("[PipelinedImageLoader] Image decoder warm-up failed: {}", error.what());
         }
@@ -907,7 +893,7 @@ namespace lfs::io {
 
     ImageDecoderWarmup::~ImageDecoderWarmup() {
         if (retained_)
-            release_nvcodec_loader_cache(decoder_pool_size_);
+            release_jpeg_decoder_cache(decoder_pool_size_);
     }
 
     void PipelinedImageLoader::shutdown() {
@@ -950,9 +936,9 @@ namespace lfs::io {
             cudaStreamDestroy(sidecar_stream_);
             sidecar_stream_ = nullptr;
         }
-        if (nvcodec_retained_) {
-            release_nvcodec_loader_cache(config_.decoder_pool_size);
-            nvcodec_retained_ = false;
+        if (jpeg_decoder_retained_) {
+            release_jpeg_decoder_cache(config_.decoder_pool_size);
+            jpeg_decoder_retained_ = false;
         }
         cleanup_run_spill_directory();
     }
@@ -1319,12 +1305,12 @@ namespace lfs::io {
         const bool is_original_jpeg = is_jpeg_file_signature(path);
         const bool needs_requested_processing = load_params_need_processing(params);
         auto decode_cached_hit = [&](const std::shared_ptr<std::vector<uint8_t>>& jpeg_data) -> lfs::core::Tensor {
-            if (!use_nvcodec())
+            if (!use_gpu_jpeg_decoder())
                 return {};
 
             try {
-                auto nvcodec = acquire_nvcodec_loader(config_.decoder_pool_size);
-                auto tensor = decode_cached_rgb_tensor(nvcodec, jpeg_data, params, false);
+                auto decoder = acquire_jpeg_decoder(config_.decoder_pool_size);
+                auto tensor = decode_cached_rgb_tensor(decoder, jpeg_data, params, false);
                 if (tensor.is_valid() && tensor.numel() > 0)
                     return tensor;
             } catch (...) {}
@@ -1341,20 +1327,20 @@ namespace lfs::io {
         lfs::core::Tensor decoded;
 
         if (is_original_jpeg) {
-            if (use_nvcodec()) {
+            if (use_gpu_jpeg_decoder()) {
                 auto data = std::make_shared<std::vector<uint8_t>>(read_file(path));
                 if (!needs_requested_processing && !params.skip_blob_cache) {
                     put_in_jpeg_cache(cache_key, data);
                 }
                 try {
-                    auto nvcodec = acquire_nvcodec_loader(config_.decoder_pool_size);
-                    auto tensor = decode_cached_rgb_tensor(nvcodec, data, params, needs_requested_processing);
+                    auto decoder = acquire_jpeg_decoder(config_.decoder_pool_size);
+                    auto tensor = decode_cached_rgb_tensor(decoder, data, params, needs_requested_processing);
                     if (tensor.is_valid() && tensor.numel() > 0)
                         return tensor;
                 } catch (...) {
                     LOG_DEBUG("[PipelinedImageLoader] Immediate JPEG decode fallback for {}: {}",
                               lfs::core::path_to_utf8(path),
-                              describe_current_exception("non-standard nvImageCodec exception"));
+                              describe_current_exception("GPU JPEG decoder exception"));
                 }
             }
         } else if (!decodes_16bit(params) && !decodes_float(path, params) && !needs_requested_processing) {
@@ -1409,22 +1395,22 @@ namespace lfs::io {
             }
             assert(decoded.stream() == stream);
 
-            if (use_nvcodec() && !params.skip_blob_cache) {
+            if (use_gpu_jpeg_decoder() && !params.skip_blob_cache) {
                 try {
-                    auto nvcodec = acquire_nvcodec_loader(config_.decoder_pool_size);
-                    auto jpeg_bytes = nvcodec->encode_to_jpeg(decoded, config_.cache_jpeg_quality, stream);
+                    auto decoder = acquire_jpeg_decoder(config_.decoder_pool_size);
+                    auto jpeg_bytes = encode_rgb_to_jpeg(decoded, config_.cache_jpeg_quality, stream);
                     auto jpeg_shared = std::make_shared<std::vector<uint8_t>>(std::move(jpeg_bytes));
                     put_in_jpeg_cache(cache_key, jpeg_shared);
 
                     if (needs_requested_processing) {
-                        auto tensor = decode_cached_rgb_tensor(nvcodec, jpeg_shared, params, false);
+                        auto tensor = decode_cached_rgb_tensor(decoder, jpeg_shared, params, false);
                         if (tensor.is_valid() && tensor.numel() > 0)
                             return tensor;
                     }
                 } catch (...) {
                     LOG_DEBUG("[PipelinedImageLoader] Immediate cache write skipped for {}: {}",
                               lfs::core::path_to_utf8(path),
-                              describe_current_exception("non-standard nvImageCodec exception"));
+                              describe_current_exception("JPEG cache encode exception"));
                 }
             }
         }
@@ -1641,8 +1627,7 @@ namespace lfs::io {
         return true;
     }
 
-    void PipelinedImageLoader::write_derived_cache(NvCodecImageLoader& nvcodec,
-                                                   const lfs::core::Tensor& tensor,
+    void PipelinedImageLoader::write_derived_cache(const lfs::core::Tensor& tensor,
                                                    const std::string& cache_key,
                                                    void* cuda_stream,
                                                    const LoadParams& params) {
@@ -1665,29 +1650,19 @@ namespace lfs::io {
             }
             return;
         }
-        if (lossless && !jpeg2k_cache_available_.load(std::memory_order_relaxed))
-            return;
 
         try {
             auto bytes = lossless
-                             ? nvcodec.encode_to_jpeg2k(
+                             ? encode_rgb_to_lossless_sidecar(
                                    tensor.dtype() == lfs::core::DataType::UInt8
                                        ? tensor.to(lfs::core::DataType::Float32) / 255.0f
                                        : tensor,
                                    RgbLayout::CHW, cuda_stream)
-                             : nvcodec.encode_to_jpeg(tensor, config_.cache_jpeg_quality, cuda_stream);
+                             : encode_rgb_to_jpeg(tensor, config_.cache_jpeg_quality, cuda_stream);
             put_in_jpeg_cache(cache_key, std::make_shared<std::vector<uint8_t>>(std::move(bytes)));
         } catch (...) {
-            const auto message = describe_current_exception("non-standard nvImageCodec exception");
-            if (lossless && jpeg2k_cache_available_.exchange(false)) {
-                LOG_ERROR("[PipelinedImageLoader] JPEG 2000 cache encode unavailable ({}); "
-                          "lossless caching is disabled and source images will be decoded again. "
-                          "Build with the nvJPEG2000 library to enable it.",
-                          message);
-            } else {
-                LOG_DEBUG("[PipelinedImageLoader] Derived cache write skipped for key {}: {}",
-                          cache_key, message);
-            }
+            LOG_DEBUG("[PipelinedImageLoader] Derived cache write skipped for key {}: {}",
+                      cache_key, describe_current_exception("derived cache encode exception"));
         }
     }
 
@@ -1736,19 +1711,15 @@ namespace lfs::io {
         return key.str();
     }
 
-    void PipelinedImageLoader::write_sidecar_cache(NvCodecImageLoader& nvcodec,
-                                                   const lfs::core::Tensor& tensor,
+    void PipelinedImageLoader::write_sidecar_cache(const lfs::core::Tensor& tensor,
                                                    const PrefetchedImage& item,
                                                    const SidecarCacheFormat kind,
                                                    void* cuda_stream) {
         // Cache hits go to the hot queue, which only the GPU decode thread drains.
-        if (!use_nvcodec())
+        if (!use_gpu_jpeg_decoder())
             return;
         const bool raw = kind == SidecarCacheFormat::DepthFloat || kind == SidecarCacheFormat::NormalSamplesFloat ||
                          kind == SidecarCacheFormat::NormalSamples8;
-        if (!raw && !jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
-            return;
-        }
 
         // Depth stays float32. Normals [3,H,W] in [-1,1] take the byte encoding of the
         // normal maps themselves, round(127.5 * (n + 1)).
@@ -1772,7 +1743,7 @@ namespace lfs::io {
         try {
             std::vector<uint8_t> bytes;
             // Priors at their own size keep the file's samples (8-bit stays 8-bit), as
-            // lossless HT J2K or raw, and cached visits repeat the first visit's
+            // lossless zlib sidecar or raw, and cached visits repeat the first visit's
             // decode-side transform exactly. Resized priors are stored after their
             // resize/undistort/prior transforms: depth [H,W] quantized as round(v*65535),
             // normals [3,H,W] in [-1,1] mapped to HWC [0,1] as (n+1)/2 before the same
@@ -1782,10 +1753,10 @@ namespace lfs::io {
                     throw std::runtime_error("Normal sample cache expects [H,W,3] tensor");
                 }
                 const auto cpu = tensor.cpu();
-                const bool normal = kind != SidecarCacheFormat::DepthFloat;
-                const size_t header = normal ? RAW_NORMAL_HEADER_BYTES : FLOAT_DEPTH_HEADER_BYTES;
+                const bool is_normal_sample = kind != SidecarCacheFormat::DepthFloat;
+                const size_t header = is_normal_sample ? RAW_NORMAL_HEADER_BYTES : FLOAT_DEPTH_HEADER_BYTES;
                 const auto& magic = kind == SidecarCacheFormat::NormalSamples8 ? U8_NORMAL_MAGIC
-                                    : normal                                   ? FLOAT_NORMAL_MAGIC
+                                    : is_normal_sample                         ? FLOAT_NORMAL_MAGIC
                                                                                : FLOAT_DEPTH_MAGIC;
                 bytes.resize(header + cpu.bytes());
                 const std::array<uint32_t, 2> dimensions{
@@ -1794,14 +1765,14 @@ namespace lfs::io {
                 std::memcpy(bytes.data() + magic.size(), dimensions.data(), sizeof(dimensions));
                 std::memcpy(bytes.data() + header, cpu.data_ptr(), cpu.bytes());
             } else if (kind == SidecarCacheFormat::Depth) {
-                bytes = nvcodec.encode_grayscale_to_jpeg2k(tensor, cuda_stream);
+                bytes = encode_grayscale_to_lossless_sidecar(tensor, cuda_stream, false);
             } else if (kind == SidecarCacheFormat::Depth8) {
-                bytes = nvcodec.encode_grayscale_to_jpeg2k(tensor, cuda_stream, true, true);
+                bytes = encode_grayscale_to_lossless_sidecar(tensor, cuda_stream, true);
             } else if (kind == SidecarCacheFormat::NormalSamples16) {
                 if (tensor.ndim() != 3 || tensor.shape()[2] != 3) {
                     throw std::runtime_error("Normal sample cache expects [H,W,3] tensor");
                 }
-                bytes = nvcodec.encode_to_jpeg2k(tensor, RgbLayout::HWC, cuda_stream);
+                bytes = encode_rgb_to_lossless_sidecar(tensor, RgbLayout::HWC, cuda_stream);
             } else {
                 if (tensor.ndim() != 3 || tensor.shape()[0] != 3) {
                     throw std::runtime_error("Normal sidecar cache expects [3,H,W] tensor");
@@ -1815,28 +1786,17 @@ namespace lfs::io {
                 cuda::launch_normal_chw_to_jpeg2k_hwc(
                     tensor.ptr<float>(), hwc.ptr<float>(), height, width,
                     static_cast<cudaStream_t>(cuda_stream));
-                bytes = nvcodec.encode_to_jpeg2k(hwc, RgbLayout::HWC, cuda_stream);
+                bytes = encode_rgb_to_lossless_sidecar(hwc, RgbLayout::HWC, cuda_stream);
             }
             put_in_jpeg_cache(item.cache_key, std::make_shared<std::vector<uint8_t>>(std::move(bytes)));
         } catch (...) {
-            const auto message = describe_current_exception("non-standard nvImageCodec exception");
-            if (raw) {
-                LOG_DEBUG("[PipelinedImageLoader] Float sidecar cache write skipped for {}: {}",
-                          lfs::core::path_to_utf8(item.path), message);
-            } else if (jpeg2k_cache_available_.exchange(false)) {
-                LOG_ERROR("[PipelinedImageLoader] JPEG 2000 sidecar cache encode unavailable ({}); "
-                          "depth/normal training continues without a sidecar cache.",
-                          message);
-            } else {
-                LOG_DEBUG("[PipelinedImageLoader] Sidecar cache write skipped for {}: {}",
-                          lfs::core::path_to_utf8(item.path),
-                          message);
-            }
+            LOG_DEBUG("[PipelinedImageLoader] Sidecar cache write skipped for {}: {}",
+                      lfs::core::path_to_utf8(item.path),
+                      describe_current_exception("sidecar cache encode exception"));
         }
     }
 
-    lfs::core::Tensor PipelinedImageLoader::decode_cached_sidecar(NvCodecImageLoader& nvcodec,
-                                                                  const PrefetchedImage& item,
+    lfs::core::Tensor PipelinedImageLoader::decode_cached_sidecar(const PrefetchedImage& item,
                                                                   void* cuda_stream) {
         if (!item.jpeg_data) {
             return {};
@@ -1858,9 +1818,9 @@ namespace lfs::io {
             return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, lfs::core::DataType::Float32, stream), stream);
         if (item.is_normal && is_raw_normal_cache(bytes, U8_NORMAL_MAGIC))
             return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, lfs::core::DataType::UInt8, stream), stream);
-        // J2K: 8-bit depth decodes to UInt8, 16-bit samples to Float32 [0,1].
+        // Lossless sidecar: 8-bit depth decodes to UInt8, 16-bit samples to Float32 [0,1].
         auto sidecar = finish_cached_sidecar(
-            item, nvcodec.decode_jpeg2k_16bit_from_memory_gpu(bytes, cuda_stream, false, true), stream);
+            item, decode_lossless_sidecar_to_gpu(bytes, cuda_stream, false, true, false), stream);
         if (item.is_normal && !item.prior_own_size) {
             // Decoded on its own, a resized normal map passes a same-size prior resize, which
             // renormalizes it; the paired decode leaves it as decoded.
@@ -2602,17 +2562,13 @@ namespace lfs::io {
                 depth_result.aux_target_height = request.aux_target_height;
                 depth_result.prior_own_size = request.depth_own_size && !request.undistort;
                 depth_result.cache_key = make_sidecar_key(depth_result, SidecarCacheFormat::Depth);
-                const bool gpu_decode = use_nvcodec();
+                const bool gpu_decode = use_gpu_jpeg_decoder();
                 if (auto cached = gpu_decode ? load_cached_jpeg_blob(depth_result.cache_key) : nullptr) {
                     depth_result.jpeg_data = std::move(cached);
                     depth_result.is_cache_hit = true;
                     hot_queue_.push(std::move(depth_result));
                     std::lock_guard<std::mutex> lock(stats_mutex_);
                     ++stats_.hot_path_hits;
-                    return;
-                }
-                if (!jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
-                    cold_queue_.push(std::move(depth_result));
                     return;
                 }
                 if (!is_regular_file_no_throw(*request.depth_path)) {
@@ -2646,17 +2602,13 @@ namespace lfs::io {
                 normal_result.aux_target_height = request.aux_target_height;
                 normal_result.prior_own_size = request.normal_own_size && !request.undistort;
                 normal_result.cache_key = make_sidecar_key(normal_result, SidecarCacheFormat::Normal);
-                const bool gpu_decode = use_nvcodec();
+                const bool gpu_decode = use_gpu_jpeg_decoder();
                 if (auto cached = gpu_decode ? load_cached_jpeg_blob(normal_result.cache_key) : nullptr) {
                     normal_result.jpeg_data = std::move(cached);
                     normal_result.is_cache_hit = true;
                     hot_queue_.push(std::move(normal_result));
                     std::lock_guard<std::mutex> lock(stats_mutex_);
                     ++stats_.hot_path_hits;
-                    return;
-                }
-                if (!jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
-                    cold_queue_.push(std::move(normal_result));
                     return;
                 }
                 if (!is_regular_file_no_throw(*request.normal_path)) {
@@ -2694,7 +2646,7 @@ namespace lfs::io {
                 auto alpha_params = request.params;
                 alpha_params.mask_nearest = request.alpha_mask_params.nearest || request.mask_keep_high_band;
                 const auto alpha_key = make_mask_cache_key(request.path, alpha_params) + (request.alpha_is_transparency ? "_transparency" : "");
-                const bool gpu_decode = use_nvcodec();
+                const bool gpu_decode = use_gpu_jpeg_decoder();
                 auto cached_rgb = gpu_decode ? get_from_jpeg_cache(rgb_key) : nullptr;
                 auto cached_alpha = gpu_decode ? get_from_jpeg_cache(alpha_key) : nullptr;
 
@@ -2769,7 +2721,7 @@ namespace lfs::io {
             result.undistort = request.undistort;
 
             std::optional<PrefetchedImage> cold_rgb;
-            const bool gpu_decode = use_nvcodec();
+            const bool gpu_decode = use_gpu_jpeg_decoder();
             try {
                 const bool needs_requested_processing = load_params_need_processing(request.params);
                 // Only the GPU decode thread drains the hot queue; without it every image decodes on the CPU.
@@ -2933,13 +2885,8 @@ namespace lfs::io {
 
             const auto decode_begin = std::chrono::steady_clock::now();
             try {
-                auto nvcodec = use_nvcodec() ? acquire_nvcodec_loader(config_.decoder_pool_size) : nullptr;
+                auto decoder = use_gpu_jpeg_decoder() ? acquire_jpeg_decoder(config_.decoder_pool_size) : nullptr;
                 std::vector<bool> decoded_as_pair(batch.size(), false);
-
-                const auto prepare_sidecar = [&](const PrefetchedImage& item,
-                                                 lfs::core::Tensor decoded) {
-                    return finish_cached_sidecar(item, std::move(decoded), decode_stream_);
-                };
 
                 const auto complete_sidecar = [&](const PrefetchedImage& item,
                                                   lfs::core::Tensor sidecar) {
@@ -2969,8 +2916,8 @@ namespace lfs::io {
 
                 std::vector<size_t> rgb_batch_indices;
                 rgb_batch_indices.reserve(batch.size());
-                std::vector<size_t> rgb_jpeg2k_batch_indices;
-                rgb_jpeg2k_batch_indices.reserve(batch.size());
+                std::vector<size_t> rgb_sidecar_batch_indices;
+                rgb_sidecar_batch_indices.reserve(batch.size());
                 bool rgb_dtype_initialized = false;
                 bool rgb_output_uint8 = false;
                 for (size_t i = 0; i < batch.size(); ++i) {
@@ -2988,9 +2935,8 @@ namespace lfs::io {
                             decoded_as_pair[i] = true;
                             continue;
                         }
-                        const bool is_jpeg2k = bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0x4f;
-                        if (is_jpeg2k) {
-                            rgb_jpeg2k_batch_indices.push_back(i);
+                        if (is_lossless_sidecar_cache(bytes)) {
+                            rgb_sidecar_batch_indices.push_back(i);
                             continue;
                         }
                         if (!is_jpeg_data(bytes))
@@ -3028,7 +2974,7 @@ namespace lfs::io {
                         reusable_outputs.push_back(&leases[i]->storage);
                         reusable_hwc.push_back(&decode_hwc_workspace_[i]);
                     }
-                    auto decoded = nvcodec->decode_jpeg_batch_from_spans(
+                    auto decoded = decoder->decode_jpeg_batch_from_spans(
                         spans, decode_stream_, rgb_output_uint8, true,
                         &reusable_hwc, &reusable_outputs);
                     if (decoded.size() != rgb_batch_indices.size()) {
@@ -3044,39 +2990,27 @@ namespace lfs::io {
                     }
                 }
 
-                if (!rgb_jpeg2k_batch_indices.empty()) {
-                    std::vector<std::pair<const uint8_t*, size_t>> spans;
-                    spans.reserve(rgb_jpeg2k_batch_indices.size());
-                    for (const size_t index : rgb_jpeg2k_batch_indices) {
-                        spans.emplace_back(batch[index].jpeg_data->data(), batch[index].jpeg_data->size());
+                for (const size_t index : rgb_sidecar_batch_indices) {
+                    auto tensor = decode_lossless_sidecar_to_gpu(
+                        *batch[index].jpeg_data, decode_stream_, false, false, false);
+                    if (!tensor.is_valid() || tensor.ndim() != 3 || tensor.shape()[2] != 3) {
+                        throw std::runtime_error("Decoded RGB lossless sidecar cache is not [H,W,3]");
                     }
-                    auto decoded = nvcodec->decode_jpeg2k_16bit_batch_from_spans(
-                        spans, decode_stream_, false);
-                    if (decoded.size() != rgb_jpeg2k_batch_indices.size()) {
-                        throw std::runtime_error("JPEG2000 RGB batch decode returned wrong size");
+                    tensor = tensor.permute({2, 0, 1}).contiguous();
+                    tensor.set_stream(decode_stream_);
+                    if (batch[index].params.output_uint8) {
+                        auto uint8_tensor = lfs::core::Tensor::empty(
+                            tensor.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                        uint8_tensor.set_stream(decode_stream_);
+                        cuda::launch_float32_chw_to_uint8_chw(
+                            tensor.ptr<float>(), uint8_tensor.ptr<uint8_t>(),
+                            tensor.shape()[1], tensor.shape()[2], tensor.shape()[0], decode_stream_);
+                        tensor = std::move(uint8_tensor);
                     }
-                    for (size_t j = 0; j < rgb_jpeg2k_batch_indices.size(); ++j) {
-                        const size_t index = rgb_jpeg2k_batch_indices[j];
-                        auto& tensor = decoded[j];
-                        if (!tensor.is_valid() || tensor.ndim() != 3 || tensor.shape()[2] != 3) {
-                            throw std::runtime_error("Decoded RGB JPEG2000 cache is not [H,W,3]");
-                        }
-                        tensor = tensor.permute({2, 0, 1}).contiguous();
-                        tensor.set_stream(decode_stream_);
-                        if (batch[index].params.output_uint8) {
-                            auto uint8_tensor = lfs::core::Tensor::empty(
-                                tensor.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
-                            uint8_tensor.set_stream(decode_stream_);
-                            cuda::launch_float32_chw_to_uint8_chw(
-                                tensor.ptr<float>(), uint8_tensor.ptr<uint8_t>(),
-                                tensor.shape()[1], tensor.shape()[2], tensor.shape()[0], decode_stream_);
-                            tensor = std::move(uint8_tensor);
-                        }
-                        try_complete_pair(batch[index].sequence_id, batch[index].loader_generation,
-                                          std::move(tensor), std::nullopt, nullptr, std::nullopt,
-                                          std::nullopt, nullptr);
-                        decoded_as_pair[index] = true;
-                    }
+                    try_complete_pair(batch[index].sequence_id, batch[index].loader_generation,
+                                      std::move(tensor), std::nullopt, nullptr, std::nullopt,
+                                      std::nullopt, nullptr);
+                    decoded_as_pair[index] = true;
                 }
 
                 for (size_t i = 0; i < batch.size(); ++i) {
@@ -3086,63 +3020,29 @@ namespace lfs::io {
                     try {
                         batch[i].params.cuda_stream = decode_stream_;
                         if (batch[i].is_depth || batch[i].is_normal) {
-                            // A frame's depth and normals share one batched decode when both are
-                            // 16-bit J2K; raw float and 8-bit entries decode on their own.
-                            const auto pairable = [](const PrefetchedImage& item) {
-                                return item.jpeg_data && jpeg2k_sample_bits(*item.jpeg_data) == 16;
-                            };
-                            size_t pair_index = batch.size();
-                            for (size_t j = i + 1; pairable(batch[i]) && j < batch.size(); ++j) {
-                                if (!decoded_as_pair[j] &&
-                                    batch[j].sequence_id == batch[i].sequence_id &&
-                                    batch[j].is_depth != batch[i].is_depth &&
-                                    (batch[j].is_depth || batch[j].is_normal) &&
-                                    pairable(batch[j])) {
-                                    pair_index = j;
-                                    break;
-                                }
+                            auto sidecar = decode_cached_sidecar(batch[i], decode_stream_);
+                            if (!sidecar.is_valid() || sidecar.numel() == 0) {
+                                LOG_WARN("[PipelinedImageLoader] GPU sidecar decode failed for {}",
+                                         lfs::core::path_to_utf8(batch[i].path));
+                                throw std::runtime_error("Invalid sidecar tensor");
                             }
-
-                            if (pair_index != batch.size()) {
-                                const std::vector<std::pair<const uint8_t*, size_t>> spans{
-                                    {batch[i].jpeg_data->data(), batch[i].jpeg_data->size()},
-                                    {batch[pair_index].jpeg_data->data(), batch[pair_index].jpeg_data->size()}};
-                                auto decoded = nvcodec->decode_jpeg2k_16bit_batch_from_spans(
-                                    spans, decode_stream_, false);
-                                if (decoded.size() != 2) {
-                                    throw std::runtime_error("JPEG2000 sidecar pair decode returned wrong size");
-                                }
-                                auto first = prepare_sidecar(batch[i], std::move(decoded[0]));
-                                auto second = prepare_sidecar(batch[pair_index], std::move(decoded[1]));
-                                complete_sidecar(batch[i], std::move(first));
-                                complete_sidecar(batch[pair_index], std::move(second));
-                                decoded_as_pair[pair_index] = true;
-                            } else {
-                                auto sidecar = decode_cached_sidecar(*nvcodec, batch[i], decode_stream_);
-                                if (!sidecar.is_valid() || sidecar.numel() == 0) {
-                                    LOG_WARN("[PipelinedImageLoader] GPU sidecar decode failed for {}",
-                                             lfs::core::path_to_utf8(batch[i].path));
-                                    throw std::runtime_error("Invalid sidecar tensor");
-                                }
-                                complete_sidecar(batch[i], std::move(sidecar));
-                            }
+                            complete_sidecar(batch[i], std::move(sidecar));
                         } else if (batch[i].is_mask) {
                             lfs::core::Tensor mask_tensor;
                             const auto& bytes = *batch[i].jpeg_data;
-                            const bool is_jpeg2k = bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0x4f;
                             if (is_raw_pixel_cache(bytes)) {
                                 mask_tensor = lfs::core::cuda::normalize_mask_bytes(
                                     decode_raw_pixel_cache(bytes, decode_stream_));
-                            } else if (is_jpeg2k) {
-                                // UINT8 streams decode to raw bytes; UINT16 streams (16-bit alpha)
+                            } else if (is_lossless_sidecar_cache(bytes)) {
+                                // UINT8 sidecars decode to raw bytes; UINT16 sidecars (16-bit alpha)
                                 // decode to normalized Float32.
-                                auto raw = nvcodec->decode_jpeg2k_16bit_from_memory_gpu(
+                                auto raw = decode_lossless_sidecar_to_gpu(
                                     bytes, decode_stream_, false, true, !batch[i].alpha_is_transparency);
                                 mask_tensor = raw.dtype() == lfs::core::DataType::UInt8
                                                   ? lfs::core::cuda::normalize_mask_bytes(raw)
                                                   : raw;
                             } else {
-                                mask_tensor = nvcodec->load_image_from_memory_gpu(
+                                mask_tensor = decoder->load_image_from_memory_gpu(
                                     bytes, 1, 0, decode_stream_, DecodeFormat::Mask);
                             }
 
@@ -3162,7 +3062,7 @@ namespace lfs::io {
                             const bool decode_from_base_cache = batch[i].needs_processing;
                             const bool decode_full_resolution =
                                 decode_from_base_cache && batch[i].params.undistort;
-                            auto tensor = nvcodec->load_image_from_memory_gpu(
+                            auto tensor = decoder->load_image_from_memory_gpu(
                                 *batch[i].jpeg_data,
                                 decode_from_base_cache && !decode_full_resolution
                                     ? batch[i].params.resize_factor
@@ -3183,7 +3083,7 @@ namespace lfs::io {
                             if (decode_from_base_cache) {
                                 apply_requested_undistort(tensor, batch[i].params);
                                 apply_requested_sharpen(tensor, batch[i].params);
-                                write_derived_cache(*nvcodec, tensor, batch[i].cache_key,
+                                write_derived_cache(tensor, batch[i].cache_key,
                                                     batch[i].params.cuda_stream, batch[i].params);
                             }
 
@@ -3193,7 +3093,7 @@ namespace lfs::io {
                     } catch (...) {
                         auto& item = batch[i];
                         const auto message =
-                            describe_current_exception("non-standard nvImageCodec exception");
+                            describe_current_exception("GPU JPEG decoder exception");
                         if (item.is_cache_hit) {
                             const char* kind = item.is_depth    ? "depth sidecar"
                                                : item.is_normal ? "normal sidecar"
@@ -3248,7 +3148,7 @@ namespace lfs::io {
 
             } catch (...) {
                 LOG_ERROR("[PipelinedImageLoader] Batch decode error: {}",
-                          describe_current_exception("non-standard nvImageCodec exception"));
+                          describe_current_exception("GPU JPEG decoder exception"));
                 for (auto& item : batch) {
                     item.is_cache_hit = false;
                     item.needs_processing = true;
@@ -3308,7 +3208,7 @@ namespace lfs::io {
                         LOG_DEBUG("Source mask sharing unavailable; retrying the regular fill decode");
                     }
                 }
-                auto nvcodec = use_nvcodec() ? acquire_nvcodec_loader(config_.decoder_pool_size) : nullptr;
+                auto decoder = use_gpu_jpeg_decoder() ? acquire_jpeg_decoder(config_.decoder_pool_size) : nullptr;
 
                 if (item.alpha_as_mask) {
                     item.params.cuda_stream = sidecar_stream;
@@ -3365,16 +3265,16 @@ namespace lfs::io {
                         }
                     }
 
-                    if (nvcodec) {
+                    if (decoder) {
                         try {
-                            write_derived_cache(*nvcodec, rgb, item.cache_key, sidecar_stream, item.params);
+                            write_derived_cache(rgb, item.cache_key, sidecar_stream, item.params);
 
                             auto alpha_params = item.params;
                             alpha_params.mask_nearest = item.alpha_mask_params.nearest || item.mask_keep_high_band;
                             const auto alpha_key = make_mask_cache_key(item.path, alpha_params) + (item.alpha_is_transparency ? "_transparency" : "");
-                            auto alpha_jpeg = nvcodec->encode_grayscale_to_jpeg2k(alpha, sidecar_stream, true, false);
+                            auto alpha_bytes = encode_grayscale_to_lossless_sidecar(alpha, sidecar_stream, false);
                             put_in_jpeg_cache(alpha_key,
-                                              std::make_shared<std::vector<uint8_t>>(std::move(alpha_jpeg)));
+                                              std::make_shared<std::vector<uint8_t>>(std::move(alpha_bytes)));
                         } catch (...) {
                         }
                     }
@@ -3404,19 +3304,19 @@ namespace lfs::io {
                         return static_cast<char>(std::tolower(ch));
                     });
                     const bool explicit_tiff_mask = item.is_mask && (extension == ".tif" || extension == ".tiff");
-                    // nvimagecodec and the uint8 path truncate to 8 bits; 16-bit
-                    // depth priors must keep their precision.
+                    const bool is_jpeg_sidecar = (extension == ".jpg" || extension == ".jpeg");
+                    // GPU JPEG decode is 8-bit; 16-bit depth priors must keep their precision.
                     const bool depth_16bit =
                         item.is_depth && stb_is_16_bit(item.path);
 
                     // Depth sidecars keep their first-touch 16-bit PNG precision by
                     // decoding with stb before the processed tensor is transcoded.
-                    if (nvcodec && !item.is_depth && !explicit_tiff_mask) {
+                    if (decoder && is_jpeg_sidecar && !item.is_depth && !explicit_tiff_mask) {
                         try {
-                            const NvcodecSlotGuard slot;
+                            const GpuJpegSlotGuard slot;
                             const auto mask_decode_format =
                                 item.params.mask_nearest ? DecodeFormat::MaskNearest : DecodeFormat::Mask;
-                            aux_tensor = nvcodec->load_image_gpu(
+                            aux_tensor = decoder->load_image_gpu(
                                 item.path,
                                 item.undistort || item.mask_source_promise ? 1 : item.params.resize_factor,
                                 item.undistort || item.mask_source_promise ? 0 : item.params.max_width,
@@ -3563,7 +3463,7 @@ namespace lfs::io {
                     // The first visit must use the same bytes as every cache visit.
                     const bool cache_raw_mask = item.is_mask && reserve_raw_cache(aux_tensor.numel());
                     auto mask_bytes = item.is_mask ? lfs::core::cuda::quantize_mask_to_byte_grid(
-                                                         aux_tensor, cache_raw_mask || nvcodec || share_processed_mask_source)
+                                                         aux_tensor, cache_raw_mask || decoder || share_processed_mask_source)
                                                    : lfs::core::Tensor{};
                     if (share_processed_mask_source)
                         item.mask_source_promise->set_value(mask_bytes);
@@ -3575,15 +3475,15 @@ namespace lfs::io {
                             LOG_DEBUG("[PipelinedImageLoader] Raw mask cache write skipped for {}: {}",
                                       lfs::core::path_to_utf8(item.path), describe_current_exception("raw cache"));
                         }
-                    } else if (item.is_mask && nvcodec) {
+                    } else if (item.is_mask && decoder) {
                         try {
-                            auto jpeg_bytes = nvcodec->encode_grayscale_to_jpeg2k(mask_bytes, aux_stream, true, true);
+                            auto sidecar_bytes = encode_grayscale_to_lossless_sidecar(mask_bytes, aux_stream, true);
                             put_in_jpeg_cache(item.cache_key,
-                                              std::make_shared<std::vector<uint8_t>>(std::move(jpeg_bytes)));
+                                              std::make_shared<std::vector<uint8_t>>(std::move(sidecar_bytes)));
                         } catch (...) {
                             LOG_DEBUG("[PipelinedImageLoader] Mask cache encode skipped for {}: {}",
                                       lfs::core::path_to_utf8(item.path),
-                                      describe_current_exception("non-standard nvImageCodec exception"));
+                                      describe_current_exception("sidecar cache encode exception"));
                         }
                     }
 
@@ -3612,11 +3512,11 @@ namespace lfs::io {
                         try_complete_pair(item.sequence_id, item.loader_generation,
                                           std::nullopt, std::move(aux_tensor), nullptr);
                     } else {
-                        if (nvcodec) {
+                        if (decoder) {
                             if (depth_samples_u8.is_valid())
-                                write_sidecar_cache(*nvcodec, depth_samples_u8, item, SidecarCacheFormat::Depth8, sidecar_stream);
+                                write_sidecar_cache(depth_samples_u8, item, SidecarCacheFormat::Depth8, sidecar_stream);
                             else
-                                write_sidecar_cache(*nvcodec, aux_tensor, item,
+                                write_sidecar_cache(aux_tensor, item,
                                                     float_depth ? SidecarCacheFormat::DepthFloat : SidecarCacheFormat::Depth,
                                                     sidecar_stream);
                         }
@@ -3637,7 +3537,7 @@ namespace lfs::io {
                     int src_w = 0;
                     int src_h = 0;
                     int channels = 0;
-                    // nvimagecodec truncates to 8 bits; 16-bit normal priors
+                    // GPU JPEG decode is 8-bit; 16-bit normal priors
                     // must keep their precision, so normal priors decode on CPU.
                     // The v = n*0.5 + 0.5 file encoding (with the sRGB display
                     // transform when the startup probe detected it), Y/Z flip,
@@ -3695,8 +3595,8 @@ namespace lfs::io {
                     // At their own size, normals are cached as the file's samples (8-bit stays
                     // 8-bit), every cached visit repeats the transform below, and the trainer fits
                     // them where the loss reads them.
-                    if (item.prior_own_size && nvcodec) {
-                        write_sidecar_cache(*nvcodec, gpu_staging, item,
+                    if (item.prior_own_size && decoder) {
+                        write_sidecar_cache(gpu_staging, item,
                                             normal_float   ? SidecarCacheFormat::NormalSamplesFloat
                                             : normal_16bit ? SidecarCacheFormat::NormalSamples16
                                                            : SidecarCacheFormat::NormalSamples8,
@@ -3759,8 +3659,8 @@ namespace lfs::io {
                     if (!normal_tensor.is_valid() || normal_tensor.ndim() != 3 || normal_tensor.shape()[0] != 3) {
                         throw std::runtime_error("Normal preprocessing produced an invalid tensor");
                     }
-                    if (!item.prior_own_size && nvcodec)
-                        write_sidecar_cache(*nvcodec, normal_tensor, item, SidecarCacheFormat::Normal, sidecar_stream);
+                    if (!item.prior_own_size && decoder)
+                        write_sidecar_cache(normal_tensor, item, SidecarCacheFormat::Normal, sidecar_stream);
                     auto ready_event = record_sidecar_ready_event(sidecar_stream);
 
                     try_complete_pair(
@@ -3787,10 +3687,11 @@ namespace lfs::io {
                         if (item.rgb_mask)
                             mask = *item.rgb_mask;
                         else {
-                            if (nvcodec && !tiff_sidecar) {
+                            const bool jpeg_sidecar = mask_extension == ".jpg" || mask_extension == ".jpeg";
+                            if (decoder && jpeg_sidecar && !tiff_sidecar) {
                                 try {
-                                    const NvcodecSlotGuard slot;
-                                    mask = nvcodec->load_image_gpu(*item.rgb_mask_path, 1, 0, sidecar_stream, DecodeFormat::Mask);
+                                    const GpuJpegSlotGuard slot;
+                                    mask = decoder->load_image_gpu(*item.rgb_mask_path, 1, 0, sidecar_stream, DecodeFormat::Mask);
                                 } catch (...) {
                                     LOG_DEBUG("Mask GPU decode unavailable for image fill; using CPU grayscale");
                                 }
@@ -3809,15 +3710,15 @@ namespace lfs::io {
                     lfs::core::Tensor decoded;
                     bool used_gpu = false;
 
-                    if (nvcodec && item.is_original_jpeg) {
+                    if (decoder && item.is_original_jpeg) {
                         try {
-                            const NvcodecSlotGuard slot;
+                            const GpuJpegSlotGuard slot;
                             if (item.undistort) {
-                                decoded = nvcodec->load_image_from_memory_gpu(
+                                decoded = decoder->load_image_from_memory_gpu(
                                     read_file(item.path), 1, 0, sidecar_stream,
                                     DecodeFormat::RGB, item.params.output_uint8, item.params.masked_fill);
                             } else {
-                                decoded = nvcodec->load_image_gpu(
+                                decoded = decoder->load_image_gpu(
                                     item.path,
                                     item.params.resize_factor,
                                     item.params.max_width,
@@ -3838,8 +3739,8 @@ namespace lfs::io {
                     apply_requested_undistort(decoded, item.params);
                     apply_requested_sharpen(decoded, item.params);
 
-                    if (nvcodec) {
-                        write_derived_cache(*nvcodec, decoded, item.cache_key,
+                    if (decoder) {
+                        write_derived_cache(decoded, item.cache_key,
                                             used_gpu ? nullptr : static_cast<cudaStream_t>(item.params.cuda_stream),
                                             item.params);
                     }
