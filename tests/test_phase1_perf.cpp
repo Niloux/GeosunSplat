@@ -11,18 +11,21 @@
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/optimizer/cuda/include/adam_api.h"
 #include "training/rasterization/gsplat/Common.h"
+#include "training/rasterization/gsplat/GeometryFeatures.h"
 #include "training/rasterization/gsplat/Intersect.h"
 #include "training/rasterization/gsplat/Ops.h"
 #include "training/rasterization/gsplat/TileBatch.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 #include "training/strategies/mrnf.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -581,6 +584,589 @@ namespace {
                 EXPECT_LT(d_cpu[0], d_cpu[1]);
             }
         }
+    }
+
+    TEST(Phase1PerfTest, BwdSplatCdim8ExtraParityVsPerPixelReference) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        constexpr uint32_t kW = 16;
+        constexpr uint32_t kH = 16;
+        constexpr uint32_t kPixels = kW * kH;
+        constexpr uint32_t kTileSize = 16;
+        constexpr uint32_t kCDIM = 8;
+        constexpr uint32_t kN = 12;
+
+        // Distinct start/end poses so ROLLING_TOP_TO_BOTTOM exercises per-row s_ray_o[u] and R_inv[u].
+        const float pitch = 0.08f;
+        const float cp = std::cos(pitch);
+        const float sp = std::sin(pitch);
+        const Tensor view0 = Tensor::eye(4, Device::CUDA);
+        const Tensor view1 = Tensor::from_vector(
+            {1.0f, 0.0f, 0.0f, 0.35f,
+             0.0f, cp, -sp, -0.20f,
+             0.0f, sp, cp, 0.15f,
+             0.0f, 0.0f, 0.0f, 1.0f},
+            {4, 4}, Device::CUDA);
+        const Tensor K = Tensor::from_vector(
+            {18.0f, 0.0f, 8.0f,
+             0.0f, 18.0f, 8.0f,
+             0.0f, 0.0f, 1.0f},
+            {3, 3}, Device::CUDA);
+        const Tensor radial = Tensor::from_vector({-0.02f, 0.005f, 0.0f, 0.0f}, {4}, Device::CUDA);
+        const Tensor bg = Tensor::from_vector(
+            {0.08f, 0.12f, 0.16f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, {kCDIM}, Device::CUDA);
+
+        Tensor unit_rays = Tensor::empty({kH, kW, 3}, Device::CUDA);
+        gsplat_lfs::geometry_camera_rays(
+            unit_rays.ptr<float>(), kW, kH, K.ptr<float>(), ::CameraModelType::FISHEYE,
+            radial.ptr<float>(), nullptr, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> h_means(kN * 3);
+        std::vector<float> h_quats(kN * 4);
+        std::vector<float> h_scales(kN * 3);
+        std::vector<float> h_colors(kN * kCDIM, 0.0f);
+        std::vector<float> h_opacities(kN);
+        std::vector<int32_t> h_radii(kN * 2, 16);
+        std::vector<float> h_means2d(kN * 2);
+        std::vector<float> h_conics(kN * 3);
+        std::vector<int32_t> h_flatten(kN);
+        std::vector<uint32_t> h_keys32(kN, 0xFu);
+        std::vector<float> h_distrust(kN);
+        std::vector<uint8_t> h_in_roi(kN);
+
+        for (uint32_t i = 0; i < kN; ++i) {
+            const float z = 2.0f + 0.45f * static_cast<float>(i);
+            const float px = 3.0f + 2.5f * static_cast<float>(i % 4) + 0.4f * static_cast<float>(i / 4);
+            const float py = 3.0f + 3.0f * static_cast<float>((i * 3) % 4);
+            h_means[i * 3 + 0] = (px - 8.0f) * z / 18.0f;
+            h_means[i * 3 + 1] = (py - 8.0f) * z / 18.0f;
+            h_means[i * 3 + 2] = z;
+
+            const float ang = 0.25f * static_cast<float>(i);
+            h_quats[i * 4 + 0] = std::cos(ang * 0.5f);
+            h_quats[i * 4 + 1] = 0.6f * std::sin(ang * 0.5f);
+            h_quats[i * 4 + 2] = -0.5f * std::sin(ang * 0.5f);
+            h_quats[i * 4 + 3] = 0.6245f * std::sin(ang * 0.5f);
+
+            h_scales[i * 3 + 0] = std::log(1.6f + 0.1f * static_cast<float>(i % 3));
+            h_scales[i * 3 + 1] = std::log(1.4f + 0.12f * static_cast<float>((i + 1) % 3));
+            h_scales[i * 3 + 2] = std::log(0.45f + 0.05f * static_cast<float>(i % 2));
+
+            h_colors[i * kCDIM + 0] = 0.15f + 0.07f * static_cast<float>(i);
+            h_colors[i * kCDIM + 1] = 0.85f - 0.05f * static_cast<float>(i);
+            h_colors[i * kCDIM + 2] = 0.25f + 0.06f * static_cast<float>((i * 5) % 11);
+            h_colors[i * kCDIM + 4] = 0.2f * std::sin(static_cast<float>(i));
+            h_colors[i * kCDIM + 5] = 0.2f * std::cos(static_cast<float>(i));
+            h_colors[i * kCDIM + 6] = -0.8f;
+
+            h_opacities[i] = -0.9f + 0.18f * static_cast<float>(i % 5);
+            h_means2d[i * 2 + 0] = px;
+            h_means2d[i * 2 + 1] = py;
+            h_conics[i * 3 + 0] = 1.0f;
+            h_conics[i * 3 + 1] = 0.0f;
+            h_conics[i * 3 + 2] = 1.0f;
+            h_flatten[i] = static_cast<int32_t>(i);
+            h_distrust[i] = (i % 3 == 0) ? 0.9f : ((i % 3 == 1) ? 0.4f : 0.0f);
+            h_in_roi[i] = (i % 4 != 3) ? 1u : 0u;
+        }
+
+        const Tensor means = Tensor::from_vector(h_means, {kN, 3}, Device::CUDA);
+        const Tensor quats = Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA);
+        const Tensor scales = Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA);
+        const Tensor colors = Tensor::from_vector(h_colors, {kN, kCDIM}, Device::CUDA);
+        const Tensor opacities = Tensor::from_vector(h_opacities, {kN}, Device::CUDA);
+        const Tensor radii = Tensor::from_vector(h_radii, {kN, 2}, Device::CUDA);
+        const Tensor means2d = Tensor::from_vector(h_means2d, {kN, 2}, Device::CUDA);
+        const Tensor conics = Tensor::from_vector(h_conics, {kN, 3}, Device::CUDA);
+        const Tensor flatten = Tensor::from_vector(h_flatten, {kN}, Device::CUDA);
+        const Tensor keys32 = Tensor::from_vector(std::vector<int32_t>(h_keys32.begin(), h_keys32.end()), {kN}, Device::CUDA);
+        const Tensor tile_offsets = Tensor::from_vector(std::vector<int32_t>{0, static_cast<int32_t>(kN)}, {2}, Device::CUDA);
+        const Tensor tile_order = Tensor::from_vector(std::vector<int32_t>{0}, {1}, Device::CUDA);
+        const Tensor distrust = Tensor::from_vector(h_distrust, {kN}, Device::CUDA);
+        Tensor in_roi = Tensor::empty({kN}, Device::CUDA, DataType::Bool);
+        ASSERT_EQ(cudaMemcpy(in_roi.data_ptr(), h_in_roi.data(), kN, cudaMemcpyHostToDevice), cudaSuccess);
+
+        Tensor renders = Tensor::zeros({kCDIM, kH, kW}, Device::CUDA);
+        Tensor alphas = Tensor::zeros({kH, kW}, Device::CUDA);
+        Tensor last_ids = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Int32);
+        Tensor med_depth = Tensor::zeros({kH, kW}, Device::CUDA);
+        Tensor med_ids = Tensor::full({kH, kW}, -1.0f, Device::CUDA).to(DataType::Int32);
+        Tensor med_deltas = Tensor::zeros({kH, kW}, Device::CUDA);
+        UnscentedTransformParameters ut{};
+
+        gsplat_lfs::rasterize_to_pixels_from_world_3dgs_fwd(
+            means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(),
+            colors.ptr<float>(), opacities.ptr<float>(), bg.ptr<float>(),
+            nullptr, nullptr, nullptr, nullptr,
+            1u, kN, kN, kCDIM, kW, kH, kTileSize,
+            view0.ptr<float>(), view1.ptr<float>(), K.ptr<float>(),
+            ::CameraModelType::FISHEYE, ut, ::ShutterType::ROLLING_TOP_TO_BOTTOM,
+            radial.ptr<float>(), nullptr, nullptr,
+            tile_offsets.ptr<int32_t>(), flatten.ptr<int32_t>(),
+            renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(),
+            nullptr, {}, med_depth.ptr<float>(), {},
+            med_ids.ptr<int32_t>(), med_deltas.ptr<float>(), nullptr, 0.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> h_v_colors(kCDIM * kPixels);
+        std::vector<float> h_v_alphas(kPixels);
+        std::vector<float> h_v_med(kPixels);
+        std::vector<float> h_fs_lim(kPixels);
+        std::vector<float> h_fs_w(kPixels);
+        std::vector<float> h_bk_lim(kPixels);
+        std::vector<float> h_bk_w(kPixels);
+        std::vector<float> h_prior(kPixels);
+        std::vector<float> h_v_d_vo(kPixels);
+        std::vector<float> h_cv_pw(kPixels);
+        std::vector<float> h_err(kPixels);
+        std::vector<__half> h_edge_fp16(kPixels);
+        double cv_pw_sum = 0.0;
+
+        for (uint32_t p = 0; p < kPixels; ++p) {
+            const float fp = static_cast<float>(p);
+            for (uint32_t c = 0; c < kCDIM; ++c) {
+                h_v_colors[c * kPixels + p] = 0.15f * std::sin(fp * 0.13f + static_cast<float>(c) * 0.7f);
+            }
+            h_v_alphas[p] = 0.12f * std::cos(fp * 0.19f);
+            h_v_med[p] = 0.2f * std::sin(fp * 0.23f + 0.4f);
+            h_fs_lim[p] = (p % 3 == 0) ? 0.0f : (3.2f + 0.5f * static_cast<float>(p % 4));
+            h_fs_w[p] = (p % 3 == 0) ? 0.0f : (0.05f + 0.01f * static_cast<float>(p % 5));
+            // Mix positive behind-kill limits, glass sentinel (-2.0), and opaque transition (-1.0).
+            if (p % 5 == 0) {
+                h_bk_lim[p] = -2.0f;
+                h_bk_w[p] = 0.0f;
+            } else if (p % 5 == 1) {
+                h_bk_lim[p] = -1.0f;
+                h_bk_w[p] = 0.0f;
+            } else {
+                h_bk_lim[p] = 3.0f + 0.4f * static_cast<float>(p % 5);
+                h_bk_w[p] = 0.08f + 0.015f * static_cast<float>(p % 3);
+            }
+            h_prior[p] = (p % 4 == 0) ? -3.5f : ((p % 4 == 1) ? 0.0f : (2.7f + 0.35f * static_cast<float>(p % 4)));
+            h_v_d_vo[p] = 0.09f * std::cos(fp * 0.29f);
+            h_cv_pw[p] = 0.2f + 0.1f * static_cast<float>(p % 7);
+            cv_pw_sum += h_cv_pw[p];
+            h_err[p] = 0.05f * static_cast<float>((p % 6) + 1);
+            h_edge_fp16[p] = __float2half(0.1f + 0.05f * static_cast<float>(p % 5));
+        }
+
+        const Tensor v_render_colors = Tensor::from_vector(h_v_colors, {kCDIM, kH, kW}, Device::CUDA);
+        const Tensor v_render_alphas = Tensor::from_vector(h_v_alphas, {kH, kW}, Device::CUDA);
+        const Tensor v_med = Tensor::from_vector(h_v_med, {kH, kW}, Device::CUDA);
+        const Tensor fs_lim = Tensor::from_vector(h_fs_lim, {kH, kW}, Device::CUDA);
+        const Tensor fs_w = Tensor::from_vector(h_fs_w, {kH, kW}, Device::CUDA);
+        const Tensor bk_lim = Tensor::from_vector(h_bk_lim, {kH, kW}, Device::CUDA);
+        const Tensor bk_w = Tensor::from_vector(h_bk_w, {kH, kW}, Device::CUDA);
+        const Tensor prior = Tensor::from_vector(h_prior, {kH, kW}, Device::CUDA);
+        const Tensor v_d_vo = Tensor::from_vector(h_v_d_vo, {kH, kW}, Device::CUDA);
+        const Tensor cv_pw = Tensor::from_vector(h_cv_pw, {kH, kW}, Device::CUDA);
+        const Tensor cv_pw_sum_t = Tensor::from_vector({static_cast<float>(cv_pw_sum)}, {1}, Device::CUDA);
+        const Tensor err_map = Tensor::from_vector(h_err, {kH, kW}, Device::CUDA);
+        Tensor edge_fp16 = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float16);
+        ASSERT_EQ(cudaMemcpy(edge_fp16.data_ptr(), h_edge_fp16.data(),
+                             h_edge_fp16.size() * sizeof(__half), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+
+        struct BwdOutputs {
+            Tensor v_means, v_quats, v_scales, v_colors, v_opacities;
+            Tensor edge_score, blend_peak, bk_front, bk_back, bk_confirm, cv_loss;
+        };
+
+        auto run_bwd = [&](const bool use_splat, const bool value_only_geom) {
+            BwdOutputs o;
+            o.v_means = Tensor::zeros({kN, 3}, Device::CUDA);
+            o.v_quats = Tensor::zeros({kN, 4}, Device::CUDA);
+            o.v_scales = Tensor::zeros({kN, 3}, Device::CUDA);
+            o.v_colors = Tensor::zeros({kN, kCDIM}, Device::CUDA);
+            o.v_opacities = Tensor::zeros({kN}, Device::CUDA);
+            o.edge_score = Tensor::zeros({kN}, Device::CUDA);
+            o.blend_peak = Tensor::zeros({kN}, Device::CUDA);
+            o.bk_front = Tensor::zeros({kN}, Device::CUDA);
+            o.bk_back = Tensor::zeros({kN}, Device::CUDA);
+            o.bk_confirm = Tensor::zeros({kN}, Device::CUDA);
+            o.cv_loss = Tensor::zeros({1}, Device::CUDA);
+            Tensor dens_w = Tensor::zeros({kN}, Device::CUDA);
+            Tensor dens_e = Tensor::zeros({kN}, Device::CUDA);
+
+            gsplat_lfs::ScreenFootprint fp{};
+            if (use_splat) {
+                fp.means2d = means2d.ptr<float>();
+                fp.conics = conics.ptr<float>();
+                fp.radii = radii.ptr<int32_t>();
+                fp.tile_keys32 = keys32.ptr<uint32_t>();
+                fp.tile_order = tile_order.ptr<int32_t>();
+                fp.unit_rays = unit_rays.ptr<float>();
+            }
+            gsplat_lfs::ColorVarianceRender cv{};
+            cv.render_colors = renders.ptr<float>();
+            cv.pixel_weight = cv_pw.ptr<float>();
+            cv.pixel_weight_sum = cv_pw_sum_t.ptr<float>();
+            cv.loss_out = o.cv_loss.ptr<float>();
+            cv.weight = 0.25f;
+
+            gsplat_lfs::ExtraDepthBwd ed{};
+            ed.v_median_depth = v_med.ptr<float>();
+            ed.median_ids = med_ids.ptr<int32_t>();
+            ed.median_deltas = med_deltas.ptr<float>();
+            ed.free_space_limit = fs_lim.ptr<float>();
+            ed.free_space_weight = fs_w.ptr<float>();
+            ed.behind_surface_limit = bk_lim.ptr<float>();
+            ed.behind_surface_weight = bk_w.ptr<float>();
+            ed.prior_surface_depth = prior.ptr<float>();
+            ed.behind_distrust = distrust.ptr<float>();
+            ed.in_roi_mask = in_roi.ptr<bool>();
+            ed.behind_step_front = o.bk_front.ptr<float>();
+            ed.behind_step_back = o.bk_back.ptr<float>();
+            ed.behind_step_confirm = o.bk_confirm.ptr<float>();
+            ed.v_depth_value_only = v_d_vo.ptr<float>();
+            ed.value_only_depth_channel = false;
+            ed.value_only_normal_grad = value_only_geom;
+            ed.value_only_median_alpha = value_only_geom;
+
+            gsplat_lfs::rasterize_to_pixels_from_world_3dgs_bwd(
+                means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(),
+                colors.ptr<float>(), opacities.ptr<float>(), bg.ptr<float>(),
+                nullptr, nullptr, nullptr, nullptr,
+                1u, kN, kN, kCDIM, kW, kH, kTileSize,
+                view0.ptr<float>(), view1.ptr<float>(), K.ptr<float>(),
+                ::CameraModelType::FISHEYE, ut, ::ShutterType::ROLLING_TOP_TO_BOTTOM,
+                radial.ptr<float>(), nullptr, nullptr,
+                tile_offsets.ptr<int32_t>(), flatten.ptr<int32_t>(),
+                alphas.ptr<float>(), last_ids.ptr<int32_t>(),
+                v_render_colors.ptr<float>(), v_render_alphas.ptr<float>(),
+                o.v_means.ptr<float>(), o.v_quats.ptr<float>(), o.v_scales.ptr<float>(),
+                o.v_colors.ptr<float>(), o.v_opacities.ptr<float>(),
+                dens_w.ptr<float>(), dens_e.ptr<float>(), err_map.ptr<float>(),
+                edge_fp16.data_ptr(), o.edge_score.ptr<float>(),
+                nullptr, {}, fp, cv, o.blend_peak.ptr<float>(), {}, /*edge_weight_fp16=*/true, ed, nullptr);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            return o;
+        };
+
+        auto check_parity = [](const BwdOutputs& got, const BwdOutputs& ref, const char* label) {
+            auto max_abs_diff = [](const Tensor& a, const Tensor& b) {
+                const auto av = a.cpu().to_vector();
+                const auto bv = b.cpu().to_vector();
+                EXPECT_EQ(av.size(), bv.size());
+                float mx = 0.0f;
+                for (size_t i = 0; i < av.size(); ++i) {
+                    EXPECT_TRUE(std::isfinite(av[i])) << "non-finite got at " << i;
+                    EXPECT_TRUE(std::isfinite(bv[i])) << "non-finite ref at " << i;
+                    mx = std::max(mx, std::fabs(av[i] - bv[i]));
+                }
+                return mx;
+            };
+            EXPECT_LE(max_abs_diff(got.v_means, ref.v_means), 1e-5f) << label << " v_means";
+            EXPECT_LE(max_abs_diff(got.v_quats, ref.v_quats), 1e-5f) << label << " v_quats";
+            EXPECT_LE(max_abs_diff(got.v_scales, ref.v_scales), 1e-5f) << label << " v_scales";
+            EXPECT_LE(max_abs_diff(got.v_colors, ref.v_colors), 1e-5f) << label << " v_colors";
+            EXPECT_LE(max_abs_diff(got.v_opacities, ref.v_opacities), 1e-5f) << label << " v_opacities";
+            EXPECT_LE(max_abs_diff(got.edge_score, ref.edge_score), 1e-5f) << label << " edge_score";
+            EXPECT_LE(max_abs_diff(got.blend_peak, ref.blend_peak), 1e-5f) << label << " blend_peak";
+            EXPECT_LE(max_abs_diff(got.bk_front, ref.bk_front), 1e-5f) << label << " bk_front";
+            EXPECT_LE(max_abs_diff(got.bk_back, ref.bk_back), 1e-5f) << label << " bk_back";
+            EXPECT_LE(max_abs_diff(got.bk_confirm, ref.bk_confirm), 1e-5f) << label << " bk_confirm";
+            EXPECT_LE(max_abs_diff(got.cv_loss, ref.cv_loss), 1e-5f) << label << " cv_loss";
+        };
+
+        // 1) Value-only geometry specialization path (kValueOnlyGeom=true on CDIM=8 Extra).
+        const BwdOutputs ref_vo = run_bwd(/*use_splat=*/false, /*value_only_geom=*/true);
+        const BwdOutputs splat_vo = run_bwd(/*use_splat=*/true, /*value_only_geom=*/true);
+        check_parity(splat_vo, ref_vo, "value_only_geom=true");
+
+        // Ensure outputs are genuinely non-zero (test cannot pass vacuously).
+        auto max_abs_val = [](const Tensor& t) {
+            float mx = 0.0f;
+            for (const float v : t.cpu().to_vector()) {
+                mx = std::max(mx, std::fabs(v));
+            }
+            return mx;
+        };
+        EXPECT_GT(max_abs_val(ref_vo.v_means), 0.0f);
+        EXPECT_GT(max_abs_val(ref_vo.v_colors), 0.0f);
+        EXPECT_GT(max_abs_val(ref_vo.edge_score), 0.0f);
+        EXPECT_GT(max_abs_val(ref_vo.blend_peak), 0.0f);
+        EXPECT_GT(max_abs_val(ref_vo.bk_front), 0.0f);
+        EXPECT_GT(max_abs_val(ref_vo.bk_back), 0.0f);
+        EXPECT_GT(max_abs_val(ref_vo.bk_confirm), 0.0f);
+        EXPECT_GT(max_abs_val(ref_vo.cv_loss), 0.0f);
+
+        // 2) Full geometry path (value_only_normal_grad=false) must fall back to per-pixel identically.
+        const BwdOutputs ref_full = run_bwd(/*use_splat=*/false, /*value_only_geom=*/false);
+        const BwdOutputs fb_full = run_bwd(/*use_splat=*/true, /*value_only_geom=*/false);
+        check_parity(fb_full, ref_full, "value_only_geom=false_fallback");
+    }
+
+    TEST(Phase1PerfTest, BwdSplatActivePixelCompactionAndZeroSupervisionSubtile) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        constexpr uint32_t kW = 32;
+        constexpr uint32_t kH = 16;
+        constexpr uint32_t kPixels = kW * kH;
+        constexpr uint32_t kTileSize = 16;
+        constexpr uint32_t kCDIM = 8;
+        constexpr uint32_t kNLeft = 3;
+        constexpr uint32_t kNRight = 5;
+        constexpr uint32_t kN = kNLeft + kNRight;
+
+        const float pitch = 0.06f;
+        const float cp = std::cos(pitch);
+        const float sp = std::sin(pitch);
+        const Tensor view0 = Tensor::eye(4, Device::CUDA);
+        const Tensor view1 = Tensor::from_vector(
+            {1.0f, 0.0f, 0.0f, 0.25f,
+             0.0f, cp, -sp, -0.15f,
+             0.0f, sp, cp, 0.10f,
+             0.0f, 0.0f, 0.0f, 1.0f},
+            {4, 4}, Device::CUDA);
+        const Tensor K = Tensor::from_vector(
+            {20.0f, 0.0f, 16.0f,
+             0.0f, 20.0f, 8.0f,
+             0.0f, 0.0f, 1.0f},
+            {3, 3}, Device::CUDA);
+        const Tensor bg = Tensor::from_vector(
+            {0.05f, 0.09f, 0.13f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, {kCDIM}, Device::CUDA);
+
+        Tensor unit_rays_valid = Tensor::empty({kH, kW, 3}, Device::CUDA);
+        gsplat_lfs::geometry_camera_rays(
+            unit_rays_valid.ptr<float>(), kW, kH, K.ptr<float>(), ::CameraModelType::FISHEYE,
+            nullptr, nullptr, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> h_means(kN * 3);
+        std::vector<float> h_quats(kN * 4);
+        std::vector<float> h_scales(kN * 3);
+        std::vector<float> h_colors(kN * kCDIM, 0.0f);
+        std::vector<float> h_opacities(kN);
+        std::vector<int32_t> h_radii(kN * 2, 16);
+        std::vector<float> h_means2d(kN * 2);
+        std::vector<float> h_conics(kN * 3);
+        std::vector<int32_t> h_flatten(kN);
+        std::vector<uint32_t> h_keys32(kN, 0xFu);
+
+        for (uint32_t i = 0; i < kN; ++i) {
+            const bool is_left = i < kNLeft;
+            const uint32_t local_i = is_left ? i : (i - kNLeft);
+            const float px = is_left ? (4.0f + 3.0f * static_cast<float>(local_i))
+                                     : (19.0f + 2.5f * static_cast<float>(local_i));
+            const float py = 4.0f + 2.2f * static_cast<float>(local_i % 4);
+            const float z = 2.2f + 0.5f * static_cast<float>(local_i);
+            h_means[i * 3 + 0] = (px - 16.0f) * z / 20.0f;
+            h_means[i * 3 + 1] = (py - 8.0f) * z / 20.0f;
+            h_means[i * 3 + 2] = z;
+
+            h_quats[i * 4 + 0] = 1.0f;
+            h_quats[i * 4 + 1] = 0.0f;
+            h_quats[i * 4 + 2] = 0.0f;
+            h_quats[i * 4 + 3] = 0.0f;
+            h_scales[i * 3 + 0] = std::log(1.8f);
+            h_scales[i * 3 + 1] = std::log(1.6f);
+            h_scales[i * 3 + 2] = std::log(0.5f);
+            h_colors[i * kCDIM + 0] = 0.25f + 0.1f * static_cast<float>(local_i);
+            h_colors[i * kCDIM + 1] = 0.75f - 0.08f * static_cast<float>(local_i);
+            h_colors[i * kCDIM + 2] = 0.35f + 0.09f * static_cast<float>(local_i);
+            h_colors[i * kCDIM + 4] = 0.1f;
+            h_colors[i * kCDIM + 5] = -0.1f;
+            h_colors[i * kCDIM + 6] = -0.9f;
+            h_opacities[i] = -0.3f + 0.2f * static_cast<float>(local_i);
+            h_means2d[i * 2 + 0] = px;
+            h_means2d[i * 2 + 1] = py;
+            h_conics[i * 3 + 0] = 1.0f;
+            h_conics[i * 3 + 1] = 0.0f;
+            h_conics[i * 3 + 2] = 1.0f;
+            h_flatten[i] = static_cast<int32_t>(i);
+        }
+
+        const Tensor means = Tensor::from_vector(h_means, {kN, 3}, Device::CUDA);
+        const Tensor quats = Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA);
+        const Tensor scales = Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA);
+        const Tensor colors = Tensor::from_vector(h_colors, {kN, kCDIM}, Device::CUDA);
+        const Tensor opacities = Tensor::from_vector(h_opacities, {kN}, Device::CUDA);
+        const Tensor radii = Tensor::from_vector(h_radii, {kN, 2}, Device::CUDA);
+        const Tensor means2d = Tensor::from_vector(h_means2d, {kN, 2}, Device::CUDA);
+        const Tensor conics = Tensor::from_vector(h_conics, {kN, 3}, Device::CUDA);
+        const Tensor flatten = Tensor::from_vector(h_flatten, {kN}, Device::CUDA);
+        const Tensor keys32 = Tensor::from_vector(std::vector<int32_t>(h_keys32.begin(), h_keys32.end()), {kN}, Device::CUDA);
+        const Tensor tile_offsets = Tensor::from_vector(
+            std::vector<int32_t>{0, static_cast<int32_t>(kNLeft), static_cast<int32_t>(kN)}, {3}, Device::CUDA);
+        const Tensor tile_order = Tensor::from_vector(std::vector<int32_t>{1, 0}, {2}, Device::CUDA);
+
+        Tensor renders = Tensor::zeros({kCDIM, kH, kW}, Device::CUDA);
+        Tensor alphas = Tensor::zeros({kH, kW}, Device::CUDA);
+        Tensor last_ids = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Int32);
+        Tensor med_depth = Tensor::zeros({kH, kW}, Device::CUDA);
+        Tensor med_ids = Tensor::full({kH, kW}, -1.0f, Device::CUDA).to(DataType::Int32);
+        Tensor med_deltas = Tensor::zeros({kH, kW}, Device::CUDA);
+        UnscentedTransformParameters ut{};
+
+        gsplat_lfs::rasterize_to_pixels_from_world_3dgs_fwd(
+            means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(),
+            colors.ptr<float>(), opacities.ptr<float>(), bg.ptr<float>(),
+            nullptr, nullptr, nullptr, nullptr,
+            1u, kN, kN, kCDIM, kW, kH, kTileSize,
+            view0.ptr<float>(), view1.ptr<float>(), K.ptr<float>(),
+            ::CameraModelType::FISHEYE, ut, ::ShutterType::ROLLING_TOP_TO_BOTTOM,
+            nullptr, nullptr, nullptr,
+            tile_offsets.ptr<int32_t>(), flatten.ptr<int32_t>(),
+            renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(),
+            nullptr, {}, med_depth.ptr<float>(), {},
+            med_ids.ptr<int32_t>(), med_deltas.ptr<float>(), nullptr, 0.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // Inject NaN rays into selected right-tile pixels (both supervised and unsupervised).
+        std::vector<float> h_rays = unit_rays_valid.cpu().to_vector();
+        std::vector<bool> is_nan_ray(kPixels, false);
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 16; x < kW; ++x) {
+                if ((x + y * 3) % 5 == 0) {
+                    const uint32_t p = y * kW + x;
+                    h_rays[p * 3 + 0] = std::numeric_limits<float>::quiet_NaN();
+                    h_rays[p * 3 + 1] = std::numeric_limits<float>::infinity();
+                    h_rays[p * 3 + 2] = -std::numeric_limits<float>::quiet_NaN();
+                    is_nan_ray[p] = true;
+                }
+            }
+        }
+        const Tensor unit_rays_nan = Tensor::from_vector(h_rays, {kH, kW, 3}, Device::CUDA);
+
+        auto build_supervision = [&](const bool mask_out_nan_rays) {
+            std::vector<float> h_v_colors(kCDIM * kPixels, 0.0f);
+            std::vector<float> h_v_alphas(kPixels, 0.0f);
+            std::vector<float> h_v_med(kPixels, 0.0f);
+            std::vector<float> h_cv_pw(kPixels, 0.0f);
+            std::vector<float> h_err(kPixels, 0.0f);
+            std::vector<float> h_edge(kPixels, 0.0f);
+            double pw_sum = 0.0;
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 16; x < kW; ++x) {
+                    const uint32_t p = y * kW + x;
+                    // Checkerboard zero supervision on right sub-tiles.
+                    if (((x + y) & 1u) != 0u)
+                        continue;
+                    const float pw_val = 0.4f + 0.1f * static_cast<float>(p % 5);
+                    // Keep pixel_weight_sum identical across both calls so pw_scale matches on valid pixels.
+                    pw_sum += pw_val;
+                    if (mask_out_nan_rays && is_nan_ray[p])
+                        continue;
+                    const float fp = static_cast<float>(p);
+                    for (uint32_t c = 0; c < kCDIM; ++c) {
+                        h_v_colors[c * kPixels + p] = 0.2f * std::sin(fp * 0.17f + static_cast<float>(c));
+                    }
+                    h_v_alphas[p] = 0.15f * std::cos(fp * 0.11f);
+                    h_v_med[p] = 0.18f * std::sin(fp * 0.21f);
+                    h_cv_pw[p] = pw_val;
+                    h_err[p] = 0.07f;
+                    h_edge[p] = 0.12f;
+                }
+            }
+            return std::tuple{
+                Tensor::from_vector(h_v_colors, {kCDIM, kH, kW}, Device::CUDA),
+                Tensor::from_vector(h_v_alphas, {kH, kW}, Device::CUDA),
+                Tensor::from_vector(h_v_med, {kH, kW}, Device::CUDA),
+                Tensor::from_vector(h_cv_pw, {kH, kW}, Device::CUDA),
+                Tensor::from_vector({static_cast<float>(pw_sum)}, {1}, Device::CUDA),
+                Tensor::from_vector(h_err, {kH, kW}, Device::CUDA),
+                Tensor::from_vector(h_edge, {kH, kW}, Device::CUDA),
+            };
+        };
+
+        auto run_case = [&](const bool use_splat, const bool mask_out_nan_rays) {
+            auto [vc, va, vm_in, cv_pw, cv_pw_sum, err_map, edge_map] = build_supervision(mask_out_nan_rays);
+            Tensor v_means = Tensor::zeros({kN, 3}, Device::CUDA);
+            Tensor v_quats = Tensor::zeros({kN, 4}, Device::CUDA);
+            Tensor v_scales = Tensor::zeros({kN, 3}, Device::CUDA);
+            Tensor v_colors = Tensor::zeros({kN, kCDIM}, Device::CUDA);
+            Tensor v_opacities = Tensor::zeros({kN}, Device::CUDA);
+            Tensor edge_out = Tensor::zeros({kN}, Device::CUDA);
+            Tensor blend_peak = Tensor::zeros({kN}, Device::CUDA);
+            Tensor cv_loss = Tensor::zeros({1}, Device::CUDA);
+            Tensor dens_w = Tensor::zeros({kN}, Device::CUDA);
+            Tensor dens_e = Tensor::zeros({kN}, Device::CUDA);
+
+            gsplat_lfs::ScreenFootprint fp{};
+            if (use_splat) {
+                fp.means2d = means2d.ptr<float>();
+                fp.conics = conics.ptr<float>();
+                fp.radii = radii.ptr<int32_t>();
+                fp.tile_keys32 = keys32.ptr<uint32_t>();
+                fp.tile_order = tile_order.ptr<int32_t>();
+                fp.unit_rays = unit_rays_nan.ptr<float>();
+            }
+            gsplat_lfs::ColorVarianceRender cv{};
+            cv.render_colors = renders.ptr<float>();
+            cv.pixel_weight = cv_pw.ptr<float>();
+            cv.pixel_weight_sum = cv_pw_sum.ptr<float>();
+            cv.loss_out = cv_loss.ptr<float>();
+            cv.weight = 0.3f;
+
+            gsplat_lfs::ExtraDepthBwd ed{};
+            ed.v_median_depth = vm_in.ptr<float>();
+            ed.median_ids = med_ids.ptr<int32_t>();
+            ed.median_deltas = med_deltas.ptr<float>();
+            ed.value_only_depth_channel = false;
+            ed.value_only_normal_grad = true;
+            ed.value_only_median_alpha = true;
+
+            gsplat_lfs::rasterize_to_pixels_from_world_3dgs_bwd(
+                means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(),
+                colors.ptr<float>(), opacities.ptr<float>(), bg.ptr<float>(),
+                nullptr, nullptr, nullptr, nullptr,
+                1u, kN, kN, kCDIM, kW, kH, kTileSize,
+                view0.ptr<float>(), view1.ptr<float>(), K.ptr<float>(),
+                ::CameraModelType::FISHEYE, ut, ::ShutterType::ROLLING_TOP_TO_BOTTOM,
+                nullptr, nullptr, nullptr,
+                tile_offsets.ptr<int32_t>(), flatten.ptr<int32_t>(),
+                alphas.ptr<float>(), last_ids.ptr<int32_t>(),
+                vc.ptr<float>(), va.ptr<float>(),
+                v_means.ptr<float>(), v_quats.ptr<float>(), v_scales.ptr<float>(),
+                v_colors.ptr<float>(), v_opacities.ptr<float>(),
+                dens_w.ptr<float>(), dens_e.ptr<float>(), err_map.ptr<float>(),
+                edge_map.data_ptr(), edge_out.ptr<float>(),
+                nullptr, {}, fp, cv, blend_peak.ptr<float>(), {}, false, ed, nullptr);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            return std::tuple{v_means, v_quats, v_scales, v_colors, v_opacities, edge_out, blend_peak, cv_loss};
+        };
+
+        auto [sm, sq, ss, sc, so, se, sb, sl] = run_case(/*use_splat=*/true, /*mask_out_nan_rays=*/false);
+        auto [rm, rq, rs, rc, ro, re, rb, rl] = run_case(/*use_splat=*/false, /*mask_out_nan_rays=*/true);
+
+        auto check_split = [&](const Tensor& got, const Tensor& ref, const uint32_t stride, const char* name) {
+            const auto gv = got.cpu().to_vector();
+            const auto rv = ref.cpu().to_vector();
+            ASSERT_EQ(gv.size(), rv.size());
+            for (size_t i = 0; i < gv.size(); ++i) {
+                EXPECT_TRUE(std::isfinite(gv[i])) << name << " non-finite at " << i;
+                EXPECT_TRUE(std::isfinite(rv[i])) << name << " ref non-finite at " << i;
+                const uint32_t g_idx = static_cast<uint32_t>(i / stride);
+                if (g_idx < kNLeft) {
+                    EXPECT_FLOAT_EQ(gv[i], 0.0f) << name << " left sub-tile leaked at " << i;
+                    EXPECT_FLOAT_EQ(rv[i], 0.0f) << name << " ref left leaked at " << i;
+                } else {
+                    EXPECT_LE(std::fabs(gv[i] - rv[i]), 1e-5f) << name << " right mismatch at " << i;
+                }
+            }
+        };
+
+        check_split(sm, rm, 3u, "v_means");
+        check_split(sq, rq, 4u, "v_quats");
+        check_split(ss, rs, 3u, "v_scales");
+        check_split(sc, rc, kCDIM, "v_colors");
+        check_split(so, ro, 1u, "v_opacities");
+        check_split(se, re, 1u, "edge_score");
+        check_split(sb, rb, 1u, "blend_peak");
+
+        const float got_loss = sl.cpu().to_vector()[0];
+        const float ref_loss = rl.cpu().to_vector()[0];
+        EXPECT_TRUE(std::isfinite(got_loss));
+        EXPECT_GT(got_loss, 0.0f);
+        EXPECT_LE(std::fabs(got_loss - ref_loss), 1e-5f);
     }
 
 } // namespace

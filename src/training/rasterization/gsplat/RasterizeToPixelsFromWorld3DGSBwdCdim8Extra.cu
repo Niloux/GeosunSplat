@@ -27,7 +27,7 @@ namespace gsplat_lfs {
         const ColorVarianceRender& color_variance, float* blend_peak_out,
         const RenderGradPlanes& grad_planes, const bool edge_weight_fp16,
         const ExtraDepthBwd& extra_depth, const int32_t* vis_gids) {
-        launch_bwd_splat_for_extra<8, true>(
+        launch_bwd_splat_for_extra<8, true, true>(
             grid, threads, global_shutter, perfect_pinhole,
             means, quats, scales, colors, opacities, backgrounds, bg_images, masks,
             compensations, dilations, C, N, image_width, image_height, tile_size,
