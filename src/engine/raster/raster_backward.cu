@@ -88,6 +88,9 @@ template <>
 struct BackwardSmem<false, true> : BackwardSmemBase {
     float pix_fs_lim[kMaxMicroPixels];
     float pix_fs_w[kMaxMicroPixels];
+    float pix_bk_lim[kMaxMicroPixels];
+    float pix_bk_w[kMaxMicroPixels];
+    float pix_behind_buf[kMaxMicroPixels];
 };
 
 template <>
@@ -95,6 +98,9 @@ struct BackwardSmem<true, true> : BackwardSmemBase {
     float pix_v_nc[kMaxMicroPixels][3];
     float pix_fs_lim[kMaxMicroPixels];
     float pix_fs_w[kMaxMicroPixels];
+    float pix_bk_lim[kMaxMicroPixels];
+    float pix_bk_w[kMaxMicroPixels];
+    float pix_behind_buf[kMaxMicroPixels];
 };
 
 static_assert(sizeof(BackwardSmem<true, true>) <= 7424,
@@ -158,6 +164,8 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
 
     const bool has_free_space =
         HasExtraDepth && (grad_in.free_space_limit != nullptr && grad_in.free_space_weight != nullptr);
+    const bool has_behind =
+        HasExtraDepth && (grad_in.behind_surface_limit != nullptr && grad_in.behind_surface_weight != nullptr);
     const bool need_sens = (grad_out.frame_marginal_sens != nullptr);
     const bool need_trans = (grad_out.frame_transition_weight != nullptr);
     const bool need_fg_w = (grad_out.frame_fg_weight != nullptr);
@@ -200,6 +208,7 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
         float vnc0 = 0.0f, vnc1 = 0.0f, vnc2 = 0.0f;
         float err_p = 0.0f;
         float fs_lim = 0.0f, fs_w = 0.0f;
+        float bk_lim = 0.0f, bk_w = 0.0f;
         bool has_pix_sup = false;
         bool pix_is_fg = false;
         bool pix_is_trans = false;
@@ -226,6 +235,8 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
             if constexpr (HasExtraDepth) {
                 fs_lim = has_free_space ? grad_in.free_space_limit[pix] : 0.0f;
                 fs_w = (fs_lim > 0.0f) ? grad_in.free_space_weight[pix] : 0.0f;
+                bk_lim = has_behind ? grad_in.behind_surface_limit[pix] : 0.0f;
+                bk_w = (bk_lim > 0.0f) ? grad_in.behind_surface_weight[pix] : 0.0f;
             }
 
             // Skip completely unsupervised / Ignore-mask pixels (keep converged foreground pixels active for sensitivity)
@@ -235,7 +246,8 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                 (vnc0 != 0.0f) || (vnc1 != 0.0f) || (vnc2 != 0.0f) ||
                 (err_p > 0.0f) ||
                 (need_fg_stats && pix_is_fg) ||
-                (fs_lim > 0.0f && fs_w != 0.0f);
+                (fs_lim > 0.0f && fs_w != 0.0f) ||
+                (bk_lim > 0.0f && bk_w != 0.0f);
         }
 
         const bool is_active = inside && (last_c >= 0) && has_pix_sup;
@@ -291,6 +303,9 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
             if constexpr (HasExtraDepth) {
                 smem.pix_fs_lim[dst] = fs_lim;
                 smem.pix_fs_w[dst] = fs_w;
+                smem.pix_bk_lim[dst] = bk_lim;
+                smem.pix_bk_w[dst] = bk_w;
+                smem.pix_behind_buf[dst] = 0.0f;
             }
         }
         uint64_t fg_bit = (is_active && pix_is_fg) ? (1ull << uint32_t(dst)) : 0ull;
@@ -503,9 +518,13 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
 
                                 float fs_lim = 0.0f;
                                 float fs_w = 0.0f;
+                                float bk_lim = 0.0f;
+                                float bk_w = 0.0f;
                                 if constexpr (HasExtraDepth) {
                                     fs_lim = smem.pix_fs_lim[p];
                                     fs_w = smem.pix_fs_w[p];
+                                    bk_lim = smem.pix_bk_lim[p];
+                                    bk_w = smem.pix_bk_w[p];
                                 }
 
                                 const float v_dc = smem.pix_v_dc[p];
@@ -527,9 +546,23 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                 smem.pix_S[p] = S_cur + w_i * u_i;
                                 smem.pix_T[p] = T_i;
 
-                                // Early ray-level free-space floater opacity suppression
+                                // Self-consistent Solid behind-surface opacity suppression + front-surface sealing,
+                                // plus early ray-level free-space floater opacity suppression
+                                bool is_occluded_behind = false;
                                 float g_opac_direct = 0.0f;
                                 if constexpr (HasExtraDepth) {
+                                    if (bk_lim > 0.0f && bk_w > 0.0f) {
+                                        if (tau > bk_lim) {
+                                            is_occluded_behind = true;
+                                            g_opac_direct += T_i * gauss_w * bk_w;
+                                            smem.pix_behind_buf[p] += (0.5f * bk_w) * w_i;
+                                        } else if (raw_alpha < kMaxAlpha) {
+                                            const bool in_front_band = (fs_lim <= 0.0f) || (tau >= fs_lim);
+                                            if (in_front_band) {
+                                                g_opac_direct += gauss_w * (-smem.pix_behind_buf[p] * inv_oma);
+                                            }
+                                        }
+                                    }
                                     if (fs_lim > 0.0f && tau > 0.0f && tau < fs_lim && fs_w > 0.0f) {
                                         const float fs_eff =
                                             free_space_effective_weight(tau, tau, fs_lim, fs_w, fs_s_mid);
@@ -585,13 +618,17 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                 }
 
                                 if constexpr (HasNormal) {
-                                    g_vnc0 += w_i * smem.pix_v_nc[p][0];
-                                    g_vnc1 += w_i * smem.pix_v_nc[p][1];
-                                    g_vnc2 += w_i * smem.pix_v_nc[p][2];
+                                    if (!is_occluded_behind) {
+                                        g_vnc0 += w_i * smem.pix_v_nc[p][0];
+                                        g_vnc1 += w_i * smem.pix_v_nc[p][1];
+                                        g_vnc2 += w_i * smem.pix_v_nc[p][2];
+                                    }
                                 }
 
-                                g_err += w_i * smem.pix_err[p];
-                                g_w += w_i;
+                                if (!is_occluded_behind) {
+                                    g_err += w_i * smem.pix_err[p];
+                                    g_w += w_i;
+                                }
                                 if (need_fg_stats) {
                                     const bool p_fg = ((fg_mask_bits >> uint32_t(p)) & 1ull) != 0ull;
                                     const bool p_trans = ((trans_mask_bits >> uint32_t(p)) & 1ull) != 0ull;
@@ -599,7 +636,7 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                         const float a0 = __half2float(smem.pix_A_after[p][0]);
                                         const float a1 = __half2float(smem.pix_A_after[p][1]);
                                         const float a2 = __half2float(smem.pix_A_after[p][2]);
-                                        if (p_fg) {
+                                        if (p_fg && !is_occluded_behind) {
                                             const float dc0 = alpha * (T_i * c_r - a0 * inv_oma);
                                             const float dc1 = alpha * (T_i * c_g - a1 * inv_oma);
                                             const float dc2 = alpha * (T_i * c_b - a2 * inv_oma);
@@ -613,14 +650,16 @@ __global__ void __launch_bounds__(32, (MipFilter || (HasNormal && HasExtraDepth)
                                         smem.pix_A_after[p][1] = __float2half(a1 + w_i * c_g);
                                         smem.pix_A_after[p][2] = __float2half(a2 + w_i * c_b);
                                     }
-                                    if (p_fg) {
+                                    if (p_fg && !is_occluded_behind) {
                                         g_fg_w += w_i;
                                         if (p_trans) {
                                             g_trans += w_i;
                                         }
                                     }
                                 }
-                                g_blend_peak = fmaxf(g_blend_peak, w_i);
+                                if (!is_occluded_behind) {
+                                    g_blend_peak = fmaxf(g_blend_peak, w_i);
+                                }
                             }
                         }
                     }
@@ -1228,7 +1267,8 @@ bool rasterize_backward(
 
     const bool has_normal = (grad_in.v_normal_cam_value_only != nullptr);
     const bool has_extra_depth =
-        (grad_in.free_space_limit != nullptr && grad_in.free_space_weight != nullptr);
+        (grad_in.free_space_limit != nullptr && grad_in.free_space_weight != nullptr) ||
+        (grad_in.behind_surface_limit != nullptr && grad_in.behind_surface_weight != nullptr);
 
     if (N > 0 && grad_out.skip_dense_zero && saved.visible_count > 0 && saved.vis_gids != nullptr) {
         const int sb_dim = (gaussians.num_sb_lobes > 0) ? (gaussians.num_sb_lobes * 6) : 0;

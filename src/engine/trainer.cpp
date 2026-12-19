@@ -620,6 +620,7 @@ void Trainer::update_memory_breakdown() {
       v_normal_cam_value_only_.capacity_bytes() + v_bg_rgb_.capacity_bytes() +
       pixel_error_map_.capacity_bytes() +
       free_space_limit_.capacity_bytes() + free_space_weight_.capacity_bytes() +
+      behind_surface_limit_.capacity_bytes() + behind_surface_weight_.capacity_bytes() +
       appearance_.gpu_memory_bytes() + photo_loss_.gpu_memory_bytes() +
       geom_loss_.gpu_memory_bytes() + evaluator_.gpu_memory_bytes();
   b.snapshot_bytes = snapshot_gpu_bytes_.load(std::memory_order_relaxed);
@@ -951,6 +952,8 @@ void Trainer::ensure_frame_buffers(int width, int height, cudaStream_t stream) {
   pixel_error_map_.resize(hw, stream);
   free_space_limit_.resize(hw, stream);
   free_space_weight_.resize(hw, stream);
+  behind_surface_limit_.resize(hw, stream);
+  behind_surface_weight_.resize(hw, stream);
 }
 
 void Trainer::ensure_splat_buffers(int capacity, cudaStream_t stream) {
@@ -1253,7 +1256,6 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_cfg.depth_loss_weight = cfg_.depth_loss_weight;
   geom_cfg.use_normal_loss = cfg_.use_normal_loss;
   geom_cfg.normal_loss_weight = cfg_.normal_loss_weight;
-  geom_cfg.depth_normal_weight = cfg_.depth_normal_weight;
   geom_cfg.normal_consistency_weight = cfg_.normal_consistency_weight;
   geom_cfg.depth_distortion_weight = cfg_.depth_distortion_weight;
   geom_cfg.value_only_geometry_grad = cfg_.value_only_geometry_grad;
@@ -1295,6 +1297,8 @@ Result<TrainStepMetrics> Trainer::step_frame(
   geom_out.v_normal_cam_value_only = v_normal_cam_value_only_.data();
   geom_out.free_space_limit = free_space_limit_.data();
   geom_out.free_space_weight = free_space_weight_.data();
+  geom_out.behind_surface_limit = behind_surface_limit_.data();
+  geom_out.behind_surface_weight = behind_surface_weight_.data();
   geom_out.pixel_error_map = pixel_error_map_.data();
   geom_loss_.compute(geom_cfg, geom_in, geom_out, stream);
   GSPLAT_CUDA_CHECK(cudaGetLastError());
@@ -1345,6 +1349,10 @@ Result<TrainStepMetrics> Trainer::step_frame(
       (geom_out.effective_free_space_weight > 0.0f) ? free_space_limit_.data() : nullptr;
   rbin.free_space_weight =
       (geom_out.effective_free_space_weight > 0.0f) ? free_space_weight_.data() : nullptr;
+  rbin.behind_surface_limit =
+      (geom_out.effective_behind_surface_weight > 0.0f) ? behind_surface_limit_.data() : nullptr;
+  rbin.behind_surface_weight =
+      (geom_out.effective_behind_surface_weight > 0.0f) ? behind_surface_weight_.data() : nullptr;
   rbin.mask_band = cfg_.use_mask ? batch.mask_band : nullptr;
   rbin.hole_sens_weight = 1.0f;
 

@@ -89,6 +89,8 @@ struct RasterBackwardIn {
     const float* pixel_error_map = nullptr;
     const float* free_space_limit = nullptr;      // [H * W] >0 max empty air depth along ray
     const float* free_space_weight = nullptr;     // [H * W] per-pixel free-space suppression weight
+    const float* behind_surface_limit = nullptr;  // [H * W] >0 self-consistent Solid behind-surface cutoff depth
+    const float* behind_surface_weight = nullptr; // [H * W] per-pixel self-consistent behind-surface sealing weight
     const uint8_t* mask_band = nullptr;           // [H * W] MaskBand (0=Ignore, 1=Sky, 2=Transition, 3=Solid; nullptr => Solid)
     float hole_sens_weight = 1.0f;                // Weight on alpha-hole exposure term (Delta T_final)^2 in marginal sens
 };

@@ -187,7 +187,6 @@ int ParamsPanel::countModifiedOnPage(
              floatModified(cfg.depth_loss_weight, defaults.depth_loss_weight) +
              (cfg.use_normal_loss != defaults.use_normal_loss) +
              floatModified(cfg.normal_loss_weight, defaults.normal_loss_weight) +
-             floatModified(cfg.depth_normal_weight, defaults.depth_normal_weight) +
              floatModified(cfg.normal_consistency_weight, defaults.normal_consistency_weight) +
              floatModified(cfg.depth_distortion_weight, defaults.depth_distortion_weight) +
              floatModified(cfg.solid_opacity_entropy_weight, defaults.solid_opacity_entropy_weight) +
@@ -685,17 +684,15 @@ bool ParamsPanel::drawLabInspectorPage(
 
       ImGui::BeginDisabled(!can_normal);
       bool_row("表面法向对齐监督", "--use-normal-loss", cfg.use_normal_loss, defaults.use_normal_loss,
-               can_normal ? "启用解耦 OpenCV 相机系法向与多尺度深度法向闭环监督。" : "当前数据集无法向监督数据。");
+               can_normal ? "启用解耦 OpenCV 相机系法向对齐监督。" : "当前数据集无法向监督数据。");
       ImGui::EndDisabled();
       if (searching || cfg.use_normal_loss) {
         float_row("面片法向对齐权重", "--normal-loss-weight", cfg.normal_loss_weight, defaults.normal_loss_weight,
                   0.0f, 10.0f, 0.001f, "%.4f", "相机空间渲染面片法向对齐损失权重。", !searching);
-        float_row("多尺度深度法向权重", "--depth-normal-weight", cfg.depth_normal_weight, defaults.depth_normal_weight,
-                  0.0f, 10.0f, 0.001f, "%.4f", "鱼眼/卷帘双尺度射线深度派生法向闭环权重。", !searching);
       }
       float_row("内生法向自洽权重", "--normal-consistency-weight", cfg.normal_consistency_weight,
                 defaults.normal_consistency_weight, 0.0f, 10.0f, 0.001f, "%.4f",
-                "零外部依赖的渲染面片法向与中位深度法向自洽权重。");
+                "零外部依赖的渲染面片法向与 s=2 期望深度法向自洽权重。");
       float_row("射线深度畸变权重", "--depth-distortion-weight", cfg.depth_distortion_weight,
                 defaults.depth_distortion_weight, 0.0f, 10.0f, 0.002f, "%.4f", "射线权重集中度与单层压实正则权重。");
       float_row("实心双极不透明度权重", "--solid-opacity-entropy-weight", cfg.solid_opacity_entropy_weight,

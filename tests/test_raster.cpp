@@ -2586,4 +2586,91 @@ TEST(RasterBackwardTest, ZeroInitializedSh0AllowsBrighteningGradient) {
     }
 }
 
+TEST(RasterBackwardTest, SelfConsistentBehindSurfaceSealsFrontAndSuppressesBehind) {
+    constexpr int W = 16, H = 16;
+    constexpr int P = W * H;
+
+    CameraViewPod cam{};
+    cam.model_id = 1;
+    cam.width = W; cam.height = H;
+    cam.fx = 16.0f; cam.fy = 16.0f;
+    cam.cx = 8.0f; cam.cy = 8.0f;
+    cam.near_plane = 0.05f;
+    cam.far_plane = 100.0f;
+
+    // Two overlapping splats along the center rays:
+    //   Splat 0: front surface at z = 2.0m (semi-transparent op ~ 0.62)
+    //   Splat 1: occluded reflection ghost at z = 2.20m (op ~ 0.88)
+    HostGaussians hg;
+    hg.count = 2;
+    hg.means = {0.0f, 0.0f, 2.0f,
+                0.0f, 0.0f, 2.20f};
+    hg.quats = {1.0f, 0.0f, 0.0f, 0.0f,
+                1.0f, 0.0f, 0.0f, 0.0f};
+    hg.log_scales = {std::log(2.0f), std::log(2.0f), std::log(0.02f),
+                     std::log(0.25f), std::log(0.25f), std::log(0.02f)};
+    hg.logit_opacities = {0.8f, 2.0f};
+    hg.sh0 = {0.5f, 0.5f, 0.5f,
+              0.5f, 0.5f, 0.5f};
+
+    DevGaussians dg;
+    dg.upload(hg);
+    LinearArena arena(16ull * 1024ull * 1024ull);
+
+    DevBuf<float> rgb(3 * P), alpha(P), exp_d(P), med_d(P);
+    RasterForwardOut fout{};
+    fout.rgb = rgb.ptr;
+    fout.alpha = alpha.ptr;
+    fout.expected_depth = exp_d.ptr;
+    fout.median_depth = med_d.ptr;
+    RasterSavedState saved{};
+    arena.reset();
+    ASSERT_TRUE(rasterize_forward(cam, dg.view(), arena.scratch(), fout, &saved, nullptr));
+    ASSERT_EQ(saved.visible_count, 2);
+
+    auto h_med = med_d.download();
+    std::vector<float> h_bkl(P, 0.0f);
+    for (int p = 0; p < P; ++p) {
+        if (h_med[p] > 0.0f) h_bkl[p] = h_med[p] + 0.08f;
+    }
+
+    DevBuf<float> bk_lim(P), bk_w(P), pix_err(P);
+    DevBuf<uint8_t> mask_band(P);
+    bk_lim.upload(h_bkl);  // Front splat (tau <= d_med + 0.08) vs Behind splat (z = 2.20 -> tau > d_med + 0.08)
+    bk_w.upload(std::vector<float>(P, 0.01f));
+    pix_err.upload(std::vector<float>(P, 1.0f));
+    mask_band.upload(std::vector<uint8_t>(P, 3u));  // Solid
+
+    DevBuf<float> v_lop(2), fg_w(2), ferr(2), bpeak(2);
+    RasterBackwardIn bin{};
+    bin.behind_surface_limit = bk_lim.ptr;
+    bin.behind_surface_weight = bk_w.ptr;
+    bin.pixel_error_map = pix_err.ptr;
+    bin.mask_band = mask_band.ptr;
+
+    GaussianGradOut gout{};
+    gout.v_logit_opacities = v_lop.ptr;
+    gout.frame_fg_weight = fg_w.ptr;
+    gout.frame_splat_error = ferr.ptr;
+    gout.blend_peak_accum = bpeak.ptr;
+    ASSERT_TRUE(rasterize_backward(cam, dg.view(), saved, arena.scratch(), bin, gout, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    auto g_lop = v_lop.download();
+    auto h_fg = fg_w.download();
+    auto h_err = ferr.download();
+    auto h_bp = bpeak.download();
+
+    // Front splat (0): negative opacity grad (seals front surface UP!) + full foreground metadata
+    EXPECT_LT(g_lop[0], -1e-4f);
+    EXPECT_GT(h_fg[0], 1.0f);
+    EXPECT_GT(h_err[0], 1.0f);
+    EXPECT_GT(h_bp[0], 0.3f);
+    // Behind ghost (1): positive opacity grad (suppresses opacity DOWN!) + excluded from fg/error/peak
+    EXPECT_GT(g_lop[1], 1e-4f);
+    EXPECT_FLOAT_EQ(h_fg[1], 0.0f);
+    EXPECT_FLOAT_EQ(h_err[1], 0.0f);
+    EXPECT_FLOAT_EQ(h_bp[1], 0.0f);
+}
+
 } // namespace

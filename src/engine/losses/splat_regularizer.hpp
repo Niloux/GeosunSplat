@@ -17,15 +17,16 @@ struct SplatRegularizerConfig {
   float solid_flat_weight = 0.0f;       // Trainer sets cfg_.solid_flat_weight (0.6f); 0 keeps isolated unit tests focused
   int solid_flat_start_iter = 0;        // Trainer sets normal_start_iter + 500
   int solid_flat_ramp_iters = 0;        // Trainer sets 1500
-  float solid_flat_floor_m = 0.005f;    // 5 mm C1 safety floor on s_min
-  float solid_flat_max_ratio = 0.35f;   // Target s_min <= 0.35 * s_mid
-  float solid_flat_tau_m = 0.010f;      // 10 mm Cauchy scale on excess thickness
+  float solid_flat_floor_m = 0.0015f;   // 1.5 mm C1 safety floor on s_min
+  float solid_flat_max_ratio = 0.20f;   // Target s_min <= 0.20 * s_mid
+  float solid_flat_tau_m = 0.005f;      // 5 mm Cauchy scale on excess thickness
   float solid_flat_op_lo = 0.25f;
   float solid_flat_op_hi = 0.55f;
 
   // Bipolar Solid opacity regularization: w * inv_n * o * (1 - o)
-  // Pushes converged Solid splats (o > 0.5) toward 1 and wispy floaters (o < 0.5) toward 0.
-  float solid_opacity_entropy_weight = 0.0f;       // Trainer sets cfg_.solid_opacity_entropy_weight (0.002f)
+  // Pushes active foreground Solid splats (o > 0.5, frame_fg_weight >= 0.05) toward 1 and wispy floaters (o < 0.5) toward 0.
+  float solid_opacity_entropy_weight = 0.0f;       // Trainer sets cfg_.solid_opacity_entropy_weight (0.0018f)
+  float solid_opacity_upward_fg_floor = 0.05f;     // Min per-frame foreground blend weight to push o > 0.5 upward
   int solid_opacity_entropy_start_iter = 0;        // Trainer sets 20% of total_iterations
   int solid_opacity_entropy_ramp_iters = 0;        // Trainer sets 25% of total_iterations (20% -> 45%)
 

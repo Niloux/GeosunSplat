@@ -222,9 +222,10 @@ __global__ void splat_regularizers_kernel(
       const float g_solid = fg_present ? clampf(1.0f - 2.0f * trans_frac, 0.0f, 1.0f) : 0.0f;
 
       if (is_touched) {
-        // 1. Solid-exempted opacity sparsity regularization
+        // 1. Solid-relieved opacity sparsity regularization (0.08 floor prevents buried zombies freezing)
         if (cfg.opacity_reg > 0.0f && v_logit_opacities) {
-          const float solid_op_mult = (1.0f - g_solid) + g_solid * solid_low_opacity_weight(op);
+          const float solid_floor = 0.08f + 0.92f * solid_low_opacity_weight(op);
+          const float solid_op_mult = (1.0f - g_solid) + g_solid * solid_floor;
           const float w_op = cfg.opacity_reg * solid_op_mult * inv_n;
           if (w_op > 0.0f) {
             const float op_deriv = (lop > 0.0f) ? 0.25f : dop_dlop;
@@ -235,18 +236,25 @@ __global__ void splat_regularizers_kernel(
 
         // 2. Bipolar Solid opacity polarization: L_bin = w_eff * o * (1 - o)
         //    dL/dlogit = w_eff * o * (1 - o) * (1 - 2*o)
+        //    Upward push (o > 0.5) requires meaningful foreground contribution (>= solid_opacity_upward_fg_floor)
+        //    so heavily occluded behind-surface splats are never locked opaque.
         if (cfg.solid_opacity_entropy_weight > 0.0f && v_logit_opacities &&
             fg_present && g_solid > 0.0f && iter >= cfg.solid_opacity_entropy_start_iter) {
-          const float bin_ramp =
-              (cfg.solid_opacity_entropy_ramp_iters > 0)
-                  ? clampf(float(iter - cfg.solid_opacity_entropy_start_iter) /
-                               float(cfg.solid_opacity_entropy_ramp_iters),
-                           0.0f, 1.0f)
-                  : 1.0f;
-          if (bin_ramp > 0.0f) {
-            const float w_bin = cfg.solid_opacity_entropy_weight * bin_ramp * g_solid * inv_n;
-            l_geom += w_bin * dop_dlop;
-            v_logit_opacities[i] += w_bin * dop_dlop * (1.0f - 2.0f * op);
+          const bool upward_allowed =
+              (op <= 0.5f) || (frame_fg_weight == nullptr) ||
+              (frame_fg_weight[i] >= cfg.solid_opacity_upward_fg_floor);
+          if (upward_allowed) {
+            const float bin_ramp =
+                (cfg.solid_opacity_entropy_ramp_iters > 0)
+                    ? clampf(float(iter - cfg.solid_opacity_entropy_start_iter) /
+                                 float(cfg.solid_opacity_entropy_ramp_iters),
+                             0.0f, 1.0f)
+                    : 1.0f;
+            if (bin_ramp > 0.0f) {
+              const float w_bin = cfg.solid_opacity_entropy_weight * bin_ramp * g_solid * inv_n;
+              l_geom += w_bin * dop_dlop;
+              v_logit_opacities[i] += w_bin * dop_dlop * (1.0f - 2.0f * op);
+            }
           }
         }
 

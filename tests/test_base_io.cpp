@@ -167,10 +167,9 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
   EXPECT_FLOAT_EQ(cfg.depth_loss_weight, 2.0f);
   EXPECT_TRUE(cfg.use_normal_loss);
   EXPECT_FLOAT_EQ(cfg.normal_loss_weight, 0.015f);
-  EXPECT_FLOAT_EQ(cfg.depth_normal_weight, 0.020f);
-  EXPECT_FLOAT_EQ(cfg.normal_consistency_weight, 0.020f);
-  EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.015f);
-  EXPECT_FLOAT_EQ(cfg.solid_opacity_entropy_weight, 0.002f);
+  EXPECT_FLOAT_EQ(cfg.normal_consistency_weight, 0.005f);
+  EXPECT_FLOAT_EQ(cfg.depth_distortion_weight, 0.010f);
+  EXPECT_FLOAT_EQ(cfg.solid_opacity_entropy_weight, 0.0018f);
   EXPECT_FLOAT_EQ(cfg.solid_flat_weight, 0.6f);
   EXPECT_TRUE(cfg.value_only_geometry_grad);
   EXPECT_FALSE(cfg.use_mip_filter);
@@ -204,6 +203,7 @@ TEST(TrainConfigTest, TunedDefaultsAndStrictJsonValidation) {
     EXPECT_NE(s.name, "calibration_correction");
     EXPECT_NE(s.name, "color_variance_weight");
     EXPECT_NE(s.name, "color_variance_warmup");
+    EXPECT_NE(s.name, "depth_normal_weight");
   }
 
   cfg.iterations = 12345;

@@ -816,7 +816,7 @@ __global__ void post_refine_decay_and_clamp_kernel(
     const float f_trans = (trans_frac_ema != nullptr) ? clampf(trans_frac_ema[i], 0.0f, 1.0f) : 0.0f;
     const float g_solid = fg_present ? clampf(1.0f - 2.0f * f_trans, 0.0f, 1.0f) : 0.0f;
     const float t_low = clampf((0.65f - op) / (0.65f - 0.35f), 0.0f, 1.0f);
-    const float relief_solid = t_low * t_low * (3.0f - 2.0f * t_low);
+    const float relief_solid = 0.05f + 0.95f * (t_low * t_low * (3.0f - 2.0f * t_low));
     const float relief_eff = (1.0f - g_solid) * relief_non_solid + g_solid * relief_solid;
     const float op_new = clampf(op - cfg.opacity_decay * t_rem * relief_eff, 1e-5f, 1.0f - 1e-5f);
     logit_opacities[i] = logf(op_new / (1.0f - op_new));

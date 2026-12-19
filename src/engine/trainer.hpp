@@ -246,6 +246,8 @@ class Trainer {
   GpuBuffer<float> pixel_error_map_;
   GpuBuffer<float> free_space_limit_;
   GpuBuffer<float> free_space_weight_;
+  GpuBuffer<float> behind_surface_limit_;
+  GpuBuffer<float> behind_surface_weight_;
 
   // Reusable per-splat gradient & MRNF accumulators (sized to max_cap)
   int splat_buf_cap_ = 0;

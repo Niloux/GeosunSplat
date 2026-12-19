@@ -13,7 +13,7 @@ namespace geosun::splat {
 struct GeometryLossConfig {
   bool use_depth_loss = true;
   float depth_loss_weight = 2.0f;
-  float depth_cauchy_scale = 0.05f;
+  float depth_cauchy_scale = 0.035f;
   float depth_end_fraction = 0.50f;
 
   float free_space_weight = 0.08f;
@@ -22,14 +22,19 @@ struct GeometryLossConfig {
   float free_space_fade_start_fraction = 0.20f;
   float free_space_end_fraction = 0.35f;
 
+  // Layer 3c: Self-consistent Solid behind-surface sealing (anchored to smooth rendered median_depth,
+  // completely independent of external depth_u16; starts at 30% after drift resolution, ramps 30%->45%).
+  float behind_surface_weight = 0.60f;
+  float behind_surface_start_fraction = 0.30f;
+  float behind_surface_ramp_fraction = 0.15f;
+
   // Schedules (0 = no delay/decay for isolated unit tests).
   int total_iterations = 0;
   int normal_start_iter = 0;
 
   bool use_normal_loss = true;
   float normal_loss_weight = 0.015f;
-  float depth_normal_weight = 0.020f;
-  float normal_consistency_weight = 0.020f;
+  float normal_consistency_weight = 0.005f;
   float normal_fade_start_fraction = 0.60f;
   float normal_late_floor = 0.25f;
   float transition_normal_scale = 0.15f;
@@ -37,8 +42,8 @@ struct GeometryLossConfig {
   float normal_error_map_deadband = 0.0603f;  // 1 - cos(20 deg)
   float depth_error_map_weight = 0.25f;
 
-  float depth_distortion_weight = 0.015f;
-  float distortion_late_multiplier = 2.0f;
+  float depth_distortion_weight = 0.010f;
+  float distortion_late_multiplier = 1.5f;
   float transition_distortion_scale = 0.33f;
   float distortion_alpha_floor = 0.80f;
   float distortion_saturation = 0.12f;
@@ -82,6 +87,8 @@ struct GeometryLossOutput {
   float* v_normal_cam_value_only = nullptr;      // [3, H, W] (overwritten by Pass 1, += by Pass 2)
   float* free_space_limit = nullptr;             // [H, W] (overwritten)
   float* free_space_weight = nullptr;            // [H, W] (overwritten)
+  float* behind_surface_limit = nullptr;         // [H, W] (overwritten; self-consistent rendered d_med cutoff)
+  float* behind_surface_weight = nullptr;        // [H, W] (overwritten; self-consistent sealing weight)
   float* pixel_error_map = nullptr;              // [H, W] optional MRNF error map (accumulated +=)
 
   float depth_loss = 0.0f;
@@ -89,6 +96,7 @@ struct GeometryLossOutput {
   float normal_loss = 0.0f;
   float distortion_loss = 0.0f;
   float effective_free_space_weight = 0.0f;
+  float effective_behind_surface_weight = 0.0f;
 };
 
 class GeometryLossRunner {
@@ -98,11 +106,11 @@ class GeometryLossRunner {
 
   // Two-pass Route B geometry supervision pipeline:
   //   Pass 1: Sparse observed log-Cauchy depth (0%->50% cosine fade) + early ray-only free_space
-  //           map (8%->35%) + decoupled camera-space splat normal (n_r) + rendered-depth-smooth
-  //           saturated depth distortion & mean-median consistency + MRNF geometry error map.
-  //   Pass 2: Native fisheye/SO(3)-RS ray-space depth normal n_d:
-  //           (2b) dual-scale (s=1,4) angular-baseline-normalized n_d^exp <-> n_gt (value_only),
-  //           (2c) intrinsic n_r <-> sg(n_d^med) alignment.
+  //           map (8%->35%) + decoupled camera-space splat normal (n_r, 60%->100% cosine to 0.25x)
+  //           + rendered-depth-smooth saturated depth distortion & mean-median consistency
+  //           + self-consistent rendered-d_med Solid surface sealing (30%->45%->100%) + MRNF error map.
+  //   Pass 2: Native fisheye/SO(3)-RS ray-space intrinsic normal consistency n_r <-> sg(n_d^exp(s=2))
+  //           with tight continuity & single-surface coherence gate.
   void compute(const GeometryLossConfig& cfg,
                const GeometryLossInput& in,
                GeometryLossOutput& out,
