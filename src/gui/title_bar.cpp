@@ -260,12 +260,11 @@ namespace geosun::splat::gui {
 
             ImGui::SetNextWindowPos(ImVec2(export_btn_min.x, export_btn_max.y + 4.0f * dpi), ImGuiCond_Appearing);
             if (theme::PopupScope pop("##ExportPopup", dpi); pop) {
-                const bool can_splat = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active;
-                const bool trainer_stepping = ctx.session.trainerPtr() &&
-                                              ctx.session.trainerPtr()->is_running() &&
-                                              !ctx.session.trainerPtr()->is_paused();
+                const bool trainer_busy = ctx.session.isTrainerBusyForModelOps();
+                const bool can_splat = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active &&
+                                       !trainer_busy && !ctx.session.is_evaluating();
                 const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active &&
-                                      !ctx.session.isTraining() && !trainer_stepping && !ctx.session.is_evaluating();
+                                      !trainer_busy && !ctx.session.is_evaluating();
                 const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
                                            ? ctx.compare_panel.primaryExportTexture()
                                            : &ctx.viewport_tex;

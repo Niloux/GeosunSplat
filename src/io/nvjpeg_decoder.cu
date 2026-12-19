@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "io/nvjpeg_decoder.hpp"
+#include "core/cuda_device.hpp"
 
 #include <cuda_runtime.h>
 #include <nvjpeg.h>
@@ -106,6 +107,10 @@ namespace geosun::splat::io {
         bool probe_nvjpeg_gpu_decode() {
             int device_count = 0;
             if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+                return false;
+            }
+            const ScopedCudaDevice dev_guard(geosun::splat::core::active_cuda_device());
+            if (!dev_guard.ok()) {
                 return false;
             }
 

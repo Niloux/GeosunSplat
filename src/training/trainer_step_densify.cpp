@@ -1021,7 +1021,8 @@ namespace geosun::splat::training {
                                                       evaluation_image_loader.get(),
                                                       [this, iter, stop_token] {
                                                           return service_evaluation_controls(iter, stop_token);
-                                                      });
+                                                      },
+                                                      write_eval_summary_on_eval_);
                         service_evaluation_controls(iter, stop_token);
                         if (metrics.cancelled) {
                             LOG_INFO("Final evaluation stopped at iteration {}", iter);
@@ -1057,9 +1058,12 @@ namespace geosun::splat::training {
                         }
                         if (!metrics.cancelled) {
                             const bool was_valid = metrics.valid;
-                            latest_evaluation_ = std::move(metrics);
-                            if (was_valid && evaluation_callback_ && latest_evaluation_) {
-                                evaluation_callback_(*latest_evaluation_);
+                            {
+                                std::lock_guard<std::mutex> lock(latest_evaluation_mutex_);
+                                latest_evaluation_ = metrics;
+                            }
+                            if (was_valid && evaluation_callback_) {
+                                evaluation_callback_(metrics);
                             }
                         }
                         // B2: retain only the current active shape after evaluation.

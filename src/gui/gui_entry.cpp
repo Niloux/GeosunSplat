@@ -100,10 +100,14 @@ namespace geosun::splat::gui {
         if (!session.initializeRuntime(err)) {
             LOG_ERROR("Runtime initialization warning: {}", err);
         }
-        if (options.initial_params) {
+        const bool has_cli_params = static_cast<bool>(options.initial_params);
+        if (has_cli_params) {
             session.params() = *options.initial_params;
-        }
-        if (!options.config_path.empty()) {
+            if (!options.config_path.empty()) {
+                session.setLoadedConfigPath(options.config_path);
+            }
+            session.sync_eval_mode_from_params();
+        } else if (!options.config_path.empty()) {
             std::string cfg_err;
             if (!session.loadConfigJson(options.config_path, cfg_err)) {
                 LOG_WARN("Initial config load failed: {}", cfg_err);
@@ -171,7 +175,13 @@ namespace geosun::splat::gui {
             ctx.run_options.output_dir = options.output_path;
             ctx.output_dir_confirmed_for_scene = options.output_path_explicit;
         }
-        session.set_eval_policy(ctx.run_options.eval_mode, ctx.run_options.eval_interval);
+        if (has_cli_params || !options.config_path.empty()) {
+            ctx.run_options.eval_mode = session.eval_mode();
+            ctx.run_options.apply_eval_policy = false;
+        } else {
+            ctx.run_options.apply_eval_policy = true;
+            session.set_eval_policy(ctx.run_options.eval_mode, ctx.run_options.eval_interval);
+        }
 
         host.setDropCallback([&](const std::vector<std::filesystem::path>& paths) {
             auto lower_ext = [](const std::filesystem::path& p) {
@@ -237,7 +247,8 @@ namespace geosun::splat::gui {
         });
 
         if (!options.data_path.empty()) {
-            ctx.openDataset(options.data_path, options.config_path.empty());
+            const bool auto_load_cfg = !has_cli_params && options.config_path.empty();
+            ctx.openDataset(options.data_path, auto_load_cfg);
         } else if (!options.view_path.empty()) {
             ctx.openFile(options.view_path);
         }
@@ -256,6 +267,8 @@ namespace geosun::splat::gui {
                         ctx.policy_defaults = session.params();
                         ctx.run_options.eval_mode = session.eval_mode();
                         ctx.run_options.eval_interval = session.eval_interval();
+                        ctx.run_options.apply_eval_policy =
+                            session.params().optimization.eval_steps.empty();
                         ctx.run_options.output_dir = session.params().dataset.output_path;
                         if (const std::string stem = session.params().dataset.output_stem(); !stem.empty()) {
                             ctx.run_options.output_stem = app::RunArtifacts::sanitize_output_stem(stem);

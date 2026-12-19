@@ -155,7 +155,7 @@ namespace geosun::splat::gui {
                     }
                 }});
             if (running || paused) {
-                all.push_back({"停止训练 (保留当前模型)", "训练", "", [&ctx]() { ctx.session.stopTraining(); }});
+                all.push_back({"停止训练 (保留当前模型)", "训练", "", [&ctx]() { ctx.session.requestStopTraining(); }});
             }
             all.push_back({
                 ctx.pause_viewport_during_training

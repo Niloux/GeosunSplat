@@ -175,7 +175,7 @@ namespace geosun::splat::gui {
                 ImGui::SameLine();
                 theme::pushDangerButtonColors();
                 if (ImGui::Button("停止并退出##CloseStopExit", ImVec2(b_ok_w, 0.0f))) {
-                    ctx.session.stopTraining();
+                    ctx.session.requestStopTraining();
                     ctx.closing_after_stop = true;
                 }
                 if (ImGui::IsItemHovered())

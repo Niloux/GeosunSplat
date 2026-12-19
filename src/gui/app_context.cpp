@@ -3,8 +3,11 @@
 #include "gui/app_context.hpp"
 
 #include "app/run_artifacts.hpp"
+#include "core/checkpoint_format.hpp"
 #include "core/path_utils.hpp"
 #include "gui/start_train_modal.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -133,6 +136,8 @@ namespace geosun::splat::gui {
         std::string err;
         if (session.loadConfigJson(file, err)) {
             banner_error.clear();
+            run_options.eval_mode = session.eval_mode();
+            run_options.apply_eval_policy = false;
             viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
             syncCameraSplitFromParams();
             nav.markDirty();
@@ -185,6 +190,11 @@ namespace geosun::splat::gui {
             if (!saved_data.empty()) {
                 session.params().dataset.data_path = saved_data;
             }
+            session.params().cli_iterations_set = false;
+            session.params().overrides = {};
+            session.sync_eval_mode_from_params();
+            run_options.eval_mode = session.eval_mode();
+            run_options.apply_eval_policy = false;
         }
         if (!pre_resume_params_backup.has_value()) {
             pre_resume_params_backup = before_params;
@@ -200,6 +210,9 @@ namespace geosun::splat::gui {
     void GuiAppContext::clearResumeCheckpoint(bool restore_prior_params) {
         if (restore_prior_params && pre_resume_params_backup.has_value()) {
             session.params() = *pre_resume_params_backup;
+            session.sync_eval_mode_from_params();
+            run_options.eval_mode = session.eval_mode();
+            run_options.apply_eval_policy = session.params().optimization.eval_steps.empty();
             viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
             syncCameraSplitFromParams();
             nav.markDirty();
@@ -260,7 +273,58 @@ namespace geosun::splat::gui {
         session.params().dataset.output_path = opts.output_dir;
         session.params().dataset.output_path_explicit = !opts.output_dir.empty();
         session.params().dataset.output_name = opts.output_stem;
-        session.set_eval_policy(opts.eval_mode, opts.eval_interval);
+        if (opts.apply_eval_policy) {
+            session.set_eval_policy(opts.eval_mode, opts.eval_interval);
+        } else {
+            session.sync_eval_mode_from_params();
+        }
+
+        if (!resume_ckpt.empty()) {
+            if (auto ckpt_params = geosun::splat::core::load_checkpoint_params(resume_ckpt); ckpt_params) {
+                const auto cur_opt_j = session.params().optimization.to_json();
+                const auto ckpt_opt_j = ckpt_params->optimization.to_json();
+                nlohmann::json opt_delta = nlohmann::json::object();
+                for (auto it = cur_opt_j.begin(); it != cur_opt_j.end(); ++it) {
+                    if (!ckpt_opt_j.contains(it.key()) || ckpt_opt_j.at(it.key()) != it.value()) {
+                        opt_delta[it.key()] = it.value();
+                    }
+                }
+                for (auto it = ckpt_opt_j.begin(); it != ckpt_opt_j.end(); ++it) {
+                    if (cur_opt_j.contains(it.key())) {
+                        continue;
+                    }
+                    const std::string& k = it.key();
+                    if (k == "eval_align" || k == "eval_photo_align" || k == "full_budget_schedule") {
+                        opt_delta[k] = false;
+                    } else if (k == "bg_image_path" || k == "eval_mask") {
+                        opt_delta[k] = std::string{};
+                    }
+                }
+                if (!opt_delta.empty()) {
+                    geosun::splat::core::param::merge_explicit_json_overlay(
+                        session.params().overrides.optimization_json, opt_delta.dump());
+                }
+                if (session.params().optimization.iterations != ckpt_params->optimization.iterations) {
+                    session.params().cli_iterations_set = true;
+                }
+                const auto cur_ds_j = session.params().dataset.to_json();
+                const auto ckpt_ds_j = ckpt_params->dataset.to_json();
+                nlohmann::json ds_delta = nlohmann::json::object();
+                for (auto it = cur_ds_j.begin(); it != cur_ds_j.end(); ++it) {
+                    const std::string& k = it.key();
+                    if (k == "data_path" || k == "output_folder" || k == "output_path" || k == "output_name") {
+                        continue;
+                    }
+                    if (!ckpt_ds_j.contains(k) || ckpt_ds_j.at(k) != it.value()) {
+                        ds_delta[k] = it.value();
+                    }
+                }
+                if (!ds_delta.empty()) {
+                    geosun::splat::core::param::merge_explicit_json_overlay(
+                        session.params().overrides.dataset_json, ds_delta.dump());
+                }
+            }
+        }
 
         bool ok = false;
         if (!resume_ckpt.empty()) {

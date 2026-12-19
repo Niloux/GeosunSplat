@@ -83,15 +83,21 @@ namespace geosun::splat::gui {
                                           ctx.session.is_evaluating());
             ctx.run_options = st.options_backup;
             if (!training_locked) {
-                if (ctx.session.eval_mode() != ctx.run_options.eval_mode ||
-                    ctx.session.eval_interval() != ctx.run_options.eval_interval) {
-                    ctx.session.set_eval_policy(ctx.run_options.eval_mode, ctx.run_options.eval_interval);
-                }
                 ctx.resume_ckpt_path = st.resume_path_backup;
                 ctx.resume_ckpt_info = st.resume_info_backup;
                 ctx.pre_resume_params_backup = st.pre_resume_params_backup_snap;
                 if (st.params_backup.has_value()) {
                     ctx.session.params() = *st.params_backup;
+                }
+                if (ctx.run_options.apply_eval_policy) {
+                    if (ctx.session.eval_mode() != ctx.run_options.eval_mode ||
+                        ctx.session.eval_interval() != ctx.run_options.eval_interval) {
+                        ctx.session.set_eval_policy(ctx.run_options.eval_mode, ctx.run_options.eval_interval);
+                    }
+                } else {
+                    ctx.session.sync_eval_mode_from_params();
+                }
+                if (st.params_backup.has_value()) {
                     ctx.viewport_bridge.syncRenderSettingsFromParams(ctx.session.params(), ctx.render_settings);
                     ctx.syncCameraSplitFromParams();
                     ctx.nav.markDirty();
@@ -129,14 +135,28 @@ namespace geosun::splat::gui {
         refresh_dir_inspection(ctx);
 
         if (!prefill_resume_ckpt.empty()) {
-            std::string err;
-            if (ctx.setResumeCheckpoint(prefill_resume_ckpt, err)) {
+            bool already_attached = false;
+            if (!ctx.resume_ckpt_path.empty() && ctx.resume_ckpt_info.has_value() && ctx.resume_ckpt_info->valid) {
+                std::error_code ec1, ec2;
+                const auto c1 = std::filesystem::weakly_canonical(ctx.resume_ckpt_path, ec1);
+                const auto c2 = std::filesystem::weakly_canonical(prefill_resume_ckpt, ec2);
+                already_attached = ((ec1 ? ctx.resume_ckpt_path : c1) == (ec2 ? prefill_resume_ckpt : c2));
+            }
+            if (already_attached) {
                 if (st.inspection.has_any_artifacts && st.inspection.checkpoint_info.has_value() &&
                     st.inspection.checkpoint_info->valid) {
                     st.conflict_action = 1;
                 }
             } else {
-                st.inline_error = err;
+                std::string err;
+                if (ctx.setResumeCheckpoint(prefill_resume_ckpt, err)) {
+                    if (st.inspection.has_any_artifacts && st.inspection.checkpoint_info.has_value() &&
+                        st.inspection.checkpoint_info->valid) {
+                        st.conflict_action = 1;
+                    }
+                } else {
+                    st.inline_error = err;
+                }
             }
         } else if (st.inspection.has_any_artifacts) {
             st.conflict_action = 0;
@@ -422,11 +442,13 @@ namespace geosun::splat::gui {
                     ImGui::SetNextItemWidth(std::max(100.0f * dpi, ImGui::GetContentRegionAvail().x - bump_w - style.ItemSpacing.x));
                     if (ImGui::DragInt("##ResumeTargetIter", &target_iters, 500.0f, ckpt_it + 1, 500000)) {
                         opt.iterations = static_cast<size_t>(std::clamp(target_iters, 100, 500000));
+                        ctx.session.params().cli_iterations_set = true;
                         st.inline_error.clear();
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("+10,000##BumpIter", ImVec2(bump_w, 0.0f))) {
                         opt.iterations = static_cast<size_t>(std::min(500000, std::max(target_iters, ckpt_it) + 10000));
+                        ctx.session.params().cli_iterations_set = true;
                         st.inline_error.clear();
                     }
                     if (ImGui::IsItemHovered())
@@ -501,6 +523,7 @@ namespace geosun::splat::gui {
                 int mode_idx = telemetry::evalModeToUiIndex(p.eval_mode);
                 if (theme::segmentedToggle("##ModalEvalMode", kEvalLabels, 3, &mode_idx, 0.0f, nullptr, nullptr, seg_w)) {
                     p.eval_mode = telemetry::evalModeFromUiIndex(mode_idx);
+                    p.apply_eval_policy = true;
                     ctx.session.set_eval_policy(p.eval_mode, p.eval_interval);
                     ctx.syncCameraSplitFromParams();
                 }
@@ -510,6 +533,7 @@ namespace geosun::splat::gui {
                     ImGui::SetNextItemWidth(fits_inline ? drag_w : std::min(168.0f * dpi, col_avail_w));
                     if (ImGui::DragInt("##ModalEvalEvery", &p.eval_interval, 250.0f, 100, 500000, "每 %d 步")) {
                         p.eval_interval = std::clamp(p.eval_interval, 100, 500000);
+                        p.apply_eval_policy = true;
                         ctx.session.set_eval_policy(p.eval_mode, p.eval_interval);
                     }
                 }
@@ -636,7 +660,11 @@ namespace geosun::splat::gui {
                 if (!training_locked) {
                     ctx.setOutputDir(cur_dir, true);
                     ctx.session.params().dataset.output_name = p.output_stem;
-                    ctx.session.set_eval_policy(p.eval_mode, p.eval_interval);
+                    if (p.apply_eval_policy) {
+                        ctx.session.set_eval_policy(p.eval_mode, p.eval_interval);
+                    } else {
+                        ctx.session.sync_eval_mode_from_params();
+                    }
                 }
                 st.conflict_attached_resume = false;
                 st.was_open = false;

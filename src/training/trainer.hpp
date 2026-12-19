@@ -254,7 +254,22 @@ namespace geosun::splat::training {
         [[nodiscard]] double last_prefetch_wait_ms() const noexcept { return prefetch_wait_ms_ema_.load(std::memory_order_relaxed); }
 
         // The scores of the run's latest completed evaluation, each held-out view's among them.
-        [[nodiscard]] const std::optional<EvalMetrics>& latest_evaluation() const { return latest_evaluation_; }
+        [[nodiscard]] std::optional<EvalMetrics> latest_evaluation() const {
+            std::lock_guard<std::mutex> lock(latest_evaluation_mutex_);
+            return latest_evaluation_;
+        }
+
+        // Control whether Trainer itself writes training_config.json / eval_summary.json / metrics_report.txt.
+        // Defaults to true for headless/delivery runs; GUI TrainingSession sets these when RunArtifacts owns persistence.
+        void set_write_training_config_on_start(const bool enable) noexcept {
+            write_training_config_on_start_ = enable;
+        }
+        void set_write_eval_summary_on_eval(const bool enable) noexcept {
+            write_eval_summary_on_eval_ = enable;
+        }
+        void set_write_eval_report_on_finish(const bool enable) noexcept {
+            write_eval_report_on_finish_ = enable;
+        }
 
         // Get current training state
         int get_current_iteration() const { return current_iteration_.load(); }
@@ -761,7 +776,11 @@ namespace geosun::splat::training {
         // when the seed was skipped or disabled; eval then uses exposure 0.
         std::optional<float> ppisp_exif_exposure_mean_;
         float cached_dc_max_rgb_ = 1.0f;
+        mutable std::mutex latest_evaluation_mutex_;
         std::optional<EvalMetrics> latest_evaluation_;
+        bool write_training_config_on_start_ = true;
+        bool write_eval_summary_on_eval_ = true;
+        bool write_eval_report_on_finish_ = true;
         mutable std::atomic<int> eval_ppisp_applied_{0};
         mutable std::atomic<int> eval_ppisp_exif_{0};
         mutable std::atomic<int> eval_ppisp_nearest_{0};

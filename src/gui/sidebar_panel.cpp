@@ -149,13 +149,14 @@ namespace geosun::splat::gui {
             const auto& exp_st = ctx.export_status;
             const bool running = (st.state == app::SessionState::Training);
             const bool paused = (st.state == app::SessionState::Paused);
+            const bool stopping = ctx.session.isStopping();
             const bool evaluating = ctx.session.is_evaluating();
 
             const float stop_w = std::max((compact ? 54.0f : 60.0f) * dpi, theme::iconTextButtonWidth("停止"));
             const float rst_w = std::max((compact ? 54.0f : 60.0f) * dpi, theme::iconTextButtonWidth("重置"));
             const float primary_w = std::max(72.0f * dpi, row_w - stop_w - rst_w - ui_style.ItemSpacing.x * 2.0f);
 
-            const bool primary_disabled = (exp_st.active && !running) || evaluating;
+            const bool primary_disabled = (exp_st.active && !running) || evaluating || stopping;
             ImGui::BeginDisabled(primary_disabled);
             if (running)
                 theme::pushRestrainedCtaColors();
@@ -176,11 +177,11 @@ namespace geosun::splat::gui {
             ImGui::EndDisabled();
 
             ImGui::SameLine();
-            ImGui::BeginDisabled(!running && !paused);
+            ImGui::BeginDisabled((!running && !paused) || stopping);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kDanger);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::colors::kDangerActive);
             if (theme::iconTextButton("停止", theme::IconType::Stop, ImVec2(stop_w, 0.0f))) {
-                ctx.session.stopTraining();
+                ctx.session.requestStopTraining();
             }
             ImGui::PopStyleColor(2);
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
@@ -190,7 +191,7 @@ namespace geosun::splat::gui {
 
             ImGui::SameLine();
             const bool can_reset =
-                !exp_st.active && !evaluating && (ctx.session.hasTrainer() || ctx.session.hasRenderableContent());
+                !exp_st.active && !evaluating && !stopping && (ctx.session.hasTrainer() || ctx.session.hasRenderableContent());
             ImGui::BeginDisabled(!can_reset);
             if (theme::iconTextButton("重置", theme::IconType::Reset, ImVec2(rst_w, 0.0f))) {
                 if (running || paused || st.iteration > 0)
@@ -568,8 +569,8 @@ namespace geosun::splat::gui {
                         ImGui::TableNextColumn();
                         const float cap_rst = (cap_mod && !lock_core) ? (ImGui::GetFrameHeight() + style.ItemSpacing.x) : 0.0f;
                         ImGui::SetNextItemWidth(std::max(56.0f, ImGui::GetContentRegionAvail().x - cap_rst));
-                        if (ImGui::DragInt("##StudioCap", &opt.max_cap, 25000.0f, 10000, 20000000)) {
-                            opt.max_cap = std::clamp(opt.max_cap, 10000, 20000000);
+                        if (ImGui::DragInt("##StudioCap", &opt.max_cap, 25000.0f, 10000, 50000000)) {
+                            opt.max_cap = std::clamp(opt.max_cap, 10000, 50000000);
                         }
                         if (cap_mod && !lock_core) {
                             ImGui::SameLine();
@@ -628,6 +629,7 @@ namespace geosun::splat::gui {
                     if (theme::segmentedToggle("##StudioEvalMode", kEvalLabels, 3, &mode_idx, 0.0f,
                                                nullptr, nullptr, ImGui::GetContentRegionAvail().x)) {
                         ctx.run_options.eval_mode = telemetry::evalModeFromUiIndex(mode_idx);
+                        ctx.run_options.apply_eval_policy = true;
                         ctx.session.set_eval_policy(ctx.run_options.eval_mode, ctx.run_options.eval_interval);
                         ctx.syncCameraSplitFromParams();
                     }
@@ -669,6 +671,7 @@ namespace geosun::splat::gui {
                                 ImGui::SetNextItemWidth(-FLT_MIN);
                                 if (ImGui::DragInt("##StudioEvalEvery", &ctx.run_options.eval_interval, 250.0f, 100, 500000, "每 %d 步")) {
                                     ctx.run_options.eval_interval = std::clamp(ctx.run_options.eval_interval, 100, 500000);
+                                    ctx.run_options.apply_eval_policy = true;
                                     ctx.session.set_eval_policy(ctx.run_options.eval_mode, ctx.run_options.eval_interval);
                                 }
                             }
@@ -883,7 +886,7 @@ namespace geosun::splat::gui {
 
                 if (show_paused_eval) {
                     ImGui::Dummy(ImVec2(0.0f, 7.0f * dpi));
-                    ImGui::BeginDisabled(evaluating || ctx.export_status.active);
+                    ImGui::BeginDisabled(evaluating || ctx.export_status.active || ctx.session.isTrainerBusyForModelOps());
                     if (theme::iconTextButton("手动评估当前模型##StudioPausedEval", theme::IconType::Chart, ImVec2(card_w, 0.0f))) {
                         triggerManualEval(ctx);
                     }
@@ -1212,7 +1215,7 @@ namespace geosun::splat::gui {
                     }
                     drawTrainActionRow(ctx, row_w, true, request_reset_modal);
                     if (show_paused_eval) {
-                        ImGui::BeginDisabled(evaluating || ctx.export_status.active);
+                        ImGui::BeginDisabled(evaluating || ctx.export_status.active || ctx.session.isTrainerBusyForModelOps());
                         if (theme::iconTextButton("手动评估当前模型##LabPausedEval", theme::IconType::Chart, ImVec2(row_w, 0.0f))) {
                             triggerManualEval(ctx);
                         }

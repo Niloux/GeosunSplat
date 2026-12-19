@@ -292,9 +292,12 @@ namespace geosun::splat::gui {
         opt.morton_reorder_interval = defaults.morton_reorder_interval;
         opt.sb_start_iter = defaults.sb_start_iter;
         opt.exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
+        opt.color_variance_warmup_iters = defaults.color_variance_warmup_iters;
+        opt.ppisp_warmup_steps = defaults.ppisp_warmup_steps;
         opt.eval_steps = defaults.eval_steps;
         opt.save_steps = defaults.save_steps;
         opt.steps_scaler = defaults.steps_scaler;
+        opt.image_count_scaler = defaults.image_count_scaler;
     }
 
     int ParamsPanel::countModifiedOnPage(
@@ -375,7 +378,6 @@ namespace geosun::splat::gui {
                    (opt.bg_match_luminance != def_opt.bg_match_luminance) +
                    (opt.bg_image_path != def_opt.bg_image_path) +
                    (opt.calibration_correction != def_opt.calibration_correction) +
-                   (opt.pose_opt != def_opt.pose_opt) +
                    (appearanceModeIndex(opt) != appearanceModeIndex(def_opt)) +
                    (opt.exposure_correction_grid_start_iter != def_opt.exposure_correction_grid_start_iter) +
                    floatDiff(opt.ppisp_adagrad_lr, def_opt.ppisp_adagrad_lr) +
@@ -604,9 +606,10 @@ namespace geosun::splat::gui {
                 params.dataset.output_path = saved_out;
                 params.dataset.output_path_explicit = saved_out_exp;
                 params.optimization.config_file = saved_cfg;
-                run_options.eval_mode = app::EvalMode::FinalOnly;
+                session.sync_eval_mode_from_params();
+                run_options.eval_mode = session.eval_mode();
                 run_options.eval_interval = 5000;
-                session.set_eval_policy(run_options.eval_mode, run_options.eval_interval);
+                run_options.apply_eval_policy = params.optimization.eval_steps.empty();
                 render_settings.show_skybox = (params.optimization.bg_mode == BgMode::Skybox);
                 render_settings.enable_sb = (params.optimization.sb_lobes > 0);
                 render_settings.apply_ppisp = params.optimization.ppisp_active();
@@ -823,7 +826,7 @@ namespace geosun::splat::gui {
                          link_schedule_to_iterations_, true,
                          "修改总迭代数时，按比例同步缩放加密、生长、SB/曝光起始与评估保存步数", true);
                 int_row("最大点数", "max_cap", opt.max_cap, def_opt.max_cap,
-                        25000.0f, 10000, 20000000, "允许生成的最大高斯椭球数量上限");
+                        25000.0f, 10000, 50000000, "允许生成的最大高斯椭球数量上限");
                 {
                     const bool mod = floatDiff(opt.steps_scaler, def_opt.steps_scaler);
                     if (matchFilter("步数缩放系数", "steps_scaler", query, only_modified_, mod)) {
@@ -900,7 +903,7 @@ namespace geosun::splat::gui {
                     }
                 }
                 int_row("最大图像宽度", "max_width", ds.max_width, def_ds.max_width,
-                        16.0f, 256, 8192, "自动缩放时的最大图像宽/边像素上限");
+                        16.0f, 0, 8192, "自动缩放时的最大图像宽/边像素上限 (0 为不限制)");
                 {
                     const bool mod = (ds.centralize_dataset != def_ds.centralize_dataset);
                     if (matchFilter("坐标中心化", "centralize_dataset", query, only_modified_, mod)) {
@@ -977,6 +980,7 @@ namespace geosun::splat::gui {
                 if (theme::segmentedToggle("##LabEvalMode", kEvalLabels, 3, &mode_idx, 0.0f,
                                            nullptr, nullptr, ImGui::GetContentRegionAvail().x)) {
                     run_options.eval_mode = telemetry::evalModeFromUiIndex(mode_idx);
+                    run_options.apply_eval_policy = true;
                     opt.enable_eval = (run_options.eval_mode != app::EvalMode::Off);
                     session.set_eval_policy(run_options.eval_mode, run_options.eval_interval);
                     if (callbacks.on_camera_split_changed)
@@ -988,6 +992,7 @@ namespace geosun::splat::gui {
                 if (run_options.eval_mode == app::EvalMode::Periodic || show_cond) {
                     int_row("自动评估间隔", "eval_interval", run_options.eval_interval, 5000,
                             250.0f, 100, 500000, "阶段评估模式下每隔多少步执行一次评估", false, [&]() {
+                                run_options.apply_eval_policy = true;
                                 session.set_eval_policy(run_options.eval_mode, run_options.eval_interval);
                             });
                 }
@@ -997,6 +1002,7 @@ namespace geosun::splat::gui {
                                  run_options.eval_mode = app::EvalMode::Off;
                              else if (run_options.eval_mode == app::EvalMode::Off)
                                  run_options.eval_mode = app::EvalMode::FinalOnly;
+                             run_options.apply_eval_policy = true;
                              session.set_eval_policy(run_options.eval_mode, run_options.eval_interval);
                              if (callbacks.on_camera_split_changed)
                                  callbacks.on_camera_split_changed();
@@ -1023,11 +1029,17 @@ namespace geosun::splat::gui {
                                     if (ImGui::InputText("##ctrl", eval_steps_buf_, sizeof(eval_steps_buf_))) {
                                         opt.eval_steps = parseStepList(eval_steps_buf_);
                                         last_eval_hash_ = hashSteps(opt.eval_steps);
+                                        run_options.apply_eval_policy = false;
+                                        session.sync_eval_mode_from_params();
+                                        run_options.eval_mode = session.eval_mode();
                                     }
                                 },
                                 [&]() {
                                     opt.eval_steps = def_opt.eval_steps;
                                     steps_synced_ = false;
+                                    run_options.apply_eval_policy = opt.eval_steps.empty();
+                                    session.sync_eval_mode_from_params();
+                                    run_options.eval_mode = session.eval_mode();
                                 });
                         }
                     }
@@ -1345,8 +1357,6 @@ namespace geosun::splat::gui {
                          "存在非黑天空背景时，将天空穹顶壳与前景合并导出");
                 bool_row("校准修正", "calibration_correction", opt.calibration_correction, def_opt.calibration_correction,
                          "训练中联合微调相机畸变/校准残差位移场");
-                bool_row("相机位姿微调", "pose_opt", opt.pose_opt, def_opt.pose_opt,
-                         "与高斯模型联合优化各训练相机外参位姿");
 
                 // Appearance mutual-exclusion combo
                 {
@@ -1602,7 +1612,7 @@ namespace geosun::splat::gui {
                 float_row("尺度正则", "scale_reg", opt.scale_reg, def_opt.scale_reg,
                           0.001f, 0.0f, 10.0f, "%.4f", "抑制过大针状/面片高斯的尺度惩罚权重", false, true);
                 float_row("尺度衰减幂", "scale_reg_decay_power", opt.scale_reg_decay_power, def_opt.scale_reg_decay_power,
-                          0.1f, -5.0f, 5.0f, "%.2f", "尺度正则随训练进度的衰减幂次", false, true);
+                          0.1f, -1.0f, 5.0f, "%.2f", "尺度正则随训练进度的衰减幂次", false, true);
                 float_row("有效秩正则", "erank_reg", opt.erank_reg, def_opt.erank_reg,
                           0.001f, 0.0f, 10.0f, "%.4f", "鼓励高斯呈现贴合表面的扁平各向异性", false, true);
                 float_row("DC 颜色正则", "dc_reg", opt.dc_reg, def_opt.dc_reg,
@@ -1649,7 +1659,7 @@ namespace geosun::splat::gui {
                 float_row("旋转 LR", "rotation_lr", opt.rotation_lr, def_opt.rotation_lr,
                           0.0001f, 0.0f, 1.0f, "%.5f", "高斯四元数旋转学习率", false, true);
                 float_row("后期 LR 退火", "late_lr_anneal", opt.late_lr_anneal, def_opt.late_lr_anneal,
-                          0.01f, 0.01f, 10.0f, "%.3f", "训练后期全局学习率衰减系数", false, true);
+                          0.01f, 0.01f, 1.0f, "%.3f", "训练后期全局学习率衰减系数", false, true);
                 ImGui::EndTable();
             }
         }

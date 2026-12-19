@@ -3698,6 +3698,8 @@ namespace geosun::splat::io {
                             }
                             if (!mask.is_valid()) {
                                 auto fill_mask_params = item.params;
+                                fill_mask_params.resize_factor = 1;
+                                fill_mask_params.max_width = 0;
                                 fill_mask_params.mask_nearest = item.mask_params.nearest || item.mask_keep_high_band;
                                 mask = load_mask_image_cpu_decoded(*item.rgb_mask_path, fill_mask_params).squeeze(0);
                             }

@@ -51,7 +51,7 @@ namespace geosun::splat::app {
     struct RunOptions {
         std::filesystem::path output_dir;
         std::string output_stem = "splats";
-        EvalMode eval_mode = EvalMode::FinalOnly;
+        EvalMode eval_mode = EvalMode::Off;
         int eval_interval = 5000;
         bool save_log = true;
         bool save_config = true;
@@ -257,6 +257,7 @@ namespace geosun::splat::app {
 
         // 3-state eval policy & cancellable manual eval.
         void set_eval_policy(EvalMode mode, int eval_interval);
+        void sync_eval_mode_from_params();
         [[nodiscard]] EvalMode eval_mode() const noexcept;
         [[nodiscard]] int eval_interval() const noexcept;
         [[nodiscard]] static std::vector<size_t> build_eval_steps(
@@ -270,8 +271,11 @@ namespace geosun::splat::app {
         // Existing training controls (preserved for current v1.2.4 GUI compatibility).
         bool startTraining(std::string& error_out);
         void pauseTraining();
+        void requestStopTraining();
         void stopTraining();
         bool resetTraining(std::string& error_out);
+        [[nodiscard]] bool isStopping() const noexcept { return stop_in_progress_.load(std::memory_order_acquire); }
+        [[nodiscard]] bool isTrainerBusyForModelOps() const noexcept;
 
         void pollUpdates(double dt_seconds);
 
@@ -411,6 +415,8 @@ namespace geosun::splat::app {
         std::optional<PendingLoadData> pending_load_;
 
         std::jthread train_thread_;
+        std::atomic<bool> train_worker_active_{false};
+        std::atomic<bool> stop_in_progress_{false};
         std::jthread export_thread_;
         mutable std::mutex export_mutex_;
         ExportStatus export_status_;
@@ -423,7 +429,7 @@ namespace geosun::splat::app {
         SessionState state_ = SessionState::Idle;
         std::string last_error_;
         std::string finalizing_stage_;
-        EvalMode eval_mode_ = EvalMode::FinalOnly;
+        EvalMode eval_mode_ = EvalMode::Off;
         int eval_interval_ = 5000;
         std::filesystem::path active_output_dir_;
         std::filesystem::path last_checkpoint_path_;

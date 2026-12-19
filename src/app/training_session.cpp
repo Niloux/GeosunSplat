@@ -492,6 +492,7 @@ namespace geosun::splat::app {
         }
 
         loaded_config_path_ = path;
+        sync_eval_mode_from_params();
         LOG_INFO("Loaded training config: {}", geosun::splat::core::path_to_utf8(path));
         return true;
     }
@@ -1003,9 +1004,14 @@ namespace geosun::splat::app {
             comp.has_splats = false;
             comp.has_point_cloud = (initial_pc_ != nullptr && initial_pc_->size() > 0);
             comp.config_auto_loaded = ready_data->config_auto_loaded;
+            const EvalMode loaded_eval_mode =
+                ready_data->params.optimization.enable_eval
+                    ? (ready_data->params.optimization.eval_steps.empty() ? EvalMode::FinalOnly : EvalMode::Periodic)
+                    : EvalMode::Off;
             std::lock_guard<std::mutex> lk(state_mutex_);
             state_ = SessionState::DatasetReady;
             last_error_.clear();
+            eval_mode_ = loaded_eval_mode;
         } else {
             params_.dataset.data_path.clear();
             standalone_path_ = ready_data->source_path;
@@ -1114,8 +1120,20 @@ namespace geosun::splat::app {
             eval_interval_ = clamped_interval;
         }
         params_.optimization.enable_eval = (mode != EvalMode::Off);
+        if (mode == EvalMode::Off) {
+            params_.optimization.eval_mask.clear();
+        }
         params_.optimization.eval_steps = build_eval_steps(
             mode, clamped_interval, static_cast<int>(params_.optimization.iterations));
+    }
+
+    void TrainingSession::sync_eval_mode_from_params() {
+        const EvalMode inferred_mode =
+            params_.optimization.enable_eval
+                ? (params_.optimization.eval_steps.empty() ? EvalMode::FinalOnly : EvalMode::Periodic)
+                : EvalMode::Off;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        eval_mode_ = inferred_mode;
     }
 
     EvalMode TrainingSession::eval_mode() const noexcept {
@@ -1240,6 +1258,10 @@ namespace geosun::splat::app {
             error_out = "正在执行手动评估，请等待或取消评估后再开始训练";
             return false;
         }
+        if (isTraining() || isStopping() || train_worker_active_.load(std::memory_order_acquire)) {
+            error_out = "当前训练尚未完全停止，请稍候再开始新训练";
+            return false;
+        }
         if (params_.dataset.data_path.empty()) {
             error_out = "请先打开数据集目录";
             return false;
@@ -1289,7 +1311,12 @@ namespace geosun::splat::app {
             params_.resume_checkpoint = opts.resume_checkpoint;
         } else {
             params_.resume_checkpoint.reset();
+            params_.cli_iterations_set = false;
+            params_.overrides = {};
         }
+
+        // Ensure any previously finished worker thread has fully exited before touching output files.
+        joinWorker();
 
         if (opts.overwrite_output && !is_resume) {
             if (const auto clean = RunArtifacts::clean_run_artifacts_for_overwrite(
@@ -1351,6 +1378,11 @@ namespace geosun::splat::app {
         }
 
         trainer_ = std::make_unique<geosun::splat::training::Trainer>(*scene_);
+        // RunArtifacts in TrainingSession owns training_config.json and eval_summary.json so
+        // opts.save_config=false / opts.save_eval_summary=false are respected without double writes.
+        trainer_->set_write_training_config_on_start(false);
+        trainer_->set_write_eval_summary_on_eval(false);
+        trainer_->set_write_eval_report_on_finish(opts.save_eval_summary);
         if (const auto res = trainer_->initialize(params_); !res) {
             error_out = res.error();
             LOG_ERROR("Trainer::initialize failed: {}", error_out);
@@ -1358,6 +1390,8 @@ namespace geosun::splat::app {
             trainer_.reset();
             return false;
         }
+        params_ = trainer_->getParams();
+        sync_eval_mode_from_params();
         configure_lpips_preparer(*trainer_, params_);
 
         const int start_iter = trainer_->get_current_iteration();
@@ -1449,8 +1483,18 @@ namespace geosun::splat::app {
         }
 
         const auto run_params_snap = params_;
+        stop_in_progress_.store(false, std::memory_order_release);
+        train_worker_active_.store(true, std::memory_order_release);
         train_thread_ = std::jthread(
             [this, opts, out_dir_snap, run_params_snap, is_resume, startup_warnings](std::stop_token stop_tok) {
+                struct WorkerActiveGuard {
+                    std::atomic<bool>& active;
+                    std::atomic<bool>& stopping;
+                    ~WorkerActiveGuard() {
+                        stopping.store(false, std::memory_order_release);
+                        active.store(false, std::memory_order_release);
+                    }
+                } worker_guard{train_worker_active_, stop_in_progress_};
                 (void)geosun::splat::core::bind_active_cuda_device();
                 ScopedRunLogFile log_guard;
                 std::vector<std::string> warnings = startup_warnings;
@@ -1471,7 +1515,7 @@ namespace geosun::splat::app {
                 }
 
                 auto result = trainer_->train(stop_tok);
-                const int final_iter = trainer_ ? trainer_->get_current_iteration() : 0;
+                const int final_iter = trainer_ ? trainer_->get_progress_iteration() : 0;
                 const bool user_stopped = stop_tok.stop_requested() || (trainer_ && trainer_->has_stopped());
                 const bool completed = result.has_value() && !user_stopped && trainer_ && trainer_->is_training_complete();
                 const bool stopped = result.has_value() && user_stopped;
@@ -1571,14 +1615,38 @@ namespace geosun::splat::app {
         }
     }
 
-    void TrainingSession::stopTraining() {
+    void TrainingSession::requestStopTraining() {
         cancel_manual_eval();
+        if (train_worker_active_.load(std::memory_order_acquire)) {
+            stop_in_progress_.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if ((state_ == SessionState::Training || state_ == SessionState::Paused) &&
+                finalizing_stage_.empty()) {
+                finalizing_stage_ = "正在停止训练...";
+            }
+        }
         if (train_thread_.joinable()) {
             train_thread_.request_stop();
         }
         if (trainer_) {
             trainer_->request_stop();
         }
+    }
+
+    bool TrainingSession::isTrainerBusyForModelOps() const noexcept {
+        if (stop_in_progress_.load(std::memory_order_acquire) || isTraining()) {
+            return true;
+        }
+        if (train_worker_active_.load(std::memory_order_acquire)) {
+            if (!trainer_ || !trainer_->is_paused() || trainer_->has_stopped()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void TrainingSession::stopTraining() {
+        requestStopTraining();
         joinWorker();
     }
 
@@ -1629,8 +1697,8 @@ namespace geosun::splat::app {
             error_out = "当前没有可评估的训练模型";
             return false;
         }
-        if (isTraining()) {
-            error_out = "请先暂停或完成训练后再执行手动评估";
+        if (isTrainerBusyForModelOps()) {
+            error_out = "请先等待训练进入暂停或完全停止后再执行手动评估";
             return false;
         }
         if (!trainer_->can_manual_eval()) {
@@ -1645,7 +1713,7 @@ namespace geosun::splat::app {
         const auto stop_tok = eval_stop_source_.get_token();
         const auto out_dir = active_output_dir();
         const SessionState cur_state = stats().state;
-        const int eval_iter = trainer_->get_current_iteration();
+        const int eval_iter = trainer_->get_progress_iteration();
         const float eval_loss = trainer_->get_current_loss();
         double eval_elapsed = 0.0;
         {
@@ -1669,6 +1737,8 @@ namespace geosun::splat::app {
                         stream_guard.emplace(tr_stream);
                     }
                     std::shared_lock<std::shared_mutex> rlock(trainer_->getRenderMutex());
+                    // Flush pending lazy Adam updates exclusively before reading model/optimizer state.
+                    trainer_->flush_optimizer_lazy_steps();
                     std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
                     std::optional<geosun::splat::training::EvalMetrics> metrics_opt;
                     // RunArtifacts::save_eval_summary() is the single writer for manual eval so
@@ -1874,7 +1944,7 @@ namespace geosun::splat::app {
         }
         st.is_evaluating = is_evaluating();
         if (trainer_) {
-            st.iteration = trainer_->get_current_iteration();
+            st.iteration = trainer_->get_progress_iteration();
             st.total_iterations = trainer_->get_total_iterations();
             st.loss = trainer_->get_current_loss();
             st.has_skybox = (trainer_->getSkybox() != nullptr);
@@ -1883,7 +1953,7 @@ namespace geosun::splat::app {
                 (trainer_->getCalibrationCorrection() != nullptr && params_.optimization.calibration_correction);
             st.is_roi_cropped = trainer_->is_roi_cropped();
             if (!st.last_eval.has_value()) {
-                if (const auto& ev = trainer_->latest_evaluation(); ev.has_value()) {
+                if (const auto ev = trainer_->latest_evaluation(); ev.has_value()) {
                     st.last_eval = eval_metrics_to_summary(*ev);
                 }
             }
@@ -2126,8 +2196,8 @@ namespace geosun::splat::app {
             error_out = "正在加载数据，请稍候";
             return false;
         }
-        if (isTraining()) {
-            error_out = "训练进行中无法导出，请先暂停或停止训练";
+        if (isTrainerBusyForModelOps()) {
+            error_out = "训练进行中或正在停止，无法导出，请先等待暂停或停止完成";
             return false;
         }
         if (is_evaluating()) {
@@ -2318,9 +2388,10 @@ namespace geosun::splat::app {
                 return false;
             }
             const auto snap_params = trainer_->getParams();
+            const int saved_iter = trainer_->get_progress_iteration();
             const auto res = geosun::splat::training::serialize_checkpoint(
                 ofs,
-                trainer_->get_current_iteration(),
+                saved_iter,
                 trainer_->get_strategy(),
                 snap_params,
                 trainer_->getBilateralGrid(),
@@ -2362,7 +2433,7 @@ namespace geosun::splat::app {
         }
 #endif
         LOG_INFO("Saved checkpoint '{}' (iter={})",
-                 geosun::splat::core::path_to_utf8(dst_path), trainer_->get_current_iteration());
+                 geosun::splat::core::path_to_utf8(dst_path), trainer_->get_progress_iteration());
         return true;
     }
 
@@ -2371,8 +2442,8 @@ namespace geosun::splat::app {
             error_out = "正在加载数据，请稍候";
             return false;
         }
-        if (isTraining() || (trainer_ && trainer_->is_running() && !trainer_->is_paused())) {
-            error_out = "请先暂停或停止训练后再保存 Checkpoint";
+        if (isTrainerBusyForModelOps()) {
+            error_out = "请先等待训练暂停或完全停止后再保存 Checkpoint";
             return false;
         }
         if (is_evaluating()) {

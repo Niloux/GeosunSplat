@@ -15,7 +15,7 @@ namespace geosun::splat::gui {
     };
 
     struct UiRunDefaults {
-        app::EvalMode eval_mode = app::EvalMode::FinalOnly;
+        app::EvalMode eval_mode = app::EvalMode::Off;
         int eval_interval = 5000;
         bool save_log = true;
         bool save_config = true;

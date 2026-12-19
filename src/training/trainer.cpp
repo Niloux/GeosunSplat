@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "trainer_step_internal.hpp"
+#include "core/cuda_device.hpp"
 #if defined(__linux__)
 #include <sys/resource.h>
 #endif
@@ -893,7 +894,10 @@ namespace geosun::splat::training {
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         ppisp_exif_exposure_mean_.reset();
-        latest_evaluation_.reset();
+        {
+            std::lock_guard<std::mutex> lock(latest_evaluation_mutex_);
+            latest_evaluation_.reset();
+        }
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
@@ -1190,6 +1194,7 @@ namespace geosun::splat::training {
         if (!strategy_) {
             return;
         }
+        (void)geosun::splat::core::bind_active_cuda_device();
         std::unique_lock<std::shared_mutex> model_write_lock(model_access_mutex_);
         waitForModelReaders();
         strategy_->get_optimizer().flush_lazy_steps();
@@ -2738,7 +2743,9 @@ namespace geosun::splat::training {
         }
 
 #ifndef GSPLAT_DELIVERY_MODE
-                evaluator_->write_training_config(params_);
+                if (write_training_config_on_start_) {
+                    evaluator_->write_training_config(params_);
+                }
 #endif
                 std::string unreachable;
                 for (const size_t step : geosun::splat::training::unreachable_eval_steps(
@@ -3607,15 +3614,17 @@ namespace geosun::splat::training {
         snap.is_roi_cropped = roi_cropped_.load(std::memory_order_acquire);
         size_t free_bytes = 0;
         size_t total_bytes = 0;
-        if (initialized_.load(std::memory_order_acquire) &&
-            cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
-            snap.valid = true;
-            snap.cuda_free_bytes = static_cast<uint64_t>(free_bytes);
-            snap.cuda_total_bytes = static_cast<uint64_t>(total_bytes);
-            const uint64_t used_bytes =
-                snap.cuda_total_bytes >= snap.cuda_free_bytes ? (snap.cuda_total_bytes - snap.cuda_free_bytes) : 0;
-            const uint64_t accounted = snap.model_bytes + snap.optimizer_bytes + snap.arena_bytes;
-            snap.other_bytes = used_bytes > accounted ? (used_bytes - accounted) : 0;
+        if (initialized_.load(std::memory_order_acquire)) {
+            (void)geosun::splat::core::bind_active_cuda_device();
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                snap.valid = true;
+                snap.cuda_free_bytes = static_cast<uint64_t>(free_bytes);
+                snap.cuda_total_bytes = static_cast<uint64_t>(total_bytes);
+                const uint64_t used_bytes =
+                    snap.cuda_total_bytes >= snap.cuda_free_bytes ? (snap.cuda_total_bytes - snap.cuda_free_bytes) : 0;
+                const uint64_t accounted = snap.model_bytes + snap.optimizer_bytes + snap.arena_bytes;
+                snap.other_bytes = used_bytes > accounted ? (used_bytes - accounted) : 0;
+            }
         }
         return snap;
     }
@@ -3701,6 +3710,8 @@ namespace geosun::splat::training {
                 }
 
                 if (stop_requested_.load() || stop_token.stop_requested()) {
+                    is_paused_ = false;
+                    current_iteration_ = std::max(0, iter - 1);
                     return StepDisposition::Stop;
                 }
 
@@ -3710,6 +3721,8 @@ namespace geosun::splat::training {
                 }
 
                 if (stop_requested_.load() || stop_token.stop_requested()) {
+                    is_paused_ = false;
+                    current_iteration_ = std::max(0, iter - 1);
                     return StepDisposition::Stop;
                 }
 
@@ -3888,7 +3901,8 @@ namespace geosun::splat::training {
                                       evaluation_image_loader.get(),
                                       [this, iteration, stop_token] {
                                           return service_evaluation_controls(iteration, stop_token);
-                                      });
+                                      },
+                                      write_eval_summary_on_eval_);
         service_evaluation_controls(iteration, stop_token);
         if (metrics.cancelled) {
             LOG_INFO("Evaluation stopped at iteration {}", iteration);
@@ -3914,9 +3928,12 @@ namespace geosun::splat::training {
         for (const auto& line : metrics.mask_set_summaries())
             LOG_INFO("{}", line);
         const bool was_valid = metrics.valid;
-        latest_evaluation_ = std::move(metrics);
-        if (was_valid && evaluation_callback_ && latest_evaluation_) {
-            evaluation_callback_(*latest_evaluation_);
+        {
+            std::lock_guard<std::mutex> lock(latest_evaluation_mutex_);
+            latest_evaluation_ = metrics;
+        }
+        if (was_valid && evaluation_callback_) {
+            evaluation_callback_(metrics);
         }
         photometric_loss_.arena().shrink_to_required();
     }
@@ -3930,6 +3947,7 @@ namespace geosun::splat::training {
         const bool save_report,
         std::optional<EvalMetrics>* metrics_out,
         const bool write_summary) {
+        (void)geosun::splat::core::bind_active_cuda_device();
         if (!evaluator_ || !evaluator_->is_enabled()) {
             return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = geosun::splat::ErrorCode::FailedPrecondition,
@@ -3949,7 +3967,7 @@ namespace geosun::splat::training {
             }));
         }
         deferred_evaluation_error_.reset();
-        const int eval_iter = current_iteration_.load();
+        const int eval_iter = get_progress_iteration();
         evaluator_->print_evaluation_header(eval_iter);
         geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
         eval_ppisp_applied_.store(0);
@@ -3995,9 +4013,12 @@ namespace geosun::splat::training {
         if (metrics_out) {
             *metrics_out = metrics;
         }
-        latest_evaluation_ = std::move(metrics);
-        if (evaluation_callback_ && latest_evaluation_) {
-            evaluation_callback_(*latest_evaluation_);
+        {
+            std::lock_guard<std::mutex> lock(latest_evaluation_mutex_);
+            latest_evaluation_ = metrics;
+        }
+        if (evaluation_callback_) {
+            evaluation_callback_(metrics);
         }
         if (save_report) {
             evaluator_->save_report();
@@ -4079,7 +4100,7 @@ namespace geosun::splat::training {
         }
 
 #ifndef GSPLAT_DELIVERY_MODE
-        if (!params_.dataset.output_path.empty()) {
+        if (write_training_config_on_start_ && !params_.dataset.output_path.empty()) {
             std::error_code ec;
             geosun::splat::core::native_fs::create_directories(params_.dataset.output_path, ec);
             if (const auto saved = geosun::splat::core::param::save_training_parameters_to_json(
@@ -4762,7 +4783,7 @@ namespace geosun::splat::training {
             if (progress_) {
                 progress_->complete(user_stopped, terminal_iteration);
             }
-            if (evaluator_) {
+            if (evaluator_ && write_eval_report_on_finish_) {
                 evaluator_->save_report();
             }
             write_training_diagnostics_reports(terminal_iteration, user_stopped);
@@ -4893,20 +4914,6 @@ namespace geosun::splat::training {
                 "Embedded checkpoint size is invalid");
         }
 
-        // Create bilateral grid before loading if needed (checkpoint may contain grid state)
-        if (params_.optimization.bilateral_grid_active() && !bilateral_grid_) {
-            if (auto init_result = initialize_bilateral_grid(); !init_result) {
-                LOG_WARN("Failed to init bilateral grid for resume: {}", init_result.error());
-            }
-        }
-
-        // Create PPISP before loading if needed
-        if (params_.optimization.ppisp_active() && !ppisp_) {
-            if (auto init_result = initialize_ppisp(); !init_result) {
-                LOG_WARN("Failed to init PPISP for resume: {}", init_result.error());
-            }
-        }
-
         source.clear();
         source.seekg(0, std::ios::beg);
         if (!source) {
@@ -4918,6 +4925,92 @@ namespace geosun::splat::training {
         const auto saved_header = core::load_checkpoint_header(source, source_bytes);
         if (!saved_header)
             return std::unexpected(saved_header.error());
+
+        const bool has_bilateral_block =
+            core::has_flag(saved_header->flags, core::CheckpointFlags::HAS_BILATERAL_GRID);
+        const bool has_ppisp_block =
+            core::has_flag(saved_header->flags, core::CheckpointFlags::HAS_PPISP);
+
+        const auto saved_opt_backup = params_.optimization;
+        bool patched_appearance_for_load = false;
+        bool rebuilt_bilateral_for_load = false;
+        bool rebuilt_ppisp_for_load = false;
+        if (has_bilateral_block || has_ppisp_block) {
+            source.clear();
+            source.seekg(0, std::ios::beg);
+            if (auto peeked_params = core::load_checkpoint_params(source, source_bytes); peeked_params) {
+                if (has_bilateral_block &&
+                    (!params_.optimization.bilateral_grid_active() ||
+                     peeked_params->optimization.use_exposure_correction !=
+                         params_.optimization.use_exposure_correction)) {
+                    params_.optimization.use_exposure_correction = peeked_params->optimization.use_exposure_correction;
+                    params_.optimization.use_bilateral_grid = peeked_params->optimization.use_bilateral_grid;
+                    params_.optimization.bilateral_grid_X = peeked_params->optimization.bilateral_grid_X;
+                    params_.optimization.bilateral_grid_Y = peeked_params->optimization.bilateral_grid_Y;
+                    params_.optimization.bilateral_grid_W = peeked_params->optimization.bilateral_grid_W;
+                    params_.optimization.exposure_correction_grid_start_iter =
+                        peeked_params->optimization.exposure_correction_grid_start_iter;
+                    if (params_.optimization.use_exposure_correction) {
+                        params_.optimization.use_ppisp = false;
+                    }
+                    patched_appearance_for_load = true;
+                }
+                if (has_ppisp_block && !params_.optimization.ppisp_active()) {
+                    if (peeked_params->optimization.use_exposure_correction) {
+                        params_.optimization.use_exposure_correction = true;
+                        params_.optimization.use_ppisp = false;
+                    } else {
+                        params_.optimization.use_ppisp = true;
+                    }
+                    patched_appearance_for_load = true;
+                }
+            }
+        }
+        auto restore_appearance_on_error = makeScopeGuard([&]() {
+            if (patched_appearance_for_load) {
+                params_.optimization = saved_opt_backup;
+            }
+            if (rebuilt_bilateral_for_load) {
+                bilateral_grid_.reset();
+                camera_light_grid_.reset();
+                camera_veiling_glare_.reset();
+                camera_light_slot_map_.clear();
+                if (params_.optimization.bilateral_grid_active()) {
+                    (void)initialize_bilateral_grid();
+                }
+            }
+            if (rebuilt_ppisp_for_load) {
+                ppisp_.reset();
+                if (params_.optimization.ppisp_active()) {
+                    (void)initialize_ppisp();
+                }
+            }
+        });
+
+        // Create/re-parameterize bilateral grid (and camera light/glare grids) before loading if needed
+        const auto expected_preload_bg_param =
+            params_.optimization.use_exposure_correction
+                ? BilateralGridParameterization::ExposureChroma
+                : BilateralGridParameterization::Affine;
+        if ((params_.optimization.bilateral_grid_active() || has_bilateral_block) &&
+            (!bilateral_grid_ ||
+             bilateral_grid_->parameterization() != expected_preload_bg_param)) {
+            rebuilt_bilateral_for_load = true;
+            if (auto init_result = initialize_bilateral_grid(); !init_result) {
+                LOG_WARN("Failed to init bilateral grid for resume: {}", init_result.error());
+            }
+        }
+
+        // Create PPISP before loading if needed
+        if ((params_.optimization.ppisp_active() || has_ppisp_block) && !ppisp_) {
+            rebuilt_ppisp_for_load = true;
+            if (auto init_result = initialize_ppisp(); !init_result) {
+                LOG_WARN("Failed to init PPISP for resume: {}", init_result.error());
+            }
+        }
+
+        source.clear();
+        source.seekg(0, std::ios::beg);
         if (!calibration_correction_ && (params_.optimization.calibration_correction ||
                                          checkpoint_has_calibration_correction(source, source_bytes, *saved_header))) {
             if (auto init = initialize_calibration_correction(); !init)
@@ -4938,6 +5031,9 @@ namespace geosun::splat::training {
         if (!result) {
             return result;
         }
+        patched_appearance_for_load = false;
+        rebuilt_bilateral_for_load = false;
+        rebuilt_ppisp_for_load = false;
         // The checkpoint committed its PPISP weights, even if later model setup fails.
         reset_evaluation_appearance();
         {
@@ -4947,6 +5043,29 @@ namespace geosun::splat::training {
         adopt_legacy_view_uids();
         if (!params_.optimization.calibration_correction)
             calibration_correction_.reset();
+        if (!params_.optimization.bilateral_grid_active()) {
+            bilateral_grid_.reset();
+        } else {
+            const auto final_bg_param =
+                params_.optimization.use_exposure_correction
+                    ? BilateralGridParameterization::ExposureChroma
+                    : BilateralGridParameterization::Affine;
+            if (!bilateral_grid_ ||
+                bilateral_grid_->parameterization() != final_bg_param) {
+                if (auto init_result = initialize_bilateral_grid(); !init_result) {
+                    return std::unexpected(std::format(
+                        "Failed to reconcile bilateral grid after checkpoint override: {}", init_result.error()));
+                }
+            }
+        }
+        if (!params_.optimization.ppisp_active()) {
+            ppisp_.reset();
+        } else if (!ppisp_) {
+            if (auto init_result = initialize_ppisp(); !init_result) {
+                return std::unexpected(std::format(
+                    "Failed to initialize PPISP after checkpoint override: {}", init_result.error()));
+            }
+        }
         if (!params_.optimization.use_exposure_correction) {
             camera_light_grid_.reset();
             camera_veiling_glare_.reset();
@@ -4975,6 +5094,9 @@ namespace geosun::splat::training {
                         *train_dataset_, *ppisp_, params_.dataset.data_path);
                     ppisp_->set_exposure_prior(uid_ev);
                 }
+            } else {
+                ppisp_->set_train_crf(true);
+                ppisp_->set_train_vignetting(true);
             }
             ppisp_exif_exposure_mean_ = ppisp_->exif_exposure_mean();
             refresh_dc_max_rgb();
