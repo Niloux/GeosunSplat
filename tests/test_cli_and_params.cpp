@@ -460,4 +460,86 @@ namespace {
         }
     }
 
+    TEST(CliAndParamsTest, UnknownLegacyJsonKeysWarnAndSkipWhileBadKnownKeyFails) {
+        ScopedTempDir root("legacy_unknown_keys");
+        const auto good_cfg = root.path / "legacy_keys.json";
+        {
+            nlohmann::json cfg = {
+                {"optimization",
+                 {
+                     {"iterations", 12000},
+                     {"color_variance_weight", 0.08},
+                     {"undistort", true},
+                     {"use_ppisp", true},
+                     {"use_bilateral_grid", true},
+                     {"mip_filter", true},
+                     {"pose_opt", true},
+                     {"sharpen_amount", 0.5},
+                     {"use_16bit_color", true},
+                     {"ppisp_lr", 0.001},
+                     {"background_improvements", true},
+                     {"hard_clip_stop_iter", 5000},
+                     {"oversize_split_fraction", 0.25},
+                     {"image_count_scaler_total", 1.0},
+                 }},
+                {"dataset",
+                 {
+                     {"resize_factor", 2},
+                     {"legacy_dataset_flag", true},
+                     {"loading_params",
+                      {
+                          {"use_cpu_memory", false},
+                          {"removed_loading_flag", 42},
+                      }},
+                 }},
+            };
+            std::ofstream ofs(good_cfg, std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+
+        geosun::splat::core::param::ExplicitTrainingOverrides overrides;
+        auto ok = geosun::splat::core::param::read_optim_params_from_json(good_cfg, overrides);
+        ASSERT_TRUE(ok.has_value()) << ok.error();
+        EXPECT_EQ(ok->iterations, 12000u);
+        EXPECT_FLOAT_EQ(ok->color_variance_weight, 0.08f);
+
+        EXPECT_TRUE(overrides.has_optimization_key("iterations"));
+        EXPECT_TRUE(overrides.has_optimization_key("color_variance_weight"));
+        for (const char* removed : {"undistort", "use_ppisp", "use_bilateral_grid", "mip_filter",
+                                    "pose_opt", "sharpen_amount", "use_16bit_color", "ppisp_lr",
+                                    "background_improvements", "hard_clip_stop_iter",
+                                    "oversize_split_fraction", "image_count_scaler_total"}) {
+            EXPECT_FALSE(overrides.has_optimization_key(removed))
+                << "Unknown key leaked into ExplicitTrainingOverrides: " << removed;
+        }
+        EXPECT_TRUE(overrides.has_dataset_key("resize_factor"));
+        EXPECT_FALSE(overrides.has_dataset_key("legacy_dataset_flag"));
+        ASSERT_TRUE(overrides.has_dataset_key("loading_params"));
+        const auto dataset_json = nlohmann::json::parse(overrides.dataset_json);
+        EXPECT_TRUE(dataset_json.at("loading_params").contains("use_cpu_memory"));
+        EXPECT_FALSE(dataset_json.at("loading_params").contains("removed_loading_flag"));
+
+        const auto bad_cfg = root.path / "bad_known_key.json";
+        {
+            nlohmann::json cfg = {
+                {"optimization", {{"iterations", "bad"}}},
+            };
+            std::ofstream ofs(bad_cfg, std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+        auto bad = geosun::splat::core::param::read_optim_params_from_json(bad_cfg);
+        EXPECT_FALSE(bad.has_value());
+
+        const auto bad_enum_cfg = root.path / "bad_enum_key.json";
+        {
+            nlohmann::json cfg = {
+                {"optimization", {{"mask_mode", "not_a_mode"}}},
+            };
+            std::ofstream ofs(bad_enum_cfg, std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+        auto bad_enum = geosun::splat::core::param::read_optim_params_from_json(bad_enum_cfg);
+        EXPECT_FALSE(bad_enum.has_value());
+    }
+
 } // namespace

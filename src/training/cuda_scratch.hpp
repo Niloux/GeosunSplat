@@ -6,7 +6,6 @@
 #include "core/checked_arithmetic.hpp"
 #include "core/cuda_allocation.hpp"
 #include "core/tensor.hpp"
-#include "diagnostics/vram_profiler.hpp"
 
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -20,38 +19,13 @@ namespace geosun::splat::training::cuda_scratch {
         return geosun::splat::core::checked_product(count, element_size, allocation);
     }
 
-    struct VramProfilerAllocationHooks {
-        void before_allocate(std::string_view) const noexcept {}
-
-        void after_allocate(void* ptr,
-                            const size_t bytes,
-                            const std::string_view label) const noexcept {
-#if CUDART_VERSION >= 11020
-            constexpr auto method = diagnostics::VramAllocationMethod::Async;
-#else
-            constexpr auto method = diagnostics::VramAllocationMethod::Direct;
-#endif
-            try {
-                diagnostics::VramProfiler::instance().recordAllocation(ptr, bytes, method, label);
-            } catch (...) {
-            }
-        }
-
-        void before_deallocate(void* ptr) const noexcept {
-            try {
-                diagnostics::VramProfiler::instance().recordDeallocation(ptr);
-            } catch (...) {
-            }
-        }
-    };
-
     struct TrainingCubWorkspaceTraits {
         static constexpr std::string_view allocation_label = "training.cub_workspace";
         static constexpr std::string_view diagnostic_scope = "training";
     };
 
     using DeviceBuffer = geosun::splat::core::UniqueCudaAllocation<
-        geosun::splat::core::StreamOrderedCudaAllocator, VramProfilerAllocationHooks>;
+        geosun::splat::core::StreamOrderedCudaAllocator>;
     using CubWorkspace = geosun::splat::core::CudaCubWorkspace<DeviceBuffer, TrainingCubWorkspaceTraits>;
 
     // Lives for one q16 re-encode, so a split leaves none of it on the device.

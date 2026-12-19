@@ -55,15 +55,12 @@ set(TENSOR_SOURCES
 
 # Core module sources
 set(CORE_SOURCES
-        alloc_counter.cpp
         crash_handler.cpp
         cuda_device.cpp
         cuda_error.cpp
         cuda_error_typed.cpp
         device_fault.cpp
         error.cpp
-        error_bus.cpp
-        error_envelope.cpp
         error_reporter.cpp
         failure_report.cpp
         cuda/memory_arena_owner.cpp
@@ -77,14 +74,11 @@ set(CORE_SOURCES
         image_io.cpp
         image_codecs.cpp
         mapped_file.cpp
-        optimization_properties.cpp
         parameters.cpp
-        property_registry.cpp
         provenance.cpp
         scene.cpp
         skybox_shell.cpp
         splat_export_prepare.cpp
-        session_breadcrumb.cpp
         uuid.cpp
         splat_data.cpp
         splat_data_transform.cpp
@@ -113,7 +107,6 @@ target_include_directories(gsplat_core SYSTEM PRIVATE
 target_link_libraries(gsplat_core
     PUBLIC
         gsplat_logger
-        gsplat_diagnostics
         gsplat_geometry
         TBB::tbb
         nlohmann_json::nlohmann_json

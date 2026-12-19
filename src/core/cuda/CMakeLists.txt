@@ -36,7 +36,6 @@ target_link_libraries(gsplat_core_cuda
         CUDA::cudart
         CUDA::cuda_driver
         CUDA::curand
-        gsplat_diagnostics
         spdlog::spdlog
         glm::glm
 )

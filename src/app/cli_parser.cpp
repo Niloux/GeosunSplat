@@ -380,8 +380,6 @@ namespace geosun::splat::app {
 #include "core/environment.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
-#include "core/optimization_properties.hpp"
-#include "core/property_registry.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
 
@@ -406,159 +404,150 @@ namespace geosun::splat::app {
 
     namespace {
 
-        enum class OptimizationCliParseType {
-            Bool,
-            Integer,
-            Float,
-            String,
-            Enum,
-        };
+        using OptParams = geosun::splat::core::param::OptimizationParameters;
 
         struct OptimizationCliBinding {
             std::string_view flag;
-            std::string_view property_id;
-            OptimizationCliParseType parse_type;
+            std::string_view description;
+            std::string (*default_display)(const OptParams&);
             bool inverted = false;
             std::string_view help_suffix;
-            std::string_view registry_default_alias;
-            std::string_view cli_default_alias;
         };
 
-        constexpr std::array OPTIMIZATION_CLI_BINDINGS{
-            OptimizationCliBinding{"--iter", "iterations", OptimizationCliParseType::Integer, false, "; cannot be combined with --steps-scaler"},
-            OptimizationCliBinding{"--sb-lobes", "sb_lobes", OptimizationCliParseType::Integer, false, " [0-8]; uses the gsplat rasterizer"},
-            OptimizationCliBinding{"--sb-params-lr", "sb_params_lr", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--sb-color-reg", "sb_color_reg", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--sb-chroma-reg", "sb_chroma_reg", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--sb-min-beta", "sb_min_beta", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--sb-start-iter", "sb_start_iter", OptimizationCliParseType::Integer},
-            OptimizationCliBinding{"--sb-strip-on-export", "sb_strip_on_export", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-sb-strip-on-export", "sb_strip_on_export", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--export-background", "export_background", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-export-background", "export_background", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--morton-reorder-interval", "morton_reorder_interval", OptimizationCliParseType::Integer},
-            OptimizationCliBinding{"--max-cap", "max_cap", OptimizationCliParseType::Integer},
-            OptimizationCliBinding{"--min-opacity", "min_opacity", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--cropbox-lr-scale", "cropbox_lr_scale", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--cropbox-loss-weight", "cropbox_loss_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--cropbox-growth-inside", "cropbox_growth_inside", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--crop", "crop_to_cropbox", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--thin-structure-weight", "thin_structure_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--late-lr-anneal", "late_lr_anneal", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--gradient-loss-weight", "gradient_loss_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--densify-structure-weight", "densify_structure_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--color-variance-weight", "color_variance_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--gut-vis-opacity-entropy-reg", "gut_vis_opacity_entropy_reg", OptimizationCliParseType::Float, false,
-                                   "; GUT MRNF with pixel-error densification, 0 disables (default)"},
-            OptimizationCliBinding{"--color-variance-warmup-iters", "color_variance_warmup_iters", OptimizationCliParseType::Integer},
-            OptimizationCliBinding{"--opacity-decay-rendered-only", "opacity_decay_rendered_only", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-opacity-decay-rendered-only", "opacity_decay_rendered_only", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--steps-scaler", "steps_scaler", OptimizationCliParseType::Float, false, "; cannot be combined with --iter"},
-            OptimizationCliBinding{"--no-error-map", "use_error_map", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--densify-error-map", "densify_error_map", OptimizationCliParseType::Enum, false, "; values: ssim, ssim_cs"},
-            OptimizationCliBinding{"--max-screen-share", "max_screen_share", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--no-edge-map", "use_edge_map", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--growth-exchange", "growth_exchange", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-growth-exchange", "growth_exchange", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--bg-mode", "bg_mode", OptimizationCliParseType::Enum, false,
-                                   "; values: solidcolor, skybox", "solid_color", "solidcolor"},
-            OptimizationCliBinding{"--mask-mode", "mask_mode", OptimizationCliParseType::Enum, false,
-                                   "; values: none, ignore, segment_and_ignore"},
-            OptimizationCliBinding{"--invert-masks", "invert_masks", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-alpha-as-mask", "use_alpha_as_mask", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--use-depth-loss", "use_depth_loss", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--depth-loss-weight", "depth_loss_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--depth-loss-mode", "depth_loss_mode", OptimizationCliParseType::String},
-            OptimizationCliBinding{"--use-normal-loss", "use_normal_loss", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--normal-loss-weight", "normal_loss_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--depth-distortion-weight", "depth_distortion_weight", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--normal-start-fraction", "normal_start_fraction", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--normal-end-fraction", "normal_end_fraction", OptimizationCliParseType::Float},
-            OptimizationCliBinding{"--value-only-geometry-grad", "value_only_geometry_grad", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-value-only-geometry-grad", "value_only_geometry_grad", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--ppisp-holdout-appearance", "ppisp_holdout_appearance", OptimizationCliParseType::Enum},
-            OptimizationCliBinding{"--normal-loss-space", "normal_loss_space", OptimizationCliParseType::Enum},
-            OptimizationCliBinding{"--exposure-correction", "use_exposure_correction", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-exposure-correction", "use_exposure_correction", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--no-calibration-correction", "calibration_correction", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--eval", "enable_eval", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", OptimizationCliParseType::Bool, true},
-            OptimizationCliBinding{"--eval-all", "eval_all", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--eval-flip", "eval_flip", OptimizationCliParseType::Bool},
-            OptimizationCliBinding{"--eval-mask", "eval_mask", OptimizationCliParseType::String, false,
-                                   ". Sources: masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); none clears a mask stored in a resumed checkpoint"},
-            OptimizationCliBinding{"--headless", "headless", OptimizationCliParseType::Bool},
-        };
+        std::string fmt_bool(const bool value) { return value ? "true" : "false"; }
+        std::string fmt_int(const int value) { return std::format("{}", value); }
+        std::string fmt_size(const size_t value) { return std::format("{}", value); }
+        std::string fmt_float(const float value) { return std::format("{}", value); }
+        std::string fmt_string(const std::string& value) { return value.empty() ? std::string("none") : value; }
 
-        std::string optimization_default_display(
-            const OptimizationCliBinding& binding,
-            const geosun::splat::core::prop::PropertyMeta& meta) {
-            if (!meta.getter) {
-                throw std::runtime_error("Optimization property has no getter: " + meta.id);
-            }
-            auto defaults = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
-            const auto ref = geosun::splat::core::prop::PropertyObjectRef::cpp(&defaults);
-            const auto value = meta.getter(ref);
-
-            std::string display;
-            switch (meta.type) {
-            case geosun::splat::core::prop::PropType::Bool:
-                display = std::any_cast<bool>(value) ? "true" : "false";
-                break;
-            case geosun::splat::core::prop::PropType::Int:
-                display = std::format("{}", std::any_cast<int>(value));
-                break;
-            case geosun::splat::core::prop::PropType::SizeT:
-                display = std::format("{}", std::any_cast<size_t>(value));
-                break;
-            case geosun::splat::core::prop::PropType::Float:
-                display = std::format("{}", std::any_cast<float>(value));
-                break;
-            case geosun::splat::core::prop::PropType::String:
-                display = std::any_cast<std::string>(value);
-                if (display.empty()) {
-                    display = "none";
-                }
-                break;
-            case geosun::splat::core::prop::PropType::Enum: {
-                const int enum_value = std::any_cast<int>(value);
-                const auto item = std::ranges::find_if(meta.enum_items, [enum_value](const auto& candidate) {
-                    return candidate.value == enum_value;
-                });
-                if (item == meta.enum_items.end()) {
-                    throw std::runtime_error("Invalid default for optimization enum: " + meta.id);
-                }
-                display = item->wire_value.empty() ? item->identifier : item->wire_value;
-                break;
-            }
-            default:
-                throw std::runtime_error("Unsupported CLI metadata type for optimization property: " + meta.id);
-            }
-
-            if (!binding.registry_default_alias.empty() && display == binding.registry_default_alias) {
-                display = binding.cli_default_alias;
-            }
-            return display;
+        template <bool OptParams::* Member>
+        std::string default_bool(const OptParams& d) {
+            return fmt_bool(d.*Member);
         }
 
+        template <int OptParams::* Member>
+        std::string default_int(const OptParams& d) {
+            return fmt_int(d.*Member);
+        }
+
+        template <size_t OptParams::* Member>
+        std::string default_size(const OptParams& d) {
+            return fmt_size(d.*Member);
+        }
+
+        template <float OptParams::* Member>
+        std::string default_float(const OptParams& d) {
+            return fmt_float(d.*Member);
+        }
+
+        template <std::string OptParams::* Member>
+        std::string default_string(const OptParams& d) {
+            return fmt_string(d.*Member);
+        }
+
+        std::string default_densify_error_map(const OptParams& d) {
+            return std::string(geosun::splat::core::param::densify_error_map_name(d.densify_error_map));
+        }
+
+        std::string default_bg_mode(const OptParams& d) {
+            return d.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox ? "skybox" : "solidcolor";
+        }
+
+        std::string default_mask_mode(const OptParams& d) {
+            using geosun::splat::core::param::MaskMode;
+            switch (d.mask_mode) {
+            case MaskMode::Ignore: return "ignore";
+            case MaskMode::SegmentAndIgnore: return "segment_and_ignore";
+            case MaskMode::None:
+            default: return "none";
+            }
+        }
+
+        std::string default_ppisp_holdout_appearance(const OptParams& d) {
+            return d.ppisp_holdout_appearance == geosun::splat::core::param::PPISPHoldoutAppearance::Nearest
+                       ? "nearest"
+                       : "mean";
+        }
+
+        std::string default_normal_loss_space(const OptParams& d) {
+            return std::string(geosun::splat::core::param::normal_loss_space_name(d.normal_loss_space));
+        }
+
+        constexpr std::array OPTIMIZATION_CLI_BINDINGS{
+            OptimizationCliBinding{"--iter", "Maximum number of training iterations", &default_size<&OptParams::iterations>, false, "; cannot be combined with --steps-scaler"},
+            OptimizationCliBinding{"--sb-lobes", "Spherical Beta specular lobes per splat, added on top of the SH color; 0 turns it off", &default_int<&OptParams::sb_lobes>, false, " [0-8]; uses the gsplat rasterizer"},
+            OptimizationCliBinding{"--sb-params-lr", "Learning rate for Spherical Beta lobe parameters", &default_float<&OptParams::sb_params_lr>},
+            OptimizationCliBinding{"--sb-color-reg", "Keeps the Spherical Beta lobe colors small so lobes cannot flare in colors from new viewpoints; 0 turns it off", &default_float<&OptParams::sb_color_reg>},
+            OptimizationCliBinding{"--sb-chroma-reg", "Pulls each Spherical Beta lobe's RGB channels toward neutral grey to suppress complementary green/magenta view-splitting; 0 turns it off", &default_float<&OptParams::sb_chroma_reg>},
+            OptimizationCliBinding{"--sb-min-beta", "Minimum sharpness parameter beta (exponent = 4 * exp(beta)) preventing wide diffuse lobes", &default_float<&OptParams::sb_min_beta>},
+            OptimizationCliBinding{"--sb-start-iter", "Iteration at which Spherical Beta lobes activate", &default_int<&OptParams::sb_start_iter>},
+            OptimizationCliBinding{"--sb-strip-on-export", "Remove Spherical Beta lobes from final exported splats to deliver pure diffuse SH0", &default_bool<&OptParams::sb_strip_on_export>},
+            OptimizationCliBinding{"--no-sb-strip-on-export", "Remove Spherical Beta lobes from final exported splats to deliver pure diffuse SH0", &default_bool<&OptParams::sb_strip_on_export>, true},
+            OptimizationCliBinding{"--export-background", "Merge learned skybox background into the exported splat file when present", &default_bool<&OptParams::export_background>},
+            OptimizationCliBinding{"--no-export-background", "Merge learned skybox background into the exported splat file when present", &default_bool<&OptParams::export_background>, true},
+            OptimizationCliBinding{"--morton-reorder-interval", "Reorder Gaussians by 3D Morton code every N iterations (0 disables)", &default_size<&OptParams::morton_reorder_interval>},
+            OptimizationCliBinding{"--max-cap", "Maximum number of gaussians", &default_int<&OptParams::max_cap>},
+            OptimizationCliBinding{"--min-opacity", "Minimum opacity for pruning", &default_float<&OptParams::min_opacity>},
+            OptimizationCliBinding{"--cropbox-lr-scale", "Scales Adam steps and refinement signals for rejected splats; strategy noise, decay, and resets remain active", &default_float<&OptParams::cropbox_lr_scale>},
+            OptimizationCliBinding{"--cropbox-loss-weight", "Scales pixel losses for camera rays outside the active crop box", &default_float<&OptParams::cropbox_loss_weight>},
+            OptimizationCliBinding{"--cropbox-growth-inside", "Share of new splats placed inside the active crop box", &default_float<&OptParams::cropbox_growth_inside>},
+            OptimizationCliBinding{"--crop", "With an active crop box, removes every splat outside it when training completes and leaves them out of every export. Stopping keeps every splat so the run can resume", &default_bool<&OptParams::crop_to_cropbox>},
+            OptimizationCliBinding{"--thin-structure-weight", "Makes errors on thin lines such as cables and branches count more so they are not blurred away; 0 turns it off, 0.5 to 1 works well", &default_float<&OptParams::thin_structure_weight>},
+            OptimizationCliBinding{"--late-lr-anneal", "After growth ends, color and opacity learning slows to this fraction of normal speed by the last iteration, so the model does not memorize single photos; 1 turns it off", &default_float<&OptParams::late_lr_anneal>},
+            OptimizationCliBinding{"--gradient-loss-weight", "From iteration 2000, also matches edges and fine texture of the photos to keep the result sharp; 0 turns it off", &default_float<&OptParams::gradient_loss_weight>},
+            OptimizationCliBinding{"--densify-structure-weight", "Gives thin lines such as cables and branches priority when new splats are added; 0 turns it off", &default_float<&OptParams::densify_structure_weight>},
+            OptimizationCliBinding{"--color-variance-weight", "Reduces noise in stochastic rendering by aligning visible splat colors; 0 disables", &default_float<&OptParams::color_variance_weight>},
+            OptimizationCliBinding{"--gut-vis-opacity-entropy-reg", "Penalizes broad translucent splats during GUT MRNF refinement", &default_float<&OptParams::gut_vis_opacity_entropy_reg>, false, "; GUT MRNF with pixel-error densification, 0 disables (default)"},
+            OptimizationCliBinding{"--color-variance-warmup-iters", "Completed training iterations before color variance starts", &default_size<&OptParams::color_variance_warmup_iters>},
+            OptimizationCliBinding{"--opacity-decay-rendered-only", "Fades the opacity only of splats drawn since the last refinement, so splats out of view are not lost; no effect with GUT", &default_bool<&OptParams::opacity_decay_rendered_only>},
+            OptimizationCliBinding{"--no-opacity-decay-rendered-only", "Fades the opacity only of splats drawn since the last refinement, so splats out of view are not lost; no effect with GUT", &default_bool<&OptParams::opacity_decay_rendered_only>, true},
+            OptimizationCliBinding{"--steps-scaler", "Scale training step counts", &default_float<&OptParams::steps_scaler>, false, "; cannot be combined with --iter"},
+            OptimizationCliBinding{"--no-error-map", "Weight MRNF refine signal by per-pixel SSIM error map", &default_bool<&OptParams::use_error_map>, true},
+            OptimizationCliBinding{"--densify-error-map", "Densification error map: full SSIM or contrast-structure only", &default_densify_error_map, false, "; values: ssim, ssim_cs"},
+            OptimizationCliBinding{"--max-screen-share", "Shrink splats that cover more than this share of the view; 0 or 1 disables", &default_float<&OptParams::max_screen_share>},
+            OptimizationCliBinding{"--screen-share-penalty", "Soft hinge weight on log-scale for splats over the screen-share cap", &default_float<&OptParams::screen_share_penalty>},
+            OptimizationCliBinding{"--no-edge-map", "Weight MRNF refine signal by Canny edge map on GT images", &default_bool<&OptParams::use_edge_map>, true},
+            OptimizationCliBinding{"--growth-exchange", "At max_cap, recycle low-value splats to keep MRNF growth active until grow_until_iter", &default_bool<&OptParams::growth_exchange>},
+            OptimizationCliBinding{"--no-growth-exchange", "At max_cap, recycle low-value splats to keep MRNF growth active until grow_until_iter", &default_bool<&OptParams::growth_exchange>, true},
+            OptimizationCliBinding{"--bg-mode", "Background mode", &default_bg_mode, false, "; values: solidcolor, skybox"},
+            OptimizationCliBinding{"--mask-mode", "Attention mask behavior during training", &default_mask_mode, false, "; values: none, ignore, segment_and_ignore"},
+            OptimizationCliBinding{"--invert-masks", "Swap object and background in masks", &default_bool<&OptParams::invert_masks>},
+            OptimizationCliBinding{"--no-alpha-as-mask", "Use alpha channel from RGBA images as mask source", &default_bool<&OptParams::use_alpha_as_mask>, true},
+            OptimizationCliBinding{"--use-depth-loss", "Use dataset depth maps for depth supervision", &default_bool<&OptParams::use_depth_loss>},
+            OptimizationCliBinding{"--depth-loss-weight", "Weight for depth supervision", &default_float<&OptParams::depth_loss_weight>},
+            OptimizationCliBinding{"--depth-loss-mode", "Depth prior convention: ssi (auto-detect), ssi-disparity, or ssi-depth", &default_string<&OptParams::depth_loss_mode>},
+            OptimizationCliBinding{"--use-normal-loss", "Use dataset normal maps for normal supervision", &default_bool<&OptParams::use_normal_loss>},
+            OptimizationCliBinding{"--normal-loss-weight", "Weight for prior normal supervision", &default_float<&OptParams::normal_loss_weight>},
+            OptimizationCliBinding{"--depth-distortion-weight", "Weight for the spread of depth along each ray, which thins layered surfaces (--gut)", &default_float<&OptParams::depth_distortion_weight>},
+            OptimizationCliBinding{"--normal-start-fraction", "Fraction of total iterations at which normal supervision starts", &default_float<&OptParams::normal_start_fraction>},
+            OptimizationCliBinding{"--normal-end-fraction", "Fraction of total iterations at which normal supervision stops; 1.0 keeps it on until the end", &default_float<&OptParams::normal_end_fraction>},
+            OptimizationCliBinding{"--value-only-geometry-grad", "Keep external depth and normal supervision gradients off opacity and transmittance to prevent prior-induced fog", &default_bool<&OptParams::value_only_geometry_grad>},
+            OptimizationCliBinding{"--no-value-only-geometry-grad", "Keep external depth and normal supervision gradients off opacity and transmittance to prevent prior-induced fog", &default_bool<&OptParams::value_only_geometry_grad>, true},
+            OptimizationCliBinding{"--ppisp-holdout-appearance", "Nearest uses bracketing training photos from the same camera and photo folder", &default_ppisp_holdout_appearance},
+            OptimizationCliBinding{"--normal-loss-space", "Normal prior coordinate space: auto, camera-opencv, camera-opengl, or world", &default_normal_loss_space},
+            OptimizationCliBinding{"--exposure-correction", "Combine a per-photo exposure/white-balance model with a local residual grid", &default_bool<&OptParams::use_exposure_correction>},
+            OptimizationCliBinding{"--no-exposure-correction", "Combine a per-photo exposure/white-balance model with a local residual grid", &default_bool<&OptParams::use_exposure_correction>, true},
+            OptimizationCliBinding{"--no-calibration-correction", "Fits a small, smooth warp to every training photo that absorbs what the calibration missed (rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step count; evaluation scores each held-out view as rendered and, in addition, after aligning the render to the photo.", &default_bool<&OptParams::calibration_correction>, true},
+            OptimizationCliBinding{"--eval", "Run evaluation at specified steps", &default_bool<&OptParams::enable_eval>},
+            OptimizationCliBinding{"--keep-all-checkpoints", "Keep every saved training checkpoint. By default, each new checkpoint replaces the previous one.", &default_bool<&OptParams::keep_all_checkpoints>},
+            OptimizationCliBinding{"--no-keep-all-checkpoints", "Keep every saved training checkpoint. By default, each new checkpoint replaces the previous one.", &default_bool<&OptParams::keep_all_checkpoints>, true},
+            OptimizationCliBinding{"--eval-all", "Train on every image and evaluate all of them; no image is held out", &default_bool<&OptParams::eval_all>},
+            OptimizationCliBinding{"--eval-flip", "Also compute FLIP per evaluated image and save its error map next to the evaluation images", &default_bool<&OptParams::eval_flip>},
+            OptimizationCliBinding{"--eval-mask", "Scores only part of each evaluated image using a mask folder (masks:<folder>); training is not affected", &default_string<&OptParams::eval_mask>, false, ". Sources: masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); none clears a mask stored in a resumed checkpoint"},
+            OptimizationCliBinding{"--headless", "Run without visualization", &default_bool<&OptParams::headless>},
+        };
+
         std::string optimization_cli_help(const std::string_view flag) {
-            geosun::splat::core::param::ensure_optimization_properties_registered();
             const auto binding = std::ranges::find(OPTIMIZATION_CLI_BINDINGS, flag, &OptimizationCliBinding::flag);
             if (binding == OPTIMIZATION_CLI_BINDINGS.end()) {
                 throw std::invalid_argument("Unknown optimization CLI flag: " + std::string(flag));
             }
-            const auto meta = geosun::splat::core::prop::PropertyRegistry::instance().get_property(
-                "optimization", std::string(binding->property_id));
-            if (!meta) {
-                throw std::runtime_error("Missing optimization property for CLI flag: " + std::string(flag));
-            }
+            const auto defaults = OptParams::mrnf_defaults();
             return std::format("{}{}{} (default: {})",
                                binding->inverted ? "Disable: " : "",
-                               meta->description,
+                               binding->description,
                                binding->help_suffix,
-                               optimization_default_display(*binding, *meta));
+                               binding->default_display(defaults));
         }
 
         std::string to_lower_ascii(std::string s) {
@@ -843,8 +832,6 @@ namespace geosun::splat::app {
         const char* const* argv,
         const bool gui_available) {
         try {
-            geosun::splat::core::param::ensure_optimization_properties_registered();
-
             std::vector<std::string> args;
             if (argc > 0 && argv != nullptr) {
                 args.reserve(static_cast<size_t>(argc));

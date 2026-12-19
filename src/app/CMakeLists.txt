@@ -32,7 +32,6 @@ target_link_libraries(gsplat_app
         gsplat_training
         gsplat_io
         gsplat_core
-        gsplat_diagnostics
         gsplat_geometry
         CUDA::cudart
         spdlog::spdlog

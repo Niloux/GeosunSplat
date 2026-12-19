@@ -5,7 +5,6 @@
 #include "memory_arena.hpp"
 
 #include "core/logger.hpp"
-#include "diagnostics/vram_profiler.hpp"
 
 namespace geosun::splat::core {
 
@@ -52,18 +51,13 @@ namespace geosun::splat::core {
 #endif
 
         const std::string label_text = label.empty() ? "unnamed" : std::string(label);
-        const auto profiler = geosun::splat::diagnostics::VramProfiler::instance().snapshot();
-        const auto& process = profiler.process;
         LOG_ERROR(
             "Arena VRAM failure snapshot label={} cuda_free={} MiB cuda_total={} MiB "
-            "arena_committed={} MiB frame_peak={} MiB exportable_splat={} MiB "
-            "shared_scratch={} MiB cuda_default_pool_reserved={} MiB "
+            "arena_committed={} MiB frame_peak={} MiB cuda_default_pool_reserved={} MiB "
             "cuda_default_pool_used={} MiB",
             label_text,
             free_bytes >> 20, total_bytes >> 20,
             committed_bytes >> 20, frame_peak_bytes >> 20,
-            process.exportable_splat_bytes >> 20,
-            process.shared_scratch_bytes >> 20,
             static_cast<size_t>(pool_reserved >> 20),
             static_cast<size_t>(pool_used >> 20));
     }

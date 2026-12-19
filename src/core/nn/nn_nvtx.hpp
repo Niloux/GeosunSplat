@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
-#include "core/alloc_counter.hpp"
 #include "core/cuda_error.hpp"
 
 #include <nvtx3/nvToolsExt.h>
@@ -29,7 +28,6 @@ namespace geosun::splat::core::nn {
         explicit StageProfile(cudaStream_t stream) : stream_(stream) {
             const char* env = std::getenv("GSPLAT_NN_PROFILE");
             on_ = env != nullptr && env[0] != '\0' && env[0] != '0';
-            alloc0_ = alloc_counter::snapshot();
             if (on_) {
                 mark("start");
             }
@@ -58,12 +56,7 @@ namespace geosun::splat::core::nn {
         }
 
         void dump() {
-            const auto allocs = alloc_counter::delta_since(alloc0_);
             if (!on_ || events_.size() < 2) {
-                if (on_) {
-                    std::fprintf(stderr, "[nn.profile] driver_allocs=%llu\n",
-                                 static_cast<unsigned long long>(allocs));
-                }
                 return;
             }
             LFS_CUDA_CHECK(cudaEventSynchronize(events_.back()));
@@ -72,8 +65,7 @@ namespace geosun::splat::core::nn {
             LFS_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
             const std::size_t used = total_b >= free_b ? total_b - free_b : 0;
             std::fprintf(stderr,
-                         "[nn.profile] stages (GPU ms)  driver_allocs=%llu  cuda_used=%.2f MiB\n",
-                         static_cast<unsigned long long>(allocs),
+                         "[nn.profile] stages (GPU ms)  cuda_used=%.2f MiB\n",
                          static_cast<double>(used) / (1024.0 * 1024.0));
             float total = 0.0f;
             for (std::size_t i = 0; i + 1 < events_.size(); ++i) {
@@ -88,7 +80,6 @@ namespace geosun::splat::core::nn {
     private:
         bool on_ = false;
         cudaStream_t stream_ = nullptr;
-        alloc_counter::Snapshot alloc0_ = 0;
         std::vector<std::string> names_;
         std::vector<cudaEvent_t> events_;
     };

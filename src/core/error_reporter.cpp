@@ -204,8 +204,7 @@ namespace geosun::splat::core {
             return hash;
         } catch (...) {
             // LFS-CENSUS-OK(empty-catch): noexcept dedup helper; an allocation
-            // failure while formatting the site degrades to a fixed key rather
-            // than propagating into ErrorBus::publish.
+            // failure while formatting the site degrades to a fixed key.
             return 0;
         }
     }

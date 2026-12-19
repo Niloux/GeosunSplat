@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include "core/alloc_counter.hpp"
 #include "core/assert.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/crash_handler.hpp"

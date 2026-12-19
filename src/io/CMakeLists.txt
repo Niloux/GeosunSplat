@@ -24,7 +24,6 @@ target_link_libraries(gsplat_io_cuda
         INTERFACE
         gsplat_core   # Propagate to consumers, not linked during device linking
         PRIVATE
-        gsplat_diagnostics
         CUDA::cudart
         CUDA::nvjpeg
         $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>

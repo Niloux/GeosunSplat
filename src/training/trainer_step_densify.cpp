@@ -471,8 +471,6 @@ namespace geosun::splat::training {
 
                     if (!gut_rendered_only && step_params.scale_reg_at(iter) > 0.0f) {
                         nvtxRangePush("compute_scale_reg_loss");
-                        LFS_VRAM_SCOPE("train.regularizers.scale_loss");
-                        LOG_VRAM_DIFF("train.regularizers.scale_loss");
                         auto scale_loss_result = compute_scale_reg_loss(strategy_->get_model(), gaussian_optimizer, step_params);
                         if (!scale_loss_result) {
                             return geosun::splat::Status::failure(geosun::splat::from_legacy_expected<StepDisposition>(
@@ -763,8 +761,6 @@ namespace geosun::splat::training {
 
                     if (!gut_rendered_only && step_params.opacity_reg > 0.0f) {
                         nvtxRangePush("compute_opacity_reg_loss");
-                        LFS_VRAM_SCOPE("train.regularizers.opacity_loss");
-                        LOG_VRAM_DIFF("train.regularizers.opacity_loss");
                         auto opacity_loss_result = compute_opacity_reg_loss(
                             strategy_->get_model(), gaussian_optimizer, step_params);
                         if (!opacity_loss_result) {
@@ -787,7 +783,6 @@ namespace geosun::splat::training {
                         const int cam_light_slot = camera_light_slot_for(cam->camera_id());
                         if (cam_light_slot >= 0) {
                             current_phase = StepPhase::OptimizerCommit;
-                            LFS_VRAM_SCOPE("train.camera_light_grid.step");
                             const float cam_tv_weight = 0.5f * step_params.tv_loss_weight;
                             auto cam_tv_loss = camera_light_grid_->tv_loss_gpu(cam_light_slot) * cam_tv_weight;
                             loss_tensor_gpu = loss_tensor_gpu + cam_tv_loss;
@@ -804,7 +799,6 @@ namespace geosun::splat::training {
                         const int cam_light_slot = camera_light_slot_for(cam->camera_id());
                         if (cam_light_slot >= 0) {
                             current_phase = StepPhase::OptimizerCommit;
-                            LFS_VRAM_SCOPE("train.camera_veiling_glare.step");
                             auto glare_reg_loss = camera_veiling_glare_->step_camera(cam_light_slot);
                             loss_tensor_gpu = loss_tensor_gpu + glare_reg_loss;
                             accum_term(loss_breakdown.tv_reg, glare_reg_loss);
@@ -819,8 +813,6 @@ namespace geosun::splat::training {
                             iter >= step_params.exposure_correction_grid_start_iter;
                         if (grid_active_this_iter) {
                             current_phase = StepPhase::OptimizerCommit;
-                            LFS_VRAM_SCOPE("train.bilateral_grid.step");
-                            LOG_VRAM_DIFF("train.bilateral_grid.step");
                             const float tv_weight = step_params.tv_loss_weight;
                             auto tv_loss = bilateral_grid_->tv_loss_gpu(cam->uid()) * tv_weight;
                             loss_tensor_gpu = loss_tensor_gpu + tv_loss;
@@ -834,8 +826,6 @@ namespace geosun::splat::training {
                     if (ppisp_ && step_params.ppisp_active()) {
                         current_phase = StepPhase::OptimizerCommit;
                         nvtxRangePush("ppisp_reg_and_step");
-                        LFS_VRAM_SCOPE("train.ppisp.reg_and_step");
-                        LOG_VRAM_DIFF("train.ppisp.reg_and_step");
 
                         auto ppisp_reg = ppisp_->reg_loss_gpu();
                         loss_tensor_gpu = loss_tensor_gpu + ppisp_reg;
@@ -913,8 +903,6 @@ namespace geosun::splat::training {
                         // trainer stream is ordered after any read that began mid-step.
                         // The exclusive lock (when refining) additionally bars new readers.
                         waitForModelReaders();
-                        LFS_VRAM_SCOPE("train.optimizer.strategy_step");
-                        LOG_VRAM_DIFF("train.optimizer.strategy_step");
                         auto& model = strategy_->get_model();
                         const size_t model_size_before = static_cast<size_t>(model.size());
 
@@ -962,10 +950,6 @@ namespace geosun::splat::training {
                             static_cast<size_t>(model.size()) != model_size_before;
                         if (topology_changed) {
                             syncTrainingSceneTopology(scene_, model, /*notify_viewport=*/false);
-                            if (params_.optimization.max_cap > 0 &&
-                                model_size_before < static_cast<size_t>(params_.optimization.max_cap) &&
-                                static_cast<size_t>(model.size()) >= static_cast<size_t>(params_.optimization.max_cap))
-                                geosun::splat::diagnostics::VramProfiler::instance().mark("splat_cap_reached");
                         }
                         if (auto result = ensureModelTensorAllocatorStorage(model, "strategy step"); !result) {
                             return geosun::splat::Status::failure(geosun::splat::from_legacy_expected<StepDisposition>(
@@ -1002,7 +986,6 @@ namespace geosun::splat::training {
 
                     // Clean evaluation - let the evaluator handle everything
                     if (evaluator_->is_enabled() && evaluator_->should_evaluate(iter, get_total_iterations())) {
-                        geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
                         evaluator_->print_evaluation_header(iter);
                         eval_ppisp_applied_.store(0);
                         eval_ppisp_nearest_.store(0);

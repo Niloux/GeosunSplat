@@ -9,7 +9,6 @@
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "kernels/pruning_kernels.hpp"
-#include "training/vram_ledger.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -61,13 +60,8 @@ namespace geosun::splat::training {
     namespace {
         std::atomic<size_t> g_vram_limit_logged_n{0};
 
-        // Written on the training thread, read by the GUI.
-        std::mutex g_densification_room_mutex;
-        std::optional<DensificationVramRoom> g_densification_room;
-
-        void store_densification_room(const std::optional<DensificationVramRoom>& room) {
-            const std::lock_guard lock(g_densification_room_mutex);
-            g_densification_room = room;
+        [[nodiscard]] std::size_t tensor_logical_bytes(const geosun::splat::core::Tensor& tensor) {
+            return (tensor.is_valid() && tensor.numel() != 0) ? tensor.bytes() : 0;
         }
 
         // Pool allocations made while the arena is at its high-water (loss
@@ -231,7 +225,6 @@ namespace geosun::splat::training {
         g_frame_transient.store(0, std::memory_order_relaxed);
         geosun::splat::core::set_measured_frame_headroom_bytes(0);
         g_vram_limit_logged_n.store(0, std::memory_order_relaxed);
-        store_densification_room(std::nullopt);
         g_refine_transient_per_gaussian.store(kDefaultRefineTransientBytesPerGaussian, std::memory_order_relaxed);
         // Tensors are already on GPU in the new framework (created with Device::CUDA by default)
         // Gradients are now owned by AdamOptimizer, not SplatData
@@ -337,6 +330,35 @@ namespace geosun::splat::training {
 
     } // namespace
 
+    TrainingStateBytes compute_training_state_bytes(
+        const geosun::splat::core::SplatData& splat,
+        const AdamOptimizer* optimizer) {
+        TrainingStateBytes out;
+        out.live_splats = static_cast<std::size_t>(splat.size());
+        out.params_bytes += tensor_logical_bytes(splat.means());
+        out.params_bytes += tensor_logical_bytes(splat.sh0());
+        out.params_bytes += tensor_logical_bytes(splat.shN());
+        out.params_bytes += tensor_logical_bytes(splat.scaling_raw());
+        out.params_bytes += tensor_logical_bytes(splat.rotation_raw());
+        out.params_bytes += tensor_logical_bytes(splat.opacity_raw());
+        out.params_bytes += tensor_logical_bytes(splat.sb_params_raw());
+        out.aux_bytes = tensor_logical_bytes(splat._densification_info) +
+                        tensor_logical_bytes(splat.deleted());
+        if (optimizer != nullptr) {
+            for (const auto type : AdamOptimizer::all_param_types()) {
+                const auto* state = optimizer->get_state(type);
+                if (state == nullptr) {
+                    continue;
+                }
+                out.optimizer_bytes += tensor_logical_bytes(state->exp_avg);
+                out.optimizer_bytes += tensor_logical_bytes(state->joint_bounds);
+                out.optimizer_bytes += tensor_logical_bytes(state->grad);
+            }
+        }
+        out.total_bytes = out.params_bytes + out.aux_bytes + out.optimizer_bytes;
+        return out;
+    }
+
     size_t vram_growth_limit(const geosun::splat::core::SplatData& splat_data,
                              const AdamOptimizer* optimizer,
                              const size_t transient_bytes_per_gaussian) {
@@ -360,14 +382,14 @@ namespace geosun::splat::training {
             arena_bytes = std::max(info.arena_capacity + info.recommit_bytes, info.peak_usage);
             arena_recommit = info.recommit_bytes;
         }
-        const auto ledger = compute_training_state_ledger(splat_data, optimizer);
+        const auto state_bytes = compute_training_state_bytes(splat_data, optimizer);
         // Refines peak above the steady state; the grown model's refines
         // must fit too. A refine already under way counts what it took so far.
         const size_t transient = std::max({transient_bytes_per_gaussian,
                                            g_refine_transient_per_gaussian.load(std::memory_order_relaxed),
                                            refine_window_transient_bytes() / n});
         const double per_gaussian =
-            static_cast<double>(ledger.total_bytes) / static_cast<double>(n) +
+            static_cast<double>(state_bytes.total_bytes) / static_cast<double>(n) +
             static_cast<double>(kStrategyBytesPerGaussian) +
             kArenaViewVariance * static_cast<double>(arena_bytes) / static_cast<double>(n);
 
@@ -391,7 +413,7 @@ namespace geosun::splat::training {
         if (const auto& means = splat_data.means(); means.external_storage_kind() == "splat.exportable" &&
                                                     means.capacity() > n) {
             available += static_cast<double>(means.capacity() - n) *
-                         static_cast<double>(ledger.params_bytes) / static_cast<double>(n);
+                         static_cast<double>(state_bytes.params_bytes) / static_cast<double>(n);
         }
         const auto rooms = [&](const size_t free_now) {
             const double usable = static_cast<double>(free_now) + available - reserve;
@@ -420,15 +442,7 @@ namespace geosun::splat::training {
         const size_t limit = room_after_arena <= 0.0 || room_after_refine <= 0.0
                                  ? 0
                                  : static_cast<size_t>((refine_bound ? room_after_refine : room_after_arena) / cost);
-        store_densification_room(DensificationVramRoom{
-            .capacity = n + limit,
-            .bytes_per_gaussian = static_cast<size_t>(std::ceil(cost))});
         return limit;
-    }
-
-    std::optional<DensificationVramRoom> densification_vram_room() {
-        const std::lock_guard lock(g_densification_room_mutex);
-        return g_densification_room;
     }
 
     void note_vram_growth_limit(const geosun::splat::core::SplatData& splat_data,
@@ -449,7 +463,7 @@ namespace geosun::splat::training {
         if (auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena()) {
             arena_bytes = arena->get_memory_info().arena_capacity;
         }
-        const size_t state_bytes = compute_training_state_ledger(splat_data, optimizer).total_bytes;
+        const size_t state_bytes = compute_training_state_bytes(splat_data, optimizer).total_bytes;
         // Every per-Gaussian buffer (model, optimizer, strategy) is direct storage.
         const size_t direct_bytes = std::max(geosun::splat::core::Tensor::cuda_direct_storage_live_bytes(), state_bytes);
         const size_t pool_bytes = pool_attribute(default_device_pool(), cudaMemPoolAttrReservedMemCurrent);

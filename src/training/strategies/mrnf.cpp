@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "mrnf.hpp"
-#include "core/alloc_counter.hpp"
 #include "core/assert.hpp"
 #include "core/camera.hpp"
 #include "core/cuda_error.hpp"
@@ -12,7 +11,6 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
 #include "training/mean_step_scale.cuh"
@@ -97,38 +95,6 @@ namespace geosun::splat::training {
         [[nodiscard]] float logit_clamped(const float p) {
             const float q = std::min(std::max(p, 1e-6f), 1.0f - 1e-6f);
             return std::log(q / (1.0f - q));
-        }
-
-        [[nodiscard]] std::size_t tensor_vram_required_bytes(
-            const geosun::splat::core::Tensor& tensor) noexcept {
-            return tensor.is_valid() && tensor.device() == geosun::splat::core::Device::CUDA
-                       ? tensor.bytes()
-                       : 0;
-        }
-
-        [[nodiscard]] std::size_t tensor_vram_allocated_bytes(
-            const geosun::splat::core::Tensor& tensor) noexcept {
-            if (!tensor.is_valid() || tensor.device() != geosun::splat::core::Device::CUDA) {
-                return 0;
-            }
-            if (tensor.capacity() == 0 || tensor.ndim() == 0) {
-                return tensor.bytes();
-            }
-            std::size_t row_elements = 1;
-            for (std::size_t dim = 1; dim < tensor.ndim(); ++dim) {
-                row_elements *= tensor.shape()[dim];
-            }
-            return tensor.committed_rows() * row_elements * geosun::splat::core::dtype_size(tensor.dtype());
-        }
-
-        void publish_required_allocated_pair(
-            geosun::splat::diagnostics::VramProfiler& profiler,
-            const std::string_view name,
-            const std::size_t required_bytes,
-            const std::size_t allocated_bytes) {
-            const std::string prefix = std::string("vram.audit.mrnf.") + std::string(name);
-            profiler.setGauge(prefix + ".required_bytes", static_cast<double>(required_bytes));
-            profiler.setGauge(prefix + ".allocated_bytes", static_cast<double>(allocated_bytes));
         }
 
         [[nodiscard]] double compute_decay_gamma(const double start, const double end, const size_t steps) {
@@ -506,14 +472,8 @@ namespace geosun::splat::training {
     void MRNF::initialize(const geosun::splat::core::param::OptimizationParameters& optimParams) {
         using namespace geosun::splat::core;
 
-        _strategy_required_peak_bytes = 0;
-        _strategy_allocated_peak_bytes = 0;
         _topology_frozen = false;
         reset_exchange_state();
-        _densify_n_required_peak_bytes = 0;
-        _densify_n_allocated_peak_bytes = 0;
-        _densify_child_required_peak_bytes = 0;
-        _densify_child_allocated_peak_bytes = 0;
         auto resolved_params = optimParams;
         resolved_params.resolve_mrnf_capacity_defaults();
         _params = std::make_unique<const geosun::splat::core::param::OptimizationParameters>(resolved_params);
@@ -594,7 +554,6 @@ namespace geosun::splat::training {
         else
             _rendered_count = geosun::splat::core::Tensor();
 
-        publish_vram_attribution();
         compute_bounds();
         refresh_camera_hull();
         _camera_free_space_capsules = {};
@@ -731,18 +690,15 @@ namespace geosun::splat::training {
 
         _edge_view_scores_clean = false;
         ++_edge_sample_count;
-        publish_vram_attribution();
     }
 
     void MRNF::pre_step(int iter, RenderOutput& render_output) {
         (void)render_output;
-        publish_vram_attribution();
         _precomputed_edge_scores = geosun::splat::core::Tensor();
         _edge_precompute_valid = false;
 
         if (!_params || !_params->use_edge_map || iter >= static_cast<int>(_params->stop_refine)) {
             reset_edge_accumulator();
-            publish_vram_attribution();
             return;
         }
 
@@ -758,7 +714,6 @@ namespace geosun::splat::training {
             _edge_view_counts.ndim() != 1 ||
             _edge_view_counts.numel() != static_cast<size_t>(_splat_data->size())) {
             reset_edge_accumulator();
-            publish_vram_attribution();
             return;
         }
 
@@ -788,7 +743,6 @@ namespace geosun::splat::training {
             }
         }
         _edge_precompute_valid = true;
-        publish_vram_attribution();
     }
 
     size_t MRNF::densification_row_count() const {
@@ -821,66 +775,6 @@ namespace geosun::splat::training {
         _edge_view_scores = geosun::splat::core::Tensor();
         _edge_sample_count = 0;
         _edge_view_scores_clean = false;
-    }
-
-    void MRNF::publish_vram_attribution() noexcept {
-        try {
-            auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
-            const bool publish_live = profiler.enabled();
-            if (!publish_live) {
-                return;
-            }
-
-            std::size_t strategy_required = 0;
-            std::size_t strategy_allocated = 0;
-            const auto account_tensor = [&](const std::string_view name,
-                                            const geosun::splat::core::Tensor& tensor) {
-                const auto required = tensor_vram_required_bytes(tensor);
-                const auto allocated = tensor_vram_allocated_bytes(tensor);
-                strategy_required += required;
-                strategy_allocated += allocated;
-                publish_required_allocated_pair(profiler, name, required, allocated);
-            };
-
-            account_tensor("refine_weight_max", _refine_weight_max);
-            account_tensor("free_mask", _free_mask);
-            account_tensor("refine_counts_device", _refine_counts_dev);
-            account_tensor("edge.precomputed_scores", _precomputed_edge_scores);
-            account_tensor("edge.score_sum", _edge_score_sum);
-            account_tensor("edge.view_counts", _edge_view_counts);
-            account_tensor("edge.view_scores", _edge_view_scores);
-            account_tensor("far_field_mask", _far_field_mask);
-            account_tensor("ray_depth_state", _ray_depth_state);
-            account_tensor("behind.distrust", _behind_distrust);
-            account_tensor("behind.front_ema", _behind_front_ema);
-            account_tensor("behind.back_ema", _behind_back_ema);
-            account_tensor("behind.obs_ema", _behind_obs_ema);
-            account_tensor("behind.front_confirm", _behind_front_confirm);
-            account_tensor("behind.step_front", _step_behind_front);
-            account_tensor("behind.step_back", _step_behind_back);
-            account_tensor("behind.step_confirm", _step_behind_confirm);
-
-            _strategy_required_peak_bytes =
-                std::max(_strategy_required_peak_bytes, strategy_required);
-            _strategy_allocated_peak_bytes =
-                std::max(_strategy_allocated_peak_bytes, strategy_allocated);
-
-            _densify_n_required_peak_bytes = std::max(
-                _densify_n_required_peak_bytes, _densify_n_scratch.required_bytes());
-            _densify_n_allocated_peak_bytes = std::max(
-                _densify_n_allocated_peak_bytes, _densify_n_scratch.resident_bytes());
-            publish_required_allocated_pair(
-                profiler, "strategy_peak", _strategy_required_peak_bytes,
-                _strategy_allocated_peak_bytes);
-            publish_required_allocated_pair(
-                profiler, "densify_n_scratch", _densify_n_required_peak_bytes,
-                _densify_n_allocated_peak_bytes);
-            publish_required_allocated_pair(
-                profiler, "densify_child", _densify_child_required_peak_bytes,
-                _densify_child_allocated_peak_bytes);
-        } catch (...) {
-            // Attribution must never alter the training control path.
-        }
     }
 
     void MRNF::post_render(int /*iter*/, RenderOutput& /*render_output*/) {
@@ -956,7 +850,6 @@ namespace geosun::splat::training {
             assert(!_refine_weight_max.is_valid());
             assert(_densify_n_scratch.resident_bytes() == 0);
             Tensor::trim_memory_pool();
-            publish_vram_attribution();
         }
 
         if (iter >= static_cast<int>(_params->stop_refine)) {
@@ -992,7 +885,6 @@ namespace geosun::splat::training {
             if (!behind_folded) {
                 fold_behind_distrust();
             }
-            publish_vram_attribution();
             return;
         }
 
@@ -1027,7 +919,6 @@ namespace geosun::splat::training {
             _precomputed_edge_scores = Tensor();
             _edge_precompute_valid = false;
         }
-        publish_vram_attribution();
     }
 
     void MRNF::for_each_gaussian_row(const std::function<void(geosun::splat::core::Tensor&)>& visit) {
@@ -1066,7 +957,6 @@ namespace geosun::splat::training {
         const size_t pruned_count = prune_mask.is_valid() ? prune_mask.count_nonzero() : 0;
         if (pruned_count > 0) {
             soft_delete_rows(compact_bool_indices(prune_mask, pruned_count));
-            LFS_COUNTER_ADD("strategy.mrnf.pruned", static_cast<int64_t>(pruned_count));
         }
     }
 
@@ -1230,9 +1120,7 @@ namespace geosun::splat::training {
     }
 
     void MRNF::refine(int iter) {
-        geosun::splat::core::alloc_counter::ScopedSite densify_site("densify");
         LOG_TIMER("MRNF::refine");
-        LFS_VRAM_SCOPE("MRNF::refine");
         const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
         using namespace geosun::splat::core;
         // Return cached per-step image buffers to cudaMemPool (stream-ordered,
@@ -1316,7 +1204,6 @@ namespace geosun::splat::training {
                 LOG_DEBUG("MRNF: soft-pruned {} splats at iter {} (active: {}, total slots: {})",
                           pruned_count, iter, active_count(), _splat_data->size());
             }
-            LFS_COUNTER_ADD("strategy.mrnf.pruned", pruned_count);
         }
         // Release prune_mask before grow_and_split allocates candidate/child buffers.
         prune_mask = Tensor();
@@ -1390,7 +1277,6 @@ namespace geosun::splat::training {
         }
 
         _densify_n_scratch.release();
-        publish_vram_attribution();
 
         // MRNF trim_memory_pool parity with MCMC/IGS+ after refine.
         // Epoch-pinned release: trim runs under the same render_mutex_ exclusive
@@ -1863,13 +1749,11 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor refine_candidates,
         const size_t exchange_quota) {
         LOG_TIMER("MRNF::grow_and_split");
-        LFS_VRAM_SCOPE("MRNF::grow_and_split");
         using namespace geosun::splat::core;
         GrowthResult result;
         const size_t n = static_cast<size_t>(_splat_data->size());
         const size_t current_active = active_count();
         _densify_n_scratch.ensure_n(n, Device::CUDA);
-        publish_vram_attribution();
 
         geosun::splat::core::Tensor active_mask;
         if (_free_mask.is_valid() && n > 0) {
@@ -2106,8 +1990,6 @@ namespace geosun::splat::training {
                     soft_delete_rows(victims);
                     result.exchange_victim_indices = victims;
                     result.exchange_victims = victims.numel();
-                    LFS_COUNTER_ADD("strategy.mrnf.exchanged",
-                                    static_cast<int64_t>(result.exchange_victims));
                 }
                 if (result.exchange_victims < wanted_victims) {
                     const size_t allowed_total = static_cast<size_t>(physical_budget) + result.exchange_victims;
@@ -2144,7 +2026,6 @@ namespace geosun::splat::training {
         }
 
         if (!split_indices.is_valid() || split_indices.numel() == 0) {
-            publish_vram_attribution();
             return result;
         }
 
@@ -2200,17 +2081,9 @@ namespace geosun::splat::training {
 
         // One active count for the log and the gauge, read only when either is on.
         const bool debug_log = geosun::splat::core::Logger::get().is_enabled(geosun::splat::core::LogLevel::Debug);
-        const bool gauges_on = geosun::splat::diagnostics::VramProfiler::instance().enabled();
-        const size_t live_after = debug_log || gauges_on ? active_count() : 0;
+        const size_t live_after = debug_log ? active_count() : 0;
         LOG_DEBUG("MRNF: split {} splats at iter {} (reused: {}, appended: {}, active: {}, total slots: {})",
                   K, iter, reused, n_append, live_after, _splat_data->size());
-        LFS_COUNTER_ADD("strategy.mrnf.split", K);
-        LFS_COUNTER_ADD("strategy.mrnf.appended", n_append);
-        if (gauges_on) {
-            LFS_GAUGE("model.gaussians.live", live_after);
-        }
-        LFS_GAUGE("model.gaussians.capacity", static_cast<double>(_splat_data->size()));
-        publish_vram_attribution();
         return result;
     }
 
@@ -2231,11 +2104,6 @@ namespace geosun::splat::training {
         // pool before the next phase; no later refine reads the prior children.
         DensifyChildWorkspace densify_ws;
         densify_ws.ensure(std::min(K, chunk_rows), sh_rest, use_shN, /*sh0_flat_layout=*/false, Device::CUDA);
-        _densify_child_required_peak_bytes = std::max(
-            _densify_child_required_peak_bytes, densify_ws.required_bytes());
-        _densify_child_allocated_peak_bytes = std::max(
-            _densify_child_allocated_peak_bytes, densify_ws.resident_bytes());
-        publish_vram_attribution();
 
         size_t reused = 0;
         size_t n_append = 0;
@@ -3626,7 +3494,6 @@ namespace geosun::splat::training {
             sync_mean_learning_rate();
         }
         ensure_mean_step_far_mask();
-        publish_vram_attribution();
     }
 
     bool MRNF::can_adopt_checkpoint_state(const IStrategy& loaded) const noexcept {
@@ -3686,7 +3553,6 @@ namespace geosun::splat::training {
         std::swap(_scale_lr_gamma, source._scale_lr_gamma);
         _ray_depth_state = geosun::splat::core::Tensor();
         sync_ray_depth();
-        publish_vram_attribution();
     }
 
     void MRNF::reserve_optimizer_capacity(size_t capacity) {

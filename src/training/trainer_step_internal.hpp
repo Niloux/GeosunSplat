@@ -35,7 +35,6 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/size_bucketed_pool.hpp"
 #include "depth_anchor_cache.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/scene_bundle.hpp"
@@ -48,7 +47,6 @@
 #include "training/live_model_mutation_guard.hpp"
 #include "training/morton_reorder.hpp"
 #include "training/screen_share.cuh"
-#include "training/vram_ledger.hpp"
 #include "losses/losses.hpp"
 #include "metrics/eval_mask.hpp"
 #include "optimizer/adam_optimizer.hpp"
@@ -209,93 +207,6 @@ namespace geosun::splat::training {
             }
         }
 
-        [[nodiscard]] inline size_t tensor_reserved_bytes(const geosun::splat::core::Tensor& tensor) {
-            if (!tensor.is_valid()) {
-                return 0;
-            }
-            if (tensor.capacity() == 0 || tensor.ndim() == 0) {
-                return tensor.bytes();
-            }
-            size_t row_elems = 1;
-            if (tensor.ndim() > 1) {
-                for (size_t dim = 1; dim < tensor.ndim(); ++dim) {
-                    row_elems *= tensor.shape()[dim];
-                }
-            }
-            return tensor.committed_rows() * row_elems * geosun::splat::core::dtype_size(tensor.dtype());
-        }
-
-        template <typename Entries>
-        inline void add_tensor_entry(Entries& entries, std::string label, const geosun::splat::core::Tensor& tensor) {
-            const size_t bytes = tensor_reserved_bytes(tensor);
-            if (bytes > 0) {
-                entries.emplace_back(std::move(label), bytes);
-            }
-        }
-
-        struct WorkspaceDisclosure {
-            size_t required = 0;
-            size_t allocated = 0;
-        };
-
-        [[nodiscard]] inline WorkspaceDisclosure photometric_workspace_bytes(
-            const losses::PhotometricLoss& photometric_loss) {
-            const auto& arena = photometric_loss.arena();
-            return {
-                .required = arena.required_bytes(),
-                .allocated = arena.allocated_bytes(),
-            };
-        }
-
-        [[nodiscard]] inline size_t ssim_map_workspace_bytes(const kernels::SSIMMapWorkspace& workspace) {
-            return tensor_reserved_bytes(workspace.ssim_map);
-        }
-
-        [[nodiscard]] inline bool live_vram_profiler_enabled() {
-            return geosun::splat::diagnostics::VramProfiler::instance().enabled();
-        }
-
-        inline void record_vram_current(std::string_view scope,
-                                        std::string_view label,
-                                        const size_t bytes,
-                                        const bool publish_zero = false,
-                                        const geosun::splat::diagnostics::VramAllocationMethod method =
-                                            geosun::splat::diagnostics::VramAllocationMethod::External) {
-            if (bytes == 0 && !publish_zero) {
-                return;
-            }
-            geosun::splat::diagnostics::VramProfiler::instance().recordCurrentBytes(scope, label, bytes, method);
-        }
-
-        inline void record_vram_tensor(std::string_view scope,
-                                       std::string_view label,
-                                       const geosun::splat::core::Tensor& tensor) {
-            const auto method = tensor.external_storage_kind() == "cuda.direct"
-                                    ? geosun::splat::diagnostics::VramAllocationMethod::Direct
-                                : tensor.is_external_storage()
-                                    ? geosun::splat::diagnostics::VramAllocationMethod::External
-                                    : geosun::splat::diagnostics::VramAllocationMethod::Unknown;
-            record_vram_current(scope, label, tensor_reserved_bytes(tensor), false, method);
-        }
-
-        inline void record_rasterizer_arena_disclosure(std::string_view scope) {
-            auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena();
-            if (!arena) {
-                return;
-            }
-            const auto info = arena->get_memory_info();
-            record_vram_current(scope, "arena.capacity", info.arena_capacity);
-            record_vram_current(scope, "arena.current_usage", info.current_usage);
-            record_vram_current(scope, "arena.peak_usage", info.peak_usage);
-            auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
-            profiler.setGauge("vram.audit.rasterizer_arena.required_bytes",
-                              static_cast<double>(info.required_bytes));
-            profiler.setGauge("vram.audit.rasterizer_arena.allocated_bytes",
-                              static_cast<double>(info.arena_capacity));
-            profiler.setGauge("vram.audit.rasterizer_arena.current_usage_bytes",
-                              static_cast<double>(info.current_usage));
-        }
-
         inline void resize_rasterizer_arena_at_boundary(std::string_view boundary,
                                                         bool release_all) {
             auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena();
@@ -316,113 +227,6 @@ namespace geosun::splat::training {
                     geosun::splat::core::GlobalArenaManager::instance().clear_external_backing();
                 }
             }
-        }
-
-        inline void record_vram_entries(std::string_view scope,
-                                        const std::vector<std::pair<std::string, size_t>>& entries) {
-            for (const auto& [name, bytes] : entries) {
-                record_vram_current(scope, name, bytes);
-            }
-        }
-
-        inline void record_pipeline_vram_breakdown(
-            const std::shared_ptr<geosun::splat::io::PipelinedImageLoader>& loader) {
-            if (!loader) {
-                record_vram_current("io.pipeline", "output_queue.images", 0, true);
-                record_vram_current("io.pipeline", "output_queue.masks", 0, true);
-                record_vram_current("io.pipeline", "pending.images", 0, true);
-                record_vram_current("io.pipeline", "pending.masks", 0, true);
-                return;
-            }
-            const auto stats = loader->get_gpu_memory_stats();
-            record_vram_current("io.pipeline", "output_queue.images", stats.output_image_bytes, true);
-            record_vram_current("io.pipeline", "output_queue.masks", stats.output_mask_bytes, true);
-            record_vram_current("io.pipeline", "pending.images", stats.pending_image_bytes, true);
-            record_vram_current("io.pipeline", "pending.masks", stats.pending_mask_bytes, true);
-        }
-
-        inline void record_splat_vram_breakdown(const geosun::splat::core::SplatData& splat) {
-            std::vector<std::pair<std::string, size_t>> entries;
-            add_tensor_entry(entries, "means", splat.means());
-            add_tensor_entry(entries, "sh0", splat.sh0());
-            add_tensor_entry(entries, "shN", splat.shN());
-            add_tensor_entry(entries, "sb_params", splat.sb_params_raw());
-            add_tensor_entry(entries, "scaling", splat.scaling_raw());
-            add_tensor_entry(entries, "rotation", splat.rotation_raw());
-            add_tensor_entry(entries, "opacity", splat.opacity_raw());
-            add_tensor_entry(entries, "deleted", splat.deleted());
-            add_tensor_entry(entries, "densification_info", splat._densification_info);
-            record_vram_entries("model.gaussians", entries);
-        }
-
-        inline void record_optimizer_vram_breakdown(const AdamOptimizer& optimizer) {
-            geosun::splat::diagnostics::VramProfiler::instance().setGauge(
-                "vram.audit.tensor.cuda_direct_live_bytes",
-                static_cast<double>(geosun::splat::core::Tensor::cuda_direct_storage_live_bytes()));
-            for (const auto type : AdamOptimizer::all_param_types()) {
-                const auto* state = optimizer.get_state(type);
-                if (!state) {
-                    continue;
-                }
-                const std::string prefix =
-                    type == ParamType::Means      ? "means"
-                    : type == ParamType::Sh0      ? "sh0"
-                    : type == ParamType::Scaling  ? "scaling"
-                    : type == ParamType::Rotation ? "rotation"
-                    : type == ParamType::Opacity  ? "opacity"
-                                                  : "sb_params";
-                record_vram_tensor("optimizer.adam", prefix + ".grad", state->grad);
-                record_vram_tensor("optimizer.adam", prefix + ".exp_avg", state->exp_avg);
-            }
-        }
-
-        inline void record_gsplat_vram_breakdown(const GsplatRasterizeContext& ctx,
-                                                 const RenderOutput& output,
-                                                 const geosun::splat::core::Tensor& gt_tile,
-                                                 const geosun::splat::core::Tensor& bg_tile,
-                                                 const geosun::splat::core::Tensor& tile_error_map) {
-            constexpr std::string_view scope = "rasterizer.gsplat";
-            if (auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena()) {
-                std::size_t frame_bytes = 0;
-                for (const auto& buffer : arena->get_frame_buffers(ctx.frame_id)) {
-                    frame_bytes += buffer.size;
-                }
-                record_vram_current(scope, "arena.frame_buffers", frame_bytes);
-            }
-            record_rasterizer_arena_disclosure(scope);
-            if (ctx.isect_keys32_ptr != nullptr) {
-                record_vram_current(scope, "forward.isect_keys32",
-                                    static_cast<std::size_t>(ctx.n_isects) * sizeof(std::uint32_t));
-                record_vram_current(scope, "forward.isect_ids", 0);
-            } else {
-                record_vram_current(scope, "forward.isect_keys32", 0);
-                record_vram_current(scope, "forward.isect_ids",
-                                    static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int64_t));
-            }
-            record_vram_current(scope, "forward.flatten_ids",
-                                static_cast<std::size_t>(ctx.n_isects) * sizeof(std::int32_t));
-            const auto vmm_stats = gsplat_lfs::intersect_thread_local_cache_stats();
-            record_vram_current(scope, "vmm.committed_bytes", vmm_stats.total_committed_bytes,
-                                false, geosun::splat::diagnostics::VramAllocationMethod::Direct);
-            auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
-            profiler.setGauge("vram.audit.cuda.standalone_vmm_bytes",
-                              static_cast<double>(geosun::splat::core::VmmDeviceBuffer::standalone_committed_bytes()));
-            const auto proc_snap = profiler.snapshot().process;
-            const std::size_t pool_slack =
-                (proc_snap.cuda_pool_valid && proc_snap.cuda_pool_reserved > proc_snap.cuda_pool_used)
-                    ? (proc_snap.cuda_pool_reserved - proc_snap.cuda_pool_used)
-                    : 0;
-            profiler.setGauge("vram.audit.cuda_pool.reserved_minus_used_bytes",
-                              static_cast<double>(pool_slack));
-            record_vram_tensor(scope, "output.image", output.image);
-            record_vram_tensor(scope, "output.alpha", output.alpha);
-            record_vram_tensor(scope, "camera.K_tensor", ctx.K_tensor);
-            record_vram_tensor(scope, "camera.radial_cuda", ctx.radial_cuda);
-            record_vram_tensor(scope, "camera.tangential_cuda", ctx.tangential_cuda);
-            record_vram_tensor(scope, "camera.thin_prism_cuda", ctx.thin_prism_cuda);
-            record_vram_tensor("train.inputs", "gt_tile", gt_tile);
-            record_vram_tensor("train.inputs", "background_tile", bg_tile);
-            record_vram_tensor("train.losses", "densification_error_map.live", tile_error_map);
         }
 
         inline void syncTrainingSceneTopology(geosun::splat::core::Scene* const scene,

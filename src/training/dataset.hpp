@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include "core/alloc_counter.hpp"
 #include "core/camera.hpp"
 #include "core/logger.hpp"
 #include "core/normal_prior_rotation.hpp"

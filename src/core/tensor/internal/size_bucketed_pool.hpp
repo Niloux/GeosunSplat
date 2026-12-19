@@ -3,12 +3,10 @@
 
 #pragma once
 
-#include "core/alloc_counter.hpp"
 #include "core/cuda_error.hpp"
 #include "core/export.hpp"
 #include "core/logger.hpp"
 #include "cuda_event_pool.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -399,7 +397,6 @@ namespace geosun::splat::core {
                     return nullptr;
                 }
             }
-            alloc_counter::record_site(alloc_counter::Site::PoolBucket);
             stats_.alloc_count.fetch_add(1, std::memory_order_relaxed);
             stats_.bytes_wasted.fetch_add(bucket_size - bytes, std::memory_order_relaxed);
             account_live_allocation(bytes);
@@ -589,16 +586,7 @@ namespace geosun::splat::core {
         SizeBucketedPool& operator=(const SizeBucketedPool&) = delete;
 
     private:
-        // Publish the live reuse-cache size so the HUD can split it out of
-        // cuda.pool.untracked_used: these are freed-but-retained cudaMallocAsync
-        // buffers, still in the pool's UsedMemCurrent but dropped from the tensor
-        // allocator's live map. Reclaimable via trim_cache().
-        void publish_cache_bytes() const {
-            geosun::splat::diagnostics::VramProfiler::instance().setCudaPoolBucketCacheBytes(
-                stats_.bytes_cached.load(std::memory_order_relaxed));
-            geosun::splat::diagnostics::VramProfiler::instance().setCudaPoolBucketLiveWasteBytes(
-                stats_.live_rounding_waste.load(std::memory_order_relaxed));
-        }
+        void publish_cache_bytes() const {}
 
         void retire_live_allocation(const size_t bytes) {
             stats_.live_rounding_waste.fetch_sub(

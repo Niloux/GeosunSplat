@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include "core/error.hpp"
-#include "core/error_bus.hpp"
 #include "core/logger.hpp"
 
 #include <algorithm>
@@ -47,25 +45,7 @@ namespace geosun::splat::io {
     inline void notify_invalid_dataset_cameras(const std::vector<std::string>& names) {
         if (names.empty())
             return;
-        const std::string message = format_invalid_dataset_cameras_warning(names);
-        LOG_WARN("{}", message);
-        geosun::splat::ErrorBus::instance().publish(geosun::splat::ErrorNotification{
-            .error = geosun::splat::make_error(geosun::splat::ErrorInit{
-                .code = geosun::splat::ErrorCode::InvalidArgument,
-                .domain = geosun::splat::ErrorDomain::IO,
-                .severity = geosun::splat::Severity::Warning,
-                .retryability = geosun::splat::Retryability::NotRetryable,
-                .user_message = message,
-                .detail = message,
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-                .fields = geosun::splat::SmallFields{}
-                              .add("invalid_camera_count", static_cast<std::int64_t>(names.size()))
-                              .add("examples", join_invalid_dataset_camera_examples(names)),
-            }),
-            .surface = geosun::splat::ErrorSurface::Toast,
-            .actions = {},
-            .operation_id = geosun::splat::OperationId::generate(),
-        });
+        LOG_WARN("{}", format_invalid_dataset_cameras_warning(names));
     }
 
 } // namespace geosun::splat::io

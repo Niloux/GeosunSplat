@@ -304,7 +304,6 @@ namespace geosun::splat::training {
             size_t append_start,
             size_t K,
             const geosun::splat::core::Tensor* child_sb = nullptr);
-        void publish_vram_attribution() noexcept;
         size_t active_count() const;
         size_t free_count() const;
         [[nodiscard]] geosun::splat::core::Tensor get_active_indices() const;
@@ -378,13 +377,6 @@ namespace geosun::splat::training {
 
         DensifyNScratch _densify_n_scratch;
         geosun::splat::core::Tensor _refine_counts_dev;
-
-        std::size_t _strategy_required_peak_bytes = 0;
-        std::size_t _strategy_allocated_peak_bytes = 0;
-        std::size_t _densify_n_required_peak_bytes = 0;
-        std::size_t _densify_n_allocated_peak_bytes = 0;
-        std::size_t _densify_child_required_peak_bytes = 0;
-        std::size_t _densify_child_allocated_peak_bytes = 0;
 
         mrnf_strategy::MRNFBounds _bounds = {};
         bool _bounds_valid = false;

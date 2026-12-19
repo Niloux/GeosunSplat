@@ -65,6 +65,18 @@ namespace geosun::splat::training {
     // subset; never a deleted row. None when they fit.
     [[nodiscard]] std::optional<geosun::splat::core::Tensor> rows_over_cap(const geosun::splat::core::SplatData& splat_data, int max_cap);
 
+    struct TrainingStateBytes {
+        std::size_t live_splats = 0;
+        std::size_t params_bytes = 0;
+        std::size_t aux_bytes = 0;
+        std::size_t optimizer_bytes = 0;
+        std::size_t total_bytes = 0;
+    };
+
+    [[nodiscard]] TrainingStateBytes compute_training_state_bytes(
+        const geosun::splat::core::SplatData& splat,
+        const AdamOptimizer* optimizer);
+
     // Gaussians the device can still add without running the rasterizer out
     // of memory. Each new Gaussian costs its persistent state (parameters,
     // optimizer moments, gradients, strategy buffers) and its share of the

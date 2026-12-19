@@ -16,7 +16,6 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "cuda/image_format_kernels.cuh"
 #include "cuda/masked_image_fill.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "io/nvjpeg_decoder.hpp"
 
 #include <cuda_runtime.h>
@@ -1076,15 +1075,7 @@ namespace geosun::splat::io {
             decoded_frame_ring_->reclaim_idle();
     }
 
-    void PipelinedImageLoader::publish_loader_vram_gauges() const {
-        const auto ring = decoded_frame_ring_;
-        auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
-        if (!ring) {
-            return;
-        }
-        profiler.setGauge("vram.audit.io.decoded_frame_ring.bytes",
-                          static_cast<double>(ring->storage_bytes()));
-    }
+    void PipelinedImageLoader::publish_loader_vram_gauges() const {}
 
     PipelinedImageLoader::CacheStats PipelinedImageLoader::get_stats() const {
         CacheStats s;
@@ -2627,7 +2618,6 @@ namespace geosun::splat::io {
     }
 
     void PipelinedImageLoader::gpu_batch_decode_thread_func() {
-        LFS_VRAM_SCOPE("io.image_loader");
         // Tensor ops on this thread (decode targets, format conversion) home
         // onto the decode stream so they order with the explicit-stream kernels.
         const geosun::splat::core::CUDAStreamGuard stream_guard(decode_stream_);

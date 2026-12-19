@@ -7,7 +7,6 @@
 #include "core/crash_handler.hpp"
 #include "core/logger.hpp"
 #include "core/source_site.hpp"
-#include "diagnostics/vram_profiler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -100,12 +99,12 @@ namespace geosun::splat::core {
 
         std::atomic<std::size_t> g_total_vmm_committed_bytes{0};
         std::atomic<std::size_t> g_standalone_vmm_committed_bytes{0};
-        std::mutex g_standalone_vmm_notify_mutex;
 
         void adjust_vmm_accounting(const std::size_t old_bytes,
                                    const std::size_t new_bytes,
                                    const bool track_standalone,
                                    const bool notify_profiler = true) noexcept {
+            (void)notify_profiler;
             if (old_bytes == new_bytes) {
                 return;
             }
@@ -113,23 +112,13 @@ namespace geosun::splat::core {
                 const std::size_t delta = new_bytes - old_bytes;
                 g_total_vmm_committed_bytes.fetch_add(delta, std::memory_order_relaxed);
                 if (track_standalone) {
-                    std::lock_guard lock(g_standalone_vmm_notify_mutex);
-                    const std::size_t updated =
-                        g_standalone_vmm_committed_bytes.fetch_add(delta, std::memory_order_relaxed) + delta;
-                    if (notify_profiler) {
-                        geosun::splat::diagnostics::VramProfiler::instance().setCudaStandaloneVmmBytes(updated);
-                    }
+                    g_standalone_vmm_committed_bytes.fetch_add(delta, std::memory_order_relaxed);
                 }
             } else {
                 const std::size_t delta = old_bytes - new_bytes;
                 g_total_vmm_committed_bytes.fetch_sub(delta, std::memory_order_relaxed);
                 if (track_standalone) {
-                    std::lock_guard lock(g_standalone_vmm_notify_mutex);
-                    const std::size_t updated =
-                        g_standalone_vmm_committed_bytes.fetch_sub(delta, std::memory_order_relaxed) - delta;
-                    if (notify_profiler) {
-                        geosun::splat::diagnostics::VramProfiler::instance().setCudaStandaloneVmmBytes(updated);
-                    }
+                    g_standalone_vmm_committed_bytes.fetch_sub(delta, std::memory_order_relaxed);
                 }
             }
         }

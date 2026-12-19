@@ -216,10 +216,9 @@ namespace geosun::splat::core {
         std::unordered_map<void*, AllocationInfo> allocated_blocks_;
 
         void update_peaks_locked();
-        void publish_stats_locked() const;
         std::vector<Block> take_evictions_locked();
         void release_blocks(std::vector<Block> blocks, bool count_as_evictions);
-        void empty_cache_impl(bool publish_stats);
+        void empty_cache_impl();
         static bool record_uses(Block& block, const std::vector<cudaStream_t>& streams);
 
         mutable std::mutex mutex_;

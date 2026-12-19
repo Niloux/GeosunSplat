@@ -7,7 +7,6 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/runtime_paths.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "product_identity.hpp"
 #include <algorithm>
 #include <array>
@@ -1076,26 +1075,12 @@ namespace geosun::splat::core {
                              const SourceSite loc)
         : level_(level),
           loc_(loc) {
-        const bool log_enabled = Logger::get().is_enabled(level_);
-        try {
-            diagnostics_scope_active_ = geosun::splat::diagnostics::VramProfiler::instance().enabled();
-        } catch (...) {
-            diagnostics_scope_active_ = false;
-        }
-
-        disabled_ = !log_enabled && !diagnostics_scope_active_;
+        disabled_ = !Logger::get().is_enabled(level_);
         if (disabled_)
             return;
 
         start_ = std::chrono::high_resolution_clock::now();
         name_ = name;
-        if (diagnostics_scope_active_) {
-            try {
-                geosun::splat::diagnostics::VramProfiler::instance().pushTimerScope(name_);
-            } catch (...) {
-                diagnostics_scope_active_ = false;
-            }
-        }
     }
 
     ScopedTimer::ScopedTimer(const std::string_view name, const double min_log_ms,
@@ -1109,12 +1094,6 @@ namespace geosun::splat::core {
             return;
         const auto duration = std::chrono::high_resolution_clock::now() - start_;
         const auto ms = std::chrono::duration<double, std::milli>(duration).count();
-        if (diagnostics_scope_active_) {
-            try {
-                geosun::splat::diagnostics::VramProfiler::instance().popTimerScope(ms);
-            } catch (...) {
-            }
-        }
         if (ms < min_log_ms_)
             return;
         if (Logger::get().is_enabled(level_))

@@ -820,19 +820,6 @@ namespace geosun::splat::training {
                 } else {
                     loss_accumulator_.zero_();
                 }
-                if (live_vram_profiler_enabled() && strategy_) {
-                    record_splat_vram_breakdown(strategy_->get_model());
-                    record_optimizer_vram_breakdown(gaussian_optimizer);
-                    publish_training_state_ledger(strategy_->get_model(),
-                                                  &gaussian_optimizer);
-                    record_vram_tensor("train.persistent", "loss_accumulator", loss_accumulator_);
-                    record_vram_tensor("train.persistent", "pipelined_mask", pipelined_mask_);
-                    record_vram_tensor("train.persistent", "pipelined_depth", pipelined_depth_);
-                    record_vram_tensor("train.persistent", "pipelined_normal", pipelined_normal_);
-                    record_vram_tensor("train.persistent", "background", background_);
-                    record_vram_tensor("train.persistent", "background_skybox", skybox_bg_buffer_);
-                    record_pipeline_vram_breakdown(getActiveImageLoader());
-                }
                 LossBreakdownTensors loss_breakdown;
                 const bool capture_breakdown = is_loss_readback_iteration(iter);
                 [[maybe_unused]] const auto accum_term = [capture_breakdown](geosun::splat::core::Tensor& dst, const geosun::splat::core::Tensor& src) {
@@ -1413,7 +1400,6 @@ namespace geosun::splat::training {
                             geosun::splat::core::Tensor grid_out;
                             if (cam_light_active) {
                                 nvtxRangePush("camera_light_grid_forward");
-                                LFS_VRAM_SCOPE("train.camera_light_grid.forward");
                                 cam_light_unclamped = fg_base.clone();
                                 camera_light_grid_->apply_in_place(cam_light_unclamped, cam_light_slot, global_depth_guide);
                                 grid_input_saved = cam_light_unclamped;
@@ -1424,8 +1410,6 @@ namespace geosun::splat::training {
 
                             if (grid_active_this_iter) {
                                 nvtxRangePush("bilateral_grid_forward");
-                                LFS_VRAM_SCOPE("train.bilateral_grid.forward");
-                                LOG_VRAM_DIFF("train.bilateral_grid.forward");
                                 grid_out = grid_input_saved.clone();
                                 bilateral_grid_->apply_in_place(grid_out, cam->uid(), depth_guide);
                                 nvtxRangePop();
@@ -1461,15 +1445,12 @@ namespace geosun::splat::training {
 
                             if (glare_active) {
                                 nvtxRangePush("camera_veiling_glare_forward");
-                                LFS_VRAM_SCOPE("train.camera_veiling_glare.forward");
                                 camera_veiling_glare_->apply_in_place(scene_lit, cam_light_slot);
                                 nvtxRangePop();
                             }
 
                             if (ppisp_on) {
                                 nvtxRangePush("ppisp_forward");
-                                LFS_VRAM_SCOPE("train.ppisp.forward");
-                                LOG_VRAM_DIFF("train.ppisp.forward");
                                 corrected_image = ppisp_->apply(
                                     scene_lit, cam->camera_id(), cam->uid(), {}, true);
                                 nvtxRangePop();
@@ -1587,8 +1568,6 @@ namespace geosun::splat::training {
                                step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore))) &&
                             step_params.lambda_dssim > 0.0f;
                         {
-                            LFS_VRAM_SCOPE("train.photometric_loss");
-                            LOG_VRAM_DIFF("train.photometric_loss");
                             if (use_mask) {
                                 if (!composite_target_alpha_ && pipelined_mask_.is_valid() &&
                                     pipelined_mask_.numel() > 0) {
@@ -1701,8 +1680,6 @@ namespace geosun::splat::training {
                             output.depth.numel() > 0 &&
                             output.alpha.is_valid() &&
                             output.alpha.numel() > 0) {
-                            LFS_VRAM_SCOPE("train.depth_loss");
-                            LOG_VRAM_DIFF("train.depth_loss");
 
                             geosun::splat::core::Tensor target_depth;
                             bool depth_own_size = false;
@@ -1919,8 +1896,6 @@ namespace geosun::splat::training {
                             output.normal.numel() > 0 &&
                             output.alpha.is_valid() &&
                             output.alpha.numel() > 0) {
-                            LFS_VRAM_SCOPE("train.normal_loss");
-                            LOG_VRAM_DIFF("train.normal_loss");
 
                             geosun::splat::core::Tensor target_normal;
                             bool normal_own_size = false;
@@ -2273,7 +2248,6 @@ namespace geosun::splat::training {
                         if (gsplat_ctx && normal_supervision_started &&
                             step_params.depth_distortion_weight > 0.0f &&
                             output.depth_sq.is_valid() && output.depth_sq.numel() > 0) {
-                            LFS_VRAM_SCOPE("train.depth_distortion_loss");
                             geosun::splat::core::Tensor rendered_depth = output.depth.squeeze(0).contiguous();
                             geosun::splat::core::Tensor rendered_depth_sq = output.depth_sq.squeeze(0).contiguous();
                             geosun::splat::core::Tensor rendered_alpha = output.alpha.squeeze(0).contiguous();
@@ -2404,8 +2378,6 @@ namespace geosun::splat::training {
 
                         // 2) Extract error map from workspace's ssim_map
                         if (use_pixel_error_densification) {
-                            LFS_VRAM_SCOPE("train.densification_error_map");
-                            LOG_VRAM_DIFF("train.densification_error_map");
                             // The blur-tolerant SSIM always fills the decoupled workspaces; its error map is
                             // squared, so well-fit pixels add little and strong structure errors lead, and keeps
                             // its scale across views (no per-view normalization below).
@@ -2572,8 +2544,6 @@ namespace geosun::splat::training {
                         }
 
                         if (tile_error_map.is_valid() && !(blur_sigma_ > 0.0f)) {
-                            LFS_VRAM_SCOPE("train.densification_error_map");
-                            LOG_VRAM_DIFF("train.densification_error_map.normalize");
                             const auto map_mean = tile_error_map.mean();
                             geosun::splat::core::pin_operands({&tile_error_map, &map_mean});
                             geosun::splat::training::kernels::launch_normalize_by_device_scalar(
@@ -2583,31 +2553,6 @@ namespace geosun::splat::training {
 
                         if (tile_error_map.is_valid() && has_blur_weight) {
                             tile_error_map.mul_(std::clamp(*diffuse_sidecar, 0.0f, 1.0f));
-                        }
-
-                        if (live_vram_profiler_enabled()) {
-                            if (gsplat_ctx) {
-                                record_gsplat_vram_breakdown(*gsplat_ctx, output, gt_tile, bg_tile, tile_error_map);
-                            }
-                            record_vram_tensor("train.losses", "tile_loss", tile_loss);
-                            record_vram_tensor("train.losses", "tile_grad_corrected", tile_grad);
-                            record_vram_tensor("train.losses", "tile_grad_alpha", tile_grad_alpha);
-                            record_vram_tensor("train.losses", "densification_error_map.live", tile_error_map);
-                            {
-                                const auto loss_ws =
-                                    photometric_workspace_bytes(photometric_loss_);
-                                record_vram_current("train.losses", "loss_workspace_arena",
-                                                    loss_ws.allocated);
-                                auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
-                                profiler.setGauge("vram.audit.loss_workspace.required_bytes",
-                                                  static_cast<double>(loss_ws.required));
-                                profiler.setGauge("vram.audit.loss_workspace.allocated_bytes",
-                                                  static_cast<double>(loss_ws.allocated));
-                            }
-                            record_vram_current("train.losses", "densification_ssim.workspace",
-                                                ssim_map_workspace_bytes(densification_ssim_workspace_));
-                            record_vram_tensor("train.losses", "densification_error_map.buffer", densification_error_map_);
-                            record_vram_tensor("train.losses", "edge_map_buffer", edge_map_buffer_);
                         }
 
                         loss_tensor_gpu = loss_tensor_gpu + tile_loss;
@@ -2628,8 +2573,6 @@ namespace geosun::splat::training {
                         if (exposure_correction) {
                             if (ppisp_on) {
                                 nvtxRangePush("ppisp_backward");
-                                LFS_VRAM_SCOPE("train.ppisp.backward");
-                                LOG_VRAM_DIFF("train.ppisp.backward");
                                 ppisp_->backward_in_place(
                                     scene_lit, raster_grad, cam->camera_id(), cam->uid(), true);
                                 nvtxRangePop();
@@ -2641,7 +2584,6 @@ namespace geosun::splat::training {
                             }
                             if (glare_active) {
                                 nvtxRangePush("camera_veiling_glare_backward");
-                                LFS_VRAM_SCOPE("train.camera_veiling_glare.backward");
                                 camera_veiling_glare_->backward(raster_grad, cam_light_slot);
                                 nvtxRangePop();
                             }
@@ -2650,14 +2592,11 @@ namespace geosun::splat::training {
                             }
                             if (grid_active_this_iter) {
                                 nvtxRangePush("bilateral_grid_backward");
-                                LFS_VRAM_SCOPE("train.bilateral_grid.backward");
-                                LOG_VRAM_DIFF("train.bilateral_grid.backward");
                                 bilateral_grid_->backward_in_place(grid_input_saved, raster_grad, cam->uid(), depth_guide);
                                 nvtxRangePop();
                             }
                             if (cam_light_active) {
                                 nvtxRangePush("camera_light_grid_backward");
-                                LFS_VRAM_SCOPE("train.camera_light_grid.backward");
                                 camera_light_grid_->backward_in_place(
                                     fg_base, raster_grad, cam_light_slot, global_depth_guide);
                                 nvtxRangePop();
@@ -2740,8 +2679,6 @@ namespace geosun::splat::training {
                         } else {
                             if (ppisp_on) {
                                 nvtxRangePush("ppisp_backward");
-                                LFS_VRAM_SCOPE("train.ppisp.backward");
-                                LOG_VRAM_DIFF("train.ppisp.backward");
                                 ppisp_->backward_in_place(ppisp_input, raster_grad, cam->camera_id(), cam->uid());
                                 ppisp_input = {};
                                 nvtxRangePop();
@@ -2749,8 +2686,6 @@ namespace geosun::splat::training {
 
                             if (grid_on) {
                                 nvtxRangePush("bilateral_grid_backward");
-                                LFS_VRAM_SCOPE("train.bilateral_grid.backward");
-                                LOG_VRAM_DIFF("train.bilateral_grid.backward");
                                 bilateral_grid_->backward_in_place(output.image, raster_grad, cam->uid());
                                 nvtxRangePop();
                             }
@@ -2781,8 +2716,6 @@ namespace geosun::splat::training {
                         // Accumulate here and commit skybox_->step() only after Gaussian optimizer commit succeeds.
                         if (skybox_learns && skybox_ && bg_image.is_valid() && output.alpha.is_valid()) {
                             nvtxRangePush("skybox_backward");
-                            LFS_VRAM_SCOPE("train.skybox_background.backward");
-                            LOG_VRAM_DIFF("train.skybox_background.backward");
                             if (step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
                                 use_mask && mask_tile.is_valid() && gt_tile.is_valid()) {
                                 geosun::splat::core::Tensor sky_target = gt_tile;
@@ -2815,8 +2748,6 @@ namespace geosun::splat::training {
                         record_timing_bwd_start();
                         nvtxRangePush("rasterize_backward");
                         {
-                            LFS_VRAM_SCOPE("train.rasterize_backward");
-                            LOG_VRAM_DIFF("train.rasterize_backward");
                             if (gsplat_ctx) {
                                 auto grad_alpha = tile_grad_alpha.is_valid()
                                                       ? tile_grad_alpha

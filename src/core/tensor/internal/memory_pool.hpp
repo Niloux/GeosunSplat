@@ -4,13 +4,11 @@
 #pragma once
 
 #include "allocation_profiler.hpp"
-#include "core/alloc_counter.hpp"
 #include "core/cuda_error.hpp"
 #include "core/export.hpp"
 #include "core/logger.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "cuda_event_pool.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "gpu_slab_allocator.hpp"
 #include "size_bucketed_pool.hpp"
 #include "stream_lifetime.hpp"
@@ -206,7 +204,6 @@ namespace geosun::splat::core {
                 cudaError_t err = cudaMallocAsync(&ptr, bucket_size, stream);
                 if (err == cudaSuccess) {
                     SizeBucketedPool::instance().account_live_allocation(bytes);
-                    alloc_counter::record_site(alloc_counter::Site::PoolBucket);
                     stats_.bucket_allocs.fetch_add(1, std::memory_order_relaxed);
                     stats_.bucket_bytes.fetch_add(bytes, std::memory_order_relaxed);
                     stats_.bucket_waste.fetch_add(bucket_size - bytes, std::memory_order_relaxed);
@@ -247,7 +244,6 @@ namespace geosun::splat::core {
                     err = cudaMallocAsync(&ptr, bytes, stream);
                 }
                 if (err == cudaSuccess) {
-                    alloc_counter::record_site(alloc_counter::Site::PoolAsync);
                     stats_.async_allocs.fetch_add(1, std::memory_order_relaxed);
                     stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
                     track_allocation(
@@ -301,7 +297,6 @@ namespace geosun::splat::core {
             const auto pre_call_state = sample_cuda_pre_call_state(stream);
             const cudaError_t err = cudaMallocAsync(&ptr, bytes, stream);
             if (err == cudaSuccess) {
-                alloc_counter::record_site(alloc_counter::Site::PoolAsync);
                 stats_.async_allocs.fetch_add(1, std::memory_order_relaxed);
                 stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
                 track_allocation(ptr, bytes, AllocMethod::Async, stream);
@@ -693,7 +688,6 @@ namespace geosun::splat::core {
                 return nullptr;
             }
 
-            alloc_counter::record_site(alloc_counter::Site::PoolDirect);
             stats_.direct_allocs.fetch_add(1, std::memory_order_relaxed);
             stats_.direct_bytes.fetch_add(bytes, std::memory_order_relaxed);
             direct_alloc_count_.fetch_add(1, std::memory_order_release);
@@ -710,12 +704,6 @@ namespace geosun::splat::core {
         void track_allocation(void* ptr, size_t size, AllocMethod method, cudaStream_t stream = nullptr) {
             std::lock_guard<std::mutex> lock(map_mutex_);
             allocation_map_[ptr] = {size, method, stream, {}};
-            try {
-                geosun::splat::diagnostics::VramProfiler::instance().recordAllocation(
-                    ptr, size, to_vram_method(method), current_label());
-            } catch (...) {
-                // Diagnostics must never make CUDA allocation fail.
-            }
         }
 
         bool take_allocation(void* ptr, AllocationInfo& info) {
@@ -725,11 +713,6 @@ namespace geosun::splat::core {
                 return false;
             info = std::move(it->second);
             allocation_map_.erase(it);
-            try {
-                geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(ptr);
-            } catch (...) {
-                // Diagnostics must never make CUDA deallocation fail.
-            }
             return true;
         }
 
@@ -782,17 +765,6 @@ namespace geosun::splat::core {
                                                           static_cast<void*>(info.home_stream)),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
             }
-        }
-
-        static geosun::splat::diagnostics::VramAllocationMethod to_vram_method(AllocMethod method) {
-            switch (method) {
-            case AllocMethod::Slab: return geosun::splat::diagnostics::VramAllocationMethod::Slab;
-            case AllocMethod::Bucketed: return geosun::splat::diagnostics::VramAllocationMethod::Bucketed;
-            case AllocMethod::ExactCached: return geosun::splat::diagnostics::VramAllocationMethod::Async;
-            case AllocMethod::Async: return geosun::splat::diagnostics::VramAllocationMethod::Async;
-            case AllocMethod::Direct: return geosun::splat::diagnostics::VramAllocationMethod::Direct;
-            }
-            return geosun::splat::diagnostics::VramAllocationMethod::Unknown;
         }
 
         void log_stats_periodically() {

@@ -3,12 +3,10 @@
 
 #pragma once
 
-#include "core/alloc_counter.hpp"
 #include "core/cuda_error.hpp"
 #include "core/export.hpp"
 #include "core/logger.hpp"
 #include "cuda_event_pool.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -391,7 +389,6 @@ namespace geosun::splat::core {
                                     CudaFailureDisposition::LogOnly);
                 return false;
             }
-            alloc_counter::record_site(alloc_counter::Site::Slab);
 
             const size_t num_blocks = slab_size / block_size;
             {
@@ -506,13 +503,7 @@ namespace geosun::splat::core {
         std::atomic<bool> enabled_{false};
         std::atomic<bool> shutdown_{false};
 
-        void publish_reserved_bytes() const {
-            try {
-                geosun::splat::diagnostics::VramProfiler::instance().setCudaSlabReservedBytes(stats_.total_slab_memory);
-            } catch (...) {
-                // Diagnostics must never make allocator growth or shutdown fail.
-            }
-        }
+        void publish_reserved_bytes() const {}
     };
 
 } // namespace geosun::splat::core

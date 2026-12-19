@@ -4,7 +4,6 @@
 
 #include "adam_optimizer.hpp"
 #include "adam_api.h"
-#include "core/alloc_counter.hpp"
 #include "core/assert.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/cuda_error.hpp"
@@ -12,7 +11,6 @@
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "training/kernels/gut_regularization.cuh"
 #include "training/joint_adam_codec.hpp"
 #include "training/ray_depth_step.cuh"
@@ -147,7 +145,6 @@ namespace geosun::splat::training {
             joint_bounds = {};
             return;
         }
-        geosun::splat::core::alloc_counter::ScopedSite site("joint_bounds");
         if (joint_bounds.is_valid() && joint_bounds.ndim() == 2 &&
             joint_bounds.capacity() >= nb) {
             const size_t cur = joint_bounds.shape()[0];
@@ -431,7 +428,6 @@ namespace geosun::splat::training {
     }
 
     void AdamOptimizer::step(const int iteration) {
-        LFS_TRACE("kernel.adam.step");
         validate_mean_step_far_mask();
         refresh_screen_share_buffer();
         const float* const ray_depth_camera = std::exchange(ray_depth_camera_, nullptr);

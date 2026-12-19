@@ -250,7 +250,6 @@ namespace geosun::splat::core {
         double min_log_ms_ = 0.0;
         LogLevel level_;
         SourceSite loc_;
-        bool diagnostics_scope_active_ = false;
         bool disabled_ = false;
     };
 

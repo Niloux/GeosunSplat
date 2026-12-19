@@ -13,7 +13,6 @@
 #include "core/logger.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/path_utils.hpp"
-#include "core/session_breadcrumb.hpp"
 #include "io/cache_image_loader.hpp"
 #include "training/trainer.hpp"
 
@@ -55,9 +54,6 @@ namespace geosun::splat::app {
             geosun::splat::core::Logger::get().init(geosun::splat::core::LogLevel::Info);
         }
         geosun::splat::core::install_crash_handlers();
-#ifndef GSPLAT_DELIVERY_MODE
-        geosun::splat::core::record_session_start();
-#endif
         geosun::splat::core::initialize_cuda_diagnostics();
     }
 
@@ -179,15 +175,9 @@ namespace geosun::splat::app {
     }
 
     [[noreturn]] void teardown_and_exit(const int exit_code, const bool clean_exit) {
+        (void)clean_exit;
         geosun::splat::core::teardown_gpu_before_exit();
         geosun::splat::core::Logger::get().flush();
-#ifndef GSPLAT_DELIVERY_MODE
-        if (clean_exit) {
-            geosun::splat::core::mark_clean_exit();
-        }
-#else
-        (void)clean_exit;
-#endif
         geosun::splat::core::flush_and_exit(exit_code);
     }
 

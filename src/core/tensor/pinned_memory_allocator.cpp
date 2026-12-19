@@ -6,7 +6,6 @@
 #include "core/cuda_error.hpp"
 #include "core/environment.hpp"
 #include "core/logger.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "internal/cuda_event_pool.hpp"
 #include "internal/stream_lifetime.hpp"
 
@@ -137,7 +136,7 @@ namespace geosun::splat::core {
             return;
         }
 
-        empty_cache_impl(true);
+        empty_cache_impl();
     }
 
     size_t PinnedMemoryAllocator::round_size(const size_t bytes) {
@@ -171,11 +170,6 @@ namespace geosun::splat::core {
         stats_.peak_cached_bytes = std::max(stats_.peak_cached_bytes, stats_.cached_bytes);
         stats_.peak_total_bytes =
             std::max(stats_.peak_total_bytes, stats_.allocated_bytes + stats_.cached_bytes);
-    }
-
-    void PinnedMemoryAllocator::publish_stats_locked() const {
-        geosun::splat::diagnostics::VramProfiler::instance().setPinnedHostMemory(
-            stats_.allocated_bytes, stats_.cached_bytes, stats_.peak_total_bytes);
     }
 
     void* PinnedMemoryAllocator::allocate(const size_t bytes) {
@@ -218,8 +212,6 @@ namespace geosun::splat::core {
                     stats_.cached_bytes -= size;
                     ++stats_.cache_hits;
                     update_peaks_locked();
-                    publish_stats_locked();
-                    LFS_COUNTER_ADD("io.pinned_host.cache_hit", 1);
                     LFS_CUDA_BREADCRUMB_ARGS(
                         "tensor.pinned.allocate",
                         reinterpret_cast<uintptr_t>(ptr), 0, size);
@@ -265,8 +257,6 @@ namespace geosun::splat::core {
             ++stats_.malloc_fallback_allocs;
         }
         update_peaks_locked();
-        publish_stats_locked();
-        LFS_COUNTER_ADD("io.pinned_host.cache_miss", 1);
         const double active_mib = stats_.allocated_bytes / static_cast<double>(MIB);
         const double cached_mib = stats_.cached_bytes / static_cast<double>(MIB);
         lock.unlock();
@@ -452,7 +442,6 @@ namespace geosun::splat::core {
             allocated_blocks_.erase(it);
             stats_.allocated_bytes -= allocation.size;
             ++stats_.num_deallocs;
-            publish_stats_locked();
 
             // Retired streams were drained in release_stream() and may already
             // be destroyed handles: recording on them is driver-side UAF. The
@@ -489,8 +478,6 @@ namespace geosun::splat::core {
             std::vector<Block> released;
             released.push_back(std::move(block));
             release_blocks(std::move(released), false);
-            std::lock_guard lock(mutex_);
-            publish_stats_locked();
             return;
         }
 
@@ -509,13 +496,8 @@ namespace geosun::splat::core {
                 update_peaks_locked();
                 evicted = take_evictions_locked();
             }
-            publish_stats_locked();
         }
         release_blocks(std::move(evicted), count_as_evictions);
-        {
-            std::lock_guard lock(mutex_);
-            publish_stats_locked();
-        }
     }
 
     void PinnedMemoryAllocator::record_stream(void* ptr, const cudaStream_t stream) {
@@ -569,7 +551,7 @@ namespace geosun::splat::core {
         retire_stream(stream);
     }
 
-    void PinnedMemoryAllocator::empty_cache_impl(const bool publish_stats) {
+    void PinnedMemoryAllocator::empty_cache_impl() {
         std::vector<Block> blocks;
         {
             std::lock_guard lock(mutex_);
@@ -585,20 +567,13 @@ namespace geosun::splat::core {
             }
             cache_.clear();
             stats_.cached_bytes = 0;
-            if (publish_stats) {
-                publish_stats_locked();
-            }
         }
 
         release_blocks(std::move(blocks), false);
-        if (publish_stats) {
-            std::lock_guard lock(mutex_);
-            publish_stats_locked();
-        }
     }
 
     void PinnedMemoryAllocator::empty_cache() {
-        empty_cache_impl(true);
+        empty_cache_impl();
     }
 
     PinnedMemoryAllocator::Stats PinnedMemoryAllocator::get_stats() const {
@@ -616,7 +591,6 @@ namespace geosun::splat::core {
         stats_.peak_allocated_bytes = allocated;
         stats_.peak_cached_bytes = cached;
         stats_.peak_total_bytes = allocated + cached;
-        publish_stats_locked();
     }
 
     void PinnedMemoryAllocator::set_cache_limit_for_testing(const size_t bytes) {
@@ -625,13 +599,8 @@ namespace geosun::splat::core {
             std::lock_guard lock(mutex_);
             cache_limit_bytes_ = bytes;
             evicted = take_evictions_locked();
-            publish_stats_locked();
         }
         release_blocks(std::move(evicted), true);
-        {
-            std::lock_guard lock(mutex_);
-            publish_stats_locked();
-        }
     }
 
     size_t PinnedMemoryAllocator::cache_limit_bytes() const {

@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "photometric_loss.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "training/kernels/l1_loss.cuh"
 #include "training/kernels/loss_tensor_contract.hpp"
 #include "training/kernels/ssim.cuh"
@@ -51,10 +50,8 @@ namespace geosun::splat::training::losses {
             geosun::splat::core::Tensor grad_combined;
             geosun::splat::core::Tensor loss_tensor_gpu;
 
-            LFS_TRACE("loss.photometric.forward");
             // Optimize: only compute what's needed based on lambda_dssim
             if (params.lambda_dssim == 0.0f) {
-                LFS_TRACE("loss.l1.forward");
                 // Pure L1 loss
                 size_t N = rendered_4d.numel();
                 size_t num_blocks = std::min((N + 255) / 256, size_t(1024));
@@ -78,7 +75,6 @@ namespace geosun::splat::training::losses {
                 loss_tensor_gpu = loss_scalar_;
 
             } else if (params.lambda_dssim == 1.0f) {
-                LFS_TRACE("loss.ssim.forward");
                 // Pure SSIM loss (arena-backed workspace; mode switch rebinds views)
                 auto& ssim_ws = arena_.ensure_pure_ssim(rendered_4d.shape().dims());
                 auto [ssim_value_tensor, ssim_ctx] = geosun::splat::training::kernels::ssim_forward(
@@ -92,7 +88,6 @@ namespace geosun::splat::training::losses {
                     ssim_ctx, ssim_ws, -1.0f);
 
             } else {
-                LFS_TRACE("loss.fused_l1_ssim");
                 // Combined L1+SSIM loss (fused kernel, arena-backed)
                 auto& fused_ws = arena_.ensure_fused(rendered_4d.shape().dims());
                 auto [loss_tensor, fused_ctx] = geosun::splat::training::kernels::fused_l1_ssim_forward(

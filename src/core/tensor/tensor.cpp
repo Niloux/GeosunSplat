@@ -844,7 +844,6 @@ namespace geosun::splat::core {
         // The pool shuts down each subordinate allocator from its destructor.
         // Construct every dependency first so reverse static destruction keeps
         // them alive until after CudaMemoryPool has completed that shutdown.
-        static_cast<void>(geosun::splat::diagnostics::VramProfiler::instance());
         static_cast<void>(CudaEventPool::instance());
         static_cast<void>(GPUSlabAllocator::instance());
         static_cast<void>(SizeBucketedPool::instance());
@@ -948,16 +947,7 @@ namespace geosun::splat::core {
         record_stream(execution_stream);
     }
 
-    void Tensor::relabel_allocation_for_profiler() {
-        if (device_ != Device::CUDA || data_ == nullptr || !state_ || state_->name.empty()) {
-            return;
-        }
-        try {
-            geosun::splat::diagnostics::VramProfiler::instance().relabelAllocation(data_, state_->name);
-        } catch (...) {
-            // Diagnostics must never throw out of tensor operations.
-        }
-    }
+    void Tensor::relabel_allocation_for_profiler() {}
 
     void Tensor::trim_memory_pool() {
         // Like shutdown_memory_pool(), never initialize CUDA just to trim:

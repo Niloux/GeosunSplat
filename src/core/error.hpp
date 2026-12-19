@@ -73,8 +73,7 @@ namespace geosun::splat {
 
     // How urgently a failure needs attention. Not part of the frozen
     // taxonomy (Section 5.2 names the field but does not enumerate values);
-    // kept small and unopinionated about presentation, which is Phase 8's
-    // job (ErrorBus severity-to-surface mapping).
+    // kept small and unopinionated about presentation.
     enum class Severity : std::uint8_t {
         Info,
         Warning,

@@ -44,7 +44,6 @@ if(GSPLAT_TENSOR_CUDA_SOURCES)
             PUBLIC
             CUDA::cudart
             CUDA::curand
-            gsplat_diagnostics
             spdlog::spdlog
     )
 

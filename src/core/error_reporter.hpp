@@ -67,7 +67,7 @@ namespace geosun::splat::core {
     // Stable 64-bit dedup key over the Section 5.2 fingerprint dimensions
     // (code + native code + detection source + top context-frame operation).
     // Reuses ErrorReporter's existing fingerprint_site() algorithm rather than
-    // duplicating it; ErrorBus keys repeated-fault suppression off this. Equal
+    // duplicating it. Equal
     // for two errors that share those dimensions, different otherwise.
     [[nodiscard]] LFS_CORE_API std::uint64_t error_fingerprint(const Error& error) noexcept;
 

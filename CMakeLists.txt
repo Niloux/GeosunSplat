@@ -496,7 +496,6 @@ add_compile_definitions(
 # Ninja launches its heavy CUDA kernels immediately at t=0 instead of queueing
 # them behind core/io compilation.
 add_subdirectory(src/training/rasterization/gsplat)
-add_subdirectory(src/diagnostics) # Shared diagnostics/profiling module
 add_subdirectory(src/core)        # Core module (geosun::splat::core namespace)
 add_subdirectory(src/training)    # Training module (geosun::splat::training namespace)
 add_subdirectory(src/io)          # I/O module (geosun::splat::io namespace)

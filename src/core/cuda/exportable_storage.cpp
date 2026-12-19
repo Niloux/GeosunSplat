@@ -8,7 +8,6 @@
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "core/shareable_allocation_limit.hpp"
-#include "diagnostics/vram_profiler.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -487,9 +486,7 @@ namespace geosun::splat::core {
         auto holder = std::shared_ptr<ExportableBlock>(
             block,
             [owned, track_splat_bytes](ExportableBlock* p) mutable {
-                if (track_splat_bytes) {
-                    diagnostics::VramProfiler::instance().setExportableSplatBytes(0);
-                }
+                (void)track_splat_bytes;
                 LFS_CUDA_BREADCRUMB_ARGS(
                     "exportable.cudaDeviceSynchronize.destroy", 0,
                     reinterpret_cast<uintptr_t>(p->device_ptr), p->reserved_bytes);
@@ -510,10 +507,6 @@ namespace geosun::splat::core {
 
         register_cuda_address_range(
             reinterpret_cast<void*>(owned->va), reserved_size, "exportable-splat-block");
-
-        if (track_splat_bytes) {
-            diagnostics::VramProfiler::instance().setExportableSplatBytes(holder->committed_bytes);
-        }
 
         return holder;
     }

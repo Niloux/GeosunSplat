@@ -9,7 +9,6 @@
 #include "core/logger.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_impl.hpp"
-#include "diagnostics/vram_profiler.hpp"
 
 #include <cuda_runtime.h>
 
@@ -208,8 +207,6 @@ namespace geosun::splat::core {
         out.control_ = std::make_shared<Control>();
         out.syncControl();
 
-        diagnostics::VramProfiler::instance().setExportableSplatBytes(out.block->committed_bytes);
-
         return out;
     }
 
@@ -300,8 +297,6 @@ namespace geosun::splat::core {
         capacity_ = new_capacity;
         ++generation_;
         syncControl();
-
-        diagnostics::VramProfiler::instance().setExportableSplatBytes(block->committed_bytes);
 
         return true;
     }

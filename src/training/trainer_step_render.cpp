@@ -233,8 +233,6 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor* bg_ptr = nullptr;
                 {
                     nvtxRangePush("background_for_step");
-                    LFS_VRAM_SCOPE("train.background");
-                    LOG_VRAM_DIFF("train.background");
                     bg_ptr = &background_for_step(iter);
                     nvtxRangePop();
                 }
@@ -247,8 +245,6 @@ namespace geosun::splat::training {
                 bool closed_black_skybox = false;
                 legacy_solid_mask_ = {};
                 if (step_params.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
-                    LFS_VRAM_SCOPE("train.skybox_background");
-                    LOG_VRAM_DIFF("train.skybox_background");
                     // RGBA targets composited over solid background match held-out eval and avoid sky self-feedback.
                     if (!rgba_solid_composite) {
                         auto& skybox = ensure_skybox();
@@ -326,8 +322,6 @@ namespace geosun::splat::training {
                                                      cropbox_contains_camera(*cam);
 
                     {
-                        LFS_VRAM_SCOPE("train.rasterize_forward");
-                        LOG_VRAM_DIFF("train.rasterize_forward");
                         current_phase = StepPhase::Forward;
                         // Ignored pixels carry no loss, so GUT skips the sub-tiles that have
                         // no kept pixel nearby. GSPLAT_GUT_MASK_CULL=0 renders the whole frame.

@@ -6,11 +6,8 @@
 #include "core/file_extensions.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
-#include "core/optimization_properties.hpp"
 #include "core/path_utils.hpp"
-#include "core/property_registry.hpp"
 #include <algorithm>
-#include <any>
 #include <array>
 #include <cassert>
 #include <cctype>
@@ -36,118 +33,396 @@
 namespace geosun::splat::core {
     namespace param {
         namespace {
-            using prop::PropertyMeta;
-            using prop::PropertyObjectRef;
-            using prop::PropertyRegistry;
-            using prop::PropType;
+            template <typename Enum>
+            struct EnumWireItem {
+                Enum value;
+                std::string_view wire;
+            };
 
-            [[nodiscard]] std::string_view optimization_json_key(const PropertyMeta& meta) {
-                return meta.json_key.empty() ? std::string_view(meta.id) : std::string_view(meta.json_key);
-            }
+            constexpr std::array<EnumWireItem<MaskMode>, 3> kMaskModeItems{{
+                {MaskMode::None, "none"},
+                {MaskMode::Ignore, "ignore"},
+                {MaskMode::SegmentAndIgnore, "segment_and_ignore"},
+            }};
 
-            [[nodiscard]] prop::PropertyGroup optimization_property_snapshot() {
-                ensure_optimization_properties_registered();
-                auto group = PropertyRegistry::instance().get_group_snapshot("optimization");
-                if (!group)
-                    throw std::runtime_error("Optimization property registry is unavailable");
-                return std::move(*group);
-            }
+            constexpr std::array<EnumWireItem<NormalLossSpace>, 4> kNormalLossSpaceItems{{
+                {NormalLossSpace::Auto, "auto"},
+                {NormalLossSpace::CameraOpenCV, "camera-opencv"},
+                {NormalLossSpace::CameraOpenGL, "camera-opengl"},
+                {NormalLossSpace::World, "world"},
+            }};
 
-            [[nodiscard]] std::optional<std::string> validate_registered_optimization_enums(
-                const nlohmann::json& json) {
-                if (!json.is_object())
-                    return std::nullopt;
+            constexpr std::array<EnumWireItem<DensifyErrorMap>, 2> kDensifyErrorMapItems{{
+                {DensifyErrorMap::Ssim, "ssim"},
+                {DensifyErrorMap::SsimCs, "ssim_cs"},
+            }};
 
-                const auto group = optimization_property_snapshot();
-                for (const auto& meta : group.properties) {
-                    if (meta.type != PropType::Enum)
-                        continue;
+            constexpr std::array<EnumWireItem<PPISPHoldoutAppearance>, 2> kPpispHoldoutAppearanceItems{{
+                {PPISPHoldoutAppearance::Mean, "mean"},
+                {PPISPHoldoutAppearance::Nearest, "nearest"},
+            }};
 
-                    const std::string key(optimization_json_key(meta));
-                    if (!json.contains(key))
-                        continue;
-
-                    std::string accepted_values;
-                    for (const auto& item : meta.enum_items) {
-                        if (!accepted_values.empty())
-                            accepted_values += ", ";
-                        accepted_values += item.wire_value.empty() ? item.identifier : item.wire_value;
-                    }
-
-                    const auto& value = json.at(key);
-                    if (!value.is_string()) {
-                        return std::format(
-                            "Invalid value {} for optimization field '{}'; accepted values: {}",
-                            value.dump(), meta.id, accepted_values);
-                    }
-
-                    const auto wire_value = value.get<std::string>();
-                    const auto item = std::ranges::find_if(meta.enum_items, [&wire_value](const auto& candidate) {
-                        const auto& candidate_wire = candidate.wire_value.empty()
-                                                         ? candidate.identifier
-                                                         : candidate.wire_value;
-                        return candidate_wire == wire_value;
-                    });
-                    if (item == meta.enum_items.end()) {
-                        return std::format(
-                            "Invalid value '{}' for optimization field '{}'; accepted values: {}",
-                            wire_value, meta.id, accepted_values);
-                    }
-                }
-                return std::nullopt;
-            }
+            constexpr std::array<EnumWireItem<BackgroundMode>, 2> kBackgroundModeItems{{
+                {BackgroundMode::SolidColor, "solid_color"},
+                {BackgroundMode::Skybox, "skybox"},
+            }};
 
             [[nodiscard]] bool is_json_integer(const nlohmann::json& value) {
                 return value.is_number_integer() || value.is_number_unsigned();
             }
 
             [[nodiscard]] bool is_json_int32(const nlohmann::json& value) {
-                return is_json_integer(value) &&
-                       value.get<long double>() >= std::numeric_limits<int>::min() &&
-                       value.get<long double>() <= std::numeric_limits<int>::max();
+                if (!is_json_integer(value)) {
+                    return false;
+                }
+                if (value.is_number_unsigned()) {
+                    return value.get<std::uint64_t>() <= static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+                }
+                const auto signed_val = value.get<std::int64_t>();
+                return signed_val >= std::numeric_limits<int>::min() &&
+                       signed_val <= std::numeric_limits<int>::max();
             }
 
             [[nodiscard]] bool is_json_size_t(const nlohmann::json& value) {
-                return is_json_integer(value) && value.get<long double>() >= 0.0L &&
-                       value.get<long double>() <= std::numeric_limits<size_t>::max();
+                if (value.is_number_unsigned()) {
+                    return true;
+                }
+                return value.is_number_integer() && value.get<std::int64_t>() >= 0;
             }
 
-            [[nodiscard]] std::string_view optimization_json_type_name(const PropType type) {
-                switch (type) {
-                case PropType::Bool: return "boolean";
-                case PropType::Int: return "integer";
-                case PropType::Float: return "number";
-                case PropType::String:
-                case PropType::Enum: return "string";
-                case PropType::SizeT: return "non-negative integer";
-                case PropType::Vec3:
-                case PropType::Color3: return "array of 3 numbers";
-                case PropType::IntVector: return "array of integers";
-                case PropType::FloatVector: return "array of numbers";
-                default: return "valid JSON value";
+            template <typename Enum, size_t N>
+            [[nodiscard]] std::string format_enum_values(const std::array<EnumWireItem<Enum>, N>& items) {
+                std::string accepted;
+                for (const auto& item : items) {
+                    if (!accepted.empty()) {
+                        accepted += ", ";
+                    }
+                    accepted += item.wire;
                 }
+                return accepted;
             }
 
-            [[nodiscard]] bool optimization_json_type_matches(
-                const PropType type,
-                const nlohmann::json& value) {
-                switch (type) {
-                case PropType::Bool: return value.is_boolean();
-                case PropType::Int: return is_json_int32(value);
-                case PropType::Float: return value.is_number();
-                case PropType::String:
-                case PropType::Enum: return value.is_string();
-                case PropType::SizeT: return is_json_size_t(value);
-                case PropType::Vec3:
-                case PropType::Color3:
-                    return value.is_array() && value.size() == 3 &&
-                           std::ranges::all_of(value, [](const auto& component) { return component.is_number(); });
-                case PropType::IntVector:
-                    return value.is_array() && std::ranges::all_of(value, is_json_integer);
-                case PropType::FloatVector:
-                    return value.is_array() && std::ranges::all_of(value, [](const auto& item) { return item.is_number(); });
-                default: return true;
+            struct OptimizationField {
+                std::string_view key;
+                bool (*validate)(const nlohmann::json& value, std::string_view key, std::string& error_out);
+                void (*write)(nlohmann::json& out, const OptimizationParameters& params, std::string_view key);
+                void (*read)(OptimizationParameters& params, const nlohmann::json& value);
+            };
+
+            template <bool OptimizationParameters::* Member>
+            constexpr OptimizationField bool_field(const std::string_view key) {
+                return {
+                    key,
+                    [](const nlohmann::json& value, const std::string_view k, std::string& err) {
+                        if (!value.is_boolean()) {
+                            err = std::format("Invalid type for optimization.{}; expected boolean", k);
+                            return false;
+                        }
+                        return true;
+                    },
+                    [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
+                        out[std::string(k)] = p.*Member;
+                    },
+                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                        p.*Member = value.get<bool>();
+                    },
+                };
+            }
+
+            template <int OptimizationParameters::* Member>
+            constexpr OptimizationField int_field(const std::string_view key) {
+                return {
+                    key,
+                    [](const nlohmann::json& value, const std::string_view k, std::string& err) {
+                        if (!is_json_int32(value)) {
+                            err = std::format("Invalid type for optimization.{}; expected integer", k);
+                            return false;
+                        }
+                        return true;
+                    },
+                    [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
+                        out[std::string(k)] = p.*Member;
+                    },
+                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                        p.*Member = value.get<int>();
+                    },
+                };
+            }
+
+            template <float OptimizationParameters::* Member>
+            constexpr OptimizationField float_field(const std::string_view key) {
+                return {
+                    key,
+                    [](const nlohmann::json& value, const std::string_view k, std::string& err) {
+                        if (!value.is_number()) {
+                            err = std::format("Invalid type for optimization.{}; expected number", k);
+                            return false;
+                        }
+                        return true;
+                    },
+                    [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
+                        out[std::string(k)] = p.*Member;
+                    },
+                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                        p.*Member = value.get<float>();
+                    },
+                };
+            }
+
+            template <size_t OptimizationParameters::* Member>
+            constexpr OptimizationField size_field(const std::string_view key) {
+                return {
+                    key,
+                    [](const nlohmann::json& value, const std::string_view k, std::string& err) {
+                        if (!is_json_size_t(value)) {
+                            err = std::format("Invalid type for optimization.{}; expected non-negative integer", k);
+                            return false;
+                        }
+                        return true;
+                    },
+                    [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
+                        out[std::string(k)] = p.*Member;
+                    },
+                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                        p.*Member = value.get<size_t>();
+                    },
+                };
+            }
+
+            template <std::string OptimizationParameters::* Member>
+            constexpr OptimizationField string_field(const std::string_view key) {
+                return {
+                    key,
+                    [](const nlohmann::json& value, const std::string_view k, std::string& err) {
+                        if (!value.is_string()) {
+                            err = std::format("Invalid type for optimization.{}; expected string", k);
+                            return false;
+                        }
+                        return true;
+                    },
+                    [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
+                        out[std::string(k)] = p.*Member;
+                    },
+                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                        p.*Member = value.get<std::string>();
+                    },
+                };
+            }
+
+            template <typename Enum, Enum OptimizationParameters::* Member, const auto& Items>
+            constexpr OptimizationField enum_field(const std::string_view key) {
+                return {
+                    key,
+                    [](const nlohmann::json& value, const std::string_view k, std::string& err) {
+                        if (!value.is_string()) {
+                            err = std::format("Invalid value {} for optimization field '{}'; accepted values: {}",
+                                              value.dump(), k, format_enum_values(Items));
+                            return false;
+                        }
+                        const auto wire_value = value.get<std::string>();
+                        const auto it = std::ranges::find(Items, wire_value, &EnumWireItem<Enum>::wire);
+                        if (it == Items.end()) {
+                            err = std::format("Invalid value '{}' for optimization field '{}'; accepted values: {}",
+                                              wire_value, k, format_enum_values(Items));
+                            return false;
+                        }
+                        return true;
+                    },
+                    [](nlohmann::json& out, const OptimizationParameters& p, const std::string_view k) {
+                        const Enum current = p.*Member;
+                        const auto it = std::ranges::find(Items, current, &EnumWireItem<Enum>::value);
+                        if (it == Items.end()) {
+                            throw std::runtime_error(std::format("Optimization enum has an invalid value: {}", k));
+                        }
+                        out[std::string(k)] = it->wire;
+                    },
+                    [](OptimizationParameters& p, const nlohmann::json& value) {
+                        const auto wire_value = value.get<std::string>();
+                        const auto it = std::ranges::find(Items, wire_value, &EnumWireItem<Enum>::wire);
+                        if (it != Items.end()) {
+                            p.*Member = it->value;
+                        }
+                    },
+                };
+            }
+
+            constexpr std::array kOptimizationFields{
+                // Training control
+                size_field<&OptimizationParameters::iterations>("iterations"),
+                int_field<&OptimizationParameters::sb_lobes>("sb_lobes"),
+                float_field<&OptimizationParameters::sb_params_lr>("sb_params_lr"),
+                int_field<&OptimizationParameters::sb_start_iter>("sb_start_iter"),
+                float_field<&OptimizationParameters::sb_min_beta>("sb_min_beta"),
+                bool_field<&OptimizationParameters::sb_strip_on_export>("sb_strip_on_export"),
+                bool_field<&OptimizationParameters::export_background>("export_background"),
+                int_field<&OptimizationParameters::max_cap>("max_cap"),
+                // Learning rates
+                float_field<&OptimizationParameters::means_lr>("means_lr"),
+                float_field<&OptimizationParameters::means_lr_end>("means_lr_end"),
+                float_field<&OptimizationParameters::ray_depth_lr>("ray_depth_lr"),
+                float_field<&OptimizationParameters::shs_lr>("shs_lr"),
+                float_field<&OptimizationParameters::opacity_lr>("opacity_lr"),
+                float_field<&OptimizationParameters::scaling_lr>("scaling_lr"),
+                float_field<&OptimizationParameters::scaling_lr_end>("scaling_lr_end"),
+                float_field<&OptimizationParameters::late_lr_anneal>("late_lr_anneal"),
+                float_field<&OptimizationParameters::rotation_lr>("rotation_lr"),
+                float_field<&OptimizationParameters::cropbox_lr_scale>("cropbox_lr_scale"),
+                float_field<&OptimizationParameters::cropbox_loss_weight>("cropbox_loss_weight"),
+                bool_field<&OptimizationParameters::crop_to_cropbox>("crop_to_cropbox"),
+                float_field<&OptimizationParameters::cropbox_growth_inside>("cropbox_growth_inside"),
+                // Loss parameters
+                float_field<&OptimizationParameters::lambda_dssim>("lambda_dssim"),
+                float_field<&OptimizationParameters::loss_saturation_threshold>("loss_saturation_threshold"),
+                float_field<&OptimizationParameters::color_variance_weight>("color_variance_weight"),
+                size_field<&OptimizationParameters::color_variance_warmup_iters>("color_variance_warmup_iters"),
+                float_field<&OptimizationParameters::opacity_reg>("opacity_reg"),
+                float_field<&OptimizationParameters::scale_reg>("scale_reg"),
+                float_field<&OptimizationParameters::scale_reg_decay_power>("scale_reg_decay_power"),
+                float_field<&OptimizationParameters::erank_reg>("erank_reg"),
+                float_field<&OptimizationParameters::dc_reg>("dc_reg"),
+                float_field<&OptimizationParameters::sb_color_reg>("sb_color_reg"),
+                float_field<&OptimizationParameters::sb_chroma_reg>("sb_chroma_reg"),
+                float_field<&OptimizationParameters::gut_vis_opacity_entropy_reg>("gut_vis_opacity_entropy_reg"),
+                float_field<&OptimizationParameters::thin_structure_weight>("thin_structure_weight"),
+                float_field<&OptimizationParameters::gradient_loss_weight>("gradient_loss_weight"),
+                bool_field<&OptimizationParameters::opacity_decay_rendered_only>("opacity_decay_rendered_only"),
+                float_field<&OptimizationParameters::densify_structure_weight>("densify_structure_weight"),
+                // Refinement
+                size_field<&OptimizationParameters::refine_every>("refine_every"),
+                size_field<&OptimizationParameters::start_refine>("start_refine"),
+                size_field<&OptimizationParameters::stop_refine>("stop_refine"),
+                size_field<&OptimizationParameters::morton_reorder_interval>("morton_reorder_interval"),
+                float_field<&OptimizationParameters::min_opacity>("min_opacity"),
+                float_field<&OptimizationParameters::init_opacity>("init_opacity"),
+                float_field<&OptimizationParameters::init_scaling>("init_scaling"),
+                // Mask, depth, and normal parameters
+                enum_field<MaskMode, &OptimizationParameters::mask_mode, kMaskModeItems>("mask_mode"),
+                bool_field<&OptimizationParameters::invert_masks>("invert_masks"),
+                float_field<&OptimizationParameters::mask_threshold>("mask_threshold"),
+                float_field<&OptimizationParameters::mask_opacity_penalty_weight>("mask_opacity_penalty_weight"),
+                float_field<&OptimizationParameters::mask_opacity_penalty_power>("mask_opacity_penalty_power"),
+                bool_field<&OptimizationParameters::use_alpha_as_mask>("use_alpha_as_mask"),
+                bool_field<&OptimizationParameters::use_depth_loss>("use_depth_loss"),
+                float_field<&OptimizationParameters::depth_loss_weight>("depth_loss_weight"),
+                string_field<&OptimizationParameters::depth_loss_mode>("depth_loss_mode"),
+                bool_field<&OptimizationParameters::use_normal_loss>("use_normal_loss"),
+                float_field<&OptimizationParameters::normal_loss_weight>("normal_loss_weight"),
+                float_field<&OptimizationParameters::depth_distortion_weight>("depth_distortion_weight"),
+                float_field<&OptimizationParameters::normal_start_fraction>("normal_start_fraction"),
+                float_field<&OptimizationParameters::normal_end_fraction>("normal_end_fraction"),
+                bool_field<&OptimizationParameters::value_only_geometry_grad>("value_only_geometry_grad"),
+                enum_field<NormalLossSpace, &OptimizationParameters::normal_loss_space, kNormalLossSpaceItems>("normal_loss_space"),
+                // Exposure correction / bilateral grid
+                bool_field<&OptimizationParameters::use_exposure_correction>("use_exposure_correction"),
+                int_field<&OptimizationParameters::exposure_correction_grid_start_iter>("exposure_correction_grid_start_iter"),
+                int_field<&OptimizationParameters::bilateral_grid_X>("bilateral_grid_X"),
+                int_field<&OptimizationParameters::bilateral_grid_Y>("bilateral_grid_Y"),
+                int_field<&OptimizationParameters::bilateral_grid_W>("bilateral_grid_W"),
+                float_field<&OptimizationParameters::tv_loss_weight>("tv_loss_weight"),
+                // MRNF strategy parameters
+                float_field<&OptimizationParameters::grow_fraction>("grow_fraction"),
+                size_field<&OptimizationParameters::grow_until_iter>("grow_until_iter"),
+                float_field<&OptimizationParameters::opacity_decay>("opacity_decay"),
+                float_field<&OptimizationParameters::scale_decay>("scale_decay"),
+                float_field<&OptimizationParameters::means_noise_weight>("means_noise_weight"),
+                float_field<&OptimizationParameters::bounds_percentile>("bounds_percentile"),
+                bool_field<&OptimizationParameters::use_error_map>("use_error_map"),
+                enum_field<DensifyErrorMap, &OptimizationParameters::densify_error_map, kDensifyErrorMapItems>("densify_error_map"),
+                float_field<&OptimizationParameters::max_screen_share>("max_screen_share"),
+                float_field<&OptimizationParameters::screen_share_penalty>("screen_share_penalty"),
+                bool_field<&OptimizationParameters::use_edge_map>("use_edge_map"),
+                bool_field<&OptimizationParameters::growth_exchange>("growth_exchange"),
+                // Flags & evaluation
+                bool_field<&OptimizationParameters::calibration_correction>("calibration_correction"),
+                enum_field<PPISPHoldoutAppearance, &OptimizationParameters::ppisp_holdout_appearance, kPpispHoldoutAppearanceItems>("ppisp_holdout_appearance"),
+                bool_field<&OptimizationParameters::headless>("headless"),
+                bool_field<&OptimizationParameters::enable_eval>("enable_eval"),
+                bool_field<&OptimizationParameters::keep_all_checkpoints>("keep_all_checkpoints"),
+                bool_field<&OptimizationParameters::eval_all>("eval_all"),
+                bool_field<&OptimizationParameters::eval_flip>("eval_flip"),
+                string_field<&OptimizationParameters::eval_mask>("eval_mask"),
+                string_field<&OptimizationParameters::eval_mask_report>("eval_mask_report"),
+                float_field<&OptimizationParameters::steps_scaler>("steps_scaler"),
+                float_field<&OptimizationParameters::image_count_scaler>("image_count_scaler"),
+                enum_field<BackgroundMode, &OptimizationParameters::bg_mode, kBackgroundModeItems>("bg_mode"),
+            };
+
+            constexpr std::array<std::string_view, 9> kExtraOptimizationKeys{{
+                "strategy",
+                "eval_steps",
+                "save_steps",
+                "enable_save_eval_images",
+                "bg_color",
+                "seed",
+                "eval_align",
+                "eval_photo_align",
+                "full_budget_schedule",
+            }};
+
+            constexpr std::array<std::string_view, 13> kKnownDatasetKeys{{
+                "data_path",
+                "output_folder",
+                "output_path",
+                "images",
+                "resize_factor",
+                "max_width",
+                "min_track_length",
+                "test_every",
+                "output_name",
+                "invert_masks",
+                "mask_threshold",
+                "val_list_path",
+                "loading_params",
+            }};
+
+            constexpr std::array<std::string_view, 6> kKnownLoadingParamsKeys{{
+                "use_cpu_memory",
+                "min_cpu_free_memory_ratio",
+                "min_cpu_free_GB",
+                "print_cache_status",
+                "print_status_freq_num",
+                "raw_cache_memory_ratio",
+            }};
+
+            [[nodiscard]] const OptimizationField* find_optimization_field(const std::string_view key) {
+                const auto it = std::ranges::find(kOptimizationFields, key, &OptimizationField::key);
+                return it == kOptimizationFields.end() ? nullptr : &(*it);
+            }
+
+            [[nodiscard]] bool is_known_optimization_key(const std::string_view key) {
+                return find_optimization_field(key) != nullptr ||
+                       std::ranges::find(kExtraOptimizationKeys, key) != kExtraOptimizationKeys.end();
+            }
+
+            [[nodiscard]] bool is_known_dataset_key(const std::string_view key) {
+                return std::ranges::find(kKnownDatasetKeys, key) != kKnownDatasetKeys.end();
+            }
+
+            [[nodiscard]] bool is_known_loading_params_key(const std::string_view key) {
+                return std::ranges::find(kKnownLoadingParamsKeys, key) != kKnownLoadingParamsKeys.end();
+            }
+
+            [[nodiscard]] nlohmann::json filter_known_keys(
+                const nlohmann::json& obj,
+                bool (*is_known)(std::string_view)) {
+                nlohmann::json filtered = nlohmann::json::object();
+                for (auto it = obj.begin(); it != obj.end(); ++it) {
+                    if (is_known(it.key())) {
+                        filtered[it.key()] = it.value();
+                    } else {
+                        LOG_WARN("Ignoring unknown parameter '{}'", it.key());
+                    }
                 }
+                return filtered;
+            }
+
+            [[nodiscard]] nlohmann::json filter_dataset_json(const nlohmann::json& obj) {
+                auto filtered = filter_known_keys(obj, is_known_dataset_key);
+                if (const auto loading = filtered.find("loading_params");
+                    loading != filtered.end() && loading->is_object()) {
+                    *loading = filter_known_keys(*loading, is_known_loading_params_key);
+                }
+                return filtered;
             }
 
             [[nodiscard]] std::optional<std::string> validate_optimization_json_types(
@@ -171,17 +446,12 @@ namespace geosun::splat::core {
                         return error;
                 }
 
-                const auto group = optimization_property_snapshot();
-                for (const auto& meta : group.properties) {
-                    const std::string key(optimization_json_key(meta));
-                    if (!json.contains(key))
+                for (const auto& field : kOptimizationFields) {
+                    if (!json.contains(field.key))
                         continue;
-                    const auto& value = json.at(key);
-                    if (!optimization_json_type_matches(meta.type, value)) {
-                        return std::format(
-                            "Invalid type for optimization.{}; expected {}",
-                            meta.id, optimization_json_type_name(meta.type));
-                    }
+                    std::string err;
+                    if (!field.validate(json.at(field.key), field.key, err))
+                        return err;
                 }
 
                 for (const auto& key : {"eval_steps", "save_steps"}) {
@@ -255,103 +525,22 @@ namespace geosun::splat::core {
                 return std::nullopt;
             }
 
-            void write_registered_optimization_properties(
+            void write_optimization_fields(
                 nlohmann::json& json,
                 const OptimizationParameters& params) {
-                const auto group = optimization_property_snapshot();
-                const auto ref = PropertyObjectRef::cpp(
-                    const_cast<OptimizationParameters*>(&params));
-
-                for (const auto& meta : group.properties) {
-                    if (!meta.getter)
-                        throw std::runtime_error("Optimization property has no getter: " + meta.id);
-
-                    const std::string key(optimization_json_key(meta));
-                    const auto value = meta.getter(ref);
-                    switch (meta.type) {
-                    case PropType::Bool:
-                        json[key] = std::any_cast<bool>(value);
-                        break;
-                    case PropType::Int:
-                        json[key] = std::any_cast<int>(value);
-                        break;
-                    case PropType::Float:
-                        json[key] = std::any_cast<float>(value);
-                        break;
-                    case PropType::String:
-                        json[key] = std::any_cast<std::string>(value);
-                        break;
-                    case PropType::SizeT:
-                        json[key] = std::any_cast<size_t>(value);
-                        break;
-                    case PropType::Enum: {
-                        const int enum_value = std::any_cast<int>(value);
-                        const auto item = std::ranges::find_if(meta.enum_items, [enum_value](const auto& candidate) {
-                            return candidate.value == enum_value;
-                        });
-                        if (item == meta.enum_items.end())
-                            throw std::runtime_error("Optimization enum has an invalid value: " + meta.id);
-                        json[key] = item->wire_value.empty() ? item->identifier : item->wire_value;
-                        break;
-                    }
-                    default:
-                        throw std::runtime_error("Unsupported registered optimization JSON type: " + meta.id);
-                    }
+                for (const auto& field : kOptimizationFields) {
+                    field.write(json, params, field.key);
                 }
             }
 
-            void read_registered_optimization_properties(
+            void read_optimization_fields(
                 const nlohmann::json& json,
-                OptimizationParameters& params,
-                const bool skip_missing = false) {
-                const auto group = optimization_property_snapshot();
-                auto ref = PropertyObjectRef::cpp(&params);
-
-                for (const auto& meta : group.properties) {
-                    const std::string key(optimization_json_key(meta));
-                    if (!json.contains(key) && (skip_missing || !meta.json_required))
-                        continue;
-
-                    const auto& value = json.at(key);
-                    if (meta.id == "strategy")
-                        continue;
-                    if (!meta.setter)
-                        throw std::runtime_error("Optimization property has no setter: " + meta.id);
-
-                    switch (meta.type) {
-                    case PropType::Bool:
-                        meta.setter(ref, std::any(value.get<bool>()));
-                        break;
-                    case PropType::Int:
-                        meta.setter(ref, std::any(value.get<int>()));
-                        break;
-                    case PropType::Float:
-                        meta.setter(ref, std::any(value.get<float>()));
-                        break;
-                    case PropType::String:
-                        meta.setter(ref, std::any(value.get<std::string>()));
-                        break;
-                    case PropType::SizeT:
-                        meta.setter(ref, std::any(value.get<size_t>()));
-                        break;
-                    case PropType::Enum: {
-                        const auto wire_value = value.get<std::string>();
-                        const auto item = std::ranges::find_if(meta.enum_items, [&wire_value](const auto& candidate) {
-                            const auto& candidate_wire = candidate.wire_value.empty()
-                                                             ? candidate.identifier
-                                                             : candidate.wire_value;
-                            return candidate_wire == wire_value;
-                        });
-                        if (item == meta.enum_items.end()) {
-                            LOG_WARN("Unknown enum value '{}' for optimization field '{}'; keeping current value",
-                                     wire_value, meta.id);
-                            break;
-                        }
-                        meta.setter(ref, std::any(item->value));
-                        break;
-                    }
-                    default:
-                        throw std::runtime_error("Unsupported registered optimization JSON type: " + meta.id);
+                OptimizationParameters& params) {
+                for (auto it = json.begin(); it != json.end(); ++it) {
+                    if (const auto* field = find_optimization_field(it.key())) {
+                        field->read(params, it.value());
+                    } else if (std::ranges::find(kExtraOptimizationKeys, it.key()) == kExtraOptimizationKeys.end()) {
+                        LOG_WARN("Ignoring unknown parameter '{}'", it.key());
                     }
                 }
             }
@@ -371,20 +560,9 @@ namespace geosun::splat::core {
                 return parse_overlay_object(text).contains(key);
             }
 
-            // Older builds keep both keys as unknown data while rewriting steps_scaler,
-            // so the image share is trusted only next to the total it was written with.
-            std::optional<float> stored_image_count_scaler(const nlohmann::json& json, const float steps_scaler) {
-                if (!json.contains("image_count_scaler") || !json.contains("image_count_scaler_total"))
-                    return std::nullopt;
-                if (json.at("image_count_scaler_total").get<float>() != steps_scaler)
-                    return std::nullopt;
-                return json.at("image_count_scaler").get<float>();
-            }
-
             void apply_optimization_json_overlay(
                 OptimizationParameters& params,
-                const nlohmann::json& json,
-                const bool skip_missing = false) {
+                const nlohmann::json& json) {
                 if (json.contains("strategy")) {
                     const auto strategy = json.at("strategy").get<std::string>();
                     if (is_mrnf_strategy(strategy)) {
@@ -393,23 +571,7 @@ namespace geosun::splat::core {
                         LOG_WARN("Invalid strategy '{}' in JSON, using mrnf", strategy);
                     }
                 }
-                if (const auto removed = json.find("background_improvements");
-                    removed != json.end() && removed->is_boolean() && removed->get<bool>()) {
-                    LOG_WARN("Ignoring background_improvements: the option was removed and MRNF trains with its default profile");
-                }
-                if (const auto removed = json.find("hard_clip_stop_iter");
-                    removed != json.end() && removed->is_number_integer() && removed->get<int>() != 0) {
-                    LOG_WARN("Ignoring hard_clip_stop_iter: MRNF no longer hard-clips splats by screen share");
-                }
-                constexpr float kRemovedOversizeSplitDefault = 0.15f;
-                if (const auto removed = json.find("oversize_split_fraction");
-                    removed != json.end() && removed->is_number() && removed->get<float>() > 0.0f &&
-                    removed->get<float>() != kRemovedOversizeSplitDefault) {
-                    LOG_WARN("Ignoring oversize_split_fraction: MRNF no longer reserves growth for oversized splats");
-                }
-                read_registered_optimization_properties(json, params, skip_missing);
-                if (const auto image_count_scaler = stored_image_count_scaler(json, params.steps_scaler))
-                    params.image_count_scaler = *image_count_scaler;
+                read_optimization_fields(json, params);
 
                 if (json.contains("eval_steps")) {
                     params.eval_steps.clear();
@@ -764,13 +926,9 @@ namespace geosun::splat::core {
 
         nlohmann::json OptimizationParameters::to_json() const {
             nlohmann::json opt_json;
-            write_registered_optimization_properties(opt_json, *this);
+            write_optimization_fields(opt_json, *this);
 
             opt_json["strategy"] = std::string(kStrategyMRNF);
-
-            // Residue not represented by scalar registry properties.
-            opt_json["image_count_scaler"] = image_count_scaler;
-            opt_json["image_count_scaler_total"] = steps_scaler;
             opt_json["eval_steps"] = eval_steps;
             opt_json["save_steps"] = save_steps;
             opt_json["enable_save_eval_images"] = enable_save_eval_images;
@@ -1101,10 +1259,9 @@ namespace geosun::splat::core {
             // The MRNF defaults with every stored value applied.
             OptimizationParameters optimization_from_json(const nlohmann::json& json) {
                 OptimizationParameters params = OptimizationParameters::mrnf_defaults();
-                apply_optimization_json_overlay(params, json, false);
+                apply_optimization_json_overlay(params, json);
                 params.eval_mask = normalize_eval_mask(params.eval_mask);
-                // Legacy GUI saves recorded the image factor in steps_scaler.
-                if (!stored_image_count_scaler(json, params.steps_scaler))
+                if (!json.contains("image_count_scaler"))
                     params.image_count_scaler = params.steps_scaler > 0.f ? params.steps_scaler : 1.f;
                 return params;
             }
@@ -1203,8 +1360,7 @@ namespace geosun::splat::core {
             if (!overrides.optimization_json.empty())
                 apply_optimization_json_overlay(
                     target.optimization,
-                    parse_overlay_object(overrides.optimization_json),
-                    true);
+                    parse_overlay_object(overrides.optimization_json));
             if (!overrides.dataset_json.empty())
                 apply_dataset_json_overlay(
                     target.dataset, parse_overlay_object(overrides.dataset_json));
@@ -1228,27 +1384,26 @@ namespace geosun::splat::core {
             try {
                 if (!opt_json.is_object())
                     return std::unexpected("Optimization parameters must be a JSON object");
-                if (const auto error = validate_optimization_json_types(opt_json))
+                const nlohmann::json known_opt = filter_known_keys(opt_json, is_known_optimization_key);
+                if (const auto error = validate_optimization_json_types(known_opt))
                     return std::unexpected("Error parsing optimization parameters: " + *error);
-                if (const auto error = validate_registered_optimization_enums(opt_json))
-                    return std::unexpected("Error parsing optimization parameters: " + *error);
+                nlohmann::json known_dataset = nlohmann::json::object();
                 if (json.contains("dataset")) {
                     if (!json["dataset"].is_object())
                         return std::unexpected("Dataset parameters must be a JSON object");
-                    if (const auto error = validate_dataset_json_types(json["dataset"]))
+                    known_dataset = filter_dataset_json(json["dataset"]);
+                    if (const auto error = validate_dataset_json_types(known_dataset))
                         return std::unexpected(*error);
                 }
 
                 // A parameter file is no saved run: a key it leaves out takes the strategy's default.
-                auto params = optimization_from_json(opt_json);
+                auto params = optimization_from_json(known_opt);
                 if (auto error = params.validate(); !error.empty())
                     return std::unexpected("Invalid optimization parameters: " + error);
-                if (opt_json.is_object() && !opt_json.empty())
-                    captured_overrides.optimization_json = opt_json.dump();
-                if (json.contains("dataset") && json["dataset"].is_object() &&
-                    !json["dataset"].empty()) {
-                    captured_overrides.dataset_json = json["dataset"].dump();
-                }
+                if (!known_opt.empty())
+                    captured_overrides.optimization_json = known_opt.dump();
+                if (!known_dataset.empty())
+                    captured_overrides.dataset_json = known_dataset.dump();
                 if (const auto error = parse_cropbox_fields_from_json(
                         json, captured_overrides.cropbox, captured_overrides.cropbox_rotation)) {
                     return std::unexpected(*error);
@@ -1279,25 +1434,24 @@ namespace geosun::splat::core {
             }
 
             try {
-                if (const auto error = validate_optimization_json_types(opt_json)) {
-                    return std::unexpected(config_import_error(*error, path));
-                }
-                if (const auto error = validate_registered_optimization_enums(opt_json)) {
+                const nlohmann::json known_opt = filter_known_keys(opt_json, is_known_optimization_key);
+                if (const auto error = validate_optimization_json_types(known_opt)) {
                     return std::unexpected(config_import_error(*error, path));
                 }
 
                 TrainingParameters params = defaults;
                 params.optimization = OptimizationParameters::mrnf_defaults();
-                apply_optimization_json_overlay(params.optimization, opt_json, true);
+                apply_optimization_json_overlay(params.optimization, known_opt);
 
                 if (json.contains("dataset")) {
                     if (!json["dataset"].is_object()) {
                         return std::unexpected(config_import_error("Dataset parameters must be a JSON object", path));
                     }
-                    if (const auto error = validate_dataset_json_types(json["dataset"])) {
+                    const nlohmann::json known_dataset = filter_dataset_json(json["dataset"]);
+                    if (const auto error = validate_dataset_json_types(known_dataset)) {
                         return std::unexpected(config_import_error(*error, path));
                     }
-                    apply_dataset_json_overlay(params.dataset, json["dataset"]);
+                    apply_dataset_json_overlay(params.dataset, known_dataset);
                 }
 
                 if (const auto error = parse_cropbox_fields_from_json(
@@ -1361,8 +1515,12 @@ namespace geosun::splat::core {
         }
 
         LoadingParams LoadingParams::from_json(const nlohmann::json& j) {
-
             LoadingParams params;
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                if (!is_known_loading_params_key(it.key())) {
+                    LOG_WARN("Ignoring unknown parameter '{}'", it.key());
+                }
+            }
             if (j.contains("use_cpu_memory")) {
                 params.use_cpu_memory = j["use_cpu_memory"];
             }
@@ -1420,6 +1578,11 @@ namespace geosun::splat::core {
 
         DatasetConfig DatasetConfig::from_json(const nlohmann::json& j) {
             DatasetConfig dataset;
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                if (!is_known_dataset_key(it.key())) {
+                    LOG_WARN("Ignoring unknown parameter '{}'", it.key());
+                }
+            }
 
             // Use utf8_to_path for proper Unicode handling since JSON is UTF-8 encoded
             dataset.data_path = utf8_to_path(j.at("data_path").get<std::string>());

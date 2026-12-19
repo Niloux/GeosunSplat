@@ -121,7 +121,6 @@ set(TRAINING_NEW_SOURCES
         trainer_step_densify.cpp
         las_prior_sidecar.cpp
         photometric_weights_sidecar.cpp
-        vram_ledger.cpp
     training_setup.cpp
 )
 
@@ -146,7 +145,6 @@ target_include_directories(gsplat_training SYSTEM PRIVATE
 target_link_libraries(gsplat_training
     PUBLIC
         gsplat_core             # Depends on core module (SplatData, Tensor)
-        gsplat_diagnostics      # Live VRAM diagnostic accounting
         gsplat_io               # For CacheLoader, exporter, pipelined loader
         gsplat_training_kernels # LibTorch-free SSIM kernels
         gsplat_adam_cuda        # LibTorch-free Adam optimizer kernels

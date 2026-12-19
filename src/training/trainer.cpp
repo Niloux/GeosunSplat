@@ -3008,7 +3008,6 @@ namespace geosun::splat::training {
             photometric_loss_.arena().reset();
             resize_rasterizer_arena_at_boundary("B3 pause", true);
             LOG_INFO("Training paused at iteration {}", get_progress_iteration());
-            geosun::splat::diagnostics::VramProfiler::instance().mark("training_pause");
             LOG_DEBUG("Click 'Resume Training' to continue.");
         } else if (!pause_requested_.load() && is_paused_.load()) {
             is_paused_ = false;
@@ -3020,7 +3019,6 @@ namespace geosun::splat::training {
                     get_progress_phase(iter));
             }
             LOG_INFO("Training resumed at iteration {}", iter);
-            geosun::splat::diagnostics::VramProfiler::instance().mark("training_resume");
         }
 
         // Handle stop request - this permanently stops training
@@ -3028,7 +3026,6 @@ namespace geosun::splat::training {
             // B3: no new forward work will consume these views.
             photometric_loss_.arena().reset();
             LOG_INFO("Stopping training permanently at iteration {}...", iter);
-            geosun::splat::diagnostics::VramProfiler::instance().mark("training_stop");
         }
     }
 
@@ -3198,10 +3195,10 @@ namespace geosun::splat::training {
         if (strategy_) {
             const auto& model = strategy_->get_model();
             const auto& opt = strategy_->get_optimizer();
-            const auto ledger = compute_training_state_ledger(model, &opt);
-            model_bytes = static_cast<uint64_t>(ledger.params_bytes + ledger.densify_aux_bytes);
-            optimizer_bytes = static_cast<uint64_t>(ledger.optimizer_bytes + ledger.gradients_or_helpers_bytes);
-            splat_count = static_cast<int64_t>(ledger.live_splats);
+            const auto state_bytes = compute_training_state_bytes(model, &opt);
+            model_bytes = static_cast<uint64_t>(state_bytes.params_bytes + state_bytes.aux_bytes);
+            optimizer_bytes = static_cast<uint64_t>(state_bytes.optimizer_bytes);
+            splat_count = static_cast<int64_t>(state_bytes.live_splats);
         }
         if (auto* arena = geosun::splat::core::GlobalArenaManager::instance().try_get_arena()) {
             const auto info = arena->get_memory_info();
@@ -3286,14 +3283,6 @@ namespace geosun::splat::training {
         }
         auto result = [&]() -> geosun::splat::Result<StepDisposition> {
             try {
-                LFS_VRAM_SCOPE("train.step");
-                LOG_VRAM_DIFF("train.step");
-                if (live_vram_profiler_enabled()) {
-                    auto& profiler = geosun::splat::diagnostics::VramProfiler::instance();
-                    profiler.beginIteration(iter);
-                    profiler.sampleCudaMemory();
-                }
-
                 if (cam->camera_model_type() == core::CameraModelType::ORTHO) {
                     return geosun::splat::make_error(geosun::splat::ErrorInit{
                         .code = geosun::splat::ErrorCode::InvalidArgument,
@@ -3451,13 +3440,6 @@ namespace geosun::splat::training {
                     update_perf_memory_cache();
                 }
 
-                if (live_vram_profiler_enabled() && strategy_) {
-                    record_splat_vram_breakdown(strategy_->get_model());
-                    record_optimizer_vram_breakdown(*ctx.gaussian_optimizer);
-                    publish_training_state_ledger(strategy_->get_model(), ctx.gaussian_optimizer);
-                    geosun::splat::diagnostics::VramProfiler::instance().sampleCudaMemory();
-                }
-
                 if (iter < get_total_iterations() && !stop_requested_.load() && !stop_token.stop_requested()) {
                     return StepDisposition::Continue;
                 }
@@ -3514,7 +3496,6 @@ namespace geosun::splat::training {
 
     void Trainer::evaluate_at(const int iteration, std::stop_token stop_token) {
         evaluator_->print_evaluation_header(iteration);
-        geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
         eval_ppisp_applied_.store(0);
         eval_ppisp_nearest_.store(0);
         const auto evaluation_image_loader = getActiveImageLoader();
@@ -3594,7 +3575,6 @@ namespace geosun::splat::training {
         deferred_evaluation_error_.reset();
         const int eval_iter = get_progress_iteration();
         evaluator_->print_evaluation_header(eval_iter);
-        geosun::splat::diagnostics::VramProfiler::instance().mark("evaluation");
         eval_ppisp_applied_.store(0);
         eval_ppisp_nearest_.store(0);
         const auto evaluation_image_loader = getActiveImageLoader();
@@ -3743,7 +3723,6 @@ namespace geosun::splat::training {
             is_running_ = true; // Active setParams() calls queue from this point onward.
         }
         apply_pending_params_at_safe_point();
-        geosun::splat::diagnostics::VramProfiler::instance().mark("training_start");
         auto& cache_loader = geosun::splat::io::CacheLoader::getInstance();
         std::optional<geosun::splat::Error> terminal_error;
         const auto append_terminal_error = [&terminal_error](geosun::splat::Error error) {
@@ -4278,8 +4257,6 @@ namespace geosun::splat::training {
                     progress_callback_(iter, get_total_iterations());
                 }
                 ++next_iter;
-                if (static_cast<size_t>(next_iter) == params_.optimization.stop_refine)
-                    geosun::splat::diagnostics::VramProfiler::instance().mark("densification_stop");
             }
 
             // A resume at the terminal iteration starts at max+1, so there is no

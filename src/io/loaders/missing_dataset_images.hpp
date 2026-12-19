@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include "core/error.hpp"
-#include "core/error_bus.hpp"
 #include "core/logger.hpp"
 #include "io/error.hpp"
 
@@ -80,25 +78,7 @@ namespace geosun::splat::io {
         if (names.empty()) {
             return;
         }
-        const std::string summary = format_missing_dataset_images_warning(names);
         log_missing_dataset_images(names);
-        geosun::splat::ErrorBus::instance().publish(geosun::splat::ErrorNotification{
-            .error = geosun::splat::make_error(geosun::splat::ErrorInit{
-                .code = geosun::splat::ErrorCode::NotFound,
-                .domain = geosun::splat::ErrorDomain::IO,
-                .severity = geosun::splat::Severity::Warning,
-                .retryability = geosun::splat::Retryability::NotRetryable,
-                .user_message = summary,
-                .detail = summary,
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-                .fields = geosun::splat::SmallFields{}
-                              .add("missing_count", static_cast<std::int64_t>(names.size()))
-                              .add("examples", join_missing_dataset_image_examples(names)),
-            }),
-            .surface = geosun::splat::ErrorSurface::Toast,
-            .actions = {},
-            .operation_id = geosun::splat::OperationId::generate(),
-        });
     }
 
     [[nodiscard]] inline Diagnostic missing_dataset_images_diagnostic(
@@ -127,25 +107,7 @@ namespace geosun::splat::io {
         if (names.empty()) {
             return;
         }
-        const std::string summary = format_unreadable_dataset_images_warning(names);
-        LOG_WARN("{}", summary);
-        geosun::splat::ErrorBus::instance().publish(geosun::splat::ErrorNotification{
-            .error = geosun::splat::make_error(geosun::splat::ErrorInit{
-                .code = geosun::splat::ErrorCode::DataLoss,
-                .domain = geosun::splat::ErrorDomain::IO,
-                .severity = geosun::splat::Severity::Warning,
-                .retryability = geosun::splat::Retryability::NotRetryable,
-                .user_message = summary,
-                .detail = summary,
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-                .fields = geosun::splat::SmallFields{}
-                              .add("unreadable_count", static_cast<std::int64_t>(names.size()))
-                              .add("examples", join_missing_dataset_image_examples(names)),
-            }),
-            .surface = geosun::splat::ErrorSurface::Toast,
-            .actions = {},
-            .operation_id = geosun::splat::OperationId::generate(),
-        });
+        LOG_WARN("{}", format_unreadable_dataset_images_warning(names));
     }
 
     [[nodiscard]] inline Diagnostic unreadable_dataset_images_diagnostic(

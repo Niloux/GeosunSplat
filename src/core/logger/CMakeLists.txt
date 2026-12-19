@@ -19,7 +19,6 @@ target_include_directories(gsplat_logger
 
 target_link_libraries(gsplat_logger
     PRIVATE
-        gsplat_diagnostics
         spdlog::spdlog
         xxHash::xxhash
 )

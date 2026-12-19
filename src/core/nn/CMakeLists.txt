@@ -31,7 +31,6 @@ target_include_directories(gsplat_nn_kernels
 target_link_libraries(gsplat_nn_kernels
     PUBLIC
         CUDA::cudart
-        gsplat_diagnostics
 )
 
 target_compile_options(gsplat_nn_kernels PRIVATE

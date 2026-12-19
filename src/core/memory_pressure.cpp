@@ -6,7 +6,6 @@
 #include "core/cuda_device.hpp"
 #include "cuda/memory_arena.hpp"
 
-#include "core/alloc_counter.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/cuda_error.hpp"
 #include "core/environment.hpp"
@@ -87,7 +86,6 @@ namespace geosun::splat::core {
             const auto pre_call_state = sample_cuda_pre_call_state();
             const cudaError_t status = cudaMalloc(&ptr, bytes);
             if (status == cudaSuccess) {
-                alloc_counter::record_site(alloc_counter::Site::ZerosDirect);
                 return ptr;
             }
             if (failure_status) {

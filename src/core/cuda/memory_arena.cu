@@ -2,13 +2,11 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "core/alloc_counter.hpp"
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "memory_arena.hpp"
 #include <algorithm>
 #include <cstring>
@@ -384,7 +382,6 @@ namespace geosun::splat::core {
         viewer_turn_ring_[viewer_turn_count_ % 5u] = turn_ms;
         ++viewer_turn_count_;
         last_tenant_was_training_ = false;
-        geosun::splat::diagnostics::VramProfiler::instance().setGauge("viewer.turn_ms", turn_ms);
     }
 
     void RasterizerMemoryArena::cancel_render_handoff(const RenderHandoffToken token) {
@@ -1296,8 +1293,6 @@ namespace geosun::splat::core {
             std::lock_guard<std::mutex> chunk_lock(arena.chunks_mutex);
             for (auto& chunk : arena.chunks) {
                 if (chunk.is_mapped) {
-                    geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(
-                        reinterpret_cast<void*>(arena.d_ptr + chunk.offset));
                     cuMemUnmap(arena.d_ptr + chunk.offset, chunk.size);
                     cuMemRelease(chunk.handle);
                     chunk.is_mapped = false;
@@ -1313,7 +1308,6 @@ namespace geosun::splat::core {
         }
 
         if (arena.fallback_buffer && arena.owns_fallback_buffer) {
-            geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(arena.fallback_buffer);
             const cudaError_t free_status = cudaFree(arena.fallback_buffer);
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
@@ -1866,10 +1860,6 @@ namespace geosun::splat::core {
                 std::lock_guard<std::mutex> lock(arena.chunks_mutex);
                 arena.chunks.push_back({handle, base + committed, piece, true});
             }
-            alloc_counter::record_site(alloc_counter::Site::Arena);
-            geosun::splat::diagnostics::VramProfiler::instance().recordAllocation(
-                reinterpret_cast<void*>(ptr), piece,
-                geosun::splat::diagnostics::VramAllocationMethod::Arena, "rasterizer.arena.vmm");
             committed += piece;
         }
         if (committed == 0) {
@@ -1960,7 +1950,6 @@ namespace geosun::splat::core {
                         LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     return;
                 }
-                geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(released);
                 arena.fallback_buffer = nullptr;
                 arena.committed_size = 0;
                 arena.capacity = 0;
@@ -2003,8 +1992,6 @@ namespace geosun::splat::core {
                               chunk.offset);
                     break;
                 }
-                geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(
-                    reinterpret_cast<void*>(arena.d_ptr + chunk.offset));
                 const CUresult release_status = cuMemRelease(chunk.handle);
                 if (release_status != CUDA_SUCCESS) {
                     LOG_ERROR("Failed to release rasterizer arena physical handle at offset=%zu bytes",
@@ -2525,11 +2512,6 @@ namespace geosun::splat::core {
                                 CudaFailureDisposition::LogOnly);
             return false;
         }
-        alloc_counter::record_site(alloc_counter::Site::Arena);
-        geosun::splat::diagnostics::VramProfiler::instance().recordAllocation(
-            new_buffer, new_capacity,
-            geosun::splat::diagnostics::VramAllocationMethod::Arena,
-            "rasterizer.arena.grown");
 
         LOG_TRACE("Arena realloc: %zu MB", new_capacity >> 20);
 
@@ -2542,7 +2524,6 @@ namespace geosun::splat::core {
                                                              copy_size, old_capacity, new_capacity),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
-                geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(new_buffer);
                 const cudaError_t free_status = cudaFree(new_buffer);
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
@@ -2555,7 +2536,6 @@ namespace geosun::splat::core {
         }
 
         if (arena.fallback_buffer) {
-            geosun::splat::diagnostics::VramProfiler::instance().recordDeallocation(arena.fallback_buffer);
             const cudaError_t free_status = cudaFree(arena.fallback_buffer);
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
