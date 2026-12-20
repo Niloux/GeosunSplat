@@ -44,6 +44,8 @@ namespace fast_lfs::optimizer {
         int clamp_sh0_nonneg = 0;
         // Per-256-splat-block dirty/OOB bitset for Sh0 dc_reg (1 = may contain OOB row or dirty)
         std::uint8_t* sh0_oob_block = nullptr;
+        // Per-256-splat-block active screen-share (> limit) bitset for Scaling lazy early exit
+        std::uint8_t* ss_active_block = nullptr;
     };
 
     struct GutRegularizationArgs {
@@ -57,6 +59,8 @@ namespace fast_lfs::optimizer {
         float* dc_loss_out = nullptr;
         float dc_max_rgb = 1.0f;
         float opacity_reg_weight = 0.0f;
+        // Optional per-256-splat-block active blend_peak flag [ceil(n_prims/256)] for fast lazy-Adam early exit.
+        const std::uint8_t* active_block_bp = nullptr;
     };
 
     // Ray-depth coordinate around the unfused Adam step (lfs/training/ray_depth_step.cuh).
@@ -177,7 +181,8 @@ namespace fast_lfs::optimizer {
         cudaStream_t stream = nullptr,
         std::uint32_t sr_seed = 0,
         const std::int32_t* gid_to_vis = nullptr,
-        bool trust_blend_peak = false);
+        bool trust_blend_peak = false,
+        const std::uint8_t* active_block_bp = nullptr);
 
     // Joint (u,log_s) densify reset: encode true (m,v)=(0,0). Widens block
     // bounds to include 0 when needed and re-encodes the block.

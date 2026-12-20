@@ -346,6 +346,7 @@ namespace geosun::splat::training::morton {
             permute_row_tensor(splat._max_screen_share, perm32, scratch, stream);
             if (optimizer != nullptr) {
                 optimizer->refresh_screen_share_buffer();
+                optimizer->mark_ss_active_block_dirty();
             }
         }
         if (splat.has_deleted_mask()) {

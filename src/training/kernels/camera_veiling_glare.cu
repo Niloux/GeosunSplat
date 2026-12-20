@@ -111,24 +111,23 @@ namespace geosun::splat::training::kernels {
             }
         }
 
-        // Deterministic gather kernel: one block per cell (c, gy, gx) accumulates over the
-        // align-corners bilinear support footprint in [0, h) x [0, w).
-        __global__ void veiling_glare_backward_gather_chw_kernel(
+        // Deterministic 3-channel-fused gather kernel: one 256-thread block (8 warps x 32 lanes)
+        // per spatial grid cell (gy, gx) accumulates R, G, B simultaneously over the align-corners
+        // bilinear support footprint in [0, h) x [0, w) with coalesced X scans and zero atomics.
+        __global__ void __launch_bounds__(256, 6) veiling_glare_backward_gather_chw_kernel(
             const float* __restrict__ grad_rgb_chw,
             float* __restrict__ grad_grid_cam,
             const int H_g,
             const int W_g,
             const int h,
             const int w) {
-            const int cell_idx = blockIdx.x;
+            const int cell_xy = static_cast<int>(blockIdx.x);
             const int plane = H_g * W_g;
-            if (cell_idx >= 3 * plane)
+            if (cell_xy >= plane)
                 return;
 
-            const int c = cell_idx / plane;
-            const int rem = cell_idx % plane;
-            const int gy = rem / W_g;
-            const int gx = rem % W_g;
+            const int gy = cell_xy / W_g;
+            const int gx = cell_xy - gy * W_g;
 
             const int px_lo = (W_g <= 1 || w <= 1 || gx == 0)
                                   ? 0
@@ -143,35 +142,62 @@ namespace geosun::splat::training::kernels {
                                   ? (h - 1)
                                   : min(h - 1, static_cast<int>(ceilf(static_cast<float>(gy + 1) * static_cast<float>(h - 1) / static_cast<float>(H_g - 1))) + 1);
 
-            const int sub_w = max(0, px_hi - px_lo + 1);
-            const int sub_h = max(0, py_hi - py_lo + 1);
-            const int sub_n = sub_w * sub_h;
             const int hw = h * w;
-            const float* __restrict__ grad_plane = grad_rgb_chw + c * hw;
-
             const float sx = (w > 1 && W_g > 1) ? (static_cast<float>(W_g - 1) / static_cast<float>(w - 1)) : 0.0f;
             const float sy = (h > 1 && H_g > 1) ? (static_cast<float>(H_g - 1) / static_cast<float>(h - 1)) : 0.0f;
             const float fgx = static_cast<float>(gx);
             const float fgy = static_cast<float>(gy);
 
-            float local_sum = 0.0f;
-            for (int k = threadIdx.x; k < sub_n; k += blockDim.x) {
-                const int dy = k / sub_w;
-                const int dx = k % sub_w;
-                const int wi = px_lo + dx;
-                const int hi = py_lo + dy;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int lane = tid & 31;
+            const int warp = tid >> 5;
+
+            float sum0 = 0.0f;
+            float sum1 = 0.0f;
+            float sum2 = 0.0f;
+            for (int hi = py_lo + warp; hi <= py_hi; hi += 8) {
                 const float wy = (H_g <= 1) ? 1.0f : fmaxf(0.0f, 1.0f - fabsf(static_cast<float>(hi) * sy - fgy));
-                if (wy > 0.0f) {
+                if (wy <= 0.0f)
+                    continue;
+                const int row_base = hi * w;
+                float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+                for (int wi = px_lo + lane; wi <= px_hi; wi += 32) {
                     const float wx = (W_g <= 1) ? 1.0f : fmaxf(0.0f, 1.0f - fabsf(static_cast<float>(wi) * sx - fgx));
                     if (wx > 0.0f) {
-                        local_sum += (wx * wy) * grad_plane[hi * w + wi];
+                        const int off = row_base + wi;
+                        r0 += wx * __ldg(grad_rgb_chw + 0 * hw + off);
+                        r1 += wx * __ldg(grad_rgb_chw + 1 * hw + off);
+                        r2 += wx * __ldg(grad_rgb_chw + 2 * hw + off);
                     }
                 }
+                sum0 += wy * r0;
+                sum1 += wy * r1;
+                sum2 += wy * r2;
             }
 
-            const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_sum);
-            if (threadIdx.x == 0) {
-                grad_grid_cam[cell_idx] += block_sum;
+            auto warp_sum = [](float v) {
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    v += __shfl_down_sync(0xffffffffu, v, off);
+                return v;
+            };
+            sum0 = warp_sum(sum0);
+            sum1 = warp_sum(sum1);
+            sum2 = warp_sum(sum2);
+
+            __shared__ float s_w[3][8];
+            if (lane == 0) {
+                s_w[0][warp] = sum0;
+                s_w[1][warp] = sum1;
+                s_w[2][warp] = sum2;
+            }
+            __syncthreads();
+            if (tid < 3) {
+                float total = 0.0f;
+#pragma unroll
+                for (int wp = 0; wp < 8; ++wp)
+                    total += s_w[tid][wp];
+                grad_grid_cam[tid * plane + cell_xy] += total;
             }
         }
 
@@ -384,8 +410,8 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream) {
         assert(H_g > 0 && W_g > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
-        const int num_cells = 3 * H_g * W_g;
-        veiling_glare_backward_gather_chw_kernel<<<num_cells, kBlockSize, 0, stream>>>(
+        const int num_spatial_cells = H_g * W_g;
+        veiling_glare_backward_gather_chw_kernel<<<num_spatial_cells, kBlockSize, 0, stream>>>(
             grad_rgb_chw, grad_grid_cam, H_g, W_g, h, w);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.veiling_glare.backward");
     }

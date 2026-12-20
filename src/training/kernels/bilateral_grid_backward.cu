@@ -30,25 +30,157 @@ namespace geosun::splat::training::kernels {
         const float fx, const float fy, const float fz,
         const float* __restrict__ shared_offset,
         float* __restrict__ sampled) {
+        const float omx = 1.0f - fx;
+        const float omy = 1.0f - fy;
+        const float omz = 1.0f - fz;
+        const float w00 = omx * omy;
+        const float w01 = fx * omy;
+        const float w10 = omx * fy;
+        const float w11 = fx * fy;
+        const float w000 = w00 * omz, w001 = w01 * omz, w010 = w10 * omz, w011 = w11 * omz;
+        const float w100 = w00 * fz,  w101 = w01 * fz,  w110 = w10 * fz,  w111 = w11 * fz;
+        const int stride = L * H * W;
+        const int i000 = (z0 * H + y0) * W + x0;
+        const int i001 = (z0 * H + y0) * W + x1;
+        const int i010 = (z0 * H + y1) * W + x0;
+        const int i011 = (z0 * H + y1) * W + x1;
+        const int i100 = (z1 * H + y0) * W + x0;
+        const int i101 = (z1 * H + y0) * W + x1;
+        const int i110 = (z1 * H + y1) * W + x0;
+        const int i111 = (z1 * H + y1) * W + x1;
 #pragma unroll
         for (int ci = 0; ci < 9; ++ci) {
-            const int base = ci * L * H * W;
-            const float v000 = load_ro(&grid[base + (z0 * H + y0) * W + x0]);
-            const float v001 = load_ro(&grid[base + (z0 * H + y0) * W + x1]);
-            const float v010 = load_ro(&grid[base + (z0 * H + y1) * W + x0]);
-            const float v011 = load_ro(&grid[base + (z0 * H + y1) * W + x1]);
-            const float v100 = load_ro(&grid[base + (z1 * H + y0) * W + x0]);
-            const float v101 = load_ro(&grid[base + (z1 * H + y0) * W + x1]);
-            const float v110 = load_ro(&grid[base + (z1 * H + y1) * W + x0]);
-            const float v111 = load_ro(&grid[base + (z1 * H + y1) * W + x1]);
+            const float* const g = grid + ci * stride;
+            const float acc =
+                w000 * load_ro(&g[i000]) + w001 * load_ro(&g[i001]) +
+                w010 * load_ro(&g[i010]) + w011 * load_ro(&g[i011]) +
+                w100 * load_ro(&g[i100]) + w101 * load_ro(&g[i101]) +
+                w110 * load_ro(&g[i110]) + w111 * load_ro(&g[i111]);
+            sampled[ci] = acc + load_grid_offset(shared_offset, ci);
+        }
+    }
 
-            const float c00 = v000 * (1 - fx) + v001 * fx;
-            const float c01 = v010 * (1 - fx) + v011 * fx;
-            const float c10 = v100 * (1 - fx) + v101 * fx;
-            const float c11 = v110 * (1 - fx) + v111 * fx;
-            const float c0 = c00 * (1 - fy) + c01 * fy;
-            const float c1 = c10 * (1 - fy) + c11 * fy;
-            sampled[ci] = c0 * (1 - fz) + c1 * fz + load_grid_offset(shared_offset, ci);
+    template <bool kDualAux = false>
+    __device__ __forceinline__ void exposure_chroma_param_vjp_ex(
+        const float sr, const float sg, const float sb,
+        const float* __restrict__ sampled,
+        const float dr, const float dg, const float db,
+        const float ar, const float ag, const float ab,
+        float3& grad_rgb_in,
+        float3& aux_rgb_in,
+        float* __restrict__ dL_dsampled) {
+        const bool main_nz = (dr != 0.0f || dg != 0.0f || db != 0.0f);
+        const bool aux_nz = kDualAux && (ar != 0.0f || ag != 0.0f || ab != 0.0f);
+        if (!main_nz && !aux_nz) {
+            grad_rgb_in = make_float3(0.0f, 0.0f, 0.0f);
+            if constexpr (kDualAux) {
+                aux_rgb_in = make_float3(0.0f, 0.0f, 0.0f);
+            }
+#pragma unroll
+            for (int ci = 0; ci < 9; ++ci)
+                dL_dsampled[ci] = 0.0f;
+            return;
+        }
+
+        ColorPPISPParams params;
+        params.b = make_float2(sampled[1], sampled[2]);
+        params.r = make_float2(sampled[3], sampled[4]);
+        params.g = make_float2(sampled[5], sampled[6]);
+        params.n = make_float2(sampled[7], sampled[8]);
+
+        const float3 rgb_in = make_float3(sr, sg, sb);
+        const float exposure_factor = exp2f(ppisp_exposure_value(sampled[0]));
+        const float3 rgb_exp = rgb_in * exposure_factor;
+
+        const PPISPHomographyCache hcache = ppisp_compute_homography_cached(&params);
+        const float3x3& H = hcache.H;
+        const float3 rgb_pos = make_float3(fmaxf(rgb_exp.x, 0.0f), fmaxf(rgb_exp.y, 0.0f), fmaxf(rgb_exp.z, 0.0f));
+        const float intensity = rgb_pos.x + rgb_pos.y + rgb_pos.z;
+        const float3 rgi_in = make_float3(rgb_pos.x, rgb_pos.y, intensity);
+        const float3 rgi_out = H * rgi_in;
+        const float z_floor = 1.0e-4f * fabsf(intensity) + 1.0e-8f;
+        const float z_safe = fmaxf(rgi_out.z, z_floor);
+        const float norm_factor = __fdividef(intensity, z_safe);
+        const bool z_above_floor = (rgi_out.z > z_floor);
+
+        // Main gradient: rgb VJP + grid parameter VJP
+        if (main_nz) {
+            const float gx = dr - db;
+            const float gy = dg - db;
+            float3 grad_rgi_out;
+            grad_rgi_out.x = gx * norm_factor;
+            grad_rgi_out.y = gy * norm_factor;
+            const float grad_norm_factor = gx * rgi_out.x + gy * rgi_out.y;
+            float grad_intensity = db;
+            if (z_above_floor) {
+                grad_rgi_out.z = -grad_norm_factor * norm_factor / z_safe;
+                grad_intensity += __fdividef(grad_norm_factor, z_safe);
+            } else {
+                grad_rgi_out.z = 0.0f;
+                grad_intensity += grad_norm_factor * __fdividef(1.0e-8f, z_safe * z_safe);
+            }
+
+            float3x3 grad_H;
+            float3 grad_rgi_in;
+            ppisp_mul_bwd(H, rgi_in, grad_rgi_out, grad_H, grad_rgi_in);
+
+            float3 grad_rgb_exp;
+            grad_rgb_exp.x = (rgb_exp.x < 0.0f) ? 0.0f : (grad_rgi_in.x + grad_rgi_in.z + grad_intensity);
+            grad_rgb_exp.y = (rgb_exp.y < 0.0f) ? 0.0f : (grad_rgi_in.y + grad_rgi_in.z + grad_intensity);
+            grad_rgb_exp.z = (rgb_exp.z < 0.0f) ? 0.0f : (grad_rgi_in.z + grad_intensity);
+
+            ColorPPISPParams grad_color{{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+            ppisp_compute_homography_bwd_cached(hcache, grad_H, &grad_color);
+
+            const bool exposure_has_grad = isfinite(sampled[0]) &&
+                                           sampled[0] > PPISP_MIN_EXPOSURE_EV &&
+                                           sampled[0] < PPISP_MAX_EXPOSURE_EV;
+            float grad_ev = exposure_has_grad ? (ppisp_dot(grad_rgb_exp, rgb_exp) * 0.69314718f) : 0.0f;
+            if (!isfinite(grad_ev))
+                grad_ev = 0.0f;
+            grad_rgb_in = grad_rgb_exp * exposure_factor;
+
+            dL_dsampled[0] = grad_ev;
+            dL_dsampled[1] = grad_color.b.x;
+            dL_dsampled[2] = grad_color.b.y;
+            dL_dsampled[3] = grad_color.r.x;
+            dL_dsampled[4] = grad_color.r.y;
+            dL_dsampled[5] = grad_color.g.x;
+            dL_dsampled[6] = grad_color.g.y;
+            dL_dsampled[7] = grad_color.n.x;
+            dL_dsampled[8] = grad_color.n.y;
+        } else {
+            grad_rgb_in = make_float3(0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int ci = 0; ci < 9; ++ci)
+                dL_dsampled[ci] = 0.0f;
+        }
+
+        if constexpr (kDualAux) {
+            if (!aux_nz) {
+                aux_rgb_in = make_float3(0.0f, 0.0f, 0.0f);
+            } else {
+                const float agx = ar - ab;
+                const float agy = ag - ab;
+                float3 agrad_rgi_out;
+                agrad_rgi_out.x = agx * norm_factor;
+                agrad_rgi_out.y = agy * norm_factor;
+                const float agrad_norm = agx * rgi_out.x + agy * rgi_out.y;
+                float agrad_int = ab;
+                if (z_above_floor) {
+                    agrad_rgi_out.z = -agrad_norm * norm_factor / z_safe;
+                    agrad_int += __fdividef(agrad_norm, z_safe);
+                } else {
+                    agrad_rgi_out.z = 0.0f;
+                    agrad_int += agrad_norm * __fdividef(1.0e-8f, z_safe * z_safe);
+                }
+                const float3 agrad_rgi_in = ppisp_transpose(H) * agrad_rgi_out;
+                float3 agrad_exp;
+                agrad_exp.x = (rgb_exp.x < 0.0f) ? 0.0f : (agrad_rgi_in.x + agrad_rgi_in.z + agrad_int);
+                agrad_exp.y = (rgb_exp.y < 0.0f) ? 0.0f : (agrad_rgi_in.y + agrad_rgi_in.z + agrad_int);
+                agrad_exp.z = (rgb_exp.z < 0.0f) ? 0.0f : (agrad_rgi_in.z + agrad_int);
+                aux_rgb_in = agrad_exp * exposure_factor;
+            }
         }
     }
 
@@ -58,38 +190,9 @@ namespace geosun::splat::training::kernels {
         const float dr, const float dg, const float db,
         float3& grad_rgb_in,
         float* __restrict__ dL_dsampled) {
-        ColorPPISPParams params;
-        params.b = make_float2(sampled[1], sampled[2]);
-        params.r = make_float2(sampled[3], sampled[4]);
-        params.g = make_float2(sampled[5], sampled[6]);
-        params.n = make_float2(sampled[7], sampled[8]);
-
-        const float3 rgb_in = make_float3(sr, sg, sb);
-        float3 rgb_exp;
-        ppisp_apply_exposure(rgb_in, sampled[0], rgb_exp);
-
-        const float3 grad_out = make_float3(dr, dg, db);
-        ColorPPISPParams grad_color;
-        grad_color.b = make_float2(0.0f, 0.0f);
-        grad_color.r = make_float2(0.0f, 0.0f);
-        grad_color.g = make_float2(0.0f, 0.0f);
-        grad_color.n = make_float2(0.0f, 0.0f);
-
-        float3 grad_rgb_exp;
-        ppisp_apply_color_correction_bwd(rgb_exp, &params, grad_out, grad_rgb_exp, &grad_color);
-
-        float grad_ev = 0.0f;
-        ppisp_apply_exposure_bwd(rgb_in, sampled[0], grad_rgb_exp, grad_rgb_in, grad_ev);
-
-        dL_dsampled[0] = grad_ev;
-        dL_dsampled[1] = grad_color.b.x;
-        dL_dsampled[2] = grad_color.b.y;
-        dL_dsampled[3] = grad_color.r.x;
-        dL_dsampled[4] = grad_color.r.y;
-        dL_dsampled[5] = grad_color.g.x;
-        dL_dsampled[6] = grad_color.g.y;
-        dL_dsampled[7] = grad_color.n.x;
-        dL_dsampled[8] = grad_color.n.y;
+        float3 unused_aux;
+        exposure_chroma_param_vjp_ex<false>(
+            sr, sg, sb, sampled, dr, dg, db, 0.0f, 0.0f, 0.0f, grad_rgb_in, unused_aux, dL_dsampled);
     }
 
     __global__ void bilateral_grid_slice_backward_exposure_chroma_reference_kernel(
@@ -341,7 +444,7 @@ namespace geosun::splat::training::kernels {
     // Scattering every pixel's 8 corners x C coefficients from each lane instead serialised: on a large image every
     // lane of a warp sits in the same grid cell, and a shared float atomicAdd is a compare-and-swap loop, so each of
     // those 8 * C atomics retried up to 32 times on a single address.
-    constexpr int kGradWarps = 8;
+    constexpr int kGradWarps = 4;
     constexpr int kGradSegments = 4;
     constexpr int kGradTileX = 32 * kGradSegments;
     constexpr int kGradTileY = kGradWarps;
@@ -357,6 +460,8 @@ namespace geosun::splat::training::kernels {
     struct GridGradPixel {
         float sr, sg, sb;
         float dr, dg, db;
+        float ar, ag, ab;
+        int pixel_idx;
         int x0, x1, y0, y1, z0, z1;
         float fx, fy, fz;
     };
@@ -395,11 +500,14 @@ namespace geosun::splat::training::kernels {
         add_grid_grad<C>(grad_grid, target, L, H, W, ci, zi, y1, x1, acc1 * fy);
     }
 
-    // coeff_grad(const GridGradPixel&, float (&dL)[C]) fills dL/dcoefficient for one pixel.
-    template <int C, bool kCHW, typename CoeffGrad>
+    // coeff_grad(const GridGradPixel&, float (&dL)[C], float3& grad_rgb_in, float3& aux_rgb_in)
+    template <int C, bool kCHW, bool kWriteRgb = false, bool kDualAux = false, bool kAddAuxToMain = false,
+              typename CoeffGrad>
     __device__ __forceinline__ void accumulate_slice_grid_grad(
         const float* __restrict__ rgb,
-        const float* __restrict__ grad_output,
+        const float* grad_output,
+        float* grad_rgb,
+        float* aux_grad_io,
         const float* __restrict__ guidance_map,
         float* __restrict__ grad_grid,
         const int L, const int H, const int W,
@@ -425,7 +533,7 @@ namespace geosun::splat::training::kernels {
         const int ymax = min(static_cast<int>(floorf(grid_coord(py1 - 1, h, H))) + 1, H - 1);
         const int tile_fx = xmax - xmin + 1;
         const int tile_fy = ymax - ymin + 1;
-        const bool use_hist = tile_fx <= fx_cap && tile_fy <= fy_cap;
+        const bool use_hist = fx_cap > 0 && fy_cap > 0 && tile_fx <= fx_cap && tile_fy <= fy_cap;
         const int nslots = use_hist ? C * L * tile_fx * tile_fy : 0;
         for (int i = threadIdx.x; i < nslots; i += blockDim.x)
             hist[i] = 0.0f;
@@ -468,6 +576,10 @@ namespace geosun::splat::training::kernels {
                 if (wi < px1) {
                     const int pixel_idx = hi * w + wi;
                     GridGradPixel s;
+                    s.pixel_idx = pixel_idx;
+                    s.ar = 0.0f;
+                    s.ag = 0.0f;
+                    s.ab = 0.0f;
                     if constexpr (kCHW) {
                         s.sr = rgb[0 * hw + pixel_idx];
                         s.sg = rgb[1 * hw + pixel_idx];
@@ -475,6 +587,14 @@ namespace geosun::splat::training::kernels {
                         s.dr = grad_output[0 * hw + pixel_idx];
                         s.dg = grad_output[1 * hw + pixel_idx];
                         s.db = grad_output[2 * hw + pixel_idx];
+                        if constexpr (kDualAux) {
+                            const float ar = aux_grad_io[0 * hw + pixel_idx];
+                            const float ag = aux_grad_io[1 * hw + pixel_idx];
+                            const float ab = aux_grad_io[2 * hw + pixel_idx];
+                            s.ar = isfinite(ar) ? ar : 0.0f;
+                            s.ag = isfinite(ag) ? ag : 0.0f;
+                            s.ab = isfinite(ab) ? ab : 0.0f;
+                        }
                     } else {
                         const RGB rgb_val = load_rgb_cs(&rgb[pixel_idx * 3]);
                         s.sr = rgb_val.r;
@@ -513,7 +633,31 @@ namespace geosun::splat::training::kernels {
                     s.fz = z - s.z0;
 
                     float dL[C];
-                    coeff_grad(s, dL);
+                    float3 grad_rgb_in = make_float3(0.0f, 0.0f, 0.0f);
+                    float3 aux_rgb_in = make_float3(0.0f, 0.0f, 0.0f);
+                    coeff_grad(s, dL, grad_rgb_in, aux_rgb_in);
+                    if constexpr (kWriteRgb) {
+                        if constexpr (kCHW) {
+                            if constexpr (kDualAux && kAddAuxToMain) {
+                                grad_rgb[0 * hw + pixel_idx] = grad_rgb_in.x + aux_rgb_in.x;
+                                grad_rgb[1 * hw + pixel_idx] = grad_rgb_in.y + aux_rgb_in.y;
+                                grad_rgb[2 * hw + pixel_idx] = grad_rgb_in.z + aux_rgb_in.z;
+                            } else {
+                                grad_rgb[0 * hw + pixel_idx] = grad_rgb_in.x;
+                                grad_rgb[1 * hw + pixel_idx] = grad_rgb_in.y;
+                                grad_rgb[2 * hw + pixel_idx] = grad_rgb_in.z;
+                                if constexpr (kDualAux) {
+                                    aux_grad_io[0 * hw + pixel_idx] = aux_rgb_in.x;
+                                    aux_grad_io[1 * hw + pixel_idx] = aux_rgb_in.y;
+                                    aux_grad_io[2 * hw + pixel_idx] = aux_rgb_in.z;
+                                }
+                            }
+                        } else {
+                            grad_rgb[pixel_idx * 3 + 0] = grad_rgb_in.x;
+                            grad_rgb[pixel_idx * 3 + 1] = grad_rgb_in.y;
+                            grad_rgb[pixel_idx * 3 + 2] = grad_rgb_in.z;
+                        }
+                    }
 #pragma unroll
                     for (int c = 0; c < C; ++c)
                         st[c * kGradStageStride + lane] = dL[c];
@@ -564,12 +708,9 @@ namespace geosun::splat::training::kernels {
         }
     }
 
-    // Backward is split into two kernels. The fused version kept grad_rgb state
-    // (96 cached grid loads, gz chain) and the grid-gradient histogram alive at
-    // once and spilled past 250 registers; splitting keeps both below the spill
-    // threshold and restores occupancy.
-
-    template <bool kCHW>
+    // Standalone rgbgrad kernel: used when guidance_map == nullptr (gz_grad chain)
+    // or for rgb-only backward without grid gradient accumulation.
+    template <bool kCHW, bool kHasGuidance>
     __global__ void bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
@@ -579,6 +720,13 @@ namespace geosun::splat::training::kernels {
         const int h, const int w,
         const float* __restrict__ shared_offset,
         const float* __restrict__ guidance_map) {
+        __shared__ float s_off[9];
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        if (tid < 9) {
+            s_off[tid] = shared_offset ? shared_offset[tid] : 0.0f;
+        }
+        __syncthreads();
+
         const int wi = blockIdx.x * blockDim.x + threadIdx.x;
         const int hi = blockIdx.y * blockDim.y + threadIdx.y;
         if (wi >= w || hi >= h)
@@ -614,7 +762,7 @@ namespace geosun::splat::training::kernels {
         const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
         const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
         float guidance;
-        if (guidance_map) {
+        if constexpr (kHasGuidance) {
             const float g = guidance_map[pixel_idx];
             guidance = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 0.5f;
         } else {
@@ -633,16 +781,52 @@ namespace geosun::splat::training::kernels {
         const float fx = x - x0, fy = y - y0, fz = z - z0;
         float sampled[9];
         sample_exposure_chroma_grid_bwd(
-            grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, shared_offset, sampled);
+            grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, s_off, sampled);
 
-        float dL[9];
-        float3 grad_rgb_in;
-        exposure_chroma_param_vjp(sr, sg, sb, sampled, dr, dg, db, grad_rgb_in, dL);
+        float vr, vg, vb;
+        if constexpr (kHasGuidance) {
+            // Detached guidance: skip ppisp_compute_homography_bwd completely!
+            ColorPPISPParams params;
+            params.b = make_float2(sampled[1], sampled[2]);
+            params.r = make_float2(sampled[3], sampled[4]);
+            params.g = make_float2(sampled[5], sampled[6]);
+            params.n = make_float2(sampled[7], sampled[8]);
+            const float exposure_factor = exp2f(ppisp_exposure_value(sampled[0]));
+            const float3 rgb_exp = make_float3(sr, sg, sb) * exposure_factor;
+            const float3x3 H_mat = ppisp_compute_homography(&params);
+            const float3 rgb_pos = make_float3(fmaxf(rgb_exp.x, 0.0f), fmaxf(rgb_exp.y, 0.0f), fmaxf(rgb_exp.z, 0.0f));
+            const float intensity = rgb_pos.x + rgb_pos.y + rgb_pos.z;
+            const float3 rgi_in = make_float3(rgb_pos.x, rgb_pos.y, intensity);
+            const float3 rgi_out = H_mat * rgi_in;
+            const float z_floor = 1.0e-4f * fabsf(intensity) + 1.0e-8f;
+            const float z_safe = fmaxf(rgi_out.z, z_floor);
+            const float norm_factor = __fdividef(intensity, z_safe);
+            const float gx = dr - db;
+            const float gy = dg - db;
+            float3 grad_rgi_out;
+            grad_rgi_out.x = gx * norm_factor;
+            grad_rgi_out.y = gy * norm_factor;
+            const float grad_norm_factor = gx * rgi_out.x + gy * rgi_out.y;
+            float grad_intensity = db;
+            if (rgi_out.z > z_floor) {
+                grad_rgi_out.z = -grad_norm_factor * norm_factor / z_safe;
+                grad_intensity += __fdividef(grad_norm_factor, z_safe);
+            } else {
+                grad_rgi_out.z = 0.0f;
+                grad_intensity += grad_norm_factor * __fdividef(1.0e-8f, z_safe * z_safe);
+            }
+            const float3 grad_rgi_in = ppisp_transpose(H_mat) * grad_rgi_out;
+            vr = (rgb_exp.x < 0.0f) ? 0.0f : (grad_rgi_in.x + grad_rgi_in.z + grad_intensity) * exposure_factor;
+            vg = (rgb_exp.y < 0.0f) ? 0.0f : (grad_rgi_in.y + grad_rgi_in.z + grad_intensity) * exposure_factor;
+            vb = (rgb_exp.z < 0.0f) ? 0.0f : (grad_rgi_in.z + grad_intensity) * exposure_factor;
+        } else {
+            float dL[9];
+            float3 grad_rgb_in;
+            exposure_chroma_param_vjp(sr, sg, sb, sampled, dr, dg, db, grad_rgb_in, dL);
+            vr = grad_rgb_in.x;
+            vg = grad_rgb_in.y;
+            vb = grad_rgb_in.z;
 
-        float vr = grad_rgb_in.x;
-        float vg = grad_rgb_in.y;
-        float vb = grad_rgb_in.z;
-        if (!guidance_map) {
             int pcx[8], pcy[8], pcz[8];
             fill_trilinear_corners(pcx, pcy, pcz, x0, x1, y0, y1, z0, z1);
             const float dwdz[8] = {
@@ -680,25 +864,35 @@ namespace geosun::splat::training::kernels {
         }
     }
 
-    template <bool kCHW>
-    __global__ void __launch_bounds__(kGradWarps * 32) bilateral_grid_slice_exposure_chroma_gridgrad_kernel(
+    template <bool kCHW, bool kWriteRgb = false, bool kDualAux = false, bool kAddAuxToMain = false>
+    __global__ void __launch_bounds__(kGradWarps * 32, 4) bilateral_grid_slice_exposure_chroma_gridgrad_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
-        const float* __restrict__ grad_output,
+        const float* grad_output,
+        float* grad_rgb,
+        float* aux_grad_io,
         const float* __restrict__ guidance_map,
         float* __restrict__ grad_grid,
         const int L, const int H, const int W,
         const int h, const int w,
         const float* __restrict__ shared_offset,
         const int fx_cap, const int fy_cap) {
-        accumulate_slice_grid_grad<9, kCHW>(
-            rgb, grad_output, guidance_map, grad_grid, L, H, W, h, w, fx_cap, fy_cap,
-            [=](const GridGradPixel& s, float(&dL)[9]) {
+        __shared__ float s_off[9];
+        if (threadIdx.x < 9) {
+            s_off[threadIdx.x] = shared_offset ? shared_offset[threadIdx.x] : 0.0f;
+        }
+        __syncthreads();
+        const float* const off_ptr = s_off;
+        accumulate_slice_grid_grad<9, kCHW, kWriteRgb, kDualAux, kAddAuxToMain>(
+            rgb, grad_output, grad_rgb, aux_grad_io, guidance_map, grad_grid, L, H, W, h, w,
+            fx_cap, fy_cap,
+            [&](const GridGradPixel& s, float(&dL)[9], float3& grad_rgb_in, float3& aux_rgb_in) {
                 float sampled[9];
                 sample_exposure_chroma_grid_bwd(
-                    grid, L, H, W, s.x0, s.y0, s.z0, s.x1, s.y1, s.z1, s.fx, s.fy, s.fz, shared_offset, sampled);
-                float3 grad_rgb_in;
-                exposure_chroma_param_vjp(s.sr, s.sg, s.sb, sampled, s.dr, s.dg, s.db, grad_rgb_in, dL);
+                    grid, L, H, W, s.x0, s.y0, s.z0, s.x1, s.y1, s.z1, s.fx, s.fy, s.fz, off_ptr, sampled);
+                exposure_chroma_param_vjp_ex<kDualAux>(
+                    s.sr, s.sg, s.sb, sampled, s.dr, s.dg, s.db, s.ar, s.ag, s.ab,
+                    grad_rgb_in, aux_rgb_in, dL);
             });
     }
 
@@ -742,14 +936,23 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
+        const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w);
+        if (guidance_map != nullptr) {
+            bilateral_grid_slice_exposure_chroma_gridgrad_kernel<false, true, false, false>
+                <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, nullptr, guidance_map, grad_grid,
+                    L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_fused");
+            return;
+        }
         const dim3 block(kBwdThreads, kBwdThreads);
         const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
-        const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w);
-        bilateral_grid_slice_exposure_chroma_gridgrad_kernel<false>
+        bilateral_grid_slice_exposure_chroma_gridgrad_kernel<false, false, false, false>
             <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
-                grid, rgb, grad_output, guidance_map, grad_grid, L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
+                grid, rgb, grad_output, nullptr, nullptr, guidance_map, grad_grid,
+                L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma");
-        bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<false>
+        bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<false, false>
             <<<pix_grid, block, 0, stream>>>(
                 grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, guidance_map);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgbgrad");
@@ -766,9 +969,15 @@ namespace geosun::splat::training::kernels {
         stream = resolve_stream(stream);
         const dim3 block(kBwdThreads, kBwdThreads);
         const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
-        bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<false>
-            <<<pix_grid, block, 0, stream>>>(
-                grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, guidance_map);
+        if (guidance_map != nullptr) {
+            bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<false, true>
+                <<<pix_grid, block, 0, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, guidance_map);
+        } else {
+            bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<false, false>
+                <<<pix_grid, block, 0, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, guidance_map);
+        }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgb_only");
     }
 
@@ -781,14 +990,23 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
+        const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w);
+        if (guidance_map != nullptr) {
+            bilateral_grid_slice_exposure_chroma_gridgrad_kernel<true, true, false, false>
+                <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, nullptr, guidance_map, grad_grid,
+                    L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw_fused");
+            return;
+        }
         const dim3 block(kBwdThreads, kBwdThreads);
         const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
-        const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w);
-        bilateral_grid_slice_exposure_chroma_gridgrad_kernel<true>
+        bilateral_grid_slice_exposure_chroma_gridgrad_kernel<true, false, false, false>
             <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
-                grid, rgb, grad_output, guidance_map, grad_grid, L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
+                grid, rgb, grad_output, nullptr, nullptr, guidance_map, grad_grid,
+                L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw");
-        bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<true>
+        bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<true, false>
             <<<pix_grid, block, 0, stream>>>(
                 grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, guidance_map);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgbgrad_chw");
@@ -805,10 +1023,334 @@ namespace geosun::splat::training::kernels {
         stream = resolve_stream(stream);
         const dim3 block(kBwdThreads, kBwdThreads);
         const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
-        bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<true>
-            <<<pix_grid, block, 0, stream>>>(
-                grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, guidance_map);
+        if (guidance_map != nullptr) {
+            bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<true, true>
+                <<<pix_grid, block, 0, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, guidance_map);
+        } else {
+            bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<true, false>
+                <<<pix_grid, block, 0, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, guidance_map);
+        }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgb_only_chw");
+    }
+
+    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_dual(
+        const float* grid, const float* rgb, const float* grad_output,
+        float* grad_grid, float* grad_rgb,
+        float* aux_grad_io, const bool add_aux_to_main,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset,
+        const float* guidance_map,
+        cudaStream_t stream) {
+        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0 && guidance_map != nullptr);
+        stream = resolve_stream(stream);
+        const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w);
+        if (add_aux_to_main) {
+            bilateral_grid_slice_exposure_chroma_gridgrad_kernel<true, true, true, true>
+                <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, aux_grad_io, guidance_map, grad_grid,
+                    L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
+        } else {
+            bilateral_grid_slice_exposure_chroma_gridgrad_kernel<true, true, true, false>
+                <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, aux_grad_io, guidance_map, grad_grid,
+                    L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw_dual");
+    }
+
+    template <bool kDualAux>
+    __global__ void __launch_bounds__(kGradWarps * 32, 4) bilateral_grid_slice_exposure_chroma_gridgrad_pair_kernel(
+        const float* __restrict__ grid1,
+        const float* __restrict__ shared_offset1,
+        const float* __restrict__ guidance_map1,
+        float* __restrict__ grad_grid1,
+        const float* __restrict__ grid2,
+        const float* __restrict__ shared_offset2,
+        const float* __restrict__ guidance_map2,
+        float* __restrict__ grad_grid2,
+        const float* __restrict__ rgb,
+        const float* grad_output,
+        float* grad_rgb,
+        const float* __restrict__ aux_grad_in,
+        const int L, const int H, const int W,
+        const int h, const int w,
+        const int fx_cap, const int fy_cap) {
+        constexpr int C = 9;
+        extern __shared__ float hist_both[];
+        __shared__ float stage[kGradWarps][(C + 2) * kGradStageStride];
+        __shared__ int stage_key[kGradWarps][32];
+        __shared__ float s_off1[9];
+        __shared__ float s_off2[9];
+        if (threadIdx.x < 9) {
+            s_off1[threadIdx.x] = shared_offset1 ? shared_offset1[threadIdx.x] : 0.0f;
+            s_off2[threadIdx.x] = shared_offset2 ? shared_offset2[threadIdx.x] : 0.0f;
+        }
+
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        const int px0 = blockIdx.x * kGradTileX;
+        const int py0 = blockIdx.y * kGradTileY;
+        const int px1 = min(px0 + kGradTileX, w);
+        const int py1 = min(py0 + kGradTileY, h);
+
+        const int xmin = static_cast<int>(floorf(grid_coord(px0, w, W)));
+        const int ymin = static_cast<int>(floorf(grid_coord(py0, h, H)));
+        const int xmax = min(static_cast<int>(floorf(grid_coord(px1 - 1, w, W))) + 1, W - 1);
+        const int ymax = min(static_cast<int>(floorf(grid_coord(py1 - 1, h, H))) + 1, H - 1);
+        const int tile_fx = xmax - xmin + 1;
+        const int tile_fy = ymax - ymin + 1;
+        const bool use_hist = fx_cap > 0 && fy_cap > 0 && tile_fx <= fx_cap && tile_fy <= fy_cap;
+        const int nslots = use_hist ? C * L * tile_fx * tile_fy : 0;
+        for (int i = threadIdx.x; i < 2 * nslots; i += blockDim.x) {
+            hist_both[i] = 0.0f;
+        }
+        __syncthreads();
+
+        const GridGradTarget target1{use_hist ? hist_both : nullptr, xmin, ymin, tile_fx};
+        const GridGradTarget target2{use_hist ? (hist_both + nslots) : nullptr, xmin, ymin, tile_fx};
+        const bool owner = lane < 2 * C;
+        const int ci = lane >> 1;
+        const int zc = lane & 1;
+        float* const st = stage[warp];
+        int* const sk = stage_key[warp];
+        const int hw = h * w;
+
+        const int hi = py0 + warp;
+        if (hi < h) {
+            const float y = grid_coord(hi, h, H);
+            const int y0 = floorf(y);
+            const int y1 = min(y0 + 1, H - 1);
+            const float fy = y - y0;
+
+            int run_key1 = -1, run_key2 = -1;
+            float acc1_0 = 0.0f, acc1_1 = 0.0f;
+            float acc2_0 = 0.0f, acc2_1 = 0.0f;
+            const auto switch_run = [&](float* ggrid, const GridGradTarget& tgt,
+                                        int& rkey, float& a0, float& a1, const int key) {
+                if (owner && rkey >= 0) {
+                    flush_grid_grad_run<C>(ggrid, tgt, L, H, W, rkey, ci, zc, y0, y1, fy, a0, a1);
+                }
+                a0 = 0.0f;
+                a1 = 0.0f;
+                rkey = key;
+            };
+            const auto flush_stage = [&](float* ggrid, const GridGradTarget& tgt,
+                                         int& rkey, float& a0, float& a1, const int key, const int count) {
+                const int first = __shfl_sync(0xffffffffu, key, 0);
+                if (__all_sync(0xffffffffu, key == first) && count == 32) {
+                    if (first != rkey)
+                        switch_run(ggrid, tgt, rkey, a0, a1, first);
+                    if (owner) {
+#pragma unroll
+                        for (int p = 0; p < 32; ++p) {
+                            const float fx_p = st[C * kGradStageStride + p];
+                            const float fz_p = st[(C + 1) * kGradStageStride + p];
+                            const float t = (zc ? fz_p : 1.0f - fz_p) * st[ci * kGradStageStride + p];
+                            a0 += (1.0f - fx_p) * t;
+                            a1 += fx_p * t;
+                        }
+                    }
+                } else {
+                    for (int p = 0; p < count; ++p) {
+                        if (sk[p] != rkey)
+                            switch_run(ggrid, tgt, rkey, a0, a1, sk[p]);
+                        if (owner) {
+                            const float fx_p = st[C * kGradStageStride + p];
+                            const float fz_p = st[(C + 1) * kGradStageStride + p];
+                            const float t = (zc ? fz_p : 1.0f - fz_p) * st[ci * kGradStageStride + p];
+                            a0 += (1.0f - fx_p) * t;
+                            a1 += fx_p * t;
+                        }
+                    }
+                }
+            };
+
+            for (int seg = px0; seg < px1; seg += 32) {
+                const int wi = seg + lane;
+                const int seg_count = min(32, px1 - seg);
+                int key1 = -1, key2 = -1;
+                float fx = 0.0f, fz1 = 0.0f, fz2 = 0.0f;
+                float dL2[9];
+#pragma unroll
+                for (int c = 0; c < 9; ++c)
+                    dL2[c] = 0.0f;
+
+                if (wi < px1) {
+                    const int pixel_idx = hi * w + wi;
+                    const float r0 = rgb[0 * hw + pixel_idx];
+                    const float g0 = rgb[1 * hw + pixel_idx];
+                    const float b0 = rgb[2 * hw + pixel_idx];
+                    const float sr0 = isfinite(r0) ? r0 : 0.5f;
+                    const float sg0 = isfinite(g0) ? g0 : 0.5f;
+                    const float sb0 = isfinite(b0) ? b0 : 0.5f;
+
+                    float dr2 = grad_output[0 * hw + pixel_idx];
+                    float dg2 = grad_output[1 * hw + pixel_idx];
+                    float db2 = grad_output[2 * hw + pixel_idx];
+                    dr2 = isfinite(dr2) ? dr2 : 0.0f;
+                    dg2 = isfinite(dg2) ? dg2 : 0.0f;
+                    db2 = isfinite(db2) ? db2 : 0.0f;
+
+                    float ar2 = 0.0f, ag2 = 0.0f, ab2 = 0.0f;
+                    if constexpr (kDualAux) {
+                        const float a_r = aux_grad_in[0 * hw + pixel_idx];
+                        const float a_g = aux_grad_in[1 * hw + pixel_idx];
+                        const float a_b = aux_grad_in[2 * hw + pixel_idx];
+                        ar2 = isfinite(a_r) ? a_r : 0.0f;
+                        ag2 = isfinite(a_g) ? a_g : 0.0f;
+                        ab2 = isfinite(a_b) ? a_b : 0.0f;
+                    }
+
+                    const float x = grid_coord(wi, w, W);
+                    const int x0 = floorf(x);
+                    const int x1 = min(x0 + 1, W - 1);
+                    fx = x - x0;
+
+                    const float g1_raw = guidance_map1[pixel_idx];
+                    const float g1 = isfinite(g1_raw) ? fminf(1.0f, fmaxf(0.0f, g1_raw)) : 0.5f;
+                    const float z1f = g1 * (L - 1);
+                    const int z1_fl = floorf(z1f);
+                    const int z10 = min(max(z1_fl, 0), L - 1);
+                    const int z11 = min(max(z1_fl + 1, 0), L - 1);
+                    fz1 = z1f - z10;
+
+                    float sampled1[9];
+                    sample_exposure_chroma_grid_bwd(
+                        grid1, L, H, W, x0, y0, z10, x1, y1, z11, fx, fy, fz1, s_off1, sampled1);
+                    float m1r, m1g, m1b;
+                    {
+                        ColorPPISPParams p1;
+                        p1.b = make_float2(sampled1[1], sampled1[2]);
+                        p1.r = make_float2(sampled1[3], sampled1[4]);
+                        p1.g = make_float2(sampled1[5], sampled1[6]);
+                        p1.n = make_float2(sampled1[7], sampled1[8]);
+                        float3 rgb_exp1;
+                        float3 rgb_out1;
+                        ppisp_apply_exposure(make_float3(sr0, sg0, sb0), sampled1[0], rgb_exp1);
+                        ppisp_apply_color_correction(rgb_exp1, &p1, rgb_out1);
+                        m1r = isfinite(rgb_out1.x) ? rgb_out1.x : 0.5f;
+                        m1g = isfinite(rgb_out1.y) ? rgb_out1.y : 0.5f;
+                        m1b = isfinite(rgb_out1.z) ? rgb_out1.z : 0.5f;
+                    }
+
+                    const float g2_raw = guidance_map2[pixel_idx];
+                    const float g2 = isfinite(g2_raw) ? fminf(1.0f, fmaxf(0.0f, g2_raw)) : 0.5f;
+                    const float z2f = g2 * (L - 1);
+                    const int z2_fl = floorf(z2f);
+                    const int z20 = min(max(z2_fl, 0), L - 1);
+                    const int z21 = min(max(z2_fl + 1, 0), L - 1);
+                    fz2 = z2f - z20;
+
+                    float sampled2[9];
+                    sample_exposure_chroma_grid_bwd(
+                        grid2, L, H, W, x0, y0, z20, x1, y1, z21, fx, fy, fz2, s_off2, sampled2);
+                    float3 dr1 = make_float3(0.0f, 0.0f, 0.0f);
+                    float3 ar1 = make_float3(0.0f, 0.0f, 0.0f);
+                    exposure_chroma_param_vjp_ex<kDualAux>(
+                        m1r, m1g, m1b, sampled2, dr2, dg2, db2, ar2, ag2, ab2, dr1, ar1, dL2);
+
+                    float dL1[9];
+                    float3 dr0 = make_float3(0.0f, 0.0f, 0.0f);
+                    float3 ar0 = make_float3(0.0f, 0.0f, 0.0f);
+                    exposure_chroma_param_vjp_ex<kDualAux>(
+                        sr0, sg0, sb0, sampled1,
+                        dr1.x, dr1.y, dr1.z, ar1.x, ar1.y, ar1.z,
+                        dr0, ar0, dL1);
+                    if constexpr (kDualAux) {
+                        grad_rgb[0 * hw + pixel_idx] = dr0.x + ar0.x;
+                        grad_rgb[1 * hw + pixel_idx] = dr0.y + ar0.y;
+                        grad_rgb[2 * hw + pixel_idx] = dr0.z + ar0.z;
+                    } else {
+                        grad_rgb[0 * hw + pixel_idx] = dr0.x;
+                        grad_rgb[1 * hw + pixel_idx] = dr0.y;
+                        grad_rgb[2 * hw + pixel_idx] = dr0.z;
+                    }
+
+#pragma unroll
+                    for (int c = 0; c < C; ++c)
+                        st[c * kGradStageStride + lane] = dL1[c];
+                    st[C * kGradStageStride + lane] = fx;
+                    st[(C + 1) * kGradStageStride + lane] = fz1;
+                    key1 = (x0 << 16) | z10;
+                    key2 = (x0 << 16) | z20;
+                    sk[lane] = key1;
+                }
+                __syncwarp();
+                flush_stage(grad_grid1, target1, run_key1, acc1_0, acc1_1, key1, seg_count);
+                __syncwarp();
+
+                if (wi < px1) {
+#pragma unroll
+                    for (int c = 0; c < C; ++c)
+                        st[c * kGradStageStride + lane] = dL2[c];
+                    st[C * kGradStageStride + lane] = fx;
+                    st[(C + 1) * kGradStageStride + lane] = fz2;
+                    sk[lane] = key2;
+                }
+                __syncwarp();
+                flush_stage(grad_grid2, target2, run_key2, acc2_0, acc2_1, key2, seg_count);
+                __syncwarp();
+            }
+            switch_run(grad_grid1, target1, run_key1, acc1_0, acc1_1, -1);
+            switch_run(grad_grid2, target2, run_key2, acc2_0, acc2_1, -1);
+        }
+        __syncthreads();
+
+        for (int i = threadIdx.x; i < nslots; i += blockDim.x) {
+            const float v1 = hist_both[i];
+            const float v2 = hist_both[nslots + i];
+            if (v1 == 0.0f && v2 == 0.0f)
+                continue;
+            int rest = i;
+            const int c = rest % C;
+            rest /= C;
+            const int zi = rest % L;
+            rest /= L;
+            const int lx = rest % tile_fx;
+            const int ly = rest / tile_fx;
+            const int gidx = ((c * L + zi) * H + ymin + ly) * W + xmin + lx;
+            if (v1 != 0.0f)
+                atomicAdd(grad_grid1 + gidx, v1);
+            if (v2 != 0.0f)
+                atomicAdd(grad_grid2 + gidx, v2);
+        }
+    }
+
+    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_pair(
+        const float* grid1, const float* shared_offset1, const float* guidance_map1, float* grad_grid1,
+        const float* grid2, const float* shared_offset2, const float* guidance_map2, float* grad_grid2,
+        const float* rgb, const float* grad_output, float* grad_rgb,
+        const float* aux_grad_in,
+        int L, int H, int W, int h, int w,
+        cudaStream_t stream) {
+        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0 && guidance_map1 != nullptr && guidance_map2 != nullptr);
+        stream = resolve_stream(stream);
+        GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w);
+        if (gg.smem * 2u > kGradMaxHistBytes) {
+            gg.fx_cap = 0;
+            gg.fy_cap = 0;
+            gg.smem = 0;
+        } else {
+            gg.smem *= 2u;
+        }
+        if (aux_grad_in != nullptr) {
+            bilateral_grid_slice_exposure_chroma_gridgrad_pair_kernel<true>
+                <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
+                    grid1, shared_offset1, guidance_map1, grad_grid1,
+                    grid2, shared_offset2, guidance_map2, grad_grid2,
+                    rgb, grad_output, grad_rgb, aux_grad_in,
+                    L, H, W, h, w, gg.fx_cap, gg.fy_cap);
+        } else {
+            bilateral_grid_slice_exposure_chroma_gridgrad_pair_kernel<false>
+                <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
+                    grid1, shared_offset1, guidance_map1, grad_grid1,
+                    grid2, shared_offset2, guidance_map2, grad_grid2,
+                    rgb, grad_output, grad_rgb, nullptr,
+                    L, H, W, h, w, gg.fx_cap, gg.fy_cap);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw_pair");
     }
 
     __global__ void bilateral_grid_adam_update_kernel(
@@ -818,13 +1360,17 @@ namespace geosun::splat::training::kernels {
         const float* __restrict__ grad_grid,
         const int num_elements,
         const float lr, const float beta1, const float beta2,
-        const float bias_corr1_rcp, const float bias_corr2_sqrt_rcp, const float eps) {
+        const float bias_corr1_rcp, const float bias_corr2_sqrt_rcp, const float eps,
+        float* __restrict__ grad_grid_zero) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= num_elements)
             return;
 
         const float g = grad_grid[idx];
+        if (grad_grid_zero != nullptr && g != 0.0f) {
+            grad_grid_zero[idx] = 0.0f;
+        }
         float m = exp_avg[idx];
         float v = exp_avg_sq[idx];
 
@@ -844,13 +1390,14 @@ namespace geosun::splat::training::kernels {
         float* grid, float* exp_avg, float* exp_avg_sq, const float* grad_grid,
         int num_elements, float lr, float beta1, float beta2,
         float bias_corr1_rcp, float bias_corr2_sqrt_rcp, float eps,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        float* grad_grid_zero) {
         stream = resolve_stream(stream);
 
         const int blocks = (num_elements + BLOCK_SIZE - 1) / BLOCK_SIZE;
         bilateral_grid_adam_update_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
             grid, exp_avg, exp_avg_sq, grad_grid, num_elements,
-            lr, beta1, beta2, bias_corr1_rcp, bias_corr2_sqrt_rcp, eps);
+            lr, beta1, beta2, bias_corr1_rcp, bias_corr2_sqrt_rcp, eps, grad_grid_zero);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.adam_update");
     }
 
@@ -951,6 +1498,60 @@ namespace geosun::splat::training::kernels {
             return;
         channel_sum[c] += (mean_new[c] - mean_old[c]) * spatial;
         shared_offset[c] = identity[c] - channel_sum[c] * inv_n_spatial;
+    }
+
+    __global__ void bilateral_grid_anchor_band_mean_kernel(
+        float* __restrict__ grid,
+        const float* __restrict__ identity,
+        const int L, const int HW, const int z_lo, const int z_hi) {
+        const int ci = static_cast<int>(blockIdx.x);
+        const int tid = static_cast<int>(threadIdx.x);
+        float* const chan = grid + static_cast<size_t>(ci) * static_cast<size_t>(L) * static_cast<size_t>(HW);
+        const int band_start = z_lo * HW;
+        const int band_count = (z_hi - z_lo) * HW;
+
+        float sum = 0.0f;
+        for (int i = tid; i < band_count; i += BLOCK_SIZE) {
+            sum += chan[band_start + i];
+        }
+        __shared__ float warp_sums[BLOCK_SIZE / 32];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_down_sync(0xffffffffu, sum, off);
+        }
+        if ((tid & 31) == 0) {
+            warp_sums[tid >> 5] = sum;
+        }
+        __syncthreads();
+        __shared__ float s_shift;
+        if (tid < 32) {
+            float v = (tid < (BLOCK_SIZE / 32)) ? warp_sums[tid] : 0.0f;
+#pragma unroll
+            for (int off = (BLOCK_SIZE / 64); off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            }
+            if (tid == 0) {
+                const float mean = band_count > 0 ? (v / static_cast<float>(band_count)) : 0.0f;
+                s_shift = identity[ci] - mean;
+            }
+        }
+        __syncthreads();
+        const float shift = s_shift;
+        const int spatial = L * HW;
+        for (int i = tid; i < spatial; i += BLOCK_SIZE) {
+            chan[i] += shift;
+        }
+    }
+
+    void launch_bilateral_grid_anchor_band_mean(
+        float* grid, const float* identity,
+        int C, int L, int H, int W, int z_lo, int z_hi,
+        cudaStream_t stream) {
+        assert(C > 0 && L > 0 && H > 0 && W > 0 && z_lo >= 0 && z_hi > z_lo && z_hi <= L);
+        stream = resolve_stream(stream);
+        bilateral_grid_anchor_band_mean_kernel<<<C, BLOCK_SIZE, 0, stream>>>(
+            grid, identity, L, H * W, z_lo, z_hi);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.anchor_band_mean");
     }
 
     void launch_bilateral_grid_update_shared_offset(

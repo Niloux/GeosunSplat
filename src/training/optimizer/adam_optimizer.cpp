@@ -516,6 +516,12 @@ namespace geosun::splat::training {
             if (type == ParamType::Scaling) {
                 e.apply_screen_share = 1;
                 e.apply_gut_scale_reg = 1;
+                if (screen_share_max_ != nullptr && screen_share_penalty_ > 0.0f &&
+                    screen_share_limit_ > 0.0f && screen_share_limit_ < 1.0f &&
+                    screen_share_n_ == static_cast<int>(param_size)) {
+                    e.ss_active_block = prepare_ss_active_block(
+                        param_size, screen_share_max_, screen_share_limit_, batch_stream);
+                }
             }
             if (type == ParamType::Sh0) {
                 e.apply_gut_dc_reg = 1;
@@ -616,6 +622,8 @@ namespace geosun::splat::training {
                 geosun::splat::core::waitForCUDAStream(batch_stream, geosun::splat::core::getCurrentCUDAStream());
             }
             has_lazy_pending_ = has_lazy_pending_ || any_lazy;
+            const uint8_t* active_bp =
+                active_block_bp_for(gut_cfg.blend_peak, static_cast<size_t>(splat_data_.size()), batch_stream);
             const fast_lfs::optimizer::GutRegularizationArgs gut_reg{
                 gut_cfg.blend_peak,
                 gut_cfg.log_scale_weight,
@@ -624,7 +632,8 @@ namespace geosun::splat::training {
                 gut_cfg.dc_weight,
                 nullptr, nullptr, nullptr,
                 gut_cfg.dc_max_rgb,
-                gut_cfg.opacity_reg_weight};
+                gut_cfg.opacity_reg_weight,
+                active_bp};
             fast_lfs::optimizer::adam_step_joint_contiguous_batched(
                 entries, n_entries,
                 crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
@@ -664,6 +673,79 @@ namespace geosun::splat::training {
         gut_sh0_fusion_enabled_ = false;
         gut_sh0_dc_weight_ = 0.0f;
         gut_sh0_dc_max_rgb_ = 1.0f;
+        clear_active_block_bp();
+    }
+
+    uint8_t* AdamOptimizer::prepare_active_block_bp(const size_t n_prims, const float* blend_peak_ptr,
+                                                    const cudaStream_t stream) {
+        clear_active_block_bp();
+        if (n_prims == 0 || blend_peak_ptr == nullptr) {
+            return nullptr;
+        }
+        const size_t n_blocks = (n_prims + 255u) / 256u;
+        if (!active_block_bp_buf_.is_valid() ||
+            active_block_bp_buf_.device() != geosun::splat::core::Device::CUDA ||
+            active_block_bp_buf_.dtype() != geosun::splat::core::DataType::UInt8 ||
+            active_block_bp_buf_.numel() < n_blocks) {
+            const size_t cap = std::max(n_blocks, active_block_bp_buf_.is_valid() ? active_block_bp_buf_.numel() : size_t(0));
+            active_block_bp_buf_ = geosun::splat::core::Tensor::empty(
+                {cap}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
+        }
+        active_block_bp_buf_.sync_to_stream(stream);
+        LFS_CUDA_CHECK_MSG(
+            cudaMemsetAsync(active_block_bp_buf_.ptr<uint8_t>(), 0, n_blocks * sizeof(uint8_t), stream),
+            "AdamOptimizer::prepare_active_block_bp memset");
+        active_block_bp_buf_.set_stream(stream);
+        active_block_bp_for_blend_peak_ = blend_peak_ptr;
+        active_block_bp_n_ = n_prims;
+        active_block_bp_valid_ = true;
+        return active_block_bp_buf_.ptr<uint8_t>();
+    }
+
+    uint8_t* AdamOptimizer::prepare_ss_active_block(const size_t n_prims, const float* shares_ptr,
+                                                    const float limit, const cudaStream_t stream) {
+        if (n_prims == 0 || shares_ptr == nullptr || !(limit > 0.0f && limit < 1.0f)) {
+            return nullptr;
+        }
+        const size_t n_blocks = (n_prims + 255u) / 256u;
+        const bool need_alloc =
+            !ss_active_block_buf_.is_valid() ||
+            ss_active_block_buf_.device() != geosun::splat::core::Device::CUDA ||
+            ss_active_block_buf_.dtype() != geosun::splat::core::DataType::UInt8 ||
+            ss_active_block_buf_.numel() < n_blocks;
+        const bool need_dirty =
+            need_alloc ||
+            ss_active_block_for_ptr_ != shares_ptr ||
+            ss_active_block_n_ != n_prims ||
+            limit < ss_active_block_limit_ ||
+            ss_active_block_limit_ <= 0.0f;
+        if (need_alloc) {
+            const size_t cap = std::max(n_blocks, ss_active_block_buf_.is_valid() ? ss_active_block_buf_.numel() : size_t(0));
+            ss_active_block_buf_ = geosun::splat::core::Tensor::empty(
+                {cap}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
+        }
+        ss_active_block_buf_.sync_to_stream(stream);
+        if (need_dirty) {
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(ss_active_block_buf_.ptr<uint8_t>(), 1, n_blocks * sizeof(uint8_t), stream),
+                "AdamOptimizer::prepare_ss_active_block memset");
+        }
+        ss_active_block_buf_.set_stream(stream);
+        ss_active_block_for_ptr_ = shares_ptr;
+        ss_active_block_n_ = n_prims;
+        ss_active_block_limit_ = limit;
+        return ss_active_block_buf_.ptr<uint8_t>();
+    }
+
+    const uint8_t* AdamOptimizer::active_block_bp_for(const float* blend_peak, const size_t n_prims,
+                                                      const cudaStream_t stream) {
+        if (!active_block_bp_valid_ || blend_peak == nullptr ||
+            blend_peak != active_block_bp_for_blend_peak_ || n_prims != active_block_bp_n_ ||
+            !active_block_bp_buf_.is_valid()) {
+            return nullptr;
+        }
+        active_block_bp_buf_.sync_to_stream(stream);
+        return active_block_bp_buf_.ptr<uint8_t>();
     }
 
     void AdamOptimizer::flush_lazy_steps() {
@@ -1287,6 +1369,7 @@ namespace geosun::splat::training {
             has_lazy_pending_ = true;
         }
 
+        const uint8_t* active_bp = active_block_bp_for(blend_peak, param_size, execution_stream);
         const fast_lfs::optimizer::GutRegularizationArgs gut_reg{
             blend_peak,
             0.0f,
@@ -1295,7 +1378,8 @@ namespace geosun::splat::training {
             gut_sh0_dc_weight_,
             nullptr, nullptr, nullptr,
             gut_sh0_dc_max_rgb_,
-            0.0f};
+            0.0f,
+            active_bp};
         fast_lfs::optimizer::adam_step_joint_contiguous_batched(
             &entry, 1,
             crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
@@ -1383,6 +1467,7 @@ namespace geosun::splat::training {
             has_lazy_pending_ = true;
         }
 
+        const uint8_t* active_bp = active_block_bp_for(blend_peak, param_size, execution_stream);
         fast_lfs::optimizer::adam_step_sb_joint_from_color(
             param_live.ptr<float>(),
             state.exp_avg.ptr<uint8_t>(),
@@ -1415,7 +1500,8 @@ namespace geosun::splat::training {
             execution_stream,
             sr_seed,
             gid_to_vis,
-            trust_blend_peak);
+            trust_blend_peak,
+            active_bp);
 
         param_live.set_stream(execution_stream);
         state.exp_avg.set_stream(execution_stream);
@@ -2285,6 +2371,7 @@ namespace geosun::splat::training {
     }
 
     void AdamOptimizer::mark_sh0_oob_dirty() {
+        mark_ss_active_block_dirty();
         last_dc_max_rgb_ = 0.0f;
         const auto it = states_.find(param_name(ParamType::Sh0));
         if (it == states_.end()) {

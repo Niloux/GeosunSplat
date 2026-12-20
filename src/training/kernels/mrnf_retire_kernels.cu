@@ -478,6 +478,95 @@ namespace geosun::splat::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.behind_evidence_update_sparse");
     }
 
+    template <bool ClearStepPeak>
+    __global__ void mrnf_post_backward_sparse_kernel(const MrnfPostBackwardSparseArgs args) {
+        const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (tid >= args.vis_count)
+            return;
+        const int32_t g_i32 = args.vis_gids[tid];
+        if (g_i32 < 0)
+            return;
+        const size_t idx = static_cast<size_t>(g_i32);
+        const size_t N = args.N;
+        if (idx >= N)
+            return;
+
+        // 2) Blend peak check FIRST: when trust_step_blend_peak is set, step == 0 guarantees
+        // no pixel hit this splat so all per-step buffers are zero — skip 5 random DRAM reads!
+        float step_bp = 0.0f;
+        const bool has_peak_group =
+            (args.step_blend_peak != nullptr && args.blend_peak != nullptr && args.renders != nullptr);
+        if (args.step_blend_peak != nullptr) {
+            step_bp = args.step_blend_peak[idx];
+            if (args.trust_step_blend_peak && step_bp == 0.0f)
+                return;
+        }
+        if (has_peak_group) {
+            if constexpr (ClearStepPeak) {
+                if (step_bp != 0.0f)
+                    args.step_blend_peak[idx] = 0.0f;
+            }
+            if (step_bp > 0.0f) {
+                args.renders[idx] += 1.0f;
+                if (args.rendered_count != nullptr)
+                    args.rendered_count[idx] += 1.0f;
+                const float scaled = step_bp * args.blend_peak_inv_scale;
+                if (scaled > args.blend_peak[idx])
+                    args.blend_peak[idx] = scaled;
+            }
+        }
+
+        // 1) Fold densification error & view coverage
+        if (args.refine_weight != nullptr && args.densification_info != nullptr) {
+            constexpr float kCompressPower = 0.2f;
+            const float coverage = args.densification_info[idx];
+            if (coverage != 0.0f) {
+                if (args.coverage_views != nullptr && coverage > 0.0f)
+                    args.coverage_views[idx] += 1.0f;
+                args.densification_info[2 * N + idx] += coverage;
+                args.densification_info[idx] = 0.0f;
+            }
+            const float error = args.densification_info[N + idx];
+            if (error != 0.0f) {
+                if (error > 0.0f) {
+                    const float s = powf(error, kCompressPower);
+                    args.refine_weight[idx] += s;
+                    if (s > 0.0f)
+                        args.densification_info[3 * N + idx] += 1.0f;
+                }
+                args.densification_info[N + idx] = 0.0f;
+            }
+        }
+
+        // 3) Behind-surface distrust evidence update
+        if (args.step_behind_front != nullptr && args.step_behind_back != nullptr &&
+            args.behind_front_ema != nullptr && args.behind_back_ema != nullptr &&
+            args.behind_obs_ema != nullptr && args.behind_distrust != nullptr) {
+            apply_behind_evidence_row(
+                args.step_behind_front, args.step_behind_back, args.step_behind_confirm,
+                args.behind_front_ema, args.behind_back_ema, args.behind_obs_ema,
+                args.behind_front_confirm, args.behind_distrust,
+                args.behind_front_decay, args.behind_back_decay, args.behind_obs_decay,
+                idx);
+        }
+    }
+
+    void launch_mrnf_post_backward_sparse(
+        const MrnfPostBackwardSparseArgs& args,
+        void* stream) {
+        if (args.N == 0 || args.vis_count == 0 || args.vis_gids == nullptr)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((args.vis_count + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        if (args.clear_step_peak) {
+            mrnf_post_backward_sparse_kernel<true><<<blocks, threads, 0, s>>>(args);
+        } else {
+            mrnf_post_backward_sparse_kernel<false><<<blocks, threads, 0, s>>>(args);
+        }
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.post_backward_sparse");
+    }
+
     void launch_mark_behind_ghost_prune(
         const float* distrust,
         const float* obs_ema,

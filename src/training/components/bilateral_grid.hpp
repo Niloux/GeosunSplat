@@ -72,6 +72,47 @@ namespace geosun::splat::training {
         /// Backward pass computing only dL/drgb without accumulating into slice_grad_.
         void backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int image_idx,
                                         const geosun::splat::core::Tensor& guidance = {});
+        /// Fused dual backward: accumulates slice_grad_ from main_grad, transforms main_grad in-place,
+        /// and transforms aux_grad in-place (or adds transformed aux_grad into main_grad when add_aux_to_main is true)
+        /// without accumulating aux_grad into slice_grad_.
+        void backward_dual_in_place(const geosun::splat::core::Tensor& rgb,
+                                    geosun::splat::core::Tensor& main_grad,
+                                    geosun::splat::core::Tensor& aux_grad,
+                                    int image_idx,
+                                    const geosun::splat::core::Tensor& guidance = {},
+                                    bool add_aux_to_main = false);
+
+        /// Check whether two distinct grids can execute in a single fused series pass
+        /// (same L/H/W grid dims, CHW float32 CUDA image, non-null guidance maps).
+        static bool can_fuse_pair(const BilateralGrid& first,
+                                  const BilateralGrid& second,
+                                  const geosun::splat::core::Tensor& rgb,
+                                  const geosun::splat::core::Tensor& first_guidance,
+                                  const geosun::splat::core::Tensor& second_guidance);
+
+        /// Fused series-pair forward: output = second(first(rgb, first_guidance), second_guidance)
+        /// (+ optional additive veiling glare slice from [N_cam, 3, H_g, W_g])
+        /// without materializing intermediate images in DRAM.
+        static void apply_pair_to(BilateralGrid& first, int first_image_idx,
+                                  const geosun::splat::core::Tensor& first_guidance,
+                                  BilateralGrid& second, int second_image_idx,
+                                  const geosun::splat::core::Tensor& second_guidance,
+                                  const geosun::splat::core::Tensor& rgb,
+                                  geosun::splat::core::Tensor& output,
+                                  const geosun::splat::core::Tensor& glare_grid = {},
+                                  int glare_cam_slot = -1);
+
+        /// Fused series-pair backward: recomputes intermediate in registers, accumulates both
+        /// slice_grad_ buffers, and overwrites main_grad with the chained dL/drgb (merging
+        /// transformed aux_grad into main_grad when aux_grad is valid, without accumulating
+        /// aux_grad into either slice_grad_).
+        static void backward_pair_in_place(BilateralGrid& first, int first_image_idx,
+                                           const geosun::splat::core::Tensor& first_guidance,
+                                           BilateralGrid& second, int second_image_idx,
+                                           const geosun::splat::core::Tensor& second_guidance,
+                                           const geosun::splat::core::Tensor& rgb,
+                                           geosun::splat::core::Tensor& main_grad,
+                                           const geosun::splat::core::Tensor& aux_grad = {});
 
         /// Compute TV loss for regularization (returns GPU tensor for async accumulation)
         geosun::splat::core::Tensor tv_loss_gpu();
@@ -86,7 +127,7 @@ namespace geosun::splat::training {
 
         /// Apply Adam with all accumulated gradients
         void optimizer_step();
-        void optimizer_step(int image_idx);
+        void optimizer_step(int image_idx, bool zero_grad_after = false);
 
         /// Clear gradients for next iteration
         void zero_grad();
@@ -118,7 +159,10 @@ namespace geosun::splat::training {
         /// copies so edits through the returned tensor are seen by the next apply.
         geosun::splat::core::Tensor& grids();
         const geosun::splat::core::Tensor& grids() const;
-        geosun::splat::core::Tensor& grad_slice() { return slice_grad_; }
+        geosun::splat::core::Tensor& grad_slice() {
+            slice_grad_zeroed_ = false;
+            return slice_grad_;
+        }
         const geosun::splat::core::Tensor& grad_slice() const { return slice_grad_; }
         const geosun::splat::core::Tensor& shared_offset() const { return shared_offset_; }
         const geosun::splat::core::Tensor& channel_sum() const { return channel_sum_; }
@@ -184,6 +228,7 @@ namespace geosun::splat::training {
         // Stream of the latest slice copy; the legacy default stream is a null handle.
         mutable std::optional<cudaStream_t> copy_stream_;
         geosun::splat::core::Tensor slice_grad_; // [C, L, H, W]
+        bool slice_grad_zeroed_ = true;
         geosun::splat::core::Tensor tv_temp_buffer_;
         geosun::splat::core::Tensor tv_loss_scalar_; // persistent [1], reused by tv_loss_gpu
         geosun::splat::core::Tensor identity_mean_;  // [C]

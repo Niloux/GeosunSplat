@@ -24,6 +24,10 @@ namespace gsplat_lfs {
     struct VisibleSplat;
 }
 
+namespace gsplat_lfs {
+    struct FusedScatterPostBwd;
+}
+
 namespace geosun::splat::training {
 
     class RasterizerPhaseArena;
@@ -54,6 +58,9 @@ namespace geosun::splat::training {
         float* compensations_ptr = nullptr;  // [C, N] or nullptr
         float* dilations_ptr = nullptr;      // [C, N] or nullptr
         const gsplat_lfs::VisibleSplat* visible_splats_ptr = nullptr; // [nnz] compacted AoS or nullptr
+        const float* prepacked_bk_distrust_ptr = nullptr;
+        const bool* prepacked_bk_in_roi_ptr = nullptr;
+        bool prepacked_bk_enc = false;
 
         // Borrowed from the gsplat TLS VMM intersection cache (do NOT free).
         // Valid from forward through backward on this thread; released by the
@@ -61,6 +68,7 @@ namespace geosun::splat::training {
         int64_t* isect_ids_ptr = nullptr;
         uint32_t* isect_keys32_ptr = nullptr;
         bool sub_tile_masks = false; // isect_ids/isect_keys32 hold sub-tile masks in place of depths
+        bool tile_keys32_exact_4x8 = false; // isect_keys32 bits 24..31 hold exact 4x8 hit masks
         int32_t* flatten_ids_ptr = nullptr;
         int64_t n_isects = 0;
         std::vector<gsplat_lfs::TileBatch> batches;
@@ -175,7 +183,9 @@ namespace geosun::splat::training {
         bool enable_sb = true,
         float ring_width = 0.0f,
         bool allow_speculative = true,
-        int64_t spec_cap_override = 0);
+        int64_t spec_cap_override = 0,
+        const geosun::splat::core::Tensor& behind_distrust = {},
+        const geosun::splat::core::Tensor& in_roi_mask = {});
 
     struct GsplatColorVarianceLoss {
         geosun::splat::core::Tensor loss;
@@ -215,7 +225,9 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor behind_step_front = {},
         geosun::splat::core::Tensor behind_step_back = {},
         const geosun::splat::core::Tensor& prior_surface_depth = {},
-        geosun::splat::core::Tensor behind_step_confirm = {});
+        geosun::splat::core::Tensor behind_step_confirm = {},
+        const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd = nullptr,
+        bool* out_mrnf_fused_applied = nullptr);
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;

@@ -18,6 +18,10 @@ namespace geosun::splat::io {
     class PipelinedImageLoader;
 }
 
+namespace gsplat_lfs {
+    struct FusedScatterPostBwd;
+}
+
 namespace geosun::splat::training {
 
     class CameraDataset;
@@ -113,6 +117,13 @@ namespace geosun::splat::training {
             static const geosun::splat::core::Tensor empty;
             return empty;
         }
+        // Optional fused post-backward fold executed directly inside gsplat's visible_splat_aos_vjp_scatter_kernel.
+        virtual bool prepare_fused_post_backward(int /*iter*/, bool /*refining_this_iter*/, size_t /*n*/,
+                                                 size_t /*nnz*/, const int32_t* /*vis_gids*/,
+                                                 void* /*stream*/, gsplat_lfs::FusedScatterPostBwd& /*out*/) {
+            return false;
+        }
+        virtual void mark_fused_post_backward_applied(int /*iter*/, void* /*stream*/) {}
     };
 
     class ICheckpointStateAdopter {

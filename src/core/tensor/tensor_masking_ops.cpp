@@ -1526,11 +1526,19 @@ namespace geosun::splat::core {
             expected_shape[0] = idx.numel();
             LFS_ASSERT_MSG(vals.shape() == TensorShape(expected_shape),
                            "index_put_ row values do not match the indexed destination rows");
-            assert_index_tensor(idx, shape_[0], "index_put_", true);
+            if (device_ == Device::CUDA) {
+                assert_index_tensor_host_only(idx, shape_[0], "index_put_");
+            } else {
+                assert_index_tensor(idx, shape_[0], "index_put_", true);
+            }
         } else {
             LFS_ASSERT_MSG(vals.numel() == idx.numel(),
                            "index_put_ requires one value per flat index");
-            assert_index_tensor(idx, numel(), "index_put_", true, true);
+            if (device_ == Device::CUDA) {
+                assert_index_tensor_host_only(idx, numel(), "index_put_");
+            } else {
+                assert_index_tensor(idx, numel(), "index_put_", true, true);
+            }
         }
 
         // Fast path: use GPU kernel for row assignment on CUDA (avoids CPU roundtrip)

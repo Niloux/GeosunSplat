@@ -213,6 +213,48 @@ namespace geosun::splat::training::mrnf_strategy {
         float* coverage_views = nullptr,
         void* stream = nullptr);
 
+    // Fused per-step sparse MRNF post-backward over a single vis_gids pass:
+    // combines fold_densification_error_view_sum_and_zero_sparse + blend_peak_update_sparse
+    // + behind_evidence_update_sparse in one launch. Any optional group with null pointers is skipped.
+    struct MrnfPostBackwardSparseArgs {
+        size_t N = 0;
+        const int32_t* vis_gids = nullptr;
+        size_t vis_count = 0;
+
+        // Group 1: step densification error fold + zero
+        float* refine_weight = nullptr;
+        float* densification_info = nullptr;
+        float* coverage_views = nullptr;
+
+        // Group 2: blend peak update
+        float* step_blend_peak = nullptr;
+        float* blend_peak = nullptr;
+        float* renders = nullptr;
+        float* rendered_count = nullptr;
+        float blend_peak_inv_scale = 1.0f;
+        bool clear_step_peak = false;
+        // When true and step_blend_peak != nullptr, step_blend_peak[g] == 0 guarantees
+        // no pixel hit splat g so densification_info and step_behind_* are also zero.
+        bool trust_step_blend_peak = false;
+
+        // Group 3: behind-surface distrust evidence EMA
+        float* step_behind_front = nullptr;
+        float* step_behind_back = nullptr;
+        float* step_behind_confirm = nullptr;
+        float* behind_front_ema = nullptr;
+        float* behind_back_ema = nullptr;
+        float* behind_obs_ema = nullptr;
+        float* behind_front_confirm = nullptr;
+        float* behind_distrust = nullptr;
+        float behind_front_decay = 0.92f;
+        float behind_back_decay = 0.92f;
+        float behind_obs_decay = 0.85f;
+    };
+
+    void launch_mrnf_post_backward_sparse(
+        const MrnfPostBackwardSparseArgs& args,
+        void* stream = nullptr);
+
     // refine_weight = refine_weight / max(view count, 1), with the count in row 3.
     void launch_refine_error_view_mean(
         float* refine_weight,

@@ -118,18 +118,27 @@ namespace fast_lfs::optimizer::kernels::adam {
                     }
                     m = beta1 * mv.x + beta1_comp * (grad + hinge);
                     v = beta2 * mv.y + beta2_comp * grad * grad;
-                    const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
+                    const float sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
+                    const float denom = sqrt_v * bias_correction2_sqrt_rcp + eps;
                     const float comp_mult =
                         sb_comp_lr ? (((i % 6) < 3) ? 1.0f : (((i % 6) < 5) ? 5.0f : 2.0f)) : 1.0f;
                     param[static_cast<int64_t>(prim) * n_attr + i] -= (step_size * comp_mult) * m / denom;
+                    const float2 prim_us = C::g1g2_to_us_with_sqrt(m, sqrt_v);
+                    us_u[i] = prim_us.x;
+                    us_s[i] = prim_us.y;
+                    local_u_min = fminf(local_u_min, prim_us.x);
+                    local_u_max = fmaxf(local_u_max, prim_us.x);
+                    local_s_min = fminf(local_s_min, prim_us.y);
+                    local_s_max = fmaxf(local_s_max, prim_us.y);
+                } else {
+                    const float2 prim_us = C::g1g2_to_us(m, v);
+                    us_u[i] = prim_us.x;
+                    us_s[i] = prim_us.y;
+                    local_u_min = fminf(local_u_min, prim_us.x);
+                    local_u_max = fmaxf(local_u_max, prim_us.x);
+                    local_s_min = fminf(local_s_min, prim_us.y);
+                    local_s_max = fmaxf(local_s_max, prim_us.y);
                 }
-                const float2 prim_us = C::g1g2_to_us(m, v);
-                us_u[i] = prim_us.x;
-                us_s[i] = prim_us.y;
-                local_u_min = fminf(local_u_min, prim_us.x);
-                local_u_max = fmaxf(local_u_max, prim_us.x);
-                local_s_min = fminf(local_s_min, prim_us.y);
-                local_s_max = fmaxf(local_s_max, prim_us.y);
             }
         }
 
@@ -155,16 +164,36 @@ namespace fast_lfs::optimizer::kernels::adam {
         }
         __syncthreads();
         const float4 new_mm = sm_bounds;
-        const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
-        const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
+        const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
+        const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
         if (in_range) {
+            const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
+            bool encoded_vec4 = false;
+            if constexpr (kMaxAttr >= 4) {
+                if (n_attr == 4 && row == 4 && ((reinterpret_cast<uintptr_t>(packed) & (BITS == 16 ? 15u : 7u)) == 0u)) {
+                    const auto w0 = C::encode_us_sr_word_scaled(base_cell + 0, us_u[0], us_s[0], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    const auto w1 = C::encode_us_sr_word_scaled(base_cell + 1, us_u[1], us_s[1], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    const auto w2 = C::encode_us_sr_word_scaled(base_cell + 2, us_u[2], us_s[2], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    const auto w3 = C::encode_us_sr_word_scaled(base_cell + 3, us_u[3], us_s[3], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    if constexpr (BITS == 16) {
+                        reinterpret_cast<uint4*>(packed + base_cell * 4)[0] = make_uint4(w0, w1, w2, w3);
+                    } else {
+                        const uint32_t lo = static_cast<uint32_t>(w0) | (static_cast<uint32_t>(w1) << 16);
+                        const uint32_t hi = static_cast<uint32_t>(w2) | (static_cast<uint32_t>(w3) << 16);
+                        reinterpret_cast<uint2*>(packed + base_cell * 2)[0] = make_uint2(lo, hi);
+                    }
+                    encoded_vec4 = true;
+                }
+            }
+            if (!encoded_vec4) {
 #pragma unroll
-            for (int i = 0; i < kMaxAttr; ++i) {
-                if (i >= row)
-                    break;
-                C::encode_us_sr(packed, static_cast<int64_t>(prim) * n_attr + i,
-                                us_u[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                for (int i = 0; i < kMaxAttr; ++i) {
+                    if (i >= row)
+                        break;
+                    C::encode_us_sr_scaled(packed, base_cell + i,
+                                           us_u[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                }
             }
         }
     }
@@ -211,11 +240,21 @@ namespace fast_lfs::optimizer::kernels::adam {
         if (bidx * kBS >= n_prims || n_attr <= 0) {
             return;
         }
+        const bool block_has_bp =
+            (gut_reg.active_block_bp == nullptr || gut_reg.active_block_bp[bidx] != 0u);
+        if (!flush_only && ent.allow_lazy && ent.lazy_step != nullptr && !block_has_bp &&
+            !ent.check_grad_for_active &&
+            (!ent.apply_screen_share || screen_share_penalty <= 0.0f || screen_share_max == nullptr ||
+             (ent.ss_active_block != nullptr && ent.ss_active_block[bidx] == 0u)) &&
+            (!ent.apply_gut_dc_reg || n_attr != 3 || gut_reg.dc_weight <= 0.0f ||
+             (ent.sh0_oob_block != nullptr && ent.sh0_oob_block[bidx] == 0u))) {
+            return;
+        }
         const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
         const bool in_range = prim < n_prims;
 
         const int grad_stride = ent.grad_stride > 0 ? ent.grad_stride : n_attr;
-        const bool has_bp = (in_range && gut_reg.blend_peak != nullptr && gut_reg.blend_peak[prim] > 0.0f);
+        const bool has_bp = (block_has_bp && in_range && gut_reg.blend_peak != nullptr && gut_reg.blend_peak[prim] > 0.0f);
         auto resolve_grad_row = [&]() -> int32_t {
             if (!in_range)
                 return -1;
@@ -232,6 +271,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             if (in_range) {
                 if (!prim_active && ent.apply_screen_share && screen_share_penalty > 0.0f &&
                     screen_share_max != nullptr &&
+                    (ent.ss_active_block == nullptr || ent.ss_active_block[bidx] != 0u) &&
                     prim < screen_share_n && screen_share_max[prim] > screen_share_limit) {
                     prim_active = true;
                 }
@@ -250,6 +290,11 @@ namespace fast_lfs::optimizer::kernels::adam {
                 }
             }
             if (!__syncthreads_or(prim_active)) {
+                if (threadIdx.x == 0 && ent.apply_screen_share && screen_share_penalty > 0.0f &&
+                    screen_share_max != nullptr && ent.ss_active_block != nullptr &&
+                    ent.ss_active_block[bidx] != 0u) {
+                    ent.ss_active_block[bidx] = 0u;
+                }
                 if (ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f) {
                     if (ent.sh0_oob_block != nullptr && ent.sh0_oob_block[bidx] == 0u) {
                         return;
@@ -287,18 +332,36 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int gap = (ent.lazy_step != nullptr)
                             ? max(0, flush_only ? (ent.step_count - last_step) : ((ent.step_count - 1) - last_step))
                             : 0;
+        const bool fast_zero_ok = (beta2 > 0.0f && eps <= 1e-14f && bias_correction2_sqrt_rcp >= 1.0f);
+        const float inv_bc2 = fast_zero_ok ? (1.0f / bias_correction2_sqrt_rcp) : 0.0f;
+        const float rho_step = fast_zero_ok ? (beta1 * rsqrtf(beta2)) : 0.0f;
+        const float half_log_b2 = fast_zero_ok ? (0.5f * __logf(beta2)) : 0.0f;
         float catchup_b1 = 1.0f;
         float catchup_b2 = 1.0f;
         float catchup_geom = 0.0f;
+        float catchup_rho = 1.0f;
+        float catchup_dlog_s = 0.0f;
         if (gap > 0) {
-            const float gf = static_cast<float>(gap);
-            catchup_b1 = powf(beta1, gf);
-            catchup_b2 = powf(beta2, gf);
-            const float rho = beta1 * rsqrtf(beta2);
-            const float one_minus_rho = 1.0f - rho;
-            catchup_geom = (fabsf(one_minus_rho) > 1e-6f)
-                               ? (rho * (1.0f - powf(rho, gf)) / one_minus_rho)
-                               : gf;
+            if ((threadIdx.x & 31) == 0) {
+                const float gf = static_cast<float>(gap);
+                catchup_b1 = powf(beta1, gf);
+                catchup_b2 = powf(beta2, gf);
+                const float rho = beta1 * rsqrtf(beta2);
+                const float rho_pow = powf(rho, gf);
+                const float one_minus_rho = 1.0f - rho;
+                catchup_geom = (fabsf(one_minus_rho) > 1e-6f)
+                                   ? (rho * (1.0f - rho_pow) / one_minus_rho)
+                                   : gf;
+                if (fast_zero_ok) {
+                    catchup_rho = rho_pow;
+                    catchup_dlog_s = gf * half_log_b2;
+                }
+            }
+            catchup_b1 = __shfl_sync(0xffffffffu, catchup_b1, 0);
+            catchup_b2 = __shfl_sync(0xffffffffu, catchup_b2, 0);
+            catchup_geom = __shfl_sync(0xffffffffu, catchup_geom, 0);
+            catchup_rho = __shfl_sync(0xffffffffu, catchup_rho, 0);
+            catchup_dlog_s = __shfl_sync(0xffffffffu, catchup_dlog_s, 0);
         }
 
         float row_lr = lr;
@@ -328,6 +391,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float4 old_mm = (bounds != nullptr)
                                   ? *reinterpret_cast<const float4*>(bounds + 4 * bidx)
                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const typename C::DecodeScale ds = C::make_decode_scale(old_mm);
 
         float us_u[kMaxAttr];
         float us_s[kMaxAttr];
@@ -338,53 +402,82 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float beta1_comp = 1.0f - beta1;
         const float beta2_comp = 1.0f - beta2;
 
+        typename C::CellWord loaded_words[kMaxAttr];
         if (in_range) {
+            const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
+            if (n_attr == 4 && row == 4 && ((reinterpret_cast<uintptr_t>(packed) & (BITS == 16 ? 15u : 7u)) == 0u)) {
+                if constexpr (BITS == 16) {
+                    const uint4 v = reinterpret_cast<const uint4*>(packed + base_cell * 4)[0];
+                    loaded_words[0] = v.x;
+                    loaded_words[1] = v.y;
+                    loaded_words[2] = v.z;
+                    loaded_words[3] = v.w;
+                } else {
+                    const uint2 v = reinterpret_cast<const uint2*>(packed + base_cell * 2)[0];
+                    loaded_words[0] = static_cast<uint16_t>(v.x & 0xffffu);
+                    loaded_words[1] = static_cast<uint16_t>(v.x >> 16);
+                    loaded_words[2] = static_cast<uint16_t>(v.y & 0xffffu);
+                    loaded_words[3] = static_cast<uint16_t>(v.y >> 16);
+                }
+            } else {
+                const auto* const cw = reinterpret_cast<const typename C::CellWord*>(packed) + base_cell;
+#pragma unroll
+                for (int i = 0; i < kMaxAttr; ++i) {
+                    if (i >= row)
+                        break;
+                    loaded_words[i] = cw[i];
+                }
+            }
+        }
+
+        if (in_range) {
+            const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
             const bool has_ss =
                 (ent.apply_screen_share && screen_share_max != nullptr && prim < screen_share_n && n_attr == 3);
-            const float ss_smax = has_ss
-                                      ? fmaxf(param[3 * prim + 0], fmaxf(param[3 * prim + 1], param[3 * prim + 2]))
-                                      : 0.0f;
+            const bool need_scale_reg = (!flush_only && ent.apply_gut_scale_reg && n_attr == 3 &&
+                                         ((gut_reg.blend_peak == nullptr) || has_bp));
+            const bool need_dc_reg = (!flush_only && ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f);
             float ss_scale[3] = {0.0f, 0.0f, 0.0f};
-            if (has_ss) {
+            float ss_smax = 0.0f;
+            if (has_ss || need_scale_reg) {
                 ss_scale[0] = param[3 * prim + 0];
                 ss_scale[1] = param[3 * prim + 1];
                 ss_scale[2] = param[3 * prim + 2];
+                ss_smax = fmaxf(ss_scale[0], fmaxf(ss_scale[1], ss_scale[2]));
             }
             float extra_grad[3] = {0.0f, 0.0f, 0.0f};
-            if (!flush_only && ent.apply_gut_scale_reg && n_attr == 3) {
-                const bool apply_shape = (gut_reg.blend_peak == nullptr) || has_bp;
-                if (apply_shape) {
-                    const float s0 = param[3 * prim + 0];
-                    const float s1 = param[3 * prim + 1];
-                    const float s2 = param[3 * prim + 2];
-                    if (gut_reg.log_scale_weight > 0.0f) {
-                        constexpr float kLogScaleRegFloor = -27.631021f; // log(1e-12f), matches MRNF decay floor
-                        const float coef = gut_reg.log_scale_weight / (3.0f * static_cast<float>(n_prims));
-                        if (s0 > kLogScaleRegFloor)
-                            extra_grad[0] += coef;
-                        if (s1 > kLogScaleRegFloor)
-                            extra_grad[1] += coef;
-                        if (s2 > kLogScaleRegFloor)
-                            extra_grad[2] += coef;
-                    }
-                    if (gut_reg.erank_weight > 0.0f) {
-                        const auto pen = geosun::splat::training::effective_rank_penalty(s0, s1, s2);
-                        const float coef = gut_reg.erank_weight / static_cast<float>(n_prims);
-                        for (int axis = 0; axis < 3; ++axis)
-                            extra_grad[axis] += coef * pen.gradient[axis];
-                    }
-                    if (gut_reg.flatten_weight > 0.0f) {
-                        const int min_a = (s0 <= s1 && s0 <= s2) ? 0 : (s1 <= s2 ? 1 : 2);
-                        const float s_min = (min_a == 0) ? s0 : (min_a == 1 ? s1 : s2);
-                        extra_grad[min_a] += gut_reg.flatten_weight * expf(s_min) / static_cast<float>(n_prims);
-                    }
+            if (need_scale_reg) {
+                const float s0 = ss_scale[0];
+                const float s1 = ss_scale[1];
+                const float s2 = ss_scale[2];
+                if (gut_reg.log_scale_weight > 0.0f) {
+                    constexpr float kLogScaleRegFloor = -27.631021f; // log(1e-12f), matches MRNF decay floor
+                    const float coef = gut_reg.log_scale_weight / (3.0f * static_cast<float>(n_prims));
+                    if (s0 > kLogScaleRegFloor)
+                        extra_grad[0] += coef;
+                    if (s1 > kLogScaleRegFloor)
+                        extra_grad[1] += coef;
+                    if (s2 > kLogScaleRegFloor)
+                        extra_grad[2] += coef;
+                }
+                if (gut_reg.erank_weight > 0.0f) {
+                    const auto pen = geosun::splat::training::effective_rank_penalty(s0, s1, s2);
+                    const float coef = gut_reg.erank_weight / static_cast<float>(n_prims);
+                    for (int axis = 0; axis < 3; ++axis)
+                        extra_grad[axis] += coef * pen.gradient[axis];
+                }
+                if (gut_reg.flatten_weight > 0.0f) {
+                    const int min_a = (s0 <= s1 && s0 <= s2) ? 0 : (s1 <= s2 ? 1 : 2);
+                    const float s_min = (min_a == 0) ? s0 : (min_a == 1 ? s1 : s2);
+                    extra_grad[min_a] += gut_reg.flatten_weight * expf(s_min) / static_cast<float>(n_prims);
                 }
             }
-            if (!flush_only && ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f) {
+            if (need_dc_reg) {
                 constexpr float kSh0 = 0.28209479177387814f;
                 const float lo_limit = -0.5f / kSh0;
                 const float hi_limit = (fmaxf(gut_reg.dc_max_rgb, 1.0f) - 0.5f) / kSh0;
                 const float dc_scale = 2.0f * gut_reg.dc_weight / 3.0f;
+#pragma unroll
                 for (int c = 0; c < 3; ++c) {
                     const float v = param[3 * prim + c];
                     const float delta = v > hi_limit ? (v - hi_limit) : (v < lo_limit ? (v - lo_limit) : 0.0f);
@@ -401,22 +494,19 @@ namespace fast_lfs::optimizer::kernels::adam {
                 }
             }
 
+            const bool do_step = (!flush_only && param_grad != nullptr && apply_step);
+            const bool ss_active_prim =
+                do_step && ent.apply_screen_share && screen_share_max != nullptr &&
+                prim < screen_share_n && screen_share_limit > 0.0f && screen_share_limit < 1.0f &&
+                screen_share_penalty > 0.0f && screen_share_max[prim] > screen_share_limit;
+            const float step_dlog_s = catchup_dlog_s + (do_step ? half_log_b2 : 0.0f);
+
 #pragma unroll
             for (int i = 0; i < kMaxAttr; ++i) {
                 if (i >= row)
                     break;
-                const int64_t cell = static_cast<int64_t>(prim) * n_attr + i;
-                float2 mv = C::decode_g1g2(packed, cell, old_mm);
-                if (gap > 0) {
-                    if (apply_step && mv.x != 0.0f) {
-                        const float denom_c = sqrtf(mv.y) * bias_correction2_sqrt_rcp + eps;
-                        param[cell] -= (step_size * catchup_geom) * mv.x / denom_c;
-                    }
-                    mv.x *= catchup_b1;
-                    mv.y *= catchup_b2;
-                }
-                float m = mv.x;
-                float v = mv.y;
+                const int64_t cell = base_cell + i;
+                float grad = 0.0f;
                 if (!flush_only && param_grad != nullptr) {
                     const float p_pre = ent.clamp_sh0_nonneg ? param[cell] : 0.0f;
                     float raw_grad = 0.0f;
@@ -427,33 +517,75 @@ namespace fast_lfs::optimizer::kernels::adam {
                             param_grad[grad_cell] = 0.0f;
                         }
                     }
-                    float grad = raw_grad * ent.grad_scale;
                     if (apply_step) {
+                        grad = raw_grad * ent.grad_scale;
                         if (ent.clamp_sh0_nonneg && p_pre < (-0.5f / 0.28209479177387814f)) {
                             grad = 0.0f;
                         }
                         if (i < 3) {
                             grad += extra_grad[i];
                         }
+                    }
+                }
+
+                const float2 us_in = C::decode_us_word(loaded_words[i], ds);
+                float2 prim_us;
+                float param_sub = 0.0f;
+                if (grad == 0.0f && !ss_active_prim && us_in.y <= 0.0f) {
+                    prim_us = make_float2(0.0f, 0.0f);
+                } else if (grad == 0.0f && !ss_active_prim && fast_zero_ok &&
+                           us_in.y <= 75.0f && (us_in.y + step_dlog_s) >= 22.0f) {
+                    float u_cur = us_in.x;
+                    if (gap > 0) {
+                        if (apply_step && u_cur != 0.0f) {
+                            param_sub += (step_size * catchup_geom * inv_bc2) * u_cur;
+                        }
+                        u_cur *= catchup_rho;
+                    }
+                    if (do_step) {
+                        u_cur *= rho_step;
+                        if (u_cur != 0.0f) {
+                            param_sub += (step_size * inv_bc2) * u_cur;
+                        }
+                    }
+                    prim_us = make_float2(u_cur, us_in.y + step_dlog_s);
+                } else {
+                    float m, v, sqrt_v;
+                    C::decode_g1g2_from_us(us_in.x, us_in.y, m, v, sqrt_v);
+                    if (gap > 0) {
+                        if (apply_step && m != 0.0f) {
+                            const float denom_c = sqrt_v * bias_correction2_sqrt_rcp + eps;
+                            param_sub += (step_size * catchup_geom) * m / denom_c;
+                        }
+                        m *= catchup_b1;
+                        v *= catchup_b2;
+                        sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
+                    }
+                    if (do_step) {
                         float hinge = 0.0f;
-                        if (ent.apply_screen_share && screen_share_max != nullptr &&
-                            prim < screen_share_n) {
+                        if (ss_active_prim) {
                             hinge = geosun::splat::training::screen_share_hinge_extra_grad(
                                 screen_share_max[prim], screen_share_limit, screen_share_penalty,
-                                mv.y, bias_correction2_sqrt_rcp, eps);
+                                v, bias_correction2_sqrt_rcp, eps);
                             if (has_ss && i < 3) {
                                 hinge *= geosun::splat::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
                             }
                         }
-                        m = beta1 * mv.x + beta1_comp * (grad + hinge);
-                        v = beta2 * mv.y + beta2_comp * grad * grad;
-                        if (m != 0.0f) {
-                            const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
-                            param[cell] -= step_size * m / denom;
+                        if (grad != 0.0f || hinge != 0.0f || m != 0.0f || v != 0.0f) {
+                            m = beta1 * m + beta1_comp * (grad + hinge);
+                            v = beta2 * v + beta2_comp * grad * grad;
+                            sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
+                            if (m != 0.0f) {
+                                const float denom = sqrt_v * bias_correction2_sqrt_rcp + eps;
+                                param_sub += step_size * m / denom;
+                            }
                         }
                     }
+                    prim_us = C::g1g2_to_us_with_sqrt(m, sqrt_v);
                 }
-                const float2 prim_us = C::g1g2_to_us(m, v);
+                if (param_sub != 0.0f) {
+                    param[cell] -= param_sub;
+                }
                 us_u[i] = prim_us.x;
                 us_s[i] = prim_us.y;
                 local_u_min = fminf(local_u_min, prim_us.x);
@@ -508,16 +640,36 @@ namespace fast_lfs::optimizer::kernels::adam {
         }
         __syncthreads();
         const float4 new_mm = sm_bounds;
-        const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
-        const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
+        const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
+        const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
         if (in_range) {
+            const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
+            bool encoded_vec4 = false;
+            if constexpr (kMaxAttr >= 4) {
+                if (n_attr == 4 && row == 4 && ((reinterpret_cast<uintptr_t>(packed) & (BITS == 16 ? 15u : 7u)) == 0u)) {
+                    const auto w0 = C::encode_us_sr_word_scaled(base_cell + 0, us_u[0], us_s[0], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    const auto w1 = C::encode_us_sr_word_scaled(base_cell + 1, us_u[1], us_s[1], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    const auto w2 = C::encode_us_sr_word_scaled(base_cell + 2, us_u[2], us_s[2], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    const auto w3 = C::encode_us_sr_word_scaled(base_cell + 3, us_u[3], us_s[3], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    if constexpr (BITS == 16) {
+                        reinterpret_cast<uint4*>(packed + base_cell * 4)[0] = make_uint4(w0, w1, w2, w3);
+                    } else {
+                        const uint32_t lo = static_cast<uint32_t>(w0) | (static_cast<uint32_t>(w1) << 16);
+                        const uint32_t hi = static_cast<uint32_t>(w2) | (static_cast<uint32_t>(w3) << 16);
+                        reinterpret_cast<uint2*>(packed + base_cell * 2)[0] = make_uint2(lo, hi);
+                    }
+                    encoded_vec4 = true;
+                }
+            }
+            if (!encoded_vec4) {
 #pragma unroll
-            for (int i = 0; i < kMaxAttr; ++i) {
-                if (i >= row)
-                    break;
-                C::encode_us_sr(packed, static_cast<int64_t>(prim) * n_attr + i,
-                                us_u[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                for (int i = 0; i < kMaxAttr; ++i) {
+                    if (i >= row)
+                        break;
+                    C::encode_us_sr_scaled(packed, base_cell + i,
+                                           us_u[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                }
             }
         }
     }

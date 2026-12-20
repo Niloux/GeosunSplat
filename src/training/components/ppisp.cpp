@@ -733,7 +733,7 @@ namespace geosun::splat::training {
     }
 
     void PPISP::backward_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
-                                  bool clamp_without_crf) {
+                                  bool clamp_without_crf, bool accum_vignetting) {
         assert(finalized_ && "Must call finalize() before backward_in_place()");
         LFS_ASSERT(grad.is_contiguous() && grad.shape() == rgb.shape());
         const int camera_idx = translate_camera(camera_id);
@@ -745,7 +745,7 @@ namespace geosun::splat::training {
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
             rgb.ptr<float>(), grad.ptr<float>(), exposure_grad_.ptr<float>(),
-            vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), grad.ptr<float>(),
+            accum_vignetting ? vignetting_grad_.ptr<float>() : nullptr, color_grad_.ptr<float>(), grad.ptr<float>(),
             static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_, camera_idx, frame_idx,
             geosun::splat::core::getCurrentCUDAStream(), clamp_without_crf);
     }
@@ -760,22 +760,37 @@ namespace geosun::splat::training {
         const auto& shape = rgb.shape();
         assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
 
-        const size_t exp_size = static_cast<size_t>(num_frames_);
-        const size_t color_size = static_cast<size_t>(num_frames_) * 8;
-        const size_t vig_size = static_cast<size_t>(num_cameras_) * 3 * 5;
-        if (!rgb_only_bwd_exposure_.is_valid() || rgb_only_bwd_exposure_.numel() < exp_size)
-            rgb_only_bwd_exposure_ = geosun::splat::core::Tensor::zeros({exp_size}, geosun::splat::core::Device::CUDA);
-        if (!rgb_only_bwd_color_.is_valid() || rgb_only_bwd_color_.numel() < color_size)
-            rgb_only_bwd_color_ = geosun::splat::core::Tensor::zeros({color_size}, geosun::splat::core::Device::CUDA);
-        if (!rgb_only_bwd_vignetting_.is_valid() || rgb_only_bwd_vignetting_.numel() < vig_size)
-            rgb_only_bwd_vignetting_ = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
-
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
-            rgb.ptr<float>(), grad.ptr<float>(), rgb_only_bwd_exposure_.ptr<float>(),
-            rgb_only_bwd_vignetting_.ptr<float>(), rgb_only_bwd_color_.ptr<float>(),
+            rgb.ptr<float>(), grad.ptr<float>(), nullptr, nullptr, nullptr,
             grad.ptr<float>(), static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_,
             camera_idx, frame_idx, geosun::splat::core::getCurrentCUDAStream(), clamp_without_crf);
+    }
+
+    void PPISP::backward_dual_in_place(const geosun::splat::core::Tensor& rgb,
+                                       geosun::splat::core::Tensor& main_grad,
+                                       geosun::splat::core::Tensor& aux_grad,
+                                       int camera_id, int uid,
+                                       bool clamp_main, bool clamp_aux,
+                                       bool accum_vignetting,
+                                       bool mask_aux_lt_one) {
+        assert(finalized_ && "Must call finalize() before backward_dual_in_place()");
+        LFS_ASSERT(main_grad.is_contiguous() && aux_grad.is_contiguous() &&
+                   main_grad.shape() == rgb.shape() && aux_grad.shape() == rgb.shape());
+        const int camera_idx = translate_camera(camera_id);
+        const int frame_idx = translate_frame(uid);
+
+        const auto& shape = rgb.shape();
+        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
+
+        kernels::launch_ppisp_backward_dual_chw(
+            exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
+            rgb.ptr<float>(), main_grad.ptr<float>(), exposure_grad_.ptr<float>(),
+            accum_vignetting ? vignetting_grad_.ptr<float>() : nullptr, color_grad_.ptr<float>(),
+            main_grad.ptr<float>(), aux_grad.ptr<float>(),
+            static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_,
+            camera_idx, frame_idx, geosun::splat::core::getCurrentCUDAStream(),
+            clamp_main, clamp_aux, mask_aux_lt_one);
     }
 
     geosun::splat::core::Tensor PPISP::backward_with_controller_params(const geosun::splat::core::Tensor& rgb,
@@ -1026,7 +1041,7 @@ namespace geosun::splat::training {
         color_grad_ = color_grad_.add(color_grad_tensor);
     }
 
-    void PPISP::optimizer_step(const int active_uid) {
+    void PPISP::optimizer_step(const int active_uid, const bool zero_grad_after) {
         float bc1_rcp, bc2_sqrt_rcp;
         compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
 
@@ -1049,22 +1064,26 @@ namespace geosun::splat::training {
                                        ? static_cast<float>(current_lr_)
                                        : static_cast<float>(std::min(0.02, current_lr_ * frame_lr_scale));
             const size_t color_off = static_cast<size_t>(frame_idx) * 8;
+            float* const exp_g = exposure_grad_.ptr<float>() + frame_idx;
+            float* const col_g = color_grad_.ptr<float>() + color_off;
             kernels::launch_ppisp_adam_update_batched(
                 {exposure_params_.ptr<float>() + frame_idx, exposure_exp_avg_.ptr<float>() + frame_idx,
-                 exposure_exp_avg_sq_.ptr<float>() + frame_idx, exposure_grad_.ptr<float>() + frame_idx, 1},
+                 exposure_exp_avg_sq_.ptr<float>() + frame_idx, exp_g, 1, zero_grad_after ? exp_g : nullptr},
                 {},
                 {color_params_.ptr<float>() + color_off, color_exp_avg_.ptr<float>() + color_off,
-                 color_exp_avg_sq_.ptr<float>() + color_off, color_grad_.ptr<float>() + color_off, 8},
+                 color_exp_avg_sq_.ptr<float>() + color_off, col_g, 8, zero_grad_after ? col_g : nullptr},
                 {}, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream,
                 frame_lr, f_bc1_rcp, f_bc2_sqrt_rcp);
             return;
         }
+        float* const exp_g = exposure_grad_.ptr<float>();
+        float* const col_g = color_grad_.ptr<float>();
         kernels::launch_ppisp_adam_update_batched(
             {exposure_params_.ptr<float>(), exposure_exp_avg_.ptr<float>(), exposure_exp_avg_sq_.ptr<float>(),
-             exposure_grad_.ptr<float>(), static_cast<int>(exposure_params_.numel())},
+             exp_g, static_cast<int>(exposure_params_.numel()), zero_grad_after ? exp_g : nullptr},
             {},
             {color_params_.ptr<float>(), color_exp_avg_.ptr<float>(), color_exp_avg_sq_.ptr<float>(),
-             color_grad_.ptr<float>(), static_cast<int>(color_params_.numel())},
+             col_g, static_cast<int>(color_params_.numel()), zero_grad_after ? col_g : nullptr},
             {}, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);
     }
 

@@ -1067,7 +1067,7 @@ namespace geosun::splat::training::kernels {
             float d_gt;
         };
 
-        template <bool Weighted, typename Depth>
+        template <bool Weighted, bool NeedInterior = true, typename Depth>
         __device__ __forceinline__ MetricSample load_metric_sample(
             const int x,
             const int y,
@@ -1102,24 +1102,26 @@ namespace geosun::splat::training::kernels {
             s.aw = alpha * w;
             s.e = fmaxf(d_raw / alpha, 1.0e-4f);
             s.d_gt = d_gt;
-            if (x > 0 && x + 1 < width && y > 0 && y + 1 < height) {
-                const size_t n_idx[4] = {idx - 1, idx + 1, idx - width, idx + width};
-                bool smooth = true;
+            if constexpr (NeedInterior) {
+                if (x > 0 && x + 1 < width && y > 0 && y + 1 < height) {
+                    const size_t n_idx[4] = {idx - 1, idx + 1, idx - width, idx + width};
+                    bool smooth = true;
 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const float tn = target_depth[n_idx[k]];
-                    if (!(tn >= kMetricMinTargetCode) || !isfinite(tn)) {
-                        smooth = false;
-                        break;
+                    for (int k = 0; k < 4; ++k) {
+                        const float tn = target_depth[n_idx[k]];
+                        if (!(tn >= kMetricMinTargetCode) || !isfinite(tn)) {
+                            smooth = false;
+                            break;
+                        }
+                        const float dn = a * tn + b;
+                        if (!(dn >= kMetricMinTargetDepth) || !isfinite(dn) ||
+                            fabsf(dn - d_gt) > kMetricEdgeRelJump * fminf(dn, d_gt)) {
+                            smooth = false;
+                            break;
+                        }
                     }
-                    const float dn = a * tn + b;
-                    if (!(dn >= kMetricMinTargetDepth) || !isfinite(dn) ||
-                        fabsf(dn - d_gt) > kMetricEdgeRelJump * fminf(dn, d_gt)) {
-                        smooth = false;
-                        break;
-                    }
+                    s.interior = smooth;
                 }
-                s.interior = smooth;
             }
             return s;
         }
@@ -1228,8 +1230,10 @@ namespace geosun::splat::training::kernels {
                 float g_med = 0.0f;
                 if (c.ok) {
                     const float deadband = fmaxf(kMetricDeadbandAbsM / c.d_gt, kMetricDeadbandRel);
+                    const float log_ec = logf(c.e);
+                    const float log_dc = logf(c.d_gt);
                     if (c.interior && weight_expected > 0.0f) {
-                        const float r = logf(c.e) - logf(c.d_gt);
+                        const float r = log_ec - log_dc;
                         const float val = deadband_huber_val(r, deadband, kMetricHuberDelta);
                         if (val > 0.0f) {
                             sums[0] += static_cast<double>(c.aw) * val;
@@ -1240,10 +1244,8 @@ namespace geosun::splat::training::kernels {
 
                     if (weight_grad > 0.0f) {
                         float g_log_e = 0.0f;
-                        const float log_ec = logf(c.e);
-                        const float log_dc = logf(c.d_gt);
                         auto accum_pair = [&](const int nx, const int ny, const bool forward_pair) {
-                            const MetricSample n = load_metric_sample<Weighted>(
+                            const MetricSample n = load_metric_sample<Weighted, false>(
                                 nx, ny, width, height, rendered_depth_accum, rendered_alpha_accum,
                                 target_depth, pixel_weight, a, b);
                             if (!n.ok || fabsf(n.d_gt - c.d_gt) > kMetricEdgeRelJump * fminf(n.d_gt, c.d_gt)) {
@@ -1286,7 +1288,7 @@ namespace geosun::splat::training::kernels {
                                 return median_depth[idx];
                         }();
                         if (d_med > 1.0e-4f && isfinite(d_med)) {
-                            const float r_m = logf(d_med) - logf(c.d_gt);
+                            const float r_m = logf(d_med) - log_dc;
                             const float val_m = deadband_huber_val(r_m, deadband, kMetricHuberDelta);
                             if (val_m > 0.0f) {
                                 sums[2] += static_cast<double>(c.aw) * val_m;

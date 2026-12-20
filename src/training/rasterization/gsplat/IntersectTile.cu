@@ -17,7 +17,7 @@ namespace gsplat_lfs {
 
     namespace cg = cooperative_groups;
 
-    template <bool kBatched>
+    template <bool kBatched, bool kTile16 = false>
     struct SplatTileFootprint {
         vec2 mean2d;
         uint2 tile_min;
@@ -120,16 +120,38 @@ namespace gsplat_lfs {
             const int32_t first = static_cast<int32_t>(col * subs);
             const int32_t last = first + static_cast<int32_t>(subs) - 1;
             uint32_t mask = 0;
-            for (uint32_t sy = 0; sy < subs; ++sy) {
-                const float y0 = static_cast<float>(row * tile_size + sy * kCullSubTile) - mean2d.y;
+            if (kTile16 || subs == 2u) {
+                const float y_base = static_cast<float>(row * tile_size) - mean2d.y;
                 float x_lo, x_hi;
-                if (!ellipse_band_span_cached(band_cache, y0, y0 + static_cast<float>(kCullSubTile), x_lo, x_hi)) {
-                    continue;
+                if (ellipse_band_span_cached(band_cache, y_base, y_base + static_cast<float>(kCullSubTile), x_lo, x_hi)) {
+                    const int32_t lo = static_cast<int32_t>(fmaxf(floorf((mean2d.x + x_lo) * inv_sub), static_cast<float>(first)));
+                    const int32_t hi = static_cast<int32_t>(fminf(floorf((mean2d.x + x_hi) * inv_sub), static_cast<float>(last)));
+                    if (lo <= hi) {
+                        mask |= ((1u << (hi - lo + 1)) - 1u) << (lo - first);
+                    }
                 }
-                const int32_t lo = static_cast<int32_t>(fmaxf(floorf((mean2d.x + x_lo) * inv_sub), static_cast<float>(first)));
-                const int32_t hi = static_cast<int32_t>(fminf(floorf((mean2d.x + x_hi) * inv_sub), static_cast<float>(last)));
-                if (lo <= hi) {
-                    mask |= ((1u << (hi - lo + 1)) - 1u) << (sy * subs + (lo - first));
+                if (ellipse_band_span_cached(band_cache, y_base + static_cast<float>(kCullSubTile),
+                                             y_base + static_cast<float>(2u * kCullSubTile), x_lo, x_hi)) {
+                    const int32_t lo = static_cast<int32_t>(fmaxf(floorf((mean2d.x + x_lo) * inv_sub), static_cast<float>(first)));
+                    const int32_t hi = static_cast<int32_t>(fminf(floorf((mean2d.x + x_hi) * inv_sub), static_cast<float>(last)));
+                    if (lo <= hi) {
+                        mask |= ((1u << (hi - lo + 1)) - 1u) << (2u + (lo - first));
+                    }
+                }
+                return mask & live;
+            }
+            if constexpr (!kTile16) {
+                for (uint32_t sy = 0; sy < subs; ++sy) {
+                    const float y0 = static_cast<float>(row * tile_size + sy * kCullSubTile) - mean2d.y;
+                    float x_lo, x_hi;
+                    if (!ellipse_band_span_cached(band_cache, y0, y0 + static_cast<float>(kCullSubTile), x_lo, x_hi)) {
+                        continue;
+                    }
+                    const int32_t lo = static_cast<int32_t>(fmaxf(floorf((mean2d.x + x_lo) * inv_sub), static_cast<float>(first)));
+                    const int32_t hi = static_cast<int32_t>(fminf(floorf((mean2d.x + x_hi) * inv_sub), static_cast<float>(last)));
+                    if (lo <= hi) {
+                        mask |= ((1u << (hi - lo + 1)) - 1u) << (sy * subs + (lo - first));
+                    }
                 }
             }
             return mask & live;
@@ -145,39 +167,86 @@ namespace gsplat_lfs {
                 }
                 return;
             }
-            constexpr uint32_t kMaxSubs = 5;
-            int32_t lo[kMaxSubs], hi[kMaxSubs];
-            for (uint32_t sy = 0; sy < subs; ++sy) {
-                lo[sy] = static_cast<int32_t>(x_begin * subs);
-                hi[sy] = static_cast<int32_t>(x_end * subs) - 1;
-                if (!cull) {
-                    continue;
-                }
-                const float y0 = static_cast<float>(row * tile_size + sy * kCullSubTile) - mean2d.y;
-                float x_lo, x_hi;
-                if (!ellipse_band_span_cached(band_cache, y0, y0 + static_cast<float>(kCullSubTile), x_lo, x_hi)) {
-                    hi[sy] = lo[sy] - 1;
-                    continue;
-                }
-                lo[sy] = static_cast<int32_t>(fmaxf(floorf((mean2d.x + x_lo) * inv_sub), static_cast<float>(lo[sy])));
-                hi[sy] = static_cast<int32_t>(fminf(floorf((mean2d.x + x_hi) * inv_sub), static_cast<float>(hi[sy])));
-            }
-            for (uint32_t j = x_begin; j < x_end; ++j) {
-                const int32_t first = static_cast<int32_t>(j * subs);
-                const int32_t last = first + static_cast<int32_t>(subs) - 1;
-                uint32_t mask = 0;
-                for (uint32_t sy = 0; sy < subs; ++sy) {
-                    const int32_t a = max(lo[sy], first);
-                    const int32_t b = min(hi[sy], last);
-                    if (a <= b) {
-                        mask |= ((1u << (b - a + 1)) - 1u) << (sy * subs + (a - first));
+            if (kTile16 || subs == 2u) {
+                int32_t lo0 = static_cast<int32_t>(x_begin * 2u);
+                int32_t hi0 = static_cast<int32_t>(x_end * 2u) - 1;
+                int32_t lo1 = lo0;
+                int32_t hi1 = hi0;
+                if (cull) {
+                    const float y_base = static_cast<float>(row * tile_size) - mean2d.y;
+                    float x_lo, x_hi;
+                    if (ellipse_band_span_cached(band_cache, y_base, y_base + static_cast<float>(kCullSubTile), x_lo, x_hi)) {
+                        lo0 = static_cast<int32_t>(fmaxf(floorf((mean2d.x + x_lo) * inv_sub), static_cast<float>(lo0)));
+                        hi0 = static_cast<int32_t>(fminf(floorf((mean2d.x + x_hi) * inv_sub), static_cast<float>(hi0)));
+                    } else {
+                        hi0 = lo0 - 1;
+                    }
+                    if (ellipse_band_span_cached(band_cache, y_base + static_cast<float>(kCullSubTile),
+                                                 y_base + static_cast<float>(2u * kCullSubTile), x_lo, x_hi)) {
+                        lo1 = static_cast<int32_t>(fmaxf(floorf((mean2d.x + x_lo) * inv_sub), static_cast<float>(lo1)));
+                        hi1 = static_cast<int32_t>(fminf(floorf((mean2d.x + x_hi) * inv_sub), static_cast<float>(hi1)));
+                    } else {
+                        hi1 = lo1 - 1;
                     }
                 }
-                if (live_subs != nullptr) {
-                    mask &= live_subs[row * tile_width + j];
+                for (uint32_t j = x_begin; j < x_end; ++j) {
+                    const int32_t first = static_cast<int32_t>(j * 2u);
+                    const int32_t last = first + 1;
+                    uint32_t mask = 0;
+                    const int32_t a0 = max(lo0, first);
+                    const int32_t b0 = min(hi0, last);
+                    if (a0 <= b0) {
+                        mask |= ((1u << (b0 - a0 + 1)) - 1u) << (a0 - first);
+                    }
+                    const int32_t a1 = max(lo1, first);
+                    const int32_t b1 = min(hi1, last);
+                    if (a1 <= b1) {
+                        mask |= ((1u << (b1 - a1 + 1)) - 1u) << (2u + (a1 - first));
+                    }
+                    if (live_subs != nullptr) {
+                        mask &= live_subs[row * tile_width + j];
+                    }
+                    if (mask != 0 && !visit(j, mask)) {
+                        return;
+                    }
                 }
-                if (mask != 0 && !visit(j, mask)) {
-                    return;
+                return;
+            }
+            if constexpr (!kTile16) {
+                constexpr uint32_t kMaxSubs = 5;
+                int32_t lo[kMaxSubs], hi[kMaxSubs];
+                for (uint32_t sy = 0; sy < subs; ++sy) {
+                    lo[sy] = static_cast<int32_t>(x_begin * subs);
+                    hi[sy] = static_cast<int32_t>(x_end * subs) - 1;
+                    if (!cull) {
+                        continue;
+                    }
+                    const float y0 = static_cast<float>(row * tile_size + sy * kCullSubTile) - mean2d.y;
+                    float x_lo, x_hi;
+                    if (!ellipse_band_span_cached(band_cache, y0, y0 + static_cast<float>(kCullSubTile), x_lo, x_hi)) {
+                        hi[sy] = lo[sy] - 1;
+                        continue;
+                    }
+                    lo[sy] = static_cast<int32_t>(fmaxf(floorf((mean2d.x + x_lo) * inv_sub), static_cast<float>(lo[sy])));
+                    hi[sy] = static_cast<int32_t>(fminf(floorf((mean2d.x + x_hi) * inv_sub), static_cast<float>(hi[sy])));
+                }
+                for (uint32_t j = x_begin; j < x_end; ++j) {
+                    const int32_t first = static_cast<int32_t>(j * subs);
+                    const int32_t last = first + static_cast<int32_t>(subs) - 1;
+                    uint32_t mask = 0;
+                    for (uint32_t sy = 0; sy < subs; ++sy) {
+                        const int32_t a = max(lo[sy], first);
+                        const int32_t b = min(hi[sy], last);
+                        if (a <= b) {
+                            mask |= ((1u << (b - a + 1)) - 1u) << (sy * subs + (a - first));
+                        }
+                    }
+                    if (live_subs != nullptr) {
+                        mask &= live_subs[row * tile_width + j];
+                    }
+                    if (mask != 0 && !visit(j, mask)) {
+                        return;
+                    }
                 }
             }
         }
@@ -204,7 +273,7 @@ namespace gsplat_lfs {
         }
     };
 
-    template <typename scalar_t, bool kBatched, bool kKeys32>
+    template <typename scalar_t, bool kBatched, bool kKeys32, bool kTile16 = false>
     __global__ void intersect_tile_kernel(
         const bool packed,
         const uint32_t C,
@@ -235,11 +304,19 @@ namespace gsplat_lfs {
         if (k >= n_elements) {
             return;
         }
+        int64_t pass2_cur_idx = 0;
+        if (!first_pass) {
+            pass2_cur_idx = (k == 0) ? 0 : cum_tiles_per_gauss[k - 1];
+            const int64_t pass2_end_idx = cum_tiles_per_gauss[k];
+            if (pass2_end_idx <= pass2_cur_idx || (max_isects >= 0 && pass2_cur_idx >= max_isects)) {
+                return;
+            }
+        }
         const uint32_t idx = order != nullptr ? static_cast<uint32_t>(order[k]) : k;
         const uint32_t cid_u = packed ? static_cast<uint32_t>(camera_ids[idx]) : (idx / N);
         const bool sub_masks = order != nullptr && conics != nullptr && tile_keys_fit_sub_masks(tile_size);
 
-        SplatTileFootprint<kBatched> fp;
+        SplatTileFootprint<kBatched, kTile16> fp;
         if (!fp.init(idx, cid_u, means2d, radii, tile_size, tile_width, tile_height,
                      tiles, conics, tile_sub_masks, sub_masks)) {
             if (first_pass) {
@@ -264,7 +341,7 @@ namespace gsplat_lfs {
             if (first_pass) {
                 tiles_per_gauss[k] = hit ? 1 : 0;
             } else if (hit) {
-                const int64_t cur_idx = (k == 0) ? 0 : cum_tiles_per_gauss[k - 1];
+                const int64_t cur_idx = pass2_cur_idx;
                 if (max_isects < 0 || cur_idx < max_isects) {
                     if constexpr (kKeys32) {
                         const uint32_t tile_id_u = static_cast<uint32_t>(fp.tile_min.y) * tile_width + x_begin;
@@ -313,10 +390,13 @@ namespace gsplat_lfs {
         const uint32_t cid_enc32 = kKeys32 ? (cid_u << (mask_bits + tile_n_bits)) : 0u;
         const uint32_t low_mask32 = kKeys32 ? ((mask_bits >= 32u) ? ~0u : ((1u << mask_bits) - 1u)) : 0u;
 
-        int32_t depth_i32 = *(int32_t*)&(depths[idx]);
-        int64_t depth_id_enc = static_cast<uint32_t>(depth_i32);
+        int64_t depth_id_enc = 0;
+        if constexpr (!kKeys32) {
+            const int32_t depth_i32 = *reinterpret_cast<const int32_t*>(&depths[idx]);
+            depth_id_enc = static_cast<uint32_t>(depth_i32);
+        }
 
-        int64_t cur_idx = (k == 0) ? 0 : cum_tiles_per_gauss[k - 1];
+        int64_t cur_idx = pass2_cur_idx;
         for (uint32_t i = fp.tile_min.y; i < fp.tile_max.y; ++i) {
             uint32_t x_begin, x_end;
             fp.row_span(i, x_begin, x_end);
@@ -388,7 +468,7 @@ namespace gsplat_lfs {
         const uint32_t idx = cg::this_grid().thread_rank();
         if (idx < n_elements) {
             const uint32_t cid_u = packed ? static_cast<uint32_t>(camera_ids[idx]) : (idx / N);
-            SplatTileFootprint<kBatched> fp;
+            SplatTileFootprint<kBatched, false> fp;
             int32_t total = 0;
             if (fp.init(idx, cid_u, means2d, radii, tile_size, tile_width, tile_height,
                         tiles, conics, tile_sub_masks, sub_masks_enabled)) {
@@ -502,15 +582,27 @@ namespace gsplat_lfs {
         dim3 grid((n_elements + threads.x - 1) / threads.x);
 
         auto launch = [&]<bool kBatched, bool kKeys32>() {
-            intersect_tile_kernel<float, kBatched, kKeys32><<<grid, threads, 0, stream>>>(
-                packed,
-                C, N, nnz,
-                camera_ids, gaussian_ids,
-                means2d, radii, depths,
-                cum_tiles_per_gauss,
-                tile_size, tile_width, tile_height, tile_n_bits,
-                tiles_per_gauss, isect_ids, flatten_ids, max_isects, tiles, order, conics,
-                tile_sub_masks, isect_keys32, mask_bits);
+            if (tile_size == 16u) {
+                intersect_tile_kernel<float, kBatched, kKeys32, true><<<grid, threads, 0, stream>>>(
+                    packed,
+                    C, N, nnz,
+                    camera_ids, gaussian_ids,
+                    means2d, radii, depths,
+                    cum_tiles_per_gauss,
+                    tile_size, tile_width, tile_height, tile_n_bits,
+                    tiles_per_gauss, isect_ids, flatten_ids, max_isects, tiles, order, conics,
+                    tile_sub_masks, isect_keys32, mask_bits);
+            } else {
+                intersect_tile_kernel<float, kBatched, kKeys32, false><<<grid, threads, 0, stream>>>(
+                    packed,
+                    C, N, nnz,
+                    camera_ids, gaussian_ids,
+                    means2d, radii, depths,
+                    cum_tiles_per_gauss,
+                    tile_size, tile_width, tile_height, tile_n_bits,
+                    tiles_per_gauss, isect_ids, flatten_ids, max_isects, tiles, order, conics,
+                    tile_sub_masks, isect_keys32, mask_bits);
+            }
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.intersect_tile");
         };
         if (tiles.end == UINT32_MAX) {
@@ -777,8 +869,10 @@ namespace gsplat_lfs {
         if (idx >= n_keys)
             return;
 
+        const uint32_t id_bits_mask =
+            (C == 1u && mask_bits == 4u && (mask_bits + tile_n_bits) <= 24u) ? 0x00FFFFFFu : ~0u;
         const uint32_t tile_mask = (tile_n_bits >= 32u) ? ~0u : ((1u << tile_n_bits) - 1u);
-        const uint32_t isect_id_curr = isect_keys32[idx] >> mask_bits;
+        const uint32_t isect_id_curr = (isect_keys32[idx] & id_bits_mask) >> mask_bits;
         const uint32_t cid_curr = isect_id_curr >> tile_n_bits;
         const uint32_t tid_curr = isect_id_curr & tile_mask;
         const bool sentinel = tid_curr >= n_tiles || cid_curr >= C;
@@ -805,7 +899,7 @@ namespace gsplat_lfs {
         }
 
         if (idx > 0) {
-            const uint32_t isect_id_prev = isect_keys32[idx - 1] >> mask_bits;
+            const uint32_t isect_id_prev = (isect_keys32[idx - 1] & id_bits_mask) >> mask_bits;
             if (isect_id_prev == isect_id_curr)
                 return;
 
@@ -1126,6 +1220,43 @@ namespace gsplat_lfs {
         vals[t] = static_cast<int32_t>(t);
     }
 
+    inline constexpr uint32_t kLptSingleBlockThreads = 512u;
+    inline constexpr uint32_t kLptSingleBlockItems = 16u;
+    inline constexpr uint32_t kLptSingleBlockMaxTiles = kLptSingleBlockThreads * kLptSingleBlockItems; // 8192
+
+    __global__ void __launch_bounds__(kLptSingleBlockThreads, 1) sort_tiles_lpt_single_block_kernel(
+        const int32_t* __restrict__ tile_offsets,
+        const uint32_t n_tiles,
+        int32_t* __restrict__ vals_out) {
+        using BlockSort = cub::BlockRadixSort<uint32_t, kLptSingleBlockThreads, kLptSingleBlockItems, int32_t>;
+        __shared__ typename BlockSort::TempStorage temp_storage;
+
+        uint32_t keys[kLptSingleBlockItems];
+        int32_t vals[kLptSingleBlockItems];
+        const uint32_t tid = threadIdx.x;
+#pragma unroll
+        for (uint32_t i = 0u; i < kLptSingleBlockItems; ++i) {
+            const uint32_t t = tid * kLptSingleBlockItems + i;
+            if (t < n_tiles) {
+                const int32_t c = tile_offsets[t + 1] - tile_offsets[t];
+                // +1 ensures every valid tile key >= 1u > 0u dummy padding.
+                keys[i] = static_cast<uint32_t>(c > 0 ? c : 0) + 1u;
+                vals[i] = static_cast<int32_t>(t);
+            } else {
+                keys[i] = 0u;
+                vals[i] = -1;
+            }
+        }
+        BlockSort(temp_storage).SortDescendingBlockedToStriped(keys, vals);
+#pragma unroll
+        for (uint32_t i = 0u; i < kLptSingleBlockItems; ++i) {
+            const uint32_t idx = i * kLptSingleBlockThreads + tid;
+            if (idx < n_tiles) {
+                vals_out[idx] = vals[i];
+            }
+        }
+    }
+
     const int32_t* sort_tiles_by_count_descending(
         const int32_t* tile_offsets,
         const uint32_t n_tiles,
@@ -1138,6 +1269,12 @@ namespace gsplat_lfs {
         size_t explicit_cub_ws_bytes) {
         if (n_tiles == 0)
             return vals;
+        if (n_tiles <= kLptSingleBlockMaxTiles) {
+            sort_tiles_lpt_single_block_kernel<<<1, kLptSingleBlockThreads, 0, stream>>>(
+                tile_offsets, n_tiles, vals);
+            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sort_tiles_lpt_single_block");
+            return vals;
+        }
         tile_count_keys_kernel<<<(n_tiles + 255) / 256, 256, 0, stream>>>(
             tile_offsets, n_tiles, keys, vals);
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.tile_count_keys");
@@ -1176,7 +1313,7 @@ namespace gsplat_lfs {
             });
     }
 
-    __global__ void tile_sub_masks_from_pixels_kernel(
+    __global__ void __launch_bounds__(128) tile_sub_masks_from_pixels_kernel(
         const float* __restrict__ pixel_weights,
         const uint32_t width,
         const uint32_t height,
@@ -1199,49 +1336,74 @@ namespace gsplat_lfs {
         const int32_t ty_end = min(y0 + static_cast<int32_t>(tile_size) + margin, static_cast<int32_t>(height));
         const uint32_t full_mask = (subs * subs >= 32u) ? ~0u : ((1u << (subs * subs)) - 1u);
 
-        uint32_t local_mask = 0;
-        for (int32_t gy = ty_begin; gy < ty_end; ++gy) {
-            uint32_t row_rep = 0;
-            for (uint32_t sy = 0; sy < subs; ++sy) {
-                const int32_t by = y0 + static_cast<int32_t>(sy * kCullSubTile);
-                if (gy >= by - margin && gy < by + static_cast<int32_t>(kCullSubTile) + margin) {
-                    row_rep |= 1u << (sy * subs);
-                }
-            }
-            if (row_rep == 0) {
-                continue;
-            }
-            const float* const row = pixel_weights + static_cast<size_t>(gy) * width;
-            for (int32_t gx = tx_begin + static_cast<int32_t>(tid); gx < tx_end; gx += 64) {
-                if (row[gx] > 0.0f) {
-                    uint32_t col_mask = 0;
-                    for (uint32_t sx = 0; sx < subs; ++sx) {
-                        const int32_t bx = x0 + static_cast<int32_t>(sx * kCullSubTile);
-                        if (gx >= bx - margin && gx < bx + static_cast<int32_t>(kCullSubTile) + margin) {
-                            col_mask |= 1u << sx;
+        uint32_t local_mask = 0u;
+        const int32_t span_x = tx_end - tx_begin;
+        const int32_t span_y = ty_end - ty_begin;
+        if (span_x > 0 && span_y > 0) {
+            // Fast path: 16x16 tile (subs=2), margin=8 -> at most 32x32 window.
+            // 128 threads = 4 rows x 32 cols per step -> zero idle lanes, 100% coalesced!
+            if (subs == 2u && span_x <= 32) {
+                const int32_t row_off = static_cast<int32_t>(tid >> 5); // 0..3
+                const int32_t col_off = static_cast<int32_t>(tid & 31u);
+                const int32_t gx = tx_begin + col_off;
+                if (gx < tx_end) {
+                    const uint32_t col_mask =
+                        ((gx >= x0 - margin && gx < x0 + 8 + margin) ? 1u : 0u) |
+                        ((gx >= x0 + 8 - margin && gx < x0 + 16 + margin) ? 2u : 0u);
+                    if (col_mask != 0u) {
+                        for (int32_t gy = ty_begin + row_off; gy < ty_end; gy += 4) {
+                            const uint32_t row_rep =
+                                ((gy >= y0 - margin && gy < y0 + 8 + margin) ? 1u : 0u) |
+                                ((gy >= y0 + 8 - margin && gy < y0 + 16 + margin) ? 4u : 0u);
+                            if (row_rep != 0u && __ldg(pixel_weights + static_cast<size_t>(gy) * width + gx) > 0.0f) {
+                                local_mask |= col_mask * row_rep;
+                                if (local_mask == full_mask) {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    local_mask |= col_mask * row_rep;
-                    if (local_mask == full_mask) {
-                        break;
+                }
+            } else {
+                const int32_t total = span_x * span_y;
+                for (int32_t p = static_cast<int32_t>(tid); p < total; p += 128) {
+                    const int32_t gy = ty_begin + p / span_x;
+                    const int32_t gx = tx_begin + p % span_x;
+                    if (__ldg(pixel_weights + static_cast<size_t>(gy) * width + gx) > 0.0f) {
+                        uint32_t row_rep = 0u;
+                        for (uint32_t sy = 0u; sy < subs; ++sy) {
+                            const int32_t by = y0 + static_cast<int32_t>(sy * kCullSubTile);
+                            if (gy >= by - margin && gy < by + static_cast<int32_t>(kCullSubTile) + margin) {
+                                row_rep |= 1u << (sy * subs);
+                            }
+                        }
+                        uint32_t col_mask = 0u;
+                        for (uint32_t sx = 0u; sx < subs; ++sx) {
+                            const int32_t bx = x0 + static_cast<int32_t>(sx * kCullSubTile);
+                            if (gx >= bx - margin && gx < bx + static_cast<int32_t>(kCullSubTile) + margin) {
+                                col_mask |= 1u << sx;
+                            }
+                        }
+                        local_mask |= col_mask * row_rep;
+                        if (local_mask == full_mask) {
+                            break;
+                        }
                     }
                 }
-            }
-            if (local_mask == full_mask) {
-                break;
             }
         }
 
+#pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             local_mask |= __shfl_xor_sync(0xffffffffu, local_mask, offset);
         }
-        __shared__ uint32_t s_warp_masks[2];
+        __shared__ uint32_t s_warp_masks[4];
         if ((tid & 31u) == 0u) {
             s_warp_masks[tid >> 5] = local_mask;
         }
         __syncthreads();
         if (tid == 0u) {
-            tile_sub_masks[tile] = s_warp_masks[0] | s_warp_masks[1];
+            tile_sub_masks[tile] = s_warp_masks[0] | s_warp_masks[1] | s_warp_masks[2] | s_warp_masks[3];
         }
     }
 
@@ -1259,7 +1421,7 @@ namespace gsplat_lfs {
         if (n_tiles == 0) {
             return;
         }
-        constexpr uint32_t threads = 64;
+        constexpr uint32_t threads = 128;
         tile_sub_masks_from_pixels_kernel<<<n_tiles, threads, 0, stream>>>(
             pixel_weights, width, height, tile_size, tile_width, tile_height,
             static_cast<int32_t>(margin), tile_sub_masks);

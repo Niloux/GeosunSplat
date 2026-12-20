@@ -260,127 +260,163 @@ __device__ __forceinline__ void ppisp_compute_homography_nullspace_computation_b
     grad_M(2, 2) = grad_r2.z;
 }
 
+// Cached forward homography intermediates so backward never recomputes forward homography.
+struct PPISPHomographyCache {
+    float3x3 H;
+    float2 tb, tr, tg, tgray;
+    float3 r0, r1, lambda_v;
+    float inv_s;
+    int branch; // 0: r0 x r1, 1: r0 x r2, 2: r1 x r2
+    bool normalized;
+};
+
+__device__ __forceinline__ PPISPHomographyCache ppisp_compute_homography_cached(const ColorPPISPParams* params) {
+    const float2 b_lat = ppisp_finite_or_zero(params->b);
+    const float2 r_lat = ppisp_finite_or_zero(params->r);
+    const float2 g_lat = ppisp_finite_or_zero(params->g);
+    const float2 n_lat = ppisp_finite_or_zero(params->n);
+
+    PPISPHomographyCache c;
+    c.tb = make_float2(
+        __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[0][0], b_lat.x, PPISP_COLOR_PINV_BLOCKS[0][1] * b_lat.y),
+        __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[0][2], b_lat.x, PPISP_COLOR_PINV_BLOCKS[0][3] * b_lat.y));
+    c.tr = make_float2(
+        1.0f + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[1][0], r_lat.x, PPISP_COLOR_PINV_BLOCKS[1][1] * r_lat.y),
+        __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[1][2], r_lat.x, PPISP_COLOR_PINV_BLOCKS[1][3] * r_lat.y));
+    c.tg = make_float2(
+        __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[2][0], g_lat.x, PPISP_COLOR_PINV_BLOCKS[2][1] * g_lat.y),
+        1.0f + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[2][2], g_lat.x, PPISP_COLOR_PINV_BLOCKS[2][3] * g_lat.y));
+    c.tgray = make_float2(
+        (1.0f / 3.0f) + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[3][0], n_lat.x, PPISP_COLOR_PINV_BLOCKS[3][1] * n_lat.y),
+        (1.0f / 3.0f) + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[3][2], n_lat.x, PPISP_COLOR_PINV_BLOCKS[3][3] * n_lat.y));
+
+    c.r0 = make_float3(c.tgray.y - c.tb.y, c.tgray.y - c.tr.y, c.tgray.y - c.tg.y);
+    c.r1 = make_float3(c.tb.x - c.tgray.x, c.tr.x - c.tgray.x, c.tg.x - c.tgray.x);
+
+    c.lambda_v = ppisp_cross(c.r0, c.r1);
+    c.branch = 0;
+    float n2 = ppisp_dot(c.lambda_v, c.lambda_v);
+    if (n2 < 1.0e-20f) {
+        const float3 r2 = make_float3(
+            c.tgray.x * c.tb.y - c.tgray.y * c.tb.x,
+            c.tgray.x * c.tr.y - c.tgray.y * c.tr.x,
+            c.tgray.x * c.tg.y - c.tgray.y * c.tg.x);
+        c.lambda_v = ppisp_cross(c.r0, r2);
+        c.branch = 1;
+        n2 = ppisp_dot(c.lambda_v, c.lambda_v);
+        if (n2 < 1.0e-20f) {
+            c.lambda_v = ppisp_cross(c.r1, r2);
+            c.branch = 2;
+        }
+    }
+
+    const float td00 = c.tb.x * c.lambda_v.x, td01 = c.tr.x * c.lambda_v.y, td02 = c.tg.x * c.lambda_v.z;
+    const float td10 = c.tb.y * c.lambda_v.x, td11 = c.tr.y * c.lambda_v.y, td12 = c.tg.y * c.lambda_v.z;
+    const float td20 = c.lambda_v.x,          td21 = c.lambda_v.y,          td22 = c.lambda_v.z;
+
+    c.H = make_float3x3(
+        td01 - td00, td02 - td00, td00,
+        td11 - td10, td12 - td10, td10,
+        td21 - td20, td22 - td20, td20);
+
+    const float s = td20;
+    c.normalized = (fabsf(s) > 1.0e-20f);
+    c.inv_s = c.normalized ? (1.0f / s) : 1.0f;
+    if (c.normalized) {
+#pragma unroll
+        for (int i = 0; i < 9; i++) {
+            c.H.m[i] *= c.inv_s;
+        }
+    }
+    return c;
+}
+
+__device__ __forceinline__ void ppisp_compute_homography_bwd_cached(const PPISPHomographyCache& c,
+                                                                    const float3x3& grad_H,
+                                                                    ColorPPISPParams* grad_color_params) {
+    float3x3 gHu;
+    if (c.normalized) {
+        float grad_s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 9; i++) {
+            const float g = grad_H.m[i] * c.inv_s;
+            gHu.m[i] = g;
+            grad_s -= g * c.H.m[i];
+        }
+        gHu(2, 2) += grad_s;
+    } else {
+        gHu = grad_H;
+    }
+
+    // grad_TD = gHu * S_inv^T
+    const float gtd00 = gHu(0, 2) - gHu(0, 0) - gHu(0, 1);
+    const float gtd10 = gHu(1, 2) - gHu(1, 0) - gHu(1, 1);
+    const float gtd20 = gHu(2, 2) - gHu(2, 0) - gHu(2, 1);
+    const float gtd01 = gHu(0, 0), gtd11 = gHu(1, 0), gtd21 = gHu(2, 0);
+    const float gtd02 = gHu(0, 1), gtd12 = gHu(1, 1), gtd22 = gHu(2, 1);
+
+    // TD = T * D backward
+    float gtbx = gtd00 * c.lambda_v.x, gtby = gtd10 * c.lambda_v.x;
+    float gtrx = gtd01 * c.lambda_v.y, gtry = gtd11 * c.lambda_v.y;
+    float gtgx = gtd02 * c.lambda_v.z, gtgy = gtd12 * c.lambda_v.z;
+    const float3 grad_lambda = make_float3(
+        __fmaf_rn(c.tb.x, gtd00, __fmaf_rn(c.tb.y, gtd10, gtd20)),
+        __fmaf_rn(c.tr.x, gtd01, __fmaf_rn(c.tr.y, gtd11, gtd21)),
+        __fmaf_rn(c.tg.x, gtd02, __fmaf_rn(c.tg.y, gtd12, gtd22)));
+
+    float gtgrayx, gtgrayy;
+    if (c.branch == 0) {
+        const float3 grad_r0 = ppisp_cross(c.r1, grad_lambda);
+        const float3 grad_r1 = ppisp_cross(grad_lambda, c.r0);
+        gtbx += grad_r1.x;
+        gtby -= grad_r0.x;
+        gtrx += grad_r1.y;
+        gtry -= grad_r0.y;
+        gtgx += grad_r1.z;
+        gtgy -= grad_r0.z;
+        gtgrayx = -(grad_r1.x + grad_r1.y + grad_r1.z);
+        gtgrayy = (grad_r0.x + grad_r0.y + grad_r0.z);
+    } else {
+        const float3 r2 = make_float3(
+            c.tgray.x * c.tb.y - c.tgray.y * c.tb.x,
+            c.tgray.x * c.tr.y - c.tgray.y * c.tr.x,
+            c.tgray.x * c.tg.y - c.tgray.y * c.tg.x);
+        float3 grad_r0 = make_float3(0.0f, 0.0f, 0.0f);
+        float3 grad_r1 = make_float3(0.0f, 0.0f, 0.0f);
+        float3 grad_r2 = make_float3(0.0f, 0.0f, 0.0f);
+        if (c.branch == 1) {
+            ppisp_cross_bwd(grad_lambda, c.r0, r2, grad_r0, grad_r2);
+        } else {
+            ppisp_cross_bwd(grad_lambda, c.r1, r2, grad_r1, grad_r2);
+        }
+        gtbx += grad_r1.x - c.tgray.y * grad_r2.x;
+        gtby += -grad_r0.x + c.tgray.x * grad_r2.x;
+        gtrx += grad_r1.y - c.tgray.y * grad_r2.y;
+        gtry += -grad_r0.y + c.tgray.x * grad_r2.y;
+        gtgx += grad_r1.z - c.tgray.y * grad_r2.z;
+        gtgy += -grad_r0.z + c.tgray.x * grad_r2.z;
+        gtgrayx = -(grad_r1.x + grad_r1.y + grad_r1.z) +
+                  __fmaf_rn(c.tb.y, grad_r2.x, __fmaf_rn(c.tr.y, grad_r2.y, c.tg.y * grad_r2.z));
+        gtgrayy = (grad_r0.x + grad_r0.y + grad_r0.z) -
+                  __fmaf_rn(c.tb.x, grad_r2.x, __fmaf_rn(c.tr.x, grad_r2.y, c.tg.x * grad_r2.z));
+    }
+
+    grad_color_params->b.x += __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[0][0], gtbx, PPISP_COLOR_PINV_BLOCKS[0][2] * gtby);
+    grad_color_params->b.y += __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[0][1], gtbx, PPISP_COLOR_PINV_BLOCKS[0][3] * gtby);
+    grad_color_params->r.x += __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[1][0], gtrx, PPISP_COLOR_PINV_BLOCKS[1][2] * gtry);
+    grad_color_params->r.y += __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[1][1], gtrx, PPISP_COLOR_PINV_BLOCKS[1][3] * gtry);
+    grad_color_params->g.x += __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[2][0], gtgx, PPISP_COLOR_PINV_BLOCKS[2][2] * gtgy);
+    grad_color_params->g.y += __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[2][1], gtgx, PPISP_COLOR_PINV_BLOCKS[2][3] * gtgy);
+    grad_color_params->n.x += __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[3][0], gtgrayx, PPISP_COLOR_PINV_BLOCKS[3][2] * gtgrayy);
+    grad_color_params->n.y += __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[3][1], gtgrayx, PPISP_COLOR_PINV_BLOCKS[3][3] * gtgrayy);
+}
+
 // Main homography backward
 __device__ __forceinline__ void ppisp_compute_homography_bwd(const ColorPPISPParams* color_params,
                                                              const float3x3& grad_H,
                                                              ColorPPISPParams* grad_color_params) {
-    const float2 b_lat = ppisp_finite_or_zero(color_params->b);
-    const float2 r_lat = ppisp_finite_or_zero(color_params->r);
-    const float2 g_lat = ppisp_finite_or_zero(color_params->g);
-    const float2 n_lat = ppisp_finite_or_zero(color_params->n);
-
-    float2x2 zca_b, zca_r, zca_g, zca_n;
-    zca_b.m[0] = PPISP_COLOR_PINV_BLOCKS[0][0];
-    zca_b.m[1] = PPISP_COLOR_PINV_BLOCKS[0][1];
-    zca_b.m[2] = PPISP_COLOR_PINV_BLOCKS[0][2];
-    zca_b.m[3] = PPISP_COLOR_PINV_BLOCKS[0][3];
-
-    zca_r.m[0] = PPISP_COLOR_PINV_BLOCKS[1][0];
-    zca_r.m[1] = PPISP_COLOR_PINV_BLOCKS[1][1];
-    zca_r.m[2] = PPISP_COLOR_PINV_BLOCKS[1][2];
-    zca_r.m[3] = PPISP_COLOR_PINV_BLOCKS[1][3];
-
-    zca_g.m[0] = PPISP_COLOR_PINV_BLOCKS[2][0];
-    zca_g.m[1] = PPISP_COLOR_PINV_BLOCKS[2][1];
-    zca_g.m[2] = PPISP_COLOR_PINV_BLOCKS[2][2];
-    zca_g.m[3] = PPISP_COLOR_PINV_BLOCKS[2][3];
-
-    zca_n.m[0] = PPISP_COLOR_PINV_BLOCKS[3][0];
-    zca_n.m[1] = PPISP_COLOR_PINV_BLOCKS[3][1];
-    zca_n.m[2] = PPISP_COLOR_PINV_BLOCKS[3][2];
-    zca_n.m[3] = PPISP_COLOR_PINV_BLOCKS[3][3];
-
-    float2 bd = zca_b * b_lat;
-    float2 rd = zca_r * r_lat;
-    float2 gd = zca_g * g_lat;
-    float2 nd = zca_n * n_lat;
-
-    float3 t_b = make_float3(0.0f + bd.x, 0.0f + bd.y, 1.0f);
-    float3 t_r = make_float3(1.0f + rd.x, 0.0f + rd.y, 1.0f);
-    float3 t_g = make_float3(0.0f + gd.x, 1.0f + gd.y, 1.0f);
-    float3 t_gray = make_float3(1.0f / 3.0f + nd.x, 1.0f / 3.0f + nd.y, 1.0f);
-
-    float3x3 T = make_float3x3(t_b.x, t_r.x, t_g.x, t_b.y, t_r.y, t_g.y, t_b.z, t_r.z, t_g.z);
-
-    float3x3 skew =
-        make_float3x3(0.0f, -t_gray.z, t_gray.y, t_gray.z, 0.0f, -t_gray.x, -t_gray.y, t_gray.x, 0.0f);
-
-    float3x3 M = skew * T;
-
-    float3 r0 = make_float3(M(0, 0), M(0, 1), M(0, 2));
-    float3 r1 = make_float3(M(1, 0), M(1, 1), M(1, 2));
-    float3 r2 = make_float3(M(2, 0), M(2, 1), M(2, 2));
-
-    float3 lambda_v = ppisp_cross(r0, r1);
-    float n2 = ppisp_dot(lambda_v, lambda_v);
-
-    if (n2 < 1.0e-20f) {
-        lambda_v = ppisp_cross(r0, r2);
-        n2 = ppisp_dot(lambda_v, lambda_v);
-        if (n2 < 1.0e-20f) {
-            lambda_v = ppisp_cross(r1, r2);
-        }
-    }
-
-    float3x3 S_inv = make_float3x3(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
-    float3x3 D = make_float3x3(lambda_v.x, 0.0f, 0.0f, 0.0f, lambda_v.y, 0.0f, 0.0f, 0.0f, lambda_v.z);
-    float3x3 TD = T * D;
-    float3x3 H_unnorm = TD * S_inv;
-
-    // Backward pass
-    float3x3 grad_H_unnorm = make_float3x3(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-    ppisp_compute_homography_normalization_bwd(H_unnorm, grad_H, grad_H_unnorm);
-
-    float3x3 grad_TD, grad_S_inv_unused;
-    ppisp_mul_mat_bwd(TD, S_inv, grad_H_unnorm, grad_TD, grad_S_inv_unused);
-
-    float3x3 grad_T, grad_D;
-    ppisp_mul_mat_bwd(T, D, grad_TD, grad_T, grad_D);
-
-    float3 grad_lambda;
-    ppisp_compute_homography_diagonal_matrix_bwd(grad_D, grad_lambda);
-
-    float3x3 grad_D_for_nullspace =
-        make_float3x3(grad_lambda.x, 0.0f, 0.0f, 0.0f, grad_lambda.y, 0.0f, 0.0f, 0.0f, grad_lambda.z);
-    float3x3 grad_M;
-    ppisp_compute_homography_nullspace_computation_bwd(M, lambda_v, grad_D_for_nullspace, grad_M);
-
-    float3x3 grad_skew, grad_T_from_M;
-    ppisp_mul_mat_bwd(skew, T, grad_M, grad_skew, grad_T_from_M);
-
-#pragma unroll
-    for (int i = 0; i < 9; i++) {
-        grad_T.m[i] += grad_T_from_M.m[i];
-    }
-
-    float3 grad_t_gray;
-    ppisp_compute_homography_skew_matrix_construction_bwd(grad_skew, grad_t_gray);
-
-    float3 grad_t_b, grad_t_r, grad_t_g;
-    ppisp_compute_homography_matrix_T_construction_bwd(grad_T, grad_t_b, grad_t_r, grad_t_g);
-
-    float2 grad_bd, grad_rd, grad_gd, grad_nd;
-    ppisp_compute_homography_target_point_bwd(grad_t_b, grad_bd);
-    ppisp_compute_homography_target_point_bwd(grad_t_r, grad_rd);
-    ppisp_compute_homography_target_point_bwd(grad_t_g, grad_gd);
-    ppisp_compute_homography_target_point_bwd(grad_t_gray, grad_nd);
-
-    float2x2 dummy_grad_zca;
-    float2 grad_b_lat, grad_r_lat, grad_g_lat, grad_n_lat;
-
-    ppisp_mul_bwd(zca_b, b_lat, grad_bd, dummy_grad_zca, grad_b_lat);
-    ppisp_mul_bwd(zca_r, r_lat, grad_rd, dummy_grad_zca, grad_r_lat);
-    ppisp_mul_bwd(zca_g, g_lat, grad_gd, dummy_grad_zca, grad_g_lat);
-    ppisp_mul_bwd(zca_n, n_lat, grad_nd, dummy_grad_zca, grad_n_lat);
-
-    grad_color_params->b.x += grad_b_lat.x;
-    grad_color_params->b.y += grad_b_lat.y;
-    grad_color_params->r.x += grad_r_lat.x;
-    grad_color_params->r.y += grad_r_lat.y;
-    grad_color_params->g.x += grad_g_lat.x;
-    grad_color_params->g.y += grad_g_lat.y;
-    grad_color_params->n.x += grad_n_lat.x;
-    grad_color_params->n.y += grad_n_lat.y;
+    const PPISPHomographyCache c = ppisp_compute_homography_cached(color_params);
+    ppisp_compute_homography_bwd_cached(c, grad_H, grad_color_params);
 }
 
 // Color correction backward
@@ -388,7 +424,8 @@ __device__ __forceinline__ void ppisp_apply_color_correction_bwd(const float3& r
                                                                  const ColorPPISPParams* color_params,
                                                                  const float3& grad_rgb_out, float3& grad_rgb_in,
                                                                  ColorPPISPParams* grad_color_params) {
-    float3x3 H = ppisp_compute_homography(color_params);
+    const PPISPHomographyCache hcache = ppisp_compute_homography_cached(color_params);
+    const float3x3& H = hcache.H;
 
     const float3 rgb = make_float3(fmaxf(rgb_in.x, 0.0f), fmaxf(rgb_in.y, 0.0f), fmaxf(rgb_in.z, 0.0f));
     float intensity = rgb.x + rgb.y + rgb.z;
@@ -440,5 +477,5 @@ __device__ __forceinline__ void ppisp_apply_color_correction_bwd(const float3& r
     if (rgb_in.z < 0.0f)
         grad_rgb_in.z = 0.0f;
 
-    ppisp_compute_homography_bwd(color_params, grad_H, grad_color_params);
+    ppisp_compute_homography_bwd_cached(hcache, grad_H, grad_color_params);
 }

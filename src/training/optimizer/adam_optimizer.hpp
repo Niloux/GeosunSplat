@@ -125,6 +125,18 @@ namespace geosun::splat::training {
                                const int32_t* gid_to_vis = nullptr,
                                bool trust_blend_peak = false);
         void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
+        uint8_t* prepare_active_block_bp(size_t n_prims, const float* blend_peak_ptr, cudaStream_t stream);
+        void clear_active_block_bp() noexcept {
+            active_block_bp_valid_ = false;
+            active_block_bp_for_blend_peak_ = nullptr;
+            active_block_bp_n_ = 0;
+        }
+        uint8_t* prepare_ss_active_block(size_t n_prims, const float* shares_ptr, float limit, cudaStream_t stream);
+        void mark_ss_active_block_dirty() noexcept {
+            ss_active_block_for_ptr_ = nullptr;
+            ss_active_block_n_ = 0;
+            ss_active_block_limit_ = 0.0f;
+        }
         void set_sb_constraints(int start_iter, float min_beta, float color_reg = 0.0f,
                                 float chroma_reg = 0.0f) noexcept {
             sb_start_iter_ = start_iter;
@@ -288,6 +300,15 @@ namespace geosun::splat::training {
         uint8_t zeroed_in_step_mask_ = 0;
         bool has_lazy_pending_ = false;
         GutRegularizationConfig gut_reg_{};
+        geosun::splat::core::Tensor active_block_bp_buf_;
+        const float* active_block_bp_for_blend_peak_ = nullptr;
+        size_t active_block_bp_n_ = 0;
+        bool active_block_bp_valid_ = false;
+        const uint8_t* active_block_bp_for(const float* blend_peak, size_t n_prims, cudaStream_t stream);
+        geosun::splat::core::Tensor ss_active_block_buf_;
+        const float* ss_active_block_for_ptr_ = nullptr;
+        size_t ss_active_block_n_ = 0;
+        float ss_active_block_limit_ = 0.0f;
         int sb_start_iter_ = 0;
         float sb_min_beta_ = 0.0f;
         float sb_color_reg_ = 0.0f;

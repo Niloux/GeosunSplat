@@ -39,9 +39,11 @@ namespace geosun::splat::training {
     // Splits shrink their parents before the children land, so an undone
     // refine is not repeated; the step is dropped and the next refine grows.
     void Trainer::post_backward_or_undo(const int iter, RenderOutput& render_output, bool& refine_undone) {
-        if (strategy_->is_refining(iter)) {
-            strategy_->get_optimizer().flush_lazy_steps();
+        if (!strategy_->is_refining(iter)) {
+            strategy_->post_backward(iter, render_output);
+            return;
         }
+        strategy_->get_optimizer().flush_lazy_steps();
         const RefineRowSnapshot rows_before(
             strategy_->get_model(), strategy_->get_optimizer(),
             [this](const std::function<void(geosun::splat::core::Tensor&)>& visit) { strategy_->for_each_gaussian_row(visit); });

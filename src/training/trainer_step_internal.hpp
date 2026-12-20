@@ -333,6 +333,7 @@ namespace geosun::splat::training {
         std::array<const void*, 4> sparse_reset_ptrs{};
         geosun::splat::core::Tensor edge_score_scratch;
         geosun::splat::core::Tensor edge_weight_map;
+        bool need_edge_weight_map = false;
         geosun::splat::core::Tensor fused_scale_reg_loss_gpu;
         geosun::splat::core::Tensor fused_erank_reg_loss_gpu;
         geosun::splat::core::Tensor fused_dc_reg_loss_gpu;

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace geosun::splat::training::joint_adam {
 
@@ -34,6 +35,18 @@ namespace geosun::splat::training::joint_adam {
         static constexpr float kQMax = static_cast<float>((1 << BITS) - 1);
         static constexpr float kInvQMax = 1.0f / kQMax;
         static constexpr int kBytesPerCell = (BITS == 16) ? 4 : 2;
+        using CellWord = std::conditional_t<BITS == 16, uint32_t, uint16_t>;
+
+        struct DecodeScale {
+            float umin;
+            float u_scale;
+            float smin;
+            float s_scale;
+        };
+
+        __device__ static __forceinline__ DecodeScale make_decode_scale(const float4 mm) {
+            return {mm.x, (mm.y - mm.x) * kInvQMax, mm.z, (mm.w - mm.z) * kInvQMax};
+        }
 
         // Guarded fast transcode: __logf/__expf for the bulk of the range;
         // 5-term Horner polynomials near zero (< 1e-6 error, 0<->0 bit-exact)
@@ -54,41 +67,135 @@ namespace geosun::splat::training::joint_adam {
             return kEpsDevice * e1;
         }
 
-        __device__ static __forceinline__ float2 g1g2_to_us(const float g1, const float g2) {
-            const float sqrt_g2 = sqrtf(fmaxf(g2, 0.0f));
+        __device__ static __forceinline__ float2 g1g2_to_us_with_sqrt(const float g1, const float sqrt_g2) {
+            if (sqrt_g2 <= 0.0f) {
+                return make_float2((g1 == 0.0f) ? 0.0f : (g1 * (1.0f / kEpsDevice)), 0.0f);
+            }
             return make_float2(g1 / (sqrt_g2 + kEpsDevice), forward_sqrt_g2(sqrt_g2));
+        }
+
+        __device__ static __forceinline__ float2 g1g2_to_us(const float g1, const float g2) {
+            if (g2 <= 0.0f) {
+                return make_float2((g1 == 0.0f) ? 0.0f : (g1 * (1.0f / kEpsDevice)), 0.0f);
+            }
+            return g1g2_to_us_with_sqrt(g1, sqrtf(g2));
+        }
+
+        __device__ static __forceinline__ void decode_g1g2_from_us(
+            const float u, const float log_s, float& g1_out, float& g2_out, float& sqrt_g2_out) {
+            if (log_s <= 0.0f) {
+                g1_out = 0.0f;
+                g2_out = 0.0f;
+                sqrt_g2_out = 0.0f;
+                return;
+            }
+            const float sqrt_g2 = inverse_sqrt_g2(log_s);
+            const float g2 = sqrt_g2 * sqrt_g2;
+            // Match the host decoder: zero variance must not turn quantized
+            // u=0 residue into momentum that Adam amplifies by 1/eps.
+            g1_out = (g2 == 0.0f) ? 0.0f : (u * (sqrt_g2 + kEpsDevice));
+            g2_out = g2;
+            sqrt_g2_out = sqrt_g2;
+        }
+
+        __device__ static __forceinline__ float2 decode_us_word(const CellWord word, const DecodeScale& ds) {
+            float u_q, s_q;
+            if constexpr (BITS == 16) {
+                u_q = static_cast<float>(word & 0xffffu);
+                s_q = static_cast<float>(word >> 16);
+            } else {
+                u_q = static_cast<float>(word & 0xffu);
+                s_q = static_cast<float>(word >> 8);
+            }
+            return make_float2(__fmaf_rn(u_q, ds.u_scale, ds.umin),
+                               __fmaf_rn(s_q, ds.s_scale, ds.smin));
+        }
+
+        __device__ static __forceinline__ float2 decode_g1g2_word(const CellWord word, const DecodeScale& ds) {
+            float u_q, s_q;
+            if constexpr (BITS == 16) {
+                u_q = static_cast<float>(word & 0xffffu);
+                s_q = static_cast<float>(word >> 16);
+            } else {
+                u_q = static_cast<float>(word & 0xffu);
+                s_q = static_cast<float>(word >> 8);
+            }
+            const float log_s = __fmaf_rn(s_q, ds.s_scale, ds.smin);
+            if (log_s <= 0.0f) {
+                return make_float2(0.0f, 0.0f);
+            }
+            const float sqrt_g2 = inverse_sqrt_g2(log_s);
+            const float g2 = sqrt_g2 * sqrt_g2;
+            // Match the host decoder: zero variance must not turn quantized
+            // u=0 residue into momentum that Adam amplifies by 1/eps.
+            const float g1 = (g2 == 0.0f) ? 0.0f : (__fmaf_rn(u_q, ds.u_scale, ds.umin) * (sqrt_g2 + kEpsDevice));
+            return make_float2(g1, g2);
+        }
+
+        __device__ static __forceinline__ CellWord pack_q(const float u_qf, const float s_qf) {
+            if constexpr (BITS == 16) {
+                return static_cast<uint32_t>(static_cast<uint16_t>(u_qf)) |
+                       (static_cast<uint32_t>(static_cast<uint16_t>(s_qf)) << 16);
+            } else {
+                return static_cast<uint16_t>(static_cast<uint8_t>(u_qf)) |
+                       static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint8_t>(s_qf)) << 8);
+            }
+        }
+
+        __device__ static __forceinline__ CellWord encode_us_word_scaled(const float u_val,
+                                                                         const float log_s_val,
+                                                                         const float umin,
+                                                                         const float smin,
+                                                                         const float q_inv_u,
+                                                                         const float q_inv_s) {
+            const float u_qf = fminf(fmaxf(roundf((u_val - umin) * q_inv_u), 0.0f), kQMax);
+            const float s_qf = fminf(fmaxf(roundf((log_s_val - smin) * q_inv_s), 0.0f), kQMax);
+            return pack_q(u_qf, s_qf);
+        }
+
+        __device__ static __forceinline__ CellWord encode_us_sr_word_scaled(const int64_t idx,
+                                                                            const float u_val,
+                                                                            const float log_s_val,
+                                                                            const float umin,
+                                                                            const float smin,
+                                                                            const float q_inv_u,
+                                                                            const float q_inv_s,
+                                                                            const uint32_t sr_seed) {
+            if (sr_seed == 0u) {
+                return encode_us_word_scaled(u_val, log_s_val, umin, smin, q_inv_u, q_inv_s);
+            }
+            const float u_scaled = fminf(fmaxf((u_val - umin) * q_inv_u, 0.0f), kQMax);
+            const float s_scaled = fminf(fmaxf((log_s_val - smin) * q_inv_s, 0.0f), kQMax);
+            const float ru = sr_uniform01(static_cast<uint64_t>(idx) << 1, sr_seed);
+            const float rs = sr_uniform01((static_cast<uint64_t>(idx) << 1) | 1ull, sr_seed);
+            const float u_qf = fminf(floorf(u_scaled + ru), kQMax);
+            const float s_qf = fminf(floorf(s_scaled + rs), kQMax);
+            return pack_q(u_qf, s_qf);
         }
 
         __device__ static inline float2 decode_us(const uint8_t* __restrict__ packed,
                                                   const int64_t idx,
                                                   const float4 mm) {
-            float u_q, s_q;
-            if constexpr (BITS == 16) {
-                const auto* p = reinterpret_cast<const uint16_t*>(packed);
-                u_q = static_cast<float>(p[idx * 2 + 0]);
-                s_q = static_cast<float>(p[idx * 2 + 1]);
-            } else {
-                u_q = static_cast<float>(packed[idx * 2 + 0]);
-                s_q = static_cast<float>(packed[idx * 2 + 1]);
-            }
-            return make_float2(mm.x + (mm.y - mm.x) * (u_q * kInvQMax),
-                               mm.z + (mm.w - mm.z) * (s_q * kInvQMax));
+            const CellWord word = reinterpret_cast<const CellWord*>(packed)[idx];
+            return decode_us_word(word, make_decode_scale(mm));
         }
 
         __device__ static inline float2 decode_g1g2(const uint8_t* __restrict__ packed,
                                                     const int64_t idx,
                                                     const float4 mm) {
-            const float2 prim = decode_us(packed, idx, mm);
-            const float sqrt_g2 = inverse_sqrt_g2(prim.y);
-            const float g2 = sqrt_g2 * sqrt_g2;
-            // Match the host decoder: zero variance must not turn quantized
-            // u=0 residue into momentum that Adam amplifies by 1/eps.
-            const float g1 = (g2 == 0.0f) ? 0.0f : prim.x * (sqrt_g2 + kEpsDevice);
-            return make_float2(g1, g2);
+            const CellWord word = reinterpret_cast<const CellWord*>(packed)[idx];
+            return decode_g1g2_word(word, make_decode_scale(mm));
+        }
+
+        __device__ static __forceinline__ float2 decode_g1g2_scaled(const uint8_t* __restrict__ packed,
+                                                                    const int64_t idx,
+                                                                    const DecodeScale& ds) {
+            const CellWord word = reinterpret_cast<const CellWord*>(packed)[idx];
+            return decode_g1g2_word(word, ds);
         }
 
         // Block-uniform ranges: caller hoists inv_u_range / inv_s_range once
-        // per encode pass (2 fdiv → FMA per cell).
+        // per encode pass (2 fdiv -> FMA per cell).
         __device__ static inline void encode_us(uint8_t* __restrict__ packed,
                                                 const int64_t idx,
                                                 const float u_val,
@@ -97,16 +204,8 @@ namespace geosun::splat::training::joint_adam {
                                                 const float smin,
                                                 const float inv_u_range,
                                                 const float inv_s_range) {
-            const float u_qf = fminf(fmaxf(roundf(kQMax * (u_val - umin) * inv_u_range), 0.0f), kQMax);
-            const float s_qf = fminf(fmaxf(roundf(kQMax * (log_s_val - smin) * inv_s_range), 0.0f), kQMax);
-            if constexpr (BITS == 16) {
-                auto* p = reinterpret_cast<uint16_t*>(packed);
-                p[idx * 2 + 0] = static_cast<uint16_t>(u_qf);
-                p[idx * 2 + 1] = static_cast<uint16_t>(s_qf);
-            } else {
-                packed[idx * 2 + 0] = static_cast<uint8_t>(u_qf);
-                packed[idx * 2 + 1] = static_cast<uint8_t>(s_qf);
-            }
+            reinterpret_cast<CellWord*>(packed)[idx] = encode_us_word_scaled(
+                u_val, log_s_val, umin, smin, kQMax * inv_u_range, kQMax * inv_s_range);
         }
 
         __device__ static inline void encode_us(uint8_t* __restrict__ packed,
@@ -130,24 +229,21 @@ namespace geosun::splat::training::joint_adam {
                                                    const float inv_u_range,
                                                    const float inv_s_range,
                                                    const uint32_t sr_seed) {
-            if (sr_seed == 0u) {
-                encode_us(packed, idx, u_val, log_s_val, umin, smin, inv_u_range, inv_s_range);
-                return;
-            }
-            const float u_scaled = fminf(fmaxf(kQMax * (u_val - umin) * inv_u_range, 0.0f), kQMax);
-            const float s_scaled = fminf(fmaxf(kQMax * (log_s_val - smin) * inv_s_range, 0.0f), kQMax);
-            const float ru = sr_uniform01(static_cast<uint64_t>(idx) << 1, sr_seed);
-            const float rs = sr_uniform01((static_cast<uint64_t>(idx) << 1) | 1ull, sr_seed);
-            const float u_qf = fminf(floorf(u_scaled + ru), kQMax);
-            const float s_qf = fminf(floorf(s_scaled + rs), kQMax);
-            if constexpr (BITS == 16) {
-                auto* p = reinterpret_cast<uint16_t*>(packed);
-                p[idx * 2 + 0] = static_cast<uint16_t>(u_qf);
-                p[idx * 2 + 1] = static_cast<uint16_t>(s_qf);
-            } else {
-                packed[idx * 2 + 0] = static_cast<uint8_t>(u_qf);
-                packed[idx * 2 + 1] = static_cast<uint8_t>(s_qf);
-            }
+            reinterpret_cast<CellWord*>(packed)[idx] = encode_us_sr_word_scaled(
+                idx, u_val, log_s_val, umin, smin, kQMax * inv_u_range, kQMax * inv_s_range, sr_seed);
+        }
+
+        __device__ static __forceinline__ void encode_us_sr_scaled(uint8_t* __restrict__ packed,
+                                                                   const int64_t idx,
+                                                                   const float u_val,
+                                                                   const float log_s_val,
+                                                                   const float umin,
+                                                                   const float smin,
+                                                                   const float q_inv_u,
+                                                                   const float q_inv_s,
+                                                                   const uint32_t sr_seed) {
+            reinterpret_cast<CellWord*>(packed)[idx] = encode_us_sr_word_scaled(
+                idx, u_val, log_s_val, umin, smin, q_inv_u, q_inv_s, sr_seed);
         }
     };
 

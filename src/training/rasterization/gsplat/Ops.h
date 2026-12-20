@@ -259,20 +259,70 @@ namespace gsplat_lfs {
         float4 xyz_or_gro_opac; // .xyz = world mean (RS) or Mt*(cam_o-mean) (GS); .w = activated_opac * comp
         float4 mt_c0_smid;      // .xyz = Mt column 0; .w = free_space_mid_scale(raw_act_scale)
         float4 mt_c1_maxgd;     // .xyz = Mt column 1; .w = max_grayDist (2*__logf(255*opac)+1e-3, or -1.f if opac < 1/255)
-        float4 mt_c2_pad;       // .xyz = Mt column 2; .w = 0.0f
+        float4 mt_c2_pad;       // .xyz = Mt column 2; .w = prepacked bk_enc when pack_bk_enc enabled, else 0.0f
     };
     static_assert(sizeof(VisibleSplat) == 64);
+
+    // 128-byte aligned per-visible-splat backward accumulator line (1 exact L2 cache line).
+    // Slot layout:
+    //   [0..8]   v_Mt (column-major 3x3)
+    //   [9..11]  v_gro (xyz)
+    //   [12]     v_opacity (pre-compensation, pre-sigmoid-derivative)
+    //   [13..18] v_rgb[0..5] (splat color channels; RGB in 13..15, normals in 16..18 for CDIM=8)
+    //   [19]     dens_w
+    //   [20]     dens_e
+    //   [21]     edge_score
+    // Sector-aligned 128B AoS gradient line per visible splat (4 x 32B L2 sectors):
+    //   Sector 0 [0..7]:   v_Mt[0..7] (column-major mat3 gradient)
+    //   Sector 1 [8..12]:  v_Mt[8], v_gro[0..2], v_opac; [13..15] padding
+    //   Sector 2 [16..22]: v_rgb[0..2], blend_peak (atomicMax), dens_w, dens_e, edge_score; [23] padding
+    //   Sector 3 [24..29]: v_norm[0..2], behind_step_front, behind_step_back, behind_step_confirm; [30..31] padding
+    struct alignas(128) CompactVjpLine {
+        float f[32];
+    };
+    static_assert(sizeof(CompactVjpLine) == 128);
 
     struct CompactVjpGradBuf {
         float* v_mt = nullptr;    // [nnz, 9] column-major mat3 gradient
         float* v_gro = nullptr;   // [nnz, 3]
         float* v_opac = nullptr;  // [nnz] pre-compensation opacity grad
         uint32_t nnz = 0;
+        CompactVjpLine* aos = nullptr; // [nnz] 128B-aligned unified AoS line (used by bwd_micro_kernel)
+        bool clear_after_scatter = false; // warp-coalesced clear of touched AoS lines in scatter for persistent reuse
         [[nodiscard]] __host__ __device__ bool enabled() const noexcept {
             return nnz > 0 && v_mt != nullptr && v_gro != nullptr && v_opac != nullptr;
         }
+        [[nodiscard]] __host__ __device__ bool aos_enabled() const noexcept {
+            return nnz > 0 && aos != nullptr;
+        }
     };
+
+    struct PersistentCompactAos {
+        CompactVjpLine* aos = nullptr; // [capacity] 128B-aligned, zero-invariant between steps
+        uint32_t capacity = 0;
+        bool* dirty = nullptr;         // true when full zeroing is required before reuse
+    };
+    // Scale-aware camera-origin residual threshold (meters) for linearizing rolling-shutter
+    // camera origins across a sub-tile:
+    //   - On meter-scale real scenes (|o0| ~ 5..100 m), 1.5e-6 * L1(o0) stays safely above
+    //     FP32 ULP rounding of -(R_inv * t) so real frames keep the fast linear_rs path.
+    //   - On tiny synthetic scenes (|o0| < 1 m) or large rotations, falls back to exact
+    //     per-scanline camera origins. 4-row sub-tiles cap at 1.8e-5 m (~(3/7)^2 * 1e-4 m)
+    //     to match 8-row curvature classification.
     inline constexpr float kLinearRsMaxResidualM = 1e-4f;
+    inline constexpr float kLinearRsMaxResidual4M = 1.8e-5f;
+    inline constexpr float kLinearRsMinResidualM = 1e-6f;
+    inline constexpr float kLinearRsRelResidual = 1.5e-6f;
+
+    __host__ __device__ inline float linear_rs_threshold_sq(
+        const float ox, const float oy, const float oz, const bool is_4row = false) {
+        const float l1 = (ox >= 0.f ? ox : -ox) + (oy >= 0.f ? oy : -oy) + (oz >= 0.f ? oz : -oz);
+        const float cap = is_4row ? kLinearRsMaxResidual4M : kLinearRsMaxResidualM;
+        float t = kLinearRsRelResidual * l1;
+        if (t < kLinearRsMinResidualM) t = kLinearRsMinResidualM;
+        if (t > cap) t = cap;
+        return t * t;
+    }
 
     inline bool fwd_micro_dispatches_global_shutter(
         const bool global_shutter,
@@ -306,6 +356,56 @@ namespace gsplat_lfs {
         float* v_means, float* v_quats, float* v_scales, float* v_opacities,
         cudaStream_t stream);
 
+    // Optional post-backward work fused directly into visible_splat_aos_vjp_scatter_kernel
+    // so MRNF per-step evidence/error/peak folding and angular screen-share updates happen
+    // in-register without writing/reading/clearing intermediate [N] buffers or relaunching.
+    struct FusedScatterPostBwd {
+        float* shares_out = nullptr;
+        const float* cam_pos = nullptr;
+        bool mrnf_fold = false;
+        float* refine_weight = nullptr;
+        float* dens_cov_sum = nullptr; // densification_info + 2 * N
+        float* dens_err_cnt = nullptr; // densification_info + 3 * N
+        float* coverage_views = nullptr;
+        float* blend_peak = nullptr;
+        float* renders = nullptr;
+        float* rendered_count = nullptr;
+        float blend_peak_inv_scale = 1.0f;
+        float* behind_front_ema = nullptr;
+        float* behind_back_ema = nullptr;
+        float* behind_obs_ema = nullptr;
+        float* behind_front_confirm = nullptr;
+        float* behind_distrust = nullptr;
+        float behind_front_decay = 0.92f;
+        float behind_back_decay = 0.92f;
+        float behind_obs_decay = 0.85f;
+        // Compact per-vis-splat normalized edge score [nnz] + view count accumulator [N].
+        float* edge_score_compact = nullptr;
+        float* edge_view_counts = nullptr;
+        float edge_min_coverage = 0.0f;
+        // Per-256-splat-block active blend_peak flag [ceil(N/256)] for fast lazy-Adam early exit.
+        uint8_t* active_block_bp = nullptr;
+    };
+
+    void launch_visible_splat_aos_vjp_scatter_kernel(
+        const VisibleSplat* visible_splats,
+        const float* means, const float* quats, const float* scales, const float* opacities,
+        const float* compensations, const float* dilations,
+        const int32_t* vis_gids,
+        const float* viewmats0, bool global_shutter,
+        uint32_t channels,
+        const CompactVjpGradBuf& compact_vjp,
+        float* v_means, float* v_quats, float* v_scales, float* v_colors, float* v_opacities,
+        float* densification_weight, float* densification_error,
+        float* edge_score_out, float* blend_peak_out,
+        float* behind_step_front, float* behind_step_back, float* behind_step_confirm,
+        bool overwrite_v_colors,
+        cudaStream_t stream,
+        const float* ref_viewmat = nullptr,
+        bool v_colors_rgb_only = false,
+        bool skip_untouched_v_colors = false,
+        const FusedScatterPostBwd& fused_post_bwd = {});
+
     void projection_ut_3dgs_compact(
         const float* means,
         const float* quats,
@@ -338,7 +438,10 @@ namespace gsplat_lfs {
         float* dilations_out,
         VisibleSplat* visible_splats_out,
         uint32_t* d_nnz_out,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* behind_distrust = nullptr,
+        const bool* in_roi_mask = nullptr,
+        bool pack_bk_enc = false);
 
     struct PersistentGidToVis {
         int32_t* buffer = nullptr;
@@ -482,6 +585,7 @@ namespace gsplat_lfs {
         bool value_only_depth_channel = false;     // keep kDepthChannel off opacity/transmittance (ED/RGB_ED)
         bool value_only_normal_grad = false;       // keep normal channels (4..6) off opacity/transmittance
         bool value_only_median_alpha = false;      // keep median depth off opacity/transmittance
+        bool prepacked_bk_enc = false;             // VisibleSplat::mt_c2_pad.w already holds bk_enc for this step
 
 #ifdef __CUDACC__
         __host__ __device__
@@ -549,6 +653,9 @@ namespace gsplat_lfs {
         // Dimensionless projected angular half-width (radians): invariant to scene scale.
         // Thin wires / cables / distant branches (s_mid / ray_dist <= 0.015 rad) keep 1x base weight;
         // wide volumetric air floaters (>= 0.035 rad) ramp smoothly to full boost.
+        if (s_mid <= 0.015f * ray_dist || depth >= 0.88f * fs_lim) {
+            return fs_weight;
+        }
         const float ang_mid = s_mid / ray_dist;
         const float ang_t = (ang_mid - 0.015f) * (1.0f / 0.020f);
         if (ang_t <= 0.0f) {
@@ -656,6 +763,7 @@ namespace gsplat_lfs {
         int64_t n_isects;
         int32_t n_sort = 0;
         bool sub_tile_masks = false;         // isect_ids/isect_keys32 hold sub-tile masks
+        bool tile_keys32_exact_4x8 = false;  // isect_keys32 bits 24..31 hold exact 4x8 hit masks
         const int32_t* tile_order = nullptr; // [n_tiles] optional LPT tile order
         std::vector<TileBatch> batches;      // Empty on the ordinary single-batch path
         IntersectSpeculativePending speculative{};
@@ -805,6 +913,11 @@ namespace gsplat_lfs {
         uint32_t nnz = 0,
         const float* sh0_clamp_ref = nullptr,
         const VisibleSplat* visible_splats = nullptr,
-        const PersistentGidToVis* persistent_gid_to_vis = nullptr);
+        const PersistentGidToVis* persistent_gid_to_vis = nullptr,
+        bool fused_colors_trust_blend_peak = false,
+        bool tile_keys32_exact_4x8 = false,
+        const FusedScatterPostBwd* fused_post_bwd = nullptr,
+        bool* out_fused_applied = nullptr,
+        const PersistentCompactAos* persistent_aos = nullptr);
 
 } // namespace gsplat_lfs

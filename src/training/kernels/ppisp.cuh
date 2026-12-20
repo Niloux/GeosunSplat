@@ -28,7 +28,7 @@ namespace geosun::splat::training::kernels {
                                   const float* rgb_in, float* rgb_out, int height, int width,
                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
 
-    // Backward pass (CHW layout)
+    // Backward pass (CHW layout). Parameter gradient pointers may all be null for RGB-only backward.
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
                                    const float* color_params, const float* rgb_in,
                                    const float* grad_rgb_out, float* grad_exposure_params,
@@ -36,6 +36,19 @@ namespace geosun::splat::training::kernels {
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
                                    bool clamp_without_crf = true);
+
+    // Fused dual backward pass (CHW layout): accumulates parameter gradients from grad_rgb_out,
+    // writes main dL/drgb_in into grad_rgb_in, and transforms aux_grad_io in-place without
+    // accumulating aux_grad_io into parameter gradients.
+    void launch_ppisp_backward_dual_chw(const float* exposure_params, const float* vignetting_params,
+                                        const float* color_params, const float* rgb_in,
+                                        const float* grad_rgb_out, float* grad_exposure_params,
+                                        float* grad_vignetting_params, float* grad_color_params,
+                                        float* grad_rgb_in, float* aux_grad_io,
+                                        int height, int width, int num_cameras, int num_frames,
+                                        int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                        bool clamp_main = true, bool clamp_aux = false,
+                                        bool mask_aux_lt_one = false);
 
     // Adam optimizer update
     void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,
@@ -48,6 +61,7 @@ namespace geosun::splat::training::kernels {
         float* exp_avg_sq = nullptr;
         const float* grad = nullptr;
         int n = 0;
+        float* grad_zero = nullptr;
     };
 
     // One launch covering the four PPISP Adam groups. A group with n==0 is skipped.

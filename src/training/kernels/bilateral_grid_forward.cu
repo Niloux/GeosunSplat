@@ -29,25 +29,33 @@ namespace geosun::splat::training::kernels {
         const float fx, const float fy, const float fz,
         const float* __restrict__ shared_offset,
         float* __restrict__ sampled) {
+        const float omx = 1.0f - fx;
+        const float omy = 1.0f - fy;
+        const float omz = 1.0f - fz;
+        const float w00 = omx * omy;
+        const float w01 = fx * omy;
+        const float w10 = omx * fy;
+        const float w11 = fx * fy;
+        const float w000 = w00 * omz, w001 = w01 * omz, w010 = w10 * omz, w011 = w11 * omz;
+        const float w100 = w00 * fz,  w101 = w01 * fz,  w110 = w10 * fz,  w111 = w11 * fz;
+        const int stride = L * H * W;
+        const int i000 = (z0 * H + y0) * W + x0;
+        const int i001 = (z0 * H + y0) * W + x1;
+        const int i010 = (z0 * H + y1) * W + x0;
+        const int i011 = (z0 * H + y1) * W + x1;
+        const int i100 = (z1 * H + y0) * W + x0;
+        const int i101 = (z1 * H + y0) * W + x1;
+        const int i110 = (z1 * H + y1) * W + x0;
+        const int i111 = (z1 * H + y1) * W + x1;
 #pragma unroll
         for (int ci = 0; ci < 9; ++ci) {
-            const int base = ci * L * H * W;
-            const float v000 = load_ro(&grid[base + (z0 * H + y0) * W + x0]);
-            const float v001 = load_ro(&grid[base + (z0 * H + y0) * W + x1]);
-            const float v010 = load_ro(&grid[base + (z0 * H + y1) * W + x0]);
-            const float v011 = load_ro(&grid[base + (z0 * H + y1) * W + x1]);
-            const float v100 = load_ro(&grid[base + (z1 * H + y0) * W + x0]);
-            const float v101 = load_ro(&grid[base + (z1 * H + y0) * W + x1]);
-            const float v110 = load_ro(&grid[base + (z1 * H + y1) * W + x0]);
-            const float v111 = load_ro(&grid[base + (z1 * H + y1) * W + x1]);
-
-            const float c00 = v000 * (1 - fx) + v001 * fx;
-            const float c01 = v010 * (1 - fx) + v011 * fx;
-            const float c10 = v100 * (1 - fx) + v101 * fx;
-            const float c11 = v110 * (1 - fx) + v111 * fx;
-            const float c0 = c00 * (1 - fy) + c01 * fy;
-            const float c1 = c10 * (1 - fy) + c11 * fy;
-            sampled[ci] = c0 * (1 - fz) + c1 * fz + load_grid_offset(shared_offset, ci);
+            const float* const g = grid + ci * stride;
+            const float acc =
+                w000 * load_ro(&g[i000]) + w001 * load_ro(&g[i001]) +
+                w010 * load_ro(&g[i010]) + w011 * load_ro(&g[i011]) +
+                w100 * load_ro(&g[i100]) + w101 * load_ro(&g[i101]) +
+                w110 * load_ro(&g[i110]) + w111 * load_ro(&g[i111]);
+            sampled[ci] = acc + load_grid_offset(shared_offset, ci);
         }
     }
 
@@ -148,6 +156,11 @@ namespace geosun::splat::training::kernels {
         const int h, const int w,
         const float* __restrict__ shared_offset,
         const float* __restrict__ guidance_map) {
+        __shared__ float s_off[9];
+        if (threadIdx.x < 9) {
+            s_off[threadIdx.x] = shared_offset ? shared_offset[threadIdx.x] : 0.0f;
+        }
+        __syncthreads();
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         const int hw = h * w;
@@ -157,9 +170,12 @@ namespace geosun::splat::training::kernels {
         const int hi = idx / w;
         const int wi = idx % w;
 
-        const float sr = isfinite(rgb[0 * hw + idx]) ? rgb[0 * hw + idx] : 0.5f;
-        const float sg = isfinite(rgb[1 * hw + idx]) ? rgb[1 * hw + idx] : 0.5f;
-        const float sb = isfinite(rgb[2 * hw + idx]) ? rgb[2 * hw + idx] : 0.5f;
+        const float sr0 = rgb[0 * hw + idx];
+        const float sg0 = rgb[1 * hw + idx];
+        const float sb0 = rgb[2 * hw + idx];
+        const float sr = isfinite(sr0) ? sr0 : 0.5f;
+        const float sg = isfinite(sg0) ? sg0 : 0.5f;
+        const float sb = isfinite(sb0) ? sb0 : 0.5f;
 
         const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
         const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
@@ -183,7 +199,7 @@ namespace geosun::splat::training::kernels {
         const float fx = x - x0, fy = y - y0, fz = z - z0;
 
         float sampled[9];
-        sample_exposure_chroma_grid(grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, shared_offset, sampled);
+        sample_exposure_chroma_grid(grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, s_off, sampled);
 
         float dr, dg, db;
         apply_sampled_exposure_chroma(sr, sg, sb, sampled, dr, dg, db);
@@ -206,6 +222,152 @@ namespace geosun::splat::training::kernels {
         bilateral_grid_slice_forward_exposure_chroma_chw_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
             grid, rgb, output, L, H, W, h, w, shared_offset, guidance_map);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw");
+    }
+
+    __global__ void __launch_bounds__(BLOCK_SIZE, 4) bilateral_grid_slice_forward_exposure_chroma_chw_pair_kernel(
+        const float* __restrict__ grid1,
+        const float* __restrict__ shared_offset1,
+        const float* __restrict__ guidance_map1,
+        const float* __restrict__ grid2,
+        const float* __restrict__ shared_offset2,
+        const float* __restrict__ guidance_map2,
+        const float* __restrict__ rgb,
+        float* __restrict__ output,
+        const int L, const int H, const int W,
+        const int h, const int w,
+        const float* __restrict__ glare_grid,
+        const int glare_H,
+        const int glare_W) {
+        __shared__ float s_off1[9];
+        __shared__ float s_off2[9];
+        if (threadIdx.x < 9) {
+            s_off1[threadIdx.x] = shared_offset1 ? shared_offset1[threadIdx.x] : 0.0f;
+            s_off2[threadIdx.x] = shared_offset2 ? shared_offset2[threadIdx.x] : 0.0f;
+        }
+        __syncthreads();
+
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const int hw = h * w;
+        if (idx >= hw)
+            return;
+
+        const int hi = idx / w;
+        const int wi = idx % w;
+
+        const float sr0 = rgb[0 * hw + idx];
+        const float sg0 = rgb[1 * hw + idx];
+        const float sb0 = rgb[2 * hw + idx];
+        const float sr = isfinite(sr0) ? sr0 : 0.5f;
+        const float sg = isfinite(sg0) ? sg0 : 0.5f;
+        const float sb = isfinite(sb0) ? sb0 : 0.5f;
+
+        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
+        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        const int x0 = floorf(x), y0 = floorf(y);
+        const int x1 = min(x0 + 1, W - 1);
+        const int y1 = min(y0 + 1, H - 1);
+        const float fx = x - x0, fy = y - y0;
+
+        float g1;
+        if (guidance_map1) {
+            const float g = guidance_map1[idx];
+            g1 = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 0.5f;
+        } else {
+            g1 = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
+        }
+        const float z1f = g1 * (L - 1);
+        int z10 = floorf(z1f);
+        int z11 = z10 + 1;
+        z10 = min(max(z10, 0), L - 1);
+        z11 = min(max(z11, 0), L - 1);
+        const float fz1 = z1f - z10;
+
+        float sampled[9];
+        sample_exposure_chroma_grid(grid1, L, H, W, x0, y0, z10, x1, y1, z11, fx, fy, fz1, s_off1, sampled);
+        float m1r, m1g, m1b;
+        apply_sampled_exposure_chroma(sr, sg, sb, sampled, m1r, m1g, m1b);
+        m1r = isfinite(m1r) ? m1r : 0.5f;
+        m1g = isfinite(m1g) ? m1g : 0.5f;
+        m1b = isfinite(m1b) ? m1b : 0.5f;
+
+        float g2;
+        if (guidance_map2) {
+            const float g = guidance_map2[idx];
+            g2 = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 0.5f;
+        } else {
+            g2 = fminf(1.0f, fmaxf(0.0f, kC2G_r * m1r + kC2G_g * m1g + kC2G_b * m1b));
+        }
+        const float z2f = g2 * (L - 1);
+        int z20 = floorf(z2f);
+        int z21 = z20 + 1;
+        z20 = min(max(z20, 0), L - 1);
+        z21 = min(max(z21, 0), L - 1);
+        const float fz2 = z2f - z20;
+
+        sample_exposure_chroma_grid(grid2, L, H, W, x0, y0, z20, x1, y1, z21, fx, fy, fz2, s_off2, sampled);
+        float out_r, out_g, out_b;
+        apply_sampled_exposure_chroma(m1r, m1g, m1b, sampled, out_r, out_g, out_b);
+
+        float r_fin = isfinite(out_r) ? out_r : 0.5f;
+        float g_fin = isfinite(out_g) ? out_g : 0.5f;
+        float b_fin = isfinite(out_b) ? out_b : 0.5f;
+        if (glare_grid != nullptr) {
+            const float gx = (w > 1 && glare_W > 1)
+                                 ? (static_cast<float>(wi) * static_cast<float>(glare_W - 1) / static_cast<float>(w - 1))
+                                 : 0.0f;
+            const float gy = (h > 1 && glare_H > 1)
+                                 ? (static_cast<float>(hi) * static_cast<float>(glare_H - 1) / static_cast<float>(h - 1))
+                                 : 0.0f;
+            const int gx0 = min(max(static_cast<int>(floorf(gx)), 0), glare_W - 1);
+            const int gy0 = min(max(static_cast<int>(floorf(gy)), 0), glare_H - 1);
+            const int gx1 = min(gx0 + 1, glare_W - 1);
+            const int gy1 = min(gy0 + 1, glare_H - 1);
+            const float gfx = gx - static_cast<float>(gx0);
+            const float gfy = gy - static_cast<float>(gy0);
+            const float om_gfx = 1.0f - gfx;
+            const float om_gfy = 1.0f - gfy;
+            const int plane = glare_H * glare_W;
+            const int i00 = gy0 * glare_W + gx0;
+            const int i01 = gy0 * glare_W + gx1;
+            const int i10 = gy1 * glare_W + gx0;
+            const int i11 = gy1 * glare_W + gx1;
+            const float* const g0 = glare_grid + 0 * plane;
+            const float* const g1 = glare_grid + 1 * plane;
+            const float* const g2 = glare_grid + 2 * plane;
+            const float gl0 = (load_ro(&g0[i00]) * om_gfx + load_ro(&g0[i01]) * gfx) * om_gfy +
+                              (load_ro(&g0[i10]) * om_gfx + load_ro(&g0[i11]) * gfx) * gfy;
+            const float gl1 = (load_ro(&g1[i00]) * om_gfx + load_ro(&g1[i01]) * gfx) * om_gfy +
+                              (load_ro(&g1[i10]) * om_gfx + load_ro(&g1[i11]) * gfx) * gfy;
+            const float gl2 = (load_ro(&g2[i00]) * om_gfx + load_ro(&g2[i01]) * gfx) * om_gfy +
+                              (load_ro(&g2[i10]) * om_gfx + load_ro(&g2[i11]) * gfx) * gfy;
+            r_fin += fmaxf(0.0f, gl0);
+            g_fin += fmaxf(0.0f, gl1);
+            b_fin += fmaxf(0.0f, gl2);
+        }
+        output[0 * hw + idx] = r_fin;
+        output[1 * hw + idx] = g_fin;
+        output[2 * hw + idx] = b_fin;
+    }
+
+    void launch_bilateral_grid_slice_forward_exposure_chroma_chw_pair(
+        const float* grid1, const float* shared_offset1, const float* guidance_map1,
+        const float* grid2, const float* shared_offset2, const float* guidance_map2,
+        const float* rgb, float* output,
+        int L, int H, int W, int h, int w,
+        cudaStream_t stream,
+        const float* glare_grid,
+        int glare_H,
+        int glare_W) {
+        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        stream = resolve_stream(stream);
+
+        const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        bilateral_grid_slice_forward_exposure_chroma_chw_pair_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
+            grid1, shared_offset1, guidance_map1,
+            grid2, shared_offset2, guidance_map2,
+            rgb, output, L, H, W, h, w,
+            glare_grid, glare_H, glare_W);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw_pair");
     }
 
     __device__ __forceinline__ bool resolve_depth_guidance_sample(

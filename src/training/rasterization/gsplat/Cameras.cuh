@@ -270,6 +270,70 @@ struct ShutterPose {
     }
 };
 
+// Exact-precision FP32 sin(x) for x in [0, pi/2] (max error < 1.2e-7, < 1 ULP).
+// Smooth across scanlines and immune to --use_fast_math SFU jitter, with zero FP64 instructions.
+inline __device__ float slerp_sin_f32(float x) {
+    const float x2 = x * x;
+    const float poly = __fmaf_rn(
+        x2,
+        __fmaf_rn(
+            x2,
+            __fmaf_rn(
+                x2,
+                __fmaf_rn(x2, -2.5052108e-8f, 2.7557319e-6f),
+                -1.9841270e-4f),
+            8.3333338e-3f),
+        -1.6666667e-1f);
+    return __fmaf_rn(x * x2, poly, x);
+}
+
+struct FastRollingShutter {
+    glm::fvec3 t_start;
+    glm::fvec3 dt;
+    glm::fquat q_start;
+    glm::fquat q_end; // hemisphere-aligned with q_start (dot >= 0)
+    float angle;
+    bool use_nlerp;
+
+    __device__ void init(RollingShutterParameters const& rs) {
+        t_start = rs.t_start;
+        dt = rs.t_end - rs.t_start;
+        q_start = rs.q_start;
+        q_end = rs.q_end;
+        float c = glm::dot(q_start, q_end);
+        if (c < 0.0f) {
+            q_end = -q_end;
+            c = -c;
+        }
+        use_nlerp = (c > 0.9995f);
+        angle = use_nlerp ? 0.0f : acosf(fminf(1.0f, c));
+    }
+};
+
+// Deterministic FP32 unit-quaternion normalization using rsqrtf so NVCC does not
+// inconsistently lower glm::normalize between MUFU.RSQ and MUFU.SQRT+MUFU.RCP across instantiations.
+inline __device__ glm::fquat fast_normalize_quat(glm::fquat const& q) {
+    const float inv = rsqrtf(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    return glm::fquat(q.w * inv, q.x * inv, q.y * inv, q.z * inv);
+}
+
+inline __device__ auto interpolate_shutter_pose_fast(
+    float relative_frame_time,
+    FastRollingShutter const& frs) -> ShutterPose {
+    if (relative_frame_time == 0.0f) {
+        return {frs.t_start, frs.q_start};
+    }
+    const auto translation = frs.t_start + relative_frame_time * frs.dt;
+    if (frs.use_nlerp) {
+        const auto rotation = fast_normalize_quat(frs.q_start + relative_frame_time * (frs.q_end - frs.q_start));
+        return {translation, rotation};
+    }
+    const float start_weight = slerp_sin_f32((1.0f - relative_frame_time) * frs.angle);
+    const float end_weight = slerp_sin_f32(relative_frame_time * frs.angle);
+    const auto rotation = fast_normalize_quat(start_weight * frs.q_start + end_weight * frs.q_end);
+    return {translation, rotation};
+}
+
 inline __device__ auto interpolate_shutter_pose(
     float relative_frame_time,
     RollingShutterParameters const& rolling_shutter_parameters) -> ShutterPose {
@@ -280,25 +344,24 @@ inline __device__ auto interpolate_shutter_pose(
     }
     auto const t_end = rolling_shutter_parameters.t_end;
     auto q_end = rolling_shutter_parameters.q_end;
-    const float cosine = glm::dot(q_start, q_end);
+    float cosine = glm::dot(q_start, q_end);
     if (cosine < 0.0f) {
         q_end = -q_end;
+        cosine = -cosine;
     }
 
     const auto translation = t_start + relative_frame_time * (t_end - t_start);
-    // Fast float sine can change the quaternion norm abruptly between readout lines.
     // Interpolate nearby rotations without trigonometry and normalize both paths.
-    if (fabsf(cosine) > 0.9995f) {
-        const auto rotation = glm::normalize(q_start + relative_frame_time * (q_end - q_start));
+    if (cosine > 0.9995f) {
+        const auto rotation = fast_normalize_quat(q_start + relative_frame_time * (q_end - q_start));
         return {translation, rotation};
     }
 
-    const double angle = ::acos(static_cast<double>(fabsf(cosine)));
-    const double time = relative_frame_time;
-    const float start_weight = static_cast<float>(::sin((1.0 - time) * angle));
-    const float end_weight = static_cast<float>(::sin(time * angle));
+    const float angle = acosf(fminf(1.0f, cosine));
+    const float start_weight = slerp_sin_f32((1.0f - relative_frame_time) * angle);
+    const float end_weight = slerp_sin_f32(relative_frame_time * angle);
     // Normalization cancels the common Slerp denominator sin(angle).
-    const auto rotation = glm::normalize(start_weight * q_start + end_weight * q_end);
+    const auto rotation = fast_normalize_quat(start_weight * q_start + end_weight * q_end);
     return {translation, rotation};
 }
 
@@ -408,28 +471,20 @@ struct BaseCameraModel {
         }
 
         if (start_iter == 0) {
-            // Always perform transformation using start pose
+            // Always perform transformation using start pose first; only project
+            // end pose if start projection fails.
             auto const projection_start = derived->camera_ray_to_image_point(
                 glm::rotate(q_start, world_point) + t_start, margin_factor);
-            auto const& image_point_start = projection_start.imagePoint;
-            auto const valid_start = projection_start.valid_flag;
-
-            // Do initial transformations using both start and end poses to
-            // determine all candidate points and take union of valid projections as
-            // iteration starting points
-            auto const projection_end = derived->camera_ray_to_image_point(
-                glm::rotate(q_end, world_point) + t_end, margin_factor);
-            auto const& image_point_end = projection_end.imagePoint;
-            auto const valid_end = projection_end.valid_flag;
-
-            if (valid_start) {
-                image_points_rs_prev = image_point_start;
-            } else if (valid_end) {
-                image_points_rs_prev = image_point_end;
+            if (projection_start.valid_flag) {
+                image_points_rs_prev = projection_start.imagePoint;
             } else {
-                // No valid projection at start or finish -> mark point as invalid.
-                // Still return projection result at end of frame
-                return {{image_point_end.x, image_point_end.y}, false};
+                auto const projection_end = derived->camera_ray_to_image_point(
+                    glm::rotate(q_end, world_point) + t_end, margin_factor);
+                if (projection_end.valid_flag) {
+                    image_points_rs_prev = projection_end.imagePoint;
+                } else {
+                    return {{projection_end.imagePoint.x, projection_end.imagePoint.y}, false};
+                }
             }
         }
 
@@ -452,6 +507,74 @@ struct BaseCameraModel {
             *out_relative_time = relative_frame_time;
         }
 
+        return {{image_points_rs_prev.x, image_points_rs_prev.y}, true};
+    }
+
+    template <size_t N_ROLLING_SHUTTER_ITERATIONS = 10>
+    inline __device__ auto world_point_to_image_point_shutter_pose_fast(
+        glm::fvec3 const& world_point,
+        FastRollingShutter const& frs,
+        float margin_factor,
+        glm::fvec3 const* precomp_cam_pt = nullptr,
+        float precomp_t = -1.f,
+        float* out_relative_time = nullptr) const -> ImagePointReturn {
+        auto derived = static_cast<DerivedCameraModel const*>(this);
+        if (derived->parameters.shutter_type == ShutterType::GLOBAL) {
+            auto const projection_start = derived->camera_ray_to_image_point(
+                (precomp_cam_pt != nullptr && precomp_t == 0.f)
+                    ? *precomp_cam_pt
+                    : (glm::rotate(frs.q_start, world_point) + frs.t_start),
+                margin_factor);
+            if (out_relative_time != nullptr) {
+                *out_relative_time = 0.f;
+            }
+            return {{projection_start.imagePoint.x, projection_start.imagePoint.y}, projection_start.valid_flag};
+        }
+
+        glm::fvec2 image_points_rs_prev{};
+        float prev_t = -1.f;
+        uint32_t start_iter = 0;
+
+        if (precomp_cam_pt != nullptr && precomp_t >= 0.f) {
+            auto const proj_init = derived->camera_ray_to_image_point(*precomp_cam_pt, margin_factor);
+            if (proj_init.valid_flag) {
+                image_points_rs_prev = proj_init.imagePoint;
+                prev_t = precomp_t;
+                start_iter = 1;
+            }
+        }
+        if (start_iter == 0) {
+            auto const projection_start = derived->camera_ray_to_image_point(
+                glm::rotate(frs.q_start, world_point) + frs.t_start, margin_factor);
+            if (projection_start.valid_flag) {
+                image_points_rs_prev = projection_start.imagePoint;
+            } else {
+                auto const projection_end = derived->camera_ray_to_image_point(
+                    glm::rotate(frs.q_end, world_point) + (frs.t_start + frs.dt), margin_factor);
+                if (projection_end.valid_flag) {
+                    image_points_rs_prev = projection_end.imagePoint;
+                } else {
+                    return {{projection_end.imagePoint.x, projection_end.imagePoint.y}, false};
+                }
+            }
+        }
+
+        float relative_frame_time = prev_t >= 0.f ? prev_t : 0.f;
+#pragma unroll 1
+        for (size_t j = start_iter; j < N_ROLLING_SHUTTER_ITERATIONS; ++j) {
+            relative_frame_time = shutter_relative_frame_time(image_points_rs_prev);
+            if (prev_t >= 0.f && fabsf(relative_frame_time - prev_t) < 1e-4f) {
+                break;
+            }
+            prev_t = relative_frame_time;
+            const auto pose = interpolate_shutter_pose_fast(relative_frame_time, frs);
+            auto const projection_rs = derived->camera_ray_to_image_point(
+                glm::rotate(pose.q, world_point) + pose.t, margin_factor);
+            image_points_rs_prev = projection_rs.imagePoint;
+        }
+        if (out_relative_time != nullptr) {
+            *out_relative_time = relative_frame_time;
+        }
         return {{image_points_rs_prev.x, image_points_rs_prev.y}, true};
     }
 };
@@ -1427,7 +1550,7 @@ world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
     return {image_mean, image_covariance, valid};
 }
 
-template <class CameraModel>
+template <class CameraModel, bool kCompileRollingShutter = true, bool kUseFastRs = false>
 inline __device__ auto
 world_gaussian_to_image_gaussian_unscented_transform_from_p0(
     CameraModel const& camera_model,
@@ -1437,7 +1560,9 @@ world_gaussian_to_image_gaussian_unscented_transform_from_p0(
     glm::fvec3 const& gaussian_world_scale,
     glm::fquat const& gaussian_world_rot,
     glm::fvec2 const& p0,
-    float mean_relative_time) -> ImageGaussianReturn {
+    float mean_relative_time,
+    glm::fmat3 const* precomp_R_start = nullptr,
+    FastRollingShutter const* precomp_frs = nullptr) -> ImageGaussianReturn {
     size_t constexpr static D = 3;
     auto const& alpha = unscented_transform_parameters.alpha;
     auto const& kappa = unscented_transform_parameters.kappa;
@@ -1445,55 +1570,110 @@ world_gaussian_to_image_gaussian_unscented_transform_from_p0(
     auto const scale_factor = std::sqrt(D + lambda);
     glm::fmat3 const R = glm::mat3_cast(gaussian_world_rot);
 
-    std::array<glm::fvec2, 2 * 3 + 1> image_points{};
-    image_points[0] = p0;
-
-#pragma unroll
-    for (auto i = 0u; i < D; ++i) {
-        auto const delta = scale_factor * gaussian_world_scale[i] * R[i];
-        auto const proj_pos = camera_model.template world_point_to_image_point_shutter_pose<>(
-            gaussian_world_mean + delta, rolling_shutter_parameters,
-            unscented_transform_parameters.in_image_margin_factor,
-            nullptr, mean_relative_time);
-        if (!proj_pos.valid_flag) {
-            return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
-        }
-        image_points[i + 1] = proj_pos.imagePoint;
-
-        auto const proj_neg = camera_model.template world_point_to_image_point_shutter_pose<>(
-            gaussian_world_mean - delta, rolling_shutter_parameters,
-            unscented_transform_parameters.in_image_margin_factor,
-            nullptr, mean_relative_time);
-        if (!proj_neg.valid_flag) {
-            return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
-        }
-        image_points[i + 1 + D] = proj_neg.imagePoint;
+    const float margin = unscented_transform_parameters.in_image_margin_factor;
+    glm::fmat3 R_p0;
+    glm::fvec3 t_p0;
+    [[maybe_unused]] const bool is_global =
+        (!kCompileRollingShutter) ||
+        (!kUseFastRs && camera_model.parameters.shutter_type == ShutterType::GLOBAL);
+    if constexpr (!kCompileRollingShutter) {
+        R_p0 = (precomp_R_start != nullptr) ? *precomp_R_start : glm::mat3_cast(rolling_shutter_parameters.q_start);
+        t_p0 = rolling_shutter_parameters.t_start;
+    } else if constexpr (kUseFastRs) {
+        const ShutterPose pose_p0 = interpolate_shutter_pose_fast(mean_relative_time, *precomp_frs);
+        R_p0 = glm::mat3_cast(pose_p0.q);
+        t_p0 = pose_p0.t;
+    } else if (is_global) {
+        R_p0 = (precomp_R_start != nullptr) ? *precomp_R_start : glm::mat3_cast(rolling_shutter_parameters.q_start);
+        t_p0 = rolling_shutter_parameters.t_start;
+    } else {
+        const ShutterPose pose_p0 = (precomp_frs != nullptr)
+                                        ? interpolate_shutter_pose_fast(mean_relative_time, *precomp_frs)
+                                        : interpolate_shutter_pose(mean_relative_time, rolling_shutter_parameters);
+        R_p0 = glm::mat3_cast(pose_p0.q);
+        t_p0 = pose_p0.t;
     }
+    const glm::fvec3 c0 = R_p0 * gaussian_world_mean + t_p0;
 
-    glm::fvec2 d[7];
-    d[0] = glm::fvec2{0.f};
+    auto project_sigma = [&](glm::fvec3 const& world_pt, glm::fvec3 const& cam_pt_p0)
+        -> typename CameraModel::ImagePointReturn {
+        if constexpr (!kCompileRollingShutter) {
+            return camera_model.camera_ray_to_image_point(cam_pt_p0, margin);
+        } else if constexpr (kUseFastRs) {
+            return camera_model.template world_point_to_image_point_shutter_pose_fast<>(
+                world_pt, *precomp_frs, margin, &cam_pt_p0, mean_relative_time, nullptr);
+        } else {
+            if (is_global) {
+                return camera_model.camera_ray_to_image_point(cam_pt_p0, margin);
+            }
+            if (precomp_frs != nullptr) {
+                return camera_model.template world_point_to_image_point_shutter_pose_fast<>(
+                    world_pt, *precomp_frs, margin, &cam_pt_p0, mean_relative_time, nullptr);
+            }
+            return camera_model.template world_point_to_image_point_shutter_pose<>(
+                world_pt, rolling_shutter_parameters, margin, nullptr, mean_relative_time);
+        }
+    };
+
+    glm::fvec2 sum_pairs{0.f, 0.f};
+    float cov_xx = 0.f;
+    float cov_xy = 0.f;
+    float cov_yy = 0.f;
+
+    if constexpr (!kCompileRollingShutter) {
 #pragma unroll
-    for (auto i = 1u; i < std::size(image_points); ++i) {
-        d[i] = image_points[i] - p0;
+        for (auto i = 0u; i < D; ++i) {
+            auto const delta = (scale_factor * gaussian_world_scale[i]) * R[i];
+            auto const dc = R_p0 * delta;
+
+            auto const proj_pos = project_sigma(gaussian_world_mean + delta, c0 + dc);
+            if (!proj_pos.valid_flag) {
+                return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
+            }
+            const glm::fvec2 d_pos = proj_pos.imagePoint - p0;
+
+            auto const proj_neg = project_sigma(gaussian_world_mean - delta, c0 - dc);
+            if (!proj_neg.valid_flag) {
+                return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
+            }
+            const glm::fvec2 d_neg = proj_neg.imagePoint - p0;
+
+            sum_pairs += (d_pos + d_neg);
+            cov_xx += d_pos.x * d_pos.x + d_neg.x * d_neg.x;
+            cov_xy += d_pos.x * d_pos.y + d_neg.x * d_neg.y;
+            cov_yy += d_pos.y * d_pos.y + d_neg.y * d_neg.y;
+        }
+    } else {
+#pragma unroll 1
+        for (auto s = 0u; s < 2u * D; ++s) {
+            const uint32_t i = s >> 1;
+            const float sign = (s & 1u) ? -1.0f : 1.0f;
+            auto const delta = (sign * scale_factor * gaussian_world_scale[i]) * R[i];
+            auto const dc = R_p0 * delta;
+
+            auto const proj = project_sigma(gaussian_world_mean + delta, c0 + dc);
+            if (!proj.valid_flag) {
+                return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
+            }
+            const glm::fvec2 d = proj.imagePoint - p0;
+            sum_pairs += d;
+            cov_xx += d.x * d.x;
+            cov_xy += d.x * d.y;
+            cov_yy += d.y * d.y;
+        }
     }
 
     const float w = 1.f / (2.f * (D + lambda));
-    const glm::fvec2 sum_pairs = (d[1] + d[4]) + (d[2] + d[5]) + (d[3] + d[6]);
     const glm::fvec2 delta_mean = w * sum_pairs;
     const glm::fvec2 image_mean = p0 + delta_mean;
 
-    glm::fmat2 image_covariance{0.f};
-#pragma unroll
-    for (auto i = 1u; i < std::size(image_points); ++i) {
-        image_covariance += w * glm::outerProduct(d[i], d[i]);
-    }
     const float w_delta =
         unscented_transform_parameters.beta -
         unscented_transform_parameters.alpha * unscented_transform_parameters.alpha;
-    image_covariance += w_delta * glm::outerProduct(delta_mean, delta_mean);
-    const float cov_xy = 0.5f * (image_covariance[0][1] + image_covariance[1][0]);
-    image_covariance[0][1] = cov_xy;
-    image_covariance[1][0] = cov_xy;
+    const float final_xx = w * cov_xx + w_delta * delta_mean.x * delta_mean.x;
+    const float final_xy = w * cov_xy + w_delta * delta_mean.x * delta_mean.y;
+    const float final_yy = w * cov_yy + w_delta * delta_mean.y * delta_mean.y;
+    glm::fmat2 const image_covariance(final_xx, final_xy, final_xy, final_yy);
 
     return {image_mean, image_covariance, true};
 }

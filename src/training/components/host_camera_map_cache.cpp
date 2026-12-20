@@ -98,11 +98,45 @@ namespace geosun::splat::training {
         return avail_phys < percent_of(total_phys, kLowRamPercent);
     }
 
+    bool HostCameraMapCache::is_low_host_memory_throttled() noexcept {
+        if ((low_mem_check_counter_++ & 31u) != 0u) {
+            return false;
+        }
+        return is_low_host_memory();
+    }
+
+    bool HostCameraMapCache::ensure_upload_stream() noexcept {
+        if (upload_stream_ != nullptr) {
+            return true;
+        }
+        int least_prio = 0, greatest_prio = 0;
+        const cudaError_t err =
+            (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess)
+                ? cudaStreamCreateWithPriority(&upload_stream_, cudaStreamNonBlocking, greatest_prio)
+                : cudaStreamCreateWithFlags(&upload_stream_, cudaStreamNonBlocking);
+        if (err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            upload_stream_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
     bool HostCameraMapCache::sync_staging(StagingSlot& slot) noexcept {
         if (!slot.in_flight) {
             return true;
         }
         if (slot.event == nullptr) {
+            slot.in_flight = false;
+            return false;
+        }
+        const cudaError_t q = cudaEventQuery(slot.event);
+        if (q == cudaSuccess) {
+            slot.in_flight = false;
+            return true;
+        }
+        if (q != cudaErrorNotReady) {
+            clear_soft_cuda_error(q);
             slot.in_flight = false;
             return false;
         }
@@ -168,21 +202,31 @@ namespace geosun::splat::training {
         slot.capacity = 0;
     }
 
+    void HostCameraMapCache::release_ring(StagingRing& ring) noexcept {
+        release_staging(ring.slots[0]);
+        release_staging(ring.slots[1]);
+        ring.next_idx = 0;
+    }
+
     bool HostCameraMapCache::copy_to_device(
-        StagingSlot& slot,
+        StagingRing& ring,
         const std::vector<uint8_t>& host,
         void* const dst_device,
         const size_t bytes,
-        const cudaStream_t stream) noexcept {
+        const cudaStream_t stream,
+        cudaEvent_t* const out_done_event) noexcept {
         if (dst_device == nullptr || bytes == 0 || host.size() != bytes) {
-            return false;
-        }
-        if (!ensure_staging(slot, bytes)) {
             return false;
         }
         auto* const dst = static_cast<uint8_t*>(dst_device);
         size_t offset = 0;
+        cudaEvent_t last_event = nullptr;
         while (offset < bytes) {
+            StagingSlot& slot = ring.slots[ring.next_idx];
+            ring.next_idx ^= 1u;
+            if (!ensure_staging(slot, bytes - offset)) {
+                return false;
+            }
             if (!sync_staging(slot)) {
                 return false;
             }
@@ -205,13 +249,17 @@ namespace geosun::splat::training {
                 return false;
             }
             slot.in_flight = true;
+            last_event = slot.event;
             offset += chunk;
+        }
+        if (out_done_event != nullptr) {
+            *out_done_event = last_event;
         }
         return true;
     }
 
     bool HostCameraMapCache::copy_from_device(
-        StagingSlot& slot,
+        StagingRing& ring,
         const void* const src_device,
         const size_t bytes,
         const cudaStream_t stream,
@@ -219,6 +267,8 @@ namespace geosun::splat::training {
         if (src_device == nullptr || bytes == 0) {
             return false;
         }
+        StagingSlot& slot = ring.slots[ring.next_idx];
+        ring.next_idx ^= 1u;
         if (!ensure_staging(slot, bytes)) {
             return false;
         }
@@ -263,7 +313,7 @@ namespace geosun::splat::training {
         void* const dst_device,
         const size_t bytes,
         const cudaStream_t stream) {
-        if (is_low_host_memory()) {
+        if (is_low_host_memory_throttled()) {
             release_all();
             return false;
         }
@@ -272,6 +322,33 @@ namespace geosun::splat::training {
             return false;
         }
         return copy_to_device(edge_staging_, it->second, dst_device, bytes, stream);
+    }
+
+    bool HostCameraMapCache::try_copy_edge_to_device_async(
+        const EdgeMapCacheKey& key,
+        void* const dst_device,
+        const size_t bytes,
+        const cudaEvent_t dst_free_event,
+        cudaEvent_t* const out_upload_done) {
+        if (is_low_host_memory_throttled()) {
+            release_all();
+            return false;
+        }
+        const auto it = edge_entries_.find(key);
+        if (it == edge_entries_.end() || it->second.size() != bytes) {
+            return false;
+        }
+        if (!ensure_upload_stream()) {
+            return false;
+        }
+        if (dst_free_event != nullptr) {
+            if (const cudaError_t err = cudaStreamWaitEvent(upload_stream_, dst_free_event, 0);
+                err != cudaSuccess) {
+                clear_soft_cuda_error(err);
+                return false;
+            }
+        }
+        return copy_to_device(edge_staging_, it->second, dst_device, bytes, upload_stream_, out_upload_done);
     }
 
     bool HostCameraMapCache::try_insert_edge_from_device(
@@ -313,7 +390,7 @@ namespace geosun::splat::training {
         void* const dst_device,
         const size_t bytes,
         const cudaStream_t stream) {
-        if (is_low_host_memory()) {
+        if (is_low_host_memory_throttled()) {
             release_all();
             return false;
         }
@@ -322,6 +399,33 @@ namespace geosun::splat::training {
             return false;
         }
         return copy_to_device(thin_staging_, it->second, dst_device, bytes, stream);
+    }
+
+    bool HostCameraMapCache::try_copy_thin_to_device_async(
+        const ThinStructureCacheKey& key,
+        void* const dst_device,
+        const size_t bytes,
+        const cudaEvent_t dst_free_event,
+        cudaEvent_t* const out_upload_done) {
+        if (is_low_host_memory_throttled()) {
+            release_all();
+            return false;
+        }
+        const auto it = thin_entries_.find(key);
+        if (it == thin_entries_.end() || it->second.size() != bytes) {
+            return false;
+        }
+        if (!ensure_upload_stream()) {
+            return false;
+        }
+        if (dst_free_event != nullptr) {
+            if (const cudaError_t err = cudaStreamWaitEvent(upload_stream_, dst_free_event, 0);
+                err != cudaSuccess) {
+                clear_soft_cuda_error(err);
+                return false;
+            }
+        }
+        return copy_to_device(thin_staging_, it->second, dst_device, bytes, upload_stream_, out_upload_done);
     }
 
     bool HostCameraMapCache::try_insert_thin_from_device(
@@ -384,8 +488,13 @@ namespace geosun::splat::training {
         thin_entries_.clear();
         used_bytes_ = 0;
         edge_bytes_ = 0;
-        release_staging(edge_staging_);
-        release_staging(thin_staging_);
+        release_ring(edge_staging_);
+        release_ring(thin_staging_);
+        if (upload_stream_ != nullptr) {
+            static_cast<void>(cudaStreamSynchronize(upload_stream_));
+            static_cast<void>(cudaStreamDestroy(upload_stream_));
+            upload_stream_ = nullptr;
+        }
     }
 
 } // namespace geosun::splat::training

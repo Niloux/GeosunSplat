@@ -58,6 +58,43 @@ namespace geosun::splat::training::kernels {
         const float* guidance_map = nullptr,
         cudaStream_t stream = nullptr);
 
+    // Fused dual-gradient CHW backward (requires non-null guidance_map):
+    // Accumulates grid gradient from grad_output, writes dL_main/drgb to grad_rgb,
+    // and transforms aux_grad_io through d(out)/drgb without touching grad_grid.
+    // When add_aux_to_main is true, writes (dL_main/drgb + dL_aux/drgb) into grad_rgb directly.
+    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_dual(
+        const float* grid, const float* rgb, const float* grad_output,
+        float* grad_grid, float* grad_rgb,
+        float* aux_grad_io, bool add_aux_to_main,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset,
+        const float* guidance_map,
+        cudaStream_t stream = nullptr);
+
+    // Fused series-pair CHW forward: applies grid1(rgb, guide1) -> rgb1 -> grid2(rgb1, guide2)
+    // (+ optional additive non-negative bilinear veiling-glare field) -> output
+    // in one pass without materializing intermediate images in DRAM.
+    void launch_bilateral_grid_slice_forward_exposure_chroma_chw_pair(
+        const float* grid1, const float* shared_offset1, const float* guidance_map1,
+        const float* grid2, const float* shared_offset2, const float* guidance_map2,
+        const float* rgb, float* output,
+        int L, int H, int W, int h, int w,
+        cudaStream_t stream = nullptr,
+        const float* glare_grid = nullptr,
+        int glare_H = 0,
+        int glare_W = 0);
+
+    // Fused series-pair CHW backward (requires identical grid dims L, H, W and non-null guidance maps):
+    // Recomputes rgb1 = grid1(rgb, guide1) in registers, runs grid2 backward (accumulating grad_grid2),
+    // chains into grid1 backward (accumulating grad_grid1), and writes final grad_rgb (merging aux if kDualAux).
+    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_pair(
+        const float* grid1, const float* shared_offset1, const float* guidance_map1, float* grad_grid1,
+        const float* grid2, const float* shared_offset2, const float* guidance_map2, float* grad_grid2,
+        const float* rgb, const float* grad_output, float* grad_rgb,
+        const float* aux_grad_in,
+        int L, int H, int W, int h, int w,
+        cudaStream_t stream = nullptr);
+
     inline constexpr int kAutoDepthGuidanceReduceBlocks = 256;
 
     void launch_build_metric_depth_guidance(
@@ -150,6 +187,11 @@ namespace geosun::splat::training::kernels {
         int N, int C, int L, int H, int W, int per_image,
         cudaStream_t stream = nullptr);
 
+    void launch_bilateral_grid_anchor_band_mean(
+        float* grid, const float* identity,
+        int C, int L, int H, int W, int z_lo, int z_hi,
+        cudaStream_t stream = nullptr);
+
     void launch_bilateral_grid_update_shared_offset(
         float* channel_sum, float* shared_offset,
         const float* identity, const float* mean_old, const float* mean_new,
@@ -164,7 +206,8 @@ namespace geosun::splat::training::kernels {
         float* grid, float* exp_avg, float* exp_avg_sq, const float* grad_grid,
         int num_elements, float lr, float beta1, float beta2,
         float bias_corr1_rcp, float bias_corr2_sqrt_rcp, float eps,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        float* grad_grid_zero = nullptr);
 
     void launch_bilateral_grid_scale_moments(
         float* exp_avg, float* exp_avg_sq, int num_elements,

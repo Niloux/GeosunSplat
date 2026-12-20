@@ -163,6 +163,37 @@ namespace geosun::splat::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.fill_index_mask");
     }
 
+    __device__ __forceinline__ void apply_mrnf_noise_one(
+        float* __restrict__ means,
+        const float raw_opac,
+        const float* __restrict__ vis_count,
+        const float scale_lr_noise,
+        const float median_scale,
+        const size_t idx,
+        const uint64_t seed) {
+        if (vis_count[idx] <= 0.0f)
+            return;
+
+        // 1 - sigmoid(x) == sigmoid(-x) == 1 / (1 + exp(x)), avoiding cancellation at large logits.
+        const float inv_opac = 1.0f / (1.0f + expf(raw_opac));
+        const float weight = powf(fmaxf(inv_opac, 0.0f), 150.0f) * scale_lr_noise;
+
+        if (weight < 1e-12f)
+            return;
+
+        curandStatePhilox4_32_10_t rng;
+        curand_init(seed, idx, 0, &rng);
+        const float4 n = curand_normal4(&rng);
+        const float noise_xyz[3] = {n.x, n.y, n.z};
+
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+            const float noise = noise_xyz[d] * weight;
+            const float clamped_noise = fminf(fmaxf(noise, -median_scale), median_scale);
+            means[idx * 3 + d] += clamped_noise;
+        }
+    }
+
     __global__ void __launch_bounds__(256, 6) mrnf_noise_injection_kernel(
         float* __restrict__ means,
         const float* __restrict__ raw_opacities,
@@ -184,25 +215,39 @@ namespace geosun::splat::training::mrnf_strategy {
         if (raw_opac > max_logit)
             return;
 
-        if (vis_count[idx] <= 0.0f)
+        apply_mrnf_noise_one(means, raw_opac, vis_count, lr_mean * noise_weight, median_scale, idx, seed);
+    }
+
+    __global__ void __launch_bounds__(256, 6) mrnf_noise_injection_vec4_kernel(
+        float* __restrict__ means,
+        const float* __restrict__ raw_opacities,
+        const float* __restrict__ vis_count,
+        float scale_lr_noise,
+        float median_scale,
+        float max_logit,
+        size_t N,
+        uint64_t seed) {
+
+        const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        const size_t base = tid * 4;
+        if (base + 3 < N) {
+            const float4 op4 = reinterpret_cast<const float4*>(raw_opacities)[tid];
+            if (op4.x > max_logit && op4.y > max_logit && op4.z > max_logit && op4.w > max_logit)
+                return;
+            if (op4.x <= max_logit)
+                apply_mrnf_noise_one(means, op4.x, vis_count, scale_lr_noise, median_scale, base + 0, seed);
+            if (op4.y <= max_logit)
+                apply_mrnf_noise_one(means, op4.y, vis_count, scale_lr_noise, median_scale, base + 1, seed);
+            if (op4.z <= max_logit)
+                apply_mrnf_noise_one(means, op4.z, vis_count, scale_lr_noise, median_scale, base + 2, seed);
+            if (op4.w <= max_logit)
+                apply_mrnf_noise_one(means, op4.w, vis_count, scale_lr_noise, median_scale, base + 3, seed);
             return;
-
-        // 1 - sigmoid(x) == sigmoid(-x) == 1 / (1 + exp(x)), avoiding cancellation at large logits.
-        const float inv_opac = 1.0f / (1.0f + expf(raw_opac));
-        float weight = powf(fmaxf(inv_opac, 0.0f), 150.0f) * (lr_mean * noise_weight);
-
-        if (weight < 1e-12f)
-            return;
-
-        curandStatePhilox4_32_10_t rng;
-        curand_init(seed, idx, 0, &rng);
-        const float4 n = curand_normal4(&rng);
-        const float noise_xyz[3] = {n.x, n.y, n.z};
-
-        for (int d = 0; d < 3; ++d) {
-            const float noise = noise_xyz[d] * weight;
-            const float clamped_noise = fminf(fmaxf(noise, -median_scale), median_scale);
-            means[idx * 3 + d] += clamped_noise;
+        }
+        for (size_t i = base; i < N; ++i) {
+            const float raw_opac = raw_opacities[i];
+            if (raw_opac <= max_logit)
+                apply_mrnf_noise_one(means, raw_opac, vis_count, scale_lr_noise, median_scale, i, seed);
         }
     }
 
@@ -233,12 +278,20 @@ namespace geosun::splat::training::mrnf_strategy {
         }
 
         constexpr int threads = 256;
-        const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
-
-        mrnf_noise_injection_kernel<<<blocks, threads, 0, s>>>(
-            means, raw_opacities, vis_count,
-            lr_mean, noise_weight, median_scale, max_logit, N, seed);
+        const bool aligned16 = (reinterpret_cast<uintptr_t>(raw_opacities) & 15u) == 0u;
+        if (aligned16 && N >= 4) {
+            const size_t n4 = (N + 3) / 4;
+            const int blocks = static_cast<int>((n4 + threads - 1) / threads);
+            mrnf_noise_injection_vec4_kernel<<<blocks, threads, 0, s>>>(
+                means, raw_opacities, vis_count,
+                lr_mean * noise_weight, median_scale, max_logit, N, seed);
+        } else {
+            const int blocks = static_cast<int>((N + threads - 1) / threads);
+            mrnf_noise_injection_kernel<<<blocks, threads, 0, s>>>(
+                means, raw_opacities, vis_count,
+                lr_mean, noise_weight, median_scale, max_logit, N, seed);
+        }
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.noise_injection");
     }
 

@@ -401,23 +401,34 @@ namespace gsplat_lfs {
         // pairs, so it is queued before the intersection waits on the host for their count.
         {
             GutProfScope prof_sh(GutProfStage::ShGeomFwd, stream);
-            if (render_mode == 0 || render_mode >= 3) {
-                const bool use_sb = (sb_lobes > 0 && sb_params != nullptr);
-                if (sh_degree > 0 || use_sb) {
-                    compute_view_dirs(means, reference, C, active_n, result.dirs, stream, active_vis_gids);
+            const bool use_sb = (sb_lobes > 0 && sb_params != nullptr);
+            const bool can_fuse_fwd =
+                compact && sh_degree == 0u && (render_mode == 0 || render_mode >= 3) &&
+                (channels == 3u || channels == 4u || channels == 8u);
+            if (can_fuse_fwd) {
+                eval_visible_splat_features_fwd(
+                    means, quats, scales, sh0, use_sb ? sb_params : nullptr,
+                    use_sb ? sb_lobes : 0u, reference,
+                    result.skip_projection ? nullptr : result.radii, active_vis_gids,
+                    active_n, channels, use_sb ? result.dirs : nullptr, result.colors, stream);
+            } else {
+                if (render_mode == 0 || render_mode >= 3) {
+                    if (sh_degree > 0 || use_sb) {
+                        compute_view_dirs(means, reference, C, active_n, result.dirs, stream, active_vis_gids);
+                    }
+                    spherical_harmonics_streamed_fwd(
+                        sh_degree, (sh_degree > 0) ? result.dirs : nullptr,
+                        sh0, shN, C, active_n, result.colors, channels, stream, result.radii, active_vis_gids);
+                    if (use_sb) {
+                        launch_spherical_beta_add_fwd_kernel(
+                            result.dirs, sb_params, result.radii,
+                            sb_lobes, C, active_n, channels, result.colors, stream, active_vis_gids);
+                    }
                 }
-                spherical_harmonics_streamed_fwd(
-                    sh_degree, (sh_degree > 0) ? result.dirs : nullptr,
-                    sh0, shN, C, active_n, result.colors, channels, stream, result.radii, active_vis_gids);
-                if (use_sb) {
-                    launch_spherical_beta_add_fwd_kernel(
-                        result.dirs, sb_params, result.radii,
-                        sb_lobes, C, active_n, channels, result.colors, stream, active_vis_gids);
+                if (channels == 8) {
+                    geometry_features_fwd(means, quats, scales, reference, result.colors,
+                                          active_n, C, channels, camera_model, stream, result.radii, active_vis_gids);
                 }
-            }
-            if (channels == 8) {
-                geometry_features_fwd(means, quats, scales, reference, result.colors,
-                                      active_n, C, channels, camera_model, stream, result.radii, active_vis_gids);
             }
         }
 
@@ -434,6 +445,7 @@ namespace gsplat_lfs {
             result.flatten_ids = batch.flatten_ids;
             result.n_sort = batch.n_sort;
             result.sub_tile_masks = batch.sub_tile_masks;
+            result.tile_keys32_exact_4x8 = false;
             result.tile_order = batch.tile_order;
             const uint32_t raster_n_isects = static_cast<uint32_t>(batch.n_sort);
             void* splitk_scratch = nullptr;
@@ -481,7 +493,8 @@ namespace gsplat_lfs {
                                 .unit_rays = cached_unit_rays,
                                 .tile_order = micro_ok ? batch.tile_order : nullptr,
                                 .splitk_scratch = splitk_scratch,
-                                .splitk_scratch_bytes = splitk_scratch_bytes},
+                                .splitk_scratch_bytes = splitk_scratch_bytes,
+                                .tile_keys32_exact_4x8_out = &result.tile_keys32_exact_4x8},
                 median_ids, median_deltas, active_vis_gids, ring_width, result.visible_splats);
         };
 
@@ -573,6 +586,7 @@ namespace gsplat_lfs {
         result.flatten_ids = nullptr;
         result.n_sort = 0;
         result.sub_tile_masks = false;
+        result.tile_keys32_exact_4x8 = false;
         result.tile_order = nullptr;
     }
 
@@ -659,7 +673,15 @@ namespace gsplat_lfs {
         uint32_t nnz,
         const float* sh0_clamp_ref,
         const VisibleSplat* visible_splats,
-        const PersistentGidToVis* persistent_gid_to_vis) {
+        const PersistentGidToVis* persistent_gid_to_vis,
+        const bool fused_colors_trust_blend_peak,
+        const bool tile_keys32_exact_4x8,
+        const FusedScatterPostBwd* fused_post_bwd,
+        bool* out_fused_applied,
+        const PersistentCompactAos* persistent_aos) {
+        if (out_fused_applied != nullptr) {
+            *out_fused_applied = false;
+        }
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -687,9 +709,6 @@ namespace gsplat_lfs {
         float* const v_colors = color_grad_workspace
                                     ? color_grad_workspace
                                     : static_cast<float*>(ensure_gsplat_color_grad_workspace(color_bytes, stream));
-        LFS_CUDA_CHECK_MSG(
-            cudaMemsetAsync(v_colors, 0, color_bytes, stream),
-            "gsplat backward color-gradient initialization");
 
         const bool global_shutter = (rs_type == ShutterType::GLOBAL && viewmats1 == nullptr);
         const bool perfect_pinhole = (camera_model == CameraModelType::PINHOLE &&
@@ -727,31 +746,93 @@ namespace gsplat_lfs {
                 }
             }
         } compact_guard{};
+        bool used_persistent_aos = false;
         if (use_compact_vjp) {
-            const size_t v_mt_bytes = align256_bytes(static_cast<size_t>(nnz) * 9u * sizeof(float));
-            const size_t v_gro_bytes = align256_bytes(static_cast<size_t>(nnz) * 3u * sizeof(float));
-            const size_t v_opac_bytes = align256_bytes(static_cast<size_t>(nnz) * sizeof(float));
-            const size_t total_compact_bytes = v_mt_bytes + v_gro_bytes + v_opac_bytes;
-            char* compact_blob = nullptr;
-            if (arena_hooks != nullptr) {
-                compact_guard.hooks = arena_hooks;
-                compact_guard.saved_mark = arena_hooks->mark();
-                compact_guard.used_arena = true;
-                compact_blob = arena_hooks->allocate(total_compact_bytes);
-            } else {
-                LFS_CUDA_CHECK_MSG(
-                    cudaMallocAsync(&compact_blob, total_compact_bytes, stream),
-                    "gsplat backward compact_vjp alloc");
-                compact_guard.ptr = compact_blob;
-                compact_guard.stream = stream;
+            const size_t aos_bytes = align256_bytes(static_cast<size_t>(nnz) * sizeof(CompactVjpLine));
+            const size_t aos_alloc_bytes = aos_bytes + 128u;
+            bool use_aos = true;
+            if (!batches.empty() && arena_hooks != nullptr && arena_hooks->available_bytes) {
+                const size_t headroom = 64ULL * 1024u * 1024u;
+                if (arena_hooks->available_bytes() < aos_alloc_bytes + headroom) {
+                    use_aos = false;
+                }
             }
+            if (use_aos) {
+                const bool can_use_persistent =
+                    persistent_aos != nullptr &&
+                    persistent_aos->aos != nullptr &&
+                    persistent_aos->dirty != nullptr &&
+                    persistent_aos->capacity >= nnz;
+                if (can_use_persistent) {
+                    if (*persistent_aos->dirty) {
+                        LFS_CUDA_CHECK_MSG(
+                            cudaMemsetAsync(persistent_aos->aos, 0,
+                                            static_cast<size_t>(persistent_aos->capacity) * sizeof(CompactVjpLine),
+                                            stream),
+                            "gsplat backward persistent compact_vjp aos init zero");
+                    }
+                    // Leave dirty=true until scatter clears all touched lines back to zero.
+                    *persistent_aos->dirty = true;
+                    compact_vjp.aos = persistent_aos->aos;
+                    compact_vjp.clear_after_scatter = true;
+                    compact_vjp.nnz = nnz;
+                    used_persistent_aos = true;
+                } else {
+                    char* compact_blob = nullptr;
+                    if (arena_hooks != nullptr) {
+                        compact_guard.hooks = arena_hooks;
+                        compact_guard.saved_mark = arena_hooks->mark();
+                        compact_guard.used_arena = true;
+                        compact_blob = arena_hooks->allocate(aos_alloc_bytes);
+                    } else {
+                        LFS_CUDA_CHECK_MSG(
+                            cudaMallocAsync(&compact_blob, aos_alloc_bytes, stream),
+                            "gsplat backward compact_vjp aos alloc");
+                        compact_guard.ptr = compact_blob;
+                        compact_guard.stream = stream;
+                    }
+                    const uintptr_t aligned_addr =
+                        (reinterpret_cast<uintptr_t>(compact_blob) + 127u) & ~static_cast<uintptr_t>(127u);
+                    auto* const aos_ptr = reinterpret_cast<CompactVjpLine*>(aligned_addr);
+                    LFS_CUDA_CHECK_MSG(
+                        cudaMemsetAsync(aos_ptr, 0, aos_bytes, stream),
+                        "gsplat backward compact_vjp aos zero");
+                    compact_vjp.aos = aos_ptr;
+                    compact_vjp.nnz = nnz;
+                }
+            } else {
+                const size_t v_mt_bytes = align256_bytes(static_cast<size_t>(nnz) * 9u * sizeof(float));
+                const size_t v_gro_bytes = align256_bytes(static_cast<size_t>(nnz) * 3u * sizeof(float));
+                const size_t v_opac_bytes = align256_bytes(static_cast<size_t>(nnz) * sizeof(float));
+                const size_t total_compact_bytes = v_mt_bytes + v_gro_bytes + v_opac_bytes;
+                char* compact_blob = nullptr;
+                if (arena_hooks != nullptr) {
+                    compact_guard.hooks = arena_hooks;
+                    compact_guard.saved_mark = arena_hooks->mark();
+                    compact_guard.used_arena = true;
+                    compact_blob = arena_hooks->allocate(total_compact_bytes);
+                } else {
+                    LFS_CUDA_CHECK_MSG(
+                        cudaMallocAsync(&compact_blob, total_compact_bytes, stream),
+                        "gsplat backward compact_vjp alloc");
+                    compact_guard.ptr = compact_blob;
+                    compact_guard.stream = stream;
+                }
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemsetAsync(compact_blob, 0, total_compact_bytes, stream),
+                    "gsplat backward compact_vjp zero");
+                compact_vjp.v_mt = reinterpret_cast<float*>(compact_blob);
+                compact_vjp.v_gro = reinterpret_cast<float*>(compact_blob + v_mt_bytes);
+                compact_vjp.v_opac = reinterpret_cast<float*>(compact_blob + v_mt_bytes + v_gro_bytes);
+                compact_vjp.nnz = nnz;
+            }
+        }
+        // When AoS compact VJP is active, visible_splat_aos_vjp_scatter_kernel overwrites
+        // every channel of v_colors[0..nnz), so zeroing v_colors beforehand is unnecessary.
+        if (!compact_vjp.aos_enabled()) {
             LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(compact_blob, 0, total_compact_bytes, stream),
-                "gsplat backward compact_vjp zero");
-            compact_vjp.v_mt = reinterpret_cast<float*>(compact_blob);
-            compact_vjp.v_gro = reinterpret_cast<float*>(compact_blob + v_mt_bytes);
-            compact_vjp.v_opac = reinterpret_cast<float*>(compact_blob + v_mt_bytes + v_gro_bytes);
-            compact_vjp.nnz = nnz;
+                cudaMemsetAsync(v_colors, 0, color_bytes, stream),
+                "gsplat backward color-gradient initialization");
         }
 
         const uint32_t* tile_keys32_ptr = tile_keys32;
@@ -776,7 +857,8 @@ namespace gsplat_lfs {
                                 .tile_keys32 = tile_keys32_ptr,
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays,
-                                .tile_order = (batches.empty() && C == 1) ? tile_order : nullptr},
+                                .tile_order = (batches.empty() && C == 1) ? tile_order : nullptr,
+                                .tile_keys32_exact_4x8 = (batches.empty() && tile_keys32_ptr != nullptr && tile_keys32_exact_4x8)},
                 color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, active_vis_gids,
                 active_visible_splats, compact_vjp);
         };
@@ -810,7 +892,40 @@ namespace gsplat_lfs {
                     arena_hooks->rewind(batch_mark);
                 }
             }
-            if (compact_vjp.enabled()) {
+            const bool fused_geom_bwd = compact_vjp.aos_enabled() && (channels == 8u);
+            const bool v_colors_rgb_only =
+                fused_geom_bwd && static_cast<bool>(on_sh_colors_ready) &&
+                v_sh0 == nullptr && v_shN == nullptr && v_sb_params == nullptr;
+            const bool skip_untouched_v_colors =
+                v_colors_rgb_only && blend_peak_out != nullptr && fused_colors_trust_blend_peak;
+            if (compact_vjp.aos_enabled()) {
+                launch_visible_splat_aos_vjp_scatter_kernel(
+                    active_visible_splats,
+                    means, quats, scales, opacities,
+                    compensations, dilations,
+                    active_vis_gids,
+                    viewmats0, gs_dispatched,
+                    channels,
+                    compact_vjp,
+                    v_means, v_quats, v_scales, v_colors, v_opacities,
+                    densification_weight, densification_error,
+                    edge_score_out, blend_peak_out,
+                    extra_depth.behind_step_front,
+                    extra_depth.behind_step_back,
+                    extra_depth.behind_step_confirm,
+                    /*overwrite_v_colors=*/true,
+                    stream,
+                    fused_geom_bwd ? reference : nullptr,
+                    v_colors_rgb_only,
+                    skip_untouched_v_colors,
+                    fused_post_bwd ? *fused_post_bwd : FusedScatterPostBwd{});
+                if (used_persistent_aos) {
+                    *persistent_aos->dirty = false;
+                }
+                if (out_fused_applied != nullptr) {
+                    *out_fused_applied = true;
+                }
+            } else if (compact_vjp.enabled()) {
                 launch_visible_splat_vjp_scatter_kernel(
                     active_visible_splats,
                     means, quats, scales, opacities,
@@ -820,6 +935,8 @@ namespace gsplat_lfs {
                     compact_vjp,
                     v_means, v_quats, v_scales, v_opacities,
                     stream);
+            }
+            if (compact_vjp.aos_enabled() || compact_vjp.enabled()) {
                 // Rewind compact_vjp immediately so peak VRAM stays bounded.
                 if (compact_guard.used_arena && compact_guard.hooks != nullptr) {
                     compact_guard.hooks->rewind(compact_guard.saved_mark);
@@ -835,7 +952,7 @@ namespace gsplat_lfs {
 
         {
             GutProfScope prof_gsh(GutProfStage::GeomShBwd, stream);
-            if (channels == 8 && active_n > 0) {
+            if (channels == 8 && active_n > 0 && !compact_vjp.aos_enabled()) {
                 geometry_features_bwd(means, quats, scales, reference, v_colors, v_means, v_quats,
                                       active_n, C, channels, camera_model, stream, active_vis_gids);
             }

@@ -199,6 +199,166 @@ namespace geosun::splat::training::kernels {
             }
         }
 
+        template <typename MaskT, bool kHasSolidAlpha>
+        __global__ void __launch_bounds__(256, 4) build_densification_error_map_kernel(
+            const DensifyErrorMapParams p) {
+            constexpr int TX = 32;
+            constexpr int TY = 16;
+            constexpr int BY = 8;
+            constexpr float kStructCap = 4.0f;
+            constexpr float kStructU8Scale = 4.0f / 255.0f;
+
+            const int x0 = static_cast<int>(blockIdx.x) * TX;
+            const int y0 = static_cast<int>(blockIdx.y) * TY;
+            const int tx = static_cast<int>(threadIdx.x); // 0..31
+            const int ty = static_cast<int>(threadIdx.y); // 0..7
+            const int H = p.H;
+            const int W = p.W;
+            const int HW = H * W;
+
+            const MaskT* mask_ptr = nullptr;
+            if constexpr (std::is_same_v<MaskT, float>) {
+                mask_ptr = p.mask_f32;
+            } else if constexpr (std::is_same_v<MaskT, uint8_t>) {
+                mask_ptr = p.mask_u8;
+            }
+
+            auto is_solid_at = [&](const int idx) -> bool {
+                if (p.solid_override != nullptr)
+                    return p.solid_override[idx] != 0u;
+                if constexpr (!std::is_same_v<MaskT, void>) {
+                    return mask_ptr != nullptr ? is_solid_pixel(mask_ptr, idx) : false;
+                } else {
+                    return false;
+                }
+            };
+
+            // SMEM for separable 3x3 / 5x5 solid-alpha hole deficit max (only allocated when kHasSolidAlpha).
+            __shared__ float s_ndef[kHasSolidAlpha ? (TY + 4) : 1][kHasSolidAlpha ? (TX + 4) : 1];
+            __shared__ float s_h3[kHasSolidAlpha ? (TY + 2) : 1][kHasSolidAlpha ? TX : 1];
+            __shared__ float s_h5[kHasSolidAlpha ? (TY + 4) : 1][kHasSolidAlpha ? TX : 1];
+
+            if constexpr (kHasSolidAlpha) {
+                // Store raw deficit >= 0.0f for solid pixels, -1.0f for non-solid pixels so the
+                // output pass reuses s_ndef directly without re-reading alpha or mask from DRAM.
+                for (int sy = ty; sy < TY + 4; sy += BY) {
+                    const int y = y0 + sy - 2;
+                    const bool y_ok = (y >= 0 && y < H);
+                    const int row_base = y * W;
+                    {
+                        const int x = x0 + tx - 2;
+                        float v = -1.0f;
+                        if (y_ok && x >= 0 && x < W) {
+                            const int idx = row_base + x;
+                            if (is_solid_at(idx)) {
+                                v = fmaxf(0.0f, 1.0f - p.alpha[idx]);
+                            }
+                        }
+                        s_ndef[sy][tx] = v;
+                    }
+                    if (tx < 4) {
+                        const int sx = TX + tx;
+                        const int x = x0 + sx - 2;
+                        float v = -1.0f;
+                        if (y_ok && x >= 0 && x < W) {
+                            const int idx = row_base + x;
+                            if (is_solid_at(idx)) {
+                                v = fmaxf(0.0f, 1.0f - p.alpha[idx]);
+                            }
+                        }
+                        s_ndef[sy][sx] = v;
+                    }
+                }
+                __syncthreads();
+                auto hole_def = [](const float v) -> float { return (v > 0.15f) ? v : 0.0f; };
+                for (int sy = ty; sy < TY + 4; sy += BY) {
+                    const float a0 = hole_def(s_ndef[sy][tx + 0]);
+                    const float a1 = hole_def(s_ndef[sy][tx + 1]);
+                    const float a2 = hole_def(s_ndef[sy][tx + 2]);
+                    const float a3 = hole_def(s_ndef[sy][tx + 3]);
+                    const float a4 = hole_def(s_ndef[sy][tx + 4]);
+                    const float m3 = fmaxf(a1, fmaxf(a2, a3));
+                    s_h5[sy][tx] = fmaxf(m3, fmaxf(a0, a4));
+                    if (sy >= 1 && sy <= TY + 2) {
+                        s_h3[sy - 1][tx] = m3;
+                    }
+                }
+                __syncthreads();
+            }
+
+            const int x = x0 + tx;
+            if (x >= W)
+                return;
+
+            const float inv_c = 1.0f / static_cast<float>(p.ssim_channels);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int ly = ty + r * BY;
+                const int y = y0 + ly;
+                if (y >= H)
+                    continue;
+                const int idx = y * W + x;
+
+                float err;
+                if (p.ssim_channels == 1) {
+                    err = fmaxf(1.0f - p.ssim_map[idx], 0.0f);
+                } else {
+                    float sum = 0.0f;
+                    for (int c = 0; c < p.ssim_channels; ++c) {
+                        sum += p.ssim_map[c * HW + idx];
+                    }
+                    err = fmaxf(1.0f - sum * inv_c, 0.0f);
+                }
+                if (p.square_error) {
+                    err = err * err;
+                }
+
+                if constexpr (!std::is_same_v<MaskT, void>) {
+                    if (mask_ptr != nullptr) {
+                        const MaskT mv = mask_ptr[idx];
+                        if (p.mask_segment_and_ignore) {
+                            const bool keep = std::is_same_v<MaskT, uint8_t>
+                                                  ? (static_cast<float>(mv) > static_cast<float>(kMaskKeepByteMin))
+                                                  : (static_cast<float>(mv) > kMaskKeepMin);
+                            if (!keep)
+                                err = 0.0f;
+                        } else if (p.mask_ignore) {
+                            err *= static_cast<float>(mv);
+                        }
+                    }
+                }
+
+                if constexpr (kHasSolidAlpha) {
+                    const float cdef = s_ndef[ly + 2][tx + 2];
+                    if (cdef >= 0.0f) {
+                        const float m3 = fmaxf(s_h3[ly][tx], fmaxf(s_h3[ly + 1][tx], s_h3[ly + 2][tx]));
+                        const float m5 = fmaxf(
+                            fmaxf(s_h5[ly][tx], s_h5[ly + 1][tx]),
+                            fmaxf(s_h5[ly + 2][tx], fmaxf(s_h5[ly + 3][tx], s_h5[ly + 4][tx])));
+                        const float eff_def = fmaxf(cdef, fmaxf(0.75f * m3, 0.40f * m5));
+                        if (eff_def > 0.0f) {
+                            err += p.solid_boost * eff_def;
+                        }
+                    }
+                }
+
+                if (p.roi_weight != nullptr) {
+                    err *= p.roi_weight[idx];
+                }
+                if (p.structure_gain > 0.0f) {
+                    if (p.structure_u8 != nullptr) {
+                        err *= (1.0f + p.structure_gain * (static_cast<float>(p.structure_u8[idx]) * kStructU8Scale));
+                    } else if (p.structure_f32 != nullptr) {
+                        err *= (1.0f + p.structure_gain * fminf(fmaxf(p.structure_f32[idx], 0.0f), kStructCap));
+                    }
+                }
+                if (p.final_scale != 1.0f) {
+                    err *= p.final_scale;
+                }
+                p.error_out[idx] = err;
+            }
+        }
+
         template <typename MaskT>
         __global__ void add_solid_alpha_error_kernel(
             const float* __restrict__ alpha,
@@ -551,6 +711,37 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream) {
         launch_alpha_cons(alpha, mask, roi_weight, grad_alpha, reduce_temp, loss_out,
                           H, W, weight, stream);
+    }
+
+    void launch_build_densification_error_map(
+        const DensifyErrorMapParams& params,
+        cudaStream_t stream) {
+        if (params.H <= 0 || params.W <= 0 || params.ssim_map == nullptr || params.error_out == nullptr)
+            return;
+        stream = resolve_stream(stream);
+        const dim3 block(32, 8);
+        const dim3 grid((params.W + 31) / 32, (params.H + 15) / 16);
+        const bool has_solid = (params.alpha != nullptr && params.solid_boost > 0.0f);
+        if (params.mask_f32 != nullptr) {
+            if (has_solid) {
+                build_densification_error_map_kernel<float, true><<<grid, block, 0, stream>>>(params);
+            } else {
+                build_densification_error_map_kernel<float, false><<<grid, block, 0, stream>>>(params);
+            }
+        } else if (params.mask_u8 != nullptr) {
+            if (has_solid) {
+                build_densification_error_map_kernel<uint8_t, true><<<grid, block, 0, stream>>>(params);
+            } else {
+                build_densification_error_map_kernel<uint8_t, false><<<grid, block, 0, stream>>>(params);
+            }
+        } else {
+            if (has_solid) {
+                build_densification_error_map_kernel<void, true><<<grid, block, 0, stream>>>(params);
+            } else {
+                build_densification_error_map_kernel<void, false><<<grid, block, 0, stream>>>(params);
+            }
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.mask.build_densification_error_map");
     }
 
 } // namespace geosun::splat::training::kernels

@@ -28,9 +28,9 @@ namespace geosun::splat::training::kernels {
                 return -1;
             uint32_t slot = hash_surfel_key(key) & table_mask;
             for (uint32_t probe = 0; probe <= table_mask; ++probe) {
-                const uint64_t k = table_keys[slot];
+                const uint64_t k = __ldg(table_keys + slot);
                 if (k == key)
-                    return table_vals[slot];
+                    return __ldg(table_vals + slot);
                 if (k == kEmptySurfelKey)
                     return -1;
                 slot = (slot + 1u) & table_mask;
@@ -304,32 +304,32 @@ namespace geosun::splat::training::kernels {
             }
         }
 
-        __global__ void apply_grazing_surfel_reg_kernel(const GrazingSurfelRegParams params) {
+        __global__ void __launch_bounds__(kBlockSize, 5) apply_grazing_surfel_reg_kernel(
+            const GrazingSurfelRegParams params, const float op_logit_min) {
             const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             const size_t count = (params.vis_gids != nullptr) ? params.work_n : params.num_splats;
             if (tid >= count || !(params.ramp > 0.0f) || !(params.inv_pixels > 0.0f))
                 return;
 
             const size_t g = (params.vis_gids != nullptr)
-                                 ? static_cast<size_t>(params.vis_gids[tid])
+                                 ? static_cast<size_t>(__ldg(params.vis_gids + tid))
                                  : tid;
             if (g >= params.num_splats)
                 return;
-            if (params.deleted_mask != nullptr && params.deleted_mask[g])
+            if (params.deleted_mask != nullptr && __ldg(reinterpret_cast<const uint8_t*>(params.deleted_mask) + g) != 0u)
                 return;
-            if (params.blend_peak != nullptr && !(params.blend_peak[g] > 0.0f))
+            if (params.blend_peak != nullptr && !(__ldg(params.blend_peak + g) > 0.0f))
                 return;
 
-            const float raw_op = params.opacity_raw[g];
-            const float op = 1.0f / (1.0f + expf(-raw_op));
-            if (!(op > params.op_min_active))
+            const float raw_op = __ldg(params.opacity_raw + g);
+            if (!(raw_op > op_logit_min))
                 return;
 
             const float V = params.voxel_size;
             const float inv_V = 1.0f / V;
-            const float mx = params.means[3 * g + 0];
-            const float my = params.means[3 * g + 1];
-            const float mz = params.means[3 * g + 2];
+            const float mx = __ldg(params.means + 3 * g + 0);
+            const float my = __ldg(params.means + 3 * g + 1);
+            const float mz = __ldg(params.means + 3 * g + 2);
 
             // 2x2x2 dual-grid lookup avoids seams along voxel boundaries.
             const int64_t bx = static_cast<int64_t>(floorf(mx * inv_V - 0.5f));
@@ -350,12 +350,12 @@ namespace geosun::splat::training::kernels {
                             bx + dx, by + dy, bz + dz);
                         if (s < 0)
                             continue;
-                        const float vx = mx - params.centroids[3 * s + 0];
-                        const float vy = my - params.centroids[3 * s + 1];
-                        const float vz = mz - params.centroids[3 * s + 2];
-                        const float nx = params.normals[3 * s + 0];
-                        const float ny = params.normals[3 * s + 1];
-                        const float nz = params.normals[3 * s + 2];
+                        const float vx = mx - __ldg(params.centroids + 3 * s + 0);
+                        const float vy = my - __ldg(params.centroids + 3 * s + 1);
+                        const float vz = mz - __ldg(params.centroids + 3 * s + 2);
+                        const float nx = __ldg(params.normals + 3 * s + 0);
+                        const float ny = __ldg(params.normals + 3 * s + 1);
+                        const float nz = __ldg(params.normals + 3 * s + 2);
                         const float dp = vx * nx + vy * ny + vz * nz;
                         const float abs_dp = fabsf(dp);
                         if (!(abs_dp < best_abs_dp))
@@ -376,8 +376,10 @@ namespace geosun::splat::training::kernels {
             }
             if (best_s < 0)
                 return;
-            if (params.fov_hits[best_s] <= 0)
+            if (__ldg(params.fov_hits + best_s) <= 0)
                 return;
+
+            const float op = 1.0f / (1.0f + expf(-raw_op));
 
             const float cos_inc = params.max_cos_inc[best_s];
             const float denom_cos = fmaxf(params.cos_hi - params.cos_lo, 1.0e-4f);
@@ -578,8 +580,14 @@ namespace geosun::splat::training::kernels {
             return;
         }
         stream = resolve_stream(stream);
+        const float op_logit_min =
+            (params.op_min_active <= 0.0f)
+                ? -INFINITY
+                : ((params.op_min_active >= 1.0f)
+                       ? INFINITY
+                       : std::log(params.op_min_active / (1.0f - params.op_min_active)));
         const int blocks = static_cast<int>((count + kBlockSize - 1) / kBlockSize);
-        apply_grazing_surfel_reg_kernel<<<blocks, kBlockSize, 0, stream>>>(params);
+        apply_grazing_surfel_reg_kernel<<<blocks, kBlockSize, 0, stream>>>(params, op_logit_min);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grazing_surfel.apply_regularization");
     }
 

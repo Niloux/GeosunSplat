@@ -84,6 +84,12 @@ namespace geosun::splat::training {
             void* dst_device,
             size_t bytes,
             cudaStream_t stream);
+        [[nodiscard]] bool try_copy_edge_to_device_async(
+            const EdgeMapCacheKey& key,
+            void* dst_device,
+            size_t bytes,
+            cudaEvent_t dst_free_event,
+            cudaEvent_t* out_upload_done);
         [[nodiscard]] bool try_insert_edge_from_device(
             const EdgeMapCacheKey& key,
             const void* src_device,
@@ -95,6 +101,12 @@ namespace geosun::splat::training {
             void* dst_device,
             size_t bytes,
             cudaStream_t stream);
+        [[nodiscard]] bool try_copy_thin_to_device_async(
+            const ThinStructureCacheKey& key,
+            void* dst_device,
+            size_t bytes,
+            cudaEvent_t dst_free_event,
+            cudaEvent_t* out_upload_done);
         [[nodiscard]] bool try_insert_thin_from_device(
             const ThinStructureCacheKey& key,
             const void* src_device,
@@ -109,28 +121,36 @@ namespace geosun::splat::training {
         [[nodiscard]] size_t budget_bytes() const noexcept { return budget_bytes_; }
 
     private:
-        // Separate per-kind staging buffers (<= 4 MiB each, <= 8 MiB total) so
-        // edge H2D and thin H2D issued in the same step never stall on each other.
+        // Double-buffered per-kind staging slots so consecutive steps never stall
+        // waiting for the prior step's H2D copy to drain.
         struct StagingSlot {
             void* ptr = nullptr;
             size_t capacity = 0;
             cudaEvent_t event = nullptr;
             bool in_flight = false;
         };
+        struct StagingRing {
+            StagingSlot slots[2]{};
+            uint32_t next_idx = 0;
+        };
 
         [[nodiscard]] static bool is_low_host_memory() noexcept;
+        [[nodiscard]] bool is_low_host_memory_throttled() noexcept;
+        [[nodiscard]] bool ensure_upload_stream() noexcept;
         [[nodiscard]] bool ensure_staging(StagingSlot& slot, size_t bytes) noexcept;
         [[nodiscard]] bool sync_staging(StagingSlot& slot) noexcept;
         void release_staging(StagingSlot& slot) noexcept;
+        void release_ring(StagingRing& ring) noexcept;
 
         [[nodiscard]] bool copy_to_device(
-            StagingSlot& slot,
+            StagingRing& ring,
             const std::vector<uint8_t>& host,
             void* dst_device,
             size_t bytes,
-            cudaStream_t stream) noexcept;
+            cudaStream_t stream,
+            cudaEvent_t* out_done_event = nullptr) noexcept;
         [[nodiscard]] bool copy_from_device(
-            StagingSlot& slot,
+            StagingRing& ring,
             const void* src_device,
             size_t bytes,
             cudaStream_t stream,
@@ -139,9 +159,11 @@ namespace geosun::splat::training {
         size_t budget_bytes_ = 0;
         size_t used_bytes_ = 0;
         size_t edge_bytes_ = 0;
+        uint32_t low_mem_check_counter_ = 0;
+        cudaStream_t upload_stream_ = nullptr;
 
-        StagingSlot edge_staging_{};
-        StagingSlot thin_staging_{};
+        StagingRing edge_staging_{};
+        StagingRing thin_staging_{};
 
         std::unordered_map<EdgeMapCacheKey, std::vector<uint8_t>, EdgeMapCacheKeyHash> edge_entries_;
         std::unordered_map<ThinStructureCacheKey, std::vector<uint8_t>, ThinStructureCacheKeyHash> thin_entries_;

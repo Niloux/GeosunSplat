@@ -981,6 +981,7 @@ namespace gsplat_lfs {
                                        d_cub_ws, shared_cub_bytes);
 
                     const int64_t* const d_n_isects = d_cum_tiles + (n_elements - 1u);
+                    *cache.h_n_isects_pinned = -1;
                     LFS_CUDA_CHECK_MSG(
                         cudaMemcpyAsync(cache.h_n_isects_pinned, d_n_isects,
                                         sizeof(int64_t), cudaMemcpyDeviceToHost, stream),
@@ -996,30 +997,94 @@ namespace gsplat_lfs {
 
                     uint32_t* const band_k32 = use_keys32 ? static_cast<uint32_t*>(band_keys_in) : nullptr;
                     int64_t* const band_k64 = !use_keys32 ? static_cast<int64_t*>(band_keys_in) : nullptr;
+                    // CUB DeviceRadixSortOnesweep uses 8-bit passes; when the pass count is even
+                    // (e.g. 9..16 tile+cam bits -> 2 passes), starting in the output buffers makes
+                    // the final pass land directly in out_keys / out_flatten_ids with zero D2D copies.
+                    const uint32_t radix_sort_bits = tile_n_bits + cam_n_bits;
+                    const bool fill_in_out = sort && ((((radix_sort_bits + 7u) / 8u) & 1u) == 0u);
+                    uint32_t* const fill_k32 = fill_in_out ? out_keys32 : band_k32;
+                    int64_t* const fill_k64 = fill_in_out ? out_keys64 : band_k64;
+                    int32_t* const fill_vals = fill_in_out ? out_flatten_ids : band_vals_in;
+
                     launch_intersect_tile_kernel(
                         means2d, radii, depths,
                         nullptr, nullptr,
                         C, N, nnz, packed,
                         tile_size, tile_width, tile_height,
                         d_cum_tiles, nullptr,
-                        band_k64, band_vals_in,
+                        fill_k64, fill_vals,
                         stream, spec_cap, TileRange{}, depth_order, conics,
-                        tile_sub_masks, band_k32, mask_bits);
+                        tile_sub_masks, fill_k32, mask_bits);
 
                     if (use_keys32) {
                         launch_fill_isect_sentinels_tail_u32_kernel(
-                            d_n_isects, band_k32, band_vals_in, spec_cap,
+                            d_n_isects, fill_k32, fill_vals, spec_cap,
                             std::numeric_limits<uint32_t>::max(), stream);
                     } else {
                         launch_fill_isect_sentinels_tail_kernel(
-                            d_n_isects, band_k64, band_vals_in, spec_cap,
+                            d_n_isects, fill_k64, fill_vals, spec_cap,
                             std::numeric_limits<int64_t>::max(), stream);
                     }
 
-                    sort_band_to_output(
-                        spec_cap, 0, band_k32, band_k64, band_vals_in,
-                        out_keys32, out_keys64, out_flatten_ids,
-                        d_cub_ws, shared_cub_bytes);
+                    if (fill_in_out) {
+                        size_t dummy_ws = shared_cub_bytes;
+                        int64_t dummy_n = spec_cap;
+                        uint32_t dummy_end = 0;
+                        if (use_keys32) {
+                            uint32_t* k_out = nullptr;
+                            int32_t* v_out = nullptr;
+                            radix_sort_double_buffer_u32(
+                                spec_cap, tile_n_bits, cam_n_bits, mask_bits,
+                                out_keys32, out_flatten_ids,
+                                band_k32, band_vals_in,
+                                &k_out, &v_out,
+                                dummy_ws, dummy_n, dummy_end,
+                                stream, d_cub_ws, shared_cub_bytes);
+                            if (k_out == band_k32) {
+                                LFS_CUDA_CHECK_MSG(
+                                    cudaMemcpyAsync(out_keys32, band_k32,
+                                                    static_cast<size_t>(spec_cap) * sizeof(uint32_t),
+                                                    cudaMemcpyDeviceToDevice, stream),
+                                    "gsplat spec sorted u32 keys fallback copy");
+                            }
+                            if (v_out == band_vals_in) {
+                                LFS_CUDA_CHECK_MSG(
+                                    cudaMemcpyAsync(out_flatten_ids, band_vals_in,
+                                                    static_cast<size_t>(spec_cap) * sizeof(int32_t),
+                                                    cudaMemcpyDeviceToDevice, stream),
+                                    "gsplat spec sorted flatten ids fallback copy");
+                            }
+                        } else {
+                            int64_t* k_out = nullptr;
+                            int32_t* v_out = nullptr;
+                            radix_sort_double_buffer(
+                                spec_cap, tile_n_bits, cam_n_bits, 32u,
+                                out_keys64, out_flatten_ids,
+                                band_k64, band_vals_in,
+                                &k_out, &v_out,
+                                dummy_ws, dummy_n, dummy_end,
+                                stream, d_cub_ws, shared_cub_bytes);
+                            if (k_out == band_k64) {
+                                LFS_CUDA_CHECK_MSG(
+                                    cudaMemcpyAsync(out_keys64, band_k64,
+                                                    static_cast<size_t>(spec_cap) * sizeof(int64_t),
+                                                    cudaMemcpyDeviceToDevice, stream),
+                                    "gsplat spec sorted keys fallback copy");
+                            }
+                            if (v_out == band_vals_in) {
+                                LFS_CUDA_CHECK_MSG(
+                                    cudaMemcpyAsync(out_flatten_ids, band_vals_in,
+                                                    static_cast<size_t>(spec_cap) * sizeof(int32_t),
+                                                    cudaMemcpyDeviceToDevice, stream),
+                                    "gsplat spec sorted flatten ids fallback copy");
+                            }
+                        }
+                    } else {
+                        sort_band_to_output(
+                            spec_cap, 0, band_k32, band_k64, band_vals_in,
+                            out_keys32, out_keys64, out_flatten_ids,
+                            d_cub_ws, shared_cub_bytes);
+                    }
 
                     if (isect_offsets != nullptr) {
                         if (use_keys32) {

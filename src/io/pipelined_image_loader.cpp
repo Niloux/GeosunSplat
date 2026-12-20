@@ -74,7 +74,9 @@ namespace geosun::splat::io {
                    std::memcmp(bytes.data(), FLOAT_DEPTH_MAGIC.data(), FLOAT_DEPTH_MAGIC.size()) == 0;
         }
 
-        geosun::splat::core::Tensor decode_float_depth_cache(const std::vector<uint8_t>& bytes, cudaStream_t stream) {
+        template <typename UploadFn>
+        geosun::splat::core::Tensor decode_float_depth_cache(const std::vector<uint8_t>& bytes, cudaStream_t stream,
+                                                             const UploadFn& upload_fn) {
             std::array<uint32_t, 2> dimensions{};
             std::memcpy(dimensions.data(), bytes.data() + FLOAT_DEPTH_MAGIC.size(), sizeof(dimensions));
             const auto [height, width] = dimensions;
@@ -83,10 +85,12 @@ namespace geosun::splat::io {
             if (height == 0 || width == 0 || payload_bytes % sizeof(float) != 0 || pixels != payload_bytes / sizeof(float)) {
                 throw std::runtime_error("Invalid float depth cache dimensions");
             }
-            auto cpu = geosun::splat::core::Tensor::empty(
-                {size_t(height), size_t(width)}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
-            std::memcpy(cpu.data_ptr(), bytes.data() + FLOAT_DEPTH_HEADER_BYTES, cpu.bytes());
-            return cpu.to(geosun::splat::core::Device::CUDA, stream);
+            return upload_fn(
+                bytes.data() + FLOAT_DEPTH_HEADER_BYTES,
+                payload_bytes,
+                geosun::splat::core::TensorShape({size_t(height), size_t(width)}),
+                geosun::splat::core::DataType::Float32,
+                stream);
         }
 
         // Run-local cache payload: a decoded tensor kept as raw host bytes, so a cache hit is a
@@ -115,7 +119,9 @@ namespace geosun::splat::io {
             return bytes;
         }
 
-        geosun::splat::core::Tensor decode_raw_pixel_cache(const std::vector<uint8_t>& bytes, cudaStream_t stream) {
+        template <typename UploadFn>
+        geosun::splat::core::Tensor decode_raw_pixel_cache(const std::vector<uint8_t>& bytes, cudaStream_t stream,
+                                                           const UploadFn& upload_fn) {
             const auto dtype = static_cast<geosun::splat::core::DataType>(bytes[8]);
             const size_t ndim = bytes[9];
             if (ndim < 1 || ndim > 3)
@@ -128,13 +134,15 @@ namespace geosun::splat::io {
                 dims[d] = dim;
                 elements *= dim;
             }
-            if (elements == 0 || bytes.size() - RAW_PIXEL_HEADER_BYTES != elements * geosun::splat::core::dtype_size(dtype))
+            const size_t payload_bytes = bytes.size() - RAW_PIXEL_HEADER_BYTES;
+            if (elements == 0 || payload_bytes != elements * geosun::splat::core::dtype_size(dtype))
                 throw std::runtime_error("Invalid raw pixel cache size");
-            auto cpu = geosun::splat::core::Tensor::empty(geosun::splat::core::TensorShape(dims), geosun::splat::core::Device::CPU, dtype);
-            std::memcpy(cpu.data_ptr(), bytes.data() + RAW_PIXEL_HEADER_BYTES, cpu.bytes());
-            auto gpu = cpu.to(geosun::splat::core::Device::CUDA, stream);
-            gpu.set_stream(stream);
-            return gpu;
+            return upload_fn(
+                bytes.data() + RAW_PIXEL_HEADER_BYTES,
+                payload_bytes,
+                geosun::splat::core::TensorShape(dims),
+                dtype,
+                stream);
         }
 
         // Run-local cache payloads: a normal file's RGB samples [H,W,3] as read, before the prior
@@ -148,8 +156,11 @@ namespace geosun::splat::io {
                    std::memcmp(bytes.data(), magic.data(), magic.size()) == 0;
         }
 
-        geosun::splat::core::Tensor decode_raw_normal_cache(const std::vector<uint8_t>& bytes, const geosun::splat::core::DataType dtype,
-                                                  cudaStream_t stream) {
+        template <typename UploadFn>
+        geosun::splat::core::Tensor decode_raw_normal_cache(const std::vector<uint8_t>& bytes,
+                                                            const geosun::splat::core::DataType dtype,
+                                                            cudaStream_t stream,
+                                                            const UploadFn& upload_fn) {
             const size_t sample_bytes = dtype == geosun::splat::core::DataType::UInt8 ? 1 : sizeof(float);
             std::array<uint32_t, 2> dimensions{};
             std::memcpy(dimensions.data(), bytes.data() + U8_NORMAL_MAGIC.size(), sizeof(dimensions));
@@ -159,9 +170,12 @@ namespace geosun::splat::io {
             if (height == 0 || width == 0 || payload_bytes % sample_bytes != 0 || samples != payload_bytes / sample_bytes) {
                 throw std::runtime_error("Invalid raw normal cache dimensions");
             }
-            auto cpu = geosun::splat::core::Tensor::empty({size_t(height), size_t(width), size_t{3}}, geosun::splat::core::Device::CPU, dtype);
-            std::memcpy(cpu.data_ptr(), bytes.data() + RAW_NORMAL_HEADER_BYTES, cpu.bytes());
-            return cpu.to(geosun::splat::core::Device::CUDA, stream);
+            return upload_fn(
+                bytes.data() + RAW_NORMAL_HEADER_BYTES,
+                payload_bytes,
+                geosun::splat::core::TensorShape({size_t(height), size_t(width), size_t{3}}),
+                dtype,
+                stream);
         }
 
         template <typename Item>
@@ -699,21 +713,30 @@ namespace geosun::splat::io {
             io_threads_.emplace_back([this] { prefetch_thread_func(); });
         }
 
+        int least_prio = 0, greatest_prio = 0;
+        const bool have_prio = (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess);
+
         if (gpu_jpeg_available) {
-            // On failure fall back to the default stream rather than a bad handle.
-            if (const cudaError_t err = cudaStreamCreateWithFlags(&decode_stream_, cudaStreamNonBlocking); err != cudaSuccess) {
-                LOG_WARN("[PipelinedImageLoader] cudaStreamCreateWithFlags failed ({}), GPU decode falls back to default stream", cudaGetErrorString(err));
+            // High-priority non-blocking stream so brief decode/sidecar conversion kernels preempt
+            // heavy training kernels and immediately unblock subsequent async HtoD transfers.
+            const cudaError_t err =
+                have_prio ? cudaStreamCreateWithPriority(&decode_stream_, cudaStreamNonBlocking, greatest_prio)
+                          : cudaStreamCreateWithFlags(&decode_stream_, cudaStreamNonBlocking);
+            if (err != cudaSuccess) {
+                LOG_WARN("[PipelinedImageLoader] decode stream creation failed ({}), GPU decode falls back to default stream", cudaGetErrorString(err));
                 decode_stream_ = nullptr;
             }
             gpu_decode_thread_ = std::thread([this] { gpu_batch_decode_thread_func(); });
         }
 
         if (config_.cold_process_threads > 0) {
-            // Share one non-blocking upload stream across cold workers so CPU
+            // Share one high-priority non-blocking upload stream across cold workers so CPU
             // decoding stays fully parallel while cudaMemPool keeps a single
             // stream-ordered free-list instead of fragmenting chunks per worker.
-            if (const cudaError_t err = cudaStreamCreateWithFlags(&sidecar_stream_, cudaStreamNonBlocking);
-                err != cudaSuccess) {
+            const cudaError_t err =
+                have_prio ? cudaStreamCreateWithPriority(&sidecar_stream_, cudaStreamNonBlocking, greatest_prio)
+                          : cudaStreamCreateWithFlags(&sidecar_stream_, cudaStreamNonBlocking);
+            if (err != cudaSuccess) {
                 LOG_WARN("[PipelinedImageLoader] sidecar stream creation failed ({}), sidecars fall back to default stream",
                          cudaGetErrorString(err));
                 sidecar_stream_ = nullptr;
@@ -781,6 +804,7 @@ namespace geosun::splat::io {
         clear();
 
         cudaDeviceSynchronize();
+        release_pinned_upload_slots();
         if (decode_stream_) {
             geosun::splat::core::CudaMemoryPool::instance().release_stream(decode_stream_);
             cudaStreamDestroy(decode_stream_);
@@ -1387,9 +1411,12 @@ namespace geosun::splat::io {
         if (!stream) {
             std::lock_guard stream_lock(decode_stream_mutex_);
             if (!decode_stream_) {
-                if (const cudaError_t err =
-                        cudaStreamCreateWithFlags(&decode_stream_, cudaStreamNonBlocking);
-                    err != cudaSuccess) {
+                int least_prio = 0, greatest_prio = 0;
+                const cudaError_t err =
+                    (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess)
+                        ? cudaStreamCreateWithPriority(&decode_stream_, cudaStreamNonBlocking, greatest_prio)
+                        : cudaStreamCreateWithFlags(&decode_stream_, cudaStreamNonBlocking);
+                if (err != cudaSuccess) {
                     throw std::runtime_error(
                         std::string("Failed to create image decode stream: ") +
                         cudaGetErrorString(err));
@@ -1588,6 +1615,110 @@ namespace geosun::splat::io {
         }
     }
 
+    geosun::splat::core::Tensor PipelinedImageLoader::upload_bytes_pinned_async(
+        const void* const src, const size_t nbytes,
+        const geosun::splat::core::TensorShape& shape,
+        const geosun::splat::core::DataType dtype,
+        const cudaStream_t stream) const {
+        PinnedUploadSlot slot{};
+        bool have_slot = false;
+        {
+            std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+            if (!pinned_upload_slots_.empty()) {
+                slot = pinned_upload_slots_.front();
+                pinned_upload_slots_.pop_front();
+                have_slot = true;
+            } else if (pinned_upload_allocated_ < kPinnedUploadSlots) {
+                ++pinned_upload_allocated_;
+                have_slot = true;
+            }
+        }
+        auto return_slot = [&]() {
+            if (have_slot) {
+                std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+                pinned_upload_slots_.push_back(slot);
+                have_slot = false;
+            }
+        };
+        if (have_slot) {
+            try {
+                if (slot.done != nullptr) {
+                    const cudaError_t sync_err = cudaEventSynchronize(slot.done);
+                    if (sync_err != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                }
+                if (slot.capacity < nbytes) {
+                    if (slot.ptr != nullptr) {
+                        (void)cudaFreeHost(slot.ptr);
+                        slot.ptr = nullptr;
+                        slot.capacity = 0;
+                    }
+                    const size_t alloc_bytes = std::max(nbytes, (nbytes + 65535u) & ~size_t{65535u});
+                    if (cudaHostAlloc(&slot.ptr, alloc_bytes, cudaHostAllocDefault) == cudaSuccess) {
+                        slot.capacity = alloc_bytes;
+                    } else {
+                        (void)cudaGetLastError();
+                        slot.ptr = nullptr;
+                        slot.capacity = 0;
+                    }
+                }
+                if (slot.ptr != nullptr) {
+                    if (slot.done == nullptr) {
+                        if (cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            slot.done = nullptr;
+                        }
+                    }
+                    if (slot.done != nullptr) {
+                        std::memcpy(slot.ptr, src, nbytes);
+                        const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
+                        auto gpu = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA, dtype);
+                        const cudaError_t cp_err =
+                            cudaMemcpyAsync(gpu.data_ptr(), slot.ptr, nbytes, cudaMemcpyHostToDevice, stream);
+                        if (cp_err != cudaSuccess) {
+                            throw std::runtime_error(
+                                std::string("Pinned HtoD copy failed: ") + cudaGetErrorString(cp_err));
+                        }
+                        const cudaError_t rec_err = cudaEventRecord(slot.done, stream);
+                        if (rec_err != cudaSuccess) {
+                            (void)cudaStreamSynchronize(stream);
+                        }
+                        gpu.set_stream(stream);
+                        return_slot();
+                        return gpu;
+                    }
+                }
+                return_slot();
+            } catch (...) {
+                return_slot();
+                throw;
+            }
+        }
+        auto cpu = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CPU, dtype);
+        std::memcpy(cpu.data_ptr(), src, nbytes);
+        auto gpu = cpu.to(geosun::splat::core::Device::CUDA, stream);
+        gpu.set_stream(stream);
+        return gpu;
+    }
+
+    void PipelinedImageLoader::release_pinned_upload_slots() noexcept {
+        std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+        for (auto& slot : pinned_upload_slots_) {
+            if (slot.done != nullptr) {
+                (void)cudaEventDestroy(slot.done);
+                slot.done = nullptr;
+            }
+            if (slot.ptr != nullptr) {
+                (void)cudaFreeHost(slot.ptr);
+                slot.ptr = nullptr;
+            }
+            slot.capacity = 0;
+        }
+        pinned_upload_slots_.clear();
+        pinned_upload_allocated_ = 0;
+    }
+
     geosun::splat::core::Tensor PipelinedImageLoader::decode_cached_sidecar(const PrefetchedImage& item,
                                                                   void* cuda_stream) {
         if (!item.jpeg_data) {
@@ -1595,9 +1726,13 @@ namespace geosun::splat::io {
         }
         const auto stream = static_cast<cudaStream_t>(cuda_stream);
         const auto& bytes = *item.jpeg_data;
+        const auto upload_fn = [this](const void* src, size_t nbytes, const geosun::splat::core::TensorShape& shape,
+                                      geosun::splat::core::DataType dtype, cudaStream_t s) {
+            return upload_bytes_pinned_async(src, nbytes, shape, dtype, s);
+        };
         if (is_raw_pixel_cache(bytes)) {
             const geosun::splat::core::CUDAStreamGuard stream_guard(stream);
-            auto decoded = decode_raw_pixel_cache(bytes, stream);
+            auto decoded = decode_raw_pixel_cache(bytes, stream, upload_fn);
             if (item.is_normal && decoded.dtype() == geosun::splat::core::DataType::UInt8) {
                 decoded = decoded.to(geosun::splat::core::DataType::Float32).div(127.5f).sub(1.0f);
                 (void)decoded.ptr<float>();
@@ -1605,11 +1740,11 @@ namespace geosun::splat::io {
             return decoded;
         }
         if (item.is_depth && is_float_depth_cache(bytes))
-            return finish_cached_sidecar(item, decode_float_depth_cache(bytes, stream), stream);
+            return finish_cached_sidecar(item, decode_float_depth_cache(bytes, stream, upload_fn), stream);
         if (item.is_normal && is_raw_normal_cache(bytes, FLOAT_NORMAL_MAGIC))
-            return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, geosun::splat::core::DataType::Float32, stream), stream);
+            return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, geosun::splat::core::DataType::Float32, stream, upload_fn), stream);
         if (item.is_normal && is_raw_normal_cache(bytes, U8_NORMAL_MAGIC))
-            return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, geosun::splat::core::DataType::UInt8, stream), stream);
+            return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, geosun::splat::core::DataType::UInt8, stream, upload_fn), stream);
         // Lossless sidecar: 8-bit depth decodes to UInt8, 16-bit samples to Float32 [0,1].
         auto sidecar = finish_cached_sidecar(
             item, decode_lossless_sidecar_to_gpu(bytes, cuda_stream, false, true, false), stream);
@@ -3054,7 +3189,12 @@ namespace geosun::splat::io {
                         batch[i].jpeg_data) {
                         const auto& bytes = *batch[i].jpeg_data;
                         if (is_raw_pixel_cache(bytes)) {
-                            auto pixels = decode_raw_pixel_cache(bytes, decode_stream_);
+                            const auto upload_fn = [this](const void* src, size_t nbytes,
+                                                          const geosun::splat::core::TensorShape& shape,
+                                                          geosun::splat::core::DataType dtype, cudaStream_t s) {
+                                return upload_bytes_pinned_async(src, nbytes, shape, dtype, s);
+                            };
+                            auto pixels = decode_raw_pixel_cache(bytes, decode_stream_, upload_fn);
                             if (!batch[i].params.output_uint8)
                                 pixels = pixels.to(geosun::splat::core::DataType::Float32).div(255.0f);
                             try_complete_pair(batch[i].sequence_id, batch[i].loader_generation,
@@ -3159,8 +3299,13 @@ namespace geosun::splat::io {
                             geosun::splat::core::Tensor mask_tensor;
                             const auto& bytes = *batch[i].jpeg_data;
                             if (is_raw_pixel_cache(bytes)) {
+                                const auto upload_fn = [this](const void* src, size_t nbytes,
+                                                              const geosun::splat::core::TensorShape& shape,
+                                                              geosun::splat::core::DataType dtype, cudaStream_t s) {
+                                    return upload_bytes_pinned_async(src, nbytes, shape, dtype, s);
+                                };
                                 mask_tensor = geosun::splat::core::cuda::normalize_mask_bytes(
-                                    decode_raw_pixel_cache(bytes, decode_stream_));
+                                    decode_raw_pixel_cache(bytes, decode_stream_, upload_fn));
                             } else if (is_lossless_sidecar_cache(bytes)) {
                                 // UINT8 sidecars decode to raw bytes; UINT16 sidecars (16-bit alpha)
                                 // decode to normalized Float32.

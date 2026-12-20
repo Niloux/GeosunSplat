@@ -180,4 +180,32 @@ namespace geosun::splat::training::kernels {
         float weight,
         cudaStream_t stream = nullptr);
 
+    /// Fused single-pass construction of MRNF densification error map:
+    /// ssim_to_error_map -> optional SegmentAndIgnore / Ignore mask -> optional 5x5 solid-alpha hole boost
+    /// -> optional ROI weight -> optional thin-structure weight -> optional scalar scale.
+    struct DensifyErrorMapParams {
+        const float* ssim_map = nullptr;          // [C, H, W] contiguous
+        int ssim_channels = 1;                    // 1 or 3
+        bool square_error = false;
+        const float* mask_f32 = nullptr;          // [H, W] optional
+        const uint8_t* mask_u8 = nullptr;         // [H, W] optional
+        bool mask_segment_and_ignore = false;
+        bool mask_ignore = false;
+        const float* alpha = nullptr;             // [H, W] optional (triggers 5x5 solid-alpha boost when solid_boost > 0)
+        const uint8_t* solid_override = nullptr;  // [H, W] optional
+        float solid_boost = 0.0f;
+        const float* roi_weight = nullptr;        // [H, W] optional
+        const float* structure_f32 = nullptr;     // [H, W] optional
+        const uint8_t* structure_u8 = nullptr;    // [H, W] optional
+        float structure_gain = 0.0f;
+        float final_scale = 1.0f;
+        float* error_out = nullptr;               // [H, W] contiguous (may alias ssim_map when ssim_channels == 1)
+        int H = 0;
+        int W = 0;
+    };
+
+    void launch_build_densification_error_map(
+        const DensifyErrorMapParams& params,
+        cudaStream_t stream = nullptr);
+
 } // namespace geosun::splat::training::kernels

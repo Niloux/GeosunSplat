@@ -176,10 +176,20 @@ namespace geosun::splat::training {
                                    int uid, bool clamp_without_crf = true);
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
         void backward_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
-                               bool clamp_without_crf = true);
+                               bool clamp_without_crf = true, bool accum_vignetting = true);
         /// Backward pass w.r.t. rgb only, leaving exposure/color/vignetting/CRF parameter gradients untouched.
         void backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
                                         bool clamp_without_crf = true);
+        /// Fused dual backward: accumulates parameter gradients from main_grad, transforms main_grad in-place,
+        /// and transforms aux_grad in-place without accumulating aux_grad into parameter gradients.
+        void backward_dual_in_place(const geosun::splat::core::Tensor& rgb,
+                                    geosun::splat::core::Tensor& main_grad,
+                                    geosun::splat::core::Tensor& aux_grad,
+                                    int camera_id, int uid,
+                                    bool clamp_main = true,
+                                    bool clamp_aux = false,
+                                    bool accum_vignetting = true,
+                                    bool mask_aux_lt_one = false);
 
         /// Backward pass through ISP using controller-predicted params.
         /// Returns gradient w.r.t. controller_params [1,9] for controller backward.
@@ -199,8 +209,16 @@ namespace geosun::splat::training {
         /// Accumulate regularization gradients
         void reg_backward(int active_uid = -1);
 
-        /// Apply Adam with all accumulated gradients
-        void optimizer_step(int active_uid = -1);
+        /// Apply Adam with all accumulated gradients.
+        /// When zero_grad_after is true, clears every stepped gradient slot inline.
+        void optimizer_step(int active_uid = -1, bool zero_grad_after = false);
+
+        /// True when stepping active_uid with zero_grad_after=true (and accum_vignetting=false)
+        /// leaves all gradient buffers zero without calling zero_grad().
+        [[nodiscard]] bool can_skip_zero_grad_for_active(int active_uid) const noexcept {
+            return active_uid >= 0 && is_known_frame(active_uid) &&
+                   config_.exposure_mean <= 0.0f && config_.color_mean <= 0.0f;
+        }
 
         /// Clear gradients for next iteration
         void zero_grad();

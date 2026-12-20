@@ -137,4 +137,25 @@ namespace geosun::splat::training::kernels {
         float threshold,
         cudaStream_t stream = nullptr);
 
+    struct LossScalarGatherArgs {
+        static constexpr int kMaxScalars = 16;
+        const float* ptrs[kMaxScalars]{};
+        float defaults[kMaxScalars]{};
+        int count = 0;
+    };
+
+    // Gather up to 16 device scalar floats into a contiguous device buffer in 1 launch.
+    void launch_gather_loss_scalars(
+        const LossScalarGatherArgs& args,
+        float* dst_device,
+        cudaStream_t stream = nullptr);
+
+    // Out-of-place element-wise sum: dst[i] = a[i] + b[i] (replaces DtoD copy + add_).
+    void launch_add_two_buffers(
+        const float* a,
+        const float* b,
+        float* dst,
+        int64_t n_elements,
+        cudaStream_t stream = nullptr);
+
 } // namespace geosun::splat::training::kernels

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "FromWorldRay.cuh"
 #include "GeometryFeatures.h"
+#include "SphericalBeta.h"
 #include "Utils.cuh"
 #include "core/cuda_error.hpp"
 
@@ -38,6 +39,186 @@ namespace gsplat_lfs {
             return s[0] <= s[1] && s[0] <= s[2] ? 0 : s[1] <= s[2] ? 1
                                                                    : 2;
         }
+        __device__ __forceinline__ vec3 quat_rotmat_col(const vec4 quat, const int axis) {
+            float w = quat[0], x = quat[1], y = quat[2], z = quat[3];
+            const float inv_norm = rsqrtf(x * x + y * y + z * z + w * w);
+            x *= inv_norm;
+            y *= inv_norm;
+            z *= inv_norm;
+            w *= inv_norm;
+            if (axis == 0) {
+                return vec3(1.f - 2.f * (y * y + z * z), 2.f * (x * y + w * z), 2.f * (x * z - w * y));
+            }
+            if (axis == 1) {
+                return vec3(2.f * (x * y - w * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z + w * x));
+            }
+            return vec3(2.f * (x * z + w * y), 2.f * (y * z - w * x), 1.f - 2.f * (x * x + y * y));
+        }
+
+        __device__ __forceinline__ float fused_sb_softplus(const float x) {
+            const float z = x * kSbSoftplusBeta;
+            if (z > 20.0f) {
+                return x;
+            }
+            return log1pf(expf(z)) / kSbSoftplusBeta;
+        }
+
+        template <bool kUseSb, uint32_t kChannels>
+        __global__ void __launch_bounds__(256) eval_visible_splat_features_fwd_kernel(
+            const float* __restrict__ means,
+            const float* __restrict__ quats,
+            const float* __restrict__ scales,
+            const float* __restrict__ sh0,
+            const float* __restrict__ sb_params,
+            const uint32_t sb_lobes,
+            const float* __restrict__ viewmat,
+            const int32_t* __restrict__ radii,
+            const int32_t* __restrict__ vis_gids,
+            const uint32_t active_n,
+            float* __restrict__ dirs_out,
+            float* __restrict__ colors_out) {
+            __shared__ float s_V[9];
+            __shared__ float s_t[3];
+            __shared__ float s_campos[3];
+            if (threadIdx.x == 0) {
+                const float r00 = viewmat[0], r01 = viewmat[1], r02 = viewmat[2], tx = viewmat[3];
+                const float r10 = viewmat[4], r11 = viewmat[5], r12 = viewmat[6], ty = viewmat[7];
+                const float r20 = viewmat[8], r21 = viewmat[9], r22 = viewmat[10], tz = viewmat[11];
+                s_V[0] = r00; s_V[1] = r10; s_V[2] = r20;
+                s_V[3] = r01; s_V[4] = r11; s_V[5] = r21;
+                s_V[6] = r02; s_V[7] = r12; s_V[8] = r22;
+                s_t[0] = tx; s_t[1] = ty; s_t[2] = tz;
+                s_campos[0] = -(r00 * tx + r10 * ty + r20 * tz);
+                s_campos[1] = -(r01 * tx + r11 * ty + r21 * tz);
+                s_campos[2] = -(r02 * tx + r12 * ty + r22 * tz);
+            }
+            __syncthreads();
+
+            const uint32_t vid = blockIdx.x * blockDim.x + threadIdx.x;
+            if (vid >= active_n) {
+                return;
+            }
+            if (radii != nullptr && (radii[2u * vid] <= 0 || radii[2u * vid + 1u] <= 0)) {
+                return;
+            }
+            const uint32_t g = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[vid]) : vid;
+
+            constexpr float kShC0 = 0.2820947917738781f;
+            const float* const sh0_p = sh0 + static_cast<size_t>(g) * 3u;
+            float cr = kShC0 * __ldg(sh0_p + 0) + 0.5f;
+            float cg = kShC0 * __ldg(sh0_p + 1) + 0.5f;
+            float cb = kShC0 * __ldg(sh0_p + 2) + 0.5f;
+
+            float mx = 0.f, my = 0.f, mz = 0.f;
+            if constexpr (kUseSb || kChannels == 8u) {
+                const float* const m_p = means + static_cast<size_t>(g) * 3u;
+                mx = __ldg(m_p + 0);
+                my = __ldg(m_p + 1);
+                mz = __ldg(m_p + 2);
+            }
+
+            if constexpr (kUseSb) {
+                const float dx = mx - s_campos[0];
+                const float dy = my - s_campos[1];
+                const float dz = mz - s_campos[2];
+                if (dirs_out != nullptr) {
+                    float* const d_out = dirs_out + static_cast<size_t>(vid) * 3u;
+                    d_out[0] = dx;
+                    d_out[1] = dy;
+                    d_out[2] = dz;
+                }
+                cr = fmaxf(cr, 0.0f);
+                cg = fmaxf(cg, 0.0f);
+                cb = fmaxf(cb, 0.0f);
+                const float dir_sq = dx * dx + dy * dy + dz * dz;
+                if (dir_sq > 1e-12f) {
+                    const float inv_len = rsqrtf(dir_sq);
+                    const float vx = dx * inv_len;
+                    const float vy = dy * inv_len;
+                    const float vz = dz * inv_len;
+                    const float* const row =
+                        sb_params + static_cast<size_t>(g) * sb_lobes * kSbParamsPerLobe;
+                    auto eval_sb_lobe = [&](const float r_raw, const float g_raw, const float b_raw,
+                                            const float theta, const float phi, const float beta_raw) {
+                        float sin_t = 0.0f, cos_t = 0.0f, sin_p = 0.0f, cos_p = 0.0f;
+                        sincosf(theta, &sin_t, &cos_t);
+                        sincosf(phi, &sin_p, &cos_p);
+                        const float ax = sin_t * cos_p;
+                        const float ay = sin_t * sin_p;
+                        const float az = cos_t;
+                        const float cos_sim = vx * ax + vy * ay + vz * az;
+                        if (cos_sim <= 1e-7f) {
+                            return;
+                        }
+                        const float beta_clamped = fminf(fmaxf(beta_raw, -4.0f), 4.0f);
+                        const float exponent = 4.0f * expf(beta_clamped);
+                        const float w = exp2f(exponent * log2f(cos_sim));
+                        cr += fused_sb_softplus(r_raw) * w;
+                        cg += fused_sb_softplus(g_raw) * w;
+                        cb += fused_sb_softplus(b_raw) * w;
+                    };
+                    if (sb_lobes == 2u && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u)) {
+                        const float4* const row4 = reinterpret_cast<const float4*>(row);
+                        const float4 q0 = __ldg(row4 + 0);
+                        const float4 q1 = __ldg(row4 + 1);
+                        const float4 q2 = __ldg(row4 + 2);
+                        eval_sb_lobe(q0.x, q0.y, q0.z, q0.w, q1.x, q1.y);
+                        eval_sb_lobe(q1.z, q1.w, q2.x, q2.y, q2.z, q2.w);
+                    } else {
+                        for (uint32_t l = 0; l < sb_lobes; ++l) {
+                            const float* const lobe = row + l * kSbParamsPerLobe;
+                            eval_sb_lobe(lobe[0], lobe[1], lobe[2], lobe[3], lobe[4], lobe[5]);
+                        }
+                    }
+                }
+            }
+
+            float* const out = colors_out + static_cast<size_t>(vid) * kChannels;
+            if constexpr (kChannels == 8u) {
+                const mat3 V(
+                    s_V[0], s_V[1], s_V[2],
+                    s_V[3], s_V[4], s_V[5],
+                    s_V[6], s_V[7], s_V[8]);
+                const vec3 p = V * vec3(mx, my, mz) + vec3(s_t[0], s_t[1], s_t[2]);
+                const float4 q4 = __ldg(reinterpret_cast<const float4*>(quats + static_cast<size_t>(g) * 4u));
+                const float* const sc_p = scales + static_cast<size_t>(g) * 3u;
+                const float sc0 = __ldg(sc_p + 0), sc1 = __ldg(sc_p + 1), sc2 = __ldg(sc_p + 2);
+                const int axis = (sc0 <= sc1 && sc0 <= sc2) ? 0 : (sc1 <= sc2 ? 1 : 2);
+                const vec3 normal = V * quat_rotmat_col(vec4(q4.x, q4.y, q4.z, q4.w), axis);
+                const float sign = dot(normal, p) > 0.f ? -1.f : 1.f;
+                const float nx = sign * normal.x;
+                const float ny = sign * normal.y;
+                const float nz = sign * normal.z;
+                if ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+                    float4* const out4 = reinterpret_cast<float4*>(out);
+                    out4[0] = make_float4(cr, cg, cb, 0.f);
+                    out4[1] = make_float4(nx, ny, nz, 0.f);
+                } else {
+                    out[0] = cr;
+                    out[1] = cg;
+                    out[2] = cb;
+                    out[3] = 0.f;
+                    out[4] = nx;
+                    out[5] = ny;
+                    out[6] = nz;
+                    out[7] = 0.f;
+                }
+            } else if constexpr (kChannels == 4u) {
+                if ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+                    *reinterpret_cast<float4*>(out) = make_float4(cr, cg, cb, 0.f);
+                } else {
+                    out[0] = cr;
+                    out[1] = cg;
+                    out[2] = cb;
+                    out[3] = 0.f;
+                }
+            } else {
+                out[0] = cr;
+                out[1] = cg;
+                out[2] = cb;
+            }
+        }
+
         template <bool Backward>
         __global__ void features_kernel(const float* means, const float* quats, const float* scales,
                                         const float* views, float* features,
@@ -46,6 +227,13 @@ namespace gsplat_lfs {
                                         const int32_t* radii, const int32_t* vis_gids) {
             if (channels != 8)
                 return;
+            __shared__ float s_v0[12];
+            if (C == 1u && threadIdx.x < 12) {
+                s_v0[threadIdx.x] = views[threadIdx.x];
+            }
+            if (C == 1u) {
+                __syncthreads();
+            }
             const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= N * C)
                 return;
@@ -61,13 +249,14 @@ namespace gsplat_lfs {
                     return;
             }
             const uint32_t g = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[i]) : (i % N);
-            const float* v = views + (i / N) * 16;
+            const float* v = (C == 1u) ? s_v0 : (views + (i / N) * 16);
             const mat3 V = camera_rotation(v);
             const vec3 p = V * vec3(means[3 * g], means[3 * g + 1], means[3 * g + 2]) + vec3(v[3], v[7], v[11]);
             (void)gm;
-            const vec4 q(quats[4 * g], quats[4 * g + 1], quats[4 * g + 2], quats[4 * g + 3]);
+            const float4 q4 = *reinterpret_cast<const float4*>(quats + static_cast<size_t>(g) * 4u);
+            const vec4 q(q4.x, q4.y, q4.z, q4.w);
             const int axis = min_axis(scales + 3 * g);
-            const vec3 normal = V * quat_to_rotmat(q)[axis];
+            const vec3 normal = V * quat_rotmat_col(q, axis);
             const float sign = dot(normal, p) > 0 ? -1.f : 1.f;
             if constexpr (!Backward) {
                 for (int c = 0; c < 3; ++c)
@@ -78,8 +267,17 @@ namespace gsplat_lfs {
                 gR[axis] = gn;
                 vec4 grad(0.f);
                 quat_to_rotmat_vjp(q, gR, grad);
-                for (int c = 0; c < 4; ++c)
-                    atomicAdd(gq + 4 * g + c, grad[c]);
+                if (C == 1u) {
+                    // For C == 1, g is strictly unique across i in [0, N): lock-free direct writes.
+                    float* const dst = gq + static_cast<size_t>(g) * 4u;
+                    dst[0] += grad[0];
+                    dst[1] += grad[1];
+                    dst[2] += grad[2];
+                    dst[3] += grad[3];
+                } else {
+                    for (int c = 0; c < 4; ++c)
+                        atomicAdd(gq + 4 * g + c, grad[c]);
+                }
             }
         }
         __global__ void flatten_kernel(const float* s, float* gs, uint32_t N, float weight, const float* blend_peak) {
@@ -129,5 +327,42 @@ namespace gsplat_lfs {
             return;
         expected_depth_kernel<<<(pixels + 255) / 256, 256, 0, stream>>>(depth, alpha, gd, ga, pixels, skip_alpha_grad);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.expected_depth");
+    }
+    void eval_visible_splat_features_fwd(
+        const float* means,
+        const float* quats,
+        const float* scales,
+        const float* sh0,
+        const float* sb_params,
+        const uint32_t sb_lobes,
+        const float* viewmat,
+        const int32_t* radii,
+        const int32_t* vis_gids,
+        const uint32_t active_n,
+        const uint32_t channels,
+        float* dirs_out,
+        float* colors_out,
+        cudaStream_t stream) {
+        if (active_n == 0u) {
+            return;
+        }
+        const uint32_t blocks = (active_n + 255u) / 256u;
+        const bool use_sb = (sb_lobes > 0u && sb_params != nullptr);
+        auto launch = [&]<bool kUseSb, uint32_t kCh>() {
+            eval_visible_splat_features_fwd_kernel<kUseSb, kCh><<<blocks, 256u, 0, stream>>>(
+                means, quats, scales, sh0, sb_params, sb_lobes, viewmat, radii, vis_gids,
+                active_n, dirs_out, colors_out);
+            LFS_CUDA_LAUNCH_CHECK(stream, "gut.eval_visible_splat_features_fwd");
+        };
+        if (channels == 8u) {
+            if (use_sb) launch.template operator()<true, 8u>();
+            else launch.template operator()<false, 8u>();
+        } else if (channels == 4u) {
+            if (use_sb) launch.template operator()<true, 4u>();
+            else launch.template operator()<false, 4u>();
+        } else {
+            if (use_sb) launch.template operator()<true, 3u>();
+            else launch.template operator()<false, 3u>();
+        }
     }
 } // namespace gsplat_lfs

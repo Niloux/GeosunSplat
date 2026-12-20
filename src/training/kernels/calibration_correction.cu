@@ -78,6 +78,37 @@ namespace geosun::splat::training {
             s.v = p.y - s.y;
             return true;
         }
+        constexpr int kMaxSmemRowPoints = 256;
+
+        __device__ __forceinline__ const float2* load_row_to_smem(
+            const float2* __restrict__ row,
+            float2* __restrict__ s_row,
+            const int side) {
+            const int points = side * side;
+            if (points <= kMaxSmemRowPoints) {
+                for (int i = static_cast<int>(threadIdx.x); i < points; i += static_cast<int>(blockDim.x)) {
+                    s_row[i] = row[i];
+                }
+                __syncthreads();
+                return s_row;
+            }
+            return row;
+        }
+
+        __device__ __forceinline__ void cubic_weights(const float f, float (&w)[4]) {
+            const float f2 = f * f;
+            const float f3 = f2 * f;
+            w[0] = 0.5f * (-f + 2.0f * f2 - f3);
+            w[1] = 1.0f + 0.5f * (-5.0f * f2 + 3.0f * f3);
+            w[2] = 0.5f * (f + 4.0f * f2 - 3.0f * f3);
+            w[3] = 0.5f * (-f2 + f3);
+        }
+
+        __device__ __forceinline__ float dot4(const float (&w)[4],
+                                              const float a, const float b, const float c, const float d) {
+            return __fmaf_rn(w[0], a, __fmaf_rn(w[1], b, __fmaf_rn(w[2], c, w[3] * d)));
+        }
+
         __device__ float cubic(float a, float b, float c, float d, float f) {
             return b + .5f * f * ((c - a) + f * ((2 * a - 5 * b + 4 * c - d) + f * (3 * (b - c) + d - a)));
         }
@@ -231,18 +262,27 @@ namespace geosun::splat::training {
                 return valid_sum / static_cast<float>(valid_count);
             return fallback;
         }
-        template <class Pixel>
-        __global__ __launch_bounds__(256, 3) void sample(Tile t, const Pixel* src, const float* render, const float2* row, float* output, Maps maps) {
+        template <class Pixel, bool HasMask, bool HasAlpha>
+        __global__ __launch_bounds__(256, (HasAlpha || (HasMask && sizeof(Pixel) > 1)) ? 2 : 4) void sample(Tile t, const Pixel* __restrict__ src,
+                                                         const float* __restrict__ render,
+                                                         const float2* __restrict__ row,
+                                                         float* __restrict__ output, Maps maps) {
+            __shared__ float2 s_row[kMaxSmemRowPoints];
+            const float2* const row_ptr = load_row_to_smem(row, s_row, t.side);
+
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
             if (a >= n)
                 return;
-            const auto p = locate(t, a % t.w + t.x, a / t.w + t.y, row);
+            const int ay = a / t.w;
+            const int ax = a - ay * t.w;
+            const auto p = locate(t, ax + t.x, ay + t.y, row_ptr);
             Source s{};
             const bool valid = source(p, t, s);
-            const int pixels = t.width * t.height, dest = (a / t.w + t.y) * t.width + a % t.w + t.x;
+            const int pixels = t.width * t.height, dest = (ay + t.y) * t.width + ax + t.x;
+
             int q = 0;
             int target_band = 2;
-            if (maps.mask) {
+            if constexpr (HasMask) {
                 // Edge-clamp the warped mask instead of zeroing OOB pixels, so segmented foregrounds
                 // touching the frame border are not carved by mask opacity penalties.
                 const int qy = line(t, static_cast<int>(floorf(p.y + .5f)));
@@ -251,47 +291,159 @@ namespace geosun::splat::training {
                 if (maps.mask_segment_and_ignore)
                     target_band = mask_band(maps, q);
             }
-            const auto tap_valid = [&](int i) {
-                if (!maps.mask_segment_and_ignore)
-                    return mask_at_valid(maps, i);
-                return target_band > 0 && mask_band(maps, i) == target_band;
-            };
-            constexpr float scale = sizeof(Pixel) == 1 ? 1.f / 255.f : 1.f;
-            for (int c = 0; c < 3; ++c) {
-                const Pixel* plane = src + c * pixels;
-                const float render_val = render[c * n + a];
-                // Each tap is composited over the destination's background; the tap weights sum to one, so the
-                // background enters once and unshifted.
-                const auto read_over = [&](float background, int i) {
-                    const float alpha = fminf(fmaxf(maps.alpha[i], 0.f), 1.f);
-                    return float(plane[i]) * scale * alpha + background * (1 - alpha);
-                };
-                const auto over = [&](float background) {
-                    const auto tap = [&](int i) { return read_over(background, i); };
-                    if (maps.mask)
-                        return sample_cubic_masked(s, t, tap, tap_valid, render_val);
-                    return sample_cubic(s, t, tap);
-                };
-                float value = render_val;
-                if (valid && maps.alpha) {
-                    value = over(maps.background_image ? maps.background[c * pixels + dest] : maps.background[c]);
-                } else if (valid) {
-                    const auto tap = [&](int i) {
-                        if constexpr (sizeof(Pixel) == 1)
-                            return float(plane[i]) * (1.f / 255.f);
-                        else
-                            return float(plane[i]);
-                    };
-                    if (maps.mask)
-                        value = sample_cubic_masked(s, t, tap, tap_valid, render_val);
-                    else
-                        value = sample_cubic(s, t, tap);
+            const auto tap_valid = [&](const int i) -> bool {
+                if constexpr (!HasMask) {
+                    return true;
+                } else {
+                    if (!maps.mask_segment_and_ignore)
+                        return mask_at_valid(maps, i);
+                    return target_band > 0 && mask_band(maps, i) == target_band;
                 }
-                if (maps.stable)
-                    maps.stable[c * pixels + dest] = valid ? over(maps.stable_background[c]) : value;
+            };
+
+            constexpr float scale = sizeof(Pixel) == 1 ? (1.f / 255.f) : 1.f;
+            const bool exact_tap = valid && (s.u == 0.0f && s.v == 0.0f);
+            int xs[4] = {0, 0, 0, 0};
+            int rows[4] = {0, 0, 0, 0};
+            float wx[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+            float wy[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+            uint32_t valid_bits = 0xffffu;
+            float bilin_w = 0.0f;
+            int valid_count = 16;
+            bool exact_valid = true;
+
+            if (valid) {
+                if (exact_tap) {
+                    if constexpr (HasMask) {
+                        exact_valid = tap_valid(s.y * t.width + s.x);
+                    }
+                } else {
+                    xs[0] = column(t, s.x - 1);
+                    xs[1] = column(t, s.x);
+                    xs[2] = column(t, s.x + 1);
+                    xs[3] = column(t, s.x + 2);
+                    rows[0] = line(t, s.y - 1) * t.width;
+                    rows[1] = line(t, s.y) * t.width;
+                    rows[2] = line(t, s.y + 1) * t.width;
+                    rows[3] = line(t, s.y + 2) * t.width;
+                    cubic_weights(s.u, wx);
+                    cubic_weights(s.v, wy);
+                    if constexpr (HasMask) {
+                        valid_bits = 0u;
+                        valid_count = 0;
+                        bilin_w = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float bwy = (j == 1) ? (1.0f - s.v) : s.v;
+#pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                if (tap_valid(rows[j] + xs[k])) {
+                                    valid_bits |= (1u << (j * 4 + k));
+                                    ++valid_count;
+                                    if ((j == 1 || j == 2) && (k == 1 || k == 2)) {
+                                        bilin_w += ((k == 1) ? (1.0f - s.u) : s.u) * bwy;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const bool all_valid = !HasMask || (valid_bits == 0xffffu);
+
+            auto eval_channel = [&](const Pixel* __restrict__ plane, const float bg, const bool use_bg,
+                                    const int c) -> float {
+                auto read_tap = [&](const int idx) -> float {
+                    const float px = static_cast<float>(plane[idx]) * scale;
+                    if constexpr (HasAlpha) {
+                        if (use_bg) {
+                            const float al = fminf(fmaxf(maps.alpha[idx], 0.f), 1.f);
+                            return __fmaf_rn(px - bg, al, bg);
+                        }
+                    }
+                    return px;
+                };
+
+                if (!valid) {
+                    return render[c * n + a];
+                }
+                if (exact_tap) {
+                    if constexpr (HasMask) {
+                        if (!exact_valid)
+                            return render[c * n + a];
+                    }
+                    return read_tap(s.y * t.width + s.x);
+                }
+                if (all_valid) {
+                    float lines[4];
+                    float low = 0.0f, high = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int r = rows[j];
+                        const float t0 = read_tap(r + xs[0]);
+                        const float t1 = read_tap(r + xs[1]);
+                        const float t2 = read_tap(r + xs[2]);
+                        const float t3 = read_tap(r + xs[3]);
+                        if (j == 1) {
+                            low = fminf(t1, t2);
+                            high = fmaxf(t1, t2);
+                        } else if (j == 2) {
+                            low = fminf(low, fminf(t1, t2));
+                            high = fmaxf(high, fmaxf(t1, t2));
+                        }
+                        lines[j] = dot4(wx, t0, t1, t2, t3);
+                    }
+                    const float val = dot4(wy, lines[0], lines[1], lines[2], lines[3]);
+                    return fminf(fmaxf(val, low), high);
+                }
+                // Masked boundary fallback: bilin over 2x2 valid inner taps, else mean of 4x4 valid taps, else render.
+                if (bilin_w > 0.0f) {
+                    float sum = 0.0f;
+                    const float w11 = (1.0f - s.u) * (1.0f - s.v);
+                    const float w12 = s.u * (1.0f - s.v);
+                    const float w21 = (1.0f - s.u) * s.v;
+                    const float w22 = s.u * s.v;
+                    if (valid_bits & (1u << (1 * 4 + 1))) sum += w11 * read_tap(rows[1] + xs[1]);
+                    if (valid_bits & (1u << (1 * 4 + 2))) sum += w12 * read_tap(rows[1] + xs[2]);
+                    if (valid_bits & (1u << (2 * 4 + 1))) sum += w21 * read_tap(rows[2] + xs[1]);
+                    if (valid_bits & (1u << (2 * 4 + 2))) sum += w22 * read_tap(rows[2] + xs[2]);
+                    return sum / bilin_w;
+                }
+                if (valid_count > 0) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int r = rows[j];
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            if (valid_bits & (1u << (j * 4 + k))) {
+                                sum += read_tap(r + xs[k]);
+                            }
+                        }
+                    }
+                    return sum / static_cast<float>(valid_count);
+                }
+                return render[c * n + a];
+            };
+
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const Pixel* const plane = src + c * pixels;
+                float value;
+                if constexpr (HasAlpha) {
+                    const float bg = maps.background_image ? maps.background[c * pixels + dest] : maps.background[c];
+                    value = eval_channel(plane, bg, true, c);
+                    if (maps.stable) {
+                        maps.stable[c * pixels + dest] = valid ? eval_channel(plane, maps.stable_background[c], true, c) : value;
+                    }
+                } else {
+                    value = eval_channel(plane, 0.0f, false, c);
+                }
                 output[c * n + a] = value;
             }
-            if (maps.mask) {
+
+            if constexpr (HasMask) {
                 if (maps.mask_float)
                     static_cast<float*>(maps.out_mask)[a] = static_cast<const float*>(maps.mask)[q];
                 else
@@ -356,60 +508,127 @@ namespace geosun::splat::training {
             }
         }
 
-        __global__ void clear_outside_tile(Tile t, const float2* row, float* grad) {
-            const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
-            Source s{};
-            if (a >= n || source(locate(t, a % t.w + t.x, a / t.w + t.y, row), t, s))
-                return;
-            for (int c = 0; c < 3; ++c)
-                grad[c * n + a] = 0;
-        }
-
-        // The prior's own grid is a tile covering the whole photograph at the prior's resolution.
-        __global__ void follow_prior(Tile t, const float2* row, const float* src, float* output, int channels) {
+        __global__ void clear_outside_tile(Tile t, const float2* __restrict__ row, float* __restrict__ grad) {
+            __shared__ float2 s_row[kMaxSmemRowPoints];
+            const float2* const row_ptr = load_row_to_smem(row, s_row, t.side);
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
             if (a >= n)
                 return;
+            const int ay = a / t.w;
+            const int ax = a - ay * t.w;
             Source s{};
-            const bool inside = source(locate(t, a % t.w, a / t.w, row), t, s);
-            if (inside && s.u == 0 && s.v == 0) {
-                for (int c = 0; c < channels; ++c)
-                    output[c * n + a] = src[c * n + s.y * t.w + s.x];
+            if (source(locate(t, ax + t.x, ay + t.y, row_ptr), t, s))
+                return;
+            grad[0 * n + a] = 0.0f;
+            grad[1 * n + a] = 0.0f;
+            grad[2 * n + a] = 0.0f;
+        }
+
+        // The prior's own grid is a tile covering the whole photograph at the prior's resolution.
+        template <int Channels>
+        __global__ void follow_prior(Tile t, const float2* __restrict__ row,
+                                     const float* __restrict__ src, float* __restrict__ output) {
+            __shared__ float2 s_row[kMaxSmemRowPoints];
+            const float2* const row_ptr = load_row_to_smem(row, s_row, t.side);
+
+            const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
+            if (a >= n)
+                return;
+            const int ay = a / t.w;
+            const int ax = a - ay * t.w;
+            Source s{};
+            const bool inside = source(locate(t, ax, ay, row_ptr), t, s);
+            constexpr float kMinPriorNormSq = kernels::kNormalLossMinPriorNorm * kernels::kNormalLossMinPriorNorm;
+            if (inside && s.u == 0.0f && s.v == 0.0f) {
+                const int src_i = s.y * t.w + s.x;
+                if constexpr (Channels == 1) {
+                    const float v = src[src_i];
+                    output[a] = (isfinite(v) && v > 0.0f) ? v : 0.0f;
+                } else {
+                    const float t0 = src[0 * n + src_i];
+                    const float t1 = src[1 * n + src_i];
+                    const float t2 = src[2 * n + src_i];
+                    const float len_sq = t0 * t0 + t1 * t1 + t2 * t2;
+                    if (isfinite(t0) && isfinite(t1) && isfinite(t2) && len_sq >= kMinPriorNormSq) {
+                        const float norm = rsqrtf(len_sq);
+                        output[0 * n + a] = t0 * norm;
+                        output[1 * n + a] = t1 * norm;
+                        output[2 * n + a] = t2 * norm;
+                    } else {
+                        output[0 * n + a] = 0.0f;
+                        output[1 * n + a] = 0.0f;
+                        output[2 * n + a] = 0.0f;
+                    }
+                }
                 return;
             }
-            float sum[3]{}, total = 0;
-            for (int k = 0; inside && k < 4; ++k) {
-                const float w = (k & 1 ? s.u : 1 - s.u) * (k & 2 ? s.v : 1 - s.v);
-                const int i = line(t, s.y + (k >> 1)) * t.w + column(t, s.x + (k & 1));
-                float tap[3]{}, length = 0;
-                bool finite = true;
-                for (int c = 0; c < channels; ++c) {
-                    tap[c] = src[c * n + i];
-                    finite &= isfinite(tap[c]);
-                    length += tap[c] * tap[c];
+            float sum[Channels];
+#pragma unroll
+            for (int c = 0; c < Channels; ++c)
+                sum[c] = 0.0f;
+            float total = 0.0f;
+            if (inside) {
+                const int x0 = column(t, s.x);
+                const int x1 = column(t, s.x + 1);
+                const int y0 = line(t, s.y) * t.w;
+                const int y1 = line(t, s.y + 1) * t.w;
+                const float ws[4] = {(1.0f - s.u) * (1.0f - s.v), s.u * (1.0f - s.v),
+                                     (1.0f - s.u) * s.v, s.u * s.v};
+                const int idxs[4] = {y0 + x0, y0 + x1, y1 + x0, y1 + x1};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float w = ws[k];
+                    if (!(w > 0.0f))
+                        continue;
+                    const int i = idxs[k];
+                    if constexpr (Channels == 1) {
+                        const float v = src[i];
+                        if (isfinite(v) && v > 0.0f) {
+                            sum[0] += w * v;
+                            total += w;
+                        }
+                    } else {
+                        const float t0 = src[0 * n + i];
+                        const float t1 = src[1 * n + i];
+                        const float t2 = src[2 * n + i];
+                        const float len_sq = t0 * t0 + t1 * t1 + t2 * t2;
+                        if (isfinite(t0) && isfinite(t1) && isfinite(t2) && len_sq >= kMinPriorNormSq) {
+                            sum[0] += w * t0;
+                            sum[1] += w * t1;
+                            sum[2] += w * t2;
+                            total += w;
+                        }
+                    }
                 }
-                const bool valid = finite && (channels == 1 ? tap[0] > 0 : sqrtf(length) >= kernels::kNormalLossMinPriorNorm);
-                if (!(w > 0 && valid))
-                    continue;
-                for (int c = 0; c < channels; ++c)
-                    sum[c] += w * tap[c];
-                total += w;
             }
-            float length = 0;
-            for (int c = 0; c < channels; ++c) {
-                sum[c] = total > 0 ? sum[c] / total : 0;
-                length += sum[c] * sum[c];
+            if constexpr (Channels == 1) {
+                output[a] = total > 0.0f ? (sum[0] / total) : 0.0f;
+            } else {
+                const float inv_t = total > 0.0f ? (1.0f / total) : 0.0f;
+                const float s0 = sum[0] * inv_t;
+                const float s1 = sum[1] * inv_t;
+                const float s2 = sum[2] * inv_t;
+                const float len_sq = s0 * s0 + s1 * s1 + s2 * s2;
+                const float norm = len_sq > 0.0f ? rsqrtf(len_sq) : 1.0f;
+                output[0 * n + a] = s0 * norm;
+                output[1 * n + a] = s1 * norm;
+                output[2 * n + a] = s2 * norm;
             }
-            const float norm = channels == 3 && length > 0 ? rsqrtf(length) : 1.f;
-            for (int c = 0; c < channels; ++c)
-                output[c * n + a] = sum[c] * norm;
         }
 
         // Each block owns four corners of a single cell. Only the update gathers across cells.
-        __global__ void accumulate_tile(Tile t, const float2* row, const float* image, const float* rendered,
-                                        const float* grad, const float* raw_grad, const void* weight, bool float_weight, float values,
-                                        const float* values_device, int margin, float* partials, int chunks, bool first) {
+        __global__ void accumulate_tile(Tile t, const float2* __restrict__ row, const float* __restrict__ image,
+                                        const float* __restrict__ rendered,
+                                        const float* __restrict__ grad, const float* __restrict__ raw_grad,
+                                        const void* __restrict__ weight, bool float_weight, float values,
+                                        const float* __restrict__ values_device, int margin,
+                                        float* __restrict__ partials, int chunks, bool first) {
+            __shared__ float2 s_row[kMaxSmemRowPoints];
+            const float2* const row_ptr = load_row_to_smem(row, s_row, t.side);
+
             const float normalization = values_device ? *values_device : values;
+            const float neg_eps_norm = -epsilon * normalization;
+            const int plane_stride = t.w * t.h;
             const int cells = t.side - 1;
             const int cell = blockIdx.y, col = cell % cells, r = cell / cells;
             const int x0 = (2 * col * t.width + cells - 1) / (2 * cells), x1 = (2 * (col + 1) * t.width + cells - 1) / (2 * cells);
@@ -420,16 +639,20 @@ namespace geosun::splat::training {
             const bool seam = t.wrap && t.w == t.width;
             float sums[4][5]{};
             bool differs = false;
+            const int cell_w = x1 - x0;
+            const int cell_n = cell_w * (y1 - y0);
             for (int j = threadIdx.x; j < chunk; j += threads) {
                 const int idx = chunk * blockIdx.x + j;
-                if (idx >= (x1 - x0) * (y1 - y0))
+                if (idx >= cell_n)
                     break;
-                const int x = x0 + idx % (x1 - x0), y = y0 + idx / (x1 - x0);
+                const int cy = idx / cell_w;
+                const int cx = idx - cy * cell_w;
+                const int x = x0 + cx, y = y0 + cy;
                 const int xx = x - t.x, yy = y - t.y;
                 if (xx < 0 || yy < 0 || xx >= t.w || yy >= t.h)
                     continue;
                 const int a = yy * t.w + xx;
-                const auto p = locate(t, x, y, row);
+                const auto p = locate(t, x, y, row_ptr);
                 Source s{};
                 if (!source(p, t, s))
                     continue;
@@ -448,13 +671,14 @@ namespace geosun::splat::training {
                         continue;
                 }
                 float q[5]{}, ss = 0;
+#pragma unroll
                 for (int c = 0; c < 3; ++c) {
-                    const int i = c * t.w * t.h + a;
+                    const int i = c * plane_stride + a;
                     const float dx = .5f * t.sx * (image[i + right] - image[i + left]);
                     const float dy = .5f * t.sy * (image[i + t.w] - image[i - t.w]);
                     const float residual = image[i] - rendered[i];
                     ss += residual * residual;
-                    const float g = grad ? -epsilon * normalization * (grad[i] + (raw_grad ? raw_grad[i] : 0.0f)) : residual;
+                    const float g = grad ? neg_eps_norm * (grad[i] + (raw_grad ? raw_grad[i] : 0.0f)) : residual;
                     q[0] += dx * g;
                     q[1] += dy * g;
                     q[2] += dx * dx;
@@ -501,36 +725,72 @@ namespace geosun::splat::training {
             }
         }
         __global__ void update_row(float2* row, const float* partials, int chunks, Tile t, Solver solver, float step) {
-            const int side = t.side, cells = side - 1, points = side * side;
-            const int i = threadIdx.x, x = i % side, y = i / side;
-            extern __shared__ float2 shared[];
-            float2* old = shared;
+            const int side = t.side, cells = side - 1, points = side * side, num_cells = cells * cells;
+            extern __shared__ float smem[];
+            float* cell_sums = smem;
+            // Align float2* to 8 bytes after num_cells * 20 floats (20 is even, so already 8-byte aligned).
+            float2* old = reinterpret_cast<float2*>(cell_sums + num_cells * 20);
             float* trace = reinterpret_cast<float*>(old + points);
-            float q[5]{};
-            bool differs = false;
-            for (int k = 0; k < 4; ++k) {
-                int cx = x - (k & 1);
-                const int cy = y - (k >> 1);
-                // A panorama's first and last control column are one longitude: both gather the cells on either side.
-                if (t.wrap && cx < 0)
-                    cx = cells - 1;
-                if (t.wrap && cx == cells)
-                    cx = 0;
-                if (cx < 0 || cx >= cells || cy < 0 || cy >= cells)
-                    continue;
-                for (int j = 0; j < chunks; ++j) {
-                    const auto* block = partials + ((cy * cells + cx) * chunks + j) * partial_size;
-                    differs |= block[20] != 0;
-                    for (int f = 0; f < 5; ++f)
-                        q[f] += block[k * 5 + f];
+
+            const int tid = static_cast<int>(threadIdx.x);
+            const int group = tid >> 2;
+            const int sub = tid & 3;
+            const int n_groups = static_cast<int>(blockDim.x) >> 2;
+            bool any_diff = false;
+            for (int cell = group; cell < num_cells; cell += n_groups) {
+                float acc[20]{};
+                for (int j = sub; j < chunks; j += 4) {
+                    const float* block = partials + (cell * chunks + j) * partial_size;
+                    any_diff |= (block[20] != 0.0f);
+#pragma unroll
+                    for (int f = 0; f < 20; ++f) {
+                        acc[f] += block[f];
+                    }
+                }
+#pragma unroll
+                for (int f = 0; f < 20; ++f) {
+                    acc[f] += __shfl_xor_sync(0xffffffffu, acc[f], 1);
+                    acc[f] += __shfl_xor_sync(0xffffffffu, acc[f], 2);
+                }
+                if (sub == 0) {
+                    float* dst = cell_sums + cell * 20;
+#pragma unroll
+                    for (int f = 0; f < 20; ++f) {
+                        dst[f] = acc[f];
+                    }
                 }
             }
-            old[i] = row[i];
-            trace[i] = q[2] + q[4];
-            if (!__syncthreads_or(differs)) {
-                // Equal images can leave roundoff in a windowed loss derivative.
-                q[0] = q[1] = 0;
+            const bool block_differs = (__syncthreads_or(any_diff) != 0);
+
+            float q[5]{};
+            const int i = tid, x = i % side, y = i / side;
+            if (i < points) {
+                for (int k = 0; k < 4; ++k) {
+                    int cx = x - (k & 1);
+                    const int cy = y - (k >> 1);
+                    // A panorama's first and last control column are one longitude: both gather the cells on either side.
+                    if (t.wrap && cx < 0)
+                        cx = cells - 1;
+                    if (t.wrap && cx == cells)
+                        cx = 0;
+                    if (cx < 0 || cx >= cells || cy < 0 || cy >= cells)
+                        continue;
+                    const float* cs = cell_sums + (cy * cells + cx) * 20 + k * 5;
+#pragma unroll
+                    for (int f = 0; f < 5; ++f) {
+                        q[f] += cs[f];
+                    }
+                }
+                if (!block_differs) {
+                    // Equal images can leave roundoff in a windowed loss derivative.
+                    q[0] = q[1] = 0.0f;
+                }
+                old[i] = row[i];
+                trace[i] = q[2] + q[4];
             }
+            __syncthreads();
+            if (i >= points)
+                return;
             float mean = 0;
             for (int j = 0; j < points; ++j)
                 mean += trace[j];
@@ -642,7 +902,19 @@ namespace geosun::splat::training {
         }
         const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot * points;
         auto launch = [&](auto src) {
-            sample<<<(w * h + 255) / 256, 256, 0, stream>>>(tile_, src, render.ptr<float>(), row, image_.ptr<float>(), maps);
+            using Pixel = std::remove_cv_t<std::remove_pointer_t<decltype(src)>>;
+            const int blocks = static_cast<int>((w * h + 255) / 256);
+            const bool has_mask = (maps.mask != nullptr);
+            const bool has_alpha = (maps.alpha != nullptr);
+            if (!has_mask && !has_alpha) {
+                sample<Pixel, false, false><<<blocks, 256, 0, stream>>>(tile_, src, render.ptr<float>(), row, image_.ptr<float>(), maps);
+            } else if (has_mask && !has_alpha) {
+                sample<Pixel, true, false><<<blocks, 256, 0, stream>>>(tile_, src, render.ptr<float>(), row, image_.ptr<float>(), maps);
+            } else if (!has_mask && has_alpha) {
+                sample<Pixel, false, true><<<blocks, 256, 0, stream>>>(tile_, src, render.ptr<float>(), row, image_.ptr<float>(), maps);
+            } else {
+                sample<Pixel, true, true><<<blocks, 256, 0, stream>>>(tile_, src, render.ptr<float>(), row, image_.ptr<float>(), maps);
+            }
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.sample");
         };
         if (photo.dtype() == DataType::UInt8)
@@ -732,7 +1004,11 @@ namespace geosun::splat::training {
         auto output = Tensor::empty(shape, Device::CUDA);
         output.set_stream(stream);
         const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot_ * points;
-        follow_prior<<<(w * h + 255) / 256, 256, 0, stream>>>(t, row, prior.ptr<float>(), output.ptr<float>(), channels);
+        if (channels == 1) {
+            follow_prior<1><<<(w * h + 255) / 256, 256, 0, stream>>>(t, row, prior.ptr<float>(), output.ptr<float>());
+        } else {
+            follow_prior<3><<<(w * h + 255) / 256, 256, 0, stream>>>(t, row, prior.ptr<float>(), output.ptr<float>());
+        }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.follow_prior");
         return output;
     }
@@ -740,9 +1016,13 @@ namespace geosun::splat::training {
     void CalibrationCorrection::update() {
         const auto stream = getCurrentCUDAStream();
         const int points = tile_.side * tile_.side;
+        const int cells = tile_.side - 1;
+        const int num_cells = cells * cells;
+        const int threads = std::max(256, ((points + 31) / 32) * 32);
+        const size_t smem_bytes = static_cast<size_t>(num_cells * 20 + 3 * points) * sizeof(float);
         auto row = reinterpret_cast<float2*>(field_.ptr<float>()) + slot_ * points;
-        update_row<<<1, points, 3 * points * sizeof(float), stream>>>(row, partials_.ptr<float>(), chunks_for(tile_), tile_, constants,
-                                                                      step_);
+        update_row<<<1, threads, smem_bytes, stream>>>(row, partials_.ptr<float>(), chunks_for(tile_), tile_, constants,
+                                                       step_);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update");
     }
 
@@ -818,8 +1098,8 @@ namespace geosun::splat::training {
                                       Device::CUDA, DataType::Float32);
             if (out.depth.stream() != stream)
                 out.depth.set_stream(stream);
-            follow_prior<<<(w * h + 255) / 256, 256, 0, stream>>>(
-                t, row, depth_c.ptr<float>(), out.depth.ptr<float>(), 1);
+            follow_prior<1><<<(w * h + 255) / 256, 256, 0, stream>>>(
+                t, row, depth_c.ptr<float>(), out.depth.ptr<float>());
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.preview_depth");
         }
 
@@ -834,8 +1114,8 @@ namespace geosun::splat::training {
                                        Device::CUDA, DataType::Float32);
             if (out.normal.stream() != stream)
                 out.normal.set_stream(stream);
-            follow_prior<<<(w * h + 255) / 256, 256, 0, stream>>>(
-                t, row, normal_c.ptr<float>(), out.normal.ptr<float>(), 3);
+            follow_prior<3><<<(w * h + 255) / 256, 256, 0, stream>>>(
+                t, row, normal_c.ptr<float>(), out.normal.ptr<float>());
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.preview_normal");
         }
 

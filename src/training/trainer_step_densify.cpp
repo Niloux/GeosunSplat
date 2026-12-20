@@ -342,12 +342,24 @@ namespace geosun::splat::training {
                                 solid_mask_is_band = false;
                             }
                         }
-                        const auto launch_roi_map = [&](const float outside_weight, geosun::splat::core::Tensor& map) {
+                        const auto launch_roi_map = [&](const float outside_weight,
+                                                        geosun::splat::core::Tensor& map,
+                                                        geosun::splat::core::Tensor* map_zero_outside = nullptr) {
                             if (!map.is_valid() || map.shape() != roi_shape)
                                 map = geosun::splat::core::Tensor::empty(roi_shape, geosun::splat::core::Device::CUDA,
                                                                geosun::splat::core::DataType::Float32);
                             if (map.stream() != roi_stream)
                                 map.set_stream(roi_stream);
+                            float* zero_ptr = nullptr;
+                            if (map_zero_outside != nullptr) {
+                                if (!map_zero_outside->is_valid() || map_zero_outside->shape() != roi_shape)
+                                    *map_zero_outside = geosun::splat::core::Tensor::empty(
+                                        roi_shape, geosun::splat::core::Device::CUDA,
+                                        geosun::splat::core::DataType::Float32);
+                                if (map_zero_outside->stream() != roi_stream)
+                                    map_zero_outside->set_stream(roi_stream);
+                                zero_ptr = map_zero_outside->ptr<float>();
+                            }
                             geosun::splat::training::kernels::launch_roi_weight_map(
                                 cam->world_view_transform_ptr(),
                                 cam->cam_position_ptr(),
@@ -370,12 +382,18 @@ namespace geosun::splat::training {
                                 keep_unrendered_in_roi,
                                 unrendered_solid_u8,
                                 unrendered_solid_f32,
-                                solid_mask_is_band);
-                            map.sync_to_stream(geosun::splat::core::getCurrentCUDAStream());
+                                solid_mask_is_band,
+                                zero_ptr);
+                            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
+                            map.sync_to_stream(cur_stream);
+                            if (map_zero_outside != nullptr)
+                                map_zero_outside->sync_to_stream(cur_stream);
                         };
                         const bool roi_surface_applied = roi_loss_weighting && roi_surface;
                         if (roi_loss_weighting) {
-                            launch_roi_map(step_params.cropbox_loss_weight, roi_weight_map_);
+                            const bool fuse_report = roi_loss_report && step_params.cropbox_loss_weight != 0.0f;
+                            launch_roi_map(step_params.cropbox_loss_weight, roi_weight_map_,
+                                           fuse_report ? &roi_report_weight_map_ : nullptr);
                             roi_weight = roi_weight_map_;
                             // When camera is inside the CropBox (roi_surface), low-alpha sky pixels
                             // would otherwise drop to cropbox_loss_weight; keep full opacity penalty there.
@@ -384,14 +402,12 @@ namespace geosun::splat::training {
                             // Color variance weights its pixels like the photometric loss.
                             if (color_variance.weight > 0.0f)
                                 color_variance.pixel_weight = roi_weight;
-                        }
-                        if (roi_loss_report) {
-                            if (roi_loss_weighting && step_params.cropbox_loss_weight == 0.0f) {
-                                roi_report_weight = roi_weight;
-                            } else {
-                                launch_roi_map(0.0f, roi_report_weight_map_);
-                                roi_report_weight = roi_report_weight_map_;
+                            if (roi_loss_report) {
+                                roi_report_weight = fuse_report ? roi_report_weight_map_ : roi_weight;
                             }
+                        } else if (roi_loss_report) {
+                            launch_roi_map(0.0f, roi_report_weight_map_);
+                            roi_report_weight = roi_report_weight_map_;
                         }
                     }
                     if (const auto* wedges = corner_wedges_of(*cam, source_gt)) {
@@ -450,8 +466,9 @@ namespace geosun::splat::training {
 
                 {
                     // Normal phase: regularization losses + optimizer steps for all components
+                    const bool need_loss_readback = is_loss_readback_iteration(iter);
 
-                    if (color_variance.loss.is_valid()) {
+                    if (need_loss_readback && color_variance.loss.is_valid()) {
                         loss_tensor_gpu = loss_tensor_gpu + color_variance.loss;
                         accum_term(loss_breakdown.color_var, color_variance.loss);
                     }
@@ -470,8 +487,10 @@ namespace geosun::splat::training {
                                        })
                                 .error());
                         }
-                        loss_tensor_gpu = loss_tensor_gpu + *scale_loss_result;
-                        accum_term(loss_breakdown.scale_reg, *scale_loss_result);
+                        if (need_loss_readback) {
+                            loss_tensor_gpu = loss_tensor_gpu + *scale_loss_result;
+                            accum_term(loss_breakdown.scale_reg, *scale_loss_result);
+                        }
                         nvtxRangePop();
                     }
                     const bool fuse_gut_shN_step = update_gaussians_this_iter && strategy_ &&
@@ -671,13 +690,15 @@ namespace geosun::splat::training {
                                         .opacity_loss_out = gut_opacity_reg_weight > 0.0f ? fused_opacity_reg_loss_gpu.ptr<float>() : nullptr});
                                 gsplat_lfs::flatten_scale_grad(model.scaling_raw().ptr<float>(), scaling_grad.ptr<float>(),
                                                                n, flatten_weight, reg_stream, blend_peak);
-                                if (log_scale_weight > 0.0f) {
-                                    loss_tensor_gpu = loss_tensor_gpu + fused_scale_reg_loss_gpu;
-                                    accum_term(loss_breakdown.scale_reg, fused_scale_reg_loss_gpu);
-                                }
-                                if (fused_opacity_reg_loss_gpu.is_valid()) {
-                                    loss_tensor_gpu = loss_tensor_gpu + fused_opacity_reg_loss_gpu;
-                                    accum_term(loss_breakdown.opacity_reg, fused_opacity_reg_loss_gpu);
+                                if (need_loss_readback) {
+                                    if (log_scale_weight > 0.0f) {
+                                        loss_tensor_gpu = loss_tensor_gpu + fused_scale_reg_loss_gpu;
+                                        accum_term(loss_breakdown.scale_reg, fused_scale_reg_loss_gpu);
+                                    }
+                                    if (fused_opacity_reg_loss_gpu.is_valid()) {
+                                        loss_tensor_gpu = loss_tensor_gpu + fused_opacity_reg_loss_gpu;
+                                        accum_term(loss_breakdown.opacity_reg, fused_opacity_reg_loss_gpu);
+                                    }
                                 }
                             }
                         }
@@ -737,13 +758,15 @@ namespace geosun::splat::training {
                             }
                         }
                     }
-                    if (fused_erank_reg_loss_gpu.is_valid()) {
-                        loss_tensor_gpu = loss_tensor_gpu + fused_erank_reg_loss_gpu;
-                        accum_term(loss_breakdown.erank_reg, fused_erank_reg_loss_gpu);
-                    }
-                    if (fused_dc_reg_loss_gpu.is_valid()) {
-                        loss_tensor_gpu = loss_tensor_gpu + fused_dc_reg_loss_gpu;
-                        accum_term(loss_breakdown.dc_reg, fused_dc_reg_loss_gpu);
+                    if (need_loss_readback) {
+                        if (fused_erank_reg_loss_gpu.is_valid()) {
+                            loss_tensor_gpu = loss_tensor_gpu + fused_erank_reg_loss_gpu;
+                            accum_term(loss_breakdown.erank_reg, fused_erank_reg_loss_gpu);
+                        }
+                        if (fused_dc_reg_loss_gpu.is_valid()) {
+                            loss_tensor_gpu = loss_tensor_gpu + fused_dc_reg_loss_gpu;
+                            accum_term(loss_breakdown.dc_reg, fused_dc_reg_loss_gpu);
+                        }
                     }
 
                     if (!gut_rendered_only && step_params.opacity_reg > 0.0f) {
@@ -761,8 +784,10 @@ namespace geosun::splat::training {
                                        })
                                 .error());
                         }
-                        loss_tensor_gpu = loss_tensor_gpu + *opacity_loss_result;
-                        accum_term(loss_breakdown.opacity_reg, *opacity_loss_result);
+                        if (need_loss_readback) {
+                            loss_tensor_gpu = loss_tensor_gpu + *opacity_loss_result;
+                            accum_term(loss_breakdown.opacity_reg, *opacity_loss_result);
+                        }
                         nvtxRangePop();
                     }
 
@@ -771,9 +796,11 @@ namespace geosun::splat::training {
                         if (cam_light_slot >= 0) {
                             current_phase = StepPhase::OptimizerCommit;
                             const float cam_tv_weight = 0.5f * step_params.tv_loss_weight;
-                            auto cam_tv_loss = camera_light_grid_->tv_loss_gpu(cam_light_slot) * cam_tv_weight;
-                            loss_tensor_gpu = loss_tensor_gpu + cam_tv_loss;
-                            accum_term(loss_breakdown.tv_reg, cam_tv_loss);
+                            if (need_loss_readback) {
+                                auto cam_tv_loss = camera_light_grid_->tv_loss_gpu(cam_light_slot) * cam_tv_weight;
+                                loss_tensor_gpu = loss_tensor_gpu + cam_tv_loss;
+                                accum_term(loss_breakdown.tv_reg, cam_tv_loss);
+                            }
                             camera_light_grid_->step_image(cam_light_slot, cam_tv_weight);
                             camera_light_grid_->anchor_mid_depth_gauge(cam_light_slot);
                             ++mutation_epoch_;
@@ -787,8 +814,10 @@ namespace geosun::splat::training {
                         if (cam_light_slot >= 0) {
                             current_phase = StepPhase::OptimizerCommit;
                             auto glare_reg_loss = camera_veiling_glare_->step_camera(cam_light_slot);
-                            loss_tensor_gpu = loss_tensor_gpu + glare_reg_loss;
-                            accum_term(loss_breakdown.tv_reg, glare_reg_loss);
+                            if (need_loss_readback) {
+                                loss_tensor_gpu = loss_tensor_gpu + glare_reg_loss;
+                                accum_term(loss_breakdown.tv_reg, glare_reg_loss);
+                            }
                             ++mutation_epoch_;
                             persistent_commit = true;
                         }
@@ -801,9 +830,11 @@ namespace geosun::splat::training {
                         if (grid_active_this_iter) {
                             current_phase = StepPhase::OptimizerCommit;
                             const float tv_weight = step_params.tv_loss_weight;
-                            auto tv_loss = bilateral_grid_->tv_loss_gpu(cam->uid()) * tv_weight;
-                            loss_tensor_gpu = loss_tensor_gpu + tv_loss;
-                            accum_term(loss_breakdown.tv_reg, tv_loss);
+                            if (need_loss_readback) {
+                                auto tv_loss = bilateral_grid_->tv_loss_gpu(cam->uid()) * tv_weight;
+                                loss_tensor_gpu = loss_tensor_gpu + tv_loss;
+                                accum_term(loss_breakdown.tv_reg, tv_loss);
+                            }
                             bilateral_grid_->step_image(cam->uid(), tv_weight);
                             ++mutation_epoch_;
                             persistent_commit = true;
@@ -814,12 +845,16 @@ namespace geosun::splat::training {
                         current_phase = StepPhase::OptimizerCommit;
                         nvtxRangePush("ppisp_reg_and_step");
 
-                        auto ppisp_reg = ppisp_->reg_loss_gpu();
-                        loss_tensor_gpu = loss_tensor_gpu + ppisp_reg;
-                        accum_term(loss_breakdown.ppisp_reg, ppisp_reg);
+                        if (need_loss_readback) {
+                            auto ppisp_reg = ppisp_->reg_loss_gpu();
+                            loss_tensor_gpu = loss_tensor_gpu + ppisp_reg;
+                            accum_term(loss_breakdown.ppisp_reg, ppisp_reg);
+                        }
                         const int active_ppisp_uid = step_params.use_exposure_correction ? cam->uid() : -1;
+                        const bool skip_ppisp_zero_grad =
+                            step_params.use_exposure_correction && ppisp_->can_skip_zero_grad_for_active(active_ppisp_uid);
                         ppisp_->reg_backward(active_ppisp_uid);
-                        ppisp_->optimizer_step(active_ppisp_uid);
+                        ppisp_->optimizer_step(active_ppisp_uid, /*zero_grad_after=*/skip_ppisp_zero_grad);
                         if (step_params.use_exposure_correction) {
                             nvtxRangePush("ppisp_project_mean");
                             ppisp_->project_mean();
@@ -827,7 +862,9 @@ namespace geosun::splat::training {
                             if (iter % 250 == 0)
                                 refresh_dc_max_rgb();
                         }
-                        ppisp_->zero_grad();
+                        if (!skip_ppisp_zero_grad) {
+                            ppisp_->zero_grad();
+                        }
                         ppisp_->scheduler_step();
                         ++mutation_epoch_;
                         persistent_commit = true;

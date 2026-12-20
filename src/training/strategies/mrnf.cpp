@@ -13,6 +13,7 @@
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
+#include "rasterization/gsplat/Ops.h"
 #include "training/mean_step_scale.cuh"
 #include "training/ray_depth_step.cuh"
 #include "strategy_utils.hpp"
@@ -581,8 +582,31 @@ namespace geosun::splat::training {
     void MRNF::on_edge_score_accumulated(const int iter) {
         if (!_params || !_params->use_edge_map ||
             iter <= static_cast<int>(_params->start_refine) ||
-            iter >= static_cast<int>(_params->stop_refine) ||
-            !_edge_view_scores.is_valid() || !_edge_score_sum.is_valid() ||
+            iter >= static_cast<int>(_params->stop_refine)) {
+            _fused_edge_iter = -1;
+            return;
+        }
+        if (_fused_edge_iter == iter && _edge_score_sum.is_valid() &&
+            _edge_score_sum.device() == geosun::splat::core::Device::CUDA &&
+            _edge_compact_scores.is_valid() && _pending_fused_edge_vis_gids != nullptr) {
+            _fused_edge_iter = -1;
+            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
+            _edge_compact_scores.sync_to_stream(cur_stream);
+            _edge_score_sum.sync_to_stream(cur_stream);
+            kernels::launch_accumulate_normalized_by_positive_median_sparse(
+                _edge_compact_scores.ptr<float>(),
+                _pending_fused_edge_vis_gids,
+                _pending_fused_edge_nnz,
+                _edge_score_sum.ptr<float>(),
+                _edge_score_sum.numel(),
+                cur_stream);
+            _edge_score_sum.set_stream(cur_stream);
+            ++_edge_sample_count;
+            _edge_precompute_valid = false;
+            return;
+        }
+        _fused_edge_iter = -1;
+        if (!_edge_view_scores.is_valid() || !_edge_score_sum.is_valid() ||
             !_edge_view_counts.is_valid() ||
             _edge_view_scores.numel() != _edge_score_sum.numel() ||
             _edge_view_counts.numel() != _edge_score_sum.numel()) {
@@ -754,8 +778,12 @@ namespace geosun::splat::training {
         _edge_score_sum = geosun::splat::core::Tensor();
         _edge_view_counts = geosun::splat::core::Tensor();
         _edge_view_scores = geosun::splat::core::Tensor();
+        _edge_compact_scores = geosun::splat::core::Tensor();
         _edge_sample_count = 0;
         _edge_view_scores_clean = false;
+        _fused_edge_iter = -1;
+        _pending_fused_edge_nnz = 0;
+        _pending_fused_edge_vis_gids = nullptr;
     }
 
     void MRNF::post_render(int /*iter*/, RenderOutput& /*render_output*/) {
@@ -879,21 +907,155 @@ namespace geosun::splat::training {
         assert(info.shape()[0] >= densification_row_count());
         assert(info.shape()[1] == n);
 
-        if (_refine_weight_max.numel() == n) {
-            fold_step_error(iter);
-        } else if (info.is_valid() && info.numel() > 0) {
-            _splat_data->_densification_info.zero_();
+        const bool can_fuse_sparse =
+            _has_step_vis_gids && _step_vis_gids_model_size == n &&
+            _refine_weight_max.numel() == n && _refine_weight_max.device() == Device::CUDA;
+        if (_fused_post_bwd_iter == iter && !refining_this_iter) {
+            _fused_post_bwd_iter = -1;
+            if (_pending_fused_peak_active) {
+                _blend_peak_scale = _pending_fused_peak_scale;
+                _pending_fused_peak_active = false;
+            }
+            if (_bounds_valid) {
+                inject_noise(iter);
+            }
+            return;
         }
+        _fused_post_bwd_iter = -1;
+        _pending_fused_peak_active = false;
+        if (can_fuse_sparse) {
+            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
+            mrnf_strategy::MrnfPostBackwardSparseArgs args{};
+            args.N = n;
+            args.clear_step_peak = refining_this_iter;
 
-        if (_bounds_valid) {
-            inject_noise(iter);
+            // Group 1: step error fold
+            args.refine_weight = _refine_weight_max.ptr<float>();
+            args.densification_info = _splat_data->_densification_info.ptr<float>();
+            if (growth_exchange_active(iter)) {
+                if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
+                    _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
+                args.coverage_views = _exchange_window_views.ptr<float>();
+            }
+
+            // Group 2: blend peak (must update _blend_peak_scale even if vis_gids is empty)
+            const bool do_peak =
+                peak_rows_on() && n > 0 &&
+                _blend_peak.numel() == n && _step_blend_peak.numel() == n && _renders.numel() == n &&
+                _blend_peak.device() == Device::CUDA;
+            if (do_peak) {
+                const double decay_d = std::pow(0.5, 1.0 / peak_half_life_steps());
+                if (_blend_peak_scale * decay_d < 1e-4) {
+                    flush_blend_peak_scale();
+                }
+                _blend_peak_scale *= decay_d;
+                args.step_blend_peak = _step_blend_peak.ptr<float>();
+                args.blend_peak = _blend_peak.ptr<float>();
+                args.renders = _renders.ptr<float>();
+                args.blend_peak_inv_scale = static_cast<float>(1.0 / _blend_peak_scale);
+                if (_params->opacity_decay_rendered_only &&
+                    _rendered_count.is_valid() && _rendered_count.numel() == n) {
+                    args.rendered_count = _rendered_count.ptr<float>();
+                }
+            }
+
+            // Group 3: behind distrust
+            const bool do_behind =
+                n > 0 && _behind_distrust.is_valid() && _behind_front_ema.is_valid() &&
+                _behind_back_ema.is_valid() && _behind_obs_ema.is_valid() &&
+                _behind_front_confirm.is_valid() && _step_behind_front.is_valid() &&
+                _step_behind_back.is_valid() && _step_behind_confirm.is_valid() &&
+                _behind_distrust.numel() == n && _behind_front_ema.numel() == n &&
+                _behind_back_ema.numel() == n && _behind_obs_ema.numel() == n &&
+                _behind_front_confirm.numel() == n && _step_behind_front.numel() == n &&
+                _step_behind_back.numel() == n && _step_behind_confirm.numel() == n;
+            if (do_behind) {
+                args.step_behind_front = _step_behind_front.ptr<float>();
+                args.step_behind_back = _step_behind_back.ptr<float>();
+                args.step_behind_confirm = _step_behind_confirm.ptr<float>();
+                args.behind_front_ema = _behind_front_ema.ptr<float>();
+                args.behind_back_ema = _behind_back_ema.ptr<float>();
+                args.behind_obs_ema = _behind_obs_ema.ptr<float>();
+                args.behind_front_confirm = _behind_front_confirm.ptr<float>();
+                args.behind_distrust = _behind_distrust.ptr<float>();
+            }
+
+            if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
+                _step_vis_gids.sync_to_stream(cur_stream);
+                _refine_weight_max.sync_to_stream(cur_stream);
+                _splat_data->_densification_info.sync_to_stream(cur_stream);
+                if (args.coverage_views != nullptr)
+                    _exchange_window_views.sync_to_stream(cur_stream);
+                if (do_peak) {
+                    _step_blend_peak.sync_to_stream(cur_stream);
+                    _blend_peak.sync_to_stream(cur_stream);
+                    _renders.sync_to_stream(cur_stream);
+                    if (args.rendered_count != nullptr)
+                        _rendered_count.sync_to_stream(cur_stream);
+                }
+                if (do_behind) {
+                    _step_behind_front.sync_to_stream(cur_stream);
+                    _step_behind_back.sync_to_stream(cur_stream);
+                    _step_behind_confirm.sync_to_stream(cur_stream);
+                    _behind_front_ema.sync_to_stream(cur_stream);
+                    _behind_back_ema.sync_to_stream(cur_stream);
+                    _behind_obs_ema.sync_to_stream(cur_stream);
+                    _behind_front_confirm.sync_to_stream(cur_stream);
+                    _behind_distrust.sync_to_stream(cur_stream);
+                }
+
+                args.vis_gids = _step_vis_gids.ptr<int32_t>();
+                args.vis_count = _step_vis_gids.numel();
+                args.trust_step_blend_peak = do_peak;
+                mrnf_strategy::launch_mrnf_post_backward_sparse(args, cur_stream);
+
+                _refine_weight_max.set_stream(cur_stream);
+                _splat_data->_densification_info.set_stream(cur_stream);
+                if (args.coverage_views != nullptr)
+                    _exchange_window_views.set_stream(cur_stream);
+                if (do_peak) {
+                    _blend_peak.set_stream(cur_stream);
+                    _renders.set_stream(cur_stream);
+                    if (refining_this_iter)
+                        _step_blend_peak.set_stream(cur_stream);
+                    if (args.rendered_count != nullptr)
+                        _rendered_count.set_stream(cur_stream);
+                }
+                if (do_behind) {
+                    _behind_distrust.set_stream(cur_stream);
+                    _behind_front_ema.set_stream(cur_stream);
+                    _behind_back_ema.set_stream(cur_stream);
+                    _behind_obs_ema.set_stream(cur_stream);
+                    _behind_front_confirm.set_stream(cur_stream);
+                    _step_behind_front.set_stream(cur_stream);
+                    _step_behind_back.set_stream(cur_stream);
+                    _step_behind_confirm.set_stream(cur_stream);
+                }
+            }
+
+            if (_bounds_valid) {
+                inject_noise(iter);
+            }
+            if (peak_rows_on() && !do_peak) {
+                fold_blend_peak(/*clear_step_peak=*/refining_this_iter);
+            }
+        } else {
+            if (_refine_weight_max.numel() == n) {
+                fold_step_error(iter);
+            } else if (info.is_valid() && info.numel() > 0) {
+                _splat_data->_densification_info.zero_();
+            }
+
+            if (_bounds_valid) {
+                inject_noise(iter);
+            }
+            if (peak_rows_on()) {
+                // Keep _step_blend_peak intact through AdamOptimizer::step() on non-refining
+                // steps so folded GUT shape regularization still sees rendered visibility.
+                fold_blend_peak(/*clear_step_peak=*/refining_this_iter);
+            }
+            fold_behind_distrust();
         }
-        if (peak_rows_on()) {
-            // Keep _step_blend_peak intact through AdamOptimizer::step() on non-refining
-            // steps so folded GUT shape regularization still sees rendered visibility.
-            fold_blend_peak(/*clear_step_peak=*/refining_this_iter);
-        }
-        fold_behind_distrust();
 
         if (refining_this_iter) {
             refine(iter);
@@ -902,11 +1064,152 @@ namespace geosun::splat::training {
         }
     }
 
+    bool MRNF::prepare_fused_post_backward(const int iter, const bool refining_this_iter, const size_t n,
+                                           const size_t nnz, const int32_t* vis_gids,
+                                           void* stream, gsplat_lfs::FusedScatterPostBwd& out) {
+        _fused_post_bwd_iter = -1;
+        _pending_fused_peak_active = false;
+        _fused_edge_iter = -1;
+        _pending_fused_edge_nnz = 0;
+        _pending_fused_edge_vis_gids = nullptr;
+        if (refining_this_iter || !_splat_data || !_params || n == 0 ||
+            iter >= static_cast<int>(_params->stop_refine) ||
+            static_cast<size_t>(_splat_data->size()) != n) {
+            return false;
+        }
+        if (!_refine_weight_max.is_valid() || _refine_weight_max.numel() != n ||
+            _refine_weight_max.device() != geosun::splat::core::Device::CUDA) {
+            return false;
+        }
+        ensure_densification_info_shape();
+        auto& info = _splat_data->_densification_info;
+        if (!info.is_valid() || info.ndim() != 2 || info.shape()[0] < densification_row_count() ||
+            info.shape()[1] != n || info.device() != geosun::splat::core::Device::CUDA) {
+            return false;
+        }
+        const cudaStream_t cur_stream = static_cast<cudaStream_t>(stream);
+        out = {};
+        out.mrnf_fold = true;
+
+        // Group 1: densification coverage & error fold
+        _refine_weight_max.sync_to_stream(cur_stream);
+        info.sync_to_stream(cur_stream);
+        out.refine_weight = _refine_weight_max.ptr<float>();
+        out.dens_cov_sum = info.ptr<float>() + 2 * n;
+        out.dens_err_cnt = info.ptr<float>() + 3 * n;
+        if (growth_exchange_active(iter)) {
+            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
+                _exchange_window_views = geosun::splat::core::Tensor::zeros({n}, _splat_data->means().device());
+            _exchange_window_views.sync_to_stream(cur_stream);
+            out.coverage_views = _exchange_window_views.ptr<float>();
+        }
+
+        // Group 2: blend peak
+        const bool do_peak =
+            peak_rows_on() &&
+            _blend_peak.is_valid() && _blend_peak.numel() == n &&
+            _step_blend_peak.is_valid() && _step_blend_peak.numel() == n &&
+            _renders.is_valid() && _renders.numel() == n &&
+            _blend_peak.device() == geosun::splat::core::Device::CUDA;
+        if (do_peak) {
+            const double decay_d = std::pow(0.5, 1.0 / peak_half_life_steps());
+            if (_blend_peak_scale * decay_d < 1e-4) {
+                flush_blend_peak_scale();
+            }
+            _pending_fused_peak_scale = _blend_peak_scale * decay_d;
+            _pending_fused_peak_active = true;
+            _blend_peak.sync_to_stream(cur_stream);
+            _renders.sync_to_stream(cur_stream);
+            out.blend_peak = _blend_peak.ptr<float>();
+            out.renders = _renders.ptr<float>();
+            out.blend_peak_inv_scale = static_cast<float>(1.0 / _pending_fused_peak_scale);
+            if (_params->opacity_decay_rendered_only &&
+                _rendered_count.is_valid() && _rendered_count.numel() == n) {
+                _rendered_count.sync_to_stream(cur_stream);
+                out.rendered_count = _rendered_count.ptr<float>();
+            }
+        }
+
+        // Group 3: behind distrust
+        const bool do_behind =
+            _behind_distrust.is_valid() && _behind_front_ema.is_valid() &&
+            _behind_back_ema.is_valid() && _behind_obs_ema.is_valid() &&
+            _behind_front_confirm.is_valid() &&
+            _behind_distrust.numel() == n && _behind_front_ema.numel() == n &&
+            _behind_back_ema.numel() == n && _behind_obs_ema.numel() == n &&
+            _behind_front_confirm.numel() == n;
+        if (do_behind) {
+            _behind_front_ema.sync_to_stream(cur_stream);
+            _behind_back_ema.sync_to_stream(cur_stream);
+            _behind_obs_ema.sync_to_stream(cur_stream);
+            _behind_front_confirm.sync_to_stream(cur_stream);
+            _behind_distrust.sync_to_stream(cur_stream);
+            out.behind_front_ema = _behind_front_ema.ptr<float>();
+            out.behind_back_ema = _behind_back_ema.ptr<float>();
+            out.behind_obs_ema = _behind_obs_ema.ptr<float>();
+            out.behind_front_confirm = _behind_front_confirm.ptr<float>();
+            out.behind_distrust = _behind_distrust.ptr<float>();
+        }
+
+        // Group 4: compact coverage-normalized edge scores + view counts (eliminates 2 full-N kernels + 10.4MB zero_())
+        if (_params->use_edge_map && iter > static_cast<int>(_params->start_refine) &&
+            nnz > 0 && vis_gids != nullptr &&
+            _edge_score_sum.is_valid() && _edge_score_sum.numel() == n &&
+            _edge_view_counts.is_valid() && _edge_view_counts.numel() == n &&
+            _edge_score_sum.device() == geosun::splat::core::Device::CUDA) {
+            if (!_edge_compact_scores.is_valid() ||
+                _edge_compact_scores.device() != geosun::splat::core::Device::CUDA ||
+                _edge_compact_scores.dtype() != geosun::splat::core::DataType::Float32 ||
+                _edge_compact_scores.numel() < nnz) {
+                const size_t grow = _edge_compact_scores.is_valid()
+                                        ? std::max(nnz, (_edge_compact_scores.numel() * 5u + 3u) / 4u)
+                                        : nnz;
+                _edge_compact_scores = geosun::splat::core::Tensor::empty(
+                    {grow}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+            }
+            _edge_compact_scores.sync_to_stream(cur_stream);
+            _edge_view_counts.sync_to_stream(cur_stream);
+            out.edge_score_compact = _edge_compact_scores.ptr<float>();
+            out.edge_view_counts = _edge_view_counts.ptr<float>();
+            out.edge_min_coverage = _params->use_error_map ? MRNF_EDGE_MIN_COVERAGE : 0.0f;
+            _pending_fused_edge_nnz = nnz;
+            _pending_fused_edge_vis_gids = vis_gids;
+        }
+        return true;
+    }
+
+    void MRNF::mark_fused_post_backward_applied(const int iter, void* stream) {
+        const cudaStream_t cur_stream = static_cast<cudaStream_t>(stream);
+        _fused_post_bwd_iter = iter;
+        _refine_weight_max.set_stream(cur_stream);
+        if (_splat_data && _splat_data->_densification_info.is_valid())
+            _splat_data->_densification_info.set_stream(cur_stream);
+        if (_exchange_window_views.is_valid())
+            _exchange_window_views.set_stream(cur_stream);
+        if (_pending_fused_peak_active) {
+            _blend_peak.set_stream(cur_stream);
+            _renders.set_stream(cur_stream);
+            if (_rendered_count.is_valid())
+                _rendered_count.set_stream(cur_stream);
+        }
+        if (_behind_distrust.is_valid()) {
+            _behind_distrust.set_stream(cur_stream);
+            _behind_front_ema.set_stream(cur_stream);
+            _behind_back_ema.set_stream(cur_stream);
+            _behind_obs_ema.set_stream(cur_stream);
+            _behind_front_confirm.set_stream(cur_stream);
+        }
+        if (_pending_fused_edge_nnz > 0 && _edge_compact_scores.is_valid()) {
+            _fused_edge_iter = iter;
+            _edge_compact_scores.set_stream(cur_stream);
+            if (_edge_view_counts.is_valid())
+                _edge_view_counts.set_stream(cur_stream);
+            // _edge_view_scores was not written during fused scatter, so it remains zeroed.
+            _edge_view_scores_clean = true;
+        }
+    }
+
     void MRNF::for_each_gaussian_row(const std::function<void(geosun::splat::core::Tensor&)>& visit) {
-        flush_blend_peak_scale();
-        _has_step_vis_gids = false;
-        _step_vis_gids = {};
-        _step_vis_gids_model_size = 0;
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
                            &_edge_view_counts, &_free_mask, &_exchange_importance_sum, &_exchange_birth,
                            &_exchange_view_count, &_exchange_window_views, &_far_field_mask,

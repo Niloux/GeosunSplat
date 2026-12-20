@@ -33,7 +33,8 @@ namespace geosun::splat::training::kernels {
         bool keep_unrendered_in_roi = false,
         const uint8_t* unrendered_solid_u8 = nullptr,
         const float* unrendered_solid_f32 = nullptr,
-        bool solid_mask_is_band = false);
+        bool solid_mask_is_band = false,
+        float* output_zero_outside = nullptr); // optional [H,W] CUDA with outside_weight=0.0f
 
     // Largest stretch of the model-to-box transform: box units per model unit.
     [[nodiscard]] float box_units_per_model_unit(const glm::mat4& model_to_cropbox);

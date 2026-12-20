@@ -20,14 +20,6 @@ namespace fast_lfs::optimizer {
         constexpr float kSbMinRawRgb = -0.75f;
         constexpr float kSbMaxRawRgb = 1.25f;
 
-        __device__ __forceinline__ float sb_softplus(const float x) {
-            const float z = x * kSbSoftplusBeta;
-            if (z > 20.0f) {
-                return x;
-            }
-            return log1pf(expf(z)) / kSbSoftplusBeta;
-        }
-
         __device__ __forceinline__ float sb_softplus_deriv(const float x) {
             const float z = x * kSbSoftplusBeta;
             if (z > 20.0f) {
@@ -37,6 +29,18 @@ namespace fast_lfs::optimizer {
                 return expf(z);
             }
             return 1.0f / (1.0f + expf(-z));
+        }
+
+        __device__ __forceinline__ void sb_softplus_val_and_deriv(const float x, float& val, float& deriv) {
+            const float z = x * kSbSoftplusBeta;
+            if (z > 20.0f) {
+                val = x;
+                deriv = 1.0f;
+                return;
+            }
+            const float ez = expf(z);
+            val = log1pf(ez) * (1.0f / kSbSoftplusBeta);
+            deriv = (z < -20.0f) ? ez : (ez / (1.0f + ez));
         }
 
         template <int BITS, int MAX_LOBES>
@@ -70,14 +74,21 @@ namespace fast_lfs::optimizer {
             const bool flush_only,
             const std::uint32_t sr_seed,
             const std::int32_t* __restrict__ gid_to_vis,
-            const bool trust_blend_peak) {
+            const bool trust_blend_peak,
+            const std::uint8_t* __restrict__ active_block_bp) {
             using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
             constexpr int kMaxAttr = MAX_LOBES * kSbParamsPerLobe;
             constexpr float kInf = 1e30f;
+            constexpr float kLn2 = 0.6931471805599453f;
+            constexpr float kLog2_1e_3 = -9.965784284662087f;
 
             const int bidx = static_cast<int>(blockIdx.x);
             if (bidx * kBS >= n_prims || sb_lobes <= 0 || sb_lobes > MAX_LOBES) {
+                return;
+            }
+            if (!flush_only && allow_lazy && lazy_step != nullptr && trust_blend_peak &&
+                blend_peak != nullptr && active_block_bp != nullptr && active_block_bp[bidx] == 0u) {
                 return;
             }
             const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
@@ -125,6 +136,7 @@ namespace fast_lfs::optimizer {
                                     ? resolve_vid()
                                     : -1;
 
+            // Block-uniform catchup coefficients: compute once per warp in lane 0 and broadcast.
             const int gap = (lazy_step != nullptr)
                                 ? max(0, flush_only ? (step_count - last_step) : ((step_count - 1) - last_step))
                                 : 0;
@@ -132,14 +144,19 @@ namespace fast_lfs::optimizer {
             float catchup_b2 = 1.0f;
             float catchup_geom = 0.0f;
             if (gap > 0) {
-                const float gf = static_cast<float>(gap);
-                catchup_b1 = powf(beta1, gf);
-                catchup_b2 = powf(beta2, gf);
-                const float rho = beta1 * rsqrtf(beta2);
-                const float one_minus_rho = 1.0f - rho;
-                catchup_geom = (fabsf(one_minus_rho) > 1e-6f)
-                                   ? (rho * (1.0f - powf(rho, gf)) / one_minus_rho)
-                                   : gf;
+                if ((threadIdx.x & 31) == 0) {
+                    const float gf = static_cast<float>(gap);
+                    catchup_b1 = powf(beta1, gf);
+                    catchup_b2 = powf(beta2, gf);
+                    const float rho = beta1 * rsqrtf(beta2);
+                    const float one_minus_rho = 1.0f - rho;
+                    catchup_geom = (fabsf(one_minus_rho) > 1e-6f)
+                                       ? (rho * (1.0f - powf(rho, gf)) / one_minus_rho)
+                                       : gf;
+                }
+                catchup_b1 = __shfl_sync(0xffffffffu, catchup_b1, 0);
+                catchup_b2 = __shfl_sync(0xffffffffu, catchup_b2, 0);
+                catchup_geom = __shfl_sync(0xffffffffu, catchup_geom, 0);
             }
 
             float g_sb[kMaxAttr];
@@ -170,14 +187,9 @@ namespace fast_lfs::optimizer {
                         float g_vy = 0.0f;
                         float g_vz = 0.0f;
 
-                        const auto eval_lobe = [&](const int l, const int off) {
-                            const float r_raw = row[off + 0];
-                            const float g_raw = row[off + 1];
-                            const float b_raw = row[off + 2];
-                            const float theta = row[off + 3];
-                            const float phi = row[off + 4];
-                            const float beta_raw = row[off + 5];
-
+                        const auto eval_lobe_vals = [&](const int off,
+                                                        const float r_raw, const float g_raw, const float b_raw,
+                                                        const float theta, const float phi, const float beta_raw) {
                             float sin_t = 0.0f, cos_t = 0.0f, sin_p = 0.0f, cos_p = 0.0f;
                             sincosf(theta, &sin_t, &cos_t);
                             sincosf(phi, &sin_p, &cos_p);
@@ -192,24 +204,27 @@ namespace fast_lfs::optimizer {
 
                             const float beta_clamped = fminf(fmaxf(beta_raw, -4.0f), 4.0f);
                             const float exponent = 4.0f * expf(beta_clamped);
-                            const float w = powf(cos_sim, exponent);
+                            const float log2_cos = log2f(cos_sim);
+                            const float w = exp2f(exponent * log2_cos);
 
-                            const float ar = sb_softplus(r_raw);
-                            const float ag = sb_softplus(g_raw);
-                            const float ab = sb_softplus(b_raw);
+                            float ar, dar, ag, dag, ab, dab;
+                            sb_softplus_val_and_deriv(r_raw, ar, dar);
+                            sb_softplus_val_and_deriv(g_raw, ag, dag);
+                            sb_softplus_val_and_deriv(b_raw, ab, dab);
 
-                            g_sb[off + 0] += vr * w * sb_softplus_deriv(r_raw);
-                            g_sb[off + 1] += vg * w * sb_softplus_deriv(g_raw);
-                            g_sb[off + 2] += vb * w * sb_softplus_deriv(b_raw);
+                            g_sb[off + 0] += vr * w * dar;
+                            g_sb[off + 1] += vg * w * dag;
+                            g_sb[off + 2] += vb * w * dab;
 
                             const float dot_c = vr * ar + vg * ag + vb * ab;
                             const float cos_pow_m1 = (exponent < 1.0f)
-                                                         ? powf(fmaxf(cos_sim, 1e-3f), exponent - 1.0f)
+                                                         ? exp2f((exponent - 1.0f) *
+                                                                 ((cos_sim >= 1e-3f) ? log2_cos : kLog2_1e_3))
                                                          : (w / cos_sim);
                             const float v_cos = dot_c * exponent * cos_pow_m1;
 
                             if (beta_raw >= -4.0f && beta_raw <= 4.0f) {
-                                g_sb[off + 5] += dot_c * w * exponent * logf(fmaxf(cos_sim, 1e-7f));
+                                g_sb[off + 5] += dot_c * w * exponent * (log2_cos * kLn2);
                             }
 
                             const float d_theta = vx * (cos_t * cos_p) + vy * (cos_t * sin_p) - vz * sin_t;
@@ -221,21 +236,29 @@ namespace fast_lfs::optimizer {
                             g_vx += v_cos * ax;
                             g_vy += v_cos * ay;
                             g_vz += v_cos * az;
-                            (void)l;
                         };
 
                         if constexpr (MAX_LOBES == 2) {
-                            if (sb_lobes == 2) {
-                                eval_lobe(0, 0);
-                                eval_lobe(1, kSbParamsPerLobe);
+                            if (sb_lobes == 2 && ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0u)) {
+                                const float4* const row4 = reinterpret_cast<const float4*>(row);
+                                const float4 q0 = row4[0];
+                                const float4 q1 = row4[1];
+                                const float4 q2 = row4[2];
+                                eval_lobe_vals(0, q0.x, q0.y, q0.z, q0.w, q1.x, q1.y);
+                                eval_lobe_vals(kSbParamsPerLobe, q1.z, q1.w, q2.x, q2.y, q2.z, q2.w);
+                            } else if (sb_lobes == 2) {
+                                eval_lobe_vals(0, row[0], row[1], row[2], row[3], row[4], row[5]);
+                                eval_lobe_vals(kSbParamsPerLobe, row[6], row[7], row[8], row[9], row[10], row[11]);
                             } else {
-                                eval_lobe(0, 0);
+                                eval_lobe_vals(0, row[0], row[1], row[2], row[3], row[4], row[5]);
                             }
                         } else {
 #pragma unroll
                             for (int l = 0; l < MAX_LOBES; ++l) {
                                 if (l < sb_lobes) {
-                                    eval_lobe(l, l * kSbParamsPerLobe);
+                                    const int off = l * kSbParamsPerLobe;
+                                    eval_lobe_vals(off, row[off + 0], row[off + 1], row[off + 2],
+                                                   row[off + 3], row[off + 4], row[off + 5]);
                                 }
                             }
                         }
@@ -264,46 +287,55 @@ namespace fast_lfs::optimizer {
             const float4 old_mm = (bounds != nullptr)
                                       ? *reinterpret_cast<const float4*>(bounds + 4 * bidx)
                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const typename C::DecodeScale ds = C::make_decode_scale(old_mm);
 
             float local_u_min = kInf, local_u_max = -kInf;
             float local_s_min = kInf, local_s_max = -kInf;
             const float step_size = row_lr * bias_correction1_rcp;
             const float beta1_comp = 1.0f - beta1;
             const float beta2_comp = 1.0f - beta2;
+            const bool skip_noop_clamps = allow_lazy && trust_blend_peak && (blend_peak != nullptr);
 
             if (in_range) {
                 const bool visible = (blend_peak == nullptr || has_bp);
                 const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
 
-                const auto step_comp = [&](const int idx, const float lr_mult,
-                                           float& out_catchup, float& out_step) {
+                const bool do_step = (!flush_only && apply_step);
+
+                const auto step_comp_word = [&](const int idx, const typename C::CellWord word,
+                                                const float lr_mult,
+                                                float& out_catchup, float& out_step) {
+                    const float2 us_in = C::decode_us_word(word, ds);
                     const float comp_step_size = step_size * lr_mult;
-                    float2 mv = C::decode_g1g2(packed, base_cell + idx, old_mm);
-                    float m = mv.x;
-                    float v = mv.y;
+                    float m, v, sqrt_v;
+                    C::decode_g1g2_from_us(us_in.x, us_in.y, m, v, sqrt_v);
 
                     float catchup_delta = 0.0f;
                     if (gap > 0) {
-                        if (apply_step && mv.x != 0.0f) {
-                            const float denom_c = sqrtf(mv.y) * bias_correction2_sqrt_rcp + eps;
-                            catchup_delta = (comp_step_size * catchup_geom) * mv.x / denom_c;
+                        if (apply_step && m != 0.0f) {
+                            const float denom_c = sqrt_v * bias_correction2_sqrt_rcp + eps;
+                            catchup_delta = (comp_step_size * catchup_geom) * m / denom_c;
                         }
-                        m = mv.x * catchup_b1;
-                        v = mv.y * catchup_b2;
+                        m *= catchup_b1;
+                        v *= catchup_b2;
+                        sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
                     }
 
                     float step_delta = 0.0f;
-                    if (!flush_only && apply_step) {
+                    if (do_step) {
                         const float grad = g_sb[idx];
-                        m = beta1 * m + beta1_comp * grad;
-                        v = beta2 * v + beta2_comp * grad * grad;
-                        if (m != 0.0f) {
-                            const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
-                            step_delta = comp_step_size * m / denom;
+                        if (grad != 0.0f || m != 0.0f || v != 0.0f) {
+                            m = beta1 * m + beta1_comp * grad;
+                            v = beta2 * v + beta2_comp * grad * grad;
+                            sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
+                            if (m != 0.0f) {
+                                const float denom = sqrt_v * bias_correction2_sqrt_rcp + eps;
+                                step_delta = comp_step_size * m / denom;
+                            }
                         }
                     }
 
-                    const float2 prim_us = C::g1g2_to_us(m, v);
+                    const float2 prim_us = C::g1g2_to_us_with_sqrt(m, sqrt_v);
                     g_sb[idx] = prim_us.x; // reuse g_sb buffer for encoded u values
                     us_s[idx] = prim_us.y;
                     local_u_min = fminf(local_u_min, prim_us.x);
@@ -315,51 +347,67 @@ namespace fast_lfs::optimizer {
                     out_step = step_delta;
                 };
 
-                const auto step_lobe = [&](const int off) {
-                    float cd0 = 0.0f, sd0 = 0.0f;
-                    float cd1 = 0.0f, sd1 = 0.0f;
-                    float cd2 = 0.0f, sd2 = 0.0f;
-                    step_comp(off + 0, 1.0f, cd0, sd0);
-                    step_comp(off + 1, 1.0f, cd1, sd1);
-                    step_comp(off + 2, 1.0f, cd2, sd2);
+                const auto apply_lobe_updates = [&](const int off,
+                                                    const float cd0, const float sd0,
+                                                    const float cd1, const float sd1,
+                                                    const float cd2, const float sd2,
+                                                    const float cd3, const float sd3,
+                                                    const float cd4, const float sd4,
+                                                    const float cd5, const float sd5) {
+                    const bool do_decay = !flush_only && visible && (color_decay > 0.0f || chroma_decay > 0.0f);
+                    const bool rgb_moved = (cd0 != 0.0f || sd0 != 0.0f ||
+                                            cd1 != 0.0f || sd1 != 0.0f ||
+                                            cd2 != 0.0f || sd2 != 0.0f);
+                    const bool beta_moved = (cd5 != 0.0f || sd5 != 0.0f);
 
-                    const float orig_r = sb_params[base_cell + off + 0];
-                    const float orig_g = sb_params[base_cell + off + 1];
-                    const float orig_b = sb_params[base_cell + off + 2];
-                    float rgb_r = orig_r - cd0 - sd0;
-                    float rgb_g = orig_g - cd1 - sd1;
-                    float rgb_b = orig_b - cd2 - sd2;
-                    if (!flush_only && visible && (color_decay > 0.0f || chroma_decay > 0.0f)) {
-                        float dev_r = 0.0f, dev_g = 0.0f, dev_b = 0.0f;
-                        if (chroma_decay > 0.0f) {
-                            const float a0 = sb_softplus(rgb_r);
-                            const float a1 = sb_softplus(rgb_g);
-                            const float a2 = sb_softplus(rgb_b);
-                            dev_r = (2.0f * a0 - a1 - a2) * (1.0f / 3.0f);
-                            dev_g = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
-                            dev_b = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
-                        }
-                        const float lobe_beta = fminf(fmaxf(sb_params[base_cell + off + 5], min_beta), max_beta);
-                        const float pos_beta = fmaxf(lobe_beta, 0.0f);
-                        const float eff_color_decay = color_decay * expf(-pos_beta);
-                        rgb_r -= (eff_color_decay + chroma_decay * dev_r) * sb_softplus_deriv(rgb_r);
-                        rgb_g -= (eff_color_decay + chroma_decay * dev_g) * sb_softplus_deriv(rgb_g);
-                        rgb_b -= (eff_color_decay + chroma_decay * dev_b) * sb_softplus_deriv(rgb_b);
+                    float orig_beta = 0.0f;
+                    bool beta_loaded = false;
+                    if (do_decay || beta_moved || !skip_noop_clamps) {
+                        orig_beta = sb_params[base_cell + off + 5];
+                        beta_loaded = true;
                     }
-                    const float clamped_r = fminf(fmaxf(rgb_r, kSbMinRawRgb), kSbMaxRawRgb);
-                    const float clamped_g = fminf(fmaxf(rgb_g, kSbMinRawRgb), kSbMaxRawRgb);
-                    const float clamped_b = fminf(fmaxf(rgb_b, kSbMinRawRgb), kSbMaxRawRgb);
-                    if (clamped_r != orig_r)
-                        sb_params[base_cell + off + 0] = clamped_r;
-                    if (clamped_g != orig_g)
-                        sb_params[base_cell + off + 1] = clamped_g;
-                    if (clamped_b != orig_b)
-                        sb_params[base_cell + off + 2] = clamped_b;
 
-                    float cd3 = 0.0f, sd3 = 0.0f;
-                    float cd4 = 0.0f, sd4 = 0.0f;
-                    step_comp(off + 3, 5.0f, cd3, sd3);
-                    step_comp(off + 4, 5.0f, cd4, sd4);
+                    if (do_decay || rgb_moved || !skip_noop_clamps) {
+                        const float orig_r = sb_params[base_cell + off + 0];
+                        const float orig_g = sb_params[base_cell + off + 1];
+                        const float orig_b = sb_params[base_cell + off + 2];
+                        float rgb_r = orig_r - cd0 - sd0;
+                        float rgb_g = orig_g - cd1 - sd1;
+                        float rgb_b = orig_b - cd2 - sd2;
+                        if (do_decay) {
+                            float dev_r = 0.0f, dev_g = 0.0f, dev_b = 0.0f;
+                            float dr_sp, dg_sp, db_sp;
+                            if (chroma_decay > 0.0f) {
+                                float a0, a1, a2;
+                                sb_softplus_val_and_deriv(rgb_r, a0, dr_sp);
+                                sb_softplus_val_and_deriv(rgb_g, a1, dg_sp);
+                                sb_softplus_val_and_deriv(rgb_b, a2, db_sp);
+                                dev_r = (2.0f * a0 - a1 - a2) * (1.0f / 3.0f);
+                                dev_g = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
+                                dev_b = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
+                            } else {
+                                dr_sp = sb_softplus_deriv(rgb_r);
+                                dg_sp = sb_softplus_deriv(rgb_g);
+                                db_sp = sb_softplus_deriv(rgb_b);
+                            }
+                            const float lobe_beta = fminf(fmaxf(orig_beta, min_beta), max_beta);
+                            const float pos_beta = fmaxf(lobe_beta, 0.0f);
+                            const float eff_color_decay = color_decay * expf(-pos_beta);
+                            rgb_r -= (eff_color_decay + chroma_decay * dev_r) * dr_sp;
+                            rgb_g -= (eff_color_decay + chroma_decay * dev_g) * dg_sp;
+                            rgb_b -= (eff_color_decay + chroma_decay * dev_b) * db_sp;
+                        }
+                        const float clamped_r = fminf(fmaxf(rgb_r, kSbMinRawRgb), kSbMaxRawRgb);
+                        const float clamped_g = fminf(fmaxf(rgb_g, kSbMinRawRgb), kSbMaxRawRgb);
+                        const float clamped_b = fminf(fmaxf(rgb_b, kSbMinRawRgb), kSbMaxRawRgb);
+                        if (clamped_r != orig_r)
+                            sb_params[base_cell + off + 0] = clamped_r;
+                        if (clamped_g != orig_g)
+                            sb_params[base_cell + off + 1] = clamped_g;
+                        if (clamped_b != orig_b)
+                            sb_params[base_cell + off + 2] = clamped_b;
+                    }
+
                     const float td3 = cd3 + sd3;
                     const float td4 = cd4 + sd4;
                     if (td3 != 0.0f)
@@ -367,26 +415,84 @@ namespace fast_lfs::optimizer {
                     if (td4 != 0.0f)
                         sb_params[base_cell + off + 4] -= td4;
 
-                    float cd5 = 0.0f, sd5 = 0.0f;
-                    step_comp(off + 5, 2.0f, cd5, sd5);
-                    const float orig_beta = sb_params[base_cell + off + 5];
-                    const float clamped_beta = fminf(fmaxf(orig_beta - cd5 - sd5, min_beta), max_beta);
-                    if (clamped_beta != orig_beta)
-                        sb_params[base_cell + off + 5] = clamped_beta;
+                    if (beta_loaded) {
+                        const float clamped_beta = fminf(fmaxf(orig_beta - cd5 - sd5, min_beta), max_beta);
+                        if (clamped_beta != orig_beta)
+                            sb_params[base_cell + off + 5] = clamped_beta;
+                    }
+                };
+
+                const auto step_lobe_words = [&](const int off,
+                                                 const typename C::CellWord w0, const typename C::CellWord w1,
+                                                 const typename C::CellWord w2, const typename C::CellWord w3,
+                                                 const typename C::CellWord w4, const typename C::CellWord w5) {
+                    float cd0 = 0.0f, sd0 = 0.0f, cd1 = 0.0f, sd1 = 0.0f, cd2 = 0.0f, sd2 = 0.0f;
+                    float cd3 = 0.0f, sd3 = 0.0f, cd4 = 0.0f, sd4 = 0.0f, cd5 = 0.0f, sd5 = 0.0f;
+                    step_comp_word(off + 0, w0, 1.0f, cd0, sd0);
+                    step_comp_word(off + 1, w1, 1.0f, cd1, sd1);
+                    step_comp_word(off + 2, w2, 1.0f, cd2, sd2);
+                    step_comp_word(off + 3, w3, 5.0f, cd3, sd3);
+                    step_comp_word(off + 4, w4, 5.0f, cd4, sd4);
+                    step_comp_word(off + 5, w5, 2.0f, cd5, sd5);
+                    apply_lobe_updates(off, cd0, sd0, cd1, sd1, cd2, sd2, cd3, sd3, cd4, sd4, cd5, sd5);
+                };
+
+                const auto step_lobe_scalar = [&](const int off) {
+                    const auto* const cw = reinterpret_cast<const typename C::CellWord*>(packed) + base_cell + off;
+                    step_lobe_words(off, cw[0], cw[1], cw[2], cw[3], cw[4], cw[5]);
                 };
 
                 if constexpr (MAX_LOBES == 2) {
                     if (sb_lobes == 2) {
-                        step_lobe(0);
-                        step_lobe(kSbParamsPerLobe);
+                        if constexpr (BITS == 8) {
+                            const std::uint8_t* const row_p = packed + base_cell * 2;
+                            if ((reinterpret_cast<std::uintptr_t>(row_p) & 7u) == 0u) {
+                                const uint2* const p2 = reinterpret_cast<const uint2*>(row_p);
+                                const uint2 v0 = p2[0];
+                                const uint2 v1 = p2[1];
+                                const uint2 v2 = p2[2];
+                                step_lobe_words(
+                                    0,
+                                    static_cast<std::uint16_t>(v0.x & 0xffffu),
+                                    static_cast<std::uint16_t>(v0.x >> 16),
+                                    static_cast<std::uint16_t>(v0.y & 0xffffu),
+                                    static_cast<std::uint16_t>(v0.y >> 16),
+                                    static_cast<std::uint16_t>(v1.x & 0xffffu),
+                                    static_cast<std::uint16_t>(v1.x >> 16));
+                                step_lobe_words(
+                                    kSbParamsPerLobe,
+                                    static_cast<std::uint16_t>(v1.y & 0xffffu),
+                                    static_cast<std::uint16_t>(v1.y >> 16),
+                                    static_cast<std::uint16_t>(v2.x & 0xffffu),
+                                    static_cast<std::uint16_t>(v2.x >> 16),
+                                    static_cast<std::uint16_t>(v2.y & 0xffffu),
+                                    static_cast<std::uint16_t>(v2.y >> 16));
+                            } else {
+                                step_lobe_scalar(0);
+                                step_lobe_scalar(kSbParamsPerLobe);
+                            }
+                        } else {
+                            const std::uint8_t* const row_p = packed + base_cell * 4;
+                            if ((reinterpret_cast<std::uintptr_t>(row_p) & 15u) == 0u) {
+                                const uint4 a0 = *reinterpret_cast<const uint4*>(row_p);
+                                const uint2 a1 = *reinterpret_cast<const uint2*>(row_p + 16);
+                                step_lobe_words(0, a0.x, a0.y, a0.z, a0.w, a1.x, a1.y);
+                                const uint2 b0 = *reinterpret_cast<const uint2*>(row_p + 24);
+                                const uint4 b1 = *reinterpret_cast<const uint4*>(row_p + 32);
+                                step_lobe_words(kSbParamsPerLobe, b0.x, b0.y, b1.x, b1.y, b1.z, b1.w);
+                            } else {
+                                step_lobe_scalar(0);
+                                step_lobe_scalar(kSbParamsPerLobe);
+                            }
+                        }
                     } else {
-                        step_lobe(0);
+                        step_lobe_scalar(0);
                     }
                 } else {
 #pragma unroll
                     for (int l = 0; l < MAX_LOBES; ++l) {
                         if (l < sb_lobes) {
-                            step_lobe(l * kSbParamsPerLobe);
+                            step_lobe_scalar(l * kSbParamsPerLobe);
                         }
                     }
                 }
@@ -417,31 +523,65 @@ namespace fast_lfs::optimizer {
             }
             __syncthreads();
             const float4 new_mm = sm_bounds;
-            const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
-            const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
+            const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
+            const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
             if (in_range) {
                 const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
+                auto enc_word = [&](const int i) -> typename C::CellWord {
+                    return C::encode_us_sr_word_scaled(
+                        base_cell + i, g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                };
                 if constexpr (MAX_LOBES == 2) {
                     if (sb_lobes == 2) {
+                        if constexpr (BITS == 8) {
+                            std::uint8_t* const row_p = packed + base_cell * 2;
+                            if ((reinterpret_cast<std::uintptr_t>(row_p) & 7u) == 0u) {
+                                uint2* const p2 = reinterpret_cast<uint2*>(row_p);
+                                auto pack_u32 = [](const std::uint16_t lo, const std::uint16_t hi) -> std::uint32_t {
+                                    return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
+                                };
+                                p2[0] = make_uint2(pack_u32(enc_word(0), enc_word(1)),
+                                                   pack_u32(enc_word(2), enc_word(3)));
+                                p2[1] = make_uint2(pack_u32(enc_word(4), enc_word(5)),
+                                                   pack_u32(enc_word(6), enc_word(7)));
+                                p2[2] = make_uint2(pack_u32(enc_word(8), enc_word(9)),
+                                                   pack_u32(enc_word(10), enc_word(11)));
+                            } else {
 #pragma unroll
-                        for (int i = 0; i < 2 * kSbParamsPerLobe; ++i) {
-                            C::encode_us_sr(packed, base_cell + i,
-                                            g_sb[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                                for (int i = 0; i < 2 * kSbParamsPerLobe; ++i) {
+                                    C::encode_us_sr_scaled(packed, base_cell + i,
+                                                           g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                                }
+                            }
+                        } else {
+                            std::uint8_t* const row_p = packed + base_cell * 4;
+                            if ((reinterpret_cast<std::uintptr_t>(row_p) & 15u) == 0u) {
+                                *reinterpret_cast<uint4*>(row_p) = make_uint4(enc_word(0), enc_word(1), enc_word(2), enc_word(3));
+                                *reinterpret_cast<uint2*>(row_p + 16) = make_uint2(enc_word(4), enc_word(5));
+                                *reinterpret_cast<uint2*>(row_p + 24) = make_uint2(enc_word(6), enc_word(7));
+                                *reinterpret_cast<uint4*>(row_p + 32) = make_uint4(enc_word(8), enc_word(9), enc_word(10), enc_word(11));
+                            } else {
+#pragma unroll
+                                for (int i = 0; i < 2 * kSbParamsPerLobe; ++i) {
+                                    C::encode_us_sr_scaled(packed, base_cell + i,
+                                                           g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                                }
+                            }
                         }
                     } else {
 #pragma unroll
                         for (int i = 0; i < kSbParamsPerLobe; ++i) {
-                            C::encode_us_sr(packed, base_cell + i,
-                                            g_sb[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                            C::encode_us_sr_scaled(packed, base_cell + i,
+                                                   g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
                         }
                     }
                 } else {
 #pragma unroll
                     for (int i = 0; i < kMaxAttr; ++i) {
                         if (i < n_attr) {
-                            C::encode_us_sr(packed, base_cell + i,
-                                            g_sb[i], us_s[i], new_mm.x, new_mm.z, inv_u, inv_s, sr_seed);
+                            C::encode_us_sr_scaled(packed, base_cell + i,
+                                                   g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
                         }
                     }
                 }
@@ -481,7 +621,8 @@ namespace fast_lfs::optimizer {
         cudaStream_t stream,
         const std::uint32_t sr_seed,
         const std::int32_t* gid_to_vis,
-        const bool trust_blend_peak) {
+        const bool trust_blend_peak,
+        const std::uint8_t* active_block_bp) {
         if (n_prims <= 0 || sb_lobes <= 0) {
             return;
         }
@@ -528,7 +669,7 @@ namespace fast_lfs::optimizer {
                 n_prims, sb_lobes, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,
                 min_beta, max_beta, color_decay, chroma_decay, blend_peak,
-                step_count, allow_lazy, flush_only, sr_seed, gid_to_vis, trust_blend_peak);
+                step_count, allow_lazy, flush_only, sr_seed, gid_to_vis, trust_blend_peak, active_block_bp);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_sb_joint_from_color");
         };
 

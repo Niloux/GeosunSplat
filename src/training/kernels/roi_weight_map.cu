@@ -120,13 +120,34 @@ namespace geosun::splat::training::kernels {
             const bool keep_unrendered_in_roi,
             const uint8_t* __restrict__ unrendered_solid_u8,
             const float* __restrict__ unrendered_solid_f32,
-            const bool solid_mask_is_band) {
+            const bool solid_mask_is_band,
+            float* __restrict__ output_zero_outside) {
+            // Hoist camera-to-cropbox matrix and origin once per block (constant for all pixels).
+            __shared__ float s_cam_to_box[12]; // 3x3 linear (row-major) + origin_in_box[3]
+            if (threadIdx.x == 0) {
+                const float3 wo = make_float3(camera_position[0], camera_position[1], camera_position[2]);
+                const float3 ob = transform_point(world_to_cropbox, wo);
+                const float3 c0 = transform_direction(
+                    world_to_cropbox, make_float3(world_to_camera[0], world_to_camera[1], world_to_camera[2]));
+                const float3 c1 = transform_direction(
+                    world_to_cropbox, make_float3(world_to_camera[4], world_to_camera[5], world_to_camera[6]));
+                const float3 c2 = transform_direction(
+                    world_to_cropbox, make_float3(world_to_camera[8], world_to_camera[9], world_to_camera[10]));
+                s_cam_to_box[0] = c0.x; s_cam_to_box[1] = c1.x; s_cam_to_box[2] = c2.x;
+                s_cam_to_box[3] = c0.y; s_cam_to_box[4] = c1.y; s_cam_to_box[5] = c2.y;
+                s_cam_to_box[6] = c0.z; s_cam_to_box[7] = c1.z; s_cam_to_box[8] = c2.z;
+                s_cam_to_box[9] = ob.x; s_cam_to_box[10] = ob.y; s_cam_to_box[11] = ob.z;
+            }
+            __syncthreads();
+            const float m00 = s_cam_to_box[0], m01 = s_cam_to_box[1], m02 = s_cam_to_box[2];
+            const float m10 = s_cam_to_box[3], m11 = s_cam_to_box[4], m12 = s_cam_to_box[5];
+            const float m20 = s_cam_to_box[6], m21 = s_cam_to_box[7], m22 = s_cam_to_box[8];
+            const float3 origin_in_box = make_float3(s_cam_to_box[9], s_cam_to_box[10], s_cam_to_box[11]);
+
             const size_t num_pixels = static_cast<size_t>(width) * height;
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < num_pixels;
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                const int x = static_cast<int>(idx % width);
-                const int y = static_cast<int>(idx / width);
                 float3 camera_direction;
                 if (camera_rays) {
                     camera_direction = make_float3(
@@ -135,29 +156,23 @@ namespace geosun::splat::training::kernels {
                     if (!isfinite(camera_direction.x) || !isfinite(camera_direction.y) ||
                         !isfinite(camera_direction.z)) {
                         output[idx] = inverse ? 1.0f : outside_weight;
+                        if (output_zero_outside != nullptr)
+                            output_zero_outside[idx] = inverse ? 1.0f : 0.0f;
                         continue;
                     }
                 } else {
+                    const int x = static_cast<int>(idx % width);
+                    const int y = static_cast<int>(idx / width);
                     camera_direction = make_float3(
                         (static_cast<float>(x) + 0.5f - cx) / fx,
                         (static_cast<float>(y) + 0.5f - cy) / fy,
                         1.0f);
                 }
 
-                const float3 world_direction = make_float3(
-                    world_to_camera[0] * camera_direction.x +
-                        world_to_camera[4] * camera_direction.y +
-                        world_to_camera[8] * camera_direction.z,
-                    world_to_camera[1] * camera_direction.x +
-                        world_to_camera[5] * camera_direction.y +
-                        world_to_camera[9] * camera_direction.z,
-                    world_to_camera[2] * camera_direction.x +
-                        world_to_camera[6] * camera_direction.y +
-                        world_to_camera[10] * camera_direction.z);
-                const float3 world_origin = make_float3(
-                    camera_position[0], camera_position[1], camera_position[2]);
-                const float3 origin_in_box = transform_point(world_to_cropbox, world_origin);
-                const float3 direction_in_box = transform_direction(world_to_cropbox, world_direction);
+                const float3 direction_in_box = make_float3(
+                    m00 * camera_direction.x + m01 * camera_direction.y + m02 * camera_direction.z,
+                    m10 * camera_direction.x + m11 * camera_direction.y + m12 * camera_direction.z,
+                    m20 * camera_direction.x + m21 * camera_direction.y + m22 * camera_direction.z);
                 bool in_roi;
                 if (surface_depth && surface_alpha) {
                     // Mostly background colour: no surface, so nothing in the box is seen here.
@@ -188,6 +203,8 @@ namespace geosun::splat::training::kernels {
                 }
                 const bool full_weight = inverse ? !in_roi : in_roi;
                 output[idx] = full_weight ? 1.0f : outside_weight;
+                if (output_zero_outside != nullptr)
+                    output_zero_outside[idx] = full_weight ? 1.0f : 0.0f;
             }
         }
 
@@ -329,7 +346,8 @@ namespace geosun::splat::training::kernels {
         const bool keep_unrendered_in_roi,
         const uint8_t* unrendered_solid_u8,
         const float* unrendered_solid_f32,
-        const bool solid_mask_is_band) {
+        const bool solid_mask_is_band,
+        float* output_zero_outside) {
         LFS_ASSERT_MSG(world_to_camera != nullptr, "ROI world-to-camera pointer must not be null");
         LFS_ASSERT_MSG(camera_position != nullptr, "ROI camera-position pointer must not be null");
         LFS_ASSERT_MSG(output != nullptr, "ROI output pointer must not be null");
@@ -365,7 +383,8 @@ namespace geosun::splat::training::kernels {
             keep_unrendered_in_roi,
             unrendered_solid_u8,
             unrendered_solid_f32,
-            solid_mask_is_band);
+            solid_mask_is_band,
+            output_zero_outside);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.roi_weight_map");
     }
 

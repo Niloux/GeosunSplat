@@ -133,6 +133,10 @@ namespace geosun::splat::training {
         [[nodiscard]] const geosun::splat::core::Tensor& camera_free_space_capsules() const override {
             return _camera_free_space_capsules;
         }
+        bool prepare_fused_post_backward(int iter, bool refining_this_iter, size_t n,
+                                         size_t nnz, const int32_t* vis_gids,
+                                         void* stream, gsplat_lfs::FusedScatterPostBwd& out) override;
+        void mark_fused_post_backward_applied(int iter, void* stream) override;
 
     private:
         friend class ::MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
@@ -367,6 +371,13 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor _step_behind_back;                                    // [N] per-step behind blend mass scratch
         geosun::splat::core::Tensor _step_behind_confirm;                                 // [N] per-step depth-consistent front confirmation scratch
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
+        int _fused_post_bwd_iter = -1;
+        bool _pending_fused_peak_active = false;
+        double _pending_fused_peak_scale = 1.0;
+        geosun::splat::core::Tensor _edge_compact_scores; // [>=nnz] compact coverage-normalized edge scores
+        int _fused_edge_iter = -1;
+        size_t _pending_fused_edge_nnz = 0;
+        const int32_t* _pending_fused_edge_vis_gids = nullptr;
         geosun::splat::core::Tensor _step_vis_gids;                                       // [nnz] sorted unique visible splat ids of current step
         size_t _step_vis_gids_model_size = 0;
         bool _has_step_vis_gids = false;

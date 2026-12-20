@@ -41,6 +41,12 @@ namespace gsplat_lfs {
         // Optional bounded arena scratch for Split-K heavy-tile forward (C == 1).
         void* splitk_scratch = nullptr;
         size_t splitk_scratch_bytes = 0;
+        // True when tile_keys32 bits 24..31 hold exact 8-bit 4x8 hit masks
+        // (bit 24 + 2*sub_bit + half_y) written by 1-warp forward pruning.
+        bool tile_keys32_exact_4x8 = false;
+        // Optional forward output flag: set to true iff 1-warp forward wrote
+        // exact 4x8 hit masks into prune_tile_keys32 bits 24..31.
+        bool* tile_keys32_exact_4x8_out = nullptr;
         [[nodiscard]] bool valid() const { return means2d && conics && radii; }
     };
     struct TileBatch {

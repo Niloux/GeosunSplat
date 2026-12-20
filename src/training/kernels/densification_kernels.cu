@@ -850,6 +850,53 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.div_by_median");
     }
 
+    __global__ void accum_div_by_positive_median_sparse_kernel(
+        const float* __restrict__ compact_scores,
+        const int32_t* __restrict__ vis_gids,
+        const size_t nnz,
+        const radix_select::State* __restrict__ median,
+        float* __restrict__ score_sum,
+        const size_t n_total) {
+        const size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (vid >= nnz || median->total == 0u) {
+            return;
+        }
+        const float raw = compact_scores[vid];
+        if (!(raw > 0.0f) || !isfinite(raw)) {
+            return;
+        }
+        const int32_t g = vis_gids[vid];
+        if (g < 0 || static_cast<size_t>(g) >= n_total) {
+            return;
+        }
+        const float norm = raw / fmaxf(median->value, 1e-9f);
+        if (norm > 0.0f && isfinite(norm)) {
+            score_sum[g] += norm;
+        }
+    }
+
+    void launch_accumulate_normalized_by_positive_median_sparse(
+        const float* compact_scores,
+        const int32_t* vis_gids,
+        const size_t nnz,
+        float* score_sum,
+        const size_t n_total,
+        cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        if (nnz == 0 || n_total == 0 || compact_scores == nullptr || vis_gids == nullptr || score_sum == nullptr) {
+            return;
+        }
+        LFS_ASSERT_MSG(nnz <= static_cast<size_t>(std::numeric_limits<unsigned int>::max()),
+                       "sparse positive-median input exceeds the 32-bit count limit");
+        radix_select::Workspace workspace(stream);
+        radix_select::run<true>(compact_scores, nnz, workspace.state, workspace.hist, stream);
+        constexpr int block = 256;
+        const int grid = static_cast<int>((nnz + block - 1) / block);
+        accum_div_by_positive_median_sparse_kernel<<<grid, block, 0, stream>>>(
+            compact_scores, vis_gids, nnz, workspace.state, score_sum, n_total);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accum_div_by_median_sparse");
+    }
+
     namespace {
         __global__ void accumulate_projected_screen_share_kernel(
             const int32_t* __restrict__ radii, const float* __restrict__ means2d,
@@ -935,25 +982,34 @@ namespace geosun::splat::training::kernels {
             const float tan_half_fov_y,
             const float limit,
             float* __restrict__ shares,
-            const size_t n) {
+            const size_t n,
+            int32_t* __restrict__ gid_to_vis_clear,
+            uint8_t* __restrict__ ss_active_block) {
             const size_t dst = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (dst >= n)
                 return;
+
+            const bool is_vis = (gid_to_vis_clear != nullptr && gid_to_vis_clear[dst] >= 0);
+            if (is_vis) {
+                gid_to_vis_clear[dst] = -1;
+            }
 
             const float mx = means[dst * 3 + 0];
             const float my = means[dst * 3 + 1];
             const float mz = means[dst * 3 + 2];
 
-            const float zc = viewmat[8] * mx + viewmat[9] * my + viewmat[10] * mz + viewmat[11];
-            if (!(zc > 0.01f))
-                return;
-
-            if (!is_fisheye_or_wide) {
-                const float xc = viewmat[0] * mx + viewmat[1] * my + viewmat[2] * mz + viewmat[3];
-                const float yc = viewmat[4] * mx + viewmat[5] * my + viewmat[6] * mz + viewmat[7];
-                if (fabsf(xc) > zc * tan_half_fov_x * 1.15f ||
-                    fabsf(yc) > zc * tan_half_fov_y * 1.15f)
+            if (!is_vis) {
+                const float zc = viewmat[8] * mx + viewmat[9] * my + viewmat[10] * mz + viewmat[11];
+                if (!(zc > 0.01f))
                     return;
+
+                if (!is_fisheye_or_wide) {
+                    const float xc = viewmat[0] * mx + viewmat[1] * my + viewmat[2] * mz + viewmat[3];
+                    const float yc = viewmat[4] * mx + viewmat[5] * my + viewmat[6] * mz + viewmat[7];
+                    if (fabsf(xc) > zc * tan_half_fov_x * 1.15f ||
+                        fabsf(yc) > zc * tan_half_fov_y * 1.15f)
+                        return;
+                }
             }
 
             const float cx = cam_pos[0];
@@ -996,6 +1052,9 @@ namespace geosun::splat::training::kernels {
                 mx, my, mz, cx, cy, cz, sx, sy, sz, raw_op);
             if (share > limit) {
                 shares[dst] = fmaxf(shares[dst], share);
+                if (ss_active_block != nullptr) {
+                    ss_active_block[dst >> 8] = 1u;
+                }
             }
         }
     } // namespace
@@ -1013,7 +1072,9 @@ namespace geosun::splat::training::kernels {
         const float limit,
         float* shares,
         const size_t n,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        int32_t* gid_to_vis_clear,
+        uint8_t* ss_active_block) {
         if (n == 0 || !(limit > 0.0f) || !(limit < 1.0f) ||
             means == nullptr || log_scales == nullptr || raw_opacities == nullptr ||
             viewmat == nullptr || cam_pos == nullptr || shares == nullptr)
@@ -1023,7 +1084,8 @@ namespace geosun::splat::training::kernels {
         const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
         accumulate_culled_front_screen_share_kernel<<<blocks, kBlock, 0, stream>>>(
             means, log_scales, raw_opacities, quats, viewmat, cam_pos,
-            is_fisheye_or_wide, tan_half_fov_x, tan_half_fov_y, limit, shares, n);
+            is_fisheye_or_wide, tan_half_fov_x, tan_half_fov_y, limit, shares, n,
+            gid_to_vis_clear, ss_active_block);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accumulate_culled_front_screen_share");
     }
 

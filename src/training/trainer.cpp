@@ -919,6 +919,14 @@ namespace geosun::splat::training {
                 loss_slots_[i].pinned != nullptr,
                 std::format("Trainer loss slot {} pinned allocation failed", i));
         }
+        for (size_t i = 0; i < 2; ++i) {
+            LFS_CUDA_TRY(
+                cudaEventCreateWithFlags(&edge_buf_free_events_[i], cudaEventDisableTiming),
+                nullptr, "Trainer edge map free event creation");
+            LFS_CUDA_TRY(
+                cudaEventCreateWithFlags(&thin_buf_free_events_[i], cudaEventDisableTiming),
+                nullptr, "Trainer thin map free event creation");
+        }
         LFS_CUDA_TRY(
             cudaEventCreateWithFlags(&mask_norm_done_, cudaEventDisableTiming),
             nullptr, "Trainer mask-normalization event creation");
@@ -994,6 +1002,27 @@ namespace geosun::splat::training {
             }
             slot.in_flight = false;
         }
+        if (edge_upload_pending_) {
+            (void)cudaEventSynchronize(edge_upload_pending_);
+            edge_upload_pending_ = nullptr;
+        }
+        if (thin_upload_pending_) {
+            (void)cudaEventSynchronize(thin_upload_pending_);
+            thin_upload_pending_ = nullptr;
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            if (edge_buf_free_events_[i]) {
+                LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(edge_buf_free_events_[i]), nullptr,
+                                      "destroy edge map free event");
+                edge_buf_free_events_[i] = nullptr;
+            }
+            if (thin_buf_free_events_[i]) {
+                LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(thin_buf_free_events_[i]), nullptr,
+                                      "destroy thin map free event");
+                thin_buf_free_events_[i] = nullptr;
+            }
+        }
+        loss_gather_dev_ = {};
         if (mask_norm_done_) {
             LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(mask_norm_done_), nullptr,
                                   "destroy mask-normalization event");

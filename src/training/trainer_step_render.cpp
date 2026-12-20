@@ -21,9 +21,15 @@ namespace geosun::splat::training {
     }
 
     void Trainer::clear_thin_structure_cache() {
+        if (thin_upload_pending_ != nullptr) {
+            (void)cudaEventSynchronize(thin_upload_pending_);
+            thin_upload_pending_ = nullptr;
+        }
         thin_structure_last_key_ = {};
         thin_structure_workspace_ = {};
-        thin_structure_map_buffer_ = {};
+        thin_structure_map_buffers_[0] = {};
+        thin_structure_map_buffers_[1] = {};
+        thin_buf_idx_ = 0;
         thin_structure_weight_buffer_ = {};
         host_camera_map_cache_.clear_thin_structure_maps();
     }
@@ -54,27 +60,38 @@ namespace geosun::splat::training {
                                       invert_masks,
                                       image.data_ptr(),
                                       masked ? photometric_mask.data_ptr() : nullptr};
-        if (thin_structure_last_key_ == key && thin_structure_map_buffer_.is_valid() &&
-            thin_structure_map_buffer_.dtype() == DataType::UInt8 &&
-            thin_structure_map_buffer_.shape() == TensorShape{height, width}) {
-            thin_structure_map_buffer_.sync_to_stream(stream);
-            return thin_structure_map_buffer_;
+        auto& active_buf = thin_structure_map_buffers_[thin_buf_idx_];
+        if (thin_structure_last_key_ == key && active_buf.is_valid() &&
+            active_buf.dtype() == DataType::UInt8 &&
+            active_buf.shape() == TensorShape{height, width}) {
+            if (thin_upload_pending_ != nullptr) {
+                LFS_CUDA_CHECK(cudaStreamWaitEvent(stream, thin_upload_pending_, 0));
+                thin_upload_pending_ = nullptr;
+                active_buf.set_stream(stream);
+            } else {
+                active_buf.sync_to_stream(stream);
+            }
+            return active_buf;
+        }
+        if (thin_upload_pending_ != nullptr) {
+            LFS_CUDA_CHECK(cudaStreamWaitEvent(stream, thin_upload_pending_, 0));
+            thin_upload_pending_ = nullptr;
         }
 
-        if (!thin_structure_map_buffer_.is_valid() ||
-            thin_structure_map_buffer_.shape() != TensorShape{height, width} ||
-            thin_structure_map_buffer_.dtype() != DataType::UInt8) {
-            thin_structure_map_buffer_ = Tensor::empty_exact({height, width}, DataType::UInt8);
+        if (!active_buf.is_valid() ||
+            active_buf.shape() != TensorShape{height, width} ||
+            active_buf.dtype() != DataType::UInt8) {
+            active_buf = Tensor::empty_exact({height, width}, DataType::UInt8);
         }
-        if (thin_structure_map_buffer_.stream() != stream) {
-            thin_structure_map_buffer_.sync_to_stream(stream);
+        if (active_buf.stream() != stream) {
+            active_buf.sync_to_stream(stream);
         }
-        thin_structure_map_buffer_.set_stream(stream);
+        active_buf.set_stream(stream);
 
         const bool use_skybox = params_.optimization.bg_mode == core::param::BackgroundMode::Skybox;
         const bool allow_host_cache =
             can_cache_thin_structure_across_steps(composite_target_alpha_, /*random_bg=*/false, use_skybox) &&
-            thin_structure_map_buffer_.bytes() > 0;
+            active_buf.bytes() > 0;
         const ThinStructureCacheKey cache_key{camera_uid,
                                               height,
                                               width,
@@ -86,29 +103,39 @@ namespace geosun::splat::training {
                                               invert_masks};
         if (allow_host_cache &&
             host_camera_map_cache_.try_copy_thin_to_device(
-                cache_key, thin_structure_map_buffer_.data_ptr(), thin_structure_map_buffer_.bytes(), stream)) {
+                cache_key, active_buf.data_ptr(), active_buf.bytes(), stream)) {
             thin_structure_last_key_ = key;
-            return thin_structure_map_buffer_;
+            return active_buf;
         }
 
         if (masked)
-            kernels::ridge_structure_map(image, thin_structure_map_buffer_, thin_structure_workspace_, photometric_mask, mask_mode);
+            kernels::ridge_structure_map(image, active_buf, thin_structure_workspace_, photometric_mask, mask_mode);
         else
-            kernels::ridge_structure_map(image, thin_structure_map_buffer_, thin_structure_workspace_);
+            kernels::ridge_structure_map(image, active_buf, thin_structure_workspace_);
 
         if (allow_host_cache) {
             static_cast<void>(host_camera_map_cache_.try_insert_thin_from_device(
-                cache_key, thin_structure_map_buffer_.data_ptr(), thin_structure_map_buffer_.bytes(), stream));
+                cache_key, active_buf.data_ptr(), active_buf.bytes(), stream));
         }
         thin_structure_last_key_ = key;
-        return thin_structure_map_buffer_;
+        return active_buf;
     }
 
     void Trainer::clearEdgeWeightCache() {
+        if (edge_upload_pending_ != nullptr) {
+            (void)cudaEventSynchronize(edge_upload_pending_);
+            edge_upload_pending_ = nullptr;
+        }
+        if (thin_upload_pending_ != nullptr) {
+            (void)cudaEventSynchronize(thin_upload_pending_);
+            thin_upload_pending_ = nullptr;
+        }
         edge_weight_last_key_ = {};
         ++edge_weight_preprocessing_generation_;
         edge_weight_scoring_active_ = false;
-        edge_map_buffer_ = {};
+        edge_map_buffers_[0] = {};
+        edge_map_buffers_[1] = {};
+        edge_buf_idx_ = 0;
         edge_map_f32_scratch_ = {};
         host_camera_map_cache_.clear_edge_maps();
         // Thin-structure keys share edge_weight_preprocessing_generation_, so existing entries are now unreachable.
@@ -143,42 +170,142 @@ namespace geosun::splat::training {
         const EdgeWeightMapKey key{
             camera_uid, height, width, edge_weight_preprocessing_generation_,
             gt_image.data_ptr(), masked ? photometric_mask.data_ptr() : nullptr};
-        if (edge_weight_last_key_ == key && edge_map_buffer_.is_valid() &&
-            edge_map_buffer_.shape() == map_shape &&
-            edge_map_buffer_.dtype() == geosun::splat::core::DataType::Float16) {
-            edge_map_buffer_.sync_to_stream(stream);
-            return edge_map_buffer_;
+        auto& active_buf = edge_map_buffers_[edge_buf_idx_];
+        if (edge_weight_last_key_ == key && active_buf.is_valid() &&
+            active_buf.shape() == map_shape &&
+            active_buf.dtype() == geosun::splat::core::DataType::Float16) {
+            if (edge_upload_pending_ != nullptr) {
+                LFS_CUDA_CHECK(cudaStreamWaitEvent(stream, edge_upload_pending_, 0));
+                edge_upload_pending_ = nullptr;
+                active_buf.set_stream(stream);
+            } else {
+                active_buf.sync_to_stream(stream);
+            }
+            return active_buf;
+        }
+        if (edge_upload_pending_ != nullptr) {
+            LFS_CUDA_CHECK(cudaStreamWaitEvent(stream, edge_upload_pending_, 0));
+            edge_upload_pending_ = nullptr;
         }
 
-        if (!edge_map_buffer_.is_valid() || edge_map_buffer_.shape() != map_shape ||
-            edge_map_buffer_.dtype() != geosun::splat::core::DataType::Float16) {
-            edge_map_buffer_ = geosun::splat::core::Tensor::empty_exact(map_shape, geosun::splat::core::DataType::Float16);
+        if (!active_buf.is_valid() || active_buf.shape() != map_shape ||
+            active_buf.dtype() != geosun::splat::core::DataType::Float16) {
+            active_buf = geosun::splat::core::Tensor::empty_exact(map_shape, geosun::splat::core::DataType::Float16);
         }
-        if (edge_map_buffer_.stream() != stream) {
-            edge_map_buffer_.sync_to_stream(stream);
+        if (active_buf.stream() != stream) {
+            active_buf.sync_to_stream(stream);
         }
-        edge_map_buffer_.set_stream(stream);
+        active_buf.set_stream(stream);
 
         const EdgeMapCacheKey cache_key{
             camera_uid, height, width, edge_weight_preprocessing_generation_,
             masked, mask_mode, mask_threshold, invert_masks};
-        if (edge_map_buffer_.bytes() > 0 &&
+        if (active_buf.bytes() > 0 &&
             host_camera_map_cache_.try_copy_edge_to_device(
-                cache_key, edge_map_buffer_.data_ptr(), edge_map_buffer_.bytes(), stream)) {
+                cache_key, active_buf.data_ptr(), active_buf.bytes(), stream)) {
             edge_weight_last_key_ = key;
-            return edge_map_buffer_;
+            return active_buf;
         }
 
         kernels::compute_edge_weight_map(
             gt_image, photometric_mask, mask_mode,
-            edge_map_buffer_, stream, &edge_map_f32_scratch_);
+            active_buf, stream, &edge_map_f32_scratch_);
 
-        if (edge_map_buffer_.bytes() > 0) {
+        if (active_buf.bytes() > 0) {
             static_cast<void>(host_camera_map_cache_.try_insert_edge_from_device(
-                cache_key, edge_map_buffer_.data_ptr(), edge_map_buffer_.bytes(), stream));
+                cache_key, active_buf.data_ptr(), active_buf.bytes(), stream));
         }
         edge_weight_last_key_ = key;
-        return edge_map_buffer_;
+        return active_buf;
+    }
+
+    void Trainer::prefetch_camera_maps_async(const TrainStepContext& ctx) {
+        if (!ctx.cam || !ctx.source_gt.is_valid() || ctx.source_gt.ndim() != 3 || ctx.source_gt.shape()[0] < 3) {
+            return;
+        }
+        const auto& step_params = ctx.step_params();
+        const int camera_uid = ctx.cam->uid();
+        const size_t height = ctx.source_gt.shape()[1];
+        const size_t width = ctx.source_gt.shape()[2];
+        if (height == 0 || width == 0) {
+            return;
+        }
+        const auto mask_mode_opt = params_.optimization.mask_mode;
+        const bool mask_excludes_pixels =
+            (mask_mode_opt == core::param::MaskMode::Ignore ||
+             mask_mode_opt == core::param::MaskMode::SegmentAndIgnore) &&
+            (ctx.cam->has_mask() || (params_.optimization.use_alpha_as_mask && ctx.cam->has_alpha()));
+        const bool has_pipelined_mask =
+            !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0;
+        if (mask_excludes_pixels && !has_pipelined_mask) {
+            return;
+        }
+        const bool masked = mask_excludes_pixels && has_pipelined_mask;
+        const void* const mask_ptr = masked ? pipelined_mask_.data_ptr() : nullptr;
+        const auto mask_mode =
+            masked && mask_mode_opt == core::param::MaskMode::SegmentAndIgnore
+                ? kernels::MaskPhotoMode::SegmentAndIgnore
+                : kernels::MaskPhotoMode::BinaryGt0;
+        const float mask_threshold =
+            (masked && params_.optimization.mask_threshold != 0.0f) ? params_.optimization.mask_threshold : 0.0f;
+        const bool invert_masks = masked && params_.optimization.invert_masks;
+
+        // 1) Async prefetch edge weight map (if needed this step and cached on host)
+        if (ctx.need_edge_weight_map) {
+            const uint32_t next_slot = edge_buf_idx_ ^ 1u;
+            const core::TensorShape map_shape{height, width};
+            auto& dst_buf = edge_map_buffers_[next_slot];
+            if (!dst_buf.is_valid() || dst_buf.shape() != map_shape ||
+                dst_buf.dtype() != core::DataType::Float16) {
+                dst_buf = core::Tensor::empty_exact(map_shape, core::DataType::Float16);
+            }
+            const EdgeMapCacheKey cache_key{
+                camera_uid, height, width, edge_weight_preprocessing_generation_,
+                masked, mask_mode, mask_threshold, invert_masks};
+            cudaEvent_t done_ev = nullptr;
+            if (dst_buf.bytes() > 0 &&
+                host_camera_map_cache_.try_copy_edge_to_device_async(
+                    cache_key, dst_buf.data_ptr(), dst_buf.bytes(),
+                    edge_buf_free_events_[next_slot], &done_ev)) {
+                edge_buf_idx_ = next_slot;
+                edge_weight_last_key_ = EdgeWeightMapKey{
+                    camera_uid, height, width, edge_weight_preprocessing_generation_,
+                    ctx.source_gt.data_ptr(), mask_ptr};
+                edge_upload_pending_ = done_ev;
+            }
+        }
+
+        // 2) Async prefetch thin structure map (if cached on host)
+        const bool use_skybox = params_.optimization.bg_mode == core::param::BackgroundMode::Skybox;
+        const bool want_thin =
+            (step_params.thin_structure_weight > 0.0f || step_params.densify_structure_weight > 0.0f) &&
+            ctx.stable_gt.is_valid() && ctx.stable_gt.ndim() == 3 &&
+            ctx.stable_gt.shape()[1] == height && ctx.stable_gt.shape()[2] == width &&
+            can_cache_thin_structure_across_steps(composite_target_alpha_, /*random_bg=*/false, use_skybox);
+        if (want_thin) {
+            const uint32_t next_slot = thin_buf_idx_ ^ 1u;
+            const core::TensorShape map_shape{height, width};
+            auto& dst_buf = thin_structure_map_buffers_[next_slot];
+            if (!dst_buf.is_valid() || dst_buf.shape() != map_shape ||
+                dst_buf.dtype() != core::DataType::UInt8) {
+                dst_buf = core::Tensor::empty_exact(map_shape, core::DataType::UInt8);
+            }
+            const ThinStructureCacheKey cache_key{
+                camera_uid, height, width, edge_weight_preprocessing_generation_,
+                masked, composite_target_alpha_, mask_mode, mask_threshold, invert_masks};
+            cudaEvent_t done_ev = nullptr;
+            if (dst_buf.bytes() > 0 &&
+                host_camera_map_cache_.try_copy_thin_to_device_async(
+                    cache_key, dst_buf.data_ptr(), dst_buf.bytes(),
+                    thin_buf_free_events_[next_slot], &done_ev)) {
+                thin_buf_idx_ = next_slot;
+                thin_structure_last_key_ = ThinStructureMapKey{
+                    camera_uid, height, width, edge_weight_preprocessing_generation_,
+                    masked, composite_target_alpha_, mask_mode, mask_threshold, invert_masks,
+                    ctx.stable_gt.data_ptr(), mask_ptr};
+                thin_upload_pending_ = done_ev;
+            }
+        }
     }
 
     BackgroundSH& Trainer::ensure_skybox() {
@@ -285,6 +412,20 @@ namespace geosun::splat::training {
         const auto& step_params = ctx.step_params();
         auto& gt_image = ctx.gt_image;
 
+        if (edge_upload_pending_ != nullptr) {
+            (void)cudaStreamWaitEvent(training_stream_, edge_upload_pending_, 0);
+            edge_upload_pending_ = nullptr;
+        }
+        if (thin_upload_pending_ != nullptr) {
+            (void)cudaStreamWaitEvent(training_stream_, thin_upload_pending_, 0);
+            thin_upload_pending_ = nullptr;
+        }
+        if (edge_buf_free_events_[edge_buf_idx_] != nullptr) {
+            (void)cudaEventRecord(edge_buf_free_events_[edge_buf_idx_], training_stream_);
+        }
+        if (thin_buf_free_events_[thin_buf_idx_] != nullptr) {
+            (void)cudaEventRecord(thin_buf_free_events_[thin_buf_idx_], training_stream_);
+        }
         edge_weight_last_key_ = {};
         thin_structure_last_key_ = {};
         geosun::splat::core::Tensor* bg_ptr = nullptr;
@@ -366,6 +507,9 @@ namespace geosun::splat::training {
                         bg_tile = bg_image;
                     }
 
+                    // Start async HtoD prefetch of edge & thin-structure maps BEFORE the 2.5ms forward pass!
+                    prefetch_camera_maps_async(ctx);
+
                     // Render the tile
                     nvtxRangePush("rasterize_forward");
 
@@ -418,6 +562,9 @@ namespace geosun::splat::training {
                                              step_params.sb_color_reg, step_params.sb_chroma_reg,
                                              step_params.sb_strip_on_export);
                                 }
+                                const geosun::splat::core::Tensor in_roi_for_fwd =
+                                    ctx.gaussian_optimizer ? ctx.gaussian_optimizer->crop_roi_rows()
+                                                           : geosun::splat::core::Tensor{};
                                 auto rasterize_result = gsplat_rasterize_forward(
                                     *cam, model_for_fwd, bg,
                                     0, 0, 0, 0,
@@ -436,7 +583,9 @@ namespace geosun::splat::training {
                                           iter >= step_params.exposure_correction_grid_start_iter))))
                                           ? GsplatRenderMode::RGB_D
                                           : GsplatRenderMode::RGB,
-                                    true, bg_tile, cull_weights, nullptr, cull_margin, sb_active_this_iter);
+                                    true, bg_tile, cull_weights, nullptr, cull_margin, sb_active_this_iter,
+                                    0.0f, true, 0,
+                                    ctx.behind_distrust_rows, in_roi_for_fwd);
                                 if (!rasterize_result) {
                                     auto typed = geosun::splat::from_legacy_expected<
                                         std::pair<RenderOutput, GsplatRasterizeContext>>(

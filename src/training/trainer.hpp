@@ -536,6 +536,7 @@ namespace geosun::splat::training {
 
         // Protected method for processing a single training step
         struct TrainStepContext;
+        void prefetch_camera_maps_async(const TrainStepContext& ctx);
         [[nodiscard]] geosun::splat::Result<StepDisposition> train_step(
             int iter,
             geosun::splat::core::Camera* cam,
@@ -925,8 +926,11 @@ namespace geosun::splat::training {
         int grazing_surfel_last_count_iter_ = -1;
         bool grazing_surfel_logged_active_ = false;
 
-        // Reusable buffers for Canny edge map (FP16 output + Float32 intermediate scratch).
-        core::Tensor edge_map_buffer_;
+        // Reusable double-buffered GPU maps for async H2D prefetch overlapped with forward rasterization.
+        std::array<core::Tensor, 2> edge_map_buffers_{};
+        uint32_t edge_buf_idx_ = 0;
+        std::array<cudaEvent_t, 2> edge_buf_free_events_{};
+        cudaEvent_t edge_upload_pending_ = nullptr;
         core::Tensor edge_map_f32_scratch_;
         HostCameraMapCache host_camera_map_cache_;
         struct EdgeWeightMapKey {
@@ -960,7 +964,10 @@ namespace geosun::splat::training {
         ThinStructureMapKey thin_structure_last_key_{};
         kernels::RidgeWorkspace thin_structure_workspace_;
         kernels::GradientResidualWorkspace gradient_residual_workspace_;
-        core::Tensor thin_structure_map_buffer_;
+        std::array<core::Tensor, 2> thin_structure_map_buffers_{};
+        uint32_t thin_buf_idx_ = 0;
+        std::array<cudaEvent_t, 2> thin_buf_free_events_{};
+        cudaEvent_t thin_upload_pending_ = nullptr;
         core::Tensor thin_structure_weight_buffer_;
 
         // Metrics evaluator - handles all evaluation logic
@@ -1113,6 +1120,7 @@ namespace geosun::splat::training {
             bool in_flight = false;
         };
         std::array<LossReadbackSlot, LOSS_RING> loss_slots_{};
+        core::Tensor loss_gather_dev_;
         size_t loss_slot_head_ = 0;
 
         // Read-only, non-blocking CUDA Event timing ring (never calls cudaEventSynchronize on hot path).

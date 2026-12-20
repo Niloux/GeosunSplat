@@ -145,6 +145,16 @@ namespace geosun::splat::training::kernels {
         size_t n,
         cudaStream_t stream = nullptr);
 
+    /// Compute the positive median over compact finite scores[0..nnz) and accumulate
+    /// scores[vid] / max(median, 1e-9) into score_sum[vis_gids[vid]] for positive scores.
+    void launch_accumulate_normalized_by_positive_median_sparse(
+        const float* compact_scores,
+        const int32_t* vis_gids,
+        size_t nnz,
+        float* score_sum,
+        size_t n_total,
+        cudaStream_t stream = nullptr);
+
     /// Exact (n/2)-th smallest of all n values in cub::DeviceRadixSort float
     /// order. Synchronizes the stream to return the value.
     [[nodiscard]] float launch_select_median(const float* values, size_t n, cudaStream_t stream);
@@ -190,7 +200,9 @@ namespace geosun::splat::training::kernels {
         float limit,
         float* shares,
         size_t n,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        int32_t* gid_to_vis_clear = nullptr,
+        uint8_t* ss_active_block = nullptr);
 
     /// Clamp axes exceeding max_log - min(log(share/limit), log(2.0)) when share > limit,
     /// shrinking both major axes on flat 2D pancakes while leaving thinner axes unchanged.

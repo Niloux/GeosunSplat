@@ -203,52 +203,22 @@ __device__ __forceinline__ float3x3 ppisp_compute_homography(const ColorPPISPPar
     const float2 g_lat = ppisp_finite_or_zero(params->g);
     const float2 n_lat = ppisp_finite_or_zero(params->n);
 
-    float2x2 zca_b, zca_r, zca_g, zca_n;
-    zca_b.m[0] = PPISP_COLOR_PINV_BLOCKS[0][0];
-    zca_b.m[1] = PPISP_COLOR_PINV_BLOCKS[0][1];
-    zca_b.m[2] = PPISP_COLOR_PINV_BLOCKS[0][2];
-    zca_b.m[3] = PPISP_COLOR_PINV_BLOCKS[0][3];
+    const float tbx = __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[0][0], b_lat.x, PPISP_COLOR_PINV_BLOCKS[0][1] * b_lat.y);
+    const float tby = __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[0][2], b_lat.x, PPISP_COLOR_PINV_BLOCKS[0][3] * b_lat.y);
+    const float trx = 1.0f + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[1][0], r_lat.x, PPISP_COLOR_PINV_BLOCKS[1][1] * r_lat.y);
+    const float try_ = __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[1][2], r_lat.x, PPISP_COLOR_PINV_BLOCKS[1][3] * r_lat.y);
+    const float tgx = __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[2][0], g_lat.x, PPISP_COLOR_PINV_BLOCKS[2][1] * g_lat.y);
+    const float tgy = 1.0f + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[2][2], g_lat.x, PPISP_COLOR_PINV_BLOCKS[2][3] * g_lat.y);
+    const float gx = (1.0f / 3.0f) + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[3][0], n_lat.x, PPISP_COLOR_PINV_BLOCKS[3][1] * n_lat.y);
+    const float gy = (1.0f / 3.0f) + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[3][2], n_lat.x, PPISP_COLOR_PINV_BLOCKS[3][3] * n_lat.y);
 
-    zca_r.m[0] = PPISP_COLOR_PINV_BLOCKS[1][0];
-    zca_r.m[1] = PPISP_COLOR_PINV_BLOCKS[1][1];
-    zca_r.m[2] = PPISP_COLOR_PINV_BLOCKS[1][2];
-    zca_r.m[3] = PPISP_COLOR_PINV_BLOCKS[1][3];
-
-    zca_g.m[0] = PPISP_COLOR_PINV_BLOCKS[2][0];
-    zca_g.m[1] = PPISP_COLOR_PINV_BLOCKS[2][1];
-    zca_g.m[2] = PPISP_COLOR_PINV_BLOCKS[2][2];
-    zca_g.m[3] = PPISP_COLOR_PINV_BLOCKS[2][3];
-
-    zca_n.m[0] = PPISP_COLOR_PINV_BLOCKS[3][0];
-    zca_n.m[1] = PPISP_COLOR_PINV_BLOCKS[3][1];
-    zca_n.m[2] = PPISP_COLOR_PINV_BLOCKS[3][2];
-    zca_n.m[3] = PPISP_COLOR_PINV_BLOCKS[3][3];
-
-    float2 bd = zca_b * b_lat;
-    float2 rd = zca_r * r_lat;
-    float2 gd = zca_g * g_lat;
-    float2 nd = zca_n * n_lat;
-
-    float3 t_b = make_float3(0.0f + bd.x, 0.0f + bd.y, 1.0f);
-    float3 t_r = make_float3(1.0f + rd.x, 0.0f + rd.y, 1.0f);
-    float3 t_g = make_float3(0.0f + gd.x, 1.0f + gd.y, 1.0f);
-    float3 t_gray = make_float3(1.0f / 3.0f + nd.x, 1.0f / 3.0f + nd.y, 1.0f);
-
-    float3x3 T = make_float3x3(t_b.x, t_r.x, t_g.x, t_b.y, t_r.y, t_g.y, t_b.z, t_r.z, t_g.z);
-
-    float3x3 skew =
-        make_float3x3(0.0f, -t_gray.z, t_gray.y, t_gray.z, 0.0f, -t_gray.x, -t_gray.y, t_gray.x, 0.0f);
-
-    float3x3 M = skew * T;
-
-    float3 r0 = make_float3(M(0, 0), M(0, 1), M(0, 2));
-    float3 r1 = make_float3(M(1, 0), M(1, 1), M(1, 2));
-    float3 r2 = make_float3(M(2, 0), M(2, 1), M(2, 2));
+    const float3 r0 = make_float3(gy - tby, gy - try_, gy - tgy);
+    const float3 r1 = make_float3(tbx - gx, trx - gx, tgx - gx);
 
     float3 lambda_v = ppisp_cross(r0, r1);
     float n2 = ppisp_dot(lambda_v, lambda_v);
-
     if (n2 < 1.0e-20f) {
+        const float3 r2 = make_float3(gx * tby - gy * tbx, gx * try_ - gy * trx, gx * tgy - gy * tgx);
         lambda_v = ppisp_cross(r0, r2);
         n2 = ppisp_dot(lambda_v, lambda_v);
         if (n2 < 1.0e-20f) {
@@ -256,15 +226,18 @@ __device__ __forceinline__ float3x3 ppisp_compute_homography(const ColorPPISPPar
         }
     }
 
-    float3x3 S_inv = make_float3x3(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    const float td00 = tbx * lambda_v.x, td01 = trx * lambda_v.y, td02 = tgx * lambda_v.z;
+    const float td10 = tby * lambda_v.x, td11 = try_ * lambda_v.y, td12 = tgy * lambda_v.z;
+    const float td20 = lambda_v.x,       td21 = lambda_v.y,       td22 = lambda_v.z;
 
-    float3x3 D = make_float3x3(lambda_v.x, 0.0f, 0.0f, 0.0f, lambda_v.y, 0.0f, 0.0f, 0.0f, lambda_v.z);
+    float3x3 H = make_float3x3(
+        td01 - td00, td02 - td00, td00,
+        td11 - td10, td12 - td10, td10,
+        td21 - td20, td22 - td20, td20);
 
-    float3x3 H = T * D * S_inv;
-
-    float s = H(2, 2);
+    const float s = td20;
     if (fabsf(s) > 1.0e-20f) {
-        float inv_s = 1.0f / s;
+        const float inv_s = 1.0f / s;
 #pragma unroll
         for (int i = 0; i < 9; i++) {
             H.m[i] *= inv_s;

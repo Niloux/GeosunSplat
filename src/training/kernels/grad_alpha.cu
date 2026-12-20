@@ -447,4 +447,73 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_mask");
     }
 
+    __global__ void gather_loss_scalars_kernel(const LossScalarGatherArgs args, float* __restrict__ dst) {
+        const int i = static_cast<int>(threadIdx.x);
+        if (i < args.count) {
+            const float* const p = args.ptrs[i];
+            dst[i] = (p != nullptr) ? *p : args.defaults[i];
+        }
+    }
+
+    void launch_gather_loss_scalars(
+        const LossScalarGatherArgs& args,
+        float* dst_device,
+        cudaStream_t stream) {
+        if (args.count <= 0 || dst_device == nullptr)
+            return;
+        stream = resolve_stream(stream);
+        gather_loss_scalars_kernel<<<1, 32, 0, stream>>>(args, dst_device);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.gather_loss_scalars");
+    }
+
+    __global__ void add_two_buffers_vec4_kernel(
+        const float4* __restrict__ a,
+        const float4* __restrict__ b,
+        float4* __restrict__ dst,
+        const int64_t n4) {
+        const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= n4)
+            return;
+        const float4 va = a[idx];
+        const float4 vb = b[idx];
+        dst[idx] = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
+    }
+
+    __global__ void add_two_buffers_kernel(
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ dst,
+        const int64_t n) {
+        const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= n)
+            return;
+        dst[idx] = a[idx] + b[idx];
+    }
+
+    void launch_add_two_buffers(
+        const float* a,
+        const float* b,
+        float* dst,
+        const int64_t n_elements,
+        cudaStream_t stream) {
+        if (n_elements <= 0)
+            return;
+        stream = resolve_stream(stream);
+        const bool aligned16 =
+            ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
+              reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u;
+        if (aligned16 && (n_elements & 3) == 0) {
+            const int64_t n4 = n_elements >> 2;
+            add_two_buffers_vec4_kernel<<<num_blocks_1d(n4), kThreadsPerBlock, 0, stream>>>(
+                reinterpret_cast<const float4*>(a),
+                reinterpret_cast<const float4*>(b),
+                reinterpret_cast<float4*>(dst),
+                n4);
+        } else {
+            add_two_buffers_kernel<<<num_blocks_1d(n_elements), kThreadsPerBlock, 0, stream>>>(
+                a, b, dst, n_elements);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.add_two_buffers");
+    }
+
 } // namespace geosun::splat::training::kernels

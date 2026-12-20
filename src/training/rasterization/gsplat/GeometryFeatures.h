@@ -28,4 +28,21 @@ namespace gsplat_lfs {
     void expected_depth_bwd(const float* depth_accum, const float* alpha,
                             float* grad_depth, float* grad_alpha, uint32_t pixels, cudaStream_t stream,
                             bool skip_alpha_grad = false);
+    // Fused visible-splat forward evaluation for C == 1, SH degree 0 (+ optional Spherical Beta + CDIM=8 normals).
+    // Replaces compute_view_dirs + sh_fwd<0> + sb_add_fwd + geometry_features_fwd in a single pass.
+    void eval_visible_splat_features_fwd(
+        const float* means,
+        const float* quats,
+        const float* scales,
+        const float* sh0,
+        const float* sb_params,
+        uint32_t sb_lobes,
+        const float* viewmat,
+        const int32_t* radii,
+        const int32_t* vis_gids,
+        uint32_t active_n,
+        uint32_t channels,
+        float* dirs_out,
+        float* colors_out,
+        cudaStream_t stream);
 } // namespace gsplat_lfs
