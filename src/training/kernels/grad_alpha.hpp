@@ -126,8 +126,11 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream = nullptr,
         float power = 1.0f);
 
-    // Build per-pixel photometric weight [H, W] zeroing mutually saturated highlights
-    // where max(rendered RGB) >= threshold && max(target RGB) >= threshold.
+    // Build per-pixel photometric weight [H, W] handling sensor-clipped highlights:
+    // - Both rendered and target clipped (max >= threshold && luma >= threshold - 0.06): 0.0
+    // - Only target clipped (blown-out highlight while render is darker): clipped_floor_weight
+    //   so unclipped views and geometric free_space dominate while genuinely white emitters still converge.
+    // - Otherwise: pass through existing_weight (or 1.0).
     void launch_apply_saturation_mask(
         const float* rendered,
         const float* target,
@@ -135,7 +138,18 @@ namespace geosun::splat::training::kernels {
         float* out_weight,
         int H, int W,
         float threshold,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        float clipped_floor_weight = 0.15f);
+
+    void launch_apply_saturation_mask_u8(
+        const float* rendered,
+        const uint8_t* target,
+        const float* existing_weight,
+        float* out_weight,
+        int H, int W,
+        float threshold,
+        cudaStream_t stream = nullptr,
+        float clipped_floor_weight = 0.15f);
 
     struct LossScalarGatherArgs {
         static constexpr int kMaxScalars = 16;

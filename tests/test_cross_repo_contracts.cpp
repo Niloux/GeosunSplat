@@ -400,6 +400,33 @@ namespace {
             EXPECT_EQ(params.optimization.eval_steps.back(), 48000u);
             EXPECT_TRUE(params.optimization.use_depth_loss);
             EXPECT_TRUE(params.optimization.use_normal_loss);
+            // SB unlock waits at least 3 camera epochs past exposure_correction_grid_start_iter (capped at 30%).
+            EXPECT_EQ(params.optimization.sb_start_iter,
+                      params.optimization.exposure_correction_grid_start_iter + 3 * 1200);
+            EXPECT_FLOAT_EQ(params.optimization.gut_vis_opacity_entropy_reg, 0.9f);
+            EXPECT_FLOAT_EQ(params.optimization.loss_saturation_threshold, 0.98f);
+        }
+
+        // 1b. Explicit sb_start_iter override is preserved verbatim by scene_policy.
+        {
+            TrainingParameters params;
+            params.optimization = OptimizationParameters::mrnf_defaults();
+            params.optimization.sb_start_iter = 450;
+            params.overrides.optimization_json = R"({"sb_start_iter": 450})";
+
+            geosun::splat::io::SceneBundle bundle;
+            bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision;
+            bundle.registered_images = 1200;
+            bundle.geom_point_count = 10000000;
+
+            geosun::splat::io::ScenePolicyOptions opts;
+            opts.vram_gb_override = 8.0;
+            ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
+            // Policy skips bumping sb_start_iter to grid_start + 3*1200 (3920); explicit overlay restores 450.
+            EXPECT_LT(params.optimization.sb_start_iter,
+                      params.optimization.exposure_correction_grid_start_iter + 3 * 1200);
+            geosun::splat::core::param::apply_explicit_training_overrides(params, params.overrides);
+            EXPECT_EQ(params.optimization.sb_start_iter, 450);
         }
 
         // 2. 24 GiB VRAM + 296 images + 800k geom points -> iterations == 21000, max_cap == 2400000.

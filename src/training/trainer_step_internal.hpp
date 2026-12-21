@@ -112,10 +112,6 @@ namespace geosun::splat::training {
         inline constexpr int INVISIBLE_ITERATION_LIMIT = 1000;
         inline constexpr float kDepthLossFinalScale = 0.02f;
         inline constexpr float kDepthLossGradientTermWeight = 1.0f;
-        inline constexpr int kVisRegStartIter = 3000;
-        inline constexpr int kVisRegEndIter = 7000;
-        inline constexpr int kSegSkyNullStartIter = 1500;
-        inline constexpr int kSegSkyNullEndIter = 4500;
 
         template <typename Fn>
         class ScopeGuard {

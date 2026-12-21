@@ -227,7 +227,11 @@ namespace geosun::splat::training::kernels {
         float* behind_limit_out,
         float* behind_weight_out,
         cudaStream_t stream = nullptr,
-        const DepthRayGrid* ray_grid = nullptr);
+        const DepthRayGrid* ray_grid = nullptr,
+        const float* prior_depth = nullptr,
+        float prior_scale = 0.0f,
+        float prior_shift = 0.0f,
+        bool prior_is_ray_distance = true);
 
     // Lightweight metric prior depth decode (ray-parameter / z units) for read-only
     // consumers such as GrazingSurfelPrior observability, decoupled from raster backward.

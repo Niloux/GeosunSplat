@@ -513,6 +513,9 @@ namespace geosun::splat::training {
 
         _optimizer = create_optimizer(*_splat_data, *_params);
         _optimizer->allocate_gradients(_params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0);
+        // Cap thin-axis collapse at 40:1 (below NormalFlatness 25:1 surfel floor) so mid-air
+        // curtains cannot flatten to paper-thin sheets invisible to orthogonal views.
+        _optimizer->set_min_scale_axis_log_ratio(-3.6888795f); // log(0.025f)
         _scheduler = create_scheduler(*_params, *_optimizer);
         _mean_lr_unscaled = _params->means_lr;
         _scale_lr_current = _params->scaling_lr;

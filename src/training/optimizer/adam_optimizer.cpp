@@ -633,7 +633,8 @@ namespace geosun::splat::training {
                 nullptr, nullptr, nullptr,
                 gut_cfg.dc_max_rgb,
                 gut_cfg.opacity_reg_weight,
-                active_bp};
+                active_bp,
+                min_scale_axis_log_ratio_};
             fast_lfs::optimizer::adam_step_joint_contiguous_batched(
                 entries, n_entries,
                 crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
@@ -827,6 +828,9 @@ namespace geosun::splat::training {
             state.exp_avg.set_stream(batch_stream);
             state.joint_bounds.set_stream(batch_stream);
             state.lazy_step.set_stream(batch_stream);
+            if (type == ParamType::Scaling) {
+                e.apply_gut_scale_reg = 1;
+            }
             if (type == ParamType::Sh0) {
                 flushed_sh0 = true;
             }
@@ -838,6 +842,8 @@ namespace geosun::splat::training {
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
             }
+            fast_lfs::optimizer::GutRegularizationArgs flush_gut_reg{};
+            flush_gut_reg.min_scale_axis_log_ratio = min_scale_axis_log_ratio_;
             fast_lfs::optimizer::adam_step_joint_contiguous_batched(
                 entries, n_entries,
                 crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
@@ -848,7 +854,7 @@ namespace geosun::splat::training {
                 batch_mean_step_scale_raw, batch_mean_step_scale_n,
                 mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
                 nullptr, 0, 0.0f, 0.0f,
-                {}, /*flush_only=*/true);
+                flush_gut_reg, /*flush_only=*/true);
             if (flushed_sh0) {
                 mark_sh0_oob_dirty();
             }

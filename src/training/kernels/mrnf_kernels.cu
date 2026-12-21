@@ -322,10 +322,23 @@ namespace geosun::splat::training::mrnf_strategy {
             raw_opacities[idx] = d_logit(d_sigmoid(raw_opacities[idx]) - opacity_delta);
         }
         if (scale_decay != 0.0f && t_scale > 0.0f) {
+            constexpr float kSurfelDecayMinRatio = 0.04f;  // 25:1, matches NormalFlatness floor
+            constexpr float kSurfelHardMinRatio = 0.025f;  // 40:1, prevents paper-thin side-view evasion
             const float decay_factor = 1.0f - scale_decay * t_scale;
+            float s[3];
             for (int d = 0; d < 3; ++d) {
-                const float scale = expf(log_scales[idx * 3 + d]) * decay_factor;
-                log_scales[idx * 3 + d] = logf(fmaxf(scale, 1e-12f));
+                s[d] = expf(log_scales[idx * 3 + d]);
+            }
+            const float s_max = fmaxf(s[0], fmaxf(s[1], s[2]));
+            const float decay_floor = fmaxf(1e-12f, s_max * kSurfelDecayMinRatio);
+            float new_s[3];
+            for (int d = 0; d < 3; ++d) {
+                new_s[d] = (s[d] > decay_floor) ? fmaxf(s[d] * decay_factor, decay_floor) : s[d];
+            }
+            const float new_s_max = fmaxf(new_s[0], fmaxf(new_s[1], new_s[2]));
+            const float hard_floor = fmaxf(1e-12f, new_s_max * kSurfelHardMinRatio);
+            for (int d = 0; d < 3; ++d) {
+                log_scales[idx * 3 + d] = logf(fmaxf(new_s[d], hard_floor));
             }
         }
     }

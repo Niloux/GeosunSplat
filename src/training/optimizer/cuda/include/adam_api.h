@@ -62,6 +62,8 @@ namespace fast_lfs::optimizer {
         float opacity_reg_weight = 0.0f;
         // Optional per-256-splat-block active blend_peak flag [ceil(n_prims/256)] for fast lazy-Adam early exit.
         const std::uint8_t* active_block_bp = nullptr;
+        // Optional per-splat minimum log-scale ratio relative to max axis (negative enables clamp, e.g. log(0.025) = 40:1).
+        float min_scale_axis_log_ratio = 0.0f;
     };
 
     // Ray-depth coordinate around the unfused Adam step (lfs/training/ray_depth_step.cuh).

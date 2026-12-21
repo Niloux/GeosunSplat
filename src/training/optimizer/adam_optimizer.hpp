@@ -126,6 +126,9 @@ namespace geosun::splat::training {
                                const int32_t* gid_to_vis = nullptr,
                                bool trust_blend_peak = false);
         void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
+        void set_min_scale_axis_log_ratio(const float log_ratio) noexcept {
+            min_scale_axis_log_ratio_ = (log_ratio < 0.0f) ? log_ratio : 0.0f;
+        }
         uint8_t* prepare_active_block_bp(size_t n_prims, const float* blend_peak_ptr, cudaStream_t stream);
         void clear_active_block_bp() noexcept {
             active_block_bp_valid_ = false;
@@ -301,6 +304,7 @@ namespace geosun::splat::training {
         uint8_t zeroed_in_step_mask_ = 0;
         bool has_lazy_pending_ = false;
         GutRegularizationConfig gut_reg_{};
+        float min_scale_axis_log_ratio_ = 0.0f;
         geosun::splat::core::Tensor active_block_bp_buf_;
         const float* active_block_bp_for_blend_peak_ = nullptr;
         size_t active_block_bp_n_ = 0;

@@ -1042,8 +1042,9 @@
                                 }
                                 if (warp_flags & kFlagBehind) {
                                     if (has_bk_pix) {
+                                        const float bk_lim_abs = fabsf(bk_lim_cur);
                                         const bool in_front_surface_band =
-                                            (fs_lim_cur <= 0.f) || (depth >= fs_lim_cur);
+                                            (fs_lim_cur > 0.f) ? (depth >= fs_lim_cur) : (depth >= 0.75f * bk_lim_abs);
                                         if (bk_eval.is_deep) {
                                             v_opac_extra += vis * bk_eval.opac_weight;
                                             bk_buf += (0.4f * bk_w_cur) * fac;

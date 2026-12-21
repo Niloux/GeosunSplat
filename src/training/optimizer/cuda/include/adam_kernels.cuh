@@ -450,12 +450,14 @@ namespace fast_lfs::optimizer::kernels::adam {
                 const float s2 = ss_scale[2];
                 if (gut_reg.log_scale_weight > 0.0f) {
                     constexpr float kLogScaleRegFloor = -27.631021f; // log(1e-12f), matches MRNF decay floor
+                    constexpr float kLogScaleRegMinAxisLogRatio = -3.2188758f; // log(0.04f), matches NormalFlatness 25:1 surfel floor
+                    const float axis_floor = fmaxf(kLogScaleRegFloor, ss_smax + kLogScaleRegMinAxisLogRatio);
                     const float coef = gut_reg.log_scale_weight / (3.0f * static_cast<float>(n_prims));
-                    if (s0 > kLogScaleRegFloor)
+                    if (s0 > axis_floor)
                         extra_grad[0] += coef;
-                    if (s1 > kLogScaleRegFloor)
+                    if (s1 > axis_floor)
                         extra_grad[1] += coef;
-                    if (s2 > kLogScaleRegFloor)
+                    if (s2 > axis_floor)
                         extra_grad[2] += coef;
                 }
                 if (gut_reg.erank_weight > 0.0f) {
@@ -499,6 +501,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                 screen_share_penalty > 0.0f && screen_share_max[prim] > screen_share_limit;
             const float step_dlog_s = catchup_dlog_s + (do_step ? half_log_b2 : 0.0f);
 
+            bool scale_updated = false;
 #pragma unroll
             for (int i = 0; i < kMaxAttr; ++i) {
                 if (i >= row)
@@ -583,6 +586,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                 }
                 if (param_sub != 0.0f) {
                     param[cell] -= param_sub;
+                    scale_updated = true;
                 }
                 us_u[i] = prim_us.x;
                 us_s[i] = prim_us.y;
@@ -590,6 +594,20 @@ namespace fast_lfs::optimizer::kernels::adam {
                 local_u_max = fmaxf(local_u_max, prim_us.x);
                 local_s_min = fminf(local_s_min, prim_us.y);
                 local_s_max = fmaxf(local_s_max, prim_us.y);
+            }
+            if (scale_updated && ent.apply_gut_scale_reg && n_attr == 3 &&
+                apply_step && gut_reg.min_scale_axis_log_ratio < 0.0f) {
+                const float ns0 = param[base_cell + 0];
+                const float ns1 = param[base_cell + 1];
+                const float ns2 = param[base_cell + 2];
+                const float ns_max = fmaxf(ns0, fmaxf(ns1, ns2));
+                const float ns_floor = ns_max + gut_reg.min_scale_axis_log_ratio;
+                if (ns0 < ns_floor)
+                    param[base_cell + 0] = ns_floor;
+                if (ns1 < ns_floor)
+                    param[base_cell + 1] = ns_floor;
+                if (ns2 < ns_floor)
+                    param[base_cell + 2] = ns_floor;
             }
         }
 

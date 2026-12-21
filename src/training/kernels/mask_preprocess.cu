@@ -322,9 +322,18 @@ namespace geosun::splat::training::kernels {
                                                   : (static_cast<float>(mv) > kMaskKeepMin);
                             if (!keep)
                                 err = 0.0f;
-                        } else if (p.mask_ignore) {
+                        } else if (p.mask_ignore && p.photo_weight == nullptr) {
                             err *= static_cast<float>(mv);
                         }
+                    }
+                }
+
+                if (p.photo_weight != nullptr) {
+                    if (p.roi_weight != nullptr) {
+                        const float rw = p.roi_weight[idx];
+                        err *= (rw > 0.0f) ? (p.photo_weight[idx] / rw) : 0.0f;
+                    } else {
+                        err *= p.photo_weight[idx];
                     }
                 }
 

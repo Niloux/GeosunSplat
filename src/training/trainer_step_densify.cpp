@@ -507,12 +507,12 @@ namespace geosun::splat::training {
                             const float inv_image_area =
                                 (img_w > 0.0f && img_h > 0.0f) ? (1.0f / (img_w * img_h)) : 0.0f;
                             if (coverage && inv_image_area > 0.0f) {
-                                if (gut_visible_opacity_weight > 0.0f && iter == kVisRegStartIter + 1)
+                                const int vis_reg_start = std::max(
+                                    1, static_cast<int>(step_params.resolved_total_iterations()) / 20);
+                                if (gut_visible_opacity_weight > 0.0f && iter == vis_reg_start + 1)
                                     LOG_INFO("GUT visible opacity regularization active (target weight {:.3g})",
                                              step_params.gut_vis_opacity_entropy_reg);
-                                const int sky_null_log_iter =
-                                    (has_segment_sky_mask ? kSegSkyNullStartIter : kVisRegStartIter) + 1;
-                                if (gut_sky_nullspace_weight > 0.0f && iter == sky_null_log_iter)
+                                if (gut_sky_nullspace_weight > 0.0f && iter == vis_reg_start + 1)
                                     LOG_INFO("GUT sky-nullspace regularization active (target weight {:.3g})",
                                              step_params.sky_nullspace_reg);
                                 const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();

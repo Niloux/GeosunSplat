@@ -247,12 +247,15 @@ namespace geosun::splat::training::kernels {
                 const bool apply_shape = !shape.blend_peak || shape.blend_peak[i] > 0.0f;
                 if (apply_shape && shape.log_scale_weight > 0.0f) {
                     constexpr float kLogScaleRegFloor = -27.631021f; // log(1e-12f), matches MRNF decay floor
+                    constexpr float kLogScaleRegMinAxisLogRatio = -3.2188758f; // log(0.04f), matches NormalFlatness 25:1 surfel floor
+                    const float s_max = fmaxf(log_scales[3 * i + 0], fmaxf(log_scales[3 * i + 1], log_scales[3 * i + 2]));
+                    const float axis_floor = fmaxf(kLogScaleRegFloor, s_max + kLogScaleRegMinAxisLogRatio);
                     const float coef = shape.log_scale_weight / (3.0f * static_cast<float>(n));
                     for (int axis = 0; axis < 3; ++axis) {
                         const int offset = 3 * i + axis;
                         const float scale = log_scales[offset];
-                        scale_loss += coef * fmaxf(scale, kLogScaleRegFloor);
-                        if (scale > kLogScaleRegFloor)
+                        scale_loss += coef * fmaxf(scale, axis_floor);
+                        if (scale > axis_floor)
                             scales_grad[offset] += coef;
                     }
                 }

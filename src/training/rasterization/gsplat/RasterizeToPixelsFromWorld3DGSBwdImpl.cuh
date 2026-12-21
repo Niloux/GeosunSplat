@@ -1183,7 +1183,9 @@ namespace gsplat_lfs {
                         }
                         if constexpr (kHasRayDepth) {
                             if (has_bk_pix) {
-                                const bool in_front_surface_band = (fs_lim <= 0.f) || (depth >= fs_lim);
+                                const float bk_lim_abs = fabsf(bk_lim);
+                                const bool in_front_surface_band =
+                                    (fs_lim > 0.f) ? (depth >= fs_lim) : (depth >= 0.75f * bk_lim_abs);
                                 if (bk_eval.is_deep) {
                                     v_opacity_local += vis * bk_eval.opac_weight;
                                     behind_buf += (0.4f * bk_w) * fac;
@@ -2198,7 +2200,9 @@ namespace gsplat_lfs {
                                             }
                                         }
                                         if (has_bk_pix) {
-                                            const bool in_front_surface_band = (fs_lim <= 0.f) || (depth >= fs_lim);
+                                            const float bk_lim_abs = fabsf(bk_lim);
+                                            const bool in_front_surface_band =
+                                                (fs_lim > 0.f) ? (depth >= fs_lim) : (depth >= 0.75f * bk_lim_abs);
                                             if (bk_eval.is_deep) {
                                                 v_opacity += vis * bk_eval.opac_weight;
                                                 s_behind_buf[p] += (0.4f * bk_w) * fac;

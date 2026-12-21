@@ -4,6 +4,7 @@
 #include "core/cuda_error.hpp"
 #include "grad_alpha.hpp"
 #include <cstdint>
+#include <type_traits>
 
 #include "kernel_stream.hpp"
 
@@ -412,21 +413,52 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.random_background");
     }
 
+    template <typename TargetT>
     __global__ void apply_saturation_mask_kernel(
         const float* __restrict__ rendered,
-        const float* __restrict__ target,
+        const TargetT* __restrict__ target,
         const float* __restrict__ existing_weight,
         float* __restrict__ out_weight,
         const int HW,
-        const float threshold) {
+        const float threshold,
+        const float clipped_floor_weight) {
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= HW)
             return;
 
-        const float pred_max = fmaxf(rendered[idx], fmaxf(rendered[HW + idx], rendered[2 * HW + idx]));
-        const float gt_max = fmaxf(target[idx], fmaxf(target[HW + idx], target[2 * HW + idx]));
-        const bool both_saturated = (pred_max >= threshold) && (gt_max >= threshold);
-        out_weight[idx] = both_saturated ? 0.0f : (existing_weight ? existing_weight[idx] : 1.0f);
+        const float base_w = existing_weight ? existing_weight[idx] : 1.0f;
+        if (!(base_w > 0.0f)) {
+            out_weight[idx] = 0.0f;
+            return;
+        }
+
+        float tr, tg, tb;
+        if constexpr (std::is_same_v<TargetT, uint8_t>) {
+            constexpr float kInv255 = 1.0f / 255.0f;
+            tr = static_cast<float>(target[idx]) * kInv255;
+            tg = static_cast<float>(target[HW + idx]) * kInv255;
+            tb = static_cast<float>(target[2 * HW + idx]) * kInv255;
+        } else {
+            tr = target[idx];
+            tg = target[HW + idx];
+            tb = target[2 * HW + idx];
+        }
+
+        const float luma_thresh = fmaxf(0.0f, threshold - 0.06f);
+        const float gt_max = fmaxf(tr, fmaxf(tg, tb));
+        const float gt_luma = 0.299f * tr + 0.587f * tg + 0.114f * tb;
+        if (gt_max < threshold || gt_luma < luma_thresh) {
+            out_weight[idx] = base_w;
+            return;
+        }
+
+        const float pr = rendered[idx];
+        const float pg = rendered[HW + idx];
+        const float pb = rendered[2 * HW + idx];
+        const float pred_max = fmaxf(pr, fmaxf(pg, pb));
+        const float pred_luma = 0.299f * pr + 0.587f * pg + 0.114f * pb;
+        const bool pred_saturated = (pred_max >= threshold) && (pred_luma >= luma_thresh);
+        out_weight[idx] = pred_saturated ? 0.0f : (base_w * clipped_floor_weight);
     }
 
     void launch_apply_saturation_mask(
@@ -436,15 +468,35 @@ namespace geosun::splat::training::kernels {
         float* out_weight,
         const int H, const int W,
         const float threshold,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float clipped_floor_weight) {
         stream = resolve_stream(stream);
         const int HW = H * W;
         if (HW <= 0)
             return;
         const unsigned int blocks = num_blocks_1d(HW);
-        apply_saturation_mask_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
-            rendered, target, existing_weight, out_weight, HW, threshold);
+        apply_saturation_mask_kernel<float><<<blocks, kThreadsPerBlock, 0, stream>>>(
+            rendered, target, existing_weight, out_weight, HW, threshold, clipped_floor_weight);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_mask");
+    }
+
+    void launch_apply_saturation_mask_u8(
+        const float* rendered,
+        const uint8_t* target,
+        const float* existing_weight,
+        float* out_weight,
+        const int H, const int W,
+        const float threshold,
+        cudaStream_t stream,
+        const float clipped_floor_weight) {
+        stream = resolve_stream(stream);
+        const int HW = H * W;
+        if (HW <= 0)
+            return;
+        const unsigned int blocks = num_blocks_1d(HW);
+        apply_saturation_mask_kernel<uint8_t><<<blocks, kThreadsPerBlock, 0, stream>>>(
+            rendered, target, existing_weight, out_weight, HW, threshold, clipped_floor_weight);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_mask_u8");
     }
 
     __global__ void gather_loss_scalars_kernel(const LossScalarGatherArgs args, float* __restrict__ dst) {

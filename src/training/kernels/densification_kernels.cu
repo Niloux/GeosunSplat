@@ -143,25 +143,36 @@ namespace geosun::splat::training::kernels {
         // New scale and opacity of both children.
         float new_scale[3];
         float new_opacity;
+        constexpr float kSplitSurfelDecayLogRatio = -3.2188758f; // log(0.04f), 25:1 surfel floor
+        constexpr float kSplitSurfelHardLogRatio = -3.6888795f;  // log(0.025f), 40:1 max aspect floor
+        const unsigned int smallest_idx = scale[scale_idxs.y] <= scale[scale_idxs.z] ? scale_idxs.y : scale_idxs.z;
+        const unsigned int middle_idx = smallest_idx == scale_idxs.y ? scale_idxs.z : scale_idxs.y;
         if (conserve_axis_scale > 0.0f) {
             // Longest and smallest axis x f, the middle one kept. Each child 1 - sqrt(1 - o), so the two composite
             // back to the parent's opacity o. In logits, with s = sqrt(1 - o): child = o / (1 + s) and
             // 1 - child = s, so logit(child) = log o - log1p(s) - log s, where log o = -softplus(-x) and
             // log s = -softplus(x) / 2 (stable at both ends).
-            const unsigned int smallest_idx = scale[scale_idxs.y] <= scale[scale_idxs.z] ? scale_idxs.y : scale_idxs.z;
-            const unsigned int middle_idx = smallest_idx == scale_idxs.y ? scale_idxs.z : scale_idxs.y;
             const float log_f = logf(conserve_axis_scale);
             new_scale[longest_idx] = scale[longest_idx] + log_f;
             new_scale[middle_idx] = scale[middle_idx];
-            new_scale[smallest_idx] = scale[smallest_idx] + log_f;
+            const float new_s_max = fmaxf(new_scale[longest_idx], new_scale[middle_idx]);
+            const float shrink_floor = fminf(scale[smallest_idx], new_s_max + kSplitSurfelDecayLogRatio);
+            new_scale[smallest_idx] = fmaxf(
+                fmaxf(scale[smallest_idx] + log_f, shrink_floor),
+                new_s_max + kSplitSurfelHardLogRatio);
             const float softplus_x = fmaxf(opacity, 0.0f) + log1pf(expf(-fabsf(opacity)));
             const float softplus_neg_x = fmaxf(-opacity, 0.0f) + log1pf(expf(-fabsf(opacity)));
             const float log_s = -0.5f * softplus_x;
             new_opacity = -softplus_neg_x - log1pf(expf(log_s)) - log_s;
         } else {
+            const float log_cross = logf(LONG_AXIS_SPLIT_CROSS_AXIS_SCALE);
             new_scale[longest_idx] = scale[longest_idx] + logf(0.5f);
-            new_scale[scale_idxs.y] = scale[scale_idxs.y] + logf(LONG_AXIS_SPLIT_CROSS_AXIS_SCALE);
-            new_scale[scale_idxs.z] = scale[scale_idxs.z] + logf(LONG_AXIS_SPLIT_CROSS_AXIS_SCALE);
+            new_scale[middle_idx] = scale[middle_idx] + log_cross;
+            const float new_s_max = fmaxf(new_scale[longest_idx], new_scale[middle_idx]);
+            const float shrink_floor = fminf(scale[smallest_idx], new_s_max + kSplitSurfelDecayLogRatio);
+            new_scale[smallest_idx] = fmaxf(
+                fmaxf(scale[smallest_idx] + log_cross, shrink_floor),
+                new_s_max + kSplitSurfelHardLogRatio);
             new_opacity = inverse_sigmoid(sigmoid(opacity) * LONG_AXIS_SPLIT_OPACITY_SCALE);
         }
 

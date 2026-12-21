@@ -338,9 +338,50 @@ namespace geosun::splat::training {
             user_masks_photometric ? mask_2d : Tensor{},
             roi_weight,
             mode == param::MaskMode::SegmentAndIgnore,
-            user_masks_photometric && normal_terms_on);
+            (user_masks_photometric && normal_terms_on) || opt_params.loss_saturation_threshold > 0.0f);
 
-        const Tensor& effective_base_weight = base_photometric_weight;
+        Tensor effective_base_weight = base_photometric_weight;
+        if (opt_params.loss_saturation_threshold > 0.0f &&
+            corrected.is_valid() && gt_image.is_valid() &&
+            corrected.dtype() == DataType::Float32 &&
+            (gt_image.dtype() == DataType::Float32 || gt_image.dtype() == DataType::UInt8) &&
+            corrected.shape() == gt_image.shape() && corrected.ndim() == 3) {
+            const auto corr_contig = corrected.is_contiguous() ? corrected : corrected.contiguous();
+            const auto gt_contig = gt_image.is_contiguous() ? gt_image : gt_image.contiguous();
+            const int sat_h = static_cast<int>(corr_contig.shape()[1]);
+            const int sat_w = static_cast<int>(corr_contig.shape()[2]);
+            const TensorShape sat_shape{static_cast<size_t>(sat_h), static_cast<size_t>(sat_w)};
+            if (!sat_mask_buffer_.is_valid() || sat_mask_buffer_.shape() != sat_shape) {
+                sat_mask_buffer_ = Tensor::empty(sat_shape, Device::CUDA, DataType::Float32);
+            }
+            const cudaStream_t sat_stream = corr_contig.stream();
+            sat_mask_buffer_.set_stream(sat_stream);
+            if (base_photometric_weight.is_valid())
+                base_photometric_weight.sync_to_stream(sat_stream);
+            gt_contig.sync_to_stream(sat_stream);
+            const float* const base_ptr =
+                base_photometric_weight.is_valid() ? base_photometric_weight.ptr<float>() : nullptr;
+            if (gt_contig.dtype() == DataType::UInt8) {
+                kernels::launch_apply_saturation_mask_u8(
+                    corr_contig.ptr<float>(),
+                    gt_contig.ptr<uint8_t>(),
+                    base_ptr,
+                    sat_mask_buffer_.ptr<float>(),
+                    sat_h, sat_w,
+                    opt_params.loss_saturation_threshold,
+                    sat_stream);
+            } else {
+                kernels::launch_apply_saturation_mask(
+                    corr_contig.ptr<float>(),
+                    gt_contig.ptr<float>(),
+                    base_ptr,
+                    sat_mask_buffer_.ptr<float>(),
+                    sat_h, sat_w,
+                    opt_params.loss_saturation_threshold,
+                    sat_stream);
+            }
+            effective_base_weight = sat_mask_buffer_;
+        }
 
         Tensor photometric_weight = effective_base_weight;
         float base_denominator = 0.0f;
@@ -875,10 +916,12 @@ namespace geosun::splat::training {
                 geosun::splat::core::Tensor reported_image_loss;
                 geosun::splat::core::Tensor region_image_loss;
                 const bool run_gut_gaussian_backward = update_gaussians_this_iter;
-                constexpr int kVisRegStartIter = 3000;
-                constexpr int kVisRegEndIter = 7000;
+                const int total_iters = std::max(1, static_cast<int>(step_params.resolved_total_iterations()));
+                const int vis_reg_start = std::max(1, total_iters / 20);
+                const int vis_reg_end = std::max(vis_reg_start + 1, (total_iters * 3) / 20);
                 const float vis_ramp = std::clamp(
-                    static_cast<float>(iter - kVisRegStartIter) / (kVisRegEndIter - kVisRegStartIter), 0.0f, 1.0f);
+                    static_cast<float>(iter - vis_reg_start) / static_cast<float>(vis_reg_end - vis_reg_start),
+                    0.0f, 1.0f);
                 const float gut_visible_opacity_weight =
                     run_gut_gaussian_backward &&
                             use_pixel_error_densification &&
@@ -888,15 +931,7 @@ namespace geosun::splat::training {
                 const bool has_segment_sky_mask =
                     step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
                     (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
-                const int total_iters = std::max(1, static_cast<int>(step_params.resolved_total_iterations()));
-                const int seg_start = std::max(1, total_iters / 20);
-                const int seg_end = std::max(seg_start + 1, (total_iters * 3) / 20);
-                const float sky_null_ramp = has_segment_sky_mask
-                                                ? std::clamp(
-                                                      static_cast<float>(iter - seg_start) /
-                                                          static_cast<float>(seg_end - seg_start),
-                                                      0.0f, 1.0f)
-                                                : vis_ramp;
+                const float sky_null_ramp = vis_ramp;
                 const float gut_sky_nullspace_weight =
                     run_gut_gaussian_backward &&
                             iter < static_cast<int>(step_params.stop_refine) &&
@@ -1689,43 +1724,11 @@ namespace geosun::splat::training {
                                 }
                             }
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
-                            geosun::splat::core::Tensor photometric_roi_weight = roi_weight;
-                            if (step_params.loss_saturation_threshold > 0.0f &&
-                                corrected_image.is_valid() && gt_tile.is_valid() &&
-                                corrected_image.dtype() == geosun::splat::core::DataType::Float32 &&
-                                (gt_tile.dtype() == geosun::splat::core::DataType::Float32 ||
-                                 gt_tile.dtype() == geosun::splat::core::DataType::UInt8) &&
-                                corrected_image.shape() == gt_tile.shape() && corrected_image.ndim() == 3) {
-                                const auto gt_sat =
-                                    gt_tile.dtype() == geosun::splat::core::DataType::UInt8
-                                        ? gt_tile.to(geosun::splat::core::DataType::Float32) / 255.0f
-                                        : gt_tile;
-                                const int sat_h = static_cast<int>(corrected_image.shape()[1]);
-                                const int sat_w = static_cast<int>(corrected_image.shape()[2]);
-                                const geosun::splat::core::TensorShape sat_shape{static_cast<size_t>(sat_h), static_cast<size_t>(sat_w)};
-                                if (!sat_mask_buffer_.is_valid() || sat_mask_buffer_.shape() != sat_shape) {
-                                    sat_mask_buffer_ = geosun::splat::core::Tensor::empty(
-                                        sat_shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
-                                }
-                                const cudaStream_t sat_stream = corrected_image.stream();
-                                sat_mask_buffer_.set_stream(sat_stream);
-                                if (roi_weight.is_valid())
-                                    roi_weight.sync_to_stream(sat_stream);
-                                gt_sat.sync_to_stream(sat_stream);
-                                kernels::launch_apply_saturation_mask(
-                                    corrected_image.ptr<float>(),
-                                    gt_sat.ptr<float>(),
-                                    roi_weight.is_valid() ? roi_weight.ptr<float>() : nullptr,
-                                    sat_mask_buffer_.ptr<float>(),
-                                    sat_h, sat_w,
-                                    step_params.loss_saturation_threshold,
-                                    sat_stream);
-                                photometric_roi_weight = sat_mask_buffer_;
-                            }
-                            if (use_mask || photometric_roi_weight.is_valid() || structure_map.is_valid()) {
+                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() ||
+                                step_params.loss_saturation_threshold > 0.0f) {
 
                                 auto result = compute_photometric_loss_with_mask(
-                                    corrected_image, gt_tile, mask_tile, photometric_roi_weight, output.alpha,
+                                    corrected_image, gt_tile, mask_tile, roi_weight, output.alpha,
                                     step_params, raw_loss_input, structure_map, iter, learning_fit,
                                     has_blur_weight ? diffuse_sidecar : std::nullopt, &opacity_roi_weight);
                                 if (!result) {
@@ -1920,10 +1923,13 @@ namespace geosun::splat::training {
                                             if (depth_weight_now > 0.0f)
                                                 strategy_->get_optimizer().skip_ray_depth_step();
                                             constexpr float kPi = 3.14159265358979323846f;
+                                            constexpr float kMetricDepthFloor = 0.05f;
                                             const float metric_decay =
                                                 (depth_progress < 0.70f)
-                                                    ? (0.5f * (1.0f + std::cos(kPi * (depth_progress / 0.70f))))
-                                                    : 0.0f;
+                                                    ? (kMetricDepthFloor +
+                                                       (1.0f - kMetricDepthFloor) * 0.5f *
+                                                           (1.0f + std::cos(kPi * (depth_progress / 0.70f))))
+                                                    : kMetricDepthFloor;
                                             if (metric_decay > 0.0f) {
                                                 const bool use_median_sup =
                                                     gsplat_ctx && normal_supervision_started &&
@@ -2267,17 +2273,25 @@ namespace geosun::splat::training {
                             constexpr float kPi = 3.14159265358979323846f;
                             constexpr float kFsStart = 0.08f;
                             constexpr float kFsPeak = 0.18f;
-                            constexpr float kFsEnd = 0.45f;
+                            constexpr float kFsDecayEnd = 0.80f;
+                            constexpr float kFsPeakWeight = 0.08f;
+                            constexpr float kFsFloorWeight = 0.03f;
                             float free_weight = 0.0f;
                             if (normal_supervision_started &&
                                 step_params.use_depth_loss &&
                                 step_params.depth_loss_weight > 0.0f &&
-                                map_progress >= kFsStart && map_progress < kFsEnd) {
-                                const float fs_env =
-                                    (map_progress < kFsPeak)
-                                        ? std::clamp((map_progress - kFsStart) / (kFsPeak - kFsStart), 0.0f, 1.0f)
-                                        : (0.5f * (1.0f + std::cos(kPi * ((map_progress - kFsPeak) / (kFsEnd - kFsPeak)))));
-                                free_weight = 0.08f * fs_env;
+                                map_progress >= kFsStart) {
+                                if (map_progress < kFsPeak) {
+                                    const float fs_env =
+                                        std::clamp((map_progress - kFsStart) / (kFsPeak - kFsStart), 0.0f, 1.0f);
+                                    free_weight = kFsPeakWeight * fs_env;
+                                } else if (map_progress < kFsDecayEnd) {
+                                    const float fs_env =
+                                        0.5f * (1.0f + std::cos(kPi * ((map_progress - kFsPeak) / (kFsDecayEnd - kFsPeak))));
+                                    free_weight = kFsFloorWeight + (kFsPeakWeight - kFsFloorWeight) * fs_env;
+                                } else {
+                                    free_weight = kFsFloorWeight;
+                                }
                             }
 
                             geosun::splat::core::Tensor median_depth_tensor;
@@ -2490,6 +2504,20 @@ namespace geosun::splat::training {
                                 behind_surface_weight_.set_stream(seal_stream);
                                 const auto seal_ray_grid = depth_prior_ray_grid(
                                     *cam, gsplat_ctx->render_tile_x_offset, gsplat_ctx->render_tile_y_offset, true);
+                                const float* seal_prior_ptr = nullptr;
+                                float seal_prior_scale = 0.0f;
+                                float seal_prior_shift = 0.0f;
+                                bool seal_prior_is_ray_distance = true;
+                                if (prior_map_active && adapted_target_depth.ndim() == 2 &&
+                                    adapted_target_depth.shape() == seal_median.shape()) {
+                                    adapted_target_depth.sync_to_stream(seal_stream);
+                                    geosun::splat::core::pin_operands({&adapted_target_depth});
+                                    seal_prior_ptr = adapted_target_depth.ptr<float>();
+                                    seal_prior_scale = active_depth_anchor->scale;
+                                    seal_prior_shift = active_depth_anchor->shift;
+                                    seal_prior_is_ray_distance =
+                                        !seal_ray_grid.has_value() || active_depth_ray_grid.has_value();
+                                }
                                 geosun::splat::core::pin_operands(
                                     {&seal_median, &seal_alpha, &behind_surface_limit_, &behind_surface_weight_});
                                 geosun::splat::training::kernels::launch_build_self_sealing_map(
@@ -2506,7 +2534,11 @@ namespace geosun::splat::training {
                                     behind_surface_limit_.ptr<float>(),
                                     behind_surface_weight_.ptr<float>(),
                                     seal_stream,
-                                    seal_ray_grid ? &*seal_ray_grid : nullptr);
+                                    seal_ray_grid ? &*seal_ray_grid : nullptr,
+                                    seal_prior_ptr,
+                                    seal_prior_scale,
+                                    seal_prior_shift,
+                                    seal_prior_is_ray_distance);
                                 tile_behind_surface_limit = behind_surface_limit_;
                                 tile_behind_surface_weight = behind_surface_weight_;
                             }
@@ -2753,6 +2785,14 @@ namespace geosun::splat::training {
                                                 }
                                             }
                                         }
+                                    }
+                                    if (step_params.loss_saturation_threshold > 0.0f &&
+                                        sat_mask_buffer_.is_valid() &&
+                                        sat_mask_buffer_.shape() == tile_error_map.shape() &&
+                                        sat_mask_buffer_.device() == geosun::splat::core::Device::CUDA &&
+                                        sat_mask_buffer_.dtype() == geosun::splat::core::DataType::Float32) {
+                                        sat_mask_buffer_.sync_to_stream(err_stream);
+                                        ep.photo_weight = sat_mask_buffer_.ptr<float>();
                                     }
                                     if (roi_weight.is_valid() && roi_weight.numel() == tile_error_map.numel() &&
                                         roi_weight.device() == geosun::splat::core::Device::CUDA &&
@@ -3248,15 +3288,33 @@ namespace geosun::splat::training {
                                 auto grad_alpha = tile_grad_alpha.is_valid()
                                                       ? tile_grad_alpha
                                                       : geosun::splat::core::Tensor::zeros_like(output.alpha);
-                                if (gut_view_compensation.is_valid() && tile_error_map.is_valid()) {
-                                    gut_view_compensation.sync_to_stream(gsplat_ctx->stream);
-                                    kernels::capture_gut_mip_compensation(
-                                        gsplat_ctx->radii_ptr, gsplat_ctx->compensations_ptr,
-                                        gut_view_compensation.ptr<float>(),
-                                        gsplat_ctx->vis_gids_ptr ? gsplat_ctx->nnz : gut_view_compensation.numel(),
-                                        gsplat_ctx->stream,
-                                        gsplat_ctx->vis_gids_ptr);
-                                    gut_view_compensation.set_stream(gsplat_ctx->stream);
+                                if (ctx.gut_visible_opacity_weight > 0.0f &&
+                                    gsplat_ctx->compensations_ptr != nullptr &&
+                                    tile_error_map.is_valid()) {
+                                    const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
+                                    if (n_splats > 0) {
+                                        if (!gut_view_compensation_.is_valid() ||
+                                            gut_view_compensation_.numel() != n_splats ||
+                                            gut_view_compensation_.dtype() != geosun::splat::core::DataType::Float32) {
+                                            gut_view_compensation_ = geosun::splat::core::Tensor::empty(
+                                                {n_splats}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+                                            gut_view_compensation_.set_stream(gsplat_ctx->stream);
+                                            gut_view_compensation_.fill_(1.0f);
+                                        } else {
+                                            gut_view_compensation_.sync_to_stream(gsplat_ctx->stream);
+                                            gut_view_compensation_.set_stream(gsplat_ctx->stream);
+                                            if (gsplat_ctx->vis_gids_ptr == nullptr) {
+                                                gut_view_compensation_.fill_(1.0f);
+                                            }
+                                        }
+                                        gut_view_compensation = gut_view_compensation_;
+                                        kernels::capture_gut_mip_compensation(
+                                            gsplat_ctx->radii_ptr, gsplat_ctx->compensations_ptr,
+                                            gut_view_compensation.ptr<float>(),
+                                            gsplat_ctx->vis_gids_ptr ? gsplat_ctx->nnz : gut_view_compensation.numel(),
+                                            gsplat_ctx->stream,
+                                            gsplat_ctx->vis_gids_ptr);
+                                    }
                                 }
                                 if (gut_sky_nullspace_eligible.is_valid()) {
                                     auto& model_for_sky = strategy_->get_model();

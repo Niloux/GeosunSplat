@@ -1451,7 +1451,11 @@ namespace geosun::splat::training::kernels {
             const int width,
             const int height,
             const float per_pixel_weight,
-            const DepthRayGrid ray_grid) {
+            const DepthRayGrid ray_grid,
+            const float* __restrict__ prior_depth,
+            const float prior_scale,
+            const float prior_shift,
+            const bool prior_is_ray_distance) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels) {
@@ -1520,6 +1524,27 @@ namespace geosun::splat::training::kernels {
                             }
                             d_med_min = fminf(d_med_min, dm);
                             d_med_max = fmaxf(d_med_max, dm);
+                        }
+                    }
+                    if (patch_ok && prior_depth != nullptr && prior_scale > 0.0f) {
+                        const float tp = prior_depth[idx];
+                        if (tp >= kMetricMinTargetCode && isfinite(tp)) {
+                            float d_las = prior_scale * tp + prior_shift;
+                            if (d_las >= kMetricMinTargetDepth && isfinite(d_las)) {
+                                if constexpr (HasRayGrid) {
+                                    if (!prior_is_ray_distance) {
+                                        const float rl = ray_grid.ray_length(x, y);
+                                        if (rl > 0.0f) {
+                                            d_las *= rl;
+                                        }
+                                    }
+                                }
+                                // Never seal behind a rendered front layer / floater sitting in front of verified LAS.
+                                const float front_tol = fmaxf(0.06f, 0.015f * d_las);
+                                if (d_med_c < d_las - front_tol) {
+                                    patch_ok = false;
+                                }
+                            }
                         }
                     }
                     if (patch_ok &&
@@ -1823,7 +1848,11 @@ namespace geosun::splat::training::kernels {
         float* behind_limit_out,
         float* behind_weight_out,
         cudaStream_t stream,
-        const DepthRayGrid* ray_grid) {
+        const DepthRayGrid* ray_grid,
+        const float* prior_depth,
+        const float prior_scale,
+        const float prior_shift,
+        const bool prior_is_ray_distance) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -1838,13 +1867,15 @@ namespace geosun::splat::training::kernels {
                     median_depth, rendered_alpha, pixel_weight,
                     solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
                     behind_limit_out, behind_weight_out,
-                    width, height, per_pixel_weight, grid);
+                    width, height, per_pixel_weight, grid,
+                    prior_depth, prior_scale, prior_shift, prior_is_ray_distance);
             } else {
                 build_self_sealing_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     median_depth, rendered_alpha, pixel_weight,
                     solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
                     behind_limit_out, behind_weight_out,
-                    width, height, per_pixel_weight, grid);
+                    width, height, per_pixel_weight, grid,
+                    prior_depth, prior_scale, prior_shift, prior_is_ray_distance);
             }
         } else {
             if (ray_grid) {
@@ -1852,13 +1883,15 @@ namespace geosun::splat::training::kernels {
                     median_depth, rendered_alpha, nullptr,
                     solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
                     behind_limit_out, behind_weight_out,
-                    width, height, per_pixel_weight, grid);
+                    width, height, per_pixel_weight, grid,
+                    prior_depth, prior_scale, prior_shift, prior_is_ray_distance);
             } else {
                 build_self_sealing_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     median_depth, rendered_alpha, nullptr,
                     solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
                     behind_limit_out, behind_weight_out,
-                    width, height, per_pixel_weight, grid);
+                    width, height, per_pixel_weight, grid,
+                    prior_depth, prior_scale, prior_shift, prior_is_ray_distance);
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_self_sealing_map");

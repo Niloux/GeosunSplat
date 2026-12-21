@@ -9,6 +9,8 @@
 #include "adam_api.h"
 #include "training/dataset.hpp"
 #include "training/kernels/densification_kernels.hpp"
+#include "training/kernels/gut_regularization.cuh"
+#include "training/kernels/mrnf_kernels.hpp"
 #include "training/screen_share.cuh"
 #include "training/strategies/mrnf.hpp"
 
@@ -509,4 +511,135 @@ TEST(MRNFStrategyTest, ScreenShareClipHingeAndOversizeSplitControlNearWallGiants
     const auto split_ids = growth.split_indices.to_vector_int64();
     ASSERT_EQ(split_ids.size(), 1u);
     EXPECT_EQ(split_ids[0], 1);
+}
+
+TEST(MrnfFixesTest, LogScaleRegSurfelAspectFloorPreservesThinAxis) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t kN = 2;
+    // Row 0: flat surfel (s_max = exp(-3.0), s_mid = exp(-3.2), s_min = exp(-7.0) < 0.04 * s_max).
+    // Row 1: isotropic splat (-3.0, -3.0, -3.0).
+    const std::vector<float> init_scales = {
+        -3.0f, -3.2f, -7.0f,
+        -3.0f, -3.0f, -3.0f,
+    };
+
+    // 1) Non-fused gut_param_regularization_kernel: zero grad on thin axis, +coef on thick axes.
+    const Tensor log_scales = Tensor::from_vector(init_scales, {kN, 3}, Device::CUDA);
+    Tensor scales_grad = Tensor::zeros({kN, 3}, Device::CUDA, DataType::Float32);
+    const Tensor sh0 = Tensor::zeros({kN, 3}, Device::CUDA, DataType::Float32);
+    const Tensor blend_peak = Tensor::ones({kN}, Device::CUDA, DataType::Float32);
+    Tensor scale_loss = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+
+    constexpr float kLogScaleWeight = 0.06f;
+    kernels::launch_gut_param_regularization(
+        log_scales.ptr<float>(), scales_grad.ptr<float>(),
+        sh0.ptr<float>(), nullptr, 3, static_cast<int>(kN),
+        /*erank_weight=*/0.0f, /*dc_weight=*/0.0f, nullptr, nullptr, nullptr,
+        kernels::GutShapeRegularization{
+            .blend_peak = blend_peak.ptr<float>(),
+            .log_scale_weight = kLogScaleWeight,
+            .scale_loss_out = scale_loss.ptr<float>(),
+        });
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto grads = scales_grad.cpu().to_vector();
+    const float expected_coef = kLogScaleWeight / (3.0f * static_cast<float>(kN));
+    EXPECT_NEAR(grads[0 * 3 + 0], expected_coef, 1e-7f);
+    EXPECT_NEAR(grads[0 * 3 + 1], expected_coef, 1e-7f);
+    EXPECT_FLOAT_EQ(grads[0 * 3 + 2], 0.0f);
+    EXPECT_NEAR(grads[1 * 3 + 0], expected_coef, 1e-7f);
+    EXPECT_NEAR(grads[1 * 3 + 1], expected_coef, 1e-7f);
+    EXPECT_NEAR(grads[1 * 3 + 2], expected_coef, 1e-7f);
+
+    // 2) Fused AdamOptimizer path: thin axis stays exact while thick axes shrink.
+    auto splats = make_test_splats(kN);
+    splats.scaling_raw().copy_from(log_scales);
+    AdamConfig cfg{};
+    cfg.lr = 0.01f;
+    AdamOptimizer opt(splats, cfg);
+    opt.allocate_gradients(kN);
+    opt.set_param_lr(ParamType::Scaling, 0.01);
+    ASSERT_TRUE(opt.get_grad(ParamType::Scaling).is_valid());
+    opt.zero_grad(1);
+    opt.set_gut_regularization(GutRegularizationConfig{
+        .blend_peak = blend_peak.ptr<float>(),
+        .log_scale_weight = kLogScaleWeight,
+        .trust_blend_peak_for_active = true,
+    });
+    opt.step(1);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto after = splats.scaling_raw().cpu().to_vector();
+    EXPECT_LT(after[0 * 3 + 0], init_scales[0 * 3 + 0] - 1e-4f);
+    EXPECT_LT(after[0 * 3 + 1], init_scales[0 * 3 + 1] - 1e-4f);
+    EXPECT_FLOAT_EQ(after[0 * 3 + 2], init_scales[0 * 3 + 2]);
+    for (int a = 0; a < 3; ++a) {
+        EXPECT_LT(after[1 * 3 + a], init_scales[1 * 3 + a] - 1e-4f);
+    }
+}
+
+TEST(MrnfFixesTest, SurfelAspectFloorAcrossAdamDecayAndSplit) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr float kHardLogRatio = -3.6888795f; // log(0.025f) = 40:1
+    constexpr float kDecayLogRatio = -3.2188758f; // log(0.04f) = 25:1
+
+    // 1) AdamOptimizer min_scale_axis_log_ratio prevents photometric collapse past 40:1.
+    auto splats = make_test_splats(1);
+    splats.scaling_raw().copy_from(Tensor::from_vector({-2.0f, -2.2f, -5.5f}, {1, 3}, Device::CUDA));
+    AdamConfig cfg{};
+    cfg.lr = 0.5f;
+    AdamOptimizer opt(splats, cfg);
+    opt.allocate_gradients(1);
+    opt.set_param_lr(ParamType::Scaling, 0.5);
+    opt.set_min_scale_axis_log_ratio(kHardLogRatio);
+    opt.zero_grad(1);
+    // Strong positive gradient trying to crush axis 2 to -infinity while keeping axis 0 at -2.0.
+    opt.get_grad(ParamType::Scaling).copy_from(Tensor::from_vector({0.0f, 0.0f, 10.0f}, {1, 3}, Device::CUDA));
+    opt.step(1);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto after_adam = splats.scaling_raw().cpu().to_vector();
+    EXPECT_NEAR(after_adam[0], -2.0f, 1e-4f);
+    EXPECT_NEAR(after_adam[2], after_adam[0] + kHardLogRatio, 1e-4f);
+
+    // 2) mrnf_decay_kernel shrinks thick axes, preserves thin axis below 25:1, and lifts collapsed axes to 40:1.
+    Tensor op_raw = Tensor::zeros({2}, Device::CUDA, DataType::Float32);
+    Tensor sc_raw = Tensor::from_vector(
+        {-2.0f, -2.0f, -5.4f,   // row 0: ratio exp(-3.4)=0.033 (in 25:1..40:1 deadband)
+         -2.0f, -2.0f, -10.0f}, // row 1: severely collapsed (3000:1) -> lifted to 40:1
+        {2, 3}, Device::CUDA);
+    mrnf_strategy::launch_mrnf_decay(
+        op_raw.ptr<float>(), sc_raw.ptr<float>(),
+        /*opacity_decay=*/0.0f, /*scale_decay=*/0.10f, /*train_t=*/0.0f, 2);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto after_decay = sc_raw.cpu().to_vector();
+    EXPECT_LT(after_decay[0], -2.05f);
+    EXPECT_NEAR(after_decay[2], -5.4f, 1e-4f); // untouched in 25:1..40:1 deadband
+    EXPECT_NEAR(after_decay[5], after_decay[3] + kHardLogRatio, 1e-4f); // lifted to 40:1
+
+    // 3) long_axis_split_gaussians_inplace (cap split conserve_axis_scale=0.7) never pushes s_min past 25:1/40:1.
+    Tensor pos = Tensor::zeros({1, 3}, Device::CUDA, DataType::Float32);
+    Tensor rot = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA);
+    Tensor scl = Tensor::from_vector({-2.0f, -2.1f, -5.3f}, {1, 3}, Device::CUDA); // 27:1 surfel
+    Tensor sh0 = Tensor::zeros({1, 3}, Device::CUDA, DataType::Float32);
+    Tensor op = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+    Tensor pos2 = Tensor::zeros({1, 3}, Device::CUDA, DataType::Float32);
+    Tensor rot2 = Tensor::zeros({1, 4}, Device::CUDA, DataType::Float32);
+    Tensor scl2 = Tensor::zeros({1, 3}, Device::CUDA, DataType::Float32);
+    Tensor sh02 = Tensor::zeros({1, 3}, Device::CUDA, DataType::Float32);
+    Tensor op2 = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+    Tensor idx = Tensor::zeros({1}, Device::CUDA, DataType::Int64);
+    kernels::launch_long_axis_split_gaussians_inplace(
+        pos.ptr<float>(), rot.ptr<float>(), scl.ptr<float>(), sh0.ptr<float>(), nullptr, op.ptr<float>(),
+        pos2.ptr<float>(), rot2.ptr<float>(), scl2.ptr<float>(), sh02.ptr<float>(), nullptr, op2.ptr<float>(),
+        idx.ptr<int64_t>(), 1, 0, nullptr, /*conserve_axis_scale=*/0.7f);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto after_split = scl.cpu().to_vector();
+    const float split_smax = std::max(after_split[0], after_split[1]); // -2.1f (middle kept)
+    EXPECT_GE(after_split[2], split_smax + kHardLogRatio - 1e-4f);
+    // Parent thin axis (-5.3) was already within 25:1 of new_s_max (-2.1 + -3.219 = -5.319), so not shrunk further!
+    EXPECT_NEAR(after_split[2], split_smax + kDecayLogRatio, 0.025f);
 }

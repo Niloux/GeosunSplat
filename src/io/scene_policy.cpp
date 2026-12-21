@@ -218,6 +218,20 @@ namespace geosun::splat::io {
             }
         }
 
+        if (options.apply_adaptive_schedule &&
+            !params.overrides.has_optimization_key("sb_start_iter") &&
+            opt.use_exposure_correction &&
+            opt.exposure_correction_grid_start_iter >= 0 &&
+            train_images > 0) {
+            const size_t grid_start = static_cast<size_t>(opt.exposure_correction_grid_start_iter);
+            const size_t min_sb_start = std::min<size_t>(
+                grid_start + 3u * train_images,
+                (target_iters * 30u) / 100u);
+            if (static_cast<size_t>(opt.sb_start_iter) < min_sb_start) {
+                opt.sb_start_iter = static_cast<int>(min_sb_start);
+            }
+        }
+
         if (explicit_max_cap) {
             opt.max_cap = *explicit_max_cap;
         } else if (options.apply_adaptive_schedule && (train_images > 0 || bundle.geom_point_count > 0)) {

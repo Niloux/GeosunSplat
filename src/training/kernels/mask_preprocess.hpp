@@ -194,6 +194,7 @@ namespace geosun::splat::training::kernels {
         const float* alpha = nullptr;             // [H, W] optional (triggers 5x5 solid-alpha boost when solid_boost > 0)
         const uint8_t* solid_override = nullptr;  // [H, W] optional
         float solid_boost = 0.0f;
+        const float* photo_weight = nullptr;      // [H, W] optional photometric weight (applied before solid-alpha hole boost)
         const float* roi_weight = nullptr;        // [H, W] optional
         const float* structure_f32 = nullptr;     // [H, W] optional
         const uint8_t* structure_u8 = nullptr;    // [H, W] optional
