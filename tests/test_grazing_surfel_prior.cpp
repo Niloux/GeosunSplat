@@ -680,7 +680,7 @@ TEST(GrazingSurfelPriorTest, FreeSpaceRejectionsSuppressGhostSurfelRegularizatio
     EXPECT_GT(mg_real[1], 0.0f);
 }
 
-TEST(GrazingSurfelPriorTest, MedianDepthRejectionRespectsPriorHitAndAlphaGate) {
+TEST(GrazingSurfelPriorTest, RenderedMedianDepthRejectsDriftedSurfelEvenWhenPriorMatchesOrIsZero) {
     constexpr int kW = 64;
     constexpr int kH = 64;
     const Tensor identity_view = Tensor::from_vector({
@@ -694,10 +694,12 @@ TEST(GrazingSurfelPriorTest, MedianDepthRejectionRespectsPriorHitAndAlphaGate) {
     const Tensor c_pin = Tensor::from_vector({0.0f, 0.0f, 2.0f}, {1, 3}, Device::CUDA);
     const Tensor n_pin = Tensor::from_vector({0.0f, 0.96f, -0.28f}, {1, 3}, Device::CUDA);
 
-    auto run_med = [&](const Tensor* d_prior, const Tensor& d_med, const Tensor* alpha) {
-        Tensor hits = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
-        Tensor rejects = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
-        Tensor max_cos = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+    auto run_med_for = [&](const Tensor& centroids, const Tensor& normals,
+                           const Tensor* d_prior, const Tensor& d_med, const Tensor* alpha) {
+        const size_t m = centroids.shape()[0];
+        Tensor hits = Tensor::zeros({m}, Device::CUDA, DataType::Int32);
+        Tensor rejects = Tensor::zeros({m}, Device::CUDA, DataType::Int32);
+        Tensor max_cos = Tensor::zeros({m}, Device::CUDA, DataType::Float32);
         kernels::SurfelCameraObsParams obs{};
         obs.viewmat = identity_view.ptr<float>();
         obs.camera_model = ::CameraModelType::PINHOLE;
@@ -713,31 +715,68 @@ TEST(GrazingSurfelPriorTest, MedianDepthRejectionRespectsPriorHitAndAlphaGate) {
         obs.rendered_median_depth = d_med.ptr<float>();
         obs.rendered_alpha = alpha ? alpha->ptr<float>() : nullptr;
         kernels::launch_update_surfel_observability(
-            1, c_pin.ptr<float>(), n_pin.ptr<float>(), obs,
+            m, centroids.ptr<float>(), normals.ptr<float>(), obs,
             hits.ptr<int32_t>(), rejects.ptr<int32_t>(), max_cos.ptr<float>());
         EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        return std::pair{hits.cpu().to_vector_int()[0], rejects.cpu().to_vector_int()[0]};
+        return std::tuple{
+            hits.cpu().to_vector_int()[0],
+            rejects.cpu().to_vector_int()[0],
+            max_cos.cpu().to_vector()[0]};
     };
 
     const Tensor d_hit = Tensor::full({kH, kW}, 2.0f, Device::CUDA, DataType::Float32);
+    const Tensor d_zero = Tensor::full({kH, kW}, 0.0f, Device::CUDA, DataType::Float32);
+    const Tensor d_med_behind = Tensor::full({kH, kW}, 2.30f, Device::CUDA, DataType::Float32);
+    const Tensor d_med_wall = Tensor::full({kH, kW}, 2.01f, Device::CUDA, DataType::Float32);
     const Tensor d_med_far = Tensor::full({kH, kW}, 5.0f, Device::CUDA, DataType::Float32);
     const Tensor alpha_low = Tensor::full({kH, kW}, 0.60f, Device::CUDA, DataType::Float32);
-    const Tensor alpha_hi = Tensor::full({kH, kW}, 0.90f, Device::CUDA, DataType::Float32);
+    const Tensor alpha_hi = Tensor::full({kH, kW}, 0.95f, Device::CUDA, DataType::Float32);
 
-    // 1) When prior_surface_depth confirms the surfel hit (2.0m), deep rendered_median_depth (5.0m) must NOT false-reject.
-    const auto [h_prior_hit, r_prior_hit] = run_med(&d_hit, d_med_far, &alpha_hi);
-    EXPECT_EQ(h_prior_hit, 1);
-    EXPECT_EQ(r_prior_hit, 0);
+    // Case A: drifted surfel at 2.0m whose drifted prior also says 2.0m, but smooth opaque
+    // converged render sees 2.30m behind it -> rendered-depth veto fires FIRST with NO fov_hits
+    // so sustained vetoes drive compute_surfel_trust_weight all the way to 0.0.
+    const auto [h_case_a, r_case_a, c_case_a] = run_med_for(c_pin, n_pin, &d_hit, d_med_behind, &alpha_hi);
+    EXPECT_EQ(h_case_a, 0);
+    EXPECT_EQ(r_case_a, 1);
+    EXPECT_FLOAT_EQ(c_case_a, 0.0f);
+    // Warmup hits (5) followed by 7 rendered-depth vetoes must fully deactivate the drifted surfel.
+    EXPECT_FLOAT_EQ(kernels::compute_surfel_trust_weight(5 + 7 * h_case_a, 7 * r_case_a), 0.0f);
 
-    // 2) Without prior hit, translucent hole (alpha < 0.85) must NOT increment free_rejects.
-    const auto [h_low_a, r_low_a] = run_med(nullptr, d_med_far, &alpha_low);
-    EXPECT_EQ(h_low_a, 1);
+    // Case B: LAS hole (d_prior == 0.0) must NOT early-return before rendered median veto.
+    const auto [h_case_b, r_case_b, c_case_b] = run_med_for(c_pin, n_pin, &d_zero, d_med_behind, &alpha_hi);
+    EXPECT_EQ(h_case_b, 0);
+    EXPECT_EQ(r_case_b, 1);
+    EXPECT_FLOAT_EQ(c_case_b, 0.0f);
+
+    // Case C: true wall surfel (d_prior == 2.0m, d_med == 2.01m) stays un-rejected and hit.
+    const auto [h_case_c, r_case_c, c_case_c] = run_med_for(c_pin, n_pin, &d_hit, d_med_wall, &alpha_hi);
+    EXPECT_EQ(h_case_c, 1);
+    EXPECT_EQ(r_case_c, 0);
+    EXPECT_NEAR(c_case_c, 0.28f, 1e-4f);
+
+    // Case D: non-metric_exact frame (prior_surface_depth == nullptr) with rendered_median_depth:
+    // 1) Translucent hole (alpha < 0.85) at 5.0m neither false-rejects nor false-confirms surfel at 2.0m.
+    const auto [h_low_a, r_low_a, c_low_a] = run_med_for(c_pin, n_pin, nullptr, d_med_far, &alpha_low);
+    EXPECT_EQ(h_low_a, 0);
     EXPECT_EQ(r_low_a, 0);
-
-    // 3) Without prior hit, opaque converged wall behind surfel (alpha >= 0.85) DOES reject drifted surfel.
-    const auto [h_hi_a, r_hi_a] = run_med(nullptr, d_med_far, &alpha_hi);
-    EXPECT_EQ(h_hi_a, 1);
+    EXPECT_FLOAT_EQ(c_low_a, 0.0f);
+    // 2) Opaque converged wall behind surfel (alpha >= 0.85) vetoes with 0 fov_hits.
+    const auto [h_hi_a, r_hi_a, c_hi_a] = run_med_for(c_pin, n_pin, nullptr, d_med_far, &alpha_hi);
+    EXPECT_EQ(h_hi_a, 0);
     EXPECT_EQ(r_hi_a, 1);
+    EXPECT_FLOAT_EQ(c_hi_a, 0.0f);
+    // 3) Occluded back-room surfel at 6.0m behind opaque 2.0m foreground wall must NOT poison fov_hits or max_cos_inc.
+    const Tensor c_occ = Tensor::from_vector({0.0f, 0.0f, 6.0f}, {1, 3}, Device::CUDA);
+    const Tensor n_occ = Tensor::from_vector({0.0f, 0.0f, -1.0f}, {1, 3}, Device::CUDA);
+    const auto [h_occ, r_occ, c_occ_out] = run_med_for(c_occ, n_occ, nullptr, d_hit, &alpha_hi);
+    EXPECT_EQ(h_occ, 0);
+    EXPECT_EQ(r_occ, 0);
+    EXPECT_FLOAT_EQ(c_occ_out, 0.0f);
+    // 4) Unoccluded depth-matched surfel on non-metric_exact frame (z=2.0m, d_med=2.01m) IS hit.
+    const auto [h_match, r_match, c_match] = run_med_for(c_pin, n_pin, nullptr, d_med_wall, &alpha_hi);
+    EXPECT_EQ(h_match, 1);
+    EXPECT_EQ(r_match, 0);
+    EXPECT_NEAR(c_match, 0.28f, 1e-4f);
 }
 
 TEST(GrazingSurfelPriorTest, FrontFacingSurfelAppliesOnlyThicknessAndSparesSmallDetails) {

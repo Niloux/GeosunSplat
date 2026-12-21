@@ -1003,59 +1003,46 @@ namespace geosun::splat::training::kernels {
         constexpr float kMetricMinTargetCode = 0.018f;
         constexpr float kMetricMinTargetDepth = 0.05f;
         constexpr float kMetricEdgeRelJump = 0.035f;
-        constexpr float kMetricDeadbandAbsM = 0.015f;
-        constexpr float kMetricDeadbandRel = 0.008f;
-        constexpr float kMetricHuberDelta = 0.05f;
-        constexpr float kMetricGradHuberDelta = 0.03f;
+        constexpr float kMetricDeadbandAbsM = 0.008f;
+        constexpr float kMetricDeadbandRel = 0.005f;
+        constexpr float kMetricGmScale = 0.07f;
+        constexpr float kMetricGradGmScale = 0.04f;
+        constexpr double kMetricMinSumAlphaWeight = 64.0;
         constexpr float kMetricMedianMinAlpha = 0.5f;
-        constexpr float kFreeSpaceAbsMarginM = 0.10f;
-        constexpr float kFreeSpaceRelMargin = 0.06f;
+        constexpr float kFreeSpaceAbsMarginM = 0.20f;
+        constexpr float kFreeSpaceRelMargin = 0.10f;
         constexpr float kFreeSpaceMinLimitM = 0.15f;
-        constexpr float kFreeSpaceGrossRelRatio = 0.65f;
-        constexpr float kFreeSpaceGrossAbsGapM = 0.35f;
-        constexpr float kFreeSpaceMacroRelRatio = 0.75f;
-        constexpr float kFreeSpaceMacroAbsGapM = 0.85f;
-        constexpr float kFreeSpaceSmoothPatchRel = 0.25f;
-        constexpr float kFreeSpaceGrossAbsMarginM = 0.25f;
-        constexpr float kFreeSpaceGrossRelMargin = 0.15f;
-        constexpr float kFreeSpaceGrossWeightScale = 2.5f;
-        constexpr int kFreeSpaceCrossRadius = 5;
-        constexpr float kBehindSmoothPatchRel = 0.12f;
-        constexpr float kBehindMedGlassAbsM = 0.50f;
-        constexpr float kBehindMedGlassRel = 0.35f;
-        constexpr float kBehindAbsMarginM = 0.06f;
-        constexpr float kBehindRelMargin = 0.035f;
-        constexpr float kBehindShallowFlatPatchRel = 0.05f;
-        constexpr float kBehindShallowConfirmAbsTolM = 0.05f;
-        constexpr float kBehindShallowConfirmRelTol = 0.03f;
-        constexpr float kBehindShallowMedSmoothAbsM = 0.015f;
-        constexpr float kBehindShallowMedSmoothRel = 0.015f;
-        constexpr float kBehindShallowAbsMarginM = 0.012f;
-        constexpr float kBehindShallowRelMargin = 0.008f;
-        constexpr float kFreeSpaceShallowAbsMarginM = 0.015f;
-        constexpr float kFreeSpaceShallowRelMargin = 0.010f;
+        constexpr float kSelfSealMinAlpha = 0.85f;
+        constexpr float kSelfSealSmoothAbsM = 0.04f;
+        constexpr float kSelfSealSmoothRel = 0.05f;
+        constexpr float kSelfSealMarginAbsM = 0.04f;
+        constexpr float kSelfSealMarginRel = 0.03f;
 
-        __device__ __forceinline__ float deadband_huber_val(
+        __device__ __forceinline__ float deadband_gm_val(
             const float r,
             const float deadband,
-            const float kappa) {
-            const float ar = fabsf(r) - deadband;
-            if (ar <= 0.0f) {
+            const float c) {
+            const float er = fabsf(r) - deadband;
+            if (er <= 0.0f) {
                 return 0.0f;
             }
-            return ar <= kappa ? (0.5f * ar * ar / kappa) : (ar - 0.5f * kappa);
+            const float u = er / c;
+            const float u2 = u * u;
+            return c * u2 / (1.0f + u2);
         }
 
-        __device__ __forceinline__ float deadband_huber_grad(
+        __device__ __forceinline__ float deadband_gm_grad(
             const float r,
             const float deadband,
-            const float kappa) {
-            const float ar = fabsf(r) - deadband;
-            if (ar <= 0.0f) {
+            const float c) {
+            const float er = fabsf(r) - deadband;
+            if (er <= 0.0f) {
                 return 0.0f;
             }
             const float s = r > 0.0f ? 1.0f : -1.0f;
-            return s * (ar <= kappa ? (ar / kappa) : 1.0f);
+            const float u = er / c;
+            const float denom = 1.0f + u * u;
+            return s * (2.0f * u) / (denom * denom);
         }
 
         struct MetricSample {
@@ -1174,7 +1161,9 @@ namespace geosun::splat::training::kernels {
                 return;
             }
             const double sum_aw = sums[0];
-            const bool valid = anchor_valid && (a > 0.0f) && isfinite(a) && isfinite(b) && sum_aw > 0.0;
+            const bool valid =
+                anchor_valid && (a > 0.0f) && isfinite(a) && isfinite(b) &&
+                sum_aw >= kMetricMinSumAlphaWeight;
             finals[slots::kValid] = valid ? 1.0f : 0.0f;
             finals[slots::kScale] = a;
             finals[slots::kShift] = b;
@@ -1234,11 +1223,11 @@ namespace geosun::splat::training::kernels {
                     const float log_dc = logf(c.d_gt);
                     if (c.interior && weight_expected > 0.0f) {
                         const float r = log_ec - log_dc;
-                        const float val = deadband_huber_val(r, deadband, kMetricHuberDelta);
+                        const float val = deadband_gm_val(r, deadband, kMetricGmScale);
                         if (val > 0.0f) {
                             sums[0] += static_cast<double>(c.aw) * val;
                             g_e += weight_expected * inv_norm * c.aw *
-                                   deadband_huber_grad(r, deadband, kMetricHuberDelta) / c.e;
+                                   deadband_gm_grad(r, deadband, kMetricGmScale) / c.e;
                         }
                     }
 
@@ -1256,13 +1245,13 @@ namespace geosun::splat::training::kernels {
                             const float diff = forward_pair
                                                    ? ((logf(n.e) - log_ec) - (logf(n.d_gt) - log_dc))
                                                    : ((log_ec - logf(n.e)) - (log_dc - logf(n.d_gt)));
-                            const float val = deadband_huber_val(diff, q_band, kMetricGradHuberDelta);
+                            const float val = deadband_gm_val(diff, q_band, kMetricGradGmScale);
                             if (val > 0.0f) {
                                 if (forward_pair) {
                                     sums[1] += static_cast<double>(w2) * val;
-                                    g_log_e -= w2 * deadband_huber_grad(diff, q_band, kMetricGradHuberDelta);
+                                    g_log_e -= w2 * deadband_gm_grad(diff, q_band, kMetricGradGmScale);
                                 } else {
-                                    g_log_e += w2 * deadband_huber_grad(diff, q_band, kMetricGradHuberDelta);
+                                    g_log_e += w2 * deadband_gm_grad(diff, q_band, kMetricGradGmScale);
                                 }
                             }
                         };
@@ -1289,11 +1278,11 @@ namespace geosun::splat::training::kernels {
                         }();
                         if (d_med > 1.0e-4f && isfinite(d_med)) {
                             const float r_m = logf(d_med) - log_dc;
-                            const float val_m = deadband_huber_val(r_m, deadband, kMetricHuberDelta);
+                            const float val_m = deadband_gm_val(r_m, deadband, kMetricGmScale);
                             if (val_m > 0.0f) {
                                 sums[2] += static_cast<double>(c.aw) * val_m;
                                 float gm = weight_median * inv_norm * c.aw *
-                                           deadband_huber_grad(r_m, deadband, kMetricHuberDelta) / d_med;
+                                           deadband_gm_grad(r_m, deadband, kMetricGmScale) / d_med;
                                 if constexpr (std::is_same_v<Depth, RayDistanceDepth>)
                                     gm = rendered_depth_accum.scale_for_ray(gm, idx);
                                 g_med = gm;
@@ -1348,21 +1337,12 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ median_depth,
             float* __restrict__ free_space_limit_out,
             float* __restrict__ free_space_weight_out,
-            float* __restrict__ behind_limit_out,
-            float* __restrict__ behind_weight_out,
-            float* __restrict__ prior_depth_out,
-            const uint8_t* __restrict__ solid_mask_u8,
-            const float* __restrict__ solid_mask_f32,
-            const bool solid_mask_is_band,
-            const uint8_t* __restrict__ solid_override_u8,
             const int width,
             const int height,
             const float a,
             const float b,
             const float base_weight,
-            const float behind_base_weight,
-            const DepthRayGrid ray_grid,
-            const bool enable_shallow_median) {
+            const DepthRayGrid ray_grid) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels) {
@@ -1370,212 +1350,55 @@ namespace geosun::splat::training::kernels {
             }
             float limit_out = 0.0f;
             float weight_out = 0.0f;
-            float bk_limit_out = 0.0f;
-            float bk_weight_out = 0.0f;
-            float prior_out = 0.0f;
             const int x = static_cast<int>(idx % width);
             const int y = static_cast<int>(idx / width);
             const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
-            const bool build_free = (free_space_limit_out != nullptr && free_space_weight_out != nullptr && base_weight > 0.0f);
-            const bool build_behind = (behind_limit_out != nullptr && behind_weight_out != nullptr && behind_base_weight > 0.0f);
-            const bool build_prior = (prior_depth_out != nullptr);
-            if (w > 0.0f && a > 0.0f && (build_free || build_behind || build_prior)) {
-                float ray_len = 1.0f;
-                if constexpr (HasRayGrid) {
-                    ray_len = ray_grid.ray_length(x, y);
+            if (w > 0.0f && a > 0.0f && base_weight > 0.0f &&
+                x >= 1 && x + 1 < width && y >= 1 && y + 1 < height) {
+                float d_min = 1.0e30f;
+                bool all_valid = true;
+                for (int dy = -1; dy <= 1 && all_valid; ++dy) {
+                    const int ny = y + dy;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const float tn = target_depth[static_cast<size_t>(ny) * width + (x + dx)];
+                        if (!(tn >= kMetricMinTargetCode) || !isfinite(tn)) {
+                            all_valid = false;
+                            break;
+                        }
+                        const float dn = a * tn + b;
+                        if (!(dn >= kMetricMinTargetDepth) || !isfinite(dn)) {
+                            all_valid = false;
+                            break;
+                        }
+                        d_min = fminf(d_min, dn);
+                    }
                 }
-                const auto load_med_ray = [&](const int nx, const int ny, float& out) -> bool {
-                    if (!median_depth) {
-                        return false;
-                    }
-                    float dm = median_depth[static_cast<size_t>(ny) * width + nx];
-                    if (!(dm > kFreeSpaceMinLimitM) || !isfinite(dm)) {
-                        return false;
-                    }
+                if (all_valid) {
+                    float ray_len = 1.0f;
                     if constexpr (HasRayGrid) {
-                        const float rl = ray_grid.ray_length(nx, ny);
-                        if (rl > 0.0f) {
-                            dm *= rl;
-                        }
+                        ray_len = ray_grid.ray_length(x, y);
                     }
-                    out = dm;
-                    return true;
-                };
-                float d_med = 0.0f;
-                const bool has_d_med = load_med_ray(x, y, d_med);
-                bool solid_ok = true;
-                bool keep_ok = true;
-                if (build_behind || build_prior || (build_free && enable_shallow_median)) {
-                    if (solid_mask_f32 != nullptr) {
-                        const float m = solid_mask_f32[idx];
-                        solid_ok = m > kMaskSolidMin;
-                        keep_ok = m > kMaskKeepMin;
-                    } else if (solid_mask_u8 != nullptr) {
-                        const uint8_t m = solid_mask_u8[idx];
-                        solid_ok = solid_mask_is_band ? (m > kMaskSolidByteMin) : (m != 0u);
-                        keep_ok = solid_mask_is_band ? (m > kMaskKeepByteMin) : (m != 0u);
-                    }
-                    if (solid_override_u8 != nullptr) {
-                        solid_ok = (solid_override_u8[idx] != 0u);
-                    }
-                }
-                bool has_valid_prior = false;
-                float dc_ray = 0.0f;
-                if ((build_behind || build_prior || (build_free && enable_shallow_median)) && keep_ok) {
-                    const float tc = target_depth[idx];
-                    if (tc >= kMetricMinTargetCode && isfinite(tc)) {
-                        float dc = a * tc + b;
-                        if (dc >= kMetricMinTargetDepth && isfinite(dc)) {
-                            const float dc_raw = dc;
+                    float d_ref = d_min;
+                    if (median_depth != nullptr) {
+                        float dm = median_depth[idx];
+                        if (dm > kFreeSpaceMinLimitM && isfinite(dm)) {
                             if constexpr (HasRayGrid) {
                                 if (ray_len > 0.0f) {
-                                    dc /= ray_len;
+                                    dm *= ray_len;
                                 }
                             }
-                            if (dc > kFreeSpaceMinLimitM) {
-                                has_valid_prior = true;
-                                dc_ray = dc_raw;
-                                if (build_prior) {
-                                    prior_out = solid_ok ? dc : -dc;
-                                }
-                            }
+                            d_ref = fminf(d_ref, dm);
                         }
                     }
-                }
-                if (build_behind && keep_ok && (!solid_ok || has_valid_prior) &&
-                    (median_depth == nullptr || has_d_med)) {
-                    bk_limit_out = -1.0f;
-                }
-                if ((build_free || build_behind) &&
-                    x >= 2 && x + 2 < width && y >= 2 && y + 2 < height) {
-                    float d_min = 1.0e30f;
-                    float d_max = 0.0f;
-                    bool all_valid = true;
-                    for (int dy = -2; dy <= 2 && all_valid; ++dy) {
-                        const int ny = y + dy;
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            const float tn = target_depth[static_cast<size_t>(ny) * width + (x + dx)];
-                            if (!(tn >= kMetricMinTargetCode) || !isfinite(tn)) {
-                                all_valid = false;
-                                break;
-                            }
-                            const float dn = a * tn + b;
-                            if (!(dn >= kMetricMinTargetDepth) || !isfinite(dn)) {
-                                all_valid = false;
-                                break;
-                            }
-                            d_min = fminf(d_min, dn);
-                            d_max = fmaxf(d_max, dn);
+                    float d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
+                    if constexpr (HasRayGrid) {
+                        if (ray_len > 0.0f) {
+                            d_free /= ray_len;
                         }
                     }
-                    if (all_valid) {
-                        const bool behind_smooth = (d_max - d_min) <= kBehindSmoothPatchRel * d_min;
-                        const float med_glass_limit =
-                            d_max + fmaxf(kBehindMedGlassAbsM, kBehindMedGlassRel * d_max);
-                        const bool med_ok =
-                            (median_depth == nullptr) ||
-                            (has_d_med && d_med <= med_glass_limit);
-                        bool has_shallow_slab = false;
-                        float d_med_min = 0.0f;
-                        float d_med_max = 0.0f;
-                        if (enable_shallow_median && solid_ok && behind_smooth && med_ok &&
-                            has_d_med && has_valid_prior) {
-                            const bool behind_flat = (d_max - d_min) <= kBehindShallowFlatPatchRel * d_min;
-                            const float confirm_tol =
-                                fmaxf(kBehindShallowConfirmAbsTolM, kBehindShallowConfirmRelTol * dc_ray);
-                            if (behind_flat && fabsf(d_med - dc_ray) <= confirm_tol) {
-                                float dm_l = 0.0f;
-                                float dm_r = 0.0f;
-                                float dm_u = 0.0f;
-                                float dm_d = 0.0f;
-                                const float med_smooth_tol =
-                                    fmaxf(kBehindShallowMedSmoothAbsM, kBehindShallowMedSmoothRel * d_med);
-                                if (load_med_ray(x - 1, y, dm_l) && load_med_ray(x + 1, y, dm_r) &&
-                                    load_med_ray(x, y - 1, dm_u) && load_med_ray(x, y + 1, dm_d) &&
-                                    fabsf(dm_l - d_med) <= med_smooth_tol &&
-                                    fabsf(dm_r - d_med) <= med_smooth_tol &&
-                                    fabsf(dm_u - d_med) <= med_smooth_tol &&
-                                    fabsf(dm_d - d_med) <= med_smooth_tol) {
-                                    d_med_min = fminf(d_med, fminf(fminf(dm_l, dm_r), fminf(dm_u, dm_d)));
-                                    d_med_max = fmaxf(d_med, fmaxf(fmaxf(dm_l, dm_r), fmaxf(dm_u, dm_d)));
-                                    has_shallow_slab = true;
-                                }
-                            }
-                        }
-                        if (build_free) {
-                            float d_ref = d_min;
-                            bool gross_air_violation = false;
-                            if (median_depth) {
-                                const auto is_gross_depth_gap = [&](const float dm) -> bool {
-                                    const float gap = d_min - dm;
-                                    return (dm < kFreeSpaceGrossRelRatio * d_min && gap > kFreeSpaceGrossAbsGapM) ||
-                                           (dm < kFreeSpaceMacroRelRatio * d_min && gap > kFreeSpaceMacroAbsGapM);
-                                };
-                                const auto is_gross_violation = [&](const int nx, const int ny) -> bool {
-                                    float dm = 0.0f;
-                                    return load_med_ray(nx, ny, dm) && is_gross_depth_gap(dm);
-                                };
-                                const bool smooth_patch = (d_max - d_min) <= kFreeSpaceSmoothPatchRel * d_min;
-                                if (has_d_med && smooth_patch && is_gross_depth_gap(d_med) &&
-                                    x >= kFreeSpaceCrossRadius && x + kFreeSpaceCrossRadius < width &&
-                                    y >= kFreeSpaceCrossRadius && y + kFreeSpaceCrossRadius < height) {
-                                    gross_air_violation =
-                                        is_gross_violation(x - kFreeSpaceCrossRadius, y) &&
-                                        is_gross_violation(x + kFreeSpaceCrossRadius, y) &&
-                                        is_gross_violation(x, y - kFreeSpaceCrossRadius) &&
-                                        is_gross_violation(x, y + kFreeSpaceCrossRadius);
-                                }
-                            }
-                            float d_free = 0.0f;
-                            float w_scale = 1.0f;
-                            if (gross_air_violation) {
-                                d_free = d_min - fmaxf(kFreeSpaceGrossAbsMarginM, kFreeSpaceGrossRelMargin * d_min);
-                                w_scale = kFreeSpaceGrossWeightScale;
-                            } else {
-                                if (has_d_med) {
-                                    d_ref = fminf(d_ref, d_med);
-                                }
-                                d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
-                                if (has_shallow_slab) {
-                                    const float d_free_med =
-                                        d_med_min - fmaxf(kFreeSpaceShallowAbsMarginM, kFreeSpaceShallowRelMargin * d_med_min);
-                                    d_free = fmaxf(d_free, d_free_med);
-                                }
-                            }
-                            if constexpr (HasRayGrid) {
-                                if (ray_len > 0.0f) {
-                                    d_free /= ray_len;
-                                }
-                            }
-                            if (d_free > kFreeSpaceMinLimitM) {
-                                limit_out = d_free;
-                                weight_out = base_weight * w * w_scale;
-                            }
-                        }
-                        if (build_behind) {
-                            if (solid_ok && behind_smooth && has_d_med && !med_ok) {
-                                // Channel A sentinel: locally smooth SOLID prior bridged over see-through glass / wire mesh.
-                                // Never emitted on mask==192 (Transition Keep volumetric canopy).
-                                bk_limit_out = -2.0f;
-                            } else if (solid_ok && behind_smooth && med_ok) {
-                                float d_back = d_max + fmaxf(kBehindAbsMarginM, kBehindRelMargin * d_max);
-                                if (has_shallow_slab) {
-                                    const float d_back_med =
-                                        d_med_max +
-                                        fmaxf(kBehindShallowAbsMarginM, kBehindShallowRelMargin * d_med_max);
-                                    d_back = fminf(d_back, d_back_med);
-                                }
-                                if constexpr (HasRayGrid) {
-                                    if (ray_len > 0.0f) {
-                                        d_back /= ray_len;
-                                    }
-                                }
-                                if (d_back > kFreeSpaceMinLimitM) {
-                                    bk_limit_out = d_back;
-                                    bk_weight_out = behind_base_weight * w;
-                                }
-                            }
-                        }
+                    if (d_free > kFreeSpaceMinLimitM && isfinite(d_free)) {
+                        limit_out = d_free;
+                        weight_out = base_weight * w;
                     }
                 }
             }
@@ -1585,15 +1408,154 @@ namespace geosun::splat::training::kernels {
             if (free_space_weight_out != nullptr) {
                 free_space_weight_out[idx] = weight_out;
             }
+        }
+
+        __device__ __forceinline__ bool is_self_seal_solid_pixel(
+            const size_t p,
+            const uint8_t* __restrict__ solid_mask_u8,
+            const float* __restrict__ solid_mask_f32,
+            const bool solid_mask_is_band,
+            const uint8_t* __restrict__ solid_override_u8) {
+            if (solid_override_u8 != nullptr) {
+                return solid_override_u8[p] != 0u;
+            }
+            if (solid_mask_f32 != nullptr) {
+                return solid_mask_is_band ? (solid_mask_f32[p] > kMaskSolidMin) : (solid_mask_f32[p] > 0.5f);
+            }
+            if (solid_mask_u8 != nullptr) {
+                const uint8_t m = solid_mask_u8[p];
+                return solid_mask_is_band ? (m > kMaskSolidByteMin) : (m != 0u);
+            }
+            return true;
+        }
+
+        template <bool Weighted, bool HasRayGrid>
+        __global__ void build_self_sealing_map_kernel(
+            const float* __restrict__ median_depth,
+            const float* __restrict__ rendered_alpha,
+            const float* __restrict__ pixel_weight,
+            const uint8_t* __restrict__ solid_mask_u8,
+            const float* __restrict__ solid_mask_f32,
+            const bool solid_mask_is_band,
+            const uint8_t* __restrict__ solid_override_u8,
+            float* __restrict__ behind_limit_out,
+            float* __restrict__ behind_weight_out,
+            const int width,
+            const int height,
+            const float per_pixel_weight,
+            const DepthRayGrid ray_grid) {
+            const size_t num_pixels = static_cast<size_t>(width) * height;
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= num_pixels) {
+                return;
+            }
+            float bk_limit_out = 0.0f;
+            float bk_weight_out = 0.0f;
+            const int x = static_cast<int>(idx % width);
+            const int y = static_cast<int>(idx / width);
+            const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
+            if (w > 0.0f && per_pixel_weight > 0.0f &&
+                median_depth != nullptr && rendered_alpha != nullptr &&
+                x >= 1 && x + 1 < width && y >= 1 && y + 1 < height) {
+                const float alpha_c = rendered_alpha[idx];
+                if (isfinite(alpha_c) && alpha_c >= kSelfSealMinAlpha) {
+                    float d_med_min = 1.0e30f;
+                    float d_med_max = 0.0f;
+                    float d_med_c = 0.0f;
+                    bool patch_ok = true;
+                    for (int dy = -1; dy <= 1 && patch_ok; ++dy) {
+                        const int ny = y + dy;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int nx = x + dx;
+                            const size_t nidx = static_cast<size_t>(ny) * width + nx;
+                            if constexpr (Weighted) {
+                                if (!(load_pixel_weight<true>(pixel_weight, nidx) > 0.0f)) {
+                                    patch_ok = false;
+                                    break;
+                                }
+                            }
+                            if (!is_self_seal_solid_pixel(
+                                    nidx, solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8)) {
+                                patch_ok = false;
+                                break;
+                            }
+                            float dm = median_depth[nidx];
+                            if (!(dm > kFreeSpaceMinLimitM) || !isfinite(dm)) {
+                                patch_ok = false;
+                                break;
+                            }
+                            if constexpr (HasRayGrid) {
+                                const float rl = ray_grid.ray_length(nx, ny);
+                                if (rl > 0.0f) {
+                                    dm *= rl;
+                                }
+                            }
+                            if (dx == 0 && dy == 0) {
+                                d_med_c = dm;
+                            }
+                            d_med_min = fminf(d_med_min, dm);
+                            d_med_max = fmaxf(d_med_max, dm);
+                        }
+                    }
+                    if (patch_ok &&
+                        (d_med_max - d_med_min) <= fmaxf(kSelfSealSmoothAbsM, kSelfSealSmoothRel * d_med_c)) {
+                        float d_back = d_med_max + fmaxf(kSelfSealMarginAbsM, kSelfSealMarginRel * d_med_c);
+                        if constexpr (HasRayGrid) {
+                            const float ray_len = ray_grid.ray_length(x, y);
+                            if (ray_len > 0.0f) {
+                                d_back /= ray_len;
+                            }
+                        }
+                        if (d_back > kFreeSpaceMinLimitM && isfinite(d_back)) {
+                            bk_limit_out = d_back;
+                            bk_weight_out = per_pixel_weight * w;
+                        }
+                    }
+                }
+            }
             if (behind_limit_out != nullptr) {
                 behind_limit_out[idx] = bk_limit_out;
             }
             if (behind_weight_out != nullptr) {
                 behind_weight_out[idx] = bk_weight_out;
             }
-            if (prior_depth_out != nullptr) {
-                prior_depth_out[idx] = prior_out;
+        }
+
+        template <bool HasRayGrid>
+        __global__ void decode_prior_depth_kernel(
+            const float* __restrict__ target_depth,
+            float* __restrict__ prior_depth_out,
+            const int width,
+            const int height,
+            const float a,
+            const float b,
+            const DepthRayGrid ray_grid) {
+            const size_t num_pixels = static_cast<size_t>(width) * height;
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= num_pixels) {
+                return;
             }
+            float out = 0.0f;
+            if (a > 0.0f && target_depth != nullptr) {
+                const float tc = target_depth[idx];
+                if (tc >= kMetricMinTargetCode && isfinite(tc)) {
+                    float dc = a * tc + b;
+                    if (dc >= kMetricMinTargetDepth && isfinite(dc)) {
+                        if constexpr (HasRayGrid) {
+                            const int x = static_cast<int>(idx % width);
+                            const int y = static_cast<int>(idx / width);
+                            const float ray_len = ray_grid.ray_length(x, y);
+                            if (ray_len > 0.0f) {
+                                dc /= ray_len;
+                            }
+                        }
+                        if (dc > kFreeSpaceMinLimitM && isfinite(dc)) {
+                            out = dc;
+                        }
+                    }
+                }
+            }
+            prior_depth_out[idx] = out;
         }
     } // namespace
 
@@ -1770,16 +1732,7 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream,
         const float* pixel_weight,
         const DepthRayGrid* ray_grid,
-        const float* median_depth,
-        const float behind_weight,
-        float* behind_limit_out,
-        float* behind_weight_out,
-        const uint8_t* solid_mask_u8,
-        const float* solid_mask_f32,
-        const bool solid_mask_is_band,
-        const uint8_t* solid_override_u8,
-        float* prior_depth_out,
-        const bool enable_shallow_median) {
+        const float* median_depth) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -1787,38 +1740,110 @@ namespace geosun::splat::training::kernels {
         }
         const int blocks = static_cast<int>((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
         const float base_weight = weight / static_cast<float>(num_pixels);
-        const float behind_base_weight = behind_weight / static_cast<float>(num_pixels);
         const DepthRayGrid grid = ray_grid ? *ray_grid : DepthRayGrid{};
         if (pixel_weight) {
             if (ray_grid) {
                 build_free_space_map_kernel<true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, pixel_weight, median_depth, free_space_limit_out, free_space_weight_out,
-                    behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
-                    solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
-                    base_weight, behind_base_weight, grid, enable_shallow_median);
+                    width, height, anchor_scale, anchor_shift, base_weight, grid);
             } else {
                 build_free_space_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, pixel_weight, median_depth, free_space_limit_out, free_space_weight_out,
-                    behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
-                    solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
-                    base_weight, behind_base_weight, grid, enable_shallow_median);
+                    width, height, anchor_scale, anchor_shift, base_weight, grid);
             }
         } else {
             if (ray_grid) {
                 build_free_space_map_kernel<false, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, nullptr, median_depth, free_space_limit_out, free_space_weight_out,
-                    behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
-                    solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
-                    base_weight, behind_base_weight, grid, enable_shallow_median);
+                    width, height, anchor_scale, anchor_shift, base_weight, grid);
             } else {
                 build_free_space_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, nullptr, median_depth, free_space_limit_out, free_space_weight_out,
-                    behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
-                    solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
-                    base_weight, behind_base_weight, grid, enable_shallow_median);
+                    width, height, anchor_scale, anchor_shift, base_weight, grid);
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_free_space_map");
+    }
+
+    void launch_build_self_sealing_map(
+        const float* median_depth,
+        const float* rendered_alpha,
+        const float* pixel_weight,
+        const uint8_t* solid_mask_u8,
+        const float* solid_mask_f32,
+        const bool solid_mask_is_band,
+        const uint8_t* solid_override_u8,
+        const int width,
+        const int height,
+        const float behind_base_weight,
+        float* behind_limit_out,
+        float* behind_weight_out,
+        cudaStream_t stream,
+        const DepthRayGrid* ray_grid) {
+        stream = resolve_stream(stream);
+        const size_t num_pixels = static_cast<size_t>(width) * height;
+        if (num_pixels == 0) {
+            return;
+        }
+        const int blocks = static_cast<int>((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
+        const float per_pixel_weight = behind_base_weight / static_cast<float>(num_pixels);
+        const DepthRayGrid grid = ray_grid ? *ray_grid : DepthRayGrid{};
+        if (pixel_weight) {
+            if (ray_grid) {
+                build_self_sealing_map_kernel<true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                    median_depth, rendered_alpha, pixel_weight,
+                    solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
+                    behind_limit_out, behind_weight_out,
+                    width, height, per_pixel_weight, grid);
+            } else {
+                build_self_sealing_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                    median_depth, rendered_alpha, pixel_weight,
+                    solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
+                    behind_limit_out, behind_weight_out,
+                    width, height, per_pixel_weight, grid);
+            }
+        } else {
+            if (ray_grid) {
+                build_self_sealing_map_kernel<false, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                    median_depth, rendered_alpha, nullptr,
+                    solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
+                    behind_limit_out, behind_weight_out,
+                    width, height, per_pixel_weight, grid);
+            } else {
+                build_self_sealing_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                    median_depth, rendered_alpha, nullptr,
+                    solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
+                    behind_limit_out, behind_weight_out,
+                    width, height, per_pixel_weight, grid);
+            }
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.build_self_sealing_map");
+    }
+
+    void launch_decode_prior_depth(
+        const float* target_depth,
+        const int width,
+        const int height,
+        const float anchor_scale,
+        const float anchor_shift,
+        float* prior_depth_out,
+        cudaStream_t stream,
+        const DepthRayGrid* ray_grid) {
+        stream = resolve_stream(stream);
+        const size_t num_pixels = static_cast<size_t>(width) * height;
+        if (num_pixels == 0 || prior_depth_out == nullptr) {
+            return;
+        }
+        const int blocks = static_cast<int>((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
+        const DepthRayGrid grid = ray_grid ? *ray_grid : DepthRayGrid{};
+        if (ray_grid) {
+            decode_prior_depth_kernel<true><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                target_depth, prior_depth_out, width, height, anchor_scale, anchor_shift, grid);
+        } else {
+            decode_prior_depth_kernel<false><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                target_depth, prior_depth_out, width, height, anchor_scale, anchor_shift, grid);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.decode_prior_depth");
     }
 
 } // namespace geosun::splat::training::kernels

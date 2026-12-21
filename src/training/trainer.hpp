@@ -151,7 +151,7 @@ namespace geosun::splat::training {
         }
     };
 
-    // Tracks whether per-step Gaussian row buffers (blend_peak / behind_step_*) were
+    // Tracks whether per-step Gaussian row buffers (blend_peak) were
     // written strictly at prev_vis_gids_ on the immediately preceding completed step.
     // Any mutation (first step, model size change, refine, Morton reorder, OOM retry,
     // buffer reallocation, or newly activated buffer) forces a full zero_() fallback.
@@ -164,9 +164,6 @@ namespace geosun::splat::training {
     class SparseRowResetState {
     public:
         static constexpr uint32_t kBlendPeak = 1u << 0;
-        static constexpr uint32_t kBehindFront = 1u << 1;
-        static constexpr uint32_t kBehindBack = 1u << 2;
-        static constexpr uint32_t kBehindConfirm = 1u << 3;
 
         [[nodiscard]] SparseRowResetPlan plan(
             const size_t model_size,

@@ -157,10 +157,7 @@ namespace gsplat_lfs {
         const uint32_t max_vis_cap = 0u,
         int32_t* __restrict__ vis_gids_out = nullptr,
         VisibleSplat* __restrict__ visible_splats_out = nullptr,
-        uint32_t* __restrict__ d_nnz_out = nullptr,
-        const float* __restrict__ behind_distrust = nullptr,
-        const bool* __restrict__ in_roi_mask = nullptr,
-        const bool pack_bk_enc = false
+        uint32_t* __restrict__ d_nnz_out = nullptr
     ) {
         using CameraModelT = typename UtCameraModelSelector<kCamTag>::Type;
 
@@ -572,19 +569,11 @@ namespace gsplat_lfs {
                 const float max_gray_dist = (opac_eff >= (1.f / 255.f))
                                                 ? (2.0f * __logf(255.0f * opac_eff) + 1e-3f)
                                                 : -1.f;
-                float bk_enc = 0.0f;
-                if (pack_bk_enc) {
-                    const float bk_k = (behind_distrust != nullptr)
-                                           ? fminf(fmaxf(__ldg(behind_distrust + gid), 0.0f), 1.0f)
-                                           : 1.0f;
-                    const bool in_roi = (in_roi_mask != nullptr) ? in_roi_mask[gid] : true;
-                    bk_enc = in_roi ? bk_k : -(bk_k + 2.0f);
-                }
                 VisibleSplat vs;
                 vs.xyz_or_gro_opac = make_float4(pos_or_gro.x, pos_or_gro.y, pos_or_gro.z, opac_eff);
                 vs.mt_c0_smid = make_float4(Mt[0][0], Mt[0][1], Mt[0][2], smid);
                 vs.mt_c1_maxgd = make_float4(Mt[1][0], Mt[1][1], Mt[1][2], max_gray_dist);
-                vs.mt_c2_pad = make_float4(Mt[2][0], Mt[2][1], Mt[2][2], bk_enc);
+                vs.mt_c2_pad = make_float4(Mt[2][0], Mt[2][1], Mt[2][2], 0.0f);
                 visible_splats_out[slot] = vs;
             }
         } else if (!visible) {
@@ -650,10 +639,7 @@ namespace gsplat_lfs {
             uint32_t max_vis_cap = 0u,
             int32_t* vis_gids_out = nullptr,
             VisibleSplat* visible_splats_out = nullptr,
-            uint32_t* d_nnz_out = nullptr,
-            const float* behind_distrust = nullptr,
-            const bool* in_roi_mask = nullptr,
-            bool pack_bk_enc = false) {
+            uint32_t* d_nnz_out = nullptr) {
             if (count == 0 || C == 0) {
                 return;
             }
@@ -673,8 +659,7 @@ namespace gsplat_lfs {
                             ut_params, rs_type,
                             radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                             vis_mask, radii, means2d, depths, conics, compensations, dilations,
-                            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out,
-                            behind_distrust, in_roi_mask, pack_bk_enc);
+                            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out);
                 };
                 if (!calc_mip && req_all) {
                     run.template operator()<false, true>();
@@ -827,10 +812,7 @@ namespace gsplat_lfs {
         float* dilations_out,
         VisibleSplat* visible_splats_out,
         uint32_t* d_nnz_out,
-        cudaStream_t stream,
-        const float* behind_distrust,
-        const bool* in_roi_mask,
-        bool pack_bk_enc) {
+        cudaStream_t stream) {
         LFS_CUDA_CHECK_MSG(
             cudaMemsetAsync(d_nnz_out, 0, sizeof(uint32_t), stream),
             "gsplat compact projection zero nnz");
@@ -847,8 +829,7 @@ namespace gsplat_lfs {
             radial_coeffs, tangential_coeffs, thin_prism_coeffs,
             nullptr, radii_out, means2d_out, depths_out, conics_out,
             compensations_out, dilations_out, stream,
-            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out,
-            behind_distrust, in_roi_mask, pack_bk_enc);
+            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out);
     }
 
     void launch_scatter_gid_to_vis(

@@ -138,9 +138,6 @@ namespace gsplat_lfs {
             float* __restrict__ densification_error,
             float* __restrict__ edge_score_out,
             float* __restrict__ blend_peak_out,
-            float* __restrict__ behind_step_front,
-            float* __restrict__ behind_step_back,
-            float* __restrict__ behind_step_confirm,
             const bool overwrite_v_colors,
             const float* __restrict__ ref_viewmat,
             const bool v_colors_rgb_only,
@@ -232,16 +229,7 @@ namespace gsplat_lfs {
             const float4 v2 = line4[2]; // m22, vg0, vg1, vg2
             const float v_opac_in = compact_vjp.aos[vid].f[12];
             const float4 v5 = line4[5]; // dens_w, dens_e, edge_score, pad
-            const bool need_sec3 = (channels == 8u) ||
-                                   (behind_step_front != nullptr) ||
-                                   (behind_step_back != nullptr) ||
-                                   (behind_step_confirm != nullptr) ||
-                                   (fused.mrnf_fold && fused.behind_distrust != nullptr);
-            const float4 v6 = need_sec3 ? line4[6] : make_float4(0.f, 0.f, 0.f, 0.f); // norm0, norm1, norm2, bk_front
-            const float2 v7 = (behind_step_back != nullptr || behind_step_confirm != nullptr ||
-                               (fused.mrnf_fold && fused.behind_distrust != nullptr))
-                                  ? *reinterpret_cast<const float2*>(line4 + 7)
-                                  : make_float2(0.f, 0.f); // bk_back, bk_confirm
+            const float4 v6 = (channels == 8u) ? line4[6] : make_float4(0.f, 0.f, 0.f, 0.f); // norm0, norm1, norm2, pad
 
             if (v_colors != nullptr) {
                 float* const vc = v_colors + static_cast<size_t>(vid) * channels;
@@ -306,8 +294,7 @@ namespace gsplat_lfs {
             const bool has_norm_bwd = (channels == 8u && ref_viewmat != nullptr &&
                                        (v6.x != 0.f || v6.y != 0.f || v6.z != 0.f));
             const bool has_opac = (v_opac_in != 0.f);
-            const bool has_meta = (v5.x != 0.f || v5.y != 0.f || v5.z != 0.f ||
-                                   v6.w > 0.f || v7.x > 0.f || v7.y > 0.f || v4.w > 0.f);
+            const bool has_meta = (v5.x != 0.f || v5.y != 0.f || v5.z != 0.f || v4.w > 0.f);
             if (!has_geom && !has_norm_bwd && !has_opac && !has_meta && !need_share) {
                 if (fused.edge_score_compact != nullptr) {
                     fused.edge_score_compact[vid] = 0.f;
@@ -443,62 +430,6 @@ namespace gsplat_lfs {
                 } else if (edge_score_out != nullptr && v5.z != 0.f) {
                     edge_score_out[g] += v5.z;
                 }
-                if (fused.mrnf_fold && fused.behind_distrust != nullptr &&
-                    fused.behind_front_ema != nullptr && fused.behind_back_ema != nullptr &&
-                    fused.behind_obs_ema != nullptr) {
-                    const float sf = v6.w;
-                    const float sb = v7.x;
-                    const float sc = v7.y;
-                    if (sf != 0.f || sb != 0.f || sc != 0.f) {
-                        float fc = 0.0f;
-                        if (fused.behind_front_confirm != nullptr) {
-                            constexpr float kFrontConfirmMinStepMass = 0.08f;
-                            constexpr float kFrontConfirmMax = 12.0f;
-                            constexpr float kFrontConfirmBackDecay = 0.015f;
-                            constexpr float kFrontConfirmMinDecayBackMass = 0.01f;
-                            fc = fused.behind_front_confirm[g];
-                            if (sc >= kFrontConfirmMinStepMass && sc >= sb && isfinite(sc)) {
-                                fc = fminf(fc + 1.0f, kFrontConfirmMax);
-                            } else if (sb >= kFrontConfirmMinDecayBackMass && isfinite(sb)) {
-                                const float decay_w = fminf(sb * 10.0f, 1.0f);
-                                fc = fmaxf(0.0f, fc - kFrontConfirmBackDecay * decay_w);
-                            }
-                            fused.behind_front_confirm[g] = fc;
-                        }
-                        const float stot = sf + sb;
-                        float fe = fused.behind_front_ema[g];
-                        float be = fused.behind_back_ema[g];
-                        float oe = fused.behind_obs_ema[g];
-                        if (stot > 1e-4f && isfinite(stot)) {
-                            const float mf = log1pf(fmaxf(sf, 0.0f));
-                            const float mb = log1pf(fmaxf(sb, 0.0f));
-                            fe = fused.behind_front_decay * fe + (1.0f - fused.behind_front_decay) * mf;
-                            be = fused.behind_back_decay * be + (1.0f - fused.behind_back_decay) * mb;
-                            const float obs_w = fminf(stot * (1.0f / 0.05f), 1.0f);
-                            oe = oe + (1.0f - fused.behind_obs_decay) * obs_w * (1.0f - oe);
-                            fused.behind_front_ema[g] = fe;
-                            fused.behind_back_ema[g] = be;
-                            fused.behind_obs_ema[g] = oe;
-                        }
-                        const float denom = fe + be;
-                        const float back_ratio = (denom > 1e-8f) ? (be / denom) : 0.0f;
-                        const float ratio_gate = fminf(fmaxf((back_ratio - 0.70f) * (1.0f / 0.22f), 0.0f), 1.0f);
-                        const float mature_gate = fminf(fmaxf((oe - 0.35f) * (1.0f / 0.45f), 0.0f), 1.0f);
-                        const float confirm_veto =
-                            (fused.behind_front_confirm != nullptr) ? fminf(fmaxf(2.0f - fc, 0.0f), 1.0f) : 1.0f;
-                        fused.behind_distrust[g] = ratio_gate * mature_gate * confirm_veto;
-                    }
-                } else {
-                    if (behind_step_front != nullptr && v6.w > 0.f) {
-                        behind_step_front[g] += v6.w;
-                    }
-                    if (behind_step_back != nullptr && v7.x > 0.f) {
-                        behind_step_back[g] += v7.x;
-                    }
-                    if (behind_step_confirm != nullptr && v7.y > 0.f) {
-                        behind_step_confirm[g] += v7.y;
-                    }
-                }
                 if (blend_peak_out != nullptr && v4.w > 0.f) {
                     blend_peak_out[g] = fused.mrnf_fold ? v4.w : fmaxf(blend_peak_out[g], v4.w);
                 }
@@ -566,7 +497,6 @@ namespace gsplat_lfs {
         float* v_means, float* v_quats, float* v_scales, float* v_colors, float* v_opacities,
         float* densification_weight, float* densification_error,
         float* edge_score_out, float* blend_peak_out,
-        float* behind_step_front, float* behind_step_back, float* behind_step_confirm,
         const bool overwrite_v_colors,
         cudaStream_t stream,
         const float* ref_viewmat,
@@ -582,7 +512,7 @@ namespace gsplat_lfs {
             compensations, dilations, vis_gids, viewmats0, global_shutter,
             channels, compact_vjp, v_means, v_quats, v_scales, v_colors, v_opacities,
             densification_weight, densification_error, edge_score_out, blend_peak_out,
-            behind_step_front, behind_step_back, behind_step_confirm, overwrite_v_colors,
+            overwrite_v_colors,
             ref_viewmat, v_colors_rgb_only, skip_untouched_v_colors, fused_post_bwd);
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.visible_splat_aos_vjp_scatter");
     }

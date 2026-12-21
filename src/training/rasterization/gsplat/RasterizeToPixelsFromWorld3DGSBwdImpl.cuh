@@ -866,14 +866,6 @@ namespace gsplat_lfs {
             (bk_lim > 0.f) ? extra_depth.behind_surface_weight[static_cast<size_t>(cid) * bwd_pixels + pix_id] : 0.f;
         if (bk_lim > 0.f)
             has_gradient |= (bk_w != 0.f);
-        else if (bk_lim < 0.f && extra_depth.behind_step_front != nullptr)
-            has_gradient = true;
-        const float d_prior =
-            (kHasRayDepth && extra_depth.has_prior_depth() && active)
-                ? extra_depth.prior_surface_depth[static_cast<size_t>(cid) * bwd_pixels + pix_id]
-                : 0.f;
-        if (d_prior != 0.f && extra_depth.behind_step_confirm != nullptr)
-            has_gradient = true;
         float behind_buf = 0.f;
         const float v_d_vo =
             (kHasRayDepth && extra_depth.has_value_only_depth() && active)
@@ -1035,20 +1027,6 @@ namespace gsplat_lfs {
                 float edge_score_local = 0.f;
                 float blend_peak = 0.f;
                 if (valid_mask != 0u) {
-                    const int32_t vid_bk = id_batch[t];
-                    const int32_t g_bk = (vis_gids != nullptr) ? vis_gids[vid_bk] : vid_bk;
-                    const bool splat_in_roi =
-                        (!kHasRayDepth || extra_depth.in_roi_mask == nullptr) ||
-                        extra_depth.in_roi_mask[g_bk];
-                    const float bk_kill_scale =
-                        (kHasRayDepth && extra_depth.has_behind_surface())
-                            ? ((extra_depth.behind_distrust != nullptr)
-                                   ? fminf(fmaxf(extra_depth.behind_distrust[g_bk], 0.0f), 1.0f)
-                                   : 1.0f)
-                            : 0.0f;
-                    float bk_front_local = 0.f;
-                    float bk_back_local = 0.f;
-                    float bk_confirm_local = 0.f;
                     const float ra = 1.0f / (1.0f - alpha);
                     if (valid) {
                         const int32_t isect_idx = batch_end - static_cast<int32_t>(t);
@@ -1056,43 +1034,7 @@ namespace gsplat_lfs {
                         const float fac = alpha * T;
                         const bool has_bk_pix = kHasRayDepth && (bk_lim > 0.f && bk_w > 0.f);
                         const bool is_behind_surface = has_bk_pix && (depth > bk_lim);
-                        const float d_prior_back =
-                            (kHasRayDepth && d_prior > 0.f)
-                                ? (d_prior + fmaxf(kBehindPriorAbsMarginM, kBehindPriorRelMargin * d_prior))
-                                : 0.f;
-                        const bool is_behind_prior =
-                            kHasRayDepth && (d_prior > 0.f) && (depth > d_prior_back);
-                        const bool detach_behind_prior =
-                            extra_depth.has_behind_surface() && is_behind_prior && splat_in_roi &&
-                            ((T < kBehindPriorOccludedMaxT) || (bk_lim < kBehindGlassSentinel));
-                        const float d_prior_abs = kHasRayDepth ? fabsf(d_prior) : 0.f;
-                        const float front_tol =
-                            (kHasRayDepth && d_prior_abs > 0.f)
-                                ? fmaxf(kBehindFrontConfirmAbsTolM, kBehindFrontConfirmRelTol * d_prior_abs)
-                                : 0.f;
-                        if (has_bk_pix) {
-                            if (depth > bk_lim) {
-                                if (T >= kBehindEvidenceMinT) {
-                                    bk_back_local = fac;
-                                }
-                            } else if (!(d_prior > 0.f) || (depth <= d_prior + front_tol)) {
-                                bk_front_local = fac;
-                            }
-                        } else if (kHasRayDepth && bk_lim < kBehindGlassSentinel) {
-                            if (T >= kBehindFrontConfirmMinT) {
-                                bk_front_local = fac;
-                            }
-                        } else if (kHasRayDepth && bk_lim < 0.f && !is_behind_prior) {
-                            bk_front_local = fac;
-                        }
-                        if (kHasRayDepth && d_prior_abs > 0.f && T >= kBehindFrontConfirmMinT && !is_behind_surface) {
-                            if (fabsf(depth - d_prior_abs) <= front_tol) {
-                                bk_confirm_local = fac;
-                            }
-                        }
-                        const bool suppress_ghost_meta =
-                            is_behind_surface &&
-                            ((extra_depth.behind_distrust != nullptr) ? (bk_kill_scale > 0.75f) : true);
+                        const bool suppress_ghost_meta = is_behind_surface;
                         blend_peak = suppress_ghost_meta ? kBehindDeadBlendPeak : fac;
                         float v_depth = 0.f;
                         float v_alpha = 0.f;
@@ -1105,30 +1047,20 @@ namespace gsplat_lfs {
                             if constexpr (kHasRayDepth) {
                                 if (k == kDepthChannel) {
                                     c_val = depth;
-                                    if (!detach_behind_prior)
-                                        v_depth += fac * v_c;
+                                    v_depth += fac * v_c;
                                 } else if constexpr (kHasDepthSq) {
                                     if (k == kDepthSqChannel) {
                                         c_val = depth * depth;
-                                        if (!detach_behind_prior)
-                                            v_depth += fac * (2.0f * depth) * v_c;
+                                        v_depth += fac * (2.0f * depth) * v_c;
                                     } else {
                                         c_val = rgbs_batch[t * CDIM + k];
-                                        if (is_normal_ch) {
-                                            if (!detach_behind_prior && !suppress_ghost_meta)
-                                                v_rgb_local[k] = fac * v_c;
-                                        } else {
+                                        if (!is_normal_ch || !suppress_ghost_meta)
                                             v_rgb_local[k] = fac * v_c;
-                                        }
                                     }
                                 } else {
                                     c_val = rgbs_batch[t * CDIM + k];
-                                    if (is_normal_ch) {
-                                        if (!detach_behind_prior && !suppress_ghost_meta)
-                                            v_rgb_local[k] = fac * v_c;
-                                    } else {
+                                    if (!is_normal_ch || !suppress_ghost_meta)
                                         v_rgb_local[k] = fac * v_c;
-                                    }
                                 }
                             } else {
                                 c_val = rgbs_batch[t * CDIM + k];
@@ -1143,7 +1075,7 @@ namespace gsplat_lfs {
                             }
                         }
                         if constexpr (kHasRayDepth) {
-                            if (v_d_vo != 0.f && !detach_behind_prior) {
+                            if (v_d_vo != 0.f) {
                                 v_depth += fac * v_d_vo;
                             }
                         }
@@ -1167,31 +1099,26 @@ namespace gsplat_lfs {
                             if (med_id >= 0 && v_med != 0.f) {
                                 if (isect_idx == med_id) {
                                     if (T >= 0.999f) {
-                                        if (!detach_behind_prior)
-                                            v_depth += v_med;
+                                        v_depth += v_med;
                                     } else {
                                         const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
                                         const float raw_w = (__logf(T) + 0.69314718056f) / denom;
                                         const float w = fminf(fmaxf(raw_w, 0.0f), 1.0f);
-                                        if (!detach_behind_prior) {
-                                            v_depth += v_med * w;
-                                            const float dw_div_denom = (v_med * med_delta) / denom;
-                                            if (raw_w > 0.0f && raw_w < 1.0f && !extra_depth.value_only_median_alpha) {
-                                                v_alpha += -(dw_div_denom * w) * ra;
-                                                med_upstream_coeff = -dw_div_denom;
-                                            }
-                                            med_need_prev = true;
-                                            med_prev_w = 1.0f - w;
+                                        v_depth += v_med * w;
+                                        const float dw_div_denom = (v_med * med_delta) / denom;
+                                        if (raw_w > 0.0f && raw_w < 1.0f && !extra_depth.value_only_median_alpha) {
+                                            v_alpha += -(dw_div_denom * w) * ra;
+                                            med_upstream_coeff = -dw_div_denom;
                                         }
+                                        med_need_prev = true;
+                                        med_prev_w = 1.0f - w;
                                     }
                                 } else if (isect_idx < med_id) {
                                     if (med_need_prev) {
-                                        if (!detach_behind_prior)
-                                            v_depth += v_med * med_prev_w;
+                                        v_depth += v_med * med_prev_w;
                                         med_need_prev = false;
                                     }
-                                    if (med_upstream_coeff != 0.f && !detach_behind_prior &&
-                                        !extra_depth.value_only_median_alpha) {
+                                    if (med_upstream_coeff != 0.f && !extra_depth.value_only_median_alpha) {
                                         v_alpha += med_upstream_coeff * ra;
                                     }
                                 }
@@ -1203,13 +1130,11 @@ namespace gsplat_lfs {
                                 const float r1 = rgbs_batch[t * CDIM + 1] - cv_target.y;
                                 const float r2 = rgbs_batch[t * CDIM + 2] - cv_target.z;
                                 const float u = cv_target.w * (r0 * r0 + r1 * r1 + r2 * r2);
-                                if (!detach_behind_prior) {
-                                    const float two_w = 2.0f * cv_target.w * fac;
-                                    v_rgb_local[0] += two_w * r0;
-                                    v_rgb_local[1] += two_w * r1;
-                                    v_rgb_local[2] += two_w * r2;
-                                    v_alpha += u * T - cv_buf * ra;
-                                }
+                                const float two_w = 2.0f * cv_target.w * fac;
+                                v_rgb_local[0] += two_w * r0;
+                                v_rgb_local[1] += two_w * r1;
+                                v_rgb_local[2] += two_w * r2;
+                                v_alpha += u * T - cv_buf * ra;
                                 cv_buf += u * fac;
                             }
                         }
@@ -1217,12 +1142,8 @@ namespace gsplat_lfs {
                             if (bk_lim > 0.f && bk_w > 0.f) {
                                 const bool in_front_surface_band = (fs_lim <= 0.f) || (depth >= fs_lim);
                                 if (depth > bk_lim) {
-                                    if (bk_kill_scale > 0.f) {
-                                        const float bk_eff = bk_w * bk_kill_scale;
-                                        v_opacity_local += T * vis * bk_eff;
-                                    }
-                                    const float seal_scale = fmaxf(bk_kill_scale, kBehindFrontSealMinScale);
-                                    behind_buf += (0.4f * bk_w * seal_scale) * fac;
+                                    v_opacity_local += T * vis * bk_w;
+                                    behind_buf += (0.4f * bk_w) * fac;
                                 } else if (in_front_surface_band && opac * vis <= 0.999f) {
                                     v_opacity_local += vis * (-behind_buf * ra);
                                 }
@@ -1282,29 +1203,10 @@ namespace gsplat_lfs {
                     warpSum(densification_error_weighted_local, warp);
                     if (blend_peak_out)
                         warpMax(blend_peak, warp);
-                    if constexpr (kHasRayDepth) {
-                        if (extra_depth.behind_step_front != nullptr)
-                            warpSum(bk_front_local, warp);
-                        if (extra_depth.behind_step_back != nullptr)
-                            warpSum(bk_back_local, warp);
-                        if (extra_depth.behind_step_confirm != nullptr)
-                            warpSum(bk_confirm_local, warp);
-                    }
                     if (warp.thread_rank() == 0) {
                         const int32_t vid = id_batch[t];
                         const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
                         record_blend_peak(blend_peak_out, g, blend_peak);
-                        if constexpr (kHasRayDepth) {
-                            if (extra_depth.behind_step_front != nullptr && bk_front_local > 0.f) {
-                                gpuAtomicAdd(extra_depth.behind_step_front + g, bk_front_local);
-                            }
-                            if (extra_depth.behind_step_back != nullptr && bk_back_local > 0.f) {
-                                gpuAtomicAdd(extra_depth.behind_step_back + g, bk_back_local);
-                            }
-                            if (extra_depth.behind_step_confirm != nullptr && bk_confirm_local > 0.f) {
-                                gpuAtomicAdd(extra_depth.behind_step_confirm + g, bk_confirm_local);
-                            }
-                        }
                         float* v_rgb_ptr = (float*)(v_colors) + CDIM * vid;
 #pragma unroll
                         for (uint32_t k = 0; k < CDIM; ++k) {
@@ -1520,7 +1422,6 @@ namespace gsplat_lfs {
         __shared__ float s_median_upstream[(kExtraDepth && !kValueOnlyGeom) ? kSplatBwdPixels : 1];
         __shared__ float2 s_free[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float2 s_behind[kExtraDepth ? kSplatBwdPixels : 1];
-        __shared__ float s_prior_depth[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float s_behind_buf[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float s_v_depth_vo[kExtraDepth ? kSplatBwdPixels : 1];
         __shared__ float3 s_ray_o[kSplatBwdSub];
@@ -1604,12 +1505,11 @@ namespace gsplat_lfs {
         constexpr uint32_t kFlagMed = 1u << 0;
         constexpr uint32_t kFlagFree = 1u << 1;
         constexpr uint32_t kFlagBehind = 1u << 2;
-        constexpr uint32_t kFlagPrior = 1u << 3;
-        constexpr uint32_t kFlagVdVo = 1u << 4;
-        constexpr uint32_t kFlagCv = 1u << 5;
-        constexpr uint32_t kFlagEdge = 1u << 6;
-        constexpr uint32_t kFlagVNorm = 1u << 7;
-        constexpr uint32_t kFlagVd2 = 1u << 8;
+        constexpr uint32_t kFlagVdVo = 1u << 3;
+        constexpr uint32_t kFlagCv = 1u << 4;
+        constexpr uint32_t kFlagEdge = 1u << 5;
+        constexpr uint32_t kFlagVNorm = 1u << 6;
+        constexpr uint32_t kFlagVd2 = 1u << 7;
         uint32_t warp_flags = 0u;
         uint32_t n_active = 0u;
         int32_t bin_max = -1;
@@ -1637,7 +1537,6 @@ namespace gsplat_lfs {
             float fs_w = 0.f;
             float bk_lim = 0.f;
             float bk_w = 0.f;
-            float d_prior = 0.f;
             float v_d_vo = 0.f;
             float cv_pw_scale = 0.f;
             float err_p = 0.f;
@@ -1681,14 +1580,6 @@ namespace gsplat_lfs {
                             if (bk_lim > 0.f) {
                                 bk_w = extra_depth.behind_surface_weight[epix];
                                 has_gradient |= (bk_w != 0.f);
-                            } else if (bk_lim < 0.f && extra_depth.behind_step_front != nullptr) {
-                                has_gradient = true;
-                            }
-                        }
-                        if (extra_depth.has_prior_depth()) {
-                            d_prior = extra_depth.prior_surface_depth[epix];
-                            if (d_prior != 0.f && extra_depth.behind_step_confirm != nullptr) {
-                                has_gradient = true;
                             }
                         }
                         if (extra_depth.has_value_only_depth()) {
@@ -1752,8 +1643,7 @@ namespace gsplat_lfs {
             if constexpr (kHasRayDepth && kExtraDepth) {
                 if (__any_sync(0xffffffffu, active_p && med_id >= 0 && v_med != 0.f)) warp_flags |= kFlagMed;
                 if (__any_sync(0xffffffffu, active_p && fs_lim > 0.f && fs_w != 0.f)) warp_flags |= kFlagFree;
-                if (__any_sync(0xffffffffu, active_p && ((bk_lim > 0.f && bk_w > 0.f) || bk_lim < 0.f))) warp_flags |= kFlagBehind;
-                if (__any_sync(0xffffffffu, active_p && d_prior != 0.f)) warp_flags |= kFlagPrior;
+                if (__any_sync(0xffffffffu, active_p && bk_lim > 0.f && bk_w > 0.f)) warp_flags |= kFlagBehind;
                 if (__any_sync(0xffffffffu, active_p && v_d_vo != 0.f)) warp_flags |= kFlagVdVo;
             }
             if constexpr (kUseCv) {
@@ -1815,7 +1705,6 @@ namespace gsplat_lfs {
                     }
                     s_free[dst] = make_float2(fs_lim, fs_w);
                     s_behind[dst] = make_float2(bk_lim, bk_w);
-                    s_prior_depth[dst] = d_prior;
                     s_behind_buf[dst] = 0.f;
                     s_v_depth_vo[dst] = v_d_vo;
                 }
@@ -2019,23 +1908,6 @@ namespace gsplat_lfs {
                 float dens_e = 0.f;
                 float edge_score = 0.f;
                 float blend_peak = 0.f;
-                float bk_kill_scale = 0.f;
-                bool splat_in_roi = true;
-                if constexpr (kHasRayDepth && kExtraDepth) {
-                    if (owns && (warp_flags & (kFlagBehind | kFlagPrior))) {
-                        if (extra_depth.has_behind_surface()) {
-                            bk_kill_scale = (extra_depth.behind_distrust != nullptr)
-                                                ? fminf(fmaxf(__ldg(extra_depth.behind_distrust + g), 0.0f), 1.0f)
-                                                : 1.0f;
-                        }
-                        if (extra_depth.in_roi_mask != nullptr) {
-                            splat_in_roi = extra_depth.in_roi_mask[g];
-                        }
-                    }
-                }
-                float bk_front_sum = 0.f;
-                float bk_back_sum = 0.f;
-                float bk_confirm_sum = 0.f;
                 bool touched = false;
                 bool has_geom_grad = false;
 
@@ -2088,58 +1960,18 @@ namespace gsplat_lfs {
                                 const float fac = alpha * T;
                                 bool has_bk_pix = false;
                                 bool is_behind_surface = false;
-                                bool is_behind_prior = false;
                                 float bk_lim = 0.f;
                                 float bk_w = 0.f;
-                                float d_prior_p = 0.f;
                                 if constexpr (kHasRayDepth && kExtraDepth) {
-                                    if (warp_flags & (kFlagBehind | kFlagPrior)) {
+                                    if (warp_flags & kFlagBehind) {
                                         const float2 bk_chk = s_behind[p];
                                         bk_lim = bk_chk.x;
                                         bk_w = bk_chk.y;
-                                        d_prior_p = s_prior_depth[p];
                                         has_bk_pix = (bk_lim > 0.f && bk_w > 0.f);
                                         is_behind_surface = has_bk_pix && (depth > bk_lim);
-                                        const float d_prior_back =
-                                            (d_prior_p > 0.f)
-                                                ? (d_prior_p + fmaxf(kBehindPriorAbsMarginM, kBehindPriorRelMargin * d_prior_p))
-                                                : 0.f;
-                                        is_behind_prior = (d_prior_p > 0.f) && (depth > d_prior_back);
-                                        const float d_prior_abs = fabsf(d_prior_p);
-                                        const float front_tol =
-                                            (d_prior_abs > 0.f)
-                                                ? fmaxf(kBehindFrontConfirmAbsTolM, kBehindFrontConfirmRelTol * d_prior_abs)
-                                                : 0.f;
-                                        if (has_bk_pix) {
-                                            if (depth > bk_lim) {
-                                                if (T >= kBehindEvidenceMinT) {
-                                                    bk_back_sum += fac;
-                                                }
-                                            } else if (!(d_prior_p > 0.f) || (depth <= d_prior_p + front_tol)) {
-                                                bk_front_sum += fac;
-                                            }
-                                        } else if (bk_lim < kBehindGlassSentinel) {
-                                            if (T >= kBehindFrontConfirmMinT) {
-                                                bk_front_sum += fac;
-                                            }
-                                        } else if (bk_lim < 0.f && !is_behind_prior) {
-                                            bk_front_sum += fac;
-                                        }
-                                        if (d_prior_abs > 0.f && T >= kBehindFrontConfirmMinT && !is_behind_surface) {
-                                            if (fabsf(depth - d_prior_abs) <= front_tol) {
-                                                bk_confirm_sum += fac;
-                                            }
-                                        }
                                     }
                                 }
-                                const bool detach_behind_prior =
-                                    kExtraDepth && extra_depth.has_behind_surface() &&
-                                    is_behind_prior && splat_in_roi &&
-                                    ((T < kBehindPriorOccludedMaxT) ||
-                                     (kHasRayDepth && bk_lim < kBehindGlassSentinel));
-                                const bool suppress_ghost_meta =
-                                    is_behind_surface &&
-                                    ((extra_depth.behind_distrust != nullptr) ? (bk_kill_scale > 0.75f) : true);
+                                const bool suppress_ghost_meta = is_behind_surface;
                                 if (blend_peak_out)
                                     blend_peak = fmaxf(blend_peak, suppress_ghost_meta ? kBehindDeadBlendPeak : fac);
                                 float v_depth = 0.f;
@@ -2158,7 +1990,7 @@ namespace gsplat_lfs {
 #pragma unroll
                                         for (uint32_t sc = 3u; sc < 6u; ++sc) {
                                             const float v_c = s_v_c[sc + 1u][p];
-                                            if (!detach_behind_prior && !suppress_ghost_meta) {
+                                            if (!suppress_ghost_meta) {
                                                 v_rgb[sc] += fac * v_c;
                                             }
                                             if constexpr (!kValueOnlyGeom) {
@@ -2174,13 +2006,11 @@ namespace gsplat_lfs {
                                     if (!(kExtraDepth && extra_depth.value_only_depth_channel)) {
                                         color_dot += depth * v_d;
                                     }
-                                    if (!detach_behind_prior) {
-                                        v_depth += fac * v_d;
-                                    }
+                                    v_depth += fac * v_d;
                                     if constexpr (kExtraDepth) {
                                         if (warp_flags & kFlagVdVo) {
                                             const float v_d_vo = s_v_depth_vo[p];
-                                            if (v_d_vo != 0.f && !detach_behind_prior) {
+                                            if (v_d_vo != 0.f) {
                                                 v_depth += fac * v_d_vo;
                                             }
                                         }
@@ -2189,9 +2019,7 @@ namespace gsplat_lfs {
                                         if (warp_flags & kFlagVd2) {
                                             const float v_d2 = s_v_c[kDepthSqChannel][p];
                                             color_dot += (depth * depth) * v_d2;
-                                            if (!detach_behind_prior) {
-                                                v_depth += fac * (2.0f * depth) * v_d2;
-                                            }
+                                            v_depth += fac * (2.0f * depth) * v_d2;
                                         }
                                     }
                                     if constexpr (kExtraDepth) {
@@ -2202,47 +2030,42 @@ namespace gsplat_lfs {
                                                 if (v_med_p != 0.f) {
                                                     if (isect_idx == med_id_p) {
                                                         if (T >= 0.999f) {
-                                                            if (!detach_behind_prior)
-                                                                v_depth += v_med_p;
+                                                            v_depth += v_med_p;
                                                         } else {
                                                             const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
                                                             const float raw_w = (__logf(T) + 0.69314718056f) / denom;
                                                             const float w = fminf(fmaxf(raw_w, 0.0f), 1.0f);
-                                                            if (!detach_behind_prior) {
-                                                                v_depth += v_med_p * w;
-                                                                if constexpr (!kValueOnlyGeom) {
-                                                                    if (raw_w > 0.0f && raw_w < 1.0f &&
-                                                                        !extra_depth.value_only_median_alpha) {
-                                                                        float med_delta_p = 0.f;
-                                                                        if (extra_depth.median_deltas != nullptr) {
-                                                                            const uint32_t m_xy = kGlobalShutter ? s_local_xy[p] : xy;
-                                                                            const uint32_t m_pix =
-                                                                                (sub_y * kSplatBwdSub + (m_xy >> 3)) * image_width +
-                                                                                (sub_x * kSplatBwdSub + (m_xy & 7u));
-                                                                            med_delta_p = __ldg(
-                                                                                extra_depth.median_deltas +
-                                                                                static_cast<size_t>(cid) * pixels + m_pix);
-                                                                        }
-                                                                        const float dw_div_denom =
-                                                                            (v_med_p * med_delta_p) / denom;
-                                                                        v_alpha_med += -(dw_div_denom * w) * ra;
-                                                                        s_median_upstream[p] = -dw_div_denom;
+                                                            v_depth += v_med_p * w;
+                                                            if constexpr (!kValueOnlyGeom) {
+                                                                if (raw_w > 0.0f && raw_w < 1.0f &&
+                                                                    !extra_depth.value_only_median_alpha) {
+                                                                    float med_delta_p = 0.f;
+                                                                    if (extra_depth.median_deltas != nullptr) {
+                                                                        const uint32_t m_xy = kGlobalShutter ? s_local_xy[p] : xy;
+                                                                        const uint32_t m_pix =
+                                                                            (sub_y * kSplatBwdSub + (m_xy >> 3)) * image_width +
+                                                                            (sub_x * kSplatBwdSub + (m_xy & 7u));
+                                                                        med_delta_p = __ldg(
+                                                                            extra_depth.median_deltas +
+                                                                            static_cast<size_t>(cid) * pixels + m_pix);
                                                                     }
+                                                                    const float dw_div_denom =
+                                                                        (v_med_p * med_delta_p) / denom;
+                                                                    v_alpha_med += -(dw_div_denom * w) * ra;
+                                                                    s_median_upstream[p] = -dw_div_denom;
                                                                 }
-                                                                s_median_prev_w[p] = 1.0f - w;
                                                             }
+                                                            s_median_prev_w[p] = 1.0f - w;
                                                         }
                                                     } else {
                                                         const float prev_w = s_median_prev_w[p];
                                                         if (prev_w != 0.f) {
-                                                            if (!detach_behind_prior)
-                                                                v_depth += v_med_p * prev_w;
+                                                            v_depth += v_med_p * prev_w;
                                                             s_median_prev_w[p] = 0.f;
                                                         }
                                                         if constexpr (!kValueOnlyGeom) {
                                                             const float up_c = s_median_upstream[p];
-                                                            if (up_c != 0.f && !detach_behind_prior &&
-                                                                !extra_depth.value_only_median_alpha) {
+                                                            if (up_c != 0.f && !extra_depth.value_only_median_alpha) {
                                                                 v_alpha_med += up_c * ra;
                                                             }
                                                         }
@@ -2265,12 +2088,8 @@ namespace gsplat_lfs {
                                         if (has_bk_pix) {
                                             const bool in_front_surface_band = (fs_lim <= 0.f) || (depth >= fs_lim);
                                             if (depth > bk_lim) {
-                                                if (bk_kill_scale > 0.f) {
-                                                    const float bk_eff = bk_w * bk_kill_scale;
-                                                    v_opacity += T * vis * bk_eff;
-                                                }
-                                                const float seal_scale = fmaxf(bk_kill_scale, kBehindFrontSealMinScale);
-                                                s_behind_buf[p] += (0.4f * bk_w * seal_scale) * fac;
+                                                v_opacity += T * vis * bk_w;
+                                                s_behind_buf[p] += (0.4f * bk_w) * fac;
                                             } else if (in_front_surface_band && opac * vis <= 0.999f) {
                                                 v_opacity += vis * (-s_behind_buf[p] * ra);
                                             }
@@ -2292,13 +2111,11 @@ namespace gsplat_lfs {
                                             const float r2 = rgb[2] - cv_t.z;
                                             const float u_cv = cv_t.w * (r0 * r0 + r1 * r1 + r2 * r2);
                                             const float cv_buf = s_cv_buf[p];
-                                            if (!detach_behind_prior) {
-                                                const float two_w = 2.0f * cv_t.w * fac;
-                                                v_rgb[0] += two_w * r0;
-                                                v_rgb[1] += two_w * r1;
-                                                v_rgb[2] += two_w * r2;
-                                                v_alpha += u_cv * T - cv_buf * ra;
-                                            }
+                                            const float two_w = 2.0f * cv_t.w * fac;
+                                            v_rgb[0] += two_w * r0;
+                                            v_rgb[1] += two_w * r1;
+                                            v_rgb[2] += two_w * r2;
+                                            v_alpha += u_cv * T - cv_buf * ra;
                                             s_cv_buf[p] = cv_buf + u_cv * fac;
                                         }
                                     }
@@ -2408,24 +2225,8 @@ namespace gsplat_lfs {
                         if constexpr (kEdgeScoring) {
                             if (edge_score != 0.f) gpuAtomicAdd(&dst->f[22], edge_score);
                         }
-                        if constexpr (kHasRayDepth && kExtraDepth) {
-                            if (bk_front_sum > 0.f) gpuAtomicAdd(&dst->f[27], bk_front_sum);
-                            if (bk_back_sum > 0.f) gpuAtomicAdd(&dst->f[28], bk_back_sum);
-                            if (bk_confirm_sum > 0.f) gpuAtomicAdd(&dst->f[29], bk_confirm_sum);
-                        }
                     } else {
                     record_blend_peak(blend_peak_out, g, blend_peak);
-                    if constexpr (kHasRayDepth && kExtraDepth) {
-                        if (extra_depth.behind_step_front != nullptr && bk_front_sum > 0.f) {
-                            gpuAtomicAdd(extra_depth.behind_step_front + g, bk_front_sum);
-                        }
-                        if (extra_depth.behind_step_back != nullptr && bk_back_sum > 0.f) {
-                            gpuAtomicAdd(extra_depth.behind_step_back + g, bk_back_sum);
-                        }
-                        if (extra_depth.behind_step_confirm != nullptr && bk_confirm_sum > 0.f) {
-                            gpuAtomicAdd(extra_depth.behind_step_confirm + g, bk_confirm_sum);
-                        }
-                    }
                     float* v_rgb_ptr = v_colors + CDIM * vid;
 #pragma unroll
                     for (uint32_t sc = 0; sc < kSplatColors; ++sc) {

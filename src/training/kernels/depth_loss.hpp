@@ -162,8 +162,9 @@ namespace geosun::splat::training::kernels {
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr);
 
-    // Deadband-Huber metric depth supervision (expected depth, 4-neighbor log-depth gradient,
-    // and optional median depth) with automatic 4-neighbor target-depth discontinuity masking.
+    // Deadband Geman-McClure redescending metric depth supervision (expected depth,
+    // 4-neighbor log-depth gradient, and optional median depth) with automatic
+    // 4-neighbor target-depth discontinuity masking.
     void launch_metric_depth_loss(
         const float* rendered_depth_accum,
         const float* rendered_alpha_accum,
@@ -185,17 +186,10 @@ namespace geosun::splat::training::kernels {
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr);
 
-    // Builds conservative per-pixel empty-air depth limit (5x5 local min minus max(10cm, 6%*d),
-    // clamped by optional rendered median_depth so solid surfaces closer than a deep-biased prior
-    // are never eroded) and suppression weight, masking out any pixel whose 5x5 neighborhood
-    // touches invalid target. Optionally emits symmetric behind-surface occlusion limits/weights
-    // gated by strict 5x5 surface smoothness and Solid Keep (>224) mask pixels (-2.0 for !med_ok
-    // see-through/glass, -1.0 for !smooth or 192 transition), and per-pixel Keep (192+255) metric
-    // prior surface depth in ray-parameter units (prior_depth_out). When enable_shallow_median is
-    // true and median_depth is locally smooth and agrees with the flat solid prior, both limits
-    // tighten symmetrically around the confirmed median slab: free_space_limit_out rises to
-    // max(d_free_prior, d_med_min - max(15mm, 1.0%*d_med_min)) (unless gross_air_violation) and
-    // behind_limit_out tightens to min(d_back_prior, d_med_max + max(12mm, 0.8%*d_med_max)).
+    // Builds conservative per-pixel empty-air depth limit strictly on 3x3 verified LAS
+    // neighborhoods: d_ref = min(d_min, d_med) (when median_depth is available) and
+    // d_free = d_ref - max(0.20m, 0.10 * d_ref). Any invalid/zero target in the 3x3
+    // neighborhood disables free_space at that pixel.
     void launch_build_free_space_map(
         const float* target_depth,
         int width,
@@ -208,15 +202,38 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr,
-        const float* median_depth = nullptr,
-        float behind_weight = 0.0f,
-        float* behind_limit_out = nullptr,
-        float* behind_weight_out = nullptr,
-        const uint8_t* solid_mask_u8 = nullptr,
-        const float* solid_mask_f32 = nullptr,
-        bool solid_mask_is_band = false,
-        const uint8_t* solid_override_u8 = nullptr,
-        float* prior_depth_out = nullptr,
-        bool enable_shallow_median = false);
+        const float* median_depth = nullptr);
+
+    // Builds external-depth-independent self-sealing behind-surface limits strictly from
+    // rendered median_depth and rendered_alpha on 3x3 all-Solid smooth opaque patches
+    // (alpha >= 0.85, d_med_max - d_med_min <= max(0.04m, 0.05 * d_med)), outputting
+    // bk_lim = d_med_max + max(0.04m, 0.03 * d_med) (converted by 1/ray_len when ray_grid != nullptr).
+    void launch_build_self_sealing_map(
+        const float* median_depth,
+        const float* rendered_alpha,
+        const float* pixel_weight,
+        const uint8_t* solid_mask_u8,
+        const float* solid_mask_f32,
+        bool solid_mask_is_band,
+        const uint8_t* solid_override_u8,
+        int width,
+        int height,
+        float behind_base_weight,
+        float* behind_limit_out,
+        float* behind_weight_out,
+        cudaStream_t stream = nullptr,
+        const DepthRayGrid* ray_grid = nullptr);
+
+    // Lightweight metric prior depth decode (ray-parameter / z units) for read-only
+    // consumers such as GrazingSurfelPrior observability, decoupled from raster backward.
+    void launch_decode_prior_depth(
+        const float* target_depth,
+        int width,
+        int height,
+        float anchor_scale,
+        float anchor_shift,
+        float* prior_depth_out,
+        cudaStream_t stream = nullptr,
+        const DepthRayGrid* ray_grid = nullptr);
 
 } // namespace geosun::splat::training::kernels

@@ -62,3 +62,8 @@ tasks/
 # USD generated files
 lib/
 generatedSchema.usda
+
+# Local workspace / scratch artifacts
+/.codegraph/
+/docs/superpowers/
+/resources/weights/

@@ -562,14 +562,22 @@ namespace geosun::splat::training {
                                              step_params.sb_color_reg, step_params.sb_chroma_reg,
                                              step_params.sb_strip_on_export);
                                 }
-                                const geosun::splat::core::Tensor in_roi_for_fwd =
-                                    ctx.gaussian_optimizer ? ctx.gaussian_optimizer->crop_roi_rows()
-                                                           : geosun::splat::core::Tensor{};
+                                const float render_progress = std::clamp(
+                                    static_cast<float>(iter) /
+                                        static_cast<float>(std::max(1, step_params.resolved_total_iterations())),
+                                    0.0f, 1.0f);
+                                const bool self_sealing_needs_median =
+                                    normal_supervision_started && render_progress >= 0.30f;
+                                const bool grazing_needs_median =
+                                    grazing_surfel_prior_ && grazing_surfel_prior_->is_ready() &&
+                                    iter >= 3 * grazing_surfel_start_iter_ && (iter % 4 == 0);
                                 auto rasterize_result = gsplat_rasterize_forward(
                                     *cam, model_for_fwd, bg,
                                     0, 0, 0, 0,
                                     1.0f,
                                     (normal_loss_weight_now > 0.f ||
+                                     self_sealing_needs_median ||
+                                     grazing_needs_median ||
                                      (normal_supervision_started &&
                                       (step_params.depth_distortion_weight > 0.f ||
                                        (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&
@@ -584,8 +592,7 @@ namespace geosun::splat::training {
                                           ? GsplatRenderMode::RGB_D
                                           : GsplatRenderMode::RGB,
                                     true, bg_tile, cull_weights, nullptr, cull_margin, sb_active_this_iter,
-                                    0.0f, true, 0,
-                                    ctx.behind_distrust_rows, in_roi_for_fwd);
+                                    0.0f, true, 0);
                                 if (!rasterize_result) {
                                     auto typed = geosun::splat::from_legacy_expected<
                                         std::pair<RenderOutput, GsplatRasterizeContext>>(

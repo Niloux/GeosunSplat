@@ -17,15 +17,16 @@ namespace geosun::splat::training::kernels {
     constexpr float kDepthDistortionRelSaturation = 0.12f;
     // Mean-median log consistency Charbonnier epsilon.
     constexpr float kDepthDistortionMeanMedianEpsilon = 0.005f;
-    // Skip distortion/mean-median at target-depth discontinuities (>3.5% neighbor jump) or invalid boundary.
+    // Skip distortion/mean-median at rendered silhouette jumps (>5% 4-neighbor jump) or
+    // valid sparse target-depth discontinuities (>3.5% jump when both center & neighbor exist).
+    constexpr float kDepthDistortionRenderedEdgeRelJump = 0.05f;
     constexpr float kDepthDistortionEdgeRelJump = 0.035f;
     constexpr float kDepthDistortionMinTargetCode = 0.018f;
-    // Sentinels < -1.5f (-2.0f) mark see-through glass / perforated wire mesh where depth variance is bimodal.
-    constexpr float kDepthDistortionBehindGlassSentinel = -1.5f;
 
     // Penalizes dimensionless relative depth variance (stop-grad expected-depth normalization)
     // along each ray with smooth saturation (avoiding hard cutoffs on wide multi-layer separations),
-    // optionally combined with log(mean_depth) vs log(median_depth) consistency and target-depth edge masking.
+    // optionally combined with log(mean_depth) vs log(median_depth) consistency and silhouette edge masking.
+    // Remains active inside sparse LAS holes (target_depth == 0).
     void launch_depth_distortion_loss(
         const float* rendered_depth_accum,    // [H*W] accumulated depth
         const float* rendered_depth_sq_accum, // [H*W] accumulated squared depth
@@ -43,7 +44,6 @@ namespace geosun::splat::training::kernels {
         float mean_median_weight = 0.0f,
         const float* target_depth = nullptr,
         float anchor_scale = 0.0f,
-        float anchor_shift = 0.0f,
-        const float* behind_surface_limit = nullptr);
+        float anchor_shift = 0.0f);
 
 } // namespace geosun::splat::training::kernels

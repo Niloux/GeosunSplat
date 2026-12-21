@@ -147,32 +147,11 @@ namespace geosun::splat::training::kernels {
             const float ncz = viewmat[8] * nx_w + viewmat[9] * ny_w + viewmat[10] * nz_w;
             const float cos_inc = fminf(fabsf((-(cx * ncx + cy * ncy + cz * ncz)) / r_len), 1.0f);
 
-            bool hit_by_prior = false;
-            bool rejected_by_prior = false;
-            if (cam.prior_surface_depth != nullptr) {
-                const float d_prior = fabsf(cam.prior_surface_depth[pix_idx]);
-                if (!(d_prior > 0.0f) || !isfinite(d_prior))
-                    return;
-                const float tol_hit = fmaxf(0.08f, 0.05f * d_prior);
-                const float tol_free = fmaxf(0.12f, 0.06f * d_surfel);
-                if (fabsf(d_surfel - d_prior) <= tol_hit) {
-                    atomicAdd(fov_hits + idx, 1);
-                    atomicMaxNonNegFloat(max_cos_inc + idx, cos_inc);
-                    hit_by_prior = true;
-                } else if (d_prior > d_surfel + tol_free) {
-                    if (free_rejects != nullptr && cos_inc >= 0.10f &&
-                        depth_patch_is_smooth(cam.prior_surface_depth, cam.width, cam.height,
-                                              px, py, d_prior, 0.10f, 0.08f)) {
-                        atomicAdd(free_rejects + idx, 1);
-                        rejected_by_prior = true;
-                    }
-                }
-            } else {
-                atomicAdd(fov_hits + idx, 1);
-                atomicMaxNonNegFloat(max_cos_inc + idx, cos_inc);
-            }
-
-            if (!hit_by_prior && !rejected_by_prior && free_rejects != nullptr &&
+            // 1) Unconditional rendered-depth penetration veto FIRST: if converged opaque
+            // rendered geometry sees a smooth surface behind this surfel, reject immediately
+            // without awarding fov_hits or max_cos_inc (prevents drifted LAS priors from
+            // keeping w_trust > 0 forever).
+            if (free_rejects != nullptr &&
                 cam.rendered_median_depth != nullptr && cos_inc >= 0.15f &&
                 (cam.rendered_alpha == nullptr || cam.rendered_alpha[pix_idx] >= 0.85f)) {
                 const float d_med = cam.rendered_median_depth[pix_idx];
@@ -180,7 +159,40 @@ namespace geosun::splat::training::kernels {
                     depth_patch_is_smooth(cam.rendered_median_depth, cam.width, cam.height,
                                           px, py, d_med, 0.10f, 0.08f)) {
                     atomicAdd(free_rejects + idx, 1);
+                    return;
                 }
+            }
+
+            // 2) Metric prior depth observability & free-space check (when available).
+            if (cam.prior_surface_depth != nullptr) {
+                const float d_prior = fabsf(cam.prior_surface_depth[pix_idx]);
+                if (d_prior > 0.0f && isfinite(d_prior)) {
+                    const float tol_hit = fmaxf(0.08f, 0.05f * d_prior);
+                    const float tol_free = fmaxf(0.12f, 0.06f * d_surfel);
+                    if (fabsf(d_surfel - d_prior) <= tol_hit) {
+                        atomicAdd(fov_hits + idx, 1);
+                        atomicMaxNonNegFloat(max_cos_inc + idx, cos_inc);
+                    } else if (d_prior > d_surfel + tol_free) {
+                        if (free_rejects != nullptr && cos_inc >= 0.10f &&
+                            depth_patch_is_smooth(cam.prior_surface_depth, cam.width, cam.height,
+                                                  px, py, d_prior, 0.10f, 0.08f)) {
+                            atomicAdd(free_rejects + idx, 1);
+                        }
+                    }
+                }
+            } else if (cam.rendered_median_depth != nullptr) {
+                // Non-metric_exact frame with rendered median depth: only award visibility
+                // when depth matches the rendered surface so occluded back-room surfels
+                // never poison fov_hits or max_cos_inc.
+                const float d_med = cam.rendered_median_depth[pix_idx];
+                if (d_med > 0.0f && isfinite(d_med) &&
+                    fabsf(d_surfel - d_med) <= fmaxf(0.08f, 0.05f * d_med)) {
+                    atomicAdd(fov_hits + idx, 1);
+                    atomicMaxNonNegFloat(max_cos_inc + idx, cos_inc);
+                }
+            } else {
+                atomicAdd(fov_hits + idx, 1);
+                atomicMaxNonNegFloat(max_cos_inc + idx, cos_inc);
             }
         }
 

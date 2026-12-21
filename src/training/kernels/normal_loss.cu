@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/cuda_error.hpp"
+#include "mask_preprocess.hpp"
 #include "training/core/warp_reduce.cuh"
 #include "normal_loss.hpp"
 
@@ -39,6 +40,9 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ target_normal,
             const float* __restrict__ pixel_weight,
+            const uint8_t* __restrict__ mask_u8,
+            const float* __restrict__ mask_f32,
+            const bool mask_is_band,
             const size_t idx,
             const size_t num_pixels) {
             PixelSample s = {};
@@ -64,6 +68,25 @@ namespace geosun::splat::training::kernels {
                     return s;
                 }
                 effective_alpha *= w;
+            }
+            if (mask_is_band) {
+                if (mask_f32 != nullptr) {
+                    const float m = mask_f32[idx];
+                    if (!isfinite(m) || m <= kMaskKeepMin) {
+                        return s;
+                    }
+                    if (m <= kMaskSolidMin) {
+                        effective_alpha *= kNormalLossTransitionWeightScale;
+                    }
+                } else if (mask_u8 != nullptr) {
+                    const uint8_t m = mask_u8[idx];
+                    if (m <= kMaskKeepByteMin) {
+                        return s;
+                    }
+                    if (m <= kMaskSolidByteMin) {
+                        effective_alpha *= kNormalLossTransitionWeightScale;
+                    }
+                }
             }
 
             const float t_norm = sqrtf(tx * tx + ty * ty + tz * tz);
@@ -130,6 +153,9 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ target_normal,
             const float* __restrict__ pixel_weight,
+            const uint8_t* __restrict__ mask_u8,
+            const float* __restrict__ mask_f32,
+            const bool mask_is_band,
             double* __restrict__ block_partials,
             const size_t num_pixels,
             const int num_blocks) {
@@ -139,7 +165,8 @@ namespace geosun::splat::training::kernels {
                  idx < num_pixels;
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 const PixelSample s = load_pixel<Weighted>(
-                    rendered_normal, rendered_alpha, target_normal, pixel_weight, idx, num_pixels);
+                    rendered_normal, rendered_alpha, target_normal, pixel_weight,
+                    mask_u8, mask_f32, mask_is_band, idx, num_pixels);
                 if (!s.active) {
                     continue;
                 }
@@ -180,6 +207,9 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ target_normal,
             const float* __restrict__ pixel_weight,
+            const uint8_t* __restrict__ mask_u8,
+            const float* __restrict__ mask_f32,
+            const bool mask_is_band,
             float* __restrict__ grad_normal,
             float* __restrict__ grad_target_normal,
             const float* __restrict__ finals,
@@ -188,13 +218,15 @@ namespace geosun::splat::training::kernels {
             const int num_blocks) {
 
             const float inv_norm = finals[slots::kInvNorm];
+            constexpr float kSqrtEps = 1.0e-8f;
 
             double sums[kLossStatCount] = {};
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < num_pixels;
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 const PixelSample s = load_pixel<Weighted>(
-                    rendered_normal, rendered_alpha, target_normal, pixel_weight, idx, num_pixels);
+                    rendered_normal, rendered_alpha, target_normal, pixel_weight,
+                    mask_u8, mask_f32, mask_is_band, idx, num_pixels);
                 if (!s.active || inv_norm == 0.0f) {
                     grad_normal[idx] = 0.0f;
                     grad_normal[num_pixels + idx] = 0.0f;
@@ -207,15 +239,24 @@ namespace geosun::splat::training::kernels {
                     continue;
                 }
 
-                sums[0] += static_cast<double>(s.alpha) * (1.0 - s.cos);
+                // L(cos) = c + sqrt(max(c, 1e-8)), where c = 0.5 * (1 - cos) = 0.25 * ||n_hat - t_hat||^2.
+                // Using the chord length avoids catastrophic float32 cancellation near cos == 1 (small angles).
+                // dL/dcos = -0.5 * (1 + 0.5 / sqrt(c)) for c > 1e-8 (bounded tangential pull <= 0.88).
+                const float dx = s.render_hat.x - s.target_hat.x;
+                const float dy = s.render_hat.y - s.target_hat.y;
+                const float dz = s.render_hat.z - s.target_hat.z;
+                const float c = fminf(0.25f * (dx * dx + dy * dy + dz * dz), 1.0f);
+                const float c_safe = fmaxf(c, kSqrtEps);
+                const float loss_val = c + sqrtf(c_safe);
+                sums[0] += static_cast<double>(s.alpha) * static_cast<double>(loss_val);
 
-                // d(1 - cos)/dn = -(t_hat - cos * n_hat) / |n|
-                const float scale = -inv_norm * s.alpha / s.render_norm;
+                const float dL_dcos = -0.5f * (1.0f + (c > kSqrtEps ? (0.5f * rsqrtf(c_safe)) : 0.0f));
+                const float scale = (dL_dcos * inv_norm * s.alpha) / s.render_norm;
                 grad_normal[idx] = scale * (s.target_hat.x - s.cos * s.render_hat.x);
                 grad_normal[num_pixels + idx] = scale * (s.target_hat.y - s.cos * s.render_hat.y);
                 grad_normal[2 * num_pixels + idx] = scale * (s.target_hat.z - s.cos * s.render_hat.z);
                 if (grad_target_normal) {
-                    const float t_scale = -inv_norm * s.alpha / s.target_norm;
+                    const float t_scale = (dL_dcos * inv_norm * s.alpha) / s.target_norm;
                     grad_target_normal[idx] = t_scale * (s.render_hat.x - s.cos * s.target_hat.x);
                     grad_target_normal[num_pixels + idx] = t_scale * (s.render_hat.y - s.cos * s.target_hat.y);
                     grad_target_normal[2 * num_pixels + idx] = t_scale * (s.render_hat.z - s.cos * s.target_hat.z);
@@ -259,6 +300,9 @@ namespace geosun::splat::training::kernels {
             const float weight,
             const float* pixel_weight,
             float* grad_target_normal,
+            const uint8_t* mask_u8,
+            const float* mask_f32,
+            const bool mask_is_band,
             const cudaStream_t stream) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const int num_blocks = static_cast<int>(normal_loss_block_count(num_pixels));
@@ -270,6 +314,9 @@ namespace geosun::splat::training::kernels {
                 rendered_alpha,
                 target_normal,
                 pixel_weight,
+                mask_u8,
+                mask_f32,
+                mask_is_band,
                 block_partials,
                 num_pixels,
                 num_blocks);
@@ -285,6 +332,9 @@ namespace geosun::splat::training::kernels {
                 rendered_alpha,
                 target_normal,
                 pixel_weight,
+                mask_u8,
+                mask_f32,
+                mask_is_band,
                 grad_normal,
                 grad_target_normal,
                 finals,
@@ -313,7 +363,10 @@ namespace geosun::splat::training::kernels {
         const float weight,
         cudaStream_t stream,
         const float* pixel_weight,
-        float* grad_target_normal) {
+        float* grad_target_normal,
+        const uint8_t* mask_u8,
+        const float* mask_f32,
+        const bool mask_is_band) {
         stream = resolve_stream(stream);
         if (pixel_weight) {
             launch_normal_loss_impl<true>(
@@ -328,6 +381,9 @@ namespace geosun::splat::training::kernels {
                 weight,
                 pixel_weight,
                 grad_target_normal,
+                mask_u8,
+                mask_f32,
+                mask_is_band,
                 stream);
         } else {
             launch_normal_loss_impl<false>(
@@ -342,6 +398,9 @@ namespace geosun::splat::training::kernels {
                 weight,
                 nullptr,
                 grad_target_normal,
+                mask_u8,
+                mask_f32,
+                mask_is_band,
                 stream);
         }
     }

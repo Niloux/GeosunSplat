@@ -10,7 +10,63 @@ namespace geosun::splat::training::kernels {
     namespace {
         constexpr int kThreadsPerBlock = 256;
 
-        __device__ __forceinline__ bool target_depth_is_edge(
+        __device__ __forceinline__ float load_rendered_edge_depth(
+            const float* __restrict__ s1_buf,
+            const float* __restrict__ alpha_buf,
+            const float* __restrict__ median_depth,
+            const size_t idx) {
+            if (median_depth) {
+                const float dm = median_depth[idx];
+                if (dm >= kDepthDistortionMinExpectedDepth && isfinite(dm)) {
+                    return dm;
+                }
+            }
+            const float a = alpha_buf[idx];
+            const float s1 = s1_buf[idx];
+            if (a > kDepthDistortionMinAlpha && s1 > 0.0f && isfinite(a) && isfinite(s1)) {
+                const float e = s1 / a;
+                if (e >= kDepthDistortionMinExpectedDepth && isfinite(e)) {
+                    return e;
+                }
+            }
+            return 0.0f;
+        }
+
+        __device__ __forceinline__ bool rendered_depth_is_edge(
+            const float* __restrict__ s1_buf,
+            const float* __restrict__ alpha_buf,
+            const float* __restrict__ median_depth,
+            const int x,
+            const int y,
+            const int width,
+            const int height) {
+            const size_t idx = static_cast<size_t>(y) * width + x;
+            const float dc = load_rendered_edge_depth(s1_buf, alpha_buf, median_depth, idx);
+            if (!(dc >= kDepthDistortionMinExpectedDepth)) {
+                return false;
+            }
+            constexpr int kDx[4] = {-1, 1, 0, 0};
+            constexpr int kDy[4] = {0, 0, -1, 1};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int nx = x + kDx[k];
+                const int ny = y + kDy[k];
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
+                    continue;
+                }
+                const float dn = load_rendered_edge_depth(
+                    s1_buf, alpha_buf, median_depth, static_cast<size_t>(ny) * width + nx);
+                if (dn >= kDepthDistortionMinExpectedDepth &&
+                    fabsf(dn - dc) > kDepthDistortionRenderedEdgeRelJump * fminf(dn, dc)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Only flags an edge when BOTH center and a 4-neighbor carry valid sparse target_depth;
+        // never skips LAS holes (target_depth == 0).
+        __device__ __forceinline__ bool sparse_target_depth_is_edge(
             const float* __restrict__ target_depth,
             const int x,
             const int y,
@@ -24,36 +80,29 @@ namespace geosun::splat::training::kernels {
             const size_t idx = static_cast<size_t>(y) * width + x;
             const float tc = target_depth[idx];
             if (!(tc >= kDepthDistortionMinTargetCode) || !isfinite(tc)) {
-                return true;
+                return false;
             }
             const float dc = anchor_scale * tc + anchor_shift;
             if (!(dc >= kDepthDistortionMinExpectedDepth) || !isfinite(dc)) {
-                return true;
+                return false;
             }
-            for (int dy = -1; dy <= 1; ++dy) {
-                const int ny = y + dy;
-                if (ny < 0 || ny >= height) {
+            constexpr int kDx[4] = {-1, 1, 0, 0};
+            constexpr int kDy[4] = {0, 0, -1, 1};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int nx = x + kDx[k];
+                const int ny = y + kDy[k];
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
                     continue;
                 }
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0) {
-                        continue;
-                    }
-                    const int nx = x + dx;
-                    if (nx < 0 || nx >= width) {
-                        continue;
-                    }
-                    const float tn = target_depth[static_cast<size_t>(ny) * width + nx];
-                    if (!(tn >= kDepthDistortionMinTargetCode) || !isfinite(tn)) {
-                        return true;
-                    }
-                    const float dn = anchor_scale * tn + anchor_shift;
-                    if (!(dn >= kDepthDistortionMinExpectedDepth) || !isfinite(dn)) {
-                        return true;
-                    }
-                    if (fabsf(dn - dc) > kDepthDistortionEdgeRelJump * fminf(dn, dc)) {
-                        return true;
-                    }
+                const float tn = target_depth[static_cast<size_t>(ny) * width + nx];
+                if (!(tn >= kDepthDistortionMinTargetCode) || !isfinite(tn)) {
+                    continue;
+                }
+                const float dn = anchor_scale * tn + anchor_shift;
+                if (dn >= kDepthDistortionMinExpectedDepth && isfinite(dn) &&
+                    fabsf(dn - dc) > kDepthDistortionEdgeRelJump * fminf(dn, dc)) {
+                    return true;
                 }
             }
             return false;
@@ -66,7 +115,6 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ pixel_weight,
             const float* __restrict__ median_depth,
             const float* __restrict__ target_depth,
-            const float* __restrict__ behind_surface_limit,
             float* __restrict__ grad_s1,
             float* __restrict__ grad_s2,
             float* __restrict__ grad_alpha,
@@ -98,11 +146,8 @@ namespace geosun::splat::training::kernels {
             }
             const int x = static_cast<int>(idx % width);
             const int y = static_cast<int>(idx / width);
-            if (target_depth_is_edge(target_depth, x, y, width, height, anchor_scale, anchor_shift)) {
-                return;
-            }
-            if (behind_surface_limit &&
-                behind_surface_limit[idx] < kDepthDistortionBehindGlassSentinel) {
+            if (rendered_depth_is_edge(s1_buf, alpha_buf, median_depth, x, y, width, height) ||
+                sparse_target_depth_is_edge(target_depth, x, y, width, height, anchor_scale, anchor_shift)) {
                 return;
             }
 
@@ -157,8 +202,7 @@ namespace geosun::splat::training::kernels {
         const float mean_median_weight,
         const float* target_depth,
         const float anchor_scale,
-        const float anchor_shift,
-        const float* behind_surface_limit) {
+        const float anchor_shift) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -171,7 +215,6 @@ namespace geosun::splat::training::kernels {
             pixel_weight,
             median_depth,
             target_depth,
-            behind_surface_limit,
             grad_depth_accum,
             grad_depth_sq_accum,
             grad_alpha,

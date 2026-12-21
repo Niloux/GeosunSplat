@@ -215,7 +215,7 @@ namespace geosun::splat::training::mrnf_strategy {
 
     // Fused per-step sparse MRNF post-backward over a single vis_gids pass:
     // combines fold_densification_error_view_sum_and_zero_sparse + blend_peak_update_sparse
-    // + behind_evidence_update_sparse in one launch. Any optional group with null pointers is skipped.
+    // in one launch. Any optional group with null pointers is skipped.
     struct MrnfPostBackwardSparseArgs {
         size_t N = 0;
         const int32_t* vis_gids = nullptr;
@@ -234,21 +234,8 @@ namespace geosun::splat::training::mrnf_strategy {
         float blend_peak_inv_scale = 1.0f;
         bool clear_step_peak = false;
         // When true and step_blend_peak != nullptr, step_blend_peak[g] == 0 guarantees
-        // no pixel hit splat g so densification_info and step_behind_* are also zero.
+        // no pixel hit splat g so densification_info is also zero.
         bool trust_step_blend_peak = false;
-
-        // Group 3: behind-surface distrust evidence EMA
-        float* step_behind_front = nullptr;
-        float* step_behind_back = nullptr;
-        float* step_behind_confirm = nullptr;
-        float* behind_front_ema = nullptr;
-        float* behind_back_ema = nullptr;
-        float* behind_obs_ema = nullptr;
-        float* behind_front_confirm = nullptr;
-        float* behind_distrust = nullptr;
-        float behind_front_decay = 0.92f;
-        float behind_back_decay = 0.92f;
-        float behind_obs_decay = 0.85f;
     };
 
     void launch_mrnf_post_backward_sparse(
@@ -354,42 +341,6 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    // Multi-view behind-surface continuous blend-mass evidence tracking:
-    // Accumulates front (depth <= bk_lim) vs behind (depth > bk_lim) blend-weight sums per view
-    // plus unoccluded depth-matched front-surface confirmations (step_confirm / front_confirm),
-    // maintains decayed EMAs + view-maturity obs_ema, and computes confidence distrust in [0, 1].
-    void launch_behind_evidence_update(
-        float* step_front,
-        float* step_back,
-        float* front_ema,
-        float* back_ema,
-        float* obs_ema,
-        float* distrust,
-        float front_decay,
-        float back_decay,
-        float obs_decay,
-        size_t N,
-        void* stream = nullptr,
-        float* step_confirm = nullptr,
-        float* front_confirm = nullptr);
-
-    void launch_behind_evidence_update_sparse(
-        float* step_front,
-        float* step_back,
-        float* front_ema,
-        float* back_ema,
-        float* obs_ema,
-        float* distrust,
-        float front_decay,
-        float back_decay,
-        float obs_decay,
-        size_t N,
-        const int32_t* vis_gids,
-        size_t vis_count,
-        void* stream = nullptr,
-        float* step_confirm = nullptr,
-        float* front_confirm = nullptr);
-
     // Keep covered. A row's reach: for a row rendered at least grace times, clamp(peak / max(sigmoid(raw
     // opacity), 1e-6), 0, 1), the share of its opacity that reached a photo in its best recent view; 1 for the
     // others. factor: the reach for a kept row (reach < keep_reach and largest log-scale >= log_size_floor), 1 for
@@ -456,16 +407,6 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* means,
         const float* capsules,
         int num_capsules,
-        size_t num_splats,
-        bool* prune_mask,
-        void* stream = nullptr,
-        const bool* free_mask = nullptr);
-
-    void launch_mark_behind_ghost_prune(
-        const float* distrust,
-        const float* obs_ema,
-        float min_distrust,
-        float min_obs,
         size_t num_splats,
         bool* prune_mask,
         void* stream = nullptr,

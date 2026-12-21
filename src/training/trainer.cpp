@@ -1200,20 +1200,20 @@ namespace geosun::splat::training {
                     remaining_photographs.push_back(photograph);
                 }
             }
-            if (matched_views > 0 && remaining_photographs.empty()) {
+            if (matched_views > 0) {
                 depth_anchors_ = std::move(metric_anchors);
                 resolved_depth_prior_ = geosun::splat::training::kernels::DepthPriorType::Depth;
                 depth_anchor_fit_attempted_ = true;
-                LOG_INFO("Depth anchors: loaded {}/{} exact metric anchors from supervision.json ({})",
-                         matched_photographs, photographs.size(), las_prior_sidecar_->depth_alignment);
+                if (remaining_photographs.empty()) {
+                    LOG_INFO("Depth anchors: loaded {}/{} exact metric anchors from supervision.json ({})",
+                             matched_photographs, photographs.size(), las_prior_sidecar_->depth_alignment);
+                } else {
+                    LOG_INFO("Depth anchors: loaded {}/{} exact metric anchors from supervision.json ({}); "
+                             "skipping {} depth-free frames without SSI fallback",
+                             matched_photographs, photographs.size(), las_prior_sidecar_->depth_alignment,
+                             remaining_photographs.size());
+                }
                 return;
-            }
-            if (matched_views > 0) {
-                LOG_INFO("Depth anchors: loaded {}/{} exact metric anchors from supervision.json ({}); "
-                         "fitting remaining {} photographs via SSI",
-                         matched_photographs, photographs.size(), las_prior_sidecar_->depth_alignment,
-                         remaining_photographs.size());
-                photographs = std::move(remaining_photographs);
             }
         }
         const auto merge_metric_anchors = [&]() {

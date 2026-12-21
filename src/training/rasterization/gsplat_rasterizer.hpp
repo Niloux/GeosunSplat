@@ -58,9 +58,6 @@ namespace geosun::splat::training {
         float* compensations_ptr = nullptr;  // [C, N] or nullptr
         float* dilations_ptr = nullptr;      // [C, N] or nullptr
         const gsplat_lfs::VisibleSplat* visible_splats_ptr = nullptr; // [nnz] compacted AoS or nullptr
-        const float* prepacked_bk_distrust_ptr = nullptr;
-        const bool* prepacked_bk_in_roi_ptr = nullptr;
-        bool prepacked_bk_enc = false;
 
         // Borrowed from the gsplat TLS VMM intersection cache (do NOT free).
         // Valid from forward through backward on this thread; released by the
@@ -183,9 +180,7 @@ namespace geosun::splat::training {
         bool enable_sb = true,
         float ring_width = 0.0f,
         bool allow_speculative = true,
-        int64_t spec_cap_override = 0,
-        const geosun::splat::core::Tensor& behind_distrust = {},
-        const geosun::splat::core::Tensor& in_roi_mask = {});
+        int64_t spec_cap_override = 0);
 
     struct GsplatColorVarianceLoss {
         geosun::splat::core::Tensor loss;
@@ -221,11 +216,6 @@ namespace geosun::splat::training {
         bool value_only_geometry_grad = false,
         const geosun::splat::core::Tensor& behind_surface_limit = {},
         const geosun::splat::core::Tensor& behind_surface_weight = {},
-        const geosun::splat::core::Tensor& behind_distrust = {},
-        geosun::splat::core::Tensor behind_step_front = {},
-        geosun::splat::core::Tensor behind_step_back = {},
-        const geosun::splat::core::Tensor& prior_surface_depth = {},
-        geosun::splat::core::Tensor behind_step_confirm = {},
         const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd = nullptr,
         bool* out_mrnf_fused_applied = nullptr);
 

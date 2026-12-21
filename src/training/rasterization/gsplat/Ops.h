@@ -259,24 +259,16 @@ namespace gsplat_lfs {
         float4 xyz_or_gro_opac; // .xyz = world mean (RS) or Mt*(cam_o-mean) (GS); .w = activated_opac * comp
         float4 mt_c0_smid;      // .xyz = Mt column 0; .w = free_space_mid_scale(raw_act_scale)
         float4 mt_c1_maxgd;     // .xyz = Mt column 1; .w = max_grayDist (2*__logf(255*opac)+1e-3, or -1.f if opac < 1/255)
-        float4 mt_c2_pad;       // .xyz = Mt column 2; .w = prepacked bk_enc when pack_bk_enc enabled, else 0.0f
+        float4 mt_c2_pad;       // .xyz = Mt column 2; .w = 0.0f padding
     };
     static_assert(sizeof(VisibleSplat) == 64);
 
     // 128-byte aligned per-visible-splat backward accumulator line (1 exact L2 cache line).
-    // Slot layout:
-    //   [0..8]   v_Mt (column-major 3x3)
-    //   [9..11]  v_gro (xyz)
-    //   [12]     v_opacity (pre-compensation, pre-sigmoid-derivative)
-    //   [13..18] v_rgb[0..5] (splat color channels; RGB in 13..15, normals in 16..18 for CDIM=8)
-    //   [19]     dens_w
-    //   [20]     dens_e
-    //   [21]     edge_score
     // Sector-aligned 128B AoS gradient line per visible splat (4 x 32B L2 sectors):
     //   Sector 0 [0..7]:   v_Mt[0..7] (column-major mat3 gradient)
     //   Sector 1 [8..12]:  v_Mt[8], v_gro[0..2], v_opac; [13..15] padding
     //   Sector 2 [16..22]: v_rgb[0..2], blend_peak (atomicMax), dens_w, dens_e, edge_score; [23] padding
-    //   Sector 3 [24..29]: v_norm[0..2], behind_step_front, behind_step_back, behind_step_confirm; [30..31] padding
+    //   Sector 3 [24..26]: v_norm[0..2]; [27..31] padding
     struct alignas(128) CompactVjpLine {
         float f[32];
     };
@@ -357,7 +349,7 @@ namespace gsplat_lfs {
         cudaStream_t stream);
 
     // Optional post-backward work fused directly into visible_splat_aos_vjp_scatter_kernel
-    // so MRNF per-step evidence/error/peak folding and angular screen-share updates happen
+    // so MRNF per-step error/peak folding and angular screen-share updates happen
     // in-register without writing/reading/clearing intermediate [N] buffers or relaunching.
     struct FusedScatterPostBwd {
         float* shares_out = nullptr;
@@ -371,14 +363,6 @@ namespace gsplat_lfs {
         float* renders = nullptr;
         float* rendered_count = nullptr;
         float blend_peak_inv_scale = 1.0f;
-        float* behind_front_ema = nullptr;
-        float* behind_back_ema = nullptr;
-        float* behind_obs_ema = nullptr;
-        float* behind_front_confirm = nullptr;
-        float* behind_distrust = nullptr;
-        float behind_front_decay = 0.92f;
-        float behind_back_decay = 0.92f;
-        float behind_obs_decay = 0.85f;
         // Compact per-vis-splat normalized edge score [nnz] + view count accumulator [N].
         float* edge_score_compact = nullptr;
         float* edge_view_counts = nullptr;
@@ -398,7 +382,6 @@ namespace gsplat_lfs {
         float* v_means, float* v_quats, float* v_scales, float* v_colors, float* v_opacities,
         float* densification_weight, float* densification_error,
         float* edge_score_out, float* blend_peak_out,
-        float* behind_step_front, float* behind_step_back, float* behind_step_confirm,
         bool overwrite_v_colors,
         cudaStream_t stream,
         const float* ref_viewmat = nullptr,
@@ -438,10 +421,7 @@ namespace gsplat_lfs {
         float* dilations_out,
         VisibleSplat* visible_splats_out,
         uint32_t* d_nnz_out,
-        cudaStream_t stream = nullptr,
-        const float* behind_distrust = nullptr,
-        const bool* in_roi_mask = nullptr,
-        bool pack_bk_enc = false);
+        cudaStream_t stream = nullptr);
 
     struct PersistentGidToVis {
         int32_t* buffer = nullptr;
@@ -540,52 +520,22 @@ namespace gsplat_lfs {
         }
     };
 
-    // Confirmed multi-view behind-only ghosts have their blend_peak capped at kBehindDeadBlendPeak
+    // Self-sealed behind-surface ghosts have their blend_peak capped at kBehindDeadBlendPeak
     // so MRNF retire does not spare them as covered.
     constexpr float kBehindDeadBlendPeak = 1.0e-4f;
-    // External single-view 2.5D priors (metric value-only depth, median depth, surface normal,
-    // depth_distortion v_depth, and color_variance) are detached behind solid d_prior (>0) when
-    // behind_surface supervision is active and either a foreground blocker leaves
-    // T < kBehindPriorOccludedMaxT (0.25) or bk_lim < kBehindGlassSentinel (-1.5f, glass -2.0f).
-    // Transition Keep (192) encodes d_prior < 0 so is_behind_prior is always false.
-    constexpr float kBehindPriorOccludedMaxT = 0.25f;
-    // Minimum transmittance to count behind-surface ghost evidence (captures semi-visible
-    // behind-solid leakage down to T >= 0.02 while occluded real backing relies on front_confirm veto).
-    constexpr float kBehindEvidenceMinT = 0.02f;
-    // Minimum front-sealing scale when behind_distrust == 0 so leaking solid surfaces seal opaque
-    // instead of letting reflections pull median depth behind the surface.
-    constexpr float kBehindFrontSealMinScale = 0.50f;
-    // Conservative back-of-prior margin: depth > d_prior + max(0.08m, 0.05*d_prior) is behind
-    // the single-view solid surface prior.
-    constexpr float kBehindPriorAbsMarginM = 0.08f;
-    constexpr float kBehindPriorRelMargin = 0.05f;
-    // Channel B front-surface confirmation gate: unoccluded (T >= 0.50) splat whose depth agrees
-    // with fabsf(d_prior) within max(0.05m, 0.03*fabsf(d_prior)).
-    constexpr float kBehindFrontConfirmMinT = 0.50f;
-    constexpr float kBehindFrontConfirmAbsTolM = 0.05f;
-    constexpr float kBehindFrontConfirmRelTol = 0.03f;
-    // Sentinels < kBehindGlassSentinel (-2.0f) encode !med_ok see-through / glass pixels (Channel A).
-    constexpr float kBehindGlassSentinel = -1.5f;
 
     struct ExtraDepthBwd {
-        const float* v_median_depth = nullptr;     // [C, H, W]
-        const int32_t* median_ids = nullptr;       // [C, H, W] isect_idx from forward (-1 if none)
-        const float* median_deltas = nullptr;      // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
-        const float* free_space_limit = nullptr;   // [C, H, W] conservative max empty-air depth (>0 active)
-        const float* free_space_weight = nullptr;  // [C, H, W] per-pixel opacity suppression weight
-        const float* behind_surface_limit = nullptr;  // [C, H, W] >0 behind-kill, -2 glass, -1 opaque edge/192
-        const float* behind_surface_weight = nullptr; // [C, H, W] per-pixel behind-surface penalty weight
-        const float* prior_surface_depth = nullptr;   // [C, H, W] >0 solid (255/unmasked) prior depth; <0 -dc on 192 transition
-        const float* behind_distrust = nullptr;       // [N] precomputed ghost confidence in [0, 1] (nullptr => 1.0)
-        const bool* in_roi_mask = nullptr;            // [N] true if splat is inside training cropbox (nullptr => all)
-        float* behind_step_front = nullptr;           // [N] per-step front-surface blend mass sum
-        float* behind_step_back = nullptr;            // [N] per-step behind-surface blend mass sum
-        float* behind_step_confirm = nullptr;         // [N] per-step depth-consistent front confirmation mass
-        const float* v_depth_value_only = nullptr; // [C, H, W] depth gradient kept off opacity/transmittance
-        bool value_only_depth_channel = false;     // keep kDepthChannel off opacity/transmittance (ED/RGB_ED)
-        bool value_only_normal_grad = false;       // keep normal channels (4..6) off opacity/transmittance
-        bool value_only_median_alpha = false;      // keep median depth off opacity/transmittance
-        bool prepacked_bk_enc = false;             // VisibleSplat::mt_c2_pad.w already holds bk_enc for this step
+        const float* v_median_depth = nullptr;        // [C, H, W]
+        const int32_t* median_ids = nullptr;          // [C, H, W] isect_idx from forward (-1 if none)
+        const float* median_deltas = nullptr;         // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
+        const float* free_space_limit = nullptr;      // [C, H, W] conservative max empty-air depth (>0 active)
+        const float* free_space_weight = nullptr;     // [C, H, W] per-pixel opacity suppression weight
+        const float* behind_surface_limit = nullptr;  // [C, H, W] >0 self-sealing behind-surface limit
+        const float* behind_surface_weight = nullptr; // [C, H, W] per-pixel self-sealing penalty weight
+        const float* v_depth_value_only = nullptr;    // [C, H, W] depth gradient kept off opacity/transmittance
+        bool value_only_depth_channel = false;        // keep kDepthChannel off opacity/transmittance (ED/RGB_ED)
+        bool value_only_normal_grad = false;          // keep normal channels (4..6) off opacity/transmittance
+        bool value_only_median_alpha = false;         // keep median depth off opacity/transmittance
 
 #ifdef __CUDACC__
         __host__ __device__
@@ -606,16 +556,12 @@ namespace gsplat_lfs {
 #ifdef __CUDACC__
         __host__ __device__
 #endif
-        [[nodiscard]] bool has_prior_depth() const { return prior_surface_depth != nullptr; }
-#ifdef __CUDACC__
-        __host__ __device__
-#endif
         [[nodiscard]] bool has_value_only_depth() const { return v_depth_value_only != nullptr; }
 #ifdef __CUDACC__
         __host__ __device__
 #endif
         [[nodiscard]] bool enabled() const {
-            return has_median() || has_free_space() || has_behind_surface() || has_prior_depth() ||
+            return has_median() || has_free_space() || has_behind_surface() ||
                    has_value_only_depth() || value_only_depth_channel || value_only_normal_grad ||
                    value_only_median_alpha;
         }

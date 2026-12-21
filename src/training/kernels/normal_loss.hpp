@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace geosun::splat::training::kernels {
@@ -30,16 +31,15 @@ namespace geosun::splat::training::kernels {
     constexpr float kNormalLossMinRenderNorm = 0.1f;
     constexpr float kNormalLossMinValidCount = 64.0f;
     constexpr float kNormalLossMinValidWeight = 16.0f;
+    constexpr float kNormalLossTransitionWeightScale = 0.25f;
 
     [[nodiscard]] size_t normal_loss_partial_count(size_t num_pixels);
 
-    // Alpha-weighted cosine supervision of the accumulated camera-space normal
-    // map against a decoded prior:
-    //   L = weight * sum(alpha * (1 - cos(n, t))) / max(sum(alpha), 1)
-    // over valid pixels. Emits gradients w.r.t. the accumulated normal map
-    // only; the FastGS rasterizer backward also propagates that normal-map
-    // gradient through blend weights, so it can affect opacity/position/conic
-    // as well as per-Gaussian orientation.
+    // Alpha-weighted small-angle sharpened normal supervision:
+    //   c = 0.5 * (1 - clamp(cos(n, t), -1, 1)),  L_i = c + sqrt(max(c, 1e-8))
+    //   L = weight * sum(alpha_eff * L_i) / max(sum(alpha_eff), 1)
+    // When a 4-band mask is supplied (mask_is_band=true), Transition (192) pixels
+    // are scaled by kNormalLossTransitionWeightScale (0.25) to protect foliage/wires.
     // Silently disables (loss 0, grads 0) when too few pixels carry a valid
     // prior and coverage — check the kValid slot.
     void launch_normal_loss(
@@ -54,6 +54,9 @@ namespace geosun::splat::training::kernels {
         float weight,
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
-        float* grad_target_normal = nullptr);
+        float* grad_target_normal = nullptr,
+        const uint8_t* mask_u8 = nullptr,
+        const float* mask_f32 = nullptr,
+        bool mask_is_band = false);
 
 } // namespace geosun::splat::training::kernels

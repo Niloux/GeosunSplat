@@ -264,9 +264,7 @@ namespace geosun::splat::training {
         bool enable_sb,
         const float ring_width,
         const bool allow_speculative,
-        const int64_t spec_cap_override,
-        const core::Tensor& behind_distrust,
-        const core::Tensor& in_roi_mask) {
+        const int64_t spec_cap_override) {
 
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -770,28 +768,8 @@ namespace geosun::splat::training {
             gsplat_lfs::VisibleSplat* visible_splats_ptr_out = nullptr;
             bool skip_projection = false;
             const bool use_compact_proj = (C == 1 && N > 0 && !use_deterministic_projection());
-            const float* prepacked_bk_distrust_ptr = nullptr;
-            const bool* prepacked_bk_in_roi_ptr = nullptr;
-            bool prepacked_bk_enc = false;
 
             if (use_compact_proj) {
-                if (behind_distrust.is_valid() && behind_distrust.numel() >= N &&
-                    behind_distrust.dtype() == core::DataType::Float32 &&
-                    behind_distrust.is_contiguous() &&
-                    behind_distrust.device() == core::Device::CUDA) {
-                    const_cast<core::Tensor&>(behind_distrust).sync_to_stream(fwd_stream);
-                    core::pin_operands({&behind_distrust});
-                    prepacked_bk_distrust_ptr = behind_distrust.ptr<float>();
-                }
-                if (in_roi_mask.is_valid() && in_roi_mask.numel() >= N &&
-                    in_roi_mask.dtype() == core::DataType::Bool &&
-                    in_roi_mask.is_contiguous() &&
-                    in_roi_mask.device() == core::Device::CUDA) {
-                    const_cast<core::Tensor&>(in_roi_mask).sync_to_stream(fwd_stream);
-                    core::pin_operands({&in_roi_mask});
-                    prepacked_bk_in_roi_ptr = in_roi_mask.ptr<bool>();
-                }
-                prepacked_bk_enc = true;
                 const auto& peak_tracker = gsplat_thread_caches.vis_nnz_peak;
                 uint32_t spec_vis_cap = std::min<uint32_t>(N, 65536u);
                 if (peak_tracker.has_samples()) {
@@ -856,8 +834,7 @@ namespace geosun::splat::training {
                         radial_ptr, tangential_ptr, thin_prism_ptr,
                         cap, vis_gids_ptr_out, radii_ptr_out, means2d_ptr_out, depths_ptr_out,
                         conics_ptr_out, compensations_ptr_out, dilations_ptr_out,
-                        visible_splats_ptr_out, d_nnz_ptr, fwd_stream,
-                        prepacked_bk_distrust_ptr, prepacked_bk_in_roi_ptr, prepacked_bk_enc);
+                        visible_splats_ptr_out, d_nnz_ptr, fwd_stream);
 
                     *gsplat_thread_caches.h_nnz_pinned = std::numeric_limits<uint32_t>::max();
                     LFS_CUDA_CHECK_MSG(
@@ -1322,9 +1299,6 @@ namespace geosun::splat::training {
             ctx.compensations_ptr = compensations_ptr_out;
             ctx.dilations_ptr = dilations_ptr_out;
             ctx.visible_splats_ptr = visible_splats_ptr_out;
-            ctx.prepacked_bk_distrust_ptr = prepacked_bk_distrust_ptr;
-            ctx.prepacked_bk_in_roi_ptr = prepacked_bk_in_roi_ptr;
-            ctx.prepacked_bk_enc = prepacked_bk_enc;
 
             // Phase-arena retained prefix pointers (valid through backward; released on end_frame)
             ctx.isect_ids_ptr = result.isect_ids;
@@ -1459,11 +1433,6 @@ namespace geosun::splat::training {
         const bool value_only_geometry_grad,
         const core::Tensor& behind_surface_limit,
         const core::Tensor& behind_surface_weight,
-        const core::Tensor& behind_distrust,
-        core::Tensor behind_step_front,
-        core::Tensor behind_step_back,
-        const core::Tensor& prior_surface_depth,
-        core::Tensor behind_step_confirm,
         const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd,
         bool* out_mrnf_fused_applied) {
         if (out_mrnf_fused_applied != nullptr) {
@@ -1492,11 +1461,7 @@ namespace geosun::splat::training {
             for (const core::Tensor* gradient :
                  {static_cast<const core::Tensor*>(&grad_image), &grad_alpha, &grad_depth, &grad_normal, &grad_depth_sq,
                   &grad_median_depth, &free_space_limit, &free_space_weight, &grad_depth_value_only,
-                  &behind_surface_limit, &behind_surface_weight, &behind_distrust,
-                  &prior_surface_depth,
-                  static_cast<const core::Tensor*>(&behind_step_front),
-                  static_cast<const core::Tensor*>(&behind_step_back),
-                  static_cast<const core::Tensor*>(&behind_step_confirm)}) {
+                  &behind_surface_limit, &behind_surface_weight}) {
                 if (gradient->is_valid() && gradient->numel() > 0) {
                     gradient->sync_to_stream(stream);
                 }
@@ -1866,72 +1831,7 @@ namespace geosun::splat::training {
                     core::pin_operands({&behind_surface_limit, &behind_surface_weight});
                     extra_depth.behind_surface_limit = behind_surface_limit.ptr<float>();
                     extra_depth.behind_surface_weight = behind_surface_weight.ptr<float>();
-                    if (behind_distrust.is_valid() && behind_distrust.numel() > 0) {
-                        LFS_ASSERT_MSG(behind_distrust.numel() >= N &&
-                                           behind_distrust.dtype() == core::DataType::Float32 &&
-                                           behind_distrust.is_contiguous() &&
-                                           behind_distrust.device() == core::Device::CUDA,
-                                       "GUT behind_distrust shape/dtype/device mismatch");
-                        core::pin_operands({&behind_distrust});
-                        extra_depth.behind_distrust = behind_distrust.ptr<float>();
-                    }
-                    if (behind_step_front.is_valid() && behind_step_front.numel() > 0) {
-                        LFS_ASSERT_MSG(behind_step_front.numel() >= N &&
-                                           behind_step_front.dtype() == core::DataType::Float32 &&
-                                           behind_step_front.is_contiguous() &&
-                                           behind_step_front.device() == core::Device::CUDA,
-                                       "GUT behind_step_front shape/dtype/device mismatch");
-                        core::pin_operands({&behind_step_front});
-                        behind_step_front.set_stream(stream);
-                        extra_depth.behind_step_front = behind_step_front.ptr<float>();
-                    }
-                    if (behind_step_back.is_valid() && behind_step_back.numel() > 0) {
-                        LFS_ASSERT_MSG(behind_step_back.numel() >= N &&
-                                           behind_step_back.dtype() == core::DataType::Float32 &&
-                                           behind_step_back.is_contiguous() &&
-                                           behind_step_back.device() == core::Device::CUDA,
-                                       "GUT behind_step_back shape/dtype/device mismatch");
-                        core::pin_operands({&behind_step_back});
-                        behind_step_back.set_stream(stream);
-                        extra_depth.behind_step_back = behind_step_back.ptr<float>();
-                    }
                 }
-                if (prior_surface_depth.is_valid() && prior_surface_depth.numel() > 0) {
-                    LFS_ASSERT_MSG(prior_surface_depth.numel() == static_cast<size_t>(H) * W &&
-                                       prior_surface_depth.dtype() == core::DataType::Float32 &&
-                                       prior_surface_depth.is_contiguous() &&
-                                       prior_surface_depth.device() == core::Device::CUDA,
-                                   "GUT prior_surface_depth shape/dtype/device mismatch");
-                    core::pin_operands({&prior_surface_depth});
-                    extra_depth.prior_surface_depth = prior_surface_depth.ptr<float>();
-                }
-                if (behind_step_confirm.is_valid() && behind_step_confirm.numel() > 0) {
-                    LFS_ASSERT_MSG(behind_step_confirm.numel() >= N &&
-                                       behind_step_confirm.dtype() == core::DataType::Float32 &&
-                                       behind_step_confirm.is_contiguous() &&
-                                       behind_step_confirm.device() == core::Device::CUDA,
-                                   "GUT behind_step_confirm shape/dtype/device mismatch");
-                    core::pin_operands({&behind_step_confirm});
-                    behind_step_confirm.set_stream(stream);
-                    extra_depth.behind_step_confirm = behind_step_confirm.ptr<float>();
-                }
-                if (extra_depth.has_prior_depth() || extra_depth.has_behind_surface()) {
-                    const auto& crop_roi = optimizer.crop_roi_rows();
-                    if (crop_roi.is_valid() && crop_roi.numel() >= N &&
-                        crop_roi.dtype() == core::DataType::Bool &&
-                        crop_roi.is_contiguous() &&
-                        crop_roi.device() == core::Device::CUDA) {
-                        const_cast<core::Tensor&>(crop_roi).sync_to_stream(stream);
-                        core::pin_operands({&crop_roi});
-                        extra_depth.in_roi_mask = crop_roi.ptr<bool>();
-                    }
-                }
-                extra_depth.prepacked_bk_enc =
-                    ctx.prepacked_bk_enc &&
-                    ctx.visible_splats_ptr != nullptr &&
-                    extra_depth.has_behind_surface() &&
-                    (extra_depth.behind_distrust == ctx.prepacked_bk_distrust_ptr) &&
-                    (extra_depth.in_roi_mask == ctx.prepacked_bk_in_roi_ptr);
             }
 
             std::optional<gsplat_lfs::IntersectArenaHooks> bwd_arena_hooks;

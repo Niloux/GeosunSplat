@@ -325,10 +325,6 @@ namespace geosun::splat::training {
         bool regularize_rendered_only = false;
         bool gut_rendered_only = false;
         geosun::splat::core::Tensor blend_peak_rows;
-        geosun::splat::core::Tensor behind_distrust_rows;
-        geosun::splat::core::Tensor behind_step_front_rows;
-        geosun::splat::core::Tensor behind_step_back_rows;
-        geosun::splat::core::Tensor behind_step_confirm_rows;
         uint32_t sparse_reset_active_mask = 0u;
         std::array<const void*, 4> sparse_reset_ptrs{};
         geosun::splat::core::Tensor edge_score_scratch;
