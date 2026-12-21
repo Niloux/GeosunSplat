@@ -1778,6 +1778,17 @@ namespace geosun::splat::training {
                             }
                         }
 
+                        // Metric-aligned LAS datasets may include individual depth-free / all-zero frames;
+                        // skip ray_depth across the entire run so a single depth-free frame cannot wake up
+                        // ray_depth or trigger deferred 211+ MB _ray_depth_state allocation.
+                        if (run_gut_gaussian_backward &&
+                            step_params.use_depth_loss &&
+                            step_params.depth_loss_weight > 0.0f &&
+                            las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&
+                            depth_anchor_fit_attempted_ && !depth_anchors_.empty()) {
+                            strategy_->get_optimizer().skip_ray_depth_step();
+                        }
+
                         if (run_gut_gaussian_backward &&
                             step_params.use_depth_loss &&
                             step_params.depth_loss_weight > 0.0f &&
@@ -1902,6 +1913,11 @@ namespace geosun::splat::training {
                                         geosun::splat::core::pin_operands({&rendered_depth, &rendered_alpha, &target_depth});
 
                                         if (depth_anchor->metric_exact) {
+                                            // Metric-depth-supervised runs keep depth-dependent regularization active
+                                            // through 100%, so ray_depth must stay skipped across the entire run
+                                            // (matching MRNF::sync_ray_depth's deferred-allocation contract).
+                                            if (depth_weight_now > 0.0f)
+                                                strategy_->get_optimizer().skip_ray_depth_step();
                                             constexpr float kPi = 3.14159265358979323846f;
                                             const float metric_decay =
                                                 (depth_progress < 0.70f)
@@ -1966,8 +1982,6 @@ namespace geosun::splat::training {
                                                     ray_grid ? &*ray_grid : nullptr);
                                                 tile_loss = tile_loss + depth_loss_scalar_;
                                                 accum_term(loss_breakdown.depth, depth_loss_scalar_);
-                                                if (depth_weight_now > 0.0f)
-                                                    strategy_->get_optimizer().skip_ray_depth_step();
                                             } else {
                                                 depth_grad_buffers_active = false;
                                             }

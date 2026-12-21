@@ -1093,19 +1093,23 @@ namespace geosun::splat::training::kernels {
         __global__ void clip_log_scale_by_screen_share_kernel(
             float* __restrict__ log_scales,
             const float* __restrict__ max_share,
-            float limit,
-            size_t n) {
+            const float limit,
+            const float log_scale_floor,
+            const size_t n) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n)
                 return;
             const float share = max_share[i];
             if (!(share > limit))
                 return;
-            const float delta = fminf(logf(share / limit), logf(2.0f));
             const float s0 = log_scales[i * 3 + 0];
             const float s1 = log_scales[i * 3 + 1];
             const float s2 = log_scales[i * 3 + 2];
-            const float cap_log = fmaxf(s0, fmaxf(s1, s2)) - delta;
+            const float max_log = fmaxf(s0, fmaxf(s1, s2));
+            const float cap_log = geosun::splat::training::screen_share_clip_target_log_scale(
+                max_log, share, limit, log_scale_floor);
+            if (!(cap_log < max_log))
+                return;
             if (s0 > cap_log)
                 log_scales[i * 3 + 0] = cap_log;
             if (s1 > cap_log)
@@ -1120,7 +1124,8 @@ namespace geosun::splat::training::kernels {
         const float* max_share,
         float limit,
         size_t n,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        float log_scale_floor) {
         LFS_ASSERT_MSG(log_scales != nullptr && max_share != nullptr,
                        "screen-share clip requires log_scales and max_share");
         if (n == 0 || !(limit > 0.0f) || !(limit < 1.0f))
@@ -1129,7 +1134,7 @@ namespace geosun::splat::training::kernels {
         constexpr int kBlock = 256;
         const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
         clip_log_scale_by_screen_share_kernel<<<blocks, kBlock, 0, stream>>>(
-            log_scales, max_share, limit, n);
+            log_scales, max_share, limit, log_scale_floor, n);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.clip_screen_share");
     }
 

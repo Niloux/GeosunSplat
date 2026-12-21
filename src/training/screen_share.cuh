@@ -59,12 +59,76 @@ namespace geosun::splat::training {
 #endif
     }
 
+    // Scale-consistent screen-share enforcement:
+    // - Matches MRNF_KEEP_COVERED_SIZE_FACTOR (6x live median largest axis): splats larger than
+    //   6x median(s_max) are genuinely oversized and subject to the tight max_screen_share limit
+    //   (e.g. 0.08) to suppress giant splats and occluded tails.
+    // - Normal surface splats at or below that scale floor (e.g. flat floor tiles 20 cm under a
+    //   resting camera, whose isotropic-sphere share can reach 1.0 even while >40 sigma clear of
+    //   the lens along the surface normal) are exempt so camera proximity never crushes or splits
+    //   normal-resolution geometry.
+    inline constexpr float kScreenShareScaleFloorFactor = 6.0f;
+
     [[nodiscard]]
 #ifdef __CUDACC__
     __host__ __device__
 #endif
         inline bool screen_share_cap_active(const float max_screen_share) {
         return max_screen_share > 0.0f && max_screen_share < 1.0f;
+    }
+
+    [[nodiscard]]
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+        inline float effective_screen_share_limit(
+            const float max_log_scale,
+            const float limit,
+            const float log_scale_floor) {
+        if (!(limit > 0.0f) || !(limit < 1.0f))
+            return limit;
+#ifdef __CUDA_ARCH__
+        if (!isfinite(log_scale_floor) || max_log_scale > log_scale_floor)
+            return limit;
+#else
+        if (!std::isfinite(log_scale_floor) || max_log_scale > log_scale_floor)
+            return limit;
+#endif
+        return 1.0f;
+    }
+
+    [[nodiscard]]
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+        inline float screen_share_clip_target_log_scale(
+            const float max_log_scale,
+            const float share,
+            const float limit,
+            const float log_scale_floor) {
+        if (!(limit > 0.0f) || !(limit < 1.0f) || !(share > limit))
+            return max_log_scale;
+#ifdef __CUDA_ARCH__
+        const bool has_floor = isfinite(log_scale_floor);
+        if (has_floor && !(max_log_scale > log_scale_floor))
+            return max_log_scale;
+        const float delta = fminf(logf(share / limit), logf(2.0f));
+        float target = max_log_scale - delta;
+        if (has_floor) {
+            target = fmaxf(target, log_scale_floor);
+        }
+        return target;
+#else
+        const bool has_floor = std::isfinite(log_scale_floor);
+        if (has_floor && !(max_log_scale > log_scale_floor))
+            return max_log_scale;
+        const float delta = std::fmin(std::log(share / limit), std::log(2.0f));
+        float target = max_log_scale - delta;
+        if (has_floor) {
+            target = std::fmax(target, log_scale_floor);
+        }
+        return target;
+#endif
     }
 
 #ifdef __CUDACC__

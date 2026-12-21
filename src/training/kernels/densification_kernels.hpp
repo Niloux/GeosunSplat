@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <limits>
 
 namespace geosun::splat::training::kernels {
 
@@ -206,12 +207,15 @@ namespace geosun::splat::training::kernels {
 
     /// Clamp axes exceeding max_log - min(log(share/limit), log(2.0)) when share > limit,
     /// shrinking both major axes on flat 2D pancakes while leaving thinner axes unchanged.
+    /// When log_scale_floor is finite, splats at or below log_scale_floor are exempt and
+    /// oversized splats are never clipped below log_scale_floor.
     void launch_clip_log_scale_by_screen_share(
         float* log_scales, // [N, 3]
         const float* max_share,
         float limit,
         size_t n,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        float log_scale_floor = -std::numeric_limits<float>::infinity());
 
     /// Retain 0.5x residual max_share for severely oversized splats (> 2*limit) across
     /// refine windows while clearing resolved entries to 0.

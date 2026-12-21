@@ -406,11 +406,13 @@ namespace geosun::splat::training {
     }
 
     void AdamOptimizer::set_screen_share_cap(const float* max_share, const int n,
-                                             const float limit, const float penalty) {
+                                             const float limit, const float penalty,
+                                             const float log_scale_floor) {
         screen_share_max_ = max_share;
         screen_share_n_ = max_share != nullptr ? n : 0;
         screen_share_limit_ = limit;
         screen_share_penalty_ = penalty;
+        screen_share_log_scale_floor_ = log_scale_floor;
         refresh_screen_share_buffer();
     }
 
@@ -644,7 +646,7 @@ namespace geosun::splat::training {
                 batch_mean_step_scale_raw, batch_mean_step_scale_n,
                 mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
                 screen_share_max_, screen_share_n_, screen_share_limit_, screen_share_penalty_,
-                gut_reg);
+                gut_reg, /*flush_only=*/false, screen_share_log_scale_floor_);
             if (ray_depth_proposed)
                 fast_lfs::optimizer::ray_depth_commit(ray_depth, batch_stream);
         }
@@ -1235,11 +1237,13 @@ namespace geosun::splat::training {
             int share_n = 0;
             float share_limit = 0.0f;
             float share_penalty = 0.0f;
+            float share_log_scale_floor = -std::numeric_limits<float>::infinity();
             if (type == ParamType::Scaling) {
                 share_max = screen_share_max_;
                 share_n = screen_share_n_;
                 share_limit = screen_share_limit_;
                 share_penalty = screen_share_penalty_;
+                share_log_scale_floor = screen_share_log_scale_floor_;
             }
             const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
                                          ? static_cast<uint32_t>(state.step_count)
@@ -1268,7 +1272,8 @@ namespace geosun::splat::training {
                 share_penalty,
                 sr_seed,
                 type == ParamType::SbParams,
-                static_cast<int>(state.grad.shape()[0]));
+                static_cast<int>(state.grad.shape()[0]),
+                share_log_scale_floor);
             param_live.set_stream(execution_stream);
             state.exp_avg.set_stream(execution_stream);
             state.joint_bounds.set_stream(execution_stream);

@@ -13,6 +13,7 @@
 #include "training/screen_share.cuh"
 
 #include <cstdint>
+#include <limits>
 
 namespace fast_lfs::optimizer::kernels::adam {
 
@@ -50,7 +51,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float screen_share_penalty,
         const uint32_t sr_seed = 0u,
         const bool sb_comp_lr = false,
-        const int grad_n_prims = -1) {
+        const int grad_n_prims = -1,
+        const float screen_share_log_scale_floor = -std::numeric_limits<float>::infinity()) {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
@@ -84,17 +86,19 @@ namespace fast_lfs::optimizer::kernels::adam {
 
         if (in_range) {
             const bool has_ss = (screen_share_max != nullptr && prim < screen_share_n);
-            const float ss_smax = (has_ss && row == 3)
-                                      ? fmaxf(param[static_cast<int64_t>(prim) * 3 + 0],
-                                              fmaxf(param[static_cast<int64_t>(prim) * 3 + 1],
-                                                    param[static_cast<int64_t>(prim) * 3 + 2]))
-                                      : 0.0f;
             float ss_scale[3] = {0.0f, 0.0f, 0.0f};
+            float ss_smax = 0.0f;
             if (has_ss && row == 3) {
                 ss_scale[0] = param[static_cast<int64_t>(prim) * 3 + 0];
                 ss_scale[1] = param[static_cast<int64_t>(prim) * 3 + 1];
                 ss_scale[2] = param[static_cast<int64_t>(prim) * 3 + 2];
+                ss_smax = fmaxf(ss_scale[0], fmaxf(ss_scale[1], ss_scale[2]));
             }
+            const float ss_eff_limit =
+                (has_ss && row == 3)
+                    ? geosun::splat::training::effective_screen_share_limit(
+                          ss_smax, screen_share_limit, screen_share_log_scale_floor)
+                    : screen_share_limit;
 #pragma unroll
             for (int i = 0; i < kMaxAttr; ++i) {
                 if (i >= row)
@@ -110,7 +114,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                     float hinge = 0.0f;
                     if (has_ss) {
                         hinge = geosun::splat::training::screen_share_hinge_extra_grad(
-                            screen_share_max[prim], screen_share_limit, screen_share_penalty,
+                            screen_share_max[prim], ss_eff_limit, screen_share_penalty,
                             mv.y, bias_correction2_sqrt_rcp, eps);
                         if (row == 3 && i < 3) {
                             hinge *= geosun::splat::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
@@ -217,7 +221,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float screen_share_limit,
         const float screen_share_penalty,
         const GutRegularizationArgs gut_reg = {},
-        const bool flush_only = false) {
+        const bool flush_only = false,
+        const float screen_share_log_scale_floor = -std::numeric_limits<float>::infinity()) {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
@@ -495,10 +500,15 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
 
             const bool do_step = (!flush_only && param_grad != nullptr && apply_step);
+            const float ss_eff_limit =
+                has_ss
+                    ? geosun::splat::training::effective_screen_share_limit(
+                          ss_smax, screen_share_limit, screen_share_log_scale_floor)
+                    : screen_share_limit;
             const bool ss_active_prim =
                 do_step && ent.apply_screen_share && screen_share_max != nullptr &&
-                prim < screen_share_n && screen_share_limit > 0.0f && screen_share_limit < 1.0f &&
-                screen_share_penalty > 0.0f && screen_share_max[prim] > screen_share_limit;
+                prim < screen_share_n && ss_eff_limit > 0.0f && ss_eff_limit < 1.0f &&
+                screen_share_penalty > 0.0f && screen_share_max[prim] > ss_eff_limit;
             const float step_dlog_s = catchup_dlog_s + (do_step ? half_log_b2 : 0.0f);
 
 #pragma unroll
@@ -565,7 +575,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                         float hinge = 0.0f;
                         if (ss_active_prim) {
                             hinge = geosun::splat::training::screen_share_hinge_extra_grad(
-                                screen_share_max[prim], screen_share_limit, screen_share_penalty,
+                                screen_share_max[prim], ss_eff_limit, screen_share_penalty,
                                 v, bias_correction2_sqrt_rcp, eps);
                             if (has_ss && i < 3) {
                                 hinge *= geosun::splat::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
