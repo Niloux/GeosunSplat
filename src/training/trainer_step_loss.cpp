@@ -2428,6 +2428,7 @@ namespace lfs::training {
                                 }
                             }
 
+                            const bool enable_shallow_median = (ramp_fs >= 0.5f);
                             lfs::core::pin_operands({&adapted_target_depth, &prior_surface_depth_});
                             lfs::training::kernels::launch_build_free_space_map(
                                 adapted_target_depth.ptr<float>(),
@@ -2449,7 +2450,8 @@ namespace lfs::training {
                                 solid_mask_f32,
                                 solid_mask_is_band,
                                 solid_override_u8,
-                                prior_surface_depth_.ptr<float>());
+                                prior_surface_depth_.ptr<float>(),
+                                enable_shallow_median);
                             tile_prior_surface_depth = prior_surface_depth_;
                             if (free_weight > 0.0f) {
                                 tile_free_space_limit = free_space_limit_;

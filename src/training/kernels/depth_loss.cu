@@ -1025,6 +1025,15 @@ namespace lfs::training::kernels {
         constexpr float kBehindMedGlassRel = 0.35f;
         constexpr float kBehindAbsMarginM = 0.06f;
         constexpr float kBehindRelMargin = 0.035f;
+        constexpr float kBehindShallowFlatPatchRel = 0.05f;
+        constexpr float kBehindShallowConfirmAbsTolM = 0.05f;
+        constexpr float kBehindShallowConfirmRelTol = 0.03f;
+        constexpr float kBehindShallowMedSmoothAbsM = 0.015f;
+        constexpr float kBehindShallowMedSmoothRel = 0.015f;
+        constexpr float kBehindShallowAbsMarginM = 0.012f;
+        constexpr float kBehindShallowRelMargin = 0.008f;
+        constexpr float kFreeSpaceShallowAbsMarginM = 0.015f;
+        constexpr float kFreeSpaceShallowRelMargin = 0.010f;
 
         __device__ __forceinline__ float deadband_huber_val(
             const float r,
@@ -1350,7 +1359,8 @@ namespace lfs::training::kernels {
             const float b,
             const float base_weight,
             const float behind_base_weight,
-            const DepthRayGrid ray_grid) {
+            const DepthRayGrid ray_grid,
+            const bool enable_shallow_median) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels) {
@@ -1393,7 +1403,7 @@ namespace lfs::training::kernels {
                 const bool has_d_med = load_med_ray(x, y, d_med);
                 bool solid_ok = true;
                 bool keep_ok = true;
-                if (build_behind || build_prior) {
+                if (build_behind || build_prior || (build_free && enable_shallow_median)) {
                     if (solid_mask_f32 != nullptr) {
                         const float m = solid_mask_f32[idx];
                         solid_ok = m > kMaskSolidMin;
@@ -1408,11 +1418,13 @@ namespace lfs::training::kernels {
                     }
                 }
                 bool has_valid_prior = false;
-                if ((build_behind || build_prior) && keep_ok) {
+                float dc_ray = 0.0f;
+                if ((build_behind || build_prior || (build_free && enable_shallow_median)) && keep_ok) {
                     const float tc = target_depth[idx];
                     if (tc >= kMetricMinTargetCode && isfinite(tc)) {
                         float dc = a * tc + b;
                         if (dc >= kMetricMinTargetDepth && isfinite(dc)) {
+                            const float dc_raw = dc;
                             if constexpr (HasRayGrid) {
                                 if (ray_len > 0.0f) {
                                     dc /= ray_len;
@@ -1420,6 +1432,7 @@ namespace lfs::training::kernels {
                             }
                             if (dc > kFreeSpaceMinLimitM) {
                                 has_valid_prior = true;
+                                dc_ray = dc_raw;
                                 if (build_prior) {
                                     prior_out = solid_ok ? dc : -dc;
                                 }
@@ -1454,6 +1467,39 @@ namespace lfs::training::kernels {
                         }
                     }
                     if (all_valid) {
+                        const bool behind_smooth = (d_max - d_min) <= kBehindSmoothPatchRel * d_min;
+                        const float med_glass_limit =
+                            d_max + fmaxf(kBehindMedGlassAbsM, kBehindMedGlassRel * d_max);
+                        const bool med_ok =
+                            (median_depth == nullptr) ||
+                            (has_d_med && d_med <= med_glass_limit);
+                        bool has_shallow_slab = false;
+                        float d_med_min = 0.0f;
+                        float d_med_max = 0.0f;
+                        if (enable_shallow_median && solid_ok && behind_smooth && med_ok &&
+                            has_d_med && has_valid_prior) {
+                            const bool behind_flat = (d_max - d_min) <= kBehindShallowFlatPatchRel * d_min;
+                            const float confirm_tol =
+                                fmaxf(kBehindShallowConfirmAbsTolM, kBehindShallowConfirmRelTol * dc_ray);
+                            if (behind_flat && fabsf(d_med - dc_ray) <= confirm_tol) {
+                                float dm_l = 0.0f;
+                                float dm_r = 0.0f;
+                                float dm_u = 0.0f;
+                                float dm_d = 0.0f;
+                                const float med_smooth_tol =
+                                    fmaxf(kBehindShallowMedSmoothAbsM, kBehindShallowMedSmoothRel * d_med);
+                                if (load_med_ray(x - 1, y, dm_l) && load_med_ray(x + 1, y, dm_r) &&
+                                    load_med_ray(x, y - 1, dm_u) && load_med_ray(x, y + 1, dm_d) &&
+                                    fabsf(dm_l - d_med) <= med_smooth_tol &&
+                                    fabsf(dm_r - d_med) <= med_smooth_tol &&
+                                    fabsf(dm_u - d_med) <= med_smooth_tol &&
+                                    fabsf(dm_d - d_med) <= med_smooth_tol) {
+                                    d_med_min = fminf(d_med, fminf(fminf(dm_l, dm_r), fminf(dm_u, dm_d)));
+                                    d_med_max = fmaxf(d_med, fmaxf(fmaxf(dm_l, dm_r), fmaxf(dm_u, dm_d)));
+                                    has_shallow_slab = true;
+                                }
+                            }
+                        }
                         if (build_free) {
                             float d_ref = d_min;
                             bool gross_air_violation = false;
@@ -1488,6 +1534,11 @@ namespace lfs::training::kernels {
                                     d_ref = fminf(d_ref, d_med);
                                 }
                                 d_free = d_ref - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_ref);
+                                if (has_shallow_slab) {
+                                    const float d_free_med =
+                                        d_med_min - fmaxf(kFreeSpaceShallowAbsMarginM, kFreeSpaceShallowRelMargin * d_med_min);
+                                    d_free = fmaxf(d_free, d_free_med);
+                                }
                             }
                             if constexpr (HasRayGrid) {
                                 if (ray_len > 0.0f) {
@@ -1500,18 +1551,18 @@ namespace lfs::training::kernels {
                             }
                         }
                         if (build_behind) {
-                            const bool behind_smooth = (d_max - d_min) <= kBehindSmoothPatchRel * d_min;
-                            const float med_glass_limit =
-                                d_max + fmaxf(kBehindMedGlassAbsM, kBehindMedGlassRel * d_max);
-                            const bool med_ok =
-                                (median_depth == nullptr) ||
-                                (has_d_med && d_med <= med_glass_limit);
                             if (solid_ok && behind_smooth && has_d_med && !med_ok) {
                                 // Channel A sentinel: locally smooth SOLID prior bridged over see-through glass / wire mesh.
                                 // Never emitted on mask==192 (Transition Keep volumetric canopy).
                                 bk_limit_out = -2.0f;
                             } else if (solid_ok && behind_smooth && med_ok) {
                                 float d_back = d_max + fmaxf(kBehindAbsMarginM, kBehindRelMargin * d_max);
+                                if (has_shallow_slab) {
+                                    const float d_back_med =
+                                        d_med_max +
+                                        fmaxf(kBehindShallowAbsMarginM, kBehindShallowRelMargin * d_med_max);
+                                    d_back = fminf(d_back, d_back_med);
+                                }
                                 if constexpr (HasRayGrid) {
                                     if (ray_len > 0.0f) {
                                         d_back /= ray_len;
@@ -1725,7 +1776,8 @@ namespace lfs::training::kernels {
         const float* solid_mask_f32,
         const bool solid_mask_is_band,
         const uint8_t* solid_override_u8,
-        float* prior_depth_out) {
+        float* prior_depth_out,
+        const bool enable_shallow_median) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -1741,13 +1793,13 @@ namespace lfs::training::kernels {
                     target_depth, pixel_weight, median_depth, free_space_limit_out, free_space_weight_out,
                     behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
                     solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
-                    base_weight, behind_base_weight, grid);
+                    base_weight, behind_base_weight, grid, enable_shallow_median);
             } else {
                 build_free_space_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, pixel_weight, median_depth, free_space_limit_out, free_space_weight_out,
                     behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
                     solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
-                    base_weight, behind_base_weight, grid);
+                    base_weight, behind_base_weight, grid, enable_shallow_median);
             }
         } else {
             if (ray_grid) {
@@ -1755,13 +1807,13 @@ namespace lfs::training::kernels {
                     target_depth, nullptr, median_depth, free_space_limit_out, free_space_weight_out,
                     behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
                     solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
-                    base_weight, behind_base_weight, grid);
+                    base_weight, behind_base_weight, grid, enable_shallow_median);
             } else {
                 build_free_space_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                     target_depth, nullptr, median_depth, free_space_limit_out, free_space_weight_out,
                     behind_limit_out, behind_weight_out, prior_depth_out, solid_mask_u8, solid_mask_f32,
                     solid_mask_is_band, solid_override_u8, width, height, anchor_scale, anchor_shift,
-                    base_weight, behind_base_weight, grid);
+                    base_weight, behind_base_weight, grid, enable_shallow_median);
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_free_space_map");

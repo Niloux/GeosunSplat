@@ -116,7 +116,7 @@ endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsVersionResource.cmake")
 
 if(GSPLAT_DELIVERY_MODE)
-    add_compile_definitions(GSPLAT_DELIVERY_MODE=1)
+    add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:GSPLAT_DELIVERY_MODE=1>)
     set(GSPLAT_PRODUCT_NAME "Geosun 3DGS")
     set(GSPLAT_PRODUCT_COMMAND "gs_train")
     set(GSPLAT_LOG_FILENAME "")

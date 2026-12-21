@@ -191,7 +191,11 @@ namespace lfs::training::kernels {
     // touches invalid target. Optionally emits symmetric behind-surface occlusion limits/weights
     // gated by strict 5x5 surface smoothness and Solid Keep (>224) mask pixels (-2.0 for !med_ok
     // see-through/glass, -1.0 for !smooth or 192 transition), and per-pixel Keep (192+255) metric
-    // prior surface depth in ray-parameter units (prior_depth_out).
+    // prior surface depth in ray-parameter units (prior_depth_out). When enable_shallow_median is
+    // true and median_depth is locally smooth and agrees with the flat solid prior, both limits
+    // tighten symmetrically around the confirmed median slab: free_space_limit_out rises to
+    // max(d_free_prior, d_med_min - max(15mm, 1.0%*d_med_min)) (unless gross_air_violation) and
+    // behind_limit_out tightens to min(d_back_prior, d_med_max + max(12mm, 0.8%*d_med_max)).
     void launch_build_free_space_map(
         const float* target_depth,
         int width,
@@ -212,6 +216,7 @@ namespace lfs::training::kernels {
         const float* solid_mask_f32 = nullptr,
         bool solid_mask_is_band = false,
         const uint8_t* solid_override_u8 = nullptr,
-        float* prior_depth_out = nullptr);
+        float* prior_depth_out = nullptr,
+        bool enable_shallow_median = false);
 
 } // namespace lfs::training::kernels
