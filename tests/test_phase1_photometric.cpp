@@ -3042,32 +3042,32 @@ TEST(Phase1PhotometricTest, ClippedHighlightMaskAndDensifyErrorPreservesSolidAlp
     using namespace geosun::splat::core;
     using namespace geosun::splat::training::kernels;
 
-    // 1x5 image covering 5 regimes:
-    //  0: normal unclipped pixel (gt=[0.50, 0.50, 0.50], pred=[0.20, 0.20, 0.20]) -> 1.0 * base_w
-    //  1: high-chroma neon/LED (gt=[0.47, 0.80, 0.99], luma=0.72 < 0.92)         -> 1.0 * base_w
-    //  2: clipped white archway vs dark render (gt=[0.996, 0.980, 0.961], pred=0.25) -> 0.15 * base_w
-    //  3: mutually saturated highlight (gt=[0.996, 0.996, 0.996], pred=0.99)     -> 0.0
-    //  4: masked-out pixel (base_w=0.0, gt=[0.996, 0.996, 0.996])                -> 0.0
+    // 1x6 image covering 6 regimes when explicit loss_saturation_threshold > 0:
+    //  0: normal unclipped pixel (gt=[0.50, 0.50, 0.50], pred=[0.20, 0.20, 0.20])      -> 1.0 * base_w
+    //  1: warm sunlit wall / neon (gt=[0.996, 0.941, 0.863], min < 0.98)              -> 1.0 * base_w
+    //  2: converging white lamp (gt=[0.996, 0.996, 0.996], pred=[0.25, 0.25, 0.25])   -> 1.0 * base_w
+    //  3: yellow-tinted render on white lamp (gt=0.996, pred=[1.00, 0.98, 0.45])      -> 1.0 * base_w
+    //  4: mutually all-channel clipped white (gt=0.996, pred=[0.99, 0.99, 0.99])      -> 0.0
+    //  5: masked-out pixel (base_w=0.0, gt=0.996)                                     -> 0.0
     constexpr int kH = 1;
-    constexpr int kW = 5;
+    constexpr int kW = 6;
     constexpr float kThresh = 0.98f;
-    constexpr float kFloor = 0.15f;
 
     const std::vector<float> pred_chw = {
-        0.20f, 0.20f, 0.25f, 0.99f, 0.20f,
-        0.20f, 0.20f, 0.25f, 0.99f, 0.20f,
-        0.20f, 0.20f, 0.25f, 0.99f, 0.20f,
+        0.20f, 0.99f, 0.25f, 1.00f, 0.99f, 0.20f,
+        0.20f, 0.99f, 0.25f, 0.98f, 0.99f, 0.20f,
+        0.20f, 0.99f, 0.25f, 0.45f, 0.99f, 0.20f,
     };
     const std::vector<uint8_t> gt_u8_chw = {
-        128, 120, 254, 254, 254,
-        128, 204, 250, 254, 254,
-        128, 252, 245, 254, 254,
+        128, 254, 254, 254, 254, 254,
+        128, 240, 254, 254, 254, 254,
+        128, 220, 254, 254, 254, 254,
     };
     std::vector<float> gt_f32_chw(gt_u8_chw.size());
     for (size_t i = 0; i < gt_u8_chw.size(); ++i) {
         gt_f32_chw[i] = static_cast<float>(gt_u8_chw[i]) / 255.0f;
     }
-    const std::vector<float> base_w = {0.5f, 0.5f, 0.5f, 0.5f, 0.0f};
+    const std::vector<float> base_w = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.0f};
 
     const Tensor d_pred = Tensor::from_vector(pred_chw, {3, kH, kW}, Device::CUDA);
     Tensor d_gt_u8 = Tensor::empty({3, kH, kW}, Device::CUDA, DataType::UInt8);
@@ -3080,10 +3080,10 @@ TEST(Phase1PhotometricTest, ClippedHighlightMaskAndDensifyErrorPreservesSolidAlp
 
     launch_apply_saturation_mask_u8(
         d_pred.ptr<float>(), d_gt_u8.ptr<uint8_t>(), d_base.ptr<float>(),
-        out_u8.ptr<float>(), kH, kW, kThresh, nullptr, kFloor);
+        out_u8.ptr<float>(), kH, kW, kThresh, nullptr);
     launch_apply_saturation_mask(
         d_pred.ptr<float>(), d_gt_f32.ptr<float>(), d_base.ptr<float>(),
-        out_f32.ptr<float>(), kH, kW, kThresh, nullptr, kFloor);
+        out_f32.ptr<float>(), kH, kW, kThresh, nullptr);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     const auto hu8 = out_u8.cpu().to_vector();
@@ -3093,19 +3093,20 @@ TEST(Phase1PhotometricTest, ClippedHighlightMaskAndDensifyErrorPreservesSolidAlp
     }
     EXPECT_NEAR(hu8[0], 0.5f, 1e-6f);
     EXPECT_NEAR(hu8[1], 0.5f, 1e-6f);
-    EXPECT_NEAR(hu8[2], 0.5f * kFloor, 1e-6f);
-    EXPECT_FLOAT_EQ(hu8[3], 0.0f);
+    EXPECT_NEAR(hu8[2], 0.5f, 1e-6f);
+    EXPECT_NEAR(hu8[3], 0.5f, 1e-6f);
     EXPECT_FLOAT_EQ(hu8[4], 0.0f);
+    EXPECT_FLOAT_EQ(hu8[5], 0.0f);
 
-    // Densification error map: photo_weight (= roi * sat_w) downweights clipped SSIM error
+    // Densification error map: photo_weight (= roi * sat_w) zeroes mutually clipped SSIM error
     // without squaring roi_weight and without suppressing solid alpha-hole boost.
-    const Tensor d_ssim = Tensor::from_vector({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {1, kH, kW}, Device::CUDA);
-    const std::vector<uint8_t> mask_u8 = {255, 255, 255, 255, 0};
+    const Tensor d_ssim = Tensor::from_vector({0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {1, kH, kW}, Device::CUDA);
+    const std::vector<uint8_t> mask_u8 = {255, 255, 255, 255, 255, 0};
     Tensor d_mask = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
     ASSERT_EQ(cudaMemcpy(d_mask.ptr<uint8_t>(), mask_u8.data(), mask_u8.size(), cudaMemcpyHostToDevice),
               cudaSuccess);
-    const Tensor d_alpha = Tensor::from_vector({1.0f, 1.0f, 1.0f, 0.2f, 1.0f}, {kH, kW}, Device::CUDA);
-    const Tensor d_roi = Tensor::from_vector({0.5f, 0.5f, 0.5f, 0.5f, 0.5f}, {kH, kW}, Device::CUDA);
+    const Tensor d_alpha = Tensor::from_vector({1.0f, 1.0f, 1.0f, 1.0f, 0.2f, 1.0f}, {kH, kW}, Device::CUDA);
+    const Tensor d_roi = Tensor::from_vector({0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f}, {kH, kW}, Device::CUDA);
     Tensor d_err = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float32);
 
     DensifyErrorMapParams ep{};
@@ -3126,13 +3127,13 @@ TEST(Phase1PhotometricTest, ClippedHighlightMaskAndDensifyErrorPreservesSolidAlp
     const auto err = d_err.cpu().to_vector();
     // Pixel 0 (unclipped, alpha=1, no nearby hole): (1 - 0.2) * 0.5 = 0.40 (NOT 0.5*0.5!).
     EXPECT_NEAR(err[0], 0.40f, 1e-5f);
-    // Pixel 2 (clipped highlight, alpha=1, neighbor pixel 3 has hole 0.8 -> 0.75*0.8*0.5=0.30):
-    //   roi * (0.8 * 0.15 + 0.30) = 0.5 * (0.12 + 0.30) = 0.21
-    EXPECT_NEAR(err[2], 0.21f, 1e-5f);
-    // Pixel 3 (mutually saturated photo_w=0, alpha=0.2 -> hole deficit=0.8):
+    // Pixel 3 (yellow-tinted render, photo_w=0.5, neighbor pixel 4 has hole 0.8 -> 0.75*0.8*0.5=0.30):
+    //   0.5 * 0.8 + 0.5 * 0.30 = 0.55
+    EXPECT_NEAR(err[3], 0.55f, 1e-5f);
+    // Pixel 4 (mutually saturated photo_w=0, alpha=0.2 -> hole deficit=0.8):
     //   roi * (0.0 + 0.5 * 0.8) = 0.20 (solid alpha hole still gets full boost!)
-    EXPECT_NEAR(err[3], 0.20f, 1e-5f);
-    EXPECT_FLOAT_EQ(err[4], 0.0f);
+    EXPECT_NEAR(err[4], 0.20f, 1e-5f);
+    EXPECT_FLOAT_EQ(err[5], 0.0f);
 }
 
 TEST(Phase1PhotometricTest, SelfSealingAbstainsInFrontOfVerifiedLasAndNeverBoostsFarFrontFloaters) {

@@ -420,8 +420,7 @@ namespace geosun::splat::training::kernels {
         const float* __restrict__ existing_weight,
         float* __restrict__ out_weight,
         const int HW,
-        const float threshold,
-        const float clipped_floor_weight) {
+        const float threshold) {
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= HW)
             return;
@@ -444,21 +443,12 @@ namespace geosun::splat::training::kernels {
             tb = target[2 * HW + idx];
         }
 
-        const float luma_thresh = fmaxf(0.0f, threshold - 0.06f);
-        const float gt_max = fmaxf(tr, fmaxf(tg, tb));
-        const float gt_luma = 0.299f * tr + 0.587f * tg + 0.114f * tb;
-        if (gt_max < threshold || gt_luma < luma_thresh) {
-            out_weight[idx] = base_w;
-            return;
-        }
-
-        const float pr = rendered[idx];
-        const float pg = rendered[HW + idx];
-        const float pb = rendered[2 * HW + idx];
-        const float pred_max = fmaxf(pr, fmaxf(pg, pb));
-        const float pred_luma = 0.299f * pr + 0.587f * pg + 0.114f * pb;
-        const bool pred_saturated = (pred_max >= threshold) && (pred_luma >= luma_thresh);
-        out_weight[idx] = pred_saturated ? 0.0f : (base_w * clipped_floor_weight);
+        // Require all 3 channels >= threshold on BOTH target and prediction so warm sunlit white
+        // walls, colored lamps, converging emitters, and yellow-tinted renders keep full gradient.
+        const float gt_min = fminf(tr, fminf(tg, tb));
+        const float pred_min = fminf(rendered[idx], fminf(rendered[HW + idx], rendered[2 * HW + idx]));
+        const bool both_saturated = (gt_min >= threshold) && (pred_min >= threshold);
+        out_weight[idx] = both_saturated ? 0.0f : base_w;
     }
 
     void launch_apply_saturation_mask(
@@ -468,15 +458,14 @@ namespace geosun::splat::training::kernels {
         float* out_weight,
         const int H, const int W,
         const float threshold,
-        cudaStream_t stream,
-        const float clipped_floor_weight) {
+        cudaStream_t stream) {
         stream = resolve_stream(stream);
         const int HW = H * W;
         if (HW <= 0)
             return;
         const unsigned int blocks = num_blocks_1d(HW);
         apply_saturation_mask_kernel<float><<<blocks, kThreadsPerBlock, 0, stream>>>(
-            rendered, target, existing_weight, out_weight, HW, threshold, clipped_floor_weight);
+            rendered, target, existing_weight, out_weight, HW, threshold);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_mask");
     }
 
@@ -487,15 +476,14 @@ namespace geosun::splat::training::kernels {
         float* out_weight,
         const int H, const int W,
         const float threshold,
-        cudaStream_t stream,
-        const float clipped_floor_weight) {
+        cudaStream_t stream) {
         stream = resolve_stream(stream);
         const int HW = H * W;
         if (HW <= 0)
             return;
         const unsigned int blocks = num_blocks_1d(HW);
         apply_saturation_mask_kernel<uint8_t><<<blocks, kThreadsPerBlock, 0, stream>>>(
-            rendered, target, existing_weight, out_weight, HW, threshold, clipped_floor_weight);
+            rendered, target, existing_weight, out_weight, HW, threshold);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_mask_u8");
     }
 

@@ -404,7 +404,7 @@ namespace {
             EXPECT_EQ(params.optimization.sb_start_iter,
                       params.optimization.exposure_correction_grid_start_iter + 3 * 1200);
             EXPECT_FLOAT_EQ(params.optimization.gut_vis_opacity_entropy_reg, 0.9f);
-            EXPECT_FLOAT_EQ(params.optimization.loss_saturation_threshold, 0.98f);
+            EXPECT_FLOAT_EQ(params.optimization.loss_saturation_threshold, 0.0f);
         }
 
         // 1b. Explicit sb_start_iter override is preserved verbatim by scene_policy.

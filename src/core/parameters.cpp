@@ -1239,7 +1239,6 @@ namespace geosun::splat::core {
             p.sb_min_beta = 0.25f;
             p.vis_opacity_entropy_reg = 0.9f;
             p.gut_vis_opacity_entropy_reg = 0.9f;
-            p.loss_saturation_threshold = 0.98f;
             p.sky_nullspace_reg = 0.025f;
             p.use_error_map = true;
             p.use_edge_map = true;
