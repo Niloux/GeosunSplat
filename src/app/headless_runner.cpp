@@ -389,6 +389,7 @@ namespace lfs::app {
             "  --texture-size N           texture page side (default 4096)\n"
             "  --lod-levels N             levels of detail per OSGB tile, 1-8 (default 6)\n"
             "  --texture-sharpen V        unsharp mask amount on the pages (default 0.5)\n"
+            "  --local-seam-leveling      level the colors along the borders between view labels on a page\n"
             "  --keep-unobserved-faces    keep the faces no view colors\n"
             "  --voxel-size V             voxel size in scene units; 0 derives it (default 0)\n"
             "  --iso-threshold V          adaptive solid occupancy threshold, 0-1 (default 0.4)\n"
@@ -417,6 +418,7 @@ namespace lfs::app {
             "  --unobserved-visibility-texels  judge a face by its texels rather than its points\n"
             "  --unobserved-patch-points N  samples a view must hold, as a floor (default 2)\n"
             "  --unobserved-patch-share V   share of a face's samples a view must hold (default 0.28)\n"
+            "  --no-cross-view-color      take every texel from its chosen view alone, without the blend\n"
             "  --adaptive-band-pixels V   adaptive band in pixel footprints (default 4)\n"
             "  --max-range V              ignore surfaces no view saw from closer; 0 = no limit\n"
             "  --render-width N           render and photo width limit (default 1600)\n"
@@ -525,6 +527,8 @@ namespace lfs::app {
                         options.settings.unobserved_patch_points = std::max(1, std::stoi(value()));
                     } else if (flag == "--unobserved-patch-share") {
                         options.settings.unobserved_patch_share = std::clamp(std::stof(value()), 0.f, 1.f);
+                    } else if (flag == "--no-cross-view-color") {
+                        options.settings.texture_cross_view_color = false;
                     } else if (flag == "--max-range") {
                         options.settings.max_range = std::stof(value());
                     } else if (flag == "--render-width") {
@@ -545,6 +549,8 @@ namespace lfs::app {
                         options.settings.lod_levels = std::clamp(std::stoi(value()), 1, 8);
                     } else if (flag == "--texture-sharpen") {
                         options.settings.texture_sharpen = std::max(0.0f, std::stof(value()));
+                    } else if (flag == "--local-seam-leveling") {
+                        options.settings.texture_local_seam_leveling = true;
                     } else if (flag == "--keep-unobserved-faces") {
                         options.settings.drop_unobserved_faces = false;
                     } else {

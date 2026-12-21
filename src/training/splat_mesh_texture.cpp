@@ -73,6 +73,7 @@ namespace lfs::training {
             std::vector<int32_t> sources;                                // per output vertex, the mesh vertex it repeats
             std::vector<std::array<float, 2>> uvs;                       // per output vertex
             std::vector<std::vector<std::array<int32_t, 3>>> page_faces; // into the output vertices
+            std::vector<uint32_t> chart_faces;                            // per chart, the faces it holds
             size_t charts = 0;
             double seconds_charts = 0., seconds_packing = 0.;
         };
@@ -101,6 +102,37 @@ namespace lfs::training {
                 std::vector<std::array<float, 3>> positions(used.size());
                 for (size_t v = 0; v < used.size(); ++v)
                     positions[v] = mesh.vertices[used[v]];
+                // xatlas sorts on these coordinates; one that is not a number makes every comparison false and has it
+                // read past its own arrays, which surfaces later as a crash in a thread far from here.
+                size_t non_finite = 0, repeated = 0;
+                for (const auto& position : positions)
+                    if (!std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2]))
+                        ++non_finite;
+                for (size_t i = 0; i + 2 < indices.size(); i += 3)
+                    if (indices[i] == indices[i + 1] || indices[i + 1] == indices[i + 2] || indices[i] == indices[i + 2])
+                        ++repeated;
+                if (non_finite > 0) {
+                    std::array<float, 3> middle{0.f, 0.f, 0.f};
+                    size_t finite = 0;
+                    for (const auto& position : positions) {
+                        if (!std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2]))
+                            continue;
+                        for (uint32_t k = 0; k < 3; ++k)
+                            middle[k] += position[k];
+                        ++finite;
+                    }
+                    if (finite > 0)
+                        for (uint32_t k = 0; k < 3; ++k)
+                            middle[k] /= float(finite);
+                    for (auto& position : positions)
+                        for (uint32_t k = 0; k < 3; ++k)
+                            if (!std::isfinite(position[k]))
+                                position[k] = middle[k];
+                    LOG_INFO("Mesh: piece {} of {}: {} of {} vertices are not a number, placed at the piece's middle; {} of {} faces repeat a vertex",
+                             r, ranges.size(), non_finite, positions.size(), repeated, indices.size() / 3);
+                } else if (repeated > 0) {
+                    LOG_INFO("Mesh: piece {} of {}: {} of {} faces repeat a vertex", r, ranges.size(), repeated, indices.size() / 3);
+                }
                 xatlas::MeshDecl decl;
                 decl.vertexPositionData = positions.data();
                 decl.vertexPositionStride = sizeof(positions[0]);
@@ -137,20 +169,38 @@ namespace lfs::training {
             group.seconds_charts = seconds(charts_start, pack_start);
             group.seconds_packing = seconds(pack_start, Clock::now());
             group.page_faces.resize(pages);
+            // Chart indices run over the whole atlas, not over one of its meshes.
+            group.chart_faces.assign(atlas->chartCount, 0);
             for (uint32_t m = 0; m < atlas->meshCount; ++m) {
                 const auto& output = atlas->meshes[m];
                 const auto base = static_cast<int32_t>(group.sources.size());
                 for (uint32_t v = 0; v < output.vertexCount; ++v) {
                     const auto& vertex = output.vertexArray[v];
+                    // xatlas answers with an index into the piece it was given; anything else would read past the
+                    // piece's vertices and corrupt the heap, which then crashes somewhere far from here.
+                    if (size_t(vertex.xref) >= piece_vertices[m].size())
+                        throw collisionError("mesh.unwrap_failed", "Could not unwrap the mesh", ErrorCode::Internal,
+                                             std::format("vertex {} of piece {} out of {} answered {} of {}", v, m, piece_vertices[m].size(),
+                                                         static_cast<uint32_t>(vertex.xref), output.vertexCount));
                     group.sources.push_back(piece_vertices[m][vertex.xref]);
                     group.uvs.push_back({vertex.uv[0] / float(page_size), vertex.uv[1] / float(page_size)});
                 }
                 for (uint32_t i = 0; i + 2 < output.indexCount; i += 3) {
                     const uint32_t a = output.indexArray[i], b = output.indexArray[i + 1], c = output.indexArray[i + 2];
+                    if (a >= output.vertexCount || b >= output.vertexCount || c >= output.vertexCount)
+                        throw collisionError("mesh.unwrap_failed", "Could not unwrap the mesh", ErrorCode::Internal,
+                                             std::format("face {} of piece {} names vertices {} {} {} of {}", i / 3, m, a, b, c, output.vertexCount));
                     const int32_t page = output.vertexArray[a].atlasIndex;
-                    // Faces without area stay out of the charts.
-                    if (page >= 0 && output.vertexArray[b].atlasIndex == page && output.vertexArray[c].atlasIndex == page)
+                    // Faces without area stay out of the charts. A face packed past the pages xatlas reported would
+                    // write beyond this group's pages, so it is refused rather than trusted.
+                    if (page >= static_cast<int32_t>(pages))
+                        throw collisionError("mesh.unwrap_failed", "Could not unwrap the mesh", ErrorCode::Internal,
+                                             std::format("a face of piece {} landed on page {} of {}", m, page, pages));
+                    if (page >= 0 && output.vertexArray[b].atlasIndex == page && output.vertexArray[c].atlasIndex == page) {
                         group.page_faces[size_t(page)].push_back({base + int32_t(a), base + int32_t(b), base + int32_t(c)});
+                        if (const int32_t chart = output.vertexArray[a].chartIndex; chart >= 0 && size_t(chart) < group.chart_faces.size())
+                            ++group.chart_faces[size_t(chart)];
+                    }
                 }
             }
             return group;
@@ -247,6 +297,8 @@ namespace lfs::training {
         detail::parallel_for(groups.size(), kUnwrapThreads, [&](const size_t g) { groups[g] = unwrap_group(mesh, jobs[g].ranges, jobs[g].texel, jobs[g].page_size, stop); });
 
         size_t vertex_count = 0, face_count = 0, charts = 0;
+        // How finely the charts are cut, as the texture budget and the seam count both follow it.
+        std::map<float, std::vector<uint32_t>> chart_faces_by_texel;
         double seconds_charts = 0., seconds_packing = 0.;
         for (const auto& group : groups) {
             vertex_count += group.sources.size();
@@ -291,10 +343,34 @@ namespace lfs::training {
                 page_sizes.push_back(jobs[g].page_size);
                 page_texels.push_back(jobs[g].texel);
             }
+            auto& by_texel = chart_faces_by_texel[jobs[g].texel];
+            by_texel.insert(by_texel.end(), group.chart_faces.begin(), group.chart_faces.end());
             group = {};
         }
         LOG_INFO("Mesh: {} faces in {} charts on {} pages from {} groups; {:.1f} s of charts, {:.1f} s of packing over all groups; {} faces without area left out", faces.size(), charts,
                  page_first_face.size() - 1, groups.size(), seconds_charts, seconds_packing, input_faces - faces.size());
+        {
+            std::vector<uint32_t> all_sizes;
+            for (auto& [texel, sizes] : chart_faces_by_texel)
+                all_sizes.insert(all_sizes.end(), sizes.begin(), sizes.end());
+            if (!all_sizes.empty()) {
+                std::sort(all_sizes.begin(), all_sizes.end());
+                const auto at = [&all_sizes](const double q) {
+                    return all_sizes[std::min(all_sizes.size() - 1, size_t(q * double(all_sizes.size())))];
+                };
+                const uint64_t total = std::accumulate(all_sizes.begin(), all_sizes.end(), uint64_t{0});
+                const uint64_t in_big = std::accumulate(std::upper_bound(all_sizes.begin(), all_sizes.end(), 49u), all_sizes.end(), uint64_t{0});
+                LOG_INFO("Mesh: chart faces p10/p50/p90 {}/{}/{}, max {} over {} charts; {:.0f}% of the faces sit in charts of 50 faces or more", at(.1), at(.5),
+                         at(.9), all_sizes.back(), all_sizes.size(), 100. * double(in_big) / double(total > 0 ? total : 1));
+                std::string per_texel;
+                for (auto& [texel, sizes] : chart_faces_by_texel) {
+                    std::sort(sizes.begin(), sizes.end());
+                    per_texel += std::format("{} {:.1f} mm: {} charts, {} median faces, {} max", per_texel.empty() ? "" : "; ", 1000.f * texel,
+                                             sizes.size(), sizes[sizes.size() / 2], sizes.back());
+                }
+                LOG_INFO("Mesh: charts by texel: {}", per_texel);
+            }
+        }
         mesh.vertices = std::move(vertices);
         mesh.normals = std::move(normals);
         mesh.colors = std::move(colors);

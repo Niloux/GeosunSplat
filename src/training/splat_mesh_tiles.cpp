@@ -283,6 +283,8 @@ namespace lfs::training {
             }
         }
         all.page_size = max_page;
+        // Per page, so that a pass that works in texels, such as the local seam leveling, sees each page's own.
+        all.page_texels = page_texels;
         size_t finest_faces = 0;
         for (size_t i = 0; i < tiled.levels.size(); ++i)
             if (tiled.levels[i].level == 0)
