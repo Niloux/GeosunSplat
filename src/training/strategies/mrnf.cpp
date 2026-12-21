@@ -766,8 +766,7 @@ namespace geosun::splat::training {
         if (_params) {
             const size_t cap = _params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0;
             ensure_max_screen_share_shape(*_splat_data, n, cap);
-            publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params,
-                                     1.0f, screen_share_log_scale_floor());
+            publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
             if (_optimizer) {
                 _optimizer->set_collect_projected_screen_share(
                     screen_share_cap_active(_params->max_screen_share));
@@ -814,8 +813,7 @@ namespace geosun::splat::training {
                 _splat_data->_max_screen_share.ptr<float>(),
                 _params->max_screen_share,
                 n,
-                cur_stream,
-                screen_share_log_scale_floor());
+                cur_stream);
             kernels::launch_decay_screen_share_after_clip(
                 _splat_data->_max_screen_share.ptr<float>(),
                 _params->max_screen_share,
@@ -1335,8 +1333,7 @@ namespace geosun::splat::training {
                 _splat_data->_max_screen_share.ptr<float>(),
                 _params->max_screen_share,
                 n,
-                cur_stream,
-                screen_share_log_scale_floor());
+                cur_stream);
             log_scales.set_stream(cur_stream);
             _splat_data->_max_screen_share.set_stream(cur_stream);
         }
@@ -1982,9 +1979,6 @@ namespace geosun::splat::training {
             oversize_weights.masked_fill_(_splat_data->_max_screen_share > max_split_share, 0.0f);
             if (_refine_weight_max.is_valid() && _refine_weight_max.numel() == n) {
                 oversize_weights.masked_fill_(_refine_weight_max <= 0.0f, 0.0f);
-            }
-            if (const float floor = screen_share_log_scale_floor(); std::isfinite(floor)) {
-                oversize_weights.masked_fill_(_splat_data->scaling_raw().max(1) <= floor, 0.0f);
             }
             if (active_mask.is_valid()) {
                 oversize_weights.masked_fill_(active_mask.logical_not(), 0.0f);
@@ -2985,10 +2979,8 @@ namespace geosun::splat::training {
             _bounds_valid = false;
             _median_splat_extent = 0.0f;
             _median_splat_extent_valid = false;
-            _median_log_max_scale = -std::numeric_limits<float>::infinity();
             if (_optimizer) {
                 _optimizer->set_per_splat_mean_step(false, 0.0f);
-                _optimizer->set_screen_share_log_scale_floor(screen_share_log_scale_floor());
             }
             return;
         }
@@ -3039,7 +3031,6 @@ namespace geosun::splat::training {
         }
         float median_extent = 0.0f;
         bool median_ok = false;
-        float median_log_max_scale = -std::numeric_limits<float>::infinity();
         if (active_scales.is_valid() &&
             active_scales.numel() >= n * 3) {
             const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
@@ -3049,22 +3040,10 @@ namespace geosun::splat::training {
                 n,
                 &median_extent,
                 &median_ok);
-            const geosun::splat::core::Tensor largest = active_scales.max(1).contiguous();
-            largest.sync_to_stream(cur_stream);
-            const size_t k = (n + 1) / 2;
-            const float candidate_median_log =
-                mrnf_strategy::launch_kth_largest(largest.ptr<float>(), nullptr, n, k, cur_stream);
-            if (std::isfinite(candidate_median_log)) {
-                median_log_max_scale = candidate_median_log;
-            }
         }
         _median_splat_extent = median_extent;
         _median_splat_extent_valid =
             median_ok && std::isfinite(median_extent) && median_extent > 0.0f;
-        _median_log_max_scale = median_log_max_scale;
-        if (_optimizer) {
-            _optimizer->set_screen_share_log_scale_floor(screen_share_log_scale_floor());
-        }
 
         sync_mean_learning_rate();
     }
@@ -3129,18 +3108,11 @@ namespace geosun::splat::training {
                iter < static_cast<int>(_params->iterations);
     }
 
-    float MRNF::screen_share_log_scale_floor() const noexcept {
-        return std::isfinite(_median_log_max_scale)
-                   ? (_median_log_max_scale + std::log(kScreenShareScaleFloorFactor))
-                   : -std::numeric_limits<float>::infinity();
-    }
-
     void MRNF::step(int iter) {
         LOG_TIMER("MRNF::step");
         if (iter < _params->iterations) {
             publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params,
-                                     screen_share_shrink_active(iter) ? 1.f : 0.f,
-                                     screen_share_log_scale_floor());
+                                     screen_share_shrink_active(iter) ? 1.f : 0.f);
             if (!_ray_depth_state.is_valid() && _params &&
                 _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f &&
                 _optimizer->will_run_ray_depth_step()) {
@@ -3228,10 +3200,6 @@ namespace geosun::splat::training {
 
         if (_splat_data->size() == 0) {
             _bounds_valid = false;
-            _median_log_max_scale = -std::numeric_limits<float>::infinity();
-            if (_optimizer) {
-                _optimizer->set_screen_share_log_scale_floor(screen_share_log_scale_floor());
-            }
         } else if (_bounds_valid) {
             compute_bounds();
         }
@@ -3562,10 +3530,6 @@ namespace geosun::splat::training {
 
         if (_splat_data->size() == 0 || active_count() == 0) {
             _bounds_valid = false;
-            _median_log_max_scale = -std::numeric_limits<float>::infinity();
-            if (_optimizer) {
-                _optimizer->set_screen_share_log_scale_floor(screen_share_log_scale_floor());
-            }
         } else {
             compute_bounds();
         }
@@ -3625,10 +3589,6 @@ namespace geosun::splat::training {
         std::swap(_refine_windows_since_bounds, source._refine_windows_since_bounds);
         std::swap(_median_splat_extent, source._median_splat_extent);
         std::swap(_median_splat_extent_valid, source._median_splat_extent_valid);
-        std::swap(_median_log_max_scale, source._median_log_max_scale);
-        if (_optimizer) {
-            _optimizer->set_screen_share_log_scale_floor(screen_share_log_scale_floor());
-        }
         publish_mean_step_far_mask();
         std::swap(_mean_lr_unscaled, source._mean_lr_unscaled);
         std::swap(_scale_lr_current, source._scale_lr_current);

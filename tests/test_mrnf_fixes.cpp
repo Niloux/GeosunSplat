@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -238,166 +239,269 @@ TEST(MRNFStrategyTest, DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRende
     EXPECT_FALSE(cuda_bits[3]);
 }
 
-TEST(MRNFStrategyTest, ScreenShareScaleFloorSparesNearCameraNormalSurfelsAndClipsGiants) {
+TEST(MRNFStrategyTest, AnisotropicScreenShareMatchesExactEllipsoidAndRotationInvariance) {
     using namespace geosun::splat::core;
     using namespace geosun::splat::training;
     using namespace geosun::splat::training::kernels;
 
-    constexpr size_t N = 4;
-    constexpr float kLimit = 0.08f;
-    constexpr float kMedianScale = 0.015f;
-    const float floor_log = std::log(kMedianScale * kScreenShareScaleFloorFactor); // log(0.090m)
-
-    // Row 0: normal near-camera floor tile (s=0.025m <= 0.090m), share=0.22 -> SPARED
-    // Row 1: flat floor tile 21 cm under resting camera (s=0.070m <= 0.090m), isotropic share=1.00 -> SPARED
-    // Row 2: slightly oversized splat (s=0.120m > 0.090m), share=0.22 -> clipped down to floor (0.090m), not below
-    // Row 3: giant pancake (s=0.600m >> 0.090m), share=0.22 -> clipped by full log(2) to 0.300m (thin axis untouched)
-    const std::vector<float> init_scales = {
-        std::log(0.025f), std::log(0.025f), std::log(0.002f),
-        std::log(0.070f), std::log(0.060f), std::log(0.001f),
-        std::log(0.120f), std::log(0.100f), std::log(0.002f),
-        std::log(0.600f), std::log(0.500f), std::log(0.002f),
+    const auto logit = [](const float p) { return std::log(p / (1.0f - p)); };
+    const auto rotate_vec = [](const float qw, const float qx, const float qy, const float qz,
+                               const float vx, const float vy, const float vz) {
+        const float inv_n = 1.0f / std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+        const float w = qw * inv_n, x = qx * inv_n, y = qy * inv_n, z = qz * inv_n;
+        const float x2 = x * x, y2 = y * y, z2 = z * z;
+        const float xy = x * y, xz = x * z, yz = y * z;
+        const float wx = w * x, wy = w * y, wz = w * z;
+        return std::array<float, 3>{
+            (1.0f - 2.0f * (y2 + z2)) * vx + (2.0f * (xy - wz)) * vy + (2.0f * (xz + wy)) * vz,
+            (2.0f * (xy + wz)) * vx + (1.0f - 2.0f * (x2 + z2)) * vy + (2.0f * (yz - wx)) * vz,
+            (2.0f * (xz - wy)) * vx + (2.0f * (yz + wx)) * vy + (1.0f - 2.0f * (x2 + y2)) * vz,
+        };
     };
-    const std::vector<float> shares_h = {0.22f, 1.00f, 0.22f, 0.22f};
 
-    // 1) Direct clip kernel with finite log_scale_floor.
+    const float op80 = logit(0.80f);
+    const float ext80 = std::sqrt(2.0f * std::log(255.0f * 0.80f));
+
+    // Arbitrary unit rotation for Case 5/6 rotation-invariance check.
+    const float rw = 0.5f, rx = -0.3f, ry = 0.7f, rz = 0.4f;
+    const auto rot_mean = rotate_vec(rw, rx, ry, rz, 0.30f, -0.20f, 0.45f);
+
+    constexpr size_t N = 10;
+    const std::vector<float> means_h = {
+        0.0f, 0.0f, 0.50f,                       // 0: isotropic sphere
+        0.0f, 0.0f, 0.21f,                       // 1: flat floor tile 21 cm under camera
+        1.0f, 0.0f, 0.21f,                       // 2: grazing floor disk (foreshortened radially, full width laterally)
+        1.0f, 0.0f, 0.21f,                       // 3: grazing floor plank aligned along radial axis (edge-on)
+        0.0f, 0.0f, 1.50f,                       // 4: ray-aligned thin needle
+        0.0f, 0.0f, 0.25f,                       // 5: camera-swallowing fat sphere
+        0.30f, -0.20f, 0.45f,                    // 6: oblique triaxial ellipsoid (unrotated)
+        rot_mean[0], rot_mean[1], rot_mean[2],   // 7: exact same ellipsoid & offset rotated by q_rot
+        0.0f, 0.0f, 0.20f,                       // 8: soft-deleted zero quat
+        0.0f, 0.0f, 0.20f,                       // 9: ultra-flat splat (s_min = 1e-12)
+    };
+    const std::vector<float> scales_h = {
+        std::log(0.10f), std::log(0.10f), std::log(0.10f),
+        std::log(0.07f), std::log(0.06f), std::log(0.001f),
+        std::log(0.07f), std::log(0.06f), std::log(0.001f),
+        std::log(0.07f), std::log(0.01f), std::log(0.001f),
+        std::log(0.002f), std::log(0.002f), std::log(0.40f),
+        std::log(0.10f), std::log(0.10f), std::log(0.10f),
+        std::log(0.12f), std::log(0.05f), std::log(0.002f),
+        std::log(0.12f), std::log(0.05f), std::log(0.002f),
+        std::log(0.20f), std::log(0.20f), std::log(0.20f),
+        std::log(0.08f), std::log(0.06f), std::log(1.0e-12f),
+    };
+    const std::vector<float> quats_h = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        rw, rx, ry, rz,
+        0.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+    };
+    const std::vector<float> opacities_h(N, op80);
+    const std::vector<int32_t> radii_h(N * 2, 10);
+    const std::vector<float> cam_pos_h = {0.0f, 0.0f, 0.0f};
+
+    std::vector<float> host_shares(N, 0.0f);
+    for (size_t i = 0; i < N; ++i) {
+        host_shares[i] = gaussian_screen_share(
+            means_h[i * 3 + 0], means_h[i * 3 + 1], means_h[i * 3 + 2],
+            cam_pos_h[0], cam_pos_h[1], cam_pos_h[2],
+            scales_h[i * 3 + 0], scales_h[i * 3 + 1], scales_h[i * 3 + 2],
+            quats_h[i * 4 + 0], quats_h[i * 4 + 1], quats_h[i * 4 + 2], quats_h[i * 4 + 3],
+            opacities_h[i]);
+    }
+
+    const Tensor radii = Tensor::from_vector(radii_h, {N, 2}, Device::CUDA);
+    const Tensor means = Tensor::from_vector(means_h, {N, 3}, Device::CUDA);
+    const Tensor scales = Tensor::from_vector(scales_h, {N, 3}, Device::CUDA);
+    const Tensor quats = Tensor::from_vector(quats_h, {N, 4}, Device::CUDA);
+    const Tensor opacities = Tensor::from_vector(opacities_h, {N}, Device::CUDA);
+    const Tensor cam_pos = Tensor::from_vector(cam_pos_h, {3}, Device::CUDA);
+    Tensor dev_shares_t = Tensor::zeros({N}, Device::CUDA, DataType::Float32);
+
+    launch_accumulate_angular_screen_share(
+        radii.ptr<int32_t>(), means.ptr<float>(), scales.ptr<float>(),
+        quats.ptr<float>(), opacities.ptr<float>(), cam_pos.ptr<float>(),
+        dev_shares_t.ptr<float>(), N, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto dev_shares = dev_shares_t.cpu().to_vector();
+
+    for (size_t i = 0; i < N; ++i) {
+        EXPECT_TRUE(std::isfinite(host_shares[i])) << "host non-finite at row " << i;
+        EXPECT_NEAR(dev_shares[i], host_shares[i], 1.0e-5f) << "host/device mismatch at row " << i;
+    }
+
+    // 0: Exact isotropic sphere formula.
+    const float r0 = 0.10f * ext80;
+    const float expected_sphere = r0 / (0.50f + std::sqrt(0.50f * 0.50f - r0 * r0));
+    EXPECT_NEAR(host_shares[0], expected_sphere, 1.0e-5f);
+
+    // 1: Flat floor tile 21 cm under camera: exact half-angle atan(a_x / d) ~ 47 deg -> share ~ 0.44, never 1.0.
+    const float expected_disk = std::tan(0.5f * std::atan(0.07f * ext80 / 0.21f));
+    EXPECT_NEAR(host_shares[1], expected_disk, 0.02f);
+    EXPECT_LT(host_shares[1], 0.55f);
+
+    // 2: Grazing floor disk is limited by unforeshortened lateral width a_y (share ~0.097),
+    //    strictly below its isotropic bounding-sphere share (~0.113).
+    const float d2 = std::hypot(1.0f, 0.21f);
+    const float r2_iso = 0.07f * ext80;
+    const float iso2 = r2_iso / (d2 + std::sqrt(d2 * d2 - r2_iso * r2_iso));
+    EXPECT_LT(host_shares[2], iso2 - 0.01f);
+    EXPECT_GT(host_shares[2], 0.08f);
+
+    // 3: Grazing floor plank aligned along radial axis is strongly foreshortened (< 0.03 vs iso ~0.113).
+    EXPECT_LT(host_shares[3], 0.03f);
+
+    // 4: Ray-aligned needle subtends tiny angle (< 0.006), whereas isotropic sphere gave ~0.58.
+    EXPECT_LT(host_shares[4], 0.006f);
+
+    // 5: Camera strictly inside sphere -> saturates to 1.0.
+    EXPECT_FLOAT_EQ(host_shares[5], 1.0f);
+
+    // 6 vs 7: Strict SO(3) rotation invariance.
+    EXPECT_GT(host_shares[6], 0.20f);
+    EXPECT_LT(host_shares[6], 0.60f);
+    EXPECT_NEAR(host_shares[7], host_shares[6], 1.0e-4f);
+
+    // 8: Soft-deleted zero quaternion -> 0.0.
+    EXPECT_FLOAT_EQ(host_shares[8], 0.0f);
+
+    // 9: Ultra-flat splat (s_min = 1e-12) -> finite and matches thin-disk tangent angle.
+    const float expected_ultra = std::tan(0.5f * std::atan(0.08f * ext80 / 0.20f));
+    EXPECT_NEAR(host_shares[9], expected_ultra, 1.0e-4f);
+
+    // 10: Camera strictly inside an anisotropic ellipsoid (non-spherical path) -> saturates to 1.0.
+    const float share_inside_aniso = gaussian_screen_share(
+        0.02f, 0.01f, 0.002f, 0.0f, 0.0f, 0.0f,
+        std::log(0.10f), std::log(0.04f), std::log(0.005f),
+        1.0f, 0.0f, 0.0f, 0.0f, op80);
+    EXPECT_FLOAT_EQ(share_inside_aniso, 1.0f);
+
+    // 11: NaN mean or NaN log-scale (even when the other two scales match) -> 0.0.
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FLOAT_EQ(
+        gaussian_screen_share(kNan, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f,
+                              -3.0f, -3.0f, -3.0f, 1.0f, 0.0f, 0.0f, 0.0f, op80),
+        0.0f);
+    EXPECT_FLOAT_EQ(
+        gaussian_screen_share(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f,
+                              kNan, -3.0f, -3.0f, 1.0f, 0.0f, 0.0f, 0.0f, op80),
+        0.0f);
+}
+
+TEST(MRNFStrategyTest, ScreenShareClipHingeAndOversizeSplitControlNearWallGiants) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+    using namespace geosun::splat::training::kernels;
+
+    constexpr size_t N = 20;
+    constexpr float kLimit = 0.08f;
+
+    // Median largest axis = 0.025m; Row 0 (0.102m) is below the old 6x floor (0.150m) yet
+    // covers share=0.45 > 0.08 from a near-wall camera, and Row 1 (0.102m) has share=0.14 in (0.08, 0.16].
+    // Row 2 has share=0.05 <= 0.08 and must remain untouched.
+    std::vector<float> init_scales(N * 3, std::log(0.025f));
+    init_scales[0 * 3 + 0] = std::log(0.102f);
+    init_scales[0 * 3 + 1] = std::log(0.090f);
+    init_scales[0 * 3 + 2] = std::log(0.0003f);
+    init_scales[1 * 3 + 0] = std::log(0.102f);
+    init_scales[1 * 3 + 1] = std::log(0.085f);
+    init_scales[1 * 3 + 2] = std::log(0.0004f);
+    init_scales[2 * 3 + 0] = std::log(0.030f);
+    init_scales[2 * 3 + 1] = std::log(0.028f);
+    init_scales[2 * 3 + 2] = std::log(0.002f);
+
+    std::vector<float> shares_h(N, 0.0f);
+    shares_h[0] = 0.45f;
+    shares_h[1] = 0.14f;
+    shares_h[2] = 0.05f;
+
+    // 1) Direct clip kernel shrinks both major axes of Row 0 & Row 1 and leaves thin axis & Row 2 untouched.
     Tensor clip_scales = Tensor::from_vector(init_scales, {N, 3}, Device::CUDA);
     Tensor shares = Tensor::from_vector(shares_h, {N}, Device::CUDA);
     launch_clip_log_scale_by_screen_share(
-        clip_scales.ptr<float>(), shares.ptr<float>(), kLimit, N, nullptr, floor_log);
+        clip_scales.ptr<float>(), shares.ptr<float>(), kLimit, N);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
     const auto clipped = clip_scales.cpu().to_vector();
-    // Row 0 & Row 1: untouched regardless of proximity-inflated isotropic share.
-    EXPECT_FLOAT_EQ(clipped[0 * 3 + 0], init_scales[0 * 3 + 0]);
-    EXPECT_FLOAT_EQ(clipped[0 * 3 + 1], init_scales[0 * 3 + 1]);
+    EXPECT_NEAR(std::exp(clipped[0 * 3 + 0]), 0.051f, 1.0e-4f);
+    EXPECT_NEAR(std::exp(clipped[0 * 3 + 1]), 0.051f, 1.0e-4f);
     EXPECT_FLOAT_EQ(clipped[0 * 3 + 2], init_scales[0 * 3 + 2]);
-    EXPECT_FLOAT_EQ(clipped[1 * 3 + 0], init_scales[1 * 3 + 0]);
-    EXPECT_FLOAT_EQ(clipped[1 * 3 + 1], init_scales[1 * 3 + 1]);
+    EXPECT_NEAR(std::exp(clipped[1 * 3 + 0]), 0.102f * (kLimit / 0.14f), 1.0e-4f);
+    EXPECT_NEAR(std::exp(clipped[1 * 3 + 1]), 0.102f * (kLimit / 0.14f), 1.0e-4f);
     EXPECT_FLOAT_EQ(clipped[1 * 3 + 2], init_scales[1 * 3 + 2]);
-    // Row 2: major axes clamped at floor_log (not crushed below floor_log); thin axis untouched.
-    EXPECT_NEAR(clipped[2 * 3 + 0], floor_log, 1e-5f);
-    EXPECT_NEAR(clipped[2 * 3 + 1], floor_log, 1e-5f);
-    EXPECT_FLOAT_EQ(clipped[2 * 3 + 2], init_scales[2 * 3 + 2]);
-    // Row 3: giant pancake shrinks by full log(2) on both major axes; thin axis untouched.
-    EXPECT_NEAR(clipped[3 * 3 + 0], std::log(0.300f), 1e-5f);
-    EXPECT_NEAR(clipped[3 * 3 + 1], std::log(0.300f), 1e-5f);
-    EXPECT_FLOAT_EQ(clipped[3 * 3 + 2], init_scales[3 * 3 + 2]);
+    EXPECT_FLOAT_EQ(clipped[2 * 3 + 0], init_scales[2 * 3 + 0]);
 
-    // 2) Legacy -inf floor preserves exact unconditional clipping on Row 0.
-    Tensor legacy_scales = Tensor::from_vector(init_scales, {N, 3}, Device::CUDA);
-    launch_clip_log_scale_by_screen_share(
-        legacy_scales.ptr<float>(), shares.ptr<float>(), kLimit, N);
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    const auto legacy = legacy_scales.cpu().to_vector();
-    EXPECT_NEAR(legacy[0 * 3 + 0], init_scales[0 * 3 + 0] - std::log(2.0f), 1e-5f);
-
-    // 3) AdamOptimizer batched step applies hinge with the same scale floor.
-    auto splats = make_test_splats(N);
-    splats.scaling_raw().copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
-    splats._max_screen_share = Tensor::from_vector(shares_h, {N}, Device::CUDA);
-
+    // 2) Batched AdamOptimizer and non-batched raw Adam hinge shrink Row 0 & Row 1 identically and spare Row 2.
+    auto splats_opt = make_test_splats(N);
+    splats_opt.scaling_raw().copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
+    splats_opt._max_screen_share = Tensor::from_vector(shares_h, {N}, Device::CUDA);
     AdamConfig cfg{};
     cfg.lr = 0.01f;
-    AdamOptimizer opt(splats, cfg);
+    AdamOptimizer opt(splats_opt, cfg);
     opt.allocate_gradients(N);
     opt.set_param_lr(ParamType::Scaling, 0.01);
     ASSERT_TRUE(opt.get_grad(ParamType::Scaling).is_valid());
-    opt.set_screen_share_cap(
-        splats._max_screen_share.ptr<float>(), static_cast<int>(N), kLimit, 1.0f, floor_log);
+    opt.set_screen_share_cap(splats_opt._max_screen_share.ptr<float>(), static_cast<int>(N), kLimit, 1.0f);
     opt.step(1);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto after_adam = splats_opt.scaling_raw().cpu().to_vector();
+    EXPECT_LT(after_adam[0 * 3 + 0], init_scales[0 * 3 + 0] - 1.0e-4f);
+    EXPECT_LT(after_adam[1 * 3 + 0], init_scales[1 * 3 + 0] - 1.0e-4f);
+    EXPECT_FLOAT_EQ(after_adam[2 * 3 + 0], init_scales[2 * 3 + 0]);
 
-    const auto after_adam = splats.scaling_raw().cpu().to_vector();
-    // Row 0 & Row 1: zero grad & at or below floor -> unchanged even when share == 1.0.
-    EXPECT_FLOAT_EQ(after_adam[0 * 3 + 0], init_scales[0 * 3 + 0]);
-    EXPECT_FLOAT_EQ(after_adam[1 * 3 + 0], init_scales[1 * 3 + 0]);
-    // Row 2 & Row 3: oversized (> floor) with share=0.22 > 0.08 -> hinge shrinks major axis.
-    EXPECT_LT(after_adam[2 * 3 + 0], init_scales[2 * 3 + 0] - 1e-4f);
-    EXPECT_LT(after_adam[3 * 3 + 0], init_scales[3 * 3 + 0] - 1e-4f);
-
-    // 4) Non-batched adam_step_joint_contiguous_raw honors the same log_scale_floor.
     Tensor raw_param = Tensor::from_vector(init_scales, {N, 3}, Device::CUDA);
     Tensor raw_packed = Tensor::zeros({N * 3 * 4}, Device::CUDA, DataType::UInt8);
     Tensor raw_bounds = Tensor::zeros({1, 4}, Device::CUDA, DataType::Float32);
     Tensor raw_grad = Tensor::zeros({N, 3}, Device::CUDA, DataType::Float32);
     fast_lfs::optimizer::adam_step_joint_contiguous_raw(
-        raw_param.ptr<float>(),
-        raw_packed.ptr<uint8_t>(),
-        raw_bounds.ptr<float>(),
-        raw_grad.ptr<float>(),
-        nullptr, 0, 1.0f,
+        raw_param.ptr<float>(), raw_packed.ptr<uint8_t>(), raw_bounds.ptr<float>(),
+        raw_grad.ptr<float>(), nullptr, 0, 1.0f,
         static_cast<int>(N), 3, 16,
         0.01f, 0.9f, 0.999f, 1e-15f,
-        1.0f / (1.0f - 0.9f),
-        1.0f / std::sqrt(1.0f - 0.999f),
-        nullptr,
-        shares.ptr<float>(), static_cast<int>(N), kLimit, 1.0f,
-        0u, false, static_cast<int>(N),
-        floor_log);
+        1.0f / (1.0f - 0.9f), 1.0f / std::sqrt(1.0f - 0.999f),
+        nullptr, shares.ptr<float>(), static_cast<int>(N), kLimit, 1.0f,
+        0u, false, static_cast<int>(N));
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
     const auto after_raw = raw_param.cpu().to_vector();
-    EXPECT_FLOAT_EQ(after_raw[0 * 3 + 0], init_scales[0 * 3 + 0]);
-    EXPECT_FLOAT_EQ(after_raw[1 * 3 + 0], init_scales[1 * 3 + 0]);
-    EXPECT_NEAR(after_raw[2 * 3 + 0], after_adam[2 * 3 + 0], 1e-5f);
-    EXPECT_NEAR(after_raw[3 * 3 + 0], after_adam[3 * 3 + 0], 1e-5f);
-}
+    EXPECT_NEAR(after_raw[0 * 3 + 0], after_adam[0 * 3 + 0], 1.0e-5f);
+    EXPECT_NEAR(after_raw[1 * 3 + 0], after_adam[1 * 3 + 0], 1.0e-5f);
+    EXPECT_FLOAT_EQ(after_raw[2 * 3 + 0], init_scales[2 * 3 + 0]);
 
-TEST(MRNFStrategyTest, OversizeSplitSparesNormalScaleNearCameraSplats) {
-    using namespace geosun::splat::core;
-    using namespace geosun::splat::training;
-
-    constexpr size_t N = 20;
+    // 3) MRNF oversize-split selects Row 1 (share = 0.14 in (0.08, 0.16]) even though 0.102m < 6x median.
     auto splats = make_test_splats(N);
-
-    // Median largest axis across 20 splats = 0.015m -> scale floor = 6 * 0.015m = 0.090m.
-    // Row 0: normal-scale near-camera surfel (0.060m <= 0.090m), share = 0.14 in (0.08, 0.16] -> must NOT split.
-    // Row 1: genuinely oversized splat (0.200m > 0.090m), share = 0.14 in (0.08, 0.16] -> MUST split.
-    std::vector<float> scales(N * 3, std::log(0.015f));
-    scales[0 * 3 + 0] = std::log(0.060f);
-    scales[0 * 3 + 1] = std::log(0.050f);
-    scales[0 * 3 + 2] = std::log(0.002f);
-    scales[1 * 3 + 0] = std::log(0.200f);
-    scales[1 * 3 + 1] = std::log(0.150f);
-    scales[1 * 3 + 2] = std::log(0.002f);
-    splats.scaling_raw().copy_from(Tensor::from_vector(scales, {N, 3}, Device::CUDA));
-
+    splats.scaling_raw().copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
     MRNF mrnf(splats);
-    auto opt = param::OptimizationParameters::mrnf_defaults();
-    opt.max_cap = 200;
-    opt.max_screen_share = 0.08f;
-    opt.grow_fraction = 0.8f;
-    opt.start_refine = 0;
-    opt.stop_refine = 1000;
-    opt.grow_until_iter = 800;
-    opt.iterations = 1000;
-    opt.use_edge_map = false;
-    opt.growth_exchange = false;
-    mrnf.initialize(opt);
+    auto opt_params = param::OptimizationParameters::mrnf_defaults();
+    opt_params.max_cap = 200;
+    opt_params.max_screen_share = kLimit;
+    opt_params.grow_fraction = 0.8f;
+    opt_params.start_refine = 0;
+    opt_params.stop_refine = 1000;
+    opt_params.grow_until_iter = 800;
+    opt_params.iterations = 1000;
+    opt_params.use_edge_map = false;
+    opt_params.growth_exchange = false;
+    mrnf.initialize(opt_params);
 
-    const float expected_floor = std::log(0.015f * kScreenShareScaleFloorFactor);
-    EXPECT_NEAR(mrnf.screen_share_log_scale_floor(), expected_floor, 1e-4f);
-    // Optimizer floor is synchronized immediately after initialize() (before the first step).
-    EXPECT_NEAR(mrnf.get_optimizer().screen_share_log_scale_floor(), expected_floor, 1e-4f);
-
-    // Isolate the oversize split channel:
-    // - rows 0 and 1 have share=0.14 and positive refine weight, but are excluded from normal growth candidates;
-    // - rows 2..19 are refine candidates (giving oversize_cap = round(0.15 * round(18 * 0.8)) = 2)
-    //   with zero refine weight so normal growth selects 0 rows.
-    std::vector<float> shares(N, 0.0f);
-    shares[0] = 0.14f;
-    shares[1] = 0.14f;
-    splats._max_screen_share.copy_from(Tensor::from_vector(shares, {N}, Device::CUDA));
+    std::vector<float> mrnf_shares(N, 0.0f);
+    mrnf_shares[1] = 0.14f;
+    mrnf_shares[2] = 0.05f;
+    splats._max_screen_share.copy_from(Tensor::from_vector(mrnf_shares, {N}, Device::CUDA));
 
     std::vector<float> rw(N, 0.0f);
-    rw[0] = 1.0f;
     rw[1] = 1.0f;
+    rw[2] = 1.0f;
     mrnf._refine_weight_max.copy_from(Tensor::from_vector(rw, {N}, Device::CUDA));
 
     std::vector<bool> candidates(N, true);
-    candidates[0] = false;
     candidates[1] = false;
+    candidates[2] = false;
     Tensor refine_candidates = Tensor::from_vector(candidates, {N}, Device::CUDA);
 
     const auto growth = mrnf.grow_and_split(/*iter=*/100, /*pruned_count=*/0, std::move(refine_candidates), 0);
@@ -405,16 +509,4 @@ TEST(MRNFStrategyTest, OversizeSplitSparesNormalScaleNearCameraSplats) {
     const auto split_ids = growth.split_indices.to_vector_int64();
     ASSERT_EQ(split_ids.size(), 1u);
     EXPECT_EQ(split_ids[0], 1);
-
-    // Stepping publishes the finite floor to the optimizer.
-    mrnf.step(1);
-    EXPECT_NEAR(mrnf.get_optimizer().screen_share_log_scale_floor(), expected_floor, 1e-4f);
-
-    // Updating the covered size floor recomputes _median_log_max_scale and syncs the optimizer.
-    const size_t n_after = static_cast<size_t>(splats.size());
-    splats.scaling_raw().fill_(std::log(0.025f));
-    mrnf.update_covered_size_floor(Tensor::zeros_bool({n_after}, Device::CUDA));
-    const float updated_floor = std::log(0.025f * kScreenShareScaleFloorFactor);
-    EXPECT_NEAR(mrnf.screen_share_log_scale_floor(), updated_floor, 1e-4f);
-    EXPECT_NEAR(mrnf.get_optimizer().screen_share_log_scale_floor(), updated_floor, 1e-4f);
 }

@@ -1588,6 +1588,7 @@ namespace geosun::splat::training {
                         geosun::splat::core::Tensor tile_behind_surface_limit;
                         geosun::splat::core::Tensor tile_behind_surface_weight;
                         geosun::splat::core::Tensor tile_grad_normal;
+                        geosun::splat::core::Tensor tile_normal_prior;
                         geosun::splat::core::Tensor adapted_target_depth;
                         const geosun::splat::training::kernels::DepthAnchor* active_depth_anchor = nullptr;
                         std::optional<geosun::splat::training::kernels::DepthRayGrid> active_depth_ray_grid;
@@ -2113,6 +2114,11 @@ namespace geosun::splat::training {
                                             normal_loss_grad_ = geosun::splat::core::Tensor::empty(rendered_normal.shape(), geosun::splat::core::Device::CUDA);
                                         }
                                         normal_loss_grad_.set_stream(normal_stream);
+                                        if (!normal_prior_.is_valid() ||
+                                            normal_prior_.shape() != rendered_normal.shape()) {
+                                            normal_prior_ = geosun::splat::core::Tensor::empty(rendered_normal.shape(), geosun::splat::core::Device::CUDA);
+                                        }
+                                        normal_prior_.set_stream(normal_stream);
                                         if (!normal_loss_partials_.is_valid() ||
                                             normal_loss_partials_.shape()[0] != normal_partials) {
                                             normal_loss_partials_ = geosun::splat::core::Tensor::empty({normal_partials}, geosun::splat::core::Device::CUDA);
@@ -2163,8 +2169,10 @@ namespace geosun::splat::training {
                                             nullptr,
                                             normal_mask_u8,
                                             normal_mask_f32,
-                                            normal_mask_is_band);
+                                            normal_mask_is_band,
+                                            normal_prior_.ptr<float>());
                                         tile_grad_normal = normal_loss_grad_;
+                                        tile_normal_prior = normal_prior_;
                                         tile_loss = tile_loss + normal_loss_scalar_;
                                         accum_term(loss_breakdown.normal, normal_loss_scalar_);
                                     }
@@ -3436,7 +3444,8 @@ namespace geosun::splat::training {
                                                           tile_behind_surface_limit,
                                                           tile_behind_surface_weight,
                                                           mrnf_fused_prepared ? &mrnf_fused : nullptr,
-                                                          &mrnf_fused_applied);
+                                                          &mrnf_fused_applied,
+                                                          tile_normal_prior);
                                 if (mrnf_fused_applied) {
                                     strategy_->mark_fused_post_backward_applied(iter, gsplat_ctx->stream);
                                 }

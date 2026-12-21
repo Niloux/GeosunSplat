@@ -738,6 +738,15 @@ namespace gsplat_lfs {
             size_t saved_mark = 0;
             char* ptr = nullptr;
             cudaStream_t stream = nullptr;
+            void release(const char* free_label) {
+                if (used_arena && hooks != nullptr) {
+                    hooks->rewind(saved_mark);
+                    used_arena = false;
+                } else if (ptr != nullptr) {
+                    char* const p = std::exchange(ptr, nullptr);
+                    LFS_CUDA_CHECK_MSG(cudaFreeAsync(p, stream), "{}", free_label);
+                }
+            }
             ~CompactVjpGuard() {
                 if (used_arena && hooks != nullptr) {
                     hooks->rewind(saved_mark);
@@ -745,18 +754,55 @@ namespace gsplat_lfs {
                     (void)cudaFreeAsync(ptr, stream);
                 }
             }
-        } compact_guard{};
+        };
+
+        // Decide AoS vs non-AoS compact VJP before linear-arena allocations so that
+        // splat_normal_prior (read by geometry_features_bwd AFTER compact_vjp is rewound)
+        // sits below compact_vjp in the arena, preserving strict LIFO rewind order.
+        const size_t aos_bytes =
+            use_compact_vjp ? align256_bytes(static_cast<size_t>(nnz) * sizeof(CompactVjpLine)) : 0u;
+        const size_t aos_alloc_bytes = use_compact_vjp ? (aos_bytes + 128u) : 0u;
+        bool use_aos = use_compact_vjp;
+        if (use_aos && !batches.empty() && arena_hooks != nullptr && arena_hooks->available_bytes) {
+            const size_t headroom = 64ULL * 1024u * 1024u;
+            if (arena_hooks->available_bytes() < aos_alloc_bytes + headroom) {
+                use_aos = false;
+            }
+        }
+
+        RenderGradPlanes local_grad_planes = grad_planes;
+        CompactVjpGuard nprior_guard{};
+        float* splat_normal_prior_ptr = local_grad_planes.splat_normal_prior;
+        if (channels == 8u && local_grad_planes.normal_prior != nullptr &&
+            !use_aos && active_n > 0u && splat_normal_prior_ptr == nullptr) {
+            const size_t nprior_bytes = align256_bytes(
+                checked_bytes(
+                    checked_multiply(static_cast<size_t>(C), static_cast<size_t>(active_n),
+                                     "gsplat backward normal prior elements"),
+                    4u * sizeof(float), "gsplat backward normal prior buffer"));
+            char* nprior_blob = nullptr;
+            if (arena_hooks != nullptr) {
+                nprior_guard.hooks = arena_hooks;
+                nprior_guard.saved_mark = arena_hooks->mark();
+                nprior_guard.used_arena = true;
+                nprior_blob = arena_hooks->allocate(nprior_bytes);
+            } else {
+                LFS_CUDA_CHECK_MSG(
+                    cudaMallocAsync(&nprior_blob, nprior_bytes, stream),
+                    "gsplat backward splat_normal_prior alloc");
+                nprior_guard.ptr = nprior_blob;
+                nprior_guard.stream = stream;
+            }
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(nprior_blob, 0, nprior_bytes, stream),
+                "gsplat backward splat_normal_prior zero");
+            splat_normal_prior_ptr = reinterpret_cast<float*>(nprior_blob);
+            local_grad_planes.splat_normal_prior = splat_normal_prior_ptr;
+        }
+
+        CompactVjpGuard compact_guard{};
         bool used_persistent_aos = false;
         if (use_compact_vjp) {
-            const size_t aos_bytes = align256_bytes(static_cast<size_t>(nnz) * sizeof(CompactVjpLine));
-            const size_t aos_alloc_bytes = aos_bytes + 128u;
-            bool use_aos = true;
-            if (!batches.empty() && arena_hooks != nullptr && arena_hooks->available_bytes) {
-                const size_t headroom = 64ULL * 1024u * 1024u;
-                if (arena_hooks->available_bytes() < aos_alloc_bytes + headroom) {
-                    use_aos = false;
-                }
-            }
             if (use_aos) {
                 const bool can_use_persistent =
                     persistent_aos != nullptr &&
@@ -859,7 +905,7 @@ namespace gsplat_lfs {
                                 .unit_rays = cached_unit_rays,
                                 .tile_order = (batches.empty() && C == 1) ? tile_order : nullptr,
                                 .tile_keys32_exact_4x8 = (batches.empty() && tile_keys32_ptr != nullptr && tile_keys32_exact_4x8)},
-                color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, active_vis_gids,
+                color_variance, blend_peak_out, local_grad_planes, edge_weight_fp16, extra_depth, active_vis_gids,
                 active_visible_splats, compact_vjp);
         };
         GutSubstageProfiler::instance().begin_bwd(stream);
@@ -935,15 +981,7 @@ namespace gsplat_lfs {
             }
             if (compact_vjp.aos_enabled() || compact_vjp.enabled()) {
                 // Rewind compact_vjp immediately so peak VRAM stays bounded.
-                if (compact_guard.used_arena && compact_guard.hooks != nullptr) {
-                    compact_guard.hooks->rewind(compact_guard.saved_mark);
-                    compact_guard.used_arena = false;
-                } else if (compact_guard.ptr != nullptr) {
-                    char* const p = std::exchange(compact_guard.ptr, nullptr);
-                    LFS_CUDA_CHECK_MSG(
-                        cudaFreeAsync(p, compact_guard.stream),
-                        "gsplat backward compact_vjp free");
-                }
+                compact_guard.release("gsplat backward compact_vjp free");
             }
         }
 
@@ -951,8 +989,12 @@ namespace gsplat_lfs {
             GutProfScope prof_gsh(GutProfStage::GeomShBwd, stream);
             if (channels == 8 && active_n > 0 && !compact_vjp.aos_enabled()) {
                 geometry_features_bwd(means, quats, scales, reference, v_colors, v_means, v_quats,
-                                      active_n, C, channels, camera_model, stream, active_vis_gids);
+                                      active_n, C, channels, camera_model, stream, active_vis_gids,
+                                      v_scales, splat_normal_prior_ptr);
             }
+            // Rewind splat_normal_prior immediately after geometry_features_bwd, before any
+            // subsequent arena allocation (e.g., gid_to_vis in on_sh_colors_ready).
+            nprior_guard.release("gsplat backward splat_normal_prior free");
 
             // Backward through SH, straight into the optimizer's gradients
             if (render_mode == 0 || render_mode >= 3) {

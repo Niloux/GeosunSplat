@@ -35,9 +35,13 @@ namespace geosun::splat::training::kernels {
 
     [[nodiscard]] size_t normal_loss_partial_count(size_t num_pixels);
 
-    // Alpha-weighted small-angle sharpened normal supervision:
-    //   c = 0.5 * (1 - clamp(cos(n, t), -1, 1)),  L_i = c + sqrt(max(c, 1e-8))
+    // Alpha-weighted sharpened normal alignment without vector-sum cancellation:
+    //   n_bar = N_sum / alpha  (each splat normal is unit-length, so ||n_bar|| <= 1)
+    //   c = 0.25 * ||n_bar - t_hat||^2,  L_i = c + sqrt(c + 1e-8) - 1e-4
     //   L = weight * sum(alpha_eff * L_i) / max(sum(alpha_eff), 1)
+    // Because n_bar is normalized by alpha rather than ||N_sum||, opposing tilted
+    // surfels that cancel in N_sum shrink ||n_bar|| and receive direct restoring
+    // gradients along t_hat instead of vanishing in a renormalization nullspace.
     // When a 4-band mask is supplied (mask_is_band=true), Transition (192) pixels
     // are scaled by kNormalLossTransitionWeightScale (0.25) to protect foliage/wires.
     // Silently disables (loss 0, grads 0) when too few pixels carry a valid
@@ -57,6 +61,7 @@ namespace geosun::splat::training::kernels {
         float* grad_target_normal = nullptr,
         const uint8_t* mask_u8 = nullptr,
         const float* mask_f32 = nullptr,
-        bool mask_is_band = false);
+        bool mask_is_band = false,
+        float* normal_prior_out = nullptr); // [3*H*W] CHW optional: w_tilde(p) * t_hat(p) on solid pixels
 
 } // namespace geosun::splat::training::kernels

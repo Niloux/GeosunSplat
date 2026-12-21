@@ -309,8 +309,7 @@ namespace geosun::splat::training {
         AdamOptimizer* optimizer,
         geosun::splat::core::SplatData& splat,
         const geosun::splat::core::param::OptimizationParameters& params,
-        const float penalty_scale = 1.0f,
-        const float log_scale_floor = -std::numeric_limits<float>::infinity()) {
+        const float penalty_scale = 1.0f) {
         if (!optimizer) {
             return;
         }
@@ -323,8 +322,7 @@ namespace geosun::splat::training {
             splat._max_screen_share.ptr<float>(),
             static_cast<int>(splat._max_screen_share.numel()),
             params.max_screen_share,
-            params.screen_share_penalty * penalty_scale,
-            log_scale_floor);
+            params.screen_share_penalty * penalty_scale);
     }
 
     /// Collect leftover per-primitive Adam scale pointers from the removed

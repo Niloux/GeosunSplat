@@ -170,18 +170,13 @@ namespace geosun::splat::training {
             return ray_depth_camera_ != nullptr && !ray_depth_skip_;
         }
         [[nodiscard]] const geosun::splat::core::Tensor& ray_depth_state() const noexcept { return ray_depth_state_; }
-        void set_screen_share_cap(const float* max_share, int n, float limit, float penalty,
-                                  float log_scale_floor = -std::numeric_limits<float>::infinity());
-        void set_screen_share_log_scale_floor(float log_scale_floor) noexcept {
-            screen_share_log_scale_floor_ = log_scale_floor;
-        }
+        void set_screen_share_cap(const float* max_share, int n, float limit, float penalty);
         void refresh_screen_share_buffer();
         // Collection is independent of the hinge: refinement can still consume
         // projected sizes while the strategy defers scale shrinkage.
         void set_collect_projected_screen_share(bool enabled) noexcept { collect_projected_screen_share_ = enabled; }
         [[nodiscard]] bool collect_projected_screen_share() const noexcept { return collect_projected_screen_share_; }
         [[nodiscard]] float screen_share_limit() const noexcept { return screen_share_limit_; }
-        [[nodiscard]] float screen_share_log_scale_floor() const noexcept { return screen_share_log_scale_floor_; }
         [[nodiscard]] bool per_splat_mean_step() const noexcept { return per_splat_mean_step_; }
         [[nodiscard]] const bool* mean_step_far_mask() const noexcept {
             return mean_step_far_mask_;
@@ -296,7 +291,6 @@ namespace geosun::splat::training {
         int screen_share_n_ = 0;
         float screen_share_limit_ = 0.0f;
         float screen_share_penalty_ = 0.0f;
-        float screen_share_log_scale_floor_ = -std::numeric_limits<float>::infinity();
         bool collect_projected_screen_share_ = false;
         int64_t fused_sh0_iteration_ = -1;
         int64_t fused_sb_iteration_ = -1;

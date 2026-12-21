@@ -933,6 +933,7 @@ namespace geosun::splat::training::kernels {
             const int32_t* __restrict__ radii,
             const float* __restrict__ means,
             const float* __restrict__ log_scales,
+            const float* __restrict__ quats,
             const float* __restrict__ raw_opacities,
             const float* __restrict__ cam_pos,
             float* shares,
@@ -946,6 +947,7 @@ namespace geosun::splat::training::kernels {
                 means[dst * 3 + 0], means[dst * 3 + 1], means[dst * 3 + 2],
                 cam_pos[0], cam_pos[1], cam_pos[2],
                 log_scales[dst * 3 + 0], log_scales[dst * 3 + 1], log_scales[dst * 3 + 2],
+                quats[dst * 4 + 0], quats[dst * 4 + 1], quats[dst * 4 + 2], quats[dst * 4 + 3],
                 raw_opacities[dst]);
             shares[dst] = fmaxf(shares[dst], share);
         }
@@ -955,6 +957,7 @@ namespace geosun::splat::training::kernels {
         const int32_t* radii,
         const float* means,
         const float* log_scales,
+        const float* quats,
         const float* raw_opacities,
         const float* cam_pos,
         float* shares,
@@ -962,10 +965,10 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream,
         const int32_t* vis_gids) {
         if (n == 0 || radii == nullptr || means == nullptr || log_scales == nullptr ||
-            raw_opacities == nullptr || cam_pos == nullptr || shares == nullptr)
+            quats == nullptr || raw_opacities == nullptr || cam_pos == nullptr || shares == nullptr)
             return;
         accumulate_angular_screen_share_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-            radii, means, log_scales, raw_opacities, cam_pos, shares, n, vis_gids);
+            radii, means, log_scales, quats, raw_opacities, cam_pos, shares, n, vis_gids);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accumulate_angular_screen_share");
     }
 
@@ -1034,11 +1037,15 @@ namespace geosun::splat::training::kernels {
             if (shares[dst] >= 1.0f)
                 return;
 
+            float q0 = 1.0f;
+            float q1 = 0.0f;
+            float q2 = 0.0f;
+            float q3 = 0.0f;
             if (quats != nullptr) {
-                const float q0 = quats[dst * 4 + 0];
-                const float q1 = quats[dst * 4 + 1];
-                const float q2 = quats[dst * 4 + 2];
-                const float q3 = quats[dst * 4 + 3];
+                q0 = quats[dst * 4 + 0];
+                q1 = quats[dst * 4 + 1];
+                q2 = quats[dst * 4 + 2];
+                q3 = quats[dst * 4 + 3];
                 const float qn2 = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
                 if (!(qn2 >= 1e-8f) || !isfinite(qn2))
                     return;
@@ -1049,7 +1056,7 @@ namespace geosun::splat::training::kernels {
                 return;
 
             const float share = geosun::splat::training::gaussian_screen_share(
-                mx, my, mz, cx, cy, cz, sx, sy, sz, raw_op);
+                mx, my, mz, cx, cy, cz, sx, sy, sz, q0, q1, q2, q3, raw_op);
             if (share > limit) {
                 shares[dst] = fmaxf(shares[dst], share);
                 if (ss_active_block != nullptr) {
@@ -1094,7 +1101,6 @@ namespace geosun::splat::training::kernels {
             float* __restrict__ log_scales,
             const float* __restrict__ max_share,
             const float limit,
-            const float log_scale_floor,
             const size_t n) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n)
@@ -1107,7 +1113,7 @@ namespace geosun::splat::training::kernels {
             const float s2 = log_scales[i * 3 + 2];
             const float max_log = fmaxf(s0, fmaxf(s1, s2));
             const float cap_log = geosun::splat::training::screen_share_clip_target_log_scale(
-                max_log, share, limit, log_scale_floor);
+                max_log, share, limit);
             if (!(cap_log < max_log))
                 return;
             if (s0 > cap_log)
@@ -1124,8 +1130,7 @@ namespace geosun::splat::training::kernels {
         const float* max_share,
         float limit,
         size_t n,
-        cudaStream_t stream,
-        float log_scale_floor) {
+        cudaStream_t stream) {
         LFS_ASSERT_MSG(log_scales != nullptr && max_share != nullptr,
                        "screen-share clip requires log_scales and max_share");
         if (n == 0 || !(limit > 0.0f) || !(limit < 1.0f))
@@ -1134,7 +1139,7 @@ namespace geosun::splat::training::kernels {
         constexpr int kBlock = 256;
         const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
         clip_log_scale_by_screen_share_kernel<<<blocks, kBlock, 0, stream>>>(
-            log_scales, max_share, limit, log_scale_floor, n);
+            log_scales, max_share, limit, n);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.clip_screen_share");
     }
 

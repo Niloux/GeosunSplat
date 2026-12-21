@@ -217,7 +217,8 @@ namespace geosun::splat::training {
         const geosun::splat::core::Tensor& behind_surface_limit = {},
         const geosun::splat::core::Tensor& behind_surface_weight = {},
         const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd = nullptr,
-        bool* out_mrnf_fused_applied = nullptr);
+        bool* out_mrnf_fused_applied = nullptr,
+        const geosun::splat::core::Tensor& normal_prior = {});
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;

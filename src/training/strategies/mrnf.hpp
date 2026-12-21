@@ -65,7 +65,7 @@ class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
 class MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
 class MRNFStrategyTest_LargeViewCountScalesPeakHalfLifeAndDelaysRetirement_Test;
 class MRNFStrategyTest_DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders_Test;
-class MRNFStrategyTest_OversizeSplitSparesNormalScaleNearCameraSplats_Test;
+class MRNFStrategyTest_ScreenShareClipHingeAndOversizeSplitControlNearWallGiants_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -189,7 +189,7 @@ namespace geosun::splat::training {
         friend class ::MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
         friend class ::MRNFStrategyTest_LargeViewCountScalesPeakHalfLifeAndDelaysRetirement_Test;
         friend class ::MRNFStrategyTest_DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders_Test;
-        friend class ::MRNFStrategyTest_OversizeSplitSparesNormalScaleNearCameraSplats_Test;
+        friend class ::MRNFStrategyTest_ScreenShareClipHingeAndOversizeSplitControlNearWallGiants_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -264,7 +264,6 @@ namespace geosun::splat::training {
         std::pair<size_t, size_t> split_parents_into_children(const geosun::splat::core::Tensor& split_indices,
                                                               size_t chunk_rows, bool split_at_cap = false);
         [[nodiscard]] bool screen_share_shrink_active(int iter) const;
-        [[nodiscard]] float screen_share_log_scale_floor() const noexcept;
         [[nodiscard]] geosun::splat::core::Tensor compute_refine_candidates() const;
         void apply_decay(int iter);
         void inject_noise(int iter);
@@ -384,7 +383,6 @@ namespace geosun::splat::training {
         int _refine_windows_since_bounds = 0;
         float _median_splat_extent = 0.0f;
         bool _median_splat_extent_valid = false;
-        float _median_log_max_scale = -std::numeric_limits<float>::infinity();
 
         // need (optional, [n]) multiplies the weights: need-guided refill.
         [[nodiscard]] geosun::splat::core::Tensor build_replace_parent_weights(

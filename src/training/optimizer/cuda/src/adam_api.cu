@@ -37,8 +37,7 @@ namespace fast_lfs::optimizer {
         const float screen_share_penalty,
         const std::uint32_t sr_seed,
         const bool sb_comp_lr,
-        const int grad_n_prims,
-        const float screen_share_log_scale_floor) {
+        const int grad_n_prims) {
         LFS_VALIDATE_CUDA_DEVICE_POINTER(param, "param");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "joint_packed");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(bounds, "joint_bounds");
@@ -61,7 +60,7 @@ namespace fast_lfs::optimizer {
                 n_prims, n_attr, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,
                 screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty,
-                sr_seed, sb_comp_lr, grad_n_prims, screen_share_log_scale_floor);
+                sr_seed, sb_comp_lr, grad_n_prims);
         };
         if (bits == 16) {
             if (n_attr <= 16)
@@ -99,8 +98,7 @@ namespace fast_lfs::optimizer {
         float screen_share_limit,
         const float screen_share_penalty,
         const GutRegularizationArgs& gut_reg,
-        const bool flush_only,
-        const float screen_share_log_scale_floor) {
+        const bool flush_only) {
         if (n_entries <= 0) {
             return;
         }
@@ -155,7 +153,7 @@ namespace fast_lfs::optimizer {
                     mean_step_scale_raw, mean_step_scale_n, mean_step_median_extent,
                     mean_step_far_mask, mean_step_far_mask_n,
                     screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty,
-                    gut_reg, flush_only, screen_share_log_scale_floor);
+                    gut_reg, flush_only);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_joint_contiguous_batched");
         };
         if (mean_step_enabled)

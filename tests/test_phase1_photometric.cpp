@@ -18,6 +18,7 @@
 #include "training/kernels/mrnf_kernels.hpp"
 #include "training/kernels/normal_loss.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
+#include "training/rasterization/gsplat/GeometryFeatures.h"
 #include "training/rasterization/gsplat/Ops.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 #include "training/strategies/mrnf.hpp"
@@ -1056,8 +1057,10 @@ TEST(Phase1PhotometricTest, CulledFrontScreenShareCatchesGiantNearCameraSplatsOn
     const float* p = pin_cpu.ptr<float>();
     const float* f = fish_cpu.ptr<float>();
 
-    EXPECT_GT(p[0], 0.80f);
-    EXPECT_GT(f[0], 0.80f);
+    // Row 0 is a 5 cm-thick disk (a_z = 0.147m < 0.5m) of radius 1.18m at d = 0.5m:
+    // exact anisotropic half-angle is ~68 deg -> share ~0.673 (isotropic sphere falsely saturated to 1.0).
+    EXPECT_GT(p[0], 0.60f);
+    EXPECT_GT(f[0], 0.60f);
     EXPECT_FLOAT_EQ(p[1], 0.0f);
     EXPECT_FLOAT_EQ(f[1], 0.0f);
     EXPECT_FLOAT_EQ(p[2], 0.0f);
@@ -1632,6 +1635,666 @@ TEST(Phase1PhotometricTest, SharpenedNormalLossFiniteDiffAndSmallAnglePull) {
         ASSERT_GT(g_solid, 1.0e-6f);
         EXPECT_NEAR(g_trans, 0.25f * g_solid, 1.0e-6f);
     }
+}
+
+TEST(Phase1PhotometricTest, NormalLossPenalizesOpposingTiltedBladesWithoutVectorCancellation) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
+
+    constexpr int kW = 16;
+    constexpr int kH = 16;
+    constexpr size_t kN = static_cast<size_t>(kW) * kH;
+    constexpr size_t kIdx = 8 * kW + 8;
+
+    std::vector<float> tgt_h(3 * kN, 0.0f);
+    for (size_t i = 0; i < kN; ++i) {
+        tgt_h[2 * kN + i] = -1.0f; // target wall normal = (0, 0, -1)
+    }
+    const Tensor target = Tensor::from_vector(tgt_h, {3, kH, kW}, Device::CUDA);
+    Tensor grad_n = Tensor::zeros({3, kH, kW}, Device::CUDA, DataType::Float32);
+    Tensor loss_out = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+    Tensor partials = Tensor::empty({normal_loss_partial_count(kN)}, Device::CUDA, DataType::Float32);
+
+    auto run_na = [&](const std::vector<float>& n_h, const float alpha_val) {
+        const Tensor n_t = Tensor::from_vector(n_h, {3, kH, kW}, Device::CUDA);
+        const Tensor a_t = Tensor::full({kH, kW}, alpha_val, Device::CUDA, DataType::Float32);
+        launch_normal_loss(
+            n_t.ptr<float>(), a_t.ptr<float>(), target.ptr<float>(),
+            grad_n.ptr<float>(), loss_out.ptr<float>(), partials.ptr<float>(),
+            kW, kH, 1.0f);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto gn = grad_n.cpu().to_vector();
+        return std::tuple{
+            loss_out.cpu().to_vector()[0],
+            gn[kIdx], gn[kN + kIdx], gn[2 * kN + kIdx]};
+    };
+
+    // 1) Two opposing +/-60 deg Venetian-blind blades: 0.5*(0,+sin60,-cos60) + 0.5*(0,-sin60,-cos60)
+    //    sums to N = (0, 0, -0.5) at alpha = 1.0. Renormalizing by ||N|| hides this completely.
+    {
+        std::vector<float> n_cancel(3 * kN, 0.0f);
+        for (size_t i = 0; i < kN; ++i) {
+            n_cancel[2 * kN + i] = -0.5f;
+        }
+        const auto [l0, gnx, gny, gnz] = run_na(n_cancel, 1.0f);
+        EXPECT_GT(l0, 0.25f) << "opposing +/-60 deg blades must not cancel to zero loss";
+        // Minimizing loss must push N.z more negative -> dL/d(N.z) > 0.
+        EXPECT_GT(gnz * static_cast<float>(kN), 0.5f) << "missing restoring gradient along target normal";
+        EXPECT_NEAR(gnx, 0.0f, 1.0e-7f);
+        EXPECT_NEAR(gny, 0.0f, 1.0e-7f);
+
+        // Finite-difference check along z and x.
+        constexpr float kEps = 1.0e-3f;
+        auto n_pz = n_cancel;
+        auto n_mz = n_cancel;
+        auto n_px = n_cancel;
+        auto n_mx = n_cancel;
+        for (size_t i = 0; i < kN; ++i) {
+            n_pz[2 * kN + i] += kEps;
+            n_mz[2 * kN + i] -= kEps;
+            n_px[i] += kEps;
+            n_mx[i] -= kEps;
+        }
+        const float fd_z = (std::get<0>(run_na(n_pz, 1.0f)) - std::get<0>(run_na(n_mz, 1.0f))) /
+                           (2.0f * kEps * static_cast<float>(kN));
+        const float fd_x = (std::get<0>(run_na(n_px, 1.0f)) - std::get<0>(run_na(n_mx, 1.0f))) /
+                           (2.0f * kEps * static_cast<float>(kN));
+        EXPECT_NEAR(gnz, fd_z, std::max(1.0e-5f, 1.0e-3f * std::fabs(fd_z)));
+        EXPECT_NEAR(gnx, fd_x, 1.0e-5f);
+    }
+
+    // 2) Severe cancellation (+/-86 deg): N = (0, 0, -0.07) < 0.1 must still receive strong restoring pull.
+    {
+        std::vector<float> n_severe(3 * kN, 0.0f);
+        for (size_t i = 0; i < kN; ++i) {
+            n_severe[2 * kN + i] = -0.07f;
+        }
+        const auto [l0, gnx, gny, gnz] = run_na(n_severe, 1.0f);
+        EXPECT_GT(l0, 0.60f);
+        EXPECT_GT(gnz * static_cast<float>(kN), 0.70f);
+    }
+
+    // 3) Coherent semi-transparent edge pixel: alpha = 0.5, N = 0.5 * (0, 0, -1) -> zero loss and gradient.
+    {
+        std::vector<float> n_edge(3 * kN, 0.0f);
+        for (size_t i = 0; i < kN; ++i) {
+            n_edge[2 * kN + i] = -0.5f;
+        }
+        const auto [l0, gnx, gny, gnz] = run_na(n_edge, 0.5f);
+        EXPECT_NEAR(l0, 0.0f, 1.0e-6f);
+        EXPECT_NEAR(gnx, 0.0f, 1.0e-7f);
+        EXPECT_NEAR(gny, 0.0f, 1.0e-7f);
+        EXPECT_NEAR(gnz, 0.0f, 1.0e-7f);
+    }
+}
+
+TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceAndExemptsCreases) {
+    using namespace geosun::splat::core;
+
+    constexpr uint32_t kN = 10u;
+    constexpr float kW = 0.02f;
+    constexpr float kTinyW = 1.0e-20f;
+    constexpr double kNoiseFloor = 0.08;
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float th40 = 40.0f * 3.14159265f / 180.0f;
+    const float th70 = 70.0f * 3.14159265f / 180.0f;
+    const float th4 = 4.0f * 3.14159265f / 180.0f;
+    const float th35 = 35.0f * 3.14159265f / 180.0f;
+
+    // 0: Horizontal shelf on planar wall: s=(9mm along X, 0.34mm along Y, 3.5mm sticking out along Z).
+    // 1: 40-deg tilted disk on planar wall: s=(9mm, 9mm, 0.3mm), thin Z (0.3mm < 0.04*9mm) gets exact zero scale grad.
+    // 2: 70-deg tilted ellipsoid: s=(9mm, 4.5mm, 0.3mm), proves monotone rotation torque even at large tilt (no L1 flip).
+    // 3: Isotropic sphere s=(5mm, 5mm, 5mm) at arbitrary orientation: exact zero rotation torque (SO(3)-equivariant).
+    // 4: Aligned flat wall surfel within 4-deg normal-map noise: exact zero grad on all scales and quats.
+    // 5: Equal 90-deg dihedral crease (50% (0,0,-1) + 50% (1,0,0), c_g = cos 45 = 0.7071): surfel on Plane 1 -> exact zero!
+    // 6: Asymmetric 90-deg crease (75% (0,0,-1) + 25% (1,0,0)): surfel on majority Plane 1 -> exact zero!
+    // 7: Resolution-invariant tiny W = 1e-20 horizontal shelf: must produce exact scaled Z shrink (not zeroed by abs cutoff).
+    // 8: Degenerate zero quaternion with active nprior: must emit exact 0 (zero NaN poisoning).
+    // 9: NaN log-scale component with active nprior: must emit exact 0 (zero NaN poisoning).
+    const std::vector<float> means_h(kN * 3u, 0.0f);
+    const std::vector<float> scales_h = {
+        std::log(0.0090f), std::log(0.00034f), std::log(0.0035f),
+        std::log(0.0090f), std::log(0.0090f), std::log(0.0003f),
+        std::log(0.0090f), std::log(0.0045f), std::log(0.0003f),
+        std::log(0.0050f), std::log(0.0050f), std::log(0.0050f),
+        std::log(0.0100f), std::log(0.0080f), std::log(0.0002f),
+        std::log(0.0100f), std::log(0.0100f), std::log(0.0002f),
+        std::log(0.0100f), std::log(0.0100f), std::log(0.0002f),
+        std::log(0.0090f), std::log(0.00034f), std::log(0.0035f),
+        std::log(0.0090f), std::log(0.00034f), std::log(0.0035f),
+        kNan, std::log(0.0090f), std::log(0.0035f),
+    };
+    const std::vector<float> quats_h = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        std::cos(0.5f * th40), std::sin(0.5f * th40), 0.0f, 0.0f,
+        std::cos(0.5f * th70), std::sin(0.5f * th70), 0.0f, 0.0f,
+        std::cos(0.5f * th35), std::sin(0.5f * th35) * 0.57735027f,
+        std::sin(0.5f * th35) * 0.57735027f, std::sin(0.5f * th35) * 0.57735027f,
+        std::cos(0.5f * th4), std::sin(0.5f * th4), 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+    };
+    const std::vector<float> viewmat_h = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    const std::vector<float> nprior_h = {
+        0.0f, 0.0f, -kW, kW,
+        0.0f, 0.0f, -kW, kW,
+        0.0f, 0.0f, -kW, kW,
+        0.0f, 0.0f, -kW, kW,
+        0.0f, 0.0f, -kW, kW,
+        0.50f * kW, 0.0f, -0.50f * kW, kW,
+        0.25f * kW, 0.0f, -0.75f * kW, kW,
+        0.0f, 0.0f, -kTinyW, kTinyW,
+        0.0f, 0.0f, -kW, kW,
+        0.0f, 0.0f, -kW, kW,
+    };
+
+    const Tensor means = Tensor::from_vector(means_h, {kN, 3}, Device::CUDA);
+    const Tensor scales = Tensor::from_vector(scales_h, {kN, 3}, Device::CUDA);
+    const Tensor quats = Tensor::from_vector(quats_h, {kN, 4}, Device::CUDA);
+    const Tensor viewmat = Tensor::from_vector(viewmat_h, {4, 4}, Device::CUDA);
+    const Tensor nprior = Tensor::from_vector(nprior_h, {kN, 4}, Device::CUDA);
+    Tensor v_means = Tensor::zeros({kN, 3}, Device::CUDA);
+    Tensor v_scales = Tensor::zeros({kN, 3}, Device::CUDA);
+    Tensor v_quats = Tensor::zeros({kN, 4}, Device::CUDA);
+
+    gsplat_lfs::geometry_features_bwd(
+        means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), viewmat.ptr<float>(),
+        nullptr, v_means.ptr<float>(), v_quats.ptr<float>(),
+        kN, 1u, 8u, ::CameraModelType::PINHOLE, nullptr, nullptr,
+        v_scales.ptr<float>(), nprior.ptr<float>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto vs = v_scales.cpu().to_vector();
+    const auto vq = v_quats.cpu().to_vector();
+
+    // Exact double-precision scalar energy matching accumulate_normal_flatness_vjp (s_max detached).
+    auto eval_flat_energy = [&](const double ls0, const double ls1, const double ls2,
+                                const double qw, const double qx, const double qy, const double qz,
+                                const double s_max_ref, const double W_val) {
+        const double inv_n = 1.0 / std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+        const double w = qw * inv_n, x = qx * inv_n, y = qy * inv_n, z = qz * inv_n;
+        // t_w = (0, 0, -1) -> u_k = -R[2][k] (3rd row of R)
+        const double u[3] = {
+            -(2.0 * (x * z - w * y)),
+            -(2.0 * (y * z + w * x)),
+            -(1.0 - 2.0 * (x * x + y * y)),
+        };
+        const double r_floor2 = kNoiseFloor * kNoiseFloor;
+        const double r_axis2 = 0.25 * r_floor2;
+        const double s[3] = {std::exp(ls0), std::exp(ls1), std::exp(ls2)};
+        double q = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const double sh = s[k] / s_max_ref;
+            const double dk = std::max(0.0, sh * sh - r_axis2);
+            q += dk * u[k] * u[k];
+        }
+        if (q <= r_floor2) return 0.0;
+        const double ell = 0.5 * std::log(q / r_floor2);
+        return 0.5 * W_val * ell * ell;
+    };
+
+    // Row 0 (horizontal shelf): shrinks ONLY protruding Z; orthogonal X & Y stroke axes are exact zero.
+    EXPECT_FLOAT_EQ(vs[0 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs[0 * 3 + 1], 0.0f);
+    EXPECT_GT(vs[0 * 3 + 2], 1.0e-3f);
+    {
+        constexpr double kEps = 1.0e-5;
+        const double fd_z = (eval_flat_energy(scales_h[0], scales_h[1], double(scales_h[2]) + kEps,
+                                              1, 0, 0, 0, 0.0090, kW) -
+                             eval_flat_energy(scales_h[0], scales_h[1], double(scales_h[2]) - kEps,
+                                              1, 0, 0, 0, 0.0090, kW)) /
+                            (2.0 * kEps);
+        EXPECT_NEAR(vs[0 * 3 + 2], float(fd_z), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd_z))));
+    }
+
+    // Row 1 (40-deg tilted disk) & Row 2 (70-deg tilted ellipsoid):
+    // thin Z axis (0.3mm < 0.36mm) receives exact zero scale grad, all grads match FD, and torque reduces tilt (> 0).
+    for (int row : {1, 2}) {
+        EXPECT_FLOAT_EQ(vs[row * 3 + 2], 0.0f) << "row " << row;
+        EXPECT_GT(vq[row * 4 + 1], 1.0e-3f) << "row " << row << " must rotate tilt toward 0";
+        constexpr double kEps = 1.0e-5;
+        const double ls0 = scales_h[row * 3 + 0], ls1 = scales_h[row * 3 + 1], ls2 = scales_h[row * 3 + 2];
+        const double qw = quats_h[row * 4 + 0], qx = quats_h[row * 4 + 1],
+                     qy = quats_h[row * 4 + 2], qz = quats_h[row * 4 + 3];
+        for (int a = 0; a < 3; ++a) {
+            double p[3] = {ls0, ls1, ls2}, m[3] = {ls0, ls1, ls2};
+            p[a] += kEps;
+            m[a] -= kEps;
+            const double fd = (eval_flat_energy(p[0], p[1], p[2], qw, qx, qy, qz, 0.0090, kW) -
+                               eval_flat_energy(m[0], m[1], m[2], qw, qx, qy, qz, 0.0090, kW)) /
+                              (2.0 * kEps);
+            EXPECT_NEAR(vs[row * 3 + a], float(fd), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd))))
+                << "row " << row << " scale " << a;
+        }
+        for (int a = 0; a < 4; ++a) {
+            double p[4] = {qw, qx, qy, qz}, m[4] = {qw, qx, qy, qz};
+            p[a] += kEps;
+            m[a] -= kEps;
+            const double fd = (eval_flat_energy(ls0, ls1, ls2, p[0], p[1], p[2], p[3], 0.0090, kW) -
+                               eval_flat_energy(ls0, ls1, ls2, m[0], m[1], m[2], m[3], 0.0090, kW)) /
+                              (2.0 * kEps);
+            EXPECT_NEAR(vq[row * 4 + a], float(fd), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd))))
+                << "row " << row << " quat " << a;
+        }
+    }
+
+    // Row 3 (isotropic sphere): exact zero rotation torque (SO(3)-invariant), positive scale shrink.
+    for (int a = 0; a < 4; ++a) {
+        EXPECT_NEAR(vq[3 * 4 + a], 0.0f, 1.0e-6f) << "sphere quat " << a;
+    }
+    EXPECT_GT(vs[3 * 3 + 0] + vs[3 * 3 + 1] + vs[3 * 3 + 2], 1.0e-3f);
+
+    // Rows 4..6 (4-deg noise wall, equal 90-deg crease, asymmetric 90-deg crease): exact zero grad!
+    for (uint32_t r = 4u; r <= 6u; ++r) {
+        for (int a = 0; a < 3; ++a) {
+            EXPECT_FLOAT_EQ(vs[r * 3 + a], 0.0f) << "row " << r << " scale " << a;
+        }
+        for (int a = 0; a < 4; ++a) {
+            EXPECT_FLOAT_EQ(vq[r * 4 + a], 0.0f) << "row " << r << " quat " << a;
+        }
+    }
+
+    // Row 7 (tiny W = 1e-20 high-res shelf): exact linear scaling of Row 0 (no premature cutoff).
+    EXPECT_FLOAT_EQ(vs[7 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs[7 * 3 + 1], 0.0f);
+    const float expected_tiny = vs[0 * 3 + 2] * (kTinyW / kW);
+    EXPECT_GT(vs[7 * 3 + 2], 0.0f);
+    EXPECT_NEAR(vs[7 * 3 + 2], expected_tiny, 1.0e-3f * expected_tiny);
+
+    // Rows 8..9 (zero quat, NaN log-scale): exact finite zero (no NaN poisoning).
+    for (uint32_t r = 8u; r <= 9u; ++r) {
+        for (int a = 0; a < 3; ++a) {
+            EXPECT_TRUE(std::isfinite(vs[r * 3 + a])) << "row " << r << " scale " << a;
+            EXPECT_FLOAT_EQ(vs[r * 3 + a], 0.0f) << "row " << r << " scale " << a;
+        }
+        for (int a = 0; a < 4; ++a) {
+            EXPECT_TRUE(std::isfinite(vq[r * 4 + a])) << "row " << r << " quat " << a;
+            EXPECT_FLOAT_EQ(vq[r * 4 + a], 0.0f) << "row " << r << " quat " << a;
+        }
+    }
+}
+
+TEST(Phase1PhotometricTest, UnifiedNormalPriorBackwardParityAcrossMicroSplatPixelAndMasks) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+    using namespace geosun::splat::training::kernels;
+
+    constexpr int kW = 64;
+    constexpr int kH = 64;
+    constexpr size_t kPix = static_cast<size_t>(kW) * kH;
+    constexpr size_t kN = 4;
+
+    Camera cam(
+        Tensor::eye(3, Device::CPU),
+        Tensor::zeros({3}, Device::CPU),
+        60.0f, 60.0f, 32.0f, 32.0f,
+        Tensor{}, Tensor{},
+        geosun::splat::core::CameraModelType::PINHOLE,
+        "unified_norm_prior_test",
+        std::filesystem::path{}, std::filesystem::path{},
+        kW, kH, 0);
+
+    // 4 well-separated splats at Z = 2.0m (plus splat 1 occluded directly behind splat 0 along the same ray at Z = 2.2m):
+    //   0: Front horizontal shelf at (-0.45, -0.45, 2.0) on planar Solid wall -> strong Z-scale shrink.
+    //   1: Smaller horizontal shelf at (-0.495, -0.495, 2.2) directly behind splat 0's opaque core -> occluded (T << 1).
+    //   2: Flat wall surfel at (+0.45, -0.45, 2.0) straddling 90-deg normal corner seam (x == 45) -> zero flatness grad.
+    //   3: Horizontal shelf at (-0.45, +0.45, 2.0) inside Transition (192) mask band -> zero flatness grad.
+    const std::vector<float> means_h = {
+        -0.450f, -0.450f, 2.00f,
+        -0.495f, -0.495f, 2.20f,
+         0.450f, -0.450f, 2.00f,
+        -0.450f,  0.450f, 2.00f,
+    };
+    const std::vector<float> scales_h = {
+        std::log(0.12f), std::log(0.08f), std::log(0.06f),
+        std::log(0.04f), std::log(0.015f), std::log(0.025f),
+        std::log(0.10f), std::log(0.10f), std::log(0.002f),
+        std::log(0.10f), std::log(0.04f), std::log(0.06f),
+    };
+    const std::vector<float> quats_h = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+    };
+    const std::vector<float> opacs_h = {6.0f, 4.0f, 4.0f, 4.0f}; // sigmoid(6) = 0.9975 (opaque front core)
+
+    SplatData splats(
+        0,
+        Tensor::from_vector(means_h, {kN, 3}, Device::CUDA),
+        Tensor::zeros({kN, 1, 3}, Device::CUDA),
+        Tensor::empty({kN, 0, 3}, Device::CUDA),
+        Tensor::from_vector(scales_h, {kN, 3}, Device::CUDA),
+        Tensor::from_vector(quats_h, {kN, 4}, Device::CUDA),
+        Tensor::from_vector(opacs_h, {kN, 1}, Device::CUDA),
+        1.0f);
+
+    Tensor bg = Tensor::zeros({3}, Device::CUDA);
+    auto fwd = gsplat_rasterize_forward(
+        cam, splats, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
+    ASSERT_TRUE(fwd.has_value());
+    const auto& out = fwd->first;
+    const auto& ctx = fwd->second;
+
+    // Target normal: (0, 0, -1) everywhere except right of splat 2's center (x >= 46, y < 32) -> (1, 0, 0) 90-deg corner.
+    std::vector<float> tgt_h(3 * kPix, 0.0f);
+    std::vector<uint8_t> mask_h(kPix, 255u);
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const size_t p = static_cast<size_t>(y) * kW + x;
+            if (y < 32 && x >= 46) {
+                tgt_h[p] = 1.0f;
+            } else {
+                tgt_h[2 * kPix + p] = -1.0f;
+            }
+            if (y >= 32 && x < 32) {
+                mask_h[p] = 192u; // Transition band over splat 3
+            }
+        }
+    }
+    const Tensor tgt = Tensor::from_vector(tgt_h, {3, kH, kW}, Device::CUDA);
+    Tensor mask_cpu = Tensor::empty({kH, kW}, Device::CPU, DataType::UInt8);
+    std::memcpy(mask_cpu.ptr<uint8_t>(), mask_h.data(), mask_h.size());
+    const Tensor mask_t = mask_cpu.cuda();
+
+    Tensor grad_normal = Tensor::zeros({3, kH, kW}, Device::CUDA);
+    Tensor normal_prior = Tensor::zeros({3, kH, kW}, Device::CUDA);
+    Tensor loss_out = Tensor::zeros({1}, Device::CUDA);
+    Tensor partials = Tensor::empty({normal_loss_partial_count(kPix)}, Device::CUDA);
+    launch_normal_loss(
+        out.normal.ptr<float>(),
+        out.alpha.ptr<float>(),
+        tgt.ptr<float>(),
+        grad_normal.ptr<float>(),
+        loss_out.ptr<float>(),
+        partials.ptr<float>(),
+        kW, kH, 0.05f, nullptr, nullptr, nullptr,
+        mask_t.ptr<uint8_t>(), nullptr, true,
+        normal_prior.ptr<float>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    // Verify normal_prior_out is strictly zero in Transition band (y >= 32, x < 32) and non-zero on Solid splat 0.
+    const auto np_h = normal_prior.cpu().to_vector();
+    for (int y = 32; y < kH; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            const size_t p = static_cast<size_t>(y) * kW + x;
+            EXPECT_FLOAT_EQ(np_h[p], 0.0f);
+            EXPECT_FLOAT_EQ(np_h[kPix + p], 0.0f);
+            EXPECT_FLOAT_EQ(np_h[2 * kPix + p], 0.0f);
+        }
+    }
+
+    // Run 3 backward engines with ONLY normal_prior + grad_normal (zero RGB/depth/alpha grads, value_only_normal_grad=true):
+    //   1) Production gsplat_rasterize_backward (bwd_micro_kernel + AoS scatter)
+    //   2) Raw bwd_splat_kernel (non-AoS) + geometry_features_bwd
+    //   3) Raw per-pixel bwd_kernel + geometry_features_bwd
+    Tensor zero_img = Tensor::zeros({3, kH, kW}, Device::CUDA);
+    Tensor zero_alpha = Tensor::zeros({kH, kW}, Device::CUDA);
+    Tensor zero_depth = Tensor::zeros({1, kH, kW}, Device::CUDA);
+    Tensor zero_depth_sq = Tensor::zeros({1, kH, kW}, Device::CUDA);
+
+    AdamOptimizer opt(splats, AdamConfig{});
+    opt.allocate_gradients();
+    opt.zero_grad(0);
+    gsplat_rasterize_backward(
+        ctx, zero_img, zero_alpha, splats, opt,
+        Tensor{}, Tensor{}, Tensor{},
+        zero_depth, grad_normal, 0.f, {}, Tensor{}, zero_depth_sq, -1,
+        Tensor{}, Tensor{}, Tensor{}, Tensor{}, /*value_only_geometry_grad=*/true,
+        Tensor{}, Tensor{}, nullptr, nullptr, normal_prior);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto vs_micro = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+    const auto vq_micro = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+
+    auto run_raw_bwd = [&](const bool use_splat) {
+        const uint32_t active_n = ctx.vis_gids_ptr != nullptr ? ctx.nnz : ctx.N;
+        Tensor v_means = Tensor::zeros({kN, 3}, Device::CUDA);
+        Tensor v_quats = Tensor::zeros({kN, 4}, Device::CUDA);
+        Tensor v_scales = Tensor::zeros({kN, 3}, Device::CUDA);
+        Tensor v_colors = Tensor::zeros({active_n, ctx.channels}, Device::CUDA);
+        Tensor v_opac = Tensor::zeros({kN}, Device::CUDA);
+        Tensor splat_np = Tensor::zeros({active_n, 4}, Device::CUDA);
+
+        gsplat_lfs::RenderGradPlanes gp{};
+        gp.v_normal = grad_normal.ptr<float>();
+        gp.normal_prior = normal_prior.ptr<float>();
+        gp.splat_normal_prior = splat_np.ptr<float>();
+        gsplat_lfs::ExtraDepthBwd ed{};
+        ed.value_only_normal_grad = true;
+        ed.value_only_median_alpha = true;
+        gsplat_lfs::ScreenFootprint fp{};
+        if (use_splat) {
+            fp.means2d = ctx.means2d_ptr;
+            fp.conics = ctx.conics_ptr;
+            fp.radii = ctx.radii_ptr;
+            fp.tile_keys = ctx.sub_tile_masks ? ctx.isect_ids_ptr : nullptr;
+            fp.tile_keys32 = ctx.sub_tile_masks ? ctx.isect_keys32_ptr : nullptr;
+            fp.tile_order = ctx.tile_order_ptr;
+            fp.tile_keys32_exact_4x8 = ctx.sub_tile_masks && ctx.tile_keys32_exact_4x8;
+        }
+        gsplat_lfs::rasterize_to_pixels_from_world_3dgs_bwd(
+            ctx.means.ptr<float>(), ctx.quats.ptr<float>(), ctx.scales.ptr<float>(),
+            ctx.colors_ptr, ctx.opacities.ptr<float>(),
+            bg.ptr<float>(), nullptr, nullptr,
+            ctx.compensations_ptr, ctx.dilations_ptr,
+            1u, ctx.N, static_cast<uint32_t>(ctx.n_sort), ctx.channels,
+            ctx.image_width, ctx.image_height, ctx.tile_size,
+            ctx.viewmat_ptr, nullptr, ctx.K_ptr,
+            ctx.camera_model, ::UnscentedTransformParameters{}, ctx.shutter_type,
+            ctx.radial_ptr, ctx.tangential_ptr, ctx.thin_prism_ptr,
+            ctx.tile_offsets_ptr, ctx.flatten_ids_ptr,
+            ctx.render_alphas_ptr, ctx.last_ids_ptr,
+            nullptr, zero_alpha.ptr<float>(),
+            v_means.ptr<float>(), v_quats.ptr<float>(), v_scales.ptr<float>(),
+            v_colors.ptr<float>(), v_opac.ptr<float>(),
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            ctx.stream, gsplat_lfs::TileRange{}, fp,
+            {}, nullptr, gp, false, ed, ctx.vis_gids_ptr);
+        gsplat_lfs::geometry_features_bwd(
+            ctx.means.ptr<float>(), ctx.quats.ptr<float>(), ctx.scales.ptr<float>(),
+            ctx.viewmat_ptr, v_colors.ptr<float>(), v_means.ptr<float>(), v_quats.ptr<float>(),
+            active_n, 1u, ctx.channels, ctx.camera_model, ctx.stream, ctx.vis_gids_ptr,
+            v_scales.ptr<float>(), splat_np.ptr<float>());
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return std::make_pair(v_scales.cpu().to_vector(), v_quats.cpu().to_vector());
+    };
+
+    const auto [vs_pix, vq_pix] = run_raw_bwd(false);
+    const auto [vs_splat, vq_splat] = run_raw_bwd(true);
+
+    // 3-way exact parity across micro (AoS), splat (non-AoS), and per-pixel fallback kernels!
+    for (size_t i = 0; i < kN * 3; ++i) {
+        EXPECT_NEAR(vs_micro[i], vs_pix[i], 1.0e-5f) << "scale idx " << i;
+        EXPECT_NEAR(vs_splat[i], vs_pix[i], 1.0e-5f) << "scale idx " << i;
+    }
+    for (size_t i = 0; i < kN * 4; ++i) {
+        EXPECT_NEAR(vq_micro[i], vq_pix[i], 1.0e-5f) << "quat idx " << i;
+        EXPECT_NEAR(vq_splat[i], vq_pix[i], 1.0e-5f) << "quat idx " << i;
+    }
+
+    // Splat 0 (front horizontal shelf): strong Z shrink, exact zero on orthogonal X/Y stroke axes.
+    EXPECT_FLOAT_EQ(vs_micro[0 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs_micro[0 * 3 + 1], 0.0f);
+    EXPECT_GT(vs_micro[0 * 3 + 2], 1.0e-3f);
+
+    // Splat 1 (occluded behind opaque splat 0): transmittance naturally suppresses gradient (< 5% of front).
+    EXPECT_LT(vs_micro[1 * 3 + 2], 0.05f * vs_micro[0 * 3 + 2]);
+
+    // Splat 2 (flat surfel straddling 90-deg corner normal seam): coherence floor exempts it -> exact zero!
+    EXPECT_FLOAT_EQ(vs_micro[2 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs_micro[2 * 3 + 1], 0.0f);
+    EXPECT_FLOAT_EQ(vs_micro[2 * 3 + 2], 0.0f);
+
+    // Splat 3 (inside Transition 192 mask band): normal_prior_out == 0 -> exact zero scale grad!
+    EXPECT_FLOAT_EQ(vs_micro[3 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs_micro[3 * 3 + 1], 0.0f);
+    EXPECT_FLOAT_EQ(vs_micro[3 * 3 + 2], 0.0f);
+
+    // 4) Batched non-AoS compact_vjp fallback with strict LIFO arena_hooks (available_bytes() == 0
+    //    forces use_aos = false): verifies strict LIFO rewind order (nprior below compact_vjp) and parity!
+    if (ctx.vis_gids_ptr != nullptr && ctx.visible_splats_ptr != nullptr && ctx.nnz > 0 && ctx.n_sort > 0) {
+        constexpr size_t kArenaBytes = 4ULL * 1024u * 1024u;
+        Tensor arena_backing = Tensor::empty({kArenaBytes}, Device::CUDA, DataType::UInt8);
+        size_t arena_cursor = 0;
+        bool lifo_ok = true;
+        gsplat_lfs::IntersectArenaHooks strict_arena{
+            .allocate = [&](const size_t bytes) -> char* {
+                const size_t aligned = (bytes + 255u) & ~size_t(255u);
+                EXPECT_LE(arena_cursor + aligned, kArenaBytes);
+                char* const p = reinterpret_cast<char*>(arena_backing.ptr<uint8_t>()) + arena_cursor;
+                arena_cursor += aligned;
+                return p;
+            },
+            .mark = [&]() -> size_t { return arena_cursor; },
+            .rewind = [&](const size_t m) {
+                if (m > arena_cursor) {
+                    lifo_ok = false;
+                }
+                EXPECT_LE(m, arena_cursor) << "Non-LIFO arena rewind";
+                arena_cursor = m;
+            },
+            .retain_current = {},
+            .reserve = [&](const size_t bytes) { EXPECT_LE(bytes, kArenaBytes); },
+            .available_bytes = []() -> size_t { return 0u; }, // force non-AoS compact_vjp path
+            .retain_outputs = false,
+        };
+
+        const uint32_t tile_w = (ctx.image_width + ctx.tile_size - 1u) / ctx.tile_size;
+        const uint32_t tile_h = (ctx.image_height + ctx.tile_size - 1u) / ctx.tile_size;
+        const std::vector<gsplat_lfs::TileBatch> fake_batches = {
+            gsplat_lfs::TileBatch{
+                .tiles = gsplat_lfs::TileRange{0u, tile_w * tile_h},
+                .count = static_cast<uint32_t>(ctx.n_sort),
+            },
+        };
+        Tensor v_means_b = Tensor::zeros({kN, 3}, Device::CUDA);
+        Tensor v_quats_b = Tensor::zeros({kN, 4}, Device::CUDA);
+        Tensor v_scales_b = Tensor::zeros({kN, 3}, Device::CUDA);
+        Tensor v_opac_b = Tensor::zeros({kN}, Device::CUDA);
+        Tensor v_sh0_b = Tensor::zeros({kN, 1, 3}, Device::CUDA);
+        Tensor tpg_copy = Tensor::empty({ctx.nnz}, Device::CUDA, DataType::Int32);
+        ASSERT_EQ(cudaMemcpy(tpg_copy.ptr<int32_t>(), ctx.tiles_per_gauss_ptr,
+                             static_cast<size_t>(ctx.nnz) * sizeof(int32_t), cudaMemcpyDeviceToDevice),
+                  cudaSuccess);
+        gsplat_lfs::RenderGradPlanes gp_b{};
+        gp_b.v_normal = grad_normal.ptr<float>();
+        gp_b.normal_prior = normal_prior.ptr<float>();
+        gsplat_lfs::ExtraDepthBwd ed_b{};
+        ed_b.value_only_normal_grad = true;
+        ed_b.value_only_median_alpha = true;
+
+        gsplat_lfs::rasterize_from_world_with_sh_bwd(
+            ctx.means.ptr<float>(), ctx.quats.ptr<float>(), ctx.scales.ptr<float>(),
+            ctx.opacities.ptr<float>(), 0u, bg.ptr<float>(), nullptr, nullptr,
+            ctx.N, 1u, ctx.image_width, ctx.image_height, ctx.tile_size,
+            ctx.viewmat_ptr, nullptr, ctx.K_ptr, ctx.camera_model,
+            ctx.eps2d, ctx.near_plane, ctx.far_plane, ctx.radius_clip, ctx.scaling_modifier,
+            ctx.calc_compensations, static_cast<int>(ctx.render_mode),
+            ::UnscentedTransformParameters{}, ctx.shutter_type,
+            ctx.radial_ptr, ctx.tangential_ptr, ctx.thin_prism_ptr,
+            ctx.render_alphas_ptr, ctx.last_ids_ptr, ctx.tile_offsets_ptr, ctx.flatten_ids_ptr,
+            static_cast<uint32_t>(ctx.n_sort), ctx.colors_ptr, ctx.dirs_ptr,
+            ctx.radii_ptr, ctx.means2d_ptr, ctx.depths_ptr, ctx.compensations_ptr, ctx.dilations_ptr,
+            nullptr, zero_alpha.ptr<float>(),
+            v_means_b.ptr<float>(), v_quats_b.ptr<float>(), v_scales_b.ptr<float>(),
+            v_opac_b.ptr<float>(), v_sh0_b.ptr<float>(), nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            ctx.stream, fake_batches, tpg_copy.ptr<int32_t>(), ctx.viewmat_ptr,
+            ctx.conics_ptr, nullptr, nullptr, {}, nullptr, nullptr, ctx.unit_rays_ptr,
+            gp_b, {}, nullptr, false, nullptr, ed_b,
+            nullptr, 0u, nullptr, &strict_arena, ctx.vis_gids_ptr, ctx.nnz,
+            nullptr, ctx.visible_splats_ptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_TRUE(lifo_ok);
+        EXPECT_EQ(arena_cursor, 0u);
+        const auto vs_batch = v_scales_b.cpu().to_vector();
+        const auto vq_batch = v_quats_b.cpu().to_vector();
+        for (size_t i = 0; i < kN * 3; ++i) {
+            EXPECT_NEAR(vs_batch[i], vs_pix[i], 1.0e-5f) << "batched non-AoS scale idx " << i;
+        }
+        for (size_t i = 0; i < kN * 4; ++i) {
+            EXPECT_NEAR(vq_batch[i], vq_pix[i], 1.0e-5f) << "batched non-AoS quat idx " << i;
+        }
+    }
+}
+
+TEST(Phase1PhotometricTest, CulledFrontScreenShareRespectsAnisotropicEllipsoidGeometry) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
+
+    constexpr size_t N = 4;
+    constexpr float kLimit = 0.08f;
+    const auto logit = [](const float p) { return std::log(p / (1.0f - p)); };
+
+    // 0: Flat floor tile 21 cm directly in front of camera (s=(0.07,0.06,0.001)):
+    //    64 sigma clear of camera along thin normal -> must NOT falsely saturate to 1.0 (true share ~0.44).
+    // 1: Thin needle aligned along the viewing ray (s=(0.002,0.002,0.40), d=1.5m):
+    //    tiny cross-section perpendicular to ray -> share must stay below limit (written as 0).
+    // 2: True camera-swallowing fat sphere (s=(0.10,0.10,0.10), d=0.25m, 3.33*0.10 > 0.25):
+    //    camera is physically inside ellipsoid -> must saturate to 1.0.
+    // 3: Giant near-wall pancake (s=(0.102,0.090,0.0003), d=0.28m):
+    //    real half-angle ~50 deg -> must exceed 0.40 (far above 0.08 limit), not saturate to 1.0.
+    const std::vector<float> means_h = {
+        0.0f, 0.0f, 0.21f,
+        0.0f, 0.0f, 1.50f,
+        0.0f, 0.0f, 0.25f,
+        0.0f, 0.0f, 0.28f,
+    };
+    const std::vector<float> scales_h = {
+        std::log(0.070f), std::log(0.060f), std::log(0.001f),
+        std::log(0.002f), std::log(0.002f), std::log(0.400f),
+        std::log(0.100f), std::log(0.100f), std::log(0.100f),
+        std::log(0.102f), std::log(0.090f), std::log(0.0003f),
+    };
+    const std::vector<float> opacities_h = {
+        logit(0.80f),
+        logit(0.80f),
+        logit(0.80f),
+        logit(0.97f),
+    };
+    const std::vector<float> quats_h = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+    };
+    const std::vector<float> viewmat_h = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    const std::vector<float> cam_pos_h = {0.0f, 0.0f, 0.0f};
+
+    const Tensor means = Tensor::from_vector(means_h, {N, 3}, Device::CUDA);
+    const Tensor scales = Tensor::from_vector(scales_h, {N, 3}, Device::CUDA);
+    const Tensor opacities = Tensor::from_vector(opacities_h, {N}, Device::CUDA);
+    const Tensor quats = Tensor::from_vector(quats_h, {N, 4}, Device::CUDA);
+    const Tensor viewmat = Tensor::from_vector(viewmat_h, {4, 4}, Device::CUDA);
+    const Tensor cam_pos = Tensor::from_vector(cam_pos_h, {3}, Device::CUDA);
+    Tensor shares = Tensor::zeros({N}, Device::CUDA, DataType::Float32);
+
+    launch_accumulate_culled_front_screen_share(
+        means.ptr<float>(), scales.ptr<float>(), opacities.ptr<float>(), quats.ptr<float>(),
+        viewmat.ptr<float>(), cam_pos.ptr<float>(), true, 1.0f, 1.0f, kLimit,
+        shares.ptr<float>(), N);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto sh = shares.cpu().to_vector();
+    EXPECT_GT(sh[0], 0.35f);
+    EXPECT_LT(sh[0], 0.55f); // isotropic wrongly returns 1.0
+    EXPECT_FLOAT_EQ(sh[1], 0.0f); // ray-aligned needle is below limit; isotropic wrongly returns ~0.58
+    EXPECT_FLOAT_EQ(sh[2], 1.0f); // genuinely swallows camera
+    EXPECT_GT(sh[3], 0.40f);
+    EXPECT_LT(sh[3], 0.55f); // isotropic wrongly returns 1.0
 }
 
 TEST(Phase1PhotometricTest, DepthDistortionActiveInSparseDepthHolesAndSkipsRenderedEdges) {

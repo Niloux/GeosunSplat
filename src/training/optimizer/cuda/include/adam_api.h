@@ -120,8 +120,7 @@ namespace fast_lfs::optimizer {
         float screen_share_penalty = 0.0f,
         std::uint32_t sr_seed = 0,
         bool sb_comp_lr = false,
-        int grad_n_prims = -1,
-        float screen_share_log_scale_floor = -std::numeric_limits<float>::infinity());
+        int grad_n_prims = -1);
 
     // One launch over a fixed-size value batch of contiguous joint params
     // (means/sh0/scale/rot/opa).
@@ -145,8 +144,7 @@ namespace fast_lfs::optimizer {
         float screen_share_limit = 0.0f,
         float screen_share_penalty = 0.0f,
         const GutRegularizationArgs& gut_reg = {},
-        bool flush_only = false,
-        float screen_share_log_scale_floor = -std::numeric_limits<float>::infinity());
+        bool flush_only = false);
 
     // Zero-materialization GUT Spherical Beta Adam: derives v_sb_params directly
     // from v_colors [n_prims, color_stride] and dirs [n_prims, 3], adds v_means

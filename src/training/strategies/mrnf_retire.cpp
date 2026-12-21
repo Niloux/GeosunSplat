@@ -32,7 +32,7 @@ namespace geosun::splat::training {
         // of its opacity.
         constexpr float MRNF_COVERED_REACH = 0.5f;
         // Keep covered applies to splats whose largest axis is at least this many times the live median.
-        constexpr float MRNF_KEEP_COVERED_SIZE_FACTOR = kScreenShareScaleFloorFactor;
+        constexpr float MRNF_KEEP_COVERED_SIZE_FACTOR = 6.0f;
         // Peak blend weight below which a splat is dead: the retire quota takes dead splats first.
         constexpr float MRNF_RETIRE_DEAD_PEAK = 0.01f;
 
@@ -229,15 +229,8 @@ namespace geosun::splat::training {
     void MRNF::update_covered_size_floor(const geosun::splat::core::Tensor& prune_mask) {
         using namespace geosun::splat::core;
         _covered_log_size_floor = std::numeric_limits<float>::infinity();
-        _median_log_max_scale = -std::numeric_limits<float>::infinity();
-        const auto sync_optimizer_floor = [&]() {
-            if (_optimizer) {
-                _optimizer->set_screen_share_log_scale_floor(screen_share_log_scale_floor());
-            }
-        };
         const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
         if (n == 0) {
-            sync_optimizer_floor();
             return;
         }
         Tensor live = prune_mask.is_valid() && prune_mask.numel() == n ? prune_mask.logical_not()
@@ -248,7 +241,6 @@ namespace geosun::splat::training {
         live = live.contiguous();
         const size_t count = live.count_nonzero();
         if (count == 0) {
-            sync_optimizer_floor();
             return;
         }
         // The median of the largest log-scale is the log of the median largest axis (exp is monotone).
@@ -260,10 +252,8 @@ namespace geosun::splat::training {
         const float median_log =
             mrnf_strategy::launch_kth_largest(largest.ptr<float>(), live.ptr<bool>(), n, k, cur_stream);
         if (std::isfinite(median_log)) {
-            _median_log_max_scale = median_log;
             _covered_log_size_floor = median_log + std::log(MRNF_KEEP_COVERED_SIZE_FACTOR);
         }
-        sync_optimizer_floor();
     }
 
     // Keep covered: a large splat whose reach (peak blend weight over opacity) is below

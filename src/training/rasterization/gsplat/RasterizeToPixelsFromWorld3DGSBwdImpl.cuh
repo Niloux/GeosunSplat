@@ -813,6 +813,21 @@ namespace gsplat_lfs {
                 grad_planes, v_render_colors, cid, k, pix_id, image_height, image_width);
             has_gradient |= (v_render_c[k] != 0.f);
         }
+        float4 nprior_pix = make_float4(0.f, 0.f, 0.f, 0.f);
+        if constexpr (CDIM == 8) {
+            if (grad_planes.normal_prior != nullptr && active) {
+                const size_t np_pixels = static_cast<size_t>(image_width) * image_height;
+                const float* const np_base = grad_planes.normal_prior + static_cast<size_t>(cid) * 3u * np_pixels;
+                const float np0 = np_base[0u * np_pixels + pix_id];
+                const float np1 = np_base[1u * np_pixels + pix_id];
+                const float np2 = np_base[2u * np_pixels + pix_id];
+                const float np_sq = np0 * np0 + np1 * np1 + np2 * np2;
+                if (np_sq > 0.f && isfinite(np_sq)) {
+                    nprior_pix = make_float4(np0, np1, np2, sqrtf(np_sq));
+                    has_gradient = true;
+                }
+            }
+        }
 
         const bool have_bg = bg_images != nullptr || backgrounds != nullptr;
         float bg_accum = 0.f;
@@ -1020,6 +1035,7 @@ namespace gsplat_lfs {
                     }
                 }
                 float v_rgb_local[CDIM] = {0.f};
+                float nprior_local[4] = {0.f, 0.f, 0.f, 0.f};
                 vec3 v_mean_local = {0.f, 0.f, 0.f};
                 vec3 v_scale_local = {0.f, 0.f, 0.f};
                 vec4 v_quat_local = {0.f, 0.f, 0.f, 0.f};
@@ -1091,6 +1107,14 @@ namespace gsplat_lfs {
                             if (!skip_alpha) {
                                 v_alpha += (c_val * T - buffer[k] * ra) * v_c;
                                 buffer[k] += c_val * fac;
+                            }
+                        }
+                        if constexpr (CDIM == 8) {
+                            if (nprior_pix.w > 0.f && !suppress_ghost_meta) {
+                                nprior_local[0] = fac * nprior_pix.x;
+                                nprior_local[1] = fac * nprior_pix.y;
+                                nprior_local[2] = fac * nprior_pix.z;
+                                nprior_local[3] = fac * nprior_pix.w;
                             }
                         }
                         if constexpr (kHasRayDepth) {
@@ -1216,6 +1240,11 @@ namespace gsplat_lfs {
                         }
                     }
                     warpSum<CDIM>(v_rgb_local, warp);
+                    if constexpr (CDIM == 8) {
+                        if (grad_planes.splat_normal_prior != nullptr) {
+                            warpSum<4>(nprior_local, warp);
+                        }
+                    }
                     warpSum(v_mean_local, warp);
                     warpSum(v_scale_local, warp);
                     warpSum(v_quat_local, warp);
@@ -1236,6 +1265,15 @@ namespace gsplat_lfs {
                                     continue;
                             }
                             gpuAtomicAdd(v_rgb_ptr + k, v_rgb_local[k]);
+                        }
+                        if constexpr (CDIM == 8) {
+                            if (grad_planes.splat_normal_prior != nullptr && nprior_local[3] > 0.f) {
+                                float* const np_dst = grad_planes.splat_normal_prior + static_cast<size_t>(vid) * 4u;
+                                if (nprior_local[0] != 0.f) gpuAtomicAdd(np_dst + 0, nprior_local[0]);
+                                if (nprior_local[1] != 0.f) gpuAtomicAdd(np_dst + 1, nprior_local[1]);
+                                if (nprior_local[2] != 0.f) gpuAtomicAdd(np_dst + 2, nprior_local[2]);
+                                gpuAtomicAdd(np_dst + 3, nprior_local[3]);
+                            }
                         }
                         float* v_mean_ptr = (float*)(v_means) + 3 * g;
                         gpuAtomicAdd(v_mean_ptr, v_mean_local.x);
@@ -1432,6 +1470,7 @@ namespace gsplat_lfs {
         __shared__ float s_T[kSplatBwdPixels];
         __shared__ float s_buffer_dot[kSplatBwdPixels];
         __shared__ float s_v_c[kUsed][kSplatBwdPixels];
+        __shared__ float4 s_nprior[(CDIM == 8) ? kSplatBwdPixels : 1];
         __shared__ float s_tail[kSplatBwdPixels];
         __shared__ float s_error[kSplatBwdPixels];
         __shared__ float s_edge[kEdgeScoring ? kSplatBwdPixels : 1];
@@ -1531,6 +1570,7 @@ namespace gsplat_lfs {
         constexpr uint32_t kFlagEdge = 1u << 5;
         constexpr uint32_t kFlagVNorm = 1u << 6;
         constexpr uint32_t kFlagVd2 = 1u << 7;
+        constexpr uint32_t kFlagNormPrior = 1u << 8;
         uint32_t warp_flags = 0u;
         uint32_t n_active = 0u;
         int32_t bin_max = -1;
@@ -1552,6 +1592,7 @@ namespace gsplat_lfs {
             for (uint32_t k = 0; k < kUsed; ++k) {
                 v_color[k] = 0.f;
             }
+            float4 nprior_p = make_float4(0.f, 0.f, 0.f, 0.f);
             int32_t med_id = -1;
             float v_med = 0.f;
             float fs_lim = 0.f;
@@ -1579,6 +1620,20 @@ namespace gsplat_lfs {
                         v_color[k] = load_grad_plane<CDIM>(
                             grad_planes, v_render_colors, cid, k, pix, image_height, image_width);
                         has_gradient |= v_color[k] != 0.f;
+                    }
+                    if constexpr (CDIM == 8) {
+                        if (grad_planes.normal_prior != nullptr) {
+                            const float* const np_base =
+                                grad_planes.normal_prior + static_cast<size_t>(cid) * 3u * pixels;
+                            const float np0 = np_base[0u * pixels + pix];
+                            const float np1 = np_base[1u * pixels + pix];
+                            const float np2 = np_base[2u * pixels + pix];
+                            const float np_sq = np0 * np0 + np1 * np1 + np2 * np2;
+                            if (np_sq > 0.f && isfinite(np_sq)) {
+                                nprior_p = make_float4(np0, np1, np2, sqrtf(np_sq));
+                                has_gradient = true;
+                            }
+                        }
                     }
                     if constexpr (kExtraDepth && kHasRayDepth) {
                         const size_t epix = static_cast<size_t>(cid) * pixels + pix;
@@ -1676,6 +1731,7 @@ namespace gsplat_lfs {
             if constexpr (CDIM == 8) {
                 if (__any_sync(0xffffffffu, active_p && (v_color[4] != 0.f || v_color[5] != 0.f || v_color[6] != 0.f))) warp_flags |= kFlagVNorm;
                 if (__any_sync(0xffffffffu, active_p && v_color[7] != 0.f)) warp_flags |= kFlagVd2;
+                if (__any_sync(0xffffffffu, active_p && nprior_p.w > 0.f)) warp_flags |= kFlagNormPrior;
             }
             if (active_p) {
                 const uint32_t dst = n_active + __popc(active_mask & ((1u << lane) - 1u));
@@ -1693,6 +1749,9 @@ namespace gsplat_lfs {
                     if (have_bg && k < 3u) {
                         bg += (bg_images != nullptr ? bg_images[k * pixels + pix] : backgrounds[k]) * v_c;
                     }
+                }
+                if constexpr (CDIM == 8) {
+                    s_nprior[dst] = nprior_p;
                 }
                 s_tail[dst] = T_final * (v_a - (have_bg ? bg : 0.f));
                 s_error[dst] = err_p;
@@ -1929,6 +1988,8 @@ namespace gsplat_lfs {
                 float dens_e = 0.f;
                 float edge_score = 0.f;
                 float blend_peak = 0.f;
+                vec3 nprior_T{0.f};
+                float nprior_W = 0.f;
                 bool touched = false;
                 bool has_geom_grad = false;
 
@@ -2040,6 +2101,15 @@ namespace gsplat_lfs {
                                                     color_dot += rgb[sc] * v_c;
                                                 }
                                             }
+                                        }
+                                    }
+                                    if ((warp_flags & kFlagNormPrior) && !suppress_ghost_meta) {
+                                        const float4 np_cur = s_nprior[p];
+                                        if (np_cur.w > 0.f) {
+                                            nprior_T.x += fac * np_cur.x;
+                                            nprior_T.y += fac * np_cur.y;
+                                            nprior_T.z += fac * np_cur.z;
+                                            nprior_W += fac * np_cur.w;
                                         }
                                     }
                                 }
@@ -2259,6 +2329,14 @@ namespace gsplat_lfs {
                                 gpuAtomicAdd(&dst->f[slot], v_rgb[sc]);
                             }
                         }
+                        if constexpr (CDIM == 8) {
+                            if (nprior_W > 0.f) {
+                                if (nprior_T.x != 0.f) gpuAtomicAdd(&dst->f[28], nprior_T.x);
+                                if (nprior_T.y != 0.f) gpuAtomicAdd(&dst->f[29], nprior_T.y);
+                                if (nprior_T.z != 0.f) gpuAtomicAdd(&dst->f[30], nprior_T.z);
+                                gpuAtomicAdd(&dst->f[31], nprior_W);
+                            }
+                        }
                         if (blend_peak_out && blend_peak > 0.f) {
                             atomicMax(reinterpret_cast<int*>(&dst->f[19]), __float_as_int(blend_peak));
                         }
@@ -2276,6 +2354,15 @@ namespace gsplat_lfs {
                     for (uint32_t sc = 0; sc < kSplatColors; ++sc) {
                         if (v_rgb[sc] != 0.f) {
                             gpuAtomicAdd(v_rgb_ptr + bwd_splat_channel<CDIM>(sc), v_rgb[sc]);
+                        }
+                    }
+                    if constexpr (CDIM == 8) {
+                        if (grad_planes.splat_normal_prior != nullptr && nprior_W > 0.f) {
+                            float* const np_dst = grad_planes.splat_normal_prior + static_cast<size_t>(vid) * 4u;
+                            if (nprior_T.x != 0.f) gpuAtomicAdd(np_dst + 0, nprior_T.x);
+                            if (nprior_T.y != 0.f) gpuAtomicAdd(np_dst + 1, nprior_T.y);
+                            if (nprior_T.z != 0.f) gpuAtomicAdd(np_dst + 2, nprior_T.z);
+                            gpuAtomicAdd(np_dst + 3, nprior_W);
                         }
                     }
                     if (has_geom_grad) {

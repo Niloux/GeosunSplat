@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "FromWorldRay.cuh"
 #include "GeometryFeatures.h"
+#include "NormalFlatness.cuh"
 #include "SphericalBeta.h"
 #include "Utils.cuh"
 #include "core/cuda_error.hpp"
@@ -222,7 +223,8 @@ namespace gsplat_lfs {
         template <bool Backward>
         __global__ void features_kernel(const float* means, const float* quats, const float* scales,
                                         const float* views, float* features,
-                                        const float* gf, float* gm, float* gq,
+                                        const float* gf, float* gm, float* gq, float* gs,
+                                        const float* splat_normal_prior,
                                         uint32_t N, uint32_t C, uint32_t channels, CameraModelType /*model*/,
                                         const int32_t* radii, const int32_t* vis_gids) {
             if (channels != 8)
@@ -238,45 +240,90 @@ namespace gsplat_lfs {
             if (i >= N * C)
                 return;
             float gf0 = 0.f, gf1 = 0.f, gf2 = 0.f;
+            float4 nprior = make_float4(0.f, 0.f, 0.f, 0.f);
+            bool has_norm = false;
+            bool has_flat = false;
             if constexpr (!Backward) {
                 if (radii != nullptr && (radii[2 * i] <= 0 || radii[2 * i + 1] <= 0))
                     return;
             } else {
-                gf0 = gf[i * channels + 4];
-                gf1 = gf[i * channels + 5];
-                gf2 = gf[i * channels + 6];
-                if (gf0 == 0.f && gf1 == 0.f && gf2 == 0.f)
+                if (gf != nullptr) {
+                    gf0 = gf[i * channels + 4];
+                    gf1 = gf[i * channels + 5];
+                    gf2 = gf[i * channels + 6];
+                    has_norm = (gf0 != 0.f || gf1 != 0.f || gf2 != 0.f);
+                }
+                if (splat_normal_prior != nullptr) {
+                    const float* const np = splat_normal_prior + static_cast<size_t>(i) * 4u;
+                    nprior = make_float4(np[0], np[1], np[2], np[3]);
+                    has_flat = (nprior.w > 0.f);
+                }
+                if (!has_norm && !has_flat)
                     return;
             }
             const uint32_t g = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[i]) : (i % N);
             const float* v = (C == 1u) ? s_v0 : (views + (i / N) * 16);
             const mat3 V = camera_rotation(v);
-            const vec3 p = V * vec3(means[3 * g], means[3 * g + 1], means[3 * g + 2]) + vec3(v[3], v[7], v[11]);
             (void)gm;
             const float4 q4 = *reinterpret_cast<const float4*>(quats + static_cast<size_t>(g) * 4u);
             const vec4 q(q4.x, q4.y, q4.z, q4.w);
-            const int axis = min_axis(scales + 3 * g);
-            const vec3 normal = V * quat_rotmat_col(q, axis);
-            const float sign = dot(normal, p) > 0 ? -1.f : 1.f;
+            const vec3 raw_scale(scales[3 * g + 0], scales[3 * g + 1], scales[3 * g + 2]);
             if constexpr (!Backward) {
+                const vec3 p = V * vec3(means[3 * g], means[3 * g + 1], means[3 * g + 2]) + vec3(v[3], v[7], v[11]);
+                const int axis = min_axis(scales + 3 * g);
+                const vec3 normal = V * quat_rotmat_col(q, axis);
+                const float sign = dot(normal, p) > 0 ? -1.f : 1.f;
                 for (int c = 0; c < 3; ++c)
                     features[i * channels + 4 + c] = sign * normal[c];
             } else {
-                const vec3 gn = sign * (transpose(V) * vec3(gf0, gf1, gf2));
+                const mat3 R = quat_to_rotmat(q);
                 mat3 gR(0.f);
-                gR[axis] = gn;
+                vec3 g_log_scale(0.f);
+                if (has_norm) {
+                    const vec3 p = V * vec3(means[3 * g], means[3 * g + 1], means[3 * g + 2]) + vec3(v[3], v[7], v[11]);
+                    const int axis = min_axis(scales + 3 * g);
+                    const vec3 normal = V * (axis == 0 ? R[0] : (axis == 1 ? R[1] : R[2]));
+                    const float sign = dot(normal, p) > 0 ? -1.f : 1.f;
+                    const vec3 gn = sign * (transpose(V) * vec3(gf0, gf1, gf2));
+                    if (axis == 0) gR[0] = gn;
+                    else if (axis == 1) gR[1] = gn;
+                    else gR[2] = gn;
+                }
+                bool has_gR = has_norm;
+                if (has_flat) {
+                    const float qn2 = dot(q, q);
+                    if (qn2 >= 1.0e-8f && isfinite(qn2)) {
+                        has_gR |= accumulate_normal_flatness_vjp(raw_scale, R, V, nprior, g_log_scale, gR);
+                    }
+                }
                 vec4 grad(0.f);
-                quat_to_rotmat_vjp(q, gR, grad);
+                if (has_gR) {
+                    quat_to_rotmat_vjp(q, gR, grad);
+                }
                 if (C == 1u) {
                     // For C == 1, g is strictly unique across i in [0, N): lock-free direct writes.
-                    float* const dst = gq + static_cast<size_t>(g) * 4u;
-                    dst[0] += grad[0];
-                    dst[1] += grad[1];
-                    dst[2] += grad[2];
-                    dst[3] += grad[3];
+                    if (gq != nullptr && (grad[0] != 0.f || grad[1] != 0.f || grad[2] != 0.f || grad[3] != 0.f)) {
+                        float* const dst = gq + static_cast<size_t>(g) * 4u;
+                        dst[0] += grad[0];
+                        dst[1] += grad[1];
+                        dst[2] += grad[2];
+                        dst[3] += grad[3];
+                    }
+                    if (gs != nullptr) {
+                        if (g_log_scale.x != 0.f) gs[3 * g + 0] += g_log_scale.x;
+                        if (g_log_scale.y != 0.f) gs[3 * g + 1] += g_log_scale.y;
+                        if (g_log_scale.z != 0.f) gs[3 * g + 2] += g_log_scale.z;
+                    }
                 } else {
-                    for (int c = 0; c < 4; ++c)
-                        atomicAdd(gq + 4 * g + c, grad[c]);
+                    if (gq != nullptr) {
+                        for (int c = 0; c < 4; ++c)
+                            if (grad[c] != 0.f) atomicAdd(gq + 4 * g + c, grad[c]);
+                    }
+                    if (gs != nullptr) {
+                        if (g_log_scale.x != 0.f) atomicAdd(gs + 3 * g + 0, g_log_scale.x);
+                        if (g_log_scale.y != 0.f) atomicAdd(gs + 3 * g + 1, g_log_scale.y);
+                        if (g_log_scale.z != 0.f) atomicAdd(gs + 3 * g + 2, g_log_scale.z);
+                    }
                 }
             }
         }
@@ -294,16 +341,18 @@ namespace gsplat_lfs {
                                const int32_t* radii, const int32_t* vis_gids) {
         if (!N || !C)
             return;
-        features_kernel<false><<<(N * C + 255) / 256, 256, 0, stream>>>(m, q, s, v, f, nullptr, nullptr, nullptr, N, C, channels, model, radii, vis_gids);
+        features_kernel<false><<<(N * C + 255) / 256, 256, 0, stream>>>(
+            m, q, s, v, f, nullptr, nullptr, nullptr, nullptr, nullptr, N, C, channels, model, radii, vis_gids);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.forward");
     }
     void geometry_features_bwd(const float* m, const float* q, const float* s, const float* v,
                                const float* gf, float* gm, float* gq,
                                uint32_t N, uint32_t C, uint32_t channels, CameraModelType model, cudaStream_t stream,
-                               const int32_t* vis_gids) {
+                               const int32_t* vis_gids, float* gs, const float* splat_normal_prior) {
         if (!N || !C)
             return;
-        features_kernel<true><<<(N * C + 255) / 256, 256, 0, stream>>>(m, q, s, v, nullptr, gf, gm, gq, N, C, channels, model, nullptr, vis_gids);
+        features_kernel<true><<<(N * C + 255) / 256, 256, 0, stream>>>(
+            m, q, s, v, nullptr, gf, gm, gq, gs, splat_normal_prior, N, C, channels, model, nullptr, vis_gids);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.backward");
     }
     void flatten_scale_grad(const float* s, float* gs, uint32_t N, float weight, cudaStream_t stream,

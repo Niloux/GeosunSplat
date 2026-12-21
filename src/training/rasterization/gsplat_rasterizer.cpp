@@ -1434,7 +1434,8 @@ namespace geosun::splat::training {
         const core::Tensor& behind_surface_limit,
         const core::Tensor& behind_surface_weight,
         const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd,
-        bool* out_mrnf_fused_applied) {
+        bool* out_mrnf_fused_applied,
+        const geosun::splat::core::Tensor& normal_prior) {
         if (out_mrnf_fused_applied != nullptr) {
             *out_mrnf_fused_applied = false;
         }
@@ -1461,7 +1462,7 @@ namespace geosun::splat::training {
             for (const core::Tensor* gradient :
                  {static_cast<const core::Tensor*>(&grad_image), &grad_alpha, &grad_depth, &grad_normal, &grad_depth_sq,
                   &grad_median_depth, &free_space_limit, &free_space_weight, &grad_depth_value_only,
-                  &behind_surface_limit, &behind_surface_weight}) {
+                  &behind_surface_limit, &behind_surface_weight, &normal_prior}) {
                 if (gradient->is_valid() && gradient->numel() > 0) {
                     gradient->sync_to_stream(stream);
                 }
@@ -1580,6 +1581,7 @@ namespace geosun::splat::training {
                     if (channels == 8) {
                         grad_planes.v_normal = bind_grad(grad_normal, 3);
                         grad_planes.v_depth_sq = bind_grad(grad_depth_sq, 1);
+                        grad_planes.normal_prior = bind_grad(normal_prior, 3);
                     }
                 } else {
                     const size_t plane_bytes = static_cast<size_t>(H) * W * sizeof(float);
@@ -1719,7 +1721,7 @@ namespace geosun::splat::training {
                 optimizer.collect_projected_screen_share() &&
                 shares.is_valid() && shares.numel() == N && N > 0 &&
                 ctx.cam_position_ptr != nullptr && ctx.means.is_valid() &&
-                ctx.scales.is_valid() && ctx.opacities.is_valid();
+                ctx.scales.is_valid() && ctx.quats.is_valid() && ctx.opacities.is_valid();
             const float ss_limit = want_screen_share ? optimizer.screen_share_limit() : 0.0f;
             bool coalesced_screen_share_ran = false;
             const bool coalesce_share_in_clear =
@@ -2078,6 +2080,7 @@ namespace geosun::splat::training {
             }
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
+
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
             if (densification_rows.weight != nullptr && (pixel_error_map_ptr != nullptr || stage_means)) {
@@ -2103,7 +2106,7 @@ namespace geosun::splat::training {
                     if (share_n > 0) {
                         kernels::launch_accumulate_angular_screen_share(
                             ctx.radii_ptr, ctx.means.ptr<float>(), ctx.scales.ptr<float>(),
-                            ctx.opacities.ptr<float>(), ctx.cam_position_ptr,
+                            ctx.quats.ptr<float>(), ctx.opacities.ptr<float>(), ctx.cam_position_ptr,
                             shares.ptr<float>(), share_n, stream, ctx.vis_gids_ptr);
                     }
                 }

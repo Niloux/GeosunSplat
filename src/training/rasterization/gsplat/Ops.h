@@ -268,7 +268,7 @@ namespace gsplat_lfs {
     //   Sector 0 [0..7]:   v_Mt[0..7] (column-major mat3 gradient)
     //   Sector 1 [8..12]:  v_Mt[8], v_gro[0..2], v_opac; [13..15] padding
     //   Sector 2 [16..22]: v_rgb[0..2], blend_peak (atomicMax), dens_w, dens_e, edge_score; [23] padding
-    //   Sector 3 [24..26]: v_norm[0..2]; [27..31] padding
+    //   Sector 3 [24..26]: v_norm[0..2]; [27] padding; [28..31]: normal_prior (T_cam[0..2], W_sum)
     struct alignas(128) CompactVjpLine {
         float f[32];
     };
@@ -507,10 +507,12 @@ namespace gsplat_lfs {
     };
 
     struct RenderGradPlanes {
-        const float* v_rgb = nullptr;      // [3, H, W] CHW
-        const float* v_depth = nullptr;    // [1, H, W]
-        const float* v_normal = nullptr;   // [3, H, W] CHW
-        const float* v_depth_sq = nullptr; // [1, H, W]
+        const float* v_rgb = nullptr;        // [3, H, W] CHW
+        const float* v_depth = nullptr;      // [1, H, W]
+        const float* v_normal = nullptr;     // [3, H, W] CHW
+        const float* v_depth_sq = nullptr;   // [1, H, W]
+        const float* normal_prior = nullptr; // [C, 3, H, W] CHW: w_tilde(p) * t_hat(p) on solid pixels (0 if inactive)
+        float* splat_normal_prior = nullptr; // [C * active_n, 4] non-AoS fallback accumulator (T_cam[0..2], W_sum)
 
 #ifdef __CUDACC__
         __host__ __device__

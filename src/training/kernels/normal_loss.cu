@@ -26,11 +26,12 @@ namespace geosun::splat::training::kernels {
 
         struct PixelSample {
             bool active;
+            bool is_solid;
             float alpha;
+            float inv_raw_alpha;
             float cos;
             float3 target_hat;
-            float3 render_hat;
-            float render_norm;
+            float3 render_bar;
             float target_norm;
         };
 
@@ -69,6 +70,7 @@ namespace geosun::splat::training::kernels {
                 }
                 effective_alpha *= w;
             }
+            bool is_solid = true;
             if (mask_is_band) {
                 if (mask_f32 != nullptr) {
                     const float m = mask_f32[idx];
@@ -77,6 +79,7 @@ namespace geosun::splat::training::kernels {
                     }
                     if (m <= kMaskSolidMin) {
                         effective_alpha *= kNormalLossTransitionWeightScale;
+                        is_solid = false;
                     }
                 } else if (mask_u8 != nullptr) {
                     const uint8_t m = mask_u8[idx];
@@ -85,6 +88,7 @@ namespace geosun::splat::training::kernels {
                     }
                     if (m <= kMaskSolidByteMin) {
                         effective_alpha *= kNormalLossTransitionWeightScale;
+                        is_solid = false;
                     }
                 }
             }
@@ -93,21 +97,18 @@ namespace geosun::splat::training::kernels {
             if (t_norm < kNormalLossMinPriorNorm) {
                 return s;
             }
-            const float n_norm = sqrtf(nx * nx + ny * ny + nz * nz);
-            if (n_norm < kNormalLossMinRenderNorm) {
-                return s;
-            }
 
             const float t_rcp = 1.0f / t_norm;
-            const float n_rcp = 1.0f / n_norm;
+            const float inv_raw_alpha = 1.0f / a;
             s.target_hat = make_float3(tx * t_rcp, ty * t_rcp, tz * t_rcp);
-            s.render_hat = make_float3(nx * n_rcp, ny * n_rcp, nz * n_rcp);
-            s.cos = s.render_hat.x * s.target_hat.x +
-                    s.render_hat.y * s.target_hat.y +
-                    s.render_hat.z * s.target_hat.z;
+            s.render_bar = make_float3(nx * inv_raw_alpha, ny * inv_raw_alpha, nz * inv_raw_alpha);
+            s.cos = s.render_bar.x * s.target_hat.x +
+                    s.render_bar.y * s.target_hat.y +
+                    s.render_bar.z * s.target_hat.z;
             s.alpha = effective_alpha;
-            s.render_norm = n_norm;
+            s.inv_raw_alpha = inv_raw_alpha;
             s.target_norm = t_norm;
+            s.is_solid = is_solid;
             s.active = true;
             return s;
         }
@@ -212,6 +213,7 @@ namespace geosun::splat::training::kernels {
             const bool mask_is_band,
             float* __restrict__ grad_normal,
             float* __restrict__ grad_target_normal,
+            float* __restrict__ normal_prior_out,
             const float* __restrict__ finals,
             double* __restrict__ block_partials,
             const size_t num_pixels,
@@ -236,30 +238,53 @@ namespace geosun::splat::training::kernels {
                         grad_target_normal[num_pixels + idx] = 0.0f;
                         grad_target_normal[2 * num_pixels + idx] = 0.0f;
                     }
+                    if (normal_prior_out) {
+                        normal_prior_out[idx] = 0.0f;
+                        normal_prior_out[num_pixels + idx] = 0.0f;
+                        normal_prior_out[2 * num_pixels + idx] = 0.0f;
+                    }
                     continue;
                 }
 
-                // L(cos) = c + sqrt(max(c, 1e-8)), where c = 0.5 * (1 - cos) = 0.25 * ||n_hat - t_hat||^2.
-                // Using the chord length avoids catastrophic float32 cancellation near cos == 1 (small angles).
-                // dL/dcos = -0.5 * (1 + 0.5 / sqrt(c)) for c > 1e-8 (bounded tangential pull <= 0.88).
-                const float dx = s.render_hat.x - s.target_hat.x;
-                const float dy = s.render_hat.y - s.target_hat.y;
-                const float dz = s.render_hat.z - s.target_hat.z;
-                const float c = fminf(0.25f * (dx * dx + dy * dy + dz * dz), 1.0f);
-                const float c_safe = fmaxf(c, kSqrtEps);
-                const float loss_val = c + sqrtf(c_safe);
+                // Alpha-normalized sharpened chord loss:
+                //   n_bar = N_sum / alpha, c = 0.25 * ||n_bar - t_hat||^2,
+                //   L(c) = c + sqrt(c + eps) - sqrt(eps).
+                // On coherent unit-normal surfaces (||n_bar|| == 1), c == 0.5 * (1 - cos)
+                // without float32 cancellation near cos == 1, and gradient norm stays bounded
+                // (~0.5 at small angles). On cancelling opposing surfels (||n_bar|| < 1),
+                // n_bar - t_hat retains a direct restoring gradient along t_hat with no
+                // 1/||N_sum|| singularity and no cancellation nullspace.
+                constexpr float kSqrtEpsRoot = 1.0e-4f;
+                const float dx = s.render_bar.x - s.target_hat.x;
+                const float dy = s.render_bar.y - s.target_hat.y;
+                const float dz = s.render_bar.z - s.target_hat.z;
+                const float c = 0.25f * (dx * dx + dy * dy + dz * dz);
+                const float c_safe = c + kSqrtEps;
+                const float loss_val = c + (sqrtf(c_safe) - kSqrtEpsRoot);
                 sums[0] += static_cast<double>(s.alpha) * static_cast<double>(loss_val);
 
-                const float dL_dcos = -0.5f * (1.0f + (c > kSqrtEps ? (0.5f * rsqrtf(c_safe)) : 0.0f));
-                const float scale = (dL_dcos * inv_norm * s.alpha) / s.render_norm;
-                grad_normal[idx] = scale * (s.target_hat.x - s.cos * s.render_hat.x);
-                grad_normal[num_pixels + idx] = scale * (s.target_hat.y - s.cos * s.render_hat.y);
-                grad_normal[2 * num_pixels + idx] = scale * (s.target_hat.z - s.cos * s.render_hat.z);
+                const float dL_dc = 1.0f + 0.5f * rsqrtf(c_safe);
+                const float w_pixel = (inv_norm * s.alpha) * s.inv_raw_alpha;
+                const float scale = 0.5f * dL_dc * w_pixel;
+                grad_normal[idx] = scale * dx;
+                grad_normal[num_pixels + idx] = scale * dy;
+                grad_normal[2 * num_pixels + idx] = scale * dz;
+                if (normal_prior_out) {
+                    if (s.is_solid) {
+                        normal_prior_out[idx] = w_pixel * s.target_hat.x;
+                        normal_prior_out[num_pixels + idx] = w_pixel * s.target_hat.y;
+                        normal_prior_out[2 * num_pixels + idx] = w_pixel * s.target_hat.z;
+                    } else {
+                        normal_prior_out[idx] = 0.0f;
+                        normal_prior_out[num_pixels + idx] = 0.0f;
+                        normal_prior_out[2 * num_pixels + idx] = 0.0f;
+                    }
+                }
                 if (grad_target_normal) {
-                    const float t_scale = (dL_dcos * inv_norm * s.alpha) / s.target_norm;
-                    grad_target_normal[idx] = t_scale * (s.render_hat.x - s.cos * s.target_hat.x);
-                    grad_target_normal[num_pixels + idx] = t_scale * (s.render_hat.y - s.cos * s.target_hat.y);
-                    grad_target_normal[2 * num_pixels + idx] = t_scale * (s.render_hat.z - s.cos * s.target_hat.z);
+                    const float t_scale = (-0.5f * dL_dc * inv_norm * s.alpha) / s.target_norm;
+                    grad_target_normal[idx] = t_scale * (s.render_bar.x - s.cos * s.target_hat.x);
+                    grad_target_normal[num_pixels + idx] = t_scale * (s.render_bar.y - s.cos * s.target_hat.y);
+                    grad_target_normal[2 * num_pixels + idx] = t_scale * (s.render_bar.z - s.cos * s.target_hat.z);
                 }
             }
             reduce_and_store(sums, block_partials, num_blocks);
@@ -303,6 +328,7 @@ namespace geosun::splat::training::kernels {
             const uint8_t* mask_u8,
             const float* mask_f32,
             const bool mask_is_band,
+            float* normal_prior_out,
             const cudaStream_t stream) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const int num_blocks = static_cast<int>(normal_loss_block_count(num_pixels));
@@ -337,6 +363,7 @@ namespace geosun::splat::training::kernels {
                 mask_is_band,
                 grad_normal,
                 grad_target_normal,
+                normal_prior_out,
                 finals,
                 block_partials,
                 num_pixels,
@@ -366,7 +393,8 @@ namespace geosun::splat::training::kernels {
         float* grad_target_normal,
         const uint8_t* mask_u8,
         const float* mask_f32,
-        const bool mask_is_band) {
+        const bool mask_is_band,
+        float* normal_prior_out) {
         stream = resolve_stream(stream);
         if (pixel_weight) {
             launch_normal_loss_impl<true>(
@@ -384,6 +412,7 @@ namespace geosun::splat::training::kernels {
                 mask_u8,
                 mask_f32,
                 mask_is_band,
+                normal_prior_out,
                 stream);
         } else {
             launch_normal_loss_impl<false>(
@@ -401,6 +430,7 @@ namespace geosun::splat::training::kernels {
                 mask_u8,
                 mask_f32,
                 mask_is_band,
+                normal_prior_out,
                 stream);
         }
     }

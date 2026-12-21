@@ -19,7 +19,9 @@ namespace gsplat_lfs {
                                float* grad_means, float* grad_quats,
                                uint32_t N, uint32_t C, uint32_t channels,
                                CameraModelType model, cudaStream_t stream,
-                               const int32_t* vis_gids = nullptr);
+                               const int32_t* vis_gids = nullptr,
+                               float* grad_scales = nullptr,
+                               const float* splat_normal_prior = nullptr);
     void flatten_scale_grad(const float* scales, float* grad_scales, uint32_t N,
                             float weight, cudaStream_t stream, const float* blend_peak = nullptr);
     void geometry_camera_rays(float* rays, uint32_t width, uint32_t height,

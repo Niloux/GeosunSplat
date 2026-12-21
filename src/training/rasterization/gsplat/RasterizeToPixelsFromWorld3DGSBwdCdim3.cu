@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "NormalFlatness.cuh"
 #include "RasterizeToPixelsFromWorld3DGSBwdImpl.cuh"
 #include "training/screen_share.cuh"
 
@@ -184,9 +185,10 @@ namespace gsplat_lfs {
                     const int32_t g_sh = (vis_gids != nullptr) ? vis_gids[vid] : static_cast<int32_t>(vid);
                     const float* const mp = means + static_cast<size_t>(g_sh) * 3u;
                     const float* const sp = scales + static_cast<size_t>(g_sh) * 3u;
+                    const float4 q_sh = reinterpret_cast<const float4*>(quats)[g_sh];
                     const float share = geosun::splat::training::gaussian_screen_share(
                         mp[0], mp[1], mp[2], s_cam_pos[0], s_cam_pos[1], s_cam_pos[2],
-                        sp[0], sp[1], sp[2], opacities[g_sh]);
+                        sp[0], sp[1], sp[2], q_sh.x, q_sh.y, q_sh.z, q_sh.w, opacities[g_sh]);
                     fused.shares_out[g_sh] = fmaxf(fused.shares_out[g_sh], share);
                 }
                 if (v_colors != nullptr && overwrite_v_colors && !skip_untouched_v_colors) {
@@ -230,6 +232,7 @@ namespace gsplat_lfs {
             const float v_opac_in = compact_vjp.aos[vid].f[12];
             const float4 v5 = line4[5]; // dens_w, dens_e, edge_score, pad
             const float4 v6 = (channels == 8u) ? line4[6] : make_float4(0.f, 0.f, 0.f, 0.f); // norm0, norm1, norm2, pad
+            const float4 v7 = (channels == 8u) ? line4[7] : make_float4(0.f, 0.f, 0.f, 0.f); // normal_prior: Tx, Ty, Tz, W
 
             if (v_colors != nullptr) {
                 float* const vc = v_colors + static_cast<size_t>(vid) * channels;
@@ -293,9 +296,10 @@ namespace gsplat_lfs {
                                    v1.z != 0.f || v1.w != 0.f || v2.x != 0.f);
             const bool has_norm_bwd = (channels == 8u && ref_viewmat != nullptr &&
                                        (v6.x != 0.f || v6.y != 0.f || v6.z != 0.f));
+            const bool has_norm_flat = (channels == 8u && ref_viewmat != nullptr && v7.w > 0.f);
             const bool has_opac = (v_opac_in != 0.f);
             const bool has_meta = (v5.x != 0.f || v5.y != 0.f || v5.z != 0.f || v4.w > 0.f);
-            if (!has_geom && !has_norm_bwd && !has_opac && !has_meta && !need_share) {
+            if (!has_geom && !has_norm_bwd && !has_norm_flat && !has_opac && !has_meta && !need_share) {
                 if (fused.edge_score_compact != nullptr) {
                     fused.edge_score_compact[vid] = 0.f;
                 }
@@ -308,12 +312,17 @@ namespace gsplat_lfs {
             bool have_scale = false;
             vec3 cached_mean{0.f};
             bool have_mean = false;
-            if (has_geom || has_norm_bwd) {
+            vec4 cached_quat{1.f, 0.f, 0.f, 0.f};
+            bool have_quat = false;
+            if (has_geom || has_norm_bwd || has_norm_flat) {
                 const vec4 quat = reinterpret_cast<const vec4*>(quats)[g];
+                cached_quat = quat;
+                have_quat = true;
                 const vec3 raw_scale = reinterpret_cast<const vec3*>(scales)[g];
                 cached_scale = raw_scale;
                 have_scale = true;
                 const mat3 R = quat_to_rotmat(quat);
+                vec3 v_log_scale{0.f};
                 vec4 v_quat{0.f};
                 if (has_geom) {
                     const vec3 v_gro_sum{v2.y, v2.z, v2.w};
@@ -330,34 +339,48 @@ namespace gsplat_lfs {
                     vec3 v_scale{0.f};
                     quat_scale_to_preci_half_vjp(quat, scale_act, R, glm::transpose(v_Mt_sum), v_quat, v_scale);
                     const vec3 scale_chain = (dilations == nullptr) ? scale_act : (s0 * s0 / scale_act);
-                    const vec3 v_log_scale = v_scale * scale_chain;
+                    v_log_scale = v_scale * scale_chain;
                     if (v_mean.x != 0.f) v_means[3 * g + 0] += v_mean.x;
                     if (v_mean.y != 0.f) v_means[3 * g + 1] += v_mean.y;
                     if (v_mean.z != 0.f) v_means[3 * g + 2] += v_mean.z;
-                    if (v_log_scale.x != 0.f) v_scales[3 * g + 0] += v_log_scale.x;
-                    if (v_log_scale.y != 0.f) v_scales[3 * g + 1] += v_log_scale.y;
-                    if (v_log_scale.z != 0.f) v_scales[3 * g + 2] += v_log_scale.z;
                 }
-                if (has_norm_bwd) {
-                    // Fused geometry_features_bwd: matches GeometryFeatures.cu features_kernel<true> exactly.
+                if (has_norm_bwd || has_norm_flat) {
+                    // Unified geometry_features_bwd + normal covariance flatness VJP:
+                    // matches GeometryFeatures.cu features_kernel<true> exactly.
                     const mat3 V(
                         s_ref_v[0], s_ref_v[4], s_ref_v[8],
                         s_ref_v[1], s_ref_v[5], s_ref_v[9],
                         s_ref_v[2], s_ref_v[6], s_ref_v[10]);
-                    const vec3 mean_g = reinterpret_cast<const vec3*>(means)[g];
-                    cached_mean = mean_g;
-                    have_mean = true;
-                    const vec3 p = V * mean_g + vec3(s_ref_v[3], s_ref_v[7], s_ref_v[11]);
-                    const int axis = (raw_scale.x <= raw_scale.y && raw_scale.x <= raw_scale.z)
-                                         ? 0
-                                         : (raw_scale.y <= raw_scale.z ? 1 : 2);
-                    const vec3 normal = V * (axis == 0 ? R[0] : (axis == 1 ? R[1] : R[2]));
-                    const float sign = glm::dot(normal, p) > 0.f ? -1.f : 1.f;
-                    const vec3 gn = sign * (glm::transpose(V) * vec3(v6.x, v6.y, v6.z));
-                    const vec3 z3(0.f);
-                    const mat3 gR(axis == 0 ? gn : z3, axis == 1 ? gn : z3, axis == 2 ? gn : z3);
-                    quat_to_rotmat_vjp(quat, gR, v_quat);
+                    mat3 gR(0.f);
+                    if (has_norm_bwd) {
+                        const vec3 mean_g = reinterpret_cast<const vec3*>(means)[g];
+                        cached_mean = mean_g;
+                        have_mean = true;
+                        const vec3 p = V * mean_g + vec3(s_ref_v[3], s_ref_v[7], s_ref_v[11]);
+                        const int axis = (raw_scale.x <= raw_scale.y && raw_scale.x <= raw_scale.z)
+                                             ? 0
+                                             : (raw_scale.y <= raw_scale.z ? 1 : 2);
+                        const vec3 normal = V * (axis == 0 ? R[0] : (axis == 1 ? R[1] : R[2]));
+                        const float sign = glm::dot(normal, p) > 0.f ? -1.f : 1.f;
+                        const vec3 gn = sign * (glm::transpose(V) * vec3(v6.x, v6.y, v6.z));
+                        if (axis == 0) gR[0] = gn;
+                        else if (axis == 1) gR[1] = gn;
+                        else gR[2] = gn;
+                    }
+                    bool has_gR = has_norm_bwd;
+                    if (has_norm_flat) {
+                        const float qn2 = glm::dot(quat, quat);
+                        if (qn2 >= 1.0e-8f && isfinite(qn2)) {
+                            has_gR |= accumulate_normal_flatness_vjp(raw_scale, R, V, v7, v_log_scale, gR);
+                        }
+                    }
+                    if (has_gR) {
+                        quat_to_rotmat_vjp(quat, gR, v_quat);
+                    }
                 }
+                if (v_log_scale.x != 0.f) v_scales[3 * g + 0] += v_log_scale.x;
+                if (v_log_scale.y != 0.f) v_scales[3 * g + 1] += v_log_scale.y;
+                if (v_log_scale.z != 0.f) v_scales[3 * g + 2] += v_log_scale.z;
                 if (v_quat.x != 0.f || v_quat.y != 0.f || v_quat.z != 0.f || v_quat.w != 0.f) {
                     float4* const vq4 = reinterpret_cast<float4*>(v_quats);
                     const float4 cur_q = vq4[g];
@@ -383,10 +406,11 @@ namespace gsplat_lfs {
             if (need_share) {
                 const vec3 m_sh = have_mean ? cached_mean : reinterpret_cast<const vec3*>(means)[g];
                 const vec3 s_sh = have_scale ? cached_scale : reinterpret_cast<const vec3*>(scales)[g];
+                const vec4 q_sh = have_quat ? cached_quat : reinterpret_cast<const vec4*>(quats)[g];
                 const float op_sh = have_opac ? cached_opac_raw : opacities[g];
                 const float share = geosun::splat::training::gaussian_screen_share(
                     m_sh.x, m_sh.y, m_sh.z, s_cam_pos[0], s_cam_pos[1], s_cam_pos[2],
-                    s_sh.x, s_sh.y, s_sh.z, op_sh);
+                    s_sh.x, s_sh.y, s_sh.z, q_sh.x, q_sh.y, q_sh.z, q_sh.w, op_sh);
                 fused.shares_out[g] = fmaxf(fused.shares_out[g], share);
             }
             if (has_meta) {

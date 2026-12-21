@@ -141,39 +141,30 @@
         return v + __shfl_xor_sync(0xffffffffu, v, 16);
     }
 
-    // In-place 14-slot Butterfly Reduce-Scatter across 32 lanes (slots 7, 14, 15 are implicitly 0).
+    // 16-slot Butterfly Reduce-Scatter across 32 lanes.
     // Slot 3 (blend_peak) is combined via fmaxf; all other slots are summed.
-    // After return, lane k (0..13) AND lane 16+k BOTH hold the full 32-lane reduction of slot k.
-    __device__ __forceinline__ float warp_butterfly_reduce_14_max3(
+    // After return, lane k (0..15) AND lane 16+k BOTH hold the full 32-lane reduction of slot k.
+    __device__ __forceinline__ float warp_butterfly_reduce_16_max3(
         const uint32_t lane,
-        const float a[14]) {
+        const float* a) {
         const bool hi3 = (lane & 8u) != 0u;
         float b[8];
 #pragma unroll
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 8; ++i) {
             const float send = hi3 ? a[i] : a[i + 8];
             const float keep = hi3 ? a[i + 8] : a[i];
             const float recv = __shfl_xor_sync(0xffffffffu, send, 8);
             b[i] = (i == 3 && !hi3) ? fmaxf(keep, recv) : (keep + recv);
         }
-        {
-            const float recv6 = __shfl_xor_sync(0xffffffffu, a[6], 8);
-            b[6] = hi3 ? 0.f : (a[6] + recv6);
-            b[7] = 0.f;
-        }
 
         const bool hi2 = (lane & 4u) != 0u;
         const bool max2 = (lane & 12u) == 0u;
 #pragma unroll
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             const float send = hi2 ? b[i] : b[i + 4];
             const float keep = hi2 ? b[i + 4] : b[i];
             const float recv = __shfl_xor_sync(0xffffffffu, send, 4);
-            b[i] = keep + recv;
-        }
-        {
-            const float recv3 = __shfl_xor_sync(0xffffffffu, b[3], 4);
-            b[3] = hi2 ? 0.f : (max2 ? fmaxf(b[3], recv3) : (b[3] + recv3));
+            b[i] = (i == 3 && max2) ? fmaxf(keep, recv) : (keep + recv);
         }
 
         const bool hi1 = (lane & 2u) != 0u;
@@ -196,11 +187,11 @@
     }
 
     // Fast 7-slot Butterfly Reduce-Scatter across 32 lanes (slots 0..6 only; slot 3 = fmaxf).
-    // Uses only 9 SHFLs (vs 15) when optional normal/behind slots are inactive.
+    // Uses only 9 SHFLs (vs 15) when optional normal/prior slots are inactive.
     // After return, lane (16 + k) (and k, 8+k, 24+k) holds the full 32-lane reduction of slot k (0..6).
     __device__ __forceinline__ float warp_butterfly_reduce_7_max3(
         const uint32_t lane,
-        const float a[14]) {
+        const float* a) {
         const bool hi2 = (lane & 4u) != 0u;
         float b[4];
 #pragma unroll
@@ -348,7 +339,7 @@
         constexpr int kOffExtra = 0;
         constexpr int kCntExtra = (kHasRayDepth && kExtraDepth) ? 6 : 0; // bk_lim, bk_w, fs_lim, fs_w, v_med, v_d_vo
         constexpr int kOffNorm8 = kOffExtra + kCntExtra;
-        constexpr int kCntNorm8 = (CDIM == 8) ? 4 : 0; // vn0, vn1, vn2, vd2
+        constexpr int kCntNorm8 = (CDIM == 8) ? 8 : 0; // vn0, vn1, vn2, vd2, np0, np1, np2, npw
         constexpr int kOffCv = kOffNorm8 + kCntNorm8;
         constexpr int kCntCv = kUseCv ? 4 : 0; // cv_r, cv_g, cv_b, cv_w
         constexpr int kRoSlots = (kOffCv + kCntCv) > 0 ? (kOffCv + kCntCv) : 1;
@@ -499,6 +490,7 @@
         bool f_edge = false;
         bool f_vnorm = false;
         bool f_vd2 = false;
+        bool f_nprior = false;
 
         if (x < image_width && y < image_height) {
             const uint32_t pix = y * image_width + x;
@@ -513,6 +505,23 @@
                     vc_tmp[k] = load_grad_plane<CDIM>(
                         grad_planes, v_render_colors, 0u, k, pix, image_height, image_width);
                     has_gradient |= (vc_tmp[k] != 0.f);
+                }
+                float np0 = 0.f, np1 = 0.f, np2 = 0.f, npw = 0.f;
+                if constexpr (CDIM == 8) {
+                    if (grad_planes.normal_prior != nullptr) {
+                        np0 = __ldg(grad_planes.normal_prior + 0u * pixels + pix);
+                        np1 = __ldg(grad_planes.normal_prior + 1u * pixels + pix);
+                        np2 = __ldg(grad_planes.normal_prior + 2u * pixels + pix);
+                        const float np_sq = np0 * np0 + np1 * np1 + np2 * np2;
+                        if (np_sq > 0.f && isfinite(np_sq)) {
+                            npw = sqrtf(np_sq);
+                            has_gradient = true;
+                        } else {
+                            np0 = 0.f;
+                            np1 = 0.f;
+                            np2 = 0.f;
+                        }
+                    }
                 }
 
                 int32_t med_id_l = -1;
@@ -621,8 +630,13 @@
                             s_ro[kOffNorm8 + 1][lane] = vc_tmp[5];
                             s_ro[kOffNorm8 + 2][lane] = vc_tmp[6];
                             s_ro[kOffNorm8 + 3][lane] = vc_tmp[7];
+                            s_ro[kOffNorm8 + 4][lane] = np0;
+                            s_ro[kOffNorm8 + 5][lane] = np1;
+                            s_ro[kOffNorm8 + 6][lane] = np2;
+                            s_ro[kOffNorm8 + 7][lane] = npw;
                             f_vnorm = (vc_tmp[4] != 0.f || vc_tmp[5] != 0.f || vc_tmp[6] != 0.f);
                             f_vd2 = (vc_tmp[7] != 0.f);
+                            f_nprior = (npw > 0.f);
                         }
                         if constexpr (kUseCv) {
                             if (cv_pw_scale > 0.f) {
@@ -678,6 +692,7 @@
         constexpr uint32_t kFlagEdge = 1u << 5;
         constexpr uint32_t kFlagVNorm = 1u << 6;
         constexpr uint32_t kFlagVd2 = 1u << 7;
+        constexpr uint32_t kFlagNormPrior = 1u << 8;
         uint32_t warp_flags = 0u;
         if constexpr (kHasRayDepth && kExtraDepth) {
             if (__any_sync(0xffffffffu, f_med)) warp_flags |= kFlagMed;
@@ -694,13 +709,14 @@
         if constexpr (CDIM == 8) {
             if (__any_sync(0xffffffffu, f_vnorm)) warp_flags |= kFlagVNorm;
             if (__any_sync(0xffffffffu, f_vd2)) warp_flags |= kFlagVd2;
+            if (__any_sync(0xffffffffu, f_nprior)) warp_flags |= kFlagNormPrior;
         }
 
         [[maybe_unused]] const bool val_only_depth_ch = kExtraDepth && extra_depth.value_only_depth_channel;
 
         const bool cull = footprint.means2d != nullptr && footprint.conics != nullptr &&
                           footprint.radii != nullptr;
-        const bool p1_has_opt = (warp_flags & kFlagVNorm) != 0u;
+        const bool p1_has_opt = (warp_flags & (kFlagVNorm | kFlagNormPrior)) != 0u;
 
         __syncwarp(); // ensure all lanes finished reading s_u.R_inv before staging overwrites s_u.st
 
@@ -842,9 +858,10 @@
                     const int32_t vid_t = __float_as_int(rgb_v.w);
                     CompactVjpLine* const dst = compact_vjp_aos + vid_t;
 
-                    float p1[14];
+                    constexpr int kP1Size = (CDIM == 8) ? 16 : 7;
+                    float p1[kP1Size];
 #pragma unroll
-                    for (int k = 0; k < 14; ++k) p1[k] = 0.f;
+                    for (int k = 0; k < kP1Size; ++k) p1[k] = 0.f;
 
                     constexpr bool kUseRowRs13 = (!kGlobalShutter && kRowShutter) || kGlobalShutter;
                     constexpr int kP2Size = kUseRowRs13 ? 13 : 16;
@@ -935,6 +952,15 @@
                                     if (!(kExtraDepth && extra_depth.value_only_normal_grad)) {
                                         color_dot += n0_c * vn0 + n1_c * vn1 + n2_c * vn2;
                                     }
+                                }
+                            }
+                            if ((warp_flags & kFlagNormPrior) && !suppress_ghost_meta) {
+                                const float npw_p = s_ro[kOffNorm8 + 7][lane];
+                                if (npw_p > 0.f) {
+                                    p1[12] = fac * s_ro[kOffNorm8 + 4][lane];
+                                    p1[13] = fac * s_ro[kOffNorm8 + 5][lane];
+                                    p1[14] = fac * s_ro[kOffNorm8 + 6][lane];
+                                    p1[15] = fac * npw_p;
                                 }
                             }
                         }
@@ -1140,11 +1166,18 @@
                         }
                     }
 
-                    const bool splat_p1_opt =
-                        p1_has_opt &&
-                        __any_sync(0xffffffffu, p1[8] != 0.f || p1[9] != 0.f || p1[10] != 0.f);
-                    const float red1 = splat_p1_opt ? warp_butterfly_reduce_14_max3(lane, p1)
-                                                    : warp_butterfly_reduce_7_max3(lane, p1);
+                    bool splat_p1_opt = false;
+                    float red1 = 0.f;
+                    if constexpr (CDIM == 8) {
+                        splat_p1_opt =
+                            p1_has_opt &&
+                            __any_sync(0xffffffffu,
+                                       p1[8] != 0.f || p1[9] != 0.f || p1[10] != 0.f || p1[15] > 0.f);
+                        red1 = splat_p1_opt ? warp_butterfly_reduce_16_max3(lane, p1)
+                                            : warp_butterfly_reduce_7_max3(lane, p1);
+                    } else {
+                        red1 = warp_butterfly_reduce_7_max3(lane, p1);
+                    }
 
                     float red2 = 0.f;
                     if (__any_sync(0xffffffffu, any_p2)) {
@@ -1166,10 +1199,12 @@
                     // Sector-aligned coalesced REDG burst to CompactVjpLine:
                     //   lanes 0..12  -> dst->f[0..12]  (Phase 2: Sectors 0-1)
                     //   lanes 16..22 -> dst->f[16..22] (Phase 1 hot: Sector 2; lane 19 = atomicMax blend_peak)
-                    //   lanes 24..26 -> dst->f[24..26] (Phase 1 optional: Sector 3 v_norm, skipped when !splat_p1_opt)
-                    const uint32_t p1_end = splat_p1_opt ? 27u : 23u;
+                    //   lanes 24..26 -> dst->f[24..26] (Phase 1 optional: Sector 3 v_norm)
+                    //   lanes 28..31 -> dst->f[28..31] (Phase 1 optional: Sector 3 normal_prior T_cam, W_sum)
                     const bool is_p2_lane = (lane < 13u);
-                    const bool is_p1_lane = (lane >= 16u && lane < p1_end && lane != 23u);
+                    const bool is_p1_lane =
+                        (lane >= 16u && lane <= 22u) ||
+                        (splat_p1_opt && ((lane >= 24u && lane <= 26u) || (lane >= 28u && lane <= 31u)));
                     if (is_p2_lane || is_p1_lane) {
                         const float out_val = is_p2_lane ? red2 : red1;
                         if (lane == 19u) {

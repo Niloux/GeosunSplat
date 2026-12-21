@@ -685,6 +685,7 @@ namespace geosun::splat::training {
         depth_loss_partials_ = {};
         normal_loss_scalar_ = {};
         normal_loss_grad_ = {};
+        normal_prior_ = {};
         normal_loss_partials_ = {};
         depth_distortion_grad_ = {};
         depth_distortion_s1_grad_ = {};
@@ -2793,6 +2794,7 @@ namespace geosun::splat::training {
         depth_loss_partials_ = {};
         normal_loss_scalar_ = {};
         normal_loss_grad_ = {};
+        normal_prior_ = {};
         normal_loss_partials_ = {};
         depth_distortion_grad_ = {};
         depth_distortion_s1_grad_ = {};

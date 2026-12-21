@@ -172,12 +172,13 @@ namespace geosun::splat::training::kernels {
         float* shares, size_t n, uint32_t width, uint32_t height, cudaStream_t stream,
         const int32_t* vis_gids = nullptr);
 
-    /// Accumulate the 3D angular screen-share metric (gaussian_screen_share) for
-    /// visible splats on the GUT path, matching FastGS.
+    /// Accumulate the exact 3D anisotropic angular screen-share metric
+    /// (gaussian_screen_share) for visible splats on the GUT path.
     void launch_accumulate_angular_screen_share(
         const int32_t* radii,
         const float* means,
         const float* log_scales,
+        const float* quats,
         const float* raw_opacities,
         const float* cam_pos,
         float* shares,
@@ -207,15 +208,12 @@ namespace geosun::splat::training::kernels {
 
     /// Clamp axes exceeding max_log - min(log(share/limit), log(2.0)) when share > limit,
     /// shrinking both major axes on flat 2D pancakes while leaving thinner axes unchanged.
-    /// When log_scale_floor is finite, splats at or below log_scale_floor are exempt and
-    /// oversized splats are never clipped below log_scale_floor.
     void launch_clip_log_scale_by_screen_share(
         float* log_scales, // [N, 3]
         const float* max_share,
         float limit,
         size_t n,
-        cudaStream_t stream = nullptr,
-        float log_scale_floor = -std::numeric_limits<float>::infinity());
+        cudaStream_t stream = nullptr);
 
     /// Retain 0.5x residual max_share for severely oversized splats (> 2*limit) across
     /// refine windows while clearing resolved entries to 0.
