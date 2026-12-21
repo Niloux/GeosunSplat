@@ -195,8 +195,17 @@ namespace geosun::splat::training {
         std::optional<geosun::splat::core::Tensor> normal = {}; // Optional normals [3,H,W], float32 in [-1,1]
         CUevent_st* depth_ready_event = nullptr;
         CUevent_st* normal_ready_event = nullptr;
-        // Ring-backed tensors must never outlive this keepalive handle.
-        std::shared_ptr<void> decoded_frame_keepalive = {};
+        // Ring-backed tensors must never outlive these leases. Call
+        // bind_decoded_frame_consumer_stream() when consuming on a non-decode CUDA stream.
+        std::vector<std::shared_ptr<geosun::splat::io::DecodedFrameLease>> decoded_frame_leases = {};
+
+        void bind_decoded_frame_consumer_stream(const cudaStream_t stream) noexcept {
+            for (const auto& lease : decoded_frame_leases) {
+                if (lease) {
+                    lease->bind_consumer_stream(stream);
+                }
+            }
+        }
         // Pipelined depth or normals that travelled at their own size; the loss fits them to
         // this size, the camera's when they were requested (0: the render's).
         int prior_target_width = 0;
@@ -457,8 +466,7 @@ namespace geosun::splat::training {
                     .depth_ready_event = ready.depth_ready_event,
                     .normal_ready_event = ready.normal_ready_event,
                 };
-                example.decoded_frame_keepalive = std::make_shared<
-                    std::vector<std::shared_ptr<void>>>(std::move(ready.decoded_frame_leases));
+                example.decoded_frame_leases = std::move(ready.decoded_frame_leases);
                 example.prior_target_width = ready.prior_target_width;
                 example.prior_target_height = ready.prior_target_height;
                 ready.depth_ready_event = nullptr;

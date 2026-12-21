@@ -394,7 +394,10 @@ namespace geosun::splat::io {
 
             if (output_uint8) {
                 if (info.is_planar) {
-                    outputs.push_back(stage_ptr->shape() == chw_shape ? *stage_ptr : stage_ptr->reshape(chw_shape));
+                    // Return a distinct view handle so consumer set_stream(training_stream_)
+                    // does not mutate the ring slot's own decode_stream_ metadata; cross-stream
+                    // reuse ordering is enforced by DecodedFrameRing's per-slot CUDA event.
+                    outputs.push_back(stage_ptr->reshape(chw_shape));
                 } else {
                     const Tensor hwc = stage_ptr->shape() == hwc_shape ? *stage_ptr : stage_ptr->reshape(hwc_shape);
                     Tensor chw = Tensor::empty(chw_shape, Device::CUDA, DataType::UInt8);
@@ -425,7 +428,7 @@ namespace geosun::splat::io {
                     cuda::launch_uint8_hwc_to_float32_chw(
                         stage_ptr->ptr<uint8_t>(), out.ptr<float>(), H, W, 3, stream);
                 }
-                outputs.push_back(std::move(out));
+                outputs.push_back(out.reshape(chw_shape));
             }
         }
 

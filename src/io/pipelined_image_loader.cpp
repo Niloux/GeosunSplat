@@ -207,17 +207,42 @@ namespace geosun::splat::io {
         : std::enable_shared_from_this<PipelinedImageLoader::DecodedFrameRing> {
         struct Slot {
             geosun::splat::core::Tensor storage;
+            cudaEvent_t ready_for_reuse = nullptr;
+            bool has_pending_reuse_event = false;
+            std::uint64_t released_seq = 0;
             bool in_use = false;
         };
 
-        struct Lease {
+        struct Lease final : DecodedFrameLease {
             geosun::splat::core::Tensor storage;
+            geosun::splat::core::Tensor delivered_tensor;
             std::weak_ptr<DecodedFrameRing> owner;
             size_t index = 0;
+            cudaStream_t decode_stream = nullptr;
+            std::atomic<bool> has_consumer_stream{false};
+            std::atomic<cudaStream_t> consumer_stream{nullptr};
 
-            ~Lease() {
+            void bind_consumer_stream(const cudaStream_t stream) noexcept override {
+                consumer_stream.store(stream, std::memory_order_release);
+                has_consumer_stream.store(true, std::memory_order_release);
+            }
+
+            ~Lease() override {
                 if (auto ring = owner.lock()) {
-                    ring->release(index, storage);
+                    bool need_sync = has_consumer_stream.load(std::memory_order_acquire);
+                    cudaStream_t sync_stream = consumer_stream.load(std::memory_order_acquire);
+                    if (!need_sync && delivered_tensor.is_valid() &&
+                        delivered_tensor.device() == geosun::splat::core::Device::CUDA) {
+                        const cudaStream_t tensor_stream = delivered_tensor.stream();
+                        if (tensor_stream != decode_stream) {
+                            need_sync = true;
+                            sync_stream = tensor_stream;
+                        }
+                    }
+                    if (need_sync && sync_stream == decode_stream) {
+                        need_sync = false;
+                    }
+                    ring->release(index, storage, need_sync, sync_stream);
                 }
             }
         };
@@ -227,40 +252,125 @@ namespace geosun::splat::io {
               capacity_limit_(slots_.size()),
               running_(running) {}
 
-        void release(const size_t index, const geosun::splat::core::Tensor& storage) {
+        ~DecodedFrameRing() {
+            destroy_events();
+        }
+
+        void destroy_events() noexcept {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const bool cuda_ok = !geosun::splat::core::cuda_is_unavailable();
+            for (auto& slot : slots_) {
+                if (slot.ready_for_reuse != nullptr) {
+                    if (cuda_ok) {
+                        if (cudaEventDestroy(slot.ready_for_reuse) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                        }
+                    }
+                    slot.ready_for_reuse = nullptr;
+                }
+                slot.has_pending_reuse_event = false;
+            }
+        }
+
+        void release(const size_t index,
+                     const geosun::splat::core::Tensor& storage,
+                     const bool sync_consumer_stream,
+                     const cudaStream_t consumer_stream) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (index < slots_.size() && slots_[index].in_use) {
-                if (index < capacity_limit_)
-                    slots_[index].storage = storage;
-                else
-                    slots_[index].storage = geosun::splat::core::Tensor();
-                slots_[index].in_use = false;
+                auto& slot = slots_[index];
+                const bool valid_consumer =
+                    sync_consumer_stream &&
+                    !geosun::splat::core::cuda_is_unavailable() &&
+                    !geosun::splat::core::is_stream_retired(consumer_stream);
+                // Record consumer_stream on the underlying pool block unconditionally so any
+                // subsequent free path (capacity shrink, reclaim_idle, resize, teardown) bridges
+                // consumer_stream even if the caller only bound the lease without set_stream().
+                if (valid_consumer && storage.is_valid() &&
+                    storage.device() == geosun::splat::core::Device::CUDA) {
+                    storage.record_stream(consumer_stream);
+                }
+                if (index < capacity_limit_) {
+                    slot.storage = storage;
+                    slot.has_pending_reuse_event = false;
+                    if (valid_consumer && !cancelled()) {
+                        (void)geosun::splat::core::bind_active_cuda_device();
+                        if (slot.ready_for_reuse == nullptr) {
+                            if (cudaEventCreateWithFlags(&slot.ready_for_reuse, cudaEventDisableTiming) != cudaSuccess) {
+                                (void)cudaGetLastError();
+                                slot.ready_for_reuse = nullptr;
+                            }
+                        }
+                        if (slot.ready_for_reuse != nullptr &&
+                            cudaEventRecord(slot.ready_for_reuse, consumer_stream) == cudaSuccess) {
+                            slot.has_pending_reuse_event = true;
+                        } else {
+                            (void)cudaGetLastError();
+                            if (slot.ready_for_reuse != nullptr) {
+                                if (cudaEventDestroy(slot.ready_for_reuse) != cudaSuccess) {
+                                    (void)cudaGetLastError();
+                                }
+                                slot.ready_for_reuse = nullptr;
+                            }
+                            if (cudaStreamSynchronize(consumer_stream) != cudaSuccess) {
+                                (void)cudaGetLastError();
+                            }
+                        }
+                    }
+                } else {
+                    slot.storage = geosun::splat::core::Tensor();
+                    slot.has_pending_reuse_event = false;
+                }
+                slot.released_seq = ++release_clock_;
+                slot.in_use = false;
                 if (live_count_ > 0)
                     --live_count_;
                 cv_.notify_one();
             }
         }
 
-        std::vector<std::shared_ptr<Lease>> acquire_batch(const size_t requested) {
+        std::vector<std::shared_ptr<Lease>> acquire_batch(
+            const size_t requested,
+            const cudaStream_t decode_stream = nullptr) {
             std::unique_lock<std::mutex> lock(mutex_);
             while (running_ && running_->load(std::memory_order_acquire)) {
                 const size_t count = std::min(requested, capacity_limit_);
-                const size_t free_slots = static_cast<size_t>(std::count_if(
-                    slots_.begin(), slots_.begin() + capacity_limit_,
-                    [](const Slot& slot) { return !slot.in_use; }));
-                if (count > 0 && free_slots >= count && live_count_ + count <= capacity_limit_) {
+                std::vector<size_t> free_indices;
+                free_indices.reserve(capacity_limit_);
+                for (size_t i = 0; i < capacity_limit_; ++i) {
+                    if (!slots_[i].in_use) {
+                        free_indices.push_back(i);
+                    }
+                }
+                if (count > 0 && free_indices.size() >= count && live_count_ + count <= capacity_limit_) {
+                    // Pick oldest-released slots first (FIFO) so their prior consumer-stream work
+                    // is usually already complete before decode_stream waits on ready_for_reuse.
+                    std::sort(free_indices.begin(), free_indices.end(), [this](const size_t a, const size_t b) {
+                        return slots_[a].released_seq < slots_[b].released_seq;
+                    });
                     std::vector<std::shared_ptr<Lease>> leases;
                     leases.reserve(count);
                     for (size_t i = 0; i < count; ++i) {
-                        const auto it = std::find_if(
-                            slots_.begin(), slots_.begin() + capacity_limit_,
-                            [](const Slot& slot) { return !slot.in_use; });
-                        it->in_use = true;
+                        const size_t idx = free_indices[i];
+                        auto& slot = slots_[idx];
+                        if (slot.has_pending_reuse_event && slot.ready_for_reuse != nullptr) {
+                            const cudaError_t wait_err =
+                                cudaStreamWaitEvent(decode_stream, slot.ready_for_reuse, 0);
+                            if (wait_err != cudaSuccess) {
+                                (void)cudaGetLastError();
+                                if (cudaEventSynchronize(slot.ready_for_reuse) != cudaSuccess) {
+                                    (void)cudaGetLastError();
+                                }
+                            }
+                            slot.has_pending_reuse_event = false;
+                        }
+                        slot.in_use = true;
                         ++live_count_;
                         auto lease = std::make_shared<Lease>();
-                        lease->storage = it->storage;
+                        lease->storage = slot.storage;
                         lease->owner = shared_from_this();
-                        lease->index = static_cast<size_t>(std::distance(slots_.begin(), it));
+                        lease->index = idx;
+                        lease->decode_stream = decode_stream;
                         leases.push_back(std::move(lease));
                     }
                     return leases;
@@ -274,8 +384,10 @@ namespace geosun::splat::io {
             std::lock_guard<std::mutex> lock(mutex_);
             capacity_limit_ = std::clamp<size_t>(capacity, 1, slots_.size());
             for (size_t i = capacity_limit_; i < slots_.size(); ++i) {
-                if (!slots_[i].in_use)
+                if (!slots_[i].in_use) {
                     slots_[i].storage = geosun::splat::core::Tensor();
+                    slots_[i].has_pending_reuse_event = false;
+                }
             }
             cv_.notify_all();
         }
@@ -289,8 +401,10 @@ namespace geosun::splat::io {
         void reclaim_idle() {
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto& slot : slots_) {
-                if (!slot.in_use)
+                if (!slot.in_use) {
                     slot.storage = geosun::splat::core::Tensor();
+                    slot.has_pending_reuse_event = false;
+                }
             }
         }
 
@@ -308,6 +422,7 @@ namespace geosun::splat::io {
         std::condition_variable cv_;
         size_t live_count_ = 0;
         size_t capacity_limit_ = 1;
+        std::uint64_t release_clock_ = 0;
         const std::atomic<bool>* running_ = nullptr;
     };
 
@@ -804,6 +919,9 @@ namespace geosun::splat::io {
         clear();
 
         cudaDeviceSynchronize();
+        if (decoded_frame_ring_) {
+            decoded_frame_ring_->destroy_events();
+        }
         release_pinned_upload_slots();
         if (decode_stream_) {
             geosun::splat::core::CudaMemoryPool::instance().release_stream(decode_stream_);
@@ -2750,7 +2868,7 @@ namespace geosun::splat::io {
         std::optional<geosun::splat::core::Tensor> depth,
         std::optional<geosun::splat::core::Tensor> normal,
         cudaEvent_t sidecar_ready_event,
-        std::shared_ptr<void> decoded_frame_lease) {
+        std::shared_ptr<DecodedFrameLease> decoded_frame_lease) {
 
         std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
         auto it = pending_pairs_.find(sequence_id);
@@ -3219,7 +3337,7 @@ namespace geosun::splat::io {
                     }
                 }
                 if (!rgb_batch_indices.empty()) {
-                    auto leases = decoded_frame_ring_->acquire_batch(rgb_batch_indices.size());
+                    auto leases = decoded_frame_ring_->acquire_batch(rgb_batch_indices.size(), decode_stream_);
                     if (leases.empty()) {
                         if (decoded_frame_ring_->cancelled()) {
                             LOG_DEBUG("[PipelinedImageLoader] GPU batch decode cancelled during shutdown");
@@ -3250,7 +3368,8 @@ namespace geosun::splat::io {
                     }
                     for (size_t j = 0; j < rgb_batch_indices.size(); ++j) {
                         const size_t index = rgb_batch_indices[j];
-                        std::shared_ptr<void> lease = leases[j];
+                        leases[j]->delivered_tensor = decoded[j];
+                        std::shared_ptr<DecodedFrameLease> lease = std::move(leases[j]);
                         try_complete_pair(batch[index].sequence_id, batch[index].loader_generation,
                                           std::move(decoded[j]), std::nullopt, nullptr, std::nullopt,
                                           std::nullopt, nullptr, std::move(lease));

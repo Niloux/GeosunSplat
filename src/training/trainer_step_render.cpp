@@ -21,14 +21,13 @@ namespace geosun::splat::training {
     }
 
     void Trainer::clear_thin_structure_cache() {
-        if (thin_upload_pending_ != nullptr) {
-            (void)cudaEventSynchronize(thin_upload_pending_);
-            thin_upload_pending_ = nullptr;
-        }
+        host_camera_map_cache_.sync_pending_upload(thin_upload_pending_);
         thin_structure_last_key_ = {};
         thin_structure_workspace_ = {};
         thin_structure_map_buffers_[0] = {};
         thin_structure_map_buffers_[1] = {};
+        thin_structure_map_backing_[0] = {};
+        thin_structure_map_backing_[1] = {};
         thin_buf_idx_ = 0;
         thin_structure_weight_buffer_ = {};
         host_camera_map_cache_.clear_thin_structure_maps();
@@ -64,29 +63,24 @@ namespace geosun::splat::training {
         if (thin_structure_last_key_ == key && active_buf.is_valid() &&
             active_buf.dtype() == DataType::UInt8 &&
             active_buf.shape() == TensorShape{height, width}) {
-            if (thin_upload_pending_ != nullptr) {
-                LFS_CUDA_CHECK(cudaStreamWaitEvent(stream, thin_upload_pending_, 0));
-                thin_upload_pending_ = nullptr;
+            if (thin_upload_pending_) {
+                LFS_CUDA_CHECK(host_camera_map_cache_.wait_pending_upload(thin_upload_pending_, stream));
                 active_buf.set_stream(stream);
             } else {
                 active_buf.sync_to_stream(stream);
             }
             return active_buf;
         }
-        if (thin_upload_pending_ != nullptr) {
-            LFS_CUDA_CHECK(cudaStreamWaitEvent(stream, thin_upload_pending_, 0));
-            thin_upload_pending_ = nullptr;
+        if (thin_upload_pending_) {
+            LFS_CUDA_CHECK(host_camera_map_cache_.wait_pending_upload(thin_upload_pending_, stream));
         }
 
-        if (!active_buf.is_valid() ||
-            active_buf.shape() != TensorShape{height, width} ||
-            active_buf.dtype() != DataType::UInt8) {
-            active_buf = Tensor::empty_exact({height, width}, DataType::UInt8);
-        }
-        if (active_buf.stream() != stream) {
-            active_buf.sync_to_stream(stream);
-        }
-        active_buf.set_stream(stream);
+        ensure_reusable_map_slot(
+            thin_structure_map_backing_[thin_buf_idx_],
+            active_buf,
+            TensorShape{height, width},
+            DataType::UInt8,
+            stream);
 
         const bool use_skybox = params_.optimization.bg_mode == core::param::BackgroundMode::Skybox;
         const bool allow_host_cache =
@@ -122,19 +116,15 @@ namespace geosun::splat::training {
     }
 
     void Trainer::clearEdgeWeightCache() {
-        if (edge_upload_pending_ != nullptr) {
-            (void)cudaEventSynchronize(edge_upload_pending_);
-            edge_upload_pending_ = nullptr;
-        }
-        if (thin_upload_pending_ != nullptr) {
-            (void)cudaEventSynchronize(thin_upload_pending_);
-            thin_upload_pending_ = nullptr;
-        }
+        host_camera_map_cache_.sync_pending_upload(edge_upload_pending_);
+        host_camera_map_cache_.sync_pending_upload(thin_upload_pending_);
         edge_weight_last_key_ = {};
         ++edge_weight_preprocessing_generation_;
         edge_weight_scoring_active_ = false;
         edge_map_buffers_[0] = {};
         edge_map_buffers_[1] = {};
+        edge_map_backing_[0] = {};
+        edge_map_backing_[1] = {};
         edge_buf_idx_ = 0;
         edge_map_f32_scratch_ = {};
         host_camera_map_cache_.clear_edge_maps();
@@ -174,28 +164,24 @@ namespace geosun::splat::training {
         if (edge_weight_last_key_ == key && active_buf.is_valid() &&
             active_buf.shape() == map_shape &&
             active_buf.dtype() == geosun::splat::core::DataType::Float16) {
-            if (edge_upload_pending_ != nullptr) {
-                LFS_CUDA_CHECK(cudaStreamWaitEvent(stream, edge_upload_pending_, 0));
-                edge_upload_pending_ = nullptr;
+            if (edge_upload_pending_) {
+                LFS_CUDA_CHECK(host_camera_map_cache_.wait_pending_upload(edge_upload_pending_, stream));
                 active_buf.set_stream(stream);
             } else {
                 active_buf.sync_to_stream(stream);
             }
             return active_buf;
         }
-        if (edge_upload_pending_ != nullptr) {
-            LFS_CUDA_CHECK(cudaStreamWaitEvent(stream, edge_upload_pending_, 0));
-            edge_upload_pending_ = nullptr;
+        if (edge_upload_pending_) {
+            LFS_CUDA_CHECK(host_camera_map_cache_.wait_pending_upload(edge_upload_pending_, stream));
         }
 
-        if (!active_buf.is_valid() || active_buf.shape() != map_shape ||
-            active_buf.dtype() != geosun::splat::core::DataType::Float16) {
-            active_buf = geosun::splat::core::Tensor::empty_exact(map_shape, geosun::splat::core::DataType::Float16);
-        }
-        if (active_buf.stream() != stream) {
-            active_buf.sync_to_stream(stream);
-        }
-        active_buf.set_stream(stream);
+        ensure_reusable_map_slot(
+            edge_map_backing_[edge_buf_idx_],
+            active_buf,
+            map_shape,
+            geosun::splat::core::DataType::Float16,
+            stream);
 
         const EdgeMapCacheKey cache_key{
             camera_uid, height, width, edge_weight_preprocessing_generation_,
@@ -254,24 +240,31 @@ namespace geosun::splat::training {
         if (ctx.need_edge_weight_map) {
             const uint32_t next_slot = edge_buf_idx_ ^ 1u;
             const core::TensorShape map_shape{height, width};
-            auto& dst_buf = edge_map_buffers_[next_slot];
-            if (!dst_buf.is_valid() || dst_buf.shape() != map_shape ||
-                dst_buf.dtype() != core::DataType::Float16) {
-                dst_buf = core::Tensor::empty_exact(map_shape, core::DataType::Float16);
-            }
             const EdgeMapCacheKey cache_key{
                 camera_uid, height, width, edge_weight_preprocessing_generation_,
                 masked, mask_mode, mask_threshold, invert_masks};
-            cudaEvent_t done_ev = nullptr;
-            if (dst_buf.bytes() > 0 &&
-                host_camera_map_cache_.try_copy_edge_to_device_async(
-                    cache_key, dst_buf.data_ptr(), dst_buf.bytes(),
-                    edge_buf_free_events_[next_slot], &done_ev)) {
-                edge_buf_idx_ = next_slot;
-                edge_weight_last_key_ = EdgeWeightMapKey{
-                    camera_uid, height, width, edge_weight_preprocessing_generation_,
-                    ctx.source_gt.data_ptr(), mask_ptr};
-                edge_upload_pending_ = done_ev;
+            const size_t needed_bytes =
+                map_shape.elements() * core::dtype_size(core::DataType::Float16);
+            if (needed_bytes > 0 && host_camera_map_cache_.has_edge(cache_key, needed_bytes)) {
+                auto& dst_buf = edge_map_buffers_[next_slot];
+                ensure_reusable_map_slot(
+                    edge_map_backing_[next_slot],
+                    dst_buf,
+                    map_shape,
+                    core::DataType::Float16,
+                    training_stream_,
+                    edge_buf_free_events_[next_slot]);
+                HostCameraMapCache::PendingUpload done_ev{};
+                if (dst_buf.bytes() > 0 &&
+                    host_camera_map_cache_.try_copy_edge_to_device_async(
+                        cache_key, dst_buf.data_ptr(), dst_buf.bytes(),
+                        edge_buf_free_events_[next_slot], &done_ev)) {
+                    edge_buf_idx_ = next_slot;
+                    edge_weight_last_key_ = EdgeWeightMapKey{
+                        camera_uid, height, width, edge_weight_preprocessing_generation_,
+                        ctx.source_gt.data_ptr(), mask_ptr};
+                    edge_upload_pending_ = done_ev;
+                }
             }
         }
 
@@ -285,25 +278,32 @@ namespace geosun::splat::training {
         if (want_thin) {
             const uint32_t next_slot = thin_buf_idx_ ^ 1u;
             const core::TensorShape map_shape{height, width};
-            auto& dst_buf = thin_structure_map_buffers_[next_slot];
-            if (!dst_buf.is_valid() || dst_buf.shape() != map_shape ||
-                dst_buf.dtype() != core::DataType::UInt8) {
-                dst_buf = core::Tensor::empty_exact(map_shape, core::DataType::UInt8);
-            }
             const ThinStructureCacheKey cache_key{
                 camera_uid, height, width, edge_weight_preprocessing_generation_,
                 masked, composite_target_alpha_, mask_mode, mask_threshold, invert_masks};
-            cudaEvent_t done_ev = nullptr;
-            if (dst_buf.bytes() > 0 &&
-                host_camera_map_cache_.try_copy_thin_to_device_async(
-                    cache_key, dst_buf.data_ptr(), dst_buf.bytes(),
-                    thin_buf_free_events_[next_slot], &done_ev)) {
-                thin_buf_idx_ = next_slot;
-                thin_structure_last_key_ = ThinStructureMapKey{
-                    camera_uid, height, width, edge_weight_preprocessing_generation_,
-                    masked, composite_target_alpha_, mask_mode, mask_threshold, invert_masks,
-                    ctx.stable_gt.data_ptr(), mask_ptr};
-                thin_upload_pending_ = done_ev;
+            const size_t needed_bytes =
+                map_shape.elements() * core::dtype_size(core::DataType::UInt8);
+            if (needed_bytes > 0 && host_camera_map_cache_.has_thin(cache_key, needed_bytes)) {
+                auto& dst_buf = thin_structure_map_buffers_[next_slot];
+                ensure_reusable_map_slot(
+                    thin_structure_map_backing_[next_slot],
+                    dst_buf,
+                    map_shape,
+                    core::DataType::UInt8,
+                    training_stream_,
+                    thin_buf_free_events_[next_slot]);
+                HostCameraMapCache::PendingUpload done_ev{};
+                if (dst_buf.bytes() > 0 &&
+                    host_camera_map_cache_.try_copy_thin_to_device_async(
+                        cache_key, dst_buf.data_ptr(), dst_buf.bytes(),
+                        thin_buf_free_events_[next_slot], &done_ev)) {
+                    thin_buf_idx_ = next_slot;
+                    thin_structure_last_key_ = ThinStructureMapKey{
+                        camera_uid, height, width, edge_weight_preprocessing_generation_,
+                        masked, composite_target_alpha_, mask_mode, mask_threshold, invert_masks,
+                        ctx.stable_gt.data_ptr(), mask_ptr};
+                    thin_upload_pending_ = done_ev;
+                }
             }
         }
     }
@@ -412,13 +412,11 @@ namespace geosun::splat::training {
         const auto& step_params = ctx.step_params();
         auto& gt_image = ctx.gt_image;
 
-        if (edge_upload_pending_ != nullptr) {
-            (void)cudaStreamWaitEvent(training_stream_, edge_upload_pending_, 0);
-            edge_upload_pending_ = nullptr;
+        if (edge_upload_pending_) {
+            (void)host_camera_map_cache_.wait_pending_upload(edge_upload_pending_, training_stream_);
         }
-        if (thin_upload_pending_ != nullptr) {
-            (void)cudaStreamWaitEvent(training_stream_, thin_upload_pending_, 0);
-            thin_upload_pending_ = nullptr;
+        if (thin_upload_pending_) {
+            (void)host_camera_map_cache_.wait_pending_upload(thin_upload_pending_, training_stream_);
         }
         if (edge_buf_free_events_[edge_buf_idx_] != nullptr) {
             (void)cudaEventRecord(edge_buf_free_events_[edge_buf_idx_], training_stream_);
@@ -570,7 +568,7 @@ namespace geosun::splat::training {
                                     normal_supervision_started && render_progress >= 0.30f;
                                 const bool grazing_needs_median =
                                     grazing_surfel_prior_ && grazing_surfel_prior_->is_ready() &&
-                                    iter >= 3 * grazing_surfel_start_iter_ && (iter % 4 == 0);
+                                    iter >= std::max(grazing_surfel_start_iter_, 1000) && (iter % 4 == 0);
                                 auto rasterize_result = gsplat_rasterize_forward(
                                     *cam, model_for_fwd, bg,
                                     0, 0, 0, 0,

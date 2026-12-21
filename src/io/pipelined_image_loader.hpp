@@ -149,6 +149,15 @@ namespace geosun::splat::io {
         std::uint64_t rgb_mask_revision = 0;
     };
 
+    // Lifetime + cross-stream consumption guard for a reusable DecodedFrameRing slot.
+    // Consumers reading the decoded frame on a CUDA stream other than the loader's
+    // decode stream should bind that stream (or re-home the tensor via set_stream)
+    // before dropping the lease so the ring records a GPU event before reusing the slot.
+    struct LFS_IO_API DecodedFrameLease {
+        virtual ~DecodedFrameLease() = default;
+        virtual void bind_consumer_stream(cudaStream_t stream) noexcept = 0;
+    };
+
     struct ReadyImage {
         size_t sequence_id;
         geosun::splat::core::Tensor tensor;              // Image tensor [C,H,W], float32
@@ -162,7 +171,7 @@ namespace geosun::splat::io {
         // each carries its own event; consumers must wait on both.
         CUevent_st* depth_ready_event = nullptr;
         CUevent_st* normal_ready_event = nullptr;
-        std::vector<std::shared_ptr<void>> decoded_frame_leases;
+        std::vector<std::shared_ptr<DecodedFrameLease>> decoded_frame_leases;
         std::string error; // Non-empty for a failed primary image request
         // The request's aux_target_* (0 when unset), which own-size priors are fitted to.
         int prior_target_width = 0;
@@ -357,7 +366,7 @@ namespace geosun::splat::io {
             bool mask_failed = false;
             bool depth_failed = false;
             bool normal_failed = false;
-            std::vector<std::shared_ptr<void>> decoded_frame_leases;
+            std::vector<std::shared_ptr<DecodedFrameLease>> decoded_frame_leases;
             size_t image_bytes = 0;
             size_t mask_bytes = 0;
             size_t depth_bytes = 0;
@@ -583,7 +592,7 @@ namespace geosun::splat::io {
             std::optional<geosun::splat::core::Tensor> depth = std::nullopt,
             std::optional<geosun::splat::core::Tensor> normal = std::nullopt,
             CUevent_st* sidecar_ready_event = nullptr,
-            std::shared_ptr<void> decoded_frame_lease = nullptr);
+            std::shared_ptr<DecodedFrameLease> decoded_frame_lease = nullptr);
         void try_push_ready_locked(size_t sequence_id,
                                    PendingPairIterator it,
                                    std::unique_lock<std::mutex>& pending_lock);

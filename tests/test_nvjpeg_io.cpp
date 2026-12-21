@@ -5,6 +5,8 @@
 #include "core/image_codecs.hpp"
 #include "core/image_io.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "io/nvjpeg_decoder.hpp"
 #include "io/pipelined_image_loader.hpp"
 
@@ -19,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -885,4 +888,172 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
         PipelinedImageLoaderCacheTestAccess::clear_in_flight_spill(loader, "inflight_full");
         EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
     }
+}
+
+TEST(NvJpegIo, DecodedFrameRingWaitsForConsumerStreamBeforeReuse) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::io;
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    if (!NvJpegDecoder::is_available()) {
+        GTEST_SKIP() << "nvJPEG decoder required";
+    }
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "geosunsplat_ring_sync_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(tmp_dir, ec) || std::filesystem::exists(tmp_dir));
+
+    auto write_solid_jpeg = [&](const std::filesystem::path& path, const uint8_t r, const uint8_t g, const uint8_t b) {
+        constexpr int kW = 512;
+        constexpr int kH = 512;
+        std::vector<uint8_t> rgb(static_cast<size_t>(kW) * kH * 3);
+        for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i) {
+            rgb[i * 3 + 0] = r;
+            rgb[i * 3 + 1] = g;
+            rgb[i * 3 + 2] = b;
+        }
+        const auto jpeg = compress_jpeg_turbo(rgb, kW, kH, 95);
+        std::ofstream out(path, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        out.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+        ASSERT_TRUE(out.good());
+    };
+
+    const auto red_path = tmp_dir / "red.jpg";
+    const auto blue_path = tmp_dir / "blue.jpg";
+    write_solid_jpeg(red_path, 235u, 20u, 20u);
+    write_solid_jpeg(blue_path, 20u, 20u, 235u);
+
+    cudaStream_t consumer_stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&consumer_stream), cudaSuccess);
+
+    {
+        PipelinedLoaderConfig cfg{};
+        cfg.jpeg_batch_size = 1;
+        cfg.prefetch_count = 2;
+        cfg.output_queue_size = 2;
+        cfg.decode_frame_ring_capacity = 2;
+        cfg.decoder_pool_size = 1;
+        cfg.io_threads = 1;
+        cfg.cold_process_threads = 1;
+        cfg.use_gpu_jpeg_decode = true;
+
+        PipelinedImageLoader loader(cfg);
+        size_t seq = 1;
+
+        auto make_req = [&](const bool is_red) {
+            ImageRequest req{};
+            req.sequence_id = seq++;
+            req.path = is_red ? red_path : blue_path;
+            req.params.resize_factor = 1;
+            req.params.max_width = 0;
+            req.params.output_uint8 = true;
+            return req;
+        };
+
+        // Epoch 1: warm both JPEGs into hot cache.
+        loader.prefetch({make_req(true), make_req(false)});
+        for (int i = 0; i < 2; ++i) {
+            auto ready = loader.get();
+            ASSERT_TRUE(ready.tensor.is_valid());
+        }
+
+        // Epoch 2+: stress high-priority decode_stream_ racing against a busy consumer_stream.
+        // Without per-slot consumer-stream event synchronization, dropping `ready` on CPU while
+        // `consumer_stream` is still queued behind the delay buffer lets decode_stream_ overwrite
+        // the ring slot with the opposite color before the snapshot copy runs.
+        constexpr size_t kDelayBytes = size_t{32} * 1024u * 1024u;
+        Tensor delay_src = Tensor::zeros({kDelayBytes}, Device::CUDA, DataType::UInt8);
+        Tensor delay_dst = Tensor::zeros({kDelayBytes}, Device::CUDA, DataType::UInt8);
+        delay_src.set_stream(consumer_stream);
+        delay_dst.set_stream(consumer_stream);
+
+        constexpr int kSteps = 32;
+        std::vector<Tensor> snapshots;
+        std::vector<bool> expected_red;
+        snapshots.reserve(kSteps);
+        expected_red.reserve(kSteps);
+
+        // Use period-4 color pattern (R, R, B, B, R, R, B, B, ...) across the 2-slot ring
+        // so EVERY slot reuse overwrites the slot with the CONTRASTING color (period-2 would
+        // map slot 0 -> R and slot 1 -> B forever, masking overwrites).
+        auto is_red_step = [](const int s) { return ((s / 2) % 2) == 0; };
+        loader.prefetch({make_req(is_red_step(0)), make_req(is_red_step(1))});
+        for (int step = 0; step < kSteps; ++step) {
+            const bool is_red = is_red_step(step);
+            if (step + 2 < kSteps) {
+                loader.prefetch({make_req(is_red_step(step + 2))});
+            }
+
+            Tensor snap;
+            {
+                auto ready = loader.get();
+                ASSERT_TRUE(ready.tensor.is_valid());
+                ASSERT_EQ(ready.tensor.dtype(), DataType::UInt8);
+                ASSERT_EQ(ready.tensor.shape(), TensorShape({3u, 512u, 512u}));
+
+                // First half tests explicit bind_consumer_stream WITHOUT set_stream (validating
+                // both ready_for_reuse sync and CudaMemoryPool record_stream on bind-only callers);
+                // second half tests automatic fallback via set_stream(consumer_stream) alone.
+                ready.tensor.sync_to_stream(consumer_stream);
+                if (step < kSteps / 2) {
+                    for (const auto& lease : ready.decoded_frame_leases) {
+                        if (lease) {
+                            lease->bind_consumer_stream(consumer_stream);
+                        }
+                    }
+                } else {
+                    ready.tensor.set_stream(consumer_stream);
+                }
+
+                // Queue ~2ms of work on consumer_stream BEFORE reading ready.tensor.
+                for (int r = 0; r < 6; ++r) {
+                    ASSERT_EQ(cudaMemcpyAsync(delay_dst.data_ptr(), delay_src.data_ptr(),
+                                              kDelayBytes, cudaMemcpyDeviceToDevice, consumer_stream),
+                              cudaSuccess);
+                }
+                {
+                    const CUDAStreamGuard guard(consumer_stream);
+                    snap = Tensor::empty(ready.tensor.shape(), Device::CUDA, DataType::UInt8);
+                }
+                ASSERT_EQ(cudaMemcpyAsync(snap.data_ptr(), ready.tensor.data_ptr(),
+                                          ready.tensor.bytes(), cudaMemcpyDeviceToDevice, consumer_stream),
+                          cudaSuccess);
+                // `ready` (and its DecodedFrameRing lease) is destroyed right here while
+                // `consumer_stream` is still running the delay copies!
+            }
+            snapshots.push_back(std::move(snap));
+            expected_red.push_back(is_red);
+        }
+
+        ASSERT_EQ(cudaStreamSynchronize(consumer_stream), cudaSuccess);
+        const auto loader_stats = loader.get_stats();
+        EXPECT_GE(loader_stats.hot_path_hits, static_cast<size_t>(kSteps));
+        EXPECT_GE(loader_stats.gpu_batch_decodes, 1u);
+        for (int step = 0; step < kSteps; ++step) {
+            const Tensor cpu = snapshots[step].cpu().contiguous();
+            const uint8_t* p = cpu.ptr<uint8_t>();
+            constexpr size_t kPlane = 512u * 512u;
+            // Sample corners + center across all 3 planes to detect partial or full overwrites.
+            for (const size_t idx : {size_t{0}, kPlane / 4u, kPlane / 2u, (kPlane * 3u) / 4u, kPlane - 1u}) {
+                const uint8_t r = p[idx];
+                const uint8_t b = p[2u * kPlane + idx];
+                if (expected_red[step]) {
+                    EXPECT_GT(r, 180u) << "step=" << step << " idx=" << idx;
+                    EXPECT_LT(b, 80u) << "step=" << step << " idx=" << idx;
+                } else {
+                    EXPECT_LT(r, 80u) << "step=" << step << " idx=" << idx;
+                    EXPECT_GT(b, 180u) << "step=" << step << " idx=" << idx;
+                }
+            }
+        }
+    }
+
+    CudaMemoryPool::instance().release_stream(consumer_stream);
+    ASSERT_EQ(cudaStreamDestroy(consumer_stream), cudaSuccess);
+    std::filesystem::remove_all(tmp_dir, ec);
 }

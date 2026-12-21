@@ -1002,14 +1002,8 @@ namespace geosun::splat::training {
             }
             slot.in_flight = false;
         }
-        if (edge_upload_pending_) {
-            (void)cudaEventSynchronize(edge_upload_pending_);
-            edge_upload_pending_ = nullptr;
-        }
-        if (thin_upload_pending_) {
-            (void)cudaEventSynchronize(thin_upload_pending_);
-            thin_upload_pending_ = nullptr;
-        }
+        host_camera_map_cache_.sync_pending_upload(edge_upload_pending_);
+        host_camera_map_cache_.sync_pending_upload(thin_upload_pending_);
         for (size_t i = 0; i < 2; ++i) {
             if (edge_buf_free_events_[i]) {
                 LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(edge_buf_free_events_[i]), nullptr,
@@ -4078,7 +4072,6 @@ namespace geosun::splat::training {
                 }
 
                 geosun::splat::core::Camera* cam = nullptr;
-                geosun::splat::core::Tensor gt_image;
                 train_phase = StepPhase::AcquireData;
                 // Dataloader wait is outside train_step / steady_ms.
                 const auto dl_wait_t0 = std::chrono::steady_clock::now();
@@ -4104,7 +4097,9 @@ namespace geosun::splat::training {
                 }
                 auto& example = *example_opt;
                 cam = example.data.camera;
-                gt_image = std::move(example.data.image);
+                // Declared after `example_opt` so `gt_image` is always destroyed before
+                // `example_opt`'s DecodedFrameLease handles release the ring slot.
+                geosun::splat::core::Tensor gt_image = std::move(example.data.image);
 
                 // Keep the decoder lease alive and order its async upload before re-homing onto training_stream_.
                 if (gt_image.is_valid()) {
@@ -4156,6 +4151,7 @@ namespace geosun::splat::training {
                 if (gt_image.is_valid()) {
                     gt_image.set_stream(training_stream_);
                 }
+                example.bind_decoded_frame_consumer_stream(training_stream_);
                 if (pipelined_mask_.is_valid()) {
                     pipelined_mask_.sync_to_stream(training_stream_);
                     pipelined_mask_.set_stream(training_stream_);

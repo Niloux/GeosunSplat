@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/tensor.hpp"
 #include "training/kernels/mask_preprocess.hpp"
 
 #include <cstddef>
@@ -77,8 +78,16 @@ namespace geosun::splat::training {
         HostCameraMapCache(HostCameraMapCache&&) = delete;
         HostCameraMapCache& operator=(HostCameraMapCache&&) = delete;
 
+        struct PendingUpload {
+            cudaEvent_t event = nullptr;
+            uint64_t generation = 0;
+
+            explicit operator bool() const noexcept { return event != nullptr; }
+        };
+
         [[nodiscard]] static size_t default_budget_bytes() noexcept;
 
+        [[nodiscard]] bool has_edge(const EdgeMapCacheKey& key, size_t bytes) const noexcept;
         [[nodiscard]] bool try_copy_edge_to_device(
             const EdgeMapCacheKey& key,
             void* dst_device,
@@ -89,13 +98,14 @@ namespace geosun::splat::training {
             void* dst_device,
             size_t bytes,
             cudaEvent_t dst_free_event,
-            cudaEvent_t* out_upload_done);
+            PendingUpload* out_upload_done);
         [[nodiscard]] bool try_insert_edge_from_device(
             const EdgeMapCacheKey& key,
             const void* src_device,
             size_t bytes,
             cudaStream_t stream);
 
+        [[nodiscard]] bool has_thin(const ThinStructureCacheKey& key, size_t bytes) const noexcept;
         [[nodiscard]] bool try_copy_thin_to_device(
             const ThinStructureCacheKey& key,
             void* dst_device,
@@ -106,12 +116,18 @@ namespace geosun::splat::training {
             void* dst_device,
             size_t bytes,
             cudaEvent_t dst_free_event,
-            cudaEvent_t* out_upload_done);
+            PendingUpload* out_upload_done);
         [[nodiscard]] bool try_insert_thin_from_device(
             const ThinStructureCacheKey& key,
             const void* src_device,
             size_t bytes,
             cudaStream_t stream);
+
+        // Orders `stream` after `pending` and clears `pending`. Safe if `release_all()`
+        // invalidated the event in the meantime (release_all already synced upload_stream_).
+        [[nodiscard]] cudaError_t wait_pending_upload(PendingUpload& pending, cudaStream_t stream) const noexcept;
+        // Host-synchronizes `pending` and clears it. Safe across `release_all()`.
+        void sync_pending_upload(PendingUpload& pending) const noexcept;
 
         void clear_edge_maps() noexcept;
         void clear_thin_structure_maps() noexcept;
@@ -119,6 +135,7 @@ namespace geosun::splat::training {
 
         [[nodiscard]] size_t used_bytes() const noexcept { return used_bytes_; }
         [[nodiscard]] size_t budget_bytes() const noexcept { return budget_bytes_; }
+        [[nodiscard]] uint64_t release_generation() const noexcept { return release_generation_; }
 
     private:
         // Double-buffered per-kind staging slots so consecutive steps never stall
@@ -158,6 +175,7 @@ namespace geosun::splat::training {
 
         size_t budget_bytes_ = 0;
         size_t used_bytes_ = 0;
+        uint64_t release_generation_ = 0;
         size_t edge_bytes_ = 0;
         uint32_t low_mem_check_counter_ = 0;
         cudaStream_t upload_stream_ = nullptr;
@@ -168,5 +186,18 @@ namespace geosun::splat::training {
         std::unordered_map<EdgeMapCacheKey, std::vector<uint8_t>, EdgeMapCacheKeyHash> edge_entries_;
         std::unordered_map<ThinStructureCacheKey, std::vector<uint8_t>, ThinStructureCacheKeyHash> thin_entries_;
     };
+
+    // Ensures `backing` has at least `shape.elements()` elements of `dtype` and binds `view`
+    // to a contiguous 2D `[H, W]` view over the backing prefix. When `backing` is allocated,
+    // grown (via cudaMallocAsync on `stream`), or migrated to `stream`, records `ready_event`
+    // on `stream` AFTER the transition so an async upload stream waiting on `ready_event`
+    // cannot overwrite recycled memory still in flight on `stream`.
+    void ensure_reusable_map_slot(
+        core::Tensor& backing,
+        core::Tensor& view,
+        const core::TensorShape& shape,
+        core::DataType dtype,
+        cudaStream_t stream,
+        cudaEvent_t ready_event = nullptr);
 
 } // namespace geosun::splat::training

@@ -4,7 +4,9 @@
 
 #include "host_camera_map_cache.hpp"
 
+#include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "io/cache_image_loader.hpp"
 
 #include <algorithm>
@@ -308,6 +310,16 @@ namespace geosun::splat::training {
         return true;
     }
 
+    bool HostCameraMapCache::has_edge(
+        const EdgeMapCacheKey& key,
+        const size_t bytes) const noexcept {
+        if (bytes == 0) {
+            return false;
+        }
+        const auto it = edge_entries_.find(key);
+        return it != edge_entries_.end() && it->second.size() == bytes;
+    }
+
     bool HostCameraMapCache::try_copy_edge_to_device(
         const EdgeMapCacheKey& key,
         void* const dst_device,
@@ -329,7 +341,10 @@ namespace geosun::splat::training {
         void* const dst_device,
         const size_t bytes,
         const cudaEvent_t dst_free_event,
-        cudaEvent_t* const out_upload_done) {
+        PendingUpload* const out_upload_done) {
+        if (out_upload_done != nullptr) {
+            *out_upload_done = {};
+        }
         if (is_low_host_memory_throttled()) {
             release_all();
             return false;
@@ -348,7 +363,14 @@ namespace geosun::splat::training {
                 return false;
             }
         }
-        return copy_to_device(edge_staging_, it->second, dst_device, bytes, upload_stream_, out_upload_done);
+        cudaEvent_t done_ev = nullptr;
+        if (!copy_to_device(edge_staging_, it->second, dst_device, bytes, upload_stream_, &done_ev)) {
+            return false;
+        }
+        if (out_upload_done != nullptr) {
+            *out_upload_done = PendingUpload{done_ev, release_generation_};
+        }
+        return true;
     }
 
     bool HostCameraMapCache::try_insert_edge_from_device(
@@ -385,6 +407,16 @@ namespace geosun::splat::training {
         return true;
     }
 
+    bool HostCameraMapCache::has_thin(
+        const ThinStructureCacheKey& key,
+        const size_t bytes) const noexcept {
+        if (bytes == 0) {
+            return false;
+        }
+        const auto it = thin_entries_.find(key);
+        return it != thin_entries_.end() && it->second.size() == bytes;
+    }
+
     bool HostCameraMapCache::try_copy_thin_to_device(
         const ThinStructureCacheKey& key,
         void* const dst_device,
@@ -406,7 +438,10 @@ namespace geosun::splat::training {
         void* const dst_device,
         const size_t bytes,
         const cudaEvent_t dst_free_event,
-        cudaEvent_t* const out_upload_done) {
+        PendingUpload* const out_upload_done) {
+        if (out_upload_done != nullptr) {
+            *out_upload_done = {};
+        }
         if (is_low_host_memory_throttled()) {
             release_all();
             return false;
@@ -425,7 +460,45 @@ namespace geosun::splat::training {
                 return false;
             }
         }
-        return copy_to_device(thin_staging_, it->second, dst_device, bytes, upload_stream_, out_upload_done);
+        cudaEvent_t done_ev = nullptr;
+        if (!copy_to_device(thin_staging_, it->second, dst_device, bytes, upload_stream_, &done_ev)) {
+            return false;
+        }
+        if (out_upload_done != nullptr) {
+            *out_upload_done = PendingUpload{done_ev, release_generation_};
+        }
+        return true;
+    }
+
+    cudaError_t HostCameraMapCache::wait_pending_upload(
+        PendingUpload& pending,
+        const cudaStream_t stream) const noexcept {
+        if (pending.event == nullptr) {
+            return cudaSuccess;
+        }
+        const cudaEvent_t ev = pending.event;
+        const uint64_t gen = pending.generation;
+        pending = {};
+        if (gen != release_generation_) {
+            // release_all() already synchronized upload_stream_ and destroyed staging events.
+            return cudaSuccess;
+        }
+        return cudaStreamWaitEvent(stream, ev, 0);
+    }
+
+    void HostCameraMapCache::sync_pending_upload(PendingUpload& pending) const noexcept {
+        if (pending.event == nullptr) {
+            return;
+        }
+        const cudaEvent_t ev = pending.event;
+        const uint64_t gen = pending.generation;
+        pending = {};
+        if (gen != release_generation_) {
+            return;
+        }
+        if (const cudaError_t err = cudaEventSynchronize(ev); err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+        }
     }
 
     bool HostCameraMapCache::try_insert_thin_from_device(
@@ -484,6 +557,7 @@ namespace geosun::splat::training {
     }
 
     void HostCameraMapCache::release_all() noexcept {
+        ++release_generation_;
         edge_entries_.clear();
         thin_entries_.clear();
         used_bytes_ = 0;
@@ -494,6 +568,39 @@ namespace geosun::splat::training {
             static_cast<void>(cudaStreamSynchronize(upload_stream_));
             static_cast<void>(cudaStreamDestroy(upload_stream_));
             upload_stream_ = nullptr;
+        }
+    }
+
+    void ensure_reusable_map_slot(
+        core::Tensor& backing,
+        core::Tensor& view,
+        const core::TensorShape& shape,
+        const core::DataType dtype,
+        const cudaStream_t stream,
+        const cudaEvent_t ready_event) {
+        using namespace geosun::splat::core;
+        const size_t needed = shape.elements();
+        bool allocated = false;
+        if (!backing.is_valid() || backing.dtype() != dtype || backing.numel() < needed) {
+            // Release old view and backing before allocating so growth does not peak at 2x VRAM
+            // or leave `view` pointing to stale storage if empty_exact throws on OOM.
+            view = {};
+            backing = {};
+            const CUDAStreamGuard stream_guard(stream);
+            backing = Tensor::empty_exact({needed}, dtype);
+            allocated = true;
+        }
+        const bool stream_changed = backing.stream() != stream;
+        if (stream_changed) {
+            backing.set_stream(stream);
+        }
+        if ((allocated || stream_changed) && ready_event != nullptr) {
+            LFS_CUDA_CHECK(cudaEventRecord(ready_event, stream));
+        }
+        if (backing.numel() == needed) {
+            view = backing.reshape(shape);
+        } else {
+            view = backing.slice(0, 0, needed).reshape(shape);
         }
     }
 

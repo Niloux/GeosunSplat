@@ -7,6 +7,8 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "training/components/bilateral_grid.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/components/camera_veiling_glare.hpp"
@@ -38,6 +40,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1694,6 +1697,197 @@ namespace {
         std::vector<uint8_t> thin_got(kBytes, 0u);
         ASSERT_EQ(cudaMemcpy(thin_got.data(), thin_dst.data_ptr(), kBytes, cudaMemcpyDeviceToHost), cudaSuccess);
         EXPECT_EQ(std::memcmp(thin_got.data(), thin_host.data(), kBytes), 0);
+    }
+
+    TEST(Phase1PerfTest, HostCameraMapCacheAsyncDualResolutionSlotSync) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        // Dual-fisheye L/R resolution pair (1408x1416 vs 1416x1416) matching real GeosunPre datasets.
+        constexpr size_t kHL = 1408u, kWL = 1416u;
+        constexpr size_t kHR = 1416u, kWR = 1416u;
+        constexpr size_t kElemsL = kHL * kWL;
+        constexpr size_t kElemsR = kHR * kWR;
+        constexpr size_t kEdgeBytesL = kElemsL * sizeof(uint16_t);
+        constexpr size_t kEdgeBytesR = kElemsR * sizeof(uint16_t);
+        constexpr size_t kThinBytesL = kElemsL;
+        constexpr size_t kThinBytesR = kElemsR;
+
+        HostCameraMapCache cache(size_t{64} * 1024u * 1024u);
+        std::vector<uint16_t> edge_L(kElemsL, 0x3C00u); // FP16 1.0
+        std::vector<uint16_t> edge_R(kElemsR, 0x4000u); // FP16 2.0
+        std::vector<uint8_t> thin_L(kThinBytesL, 0xAAu);
+        std::vector<uint8_t> thin_R(kThinBytesR, 0xFFu);
+
+        cudaStream_t train_stream = nullptr;
+        ASSERT_EQ(cudaStreamCreate(&train_stream), cudaSuccess);
+        cudaEvent_t free_events[2]{};
+        ASSERT_EQ(cudaEventCreateWithFlags(&free_events[0], cudaEventDisableTiming), cudaSuccess);
+        ASSERT_EQ(cudaEventCreateWithFlags(&free_events[1], cudaEventDisableTiming), cudaSuccess);
+
+        const EdgeMapCacheKey edge_key_L{0, kHL, kWL, 0u, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+        const EdgeMapCacheKey edge_key_R{1, kHR, kWR, 0u, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+        const ThinStructureCacheKey thin_key_L{0, kHL, kWL, 0u, false, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+        const ThinStructureCacheKey thin_key_R{1, kHR, kWR, 0u, false, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+
+        {
+            const CUDAStreamGuard guard(train_stream);
+            Tensor tmp_eL = Tensor::empty_exact({kHL, kWL}, DataType::Float16);
+            Tensor tmp_eR = Tensor::empty_exact({kHR, kWR}, DataType::Float16);
+            Tensor tmp_tL = Tensor::empty_exact({kHL, kWL}, DataType::UInt8);
+            Tensor tmp_tR = Tensor::empty_exact({kHR, kWR}, DataType::UInt8);
+            ASSERT_EQ(cudaMemcpyAsync(tmp_eL.data_ptr(), edge_L.data(), kEdgeBytesL, cudaMemcpyHostToDevice, train_stream), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(tmp_eR.data_ptr(), edge_R.data(), kEdgeBytesR, cudaMemcpyHostToDevice, train_stream), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(tmp_tL.data_ptr(), thin_L.data(), kThinBytesL, cudaMemcpyHostToDevice, train_stream), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(tmp_tR.data_ptr(), thin_R.data(), kThinBytesR, cudaMemcpyHostToDevice, train_stream), cudaSuccess);
+            ASSERT_TRUE(cache.try_insert_edge_from_device(edge_key_L, tmp_eL.data_ptr(), kEdgeBytesL, train_stream));
+            ASSERT_TRUE(cache.try_insert_edge_from_device(edge_key_R, tmp_eR.data_ptr(), kEdgeBytesR, train_stream));
+            ASSERT_TRUE(cache.try_insert_thin_from_device(thin_key_L, tmp_tL.data_ptr(), kThinBytesL, train_stream));
+            ASSERT_TRUE(cache.try_insert_thin_from_device(thin_key_R, tmp_tR.data_ptr(), kThinBytesR, train_stream));
+        }
+
+        EXPECT_TRUE(cache.has_edge(edge_key_L, kEdgeBytesL));
+        EXPECT_TRUE(cache.has_edge(edge_key_R, kEdgeBytesR));
+        EXPECT_FALSE(cache.has_edge(edge_key_L, kEdgeBytesR));
+        EXPECT_TRUE(cache.has_thin(thin_key_L, kThinBytesL));
+        EXPECT_TRUE(cache.has_thin(thin_key_R, kThinBytesR));
+        EXPECT_FALSE(cache.has_thin(thin_key_L, kThinBytesR));
+
+        // Exercise production `ensure_reusable_map_slot` + `PendingUpload` across a period-4
+        // (L, L, R, R, L, L, ...) schedule on 2 double-buffered slots so BOTH slots:
+        //   1) allocate at L (1408x1416),
+        //   2) grow L -> R (1416x1416) via cudaMallocAsync right after busy train_stream work,
+        //   3) prefix-slice R -> L without reallocation.
+        constexpr size_t kDelayBytes = size_t{32} * 1024u * 1024u;
+        Tensor delay_src = Tensor::zeros({kDelayBytes}, Device::CUDA, DataType::UInt8);
+        Tensor delay_dst = Tensor::zeros({kDelayBytes}, Device::CUDA, DataType::UInt8);
+        delay_src.set_stream(train_stream);
+        delay_dst.set_stream(train_stream);
+
+        std::array<Tensor, 2> backing{};
+        std::array<Tensor, 2> views{};
+        uint32_t slot_idx = 0;
+        HostCameraMapCache::PendingUpload pending{};
+        bool saw_growth = false;
+        bool saw_prefix_slice = false;
+        std::vector<Tensor> scratch_snapshots;
+        std::vector<Tensor> upload_snapshots;
+        std::vector<uint16_t> expected_upload_vals;
+        const uint64_t gen0 = cache.release_generation();
+
+        for (int step = 0; step < 16; ++step) {
+            if (pending) {
+                ASSERT_EQ(cache.wait_pending_upload(pending, train_stream), cudaSuccess);
+            }
+            ASSERT_EQ(cudaEventRecord(free_events[slot_idx], train_stream), cudaSuccess);
+
+            const bool is_R = ((step / 2) % 2) == 1;
+            const size_t h = is_R ? kHR : kHL;
+            const size_t w = is_R ? kWR : kWL;
+            const size_t needed = h * w;
+            const uint32_t next_slot = slot_idx ^ 1u;
+
+            // Keep train_stream busy on a recycled exact-size block before slot growth:
+            // if upload_stream_ failed to wait for post-empty_exact free_events[next_slot],
+            // upload_stream_ would clobber `scratch` before `scratch_snap` copies it!
+            Tensor scratch_snap;
+            {
+                const CUDAStreamGuard guard(train_stream);
+                Tensor scratch = Tensor::empty_exact({needed}, DataType::Float16);
+                ASSERT_EQ(cudaMemsetAsync(scratch.data_ptr(), 0x55, scratch.bytes(), train_stream), cudaSuccess);
+                for (int r = 0; r < 6; ++r) {
+                    ASSERT_EQ(cudaMemcpyAsync(delay_dst.data_ptr(), delay_src.data_ptr(),
+                                              kDelayBytes, cudaMemcpyDeviceToDevice, train_stream),
+                              cudaSuccess);
+                }
+                scratch_snap = Tensor::empty({2u}, Device::CUDA, DataType::Float16);
+                ASSERT_EQ(cudaMemcpyAsync(scratch_snap.data_ptr(), scratch.data_ptr(),
+                                          sizeof(uint16_t), cudaMemcpyDeviceToDevice, train_stream),
+                          cudaSuccess);
+                ASSERT_EQ(cudaMemcpyAsync(static_cast<uint16_t*>(scratch_snap.data_ptr()) + 1u,
+                                          static_cast<const uint16_t*>(scratch.data_ptr()) + (needed - 1u),
+                                          sizeof(uint16_t), cudaMemcpyDeviceToDevice, train_stream),
+                          cudaSuccess);
+            }
+            scratch_snapshots.push_back(std::move(scratch_snap));
+
+            const size_t prev_cap = backing[next_slot].is_valid() ? backing[next_slot].numel() : 0u;
+            const TensorShape map_shape{h, w};
+            ensure_reusable_map_slot(
+                backing[next_slot], views[next_slot], map_shape, DataType::Float16,
+                train_stream, free_events[next_slot]);
+            if (prev_cap > 0u && backing[next_slot].numel() > prev_cap) {
+                saw_growth = true;
+            }
+            if (backing[next_slot].numel() > needed) {
+                saw_prefix_slice = true;
+            }
+            ASSERT_EQ(views[next_slot].shape(), map_shape);
+            ASSERT_TRUE(views[next_slot].is_contiguous());
+
+            ASSERT_TRUE(cache.try_copy_edge_to_device_async(
+                is_R ? edge_key_R : edge_key_L,
+                views[next_slot].data_ptr(), views[next_slot].bytes(),
+                free_events[next_slot], &pending));
+            slot_idx = next_slot;
+            ASSERT_TRUE(static_cast<bool>(pending));
+            ASSERT_EQ(cache.wait_pending_upload(pending, train_stream), cudaSuccess);
+
+            Tensor upload_snap;
+            {
+                const CUDAStreamGuard guard(train_stream);
+                upload_snap = Tensor::empty({2u}, Device::CUDA, DataType::Float16);
+            }
+            ASSERT_EQ(cudaMemcpyAsync(upload_snap.data_ptr(), views[slot_idx].data_ptr(),
+                                      sizeof(uint16_t), cudaMemcpyDeviceToDevice, train_stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(static_cast<uint16_t*>(upload_snap.data_ptr()) + 1u,
+                                      static_cast<const uint16_t*>(views[slot_idx].data_ptr()) + (needed - 1u),
+                                      sizeof(uint16_t), cudaMemcpyDeviceToDevice, train_stream),
+                      cudaSuccess);
+            upload_snapshots.push_back(std::move(upload_snap));
+            expected_upload_vals.push_back(is_R ? 0x4000u : 0x3C00u);
+        }
+
+        ASSERT_EQ(cudaStreamSynchronize(train_stream), cudaSuccess);
+        EXPECT_TRUE(saw_growth);
+        EXPECT_TRUE(saw_prefix_slice);
+        for (size_t i = 0; i < scratch_snapshots.size(); ++i) {
+            uint16_t s[2]{};
+            uint16_t u[2]{};
+            ASSERT_EQ(cudaMemcpy(s, scratch_snapshots[i].data_ptr(), sizeof(s), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(u, upload_snapshots[i].data_ptr(), sizeof(u), cudaMemcpyDeviceToHost), cudaSuccess);
+            EXPECT_EQ(s[0], 0x5555u) << "scratch head clobbered at step=" << i;
+            EXPECT_EQ(s[1], 0x5555u) << "scratch tail clobbered at step=" << i;
+            EXPECT_EQ(u[0], expected_upload_vals[i]) << "upload head mismatch at step=" << i;
+            EXPECT_EQ(u[1], expected_upload_vals[i]) << "upload tail mismatch at step=" << i;
+        }
+
+        // Verify generation-guarded PendingUpload invalidation: calling release_all() while a
+        // PendingUpload is still held must make subsequent wait_pending_upload / sync_pending_upload
+        // safe no-ops rather than passing a destroyed cudaEvent_t to the CUDA runtime.
+        HostCameraMapCache::PendingUpload stale_pending{};
+        ASSERT_TRUE(cache.try_copy_edge_to_device_async(
+            edge_key_R, views[slot_idx].data_ptr(), views[slot_idx].bytes(),
+            free_events[slot_idx], &stale_pending));
+        ASSERT_TRUE(static_cast<bool>(stale_pending));
+        cache.release_all();
+        EXPECT_GT(cache.release_generation(), gen0);
+        EXPECT_EQ(cache.wait_pending_upload(stale_pending, train_stream), cudaSuccess);
+        EXPECT_FALSE(static_cast<bool>(stale_pending));
+        cache.sync_pending_upload(stale_pending);
+
+        views[0] = {};
+        views[1] = {};
+        backing[0] = {};
+        backing[1] = {};
+        ASSERT_EQ(cudaEventDestroy(free_events[0]), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(free_events[1]), cudaSuccess);
+        CudaMemoryPool::instance().release_stream(train_stream);
+        ASSERT_EQ(cudaStreamDestroy(train_stream), cudaSuccess);
     }
 
     TEST(Phase1PerfTest, SinglePassUtCompactAndCapacityOverflowRerun) {

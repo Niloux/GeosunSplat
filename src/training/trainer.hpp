@@ -924,10 +924,13 @@ namespace geosun::splat::training {
         bool grazing_surfel_logged_active_ = false;
 
         // Reusable double-buffered GPU maps for async H2D prefetch overlapped with forward rasterization.
+        // `*_backing_` holds grow-only 1D storage so L/R cameras with different resolutions reuse slots
+        // without per-step cudaMallocAsync reallocations; `*_buffers_` holds the current 2D [H,W] view.
+        std::array<core::Tensor, 2> edge_map_backing_{};
         std::array<core::Tensor, 2> edge_map_buffers_{};
         uint32_t edge_buf_idx_ = 0;
         std::array<cudaEvent_t, 2> edge_buf_free_events_{};
-        cudaEvent_t edge_upload_pending_ = nullptr;
+        HostCameraMapCache::PendingUpload edge_upload_pending_{};
         core::Tensor edge_map_f32_scratch_;
         HostCameraMapCache host_camera_map_cache_;
         struct EdgeWeightMapKey {
@@ -961,10 +964,11 @@ namespace geosun::splat::training {
         ThinStructureMapKey thin_structure_last_key_{};
         kernels::RidgeWorkspace thin_structure_workspace_;
         kernels::GradientResidualWorkspace gradient_residual_workspace_;
+        std::array<core::Tensor, 2> thin_structure_map_backing_{};
         std::array<core::Tensor, 2> thin_structure_map_buffers_{};
         uint32_t thin_buf_idx_ = 0;
         std::array<cudaEvent_t, 2> thin_buf_free_events_{};
-        cudaEvent_t thin_upload_pending_ = nullptr;
+        HostCameraMapCache::PendingUpload thin_upload_pending_{};
         core::Tensor thin_structure_weight_buffer_;
 
         // Metrics evaluator - handles all evaluation logic
