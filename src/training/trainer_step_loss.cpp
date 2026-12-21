@@ -2313,12 +2313,15 @@ namespace geosun::splat::training {
                         // GrazingSurfelPrior observability: decodes lightweight metric prior depth on
                         // metric_exact frames, and runs unconditional rendered median_depth veto across
                         // all frames (including non-metric_exact frames and sparse LAS holes) once
-                        // rendered geometry has converged (iter >= 3 * grazing_surfel_start_iter_).
+                        // regularization begins ramping (capped below by iter 1000 on small datasets so
+                        // early unconverged geometry cannot false-veto, while still firing well before
+                        // op_floor finishes ramping and self-occluding on larger datasets).
                         if (gsplat_ctx && run_gut_gaussian_backward &&
                             grazing_surfel_prior_ && grazing_surfel_prior_->is_ready() &&
                             (iter < 2 * grazing_surfel_start_iter_ || (iter % 4 == 0))) {
+                            const int gsp_median_start_iter = std::max(grazing_surfel_start_iter_, 1000);
                             const bool gsp_use_median =
-                                iter >= 3 * grazing_surfel_start_iter_ &&
+                                iter >= gsp_median_start_iter &&
                                 output.median_depth.is_valid() && output.median_depth.numel() > 0 &&
                                 output.alpha.is_valid() && output.alpha.numel() > 0;
                             if (prior_map_active || gsp_use_median) {

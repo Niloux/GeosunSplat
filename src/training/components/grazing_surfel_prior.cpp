@@ -477,18 +477,101 @@ namespace geosun::splat::training {
                 }
             });
 
+        // Require at least one coplanar 26-neighbor surfel so stray floating LiDAR noise
+        // clusters and isolated small 3D object parts never hallucinate extended grazing planes.
+        size_t valid_count = 0;
+        for (const auto& r : eval_results) {
+            valid_count += (r.valid != 0);
+        }
+
+        std::vector<uint8_t> has_coplanar_neighbor(candidates.size(), 0);
+        if (valid_count >= 2) {
+            size_t cand_table_size = 16;
+            while (cand_table_size < valid_count * 2) {
+                cand_table_size <<= 1;
+            }
+            const uint32_t cand_mask = static_cast<uint32_t>(cand_table_size - 1);
+            std::vector<uint64_t> cand_keys(cand_table_size, kernels::kEmptySurfelKey);
+            std::vector<int32_t> cand_vals(cand_table_size, -1);
+            for (size_t idx = 0; idx < candidates.size(); ++idx) {
+                if (eval_results[idx].valid == 0) {
+                    continue;
+                }
+                const uint64_t key = candidates[idx].first;
+                uint32_t slot = kernels::hash_surfel_key(key) & cand_mask;
+                while (cand_vals[slot] >= 0) {
+                    slot = (slot + 1u) & cand_mask;
+                }
+                cand_keys[slot] = key;
+                cand_vals[slot] = static_cast<int32_t>(idx);
+            }
+
+            constexpr float kMinCoplanarDot = 0.90f;
+            const float max_plane_gap = 0.24f * voxel_size;
+            tbb::parallel_for(
+                tbb::blocked_range<size_t>(0, candidates.size(), 1024),
+                [&](const tbb::blocked_range<size_t>& range) {
+                    for (size_t idx = range.begin(); idx != range.end(); ++idx) {
+                        const SurfelEvalResult& r = eval_results[idx];
+                        if (r.valid == 0) {
+                            continue;
+                        }
+                        int64_t ix = 0, iy = 0, iz = 0;
+                        kernels::unpack_surfel_voxel_key(candidates[idx].first, ix, iy, iz);
+                        bool supported = false;
+                        for (int dz = -1; dz <= 1 && !supported; ++dz) {
+                            for (int dy = -1; dy <= 1 && !supported; ++dy) {
+                                for (int dx = -1; dx <= 1 && !supported; ++dx) {
+                                    if (dx == 0 && dy == 0 && dz == 0) {
+                                        continue;
+                                    }
+                                    const uint64_t nk =
+                                        kernels::pack_surfel_voxel_key(ix + dx, iy + dy, iz + dz);
+                                    if (nk == kernels::kEmptySurfelKey) {
+                                        continue;
+                                    }
+                                    uint32_t slot = kernels::hash_surfel_key(nk) & cand_mask;
+                                    while (cand_vals[slot] >= 0) {
+                                        if (cand_keys[slot] == nk) {
+                                            const SurfelEvalResult& nb = eval_results[cand_vals[slot]];
+                                            const float ndot = std::abs(
+                                                r.nx * nb.nx + r.ny * nb.ny + r.nz * nb.nz);
+                                            if (ndot >= kMinCoplanarDot) {
+                                                const float dvx = nb.cx - r.cx;
+                                                const float dvy = nb.cy - r.cy;
+                                                const float dvz = nb.cz - r.cz;
+                                                const float gap_a = std::abs(
+                                                    dvx * r.nx + dvy * r.ny + dvz * r.nz);
+                                                const float gap_b = std::abs(
+                                                    dvx * nb.nx + dvy * nb.ny + dvz * nb.nz);
+                                                if (gap_a <= max_plane_gap && gap_b <= max_plane_gap) {
+                                                    supported = true;
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        slot = (slot + 1u) & cand_mask;
+                                    }
+                                }
+                            }
+                        }
+                        has_coplanar_neighbor[idx] = supported ? 1u : 0u;
+                    }
+                });
+        }
+
         std::vector<uint64_t> accepted_keys;
         std::vector<float> centroids_h;
         std::vector<float> normals_h;
         std::vector<int32_t> counts_h;
-        accepted_keys.reserve(candidates.size());
-        centroids_h.reserve(candidates.size() * 3);
-        normals_h.reserve(candidates.size() * 3);
-        counts_h.reserve(candidates.size());
+        accepted_keys.reserve(valid_count);
+        centroids_h.reserve(valid_count * 3);
+        normals_h.reserve(valid_count * 3);
+        counts_h.reserve(valid_count);
 
         for (size_t idx = 0; idx < candidates.size(); ++idx) {
             const SurfelEvalResult& r = eval_results[idx];
-            if (r.valid == 0) {
+            if (r.valid == 0 || has_coplanar_neighbor[idx] == 0) {
                 continue;
             }
             accepted_keys.push_back(candidates[idx].first);

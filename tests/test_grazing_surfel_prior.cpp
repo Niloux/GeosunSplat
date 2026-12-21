@@ -130,19 +130,32 @@ TEST(GrazingSurfelPriorTest, PlanarityAndCapsuleFiltering) {
         pts.push_back(z);
     };
 
-    // 1) Planar patch A inside voxel (0, 0, 0) at Z = 0 -> ACCEPTED.
-    for (int iy = 0; iy < 5; ++iy) {
-        for (int ix = 0; ix < 5; ++ix) {
-            push_pt(0.02f + 0.05f * ix, 0.02f + 0.05f * iy, 0.0f);
+    // 1) Coplanar planar patch A spanning voxels (0, 0, 0) and (0, 1, 0) at Z = 0 -> ACCEPTED (2 surfels).
+    for (int vy = 0; vy < 2; ++vy) {
+        for (int iy = 0; iy < 5; ++iy) {
+            for (int ix = 0; ix < 5; ++ix) {
+                push_pt(0.02f + 0.05f * ix, 0.25f * vy + 0.02f + 0.05f * iy, 0.0f);
+            }
         }
     }
 
-    // 2) Planar boundary patch B inside voxel (2, 0, 0) at x in [0.51, 0.71], Z = 0 -> ACCEPTED.
-    for (int iy = 0; iy < 5; ++iy) {
-        for (int ix = 0; ix < 5; ++ix) {
-            push_pt(0.51f + 0.05f * ix, 0.02f + 0.05f * iy, 0.0f);
+    // 2) Coplanar boundary patch B spanning voxels (2, 0, 0) and (2, 1, 0) at x in [0.51, 0.71], Z = 0 -> ACCEPTED (2 surfels).
+    for (int vy = 0; vy < 2; ++vy) {
+        for (int iy = 0; iy < 5; ++iy) {
+            for (int ix = 0; ix < 5; ++ix) {
+                push_pt(0.51f + 0.05f * ix, 0.25f * vy + 0.02f + 0.05f * iy, 0.0f);
+            }
         }
     }
+
+    // 2b) Isolated 7-point floating stray cluster in voxel (0, 3, 2) -> REJECTED (no coplanar neighbor).
+    push_pt(0.05f, 0.80f, 0.56f);
+    push_pt(0.12f, 0.81f, 0.56f);
+    push_pt(0.18f, 0.94f, 0.56f);
+    push_pt(0.19f, 0.80f, 0.55f);
+    push_pt(0.18f, 0.83f, 0.57f);
+    push_pt(0.19f, 0.78f, 0.54f);
+    push_pt(0.17f, 0.87f, 0.56f);
 
     // 3) Thin 1D wire line inside voxel (1, 0, 2) -> REJECTED (l1 / l2 ~ 0).
     for (int i = 0; i < 10; ++i) {
@@ -191,23 +204,23 @@ TEST(GrazingSurfelPriorTest, PlanarityAndCapsuleFiltering) {
     GrazingSurfelPrior gsp;
     ASSERT_TRUE(gsp.build_from_initial_points(means_gpu, cropbox, capsules_gpu, 0.25f));
     EXPECT_TRUE(gsp.is_ready());
-    EXPECT_EQ(gsp.num_surfels(), 2u);
+    EXPECT_EQ(gsp.num_surfels(), 4u);
 
     const auto normals = gsp.normals().cpu().to_vector();
-    for (size_t s = 0; s < 2; ++s) {
+    for (size_t s = 0; s < 4; ++s) {
         EXPECT_NEAR(std::abs(normals[3 * s + 0]), 0.0f, 1e-5f);
         EXPECT_NEAR(std::abs(normals[3 * s + 1]), 0.0f, 1e-5f);
         EXPECT_NEAR(std::abs(normals[3 * s + 2]), 1.0f, 1e-5f);
     }
 
-    // Mark both surfels observed at grazing angle so regularization runs.
-    Tensor fov_hits = Tensor::from_vector({4, 4}, {2}, Device::CUDA);
-    Tensor max_cos = Tensor::from_vector({0.20f, 0.20f}, {2}, Device::CUDA);
+    // Mark all 4 surfels observed at grazing angle so regularization runs.
+    Tensor fov_hits = Tensor::from_vector({4, 4, 4, 4}, {4}, Device::CUDA);
+    Tensor max_cos = Tensor::from_vector({0.20f, 0.20f, 0.20f, 0.20f}, {4}, Device::CUDA);
     ASSERT_EQ(cudaMemcpy(const_cast<Tensor&>(gsp.fov_hits()).ptr<int32_t>(),
-                         fov_hits.ptr<int32_t>(), 2 * sizeof(int32_t), cudaMemcpyDeviceToDevice),
+                         fov_hits.ptr<int32_t>(), 4 * sizeof(int32_t), cudaMemcpyDeviceToDevice),
               cudaSuccess);
     ASSERT_EQ(cudaMemcpy(const_cast<Tensor&>(gsp.max_cos_inc()).ptr<float>(),
-                         max_cos.ptr<float>(), 2 * sizeof(float), cudaMemcpyDeviceToDevice),
+                         max_cos.ptr<float>(), 4 * sizeof(float), cudaMemcpyDeviceToDevice),
               cudaSuccess);
 
     // 2x2x2 dual-grid lookup test: place splat at x=0.495 (in voxel ix=1), 0.12m from patch B's centroid
@@ -241,7 +254,11 @@ TEST(GrazingSurfelPriorTest, PlanarityAndCapsuleFiltering) {
     const auto live_counts = gsp.live_counts().cpu().to_vector_int();
     // Splat 0 has |dp|=0.04 < 0.10 and falls inside ix=1 (empty voxel center), whereas count_surfel_splats_kernel
     // counts splats whose direct voxel owns a surfel; deleted splat 1 and distant splat 2 must NOT increment patch A.
-    EXPECT_EQ(live_counts[0] + live_counts[1], 0);
+    int32_t total_live = 0;
+    for (const int32_t c : live_counts) {
+        total_live += c;
+    }
+    EXPECT_EQ(total_live, 0);
 
     // Apply regularization: splat 0 MUST receive plane tether via 2x2x2 dual-grid lookup from patch B.
     Tensor means_grad = Tensor::zeros({3, 3}, Device::CUDA);
@@ -1053,7 +1070,7 @@ namespace {
         std::sort(sorted_voxels.begin(), sorted_voxels.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
 
-        std::vector<RefSurfel> out;
+        std::vector<RefSurfel> raw;
         for (const auto& [key, acc] : sorted_voxels) {
             const double inv_n = 1.0 / static_cast<double>(acc.count);
             const double mx = acc.sx * inv_n;
@@ -1101,7 +1118,51 @@ namespace {
                           static_cast<float>(acc.p0z + mz)};
             s.normal = {static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz)};
             s.count = acc.count;
-            out.push_back(s);
+            raw.push_back(s);
+        }
+
+        std::unordered_map<uint64_t, size_t> raw_by_key;
+        raw_by_key.reserve(raw.size() * 2 + 16);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw_by_key.emplace(raw[i].key, i);
+        }
+        const float max_plane_gap = 0.24f * voxel_size;
+        std::vector<RefSurfel> out;
+        out.reserve(raw.size());
+        for (const auto& r : raw) {
+            int64_t ix = 0, iy = 0, iz = 0;
+            kernels::unpack_surfel_voxel_key(r.key, ix, iy, iz);
+            bool supported = false;
+            for (int dz = -1; dz <= 1 && !supported; ++dz) {
+                for (int dy = -1; dy <= 1 && !supported; ++dy) {
+                    for (int dx = -1; dx <= 1 && !supported; ++dx) {
+                        if (dx == 0 && dy == 0 && dz == 0) {
+                            continue;
+                        }
+                        const uint64_t nk = kernels::pack_surfel_voxel_key(ix + dx, iy + dy, iz + dz);
+                        const auto it = raw_by_key.find(nk);
+                        if (it == raw_by_key.end()) {
+                            continue;
+                        }
+                        const auto& nb = raw[it->second];
+                        const float ndot = std::abs(
+                            r.normal[0] * nb.normal[0] + r.normal[1] * nb.normal[1] + r.normal[2] * nb.normal[2]);
+                        if (ndot >= 0.90f) {
+                            const float dvx = nb.centroid[0] - r.centroid[0];
+                            const float dvy = nb.centroid[1] - r.centroid[1];
+                            const float dvz = nb.centroid[2] - r.centroid[2];
+                            const float gap_a = std::abs(dvx * r.normal[0] + dvy * r.normal[1] + dvz * r.normal[2]);
+                            const float gap_b = std::abs(dvx * nb.normal[0] + dvy * nb.normal[1] + dvz * nb.normal[2]);
+                            if (gap_a <= max_plane_gap && gap_b <= max_plane_gap) {
+                                supported = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (supported) {
+                out.push_back(r);
+            }
         }
         return out;
     }
@@ -1296,4 +1357,137 @@ TEST(GrazingSurfelPriorTest, ParallelBuildDeterministicAndMatchesExactCapsuleFil
 
     EXPECT_LT(ms1, 500.0);
     EXPECT_LT(ms2, 500.0);
+}
+
+TEST(GrazingSurfelPriorTest, IsolatedStrayVoxelRejectedWhileSparseCoplanarPlaneKept) {
+    std::vector<float> pts;
+    auto push_pt = [&](const float x, const float y, const float z) {
+        pts.push_back(x);
+        pts.push_back(y);
+        pts.push_back(z);
+    };
+
+    // 1) Sparse 2x2 coplanar floor (only 9 pts per 0.25m voxel) -> ALL 4 surfels MUST be kept.
+    for (int vy = 0; vy < 2; ++vy) {
+        for (int vx = 0; vx < 2; ++vx) {
+            for (int sy = 0; sy < 3; ++sy) {
+                for (int sx = 0; sx < 3; ++sx) {
+                    push_pt(0.25f * vx + 0.03f + 0.08f * sx,
+                            0.25f * vy + 0.03f + 0.08f * sy,
+                            0.0f);
+                }
+            }
+        }
+    }
+
+    // 2) Isolated 7-point floating LiDAR noise cluster in mid-air (exact Arm1 failure geometry) -> REJECTED.
+    push_pt(-10.395f, 0.822f, 0.863f);
+    push_pt(-10.322f, 0.815f, 0.866f);
+    push_pt(-10.264f, 0.947f, 0.862f);
+    push_pt(-10.262f, 0.808f, 0.857f);
+    push_pt(-10.267f, 0.834f, 0.870f);
+    push_pt(-10.258f, 0.785f, 0.845f);
+    push_pt(-10.282f, 0.875f, 0.863f);
+
+    // 3) Isolated 25-point standalone floating patch with zero coplanar neighbors -> REJECTED.
+    for (int iy = 0; iy < 5; ++iy) {
+        for (int ix = 0; ix < 5; ++ix) {
+            push_pt(2.02f + 0.05f * ix, 2.02f + 0.05f * iy, 1.50f);
+        }
+    }
+
+    const Tensor means_gpu = Tensor::from_vector(pts, {pts.size() / 3, 3}, Device::CUDA);
+    GrazingSurfelPrior gsp;
+    ASSERT_TRUE(gsp.build_from_initial_points(means_gpu, std::nullopt, Tensor{}, 0.25f));
+    EXPECT_EQ(gsp.num_surfels(), 4u);
+}
+
+TEST(GrazingSurfelPriorTest, VoxelKeyRoundTripTrustGateAndTangentialReach) {
+    // 1) Bit-exact pack/unpack round-trip across negative and boundary voxel coordinates.
+    const std::array<std::array<int64_t, 3>, 4> test_coords = {{
+        {-42, 3, 3},
+        {-1000, 0, -512},
+        {-kernels::kSurfelCoordBias, kernels::kSurfelCoordBias - 1, 0},
+        {kernels::kSurfelCoordBias - 1, -kernels::kSurfelCoordBias, 12345},
+    }};
+    for (const auto& c : test_coords) {
+        const uint64_t key = kernels::pack_surfel_voxel_key(c[0], c[1], c[2]);
+        ASSERT_NE(key, kernels::kEmptySurfelKey);
+        int64_t ix = 0, iy = 0, iz = 0;
+        kernels::unpack_surfel_voxel_key(key, ix, iy, iz);
+        EXPECT_EQ(ix, c[0]);
+        EXPECT_EQ(iy, c[1]);
+        EXPECT_EQ(iz, c[2]);
+    }
+
+    // 2) Tightened rejection penalty (4.0 * r) vetoes phantom surfels (13 hits vs 6 penetrations -> 0.0),
+    //    while leaving zero-rejection surfels (including sparse 1-hit far surfels!) and noisy real surfels intact.
+    EXPECT_FLOAT_EQ(kernels::compute_surfel_trust_weight(13, 6), 0.0f);
+    EXPECT_GT(kernels::compute_surfel_trust_weight(1, 0), 0.35f);
+    EXPECT_FLOAT_EQ(kernels::compute_surfel_trust_weight(3, 0), 1.0f);
+    EXPECT_FLOAT_EQ(kernels::compute_surfel_trust_weight(20, 1), 1.0f);
+
+    // 3) Tightened tangential reach (0.75 * V = 0.1875m): splat at 0.22m stays untouched while
+    //    splat at 0.15m across the voxel boundary still receives grazing regularization.
+    constexpr float kVoxel = 0.25f;
+    const uint64_t key = kernels::pack_surfel_voxel_key(0, 0, 0);
+    std::vector<uint64_t> t_keys(16, kernels::kEmptySurfelKey);
+    std::vector<int32_t> t_vals(16, -1);
+    const uint32_t slot = kernels::hash_surfel_key(key) & 15u;
+    t_keys[slot] = key;
+    t_vals[slot] = 0;
+
+    Tensor t_keys_gpu = Tensor::empty({16}, Device::CUDA, DataType::Int64);
+    ASSERT_EQ(cudaMemcpy(t_keys_gpu.ptr<int64_t>(), t_keys.data(), 16 * sizeof(uint64_t), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    const Tensor t_vals_gpu = Tensor::from_vector(t_vals, {16}, Device::CUDA);
+    const Tensor centroids = Tensor::from_vector({0.125f, 0.125f, 0.125f}, {1, 3}, Device::CUDA);
+    const Tensor normals = Tensor::from_vector({0.0f, 0.0f, 1.0f}, {1, 3}, Device::CUDA);
+    const Tensor counts = Tensor::from_vector({25}, {1}, Device::CUDA);
+    const Tensor fov_hits = Tensor::from_vector({10}, {1}, Device::CUDA);
+    const Tensor free_rej = Tensor::from_vector({0}, {1}, Device::CUDA);
+    const Tensor cos_inc = Tensor::from_vector({0.12f}, {1}, Device::CUDA);
+
+    // Splat 0: r_tang = 0.15m (< 0.1875m) -> regularized; Splat 1: r_tang = 0.22m (> 0.1875m) -> untouched.
+    const Tensor means = Tensor::from_vector({
+        0.275f, 0.125f, 0.125f,
+        0.345f, 0.125f, 0.125f
+    }, {2, 3}, Device::CUDA);
+    const Tensor quats = Tensor::from_vector({
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f
+    }, {2, 4}, Device::CUDA);
+    const Tensor log_scales = Tensor::from_vector({
+        -5.0f, -5.0f, -5.0f,
+        -5.0f, -5.0f, -5.0f
+    }, {2, 3}, Device::CUDA);
+    const Tensor op_raw = Tensor::from_vector({0.0f, 0.0f}, {2}, Device::CUDA);
+
+    Tensor og = Tensor::zeros({2}, Device::CUDA);
+    kernels::GrazingSurfelRegParams p{};
+    p.table_keys = reinterpret_cast<const uint64_t*>(t_keys_gpu.ptr<int64_t>());
+    p.table_vals = t_vals_gpu.ptr<int32_t>();
+    p.table_mask = 15u;
+    p.voxel_size = kVoxel;
+    p.centroids = centroids.ptr<float>();
+    p.normals = normals.ptr<float>();
+    p.las_counts = counts.ptr<int32_t>();
+    p.live_counts = counts.ptr<int32_t>();
+    p.fov_hits = fov_hits.ptr<int32_t>();
+    p.free_rejects = free_rej.ptr<int32_t>();
+    p.max_cos_inc = cos_inc.ptr<float>();
+    p.means = means.ptr<float>();
+    p.quats = quats.ptr<float>();
+    p.log_scales = log_scales.ptr<float>();
+    p.opacity_raw = op_raw.ptr<float>();
+    p.num_splats = 2;
+    p.inv_pixels = 0.01f;
+    p.ramp = 1.0f;
+    p.opacity_grad = og.ptr<float>();
+
+    kernels::launch_apply_grazing_surfel_regularization(p);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto og_v = og.cpu().to_vector();
+    EXPECT_LT(og_v[0], -1e-4f);
+    EXPECT_FLOAT_EQ(og_v[1], 0.0f);
 }

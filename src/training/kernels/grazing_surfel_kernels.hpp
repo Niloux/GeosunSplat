@@ -26,6 +26,13 @@ namespace geosun::splat::training::kernels {
         return ux | (uy << 21) | (uz << 42);
     }
 
+    inline __host__ __device__ void unpack_surfel_voxel_key(
+        const uint64_t key, int64_t& ix, int64_t& iy, int64_t& iz) noexcept {
+        ix = static_cast<int64_t>(key & 0x1FFFFFULL) - kSurfelCoordBias;
+        iy = static_cast<int64_t>((key >> 21) & 0x1FFFFFULL) - kSurfelCoordBias;
+        iz = static_cast<int64_t>((key >> 42) & 0x1FFFFFULL) - kSurfelCoordBias;
+    }
+
     [[nodiscard]] inline __host__ __device__ uint32_t hash_surfel_key(uint64_t key) noexcept {
         key ^= key >> 30;
         key *= 0xbf58476d1ce4e5b9ULL;
@@ -63,7 +70,7 @@ namespace geosun::splat::training::kernels {
         const int32_t fov_hits, const int32_t free_rejects) noexcept {
         const float h = static_cast<float>(fov_hits);
         const float r = static_cast<float>(free_rejects);
-        const float p_trust = h / (h + 1.5f * r + 1.0f);
+        const float p_trust = h / (h + 4.0f * r + 1.0f);
         const float t = (p_trust - 0.35f) / 0.35f;
         const float tc = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
         return tc * tc * (3.0f - 2.0f * tc);

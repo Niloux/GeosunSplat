@@ -352,7 +352,8 @@ namespace geosun::splat::training::kernels {
             float best_abs_dp = 0.10f;
             float best_dp = 0.0f;
             float best_nx = 0.0f, best_ny = 0.0f, best_nz = 0.0f;
-            const float max_tang_sq = V * V;
+            const float max_tang = 0.75f * V;
+            const float max_tang_sq = max_tang * max_tang;
 
             for (int dz = 0; dz <= 1; ++dz) {
                 for (int dy = 0; dy <= 1; ++dy) {
