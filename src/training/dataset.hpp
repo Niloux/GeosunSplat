@@ -375,6 +375,11 @@ namespace geosun::splat::training {
         bool load_masks = false;         // Whether to load masks alongside images
         bool load_depths = false;        // Whether to load depth maps alongside images
         bool load_normals = false;       // Whether to load normal maps alongside images
+        // Optional active iteration window [normal_start_iter, normal_end_iter) for deferred
+        // normal sidecar loading; defaults [0, max) keep normal loading unconditional.
+        size_t initial_iteration = 1;
+        size_t normal_start_iter = 0;
+        size_t normal_end_iter = std::numeric_limits<size_t>::max();
         bool normal_flip_yz = false;     // Convert OpenGL-convention normal priors to OpenCV
         bool normal_world_space = false; // Convert world-space normal priors to camera space
         bool normal_srgb = false;        // Normal priors are sRGB-encoded (invert before decode)
@@ -426,6 +431,7 @@ namespace geosun::splat::training {
               config_(config),
               aux_config_(aux_config),
               loader_(std::make_shared<geosun::splat::io::PipelinedImageLoader>(config)),
+              current_iteration_hint_(aux_config.initial_iteration),
               shutdown_(false) {
 
             // Start with the bounded prefetch window. The loader prepares and
@@ -441,6 +447,10 @@ namespace geosun::splat::training {
         PipelinedDataLoader(const PipelinedDataLoader&) = delete;
         PipelinedDataLoader& operator=(const PipelinedDataLoader&) = delete;
 
+        void set_current_iteration(const size_t iter) noexcept {
+            current_iteration_hint_ = iter;
+        }
+
         std::optional<CameraExample> next() {
             if (shutdown_)
                 return std::nullopt;
@@ -455,6 +465,7 @@ namespace geosun::splat::training {
                 }
                 const size_t camera_idx = it->second;
                 sequence_to_camera_.erase(it);
+                ++current_iteration_hint_;
 
                 auto& cam = dataset_->get_cameras()[camera_idx];
                 const auto shape = ready.tensor.shape();
@@ -519,15 +530,19 @@ namespace geosun::splat::training {
             sampler_.reset();
             sequence_to_camera_.clear();
             next_sequence_id_ = 0;
+            current_iteration_hint_ = aux_config_.initial_iteration;
             prefetch_next_batch();
         }
 
         // Restarts sampling from `sampler`. Queued requests are dropped, but the
         // loader and its decoded image cache stay warm.
-        void restart(Sampler sampler) {
+        void restart(Sampler sampler, const std::optional<size_t> start_iter = std::nullopt) {
             loader_->clear();
             sampler_ = std::move(sampler);
             sequence_to_camera_.clear();
+            if (start_iter) {
+                current_iteration_hint_ = *start_iter;
+            }
             prefetch_next_batch();
         }
 
@@ -551,7 +566,8 @@ namespace geosun::splat::training {
 
     private:
         geosun::splat::io::ImageRequest make_request(const size_t camera_idx,
-                                           const size_t seq_id) const {
+                                           const size_t seq_id,
+                                           const size_t predicted_iter) const {
             auto& cam = dataset_->get_cameras()[camera_idx];
             geosun::splat::io::ImageRequest request;
             request.sequence_id = seq_id;
@@ -594,7 +610,28 @@ namespace geosun::splat::training {
                 request.depth_own_size = prior_keeps_own_size(*cam, cam->depth_prior_size(),
                                                               request.aux_target_width, request.aux_target_height);
             }
-            if (aux_config_.load_normals && cam->has_normal()) {
+            // Pad the active normal iteration window by 2x the prefetch queue depth so
+            // out-of-order completion in PipelinedImageLoader or OOM repeat_iteration retries
+            // never cause an active normal-supervision step to miss its pipelined normal and
+            // fall back to synchronous disk decode on the training thread.
+            const size_t queue_depth = std::max<size_t>(
+                config_.prefetch_count,
+                loader_ ? loader_->adaptive_prefetch_target() : size_t{0});
+            const size_t margin = queue_depth <= std::numeric_limits<size_t>::max() / 2
+                                      ? queue_depth * 2
+                                      : std::numeric_limits<size_t>::max();
+            const size_t effective_normal_start =
+                aux_config_.normal_start_iter > margin ? (aux_config_.normal_start_iter - margin) : size_t{0};
+            const size_t effective_normal_end =
+                aux_config_.normal_end_iter <= std::numeric_limits<size_t>::max() - margin
+                    ? (aux_config_.normal_end_iter + margin)
+                    : std::numeric_limits<size_t>::max();
+            const bool request_needs_normal =
+                aux_config_.load_normals &&
+                cam->has_normal() &&
+                predicted_iter >= effective_normal_start &&
+                predicted_iter < effective_normal_end;
+            if (request_needs_normal) {
                 request.normal_path = cam->normal_path();
                 request.normal_own_size = prior_keeps_own_size(*cam, cam->normal_prior_size(),
                                                                request.aux_target_width, request.aux_target_height);
@@ -621,8 +658,9 @@ namespace geosun::splat::training {
                 const size_t local_idx = (*indices)[0];
                 const size_t camera_idx = dataset_->local_to_source(local_idx);
                 const size_t seq_id = next_sequence_id_++;
+                const size_t predicted_iter = current_iteration_hint_ + sequence_to_camera_.size();
                 sequence_to_camera_[seq_id] = camera_idx;
-                auto request = make_request(camera_idx, seq_id);
+                auto request = make_request(camera_idx, seq_id, predicted_iter);
                 loader_->prefetch({request});
             }
         }
@@ -635,6 +673,7 @@ namespace geosun::splat::training {
 
         std::unordered_map<size_t, size_t> sequence_to_camera_;
         size_t next_sequence_id_ = 0;
+        size_t current_iteration_hint_ = 1;
 
         bool shutdown_ = false;
     };

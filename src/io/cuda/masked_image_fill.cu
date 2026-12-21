@@ -157,13 +157,16 @@ namespace geosun::splat::io {
             throw std::invalid_argument(masked_image_fill_error());
         const CUDAStreamGuard guard(stream);
         image.sync_to_stream(stream);
+        image.record_stream(stream);
         Tensor mask;
         const size_t count = image.shape()[0] * image.shape()[1];
         // Preserve decoding when a source exceeds this preprocessing index domain.
         if (count > std::numeric_limits<int>::max())
             return;
         if (!policy.alpha) {
-            mask = policy.mask.to(Device::CUDA).contiguous();
+            mask = policy.mask.device() == Device::CUDA
+                       ? policy.mask.contiguous()
+                       : policy.mask.to(Device::CUDA, stream).contiguous();
             if (mask.ndim() == 3 && mask.shape()[0] == 1)
                 mask = mask.squeeze(0);
             else if (mask.ndim() == 3 && mask.shape()[2] == 1)
@@ -192,6 +195,7 @@ namespace geosun::splat::io {
                            .reshape({static_cast<int>(image.shape()[0]), static_cast<int>(image.shape()[1])});
             }
             mask.sync_to_stream(stream);
+            mask.record_stream(stream);
         }
         if (!count)
             return;

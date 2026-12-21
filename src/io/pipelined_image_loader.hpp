@@ -739,7 +739,7 @@ namespace geosun::splat::io {
             size_t capacity = 0;
             cudaEvent_t done = nullptr;
         };
-        static constexpr size_t kPinnedUploadSlots = 8;
+        static constexpr size_t kPinnedUploadSlots = 16;
         mutable std::mutex pinned_upload_mutex_;
         mutable std::deque<PinnedUploadSlot> pinned_upload_slots_;
         mutable size_t pinned_upload_allocated_ = 0;
@@ -748,6 +748,11 @@ namespace geosun::splat::io {
             const geosun::splat::core::TensorShape& shape,
             geosun::splat::core::DataType dtype,
             cudaStream_t stream) const;
+        static geosun::splat::core::Tensor pinned_upload_callback(
+            void* user, const void* src, size_t nbytes,
+            const geosun::splat::core::TensorShape& shape,
+            geosun::splat::core::DataType dtype,
+            cudaStream_t stream);
         void release_pinned_upload_slots() noexcept;
 
         bool jpeg_decoder_retained_ = false;

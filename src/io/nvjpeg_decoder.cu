@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -104,12 +105,12 @@ namespace geosun::splat::io {
             }
         }
 
-        bool probe_nvjpeg_gpu_decode() {
+        bool probe_nvjpeg_gpu_decode(const int target_device) {
             int device_count = 0;
             if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
                 return false;
             }
-            const ScopedCudaDevice dev_guard(geosun::splat::core::active_cuda_device());
+            const ScopedCudaDevice dev_guard(target_device);
             if (!dev_guard.ok()) {
                 return false;
             }
@@ -163,18 +164,63 @@ namespace geosun::splat::io {
         static constexpr size_t kMaxPooledContexts = 8;
 
         int device_id = -1;
+        size_t max_pooled_contexts = kMaxPooledContexts;
         bool enable_fallback = true;
-        nvjpegHandle_t handle = nullptr;
         bool nvjpeg_ready = false;
-        std::mutex nvjpeg_mutex;
+        std::mutex init_mutex;
         std::mutex pool_mutex;
         std::vector<std::unique_ptr<DecodeContext>> all_contexts;
         std::vector<DecodeContext*> free_contexts;
         std::atomic<uint64_t> nvjpeg_count{0};
         std::atomic<uint64_t> fallback_count{0};
 
+        static void destroy_nvjpeg_context(DecodeContext& ctx, const bool poisoned) noexcept {
+            if (!poisoned) {
+                if (ctx.nvjpeg_params) {
+                    (void)nvjpegDecodeParamsDestroy(static_cast<nvjpegDecodeParams_t>(ctx.nvjpeg_params));
+                }
+                if (ctx.nvjpeg_stream) {
+                    (void)nvjpegJpegStreamDestroy(static_cast<nvjpegJpegStream_t>(ctx.nvjpeg_stream));
+                }
+                if (ctx.nvjpeg_gpu_state) {
+                    (void)nvjpegJpegStateDestroy(static_cast<nvjpegJpegState_t>(ctx.nvjpeg_gpu_state));
+                }
+                if (ctx.nvjpeg_hybrid_state) {
+                    (void)nvjpegJpegStateDestroy(static_cast<nvjpegJpegState_t>(ctx.nvjpeg_hybrid_state));
+                }
+                if (ctx.nvjpeg_device_buf) {
+                    (void)nvjpegBufferDeviceDestroy(static_cast<nvjpegBufferDevice_t>(ctx.nvjpeg_device_buf));
+                }
+                if (ctx.nvjpeg_pinned_buf) {
+                    (void)nvjpegBufferPinnedDestroy(static_cast<nvjpegBufferPinned_t>(ctx.nvjpeg_pinned_buf));
+                }
+                if (ctx.nvjpeg_gpu_decoder) {
+                    (void)nvjpegDecoderDestroy(static_cast<nvjpegJpegDecoder_t>(ctx.nvjpeg_gpu_decoder));
+                }
+                if (ctx.nvjpeg_hybrid_decoder) {
+                    (void)nvjpegDecoderDestroy(static_cast<nvjpegJpegDecoder_t>(ctx.nvjpeg_hybrid_decoder));
+                }
+                if (ctx.nvjpeg_handle) {
+                    (void)nvjpegDestroy(static_cast<nvjpegHandle_t>(ctx.nvjpeg_handle));
+                }
+            }
+            ctx.nvjpeg_params = nullptr;
+            ctx.nvjpeg_stream = nullptr;
+            ctx.nvjpeg_gpu_state = nullptr;
+            ctx.nvjpeg_hybrid_state = nullptr;
+            ctx.nvjpeg_device_buf = nullptr;
+            ctx.nvjpeg_pinned_buf = nullptr;
+            ctx.nvjpeg_gpu_decoder = nullptr;
+            ctx.nvjpeg_hybrid_decoder = nullptr;
+            ctx.nvjpeg_handle = nullptr;
+            ctx.nvjpeg_initialized = false;
+        }
+
         explicit Impl(const Options& options)
             : device_id(options.device_id),
+              max_pooled_contexts(std::clamp<size_t>(
+                  options.decoder_pool_size == 0 ? kMaxPooledContexts : options.decoder_pool_size,
+                  1, kMaxPooledContexts)),
               enable_fallback(options.enable_fallback) {
             if (device_id < 0) {
                 int current_device = 0;
@@ -186,16 +232,13 @@ namespace geosun::splat::io {
             }
             const ScopedCudaDevice dev_guard(device_id);
             if (dev_guard.ok()) {
-                if (nvjpegCreateSimple(&handle) == NVJPEG_STATUS_SUCCESS && handle) {
-                    nvjpeg_ready = true;
-                    if (options.create_eagerly) {
-                        DecodeContext* ctx = acquire_context();
-                        {
-                            std::lock_guard<std::mutex> lock(nvjpeg_mutex);
-                            (void)ensure_nvjpeg_state(*ctx);
-                        }
-                        release_context(ctx);
-                    }
+                nvjpeg_ready = (device_id == geosun::splat::core::active_cuda_device())
+                                   ? NvJpegDecoder::is_available()
+                                   : probe_nvjpeg_gpu_decode(device_id);
+                if (nvjpeg_ready && options.create_eagerly) {
+                    DecodeContext* ctx = acquire_context();
+                    (void)ensure_nvjpeg_context(*ctx);
+                    release_context(ctx);
                 }
             }
             live_decoder_count().fetch_add(1, std::memory_order_relaxed);
@@ -215,10 +258,7 @@ namespace geosun::splat::io {
                     (void)cudaEventDestroy(ev);
                     ctx->ready_event = nullptr;
                 }
-                if (!poisoned && ctx->nvjpeg_state) {
-                    nvjpegJpegStateDestroy(static_cast<nvjpegJpegState_t>(ctx->nvjpeg_state));
-                    ctx->nvjpeg_state = nullptr;
-                }
+                destroy_nvjpeg_context(*ctx, poisoned);
                 if (ctx->tj_handle) {
                     tjDestroy(static_cast<tjhandle>(ctx->tj_handle));
                     ctx->tj_handle = nullptr;
@@ -226,16 +266,12 @@ namespace geosun::splat::io {
             }
             all_contexts.clear();
             free_contexts.clear();
-            if (!poisoned && handle) {
-                nvjpegDestroy(handle);
-                handle = nullptr;
-            }
             live_decoder_count().fetch_sub(1, std::memory_order_relaxed);
         }
 
         // Caller must hold ScopedCudaDevice(device_id).
         // Prefers an idle context (no pending GPU event) to avoid cross-stream nvjpegJpegState_t races;
-        // allocates up to kMaxPooledContexts before waiting host-side on the oldest busy context.
+        // allocates up to max_pooled_contexts before waiting host-side on the oldest busy context.
         DecodeContext* acquire_context() {
             DecodeContext* busy_ctx = nullptr;
             {
@@ -252,19 +288,31 @@ namespace geosun::splat::io {
                         free_contexts.erase(it);
                         return candidate;
                     }
+                    if (q != cudaErrorNotReady) {
+                        // Event/device fault: avoid expanding the pool on poisoned events;
+                        // return this candidate so synchronization handles or reports the fault.
+                        busy_ctx = candidate;
+                        free_contexts.erase(it);
+                        break;
+                    }
                 }
-                if (all_contexts.size() < kMaxPooledContexts || free_contexts.empty()) {
-                    auto created = std::make_unique<DecodeContext>();
-                    DecodeContext* raw = created.get();
-                    all_contexts.push_back(std::move(created));
-                    return raw;
+                if (!busy_ctx) {
+                    if (all_contexts.size() < max_pooled_contexts || free_contexts.empty()) {
+                        auto created = std::make_unique<DecodeContext>();
+                        DecodeContext* raw = created.get();
+                        all_contexts.push_back(std::move(created));
+                        return raw;
+                    }
+                    // FIFO: wait on the oldest returned context outside pool_mutex.
+                    busy_ctx = free_contexts.front();
+                    free_contexts.erase(free_contexts.begin());
                 }
-                // FIFO: wait on the oldest returned context outside pool_mutex.
-                busy_ctx = free_contexts.front();
-                free_contexts.erase(free_contexts.begin());
             }
             if (busy_ctx->event_pending && busy_ctx->ready_event) {
-                (void)cudaEventSynchronize(static_cast<cudaEvent_t>(busy_ctx->ready_event));
+                const cudaError_t sync_err = cudaEventSynchronize(static_cast<cudaEvent_t>(busy_ctx->ready_event));
+                if (sync_err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
                 busy_ctx->event_pending = false;
             }
             return busy_ctx;
@@ -295,19 +343,92 @@ namespace geosun::splat::io {
             ctx.event_pending = false;
         }
 
-        bool ensure_nvjpeg_state(DecodeContext& ctx) const {
-            if (ctx.nvjpeg_state) {
+        // Lazily initializes a self-contained per-context decoupled nvJPEG pipeline
+        // (GPU_HYBRID primary + HYBRID fallback sharing pinned/device staging buffers).
+        // Each DecodeContext owns its own nvjpegHandle_t so concurrent threads decode
+        // completely lock-free without serializing behind a shared global mutex.
+        // Transient allocation/OOM failures leave `nvjpeg_initialized` false so a later call
+        // can recover instead of permanently degrading this context to CPU fallback.
+        bool ensure_nvjpeg_context(DecodeContext& ctx) {
+            if (ctx.nvjpeg_initialized && ctx.nvjpeg_handle != nullptr) {
                 return true;
             }
-            if (!nvjpeg_ready || !handle) {
+            if (!nvjpeg_ready) {
                 return false;
             }
-            nvjpegJpegState_t st = nullptr;
-            if (nvjpegJpegStateCreate(handle, &st) == NVJPEG_STATUS_SUCCESS && st) {
-                ctx.nvjpeg_state = static_cast<void*>(st);
+            std::lock_guard<std::mutex> lock(init_mutex);
+            if (ctx.nvjpeg_initialized && ctx.nvjpeg_handle != nullptr) {
                 return true;
             }
-            return false;
+
+            nvjpegHandle_t h = nullptr;
+            if (nvjpegCreateEx(NVJPEG_BACKEND_DEFAULT, nullptr, nullptr, 0, &h) != NVJPEG_STATUS_SUCCESS || !h) {
+                return false;
+            }
+            ctx.nvjpeg_handle = static_cast<void*>(h);
+
+            nvjpegBufferPinned_t pbuf = nullptr;
+            nvjpegBufferDevice_t dbuf = nullptr;
+            nvjpegJpegStream_t jstream = nullptr;
+            nvjpegDecodeParams_t params = nullptr;
+            if (nvjpegBufferPinnedCreate(h, nullptr, &pbuf) != NVJPEG_STATUS_SUCCESS || !pbuf ||
+                nvjpegBufferDeviceCreate(h, nullptr, &dbuf) != NVJPEG_STATUS_SUCCESS || !dbuf ||
+                nvjpegJpegStreamCreate(h, &jstream) != NVJPEG_STATUS_SUCCESS || !jstream ||
+                nvjpegDecodeParamsCreate(h, &params) != NVJPEG_STATUS_SUCCESS || !params) {
+                ctx.nvjpeg_pinned_buf = static_cast<void*>(pbuf);
+                ctx.nvjpeg_device_buf = static_cast<void*>(dbuf);
+                ctx.nvjpeg_stream = static_cast<void*>(jstream);
+                ctx.nvjpeg_params = static_cast<void*>(params);
+                destroy_nvjpeg_context(ctx, false);
+                return false;
+            }
+            ctx.nvjpeg_pinned_buf = static_cast<void*>(pbuf);
+            ctx.nvjpeg_device_buf = static_cast<void*>(dbuf);
+            ctx.nvjpeg_stream = static_cast<void*>(jstream);
+            ctx.nvjpeg_params = static_cast<void*>(params);
+
+            // Primary: GPU-assisted Huffman + GPU IDCT (much faster & smaller H2D on 4:4:4 baseline JPEGs).
+            nvjpegJpegDecoder_t gpu_dec = nullptr;
+            nvjpegJpegState_t gpu_state = nullptr;
+            if (nvjpegDecoderCreate(h, NVJPEG_BACKEND_GPU_HYBRID, &gpu_dec) == NVJPEG_STATUS_SUCCESS && gpu_dec &&
+                nvjpegDecoderStateCreate(h, gpu_dec, &gpu_state) == NVJPEG_STATUS_SUCCESS && gpu_state &&
+                nvjpegStateAttachPinnedBuffer(gpu_state, pbuf) == NVJPEG_STATUS_SUCCESS &&
+                nvjpegStateAttachDeviceBuffer(gpu_state, dbuf) == NVJPEG_STATUS_SUCCESS) {
+                ctx.nvjpeg_gpu_decoder = static_cast<void*>(gpu_dec);
+                ctx.nvjpeg_gpu_state = static_cast<void*>(gpu_state);
+            } else {
+                if (gpu_state) {
+                    (void)nvjpegJpegStateDestroy(gpu_state);
+                }
+                if (gpu_dec) {
+                    (void)nvjpegDecoderDestroy(gpu_dec);
+                }
+            }
+
+            // Secondary: CPU Huffman + GPU IDCT (handles progressive / unusual scans), reusing the same buffers.
+            nvjpegJpegDecoder_t hyb_dec = nullptr;
+            nvjpegJpegState_t hyb_state = nullptr;
+            if (nvjpegDecoderCreate(h, NVJPEG_BACKEND_HYBRID, &hyb_dec) == NVJPEG_STATUS_SUCCESS && hyb_dec &&
+                nvjpegDecoderStateCreate(h, hyb_dec, &hyb_state) == NVJPEG_STATUS_SUCCESS && hyb_state &&
+                nvjpegStateAttachPinnedBuffer(hyb_state, pbuf) == NVJPEG_STATUS_SUCCESS &&
+                nvjpegStateAttachDeviceBuffer(hyb_state, dbuf) == NVJPEG_STATUS_SUCCESS) {
+                ctx.nvjpeg_hybrid_decoder = static_cast<void*>(hyb_dec);
+                ctx.nvjpeg_hybrid_state = static_cast<void*>(hyb_state);
+            } else {
+                if (hyb_state) {
+                    (void)nvjpegJpegStateDestroy(hyb_state);
+                }
+                if (hyb_dec) {
+                    (void)nvjpegDecoderDestroy(hyb_dec);
+                }
+            }
+
+            if (!ctx.nvjpeg_gpu_decoder && !ctx.nvjpeg_hybrid_decoder) {
+                destroy_nvjpeg_context(ctx, false);
+                return false;
+            }
+            ctx.nvjpeg_initialized = true;
+            return true;
         }
     };
 
@@ -323,7 +444,7 @@ namespace geosun::splat::io {
     bool NvJpegDecoder::is_available() {
         static std::once_flag flag;
         static bool available = false;
-        std::call_once(flag, [] { available = probe_nvjpeg_gpu_decode(); });
+        std::call_once(flag, [] { available = probe_nvjpeg_gpu_decode(geosun::splat::core::active_cuda_device()); });
         return available;
     }
 
@@ -375,69 +496,133 @@ namespace geosun::splat::io {
         DecodeContext* const ctx = impl_->acquire_context();
         const ContextGuard guard{impl_.get(), ctx};
 
-        if (impl_->nvjpeg_ready) {
-            std::lock_guard<std::mutex> lock(impl_->nvjpeg_mutex);
-            if (impl_->ensure_nvjpeg_state(*ctx)) {
-                int n_components = 0;
-                nvjpegChromaSubsampling_t subsampling = NVJPEG_CSS_UNKNOWN;
-                int widths[NVJPEG_MAX_COMPONENT]{};
-                int heights[NVJPEG_MAX_COMPONENT]{};
-                const nvjpegStatus_t info_st = nvjpegGetImageInfo(
-                    impl_->handle, jpeg_bytes.data(), jpeg_bytes.size(),
-                    &n_components, &subsampling, widths, heights);
-                if (info_st == NVJPEG_STATUS_SUCCESS &&
-                    widths[0] > 0 && heights[0] > 0 &&
-                    (n_components == 1 || n_components == 3)) {
-                    const int w = widths[0];
-                    const int h = heights[0];
-                    const int out_channels = grayscale ? 1 : 3;
-                    const size_t plane_bytes = static_cast<size_t>(w) * static_cast<size_t>(h);
-                    const size_t total_bytes = plane_bytes * static_cast<size_t>(out_channels);
-                    uint8_t* const dev_ptr = alloc(alloc_user, total_bytes, stream);
+        if (impl_->nvjpeg_ready && impl_->ensure_nvjpeg_context(*ctx)) {
+            auto h = static_cast<nvjpegHandle_t>(ctx->nvjpeg_handle);
+            auto jstream = static_cast<nvjpegJpegStream_t>(ctx->nvjpeg_stream);
+            auto params = static_cast<nvjpegDecodeParams_t>(ctx->nvjpeg_params);
+
+            // save_stream=1 copies the encoded bitstream into the context-owned nvjpegJpegStream_t
+            // (guarded by ctx->ready_event), so callers may immediately free `jpeg_bytes` after
+            // async submission without risking DMA use-after-free in nvjpegDecodeJpegTransferToDevice.
+            const nvjpegStatus_t parse_st = nvjpegJpegStreamParse(
+                h, jpeg_bytes.data(), jpeg_bytes.size(), 0, /*save_stream=*/1, jstream);
+            unsigned int n_components = 0;
+            unsigned int frame_w = 0;
+            unsigned int frame_h = 0;
+            constexpr unsigned int kMaxDim = static_cast<unsigned int>(std::numeric_limits<int>::max());
+            if (parse_st == NVJPEG_STATUS_SUCCESS &&
+                nvjpegJpegStreamGetComponentsNum(jstream, &n_components) == NVJPEG_STATUS_SUCCESS &&
+                nvjpegJpegStreamGetFrameDimensions(jstream, &frame_w, &frame_h) == NVJPEG_STATUS_SUCCESS &&
+                frame_w > 0 && frame_h > 0 && frame_w <= kMaxDim && frame_h <= kMaxDim &&
+                (n_components == 1 || n_components == 3)) {
+                const int w = static_cast<int>(frame_w);
+                const int h_px = static_cast<int>(frame_h);
+                const int out_channels = grayscale ? 1 : 3;
+                const size_t w_sz = static_cast<size_t>(w);
+                const size_t h_sz = static_cast<size_t>(h_px);
+                const size_t ch_sz = static_cast<size_t>(out_channels);
+                if (w_sz > std::numeric_limits<size_t>::max() / h_sz ||
+                    (w_sz * h_sz) > std::numeric_limits<size_t>::max() / ch_sz) {
+                    out_error = "JPEG dimensions overflow output buffer size";
+                    return false;
+                }
+                const size_t plane_bytes = w_sz * h_sz;
+                const size_t total_bytes = plane_bytes * ch_sz;
+
+                nvjpegOutputFormat_t output_fmt = NVJPEG_OUTPUT_RGBI;
+                bool planar = false;
+                if (grayscale) {
+                    output_fmt = NVJPEG_OUTPUT_Y;
+                } else if (prefer_planar_rgb) {
+                    output_fmt = NVJPEG_OUTPUT_RGB;
+                    planar = true;
+                }
+                const nvjpegStatus_t fmt_st = nvjpegDecodeParamsSetOutputFormat(params, output_fmt);
+
+                auto try_backend = [&](nvjpegJpegDecoder_t dec, nvjpegJpegState_t state,
+                                       uint8_t*& dev_ptr, nvjpegImage_t& nv_img) -> nvjpegStatus_t {
+                    if (!dec || !state) {
+                        return NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED;
+                    }
+                    int supported = -1;
+                    const nvjpegStatus_t sup_st = nvjpegDecoderJpegSupported(dec, jstream, params, &supported);
+                    if (sup_st != NVJPEG_STATUS_SUCCESS || supported != 0) {
+                        return NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED;
+                    }
                     if (!dev_ptr) {
+                        dev_ptr = alloc(alloc_user, total_bytes, stream);
+                        if (!dev_ptr) {
+                            return NVJPEG_STATUS_ALLOCATOR_FAILURE;
+                        }
+                        nv_img = {};
+                        if (grayscale) {
+                            nv_img.channel[0] = dev_ptr;
+                            nv_img.pitch[0] = static_cast<size_t>(w);
+                        } else if (planar) {
+                            for (int c = 0; c < 3; ++c) {
+                                nv_img.channel[c] = dev_ptr + static_cast<size_t>(c) * plane_bytes;
+                                nv_img.pitch[c] = static_cast<size_t>(w);
+                            }
+                        } else {
+                            nv_img.channel[0] = dev_ptr;
+                            nv_img.pitch[0] = static_cast<size_t>(w) * 3;
+                        }
+                    }
+                    nvjpegStatus_t st = nvjpegDecodeJpegHost(h, dec, state, params, jstream);
+                    if (st != NVJPEG_STATUS_SUCCESS) {
+                        return st;
+                    }
+                    st = nvjpegDecodeJpegTransferToDevice(h, dec, state, jstream, stream);
+                    if (st == NVJPEG_STATUS_SUCCESS) {
+                        st = nvjpegDecodeJpegDevice(h, dec, state, &nv_img, stream);
+                    }
+                    // Track stream completion even on failure in case partial async work was enqueued.
+                    impl_->mark_context_in_flight(*ctx, stream);
+                    return st;
+                };
+
+                if (fmt_st == NVJPEG_STATUS_SUCCESS) {
+                    uint8_t* dev_ptr = nullptr;
+                    nvjpegImage_t nv_img{};
+                    nvjpegStatus_t dec_st = try_backend(
+                        static_cast<nvjpegJpegDecoder_t>(ctx->nvjpeg_gpu_decoder),
+                        static_cast<nvjpegJpegState_t>(ctx->nvjpeg_gpu_state),
+                        dev_ptr, nv_img);
+                    if (dec_st == NVJPEG_STATUS_ALLOCATOR_FAILURE) {
                         out_error = "Device allocation failed for nvJPEG decode";
                         return false;
                     }
-
-                    nvjpegImage_t nv_img{};
-                    nvjpegOutputFormat_t output_fmt = NVJPEG_OUTPUT_RGBI;
-                    bool planar = false;
-                    if (grayscale) {
-                        output_fmt = NVJPEG_OUTPUT_Y;
-                        nv_img.channel[0] = dev_ptr;
-                        nv_img.pitch[0] = static_cast<size_t>(w);
-                    } else if (prefer_planar_rgb) {
-                        output_fmt = NVJPEG_OUTPUT_RGB;
-                        planar = true;
-                        for (int c = 0; c < 3; ++c) {
-                            nv_img.channel[c] = dev_ptr + static_cast<size_t>(c) * plane_bytes;
-                            nv_img.pitch[c] = static_cast<size_t>(w);
+                    if (dec_st != NVJPEG_STATUS_SUCCESS && ctx->nvjpeg_hybrid_decoder) {
+                        // If GPU_HYBRID already touched the shared buffers asynchronously, wait before reusing them.
+                        if (ctx->event_pending && ctx->ready_event) {
+                            (void)cudaEventSynchronize(static_cast<cudaEvent_t>(ctx->ready_event));
+                            ctx->event_pending = false;
                         }
-                    } else {
-                        output_fmt = NVJPEG_OUTPUT_RGBI;
-                        nv_img.channel[0] = dev_ptr;
-                        nv_img.pitch[0] = static_cast<size_t>(w) * 3;
+                        dec_st = try_backend(
+                            static_cast<nvjpegJpegDecoder_t>(ctx->nvjpeg_hybrid_decoder),
+                            static_cast<nvjpegJpegState_t>(ctx->nvjpeg_hybrid_state),
+                            dev_ptr, nv_img);
+                        if (dec_st == NVJPEG_STATUS_ALLOCATOR_FAILURE) {
+                            out_error = "Device allocation failed for nvJPEG decode";
+                            return false;
+                        }
                     }
-
-                    const nvjpegStatus_t dec_st = nvjpegDecode(
-                        impl_->handle, static_cast<nvjpegJpegState_t>(ctx->nvjpeg_state),
-                        jpeg_bytes.data(), jpeg_bytes.size(),
-                        output_fmt, &nv_img, stream);
-                    // Track stream completion even on failure in case partial async work was enqueued.
-                    impl_->mark_context_in_flight(*ctx, stream);
                     if (dec_st == NVJPEG_STATUS_SUCCESS) {
                         out_info.width = w;
-                        out_info.height = h;
+                        out_info.height = h_px;
                         out_info.is_planar = planar;
                         out_info.used_nvjpeg = true;
                         impl_->nvjpeg_count.fetch_add(1, std::memory_order_relaxed);
                         return true;
                     }
-                    out_error = "nvjpegDecode failed with status " + std::to_string(static_cast<int>(dec_st));
+                    out_error = "nvjpegDecodeJpeg failed with status " + std::to_string(static_cast<int>(dec_st));
                 } else {
-                    out_error = "nvjpegGetImageInfo unsupported/failed with status " +
-                                std::to_string(static_cast<int>(info_st));
+                    out_error = "nvjpegDecodeParamsSetOutputFormat failed with status " +
+                                std::to_string(static_cast<int>(fmt_st));
                 }
+            } else {
+                out_error = "nvjpegJpegStreamParse unsupported/failed with status " +
+                            std::to_string(static_cast<int>(parse_st));
             }
         }
 

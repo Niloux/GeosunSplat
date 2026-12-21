@@ -176,22 +176,15 @@ namespace {
         return CoefficientLayout{.stride = stride, .count = count};
     }
 
-    geosun::splat::core::CudaDeviceMemory<float> allocate_coefficients(
+    geosun::splat::core::Tensor allocate_coefficients(
         const size_t count,
-        const std::string_view axis) {
-        float* pointer = nullptr;
-        const cudaError_t status = cudaMalloc(&pointer, count * sizeof(float));
-        if (status != cudaSuccess) {
-            LFS_ENSURE_CUDA_SUCCESS_MSG(
-                status,
-                "cudaMalloc(Lanczos coefficients)",
-                geosun::splat::core::detail::format_cuda_safe(
-                    "axis={}, element_count={}, requested_bytes={}",
-                    axis, count, count * sizeof(float)));
+        const cudaStream_t cuda_stream) {
+        using namespace geosun::splat::core;
+        const CUDAStreamGuard stream_guard(cuda_stream);
+        auto allocation = Tensor::empty(TensorShape({count}), Device::CUDA, DataType::Float32);
+        if (allocation.stream() != cuda_stream) {
+            allocation.set_stream(cuda_stream);
         }
-
-        geosun::splat::core::CudaDeviceMemory<float> allocation;
-        allocation.reset(pointer, count);
         return allocation;
     }
 
@@ -470,6 +463,10 @@ namespace geosun::splat::core {
                 return Tensor();
             }
 
+            const CUDAStreamGuard stream_guard(cuda_stream);
+            const Tensor src = input.is_contiguous() ? input : input.contiguous();
+            prepare_inputs_for_stream({&src}, cuda_stream);
+
             auto output = Tensor::empty(
                 TensorShape({static_cast<size_t>(channels),
                              static_cast<size_t>(output_h),
@@ -490,15 +487,15 @@ namespace geosun::splat::core {
                 return {};
             }
 
-            auto coef_x = allocate_coefficients(layout_x->count, "x");
-            auto coef_y = allocate_coefficients(layout_y->count, "y");
+            auto coef_x = allocate_coefficients(layout_x->count, cuda_stream);
+            auto coef_y = allocate_coefficients(layout_y->count, cuda_stream);
 
             const int threads = BLOCK_X * BLOCK_Y;
             detail::PreComputeCoef<<<(output_w + threads - 1) / threads, threads, 0, cuda_stream>>>(
-                input_w, output_w, kernel_size, layout_x->stride, coef_x.get());
+                input_w, output_w, kernel_size, layout_x->stride, coef_x.ptr<float>());
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos x coefficient kernel launch");
             detail::PreComputeCoef<<<(output_h + threads - 1) / threads, threads, 0, cuda_stream>>>(
-                input_h, output_h, kernel_size, layout_y->stride, coef_y.get());
+                input_h, output_h, kernel_size, layout_y->stride, coef_y.ptr<float>());
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos y coefficient kernel launch");
 
             const dim3 tile_grid((output_w + BLOCK_X - 1) / BLOCK_X,
@@ -510,8 +507,8 @@ namespace geosun::splat::core {
                     <<<tile_grid, block, 0, cuda_stream>>>(
                         input_h, input_w, output_h, output_w, kernel_size,
                         layout_x->stride, layout_y->stride,
-                        coef_x.get(), coef_y.get(),
-                        input.ptr<T>(), output.ptr<float>());
+                        coef_x.ptr<float>(), coef_y.ptr<float>(),
+                        src.ptr<T>(), output.ptr<float>());
                 LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos interleaved resample kernel launch");
             };
             switch (channels) {
@@ -520,7 +517,9 @@ namespace geosun::splat::core {
             case 3: launch.template operator()<3>(); break;
             default: launch.template operator()<4>(); break;
             }
-            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos interleaved resample completion");
+            if (!cuda_stream) {
+                LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos interleaved resample completion");
+            }
             return output;
         }
 
@@ -599,8 +598,12 @@ namespace geosun::splat::core {
             return {};
         }
 
-        const int input_h = static_cast<int>(input.size(0));
-        const int input_w = static_cast<int>(input.size(1));
+        const CUDAStreamGuard stream_guard(cuda_stream);
+        const Tensor src = input.is_contiguous() ? input : input.contiguous();
+        prepare_inputs_for_stream({&src}, cuda_stream);
+
+        const int input_h = static_cast<int>(src.size(0));
+        const int input_w = static_cast<int>(src.size(1));
 
         auto output = Tensor::empty(
             TensorShape({static_cast<size_t>(output_h), static_cast<size_t>(output_w)}),
@@ -621,45 +624,47 @@ namespace geosun::splat::core {
             return {};
         }
 
-        auto coef_x = allocate_coefficients(layout_x->count, "x");
-        auto coef_y = allocate_coefficients(layout_y->count, "y");
+        auto coef_x = allocate_coefficients(layout_x->count, cuda_stream);
+        auto coef_y = allocate_coefficients(layout_y->count, cuda_stream);
 
         detail::PreComputeCoef<<<(output_w + BLOCK_X * BLOCK_Y - 1) / (BLOCK_X * BLOCK_Y), BLOCK_X * BLOCK_Y, 0, cuda_stream>>>(
-            input_w, output_w, kernel_size, layout_x->stride, coef_x.get());
+            input_w, output_w, kernel_size, layout_x->stride, coef_x.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos grayscale x coefficient kernel launch");
 
         detail::PreComputeCoef<<<(output_h + BLOCK_X * BLOCK_Y - 1) / (BLOCK_X * BLOCK_Y), BLOCK_X * BLOCK_Y, 0, cuda_stream>>>(
-            input_h, output_h, kernel_size, layout_y->stride, coef_y.get());
+            input_h, output_h, kernel_size, layout_y->stride, coef_y.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos grayscale y coefficient kernel launch");
 
         const dim3 tile_grid((output_w + BLOCK_X - 1) / BLOCK_X, (output_h + BLOCK_Y - 1) / BLOCK_Y);
         const dim3 block(BLOCK_X, BLOCK_Y, 1);
 
-        if (input.dtype() == DataType::UInt8) {
+        if (src.dtype() == DataType::UInt8) {
             if (normalize_mask) {
                 detail::LanczosResampleGrayscaleCUDA<uint8_t, true><<<tile_grid, block, 0, cuda_stream>>>(
                     input_h, input_w, output_h, output_w, kernel_size,
                     layout_x->stride, layout_y->stride,
-                    coef_x.get(), coef_y.get(),
-                    input.ptr<uint8_t>(), 1.0f / 255.0f, output.ptr<float>());
+                    coef_x.ptr<float>(), coef_y.ptr<float>(),
+                    src.ptr<uint8_t>(), 1.0f / 255.0f, output.ptr<float>());
                 LFS_CUDA_LAUNCH_CHECK(cuda_stream, "core.lanczos.grayscale_resample");
             } else {
                 detail::LanczosResampleGrayscaleCUDA<uint8_t><<<tile_grid, block, 0, cuda_stream>>>(
                     input_h, input_w, output_h, output_w, kernel_size,
                     layout_x->stride, layout_y->stride,
-                    coef_x.get(), coef_y.get(),
-                    input.ptr<uint8_t>(), 1.0f / 255.0f, output.ptr<float>());
+                    coef_x.ptr<float>(), coef_y.ptr<float>(),
+                    src.ptr<uint8_t>(), 1.0f / 255.0f, output.ptr<float>());
                 LFS_CUDA_LAUNCH_CHECK(cuda_stream, "core.lanczos.grayscale_resample");
             }
         } else {
             detail::LanczosResampleGrayscaleCUDA<float><<<tile_grid, block, 0, cuda_stream>>>(
                 input_h, input_w, output_h, output_w, kernel_size,
                 layout_x->stride, layout_y->stride,
-                coef_x.get(), coef_y.get(),
-                input.ptr<float>(), 1.0f, output.ptr<float>());
+                coef_x.ptr<float>(), coef_y.ptr<float>(),
+                src.ptr<float>(), 1.0f, output.ptr<float>());
         }
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos grayscale resample kernel launch");
-        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos grayscale resample completion");
+        if (!cuda_stream) {
+            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos grayscale resample completion");
+        }
 
         return output;
     }
@@ -718,7 +723,9 @@ namespace geosun::splat::core {
                 src.ptr<float>(), output.ptr<float>(), input_w, input_h, output_w, output_h, suppress_mixed_sky_keep);
         }
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Mask nearest resize kernel launch");
-        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Mask nearest resize completion");
+        if (!cuda_stream) {
+            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Mask nearest resize completion");
+        }
         return output;
     }
 
@@ -752,9 +759,13 @@ namespace geosun::splat::core {
             return {};
         }
 
-        const int channels = static_cast<int>(input.size(0));
-        const int input_h = static_cast<int>(input.size(1));
-        const int input_w = static_cast<int>(input.size(2));
+        const CUDAStreamGuard stream_guard(cuda_stream);
+        const Tensor src = input.is_contiguous() ? input : input.contiguous();
+        prepare_inputs_for_stream({&src}, cuda_stream);
+
+        const int channels = static_cast<int>(src.size(0));
+        const int input_h = static_cast<int>(src.size(1));
+        const int input_w = static_cast<int>(src.size(2));
         if (channels != NUM_CHANNELS) {
             LOG_ERROR("lanczos_resize_float_chw: Only 3-channel images supported, got %d", channels);
             return Tensor();
@@ -780,15 +791,15 @@ namespace geosun::splat::core {
             return {};
         }
 
-        auto coef_x = allocate_coefficients(layout_x->count, "x");
-        auto coef_y = allocate_coefficients(layout_y->count, "y");
+        auto coef_x = allocate_coefficients(layout_x->count, cuda_stream);
+        auto coef_y = allocate_coefficients(layout_y->count, cuda_stream);
 
         const int threads = BLOCK_X * BLOCK_Y;
         detail::PreComputeCoef<<<(output_w + threads - 1) / threads, threads, 0, cuda_stream>>>(
-            input_w, output_w, kernel_size, layout_x->stride, coef_x.get());
+            input_w, output_w, kernel_size, layout_x->stride, coef_x.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW x coefficient kernel launch");
         detail::PreComputeCoef<<<(output_h + threads - 1) / threads, threads, 0, cuda_stream>>>(
-            input_h, output_h, kernel_size, layout_y->stride, coef_y.get());
+            input_h, output_h, kernel_size, layout_y->stride, coef_y.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW y coefficient kernel launch");
 
         const dim3 tile_grid((output_w + BLOCK_X - 1) / BLOCK_X, (output_h + BLOCK_Y - 1) / BLOCK_Y);
@@ -797,10 +808,12 @@ namespace geosun::splat::core {
         detail::LanczosResamplePlanarCUDA<NUM_CHANNELS><<<tile_grid, block, 0, cuda_stream>>>(
             input_h, input_w, output_h, output_w, kernel_size,
             layout_x->stride, layout_y->stride,
-            coef_x.get(), coef_y.get(),
-            input.ptr<float>(), output.ptr<float>());
+            coef_x.ptr<float>(), coef_y.ptr<float>(),
+            src.ptr<float>(), output.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW resample kernel launch");
-        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos CHW resample completion");
+        if (!cuda_stream) {
+            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos CHW resample completion");
+        }
 
         return output;
     }

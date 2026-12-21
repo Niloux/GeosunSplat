@@ -3924,6 +3924,23 @@ namespace geosun::splat::training {
                     }
                 }
                 aux_pipeline_config.load_normals = normal_prior_usable_;
+                aux_pipeline_config.initial_iteration = static_cast<size_t>(next_iter);
+                const int resolved_total = std::max(1, params_.optimization.resolved_total_iterations());
+                const float resolved_total_f = static_cast<float>(resolved_total);
+                aux_pipeline_config.normal_start_iter =
+                    params_.optimization.normal_start_fraction == 1.0f
+                        ? static_cast<size_t>(resolved_total)
+                        : static_cast<size_t>(std::max(0, static_cast<int>(params_.optimization.normal_start_fraction * resolved_total_f)));
+                aux_pipeline_config.normal_end_iter =
+                    params_.optimization.normal_end_fraction >= 1.0f
+                        ? std::numeric_limits<size_t>::max()
+                        : static_cast<size_t>(std::max(0, static_cast<int>(std::ceil(params_.optimization.normal_end_fraction * resolved_total_f))));
+                if (aux_pipeline_config.load_normals &&
+                    aux_pipeline_config.normal_start_iter > aux_pipeline_config.initial_iteration) {
+                    LOG_INFO("Normal sidecar loading deferred until iteration {} (start_fraction={:.3f})",
+                             aux_pipeline_config.normal_start_iter,
+                             params_.optimization.normal_start_fraction);
+                }
                 aux_pipeline_config.normal_flip_yz = normal_prior_flip_yz_;
                 aux_pipeline_config.normal_world_space = normal_prior_world_space_;
                 aux_pipeline_config.normal_srgb = normal_prior_srgb_;
@@ -4076,6 +4093,7 @@ namespace geosun::splat::training {
                 // Dataloader wait is outside train_step / steady_ms.
                 const auto dl_wait_t0 = std::chrono::steady_clock::now();
                 nvtxRangePushA("dataloader_wait");
+                train_dataloader->set_current_iteration(static_cast<size_t>(next_iter));
                 auto example_opt = train_dataloader->next();
                 nvtxRangePop();
                 const auto dl_wait_t1 = std::chrono::steady_clock::now();

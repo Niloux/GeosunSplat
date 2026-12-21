@@ -172,6 +172,37 @@ namespace geosun::splat::io {
             }
         }
 
+        // Copies a CUDA tensor to host on `stream` (never Stream 0 when `stream != nullptr`),
+        // waiting only on an event recorded after this D2H copy so unrelated work queued later
+        // on a shared stream does not block the caller.
+        geosun::splat::core::Tensor copy_tensor_to_cpu_on_stream(
+            const geosun::splat::core::Tensor& tensor,
+            const cudaStream_t stream) {
+            using namespace geosun::splat::core;
+            const CUDAStreamGuard stream_guard(stream);
+            const Tensor contig = tensor.contiguous();
+            if (contig.device() == Device::CPU) {
+                return contig;
+            }
+            if (!stream) {
+                return contig.cpu();
+            }
+            auto cpu = contig.to(Device::CPU, stream);
+            cudaEvent_t done = nullptr;
+            if (cudaEventCreateWithFlags(&done, cudaEventDisableTiming) == cudaSuccess && done) {
+                const cudaError_t rec_err = cudaEventRecord(done, stream);
+                const cudaError_t sync_err = (rec_err == cudaSuccess) ? cudaEventSynchronize(done) : rec_err;
+                (void)cudaEventDestroy(done);
+                if (sync_err == cudaSuccess) {
+                    return cpu;
+                }
+            }
+            // Clear any non-fatal event API error before falling back to stream sync.
+            (void)cudaGetLastError();
+            sync_stream_if_needed(stream, true);
+            return cpu;
+        }
+
         std::vector<uint8_t> compress_sidecar_bytes(const SidecarSampleType sample_type,
                                                     const std::span<const uint32_t> dims,
                                                     const uint8_t layout,
@@ -332,7 +363,9 @@ namespace geosun::splat::io {
             }
         }
 
-        sync_stream_if_needed(stream, true);
+        // Only synchronize on the legacy default stream; explicit streams remain async and
+        // track ordering via output_tensor.set_stream(stream) + CudaMemoryPool record_stream.
+        sync_stream_if_needed(stream, stream == nullptr);
         output_tensor.set_stream(stream);
         return output_tensor;
     }
@@ -468,7 +501,7 @@ namespace geosun::splat::io {
                          ? (image * 255.0f).clamp(0.0f, 255.0f).to(DataType::UInt8)
                          : image.to(DataType::UInt8);
         }
-        const Tensor cpu_u8 = hwc_u8.contiguous().cpu();
+        const Tensor cpu_u8 = copy_tensor_to_cpu_on_stream(hwc_u8, stream);
 
         tjhandle tj = tjInitCompress();
         if (!tj) {
@@ -534,9 +567,19 @@ namespace geosun::splat::io {
         const std::array<uint32_t, 3> dims{
             static_cast<uint32_t>(height), static_cast<uint32_t>(width), 3u};
 
+        if (hwc.dtype() == DataType::UInt8) {
+            const Tensor u8_cpu = copy_tensor_to_cpu_on_stream(hwc, stream);
+            return compress_sidecar_bytes(
+                SidecarSampleType::UInt8,
+                dims,
+                /*layout=*/1,
+                static_cast<const uint8_t*>(u8_cpu.data_ptr()),
+                u8_cpu.bytes());
+        }
+
         Tensor u16_cpu;
         if (hwc.dtype() == DataType::Float16) {
-            u16_cpu = hwc.cpu();
+            u16_cpu = copy_tensor_to_cpu_on_stream(hwc, stream);
         } else if (hwc.dtype() == DataType::Float32) {
             auto gpu_u16 = Tensor::empty(hwc.shape(), Device::CUDA, DataType::Float16);
             gpu_u16.set_stream(stream);
@@ -547,10 +590,9 @@ namespace geosun::splat::io {
                 hwc.ptr<float>(),
                 reinterpret_cast<uint16_t*>(gpu_u16.data_ptr()),
                 height, width, 3, stream);
-            sync_stream_if_needed(stream, true);
-            u16_cpu = gpu_u16.cpu();
+            u16_cpu = copy_tensor_to_cpu_on_stream(gpu_u16, stream);
         } else {
-            throw std::runtime_error("encode_rgb_to_lossless_sidecar expects Float32 or uint16 (Float16 container)");
+            throw std::runtime_error("encode_rgb_to_lossless_sidecar expects UInt8, Float32, or uint16 (Float16 container)");
         }
 
         return compress_sidecar_bytes(
@@ -580,15 +622,14 @@ namespace geosun::splat::io {
         if (eight_bit) {
             Tensor u8_cpu;
             if (image.dtype() == DataType::UInt8) {
-                u8_cpu = image.contiguous().cpu();
+                u8_cpu = copy_tensor_to_cpu_on_stream(image, stream);
             } else if (image.dtype() == DataType::Float32) {
                 Tensor src = image.device() == Device::CUDA ? image.contiguous() : image.to(Device::CUDA, stream);
                 auto gpu_u8 = Tensor::empty(image.shape(), Device::CUDA, DataType::UInt8);
                 gpu_u8.set_stream(stream);
                 cuda::launch_float32_chw_to_uint8_chw(
                     src.ptr<float>(), gpu_u8.ptr<uint8_t>(), height, width, 1, stream);
-                sync_stream_if_needed(stream, true);
-                u8_cpu = gpu_u8.cpu();
+                u8_cpu = copy_tensor_to_cpu_on_stream(gpu_u8, stream);
             } else {
                 throw std::runtime_error("8-bit grayscale sidecar expects UInt8 or Float32 tensor");
             }
@@ -602,7 +643,7 @@ namespace geosun::splat::io {
 
         Tensor u16_cpu;
         if (image.dtype() == DataType::Float16) {
-            u16_cpu = image.contiguous().cpu();
+            u16_cpu = copy_tensor_to_cpu_on_stream(image, stream);
         } else if (image.dtype() == DataType::Float32) {
             Tensor src = image.device() == Device::CUDA ? image.contiguous() : image.to(Device::CUDA, stream);
             auto gpu_u16 = Tensor::empty(image.shape(), Device::CUDA, DataType::Float16);
@@ -611,8 +652,7 @@ namespace geosun::splat::io {
                 src.ptr<float>(),
                 reinterpret_cast<uint16_t*>(gpu_u16.data_ptr()),
                 height, width, 1, stream);
-            sync_stream_if_needed(stream, true);
-            u16_cpu = gpu_u16.cpu();
+            u16_cpu = copy_tensor_to_cpu_on_stream(gpu_u16, stream);
         } else {
             throw std::runtime_error("16-bit grayscale sidecar expects Float32 or uint16 (Float16 container)");
         }
@@ -625,7 +665,9 @@ namespace geosun::splat::io {
     }
 
     geosun::splat::core::Tensor decode_lossless_sidecar_raw_to_gpu(const std::span<const uint8_t> bytes,
-                                                         void* const cuda_stream) {
+                                                         void* const cuda_stream,
+                                                         const HostToDeviceUploadFn upload_fn,
+                                                         void* const upload_user) {
         using namespace geosun::splat::core;
         if (!is_lossless_sidecar_cache(bytes)) {
             throw std::runtime_error("Invalid lossless sidecar header magic");
@@ -661,7 +703,28 @@ namespace geosun::splat::io {
             throw std::runtime_error("Lossless sidecar payload exceeds zlib limit");
         }
 
-        auto cpu = Tensor::empty(TensorShape(dims), Device::CPU, sidecar_raw_dtype(sample_type));
+        const auto stream = static_cast<cudaStream_t>(cuda_stream);
+        const CUDAStreamGuard guard(stream);
+        const DataType raw_dtype = sidecar_raw_dtype(sample_type);
+        if (upload_fn) {
+            std::vector<uint8_t> raw_buf(static_cast<size_t>(raw_size));
+            uLongf dest_len = static_cast<uLongf>(raw_size);
+            const int zrc = uncompress(
+                raw_buf.data(),
+                &dest_len,
+                bytes.data() + kSidecarHeaderBytes,
+                static_cast<uLong>(bytes.size() - kSidecarHeaderBytes));
+            if (zrc != Z_OK || dest_len != static_cast<uLongf>(raw_size)) {
+                throw std::runtime_error("zlib uncompress failed with code " + std::to_string(zrc));
+            }
+            auto gpu = upload_fn(
+                upload_user, raw_buf.data(), raw_buf.size(),
+                TensorShape(dims), raw_dtype, stream);
+            gpu.set_stream(stream);
+            return gpu;
+        }
+
+        auto cpu = Tensor::empty(TensorShape(dims), Device::CPU, raw_dtype);
         uLongf dest_len = static_cast<uLongf>(raw_size);
         const int zrc = uncompress(
             static_cast<Bytef*>(cpu.data_ptr()),
@@ -672,8 +735,6 @@ namespace geosun::splat::io {
             throw std::runtime_error("zlib uncompress failed with code " + std::to_string(zrc));
         }
 
-        const auto stream = static_cast<cudaStream_t>(cuda_stream);
-        const CUDAStreamGuard guard(stream);
         auto gpu = cpu.to(Device::CUDA, stream);
         sync_stream_if_needed(stream, true);
         gpu.set_stream(stream);
@@ -684,11 +745,13 @@ namespace geosun::splat::io {
                                                      void* const cuda_stream,
                                                      const bool synchronize,
                                                      const bool allow_uint8,
-                                                     const bool exact_mask) {
+                                                     const bool exact_mask,
+                                                     const HostToDeviceUploadFn upload_fn,
+                                                     void* const upload_user) {
         using namespace geosun::splat::core;
         const auto stream = static_cast<cudaStream_t>(cuda_stream);
         const CUDAStreamGuard guard(stream);
-        auto raw = decode_lossless_sidecar_raw_to_gpu(bytes, cuda_stream);
+        auto raw = decode_lossless_sidecar_raw_to_gpu(bytes, cuda_stream, upload_fn, upload_user);
         const size_t height = raw.shape()[0];
         const size_t width = raw.ndim() >= 2 ? raw.shape()[1] : 1;
         const size_t channels = raw.ndim() == 3 ? raw.shape()[2] : 1;

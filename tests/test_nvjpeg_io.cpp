@@ -9,6 +9,7 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "io/nvjpeg_decoder.hpp"
 #include "io/pipelined_image_loader.hpp"
+#include "training/dataset.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -520,6 +521,10 @@ namespace geosun::splat::io {
             if (const auto it = loader.spill_cache_.find(key); it != loader.spill_cache_.end())
                 return it->second.path;
             return std::nullopt;
+        }
+        static size_t pinned_upload_allocated(const PipelinedImageLoader& loader) {
+            std::lock_guard<std::mutex> lock(loader.pinned_upload_mutex_);
+            return loader.pinned_upload_allocated_;
         }
     };
 } // namespace geosun::splat::io
@@ -1056,4 +1061,567 @@ TEST(NvJpegIo, DecodedFrameRingWaitsForConsumerStreamBeforeReuse) {
     CudaMemoryPool::instance().release_stream(consumer_stream);
     ASSERT_EQ(cudaStreamDestroy(consumer_stream), cudaSuccess);
     std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(NvJpegIo, GpuHybridConcurrentMultiThreadBitExact) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::io;
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    if (!NvJpegDecoder::is_available()) {
+        GTEST_SKIP() << "nvJPEG decoder required";
+    }
+
+    constexpr int kWidth = 512;
+    constexpr int kHeight = 512;
+    constexpr int kThreads = 4;
+    constexpr int kIters = 16;
+
+    std::vector<std::vector<uint8_t>> jpegs(kThreads);
+    std::vector<Tensor> refs(kThreads);
+    NvJpegDecoder ref_decoder;
+
+    for (int t = 0; t < kThreads; ++t) {
+        std::vector<uint8_t> rgb(static_cast<size_t>(kWidth) * kHeight * 3);
+        for (int y = 0; y < kHeight; ++y) {
+            for (int x = 0; x < kWidth; ++x) {
+                const bool stripe = (((x + t * 5) / 16) + ((y + t * 7) / 16)) % 2 == 0;
+                const size_t idx = (static_cast<size_t>(y) * kWidth + x) * 3;
+                rgb[idx + 0] = static_cast<uint8_t>((x * (t + 1) * 3) & 0xFF);
+                rgb[idx + 1] = static_cast<uint8_t>((y * (t + 2) * 3) & 0xFF);
+                rgb[idx + 2] = stripe ? static_cast<uint8_t>(220 - t * 20) : static_cast<uint8_t>(30 + t * 15);
+            }
+        }
+        jpegs[t] = compress_jpeg_turbo(rgb, kWidth, kHeight, 95);
+        refs[t] = ref_decoder.load_image_from_memory_gpu(
+                      jpegs[t], 1, 0, nullptr, DecodeFormat::RGB, /*output_uint8=*/true)
+                      .cpu()
+                      .contiguous();
+    }
+
+    NvJpegDecoder decoder;
+    std::array<cudaStream_t, kThreads> streams{};
+    for (int t = 0; t < kThreads; ++t) {
+        ASSERT_EQ(cudaStreamCreateWithFlags(&streams[t], cudaStreamNonBlocking), cudaSuccess);
+    }
+
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            const uint8_t* ref_ptr = refs[t].ptr<uint8_t>();
+            const size_t nbytes = refs[t].bytes();
+            for (int iter = 0; iter < kIters; ++iter) {
+                auto gpu = decoder.load_image_from_memory_gpu(
+                    jpegs[t], 1, 0, streams[t], DecodeFormat::RGB, /*output_uint8=*/true);
+                if (!gpu.is_valid() || cudaStreamSynchronize(streams[t]) != cudaSuccess) {
+                    failed.store(true);
+                    return;
+                }
+                const auto cpu = gpu.to(Device::CPU, streams[t]);
+                if (cudaStreamSynchronize(streams[t]) != cudaSuccess ||
+                    cpu.bytes() != nbytes ||
+                    std::memcmp(cpu.data_ptr(), ref_ptr, nbytes) != 0) {
+                    failed.store(true);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    for (int t = 0; t < kThreads; ++t) {
+        CudaMemoryPool::instance().release_stream(streams[t]);
+        EXPECT_EQ(cudaStreamDestroy(streams[t]), cudaSuccess);
+    }
+
+    EXPECT_FALSE(failed.load());
+    EXPECT_EQ(decoder.nvjpeg_decode_count(), static_cast<uint64_t>(kThreads * kIters));
+    EXPECT_EQ(decoder.fallback_decode_count(), 0u);
+}
+
+TEST(NvJpegIo, PipelinedRawU16DepthAndNormalDirectCacheBitExact) {
+    namespace fs = std::filesystem;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::io;
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    if (!NvJpegDecoder::is_available()) {
+        GTEST_SKIP() << "nvJPEG decoder required";
+    }
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "geosunsplat_p0_u16_depth_cache_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    ASSERT_TRUE(fs::create_directories(tmp_dir, ec) || fs::exists(tmp_dir));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{tmp_dir};
+
+    constexpr int kImgW = 256;
+    constexpr int kImgH = 256;
+    constexpr int kAuxW = 128;
+    constexpr int kAuxH = 128;
+    constexpr size_t kAuxPixels = static_cast<size_t>(kAuxW) * kAuxH;
+
+    const auto rgb = make_test_rgb_image(kImgW, kImgH);
+    const auto jpg = compress_jpeg_turbo(rgb, kImgW, kImgH, 95);
+    const fs::path img_path = tmp_dir / "cam0.jpg";
+    {
+        std::ofstream out(img_path, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        out.write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+        ASSERT_TRUE(out.good());
+    }
+
+    std::vector<uint16_t> depth_u16(kAuxPixels);
+    constexpr std::array<uint16_t, 4> kSentinels{0u, 1311u, 32768u, 65535u};
+    for (size_t i = 0; i < kSentinels.size(); ++i) {
+        depth_u16[i] = kSentinels[i];
+    }
+    for (size_t i = kSentinels.size(); i < kAuxPixels; ++i) {
+        depth_u16[i] = static_cast<uint16_t>((i * 65535u) / (kAuxPixels - 1));
+    }
+    const fs::path depth_path = tmp_dir / "cam0_depth.png";
+    std::string write_err;
+    ASSERT_TRUE(image_codecs::write_png(depth_path, depth_u16.data(), kAuxW, kAuxH,
+                                        /*channels=*/1, /*bit_depth=*/16, 0, std::nullopt, write_err))
+        << write_err;
+
+    std::vector<uint8_t> normal_u8(kAuxPixels * 3);
+    for (size_t i = 0; i < kAuxPixels; ++i) {
+        normal_u8[i * 3 + 0] = static_cast<uint8_t>((i * 7) & 0xFF);
+        normal_u8[i * 3 + 1] = static_cast<uint8_t>((i * 13 + 40) & 0xFF);
+        normal_u8[i * 3 + 2] = 220u;
+    }
+    const fs::path normal_path = tmp_dir / "cam0_normal.png";
+    ASSERT_TRUE(image_codecs::write_png(normal_path, normal_u8.data(), kAuxW, kAuxH,
+                                        /*channels=*/3, /*bit_depth=*/8, 0, std::nullopt, write_err))
+        << write_err;
+
+    PipelinedLoaderConfig cfg{};
+    cfg.jpeg_batch_size = 4;
+    cfg.prefetch_count = 4;
+    cfg.output_queue_size = 4;
+    cfg.decode_frame_ring_capacity = 6;
+    cfg.decoder_pool_size = 2;
+    cfg.io_threads = 2;
+    cfg.cold_process_threads = 2;
+    cfg.raw_cache_memory_ratio = 0.2f;
+    cfg.use_gpu_jpeg_decode = true;
+
+    PipelinedImageLoader loader(cfg);
+    auto make_req = [&](const size_t seq_id) {
+        ImageRequest req{};
+        req.sequence_id = seq_id;
+        req.path = img_path;
+        req.depth_path = depth_path;
+        req.normal_path = normal_path;
+        req.params.resize_factor = 1;
+        req.params.max_width = 0;
+        req.params.output_uint8 = true;
+        req.aux_target_width = kImgW;
+        req.aux_target_height = kImgH;
+        req.depth_own_size = true;
+        req.normal_own_size = true;
+        return req;
+    };
+
+    // Epoch 1 (cold): direct CPU u16 depth & u8 normal caching + GPU_HYBRID RGB decode.
+    loader.prefetch({make_req(1)});
+    auto cold = loader.get();
+    ASSERT_TRUE(cold.tensor.is_valid());
+    ASSERT_TRUE(cold.depth.has_value() && cold.depth->is_valid());
+    ASSERT_TRUE(cold.normal.has_value() && cold.normal->is_valid());
+    if (cold.depth_ready_event) {
+        ASSERT_EQ(cudaEventSynchronize(cold.depth_ready_event), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(cold.depth_ready_event), cudaSuccess);
+        cold.depth_ready_event = nullptr;
+    }
+    if (cold.normal_ready_event) {
+        ASSERT_EQ(cudaEventSynchronize(cold.normal_ready_event), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(cold.normal_ready_event), cudaSuccess);
+        cold.normal_ready_event = nullptr;
+    }
+    const Tensor cold_rgb = cold.tensor.cpu().contiguous();
+    const Tensor cold_depth = cold.depth->cpu().contiguous();
+    const Tensor cold_normal = cold.normal->cpu().contiguous();
+
+    // Epoch 2 (hot): verify bit-exact parity across RGB, raw u16 depth, and raw u8 normal.
+    loader.prefetch({make_req(2), make_req(3), make_req(4)});
+    for (int i = 0; i < 3; ++i) {
+        auto hot = loader.get();
+        ASSERT_TRUE(hot.tensor.is_valid());
+        ASSERT_TRUE(hot.depth.has_value() && hot.depth->is_valid());
+        ASSERT_TRUE(hot.normal.has_value() && hot.normal->is_valid());
+        if (hot.depth_ready_event) {
+            ASSERT_EQ(cudaEventSynchronize(hot.depth_ready_event), cudaSuccess);
+            ASSERT_EQ(cudaEventDestroy(hot.depth_ready_event), cudaSuccess);
+            hot.depth_ready_event = nullptr;
+        }
+        if (hot.normal_ready_event) {
+            ASSERT_EQ(cudaEventSynchronize(hot.normal_ready_event), cudaSuccess);
+            ASSERT_EQ(cudaEventDestroy(hot.normal_ready_event), cudaSuccess);
+            hot.normal_ready_event = nullptr;
+        }
+        if (i == 0) {
+            const Tensor hot_rgb = hot.tensor.cpu().contiguous();
+            const Tensor hot_depth = hot.depth->cpu().contiguous();
+            const Tensor hot_normal = hot.normal->cpu().contiguous();
+            ASSERT_EQ(hot_rgb.bytes(), cold_rgb.bytes());
+            EXPECT_EQ(std::memcmp(hot_rgb.data_ptr(), cold_rgb.data_ptr(), cold_rgb.bytes()), 0);
+            ASSERT_EQ(hot_depth.shape(), cold_depth.shape());
+            ASSERT_EQ(hot_depth.bytes(), cold_depth.bytes());
+            EXPECT_EQ(std::memcmp(hot_depth.data_ptr(), cold_depth.data_ptr(), cold_depth.bytes()), 0);
+            ASSERT_EQ(hot_normal.shape(), cold_normal.shape());
+            ASSERT_EQ(hot_normal.bytes(), cold_normal.bytes());
+            EXPECT_EQ(std::memcmp(hot_normal.data_ptr(), cold_normal.data_ptr(), cold_normal.bytes()), 0);
+        }
+    }
+
+    const auto stats = loader.get_stats();
+    EXPECT_GE(stats.hot_path_hits, 9u);
+    EXPECT_GE(PipelinedImageLoaderCacheTestAccess::pinned_upload_allocated(loader), 1u);
+}
+
+TEST(NvJpegIo, NormalSamples8BudgetExhaustionFallsBackToLosslessZlibBitExact) {
+    namespace fs = std::filesystem;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::io;
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    if (!NvJpegDecoder::is_available()) {
+        GTEST_SKIP() << "nvJPEG decoder required";
+    }
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "geosunsplat_u8_normal_budget_fallback_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    ASSERT_TRUE(fs::create_directories(tmp_dir, ec) || fs::exists(tmp_dir));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{tmp_dir};
+
+    constexpr int kImgW = 256;
+    constexpr int kImgH = 256;
+    constexpr int kAuxW = 128;
+    constexpr int kAuxH = 128;
+    constexpr size_t kAuxPixels = static_cast<size_t>(kAuxW) * kAuxH;
+
+    const auto rgb = make_test_rgb_image(kImgW, kImgH);
+    const auto jpg = compress_jpeg_turbo(rgb, kImgW, kImgH, 95);
+    const fs::path img_path = tmp_dir / "cam0.jpg";
+    {
+        std::ofstream out(img_path, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        out.write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+        ASSERT_TRUE(out.good());
+    }
+
+    // Smooth compressible normal & depth maps so compressed zlib cache is strictly smaller than raw.
+    std::vector<uint16_t> depth_u16(kAuxPixels);
+    for (int y = 0; y < kAuxH; ++y) {
+        for (int x = 0; x < kAuxW; ++x) {
+            depth_u16[static_cast<size_t>(y) * kAuxW + x] = static_cast<uint16_t>((y * 512) & 0xFFFF);
+        }
+    }
+    const fs::path depth_path = tmp_dir / "cam0_depth.png";
+    std::string write_err;
+    ASSERT_TRUE(image_codecs::write_png(depth_path, depth_u16.data(), kAuxW, kAuxH,
+                                        /*channels=*/1, /*bit_depth=*/16, 0, std::nullopt, write_err))
+        << write_err;
+
+    std::vector<uint8_t> normal_u8(kAuxPixels * 3);
+    for (int y = 0; y < kAuxH; ++y) {
+        for (int x = 0; x < kAuxW; ++x) {
+            const size_t i = static_cast<size_t>(y) * kAuxW + x;
+            normal_u8[i * 3 + 0] = static_cast<uint8_t>(128 + ((x / 16) * 4));
+            normal_u8[i * 3 + 1] = static_cast<uint8_t>(128 + ((y / 16) * 4));
+            normal_u8[i * 3 + 2] = 240u;
+        }
+    }
+    const fs::path normal_path = tmp_dir / "cam0_normal.png";
+    ASSERT_TRUE(image_codecs::write_png(normal_path, normal_u8.data(), kAuxW, kAuxH,
+                                        /*channels=*/3, /*bit_depth=*/8, 0, std::nullopt, write_err))
+        << write_err;
+
+    PipelinedLoaderConfig cfg{};
+    cfg.jpeg_batch_size = 4;
+    cfg.prefetch_count = 4;
+    cfg.output_queue_size = 4;
+    cfg.decode_frame_ring_capacity = 6;
+    cfg.decoder_pool_size = 2;
+    cfg.io_threads = 2;
+    cfg.cold_process_threads = 2;
+    // Zero raw budget forces BOTH 16-bit depth and 8-bit normal onto lossless zlib fallback.
+    cfg.raw_cache_memory_ratio = 0.0f;
+    cfg.use_gpu_jpeg_decode = true;
+
+    PipelinedImageLoader loader(cfg);
+    auto make_req = [&](const size_t seq_id) {
+        ImageRequest req{};
+        req.sequence_id = seq_id;
+        req.path = img_path;
+        req.depth_path = depth_path;
+        req.normal_path = normal_path;
+        req.params.resize_factor = 1;
+        req.params.max_width = 0;
+        req.params.output_uint8 = true;
+        req.aux_target_width = kImgW;
+        req.aux_target_height = kImgH;
+        req.depth_own_size = true;
+        req.normal_own_size = true;
+        return req;
+    };
+
+    loader.prefetch({make_req(1)});
+    auto cold = loader.get();
+    ASSERT_TRUE(cold.depth.has_value() && cold.depth->is_valid());
+    ASSERT_TRUE(cold.normal.has_value() && cold.normal->is_valid());
+    if (cold.depth_ready_event) {
+        ASSERT_EQ(cudaEventSynchronize(cold.depth_ready_event), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(cold.depth_ready_event), cudaSuccess);
+        cold.depth_ready_event = nullptr;
+    }
+    if (cold.normal_ready_event) {
+        ASSERT_EQ(cudaEventSynchronize(cold.normal_ready_event), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(cold.normal_ready_event), cudaSuccess);
+        cold.normal_ready_event = nullptr;
+    }
+    const Tensor cold_depth = cold.depth->cpu().contiguous();
+    const Tensor cold_normal = cold.normal->cpu().contiguous();
+
+    // Verify compressed cache is strictly smaller than raw RGB+Depth+Normal bytes.
+    const size_t raw_normal_bytes = kAuxPixels * 3u;
+    const size_t raw_depth_bytes = kAuxPixels * sizeof(uint16_t);
+    const auto stats_after_cold = loader.get_stats();
+    EXPECT_LT(stats_after_cold.jpeg_cache_bytes, jpg.size() + raw_depth_bytes + raw_normal_bytes);
+
+    loader.prefetch({make_req(2)});
+    auto hot = loader.get();
+    ASSERT_TRUE(hot.depth.has_value() && hot.depth->is_valid());
+    ASSERT_TRUE(hot.normal.has_value() && hot.normal->is_valid());
+    if (hot.depth_ready_event) {
+        ASSERT_EQ(cudaEventSynchronize(hot.depth_ready_event), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(hot.depth_ready_event), cudaSuccess);
+        hot.depth_ready_event = nullptr;
+    }
+    if (hot.normal_ready_event) {
+        ASSERT_EQ(cudaEventSynchronize(hot.normal_ready_event), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(hot.normal_ready_event), cudaSuccess);
+        hot.normal_ready_event = nullptr;
+    }
+    const Tensor hot_depth = hot.depth->cpu().contiguous();
+    const Tensor hot_normal = hot.normal->cpu().contiguous();
+
+    ASSERT_EQ(hot_depth.bytes(), cold_depth.bytes());
+    EXPECT_EQ(std::memcmp(hot_depth.data_ptr(), cold_depth.data_ptr(), cold_depth.bytes()), 0);
+    ASSERT_EQ(hot_normal.bytes(), cold_normal.bytes());
+    EXPECT_EQ(std::memcmp(hot_normal.data_ptr(), cold_normal.data_ptr(), cold_normal.bytes()), 0);
+    EXPECT_GE(loader.get_stats().hot_path_hits, 3u);
+}
+
+TEST(NvJpegIo, DeferredNormalLoadingWindowActivatesExactlyAtStartIter) {
+    namespace fs = std::filesystem;
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::io;
+    using namespace geosun::splat::training;
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "geosunsplat_deferred_normal_window_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    ASSERT_TRUE(fs::create_directories(tmp_dir, ec) || fs::exists(tmp_dir));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{tmp_dir};
+
+    constexpr int kW = 128;
+    constexpr int kH = 128;
+    const auto rgb = make_test_rgb_image(kW, kH);
+    const auto jpg = compress_jpeg_turbo(rgb, kW, kH, 90);
+    const fs::path img_path = tmp_dir / "cam0.jpg";
+    {
+        std::ofstream out(img_path, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        out.write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+        ASSERT_TRUE(out.good());
+    }
+
+    std::vector<uint8_t> normal_u8(static_cast<size_t>(kW) * kH * 3u, 200u);
+    const fs::path normal_path = tmp_dir / "cam0_normal.png";
+    std::string write_err;
+    ASSERT_TRUE(image_codecs::write_png(normal_path, normal_u8.data(), kW, kH,
+                                        /*channels=*/3, /*bit_depth=*/8, 0, std::nullopt, write_err))
+        << write_err;
+
+    Tensor R = Tensor::eye(3, Device::CPU);
+    Tensor T = Tensor::zeros({3}, Device::CPU);
+    auto cam = std::make_shared<Camera>(
+        R, T, 100.0f, 100.0f, 64.0f, 64.0f,
+        Tensor(), Tensor(), CameraModelType::PINHOLE,
+        "cam0.jpg", img_path, fs::path{}, kW, kH, /*uid=*/0, /*camera_id=*/0,
+        fs::path{}, normal_path);
+
+    DatasetConfig ds_cfg{};
+    ds_cfg.resize_factor = 1;
+    ds_cfg.max_width = 0;
+    auto dataset = std::make_shared<CameraDataset>(std::vector<std::shared_ptr<Camera>>{cam}, ds_cfg, CameraDataset::Split::ALL);
+
+    PipelinedLoaderConfig loader_cfg{};
+    loader_cfg.prefetch_count = 3;
+    loader_cfg.output_queue_size = 2;
+    loader_cfg.decode_frame_ring_capacity = 6;
+    loader_cfg.io_threads = 2;
+    loader_cfg.cold_process_threads = 2;
+    loader_cfg.use_gpu_jpeg_decode = NvJpegDecoder::is_available();
+
+    // Window [12, 18) with prefetch_count=3 -> internal safety margin is 2*3=6 -> effective [6, 24).
+    // Verify:
+    //  - well before window (iter 1..5): normals are skipped;
+    //  - across the entire active window [12, 18), including a simulated OOM repeat_iteration at iter 17
+    //    and multi-threaded out-of-order workers: EVERY active step receives a valid normal;
+    //  - well after window (iter 26..28): normals stop loading again.
+    PipelinedAuxiliaryImageConfig aux_cfg{};
+    aux_cfg.load_normals = true;
+    aux_cfg.initial_iteration = 1;
+    aux_cfg.normal_start_iter = 12;
+    aux_cfg.normal_end_iter = 18;
+
+    auto dl = create_infinite_pipelined_dataloader(dataset, loader_cfg, aux_cfg, /*sampler_seed=*/42u, /*sampler_offset=*/0);
+    auto consume_step = [&](const size_t iter) {
+        dl->set_current_iteration(iter);
+        auto ex = dl->next();
+        EXPECT_TRUE(ex.has_value()) << "iter=" << iter;
+        if (!ex)
+            return false;
+        if (ex->normal_ready_event) {
+            EXPECT_EQ(cudaEventSynchronize(ex->normal_ready_event), cudaSuccess);
+            EXPECT_EQ(cudaEventDestroy(ex->normal_ready_event), cudaSuccess);
+            ex->normal_ready_event = nullptr;
+        }
+        return ex->normal.has_value() && ex->normal->is_valid();
+    };
+
+    for (size_t iter = 1; iter <= 28; ++iter) {
+        const bool has_normal = consume_step(iter);
+        if (iter <= 5) {
+            EXPECT_FALSE(has_normal) << "iter=" << iter;
+        } else if (iter >= 12 && iter < 18) {
+            EXPECT_TRUE(has_normal) << "iter=" << iter;
+        } else if (iter >= 26) {
+            EXPECT_FALSE(has_normal) << "iter=" << iter;
+        }
+        // Simulate an OOM repeat_iteration at the last active normal step (iter=17).
+        if (iter == 17) {
+            const bool retry_has_normal = consume_step(iter);
+            EXPECT_TRUE(retry_has_normal) << "OOM retry at iter=" << iter;
+        }
+    }
+    dl->shutdown();
+}
+
+TEST(NvJpegIo, AsyncNonBlockingDecodeSurvivesImmediateInputOverwriteAndProgressiveFallback) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::io;
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    if (!NvJpegDecoder::is_available()) {
+        GTEST_SKIP() << "nvJPEG decoder required";
+    }
+
+    constexpr int kW = 512;
+    constexpr int kH = 512;
+    const auto src_rgb = make_test_rgb_image(kW, kH);
+    const auto baseline_jpg = compress_jpeg_turbo(src_rgb, kW, kH, 95);
+
+    // 1. Reference resized output (synchronous default stream).
+    NvJpegDecoder ref_decoder;
+    const Tensor ref_resized = ref_decoder.load_image_from_memory_gpu(
+        baseline_jpg, /*resize_factor=*/2, /*max_width=*/0,
+        nullptr, DecodeFormat::RGB, /*output_uint8=*/true)
+                                   .cpu()
+                                   .contiguous();
+
+    // 2. Async non-blocking decode with resize_factor=2 where caller immediately corrupts & frees
+    //    the input JPEG buffer right after load_image_from_memory_gpu returns (before stream sync).
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    NvJpegDecoder::Options opts{};
+    opts.decoder_pool_size = 2;
+    NvJpegDecoder decoder(opts);
+    {
+        auto ephemeral_jpg = baseline_jpg;
+        Tensor async_out = decoder.load_image_from_memory_gpu(
+            ephemeral_jpg, /*resize_factor=*/2, /*max_width=*/0,
+            stream, DecodeFormat::RGB, /*output_uint8=*/true);
+        // Immediately poison and release input bitstream while GPU work is still queued on `stream`.
+        std::fill(ephemeral_jpg.begin(), ephemeral_jpg.end(), uint8_t{0xAA});
+        ephemeral_jpg.clear();
+        ephemeral_jpg.shrink_to_fit();
+
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const Tensor got = async_out.to(Device::CPU, stream);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        ASSERT_EQ(got.bytes(), ref_resized.bytes());
+        EXPECT_EQ(std::memcmp(got.data_ptr(), ref_resized.data_ptr(), ref_resized.bytes()), 0);
+    }
+
+    // 3. Progressive JPEG (SOF2): GPU_HYBRID declines -> seamlessly falls back to per-context HYBRID.
+    std::vector<uint8_t> prog_jpg;
+    {
+        tjhandle handle = tjInitCompress();
+        ASSERT_NE(handle, nullptr);
+        unsigned char* buf = nullptr;
+        unsigned long sz = 0;
+        const int rc = tjCompress2(
+            handle, src_rgb.data(), kW, kW * 3, kH, TJPF_RGB,
+            &buf, &sz, TJSAMP_444, 95, TJFLAG_ACCURATEDCT | TJFLAG_PROGRESSIVE);
+        ASSERT_EQ(rc, 0) << tjGetErrorStr2(handle);
+        prog_jpg.assign(buf, buf + sz);
+        tjFree(buf);
+        tjDestroy(handle);
+    }
+    {
+        Tensor prog_out = decoder.load_image_from_memory_gpu(
+            prog_jpg, /*resize_factor=*/1, /*max_width=*/0,
+            stream, DecodeFormat::RGB, /*output_uint8=*/true);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        ASSERT_TRUE(prog_out.is_valid());
+        EXPECT_EQ(prog_out.shape(), TensorShape({3u, static_cast<size_t>(kH), static_cast<size_t>(kW)}));
+        EXPECT_EQ(decoder.nvjpeg_decode_count(), 2u);
+        EXPECT_EQ(decoder.fallback_decode_count(), 0u);
+    }
+
+    CudaMemoryPool::instance().release_stream(stream);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
