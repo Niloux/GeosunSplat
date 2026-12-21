@@ -243,7 +243,7 @@ namespace geosun::splat::core {
 
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
-            float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
+            float normal_loss_weight = 0.03f;         // Prior normal supervision weight on Solid surfaces (Transition 192 scales 0.25x)
             float depth_distortion_weight = 0.0f;     // Spread of depth along each ray (--gut); 0 = off
             float normal_start_fraction = 0.08f;      // Start normal supervision at floor(fraction * total iterations)
             float normal_end_fraction = 1.0f;         // Active while iter < end_fraction * total; 1.0 means until the end

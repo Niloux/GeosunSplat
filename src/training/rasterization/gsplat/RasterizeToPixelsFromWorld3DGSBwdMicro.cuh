@@ -539,9 +539,9 @@
                     }
                     if (extra_depth.has_behind_surface()) {
                         bk_lim = __ldg(extra_depth.behind_surface_limit + pix);
-                        if (bk_lim > 0.f) {
+                        if (is_behind_limit_active(bk_lim)) {
                             bk_w = __ldg(extra_depth.behind_surface_weight + pix);
-                            has_gradient |= (bk_w != 0.f);
+                            has_gradient |= (bk_w > 0.f);
                         }
                     }
                     if (extra_depth.has_value_only_depth()) {
@@ -653,7 +653,7 @@
                             med_id = med_id_l;
                             f_med = (med_id_l >= 0 && v_med != 0.f);
                             f_free = (fs_lim > 0.f && fs_w != 0.f);
-                            f_behind = (bk_lim > 0.f && bk_w > 0.f);
+                            f_behind = (is_behind_limit_active(bk_lim) && bk_w > 0.f);
                             f_vdvo = (v_d_vo != 0.f);
                         }
                     }
@@ -879,15 +879,37 @@
                         float v_depth = 0.f;
                         float v_opac_extra = 0.f;
                         bool suppress_ghost_meta = false;
+                        [[maybe_unused]] bool has_bk_pix = false;
                         [[maybe_unused]] float bk_lim_cur = 0.f;
                         [[maybe_unused]] float bk_w_cur = 0.f;
+                        [[maybe_unused]] BehindSurfaceEval bk_eval{};
                         if constexpr (kHasRayDepth && kExtraDepth) {
                             if (warp_flags & kFlagBehind) {
                                 bk_lim_cur = s_ro[kOffExtra + 0][lane];
                                 bk_w_cur = s_ro[kOffExtra + 1][lane];
-                                const bool has_bk_pix = (bk_lim_cur > 0.f && bk_w_cur > 0.f);
-                                const bool is_behind_surface = has_bk_pix && (depth > bk_lim_cur);
-                                suppress_ghost_meta = is_behind_surface;
+                                has_bk_pix = (is_behind_limit_active(bk_lim_cur) && bk_w_cur > 0.f);
+                                if (has_bk_pix) {
+                                    bool has_ref = false;
+                                    float sr = 0.f, sg = 0.f, sb = 0.f;
+                                    float rr = 0.f, rg = 0.f, rb = 0.f;
+                                    if constexpr (kUseCv && kSplatColors >= 3u) {
+                                        if (warp_flags & kFlagCv) {
+                                            if (s_ro[kOffCv + 3][lane] > 0.f) {
+                                                has_ref = true;
+                                                sr = rgb_v.x;
+                                                sg = rgb_v.y;
+                                                sb = rgb_v.z;
+                                                rr = s_ro[kOffCv + 0][lane];
+                                                rg = s_ro[kOffCv + 1][lane];
+                                                rb = s_ro[kOffCv + 2][lane];
+                                            }
+                                        }
+                                    }
+                                    bk_eval = eval_behind_surface(
+                                        depth, T_cur, bk_lim_cur, bk_w_cur, has_ref,
+                                        sr, sg, sb, rr, rg, rb);
+                                    suppress_ghost_meta = bk_eval.suppress_ghost_meta;
+                                }
                             }
                         }
 
@@ -993,12 +1015,14 @@
                                     }
                                 }
                                 if (warp_flags & kFlagBehind) {
-                                    if (bk_lim_cur > 0.f && bk_w_cur > 0.f) {
+                                    if (has_bk_pix) {
                                         const bool in_front_surface_band =
                                             (fs_lim_cur <= 0.f) || (depth >= fs_lim_cur);
-                                        if (depth > bk_lim_cur) {
-                                            v_opac_extra += T_cur * vis * bk_w_cur;
+                                        if (bk_eval.is_deep) {
+                                            v_opac_extra += vis * bk_eval.opac_weight;
                                             bk_buf += (0.4f * bk_w_cur) * fac;
+                                        } else if (bk_eval.is_shallow_discordant) {
+                                            v_opac_extra += vis * bk_eval.opac_weight;
                                         } else if (in_front_surface_band && not_clamped) {
                                             v_opac_extra += vis * (-bk_buf * ra);
                                         }

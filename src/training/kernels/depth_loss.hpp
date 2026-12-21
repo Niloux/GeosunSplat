@@ -206,8 +206,13 @@ namespace geosun::splat::training::kernels {
 
     // Builds external-depth-independent self-sealing behind-surface limits strictly from
     // rendered median_depth and rendered_alpha on 3x3 all-Solid smooth opaque patches
-    // (alpha >= 0.85, d_med_max - d_med_min <= max(0.04m, 0.05 * d_med)), outputting
-    // bk_lim = d_med_max + max(0.04m, 0.03 * d_med) (converted by 1/ray_len when ray_grid != nullptr).
+    // (alpha >= 0.85, d_med_max - d_med_min <= max(0.04m, 0.05 * d_med)).
+    // Encoding of behind_limit_out (converted by 1/ray_len when ray_grid != nullptr):
+    //   0   : inactive (border, non-Solid neighbor, semi-transparent, or silhouette edge)
+    //   > 0 : coarse unconditional limit d_med_max + max(0.04m, 0.03 * d_med_c)
+    //   < 0 : non-grazing planar shallow limit -(d_med_c + max(0.012m, 0.0015 * d_med_c) + 0.5 * max_step)
+    //         when 3x3 is all-opaque (>= 0.85), center alpha >= 0.90, and 4-neighbor planarity/step
+    //         checks pass; decoded by eval_behind_surface() for color-discordant occluded ghosts.
     void launch_build_self_sealing_map(
         const float* median_depth,
         const float* rendered_alpha,

@@ -1250,6 +1250,7 @@ namespace geosun::splat::core {
             p.mask_mode = MaskMode::SegmentAndIgnore;
             p.use_depth_loss = true;
             p.use_normal_loss = true;
+            p.normal_loss_weight = 0.03f;
             p.depth_distortion_weight = 0.01f;
             p.opacity_reg = 0.005f;
             p.color_variance_weight = 0.05f;

@@ -1711,13 +1711,26 @@ TEST(Phase1PhotometricTest, SelfSealingMapRequiresSolidSmoothOpaqueMedian) {
             mask[static_cast<size_t>(y) * kW + x] = 192u;
         }
     }
-    // Semi-transparent patch (alpha = 0.70 < 0.85) at (6, 18)
+    // Semi-transparent patch (alpha = 0.70 < 0.85) at (6, 18); moderately opaque (0.87 in [0.85, 0.90)) at (26, 18)
     alpha[static_cast<size_t>(18) * kW + 6] = 0.70f;
+    alpha[static_cast<size_t>(18) * kW + 26] = 0.87f;
 
     // Silhouette edge (> 5% depth jump): x >= 22 jumps from 2.0m to 2.40m
     for (int y = 0; y < kH; ++y) {
         for (int x = 22; x < kW; ++x) {
             med[static_cast<size_t>(y) * kW + x] = 2.40f;
+        }
+    }
+    // Smooth oblique planar ramp around (6, 26): d(x) = 2.0 + 0.005 * (x - 6) -> zero 2nd derivative, non-grazing 5mm/px slope
+    for (int y = 24; y <= 28; ++y) {
+        for (int x = 4; x <= 8; ++x) {
+            med[static_cast<size_t>(y) * kW + x] = 2.0f + 0.005f * static_cast<float>(x - 6);
+        }
+    }
+    // Grazing planar ramp around (16, 26): d(x) = 2.0 + 0.015 * (x - 16) -> 1.5cm/px > step_tol (1.0cm), must stay coarse
+    for (int y = 24; y <= 28; ++y) {
+        for (int x = 14; x <= 18; ++x) {
+            med[static_cast<size_t>(y) * kW + x] = 2.0f + 0.015f * static_cast<float>(x - 16);
         }
     }
 
@@ -1737,9 +1750,17 @@ TEST(Phase1PhotometricTest, SelfSealingMapRequiresSolidSmoothOpaqueMedian) {
     const auto lim = bk_lim.cpu().to_vector();
     const auto wt = bk_wt.cpu().to_vector();
 
-    // Interior Solid + opaque + smooth 3x3 at (6, 6): bk_lim = 2.02 + max(0.04, 0.03 * 2.0) = 2.08
+    // Non-planar 1-sided 2cm kink at (6, 6): err_x = 0.01 > planar_tol (0.006) -> conservative coarse bound 2.02 + 0.06 = 2.08
     EXPECT_NEAR(lim[6 * kW + 6], 2.08f, 1e-4f);
     EXPECT_NEAR(wt[6 * kW + 6], expected_w, 1e-7f);
+
+    // Smooth non-grazing planar ramp at (6, 26): err_x == 0, max_step = 0.005 <= step_tol (0.010)
+    // -> negative planar shallow bound -(2.0 + 0.012 + 0.5 * 0.005) = -2.0145
+    EXPECT_NEAR(lim[26 * kW + 6], -2.0145f, 1e-4f);
+    EXPECT_NEAR(wt[26 * kW + 6], expected_w, 1e-7f);
+    // Grazing planar ramp at (16, 26): max_step = 0.015 > step_tol (0.010) -> stays conservative coarse +(2.015 + 0.06) = +2.075
+    EXPECT_NEAR(lim[26 * kW + 16], 2.075f, 1e-4f);
+    EXPECT_NEAR(wt[26 * kW + 16], expected_w, 1e-7f);
 
     // Transition (192) center (14, 6) AND Solid neighbor (11, 6) whose 3x3 touches 192 -> 0
     EXPECT_FLOAT_EQ(lim[6 * kW + 14], 0.0f);
@@ -1747,16 +1768,21 @@ TEST(Phase1PhotometricTest, SelfSealingMapRequiresSolidSmoothOpaqueMedian) {
     EXPECT_FLOAT_EQ(lim[6 * kW + 11], 0.0f);
     EXPECT_FLOAT_EQ(wt[6 * kW + 11], 0.0f);
 
-    // Semi-transparent alpha = 0.70 < 0.85 at (6, 18) -> 0
+    // Semi-transparent alpha = 0.70 < 0.85 at (6, 18) -> 0; neighbor (7, 18) with alpha=0.95 touching hole (6, 18) -> stays coarse 2.00 + 0.06 = 2.06
     EXPECT_FLOAT_EQ(lim[18 * kW + 6], 0.0f);
     EXPECT_FLOAT_EQ(wt[18 * kW + 6], 0.0f);
+    EXPECT_NEAR(lim[18 * kW + 7], 2.06f, 1e-4f);
+    EXPECT_NEAR(wt[18 * kW + 7], expected_w, 1e-7f);
+    // Moderately opaque alpha = 0.87 in [0.85, 0.90) on flat 2.40m slab at (26, 18) -> stays on coarse bound +(2.40 + 0.03*2.40)
+    EXPECT_NEAR(lim[18 * kW + 26], 2.40f + 0.03f * 2.40f, 1e-4f);
+    EXPECT_NEAR(wt[18 * kW + 26], expected_w, 1e-7f);
 
-    // Silhouette edge (> 5% jump) at (21, 6) and (22, 6) -> 0; deep interior of 2.4m slab at (26, 6) -> active
+    // Silhouette edge (> 5% jump) at (21, 6) and (22, 6) -> 0; deep planar interior of 2.4m slab at (26, 6) -> negative planar shallow bound -(2.40 + 0.012)
     EXPECT_FLOAT_EQ(lim[6 * kW + 21], 0.0f);
     EXPECT_FLOAT_EQ(wt[6 * kW + 21], 0.0f);
     EXPECT_FLOAT_EQ(lim[6 * kW + 22], 0.0f);
     EXPECT_FLOAT_EQ(wt[6 * kW + 22], 0.0f);
-    EXPECT_NEAR(lim[6 * kW + 26], 2.40f + 0.03f * 2.40f, 1e-4f);
+    EXPECT_NEAR(lim[6 * kW + 26], -2.412f, 1e-4f);
     EXPECT_NEAR(wt[6 * kW + 26], expected_w, 1e-7f);
 
     // Border pixel (0, 6) -> 0
@@ -1783,8 +1809,8 @@ TEST(Phase1PhotometricTest, SelfSealingMapRequiresSolidSmoothOpaqueMedian) {
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const auto lim_pin = bk_lim.cpu().to_vector();
     const auto wt_pin = bk_wt.cpu().to_vector();
-    // Off-axis interior pixel (4, 6): Euclidean r = 2.0 -> d_back_r = 2.0 + 0.03*2.0 = 2.06 -> z_lim = 2.06 / ray_len(4, 6)
-    EXPECT_NEAR(lim_pin[6 * kW + 4], 2.06f / ray_grid.ray_length(4, 6), 1e-4f);
+    // Off-axis planar interior pixel (4, 6): Euclidean r = 2.0 -> d_back_r = 2.012 + 2*max_step (flat -> 0) -> signed z_lim = -2.012 / ray_len(4, 6)
+    EXPECT_NEAR(lim_pin[6 * kW + 4], -2.012f / ray_grid.ray_length(4, 6), 1e-4f);
     EXPECT_NEAR(wt_pin[6 * kW + 4], expected_w, 1e-7f);
     // Neighbor (9, 6) whose 3x3 touches zero-weight pixel (10, 6) must abstain.
     EXPECT_FLOAT_EQ(lim_pin[6 * kW + 9], 0.0f);
@@ -2045,6 +2071,251 @@ TEST(Phase1PhotometricTest, ZeroEmaSelfSealingRasterBackward) {
     // Zero spatial/scale repulsion from self-sealing (only opacity + normal quaternion grads).
     for (float v : vm_splat) EXPECT_FLOAT_EQ(v, 0.0f);
     for (float v : vs_splat) EXPECT_FLOAT_EQ(v, 0.0f);
+}
+
+TEST(Phase1PhotometricTest, ShallowPlanarSelfSealingColorAndOcclusionGuard) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    // Pure helper contract checks first.
+    {
+        // Planar shallow bound -2.012: deep bound = 2.012 + 0.06036 = 2.07236
+        const auto match_shallow = gsplat_lfs::eval_behind_surface(
+            2.025f, 0.10f, -2.012f, 0.01f, true, 0.85f, 0.85f, 0.85f, 0.84f, 0.84f, 0.84f);
+        EXPECT_FALSE(match_shallow.is_deep);
+        EXPECT_FALSE(match_shallow.is_shallow_discordant);
+        EXPECT_FALSE(match_shallow.suppress_ghost_meta);
+        EXPECT_FLOAT_EQ(match_shallow.opac_weight, 0.0f);
+
+        const auto dark_open_T = gsplat_lfs::eval_behind_surface(
+            2.025f, 0.45f, -2.012f, 0.01f, true, 0.20f, 0.20f, 0.20f, 0.85f, 0.85f, 0.85f);
+        EXPECT_FALSE(dark_open_T.is_shallow_discordant);
+        EXPECT_FALSE(dark_open_T.suppress_ghost_meta);
+        EXPECT_FLOAT_EQ(dark_open_T.opac_weight, 0.0f);
+
+        const auto dark_occluded = gsplat_lfs::eval_behind_surface(
+            2.025f, 0.02f, -2.012f, 0.01f, true, 0.20f, 0.20f, 0.20f, 0.85f, 0.85f, 0.85f);
+        EXPECT_FALSE(dark_occluded.is_deep);
+        EXPECT_TRUE(dark_occluded.is_shallow_discordant);
+        EXPECT_TRUE(dark_occluded.suppress_ghost_meta);
+        EXPECT_NEAR(dark_occluded.opac_weight, gsplat_lfs::kBehindShallowMinTScale * 0.01f, 1e-7f);
+
+        // Even color-matching deep ghost past deep_lim (> 2.07236) is unconditionally caught as deep.
+        const auto match_deep = gsplat_lfs::eval_behind_surface(
+            2.15f, 0.10f, -2.012f, 0.01f, true, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f);
+        EXPECT_TRUE(match_deep.is_deep);
+        EXPECT_TRUE(match_deep.suppress_ghost_meta);
+        EXPECT_NEAR(match_deep.opac_weight, 0.10f * 0.01f, 1e-7f);
+
+        // NaN bk_lim must safely no-op (never treated as active).
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_FALSE(gsplat_lfs::is_behind_limit_active(qnan));
+        EXPECT_FALSE(gsplat_lfs::is_behind_limit_active(0.0f));
+        EXPECT_FALSE(gsplat_lfs::is_behind_limit_active(-0.0f));
+        const auto nan_eval = gsplat_lfs::eval_behind_surface(
+            2.5f, 0.05f, qnan, 0.01f, true, 0.1f, 0.1f, 0.1f, 0.9f, 0.9f, 0.9f);
+        EXPECT_FALSE(nan_eval.is_deep);
+        EXPECT_FALSE(nan_eval.is_shallow_discordant);
+        EXPECT_FLOAT_EQ(nan_eval.opac_weight, 0.0f);
+
+        // Boundary checks for T_cur <= 0.20, dist_sq <= 0.10 spared, and mid-ramp (0.10 < dist_sq < 0.15).
+        const auto open_t_25 = gsplat_lfs::eval_behind_surface(
+            2.025f, 0.25f, -2.012f, 0.01f, true, 0.20f, 0.20f, 0.20f, 0.85f, 0.85f, 0.85f);
+        EXPECT_FALSE(open_t_25.is_shallow_discordant);
+        EXPECT_FLOAT_EQ(open_t_25.opac_weight, 0.0f);
+
+        // dist_sq = 3 * 0.16^2 = 0.0768 < 0.10 -> spared.
+        const auto sub_thresh_col = gsplat_lfs::eval_behind_surface(
+            2.025f, 0.10f, -2.012f, 0.01f, true, 0.69f, 0.69f, 0.69f, 0.85f, 0.85f, 0.85f);
+        EXPECT_FALSE(sub_thresh_col.is_shallow_discordant);
+        EXPECT_FLOAT_EQ(sub_thresh_col.opac_weight, 0.0f);
+
+        // dist_sq = 3 * 0.20^2 = 0.12 -> ramp = 0.20 < 0.50 -> gentle opac push without meta cutoff.
+        const auto mid_ramp = gsplat_lfs::eval_behind_surface(
+            2.025f, 0.10f, -2.012f, 0.01f, true, 0.65f, 0.65f, 0.65f, 0.85f, 0.85f, 0.85f);
+        EXPECT_TRUE(mid_ramp.is_shallow_discordant);
+        EXPECT_FALSE(mid_ramp.suppress_ghost_meta);
+        EXPECT_NEAR(mid_ramp.opac_weight, 0.10f * 0.20f * 0.01f, 1e-6f);
+    }
+
+    constexpr int kW = 16;
+    constexpr int kH = 16;
+    constexpr float kShC0 = 0.28209479177387814f;
+    auto sh0_for = [&](const float rgb) { return (rgb - 0.5f) / kShC0; };
+    Camera cam(
+        Tensor::eye(3, Device::CPU),
+        Tensor::zeros({3}, Device::CPU),
+        32.0f, 32.0f, 8.0f, 8.0f,
+        Tensor{}, Tensor{},
+        geosun::splat::core::CameraModelType::PINHOLE,
+        "shallow_planar_seal.png",
+        {}, {}, kW, kH, 0, 0);
+
+    Tensor bg = Tensor::zeros({3}, Device::CUDA);
+    const Tensor zero_img = Tensor::zeros({3, kH, kW}, Device::CUDA);
+    const Tensor zero_alpha = Tensor::zeros({kH, kW}, Device::CUDA);
+    const Tensor zero_depth = Tensor::zeros({kH, kW}, Device::CUDA);
+    const Tensor zero_depth_sq = Tensor::zeros({kH, kW}, Device::CUDA);
+    const Tensor grad_normal = Tensor::full({3, kH, kW}, 0.05f, Device::CUDA, DataType::Float32);
+    const Tensor err_map = Tensor::full({kH, kW}, 0.5f, Device::CUDA, DataType::Float32);
+    const Tensor edge_map = Tensor::full({kH, kW}, 0.5f, Device::CUDA, DataType::Float32);
+    const Tensor bk_lim_neg = Tensor::full({kH, kW}, -2.012f, Device::CUDA, DataType::Float32);
+    const Tensor bk_lim_off = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float32);
+    const Tensor bk_wt = Tensor::full({kH, kW}, 0.02f, Device::CUDA, DataType::Float32);
+
+    struct CaseRes {
+        std::vector<float> op_pix, op_splat, op_micro;
+        std::vector<float> pk_pix, pk_splat, pk_micro;
+        std::vector<float> ed_pix, ed_splat, ed_micro;
+        std::vector<float> dw_pix, dw_splat, dw_micro;
+    };
+
+    auto run_case = [&](const float front_raw_op, const float back_rgb, const Tensor& lim_tensor) -> CaseRes {
+        const float f_sh = sh0_for(0.85f);
+        const float b_sh = sh0_for(back_rgb);
+        SplatData splats(
+            0,
+            Tensor::from_vector({0.0f, 0.0f, 2.0f, 0.0f, 0.0f, 2.025f}, {2, 3}, Device::CUDA),
+            Tensor::from_vector({f_sh, f_sh, f_sh, b_sh, b_sh, b_sh}, {2, 1, 3}, Device::CUDA),
+            Tensor::empty({2, 0, 3}, Device::CUDA),
+            Tensor::from_vector({0.5f, 0.5f, -3.5f, -2.0f, -2.0f, -3.5f}, {2, 3}, Device::CUDA),
+            Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {2, 4}, Device::CUDA),
+            Tensor::from_vector({front_raw_op, 1.5f}, {2, 1}, Device::CUDA),
+            1.0f);
+        splats._densification_info = Tensor::zeros({2, 2}, Device::CUDA, DataType::Float32);
+        AdamOptimizer opt(splats, AdamConfig{});
+        opt.allocate_gradients();
+        opt.zero_grad(0);
+
+        auto fwd = gsplat_rasterize_forward(
+            cam, splats, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
+        EXPECT_TRUE(fwd.has_value()) << fwd.error();
+        const auto& ctx = fwd->second;
+
+        gsplat_lfs::RenderGradPlanes gp{
+            zero_img.ptr<float>(), zero_depth.ptr<float>(),
+            grad_normal.ptr<float>(), zero_depth_sq.ptr<float>()};
+        gsplat_lfs::ExtraDepthBwd ed{};
+        ed.behind_surface_limit = lim_tensor.ptr<float>();
+        ed.behind_surface_weight = bk_wt.ptr<float>();
+        ed.value_only_depth_channel = true;
+        ed.value_only_normal_grad = true;
+        ed.value_only_median_alpha = true;
+
+        Tensor cv_loss = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+        gsplat_lfs::ColorVarianceRender cv{};
+        cv.render_colors = ctx.render_colors_ptr;
+        cv.loss_out = cv_loss.ptr<float>();
+        cv.weight = 1e-6f; // tiny weight so cv supplies pixel C_pix without dominating v_opac
+
+        auto run_raw = [&](const bool use_splat) {
+            Tensor v_means = Tensor::zeros({2, 3}, Device::CUDA);
+            Tensor v_quats = Tensor::zeros({2, 4}, Device::CUDA);
+            Tensor v_scales = Tensor::zeros({2, 3}, Device::CUDA);
+            Tensor v_colors = Tensor::zeros({2, ctx.channels}, Device::CUDA);
+            Tensor v_opac = Tensor::zeros({2}, Device::CUDA);
+            Tensor dens_w = Tensor::zeros({2}, Device::CUDA);
+            Tensor dens_e = Tensor::zeros({2}, Device::CUDA);
+            Tensor edge = Tensor::zeros({2}, Device::CUDA);
+            Tensor peak = Tensor::zeros({2}, Device::CUDA);
+            gsplat_lfs::ScreenFootprint fp{};
+            if (use_splat) {
+                fp.means2d = ctx.means2d_ptr;
+                fp.conics = ctx.conics_ptr;
+                fp.radii = ctx.radii_ptr;
+                fp.tile_keys = ctx.sub_tile_masks ? ctx.isect_ids_ptr : nullptr;
+                fp.tile_keys32 = ctx.sub_tile_masks ? ctx.isect_keys32_ptr : nullptr;
+                fp.tile_order = ctx.tile_order_ptr;
+                fp.tile_keys32_exact_4x8 = ctx.sub_tile_masks && ctx.tile_keys32_exact_4x8;
+            }
+            gsplat_lfs::rasterize_to_pixels_from_world_3dgs_bwd(
+                ctx.means.ptr<float>(), ctx.quats.ptr<float>(), ctx.scales.ptr<float>(),
+                ctx.colors_ptr, ctx.opacities.ptr<float>(),
+                bg.ptr<float>(), nullptr, nullptr,
+                ctx.compensations_ptr, ctx.dilations_ptr,
+                1u, ctx.N, static_cast<uint32_t>(ctx.n_sort), ctx.channels,
+                ctx.image_width, ctx.image_height, ctx.tile_size,
+                ctx.viewmat_ptr, nullptr, ctx.K_ptr,
+                ctx.camera_model, ::UnscentedTransformParameters{}, ctx.shutter_type,
+                ctx.radial_ptr, ctx.tangential_ptr, ctx.thin_prism_ptr,
+                ctx.tile_offsets_ptr, ctx.flatten_ids_ptr,
+                ctx.render_alphas_ptr, ctx.last_ids_ptr,
+                nullptr, zero_alpha.ptr<float>(),
+                v_means.ptr<float>(), v_quats.ptr<float>(), v_scales.ptr<float>(),
+                v_colors.ptr<float>(), v_opac.ptr<float>(),
+                dens_w.ptr<float>(), dens_e.ptr<float>(), err_map.ptr<float>(),
+                edge_map.data_ptr(), edge.ptr<float>(),
+                ctx.stream, gsplat_lfs::TileRange{}, fp,
+                cv, peak.ptr<float>(), gp, false, ed, ctx.vis_gids_ptr);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            return std::tuple{
+                v_opac.cpu().to_vector(), peak.cpu().to_vector(),
+                edge.cpu().to_vector(), dens_w.cpu().to_vector()};
+        };
+
+        const auto [op_p, pk_p, ed_p, dw_p] = run_raw(false);
+        const auto [op_s, pk_s, ed_s, dw_s] = run_raw(true);
+
+        Tensor cv_loss_m = Tensor::zeros({1}, Device::CUDA, DataType::Float32);
+        Tensor peak_m = Tensor::zeros({2}, Device::CUDA);
+        Tensor edge_m = Tensor::zeros({2}, Device::CUDA);
+        gsplat_rasterize_backward(
+            fwd->second, zero_img, zero_alpha, splats, opt, err_map, edge_map, edge_m,
+            zero_depth, grad_normal, 0.f, GsplatColorVarianceLoss{cv_loss_m, 1e-6f}, peak_m,
+            zero_depth_sq, -1, Tensor{}, Tensor{}, Tensor{}, Tensor{}, true, lim_tensor, bk_wt);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto di_m = splats._densification_info.cpu().to_vector();
+        return CaseRes{
+            op_p, op_s, opt.get_grad(ParamType::Opacity).cpu().to_vector(),
+            pk_p, pk_s, peak_m.cpu().to_vector(),
+            ed_p, ed_s, edge_m.cpu().to_vector(),
+            dw_p, dw_s, std::vector<float>{di_m[0], di_m[1]}};
+    };
+
+    // Case A: Opaque white front (sigmoid(1.735) ~= 0.85 -> T_cur ~= 0.15 <= 0.20), dark undercoat (0.20) at z=2.025m.
+    // Must kill back splat (positive v_opac, dead blend_peak, zero edge/dens) with ZERO front bk_buf boost.
+    const auto dark_occ_off = run_case(1.735f, 0.20f, bk_lim_off);
+    const auto dark_occ_on = run_case(1.735f, 0.20f, bk_lim_neg);
+    EXPECT_NEAR(dark_occ_on.op_pix[0], dark_occ_off.op_pix[0], 1e-5f);
+    EXPECT_NEAR(dark_occ_on.op_splat[0], dark_occ_on.op_pix[0], 1e-5f);
+    EXPECT_NEAR(dark_occ_on.op_micro[0], dark_occ_on.op_pix[0], 1e-5f);
+    EXPECT_GT(dark_occ_on.op_pix[1] - dark_occ_off.op_pix[1], 1e-3f);
+    EXPECT_NEAR(dark_occ_on.op_splat[1], dark_occ_on.op_pix[1], 1e-5f);
+    EXPECT_NEAR(dark_occ_on.op_micro[1], dark_occ_on.op_pix[1], 1e-5f);
+    EXPECT_NEAR(dark_occ_on.pk_pix[1], gsplat_lfs::kBehindDeadBlendPeak, 1e-7f);
+    EXPECT_NEAR(dark_occ_on.pk_splat[1], gsplat_lfs::kBehindDeadBlendPeak, 1e-7f);
+    EXPECT_NEAR(dark_occ_on.pk_micro[1], gsplat_lfs::kBehindDeadBlendPeak, 1e-7f);
+    EXPECT_FLOAT_EQ(dark_occ_on.ed_pix[1], 0.0f);
+    EXPECT_FLOAT_EQ(dark_occ_on.ed_splat[1], 0.0f);
+    EXPECT_FLOAT_EQ(dark_occ_on.ed_micro[1], 0.0f);
+    EXPECT_FLOAT_EQ(dark_occ_on.dw_pix[1], 0.0f);
+    EXPECT_FLOAT_EQ(dark_occ_on.dw_splat[1], 0.0f);
+    EXPECT_FLOAT_EQ(dark_occ_on.dw_micro[1], 0.0f);
+
+    // Case B: Same opaque white front (T_cur ~= 0.15), color-consistent white sealing splat (0.85) at z=2.025m.
+    // Must be completely spared across all 3 backward kernels.
+    const auto white_occ_off = run_case(1.735f, 0.85f, bk_lim_off);
+    const auto white_occ_on = run_case(1.735f, 0.85f, bk_lim_neg);
+    EXPECT_NEAR(white_occ_on.op_pix[1], white_occ_off.op_pix[1], 1e-5f);
+    EXPECT_NEAR(white_occ_on.op_splat[1], white_occ_off.op_splat[1], 1e-5f);
+    EXPECT_NEAR(white_occ_on.op_micro[1], white_occ_off.op_micro[1], 1e-5f);
+    EXPECT_GT(white_occ_on.pk_pix[1], 0.05f);
+    EXPECT_NEAR(white_occ_on.pk_splat[1], white_occ_on.pk_pix[1], 1e-5f);
+    EXPECT_NEAR(white_occ_on.pk_micro[1], white_occ_on.pk_pix[1], 1e-5f);
+    EXPECT_GT(white_occ_on.ed_pix[1], 0.05f);
+    EXPECT_GT(white_occ_on.dw_pix[1], 0.05f);
+
+    // Case C: Semi-transparent front (sigmoid(0.0) = 0.50 -> T_cur = 0.50 > 0.20), dark real surface (0.20) at z=2.025m.
+    // Must be spared by occlusion guard so a stray translucent front splat cannot kill the real wall behind it.
+    const auto dark_open_off = run_case(0.0f, 0.20f, bk_lim_off);
+    const auto dark_open_on = run_case(0.0f, 0.20f, bk_lim_neg);
+    EXPECT_NEAR(dark_open_on.op_pix[1], dark_open_off.op_pix[1], 1e-5f);
+    EXPECT_NEAR(dark_open_on.op_splat[1], dark_open_off.op_splat[1], 1e-5f);
+    EXPECT_NEAR(dark_open_on.op_micro[1], dark_open_off.op_micro[1], 1e-5f);
+    EXPECT_GT(dark_open_on.pk_pix[1], 0.1f);
+    EXPECT_NEAR(dark_open_on.pk_splat[1], dark_open_on.pk_pix[1], 1e-5f);
+    EXPECT_NEAR(dark_open_on.pk_micro[1], dark_open_on.pk_pix[1], 1e-5f);
 }
 
 TEST(Phase1PhotometricTest, MrnfTrailingStateV2RoundTrip) {

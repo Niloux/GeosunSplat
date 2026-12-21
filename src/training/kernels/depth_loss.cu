@@ -1017,6 +1017,14 @@ namespace geosun::splat::training::kernels {
         constexpr float kSelfSealSmoothRel = 0.05f;
         constexpr float kSelfSealMarginAbsM = 0.04f;
         constexpr float kSelfSealMarginRel = 0.03f;
+        constexpr float kSelfSealPlanarMinAlpha = 0.90f;
+        constexpr float kSelfSealPlanarStepAbsM = 0.005f;
+        constexpr float kSelfSealPlanarStepRel = 0.005f;
+        constexpr float kSelfSealPlanarTolAbsM = 0.004f;
+        constexpr float kSelfSealPlanarTolRel = 0.003f;
+        constexpr float kSelfSealPlanarMarginAbsM = 0.012f;
+        constexpr float kSelfSealPlanarMarginRel = 0.0015f;
+        constexpr float kSelfSealPlanarStepPad = 0.5f;
 
         __device__ __forceinline__ float deadband_gm_val(
             const float r,
@@ -1462,7 +1470,12 @@ namespace geosun::splat::training::kernels {
                     float d_med_min = 1.0e30f;
                     float d_med_max = 0.0f;
                     float d_med_c = 0.0f;
+                    float dm_l = 0.0f;
+                    float dm_r = 0.0f;
+                    float dm_u = 0.0f;
+                    float dm_d = 0.0f;
                     bool patch_ok = true;
+                    bool patch_opaque_all = true;
                     for (int dy = -1; dy <= 1 && patch_ok; ++dy) {
                         const int ny = y + dy;
                         for (int dx = -1; dx <= 1; ++dx) {
@@ -1479,6 +1492,10 @@ namespace geosun::splat::training::kernels {
                                 patch_ok = false;
                                 break;
                             }
+                            const float na = rendered_alpha[nidx];
+                            if (!isfinite(na) || na < kSelfSealMinAlpha) {
+                                patch_opaque_all = false;
+                            }
                             float dm = median_depth[nidx];
                             if (!(dm > kFreeSpaceMinLimitM) || !isfinite(dm)) {
                                 patch_ok = false;
@@ -1492,6 +1509,14 @@ namespace geosun::splat::training::kernels {
                             }
                             if (dx == 0 && dy == 0) {
                                 d_med_c = dm;
+                            } else if (dy == 0 && dx == -1) {
+                                dm_l = dm;
+                            } else if (dy == 0 && dx == 1) {
+                                dm_r = dm;
+                            } else if (dx == 0 && dy == -1) {
+                                dm_u = dm;
+                            } else if (dx == 0 && dy == 1) {
+                                dm_d = dm;
                             }
                             d_med_min = fminf(d_med_min, dm);
                             d_med_max = fmaxf(d_med_max, dm);
@@ -1500,6 +1525,25 @@ namespace geosun::splat::training::kernels {
                     if (patch_ok &&
                         (d_med_max - d_med_min) <= fmaxf(kSelfSealSmoothAbsM, kSelfSealSmoothRel * d_med_c)) {
                         float d_back = d_med_max + fmaxf(kSelfSealMarginAbsM, kSelfSealMarginRel * d_med_c);
+                        bool is_planar = false;
+                        if (patch_opaque_all && alpha_c >= kSelfSealPlanarMinAlpha) {
+                            const float max_step = fmaxf(
+                                fmaxf(fabsf(dm_l - d_med_c), fabsf(dm_r - d_med_c)),
+                                fmaxf(fabsf(dm_u - d_med_c), fabsf(dm_d - d_med_c)));
+                            const float err_x = fabsf(0.5f * (dm_l + dm_r) - d_med_c);
+                            const float err_y = fabsf(0.5f * (dm_u + dm_d) - d_med_c);
+                            const float step_tol = fmaxf(kSelfSealPlanarStepAbsM, kSelfSealPlanarStepRel * d_med_c);
+                            const float planar_tol = fmaxf(kSelfSealPlanarTolAbsM, kSelfSealPlanarTolRel * d_med_c);
+                            if (max_step <= step_tol && fmaxf(err_x, err_y) <= planar_tol) {
+                                const float d_back_planar =
+                                    d_med_c + fmaxf(kSelfSealPlanarMarginAbsM, kSelfSealPlanarMarginRel * d_med_c) +
+                                    kSelfSealPlanarStepPad * max_step;
+                                if (d_back_planar < d_back) {
+                                    d_back = d_back_planar;
+                                    is_planar = true;
+                                }
+                            }
+                        }
                         if constexpr (HasRayGrid) {
                             const float ray_len = ray_grid.ray_length(x, y);
                             if (ray_len > 0.0f) {
@@ -1507,7 +1551,7 @@ namespace geosun::splat::training::kernels {
                             }
                         }
                         if (d_back > kFreeSpaceMinLimitM && isfinite(d_back)) {
-                            bk_limit_out = d_back;
+                            bk_limit_out = is_planar ? -d_back : d_back;
                             bk_weight_out = per_pixel_weight * w;
                         }
                     }

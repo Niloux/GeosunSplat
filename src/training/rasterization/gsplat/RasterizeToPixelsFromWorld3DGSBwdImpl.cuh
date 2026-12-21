@@ -863,9 +863,11 @@ namespace gsplat_lfs {
                 ? extra_depth.behind_surface_limit[static_cast<size_t>(cid) * bwd_pixels + pix_id]
                 : 0.f;
         const float bk_w =
-            (bk_lim > 0.f) ? extra_depth.behind_surface_weight[static_cast<size_t>(cid) * bwd_pixels + pix_id] : 0.f;
-        if (bk_lim > 0.f)
-            has_gradient |= (bk_w != 0.f);
+            is_behind_limit_active(bk_lim)
+                ? extra_depth.behind_surface_weight[static_cast<size_t>(cid) * bwd_pixels + pix_id]
+                : 0.f;
+        if (is_behind_limit_active(bk_lim))
+            has_gradient |= (bk_w > 0.f);
         float behind_buf = 0.f;
         const float v_d_vo =
             (kHasRayDepth && extra_depth.has_value_only_depth() && active)
@@ -1032,9 +1034,26 @@ namespace gsplat_lfs {
                         const int32_t isect_idx = batch_end - static_cast<int32_t>(t);
                         T *= ra;
                         const float fac = alpha * T;
-                        const bool has_bk_pix = kHasRayDepth && (bk_lim > 0.f && bk_w > 0.f);
-                        const bool is_behind_surface = has_bk_pix && (depth > bk_lim);
-                        const bool suppress_ghost_meta = is_behind_surface;
+                        const bool has_bk_pix = kHasRayDepth && (is_behind_limit_active(bk_lim) && bk_w > 0.f);
+                        BehindSurfaceEval bk_eval{};
+                        if constexpr (kHasRayDepth) {
+                            if (has_bk_pix) {
+                                bool has_ref = false;
+                                float sr = 0.f, sg = 0.f, sb = 0.f;
+                                if constexpr (CDIM >= 3) {
+                                    if (cv_target.w > 0.f) {
+                                        has_ref = true;
+                                        sr = rgbs_batch[t * CDIM + 0];
+                                        sg = rgbs_batch[t * CDIM + 1];
+                                        sb = rgbs_batch[t * CDIM + 2];
+                                    }
+                                }
+                                bk_eval = eval_behind_surface(
+                                    depth, T, bk_lim, bk_w, has_ref,
+                                    sr, sg, sb, cv_target.x, cv_target.y, cv_target.z);
+                            }
+                        }
+                        const bool suppress_ghost_meta = bk_eval.suppress_ghost_meta;
                         blend_peak = suppress_ghost_meta ? kBehindDeadBlendPeak : fac;
                         float v_depth = 0.f;
                         float v_alpha = 0.f;
@@ -1139,11 +1158,13 @@ namespace gsplat_lfs {
                             }
                         }
                         if constexpr (kHasRayDepth) {
-                            if (bk_lim > 0.f && bk_w > 0.f) {
+                            if (has_bk_pix) {
                                 const bool in_front_surface_band = (fs_lim <= 0.f) || (depth >= fs_lim);
-                                if (depth > bk_lim) {
-                                    v_opacity_local += T * vis * bk_w;
+                                if (bk_eval.is_deep) {
+                                    v_opacity_local += vis * bk_eval.opac_weight;
                                     behind_buf += (0.4f * bk_w) * fac;
+                                } else if (bk_eval.is_shallow_discordant) {
+                                    v_opacity_local += vis * bk_eval.opac_weight;
                                 } else if (in_front_surface_band && opac * vis <= 0.999f) {
                                     v_opacity_local += vis * (-behind_buf * ra);
                                 }
@@ -1577,9 +1598,9 @@ namespace gsplat_lfs {
                         }
                         if (extra_depth.has_behind_surface()) {
                             bk_lim = extra_depth.behind_surface_limit[epix];
-                            if (bk_lim > 0.f) {
+                            if (is_behind_limit_active(bk_lim)) {
                                 bk_w = extra_depth.behind_surface_weight[epix];
-                                has_gradient |= (bk_w != 0.f);
+                                has_gradient |= (bk_w > 0.f);
                             }
                         }
                         if (extra_depth.has_value_only_depth()) {
@@ -1643,7 +1664,7 @@ namespace gsplat_lfs {
             if constexpr (kHasRayDepth && kExtraDepth) {
                 if (__any_sync(0xffffffffu, active_p && med_id >= 0 && v_med != 0.f)) warp_flags |= kFlagMed;
                 if (__any_sync(0xffffffffu, active_p && fs_lim > 0.f && fs_w != 0.f)) warp_flags |= kFlagFree;
-                if (__any_sync(0xffffffffu, active_p && bk_lim > 0.f && bk_w > 0.f)) warp_flags |= kFlagBehind;
+                if (__any_sync(0xffffffffu, active_p && is_behind_limit_active(bk_lim) && bk_w > 0.f)) warp_flags |= kFlagBehind;
                 if (__any_sync(0xffffffffu, active_p && v_d_vo != 0.f)) warp_flags |= kFlagVdVo;
             }
             if constexpr (kUseCv) {
@@ -1959,19 +1980,40 @@ namespace gsplat_lfs {
                                 const float T = s_T[p] * ra;
                                 const float fac = alpha * T;
                                 bool has_bk_pix = false;
-                                bool is_behind_surface = false;
                                 float bk_lim = 0.f;
                                 float bk_w = 0.f;
+                                BehindSurfaceEval bk_eval{};
                                 if constexpr (kHasRayDepth && kExtraDepth) {
                                     if (warp_flags & kFlagBehind) {
                                         const float2 bk_chk = s_behind[p];
                                         bk_lim = bk_chk.x;
                                         bk_w = bk_chk.y;
-                                        has_bk_pix = (bk_lim > 0.f && bk_w > 0.f);
-                                        is_behind_surface = has_bk_pix && (depth > bk_lim);
+                                        has_bk_pix = (is_behind_limit_active(bk_lim) && bk_w > 0.f);
+                                        if (has_bk_pix) {
+                                            bool has_ref = false;
+                                            float sr = 0.f, sg = 0.f, sb = 0.f;
+                                            float rr = 0.f, rg = 0.f, rb = 0.f;
+                                            if constexpr (kUseCv && kSplatColors >= 3u) {
+                                                if (warp_flags & kFlagCv) {
+                                                    const float4 cv_t = s_cv_target[p];
+                                                    if (cv_t.w > 0.f) {
+                                                        has_ref = true;
+                                                        sr = rgb[0];
+                                                        sg = rgb[1];
+                                                        sb = rgb[2];
+                                                        rr = cv_t.x;
+                                                        rg = cv_t.y;
+                                                        rb = cv_t.z;
+                                                    }
+                                                }
+                                            }
+                                            bk_eval = eval_behind_surface(
+                                                depth, T, bk_lim, bk_w, has_ref,
+                                                sr, sg, sb, rr, rg, rb);
+                                        }
                                     }
                                 }
-                                const bool suppress_ghost_meta = is_behind_surface;
+                                const bool suppress_ghost_meta = bk_eval.suppress_ghost_meta;
                                 if (blend_peak_out)
                                     blend_peak = fmaxf(blend_peak, suppress_ghost_meta ? kBehindDeadBlendPeak : fac);
                                 float v_depth = 0.f;
@@ -2087,9 +2129,11 @@ namespace gsplat_lfs {
                                         }
                                         if (has_bk_pix) {
                                             const bool in_front_surface_band = (fs_lim <= 0.f) || (depth >= fs_lim);
-                                            if (depth > bk_lim) {
-                                                v_opacity += T * vis * bk_w;
+                                            if (bk_eval.is_deep) {
+                                                v_opacity += vis * bk_eval.opac_weight;
                                                 s_behind_buf[p] += (0.4f * bk_w) * fac;
+                                            } else if (bk_eval.is_shallow_discordant) {
+                                                v_opacity += vis * bk_eval.opac_weight;
                                             } else if (in_front_surface_band && opac * vis <= 0.999f) {
                                                 v_opacity += vis * (-s_behind_buf[p] * ra);
                                             }

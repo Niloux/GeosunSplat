@@ -524,13 +524,23 @@ namespace gsplat_lfs {
     // so MRNF retire does not spare them as covered.
     constexpr float kBehindDeadBlendPeak = 1.0e-4f;
 
+    // Shallow planar behind-surface suppression (encoded as behind_surface_limit < 0):
+    // suppresses occluded color-discordant undercoat ghosts (> 1.2 cm behind a non-grazing
+    // planar Solid surface) while sparing color-consistent sealing splats and active front layers.
+    constexpr float kBehindShallowMaxT = 0.20f;       // front surface already >= 80% opaque
+    constexpr float kBehindShallowMinTScale = 0.08f;  // gentle floor so deeply occluded high-contrast ghosts still decay
+    constexpr float kBehindShallowColorLoSq = 0.10f;  // ||rgb - C_pix|| = 0.316 (ramp start)
+    constexpr float kBehindShallowColorHiSq = 0.20f;  // ||rgb - C_pix|| = 0.447 (full ramp)
+    constexpr float kBehindShallowDeepAbsM = 0.035f;  // unconditional deep bound offset past shallow limit
+    constexpr float kBehindShallowDeepRel = 0.030f;   // unconditional deep bound relative offset
+
     struct ExtraDepthBwd {
         const float* v_median_depth = nullptr;        // [C, H, W]
         const int32_t* median_ids = nullptr;          // [C, H, W] isect_idx from forward (-1 if none)
         const float* median_deltas = nullptr;         // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
         const float* free_space_limit = nullptr;      // [C, H, W] conservative max empty-air depth (>0 active)
         const float* free_space_weight = nullptr;     // [C, H, W] per-pixel opacity suppression weight
-        const float* behind_surface_limit = nullptr;  // [C, H, W] >0 self-sealing behind-surface limit
+        const float* behind_surface_limit = nullptr;  // [C, H, W] >0 coarse limit, <0 planar shallow limit (0 = off)
         const float* behind_surface_weight = nullptr; // [C, H, W] per-pixel self-sealing penalty weight
         const float* v_depth_value_only = nullptr;    // [C, H, W] depth gradient kept off opacity/transmittance
         bool value_only_depth_channel = false;        // keep kDepthChannel off opacity/transmittance (ED/RGB_ED)
@@ -617,6 +627,77 @@ namespace gsplat_lfs {
         const float rel_gate = (rel_t >= 1.0f) ? 1.0f : rel_t;
         constexpr float kWideAirMaxBoost = 9.0f;
         return fs_weight * (1.0f + kWideAirMaxBoost * wide_gate * rel_gate);
+    }
+
+    struct BehindSurfaceEval {
+        bool is_deep = false;
+        bool is_shallow_discordant = false;
+        bool suppress_ghost_meta = false;
+        float opac_weight = 0.0f; // multiplier for vis added to v_opacity
+    };
+
+#ifdef __CUDACC__
+    __host__ __device__ __forceinline__
+#else
+    inline
+#endif
+    bool is_behind_limit_active(const float bk_lim) {
+        // NaN-safe active check: false for 0.0f, -0.0f, and NaN.
+        return bk_lim > 0.0f || bk_lim < 0.0f;
+    }
+
+#ifdef __CUDACC__
+    __host__ __device__ __forceinline__
+#else
+    inline
+#endif
+    BehindSurfaceEval eval_behind_surface(
+        const float depth,
+        const float T_cur,
+        const float bk_lim,
+        const float bk_w,
+        const bool has_ref_rgb,
+        const float r,
+        const float g,
+        const float b,
+        const float ref_r,
+        const float ref_g,
+        const float ref_b) {
+        BehindSurfaceEval out{};
+        if (!(is_behind_limit_active(bk_lim) && bk_w > 0.0f && depth > 0.0f)) {
+            return out;
+        }
+        const bool is_planar = (bk_lim < 0.0f);
+        const float lim_abs = is_planar ? -bk_lim : bk_lim;
+        // Reconstruct unconditional deep limit past the shallow bound (for pinhole rays where
+        // bk_lim is in camera-z units, adding kBehindShallowDeepAbsM in z is slightly conservative
+        // at wide corners by ray_len).
+        const float rel_deep = kBehindShallowDeepRel * lim_abs;
+        const float deep_off = (kBehindShallowDeepAbsM > rel_deep) ? kBehindShallowDeepAbsM : rel_deep;
+        const float deep_lim = is_planar ? (lim_abs + deep_off) : lim_abs;
+        if (depth > deep_lim) {
+            out.is_deep = true;
+            out.suppress_ghost_meta = true;
+            out.opac_weight = T_cur * bk_w;
+            return out;
+        }
+        if (is_planar && depth > lim_abs && T_cur <= kBehindShallowMaxT && has_ref_rgb) {
+            const float dr = r - ref_r;
+            const float dg = g - ref_g;
+            const float db = b - ref_b;
+            const float dist_sq = dr * dr + dg * dg + db * db;
+            if (dist_sq > kBehindShallowColorLoSq) {
+                const float raw_ramp =
+                    (dist_sq - kBehindShallowColorLoSq) *
+                    (1.0f / (kBehindShallowColorHiSq - kBehindShallowColorLoSq));
+                const float ramp = (raw_ramp >= 1.0f) ? 1.0f : raw_ramp;
+                const float t_scale = (T_cur > kBehindShallowMinTScale) ? T_cur : kBehindShallowMinTScale;
+                out.is_shallow_discordant = true;
+                out.suppress_ghost_meta = (ramp >= 0.5f);
+                out.opac_weight = t_scale * ramp * bk_w;
+            }
+        }
+        return out;
     }
 
     void rasterize_to_pixels_from_world_3dgs_bwd(
