@@ -2468,6 +2468,7 @@ namespace lfs::app {
                         policy_opts.explicit_steps_scaler = steps_scaler_present;
                         policy_opts.explicit_use_depth_loss = bool(use_depth_loss);
                         policy_opts.explicit_use_normal_loss = bool(use_normal_loss);
+                        policy_opts.explicit_normal_consistency_weight = normal_consistency_present;
                         policy_opts.explicit_cropbox = bool(cropbox) || params->cropbox.has_value();
                         policy_opts.lock_full_budget = opt.full_budget_schedule;
                         if (const auto res =

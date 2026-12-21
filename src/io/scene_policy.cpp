@@ -159,6 +159,15 @@ namespace lfs::io {
             opt.depth_auto_generate = false;
             opt.normal_auto_generate = false;
         }
+        // The endogenous depth-normal coupling is only meaningful where the bundle ships geometry
+        // supervision; a scene without it keeps the term off instead of spending a normal render.
+        if (!options.explicit_normal_consistency_weight) {
+            constexpr float kDerivedNormalConsistencyWeight = 0.03f;
+            const bool supervised_geometry =
+                (bundle.flags & (SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSupervision)) != 0;
+            opt.normal_consistency_weight =
+                supervised_geometry ? kDerivedNormalConsistencyWeight : 0.0f;
+        }
         // Mask training needs mask files; the bundle states whether GeosunPre delivered them.
         if ((bundle.flags & SceneBundle::kFlagHasMasks) == 0) {
             opt.mask_mode = lfs::core::param::MaskMode::None;
