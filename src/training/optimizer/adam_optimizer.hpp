@@ -173,7 +173,7 @@ namespace geosun::splat::training {
             return ray_depth_camera_ != nullptr && !ray_depth_skip_;
         }
         [[nodiscard]] const geosun::splat::core::Tensor& ray_depth_state() const noexcept { return ray_depth_state_; }
-        void set_screen_share_cap(const float* max_share, int n, float limit, float penalty);
+        void set_screen_share_cap(float* max_share, int n, float limit, float penalty);
         void refresh_screen_share_buffer();
         // Collection is independent of the hinge: refinement can still consume
         // projected sizes while the strategy defers scale shrinkage.
@@ -290,7 +290,7 @@ namespace geosun::splat::training {
         bool ray_depth_skip_ = false;
         // [N] between the halves of an unfused step: the proposed dt.
         geosun::splat::core::Tensor ray_depth_scratch_;
-        const float* screen_share_max_ = nullptr;
+        float* screen_share_max_ = nullptr;
         int screen_share_n_ = 0;
         float screen_share_limit_ = 0.0f;
         float screen_share_penalty_ = 0.0f;

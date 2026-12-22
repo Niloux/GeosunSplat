@@ -643,3 +643,365 @@ TEST(MrnfFixesTest, SurfelAspectFloorAcrossAdamDecayAndSplit) {
     // Parent thin axis (-5.3) was already within 25:1 of new_s_max (-2.1 + -3.219 = -5.319), so not shrunk further!
     EXPECT_NEAR(after_split[2], split_smax + kDecayLogRatio, 0.025f);
 }
+
+TEST(MRNFStrategyTest, ScreenShareLiveSyncPreventsWindowOvershootAndDoubleClip) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+    using namespace geosun::splat::training::kernels;
+
+    constexpr size_t N = 4;
+    constexpr int kWindowSteps = 217;
+    constexpr float kLimit = 0.08f;
+    constexpr float kPenalty = 1.0f;
+    constexpr float kLr = 0.005f;
+    constexpr float kBeta1 = 0.9f;
+    constexpr float kBeta2 = 0.999f;
+    constexpr float kEps = 1e-15f;
+
+    // Row 0: near-wall surfel (2.2cm, share=0.16 -> target 1.10cm)
+    // Row 1: closer wall surfel (4.0cm, share=0.25 -> target 1.28cm)
+    // Row 2: giant pancake (20.0cm, share=0.50 -> target 3.20cm)
+    // Row 3: within-budget surfel (2.0cm, share=0.06 <= 0.08 -> untouched)
+    const std::vector<float> init_scales = {
+        std::log(0.022f), std::log(0.022f), std::log(0.0005f),
+        std::log(0.040f), std::log(0.038f), std::log(0.0005f),
+        std::log(0.200f), std::log(0.180f), std::log(0.0020f),
+        std::log(0.020f), std::log(0.020f), std::log(0.0005f),
+    };
+    const std::vector<float> init_shares = {0.16f, 0.25f, 0.50f, 0.06f};
+
+    // 1) Batched AdamOptimizer over a full 217-step refine window (including lazy steps > 100
+    //    with zero blend_peak so ss_active_block tracking and flush_lazy_steps are exercised).
+    //    Seed one tiny non-zero gradient step first (as every real rendered splat has v > 0
+    //    so joint Adam codec keeps log_s > 0 and preserves momentum across zero-grad steps).
+    auto splats = make_test_splats(N);
+    splats.scaling_raw().copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
+    splats._max_screen_share = Tensor::zeros({N}, Device::CUDA, DataType::Float32);
+
+    AdamConfig cfg{};
+    cfg.lr = kLr;
+    cfg.beta1 = kBeta1;
+    cfg.beta2 = kBeta2;
+    cfg.eps = kEps;
+    AdamOptimizer opt(splats, cfg);
+    opt.allocate_gradients(N);
+    opt.set_param_lr(ParamType::Scaling, kLr);
+    ASSERT_TRUE(opt.get_grad(ParamType::Scaling).is_valid());
+    opt.get_grad(ParamType::Scaling).fill_(1e-4f);
+    opt.step(1);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    // Reset scales back to init_scales after seeding v > 0, then install the window peak shares.
+    splats.scaling_raw().copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
+    splats._max_screen_share.copy_from(Tensor::from_vector(init_shares, {N}, Device::CUDA));
+    opt.set_screen_share_cap(
+        splats._max_screen_share.ptr<float>(), static_cast<int>(N), kLimit, kPenalty);
+
+    const Tensor zero_bp = Tensor::zeros({N}, Device::CUDA, DataType::Float32);
+    for (int step = 2; step <= kWindowSteps + 1; ++step) {
+        opt.set_gut_regularization(GutRegularizationConfig{
+            .blend_peak = zero_bp.ptr<float>(),
+            .trust_blend_peak_for_active = true,
+        });
+        opt.step(step);
+    }
+    opt.flush_lazy_steps();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto shares_before_clip = splats._max_screen_share.cpu().to_vector();
+    EXPECT_LT(shares_before_clip[0], 0.10f);
+    EXPECT_LT(shares_before_clip[1], 0.11f);
+    EXPECT_LT(shares_before_clip[2], 0.13f);
+    EXPECT_LE(shares_before_clip[3], init_shares[3]);
+
+    // End-of-window refine clip + decay must only trim genuine remaining excess, not double-clip.
+    launch_clip_log_scale_by_screen_share(
+        splats.scaling_raw().ptr<float>(), splats._max_screen_share.ptr<float>(), kLimit, N);
+    launch_decay_screen_share_after_clip(
+        splats._max_screen_share.ptr<float>(), kLimit, N);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto final_scales = splats.scaling_raw().cpu().to_vector();
+    const auto final_shares = splats._max_screen_share.cpu().to_vector();
+    EXPECT_NEAR(std::exp(final_scales[0 * 3 + 0]), 0.022f * (kLimit / 0.16f), 2.0e-3f);
+    EXPECT_NEAR(std::exp(final_scales[0 * 3 + 1]), 0.022f * (kLimit / 0.16f), 2.0e-3f);
+    EXPECT_NEAR(final_scales[0 * 3 + 2], init_scales[0 * 3 + 2], 0.05f);
+
+    EXPECT_NEAR(std::exp(final_scales[1 * 3 + 0]), 0.040f * (kLimit / 0.25f), 2.0e-3f);
+    EXPECT_NEAR(std::exp(final_scales[1 * 3 + 1]), 0.040f * (kLimit / 0.25f), 2.0e-3f);
+    EXPECT_NEAR(final_scales[1 * 3 + 2], init_scales[1 * 3 + 2], 0.05f);
+
+    EXPECT_NEAR(std::exp(final_scales[2 * 3 + 0]), 0.200f * (kLimit / 0.50f), 4.0e-3f);
+    EXPECT_NEAR(std::exp(final_scales[2 * 3 + 1]), 0.200f * (kLimit / 0.50f), 4.0e-3f);
+    EXPECT_NEAR(final_scales[2 * 3 + 2], init_scales[2 * 3 + 2], 0.05f);
+
+    // Row 3 (share = 0.06 <= 0.08) receives no screen-share hinge; only residual step-1 momentum decay.
+    EXPECT_GT(std::exp(final_scales[3 * 3 + 0]), 0.018f);
+
+    // No stale residual share should spill into the next refine window.
+    for (size_t i = 0; i < N; ++i) {
+        EXPECT_FLOAT_EQ(final_shares[i], 0.0f);
+    }
+
+    // 2) Non-batched raw Adam path must stay in parity with batched AdamOptimizer.
+    Tensor raw_param = Tensor::from_vector(init_scales, {N, 3}, Device::CUDA);
+    Tensor raw_packed = Tensor::zeros({N * 3 * 4}, Device::CUDA, DataType::UInt8);
+    Tensor raw_bounds = Tensor::zeros({1, 4}, Device::CUDA, DataType::Float32);
+    Tensor raw_grad = Tensor::zeros({N, 3}, Device::CUDA, DataType::Float32);
+    Tensor raw_shares = Tensor::zeros({N}, Device::CUDA, DataType::Float32);
+    // Matching step-1 warmup to seed v > 0
+    raw_grad.fill_(1e-4f);
+    fast_lfs::optimizer::adam_step_joint_contiguous_raw(
+        raw_param.ptr<float>(), raw_packed.ptr<uint8_t>(), raw_bounds.ptr<float>(),
+        raw_grad.ptr<float>(), nullptr, 0, 1.0f,
+        static_cast<int>(N), 3, 16,
+        kLr, kBeta1, kBeta2, kEps,
+        static_cast<float>(1.0 / (1.0 - kBeta1)),
+        static_cast<float>(1.0 / std::sqrt(1.0 - kBeta2)),
+        nullptr, nullptr, 0, 0.0f, 0.0f,
+        0u, false, static_cast<int>(N));
+    raw_grad.zero_();
+    raw_param.copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
+    raw_shares.copy_from(Tensor::from_vector(init_shares, {N}, Device::CUDA));
+    for (int step = 2; step <= kWindowSteps + 1; ++step) {
+        const float bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(kBeta1), step)));
+        const float bc2 = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(static_cast<double>(kBeta2), step)));
+        fast_lfs::optimizer::adam_step_joint_contiguous_raw(
+            raw_param.ptr<float>(), raw_packed.ptr<uint8_t>(), raw_bounds.ptr<float>(),
+            raw_grad.ptr<float>(), nullptr, 0, 1.0f,
+            static_cast<int>(N), 3, 16,
+            kLr, kBeta1, kBeta2, kEps, bc1, bc2,
+            nullptr, raw_shares.ptr<float>(), static_cast<int>(N), kLimit, kPenalty,
+            0u, false, static_cast<int>(N));
+    }
+    launch_clip_log_scale_by_screen_share(
+        raw_param.ptr<float>(), raw_shares.ptr<float>(), kLimit, N);
+    launch_decay_screen_share_after_clip(
+        raw_shares.ptr<float>(), kLimit, N);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto raw_final_scales = raw_param.cpu().to_vector();
+    const auto raw_final_shares = raw_shares.cpu().to_vector();
+    for (size_t i = 0; i < N * 3; ++i) {
+        EXPECT_NEAR(raw_final_scales[i], final_scales[i], 2.0e-3f);
+    }
+    for (size_t i = 0; i < N; ++i) {
+        EXPECT_FLOAT_EQ(raw_final_shares[i], 0.0f);
+    }
+
+    // 3) Gradient-driven scale shrink also reduces _max_screen_share, while growth never raises it.
+    auto splats_grad = make_test_splats(2);
+    const std::vector<float> grad_scales = {
+        std::log(0.050f), std::log(0.050f), std::log(0.050f),
+        std::log(0.050f), std::log(0.050f), std::log(0.050f),
+    };
+    splats_grad.scaling_raw().copy_from(Tensor::from_vector(grad_scales, {2, 3}, Device::CUDA));
+    splats_grad._max_screen_share = Tensor::from_vector({0.06f, 0.06f}, {2}, Device::CUDA);
+
+    AdamConfig grad_cfg{};
+    grad_cfg.lr = 0.1f;
+    AdamOptimizer opt_grad(splats_grad, grad_cfg);
+    opt_grad.allocate_gradients(2);
+    opt_grad.set_param_lr(ParamType::Scaling, 0.1);
+    opt_grad.set_screen_share_cap(splats_grad._max_screen_share.ptr<float>(), 2, kLimit, 0.0f);
+    // Row 0 positive grad -> shrinks all 3 axes; Row 1 negative grad -> grows all 3 axes.
+    opt_grad.get_grad(ParamType::Scaling).copy_from(
+        Tensor::from_vector({1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f}, {2, 3}, Device::CUDA));
+    opt_grad.step(1);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto g_scales = splats_grad.scaling_raw().cpu().to_vector();
+    const auto g_shares = splats_grad._max_screen_share.cpu().to_vector();
+    const float expected_shrunk_share = 0.06f * std::exp(g_scales[0] - grad_scales[0]);
+    EXPECT_LT(g_scales[0], grad_scales[0] - 0.05f);
+    EXPECT_NEAR(g_shares[0], expected_shrunk_share, 1.0e-5f);
+    EXPECT_GT(g_scales[3], grad_scales[3] + 0.05f);
+    EXPECT_FLOAT_EQ(g_shares[1], 0.06f);
+}
+
+TEST(MRNFStrategyTest, ScreenShareAfterLogScaleChangePreservesInvariants) {
+    using namespace geosun::splat::training;
+
+    // Exact linear decay on shrink.
+    const float shrunk = screen_share_after_log_scale_change(0.24f, std::log(0.08f), std::log(0.04f));
+    EXPECT_NEAR(shrunk, 0.12f, 1e-6f);
+
+    // No-op on growth, equality, zero/negative share, or non-finite inputs.
+    EXPECT_FLOAT_EQ(screen_share_after_log_scale_change(0.12f, -3.0f, -2.5f), 0.12f);
+    EXPECT_FLOAT_EQ(screen_share_after_log_scale_change(0.12f, -3.0f, -3.0f), 0.12f);
+    EXPECT_FLOAT_EQ(screen_share_after_log_scale_change(0.0f, -2.0f, -3.0f), 0.0f);
+    EXPECT_FLOAT_EQ(screen_share_after_log_scale_change(-0.1f, -2.0f, -3.0f), -0.1f);
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    EXPECT_TRUE(std::isnan(screen_share_after_log_scale_change(kNan, -2.0f, -3.0f)));
+    EXPECT_FLOAT_EQ(screen_share_after_log_scale_change(0.20f, kNan, -3.0f), 0.20f);
+    EXPECT_FLOAT_EQ(screen_share_after_log_scale_change(0.20f, -2.0f, kNan), 0.20f);
+    EXPECT_FLOAT_EQ(screen_share_after_log_scale_change(0.20f, -2.0f, -kInf), 0.20f);
+
+    // Conservative upper bound for spheres across shrink factors.
+    const float op80 = std::log(0.8f / 0.2f);
+    for (float s0 : {0.02f, 0.05f, 0.10f}) {
+        const float before = gaussian_screen_share(
+            0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f,
+            std::log(s0), std::log(s0), std::log(s0),
+            1.0f, 0.0f, 0.0f, 0.0f, op80);
+        for (float factor : {0.95f, 0.70f, 0.50f, 0.25f}) {
+            const float s1 = s0 * factor;
+            const float after = gaussian_screen_share(
+                0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f,
+                std::log(s1), std::log(s1), std::log(s1),
+                1.0f, 0.0f, 0.0f, 0.0f, op80);
+            const float predicted = screen_share_after_log_scale_change(before, std::log(s0), std::log(s1));
+            EXPECT_LE(after, predicted + 1e-6f);
+        }
+    }
+}
+
+TEST(MRNFStrategyTest, ScreenShareLazyFlushSyncsMomentumCatchup) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 4;
+    constexpr float kLimit = 0.08f;
+    constexpr float kLr = 0.02f;
+
+    auto splats = make_test_splats(N);
+    const std::vector<float> init_scales(N * 3, std::log(0.050f));
+    splats.scaling_raw().copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
+    splats._max_screen_share = Tensor::zeros({N}, Device::CUDA, DataType::Float32);
+
+    AdamConfig cfg{};
+    cfg.lr = kLr;
+    AdamOptimizer opt(splats, cfg);
+    opt.allocate_gradients(N);
+    opt.set_param_lr(ParamType::Scaling, kLr);
+    opt.set_screen_share_cap(splats._max_screen_share.ptr<float>(), static_cast<int>(N), kLimit, 1.0f);
+
+    // Advance past step 100 with positive scaling gradient so allow_lazy=1 engages and m > 0, v > 0.
+    const Tensor ones_bp = Tensor::ones({N}, Device::CUDA, DataType::Float32);
+    for (int step = 1; step <= 101; ++step) {
+        opt.get_grad(ParamType::Scaling).fill_(1.0f);
+        opt.set_gut_regularization(GutRegularizationConfig{
+            .blend_peak = ones_bp.ptr<float>(),
+            .trust_blend_peak_for_active = true,
+        });
+        opt.step(step);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    // Reset scales and install below-limit _max_screen_share so ss_active_block clears and steps skip lazily.
+    splats.scaling_raw().copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
+    splats._max_screen_share.copy_from(Tensor::from_vector({0.06f, 0.06f, 0.06f, 0.06f}, {N}, Device::CUDA));
+
+    const Tensor zero_bp = Tensor::zeros({N}, Device::CUDA, DataType::Float32);
+    for (int step = 102; step <= 116; ++step) {
+        opt.set_gut_regularization(GutRegularizationConfig{
+            .blend_peak = zero_bp.ptr<float>(),
+            .trust_blend_peak_for_active = true,
+        });
+        opt.step(step);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    // Before flush, lazy blocks have skipped all 15 steps: scales and shares remain untouched.
+    const auto pre_flush_scales = splats.scaling_raw().cpu().to_vector();
+    const auto pre_flush_shares = splats._max_screen_share.cpu().to_vector();
+    EXPECT_FLOAT_EQ(pre_flush_scales[0], init_scales[0]);
+    EXPECT_FLOAT_EQ(pre_flush_shares[0], 0.06f);
+
+    // flush_lazy_steps catches up the 15-step momentum decay and must sync _max_screen_share in lockstep.
+    opt.flush_lazy_steps();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto post_flush_scales = splats.scaling_raw().cpu().to_vector();
+    const auto post_flush_shares = splats._max_screen_share.cpu().to_vector();
+    EXPECT_LT(post_flush_scales[0], init_scales[0] - 0.01f);
+    const float expected_share = 0.06f * std::exp(post_flush_scales[0] - init_scales[0]);
+    EXPECT_NEAR(post_flush_shares[0], expected_share, 1e-5f);
+}
+
+TEST(MRNFStrategyTest, MrnfRefineSplitsBeforeScreenShareClipWithoutDoubleShrink) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 16;
+    constexpr float kLimit = 0.08f;
+
+    auto splats = make_test_splats(N);
+    std::vector<float> init_pos(N * 3, 0.0f);
+    std::vector<float> init_scales(N * 3, std::log(0.010f));
+    std::vector<float> init_opac(N, std::log(0.85f / 0.15f));
+    for (size_t i = 0; i < N; ++i) {
+        init_pos[i * 3 + 0] = static_cast<float>(i);
+    }
+    // Row 0: elongated near-wall tile in (limit, 2*limit] (0.024m x 0.014m, share = 0.14).
+    //        Must be split at unclipped 0.024m (children at +/-0.012m, long axis 0.012m) rather than
+    //        first clipped to 0.0137m and then split to 0.00685m.
+    init_scales[0 * 3 + 0] = std::log(0.024f);
+    init_scales[0 * 3 + 1] = std::log(0.014f);
+    init_scales[0 * 3 + 2] = std::log(0.0005f);
+    // Row 1: giant floater > 2*limit (0.200m sphere, share = 0.50).
+    //        Ineligible for oversize split -> must still be clipped 2x to 0.100m with residual share 0.25.
+    init_scales[1 * 3 + 0] = std::log(0.200f);
+    init_scales[1 * 3 + 1] = std::log(0.200f);
+    init_scales[1 * 3 + 2] = std::log(0.200f);
+
+    splats.means().copy_from(Tensor::from_vector(init_pos, {N, 3}, Device::CUDA));
+    splats.scaling_raw().copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
+    splats.opacity_raw().copy_from(Tensor::from_vector(init_opac, {N, 1}, Device::CUDA));
+
+    MRNF mrnf(splats);
+    auto opt_params = param::OptimizationParameters::mrnf_defaults();
+    opt_params.max_cap = 200;
+    opt_params.max_screen_share = kLimit;
+    opt_params.grow_fraction = 0.8f;
+    opt_params.start_refine = 0;
+    opt_params.stop_refine = 1000;
+    opt_params.grow_until_iter = 800;
+    opt_params.refine_every = 10;
+    opt_params.iterations = 1000;
+    opt_params.scale_decay = 0.0f;
+    opt_params.opacity_decay = 0.0f;
+    opt_params.use_edge_map = false;
+    opt_params.growth_exchange = false;
+    opt_params.means_noise_weight = 0.0f;
+    mrnf.initialize(opt_params);
+
+    std::vector<float> shares_h(N, 0.02f);
+    shares_h[0] = 0.14f;
+    shares_h[1] = 0.50f;
+    splats._max_screen_share.copy_from(Tensor::from_vector(shares_h, {N}, Device::CUDA));
+
+    // Populate step densification_info: Row 0 gets error (so _refine_weight_max > 0 for oversize split),
+    // Rows 2..11 get both weight and error so est_desired = round(10 * 0.8) = 8 -> oversize_cap >= 1.
+    // Row 1 gets zero error/weight so it is never picked for normal or oversize split.
+    std::vector<float> info_h(4 * N, 0.0f);
+    info_h[1 * N + 0] = 1.0f; // Row 0 error -> _refine_weight_max[0] = 1.0 (oversize split eligible)
+    for (size_t i = 2; i < 12; ++i) {
+        info_h[0 * N + i] = 1.0f; // weight/visibility
+        info_h[1 * N + i] = 1.0f; // error
+    }
+    splats._densification_info.copy_from(Tensor::from_vector(info_h, {4, N}, Device::CUDA));
+
+    RenderOutput dummy_ro{};
+    mrnf.post_backward(10, dummy_ro);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    ASSERT_GT(static_cast<size_t>(splats.size()), N);
+    const auto after_pos = splats.means().cpu().to_vector();
+    const auto after_scales = splats.scaling_raw().cpu().to_vector();
+    const auto after_shares = splats._max_screen_share.cpu().to_vector();
+
+    // Row 0 was split BEFORE clipping:
+    //   unclipped 0.024m * 0.50 = 0.0120m (not clipped 0.0137m * 0.50 = 0.00685m),
+    //   and center shifted by +0.5 * 0.024m = +0.012m from x=0 (not +0.00685m).
+    EXPECT_NEAR(std::exp(after_scales[0 * 3 + 0]), 0.0120f, 5e-4f);
+    EXPECT_NEAR(std::exp(after_scales[0 * 3 + 1]), 0.014f * 0.85f, 5e-4f);
+    EXPECT_NEAR(after_pos[0 * 3 + 0], 0.0120f, 5e-4f);
+    EXPECT_FLOAT_EQ(after_shares[0], 0.0f);
+
+    // Row 1 (unsplit > 2*limit giant) is still clipped 2x to 0.100m with 0.25 residual share.
+    EXPECT_NEAR(std::exp(after_scales[1 * 3 + 0]), 0.100f, 1e-3f);
+    EXPECT_NEAR(std::exp(after_scales[1 * 3 + 1]), 0.100f, 1e-3f);
+    EXPECT_NEAR(std::exp(after_scales[1 * 3 + 2]), 0.100f, 1e-3f);
+    EXPECT_NEAR(after_shares[1], 0.25f, 1e-5f);
+}

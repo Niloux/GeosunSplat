@@ -424,6 +424,30 @@ namespace geosun::splat::training {
         return max_log_scale - delta;
     }
 
+    // Synchronize tracked max angular screen-share after log_scales shrink from
+    // old_max_log to new_max_log. Matches the linear scale ratio used by
+    // screen_share_clip_target_log_scale and decay_screen_share_after_clip:
+    //   share_new = share * exp(new_max_log - old_max_log)  when new_max_log < old_max_log.
+    // Leaves share unchanged on growth, non-positive share, or non-finite inputs
+    // so lazy ss_active_block monotonicity is preserved.
+    [[nodiscard]]
+#ifdef __CUDACC__
+    __host__ __device__ __forceinline__
+#else
+    inline
+#endif
+        float screen_share_after_log_scale_change(
+            const float share,
+            const float old_max_log,
+            const float new_max_log) {
+        if (!(share > 0.0f) || !detail::ss_isfinite(share) ||
+            !detail::ss_isfinite(old_max_log) || !detail::ss_isfinite(new_max_log) ||
+            !(new_max_log < old_max_log)) {
+            return share;
+        }
+        return share * detail::ss_exp(new_max_log - old_max_log);
+    }
+
 #ifdef __CUDACC__
     __device__ __forceinline__ void atomic_max_float(float* addr, const float val) {
         int* const addr_i = reinterpret_cast<int*>(addr);

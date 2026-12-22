@@ -107,7 +107,8 @@ namespace geosun::splat::training::kernels {
         const int64_t* __restrict__ split_indices,
         int num_split,
         int shN_dim,
-        float conserve_axis_scale) {
+        float conserve_axis_scale,
+        float* __restrict__ max_screen_share) {
         int split_idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (split_idx >= num_split)
             return;
@@ -143,6 +144,7 @@ namespace geosun::splat::training::kernels {
         // New scale and opacity of both children.
         float new_scale[3];
         float new_opacity;
+        float new_s_max;
         constexpr float kSplitSurfelDecayLogRatio = -3.2188758f; // log(0.04f), 25:1 surfel floor
         constexpr float kSplitSurfelHardLogRatio = -3.6888795f;  // log(0.025f), 40:1 max aspect floor
         const unsigned int smallest_idx = scale[scale_idxs.y] <= scale[scale_idxs.z] ? scale_idxs.y : scale_idxs.z;
@@ -155,7 +157,7 @@ namespace geosun::splat::training::kernels {
             const float log_f = logf(conserve_axis_scale);
             new_scale[longest_idx] = scale[longest_idx] + log_f;
             new_scale[middle_idx] = scale[middle_idx];
-            const float new_s_max = fmaxf(new_scale[longest_idx], new_scale[middle_idx]);
+            new_s_max = fmaxf(new_scale[longest_idx], new_scale[middle_idx]);
             const float shrink_floor = fminf(scale[smallest_idx], new_s_max + kSplitSurfelDecayLogRatio);
             new_scale[smallest_idx] = fmaxf(
                 fmaxf(scale[smallest_idx] + log_f, shrink_floor),
@@ -168,7 +170,7 @@ namespace geosun::splat::training::kernels {
             const float log_cross = logf(LONG_AXIS_SPLIT_CROSS_AXIS_SCALE);
             new_scale[longest_idx] = scale[longest_idx] + logf(0.5f);
             new_scale[middle_idx] = scale[middle_idx] + log_cross;
-            const float new_s_max = fmaxf(new_scale[longest_idx], new_scale[middle_idx]);
+            new_s_max = fmaxf(new_scale[longest_idx], new_scale[middle_idx]);
             const float shrink_floor = fminf(scale[smallest_idx], new_s_max + kSplitSurfelDecayLogRatio);
             new_scale[smallest_idx] = fmaxf(
                 fmaxf(scale[smallest_idx] + log_cross, shrink_floor),
@@ -193,6 +195,17 @@ namespace geosun::splat::training::kernels {
         scales[src_idx * 3 + 2] = new_scale[2];
 
         opacities[src_idx] = new_opacity;
+
+        if (max_screen_share != nullptr) {
+            const float old_share = max_screen_share[src_idx];
+            if (old_share > 0.0f) {
+                const float synced_share = geosun::splat::training::screen_share_after_log_scale_change(
+                    old_share, scale[longest_idx], new_s_max);
+                if (synced_share != old_share) {
+                    max_screen_share[src_idx] = synced_share;
+                }
+            }
+        }
 
         // Write second split result to output arrays
         second_positions[split_idx * 3 + 0] = pos[0] - global_offset[0];
@@ -237,7 +250,8 @@ namespace geosun::splat::training::kernels {
         int num_split,
         int shN_dim,
         cudaStream_t stream,
-        float conserve_axis_scale) {
+        float conserve_axis_scale,
+        float* max_screen_share) {
         stream = resolve_stream(stream);
         if (num_split == 0)
             return;
@@ -249,7 +263,7 @@ namespace geosun::splat::training::kernels {
             positions, rotations, scales, sh0, shN, opacities,
             second_positions, second_rotations, second_scales,
             second_sh0, second_shN, second_opacities,
-            split_indices, num_split, shN_dim, conserve_axis_scale);
+            split_indices, num_split, shN_dim, conserve_axis_scale, max_screen_share);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.long_axis_split_inplace");
     }
 

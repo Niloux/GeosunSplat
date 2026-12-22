@@ -70,7 +70,8 @@ namespace geosun::splat::training::kernels {
         int num_split,
         int shN_dim,
         cudaStream_t stream = nullptr,
-        float conserve_axis_scale = 0.0f);
+        float conserve_axis_scale = 0.0f,
+        float* max_screen_share = nullptr);
 
     /**
      * fused free-slot write.

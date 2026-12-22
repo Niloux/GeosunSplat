@@ -1326,21 +1326,6 @@ namespace geosun::splat::training {
             }
         }
 
-        if (_params && screen_share_cap_active(_params->max_screen_share) &&
-            _splat_data->_max_screen_share.is_valid() &&
-            _splat_data->_max_screen_share.numel() == n) {
-            auto& log_scales = _splat_data->scaling_raw();
-            assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
-            kernels::launch_clip_log_scale_by_screen_share(
-                log_scales.ptr<float>(),
-                _splat_data->_max_screen_share.ptr<float>(),
-                _params->max_screen_share,
-                n,
-                cur_stream);
-            log_scales.set_stream(cur_stream);
-            _splat_data->_max_screen_share.set_stream(cur_stream);
-        }
-
         const auto& means = _splat_data->means();
         assert(means.shape()[0] == n && means.shape()[1] == 3);
 
@@ -1405,6 +1390,36 @@ namespace geosun::splat::training {
             record_exchange_births(growth.split_indices);
         }
 
+        // Clip remaining unsplit oversized splats (and any unshrunk cross-axis) AFTER
+        // grow_and_split so oversize-split parents divide at their true pre-clip span
+        // without clip+split double shrinking, then immediately decay _max_screen_share.
+        if (_splat_data->_max_screen_share.is_valid() &&
+            _splat_data->_max_screen_share.numel() > 0) {
+            const size_t share_n = std::min(
+                static_cast<size_t>(_splat_data->_max_screen_share.numel()),
+                static_cast<size_t>(_splat_data->size()));
+            if (_params && screen_share_cap_active(_params->max_screen_share) && share_n > 0) {
+                auto& log_scales = _splat_data->scaling_raw();
+                log_scales.sync_to_stream(cur_stream);
+                _splat_data->_max_screen_share.sync_to_stream(cur_stream);
+                kernels::launch_clip_log_scale_by_screen_share(
+                    log_scales.ptr<float>(),
+                    _splat_data->_max_screen_share.ptr<float>(),
+                    _params->max_screen_share,
+                    share_n,
+                    cur_stream);
+                kernels::launch_decay_screen_share_after_clip(
+                    _splat_data->_max_screen_share.ptr<float>(),
+                    _params->max_screen_share,
+                    share_n,
+                    cur_stream);
+                log_scales.set_stream(cur_stream);
+                _splat_data->_max_screen_share.set_stream(cur_stream);
+            } else {
+                _splat_data->_max_screen_share.zero_();
+            }
+        }
+
         const size_t active_now = active_count();
         LOG_INFO("MRNF refine {}: active {}/{} (slots {}, at_cap={}), pruned {}, retired {}, exchanged {}, refilled {}, grown {}",
                  iter, active_now, _params->max_cap, _splat_data->size(),
@@ -1432,17 +1447,6 @@ namespace geosun::splat::training {
             reset_vector_buffer(_rendered_count, new_n, _splat_data->means().device(), tracking_capacity);
         ensure_densification_info_shape();
         _splat_data->_densification_info.zero_();
-        if (_splat_data->_max_screen_share.is_valid() &&
-            _splat_data->_max_screen_share.numel() > 0) {
-            if (_params && screen_share_cap_active(_params->max_screen_share)) {
-                kernels::launch_decay_screen_share_after_clip(
-                    _splat_data->_max_screen_share.ptr<float>(),
-                    _params->max_screen_share,
-                    _splat_data->_max_screen_share.numel());
-            } else {
-                _splat_data->_max_screen_share.zero_();
-            }
-        }
 
         _densify_n_scratch.release();
 
@@ -2272,6 +2276,14 @@ namespace geosun::splat::training {
 
         size_t reused = 0;
         size_t n_append = 0;
+        const size_t initial_n = static_cast<size_t>(_splat_data->size());
+        const bool sync_parent_shares =
+            _splat_data->_max_screen_share.is_valid() &&
+            _splat_data->_max_screen_share.numel() == initial_n;
+        const cudaStream_t split_stream = getCurrentCUDAStream();
+        if (sync_parent_shares) {
+            _splat_data->_max_screen_share.sync_to_stream(split_stream);
+        }
         for (size_t first = 0; first < K; first += chunk_rows) {
             const size_t count = std::min(chunk_rows, K - first);
             const Tensor chunk_indices = split_indices.slice(0, first, first + count);
@@ -2301,8 +2313,9 @@ namespace geosun::splat::training {
                 chunk_indices.ptr<int64_t>(),
                 static_cast<int>(count),
                 0,
-                nullptr,
-                conserve_axis_scale);
+                split_stream,
+                conserve_axis_scale,
+                sync_parent_shares ? _splat_data->_max_screen_share.ptr<float>() : nullptr);
 
             if (use_shN) {
                 child_shN = _splat_data->shN().index_select(0, chunk_indices).contiguous();
@@ -2354,6 +2367,9 @@ namespace geosun::splat::training {
             }
             clear_rendered_support(chunk_indices);
             reused += append_start;
+        }
+        if (sync_parent_shares) {
+            _splat_data->_max_screen_share.set_stream(split_stream);
         }
 
         return {reused, n_append};

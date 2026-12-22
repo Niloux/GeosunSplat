@@ -45,7 +45,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float eps,
         const float bias_correction1_rcp,
         const float bias_correction2_sqrt_rcp,
-        const float* screen_share_max,
+        float* screen_share_max,
         const int screen_share_n,
         const float screen_share_limit,
         const float screen_share_penalty,
@@ -85,6 +85,7 @@ namespace fast_lfs::optimizer::kernels::adam {
 
         if (in_range) {
             const bool has_ss = (screen_share_max != nullptr && prim < screen_share_n);
+            const float ss_val = has_ss ? screen_share_max[prim] : 0.0f;
             float ss_scale[3] = {0.0f, 0.0f, 0.0f};
             float ss_smax = 0.0f;
             if (has_ss && row == 3) {
@@ -108,7 +109,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                     float hinge = 0.0f;
                     if (has_ss) {
                         hinge = geosun::splat::training::screen_share_hinge_extra_grad(
-                            screen_share_max[prim], screen_share_limit, screen_share_penalty,
+                            ss_val, screen_share_limit, screen_share_penalty,
                             mv.y, bias_correction2_sqrt_rcp, eps);
                         if (row == 3 && i < 3) {
                             hinge *= geosun::splat::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
@@ -136,6 +137,16 @@ namespace fast_lfs::optimizer::kernels::adam {
                     local_u_max = fmaxf(local_u_max, prim_us.x);
                     local_s_min = fminf(local_s_min, prim_us.y);
                     local_s_max = fmaxf(local_s_max, prim_us.y);
+                }
+            }
+            if (has_ss && row == 3 && apply_step && ss_val > 0.0f) {
+                const int64_t base_cell = static_cast<int64_t>(prim) * 3;
+                const float new_smax = fmaxf(
+                    param[base_cell + 0], fmaxf(param[base_cell + 1], param[base_cell + 2]));
+                const float synced_ss = geosun::splat::training::screen_share_after_log_scale_change(
+                    ss_val, ss_smax, new_smax);
+                if (synced_ss != ss_val) {
+                    screen_share_max[prim] = synced_ss;
                 }
             }
         }
@@ -210,7 +221,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float mean_step_median_extent,
         const bool* mean_step_far_mask,
         const int mean_step_far_mask_n,
-        const float* screen_share_max,
+        float* screen_share_max,
         const int screen_share_n,
         const float screen_share_limit,
         const float screen_share_penalty,
@@ -432,6 +443,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
             const bool has_ss =
                 (ent.apply_screen_share && screen_share_max != nullptr && prim < screen_share_n && n_attr == 3);
+            const float ss_val = has_ss ? screen_share_max[prim] : 0.0f;
             const bool need_scale_reg = (!flush_only && ent.apply_gut_scale_reg && n_attr == 3 &&
                                          ((gut_reg.blend_peak == nullptr) || has_bp));
             const bool need_dc_reg = (!flush_only && ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f);
@@ -496,9 +508,8 @@ namespace fast_lfs::optimizer::kernels::adam {
 
             const bool do_step = (!flush_only && param_grad != nullptr && apply_step);
             const bool ss_active_prim =
-                do_step && ent.apply_screen_share && screen_share_max != nullptr &&
-                prim < screen_share_n && screen_share_limit > 0.0f && screen_share_limit < 1.0f &&
-                screen_share_penalty > 0.0f && screen_share_max[prim] > screen_share_limit;
+                do_step && has_ss && screen_share_limit > 0.0f && screen_share_limit < 1.0f &&
+                screen_share_penalty > 0.0f && ss_val > screen_share_limit;
             const float step_dlog_s = catchup_dlog_s + (do_step ? half_log_b2 : 0.0f);
 
             bool scale_updated = false;
@@ -566,7 +577,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                         float hinge = 0.0f;
                         if (ss_active_prim) {
                             hinge = geosun::splat::training::screen_share_hinge_extra_grad(
-                                screen_share_max[prim], screen_share_limit, screen_share_penalty,
+                                ss_val, screen_share_limit, screen_share_penalty,
                                 v, bias_correction2_sqrt_rcp, eps);
                             if (has_ss && i < 3) {
                                 hinge *= geosun::splat::training::screen_share_hinge_axis_weight(ss_scale[i], ss_smax);
@@ -595,19 +606,31 @@ namespace fast_lfs::optimizer::kernels::adam {
                 local_s_min = fminf(local_s_min, prim_us.y);
                 local_s_max = fmaxf(local_s_max, prim_us.y);
             }
-            if (scale_updated && ent.apply_gut_scale_reg && n_attr == 3 &&
-                apply_step && gut_reg.min_scale_axis_log_ratio < 0.0f) {
+            const bool do_axis_clamp =
+                scale_updated && ent.apply_gut_scale_reg && n_attr == 3 &&
+                apply_step && gut_reg.min_scale_axis_log_ratio < 0.0f;
+            const bool do_ss_sync = (has_ss && scale_updated && ss_val > 0.0f);
+            if (do_axis_clamp || do_ss_sync) {
                 const float ns0 = param[base_cell + 0];
                 const float ns1 = param[base_cell + 1];
                 const float ns2 = param[base_cell + 2];
                 const float ns_max = fmaxf(ns0, fmaxf(ns1, ns2));
-                const float ns_floor = ns_max + gut_reg.min_scale_axis_log_ratio;
-                if (ns0 < ns_floor)
-                    param[base_cell + 0] = ns_floor;
-                if (ns1 < ns_floor)
-                    param[base_cell + 1] = ns_floor;
-                if (ns2 < ns_floor)
-                    param[base_cell + 2] = ns_floor;
+                if (do_axis_clamp) {
+                    const float ns_floor = ns_max + gut_reg.min_scale_axis_log_ratio;
+                    if (ns0 < ns_floor)
+                        param[base_cell + 0] = ns_floor;
+                    if (ns1 < ns_floor)
+                        param[base_cell + 1] = ns_floor;
+                    if (ns2 < ns_floor)
+                        param[base_cell + 2] = ns_floor;
+                }
+                if (do_ss_sync) {
+                    const float synced_ss = geosun::splat::training::screen_share_after_log_scale_change(
+                        ss_val, ss_smax, ns_max);
+                    if (synced_ss != ss_val) {
+                        screen_share_max[prim] = synced_ss;
+                    }
+                }
             }
         }
 

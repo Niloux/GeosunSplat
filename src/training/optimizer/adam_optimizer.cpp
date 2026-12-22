@@ -405,7 +405,7 @@ namespace geosun::splat::training {
         return n > 0;
     }
 
-    void AdamOptimizer::set_screen_share_cap(const float* max_share, const int n,
+    void AdamOptimizer::set_screen_share_cap(float* max_share, const int n,
                                              const float limit, const float penalty) {
         screen_share_max_ = max_share;
         screen_share_n_ = max_share != nullptr ? n : 0;
@@ -440,6 +440,9 @@ namespace geosun::splat::training {
         cudaStream_t batch_stream = nullptr;
         const float* batch_mean_step_scale_raw = nullptr;
         int batch_mean_step_scale_n = 0;
+        int scaling_entry_idx = -1;
+        float* batch_screen_share_max = nullptr;
+        int batch_screen_share_n = 0;
         const ParamType contiguous[] = {
             ParamType::Means, ParamType::Sh0, ParamType::Scaling,
             ParamType::Rotation, ParamType::Opacity};
@@ -514,13 +517,14 @@ namespace geosun::splat::training {
                 }
             }
             if (type == ParamType::Scaling) {
-                e.apply_screen_share = 1;
                 e.apply_gut_scale_reg = 1;
-                if (screen_share_max_ != nullptr && screen_share_penalty_ > 0.0f &&
-                    screen_share_limit_ > 0.0f && screen_share_limit_ < 1.0f &&
-                    screen_share_n_ == static_cast<int>(param_size)) {
-                    e.ss_active_block = prepare_ss_active_block(
-                        param_size, screen_share_max_, screen_share_limit_, batch_stream);
+                if (screen_share_max_ != nullptr &&
+                    screen_share_n_ == static_cast<int>(param_size) &&
+                    splat_data_._max_screen_share.is_valid()) {
+                    e.apply_screen_share = 1;
+                    scaling_entry_idx = n_entries - 1;
+                    batch_screen_share_max = screen_share_max_;
+                    batch_screen_share_n = screen_share_n_;
                 }
             }
             if (type == ParamType::Sh0) {
@@ -554,6 +558,15 @@ namespace geosun::splat::training {
             }
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
+            }
+            if (batch_screen_share_max != nullptr) {
+                geosun::splat::core::waitForCUDAStream(batch_stream, splat_data_._max_screen_share.stream());
+                if (scaling_entry_idx >= 0 && screen_share_penalty_ > 0.0f &&
+                    screen_share_limit_ > 0.0f && screen_share_limit_ < 1.0f) {
+                    entries[scaling_entry_idx].ss_active_block = prepare_ss_active_block(
+                        static_cast<size_t>(batch_screen_share_n), batch_screen_share_max,
+                        screen_share_limit_, batch_stream);
+                }
             }
             fast_lfs::optimizer::RayDepthStepArgs ray_depth;
             bool ray_depth_proposed = false;
@@ -644,8 +657,11 @@ namespace geosun::splat::training {
                 batch_stream,
                 batch_mean_step_scale_raw, batch_mean_step_scale_n,
                 mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
-                screen_share_max_, screen_share_n_, screen_share_limit_, screen_share_penalty_,
+                batch_screen_share_max, batch_screen_share_n, screen_share_limit_, screen_share_penalty_,
                 gut_reg);
+            if (batch_screen_share_max != nullptr) {
+                splat_data_._max_screen_share.set_stream(batch_stream);
+            }
             if (ray_depth_proposed)
                 fast_lfs::optimizer::ray_depth_commit(ray_depth, batch_stream);
         }
@@ -753,12 +769,15 @@ namespace geosun::splat::training {
         if (!has_lazy_pending_) {
             return;
         }
+        refresh_screen_share_buffer();
         fast_lfs::optimizer::JointContiguousBatchEntry entries[5];
         int n_entries = 0;
         cudaStream_t batch_stream = nullptr;
         const float* batch_mean_step_scale_raw = nullptr;
         int batch_mean_step_scale_n = 0;
         bool need_mean_step_far = false;
+        float* flush_screen_share_max = nullptr;
+        int flush_screen_share_n = 0;
         const ParamType contiguous[] = {
             ParamType::Means, ParamType::Sh0, ParamType::Scaling,
             ParamType::Rotation, ParamType::Opacity};
@@ -830,6 +849,13 @@ namespace geosun::splat::training {
             state.lazy_step.set_stream(batch_stream);
             if (type == ParamType::Scaling) {
                 e.apply_gut_scale_reg = 1;
+                if (screen_share_max_ != nullptr &&
+                    screen_share_n_ == static_cast<int>(param_size) &&
+                    splat_data_._max_screen_share.is_valid()) {
+                    e.apply_screen_share = 1;
+                    flush_screen_share_max = screen_share_max_;
+                    flush_screen_share_n = screen_share_n_;
+                }
             }
             if (type == ParamType::Sh0) {
                 flushed_sh0 = true;
@@ -842,6 +868,9 @@ namespace geosun::splat::training {
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
             }
+            if (flush_screen_share_max != nullptr) {
+                geosun::splat::core::waitForCUDAStream(batch_stream, splat_data_._max_screen_share.stream());
+            }
             fast_lfs::optimizer::GutRegularizationArgs flush_gut_reg{};
             flush_gut_reg.min_scale_axis_log_ratio = min_scale_axis_log_ratio_;
             fast_lfs::optimizer::adam_step_joint_contiguous_batched(
@@ -853,8 +882,11 @@ namespace geosun::splat::training {
                 batch_stream,
                 batch_mean_step_scale_raw, batch_mean_step_scale_n,
                 mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
-                nullptr, 0, 0.0f, 0.0f,
+                flush_screen_share_max, flush_screen_share_n, 0.0f, 0.0f,
                 flush_gut_reg, /*flush_only=*/true);
+            if (flush_screen_share_max != nullptr) {
+                splat_data_._max_screen_share.set_stream(batch_stream);
+            }
             if (flushed_sh0) {
                 mark_sh0_oob_dirty();
             }
@@ -1237,15 +1269,21 @@ namespace geosun::splat::training {
                 throw std::runtime_error("Optimizer state desync: " + name);
             }
             const size_t feature_dim = param_live.numel() / param_size;
-            const float* share_max = nullptr;
+            float* share_max = nullptr;
             int share_n = 0;
             float share_limit = 0.0f;
             float share_penalty = 0.0f;
             if (type == ParamType::Scaling) {
-                share_max = screen_share_max_;
-                share_n = screen_share_n_;
-                share_limit = screen_share_limit_;
-                share_penalty = screen_share_penalty_;
+                refresh_screen_share_buffer();
+                if (screen_share_max_ != nullptr &&
+                    screen_share_n_ == static_cast<int>(param_size) &&
+                    splat_data_._max_screen_share.is_valid()) {
+                    share_max = screen_share_max_;
+                    share_n = screen_share_n_;
+                    share_limit = screen_share_limit_;
+                    share_penalty = screen_share_penalty_;
+                    geosun::splat::core::waitForCUDAStream(execution_stream, splat_data_._max_screen_share.stream());
+                }
             }
             const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
                                          ? static_cast<uint32_t>(state.step_count)
@@ -1279,6 +1317,9 @@ namespace geosun::splat::training {
             state.exp_avg.set_stream(execution_stream);
             state.joint_bounds.set_stream(execution_stream);
             state.grad.set_stream(execution_stream);
+            if (share_max != nullptr && splat_data_._max_screen_share.is_valid()) {
+                splat_data_._max_screen_share.set_stream(execution_stream);
+            }
             if (state.lazy_step.is_valid()) {
                 state.lazy_step.sync_to_stream(execution_stream);
                 state.lazy_step.fill_(static_cast<float>(state.step_count), execution_stream);
