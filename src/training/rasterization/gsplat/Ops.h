@@ -360,6 +360,7 @@ namespace gsplat_lfs {
         float* dens_cov_sum = nullptr; // densification_info + 2 * N
         float* dens_err_cnt = nullptr; // densification_info + 3 * N
         float* coverage_views = nullptr;
+        float* coverage_peak_sum = nullptr;
         float* blend_peak = nullptr;
         float* renders = nullptr;
         float* rendered_count = nullptr;

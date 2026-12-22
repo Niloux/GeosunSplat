@@ -192,17 +192,27 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t K,
         void* stream = nullptr);
 
+    // Opacity floor for reach-based retirement, exchange scoring, and keep-covered protection:
+    // splats at or above this opacity are treated as solid surfaces (ranked by pure reach);
+    // fainter splats rank by peak / floor so front-floating haze and large translucent veils
+    // cannot outscore solid geometry.
+    inline constexpr float MRNF_RETIRE_REACH_OPACITY_FLOOR = 0.35f;
+
     // Growth at the cap (mrnf_growth_kernels.cu).
     // Folds one view of a [4, N] densification_info into the window. Rows 0 and 1 hold this view's
     // coverage and error, row 2 the window coverage and row 3 the count of views with error. Adds
     // s^0.2 of this view's error s to refine_weight, moves the coverage to row 2 and clears rows 0
-    // and 1. With coverage_views ([N]), also counts the views with coverage > 0.
+    // and 1. With coverage_views ([N]), also counts views with coverage > 0; with step_blend_peak
+    // and coverage_peak_sum ([N]), also accumulates coverage * step_blend_peak for view-frequency-
+    // invariant coverage-weighted peak scoring.
     void launch_fold_densification_error_view_sum_and_zero(
         float* refine_weight,
         float* densification_info,
         size_t N,
         float* coverage_views = nullptr,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const float* step_blend_peak = nullptr,
+        float* coverage_peak_sum = nullptr);
 
     void launch_fold_densification_error_view_sum_and_zero_sparse(
         float* refine_weight,
@@ -211,7 +221,9 @@ namespace geosun::splat::training::mrnf_strategy {
         const int32_t* vis_gids,
         size_t vis_count,
         float* coverage_views = nullptr,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const float* step_blend_peak = nullptr,
+        float* coverage_peak_sum = nullptr);
 
     // Fused per-step sparse MRNF post-backward over a single vis_gids pass:
     // combines fold_densification_error_view_sum_and_zero_sparse + blend_peak_update_sparse
@@ -225,6 +237,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float* refine_weight = nullptr;
         float* densification_info = nullptr;
         float* coverage_views = nullptr;
+        float* coverage_peak_sum = nullptr;
 
         // Group 2: blend peak update
         float* step_blend_peak = nullptr;
@@ -269,8 +282,10 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    // Growth exchange victim score: peak * sqrt(min(mean_area, area_cap)) when blend_peak is
-    // provided, else mean_area. Also clears eligible_inout[i] when refine_need[i] > need_protect_threshold.
+    // Growth exchange victim score: vis_factor * eff_reach * sqrt(min(mean_area, area_cap))
+    // using coverage-weighted peak (peak_cov_sum / importance_sum) normalized by solid opacity
+    // max(sigmoid(raw_opacities), MRNF_RETIRE_REACH_OPACITY_FLOOR) when provided, else falling back
+    // to blend_peak or mean_area. Also clears eligible_inout[i] when refine_need[i] > need_protect_threshold.
     void launch_exchange_victim_scores(
         const float* importance_sum,
         const float* views,
@@ -282,7 +297,9 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         float* out_scores,
         bool* eligible_inout,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const float* peak_cov_sum = nullptr,
+        const float* raw_opacities = nullptr);
 
     // Edge-map scoring: normalize per-view accumulated edge weight by per-splat pixel coverage.
     void launch_normalize_edge_by_coverage(
@@ -362,9 +379,20 @@ namespace geosun::splat::training::mrnf_strategy {
         float max_needle_ratio = 4.0f);
 
     // Retire rank key, ascending: peak - 1 for a dead row (peak < dead_peak), so dead rows come first, by peak;
-    // the reach of every other row, as in launch_mrnf_covered_factor.
-    void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, float dead_peak, size_t N, float* key,
-                                void* stream = nullptr);
+    // the reach of every other row, as in launch_mrnf_covered_factor. When warm 1-epoch exchange stats
+    // (exchange_peak_sum, exchange_importance_sum, exchange_view_count) are provided, effective peak is
+    // lifted by min(peak_sum / importance_sum, 1) * min(views, 1) so few-view active solid surfaces do not
+    // lose reach solely to global step-based half-life decay.
+    void launch_mrnf_retire_key(
+        const float* peak,
+        const float* raw_opacities,
+        float dead_peak,
+        size_t N,
+        float* key,
+        void* stream = nullptr,
+        const float* exchange_peak_sum = nullptr,
+        const float* exchange_importance_sum = nullptr,
+        const float* exchange_view_count = nullptr);
 
     // Camera-trajectory free-space envelope kernels.
     void launch_camera_kth_nearest_dist(

@@ -11,6 +11,7 @@
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/gut_regularization.cuh"
 #include "training/kernels/mrnf_kernels.hpp"
+#include "training/rasterization/gsplat/Ops.h"
 #include "training/screen_share.cuh"
 #include "training/strategies/mrnf.hpp"
 
@@ -1004,4 +1005,402 @@ TEST(MRNFStrategyTest, MrnfRefineSplitsBeforeScreenShareClipWithoutDoubleShrink)
     EXPECT_NEAR(std::exp(after_scales[1 * 3 + 1]), 0.100f, 1e-3f);
     EXPECT_NEAR(std::exp(after_scales[1 * 3 + 2]), 0.100f, 1e-3f);
     EXPECT_NEAR(after_shares[1], 0.25f, 1e-5f);
+}
+
+namespace {
+
+    std::shared_ptr<geosun::splat::training::CameraDataset> make_dummy_mrnf_views(const size_t count) {
+        using namespace geosun::splat::core;
+        std::vector<std::shared_ptr<Camera>> cams;
+        cams.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            cams.push_back(std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU),
+                Tensor::zeros({3}, Device::CPU),
+                100.0f, 100.0f, 50.0f, 50.0f,
+                Tensor{}, Tensor{},
+                geosun::splat::core::CameraModelType::PINHOLE,
+                "img_" + std::to_string(i) + ".png",
+                std::filesystem::path{"dummy_" + std::to_string(i) + ".png"},
+                std::filesystem::path{},
+                100, 100,
+                static_cast<int>(i),
+                0));
+        }
+        geosun::splat::training::DatasetConfig ds_cfg;
+        return std::make_shared<geosun::splat::training::CameraDataset>(
+            std::move(cams), ds_cfg, geosun::splat::training::CameraDataset::Split::ALL);
+    }
+
+    float logit_f(const float p) {
+        return std::log(p / (1.0f - p));
+    }
+
+} // namespace
+
+TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 6;
+    auto splats = make_test_splats(N);
+    // Opacities:
+    //   0: few-view solid back wall  (op=0.50, 2 views, cov=2.0, peak=0.50 -> w_peak=0.50, eff_reach=1.0, area=2.0)
+    //   1: many-view corridor wall   (op=0.85, 20 views, cov=3.0, peak=0.85 -> w_peak=0.85, eff_reach=1.0, area=3.0->cap 2)
+    //   2: occluded floor blob       (op=0.85, 20 views, cov=3.0, peak=0.20 -> w_peak=0.20, eff_reach=0.235)
+    //   3: translucent veil          (op=0.08, 20 views, cov=30.0, peak=0.08 -> w_peak=0.08, eff_reach=0.08/0.35=0.229)
+    //   4: stale newly-occluded wall (op=0.85, decayed to views=0.15, imp=0.30, w_peak=0.85 -> vis_factor=0.15, area=0.30)
+    //   5: corrupted NaN / zero row  -> must score 0.0 and be evicted first without NaN propagation
+    splats.opacity_raw().copy_from(Tensor::from_vector(
+        {logit_f(0.50f), logit_f(0.85f), logit_f(0.85f), logit_f(0.08f), logit_f(0.85f), logit_f(0.85f)},
+        {N, 1}, Device::CUDA));
+
+    MRNF mrnf(splats);
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 100;
+    opt.refine_every = 10;
+    opt.start_refine = 0;
+    opt.stop_refine = 1000;
+    opt.grow_until_iter = 800;
+    opt.growth_exchange = true;
+    mrnf.initialize(opt);
+    mrnf.ensure_densification_info_shape();
+    mrnf.ensure_peak_rows();
+    // Large capture (600 views): view_floor must remain 1.0f (not 4.0f) so 1-2 view solid walls are not penalized.
+    mrnf.set_training_dataset(make_dummy_mrnf_views(600));
+    EXPECT_FLOAT_EQ(mrnf.exchange_view_floor(), 1.0f);
+
+    // Populate exchange stats via real step folding (unfused dense path):
+    // First record splat 4 as seen once (cov=2.0, peak=0.85), then decay it over windows so views~0.15 while w_peak stays 0.85.
+    auto fold_step = [&](const std::vector<float>& cov, const std::vector<float>& peak, const int iter) {
+        std::vector<float> info(4 * N, 0.0f);
+        // Preserve rows 2 and 3 from GPU.
+        const auto cur_info = splats._densification_info.cpu().to_vector();
+        ASSERT_EQ(cur_info.size(), 4 * N);
+        info = cur_info;
+        for (size_t i = 0; i < N; ++i) {
+            info[i] = cov[i];
+            info[N + i] = 0.0f;
+        }
+        splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+        mrnf._step_blend_peak.copy_from(Tensor::from_vector(peak, {N}, Device::CUDA));
+        mrnf.fold_step_error(iter);
+    };
+
+    // Window 1: Splat 4 seen once (cov=2.0, peak=0.85) -> will decay to views < 0.2 after empty windows.
+    splats._densification_info.zero_();
+    fold_step({0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f, 0.85f, 0.0f}, 10);
+    mrnf.update_exchange_importance();
+
+    // Run enough empty windows for Splat 4 to decay (with 600 views, refine_every=10 -> keep = 59/60;
+    // instead set views to 12 so keep = 1/6, 2 empty windows -> views = 1/36, or 1 window -> views = 1/6 = 0.167).
+    mrnf.set_training_dataset(make_dummy_mrnf_views(12));
+    // Re-check view_floor stays 1.0f regardless of view count.
+    EXPECT_FLOAT_EQ(mrnf.exchange_view_floor(), 1.0f);
+
+    // Window 2: Splat 4 unseen (decays by keep = 2/12 = 1/6 -> views = 0.167, imp = 0.333, w_peak = 0.85),
+    // while Splats 0..3 receive their views.
+    splats._densification_info.zero_();
+    for (int s = 0; s < 2; ++s) {
+        fold_step({2.0f, 3.0f, 3.0f, 30.0f, 0.0f, 0.0f},
+                  {0.50f, 0.85f, 0.20f, 0.08f, 0.0f, 0.0f}, 20 + s);
+    }
+    for (int s = 2; s < 20; ++s) {
+        fold_step({0.0f, 3.0f, 3.0f, 30.0f, 0.0f, 0.0f},
+                  {0.0f, 0.85f, 0.20f, 0.08f, 0.0f, 0.0f}, 20 + s);
+    }
+    mrnf.update_exchange_importance();
+
+    // Restore 600-view dataset to prove selection is invariant even on 600-view captures.
+    mrnf.set_training_dataset(make_dummy_mrnf_views(600));
+    mrnf._exchange_windows = 100;
+    mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
+    mrnf._refine_weight_max = Tensor::full({N}, 0.2f, Device::CUDA);
+    // Simulate decayed global _blend_peak on rare-visit Splat 0 (0.25 vs true visit peak 0.50).
+    mrnf._blend_peak = Tensor::from_vector({0.25f, 0.85f, 0.20f, 0.08f, 0.05f, std::numeric_limits<float>::quiet_NaN()},
+                                           {N}, Device::CUDA);
+    mrnf._blend_peak_scale = 1.0;
+
+    // Inject NaN into row 5 of _exchange_importance_sum and _exchange_view_count.
+    auto imp_h = mrnf._exchange_importance_sum.cpu().to_vector();
+    auto views_h = mrnf._exchange_view_count.cpu().to_vector();
+    imp_h[5] = std::numeric_limits<float>::quiet_NaN();
+    views_h[5] = std::numeric_limits<float>::quiet_NaN();
+    mrnf._exchange_importance_sum.copy_from(Tensor::from_vector(imp_h, {N}, Device::CUDA));
+    mrnf._exchange_view_count.copy_from(Tensor::from_vector(views_h, {N}, Device::CUDA));
+
+    const auto victims = mrnf.select_exchange_victims(4);
+    ASSERT_TRUE(victims.is_valid());
+    const auto v = victims.cpu().to_vector_int64();
+    ASSERT_EQ(v.size(), 4u);
+    // Exact victim order: NaN row (5) < stale occluded (4) < translucent veil (3) < occluded blob (2).
+    // Both 2-view solid back wall (0) and 20-view corridor wall (1) survive at top score sqrt(2.0)!
+    EXPECT_EQ(v[0], 5);
+    EXPECT_EQ(v[1], 4);
+    EXPECT_EQ(v[2], 3);
+    EXPECT_EQ(v[3], 2);
+}
+
+TEST(MRNFStrategyTest, GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 3;
+    // Splat 0: corner splat seen in 2 front views (cov=5.0, peak=0.85) + 8 grazing views (cov=0.02, peak=0.01)
+    //          -> w_peak = (2*5*0.85 + 8*0.02*0.01) / (10.16) = 0.8368 -> eff_reach = 0.9845!
+    // Splat 1: always-dim occluded blob seen in 10 views (cov=1.0, peak=0.30) -> w_peak = 0.30 -> eff_reach = 0.353
+    // Splat 2: solid reference wall seen in 10 views (cov=2.0, peak=0.85) -> w_peak = 0.85 -> eff_reach = 1.0
+    enum class FoldPath { UnfusedDense, FusedSparse, FusedAoSScatter };
+
+    auto run_path = [&](const FoldPath path) {
+        auto splats = make_test_splats(N);
+        splats.opacity_raw().copy_from(Tensor::full({N, 1}, logit_f(0.85f), Device::CUDA));
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = 100;
+        opt.refine_every = 50;
+        opt.start_refine = 0;
+        opt.stop_refine = 1000;
+        opt.grow_until_iter = 800;
+        opt.growth_exchange = true;
+        opt.means_noise_weight = 0.0f;
+        opt.use_edge_map = false;
+        mrnf.initialize(opt);
+        mrnf.ensure_densification_info_shape();
+        mrnf.ensure_peak_rows();
+        mrnf.set_training_dataset(make_dummy_mrnf_views(100));
+
+        const std::vector<int32_t> all_gids = {0, 1, 2};
+        const Tensor vis_gids_t = Tensor::from_vector(all_gids, {N}, Device::CUDA);
+
+        // Pre-allocate AoS dummy buffers for FusedAoSScatter path.
+        Tensor vm = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vq = Tensor::zeros({N, 4}, Device::CUDA);
+        Tensor vs = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vc = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vo = Tensor::zeros({N}, Device::CUDA);
+        Tensor viewmat = Tensor::eye(4, Device::CUDA);
+        std::vector<gsplat_lfs::VisibleSplat> vs_host(N);
+        std::memset(vs_host.data(), 0, sizeof(gsplat_lfs::VisibleSplat) * N);
+        Tensor vs_dev = Tensor::empty({N * sizeof(gsplat_lfs::VisibleSplat)}, Device::CUDA, DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(vs_dev.data_ptr(), vs_host.data(),
+                             N * sizeof(gsplat_lfs::VisibleSplat), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        Tensor aos_dev = Tensor::empty({N * sizeof(gsplat_lfs::CompactVjpLine)}, Device::CUDA, DataType::UInt8);
+
+        for (int step = 0; step < 10; ++step) {
+            const float c0 = (step < 2) ? 5.0f : 0.02f;
+            const float p0 = (step < 2) ? 0.85f : 0.01f;
+            const std::vector<float> cov = {c0, 1.0f, 2.0f};
+            const std::vector<float> pk = {p0, 0.30f, 0.85f};
+            const int iter = step + 1;
+
+            if (path == FoldPath::UnfusedDense) {
+                auto info = splats._densification_info.cpu().to_vector();
+                for (size_t i = 0; i < N; ++i) {
+                    info[i] = cov[i];
+                    info[N + i] = 0.0f;
+                }
+                splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+                mrnf._step_blend_peak.copy_from(Tensor::from_vector(pk, {N}, Device::CUDA));
+                mrnf._has_step_vis_gids = false;
+                mrnf.fold_step_error(iter);
+            } else if (path == FoldPath::FusedSparse) {
+                auto info = splats._densification_info.cpu().to_vector();
+                for (size_t i = 0; i < N; ++i) {
+                    info[i] = cov[i];
+                    info[N + i] = 0.0f;
+                }
+                splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+                mrnf._step_blend_peak.copy_from(Tensor::from_vector(pk, {N}, Device::CUDA));
+                mrnf._step_vis_gids = vis_gids_t.clone();
+                mrnf._step_vis_gids_model_size = N;
+                mrnf._has_step_vis_gids = true;
+                RenderOutput dummy{};
+                mrnf.post_backward(iter, dummy);
+            } else {
+                std::vector<gsplat_lfs::CompactVjpLine> lines(N);
+                std::memset(lines.data(), 0, sizeof(gsplat_lfs::CompactVjpLine) * N);
+                for (size_t i = 0; i < N; ++i) {
+                    lines[i].f[19] = pk[i];  // blend_peak (v4.w)
+                    lines[i].f[20] = cov[i]; // dens_w (v5.x)
+                }
+                ASSERT_EQ(cudaMemcpy(aos_dev.data_ptr(), lines.data(),
+                                     N * sizeof(gsplat_lfs::CompactVjpLine), cudaMemcpyHostToDevice),
+                          cudaSuccess);
+                gsplat_lfs::CompactVjpGradBuf cvjp{};
+                cvjp.nnz = static_cast<uint32_t>(N);
+                cvjp.aos = reinterpret_cast<gsplat_lfs::CompactVjpLine*>(aos_dev.data_ptr());
+
+                gsplat_lfs::FusedScatterPostBwd fused{};
+                ASSERT_TRUE(mrnf.prepare_fused_post_backward(
+                    iter, false, N, N, vis_gids_t.ptr<int32_t>(), nullptr, fused));
+                gsplat_lfs::launch_visible_splat_aos_vjp_scatter_kernel(
+                    reinterpret_cast<const gsplat_lfs::VisibleSplat*>(vs_dev.data_ptr()),
+                    splats.means().ptr<float>(), splats.rotation_raw().ptr<float>(),
+                    splats.scaling_raw().ptr<float>(), splats.opacity_raw().ptr<float>(),
+                    nullptr, nullptr, vis_gids_t.ptr<int32_t>(),
+                    viewmat.ptr<float>(), true, 3u, cvjp,
+                    vm.ptr<float>(), vq.ptr<float>(), vs.ptr<float>(), vc.ptr<float>(), vo.ptr<float>(),
+                    nullptr, nullptr, nullptr, mrnf._step_blend_peak.ptr<float>(),
+                    true, nullptr, nullptr, false, true, fused);
+                mrnf.mark_fused_post_backward_applied(iter, nullptr);
+            }
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        }
+
+        mrnf.update_exchange_importance();
+        // Verify exact coverage-weighted peak sum accumulation across all 3 fold paths.
+        ASSERT_TRUE(mrnf._exchange_peak_sum.is_valid());
+        const auto peak_sum_h = mrnf._exchange_peak_sum.cpu().to_vector();
+        ASSERT_EQ(peak_sum_h.size(), N);
+        EXPECT_NEAR(peak_sum_h[0], 2.0f * 5.0f * 0.85f + 8.0f * 0.02f * 0.01f, 1e-4f);
+        EXPECT_NEAR(peak_sum_h[1], 10.0f * 1.0f * 0.30f, 1e-4f);
+        EXPECT_NEAR(peak_sum_h[2], 10.0f * 2.0f * 0.85f, 1e-4f);
+        mrnf._exchange_windows = 100;
+        mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
+        mrnf._refine_weight_max = Tensor::full({N}, 0.2f, Device::CUDA);
+        // Decay global _blend_peak[0] below Splat 1 (0.20 < 0.30) to verify coverage-weighted peak dominates!
+        mrnf._blend_peak = Tensor::from_vector({0.20f, 0.30f, 0.85f}, {N}, Device::CUDA);
+        mrnf._blend_peak_scale = 1.0;
+
+        const auto v1 = mrnf.select_exchange_victims(1).cpu().to_vector_int64();
+        ASSERT_EQ(v1.size(), 1u);
+        EXPECT_EQ(v1[0], 1) << "Corner splat 0 must beat always-dim splat 1 on path " << static_cast<int>(path);
+
+        // Verify compact_splats preserves surviving corner splat's peak state and drops removed row 1.
+        mrnf.compact_splats(Tensor::from_vector({true, false, true}, {N}, Device::CUDA));
+        ASSERT_EQ(splats.size(), 2);
+        ASSERT_EQ(mrnf._exchange_peak_sum.numel(), 2u);
+        const auto compacted_pk = mrnf._exchange_peak_sum.cpu().to_vector();
+        EXPECT_NEAR(compacted_pk[0], 2.0f * 5.0f * 0.85f + 8.0f * 0.02f * 0.01f, 1e-4f);
+        EXPECT_NEAR(compacted_pk[1], 10.0f * 2.0f * 0.85f, 1e-4f);
+        // After compaction: row 0 is former corner splat 0, row 1 is former solid splat 2.
+        // Force row 1's _exchange_importance_sum lower than row 0 only slightly, or set row 1 global peak higher
+        // while keeping row 0's global peak decayed at 0.20; row 0 must still have high eff_reach via compacted peak_sum.
+        mrnf._blend_peak = Tensor::from_vector({0.20f, 0.85f}, {2}, Device::CUDA);
+        mrnf._blend_peak_scale = 1.0;
+        // Now test record_exchange_births resets split parent row 0 and appended newborn row 2 to zero.
+        mrnf._exchange_free_before_growth = Tensor::zeros_bool({2}, Device::CUDA);
+        splats.means() = Tensor::cat({splats.means(), Tensor::zeros({1, 3}, Device::CUDA)}, 0);
+        splats.sh0() = Tensor::cat({splats.sh0(), Tensor::zeros({1, 1, 3}, Device::CUDA)}, 0);
+        splats.scaling_raw() = Tensor::cat({splats.scaling_raw(), Tensor::full({1, 3}, -3.0f, Device::CUDA)}, 0);
+        splats.rotation_raw() = Tensor::cat({splats.rotation_raw(), Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA)}, 0);
+        splats.opacity_raw() = Tensor::cat({splats.opacity_raw(), Tensor::full({1, 1}, logit_f(0.85f), Device::CUDA)}, 0);
+        mrnf._free_mask = Tensor::zeros_bool({3}, Device::CUDA);
+        mrnf.record_exchange_births(Tensor::zeros({1}, Device::CUDA, DataType::Int64));
+        ASSERT_EQ(mrnf._exchange_importance_sum.numel(), 3u);
+        ASSERT_EQ(mrnf._exchange_peak_sum.numel(), 3u);
+        const auto birth_imp = mrnf._exchange_importance_sum.cpu().to_vector();
+        const auto birth_pk = mrnf._exchange_peak_sum.cpu().to_vector();
+        EXPECT_FLOAT_EQ(birth_imp[0], 0.0f);
+        EXPECT_GT(birth_imp[1], 10.0f);
+        EXPECT_FLOAT_EQ(birth_imp[2], 0.0f);
+        EXPECT_FLOAT_EQ(birth_pk[0], 0.0f);
+        EXPECT_NEAR(birth_pk[1], 10.0f * 2.0f * 0.85f, 1e-4f);
+        EXPECT_FLOAT_EQ(birth_pk[2], 0.0f);
+    };
+
+    run_path(FoldPath::UnfusedDense);
+    run_path(FoldPath::FusedSparse);
+    run_path(FoldPath::FusedAoSScatter);
+}
+
+TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingOccludedRetirement) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    // 200 splats at max_cap=200 -> MRNF_RETIRE_SHARE (0.015) * 200 = 3 retirees at first cap refine.
+    constexpr size_t N = 200;
+    auto splats = make_test_splats(N);
+    splats.opacity_raw().copy_from(Tensor::full({N, 1}, logit_f(0.85f), Device::CUDA));
+
+    MRNF mrnf(splats);
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = static_cast<int>(N);
+    opt.refine_every = 10;
+    opt.start_refine = 0;
+    opt.stop_refine = 1000;
+    opt.grow_until_iter = 800;
+    opt.growth_exchange = true;
+    mrnf.initialize(opt);
+    mrnf.ensure_densification_info_shape();
+    mrnf.ensure_peak_rows();
+    mrnf.set_training_dataset(make_dummy_mrnf_views(12));
+
+    auto fold_step = [&](const std::vector<float>& cov, const std::vector<float>& peak, const int iter) {
+        auto info = splats._densification_info.cpu().to_vector();
+        for (size_t i = 0; i < N; ++i) {
+            info[i] = cov[i];
+            info[N + i] = 0.0f;
+        }
+        splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+        mrnf._step_blend_peak.copy_from(Tensor::from_vector(peak, {N}, Device::CUDA));
+        mrnf._has_step_vis_gids = false;
+        mrnf.fold_step_error(iter);
+    };
+
+    // Window 1: Splat 2 (soon-to-be-occluded) seen once with solid peak 0.85.
+    splats._densification_info.zero_();
+    {
+        std::vector<float> cov(N, 0.0f), pk(N, 0.0f);
+        cov[2] = 2.0f;
+        pk[2] = 0.85f;
+        fold_step(cov, pk, 10);
+    }
+    mrnf.update_exchange_importance();
+
+    // Window 2: Splat 2 unseen (decays by keep=1/6 -> views=0.167, imp=0.333, w_peak=0.85 -> lifted peak=0.142).
+    // Splat 0 (few-view solid back wall): seen in 2 views (cov=2.0, peak=0.85 -> w_peak=0.85, views=2.0 -> lifted peak=0.85).
+    // Splat 1 (occluded floor blob): seen in 10 views (cov=3.0, peak=0.35 -> w_peak=0.35, views=10.0).
+    // Splat 3 (dead): unseen (views=0, imp=0).
+    // Splats 4..199 (healthy scene): seen in 10 views (cov=3.0, peak=0.85).
+    splats._densification_info.zero_();
+    for (int s = 0; s < 10; ++s) {
+        std::vector<float> cov(N, 3.0f), pk(N, 0.85f);
+        cov[0] = (s < 2) ? 2.0f : 0.0f;
+        pk[0] = (s < 2) ? 0.85f : 0.0f;
+        cov[1] = 3.0f;
+        pk[1] = 0.35f;
+        cov[2] = 0.0f;
+        pk[2] = 0.0f;
+        cov[3] = 0.0f;
+        pk[3] = 0.0f;
+        fold_step(cov, pk, 20 + s);
+    }
+    mrnf.update_exchange_importance();
+
+    // Mark exchange warm (> warmup_windows) and all splats past MRNF_RETIRE_GRACE (30).
+    mrnf._exchange_windows = mrnf.exchange_warmup_windows() + 5;
+    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA);
+    mrnf._blend_peak_scale = 1.0;
+
+    // Global _blend_peak has decayed on rare-visit Splat 0 (0.30 < Splat 1's 0.35)!
+    std::vector<float> bp(N, 0.85f);
+    bp[0] = 0.30f;  // decayed global peak on active 2-view solid wall -> exchange peak must lift to 0.85 (reach 1.0)!
+    bp[1] = 0.35f;  // occluded floor blob -> reach 0.35 / 0.85 = 0.412
+    bp[2] = 0.05f;  // newly occluded decaying splat -> lifted peak 0.85 * 0.167 = 0.142 -> reach 0.167 (< 0.412!)
+    bp[3] = 0.00f;  // dead splat -> key = -1.0
+    mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
+
+    // Retire 3 splats: must take dead (3), newly-occluded (2), and occluded blob (1), SPARING 2-view solid wall (0)!
+    Tensor prune3 = Tensor::zeros_bool({N}, Device::CUDA);
+    const size_t marked3 = mrnf.mark_retirees(100, prune3);
+    ASSERT_EQ(marked3, 3u);
+    const auto p3 = prune3.cpu().to_vector_bool();
+    EXPECT_TRUE(p3[3]) << "Dead splat 3 must retire";
+    EXPECT_TRUE(p3[2]) << "Newly-occluded decaying splat 2 must retire promptly";
+    EXPECT_TRUE(p3[1]) << "Occluded blob 1 must retire ahead of active 2-view solid wall 0";
+    EXPECT_FALSE(p3[0]) << "Active 2-view solid back wall 0 must be spared by warm exchange peak";
+
+    // Retire 2 splats (tapered iter so count=2): must take dead (3) and newly-occluded (2), sparing (1) and (0).
+    mrnf._retire_first_iter = 100;
+    Tensor prune2 = Tensor::zeros_bool({N}, Device::CUDA);
+    const size_t marked2 = mrnf.mark_retirees(330, prune2); // taper = (800-330)/700 = 0.6714 -> floor(3*0.6714) = 2
+    ASSERT_EQ(marked2, 2u);
+    const auto p2 = prune2.cpu().to_vector_bool();
+    EXPECT_TRUE(p2[3]);
+    EXPECT_TRUE(p2[2]) << "Newly-occluded splat 2 must still retire before occluded blob 1";
+    EXPECT_FALSE(p2[1]);
+    EXPECT_FALSE(p2[0]);
 }

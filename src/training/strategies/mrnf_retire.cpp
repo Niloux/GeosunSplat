@@ -212,12 +212,33 @@ namespace geosun::splat::training {
         if (marked == 0) {
             return 0;
         }
+        const bool use_exchange_peak =
+            _exchange_windows > exchange_warmup_windows() &&
+            _exchange_peak_sum.is_valid() && _exchange_peak_sum.numel() == n &&
+            _exchange_importance_sum.is_valid() && _exchange_importance_sum.numel() == n &&
+            _exchange_view_count.is_valid() && _exchange_view_count.numel() == n &&
+            _exchange_peak_sum.device() == Device::CUDA;
+        const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
+        _blend_peak.sync_to_stream(cur_stream);
+        _splat_data->opacity_raw().sync_to_stream(cur_stream);
+        if (use_exchange_peak) {
+            _exchange_peak_sum.sync_to_stream(cur_stream);
+            _exchange_importance_sum.sync_to_stream(cur_stream);
+            _exchange_view_count.sync_to_stream(cur_stream);
+        }
         Tensor key = Tensor::empty({n}, Device::CUDA, DataType::Float32);
-        mrnf_strategy::launch_mrnf_retire_key(_blend_peak.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
-                                              MRNF_RETIRE_DEAD_PEAK, n, key.ptr<float>());
+        key.set_stream(cur_stream);
+        mrnf_strategy::launch_mrnf_retire_key(
+            _blend_peak.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
+            MRNF_RETIRE_DEAD_PEAK, n, key.ptr<float>(), cur_stream,
+            use_exchange_peak ? _exchange_peak_sum.ptr<float>() : nullptr,
+            use_exchange_peak ? _exchange_importance_sum.ptr<float>() : nullptr,
+            use_exchange_peak ? _exchange_view_count.ptr<float>() : nullptr);
         Tensor rows = Tensor::empty({marked}, Device::CUDA, DataType::Int64);
+        rows.set_stream(cur_stream);
+        eligible.sync_to_stream(cur_stream);
         mrnf_strategy::launch_lowest_eligible_rows(key.ptr<float>(), eligible.ptr<bool>(), n, marked,
-                                                   rows.ptr<int64_t>());
+                                                   rows.ptr<int64_t>(), cur_stream);
         Tensor retired = Tensor::zeros_bool({n}, Device::CUDA);
         mrnf_strategy::launch_fill_index_mask(rows.ptr<int64_t>(), marked, retired.ptr<bool>());
         prune_mask = prune_mask.logical_or(retired).contiguous();

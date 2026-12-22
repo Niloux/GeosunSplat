@@ -9,12 +9,6 @@
 
 namespace geosun::splat::training::mrnf_strategy {
 
-    // Opacity floor for reach-based retirement and keep-covered protection: splats at or above this
-    // opacity are treated as solid surfaces (ranked by pure reach, and eligible for keep-covered
-    // when large and occluded); fainter splats rank by peak / floor and are never spared by
-    // keep-covered so front-floating haze and large translucent veils cannot persist.
-    constexpr float MRNF_RETIRE_REACH_OPACITY_FLOOR = 0.35f;
-
     // A row's reach: clamp(peak / max(sigmoid(raw opacity), 1e-6), 0, 1).
     __device__ __forceinline__ float row_reach(const float peak, const float raw_opacity) {
         const float opacity = fmaxf(1.0f / (1.0f + expf(-raw_opacity)), 1e-6f);
@@ -272,28 +266,56 @@ namespace geosun::splat::training::mrnf_strategy {
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.covered_factor");
     }
 
-    __global__ void mrnf_retire_key_kernel(const float* __restrict__ peak, const float* __restrict__ raw_opacities,
-                                           const float dead_peak, const size_t N, float* __restrict__ key) {
+    __global__ void mrnf_retire_key_kernel(
+        const float* __restrict__ peak,
+        const float* __restrict__ raw_opacities,
+        const float dead_peak,
+        const size_t N,
+        float* __restrict__ key,
+        const float* __restrict__ exchange_peak_sum,
+        const float* __restrict__ exchange_importance_sum,
+        const float* __restrict__ exchange_view_count) {
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
-        const float p = peak[idx];
+        float p = isfinite(peak[idx]) ? peak[idx] : 0.0f;
+        if (exchange_peak_sum != nullptr && exchange_importance_sum != nullptr && exchange_view_count != nullptr) {
+            const float ps = exchange_peak_sum[idx];
+            const float imp = exchange_importance_sum[idx];
+            const float v = exchange_view_count[idx];
+            if (isfinite(ps) && isfinite(imp) && isfinite(v) && ps > 0.0f && imp > 0.0f && v > 0.0f) {
+                const float ex_p = fminf(ps / imp, 1.0f) * fminf(v, 1.0f);
+                p = fmaxf(p, ex_p);
+            }
+        }
         // Dead rows land in [-1, -1 + dead_peak), below every live key in [0, 1].
         if (p < dead_peak) {
             key[idx] = p - 1.0f;
             return;
         }
-        const float denom = fmaxf(1.0f / (1.0f + expf(-raw_opacities[idx])), MRNF_RETIRE_REACH_OPACITY_FLOOR);
+        const float raw_op = raw_opacities[idx];
+        const float op = isfinite(raw_op) ? (1.0f / (1.0f + expf(-raw_op))) : 1.0f;
+        const float denom = fmaxf(op, MRNF_RETIRE_REACH_OPACITY_FLOOR);
         key[idx] = p >= denom ? 1.0f : fminf(fmaxf(p / denom, 0.0f), 1.0f);
     }
-    void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, const float dead_peak, const size_t N,
-                                float* key, void* stream) {
+    void launch_mrnf_retire_key(
+        const float* peak,
+        const float* raw_opacities,
+        const float dead_peak,
+        const size_t N,
+        float* key,
+        void* stream,
+        const float* exchange_peak_sum,
+        const float* exchange_importance_sum,
+        const float* exchange_view_count) {
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
-        mrnf_retire_key_kernel<<<blocks, threads, 0, s>>>(peak, raw_opacities, dead_peak, N, key);
+        mrnf_retire_key_kernel<<<blocks, threads, 0, s>>>(
+            peak, raw_opacities, dead_peak, N, key,
+            exchange_peak_sum, exchange_importance_sum, exchange_view_count);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.retire_key");
     }
 
@@ -340,8 +362,12 @@ namespace geosun::splat::training::mrnf_strategy {
             constexpr float kCompressPower = 0.2f;
             const float coverage = args.densification_info[idx];
             if (coverage != 0.0f) {
-                if (args.coverage_views != nullptr && coverage > 0.0f)
-                    args.coverage_views[idx] += 1.0f;
+                if (coverage > 0.0f) {
+                    if (args.coverage_views != nullptr)
+                        args.coverage_views[idx] += 1.0f;
+                    if (args.coverage_peak_sum != nullptr && step_bp > 0.0f && isfinite(coverage) && isfinite(step_bp))
+                        args.coverage_peak_sum[idx] += coverage * step_bp;
+                }
                 args.densification_info[2 * N + idx] += coverage;
                 args.densification_info[idx] = 0.0f;
             }

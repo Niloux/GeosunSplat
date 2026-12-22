@@ -416,8 +416,13 @@ namespace gsplat_lfs {
             if (has_meta) {
                 if (fused.mrnf_fold && fused.refine_weight != nullptr && fused.dens_cov_sum != nullptr) {
                     if (v5.x != 0.f) {
-                        if (fused.coverage_views != nullptr && v5.x > 0.f) {
-                            fused.coverage_views[g] += 1.0f;
+                        if (v5.x > 0.f) {
+                            if (fused.coverage_views != nullptr) {
+                                fused.coverage_views[g] += 1.0f;
+                            }
+                            if (fused.coverage_peak_sum != nullptr && v4.w > 0.f && isfinite(v5.x) && isfinite(v4.w)) {
+                                fused.coverage_peak_sum[g] += v5.x * v4.w;
+                            }
                         }
                         fused.dens_cov_sum[g] += v5.x;
                     }

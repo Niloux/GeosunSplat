@@ -66,6 +66,9 @@ class MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
 class MRNFStrategyTest_LargeViewCountScalesPeakHalfLifeAndDelaysRetirement_Test;
 class MRNFStrategyTest_DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders_Test;
 class MRNFStrategyTest_ScreenShareClipHingeAndOversizeSplitControlNearWallGiants_Test;
+class MRNFStrategyTest_GrowthExchangeViewFrequencyInvarianceAndOpacityReach_Test;
+class MRNFStrategyTest_GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths_Test;
+class MRNFStrategyTest_RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingOccludedRetirement_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -190,6 +193,9 @@ namespace geosun::splat::training {
         friend class ::MRNFStrategyTest_LargeViewCountScalesPeakHalfLifeAndDelaysRetirement_Test;
         friend class ::MRNFStrategyTest_DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders_Test;
         friend class ::MRNFStrategyTest_ScreenShareClipHingeAndOversizeSplitControlNearWallGiants_Test;
+        friend class ::MRNFStrategyTest_GrowthExchangeViewFrequencyInvarianceAndOpacityReach_Test;
+        friend class ::MRNFStrategyTest_GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths_Test;
+        friend class ::MRNFStrategyTest_RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingOccludedRetirement_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -352,6 +358,8 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor _exchange_birth;              // [N] window in which the row was last filled
         geosun::splat::core::Tensor _exchange_view_count;         // [N] faded count of covering views
         geosun::splat::core::Tensor _exchange_window_views;       // [N] window count of covering views
+        geosun::splat::core::Tensor _exchange_peak_sum;           // [N] faded summed (coverage * step_peak) over about one pass
+        geosun::splat::core::Tensor _exchange_window_peak_sum;    // [N] window sum of (coverage * step_peak)
         geosun::splat::core::Tensor _exchange_free_before_growth; // free slots right before growth
         int _exchange_windows = 0;                      // windows in the current importance memory
 

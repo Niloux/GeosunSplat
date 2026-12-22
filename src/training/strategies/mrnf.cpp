@@ -912,7 +912,10 @@ namespace geosun::splat::training {
             if (growth_exchange_active(iter)) {
                 if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
                     _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
+                if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n)
+                    _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device());
                 args.coverage_views = _exchange_window_views.ptr<float>();
+                args.coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
             }
 
             // Group 2: blend peak (must update _blend_peak_scale even if vis_gids is empty)
@@ -934,6 +937,10 @@ namespace geosun::splat::training {
                     _rendered_count.is_valid() && _rendered_count.numel() == n) {
                     args.rendered_count = _rendered_count.ptr<float>();
                 }
+            } else if (args.coverage_peak_sum != nullptr &&
+                       _step_blend_peak.is_valid() && _step_blend_peak.numel() == n &&
+                       _step_blend_peak.device() == Device::CUDA) {
+                args.step_blend_peak = _step_blend_peak.ptr<float>();
             }
 
             if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
@@ -942,8 +949,11 @@ namespace geosun::splat::training {
                 _splat_data->_densification_info.sync_to_stream(cur_stream);
                 if (args.coverage_views != nullptr)
                     _exchange_window_views.sync_to_stream(cur_stream);
-                if (do_peak) {
+                if (args.coverage_peak_sum != nullptr)
+                    _exchange_window_peak_sum.sync_to_stream(cur_stream);
+                if (args.step_blend_peak != nullptr)
                     _step_blend_peak.sync_to_stream(cur_stream);
+                if (do_peak) {
                     _blend_peak.sync_to_stream(cur_stream);
                     _renders.sync_to_stream(cur_stream);
                     if (args.rendered_count != nullptr)
@@ -959,6 +969,8 @@ namespace geosun::splat::training {
                 _splat_data->_densification_info.set_stream(cur_stream);
                 if (args.coverage_views != nullptr)
                     _exchange_window_views.set_stream(cur_stream);
+                if (args.coverage_peak_sum != nullptr)
+                    _exchange_window_peak_sum.set_stream(cur_stream);
                 if (do_peak) {
                     _blend_peak.set_stream(cur_stream);
                     _renders.set_stream(cur_stream);
@@ -1035,8 +1047,12 @@ namespace geosun::splat::training {
         if (growth_exchange_active(iter)) {
             if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
                 _exchange_window_views = geosun::splat::core::Tensor::zeros({n}, _splat_data->means().device());
+            if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n)
+                _exchange_window_peak_sum = geosun::splat::core::Tensor::zeros({n}, _splat_data->means().device());
             _exchange_window_views.sync_to_stream(cur_stream);
+            _exchange_window_peak_sum.sync_to_stream(cur_stream);
             out.coverage_views = _exchange_window_views.ptr<float>();
+            out.coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
         }
 
         // Group 2: blend peak
@@ -1100,6 +1116,8 @@ namespace geosun::splat::training {
             _splat_data->_densification_info.set_stream(cur_stream);
         if (_exchange_window_views.is_valid())
             _exchange_window_views.set_stream(cur_stream);
+        if (_exchange_window_peak_sum.is_valid())
+            _exchange_window_peak_sum.set_stream(cur_stream);
         if (_pending_fused_peak_active) {
             _blend_peak.set_stream(cur_stream);
             _renders.set_stream(cur_stream);
@@ -1119,7 +1137,8 @@ namespace geosun::splat::training {
     void MRNF::for_each_gaussian_row(const std::function<void(geosun::splat::core::Tensor&)>& visit) {
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
                            &_edge_view_counts, &_free_mask, &_exchange_importance_sum, &_exchange_birth,
-                           &_exchange_view_count, &_exchange_window_views, &_far_field_mask,
+                           &_exchange_view_count, &_exchange_window_views, &_exchange_peak_sum,
+                           &_exchange_window_peak_sum, &_far_field_mask,
                            &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
             visit(*rows);
         }
@@ -1306,6 +1325,8 @@ namespace geosun::splat::training {
             _splat_data->_densification_info.sync_to_stream(cur_stream);
         if (_exchange_window_views.is_valid())
             _exchange_window_views.sync_to_stream(cur_stream);
+        if (_exchange_window_peak_sum.is_valid())
+            _exchange_window_peak_sum.sync_to_stream(cur_stream);
         if (_renders.is_valid())
             _renders.sync_to_stream(cur_stream);
         // q16 stays authoritative for the refine window (gather/scatter/append
@@ -1378,7 +1399,8 @@ namespace geosun::splat::training {
             }
         } else if (_exchange_importance_sum.is_valid() ||
                    _exchange_birth.is_valid() || _exchange_view_count.is_valid() ||
-                   _exchange_window_views.is_valid()) {
+                   _exchange_window_views.is_valid() || _exchange_peak_sum.is_valid() ||
+                   _exchange_window_peak_sum.is_valid()) {
             reset_exchange_state();
         }
 
@@ -2605,13 +2627,16 @@ namespace geosun::splat::training {
             (_exchange_importance_sum.is_valid() &&
              _exchange_importance_sum.numel() == old_size &&
              _exchange_birth.is_valid() && _exchange_birth.numel() == old_size &&
-             (!_exchange_view_count.is_valid() || _exchange_view_count.numel() == old_size));
+             (!_exchange_view_count.is_valid() || _exchange_view_count.numel() == old_size) &&
+             (!_exchange_peak_sum.is_valid() || _exchange_peak_sum.numel() == old_size));
         if (!exchange_state_aligned) {
             reset_exchange_state();
         } else if (has_exchange_state) {
             compact(_exchange_importance_sum);
             if (_exchange_view_count.is_valid())
                 compact(_exchange_view_count);
+            if (_exchange_peak_sum.is_valid())
+                compact(_exchange_peak_sum);
             compact(_exchange_birth);
         }
         const auto compact_exchange_output = [&](Tensor& output) {
@@ -2626,6 +2651,9 @@ namespace geosun::splat::training {
         };
         if (!compact_exchange_output(_exchange_window_views)) {
             _exchange_window_views = Tensor();
+        }
+        if (!compact_exchange_output(_exchange_window_peak_sum)) {
+            _exchange_window_peak_sum = Tensor();
         }
         _edge_view_scores = Tensor();
         _edge_view_scores_clean = false;
