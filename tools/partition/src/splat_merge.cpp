@@ -140,7 +140,8 @@ void splat_normal(const float quat[4], const float log_scale[3], const double to
 MergeStats merge_partition_splats(const ScenePartition& p, const std::vector<std::string>& paths,
                                   const std::string& out_path,
                                   const std::function<void(const std::string&)>& log,
-                                  const std::vector<std::string>& part_out_paths) {
+                                  const std::vector<std::string>& part_out_paths,
+                                  const std::string& scratch_body) {
     MergeStats stats;
     stats.parts.resize((size_t)p.num_parts);
     if (!p.field) throw std::runtime_error("merge: the partition has no label field");
@@ -149,7 +150,7 @@ MergeStats merge_partition_splats(const ScenePartition& p, const std::vector<std
         if (!u8p(out_path).parent_path().empty())
             fs::create_directories(u8p(out_path).parent_path(), ec);
     }
-    const std::string body_path = out_path + ".body";
+    const std::string body_path = scratch_body.empty() ? out_path + ".body" : scratch_body;
     std::string schema;
     size_t row_bytes = 0;
     size_t header_bytes = 0;
@@ -201,8 +202,11 @@ MergeStats merge_partition_splats(const ScenePartition& p, const std::vector<std
                                                  (int64_t)labels.size(), 4);
             }
 
+            // 只有调用方明确要保留每块独立 PLY 时才写；未打开时不能碰 part_kept。
+            const bool write_part =
+                (size_t)k < part_out_paths.size() && !part_out_paths[(size_t)k].empty();
             std::ofstream part_body;
-            if ((size_t)k < part_out_paths.size() && !part_out_paths[(size_t)k].empty()) {
+            if (write_part) {
                 std::error_code ec;
                 const auto parent = u8p(part_out_paths[(size_t)k]).parent_path();
                 if (!parent.empty())
@@ -247,12 +251,16 @@ MergeStats merge_partition_splats(const ScenePartition& p, const std::vector<std
                         kept_here++;
                     }
                 }
-                body.write(reinterpret_cast<const char*>(kept.data()), (std::streamsize)kept.size());
-                if (part_body)
-                    part_body.write(reinterpret_cast<const char*>(kept.data()), (std::streamsize)kept.size());
+                if (!kept.empty()) {
+                    body.write(reinterpret_cast<const char*>(kept.data()),
+                               (std::streamsize)kept.size());
+                    if (write_part)
+                        part_body.write(reinterpret_cast<const char*>(kept.data()),
+                                        (std::streamsize)kept.size());
+                }
                 read += n;
             }
-            if (part_body) {
+            if (write_part) {
                 part_body.flush();
                 if (!part_body)
                     throw std::runtime_error("cannot write " + part_out_paths[(size_t)k]);

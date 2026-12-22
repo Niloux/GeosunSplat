@@ -35,6 +35,9 @@ namespace lfs::gui {
         [[nodiscard]] bool open() const noexcept { return open_; }
         void setOpen(const bool value) noexcept { open_ = value; }
 
+        // 供“相机数超限自动转分块”调用：等同于用户在窗口里点“开始分块训练”。
+        void begin(GuiAppContext& ctx) { start(ctx); }
+
     private:
         enum class Phase {
             Idle,
@@ -65,6 +68,10 @@ namespace lfs::gui {
         std::string error_message_;
         std::filesystem::path merged_path_;
         std::filesystem::path parts_out_dir_;
+        std::filesystem::path mesh_path_;
+        std::string mesh_error_;
+        std::filesystem::path sog_path_;
+        std::string sog_error_;
 
         std::jthread worker_;
         std::atomic<bool> worker_done_{false};

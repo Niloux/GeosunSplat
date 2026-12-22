@@ -10,18 +10,25 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace lfs::app {
+
+    // 相机数超过这个阈值时，训练会自动改走分块流程（GUI 与 headless 一致）。
+    inline constexpr int kAutoPartitionCameraThreshold = 1500;
+    // 设置该环境变量（任意值）即可强制单次训练；分块派生的子进程也靠它避免递归分块。
+    inline constexpr const char* kNoAutoPartitionEnv = "GSPLAT_NO_AUTO_PARTITION";
 
     // UI/CLI knobs for one partitioned training run.
     struct PartitionRunSettings {
         int parts = 0;                 // 0 = derive part count from max_images
         // Hard ceiling on a part's core cameras; bigger parts are bisected
         // again. Ring cameras come on top, so the per-part image folder can
-        // hold more images than this.
-        int max_images = 600;
+        // hold more images than this. Kept at the auto-partition threshold so
+        // a dataset just above it still splits into more than one part.
+        int max_images = 500;
         // Partitions whose core camera count is below this are absorbed into
         // the nearest part instead of being trained separately.
         int min_images = 300;
@@ -39,9 +46,28 @@ namespace lfs::app {
         int ring_min_points = 20;
         bool copy_images = false;          // hard-link images/sidecars by default
         bool region_masks = false;         // bake spirula-style region masks
-        bool export_parts = true;          // keep disjoint per-part PLYs for viewing
-        bool keep_work = true;             // keep <output>/_partition scratch
+        // 只保留合并后的模型：默认不导出每块独立 PLY，也不保留中间数据。
+        bool export_parts = false;
+        bool keep_work = false;            // keep <dataset>/_partition_tmp_* scratch
+        // 合并成功后接着从合并模型和数据集相机位提取 mesh；打开纹理烘焙时同时写 OSGB。
+        bool mesh_after_merge = false;
+        bool mesh_osgb = true;
     };
+
+    // 从合并后的 PLY 和数据集相机位提取 mesh（可选烘焙 OSGB）。
+    // 与单次训练的 mesh 流程一致，只是模型来自合并结果而不是训练会话。
+    bool extract_mesh_from_merged(const lfs::core::param::TrainingParameters& params,
+                                  const std::filesystem::path& merged_ply,
+                                  const std::filesystem::path& mesh_ply,
+                                  const std::filesystem::path& osgb_dir,
+                                  const lfs::core::SplatMeshSettings& settings,
+                                  std::string& error);
+
+    // 把合并后的 PLY 转成 SOG（--export sog）。块内训练仍只写 PLY，转换只在合并后做一次。
+    bool export_sog_from_merged(const lfs::core::param::TrainingParameters& params,
+                                const std::filesystem::path& merged_ply,
+                                const std::filesystem::path& sog_path,
+                                std::string& error);
 
     struct PartitionPartInfo {
         int index = -1;
@@ -79,6 +105,9 @@ namespace lfs::app {
         }
         [[nodiscard]] int numParts() const noexcept { return partition_.num_parts; }
 
+        // 删除临时目录前先放手，否则 Windows 下 running.lock 被占用会删不掉。
+        void releaseScratchLock() noexcept { scratch_lock_.reset(); }
+
         void setPartPly(const int index, const std::filesystem::path& ply);
 
         // Same world frame, per-part budget, no intermediate checkpoints, and
@@ -94,12 +123,21 @@ namespace lfs::app {
                    bool export_parts,
                    bool delete_raw_parts);
 
+        // Merges one PLY per part with the same region ownership as merge(),
+        // used for the extra `*_with_background` clouds: every part trains its
+        // own sky shell, so the shell is split by region instead of duplicated.
+        bool mergeVariant(const std::vector<std::filesystem::path>& part_plys,
+                          const std::filesystem::path& merged_ply,
+                          std::string& error);
+
     private:
         part::ScenePartition partition_;
         std::filesystem::path dataset_root_;
         std::filesystem::path work_dir_;
         std::filesystem::path partition_json_;
         std::vector<PartitionPartInfo> parts_;
+        // 存活期间独占锁住临时工作目录，别的运行据此判断它能安全删除。
+        std::shared_ptr<void> scratch_lock_;
     };
 
 } // namespace lfs::app

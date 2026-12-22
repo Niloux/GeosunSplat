@@ -4,6 +4,10 @@
 
 #include "app_context.hpp"
 
+#include <imgui.h>
+
+#include <format>
+
 namespace lfs::gui {
 
     void GuiAppContext::openDataset(const std::filesystem::path& dir, const bool auto_load_config) {
@@ -46,6 +50,18 @@ namespace lfs::gui {
         if (partition_flow.active()) {
             banner_error = "分块训练进行中，请等待完成或先停止分块训练";
             return false;
+        }
+        // 相机数超过阈值时自动改走分块训练：一次训练这么多视角会超出显存，
+        // 分块后每块各自受 max_cap 约束。
+        const int cameras = session.trainCameraCount() + session.valCameraCount();
+        if (cameras > lfs::app::kAutoPartitionCameraThreshold) {
+            banner_error.clear();
+            partition_flow.setOpen(true);
+            partition_flow.begin(*this);
+            showToast(std::format("相机数 {} 超过 {}，已自动切换为分块训练", cameras,
+                                  lfs::app::kAutoPartitionCameraThreshold),
+                      ImGui::GetTime(), ToastLevel::Info);
+            return true;
         }
         std::string err;
         if (!session.startTraining(err)) {

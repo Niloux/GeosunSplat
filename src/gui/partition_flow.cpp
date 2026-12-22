@@ -67,6 +67,10 @@ namespace lfs::gui {
 
     void PartitionFlow::start(GuiAppContext& ctx) {
         error_message_.clear();
+        mesh_path_.clear();
+        mesh_error_.clear();
+        sog_path_.clear();
+        sog_error_.clear();
         if (active()) {
             return;
         }
@@ -147,14 +151,49 @@ namespace lfs::gui {
         const auto merged = merged_path_;
         const auto parts_out = parts_out_dir_;
         const bool export_parts = settings_.export_parts;
+        const bool keep_work = settings_.keep_work;
+        const bool mesh_after_merge = settings_.mesh_after_merge;
+        const bool mesh_osgb = settings_.mesh_osgb;
         joinWorker();
         worker_kind_ = WorkerKind::Merge;
         worker_done_.store(false);
-        worker_ = std::jthread([this, merged, parts_out, export_parts](std::stop_token) {
+        worker_ = std::jthread([this, merged, parts_out, export_parts, keep_work, mesh_after_merge,
+                                mesh_osgb](std::stop_token) {
             static_cast<void>(lfs::core::bind_active_cuda_device());
             std::string error;
             const bool ok =
                 run_.merge(merged, parts_out, error, export_parts, export_parts);
+            // 只留合并后的模型：默认删掉 parts/outs 等中间数据。
+            if (ok && !keep_work) {
+                run_.releaseScratchLock();
+                std::error_code ec;
+                lfs::core::native_fs::remove_all(run_.workDir(), ec);
+            }
+            // 合并成功后，需要的话接着用同一份数据集相机位出 mesh / OSGB。
+            if (ok && mesh_after_merge) {
+                const auto mesh_ply = merged.parent_path() / "mesh.ply";
+                const auto osgb = mesh_osgb ? merged.parent_path() / "osgb"
+                                            : std::filesystem::path{};
+                std::string mesh_error;
+                if (lfs::app::extract_mesh_from_merged(base_params_, merged, mesh_ply, osgb,
+                                                       lfs::core::SplatMeshSettings{}, mesh_error))
+                    mesh_path_ = mesh_ply;
+                else
+                    mesh_error_ = std::move(mesh_error);
+            }
+            // 导出格式选了 SOG 时，合并后额外写一份 SOG（PLY 仍保留用于查看）。
+            if (ok) {
+                const auto& formats = base_params_.export_formats;
+                if (std::find(formats.begin(), formats.end(),
+                              lfs::core::param::OutputFormat::SOG) != formats.end()) {
+                    const auto sog = merged.parent_path() / (merged.stem().string() + ".sog");
+                    std::string sog_error;
+                    if (lfs::app::export_sog_from_merged(base_params_, merged, sog, sog_error))
+                        sog_path_ = sog;
+                    else
+                        sog_error_ = std::move(sog_error);
+                }
+            }
             worker_error_ = std::move(error);
             worker_ok_.store(ok);
             worker_done_.store(true);
@@ -189,6 +228,20 @@ namespace lfs::gui {
                 } else {
                     ctx.showToast("合并完成但加载失败: " + error, ImGui::GetTime(),
                                   ToastLevel::Error);
+                }
+                if (!mesh_path_.empty()) {
+                    ctx.showToast("Mesh 已输出: " + lfs::core::path_to_utf8(mesh_path_),
+                                  ImGui::GetTime(), ToastLevel::Success);
+                } else if (!mesh_error_.empty()) {
+                    ctx.showToast("Mesh 生成失败: " + mesh_error_, ImGui::GetTime(),
+                                  ToastLevel::Warning);
+                }
+                if (!sog_path_.empty()) {
+                    ctx.showToast("SOG 已输出: " + lfs::core::path_to_utf8(sog_path_),
+                                  ImGui::GetTime(), ToastLevel::Success);
+                } else if (!sog_error_.empty()) {
+                    ctx.showToast("SOG 导出失败: " + sog_error_, ImGui::GetTime(),
+                                  ToastLevel::Warning);
                 }
             }
             return;
@@ -245,6 +298,8 @@ namespace lfs::gui {
         const bool running = active();
         ImGui::TextWrapped("把当前 COLMAP 数据集按相机分区，逐块训练后合并。所有块保持同一世界坐标，"
                            "相机模型、mask 与深度/法线 sidecar 不变。");
+        ImGui::TextWrapped("相机数超过 %d 时，点击“开始训练”会自动进入这里。",
+                           lfs::app::kAutoPartitionCameraThreshold);
         ImGui::Separator();
 
         ImGui::BeginDisabled(running);
@@ -276,6 +331,14 @@ namespace lfs::gui {
         ImGui::Checkbox("复制图像（默认硬链接）", &settings_.copy_images);
         ImGui::Checkbox("写入区域 mask", &settings_.region_masks);
         ImGui::Checkbox("保留每块独立模型", &settings_.export_parts);
+        ImGui::Checkbox("保留中间数据（临时目录）", &settings_.keep_work);
+        ImGui::Checkbox("合并后生成 Mesh", &settings_.mesh_after_merge);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!settings_.mesh_after_merge);
+        ImGui::Checkbox("同时烘焙 OSGB", &settings_.mesh_osgb);
+        ImGui::EndDisabled();
+        ImGui::TextWrapped("默认只留合并后的模型：中间数据放在数据集目录下的临时目录里，"
+                           "训练完或失败都会删掉，异常中断的残留会在下次开始时清理。");
         ImGui::EndDisabled();
 
         ImGui::Spacing();

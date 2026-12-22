@@ -43,6 +43,7 @@ struct MergeStats {
 MergeStats merge_partition_splats(const ScenePartition& p, const std::vector<std::string>& paths,
                                   const std::string& out_path,
                                   const std::function<void(const std::string&)>& log = {},
-                                  const std::vector<std::string>& part_out_paths = {});
+                                  const std::vector<std::string>& part_out_paths = {},
+                                  const std::string& scratch_body = {});
 
 }  // namespace part

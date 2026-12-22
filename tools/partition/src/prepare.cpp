@@ -29,6 +29,7 @@ std::vector<uint8_t> part_point_mask(const ScenePartition& p, int64_t n_pts, int
 // diverges from an unpartitioned run even though the images are identical.
 void mirror_root_sidecars(const fs::path& src_root, const fs::path& dst_root, bool copy) {
     static const char* kSidecars[] = {
+        "scene.dat",           // dataset metadata: cropbox, supervision/mask flags
         "supervision.json",    // LAS / depth prior
         "rolling_shutter.json",// rolling shutter camera table
         "manifest.json",       // photometric blur weights
@@ -47,14 +48,13 @@ void mirror_root_sidecars(const fs::path& src_root, const fs::path& dst_root, bo
     }
 }
 
-// LichtFeld looks up masks, depth and normal sidecars under the dataset root,
-// relative to each image's name. A part dataset mirrors those folders so the
-// normal loader and the user's mask mode behave exactly as on the full dataset.
+// 边车一律硬链接：掩码烘焙时先删链接再写，不会截断数据集的原文件，
+// 分块再多也不额外占盘。
 void mirror_sidecar_folders(const fs::path& src_root, const fs::path& dst_root,
-                            const std::string& mask_dir, bool copy, bool copy_masks) {
+                            const std::string& mask_dir, bool copy) {
     std::vector<std::string> folders = {
         "masks", "mask", "segmentation", "dynamic_masks",
-        "depth", "depths", "normal", "normals"};
+        "depth", "depths", "normal", "normals", ".gs"};
     if (!mask_dir.empty() && std::find(folders.begin(), folders.end(), mask_dir) == folders.end())
         folders.push_back(mask_dir);
 
@@ -69,12 +69,7 @@ void mirror_sidecar_folders(const fs::path& src_root, const fs::path& dst_root,
             const fs::path rel = fs::relative(it->path(), src, ec);
             if (ec) { ec.clear(); continue; }
             const fs::path dst = dst_root / folder / rel;
-            const bool mask_folder =
-                folder == "masks" || folder == "mask" || folder == "segmentation" ||
-                folder == "dynamic_masks" || (!mask_dir.empty() && folder == mask_dir);
-            // Region masks are rewritten in place. A hard-linked mask would
-            // truncate the dataset's original file, so those get real copies.
-            if (copy || (copy_masks && mask_folder)) {
+            if (copy) {
                 fs::create_directories(dst.parent_path(), ec);
                 fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, ec);
             } else {
@@ -522,7 +517,7 @@ std::string prepare_parts(const std::string& json_path, const std::string& datas
         // The dataset's masks/depth/normals, unchanged, so the part trains with
         // the same sidecars and mask mode as a normal run.
         if (opt.mirror_sidecars) {
-            mirror_sidecar_folders(u8p(dataset_dir), root, opt.mask_dir, opt.copy_images, opt.write_masks);
+            mirror_sidecar_folders(u8p(dataset_dir), root, opt.mask_dir, opt.copy_images);
             mirror_root_sidecars(u8p(dataset_dir), root, opt.copy_images);
         }
 
@@ -533,10 +528,21 @@ std::string prepare_parts(const std::string& json_path, const std::string& datas
             std::vector<uint8_t> region((size_t)n_pts, 0);
             for (int64_t i = 0; i < n_pts; i++)
                 region[(size_t)i] = p.point_label[(size_t)i] == k ? 1 : 0;
-            const std::string masks_root = u8s(root / "masks");
+            // 区域掩码替换数据集自带的掩码：交付数据集里掩码在 .gs/c0，
+            // 写在别处训练器根本读不到。
+            const fs::path masks_dir =
+                fs::is_directory(root / ".gs" / "c0", ec) ? root / ".gs" / "c0" : root / "masks";
+            const std::string masks_root = u8s(masks_dir);
             write_region_masks(
                 ds, ds.xyz.data(), n_pts, region.data(), frames,
-                [&](int64_t f) { return mask_path_for(masks_root, ds.image_names[(size_t)f]); });
+                [&](int64_t f) {
+                    const std::string path = mask_path_for(masks_root, ds.image_names[(size_t)f]);
+                    // 掩码是硬链接进来的：先删这条链接再写，否则截断的是数据集
+                    // 自己那份原文件。
+                    std::error_code rm_ec;
+                    fs::remove(u8p(path), rm_ec);
+                    return path;
+                });
         }
 
         // A --config fragment LichtFeld reads: optimization settings plus a

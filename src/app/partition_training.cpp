@@ -4,18 +4,36 @@
 
 #include "app/partition_training.hpp"
 
+#include "app/runtime_context.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/splat_export_prepare.hpp"
+#include "io/exporter.hpp"
+#include "io/loader.hpp"
+#include "training/splat_mesh.hpp"
 
 #include "prepare.h"
 #include "splat_merge.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <system_error>
+#include <variant>
+
+#ifdef _WIN32
+#include <process.h>
+#include <share.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace lfs::app {
 
@@ -27,11 +45,195 @@ namespace lfs::app {
             return name;
         }
 
+        // 中间数据放在输出目录下的临时目录：同一卷上硬链接图像才不额外占盘。
+        // 时间戳加进程号，避免两次运行互相覆盖。
+        std::string scratch_name() {
+            const auto now = std::chrono::system_clock::now().time_since_epoch();
+            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(now).count();
+#ifdef _WIN32
+            const long pid = static_cast<long>(_getpid());
+#else
+            const long pid = static_cast<long>(::getpid());
+#endif
+            char name[64];
+            std::snprintf(name, sizeof name, "_partition_tmp_%lld_%ld",
+                          static_cast<long long>(secs), pid);
+            return name;
+        }
+
+        bool is_scratch_name(const std::string& name) {
+            // 旧版本用的固定目录也算临时数据，一起收掉。
+            return name.rfind("_partition_tmp_", 0) == 0 || name == "_partition";
+        }
+
+        // 独占锁住临时目录里的 running.lock；进程消失时系统自动释放。
+        bool acquire_scratch_lock(const std::filesystem::path& dir, std::shared_ptr<void>& out) {
+            const auto path = dir / "running.lock";
+#ifdef _WIN32
+            std::FILE* handle =
+                _fsopen(lfs::core::path_to_utf8(path).c_str(), "w", _SH_DENYRW);
+            if (!handle) return false;
+            out = std::shared_ptr<void>(handle,
+                                        [](void* p) { std::fclose(static_cast<std::FILE*>(p)); });
+            return true;
+#else
+            const int fd = ::open(path.c_str(), O_CREAT | O_RDWR, 0644);
+            if (fd < 0) return false;
+            if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+                ::close(fd);
+                return false;
+            }
+            out = std::shared_ptr<void>(
+                reinterpret_cast<void*>(static_cast<intptr_t>(fd)),
+                [](void* p) { ::close(static_cast<int>(reinterpret_cast<intptr_t>(p))); });
+            return true;
+#endif
+        }
+
+        // 打不开说明还有进程持有锁（正在跑）；只有确认空闲的目录才删。
+        bool scratch_in_use(const std::filesystem::path& dir) {
+            const auto path = dir / "running.lock";
+#ifdef _WIN32
+            errno = 0;
+            std::FILE* handle =
+                _fsopen(lfs::core::path_to_utf8(path).c_str(), "r", _SH_DENYRW);
+            if (!handle) return errno != ENOENT;
+            std::fclose(handle);
+            return false;
+#else
+            const int fd = ::open(path.c_str(), O_RDWR);
+            if (fd < 0) return false;
+            const bool busy = ::flock(fd, LOCK_EX | LOCK_NB) != 0;
+            if (!busy) ::flock(fd, LOCK_UN);
+            ::close(fd);
+            return busy;
+#endif
+        }
+
+        // 上次被强杀/崩溃留下的临时目录，下次开始前清掉。
+        void remove_stale_scratch(const std::filesystem::path& output) {
+            std::error_code ec;
+            if (!lfs::core::native_fs::is_directory(output)) return;
+            for (std::filesystem::directory_iterator it(output, ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                std::error_code type_ec;
+                if (!it->is_directory(type_ec)) continue;
+                const std::filesystem::path dir = it->path();
+                const std::string name = lfs::core::path_to_utf8(dir.filename());
+                if (!is_scratch_name(name) || scratch_in_use(dir)) continue;
+                std::error_code rm;
+                lfs::core::native_fs::remove_all(dir, rm);
+                if (!rm) LOG_INFO("[partition] removed stale scratch {}", name);
+            }
+        }
+
         part::PartitionLog make_log() {
             return [](const std::string& message) { LOG_INFO("[partition] {}", message); };
         }
 
     } // namespace
+
+    bool extract_mesh_from_merged(const lfs::core::param::TrainingParameters& params,
+                                  const std::filesystem::path& merged_ply,
+                                  const std::filesystem::path& mesh_ply,
+                                  const std::filesystem::path& osgb_dir,
+                                  const lfs::core::SplatMeshSettings& settings,
+                                  std::string& error) {
+        try {
+            initialize_training_runtime();
+            const lfs::io::LoadOptions options{
+                .resize_factor = params.dataset.resize_factor,
+                .max_width = params.dataset.max_width,
+                .images_folder = params.dataset.images,
+            };
+            auto loader = lfs::io::Loader::create();
+            auto scene = loader->load(params.dataset.data_path, options);
+            if (!scene) {
+                error = scene.error().format();
+                return false;
+            }
+            auto* loaded = std::get_if<lfs::io::LoadedScene>(&scene->data);
+            if (loaded == nullptr || loaded->cameras.empty()) {
+                error = "数据集里没有可用的相机位";
+                return false;
+            }
+            std::vector<lfs::core::Camera*> cameras;
+            cameras.reserve(loaded->cameras.size());
+            for (const auto& camera : loaded->cameras)
+                if (camera) cameras.push_back(camera.get());
+
+            auto model = loader->load(merged_ply);
+            if (!model) {
+                error = model.error().format();
+                return false;
+            }
+            auto* splat = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&model->data);
+            if (splat == nullptr || !*splat) {
+                error = "无法读取合并模型: " + lfs::core::path_to_utf8(merged_ply);
+                return false;
+            }
+
+            const lfs::core::ProgressCallback progress = [](float, const std::string&) {
+                return true;
+            };
+            auto mesh = lfs::training::extract_splat_mesh(**splat, cameras, settings, {}, progress,
+                                                          nullptr);
+            std::error_code ec;
+            if (!mesh_ply.parent_path().empty())
+                lfs::core::native_fs::create_directories(mesh_ply.parent_path(), ec);
+            lfs::training::write_splat_mesh_ply(mesh, mesh_ply);
+            LOG_INFO("[partition] mesh: {} vertices, {} faces -> {}", mesh.vertices.size(),
+                     mesh.faces.size(), lfs::core::path_to_utf8(mesh_ply));
+            if (settings.bake_texture && mesh.tiled && !osgb_dir.empty()) {
+                std::error_code oec;
+                lfs::core::native_fs::create_directories(osgb_dir, oec);
+                lfs::training::write_splat_mesh_osgb(*mesh.tiled, osgb_dir, progress, {});
+                LOG_INFO("[partition] mesh: OSGB written to {}",
+                         lfs::core::path_to_utf8(osgb_dir));
+            }
+            return true;
+        } catch (const std::exception& e) {
+            error = e.what();
+            return false;
+        }
+    }
+
+    bool export_sog_from_merged(const lfs::core::param::TrainingParameters& params,
+                                const std::filesystem::path& merged_ply,
+                                const std::filesystem::path& sog_path,
+                                std::string& error) {
+        try {
+            initialize_training_runtime();
+            auto loader = lfs::io::Loader::create();
+            auto model = loader->load(merged_ply);
+            if (!model) {
+                error = model.error().format();
+                return false;
+            }
+            auto* splat = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&model->data);
+            if (splat == nullptr || !*splat) {
+                error = "无法读取合并模型: " + lfs::core::path_to_utf8(merged_ply);
+                return false;
+            }
+            const auto prepared =
+                lfs::core::prepare_splat_for_export(**splat, nullptr, lfs::core::SplatExportOptions{});
+            lfs::io::SogSaveOptions options;
+            options.output_path = sog_path;
+            options.kmeans_iterations = std::max(1, params.sog_iterations);
+            options.use_gpu = true;
+            options.progress_callback = [](float, const std::string&) { return true; };
+            const auto saved = lfs::io::save_sog(prepared.splat, options);
+            if (!saved) {
+                error = saved.error().format();
+                return false;
+            }
+            LOG_INFO("[partition] SOG written to {}", lfs::core::path_to_utf8(sog_path));
+            return true;
+        } catch (const std::exception& e) {
+            error = e.what();
+            return false;
+        }
+    }
 
     PartitionRun::~PartitionRun() = default;
 
@@ -49,15 +251,45 @@ namespace lfs::app {
         if (output.empty()) {
             output = lfs::core::param::default_dataset_output_path(dataset_root_);
         }
-        work_dir_ = output / "_partition";
-        partition_json_ = work_dir_ / "partition.json";
-
+        // 中间数据放在数据集目录下的临时目录：与图像同卷，硬链接才不额外占盘。
+        // 正常结束、普通失败都会删除；进程被强杀时留到下次开始前清理。
         std::error_code ec;
+        if (!settings.keep_work) {
+            remove_stale_scratch(dataset_root_);
+            remove_stale_scratch(output);
+        }
+        work_dir_ = dataset_root_ / scratch_name();
+        partition_json_ = work_dir_ / "partition.json";
         lfs::core::native_fs::create_directories(work_dir_, ec);
         if (ec) {
-            error = "无法创建分块工作目录: " + lfs::core::path_to_utf8(work_dir_);
-            return false;
+            // 数据集目录只读/空间不足时退回输出目录，此时跨卷会退化成复制图像。
+            ec.clear();
+            work_dir_ = output / scratch_name();
+            partition_json_ = work_dir_ / "partition.json";
+            lfs::core::native_fs::create_directories(work_dir_, ec);
+            if (ec) {
+                error = "无法创建分块工作目录: " + lfs::core::path_to_utf8(work_dir_);
+                return false;
+            }
+            LOG_WARN("[partition] dataset directory is not writable; scratch falls back to {}",
+                     lfs::core::path_to_utf8(output));
         }
+        LOG_INFO("[partition] scratch directory: {}", lfs::core::path_to_utf8(work_dir_));
+        (void)acquire_scratch_lock(work_dir_, scratch_lock_);
+
+        // prepare 失败时把临时目录一并删掉；成功后交给 merge/调用方清理。
+        struct ScratchGuard {
+            std::filesystem::path* dir;
+            std::shared_ptr<void>* lock;
+            bool keep;
+            bool ok = false;
+            ~ScratchGuard() {
+                if (keep || ok) return;
+                if (lock) lock->reset();
+                std::error_code rm;
+                lfs::core::native_fs::remove_all(*dir, rm);
+            }
+        } scratch_guard{&work_dir_, &scratch_lock_, settings.keep_work};
 
         const std::string data_path = lfs::core::path_to_utf8(dataset_root_);
         const std::string images_folder =
@@ -181,6 +413,7 @@ namespace lfs::app {
         }
         LOG_INFO("[partition] prepared {} parts under {}",
                  parts_.size(), lfs::core::path_to_utf8(work_dir_ / "parts"));
+        scratch_guard.ok = true;
         return true;
     }
 
@@ -289,7 +522,8 @@ namespace lfs::app {
 
         try {
             const part::MergeStats stats = part::merge_partition_splats(
-                partition_, paths, lfs::core::path_to_utf8(merged_ply), make_log(), part_outs);
+                partition_, paths, lfs::core::path_to_utf8(merged_ply), make_log(), part_outs,
+                lfs::core::path_to_utf8(work_dir_ / "merge.body"));
             LOG_INFO("[partition] merged {} splats into {}",
                      stats.total, lfs::core::path_to_utf8(merged_ply));
         } catch (const std::exception& e) {
@@ -311,6 +545,44 @@ namespace lfs::app {
                     lfs::core::native_fs::remove(raw, ec);
                 }
             }
+        }
+        return true;
+    }
+
+    bool PartitionRun::mergeVariant(const std::vector<std::filesystem::path>& part_plys,
+                                    const std::filesystem::path& merged_ply,
+                                    std::string& error) {
+        if (!partition_.field) {
+            error = "分区缺少归属场，无法合并";
+            return false;
+        }
+        if (merged_ply.empty()) {
+            error = "合并输出路径为空";
+            return false;
+        }
+
+        std::vector<std::string> paths(static_cast<size_t>(partition_.num_parts));
+        for (const auto& part : parts_) {
+            if (part.index < 0 || part.index >= partition_.num_parts) {
+                continue;
+            }
+            if (static_cast<size_t>(part.index) < part_plys.size()) {
+                paths[static_cast<size_t>(part.index)] =
+                    lfs::core::path_to_utf8(part_plys[static_cast<size_t>(part.index)]);
+            }
+        }
+
+        try {
+            // 每块的天空壳都在同一个世界里，按区域归属切分后就只有一份，
+            // 不会因为块数而重复叠加。
+            const part::MergeStats stats = part::merge_partition_splats(
+                partition_, paths, lfs::core::path_to_utf8(merged_ply), make_log(), {},
+                lfs::core::path_to_utf8(work_dir_ / "merge.body"));
+            LOG_INFO("[partition] merged {} background splats into {}", stats.total,
+                     lfs::core::path_to_utf8(merged_ply));
+        } catch (const std::exception& e) {
+            error = std::string("背景合并失败: ") + e.what();
+            return false;
         }
         return true;
     }
