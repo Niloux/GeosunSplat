@@ -887,7 +887,7 @@ namespace {
         EXPECT_GT(max_abs_val(ref_vo.blend_peak), 0.0f);
         EXPECT_GT(max_abs_val(ref_vo.cv_loss), 0.0f);
 
-        // 2) Full geometry path (value_only_normal_grad=false) must fall back to per-pixel identically.
+        // 2) Full geometry path (value_only_median_alpha=false) must fall back to per-pixel identically.
         const BwdOutputs ref_full = run_bwd(/*use_splat=*/false, /*value_only_geom=*/false);
         const BwdOutputs fb_full = run_bwd(/*use_splat=*/true, /*value_only_geom=*/false);
         check_parity(fb_full, ref_full, "value_only_geom=false_fallback");

@@ -214,6 +214,7 @@ namespace geosun::splat::training::kernels {
             float* __restrict__ grad_normal,
             float* __restrict__ grad_target_normal,
             float* __restrict__ normal_prior_out,
+            float* __restrict__ grad_alpha_out,
             const float* __restrict__ finals,
             double* __restrict__ block_partials,
             const size_t num_pixels,
@@ -243,6 +244,9 @@ namespace geosun::splat::training::kernels {
                         normal_prior_out[num_pixels + idx] = 0.0f;
                         normal_prior_out[2 * num_pixels + idx] = 0.0f;
                     }
+                    if (grad_alpha_out) {
+                        grad_alpha_out[idx] = 0.0f;
+                    }
                     continue;
                 }
 
@@ -266,9 +270,19 @@ namespace geosun::splat::training::kernels {
                 const float dL_dc = 1.0f + 0.5f * rsqrtf(c_safe);
                 const float w_pixel = (inv_norm * s.alpha) * s.inv_raw_alpha;
                 const float scale = 0.5f * dL_dc * w_pixel;
-                grad_normal[idx] = scale * dx;
-                grad_normal[num_pixels + idx] = scale * dy;
-                grad_normal[2 * num_pixels + idx] = scale * dz;
+                const float g_nx = scale * dx;
+                const float g_ny = scale * dy;
+                const float g_nz = scale * dz;
+                grad_normal[idx] = g_nx;
+                grad_normal[num_pixels + idx] = g_ny;
+                grad_normal[2 * num_pixels + idx] = g_nz;
+                if (grad_alpha_out) {
+                    // Exact quotient-rule counter-term for n_bar = N_sum / alpha at fixed pixel weight:
+                    // guarantees v_alpha_i == 0 identically on single-layer or co-oriented surfaces while
+                    // preserving exact normal-based layer discrimination on multi-layer overlaps.
+                    grad_alpha_out[idx] =
+                        -(g_nx * s.render_bar.x + g_ny * s.render_bar.y + g_nz * s.render_bar.z);
+                }
                 if (normal_prior_out) {
                     if (s.is_solid) {
                         normal_prior_out[idx] = w_pixel * s.target_hat.x;
@@ -329,6 +343,7 @@ namespace geosun::splat::training::kernels {
             const float* mask_f32,
             const bool mask_is_band,
             float* normal_prior_out,
+            float* grad_alpha_out,
             const cudaStream_t stream) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const int num_blocks = static_cast<int>(normal_loss_block_count(num_pixels));
@@ -364,6 +379,7 @@ namespace geosun::splat::training::kernels {
                 grad_normal,
                 grad_target_normal,
                 normal_prior_out,
+                grad_alpha_out,
                 finals,
                 block_partials,
                 num_pixels,
@@ -394,7 +410,8 @@ namespace geosun::splat::training::kernels {
         const uint8_t* mask_u8,
         const float* mask_f32,
         const bool mask_is_band,
-        float* normal_prior_out) {
+        float* normal_prior_out,
+        float* grad_alpha_out) {
         stream = resolve_stream(stream);
         if (pixel_weight) {
             launch_normal_loss_impl<true>(
@@ -413,6 +430,7 @@ namespace geosun::splat::training::kernels {
                 mask_f32,
                 mask_is_band,
                 normal_prior_out,
+                grad_alpha_out,
                 stream);
         } else {
             launch_normal_loss_impl<false>(
@@ -431,6 +449,7 @@ namespace geosun::splat::training::kernels {
                 mask_f32,
                 mask_is_band,
                 normal_prior_out,
+                grad_alpha_out,
                 stream);
         }
     }

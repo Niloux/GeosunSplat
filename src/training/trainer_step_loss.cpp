@@ -1625,9 +1625,11 @@ namespace geosun::splat::training {
                         geosun::splat::core::Tensor tile_grad_normal;
                         geosun::splat::core::Tensor tile_normal_prior;
                         geosun::splat::core::Tensor adapted_target_depth;
+                        geosun::splat::core::Tensor adapted_target_normal;
                         const geosun::splat::training::kernels::DepthAnchor* active_depth_anchor = nullptr;
                         std::optional<geosun::splat::training::kernels::DepthRayGrid> active_depth_ray_grid;
                         bool median_grad_active = false;
+                        bool normal_grad_alpha_active = false;
                         geosun::splat::core::Tensor tile_error_map;
                         geosun::splat::core::Tensor mask_tile;
                         // Retain the photometric workspace view through all normal terms.
@@ -2102,6 +2104,7 @@ namespace geosun::splat::training {
                                     if (!target_normal.is_contiguous()) {
                                         target_normal = target_normal.contiguous();
                                     }
+                                    adapted_target_normal = target_normal;
                                     const size_t num_normal_pixels =
                                         static_cast<size_t>(render_h) * static_cast<size_t>(render_w);
                                     const float* const normal_pixel_weight =
@@ -2120,6 +2123,14 @@ namespace geosun::splat::training {
                                             normal_loss_grad_ = geosun::splat::core::Tensor::empty(rendered_normal.shape(), geosun::splat::core::Device::CUDA);
                                         }
                                         normal_loss_grad_.set_stream(normal_stream);
+                                        const geosun::splat::core::TensorShape normal_alpha_shape{
+                                            static_cast<size_t>(render_h), static_cast<size_t>(render_w)};
+                                        if (!normal_loss_grad_alpha_.is_valid() ||
+                                            normal_loss_grad_alpha_.shape() != normal_alpha_shape) {
+                                            normal_loss_grad_alpha_ = geosun::splat::core::Tensor::empty(
+                                                normal_alpha_shape, geosun::splat::core::Device::CUDA);
+                                        }
+                                        normal_loss_grad_alpha_.set_stream(normal_stream);
                                         if (!normal_prior_.is_valid() ||
                                             normal_prior_.shape() != rendered_normal.shape()) {
                                             normal_prior_ = geosun::splat::core::Tensor::empty(rendered_normal.shape(), geosun::splat::core::Device::CUDA);
@@ -2159,7 +2170,7 @@ namespace geosun::splat::training {
                                             }
                                         }
 
-                                        geosun::splat::core::pin_operands({&rendered_normal, &rendered_alpha, &target_normal});
+                                        geosun::splat::core::pin_operands({&rendered_normal, &rendered_alpha, &target_normal, &normal_loss_grad_alpha_});
                                         geosun::splat::training::kernels::launch_normal_loss(
                                             rendered_normal.ptr<float>(),
                                             rendered_alpha.ptr<float>(),
@@ -2176,9 +2187,11 @@ namespace geosun::splat::training {
                                             normal_mask_u8,
                                             normal_mask_f32,
                                             normal_mask_is_band,
-                                            normal_prior_.ptr<float>());
+                                            normal_prior_.ptr<float>(),
+                                            normal_loss_grad_alpha_.ptr<float>());
                                         tile_grad_normal = normal_loss_grad_;
                                         tile_normal_prior = normal_prior_;
+                                        normal_grad_alpha_active = true;
                                         tile_loss = tile_loss + normal_loss_scalar_;
                                         accum_term(loss_breakdown.normal, normal_loss_scalar_);
                                     }
@@ -2326,6 +2339,15 @@ namespace geosun::splat::training {
                                         map_rendered_depth.shape(), geosun::splat::core::Device::CUDA);
                                 }
                                 free_space_weight_.set_stream(map_stream);
+                                const float* fs_target_normal_ptr = nullptr;
+                                if (adapted_target_normal.is_valid() && adapted_target_normal.ndim() == 3 &&
+                                    adapted_target_normal.shape()[0] == 3 &&
+                                    static_cast<int>(adapted_target_normal.shape()[1]) == map_h &&
+                                    static_cast<int>(adapted_target_normal.shape()[2]) == map_w) {
+                                    adapted_target_normal.sync_to_stream(map_stream);
+                                    geosun::splat::core::pin_operands({&adapted_target_normal});
+                                    fs_target_normal_ptr = adapted_target_normal.ptr<float>();
+                                }
                                 geosun::splat::core::pin_operands(
                                     {&adapted_target_depth, &free_space_limit_, &free_space_weight_});
                                 geosun::splat::training::kernels::launch_build_free_space_map(
@@ -2340,7 +2362,8 @@ namespace geosun::splat::training {
                                     map_stream,
                                     map_pixel_weight,
                                     active_depth_ray_grid ? &*active_depth_ray_grid : nullptr,
-                                    median_depth_ptr);
+                                    median_depth_ptr,
+                                    fs_target_normal_ptr);
                                 tile_free_space_limit = free_space_limit_;
                                 tile_free_space_weight = free_space_weight_;
                             }
@@ -2518,6 +2541,25 @@ namespace geosun::splat::training {
                                     seal_prior_is_ray_distance =
                                         !seal_ray_grid.has_value() || active_depth_ray_grid.has_value();
                                 }
+                                geosun::splat::core::Tensor seal_rendered_normal;
+                                const float* seal_rendered_normal_ptr = nullptr;
+                                const float* seal_target_normal_ptr = nullptr;
+                                if (output.normal.is_valid() && output.normal.ndim() == 3 &&
+                                    output.normal.shape()[0] == 3 &&
+                                    static_cast<int>(output.normal.shape()[1]) == seal_h &&
+                                    static_cast<int>(output.normal.shape()[2]) == seal_w &&
+                                    adapted_target_normal.is_valid() && adapted_target_normal.ndim() == 3 &&
+                                    adapted_target_normal.shape()[0] == 3 &&
+                                    static_cast<int>(adapted_target_normal.shape()[1]) == seal_h &&
+                                    static_cast<int>(adapted_target_normal.shape()[2]) == seal_w) {
+                                    seal_rendered_normal =
+                                        output.normal.is_contiguous() ? output.normal : output.normal.contiguous();
+                                    seal_rendered_normal.sync_to_stream(seal_stream);
+                                    adapted_target_normal.sync_to_stream(seal_stream);
+                                    geosun::splat::core::pin_operands({&seal_rendered_normal, &adapted_target_normal});
+                                    seal_rendered_normal_ptr = seal_rendered_normal.ptr<float>();
+                                    seal_target_normal_ptr = adapted_target_normal.ptr<float>();
+                                }
                                 geosun::splat::core::pin_operands(
                                     {&seal_median, &seal_alpha, &behind_surface_limit_, &behind_surface_weight_});
                                 geosun::splat::training::kernels::launch_build_self_sealing_map(
@@ -2538,7 +2580,9 @@ namespace geosun::splat::training {
                                     seal_prior_ptr,
                                     seal_prior_scale,
                                     seal_prior_shift,
-                                    seal_prior_is_ray_distance);
+                                    seal_prior_is_ray_distance,
+                                    seal_rendered_normal_ptr,
+                                    seal_target_normal_ptr);
                                 tile_behind_surface_limit = behind_surface_limit_;
                                 tile_behind_surface_weight = behind_surface_weight_;
                             }
@@ -2571,11 +2615,15 @@ namespace geosun::splat::training {
                                 if (median_depth_tensor.ndim() == 3 && median_depth_tensor.shape()[0] == 1) {
                                     median_depth_tensor = median_depth_tensor.squeeze(0);
                                 }
-                                if (!median_depth_tensor.is_contiguous()) {
-                                    median_depth_tensor = median_depth_tensor.contiguous();
+                                if (median_depth_tensor.shape() == rendered_depth.shape()) {
+                                    if (!median_depth_tensor.is_contiguous()) {
+                                        median_depth_tensor = median_depth_tensor.contiguous();
+                                    }
+                                    median_depth_tensor.sync_to_stream(distortion_stream);
+                                    median_depth_ptr = median_depth_tensor.ptr<float>();
+                                } else {
+                                    median_depth_tensor = geosun::splat::core::Tensor{};
                                 }
-                                median_depth_tensor.sync_to_stream(distortion_stream);
-                                median_depth_ptr = median_depth_tensor.ptr<float>();
                             }
 
                             if (ramp_dist > 0.0f) {
@@ -2633,12 +2681,37 @@ namespace geosun::splat::training {
                                 float dist_anchor_scale = 0.0f;
                                 float dist_anchor_shift = 0.0f;
                                 if (active_depth_anchor && active_depth_anchor->metric_exact &&
-                                    adapted_target_depth.is_valid() && adapted_target_depth.numel() > 0) {
+                                    adapted_target_depth.is_valid() && adapted_target_depth.numel() > 0 &&
+                                    adapted_target_depth.shape() == rendered_depth.shape()) {
                                     adapted_target_depth.sync_to_stream(distortion_stream);
                                     geosun::splat::core::pin_operands({&adapted_target_depth});
                                     dist_target_ptr = adapted_target_depth.ptr<float>();
                                     dist_anchor_scale = active_depth_anchor->scale;
                                     dist_anchor_shift = active_depth_anchor->shift;
+                                }
+
+                                const auto dist_ray_grid = depth_prior_ray_grid(
+                                    *cam, gsplat_ctx->render_tile_x_offset, gsplat_ctx->render_tile_y_offset, true);
+                                const bool dist_prior_is_ray_distance =
+                                    !dist_ray_grid.has_value() || active_depth_ray_grid.has_value();
+                                geosun::splat::core::Tensor dist_rendered_normal;
+                                const float* dist_rendered_normal_ptr = nullptr;
+                                const float* dist_target_normal_ptr = nullptr;
+                                if (output.normal.is_valid() && output.normal.ndim() == 3 &&
+                                    output.normal.shape()[0] == 3 &&
+                                    static_cast<int>(output.normal.shape()[1]) == dist_h &&
+                                    static_cast<int>(output.normal.shape()[2]) == dist_w &&
+                                    adapted_target_normal.is_valid() && adapted_target_normal.ndim() == 3 &&
+                                    adapted_target_normal.shape()[0] == 3 &&
+                                    static_cast<int>(adapted_target_normal.shape()[1]) == dist_h &&
+                                    static_cast<int>(adapted_target_normal.shape()[2]) == dist_w) {
+                                    dist_rendered_normal =
+                                        output.normal.is_contiguous() ? output.normal : output.normal.contiguous();
+                                    dist_rendered_normal.sync_to_stream(distortion_stream);
+                                    adapted_target_normal.sync_to_stream(distortion_stream);
+                                    geosun::splat::core::pin_operands({&dist_rendered_normal, &adapted_target_normal});
+                                    dist_rendered_normal_ptr = dist_rendered_normal.ptr<float>();
+                                    dist_target_normal_ptr = adapted_target_normal.ptr<float>();
                                 }
 
                                 geosun::splat::core::pin_operands({&rendered_depth, &rendered_depth_sq, &rendered_alpha});
@@ -2659,12 +2732,27 @@ namespace geosun::splat::training {
                                     mm_weight_now,
                                     dist_target_ptr,
                                     dist_anchor_scale,
-                                    dist_anchor_shift);
+                                    dist_anchor_shift,
+                                    dist_rendered_normal_ptr,
+                                    dist_target_normal_ptr,
+                                    dist_ray_grid ? &*dist_ray_grid : nullptr,
+                                    dist_prior_is_ray_distance);
                                 tile_grad_depth_sq = depth_distortion_grad_;
                             }
                         }
 
                         merge_depth_grad_buffers();
+                        if (normal_grad_alpha_active) {
+                            if (tile_grad_alpha.is_valid() && tile_grad_alpha.numel() > 0) {
+                                auto existing_alpha_grad = tile_grad_alpha;
+                                if (existing_alpha_grad.ndim() == 3 && existing_alpha_grad.shape()[0] == 1) {
+                                    existing_alpha_grad = existing_alpha_grad.squeeze(0);
+                                }
+                                existing_alpha_grad.sync_to_stream(normal_loss_grad_alpha_.stream());
+                                normal_loss_grad_alpha_.add_(existing_alpha_grad);
+                            }
+                            tile_grad_alpha = normal_loss_grad_alpha_;
+                        }
 
                         // 2) Extract error map from workspace's ssim_map
                         bool densify_error_post_fused = false;
@@ -3503,7 +3591,8 @@ namespace geosun::splat::training {
                                                           tile_behind_surface_weight,
                                                           mrnf_fused_prepared ? &mrnf_fused : nullptr,
                                                           &mrnf_fused_applied,
-                                                          tile_normal_prior);
+                                                          tile_normal_prior,
+                                                          normal_grad_alpha_active);
                                 if (mrnf_fused_applied) {
                                     strategy_->mark_fused_post_backward_applied(iter, gsplat_ctx->stream);
                                 }

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "depth_loss.hpp"
 #include <cuda_runtime.h>
 
 namespace geosun::splat::training::kernels {
@@ -22,11 +23,15 @@ namespace geosun::splat::training::kernels {
     constexpr float kDepthDistortionRenderedEdgeRelJump = 0.05f;
     constexpr float kDepthDistortionEdgeRelJump = 0.035f;
     constexpr float kDepthDistortionMinTargetCode = 0.018f;
+    constexpr float kDepthDistortionMinNormalCos = 0.75f;
+    constexpr float kDepthDistortionNormalEdgeCos = 0.75f;
 
     // Penalizes dimensionless relative depth variance (stop-grad expected-depth normalization)
     // along each ray with smooth saturation (avoiding hard cutoffs on wide multi-layer separations),
     // optionally combined with log(mean_depth) vs log(median_depth) consistency and silhouette edge masking.
-    // Remains active inside sparse LAS holes (target_depth == 0).
+    // Remains active inside sparse LAS holes (target_depth == 0), while abstaining on verified LAS
+    // front-violations and normal-discordant / normal-edge boundaries so overhanging edge splats are
+    // neither pulled into empty air nor pumped in opacity.
     void launch_depth_distortion_loss(
         const float* rendered_depth_accum,    // [H*W] accumulated depth
         const float* rendered_depth_sq_accum, // [H*W] accumulated squared depth
@@ -44,6 +49,10 @@ namespace geosun::splat::training::kernels {
         float mean_median_weight = 0.0f,
         const float* target_depth = nullptr,
         float anchor_scale = 0.0f,
-        float anchor_shift = 0.0f);
+        float anchor_shift = 0.0f,
+        const float* rendered_normal = nullptr,
+        const float* target_normal = nullptr,
+        const DepthRayGrid* ray_grid = nullptr,
+        bool prior_is_ray_distance = true);
 
 } // namespace geosun::splat::training::kernels

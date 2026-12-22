@@ -723,8 +723,7 @@ namespace gsplat_lfs {
             (tile_size % 8u == 0u) &&
             (camera_model != CameraModelType::ORTHO) &&
             (means2d != nullptr && conics != nullptr && radii != nullptr) &&
-            !(channels == 8u && extra_depth.enabled() &&
-              !(extra_depth.value_only_normal_grad && extra_depth.value_only_median_alpha)) &&
+            !(channels == 8u && extra_depth.enabled() && !extra_depth.value_only_median_alpha) &&
             gs_contract_ok &&
             use_splat_backward_env();
         const bool has_work = (n_isects > 0u || !batches.empty());

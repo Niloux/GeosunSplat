@@ -541,7 +541,7 @@
                     }
                     if (extra_depth.has_free_space()) {
                         fs_lim = __ldg(extra_depth.free_space_limit + pix);
-                        if (fs_lim > 0.f) {
+                        if (is_free_space_limit_active(fs_lim)) {
                             fs_w = __ldg(extra_depth.free_space_weight + pix);
                             has_gradient |= (fs_w != 0.f);
                         }
@@ -666,7 +666,7 @@
                             s_ro[kOffExtra + 5][lane] = v_d_vo;
                             med_id = med_id_l;
                             f_med = (med_id_l >= 0 && v_med != 0.f);
-                            f_free = (fs_lim > 0.f && fs_w != 0.f);
+                            f_free = (is_free_space_limit_active(fs_lim) && fs_w != 0.f);
                             f_behind = (is_behind_limit_active(bk_lim) && bk_w > 0.f);
                             f_vdvo = (v_d_vo != 0.f);
                         }
@@ -871,16 +871,6 @@
 
                     bool any_p2 = false;
                     if (hit) {
-                        [[maybe_unused]] float n0_c = 0.f, n1_c = 0.f, n2_c = 0.f;
-                        if constexpr (CDIM == 8 && !kValueOnlyGeom) {
-                            if (warp_flags & kFlagVNorm) {
-                                const float* const c_ptr = colors + static_cast<size_t>(vid_t) * CDIM;
-                                n0_c = __ldg(c_ptr + 4);
-                                n1_c = __ldg(c_ptr + 5);
-                                n2_c = __ldg(c_ptr + 6);
-                            }
-                        }
-
                         [[maybe_unused]] const float depth_scale_p = kCachedRays ? 1.0f : depth_scale;
                         float t_hit = 0.f;
                         [[maybe_unused]] float depth = 0.f;
@@ -948,10 +938,10 @@
                                     p1[9] = fac * vn1;
                                     p1[10] = fac * vn2;
                                 }
-                                if constexpr (!kValueOnlyGeom) {
-                                    if (!(kExtraDepth && extra_depth.value_only_normal_grad)) {
-                                        color_dot += n0_c * vn0 + n1_c * vn1 + n2_c * vn2;
-                                    }
+                                if (!(kExtraDepth && extra_depth.value_only_normal_grad)) {
+                                    const float* const c_ptr = colors + static_cast<size_t>(vid_t) * CDIM;
+                                    color_dot +=
+                                        __ldg(c_ptr + 4) * vn0 + __ldg(c_ptr + 5) * vn1 + __ldg(c_ptr + 6) * vn2;
                                 }
                             }
                             if ((warp_flags & kFlagNormPrior) && !suppress_ghost_meta) {
@@ -1028,15 +1018,18 @@
                                         }
                                     }
                                 }
-                                float fs_lim_cur = 0.f;
+                                float fs_lim_abs = 0.f;
                                 if (warp_flags & kFlagFree) {
-                                    fs_lim_cur = s_ro[kOffExtra + 2][lane];
-                                    if (fs_lim_cur > 0.f && depth > 0.f && depth < fs_lim_cur) {
-                                        const float fs_w_cur = s_ro[kOffExtra + 3][lane];
-                                        const float fs_eff =
-                                            free_space_effective_weight(depth, t_hit, fs_lim_cur, fs_w_cur, mt0.w);
-                                        if (fs_eff > 0.f) {
-                                            v_opac_extra += vis * fs_eff;
+                                    const float fs_lim_cur = s_ro[kOffExtra + 2][lane];
+                                    if (is_free_space_limit_active(fs_lim_cur)) {
+                                        fs_lim_abs = fabsf(fs_lim_cur);
+                                        if (depth > 0.f && depth < fs_lim_abs) {
+                                            const float fs_w_cur = s_ro[kOffExtra + 3][lane];
+                                            const float fs_eff =
+                                                free_space_effective_weight(depth, t_hit, fs_lim_cur, fs_w_cur, mt0.w);
+                                            if (fs_eff > 0.f) {
+                                                v_opac_extra += vis * fs_eff;
+                                            }
                                         }
                                     }
                                 }
@@ -1044,7 +1037,7 @@
                                     if (has_bk_pix) {
                                         const float bk_lim_abs = fabsf(bk_lim_cur);
                                         const bool in_front_surface_band =
-                                            (fs_lim_cur > 0.f) ? (depth >= fs_lim_cur) : (depth >= 0.75f * bk_lim_abs);
+                                            (fs_lim_abs > 0.f) ? (depth >= fs_lim_abs) : (depth >= 0.75f * bk_lim_abs);
                                         if (bk_eval.is_deep) {
                                             v_opac_extra += vis * bk_eval.opac_weight;
                                             bk_buf += (0.4f * bk_w_cur) * fac;

@@ -870,8 +870,8 @@ namespace gsplat_lfs {
                 ? extra_depth.free_space_limit[static_cast<size_t>(cid) * bwd_pixels + pix_id]
                 : 0.f;
         const float fs_w =
-            (fs_lim > 0.f) ? extra_depth.free_space_weight[static_cast<size_t>(cid) * bwd_pixels + pix_id] : 0.f;
-        if (fs_lim > 0.f)
+            is_free_space_limit_active(fs_lim) ? extra_depth.free_space_weight[static_cast<size_t>(cid) * bwd_pixels + pix_id] : 0.f;
+        if (is_free_space_limit_active(fs_lim))
             has_gradient |= (fs_w != 0.f);
         const float bk_lim =
             (kHasRayDepth && extra_depth.has_behind_surface() && active)
@@ -1184,8 +1184,9 @@ namespace gsplat_lfs {
                         if constexpr (kHasRayDepth) {
                             if (has_bk_pix) {
                                 const float bk_lim_abs = fabsf(bk_lim);
+                                const float fs_lim_abs = is_free_space_limit_active(fs_lim) ? fabsf(fs_lim) : 0.f;
                                 const bool in_front_surface_band =
-                                    (fs_lim > 0.f) ? (depth >= fs_lim) : (depth >= 0.75f * bk_lim_abs);
+                                    (fs_lim_abs > 0.f) ? (depth >= fs_lim_abs) : (depth >= 0.75f * bk_lim_abs);
                                 if (bk_eval.is_deep) {
                                     v_opacity_local += vis * bk_eval.opac_weight;
                                     behind_buf += (0.4f * bk_w) * fac;
@@ -1229,7 +1230,8 @@ namespace gsplat_lfs {
                                 quat, scale_act, R, glm::transpose(v_Mt), v_quat_local, v_scale_local);
                         }
                         if constexpr (kHasRayDepth) {
-                            if (fs_lim > 0.f && depth > 0.f && depth < fs_lim && fs_w > 0.f) {
+                            const float fs_lim_abs = is_free_space_limit_active(fs_lim) ? fabsf(fs_lim) : 0.f;
+                            if (fs_lim_abs > 0.f && depth > 0.f && depth < fs_lim_abs && fs_w > 0.f) {
                                 const int32_t vid_fs = id_batch[t];
                                 const int32_t g_fs = (vis_gids != nullptr) ? vis_gids[vid_fs] : vid_fs;
                                 const vec3 scale_phys = activated_scale(scales[g_fs]);
@@ -1648,7 +1650,7 @@ namespace gsplat_lfs {
                         }
                         if (extra_depth.has_free_space()) {
                             fs_lim = extra_depth.free_space_limit[epix];
-                            if (fs_lim > 0.f) {
+                            if (is_free_space_limit_active(fs_lim)) {
                                 fs_w = extra_depth.free_space_weight[epix];
                                 has_gradient |= (fs_w != 0.f);
                             }
@@ -1720,7 +1722,7 @@ namespace gsplat_lfs {
             const uint32_t active_mask = __ballot_sync(0xffffffffu, active_p);
             if constexpr (kHasRayDepth && kExtraDepth) {
                 if (__any_sync(0xffffffffu, active_p && med_id >= 0 && v_med != 0.f)) warp_flags |= kFlagMed;
-                if (__any_sync(0xffffffffu, active_p && fs_lim > 0.f && fs_w != 0.f)) warp_flags |= kFlagFree;
+                if (__any_sync(0xffffffffu, active_p && is_free_space_limit_active(fs_lim) && fs_w != 0.f)) warp_flags |= kFlagFree;
                 if (__any_sync(0xffffffffu, active_p && is_behind_limit_active(bk_lim) && bk_w > 0.f)) warp_flags |= kFlagBehind;
                 if (__any_sync(0xffffffffu, active_p && v_d_vo != 0.f)) warp_flags |= kFlagVdVo;
             }
@@ -2092,16 +2094,23 @@ namespace gsplat_lfs {
                                 }
                                 if constexpr (CDIM == 8) {
                                     if (warp_flags & kFlagVNorm) {
+                                        const bool couple_norm = !(kExtraDepth && extra_depth.value_only_normal_grad);
+                                        const float* const norm_c_ptr =
+                                            couple_norm ? (colors + static_cast<size_t>(vid) * CDIM + 4u) : nullptr;
 #pragma unroll
                                         for (uint32_t sc = 3u; sc < 6u; ++sc) {
                                             const float v_c = s_v_c[sc + 1u][p];
                                             if (!suppress_ghost_meta) {
                                                 v_rgb[sc] += fac * v_c;
                                             }
-                                            if constexpr (!kValueOnlyGeom) {
-                                                if (!(kExtraDepth && extra_depth.value_only_normal_grad)) {
-                                                    color_dot += rgb[sc] * v_c;
+                                            if (couple_norm) {
+                                                float n_sc = 0.f;
+                                                if constexpr (kRegColors >= 6u) {
+                                                    n_sc = rgb[sc];
+                                                } else {
+                                                    n_sc = __ldg(norm_c_ptr + (sc - 3u));
                                                 }
+                                                color_dot += n_sc * v_c;
                                             }
                                         }
                                     }
@@ -2187,22 +2196,24 @@ namespace gsplat_lfs {
                                                 }
                                             }
                                         }
-                                        float fs_lim = 0.f;
+                                        float fs_lim_abs = 0.f;
                                         if (warp_flags & kFlagFree) {
                                             const float2 fs = s_free[p];
-                                            fs_lim = fs.x;
-                                            if (fs.x > 0.f && depth > 0.f && depth < fs.x) {
-                                                const float fs_eff =
-                                                    free_space_effective_weight(depth, t_hit, fs.x, fs.y, fs_s_mid);
-                                                if (fs_eff > 0.f) {
-                                                    v_opacity += vis * fs_eff;
+                                            if (is_free_space_limit_active(fs.x)) {
+                                                fs_lim_abs = fabsf(fs.x);
+                                                if (depth > 0.f && depth < fs_lim_abs) {
+                                                    const float fs_eff =
+                                                        free_space_effective_weight(depth, t_hit, fs.x, fs.y, fs_s_mid);
+                                                    if (fs_eff > 0.f) {
+                                                        v_opacity += vis * fs_eff;
+                                                    }
                                                 }
                                             }
                                         }
                                         if (has_bk_pix) {
                                             const float bk_lim_abs = fabsf(bk_lim);
                                             const bool in_front_surface_band =
-                                                (fs_lim > 0.f) ? (depth >= fs_lim) : (depth >= 0.75f * bk_lim_abs);
+                                                (fs_lim_abs > 0.f) ? (depth >= fs_lim_abs) : (depth >= 0.75f * bk_lim_abs);
                                             if (bk_eval.is_deep) {
                                                 v_opacity += vis * bk_eval.opac_weight;
                                                 s_behind_buf[p] += (0.4f * bk_w) * fac;
@@ -2900,7 +2911,7 @@ namespace gsplat_lfs {
                     }
                 } else if constexpr (CDIM == 8) {
                     if (extra_depth.enabled()) {
-                        if (extra_depth.value_only_normal_grad && extra_depth.value_only_median_alpha) {
+                        if (extra_depth.value_only_median_alpha) {
                             launch_bwd_splat_extra_cdim8(
                                 grid, threads, global_shutter, perfect_pinhole,
                                 means, quats, scales, colors, opacities, backgrounds, bg_images, masks,

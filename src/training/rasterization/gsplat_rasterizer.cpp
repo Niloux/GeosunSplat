@@ -1435,7 +1435,8 @@ namespace geosun::splat::training {
         const core::Tensor& behind_surface_weight,
         const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd,
         bool* out_mrnf_fused_applied,
-        const geosun::splat::core::Tensor& normal_prior) {
+        const geosun::splat::core::Tensor& normal_prior,
+        const bool couple_normal_alpha) {
         if (out_mrnf_fused_applied != nullptr) {
             *out_mrnf_fused_applied = false;
         }
@@ -1787,7 +1788,7 @@ namespace geosun::splat::training {
                     extra_depth.value_only_depth_channel = true;
                 }
                 if (value_only_geometry_grad) {
-                    extra_depth.value_only_normal_grad = (channels == 8);
+                    extra_depth.value_only_normal_grad = (channels == 8) && !couple_normal_alpha;
                     extra_depth.value_only_median_alpha = true;
                 }
                 if (grad_depth_value_only.is_valid() && grad_depth_value_only.numel() > 0) {

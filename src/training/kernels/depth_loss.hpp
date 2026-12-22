@@ -186,10 +186,16 @@ namespace geosun::splat::training::kernels {
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr);
 
-    // Builds conservative per-pixel empty-air depth limit strictly on 3x3 verified LAS
-    // neighborhoods: d_ref = min(d_min, d_med) (when median_depth is available) and
-    // d_free = d_ref - max(0.20m, 0.10 * d_ref). Any invalid/zero target in the 3x3
-    // neighborhood disables free_space at that pixel.
+    // Builds conservative per-pixel empty-air depth limit from verified LAS depth:
+    //   d_free_las = d_min - max(0.20m, 0.10 * d_min)
+    // Support requires all 9 valid 3x3 neighbors, or >= 5 smooth valid neighbors when a
+    // dense target_normal map confirms the entire 3x3 patch lies on a smooth continuous surface
+    // (cos >= 0.80, preventing sparse-LAS hole dropout while preserving foreground silhouettes).
+    // Encoding of free_space_limit_out (converted by 1/ray_len when ray_grid != nullptr):
+    //   0   : inactive
+    //   > 0 : unobstructed verified LAS limit (d_med absent or >= d_free_las), full wide-air boost
+    //   < 0 : opaque rendered front layer violates verified LAS (d_med < d_free_las), encoded as
+    //         -d_free_las so rasterizer backward applies bounded 1x base weight without wide-air boost.
     void launch_build_free_space_map(
         const float* target_depth,
         int width,
@@ -202,7 +208,8 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr,
-        const float* median_depth = nullptr);
+        const float* median_depth = nullptr,
+        const float* target_normal = nullptr);
 
     // Builds external-depth-independent self-sealing behind-surface limits strictly from
     // rendered median_depth and rendered_alpha on 3x3 all-Solid smooth opaque patches
@@ -231,7 +238,9 @@ namespace geosun::splat::training::kernels {
         const float* prior_depth = nullptr,
         float prior_scale = 0.0f,
         float prior_shift = 0.0f,
-        bool prior_is_ray_distance = true);
+        bool prior_is_ray_distance = true,
+        const float* rendered_normal = nullptr,
+        const float* target_normal = nullptr);
 
     // Lightweight metric prior depth decode (ray-parameter / z units) for read-only
     // consumers such as GrazingSurfelPrior observability, decoupled from raster backward.

@@ -540,7 +540,7 @@ namespace gsplat_lfs {
         const float* v_median_depth = nullptr;        // [C, H, W]
         const int32_t* median_ids = nullptr;          // [C, H, W] isect_idx from forward (-1 if none)
         const float* median_deltas = nullptr;         // [C, H, W] (d_m - d_{m-1}) from forward (0 if first splat)
-        const float* free_space_limit = nullptr;      // [C, H, W] conservative max empty-air depth (>0 active)
+        const float* free_space_limit = nullptr;      // [C, H, W] >0 full wide-air boost, <0 bounded 1x base weight, 0 = off
         const float* free_space_weight = nullptr;     // [C, H, W] per-pixel opacity suppression weight
         const float* behind_surface_limit = nullptr;  // [C, H, W] >0 coarse limit, <0 planar shallow limit (0 = off)
         const float* behind_surface_weight = nullptr; // [C, H, W] per-pixel self-sealing penalty weight
@@ -596,14 +596,34 @@ namespace gsplat_lfs {
 #else
     inline
 #endif
+    bool is_free_space_limit_active(const float fs_lim) {
+        // NaN-safe active check: false for 0.0f, -0.0f, and NaN.
+        // Positive fs_lim applies full wide-air angular boost (unobstructed verified LAS);
+        // negative fs_lim applies bounded 1x base weight only (opaque front layer violating verified LAS).
+        return fs_lim > 0.0f || fs_lim < 0.0f;
+    }
+
+#ifdef __CUDACC__
+    __host__ __device__ __forceinline__
+#else
+    inline
+#endif
     float free_space_effective_weight(
         const float depth,
         const float ray_dist,
         const float fs_lim,
         const float fs_weight,
         const float s_mid) {
-        if (!(fs_lim > 0.0f && depth > 0.0f && depth < fs_lim && fs_weight > 0.0f)) {
+        if (!is_free_space_limit_active(fs_lim) || !(depth > 0.0f && fs_weight > 0.0f)) {
             return 0.0f;
+        }
+        const bool bounded_base_only = (fs_lim < 0.0f);
+        const float fs_lim_abs = bounded_base_only ? -fs_lim : fs_lim;
+        if (!(depth < fs_lim_abs)) {
+            return 0.0f;
+        }
+        if (bounded_base_only) {
+            return fs_weight;
         }
         if (!(s_mid > 0.0f && ray_dist > 0.0f)) {
             return fs_weight;
@@ -611,7 +631,7 @@ namespace gsplat_lfs {
         // Dimensionless projected angular half-width (radians): invariant to scene scale.
         // Thin wires / cables / distant branches (s_mid / ray_dist <= 0.015 rad) keep 1x base weight;
         // wide volumetric air floaters (>= 0.035 rad) ramp smoothly to full boost.
-        if (s_mid <= 0.015f * ray_dist || depth >= 0.88f * fs_lim) {
+        if (s_mid <= 0.015f * ray_dist || depth >= 0.88f * fs_lim_abs) {
             return fs_weight;
         }
         const float ang_mid = s_mid / ray_dist;
@@ -621,7 +641,7 @@ namespace gsplat_lfs {
         }
         const float wide_gate = (ang_t >= 1.0f) ? 1.0f : ang_t;
         // Dimensionless relative gap inside the conservative free-space boundary.
-        const float rel_gap = (fs_lim - depth) / fs_lim;
+        const float rel_gap = (fs_lim_abs - depth) / fs_lim_abs;
         const float rel_t = (rel_gap - 0.12f) * (1.0f / 0.20f);
         if (rel_t <= 0.0f) {
             return fs_weight;
