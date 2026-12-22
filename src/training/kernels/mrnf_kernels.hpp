@@ -197,6 +197,11 @@ namespace geosun::splat::training::mrnf_strategy {
     // fainter splats rank by peak / floor so front-floating haze and large translucent veils
     // cannot outscore solid geometry.
     inline constexpr float MRNF_RETIRE_REACH_OPACITY_FLOOR = 0.35f;
+    // Active-epoch peak decay floor derived from peak_half_life_steps = max(800, 0.75 * N_views):
+    // a splat observed at least once per epoch decays by at most 2^(-4/3) = 0.397 between visits.
+    // Bounding exchange-lifted peak by min(blend_peak / 0.35, w_peak) eliminates both the 1-view
+    // end-of-epoch dip and the multi-epoch ln(v_0) eviction freeze for newly-occluded high-view splats.
+    inline constexpr float MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR = 0.35f;
 
     // Growth at the cap (mrnf_growth_kernels.cu).
     // Folds one view of a [4, N] densification_info into the window. Rows 0 and 1 hold this view's

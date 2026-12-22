@@ -703,9 +703,9 @@ namespace gsplat_lfs {
         }
         const bool is_planar = (bk_lim < 0.0f);
         const float lim_abs = is_planar ? -bk_lim : bk_lim;
-        // Reconstruct unconditional deep limit past the shallow bound (for pinhole rays where
-        // bk_lim is in camera-z units, adding kBehindShallowDeepAbsM in z is slightly conservative
-        // at wide corners by ray_len).
+        // Reconstruct unconditional deep limit and local ghost shell past the shallow bound
+        // (for pinhole rays where bk_lim is in camera-z units, adding kBehindShallowDeepAbsM /
+        // kBehindMaxShellAbsM in z is slightly conservative at wide corners by ray_len).
         const float rel_deep = kBehindShallowDeepRel * lim_abs;
         const float deep_off = (kBehindShallowDeepAbsM > rel_deep) ? kBehindShallowDeepAbsM : rel_deep;
         const float deep_lim = is_planar ? (lim_abs + deep_off) : lim_abs;
@@ -717,6 +717,12 @@ namespace gsplat_lfs {
                 out.is_deep = true;
                 out.suppress_ghost_meta = true;
                 out.opac_weight = T_cur * bk_w;
+            } else if (T_cur <= kBehindShallowMaxT) {
+                // Beyond the local ghost shell behind an already-opaque (>= 80%) verified solid
+                // surface: never apply opacity erosion or front-layer boost (spares independent
+                // background rooms), but suppress occluded ghost metadata so under-floor / behind-wall
+                // mirror ghosts cannot earn fake blend_peak / keep_covered protection.
+                out.suppress_ghost_meta = true;
             }
             return out;
         }

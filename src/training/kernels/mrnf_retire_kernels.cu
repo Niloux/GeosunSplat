@@ -279,19 +279,21 @@ namespace geosun::splat::training::mrnf_strategy {
         if (idx >= N)
             return;
         float p = isfinite(peak[idx]) ? peak[idx] : 0.0f;
+        // Dead rows land in [-1, -1 + dead_peak), below every live key in [0, 1].
+        // Checked before exchange lift so dead / self-sealed splats are never resurrected by stale history.
+        if (p < dead_peak) {
+            key[idx] = p - 1.0f;
+            return;
+        }
         if (exchange_peak_sum != nullptr && exchange_importance_sum != nullptr && exchange_view_count != nullptr) {
             const float ps = exchange_peak_sum[idx];
             const float imp = exchange_importance_sum[idx];
             const float v = exchange_view_count[idx];
             if (isfinite(ps) && isfinite(imp) && isfinite(v) && ps > 0.0f && imp > 0.0f && v > 0.0f) {
-                const float ex_p = fminf(ps / imp, 1.0f) * fminf(v, 1.0f);
+                const float w_peak = fminf(ps / imp, 1.0f);
+                const float ex_p = fminf(p / MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR, w_peak);
                 p = fmaxf(p, ex_p);
             }
-        }
-        // Dead rows land in [-1, -1 + dead_peak), below every live key in [0, 1].
-        if (p < dead_peak) {
-            key[idx] = p - 1.0f;
-            return;
         }
         const float raw_op = raw_opacities[idx];
         const float op = isfinite(raw_op) ? (1.0f / (1.0f + expf(-raw_op))) : 1.0f;

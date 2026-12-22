@@ -94,10 +94,25 @@ namespace geosun::splat::training {
             }
             return;
         }
+        const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
+        _refine_weight_max.sync_to_stream(cur_stream);
+        _splat_data->_densification_info.sync_to_stream(cur_stream);
+        if (coverage_views != nullptr)
+            _exchange_window_views.sync_to_stream(cur_stream);
+        if (coverage_peak_sum != nullptr)
+            _exchange_window_peak_sum.sync_to_stream(cur_stream);
+        if (step_blend_peak != nullptr)
+            _step_blend_peak.sync_to_stream(cur_stream);
         mrnf_strategy::launch_fold_densification_error_view_sum_and_zero(
             _refine_weight_max.ptr<float>(),
             _splat_data->_densification_info.ptr<float>(),
-            n, coverage_views, nullptr, step_blend_peak, coverage_peak_sum);
+            n, coverage_views, cur_stream, step_blend_peak, coverage_peak_sum);
+        _refine_weight_max.set_stream(cur_stream);
+        _splat_data->_densification_info.set_stream(cur_stream);
+        if (coverage_views != nullptr)
+            _exchange_window_views.set_stream(cur_stream);
+        if (coverage_peak_sum != nullptr)
+            _exchange_window_peak_sum.set_stream(cur_stream);
     }
 
     // Turns the window's error sum into the mean over the views that saw an error, so a splat seen

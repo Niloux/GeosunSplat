@@ -1042,17 +1042,20 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     using namespace geosun::splat::core;
     using namespace geosun::splat::training;
 
-    constexpr size_t N = 6;
+    constexpr size_t N = 8;
     auto splats = make_test_splats(N);
     // Opacities:
     //   0: few-view solid back wall  (op=0.50, 2 views, cov=2.0, peak=0.50 -> w_peak=0.50, eff_reach=1.0, area=2.0)
     //   1: many-view corridor wall   (op=0.85, 20 views, cov=3.0, peak=0.85 -> w_peak=0.85, eff_reach=1.0, area=3.0->cap 2)
     //   2: occluded floor blob       (op=0.85, 20 views, cov=3.0, peak=0.20 -> w_peak=0.20, eff_reach=0.235)
     //   3: translucent veil          (op=0.08, 20 views, cov=30.0, peak=0.08 -> w_peak=0.08, eff_reach=0.08/0.35=0.229)
-    //   4: stale newly-occluded wall (op=0.85, decayed to views=0.15, imp=0.30, w_peak=0.85 -> vis_factor=0.15, area=0.30)
+    //   4: stale low-view occluded   (op=0.85, decayed views=0.167, imp=0.333, w_peak=0.85, bp=0.05 -> eff_peak=0.143)
     //   5: corrupted NaN / zero row  -> must score 0.0 and be evicted first without NaN propagation
+    //   6: high-v0 newly occluded    (op=0.85, stale views=20.0, imp=60.0, w_peak=0.85, bp=0.05 -> MUST NOT freeze!)
+    //   7: active 1-view end-of-epoch(op=0.85, decayed views=0.58, imp=1.16, w_peak=0.85, bp=0.51 -> MUST survive!)
     splats.opacity_raw().copy_from(Tensor::from_vector(
-        {logit_f(0.50f), logit_f(0.85f), logit_f(0.85f), logit_f(0.08f), logit_f(0.85f), logit_f(0.85f)},
+        {logit_f(0.50f), logit_f(0.85f), logit_f(0.85f), logit_f(0.08f),
+         logit_f(0.85f), logit_f(0.85f), logit_f(0.85f), logit_f(0.85f)},
         {N, 1}, Device::CUDA));
 
     MRNF mrnf(splats);
@@ -1071,10 +1074,8 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     EXPECT_FLOAT_EQ(mrnf.exchange_view_floor(), 1.0f);
 
     // Populate exchange stats via real step folding (unfused dense path):
-    // First record splat 4 as seen once (cov=2.0, peak=0.85), then decay it over windows so views~0.15 while w_peak stays 0.85.
     auto fold_step = [&](const std::vector<float>& cov, const std::vector<float>& peak, const int iter) {
         std::vector<float> info(4 * N, 0.0f);
-        // Preserve rows 2 and 3 from GPU.
         const auto cur_info = splats._densification_info.cpu().to_vector();
         ASSERT_EQ(cur_info.size(), 4 * N);
         info = cur_info;
@@ -1087,27 +1088,24 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
         mrnf.fold_step_error(iter);
     };
 
-    // Window 1: Splat 4 seen once (cov=2.0, peak=0.85) -> will decay to views < 0.2 after empty windows.
+    // Window 1: Splat 4 seen once (cov=2.0, peak=0.85) -> decays in window 2 to views=0.167, imp=0.333, w_peak=0.85.
     splats._densification_info.zero_();
-    fold_step({0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f, 0.85f, 0.0f}, 10);
+    fold_step({0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f},
+              {0.0f, 0.0f, 0.0f, 0.0f, 0.85f, 0.0f, 0.0f, 0.0f}, 10);
     mrnf.update_exchange_importance();
 
-    // Run enough empty windows for Splat 4 to decay (with 600 views, refine_every=10 -> keep = 59/60;
-    // instead set views to 12 so keep = 1/6, 2 empty windows -> views = 1/36, or 1 window -> views = 1/6 = 0.167).
     mrnf.set_training_dataset(make_dummy_mrnf_views(12));
-    // Re-check view_floor stays 1.0f regardless of view count.
     EXPECT_FLOAT_EQ(mrnf.exchange_view_floor(), 1.0f);
 
-    // Window 2: Splat 4 unseen (decays by keep = 2/12 = 1/6 -> views = 0.167, imp = 0.333, w_peak = 0.85),
-    // while Splats 0..3 receive their views.
+    // Window 2: Splat 4 unseen (decays by keep=1/6); Splats 0..3 & 6 receive their views.
     splats._densification_info.zero_();
     for (int s = 0; s < 2; ++s) {
-        fold_step({2.0f, 3.0f, 3.0f, 30.0f, 0.0f, 0.0f},
-                  {0.50f, 0.85f, 0.20f, 0.08f, 0.0f, 0.0f}, 20 + s);
+        fold_step({2.0f, 3.0f, 3.0f, 30.0f, 0.0f, 0.0f, 3.0f, 0.0f},
+                  {0.50f, 0.85f, 0.20f, 0.08f, 0.0f, 0.0f, 0.85f, 0.0f}, 20 + s);
     }
     for (int s = 2; s < 20; ++s) {
-        fold_step({0.0f, 3.0f, 3.0f, 30.0f, 0.0f, 0.0f},
-                  {0.0f, 0.85f, 0.20f, 0.08f, 0.0f, 0.0f}, 20 + s);
+        fold_step({0.0f, 3.0f, 3.0f, 30.0f, 0.0f, 0.0f, 3.0f, 0.0f},
+                  {0.0f, 0.85f, 0.20f, 0.08f, 0.0f, 0.0f, 0.85f, 0.0f}, 20 + s);
     }
     mrnf.update_exchange_importance();
 
@@ -1116,29 +1114,54 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     mrnf._exchange_windows = 100;
     mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
     mrnf._refine_weight_max = Tensor::full({N}, 0.2f, Device::CUDA);
-    // Simulate decayed global _blend_peak on rare-visit Splat 0 (0.25 vs true visit peak 0.50).
-    mrnf._blend_peak = Tensor::from_vector({0.25f, 0.85f, 0.20f, 0.08f, 0.05f, std::numeric_limits<float>::quiet_NaN()},
-                                           {N}, Device::CUDA);
+    // Global _blend_peak:
+    //   0: decayed 0.25 (still >= 0.35 * 0.50 -> full eff_reach=1.0)
+    //   4: decayed 0.05 (stale low-v occluded -> eff_peak=0.143)
+    //   6: decayed 0.05 (stale high-v=20 newly occluded -> eff_peak=0.143, score=0.238 < veil 0.323!)
+    //   7: decayed 0.51 (active 1-view end-of-epoch, views=0.58, imp=1.16 -> eff_reach=1.0, score=1.08!)
+    mrnf._blend_peak = Tensor::from_vector(
+        {0.25f, 0.85f, 0.20f, 0.08f, 0.05f, std::numeric_limits<float>::quiet_NaN(), 0.05f, 0.51f},
+        {N}, Device::CUDA);
     mrnf._blend_peak_scale = 1.0;
 
-    // Inject NaN into row 5 of _exchange_importance_sum and _exchange_view_count.
     auto imp_h = mrnf._exchange_importance_sum.cpu().to_vector();
     auto views_h = mrnf._exchange_view_count.cpu().to_vector();
+    auto peak_h = mrnf._exchange_peak_sum.cpu().to_vector();
     imp_h[5] = std::numeric_limits<float>::quiet_NaN();
     views_h[5] = std::numeric_limits<float>::quiet_NaN();
+    views_h[7] = 0.58f;
+    imp_h[7] = 1.16f;
+    peak_h[7] = 1.16f * 0.85f;
     mrnf._exchange_importance_sum.copy_from(Tensor::from_vector(imp_h, {N}, Device::CUDA));
     mrnf._exchange_view_count.copy_from(Tensor::from_vector(views_h, {N}, Device::CUDA));
+    mrnf._exchange_peak_sum.copy_from(Tensor::from_vector(peak_h, {N}, Device::CUDA));
 
-    const auto victims = mrnf.select_exchange_victims(4);
+    const auto victims = mrnf.select_exchange_victims(5);
     ASSERT_TRUE(victims.is_valid());
     const auto v = victims.cpu().to_vector_int64();
-    ASSERT_EQ(v.size(), 4u);
-    // Exact victim order: NaN row (5) < stale occluded (4) < translucent veil (3) < occluded blob (2).
-    // Both 2-view solid back wall (0) and 20-view corridor wall (1) survive at top score sqrt(2.0)!
+    ASSERT_EQ(v.size(), 5u);
+    // Exact victim order:
+    //   5 (NaN -> 0.0) < 4 (stale low-v -> 0.097) < 6 (stale high-v=20 newly occluded -> 0.238)
+    //   < 3 (translucent veil -> 0.323) < 2 (occluded floor blob -> 0.333).
+    // All 3 active solid surfaces survive: 7 (1-view end-of-epoch, 1.08), 0 (2-view back wall, 1.41), 1 (20-view wall, 1.41)!
     EXPECT_EQ(v[0], 5);
     EXPECT_EQ(v[1], 4);
-    EXPECT_EQ(v[2], 3);
-    EXPECT_EQ(v[3], 2);
+    EXPECT_EQ(v[2], 6);
+    EXPECT_EQ(v[3], 3);
+    EXPECT_EQ(v[4], 2);
+
+    // Verify for_each_gaussian_row visits _exchange_peak_sum & _exchange_window_peak_sum, and reset_exchange_state clears both.
+    bool saw_peak_sum = false;
+    bool saw_window_peak_sum = false;
+    mrnf.for_each_gaussian_row([&](Tensor& t) {
+        if (&t == &mrnf._exchange_peak_sum) saw_peak_sum = true;
+        if (&t == &mrnf._exchange_window_peak_sum) saw_window_peak_sum = true;
+    });
+    EXPECT_TRUE(saw_peak_sum);
+    EXPECT_TRUE(saw_window_peak_sum);
+    mrnf.reset_exchange_state();
+    EXPECT_FALSE(mrnf._exchange_peak_sum.is_valid());
+    EXPECT_FALSE(mrnf._exchange_window_peak_sum.is_valid());
 }
 
 TEST(MRNFStrategyTest, GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths) {
@@ -1310,8 +1333,8 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     using namespace geosun::splat::core;
     using namespace geosun::splat::training;
 
-    // 200 splats at max_cap=200 -> MRNF_RETIRE_SHARE (0.015) * 200 = 3 retirees at first cap refine.
-    constexpr size_t N = 200;
+    // 334 splats at max_cap=334 -> MRNF_RETIRE_SHARE (0.015) * 334 = 5 retirees at first cap refine.
+    constexpr size_t N = 334;
     auto splats = make_test_splats(N);
     splats.opacity_raw().copy_from(Tensor::full({N, 1}, logit_f(0.85f), Device::CUDA));
 
@@ -1350,11 +1373,15 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     }
     mrnf.update_exchange_importance();
 
-    // Window 2: Splat 2 unseen (decays by keep=1/6 -> views=0.167, imp=0.333, w_peak=0.85 -> lifted peak=0.142).
-    // Splat 0 (few-view solid back wall): seen in 2 views (cov=2.0, peak=0.85 -> w_peak=0.85, views=2.0 -> lifted peak=0.85).
-    // Splat 1 (occluded floor blob): seen in 10 views (cov=3.0, peak=0.35 -> w_peak=0.35, views=10.0).
-    // Splat 3 (dead): unseen (views=0, imp=0).
-    // Splats 4..199 (healthy scene): seen in 10 views (cov=3.0, peak=0.85).
+    // Window 2:
+    //   0: active few-view solid back wall (2 views, w_peak=0.85, global bp decayed to 0.30 -> reach 1.0!)
+    //   1: occluded floor blob (10 views, w_peak=0.35, bp=0.35 -> reach 0.412)
+    //   2: low-v newly-occluded decaying splat (views=0.167, w_peak=0.85, bp=0.05 -> reach 0.168)
+    //   3: dead splat (views=0, bp=0 -> key=-1.0)
+    //   4..331: healthy solid scene (10 views, w_peak=0.85, bp=0.85)
+    //   332: high-v0 dead/self-sealed splat (stale views=10, w_peak=0.85, bp=0.005 < dead_peak -> MUST stay DEAD!)
+    //   333: high-v0 newly-occluded decaying splat (stale views=10, w_peak=0.85, bp=0.05 -> reach 0.168, NOT frozen!)
+    // Placing 332/333 at the end ensures ascending index tie-breaking at key=1.0 can never mask a bug.
     splats._densification_info.zero_();
     for (int s = 0; s < 10; ++s) {
         std::vector<float> cov(N, 3.0f), pk(N, 0.85f);
@@ -1370,37 +1397,41 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     }
     mrnf.update_exchange_importance();
 
-    // Mark exchange warm (> warmup_windows) and all splats past MRNF_RETIRE_GRACE (30).
     mrnf._exchange_windows = mrnf.exchange_warmup_windows() + 5;
     mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA);
     mrnf._blend_peak_scale = 1.0;
 
-    // Global _blend_peak has decayed on rare-visit Splat 0 (0.30 < Splat 1's 0.35)!
     std::vector<float> bp(N, 0.85f);
-    bp[0] = 0.30f;  // decayed global peak on active 2-view solid wall -> exchange peak must lift to 0.85 (reach 1.0)!
-    bp[1] = 0.35f;  // occluded floor blob -> reach 0.35 / 0.85 = 0.412
-    bp[2] = 0.05f;  // newly occluded decaying splat -> lifted peak 0.85 * 0.167 = 0.142 -> reach 0.167 (< 0.412!)
-    bp[3] = 0.00f;  // dead splat -> key = -1.0
+    bp[0] = 0.30f;    // decayed global peak on active 2-view solid wall -> lifted to 0.85 (reach 1.0)
+    bp[1] = 0.35f;    // occluded floor blob -> reach 0.35 / 0.85 = 0.412
+    bp[2] = 0.05f;    // low-v newly occluded -> lifted to 0.05/0.35 = 0.143 -> reach 0.168
+    bp[3] = 0.00f;    // dead splat -> key = -1.0
+    bp[332] = 0.005f; // high-v0 dead/self-sealed splat (< dead_peak 0.01) -> MUST remain dead (key = -0.995)!
+    bp[333] = 0.05f;  // high-v0 newly occluded decaying splat -> lifted to 0.05/0.35 = 0.143 -> reach 0.168 (< 0.412!)
     mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
 
-    // Retire 3 splats: must take dead (3), newly-occluded (2), and occluded blob (1), SPARING 2-view solid wall (0)!
-    Tensor prune3 = Tensor::zeros_bool({N}, Device::CUDA);
-    const size_t marked3 = mrnf.mark_retirees(100, prune3);
-    ASSERT_EQ(marked3, 3u);
-    const auto p3 = prune3.cpu().to_vector_bool();
-    EXPECT_TRUE(p3[3]) << "Dead splat 3 must retire";
-    EXPECT_TRUE(p3[2]) << "Newly-occluded decaying splat 2 must retire promptly";
-    EXPECT_TRUE(p3[1]) << "Occluded blob 1 must retire ahead of active 2-view solid wall 0";
-    EXPECT_FALSE(p3[0]) << "Active 2-view solid back wall 0 must be spared by warm exchange peak";
+    // Retire 5 splats: must take dead (3, 332), newly-occluded (2, 333), and occluded blob (1), SPARING 2-view wall (0)!
+    Tensor prune5 = Tensor::zeros_bool({N}, Device::CUDA);
+    const size_t marked5 = mrnf.mark_retirees(100, prune5);
+    ASSERT_EQ(marked5, 5u);
+    const auto p5 = prune5.cpu().to_vector_bool();
+    EXPECT_TRUE(p5[3]) << "Dead splat 3 must retire";
+    EXPECT_TRUE(p5[332]) << "High-v0 dead/self-sealed splat 332 must NOT be resurrected by stale exchange history";
+    EXPECT_TRUE(p5[2]) << "Low-v newly-occluded splat 2 must retire promptly";
+    EXPECT_TRUE(p5[333]) << "High-v0 newly-occluded splat 333 must retire promptly without multi-epoch freeze";
+    EXPECT_TRUE(p5[1]) << "Occluded blob 1 must retire ahead of active 2-view solid wall 0";
+    EXPECT_FALSE(p5[0]) << "Active 2-view solid back wall 0 must be spared by warm exchange peak";
 
-    // Retire 2 splats (tapered iter so count=2): must take dead (3) and newly-occluded (2), sparing (1) and (0).
+    // Retire 4 splats (tapered iter): must take (3, 332, 2, 333), sparing occluded blob (1) and active wall (0).
     mrnf._retire_first_iter = 100;
-    Tensor prune2 = Tensor::zeros_bool({N}, Device::CUDA);
-    const size_t marked2 = mrnf.mark_retirees(330, prune2); // taper = (800-330)/700 = 0.6714 -> floor(3*0.6714) = 2
-    ASSERT_EQ(marked2, 2u);
-    const auto p2 = prune2.cpu().to_vector_bool();
-    EXPECT_TRUE(p2[3]);
-    EXPECT_TRUE(p2[2]) << "Newly-occluded splat 2 must still retire before occluded blob 1";
-    EXPECT_FALSE(p2[1]);
-    EXPECT_FALSE(p2[0]);
+    Tensor prune4 = Tensor::zeros_bool({N}, Device::CUDA);
+    const size_t marked4 = mrnf.mark_retirees(230, prune4); // taper = (800-230)/700 = 0.814 -> floor(5.01*0.814) = 4
+    ASSERT_EQ(marked4, 4u);
+    const auto p4 = prune4.cpu().to_vector_bool();
+    EXPECT_TRUE(p4[3]);
+    EXPECT_TRUE(p4[332]);
+    EXPECT_TRUE(p4[2]);
+    EXPECT_TRUE(p4[333]) << "High-v0 newly-occluded splat 333 must retire before occluded blob 1";
+    EXPECT_FALSE(p4[1]);
+    EXPECT_FALSE(p4[0]);
 }

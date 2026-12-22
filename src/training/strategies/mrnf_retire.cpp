@@ -217,7 +217,9 @@ namespace geosun::splat::training {
             _exchange_peak_sum.is_valid() && _exchange_peak_sum.numel() == n &&
             _exchange_importance_sum.is_valid() && _exchange_importance_sum.numel() == n &&
             _exchange_view_count.is_valid() && _exchange_view_count.numel() == n &&
-            _exchange_peak_sum.device() == Device::CUDA;
+            _exchange_peak_sum.device() == Device::CUDA &&
+            _exchange_importance_sum.device() == Device::CUDA &&
+            _exchange_view_count.device() == Device::CUDA;
         const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
         _blend_peak.sync_to_stream(cur_stream);
         _splat_data->opacity_raw().sync_to_stream(cur_stream);

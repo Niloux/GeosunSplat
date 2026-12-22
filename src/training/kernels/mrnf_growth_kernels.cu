@@ -232,32 +232,43 @@ namespace geosun::splat::training::mrnf_strategy {
         }
 
         const bool has_views = (views != nullptr);
-        const float raw_v = (has_views && isfinite(views[i])) ? fmaxf(views[i], 0.0f) : 0.0f;
+        if (has_views && !isfinite(views[i])) {
+            out_scores[i] = 0.0f;
+            return;
+        }
+        const float raw_v = has_views ? fmaxf(views[i], 0.0f) : view_floor;
         const float v = has_views ? fmaxf(raw_v, view_floor) : view_floor;
-        const float vis_factor = has_views ? fminf(raw_v, 1.0f) : 1.0f;
         const float imp = isfinite(importance_sum[i]) ? fmaxf(importance_sum[i], 0.0f) : 0.0f;
         const float mean_area = imp / fmaxf(v, 1e-6f);
         if (blend_peak != nullptr || peak_cov_sum != nullptr) {
-            float w_peak = 0.0f;
+            float eff_peak = 0.0f;
             if (peak_cov_sum != nullptr && imp > 0.0f) {
                 const float ps = peak_cov_sum[i];
-                if (isfinite(ps) && ps > 0.0f)
-                    w_peak = fminf(ps / imp, 1.0f);
+                if (isfinite(ps) && ps > 0.0f) {
+                    const float w_peak = fminf(ps / imp, 1.0f);
+                    if (blend_peak != nullptr) {
+                        const float bp = isfinite(blend_peak[i]) ? fmaxf(blend_peak[i], 0.0f) : 0.0f;
+                        eff_peak = fminf(bp / MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR, w_peak);
+                    } else {
+                        eff_peak = w_peak * (has_views ? fminf(raw_v, 1.0f) : 1.0f);
+                    }
+                }
             } else if (peak_cov_sum == nullptr && blend_peak != nullptr) {
                 const float bp = blend_peak[i];
                 if (isfinite(bp) && bp > 0.0f)
-                    w_peak = bp;
+                    eff_peak = bp;
             }
-            float eff_reach = w_peak;
+            float eff_reach = eff_peak;
             if (raw_opacities != nullptr) {
                 const float raw_op = raw_opacities[i];
                 const float op = isfinite(raw_op) ? (1.0f / (1.0f + expf(-raw_op))) : 1.0f;
                 const float denom = fmaxf(op, MRNF_RETIRE_REACH_OPACITY_FLOOR);
-                eff_reach = (w_peak >= denom) ? 1.0f : fminf(fmaxf(w_peak / denom, 0.0f), 1.0f);
+                eff_reach = (eff_peak >= denom) ? 1.0f : fminf(fmaxf(eff_peak / denom, 0.0f), 1.0f);
             }
-            const float score = vis_factor * eff_reach * sqrtf(fminf(mean_area, area_cap));
+            const float score = eff_reach * sqrtf(fminf(mean_area, area_cap));
             out_scores[i] = isfinite(score) ? score : 0.0f;
         } else {
+            const float vis_factor = has_views ? fminf(raw_v, 1.0f) : 1.0f;
             const float score = vis_factor * mean_area;
             out_scores[i] = isfinite(score) ? score : 0.0f;
         }

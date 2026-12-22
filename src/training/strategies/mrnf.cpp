@@ -2621,7 +2621,8 @@ namespace geosun::splat::training {
         if (_edge_view_counts.is_valid() && _edge_view_counts.numel() > new_size)
             compact(_edge_view_counts);
         const bool has_exchange_state = _exchange_importance_sum.is_valid() ||
-                                        _exchange_birth.is_valid();
+                                        _exchange_birth.is_valid() ||
+                                        _exchange_peak_sum.is_valid();
         const bool exchange_state_aligned =
             !has_exchange_state ||
             (_exchange_importance_sum.is_valid() &&

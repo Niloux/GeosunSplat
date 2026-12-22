@@ -2858,24 +2858,47 @@ TEST(Phase1PhotometricTest, ShallowPlanarSelfSealingColorAndOcclusionGuard) {
         EXPECT_TRUE(match_deep.suppress_ghost_meta);
         EXPECT_NEAR(match_deep.opac_weight, 0.10f * 0.01f, 1e-7f);
 
-        // Independent background beyond local shell (depth > max_shell_lim ~ 2.572m) MUST be spared.
-        for (const float far_d : {3.20f, 10.2f, std::numeric_limits<float>::infinity()}) {
-            const auto far_bg = gsplat_lfs::eval_behind_surface(
+        // Beyond local shell (depth > max_shell_lim ~ 2.572m):
+        // - Never penalizes opacity or feeds behind_buf (is_deep == false, opac_weight == 0.0f).
+        // - Through a semi-transparent front (T_cur > kBehindShallowMaxT): completely spared (suppress_ghost_meta == false).
+        // - Behind an opaque verified solid wall (T_cur <= kBehindShallowMaxT): suppresses fake occluded
+        //   ghost metadata (suppress_ghost_meta == true) so under-floor/behind-wall mirror reflections
+        //   cannot earn fake blend_peak / keep_covered protection, while still applying zero opacity erosion.
+        for (const float far_d : {3.20f, 10.2f}) {
+            const auto far_open = gsplat_lfs::eval_behind_surface(
+                far_d, 0.45f, -2.012f, 0.01f, true, 0.1f, 0.1f, 0.1f, 0.85f, 0.85f, 0.85f);
+            EXPECT_FALSE(far_open.is_deep);
+            EXPECT_FALSE(far_open.is_shallow_discordant);
+            EXPECT_FALSE(far_open.suppress_ghost_meta);
+            EXPECT_FLOAT_EQ(far_open.opac_weight, 0.0f);
+
+            const auto far_occ = gsplat_lfs::eval_behind_surface(
                 far_d, 0.10f, -2.012f, 0.01f, true, 0.1f, 0.1f, 0.1f, 0.85f, 0.85f, 0.85f);
-            EXPECT_FALSE(far_bg.is_deep);
-            EXPECT_FALSE(far_bg.is_shallow_discordant);
-            EXPECT_FALSE(far_bg.suppress_ghost_meta);
-            EXPECT_FLOAT_EQ(far_bg.opac_weight, 0.0f);
+            EXPECT_FALSE(far_occ.is_deep);
+            EXPECT_FALSE(far_occ.is_shallow_discordant);
+            EXPECT_TRUE(far_occ.suppress_ghost_meta);
+            EXPECT_FLOAT_EQ(far_occ.opac_weight, 0.0f);
         }
-        // Relative shell check at 7.7m (max_shell = 7.7 + 0.231 + 1.155 = 9.086m): 8.5m caught, 10.2m spared.
+        const auto inf_bg = gsplat_lfs::eval_behind_surface(
+            std::numeric_limits<float>::infinity(), 0.10f, -2.012f, 0.01f, true, 0.1f, 0.1f, 0.1f, 0.85f, 0.85f, 0.85f);
+        EXPECT_FALSE(inf_bg.is_deep);
+        EXPECT_FALSE(inf_bg.is_shallow_discordant);
+        EXPECT_FALSE(inf_bg.suppress_ghost_meta);
+        EXPECT_FLOAT_EQ(inf_bg.opac_weight, 0.0f);
+        // Relative shell check at 7.7m (max_shell = 7.7 + 0.231 + 1.155 = 9.086m): 8.5m caught, 10.2m spared opacity.
         const auto mid_deep = gsplat_lfs::eval_behind_surface(
             8.50f, 0.10f, -7.7f, 0.01f, false, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
         EXPECT_TRUE(mid_deep.is_deep);
-        const auto far_room = gsplat_lfs::eval_behind_surface(
+        const auto far_room_open = gsplat_lfs::eval_behind_surface(
+            10.20f, 0.30f, -7.7f, 0.01f, false, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
+        EXPECT_FALSE(far_room_open.is_deep);
+        EXPECT_FALSE(far_room_open.suppress_ghost_meta);
+        EXPECT_FLOAT_EQ(far_room_open.opac_weight, 0.0f);
+        const auto far_room_occ = gsplat_lfs::eval_behind_surface(
             10.20f, 0.10f, -7.7f, 0.01f, false, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
-        EXPECT_FALSE(far_room.is_deep);
-        EXPECT_FALSE(far_room.suppress_ghost_meta);
-        EXPECT_FLOAT_EQ(far_room.opac_weight, 0.0f);
+        EXPECT_FALSE(far_room_occ.is_deep);
+        EXPECT_TRUE(far_room_occ.suppress_ghost_meta);
+        EXPECT_FLOAT_EQ(far_room_occ.opac_weight, 0.0f);
 
         // NaN bk_lim or NaN depth must safely no-op (never treated as active).
         const float qnan = std::numeric_limits<float>::quiet_NaN();
@@ -3380,11 +3403,13 @@ TEST(Phase1PhotometricTest, SelfSealingAndDistortionGuardedByNormalAndNeighborho
         }
     }
     // 3) Single sparse LAS pixel at (5, 8) with d_las = 5.0m (front violation for (6, 8) whose center prior==0),
+    //    single sparse foreground-outlier LAS pixel at (1, 13) with d_las = 0.80m << dm = 2.2m (must NOT corroborate (2, 13)),
     //    plus single sparse matching LAS pixels at (1, 1) and (27, 7) (d_las = 2.2m matching dm = 2.2m),
     //    leaving (2, 8) in a 0/9 LAS depth-uncertain hole.
-    prior[8 * kW + 5] = 0.50f;  // scale=10 => d_las=5.0m > d_med=2.2m
-    prior[1 * kW + 1] = 0.22f;  // scale=10 => d_las=2.2m matches (2, 2)'s 3x3
-    prior[7 * kW + 27] = 0.22f; // scale=10 => d_las=2.2m matches (28, 8)'s 3x3
+    prior[8 * kW + 5] = 0.50f;   // scale=10 => d_las=5.0m > d_med=2.2m
+    prior[13 * kW + 1] = 0.08f;  // scale=10 => d_las=0.8m < d_med=2.2m - front_tol (foreground outlier)
+    prior[1 * kW + 1] = 0.22f;   // scale=10 => d_las=2.2m matches (2, 2)'s 3x3
+    prior[7 * kW + 27] = 0.22f;  // scale=10 => d_las=2.2m matches (28, 8)'s 3x3
 
     const Tensor d_med = Tensor::from_vector(med, {kH, kW}, Device::CUDA);
     const Tensor d_s1 = Tensor::from_vector(s1, {kH, kW}, Device::CUDA);
@@ -3410,6 +3435,9 @@ TEST(Phase1PhotometricTest, SelfSealingAndDistortionGuardedByNormalAndNeighborho
     // Depth-uncertain 0/9 LAS hole at (2, 8) on a metric LAS dataset: MUST abstain!
     EXPECT_FLOAT_EQ(lim[8 * kW + 2], 0.0f);
     EXPECT_FLOAT_EQ(wt[8 * kW + 2], 0.0f);
+    // Foreground LAS outlier (d_las=0.8m << dm=2.2m) at (1, 13): MUST NOT corroborate (2, 13)!
+    EXPECT_FLOAT_EQ(lim[13 * kW + 2], 0.0f);
+    EXPECT_FLOAT_EQ(wt[13 * kW + 2], 0.0f);
     // Thin scanline gap (2, 2) whose 3x3 touches 1/9 matching LAS at (1, 1): seals cleanly.
     EXPECT_LT(lim[2 * kW + 2], -2.2f);
     EXPECT_GT(wt[2 * kW + 2], 0.0f);
