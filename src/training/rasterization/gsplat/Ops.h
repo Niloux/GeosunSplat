@@ -6,6 +6,7 @@
 
 #include "Common.h"
 #include "TileBatch.h"
+#include <cmath>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <functional>
@@ -535,6 +536,11 @@ namespace gsplat_lfs {
     constexpr float kBehindShallowColorHiSq = 0.20f;  // ||rgb - C_pix|| = 0.447 (full ramp)
     constexpr float kBehindShallowDeepAbsM = 0.035f;  // unconditional deep bound offset past shallow limit
     constexpr float kBehindShallowDeepRel = 0.030f;   // unconditional deep bound relative offset
+    // Local behind-surface shell: self_sealing targets undercoat / double-wall ghosts right
+    // behind the sealed surface and must not cross an air gap to suppress independent distant
+    // background geometry (e.g. a room or building seen past a doorframe or corner).
+    constexpr float kBehindMaxShellAbsM = 0.50f;
+    constexpr float kBehindMaxShellRel = 0.15f;
 
     struct ExtraDepthBwd {
         const float* v_median_depth = nullptr;        // [C, H, W]
@@ -686,7 +692,12 @@ namespace gsplat_lfs {
         const float ref_g,
         const float ref_b) {
         BehindSurfaceEval out{};
-        if (!(is_behind_limit_active(bk_lim) && bk_w > 0.0f && depth > 0.0f)) {
+#ifdef __CUDA_ARCH__
+        const bool finite_inputs = isfinite(depth) && isfinite(bk_lim) && isfinite(bk_w);
+#else
+        const bool finite_inputs = std::isfinite(depth) && std::isfinite(bk_lim) && std::isfinite(bk_w);
+#endif
+        if (!(finite_inputs && is_behind_limit_active(bk_lim) && bk_w > 0.0f && depth > 0.0f)) {
             return out;
         }
         const bool is_planar = (bk_lim < 0.0f);
@@ -697,10 +708,15 @@ namespace gsplat_lfs {
         const float rel_deep = kBehindShallowDeepRel * lim_abs;
         const float deep_off = (kBehindShallowDeepAbsM > rel_deep) ? kBehindShallowDeepAbsM : rel_deep;
         const float deep_lim = is_planar ? (lim_abs + deep_off) : lim_abs;
+        const float rel_shell = kBehindMaxShellRel * lim_abs;
+        const float max_shell_off = (kBehindMaxShellAbsM > rel_shell) ? kBehindMaxShellAbsM : rel_shell;
+        const float max_shell_lim = deep_lim + max_shell_off;
         if (depth > deep_lim) {
-            out.is_deep = true;
-            out.suppress_ghost_meta = true;
-            out.opac_weight = T_cur * bk_w;
+            if (depth <= max_shell_lim) {
+                out.is_deep = true;
+                out.suppress_ghost_meta = true;
+                out.opac_weight = T_cur * bk_w;
+            }
             return out;
         }
         if (is_planar && depth > lim_abs && T_cur <= kBehindShallowMaxT && has_ref_rgb) {

@@ -1552,6 +1552,8 @@ namespace geosun::splat::training::kernels {
                     float dm_d = 0.0f;
                     bool patch_ok = true;
                     bool patch_opaque_all = true;
+                    const bool require_las_anchor = (prior_depth != nullptr && prior_scale > 0.0f);
+                    bool has_verified_las = false;
                     for (int dy = -1; dy <= 1 && patch_ok; ++dy) {
                         const int ny = y + dy;
                         for (int dx = -1; dx <= 1; ++dx) {
@@ -1583,7 +1585,7 @@ namespace geosun::splat::training::kernels {
                                     dm *= rl;
                                 }
                             }
-                            if (prior_depth != nullptr && prior_scale > 0.0f) {
+                            if (require_las_anchor) {
                                 const float tp = prior_depth[nidx];
                                 if (tp >= kMetricMinTargetCode && isfinite(tp)) {
                                     float d_las = prior_scale * tp + prior_shift;
@@ -1597,11 +1599,16 @@ namespace geosun::splat::training::kernels {
                                             }
                                         }
                                         // Never seal behind a rendered front layer / floater sitting in front of verified LAS
-                                        // anywhere in the 3x3 patch (catches sparse-LAS occlusion rims even when center == 0).
+                                        // anywhere in the 3x3 patch (catches sparse-LAS occlusion rims even when center == 0),
+                                        // and require >=1 corroborating LAS pixel in the 3x3 patch when LAS depth is active
+                                        // so depth-uncertain GT==0 holes are never locked as sealed surfaces.
                                         const float front_tol = fmaxf(0.06f, 0.015f * d_las);
                                         if (dm < d_las - front_tol) {
                                             patch_ok = false;
                                             break;
+                                        }
+                                        if (dm <= d_las + front_tol) {
+                                            has_verified_las = true;
                                         }
                                     }
                                 }
@@ -1620,6 +1627,9 @@ namespace geosun::splat::training::kernels {
                             d_med_min = fminf(d_med_min, dm);
                             d_med_max = fmaxf(d_med_max, dm);
                         }
+                    }
+                    if (require_las_anchor && !has_verified_las) {
+                        patch_ok = false;
                     }
                     if (patch_ok && rendered_normal != nullptr && target_normal != nullptr) {
                         float3 t_c = make_float3(0.0f, 0.0f, 0.0f);
