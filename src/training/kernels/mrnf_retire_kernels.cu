@@ -210,7 +210,7 @@ namespace geosun::splat::training::mrnf_strategy {
             return;
         float p = isfinite(peak[idx]) ? peak[idx] : 0.0f;
         // Dead rows land in [-1, -1 + dead_peak), below every live key in [0, 1].
-        // Checked before exchange lift so dead / self-sealed splats are never resurrected by stale history.
+        // Checked before exchange lift so dead splats are never resurrected by stale history.
         if (p < dead_peak) {
             key[idx] = p - 1.0f;
             return;

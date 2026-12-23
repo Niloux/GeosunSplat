@@ -1359,6 +1359,11 @@ namespace geosun::splat::training::kernels {
                         const int ny = y + dy;
                         for (int dx = -1; dx <= 1; ++dx) {
                             const size_t nidx = static_cast<size_t>(ny) * width + (x + dx);
+                            if constexpr (Weighted) {
+                                if (!(load_pixel_weight<true>(pixel_weight, nidx) > 0.0f)) {
+                                    continue;
+                                }
+                            }
                             const float tn = target_depth[nidx];
                             if (!(tn >= kMetricMinTargetCode) || !isfinite(tn)) {
                                 continue;

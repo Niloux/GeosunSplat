@@ -2407,6 +2407,31 @@ TEST(Phase1PhotometricTest, PureFreeSpaceMapRequiresFullNeighborhoodAndUniformWe
     EXPECT_NEAR(lim[38 * kW + 12], 5.40f, 1e-4f);
     EXPECT_NEAR(wt[38 * kW + 12], base_w, base_w * 0.02f);
 
+    // Weighted path: a pixel_weight == 0 neighbor with valid LAS depth must suppress the 3x3
+    // neighborhood around it, while interior weighted pixels scale weight linearly by pixel_weight.
+    std::vector<float> pix_w(static_cast<size_t>(kW * kH), 1.0f);
+    pix_w[static_cast<size_t>(24) * kW + 24] = 0.0f;
+    pix_w[static_cast<size_t>(28) * kW + 28] = 0.5f;
+    const Tensor d_pix_w = Tensor::from_vector(pix_w, {kH, kW}, Device::CUDA);
+    launch_build_free_space_map(
+        d_target.ptr<float>(), kW, kH, kScale, kShift, kWeight,
+        lim_dev.ptr<float>(), wt_dev.ptr<float>(), nullptr, d_pix_w.ptr<float>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto lim_w = lim_dev.cpu().to_vector();
+    const auto wt_w = wt_dev.cpu().to_vector();
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const size_t p = static_cast<size_t>(24 + dy) * kW + (24 + dx);
+            EXPECT_FLOAT_EQ(lim_w[p], 0.0f) << "zero-weight neighbor must suppress 3x3 at dx=" << dx << ", dy=" << dy;
+            EXPECT_FLOAT_EQ(wt_w[p], 0.0f);
+        }
+    }
+    EXPECT_NEAR(lim_w[24 * kW + 26], 5.40f, 1e-4f);
+    EXPECT_NEAR(wt_w[24 * kW + 26], base_w, base_w * 0.02f);
+    EXPECT_NEAR(lim_w[28 * kW + 28], 5.40f, 1e-4f);
+    EXPECT_NEAR(wt_w[28 * kW + 28], base_w * 0.5f, base_w * 0.02f);
+
     // Pure 1x helper contract checks (uniform weight for 0 < depth < fs_lim, 0 otherwise, NaN-safe).
     constexpr float kFsW = 1.0e-5f;
     EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(2.0f, 4.0f, kFsW), kFsW);
@@ -2415,6 +2440,9 @@ TEST(Phase1PhotometricTest, PureFreeSpaceMapRequiresFullNeighborhoodAndUniformWe
     EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(4.0f, 3.5f, kFsW), 0.0f);
     EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(2.2f, -3.5f, kFsW), 0.0f);
     EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(2.2f, 0.0f, kFsW), 0.0f);
+    EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(2.2f, -0.0f, kFsW), 0.0f);
+    EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(2.2f, 3.5f, 0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(2.2f, 3.5f, -kFsW), 0.0f);
     EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(2.2f, std::numeric_limits<float>::quiet_NaN(), kFsW), 0.0f);
     EXPECT_FLOAT_EQ(gsplat_lfs::free_space_effective_weight(std::numeric_limits<float>::quiet_NaN(), 3.5f, kFsW), 0.0f);
 }
@@ -2934,10 +2962,11 @@ TEST(Phase1PhotometricTest, UniformFreeSpaceHasNoWideBoostAndZeroOnNegativeLimit
         geosun::splat::core::CameraModelType::PINHOLE, "uniform_fs_parity.png", {}, {}, kW, kH, 0, 0);
 
     // Wide splat at z=2.0m (s_mid = 0.5m) with uniform 1x free_space:
-    //   - fs_lim = +5.0m: exact 1x base weight (NO 10x wide-air boost!) matching across pix, splat, micro.
-    //   - fs_lim = -5.0m: inactive (exact 0 opacity gradient; no signed dual-mode).
+    //   - fs_lim = +5.0m, fs_wt = 1e-4: exact 1x base weight (NO 10x wide-air boost!) matching across pix, splat, micro.
+    //   - fs_lim = -5.0m / -0.0f: inactive (exact 0 opacity gradient; no signed dual-mode).
     //   - fs_lim = +1.5m: splat behind limit -> exact 0 opacity gradient.
-    auto run_fs = [&](const float fs_lim_val) {
+    //   - fs_wt = 0.0f / -1e-4f: non-positive weight -> exact 0 opacity gradient.
+    auto run_fs = [&](const float fs_lim_val, const float fs_wt_val = 1e-4f) {
         SplatData splats(
             0,
             Tensor::from_vector({0.0f, 0.0f, 2.0f}, {1, 3}, Device::CUDA),
@@ -2954,7 +2983,7 @@ TEST(Phase1PhotometricTest, UniformFreeSpaceHasNoWideBoostAndZeroOnNegativeLimit
         const Tensor zero_depth_sq = Tensor::zeros({kH, kW}, Device::CUDA);
         const Tensor zero_normal = Tensor::zeros({3, kH, kW}, Device::CUDA);
         const Tensor fs_lim = Tensor::full({kH, kW}, fs_lim_val, Device::CUDA, DataType::Float32);
-        const Tensor fs_wt = Tensor::full({kH, kW}, 1e-4f, Device::CUDA, DataType::Float32);
+        const Tensor fs_wt = Tensor::full({kH, kW}, fs_wt_val, Device::CUDA, DataType::Float32);
 
         auto fwd = gsplat_rasterize_forward(cam, splats, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, true);
         EXPECT_TRUE(fwd.has_value()) << fwd.error();
@@ -3030,7 +3059,10 @@ TEST(Phase1PhotometricTest, UniformFreeSpaceHasNoWideBoostAndZeroOnNegativeLimit
     // actual ~0.0028 (legacy 10x wide-air boost was ~0.028).
     const auto [pos_p, pos_s, pos_m] = run_fs(5.0f);
     const auto [neg_p, neg_s, neg_m] = run_fs(-5.0f);
+    const auto [nzero_p, nzero_s, nzero_m] = run_fs(-0.0f);
     const auto [near_p, near_s, near_m] = run_fs(1.5f);
+    const auto [zw_p, zw_s, zw_m] = run_fs(5.0f, 0.0f);
+    const auto [nw_p, nw_s, nw_m] = run_fs(5.0f, -1e-4f);
 
     EXPECT_GT(pos_p, 1e-4f);
     EXPECT_LT(pos_p, 0.005f) << "Uniform 1x free_space must never apply 10x wide-air boost";
@@ -3041,7 +3073,19 @@ TEST(Phase1PhotometricTest, UniformFreeSpaceHasNoWideBoostAndZeroOnNegativeLimit
     EXPECT_FLOAT_EQ(neg_s, 0.0f);
     EXPECT_FLOAT_EQ(neg_m, 0.0f);
 
+    EXPECT_FLOAT_EQ(nzero_p, 0.0f) << "-0.0f fs_lim must be inactive across all 3 backward kernels";
+    EXPECT_FLOAT_EQ(nzero_s, 0.0f);
+    EXPECT_FLOAT_EQ(nzero_m, 0.0f);
+
     EXPECT_FLOAT_EQ(near_p, 0.0f) << "Splat at or behind fs_lim must receive zero free_space grad";
     EXPECT_FLOAT_EQ(near_s, 0.0f);
     EXPECT_FLOAT_EQ(near_m, 0.0f);
+
+    EXPECT_FLOAT_EQ(zw_p, 0.0f) << "Zero fs_wt must produce zero free_space grad";
+    EXPECT_FLOAT_EQ(zw_s, 0.0f);
+    EXPECT_FLOAT_EQ(zw_m, 0.0f);
+
+    EXPECT_FLOAT_EQ(nw_p, 0.0f) << "Negative fs_wt must produce zero free_space grad";
+    EXPECT_FLOAT_EQ(nw_s, 0.0f);
+    EXPECT_FLOAT_EQ(nw_m, 0.0f);
 }

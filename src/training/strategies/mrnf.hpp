@@ -243,7 +243,7 @@ namespace geosun::splat::training {
         // Adds the retirees to prune_mask and returns their count.
         size_t mark_retirees(int iter, geosun::splat::core::Tensor& prune_mask);
         [[nodiscard]] geosun::splat::core::Tensor build_prune_mask();
-        void prune_at_step(int iter, bool flush_peaks);
+        void prune_at_step(bool flush_peaks);
 
         void refine(int iter);
         struct GrowthResult {
@@ -359,7 +359,7 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor _exchange_free_before_growth; // free slots right before growth
         int _exchange_windows = 0;                      // windows in the current importance memory
 
-        // Peak rows of the retire quota and keep covered; transient (fresh after a resume).
+        // Peak rows of the retire quota; transient (fresh after a resume).
         geosun::splat::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
         geosun::splat::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
         geosun::splat::core::Tensor _renders;                                             // [N] steps rendered since birth

@@ -2,10 +2,9 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-// MRNF retire quota and keep covered, both read from the peak rows: the largest blend weight each splat
+// MRNF retire quota, read from the peak rows: the largest blend weight each splat
 // reached in a recent view and its renders since birth. At the cap, each refine frees the splats that
-// never reach a photo or show the least of their opacity, and large splats hidden behind others are
-// spared the decay they cannot undo.
+// never reach a photo or show the least of their opacity.
 
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "kernels/mrnf_kernels.hpp"

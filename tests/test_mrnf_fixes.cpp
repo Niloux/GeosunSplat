@@ -1451,7 +1451,7 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     //   2: low-v newly-occluded decaying splat (views=0.167, w_peak=0.85, bp=0.05 -> reach 0.168)
     //   3: dead splat (views=0, bp=0 -> key=-1.0)
     //   4..331: healthy solid scene (10 views, w_peak=0.85, bp=0.85)
-    //   332: high-v0 dead/self-sealed splat (stale views=10, w_peak=0.85, bp=0.005 < dead_peak -> MUST stay DEAD!)
+    //   332: high-v0 dead splat (stale views=10, w_peak=0.85, bp=0.005 < dead_peak -> MUST stay DEAD!)
     //   333: high-v0 newly-occluded decaying splat (stale views=10, w_peak=0.85, bp=0.05 -> reach 0.168, NOT frozen!)
     // Placing 332/333 at the end ensures ascending index tie-breaking at key=1.0 can never mask a bug.
     splats._densification_info.zero_();
@@ -1478,7 +1478,7 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     bp[1] = 0.35f;    // occluded floor blob -> reach 0.35 / 0.85 = 0.412
     bp[2] = 0.05f;    // low-v newly occluded -> lifted to 0.05/0.35 = 0.143 -> reach 0.168
     bp[3] = 0.00f;    // dead splat -> key = -1.0
-    bp[332] = 0.005f; // high-v0 dead/self-sealed splat (< dead_peak 0.01) -> MUST remain dead (key = -0.995)!
+    bp[332] = 0.005f; // high-v0 dead splat (< dead_peak 0.01) -> MUST remain dead (key = -0.995)!
     bp[333] = 0.05f;  // high-v0 newly occluded decaying splat -> lifted to 0.05/0.35 = 0.143 -> reach 0.168 (< 0.412!)
     mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
 
@@ -1488,7 +1488,7 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     ASSERT_EQ(marked5, 5u);
     const auto p5 = prune5.cpu().to_vector_bool();
     EXPECT_TRUE(p5[3]) << "Dead splat 3 must retire";
-    EXPECT_TRUE(p5[332]) << "High-v0 dead/self-sealed splat 332 must NOT be resurrected by stale exchange history";
+    EXPECT_TRUE(p5[332]) << "High-v0 dead splat 332 must NOT be resurrected by stale exchange history";
     EXPECT_TRUE(p5[2]) << "Low-v newly-occluded splat 2 must retire promptly";
     EXPECT_TRUE(p5[333]) << "High-v0 newly-occluded splat 333 must retire promptly without multi-epoch freeze";
     EXPECT_TRUE(p5[1]) << "Occluded blob 1 must retire ahead of active 2-view solid wall 0";

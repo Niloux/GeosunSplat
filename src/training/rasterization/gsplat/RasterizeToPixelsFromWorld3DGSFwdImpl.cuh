@@ -1106,7 +1106,7 @@ namespace gsplat_lfs {
 
         struct alignas(16) FwdVsStageBuf {
             float4 gro0_opac[kFwdVsStage64];
-            float4 mt0_smid[kFwdVsStage64];
+            float4 mt0_pad[kFwdVsStage64];
             float4 mt1_mgd[kFwdVsStage64];
             float4 mt2_pad[kFwdVsStage64];
             float4 col0[kHasCol0 ? kFwdVsStage64 : 1];
@@ -1298,7 +1298,7 @@ namespace gsplat_lfs {
                     const float4 f1 = __ldg(vs_ptr + 1);
                     const float4 f2 = __ldg(vs_ptr + 2);
                     const float4 f3 = __ldg(vs_ptr + 3);
-                    s_u.st.mt0_smid[tr] = f1;
+                    s_u.st.mt0_pad[tr] = f1;
                     s_u.st.mt1_mgd[tr] = f2;
                     s_u.st.mt2_pad[tr] = f3;
                     if constexpr (kCachedRays && !kGlobalShutter && kLinRs) {
@@ -1354,7 +1354,7 @@ namespace gsplat_lfs {
                     bool hit_t = false;
                     if (!done) {
                         const float4 g0_op = s_u.st.gro0_opac[t];
-                        const float4 mt0 = s_u.st.mt0_smid[t];
+                        const float4 mt0 = s_u.st.mt0_pad[t];
                         const float4 mt1 = s_u.st.mt1_mgd[t];
                         const float4 mt2 = s_u.st.mt2_pad[t];
                         const mat3 iscl_rot(

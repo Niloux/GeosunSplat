@@ -179,7 +179,7 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t K,
         void* stream = nullptr);
 
-    // Opacity floor for reach-based retirement, exchange scoring, and keep-covered protection:
+    // Opacity floor for reach-based retirement and exchange scoring:
     // splats at or above this opacity are treated as solid surfaces (ranked by pure reach);
     // fainter splats rank by peak / floor so front-floating haze and large translucent veils
     // cannot outscore solid geometry.
@@ -317,7 +317,7 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    // Retire quota and keep covered (mrnf_retire_kernels.cu).
+    // Retire quota (mrnf_retire_kernels.cu).
     // Peak blend weight, one launch per training step after the backward: renders += 1 where step_peak > 0,
     // peak = max(peak x peak_decay, step_peak), and step_peak is cleared for the next step.
     // GUT also records the renders in the current refinement window when requested.

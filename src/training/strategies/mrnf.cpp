@@ -824,7 +824,7 @@ namespace geosun::splat::training {
 
         if (iter == static_cast<int>(_params->stop_refine)) {
             clip_and_decay_screen_share();
-            prune_at_step(iter, /*flush_peaks=*/true);
+            prune_at_step(/*flush_peaks=*/true);
             _splat_data->_densification_info = Tensor::empty({0});
             if (iter >= static_cast<int>(_params->iterations)) {
                 _splat_data->_max_screen_share = Tensor::empty({0});
@@ -862,7 +862,7 @@ namespace geosun::splat::training {
                     clip_and_decay_screen_share();
                 }
                 if (final_iter) {
-                    prune_at_step(iter, /*flush_peaks=*/false);
+                    prune_at_step(/*flush_peaks=*/false);
                     _splat_data->_max_screen_share = Tensor::empty({0});
                     publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
                 }
@@ -1151,7 +1151,7 @@ namespace geosun::splat::training {
                 iter % _params->refine_every == 0);
     }
 
-    void MRNF::prune_at_step(const int /*iter*/, const bool flush_peaks) {
+    void MRNF::prune_at_step(const bool flush_peaks) {
         if (!_splat_data || _splat_data->size() == 0 || !_optimizer)
             return;
         if (flush_peaks)
