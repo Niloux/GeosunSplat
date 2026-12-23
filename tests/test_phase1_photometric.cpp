@@ -1733,7 +1733,7 @@ TEST(Phase1PhotometricTest, NormalLossPenalizesOpposingTiltedBladesWithoutVector
 TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceAndExemptsCreases) {
     using namespace geosun::splat::core;
 
-    constexpr uint32_t kN = 10u;
+    constexpr uint32_t kN = 14u;
     constexpr float kW = 0.02f;
     constexpr float kTinyW = 1.0e-20f;
     constexpr double kNoiseFloor = 0.08;
@@ -1741,18 +1741,23 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
     const float th40 = 40.0f * 3.14159265f / 180.0f;
     const float th70 = 70.0f * 3.14159265f / 180.0f;
     const float th4 = 4.0f * 3.14159265f / 180.0f;
+    const float th10 = 10.0f * 3.14159265f / 180.0f;
     const float th35 = 35.0f * 3.14159265f / 180.0f;
 
     // 0: Horizontal shelf on planar wall: s=(9mm along X, 0.34mm along Y, 3.5mm sticking out along Z).
-    // 1: 40-deg tilted disk on planar wall: s=(9mm, 9mm, 0.3mm), thin Z (0.3mm < 0.04*9mm) gets exact zero scale grad.
+    // 1: 40-deg tilted disk on planar wall: s=(9mm, 9mm, 0.3mm), exact zero in-plane scale shrink, pure rotation torque.
     // 2: 70-deg tilted ellipsoid: s=(9mm, 4.5mm, 0.3mm), proves monotone rotation torque even at large tilt (no L1 flip).
-    // 3: Isotropic sphere s=(5mm, 5mm, 5mm) at arbitrary orientation: exact zero rotation torque (SO(3)-equivariant).
+    // 3: Isotropic sphere s=(5mm, 5mm, 5mm) at arbitrary orientation: exact zero rotation torque (SO(3)-equivariant), per-axis FD.
     // 4: Aligned flat wall surfel within 4-deg normal-map noise: exact zero grad on all scales and quats.
     // 5: Equal 90-deg dihedral crease (50% (0,0,-1) + 50% (1,0,0), c_g = cos 45 = 0.7071): surfel on Plane 1 -> exact zero!
     // 6: Asymmetric 90-deg crease (75% (0,0,-1) + 25% (1,0,0)): surfel on majority Plane 1 -> exact zero!
     // 7: Resolution-invariant tiny W = 1e-20 horizontal shelf: must produce exact scaled Z shrink (not zeroed by abs cutoff).
     // 8: Degenerate zero quaternion with active nprior: must emit exact 0 (zero NaN poisoning).
     // 9: NaN log-scale component with active nprior: must emit exact 0 (zero NaN poisoning).
+    // 10: Unequal 3-axis tilted thick ellipsoid s=(10mm, 5mm, 2mm) with all u_k != 0, d_k > 0 -> multi-axis q_ray + q_proj FD.
+    // 11: Aligned slightly-thick wall s=(10mm, 10mm, 0.85mm) where q_proj <= r_floor^2 < q_ray -> wrote_gR==false, Z shrink active.
+    // 12: Sub-micron 33:1 flat surfel straddling raw_scale < -14: (-12.5, -12.5, -16.0) tilted 10 deg -> exact zero scale grad.
+    // 13: Giant outdoor 20:1 aligned flat surfel straddling raw_scale > +4: (5.0, 5.0, 2.0) -> exact zero scale & quat grad.
     const std::vector<float> means_h(kN * 3u, 0.0f);
     const std::vector<float> scales_h = {
         std::log(0.0090f), std::log(0.00034f), std::log(0.0035f),
@@ -1765,6 +1770,10 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
         std::log(0.0090f), std::log(0.00034f), std::log(0.0035f),
         std::log(0.0090f), std::log(0.00034f), std::log(0.0035f),
         kNan, std::log(0.0090f), std::log(0.0035f),
+        std::log(0.0100f), std::log(0.0050f), std::log(0.0020f),
+        std::log(0.0100f), std::log(0.0100f), std::log(0.00085f),
+        -12.5f, -12.5f, -16.0f,
+        5.0f, 5.0f, 2.0f,
     };
     const std::vector<float> quats_h = {
         1.0f, 0.0f, 0.0f, 0.0f,
@@ -1777,6 +1786,10 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
         1.0f, 0.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.82f, 0.34f, -0.41f, 0.21f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        std::cos(0.5f * th10), std::sin(0.5f * th10), 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 0.0f,
     };
     const std::vector<float> viewmat_h = {
@@ -1794,6 +1807,10 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
         0.50f * kW, 0.0f, -0.50f * kW, kW,
         0.25f * kW, 0.0f, -0.75f * kW, kW,
         0.0f, 0.0f, -kTinyW, kTinyW,
+        0.0f, 0.0f, -kW, kW,
+        0.0f, 0.0f, -kW, kW,
+        0.0f, 0.0f, -kW, kW,
+        0.0f, 0.0f, -kW, kW,
         0.0f, 0.0f, -kW, kW,
         0.0f, 0.0f, -kW, kW,
     };
@@ -1817,10 +1834,12 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
     const auto vs = v_scales.cpu().to_vector();
     const auto vq = v_quats.cpu().to_vector();
 
-    // Exact double-precision scalar energy matching accumulate_normal_flatness_vjp (s_max detached).
-    auto eval_flat_energy = [&](const double ls0, const double ls1, const double ls2,
-                                const double qw, const double qx, const double qy, const double qz,
-                                const double s_max_ref, const double W_val) {
+    // Exact double-precision scalar energies matching accumulate_normal_flatness_vjp (s_max detached):
+    //   eval_rot_energy: projection slab variance q_proj (drives gR)
+    //   eval_scale_energy: ray-intersection thickness q_ray (drives g_log_scale)
+    auto eval_rot_energy = [&](const double ls0, const double ls1, const double ls2,
+                               const double qw, const double qx, const double qy, const double qz,
+                               const double s_max_ref, const double W_val) {
         const double inv_n = 1.0 / std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
         const double w = qw * inv_n, x = qx * inv_n, y = qy * inv_n, z = qz * inv_n;
         // t_w = (0, 0, -1) -> u_k = -R[2][k] (3rd row of R)
@@ -1842,6 +1861,29 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
         const double ell = 0.5 * std::log(q / r_floor2);
         return 0.5 * W_val * ell * ell;
     };
+    auto eval_scale_energy = [&](const double ls0, const double ls1, const double ls2,
+                                 const double qw, const double qx, const double qy, const double qz,
+                                 const double s_max_ref, const double W_val) {
+        const double inv_n = 1.0 / std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+        const double w = qw * inv_n, x = qx * inv_n, y = qy * inv_n, z = qz * inv_n;
+        const double u[3] = {
+            -(2.0 * (x * z - w * y)),
+            -(2.0 * (y * z + w * x)),
+            -(1.0 - 2.0 * (x * x + y * y)),
+        };
+        const double r_floor2 = kNoiseFloor * kNoiseFloor;
+        const double r_axis2 = 0.25 * r_floor2;
+        const double s[3] = {std::exp(ls0), std::exp(ls1), std::exp(ls2)};
+        double p = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const double sh = s[k] / s_max_ref;
+            p += (u[k] * u[k]) / std::max(sh * sh, r_axis2);
+        }
+        const double q_ray = 1.0 / p;
+        if (q_ray <= r_floor2) return 0.0;
+        const double ell = 0.5 * std::log(q_ray / r_floor2);
+        return 0.5 * W_val * ell * ell;
+    };
 
     // Row 0 (horizontal shelf): shrinks ONLY protruding Z; orthogonal X & Y stroke axes are exact zero.
     EXPECT_FLOAT_EQ(vs[0 * 3 + 0], 0.0f);
@@ -1849,13 +1891,19 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
     EXPECT_GT(vs[0 * 3 + 2], 1.0e-3f);
     {
         constexpr double kEps = 1.0e-5;
-        const double fd_z = (eval_flat_energy(scales_h[0], scales_h[1], double(scales_h[2]) + kEps,
-                                              1, 0, 0, 0, 0.0090, kW) -
-                             eval_flat_energy(scales_h[0], scales_h[1], double(scales_h[2]) - kEps,
-                                              1, 0, 0, 0, 0.0090, kW)) /
+        const double fd_z = (eval_scale_energy(scales_h[0], scales_h[1], double(scales_h[2]) + kEps,
+                                               1, 0, 0, 0, 0.0090, kW) -
+                             eval_scale_energy(scales_h[0], scales_h[1], double(scales_h[2]) - kEps,
+                                               1, 0, 0, 0, 0.0090, kW)) /
                             (2.0 * kEps);
         EXPECT_NEAR(vs[0 * 3 + 2], float(fd_z), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd_z))));
     }
+
+    // Row 1 (40-deg tilted flat disk): already-flat surfel must NOT shrink in-plane axes (exact zero scale grad),
+    // while rotation torque still drives tilt cleanly toward 0.
+    EXPECT_FLOAT_EQ(vs[1 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs[1 * 3 + 1], 0.0f);
+    EXPECT_FLOAT_EQ(vs[1 * 3 + 2], 0.0f);
 
     // Row 1 (40-deg tilted disk) & Row 2 (70-deg tilted ellipsoid):
     // thin Z axis (0.3mm < 0.36mm) receives exact zero scale grad, all grads match FD, and torque reduces tilt (> 0).
@@ -1870,8 +1918,8 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
             double p[3] = {ls0, ls1, ls2}, m[3] = {ls0, ls1, ls2};
             p[a] += kEps;
             m[a] -= kEps;
-            const double fd = (eval_flat_energy(p[0], p[1], p[2], qw, qx, qy, qz, 0.0090, kW) -
-                               eval_flat_energy(m[0], m[1], m[2], qw, qx, qy, qz, 0.0090, kW)) /
+            const double fd = (eval_scale_energy(p[0], p[1], p[2], qw, qx, qy, qz, 0.0090, kW) -
+                               eval_scale_energy(m[0], m[1], m[2], qw, qx, qy, qz, 0.0090, kW)) /
                               (2.0 * kEps);
             EXPECT_NEAR(vs[row * 3 + a], float(fd), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd))))
                 << "row " << row << " scale " << a;
@@ -1880,19 +1928,35 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
             double p[4] = {qw, qx, qy, qz}, m[4] = {qw, qx, qy, qz};
             p[a] += kEps;
             m[a] -= kEps;
-            const double fd = (eval_flat_energy(ls0, ls1, ls2, p[0], p[1], p[2], p[3], 0.0090, kW) -
-                               eval_flat_energy(ls0, ls1, ls2, m[0], m[1], m[2], m[3], 0.0090, kW)) /
+            const double fd = (eval_rot_energy(ls0, ls1, ls2, p[0], p[1], p[2], p[3], 0.0090, kW) -
+                               eval_rot_energy(ls0, ls1, ls2, m[0], m[1], m[2], m[3], 0.0090, kW)) /
                               (2.0 * kEps);
             EXPECT_NEAR(vq[row * 4 + a], float(fd), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd))))
                 << "row " << row << " quat " << a;
         }
     }
 
-    // Row 3 (isotropic sphere): exact zero rotation torque (SO(3)-invariant), positive scale shrink.
+    // Row 3 (isotropic sphere): exact zero rotation torque (SO(3)-invariant), per-axis FD scale shrink.
     for (int a = 0; a < 4; ++a) {
         EXPECT_NEAR(vq[3 * 4 + a], 0.0f, 1.0e-6f) << "sphere quat " << a;
     }
     EXPECT_GT(vs[3 * 3 + 0] + vs[3 * 3 + 1] + vs[3 * 3 + 2], 1.0e-3f);
+    {
+        constexpr double kEps = 1.0e-5;
+        const double ls0 = scales_h[3 * 3 + 0], ls1 = scales_h[3 * 3 + 1], ls2 = scales_h[3 * 3 + 2];
+        const double qw = quats_h[3 * 4 + 0], qx = quats_h[3 * 4 + 1],
+                     qy = quats_h[3 * 4 + 2], qz = quats_h[3 * 4 + 3];
+        for (int a = 0; a < 3; ++a) {
+            double p[3] = {ls0, ls1, ls2}, m[3] = {ls0, ls1, ls2};
+            p[a] += kEps;
+            m[a] -= kEps;
+            const double fd = (eval_scale_energy(p[0], p[1], p[2], qw, qx, qy, qz, 0.0050, kW) -
+                               eval_scale_energy(m[0], m[1], m[2], qw, qx, qy, qz, 0.0050, kW)) /
+                              (2.0 * kEps);
+            EXPECT_NEAR(vs[3 * 3 + a], float(fd), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd))))
+                << "sphere scale " << a;
+        }
+    }
 
     // Rows 4..6 (4-deg noise wall, equal 90-deg crease, asymmetric 90-deg crease): exact zero grad!
     for (uint32_t r = 4u; r <= 6u; ++r) {
@@ -1922,6 +1986,66 @@ TEST(Phase1PhotometricTest, NormalFlatnessVjpIsIsotropicMatchesFiniteDifferenceA
             EXPECT_FLOAT_EQ(vq[r * 4 + a], 0.0f) << "row " << r << " quat " << a;
         }
     }
+
+    // Row 10 (unequal 3-axis tilted thick ellipsoid): all 3 axes active in q_ray & q_proj -> full FD check.
+    {
+        constexpr double kEps = 1.0e-5;
+        const double ls0 = scales_h[10 * 3 + 0], ls1 = scales_h[10 * 3 + 1], ls2 = scales_h[10 * 3 + 2];
+        const double qw = quats_h[10 * 4 + 0], qx = quats_h[10 * 4 + 1],
+                     qy = quats_h[10 * 4 + 2], qz = quats_h[10 * 4 + 3];
+        for (int a = 0; a < 3; ++a) {
+            EXPECT_GT(vs[10 * 3 + a], 1.0e-5f) << "row 10 scale " << a << " must be active";
+            double p[3] = {ls0, ls1, ls2}, m[3] = {ls0, ls1, ls2};
+            p[a] += kEps;
+            m[a] -= kEps;
+            const double fd = (eval_scale_energy(p[0], p[1], p[2], qw, qx, qy, qz, 0.0100, kW) -
+                               eval_scale_energy(m[0], m[1], m[2], qw, qx, qy, qz, 0.0100, kW)) /
+                              (2.0 * kEps);
+            EXPECT_NEAR(vs[10 * 3 + a], float(fd), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd))))
+                << "row 10 scale " << a;
+        }
+        for (int a = 0; a < 4; ++a) {
+            double p[4] = {qw, qx, qy, qz}, m[4] = {qw, qx, qy, qz};
+            p[a] += kEps;
+            m[a] -= kEps;
+            const double fd = (eval_rot_energy(ls0, ls1, ls2, p[0], p[1], p[2], p[3], 0.0100, kW) -
+                               eval_rot_energy(ls0, ls1, ls2, m[0], m[1], m[2], m[3], 0.0100, kW)) /
+                              (2.0 * kEps);
+            EXPECT_NEAR(vq[10 * 4 + a], float(fd), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd))))
+                << "row 10 quat " << a;
+        }
+    }
+
+    // Row 11 (aligned 0.85mm / 10mm slightly-thick wall): q_proj <= r_floor^2 < q_ray -> wrote_gR == false,
+    // exact zero quat grad, and Z scale shrink must still be written back and match FD.
+    EXPECT_FLOAT_EQ(vs[11 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs[11 * 3 + 1], 0.0f);
+    EXPECT_GT(vs[11 * 3 + 2], 1.0e-4f);
+    for (int a = 0; a < 4; ++a) {
+        EXPECT_FLOAT_EQ(vq[11 * 4 + a], 0.0f) << "row 11 quat " << a;
+    }
+    {
+        constexpr double kEps = 1.0e-5;
+        const double fd_z = (eval_scale_energy(scales_h[11 * 3 + 0], scales_h[11 * 3 + 1],
+                                               double(scales_h[11 * 3 + 2]) + kEps,
+                                               1, 0, 0, 0, 0.0100, kW) -
+                             eval_scale_energy(scales_h[11 * 3 + 0], scales_h[11 * 3 + 1],
+                                               double(scales_h[11 * 3 + 2]) - kEps,
+                                               1, 0, 0, 0, 0.0100, kW)) /
+                            (2.0 * kEps);
+        EXPECT_NEAR(vs[11 * 3 + 2], float(fd_z), std::max(1.0e-6f, 1.0e-3f * std::fabs(float(fd_z))));
+    }
+
+    // Row 12 (sub-micron flat surfel straddling -14) & Row 13 (giant outdoor flat surfel straddling +4):
+    // log-space ratio invariance guarantees exact zero false scale shrink across extreme world scales.
+    for (int a = 0; a < 3; ++a) {
+        EXPECT_FLOAT_EQ(vs[12 * 3 + a], 0.0f) << "row 12 scale " << a;
+        EXPECT_FLOAT_EQ(vs[13 * 3 + a], 0.0f) << "row 13 scale " << a;
+    }
+    EXPECT_GT(vq[12 * 4 + 1], 1.0e-3f) << "row 12 10-deg tilt must still emit rotation torque";
+    for (int a = 0; a < 4; ++a) {
+        EXPECT_FLOAT_EQ(vq[13 * 4 + a], 0.0f) << "row 13 quat " << a;
+    }
 }
 
 TEST(Phase1PhotometricTest, UnifiedNormalPriorBackwardParityAcrossMicroSplatPixelAndMasks) {
@@ -1932,7 +2056,8 @@ TEST(Phase1PhotometricTest, UnifiedNormalPriorBackwardParityAcrossMicroSplatPixe
     constexpr int kW = 64;
     constexpr int kH = 64;
     constexpr size_t kPix = static_cast<size_t>(kW) * kH;
-    constexpr size_t kN = 4;
+    constexpr size_t kN = 6;
+    const float th40 = 40.0f * 3.14159265f / 180.0f;
 
     Camera cam(
         Tensor::eye(3, Device::CPU),
@@ -1944,30 +2069,38 @@ TEST(Phase1PhotometricTest, UnifiedNormalPriorBackwardParityAcrossMicroSplatPixe
         std::filesystem::path{}, std::filesystem::path{},
         kW, kH, 0);
 
-    // 4 well-separated splats at Z = 2.0m (plus splat 1 occluded directly behind splat 0 along the same ray at Z = 2.2m):
+    // 6 well-separated splats at Z = 2.0m (plus splat 1 occluded directly behind splat 0 along the same ray at Z = 2.2m):
     //   0: Front horizontal shelf at (-0.45, -0.45, 2.0) on planar Solid wall -> strong Z-scale shrink.
     //   1: Smaller horizontal shelf at (-0.495, -0.495, 2.2) directly behind splat 0's opaque core -> occluded (T << 1).
     //   2: Flat wall surfel at (+0.45, -0.45, 2.0) straddling 90-deg normal corner seam (x == 45) -> zero flatness grad.
     //   3: Horizontal shelf at (-0.45, +0.45, 2.0) inside Transition (192) mask band -> zero flatness grad.
+    //   4: 40-deg tilted flat surfel at (+0.28, +0.28, 2.0) on Solid wall -> pure rotation, exact zero scale grad.
+    //   5: Aligned slightly-thick wall at (+0.72, +0.72, 2.0) (s_hat_z = 0.085) -> wrote_gR == false, Z-scale shrink active.
     const std::vector<float> means_h = {
         -0.450f, -0.450f, 2.00f,
         -0.495f, -0.495f, 2.20f,
          0.450f, -0.450f, 2.00f,
         -0.450f,  0.450f, 2.00f,
+         0.280f,  0.280f, 2.00f,
+         0.720f,  0.720f, 2.00f,
     };
     const std::vector<float> scales_h = {
         std::log(0.12f), std::log(0.08f), std::log(0.06f),
         std::log(0.04f), std::log(0.015f), std::log(0.025f),
         std::log(0.10f), std::log(0.10f), std::log(0.002f),
         std::log(0.10f), std::log(0.04f), std::log(0.06f),
+        std::log(0.05f), std::log(0.05f), std::log(0.0015f),
+        std::log(0.05f), std::log(0.05f), std::log(0.00425f),
     };
     const std::vector<float> quats_h = {
         1.0f, 0.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 0.0f,
+        std::cos(0.5f * th40), std::sin(0.5f * th40), 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
     };
-    const std::vector<float> opacs_h = {6.0f, 4.0f, 4.0f, 4.0f}; // sigmoid(6) = 0.9975 (opaque front core)
+    const std::vector<float> opacs_h = {6.0f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f}; // sigmoid(6) = 0.9975 (opaque front core)
 
     SplatData splats(
         0,
@@ -2139,6 +2272,20 @@ TEST(Phase1PhotometricTest, UnifiedNormalPriorBackwardParityAcrossMicroSplatPixe
     EXPECT_FLOAT_EQ(vs_micro[3 * 3 + 0], 0.0f);
     EXPECT_FLOAT_EQ(vs_micro[3 * 3 + 1], 0.0f);
     EXPECT_FLOAT_EQ(vs_micro[3 * 3 + 2], 0.0f);
+
+    // Splat 4 (40-deg tilted flat surfel on Solid wall): exact zero in-plane scale shrink, active rotation torque!
+    EXPECT_FLOAT_EQ(vs_micro[4 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs_micro[4 * 3 + 1], 0.0f);
+    EXPECT_FLOAT_EQ(vs_micro[4 * 3 + 2], 0.0f);
+    EXPECT_GT(vq_micro[4 * 4 + 1], 1.0e-4f);
+
+    // Splat 5 (aligned 0.085 slightly-thick wall): wrote_gR == false, Z-scale shrink must still be written back!
+    EXPECT_FLOAT_EQ(vs_micro[5 * 3 + 0], 0.0f);
+    EXPECT_FLOAT_EQ(vs_micro[5 * 3 + 1], 0.0f);
+    EXPECT_GT(vs_micro[5 * 3 + 2], 1.0e-5f);
+    for (int a = 0; a < 4; ++a) {
+        EXPECT_NEAR(vq_micro[5 * 4 + a], 0.0f, 1.0e-6f) << "splat 5 quat " << a;
+    }
 
     // 4) Batched non-AoS compact_vjp fallback with strict LIFO arena_hooks (available_bytes() == 0
     //    forces use_aos = false): verifies strict LIFO rewind order (nprior below compact_vjp) and parity!

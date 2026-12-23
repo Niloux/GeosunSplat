@@ -32,22 +32,39 @@ namespace gsplat_lfs {
     // face), a surfel lying on the majority face has sin(theta) <= sqrt(1 - c_g^2),
     // guaranteeing exact zero false-positive flattening at corners and curved edges.
     //
-    // The isotropic excess-covariance normal variance along world target normal t_w:
-    //   s_hat_k = s_k / stopgrad(s_max),  d_k = max(0, s_hat_k^2 - r_axis^2)
-    //   q       = sum_k d_k * (r_k . t_w)^2   (= t_w^T (Sigma - r_axis^2 s_max^2 I)_+ t_w / s_max^2)
-    //   ell     = max(0, 0.5 * log(q / r_floor^2))
-    //   E_flat  = 0.5 * W_sum * ell^2
+    // Two canonical dimensionless ellipsoid widths along world target normal t_w,
+    // using s_hat_k = s_k / stopgrad(s_max), d_k = max(0, s_hat_k^2 - r_axis^2),
+    // and u_k = r_k . t_w:
     //
-    // Properties:
-    //   1. SO(3)-equivariant (exact zero torque on spheres; monotone rotation torque
-    //      aligning shorter axes to t_w for all tilt angles in (0, 90 deg)).
-    //   2. Scale-invariant in log_scales: dE/d(log s_k) = W_sum * ell * (s_hat_k^2 u_k^2 / q)
-    //      stays O(W_sum) even as residual shelves thin toward r_floor, with no ad-hoc multiplier.
-    //   3. Exact zero scale grad on already-thin axes (s_k <= r_axis * s_max, aspect >= 25:1),
-    //      preventing Adam from collapsing s_min.
-    //   4. Exact zero grad on aligned walls within normal-map noise (q <= r_floor^2).
-    //   5. Direct normal-axis scale shrink on 90-deg horizontal shelves with exact
-    //      zero distortion of orthogonal in-plane stroke axes.
+    //   1. Projection slab variance (drives pure SO(3) rotation gR):
+    //        q_proj   = sum_k d_k * u_k^2   (= t_w^T (Sigma - r_axis^2 s_max^2 I)_+ t_w / s_max^2)
+    //        ell_rot  = max(0, 0.5 * log(q_proj / r_floor^2))
+    //        E_rot    = 0.5 * W_sum * ell_rot^2
+    //
+    //   2. Ray-intersection half-thickness along t_w (drives scale flattening g_log_scale):
+    //        q_ray     = 1 / sum_k (u_k^2 / max(s_hat_k^2, r_axis^2))
+    //                  = (t_w^T max(Sigma, r_axis^2 s_max^2 I)^{-1} t_w)^{-1} / s_max^2
+    //        ell_scale = max(0, 0.5 * log(q_ray / r_floor^2))
+    //        E_scale   = 0.5 * W_sum * ell_scale^2
+    //
+    // Why separate q_proj (rotation) and q_ray (scale):
+    //   Differentiating q_proj w.r.t. log_scales with s_max detached cancels u_k^2 against
+    //   q_proj ~= sin^2(theta) on already-flat surfels (d_min == 0), producing a non-conservative
+    //   O(W_sum * ell) in-plane shrink gradient on s_max and s_mid that shrinks area without
+    //   reducing q_proj whenever noisy or multi-view-conflicting normal priors exceed 4.6 deg.
+    //   In contrast, q_ray measures actual 3D thickness along t_w through the ellipsoid center:
+    //   for an already-flat 25:1 surfel it stays below r_floor^2 up to arccos(r_axis/r_floor) = 60 deg
+    //   (exact zero in-plane shrink; tilt is corrected purely by gR), while preserving:
+    //   1. SO(3)-equivariance (exact zero torque on spheres; monotone rotation torque for all
+    //      tilt angles in (0, 90 deg)).
+    //   2. Direct normal-axis scale shrink on 3D blobs/spheres and 90-deg horizontal shelves,
+    //      with exact zero distortion of orthogonal in-plane stroke axes.
+    //   3. Exact zero scale grad on already-thin axes (s_k <= r_axis * s_max, aspect >= 25:1).
+    //   4. Exact zero grad on aligned walls within normal-map noise and dihedral creases.
+    // Returns true iff a non-zero rotation gradient was accumulated into gR (signaling callers
+    // to run quat_to_rotmat_vjp). Note that g_log_scale may still be modified when returning false
+    // (e.g. an aligned slightly-thick wall with q_proj <= r_floor^2 < q_ray), so callers must
+    // check and write back g_log_scale independently of the return value.
     __device__ __forceinline__ bool accumulate_normal_flatness_vjp(
         const vec3 raw_scale,
         const mat3& R,
@@ -89,53 +106,58 @@ namespace gsplat_lfs {
         }
         const vec3 t_w = t_w_raw * rsqrtf(tw2);
 
-        float s_arr[3];
+        // Compute dimensionless squared ratios directly in log-space so aspect ratios remain
+        // strictly scale-invariant across the entire FP32 scale range (avoiding clamp distortion
+        // when a flat surfel straddles raw_scale < -14 or > +4).
+        const float ls_max = fmaxf(raw_scale[0], fmaxf(raw_scale[1], raw_scale[2]));
         float u[3];
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            const float ls_c = fminf(fmaxf(raw_scale[k], -14.0f), 4.0f);
-            s_arr[k] = expf(ls_c);
-            u[k] = glm::dot(R[k], t_w);
-        }
-        const float s_max = fmaxf(s_arr[0], fmaxf(s_arr[1], s_arr[2]));
-        if (!(s_max > 0.0f) || !isfinite(s_max)) {
-            return false;
-        }
-        const float inv_s_max = 1.0f / s_max;
-
-        float s_hat2[3];
         float d[3];
-        float q = 0.0f;
+        float ray_term[3];
+        float q_proj = 0.0f;
+        float p_ray = 0.0f;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
-            const float sh = s_arr[k] * inv_s_max;
-            s_hat2[k] = sh * sh;
-            d[k] = fmaxf(0.0f, s_hat2[k] - r_axis2);
-            q += d[k] * u[k] * u[k];
-        }
-        if (!(q > r_floor2)) {
-            return false;
-        }
-
-        const float ell = 0.5f * logf(q / r_floor2);
-        if (!(ell > 0.0f)) {
-            return false;
-        }
-        const float gamma = (W * ell) / q;
-        if (!isfinite(gamma) || !(gamma > 0.0f)) {
-            return false;
+            u[k] = glm::dot(R[k], t_w);
+            const float sh2 = expf(2.0f * fmaxf(raw_scale[k] - ls_max, -20.0f));
+            d[k] = fmaxf(0.0f, sh2 - r_axis2);
+            const float u2 = u[k] * u[k];
+            q_proj += d[k] * u2;
+            const float rt = u2 / fmaxf(sh2, r_axis2);
+            ray_term[k] = rt;
+            p_ray += rt;
         }
 
+        bool wrote_gR = false;
+        if (q_proj > r_floor2) {
+            const float ell_rot = 0.5f * logf(q_proj / r_floor2);
+            const float gamma_rot = (W * ell_rot) / q_proj;
+            if (ell_rot > 0.0f && isfinite(gamma_rot) && gamma_rot > 0.0f) {
 #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            if (d[k] > 0.0f) {
-                if (raw_scale[k] > -14.0f) {
-                    g_log_scale[k] += gamma * s_hat2[k] * u[k] * u[k];
+                for (int k = 0; k < 3; ++k) {
+                    if (d[k] > 0.0f) {
+                        gR[k] += (gamma_rot * d[k] * u[k]) * t_w;
+                    }
                 }
-                gR[k] += (gamma * d[k] * u[k]) * t_w;
+                wrote_gR = true;
             }
         }
-        return true;
+
+        if (p_ray > 0.0f && isfinite(p_ray)) {
+            const float q_ray = 1.0f / p_ray;
+            if (q_ray > r_floor2) {
+                const float ell_scale = 0.5f * logf(q_ray / r_floor2);
+                const float w_scale = W * ell_scale;
+                if (ell_scale > 0.0f && isfinite(w_scale) && w_scale > 0.0f) {
+#pragma unroll
+                    for (int k = 0; k < 3; ++k) {
+                        if (d[k] > 0.0f && raw_scale[k] > -14.0f) {
+                            g_log_scale[k] += w_scale * (ray_term[k] * q_ray);
+                        }
+                    }
+                }
+            }
+        }
+        return wrote_gR;
     }
 
 } // namespace gsplat_lfs
