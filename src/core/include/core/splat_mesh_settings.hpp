@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <filesystem>
 #include <string>
 
 namespace lfs::core {
@@ -134,6 +135,9 @@ namespace lfs::core {
         int lod_levels = 6;            // levels of detail per OSGB tile; 1 writes the finest level only
         int texture_width = 0;         // render and photo width limit when baking; 0 = the photos' own
         std::string from_mesh;         // a PLY to bake instead of extracting the surface, UTF-8
+        // Where the baked pages wait until the writers embed them. They are several GB, so this belongs on the volume
+        // with room for them; empty uses the system temp directory.
+        std::filesystem::path page_scratch_dir;
         MeshFileFormat file_format = MeshFileFormat::Ply;
         bool invert_mask = false;
         float mask_threshold = .5f;

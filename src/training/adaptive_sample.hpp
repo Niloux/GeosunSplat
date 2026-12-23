@@ -3,6 +3,7 @@
 #pragma once
 
 #include "rasterization/gsplat/TsdfFusion.h"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace lfs::training {
@@ -34,10 +35,14 @@ namespace lfs::training {
     // 1 - behind / band, which is 1 at the surface and 0 one band behind it. That is the robust test for
     // occluded interior, because unlike a vote it does not depend on how much of the pixel the surface
     // covers, so a thin pole seen by a few pixels still counts as a surface.
+    // carve, solid and closest are bounded per view, so they travel as half precision: on a scene with
+    // hundreds of millions of samples the three float arrays alone cost more than a gigabyte. weight and
+    // vote are sums over every view that sees the point and stay float, which is what keeps their range
+    // out of half's exponent. view_count only feeds the log and the "seen by anyone" test.
     void adaptive_sample_view(const float* verts, int count, const gsplat_lfs::TsdfView& view,
                               const AdaptiveSampleParams& params, const float* m0, const float* c0,
-                              const float* c1, float* carve, float* weight, float* vote, float* solid,
-                              float* closest, int* view_count, cudaStream_t stream);
+                              const float* c1, __half* carve, float* weight, float* vote, __half* solid,
+                              __half* closest, unsigned short* view_count, cudaStream_t stream);
 
     // The view-independent half of the field: the Gaussians' own density, which no camera can vote
     // away. Its arrays are indexed by leaf, in the order the leaves were sorted (Morton order).

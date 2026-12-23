@@ -25,13 +25,24 @@ namespace lfs::training {
         }
     } // namespace
 
+    // Half precision cannot hold every magnitude these accumulators reach (a point a few centimetres from
+    // a camera gets a nu in the thousands), so each write is clamped to a range half represents exactly
+    // enough to keep the max and the carve/solid ratio meaningful.
+    namespace {
+        constexpr float kHalfCeiling = 60000.f;
+        constexpr float kHalfFloor = -60000.f;
+        __device__ __forceinline__ __half store_half(const float value) {
+            return __float2half(fminf(fmaxf(value, kHalfFloor), kHalfCeiling));
+        }
+    } // namespace
+
     __global__ void adaptive_sample_view_kernel(const float* __restrict__ verts, const int count,
                                                 const gsplat_lfs::TsdfView view, const AdaptiveSampleParams params,
                                                 const float* __restrict__ m0, const float* __restrict__ c0,
-                                                const float* __restrict__ c1, float* __restrict__ carve,
+                                                const float* __restrict__ c1, __half* __restrict__ carve,
                                                 float* __restrict__ weight, float* __restrict__ vote,
-                                                float* __restrict__ solid, float* __restrict__ closest,
-                                                int* __restrict__ view_count) {
+                                                __half* __restrict__ solid, __half* __restrict__ closest,
+                                                unsigned short* __restrict__ view_count) {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
         if (i >= count)
             return;
@@ -82,24 +93,24 @@ namespace lfs::training {
         const float band = params.band_pixels / nu;
         const float deep = fminf(fmaxf(behind / band - 1.f, 0.f), 1.f);
         const float wgt = nu * (1.f + (params.deep_weight - 1.f) * deep);
-        carve[i] = fmaxf(carve[i], nu * fmaxf(1.f - occ_max / params.clean, 0.f));
+        carve[i] = store_half(fmaxf(__half2float(carve[i]), nu * fmaxf(1.f - occ_max / params.clean, 0.f)));
         weight[i] += wgt;
         vote[i] += wgt * occ;
         if (occ >= params.iso)
-            solid[i] = fmaxf(solid[i], nu * (1.f - deep));
+            solid[i] = store_half(fmaxf(__half2float(solid[i]), nu * (1.f - deep)));
         // How close the nearest camera's surface is, in bands: 1 at the surface, 0 one band behind it,
         // negative past that. The maximum over the views is what tells a surface from occluded interior:
         // a surface a camera actually sees is close in at least one view, while interior behind an
         // occluder is far in all of them. Unlike a vote gated by occupancy this does not depend on how
         // much of the pixel the surface covers, so a thin pole is not mistaken for interior.
-        closest[i] = fmaxf(closest[i], fminf(1.f - behind / band, 1.f));
-        view_count[i] += 1;
+        closest[i] = store_half(fmaxf(__half2float(closest[i]), fminf(1.f - behind / band, 1.f)));
+        view_count[i] = static_cast<unsigned short>(view_count[i] + 1);
     }
 
     void adaptive_sample_view(const float* verts, const int count, const gsplat_lfs::TsdfView& view,
                               const AdaptiveSampleParams& params, const float* m0, const float* c0,
-                              const float* c1, float* carve, float* weight, float* vote, float* solid,
-                              float* closest, int* view_count, cudaStream_t stream) {
+                              const float* c1, __half* carve, float* weight, float* vote, __half* solid,
+                              __half* closest, unsigned short* view_count, cudaStream_t stream) {
         if (count <= 0)
             return;
         constexpr int kThreads = 256;

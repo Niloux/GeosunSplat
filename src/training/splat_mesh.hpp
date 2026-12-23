@@ -21,6 +21,7 @@ namespace lfs::core {
 
 namespace lfs::training {
     class PPISP;
+    class PageStore;
 
     struct SplatMesh {
         std::vector<std::array<float, 3>> vertices;
@@ -36,7 +37,9 @@ namespace lfs::training {
         std::vector<int> page_sizes;             // per page, when pages differ; else every page is page_size
         std::vector<float> page_texels;          // per page, when the texels differ; else every page is the level's texel
         std::vector<float> face_error;           // how far each face may lie from the surface, when faces differ
-        std::vector<std::vector<uint8_t>> pages; // JPEG 95 of the page's RGB, sRGB as in the photos, as the writers embed it
+        // JPEG 95 of the page's RGB, sRGB as in the photos, as the writers embed it. The bake writes each page to a
+        // scratch file instead of holding the atlas in RAM; the writers read a page back when they embed it.
+        std::shared_ptr<PageStore> pages;
         // Per face, 1 where the bake found no texel any photo colors, for the report. Empty when the bake is off.
         std::vector<uint8_t> face_hidden;
         int page_size = 0;
@@ -73,6 +76,13 @@ namespace lfs::training {
         double seconds_unwrap = 0.;
         double seconds_bake = 0.;
     };
+
+    // One RAM + VRAM snapshot tag, so a run can be cut into the phases that own its peak. Only the
+    // diagnostic logger prints it; the delivery build compiles the call to nothing.
+    void log_mesh_phase_mem(const char* tag);
+
+    // One page's baked JPEG, read back from the scratch file the bake wrote it to. Empty when the mesh was not baked.
+    [[nodiscard]] std::vector<uint8_t> read_mesh_page(const SplatMesh& mesh, size_t page);
 
     // Renders the views into occupancy and depth, tetrahedralizes the splat centres and samples the
     // views at those points to build the surface, then colors it from the photos, taken back through

@@ -17,6 +17,7 @@
 #include "core/splat_data.hpp"
 #include "core/splat_mesh_settings.hpp"
 #include "core/tensor.hpp"
+#include "diagnostics/vram_profiler.hpp"
 #include "git_version.h"
 #include "io/loader.hpp"
 #include "product_identity.hpp"
@@ -549,10 +550,12 @@ namespace lfs::app {
                 LOG_ERROR("Failed to load training data: {}", result.error());
                 teardown_and_exit(1, false);
             }
+            lfs::training::log_mesh_phase_mem("setup_dataset");
             if (const auto result = lfs::training::initializeTrainingModel(*params, scene); !result) {
                 LOG_ERROR("Failed to load the model: {}", result.error());
                 teardown_and_exit(1, false);
             }
+            lfs::training::log_mesh_phase_mem("setup_model");
 
             auto trainer = std::make_unique<lfs::training::Trainer>(scene);
             if (const auto result = trainer->initialize(*params); !result) {
@@ -561,6 +564,9 @@ namespace lfs::app {
                 static_cast<void>(trainer.release());
                 teardown_and_exit(1, false);
             }
+            lfs::training::log_mesh_phase_mem("setup_trainer");
+
+            lfs::core::SplatData* model = &trainer->get_strategy_mutable().get_model();
             if (checkpoint) {
                 if (const auto loaded = trainer->load_checkpoint(*params->resume_checkpoint); !loaded) {
                     LOG_ERROR("Failed to restore checkpoint state: {}", loaded.error());
@@ -569,21 +575,35 @@ namespace lfs::app {
                     teardown_and_exit(1, false);
                 }
             } else {
-                auto& model = trainer->get_strategy_mutable().get_model();
-                model.set_active_sh_degree(model.get_max_sh_degree());
+                model->set_active_sh_degree(model->get_max_sh_degree());
             }
 
-            const auto& dataset = trainer->train_dataset();
             std::vector<lfs::core::Camera*> cameras;
-            if (dataset) {
+            if (const auto& dataset = trainer->train_dataset(); dataset) {
                 cameras.reserve(dataset->size());
                 for (size_t i = 0; i < dataset->size(); ++i)
                     cameras.push_back(dataset->get_camera(i));
             }
+            const bool appearance_known = checkpoint && trainer->hasPPISP();
+            const lfs::training::PPISP* appearance = appearance_known ? trainer->getPPISP() : nullptr;
+            // The mesh only renders the model and reads the photos. The optimizer moments, the
+            // densification state and the appearance grids the trainer set up for training are never
+            // touched after this point and cost gigabytes of VRAM on a scene this size; the model
+            // itself is scene-owned, so releasing the trainer keeps it. A checkpoint path keeps the
+            // trainer, because the appearance it restored is part of the bake.
+            const auto release_trainer = [&] {
+                if (trainer) {
+                    trainer->shutdown();
+                    static_cast<void>(trainer.release());
+                }
+            };
+            if (!checkpoint)
+                release_trainer();
+            lfs::training::log_mesh_phase_mem("mesh_after_release");
+
             if (cameras.empty()) {
                 LOG_ERROR("The dataset has no cameras; the mesh needs the views the model was trained on");
-                trainer->shutdown();
-                static_cast<void>(trainer.release());
+                release_trainer();
                 teardown_and_exit(1, false);
             }
 
@@ -613,15 +633,11 @@ namespace lfs::app {
             };
             std::optional<lfs::training::SplatMesh> mesh;
             try {
-                const bool appearance_known = checkpoint && trainer->hasPPISP();
-                mesh = lfs::training::extract_splat_mesh(
-                    trainer->get_strategy_mutable().get_model(), cameras, settings, {},
-                    progress, appearance_known ? trainer->getPPISP() : nullptr);
+                mesh = lfs::training::extract_splat_mesh(*model, cameras, settings, {}, progress, appearance);
             } catch (const std::exception& e) {
                 LOG_ERROR("Mesh extraction failed: {}", e.what());
                 reporter.emit({{"type", "failed"}, {"stage", current_stage}, {"error", e.what()}});
-                trainer->shutdown();
-                static_cast<void>(trainer.release());
+                release_trainer();
                 teardown_and_exit(1, false);
             }
             close_stage();
@@ -654,8 +670,7 @@ namespace lfs::app {
                            {"osgb", mesh->tiled ? lfs::core::path_to_utf8(osgb_dir) : std::string()},
                            {"tiles", tiles},
                            {"level_files", mesh->tiled ? mesh->tiled->levels.size() : 0}});
-            trainer->shutdown();
-            static_cast<void>(trainer.release());
+            release_trainer();
             teardown_and_exit(0, true);
         }
 
@@ -666,6 +681,10 @@ namespace lfs::app {
             std::print("{}", kMeshUsage);
             return 0;
         }
+
+        // Enabled before the model is loaded so that the mesh_start ledger can attribute the
+        // allocations that predate the mesh pipeline itself.
+        diagnostics::VramProfiler::instance().setEnabled(true);
 
         MeshCommandOptions options;
         std::string error;
@@ -723,6 +742,9 @@ namespace lfs::app {
             params->init_path = lfs::core::path_to_utf8(model_path);
         }
 
+        // The baked pages wait on disk rather than in RAM until the writers embed them, next to the mesh they belong to,
+        // which is the volume the caller sized for this output.
+        options.settings.page_scratch_dir = output_absolute.parent_path();
         params->mesh_settings = options.settings;
         params->mesh_output = output_absolute;
         const auto osgb_dir = options.osgb.empty()

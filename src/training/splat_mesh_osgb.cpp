@@ -263,8 +263,9 @@ namespace lfs::training {
             for (size_t p = 0; p < pages; ++p) {
                 const size_t page = fragment.first_page + p;
                 const auto name = std::format("{}_{}.jpg", stem, p);
-                // bake_texture already stores each page as JPEG 95, so the OSGB image is those bytes.
-                const auto& jpeg = all.pages[page];
+                // bake_texture already stores each page as JPEG 95, so the OSGB image is those bytes, read back from the
+                // scratch file the bake wrote them to.
+                const auto jpeg = read_mesh_page(all, page);
 
                 out.text("osg::Geometry");
                 out.open();

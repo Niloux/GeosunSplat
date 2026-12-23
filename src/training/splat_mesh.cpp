@@ -61,6 +61,85 @@
 #include <utility>
 
 namespace lfs::training {
+    // A large scene bakes several GB of page JPEG, and holding them until the writers embed them is what makes the bake
+    // the peak of a run. Each page goes to this scratch file as it is encoded, and a writer reads one page back when it
+    // embeds it, so the bytes written stay the same while only one page is held in RAM.
+    class PageStore {
+    public:
+        PageStore(const size_t page_count, const size_t expected_bytes, const std::filesystem::path& wanted)
+            : offsets_(page_count, 0), sizes_(page_count, 0) {
+            std::error_code error;
+            const auto directory = wanted.empty() ? core::native_fs::temp_directory_path(error) : wanted;
+            if (error || directory.empty())
+                throw core::collisionError("mesh.texture", "Could not find a scratch directory for the texture pages", ErrorCode::Unavailable,
+                                           error ? error.message() : std::string{});
+            core::native_fs::create_directories(directory, error);
+            if (error)
+                throw core::collisionError("mesh.texture", "Could not create the texture scratch directory", ErrorCode::Unavailable,
+                                           std::format("{}: {}", core::path_to_utf8(directory), error.message()));
+            const auto room = core::native_fs::space(directory, error);
+            if (error)
+                throw core::collisionError("mesh.texture", "Could not read the free space of the texture scratch directory", ErrorCode::Unavailable,
+                                           error.message());
+            if (room.available < expected_bytes)
+                throw core::collisionError("mesh.texture", "Not enough free space for the texture pages", ErrorCode::ResourceExhausted,
+                                           std::format("{:.1f} GB needed in {}, {:.1f} GB free", double(expected_bytes) / (1ull << 30),
+                                                       core::path_to_utf8(directory), double(room.available) / (1ull << 30)));
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            path_ = directory / std::format("geosunsplat-mesh-pages-{}.bin", stamp);
+            file_.open(core::native_fs::native_path(path_), std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
+            if (!file_)
+                throw core::collisionError("mesh.texture", "Could not create the texture scratch file", ErrorCode::Unavailable,
+                                           core::path_to_utf8(path_));
+            LOG_INFO("Mesh: baked pages go to {} and are read back from there, {:.1f} GB free", core::path_to_utf8(path_),
+                     double(room.available) / (1ull << 30));
+        }
+        ~PageStore() {
+            std::error_code error;
+            file_.close();
+            core::native_fs::remove(path_, error);
+        }
+        PageStore(const PageStore&) = delete;
+        PageStore& operator=(const PageStore&) = delete;
+
+        // Pages are encoded in parallel, so the offset of a page is not its position in the file: it is where this write
+        // put it. The file is written once and read back only after the bake.
+        void write(const size_t page, const std::vector<uint8_t>& jpeg) {
+            std::lock_guard lock(mutex_);
+            file_.seekp(static_cast<std::streamoff>(total_));
+            file_.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+            if (!file_)
+                throw core::collisionError("mesh.texture", "Could not write a texture page to the scratch file", ErrorCode::Unavailable,
+                                           std::format("{} after {:.1f} GB", core::path_to_utf8(path_), double(total_) / (1ull << 30)));
+            offsets_[page] = total_;
+            sizes_[page] = jpeg.size();
+            total_ += jpeg.size();
+        }
+
+        [[nodiscard]] std::vector<uint8_t> read(const size_t page) const {
+            std::lock_guard lock(mutex_);
+            std::vector<uint8_t> jpeg(sizes_[page]);
+            file_.flush();
+            file_.seekg(static_cast<std::streamoff>(offsets_[page]));
+            file_.read(reinterpret_cast<char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+            if (!file_)
+                throw core::collisionError("mesh.texture", "Could not read a texture page back from the scratch file", ErrorCode::Unavailable,
+                                           core::path_to_utf8(path_));
+            return jpeg;
+        }
+
+        [[nodiscard]] size_t page_count() const { return sizes_.size(); }
+        [[nodiscard]] size_t total_bytes() const { return total_; }
+
+    private:
+        std::filesystem::path path_;
+        mutable std::fstream file_;
+        mutable std::mutex mutex_;
+        std::vector<size_t> offsets_;
+        std::vector<size_t> sizes_;
+        size_t total_ = 0;
+    };
+
     namespace {
         using core::collisionError;
         using core::Device;
@@ -78,9 +157,9 @@ namespace lfs::training {
         // the photos that see it once more. This takes an indoor scene in one batch and an outdoor one in 4, against 3 at
         // 128M: 203 s against 209 s of baking, at 9.9 GB of GPU memory against 12.0.
         constexpr size_t kBakeBatchTexels = 80'000'000;
-        // A baked page is kept as JPEG 95 of the photo colors until it is written, about this many bytes per covered
-        // texel over a model such as ours; the decoded pages of the batch being baked are counted apart.
-        constexpr double kPageBytesPerTexel = 0.6;
+        // A baked page is written to the scratch file as it is encoded, about this many bytes per covered texel over a
+        // model such as ours; the decoded pages of the batch being baked are counted apart.
+        constexpr double kPageBytesPerTexel = 1.0;
         // Pages of a batch are composed this many covered texels at a time, 32 bytes each in RAM.
         constexpr size_t kComposeChunkTexels = 16'000'000;
         // Detail below this share of the image comes from the view chosen for the face, and only broader colors are leveled
@@ -148,7 +227,7 @@ namespace lfs::training {
             std::sort(snap.rows.begin(), snap.rows.end(),
                       [](const auto& a, const auto& b) { return a.live_bytes > b.live_bytes; });
             std::string line;
-            for (size_t i = 0; i < snap.rows.size() && i < 8; ++i) {
+            for (size_t i = 0; i < snap.rows.size() && i < 24; ++i) {
                 const auto& row = snap.rows[i];
                 if (row.live_bytes < (8ull << 20))
                     continue;
@@ -187,9 +266,7 @@ namespace lfs::training {
         // What the mesh holds, in MB, so that a MEM line can be attributed to a structure instead of guessed at.
         static void log_mesh_ledger(const char* tag, const SplatMesh& mesh, const size_t candidates_bytes = 0,
                                     const size_t mask_bytes = 0) {
-            size_t page_bytes = 0;
-            for (const auto& page : mesh.pages)
-                page_bytes += page.size();
+            const size_t page_bytes = mesh.pages ? mesh.pages->total_bytes() : 0;
             const auto mb = [](const size_t bytes) { return double(bytes) / (1024. * 1024.); };
             LOG_INFO("LEDGER [{}]: vertices {:.0f} MB, normals {:.0f} MB, colors {:.0f} MB, faces {:.0f} MB, uvs {:.0f} MB, "
                      "uv_source {:.0f} MB, page_face {:.0f} MB, face_error {:.0f} MB, pages {:.0f} MB, candidates {:.0f} MB, masks {:.0f} MB",
@@ -354,10 +431,10 @@ namespace lfs::training {
         }
 
         // The pages the unwrap packed hold every texel the bake fills, padding included, so this reads them instead of
-        // guessing from the surface area. A baked page is kept as JPEG 95 at about 0.6 bytes per texel, and only the
-        // pages of the batch being baked are decoded at once, 23 bytes per texel of that batch. Each thread holds one
-        // page at 16 bytes per texel while composing, and unwrapping, choosing views and leveling add about 100 bytes
-        // per face.
+        // guessing from the surface area. Each page is written out as it is encoded, so a page at a time is held while
+        // composing and the pages of the batch being baked are decoded at once, 23 bytes per texel of that batch. Each
+        // thread holds one page at 16 bytes per texel while composing, and unwrapping, choosing views and leveling add
+        // about 100 bytes per face.
         void texture_ram_preflight(const SplatMesh& mesh) {
             const auto host = core::host_metrics::sample();
             if (!host.ram_valid || !mesh.tiled)
@@ -371,15 +448,18 @@ namespace lfs::training {
                 page_texels = std::max(page_texels, texels);
             }
             const double decoded = 23. * std::min(covered, double(kBakeBatchTexels));
-            const double needed = kSimplifyThreads * 16. * page_texels + decoded + kPageBytesPerTexel * covered + 100. * double(all.faces.size());
+            // The pages themselves go to the scratch file, so what they cost is disk rather than RAM: only the page being
+            // encoded is held. kPageBytesPerTexel bounds that scratch file against the free space of its volume.
+            const double page_bytes = kPageBytesPerTexel * covered;
+            const double needed = kSimplifyThreads * 16. * page_texels + decoded + 16. * page_texels + 100. * double(all.faces.size());
             // The commit is what this fails against: no room there means an allocation that cannot be made, while
             // physical memory that is short only sends pages to the page file. The commit keeps a tenth back for what
             // the bake allocates outside this count.
             const double available = double(host.system_total_bytes - host.system_used_bytes);
             const bool commit_known = host.commit_limit_bytes != 0;
             const double commit_free = double(host.commit_free_bytes);
-            LOG_INFO("Mesh: {:.0f}M texels in {} pages need about {:.1f} GB of RAM, {:.1f} GB free and {:.1f} GB of commit free",
-                     covered / 1e6, all.page_first_face.size() - 1, needed / (1ull << 30), available / (1ull << 30), commit_free / (1ull << 30));
+            LOG_INFO("Mesh: {:.0f}M texels in {} pages need about {:.1f} GB of RAM and {:.1f} GB of scratch space, {:.1f} GB free and {:.1f} GB of commit free",
+                     covered / 1e6, all.page_first_face.size() - 1, needed / (1ull << 30), page_bytes / (1ull << 30), available / (1ull << 30), commit_free / (1ull << 30));
             if (commit_known && needed > commit_free * .9)
                 throw collisionError("mesh.texture_ram", "Not enough memory to commit for the mesh texture; use a larger texel size", ErrorCode::ResourceExhausted,
                                      std::format("{:.1f} GB needed, {:.1f} GB of commit free", needed / (1ull << 30), commit_free / (1ull << 30)));
@@ -622,6 +702,14 @@ namespace lfs::training {
         }
 
     } // namespace
+
+    void log_mesh_phase_mem(const char* tag) {
+        log_phase_mem(tag);
+    }
+
+    std::vector<uint8_t> read_mesh_page(const SplatMesh& mesh, const size_t page) {
+        return mesh.pages ? mesh.pages->read(page) : std::vector<uint8_t>{};
+    }
 
     void remove_small_mesh_components(SplatMesh& mesh, const int min_faces) {
         std::vector<uint32_t> parent(mesh.vertices.size());
@@ -3005,7 +3093,12 @@ namespace lfs::training {
         void bake_texture(SplatMesh& mesh, core::SplatData& model, const std::span<core::Camera* const> views, const core::SplatMeshSettings& settings,
                           cudaStream_t stream, const auto& report, const PPISP* appearance, const std::span<const std::pair<size_t, size_t>> page_groups) {
             const size_t page_count = mesh.page_first_face.size() - 1;
-            mesh.pages.assign(page_count, {});
+            size_t page_texels_total = 0;
+            for (size_t p = 0; p < page_count; ++p) {
+                const double side = double(mesh.page_side(p));
+                page_texels_total += static_cast<size_t>(side * side);
+            }
+            mesh.pages = std::make_shared<PageStore>(page_count, static_cast<size_t>(double(page_texels_total) * kPageBytesPerTexel), settings.page_scratch_dir);
             const bool drop_hidden = settings.drop_unobserved_faces;
             // The flags are kept whether or not the drop runs: they are the only measure of what the photos could not
             // color, so a run with the drop off still reports them.
@@ -3381,7 +3474,7 @@ namespace lfs::training {
                         const int side = mesh.page_side(batch.first_page + p);
                         auto image = compose_mesh_page(texels[p], colors, side);
                         sharpen_mesh_page(image, side, settings.texture_sharpen);
-                        mesh.pages[batch.first_page + p] = encode_page_jpeg(image, side);
+                        mesh.pages->write(batch.first_page + p, encode_page_jpeg(image, side));
                         texels[p] = {};
                     });
                     if (!mesh.face_hidden.empty())
@@ -3526,34 +3619,33 @@ namespace lfs::training {
             }
             const int first_obs = int(cloud.size() / 3);
             const int total = first_obs + int(views.size());
-            std::vector<double> points(size_t(3) * total);
-            std::transform(cloud.begin(), cloud.end(), points.begin(), [](const float v) { return double(v); });
+            std::vector<float> pts_f(size_t(3) * total);
+            std::copy(cloud.begin(), cloud.end(), pts_f.begin());
             cloud.clear();
             cloud.shrink_to_fit();
             // The cameras join the triangulation as free vertices, so the hull extends past the splats
-            // instead of closing a surface over the open space just outside them.
+            // instead of closing a surface over the open space just outside them. They stay in double:
+            // far from the origin, rounding one to float would move a hull vertex by more than the
+            // predicates' tolerance. The float beside it is the same value for the mesher's lookups, so
+            // the cloud never has to exist a second time at double width.
+            std::vector<double> cam_pts(size_t(3) * views.size());
             for (size_t c = 0; c < views.size(); ++c) {
                 auto matrix = views[c]->world_view_transform().cpu().contiguous();
                 const float* m = matrix.ptr<float>(); // its transpose rotates a direction back to the world
-                double* p = &points[3 * (size_t(first_obs) + c)];
+                double* p = &cam_pts[3 * c];
                 p[0] = -double(m[0] * m[3] + m[4] * m[7] + m[8] * m[11]);
                 p[1] = -double(m[1] * m[3] + m[5] * m[7] + m[9] * m[11]);
                 p[2] = -double(m[2] * m[3] + m[6] * m[7] + m[10] * m[11]);
+                float* f = &pts_f[3 * (size_t(first_obs) + c)];
+                f[0] = float(p[0]);
+                f[1] = float(p[1]);
+                f[2] = float(p[2]);
             }
             const double sampling_seconds = seconds_since(step);
             core::reportProgress(stop, progress, geometry_share * .1f, stage("mesh.stage_delaunay", "Tetrahedralizing"));
             LOG_INFO("Mesh: tetrahedralizing {} samples ({} of {} Gaussians above {:.4g}, {} per Gaussian) and {} cameras",
                      first_obs, kept, gaussians, kAlphaThreshold, kSamplesPerGaussian, views.size());
-            // float(double(f)) == f, so this copy is exact and gives every vertex one array, cameras included.
-            // The cameras stay in double: far from the origin, rounding one to float would move a hull vertex
-            // by more than the predicates' tolerance.
-            std::vector<float> pts_f(points.begin(), points.end());
-            std::vector<double> cam_pts(size_t(3) * views.size());
-            for (size_t c = 0; c < views.size(); ++c)
-                for (int a = 0; a < 3; ++a)
-                    cam_pts[3 * c + size_t(a)] = points[3 * (size_t(first_obs) + c) + size_t(a)];
-            points.clear();
-            points.shrink_to_fit();
+            
             // A triangle is kept while its edges stay within a few times the local spacing: dense surfaces
             // cannot bridge to a neighbour, while a sparsely sampled one keeps the larger triangles it needs.
             const float spacing = settings.voxel_size / kAutoVoxelDetail;
@@ -3799,12 +3891,12 @@ namespace lfs::training {
                 DeviceArray<float> device_points(size_t(3) * size_t(n), stream);
                 LFS_CUDA_CHECK(cudaMemcpyAsync(device_points.data(), xyz, size_t(3) * size_t(n) * sizeof(float),
                                                cudaMemcpyHostToDevice, stream));
-                DeviceArray<float> carve_d(n, stream, true);
+                DeviceArray<__half> carve_d(n, stream, true);
                 DeviceArray<float> weight_d(n, stream, true);
                 DeviceArray<float> vote_d(n, stream, true);
-                DeviceArray<float> solid_d(n, stream, true);
-                DeviceArray<float> closest_d(n, stream, true);
-                DeviceArray<int> count_d(n, stream, true);
+                DeviceArray<__half> solid_d(n, stream, true);
+                DeviceArray<__half> closest_d(n, stream, true);
+                DeviceArray<unsigned short> count_d(n, stream, true);
                 for (size_t i = 0; i < views.size(); ++i) {
                     if (report)
                         core::reportProgress(stop, progress, geometry_share * (.1f + .5f * float(i) / float(views.size())),
@@ -3824,57 +3916,78 @@ namespace lfs::training {
                                          weight_d.data(), vote_d.data(), solid_d.data(), closest_d.data(),
                                          count_d.data(), stream);
                     LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh adaptive sample");
+                    if (report && i == 0)
+                        log_phase_mem("sample_view0");
                 }
-                std::vector<float> carves(n), weights(n), votes(n), solids(n), statics(n);
-                std::vector<int> observed(n);
-                std::vector<float> closest(n);
                 // The field's view-independent half, once per queried point: its density does not change with
                 // the camera, so it is what keeps a plane flat where the cameras' depth is weak.
                 DeviceArray<float> static_d(n, stream);
                 adaptive_occ_static(static_scene, device_points.data(), n, static_d.data(), stream);
-                LFS_CUDA_CHECK(cudaMemcpyAsync(carves.data(), carve_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                LFS_CUDA_CHECK(cudaMemcpyAsync(weights.data(), weight_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                LFS_CUDA_CHECK(cudaMemcpyAsync(votes.data(), vote_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                LFS_CUDA_CHECK(cudaMemcpyAsync(solids.data(), solid_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                LFS_CUDA_CHECK(cudaMemcpyAsync(statics.data(), static_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                LFS_CUDA_CHECK(cudaMemcpyAsync(observed.data(), count_d.data(), n * sizeof(int), cudaMemcpyDeviceToHost, stream));
-                LFS_CUDA_CHECK(cudaMemcpyAsync(closest.data(), closest_d.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh adaptive download");
                 // Occupancy in [0,1], low where the point is empty: a sharp camera carves alone, but never
                 // below what the weighted cameras vote, and a point no camera projected keeps only the
                 // density the Gaussians themselves give it. The two halves combine as transmittances, so
                 // either one can make a point solid and neither can carve the other's surface away.
-                size_t voted = 0;
+                size_t voted = 0, observed_sum = 0;
                 double front_sum = 0., static_sum = 0.;
                 if (report)
                     cloud_unknown.assign(size_t(n), 0);
-                for (int i = 0; i < n; ++i) {
-                    float front = 0.f;
-                    if (weights[i] > 0.f) {
-                        const float carved = carves[i] > 0.f ? std::min(kFixedIso * solids[i] / (2.f * carves[i]), 1.f) : 1.f;
-                        front = std::min(carved, votes[i] / weights[i]);
-                        ++voted;
+                // Seven host arrays for every sample would cost several GB on a scene this size, so the
+                // accumulators come back a slice at a time and are folded into `out` as they arrive.
+                constexpr int kDownloadChunk = 1 << 23;
+                std::vector<__half> carves, solids, closest;
+                std::vector<float> weights, votes, statics;
+                std::vector<unsigned short> observed;
+                for (int base = 0; base < n; base += kDownloadChunk) {
+                    const int m = std::min(kDownloadChunk, n - base);
+                    const size_t off = size_t(base);
+                    carves.resize(size_t(m));
+                    weights.resize(size_t(m));
+                    votes.resize(size_t(m));
+                    solids.resize(size_t(m));
+                    statics.resize(size_t(m));
+                    closest.resize(size_t(m));
+                    observed.resize(size_t(m));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(carves.data(), carve_d.data() + off, m * sizeof(__half), cudaMemcpyDeviceToHost, stream));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(weights.data(), weight_d.data() + off, m * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(votes.data(), vote_d.data() + off, m * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(solids.data(), solid_d.data() + off, m * sizeof(__half), cudaMemcpyDeviceToHost, stream));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(statics.data(), static_d.data() + off, m * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(observed.data(), count_d.data() + off, m * sizeof(unsigned short), cudaMemcpyDeviceToHost, stream));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(closest.data(), closest_d.data() + off, m * sizeof(__half), cudaMemcpyDeviceToHost, stream));
+                    LFS_ENSURE_CUDA_SUCCESS(cudaStreamSynchronize(stream), "Mesh adaptive download");
+                    for (int k = 0; k < m; ++k) {
+                        const size_t i = size_t(base) + size_t(k);
+                        float front = 0.f;
+                        if (weights[k] > 0.f) {
+                            const float carved = __half2float(carves[k]) > 0.f
+                                                     ? std::min(kFixedIso * __half2float(solids[k]) / (2.f * __half2float(carves[k])), 1.f)
+                                                     : 1.f;
+                            front = std::min(carved, votes[k] / weights[k]);
+                            ++voted;
+                        }
+                        const float combined = 1.f - (1.f - statics[k]) * (1.f - front);
+                        out[i] = combined;
+                        // Solid and seen, but no camera places its surface within a band of it: occluded
+                        // interior. Leaving it unknown keeps the extraction from closing surfaces through it.
+                        // A thin pole is safe here: its surface is close in the views that see it, whatever
+                        // fraction of a pixel it covers.
+                        if (report && observed[k] > 0 && __half2float(closest[k]) <= 0.f && front >= kFixedIso)
+                            cloud_unknown[i] = 1;
+                        front_sum += front;
+                        static_sum += statics[k];
+                        observed_sum += size_t(observed[k]);
                     }
-                    const float combined = 1.f - (1.f - statics[i]) * (1.f - front);
-                    out[size_t(i)] = combined;
-                    // Solid and seen, but no camera places its surface within a band of it: occluded
-                    // interior. Leaving it unknown keeps the extraction from closing surfaces through it.
-                    // A thin pole is safe here: its surface is close in the views that see it, whatever
-                    // fraction of a pixel it covers.
-                    if (report && observed[i] > 0 && closest[i] <= 0.f && front >= kFixedIso)
-                        cloud_unknown[size_t(i)] = 1;
-                    front_sum += front;
-                    static_sum += statics[i];
                 }
                 if (report)
                     LOG_INFO("Mesh: adaptive field voted {} of {} samples ({:.1f} views each); mean front {:.3f}, "
                              "mean static {:.3f}",
                              voted, n,
-                             double(std::accumulate(observed.begin(), observed.end(), 0LL)) / double(std::max<size_t>(voted, 1)),
+                             double(observed_sum) / double(std::max<size_t>(voted, 1)),
                              front_sum / double(std::max<size_t>(voted, 1)), static_sum / double(n));
                 return out;
             };
 
+            log_phase_mem("sample_begin");
             step = Clock::now();
             std::vector<float> occ(size_t(total), 0.f);
             {
@@ -3882,6 +3995,7 @@ namespace lfs::training {
                 std::copy(cloud_occ.begin(), cloud_occ.end(), occ.begin());
             }
             mesh.seconds_fusion = seconds_since(step);
+            log_phase_mem("sample_cloud");
 
             // A tetrahedron bridging two surfaces apart cuts a triangle across the gap, and where it lands is
             // decided by the field cancelling, not by either surface. A bridge crosses much more than the
@@ -4814,7 +4928,7 @@ namespace lfs::training {
         data.normals = std::move(normals);
         const auto& pages = mesh.pages;
         const size_t page_count = mesh.page_first_face.empty() ? 0 : mesh.page_first_face.size() - 1;
-        if (pages.empty() || pages.size() < page_count) {
+        if (!pages || pages->page_count() < page_count) {
             data.colors = std::move(colors);
             return data;
         }
@@ -4826,11 +4940,12 @@ namespace lfs::training {
         for (int i = 0; i < 256; ++i)
             to_linear[size_t(i)] = static_cast<uint8_t>(std::lround(255.f * linear(uint8_t(i))));
         for (size_t p = 0; p < page_count; ++p) {
+            const auto page = pages->read(p);
             core::TextureImage image;
             image.width = image.height = mesh.page_side(p);
             image.channels = 3;
-            image.pixels.resize(pages[p].size());
-            std::ranges::transform(pages[p], image.pixels.begin(), [&](const uint8_t value) { return to_linear[value]; });
+            image.pixels.resize(page.size());
+            std::ranges::transform(page, image.pixels.begin(), [&](const uint8_t value) { return to_linear[value]; });
             data.texture_images.push_back(std::move(image));
             core::Material material;
             material.name = std::format("page_{}", p);
