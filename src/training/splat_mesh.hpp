@@ -84,6 +84,10 @@ namespace lfs::training {
     // One page's baked JPEG, read back from the scratch file the bake wrote it to. Empty when the mesh was not baked.
     [[nodiscard]] std::vector<uint8_t> read_mesh_page(const SplatMesh& mesh, size_t page);
 
+    // Removes the page scratch file once every export has read it back. The process leaves through exit, so the
+    // store is not destroyed on the way out.
+    void release_mesh_pages(SplatMesh& mesh);
+
     // Renders the views into occupancy and depth, tetrahedralizes the splat centres and samples the
     // views at those points to build the surface, then colors it from the photos, taken back through
     // the model's trained appearance when there is one. Mesh is in model space.

@@ -97,7 +97,8 @@ namespace lfs::training {
         ~PageStore() {
             std::error_code error;
             file_.close();
-            core::native_fs::remove(path_, error);
+            if (!path_.empty())
+                core::native_fs::remove(path_, error);
         }
         PageStore(const PageStore&) = delete;
         PageStore& operator=(const PageStore&) = delete;
@@ -130,6 +131,24 @@ namespace lfs::training {
 
         [[nodiscard]] size_t page_count() const { return sizes_.size(); }
         [[nodiscard]] size_t total_bytes() const { return total_; }
+
+        // Both exports read the pages back and the run then leaves through flush_and_exit(), which destroys nothing
+        // on the stack, so the file has to go while the store is still reachable; otherwise it stays beside the
+        // output at the size of the whole bake.
+        void release() {
+            std::lock_guard lock(mutex_);
+            if (path_.empty())
+                return;
+            file_.close();
+            std::error_code error;
+            core::native_fs::remove(path_, error);
+            if (error)
+                LOG_WARN("Mesh: could not remove the texture scratch file {}: {}", core::path_to_utf8(path_), error.message());
+            path_.clear();
+            offsets_.clear();
+            sizes_.clear();
+            total_ = 0;
+        }
 
     private:
         std::filesystem::path path_;
@@ -709,6 +728,11 @@ namespace lfs::training {
 
     std::vector<uint8_t> read_mesh_page(const SplatMesh& mesh, const size_t page) {
         return mesh.pages ? mesh.pages->read(page) : std::vector<uint8_t>{};
+    }
+
+    void release_mesh_pages(SplatMesh& mesh) {
+        if (mesh.pages)
+            mesh.pages->release();
     }
 
     void remove_small_mesh_components(SplatMesh& mesh, const int min_faces) {

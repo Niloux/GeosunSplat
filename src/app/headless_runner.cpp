@@ -661,6 +661,9 @@ namespace lfs::app {
                 LOG_DELIVERY("OSGB model written to {} ({} tiles, {} level files)",
                              lfs::core::path_to_utf8(osgb_dir), tiles, mesh->tiled->levels.size());
             }
+            // Both exports have read the baked pages back; the run leaves through exit, which destroys nothing on
+            // the stack, so the scratch file goes now or it stays beside the output.
+            lfs::training::release_mesh_pages(*mesh);
             reporter.emit({{"type", "completed"},
                            {"output", lfs::core::path_to_utf8(params->mesh_output)},
                            {"vertices", mesh->vertices.size()},
