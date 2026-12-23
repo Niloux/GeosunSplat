@@ -1012,26 +1012,6 @@ namespace geosun::splat::training::kernels {
         constexpr float kFreeSpaceAbsMarginM = 0.20f;
         constexpr float kFreeSpaceRelMargin = 0.10f;
         constexpr float kFreeSpaceMinLimitM = 0.15f;
-        constexpr int kFreeSpaceSparseMinValid = 5;
-        constexpr float kFreeSpaceSparseSmoothAbsM = 0.15f;
-        constexpr float kFreeSpaceSparseSmoothRel = 0.10f;
-        constexpr float kFreeSpaceSparseNormalMinCos = 0.80f;
-        constexpr float kNormalPriorMinNorm = 0.5f;
-        constexpr float kSelfSealMinAlpha = 0.85f;
-        constexpr float kSelfSealSmoothAbsM = 0.04f;
-        constexpr float kSelfSealSmoothRel = 0.05f;
-        constexpr float kSelfSealMarginAbsM = 0.04f;
-        constexpr float kSelfSealMarginRel = 0.03f;
-        constexpr float kSelfSealMinNormalCos = 0.75f;
-        constexpr float kSelfSealNormalSmoothCos = 0.75f;
-        constexpr float kSelfSealPlanarMinAlpha = 0.90f;
-        constexpr float kSelfSealPlanarStepAbsM = 0.005f;
-        constexpr float kSelfSealPlanarStepRel = 0.005f;
-        constexpr float kSelfSealPlanarTolAbsM = 0.004f;
-        constexpr float kSelfSealPlanarTolRel = 0.003f;
-        constexpr float kSelfSealPlanarMarginAbsM = 0.012f;
-        constexpr float kSelfSealPlanarMarginRel = 0.0015f;
-        constexpr float kSelfSealPlanarStepPad = 0.5f;
 
         __device__ __forceinline__ float deadband_gm_val(
             const float r,
@@ -1345,32 +1325,10 @@ namespace geosun::splat::training::kernels {
             }
         }
 
-        __device__ __forceinline__ bool load_unit_normal_chw(
-            const float* __restrict__ normal_chw,
-            const size_t idx,
-            const size_t num_pixels,
-            float3& out) {
-            const float nx = normal_chw[idx];
-            const float ny = normal_chw[num_pixels + idx];
-            const float nz = normal_chw[2 * num_pixels + idx];
-            if (!isfinite(nx) || !isfinite(ny) || !isfinite(nz)) {
-                return false;
-            }
-            const float norm = sqrtf(nx * nx + ny * ny + nz * nz);
-            if (!(norm >= kNormalPriorMinNorm) || !isfinite(norm)) {
-                return false;
-            }
-            const float inv = 1.0f / norm;
-            out = make_float3(nx * inv, ny * inv, nz * inv);
-            return true;
-        }
-
         template <bool Weighted, bool HasRayGrid>
         __global__ void build_free_space_map_kernel(
             const float* __restrict__ target_depth,
             const float* __restrict__ pixel_weight,
-            const float* __restrict__ median_depth,
-            const float* __restrict__ target_normal,
             float* __restrict__ free_space_limit_out,
             float* __restrict__ free_space_weight_out,
             const int width,
@@ -1396,18 +1354,11 @@ namespace geosun::splat::training::kernels {
                 if (tc >= kMetricMinTargetCode && isfinite(tc) &&
                     dc >= kMetricMinTargetDepth && isfinite(dc)) {
                     float d_min = dc;
-                    float d_max = dc;
                     int valid_cnt = 0;
-                    bool all_weight_pos = true;
                     for (int dy = -1; dy <= 1; ++dy) {
                         const int ny = y + dy;
                         for (int dx = -1; dx <= 1; ++dx) {
                             const size_t nidx = static_cast<size_t>(ny) * width + (x + dx);
-                            if constexpr (Weighted) {
-                                if (!(load_pixel_weight<true>(pixel_weight, nidx) > 0.0f)) {
-                                    all_weight_pos = false;
-                                }
-                            }
                             const float tn = target_depth[nidx];
                             if (!(tn >= kMetricMinTargetCode) || !isfinite(tn)) {
                                 continue;
@@ -1418,63 +1369,19 @@ namespace geosun::splat::training::kernels {
                             }
                             ++valid_cnt;
                             d_min = fminf(d_min, dn);
-                            d_max = fmaxf(d_max, dn);
                         }
                     }
-                    bool support_ok = (valid_cnt == 9);
-                    if (!support_ok && valid_cnt >= kFreeSpaceSparseMinValid &&
-                        target_normal != nullptr && all_weight_pos &&
-                        (d_max - d_min) <= fmaxf(kFreeSpaceSparseSmoothAbsM, kFreeSpaceSparseSmoothRel * d_min)) {
-                        float3 t_c = make_float3(0.0f, 0.0f, 0.0f);
-                        if (load_unit_normal_chw(target_normal, idx, num_pixels, t_c)) {
-                            bool normals_smooth = true;
-                            for (int dy = -1; dy <= 1 && normals_smooth; ++dy) {
-                                const int ny = y + dy;
-                                for (int dx = -1; dx <= 1; ++dx) {
-                                    if (dx == 0 && dy == 0) {
-                                        continue;
-                                    }
-                                    const size_t nidx = static_cast<size_t>(ny) * width + (x + dx);
-                                    float3 t_n = make_float3(0.0f, 0.0f, 0.0f);
-                                    if (!load_unit_normal_chw(target_normal, nidx, num_pixels, t_n) ||
-                                        (t_n.x * t_c.x + t_n.y * t_c.y + t_n.z * t_c.z) < kFreeSpaceSparseNormalMinCos) {
-                                        normals_smooth = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            support_ok = normals_smooth;
-                        }
-                    }
-                    if (support_ok) {
-                        float ray_len = 1.0f;
-                        if constexpr (HasRayGrid) {
-                            ray_len = ray_grid.ray_length(x, y);
-                        }
-                        const float d_free_las =
+                    if (valid_cnt == 9) {
+                        float d_free =
                             d_min - fmaxf(kFreeSpaceAbsMarginM, kFreeSpaceRelMargin * d_min);
-                        bool opaque_front_violation = false;
-                        if (median_depth != nullptr) {
-                            float dm = median_depth[idx];
-                            if (dm > 0.0f && isfinite(dm)) {
-                                if constexpr (HasRayGrid) {
-                                    if (ray_len > 0.0f) {
-                                        dm *= ray_len;
-                                    }
-                                }
-                                if (dm > kFreeSpaceMinLimitM && dm < d_free_las) {
-                                    opaque_front_violation = true;
-                                }
-                            }
-                        }
-                        float d_free = d_free_las;
                         if constexpr (HasRayGrid) {
+                            const float ray_len = ray_grid.ray_length(x, y);
                             if (ray_len > 0.0f) {
                                 d_free /= ray_len;
                             }
                         }
                         if (d_free > kFreeSpaceMinLimitM && isfinite(d_free)) {
-                            limit_out = opaque_front_violation ? -d_free : d_free;
+                            limit_out = d_free;
                             weight_out = base_weight * w;
                         }
                     }
@@ -1485,219 +1392,6 @@ namespace geosun::splat::training::kernels {
             }
             if (free_space_weight_out != nullptr) {
                 free_space_weight_out[idx] = weight_out;
-            }
-        }
-
-        __device__ __forceinline__ bool is_self_seal_solid_pixel(
-            const size_t p,
-            const uint8_t* __restrict__ solid_mask_u8,
-            const float* __restrict__ solid_mask_f32,
-            const bool solid_mask_is_band,
-            const uint8_t* __restrict__ solid_override_u8) {
-            if (solid_override_u8 != nullptr) {
-                return solid_override_u8[p] != 0u;
-            }
-            if (solid_mask_f32 != nullptr) {
-                return solid_mask_is_band ? (solid_mask_f32[p] > kMaskSolidMin) : (solid_mask_f32[p] > 0.5f);
-            }
-            if (solid_mask_u8 != nullptr) {
-                const uint8_t m = solid_mask_u8[p];
-                return solid_mask_is_band ? (m > kMaskSolidByteMin) : (m != 0u);
-            }
-            return true;
-        }
-
-        template <bool Weighted, bool HasRayGrid>
-        __global__ void build_self_sealing_map_kernel(
-            const float* __restrict__ median_depth,
-            const float* __restrict__ rendered_alpha,
-            const float* __restrict__ pixel_weight,
-            const uint8_t* __restrict__ solid_mask_u8,
-            const float* __restrict__ solid_mask_f32,
-            const bool solid_mask_is_band,
-            const uint8_t* __restrict__ solid_override_u8,
-            float* __restrict__ behind_limit_out,
-            float* __restrict__ behind_weight_out,
-            const int width,
-            const int height,
-            const float per_pixel_weight,
-            const DepthRayGrid ray_grid,
-            const float* __restrict__ prior_depth,
-            const float prior_scale,
-            const float prior_shift,
-            const bool prior_is_ray_distance,
-            const float* __restrict__ rendered_normal,
-            const float* __restrict__ target_normal) {
-            const size_t num_pixels = static_cast<size_t>(width) * height;
-            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (idx >= num_pixels) {
-                return;
-            }
-            float bk_limit_out = 0.0f;
-            float bk_weight_out = 0.0f;
-            const int x = static_cast<int>(idx % width);
-            const int y = static_cast<int>(idx / width);
-            const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
-            if (w > 0.0f && per_pixel_weight > 0.0f &&
-                median_depth != nullptr && rendered_alpha != nullptr &&
-                x >= 1 && x + 1 < width && y >= 1 && y + 1 < height) {
-                const float alpha_c = rendered_alpha[idx];
-                if (isfinite(alpha_c) && alpha_c >= kSelfSealMinAlpha) {
-                    float d_med_min = 1.0e30f;
-                    float d_med_max = 0.0f;
-                    float d_med_c = 0.0f;
-                    float dm_l = 0.0f;
-                    float dm_r = 0.0f;
-                    float dm_u = 0.0f;
-                    float dm_d = 0.0f;
-                    bool patch_ok = true;
-                    bool patch_opaque_all = true;
-                    const bool require_las_anchor = (prior_depth != nullptr && prior_scale > 0.0f);
-                    bool has_verified_las = false;
-                    for (int dy = -1; dy <= 1 && patch_ok; ++dy) {
-                        const int ny = y + dy;
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            const int nx = x + dx;
-                            const size_t nidx = static_cast<size_t>(ny) * width + nx;
-                            if constexpr (Weighted) {
-                                if (!(load_pixel_weight<true>(pixel_weight, nidx) > 0.0f)) {
-                                    patch_ok = false;
-                                    break;
-                                }
-                            }
-                            if (!is_self_seal_solid_pixel(
-                                    nidx, solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8)) {
-                                patch_ok = false;
-                                break;
-                            }
-                            const float na = rendered_alpha[nidx];
-                            if (!isfinite(na) || na < kSelfSealMinAlpha) {
-                                patch_opaque_all = false;
-                            }
-                            float dm = median_depth[nidx];
-                            if (!(dm > kFreeSpaceMinLimitM) || !isfinite(dm)) {
-                                patch_ok = false;
-                                break;
-                            }
-                            if constexpr (HasRayGrid) {
-                                const float rl = ray_grid.ray_length(nx, ny);
-                                if (rl > 0.0f) {
-                                    dm *= rl;
-                                }
-                            }
-                            if (require_las_anchor) {
-                                const float tp = prior_depth[nidx];
-                                if (tp >= kMetricMinTargetCode && isfinite(tp)) {
-                                    float d_las = prior_scale * tp + prior_shift;
-                                    if (d_las >= kMetricMinTargetDepth && isfinite(d_las)) {
-                                        if constexpr (HasRayGrid) {
-                                            if (!prior_is_ray_distance) {
-                                                const float rl = ray_grid.ray_length(nx, ny);
-                                                if (rl > 0.0f) {
-                                                    d_las *= rl;
-                                                }
-                                            }
-                                        }
-                                        // Never seal behind a rendered front layer / floater sitting in front of verified LAS
-                                        // anywhere in the 3x3 patch (catches sparse-LAS occlusion rims even when center == 0),
-                                        // and require >=1 corroborating LAS pixel in the 3x3 patch when LAS depth is active
-                                        // so depth-uncertain GT==0 holes are never locked as sealed surfaces.
-                                        const float front_tol = fmaxf(0.06f, 0.015f * d_las);
-                                        if (dm < d_las - front_tol) {
-                                            patch_ok = false;
-                                            break;
-                                        }
-                                        if (dm <= d_las + front_tol) {
-                                            has_verified_las = true;
-                                        }
-                                    }
-                                }
-                            }
-                            if (dx == 0 && dy == 0) {
-                                d_med_c = dm;
-                            } else if (dy == 0 && dx == -1) {
-                                dm_l = dm;
-                            } else if (dy == 0 && dx == 1) {
-                                dm_r = dm;
-                            } else if (dx == 0 && dy == -1) {
-                                dm_u = dm;
-                            } else if (dx == 0 && dy == 1) {
-                                dm_d = dm;
-                            }
-                            d_med_min = fminf(d_med_min, dm);
-                            d_med_max = fmaxf(d_med_max, dm);
-                        }
-                    }
-                    if (require_las_anchor && !has_verified_las) {
-                        patch_ok = false;
-                    }
-                    if (patch_ok && rendered_normal != nullptr && target_normal != nullptr) {
-                        float3 t_c = make_float3(0.0f, 0.0f, 0.0f);
-                        if (load_unit_normal_chw(target_normal, idx, num_pixels, t_c)) {
-                            const float inv_a = 1.0f / alpha_c;
-                            const float rnx = rendered_normal[idx] * inv_a;
-                            const float rny = rendered_normal[num_pixels + idx] * inv_a;
-                            const float rnz = rendered_normal[2 * num_pixels + idx] * inv_a;
-                            const float cos_nt = rnx * t_c.x + rny * t_c.y + rnz * t_c.z;
-                            if (!isfinite(cos_nt) || cos_nt < kSelfSealMinNormalCos) {
-                                patch_ok = false;
-                            } else {
-                                constexpr int kDx[4] = {-1, 1, 0, 0};
-                                constexpr int kDy[4] = {0, 0, -1, 1};
-#pragma unroll
-                                for (int k = 0; k < 4; ++k) {
-                                    const size_t nidx =
-                                        static_cast<size_t>(y + kDy[k]) * width + (x + kDx[k]);
-                                    float3 t_n = make_float3(0.0f, 0.0f, 0.0f);
-                                    if (load_unit_normal_chw(target_normal, nidx, num_pixels, t_n) &&
-                                        (t_n.x * t_c.x + t_n.y * t_c.y + t_n.z * t_c.z) < kSelfSealNormalSmoothCos) {
-                                        patch_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (patch_ok &&
-                        (d_med_max - d_med_min) <= fmaxf(kSelfSealSmoothAbsM, kSelfSealSmoothRel * d_med_c)) {
-                        float d_back = d_med_max + fmaxf(kSelfSealMarginAbsM, kSelfSealMarginRel * d_med_c);
-                        bool is_planar = false;
-                        if (patch_opaque_all && alpha_c >= kSelfSealPlanarMinAlpha) {
-                            const float max_step = fmaxf(
-                                fmaxf(fabsf(dm_l - d_med_c), fabsf(dm_r - d_med_c)),
-                                fmaxf(fabsf(dm_u - d_med_c), fabsf(dm_d - d_med_c)));
-                            const float err_x = fabsf(0.5f * (dm_l + dm_r) - d_med_c);
-                            const float err_y = fabsf(0.5f * (dm_u + dm_d) - d_med_c);
-                            const float step_tol = fmaxf(kSelfSealPlanarStepAbsM, kSelfSealPlanarStepRel * d_med_c);
-                            const float planar_tol = fmaxf(kSelfSealPlanarTolAbsM, kSelfSealPlanarTolRel * d_med_c);
-                            if (max_step <= step_tol && fmaxf(err_x, err_y) <= planar_tol) {
-                                const float d_back_planar =
-                                    d_med_c + fmaxf(kSelfSealPlanarMarginAbsM, kSelfSealPlanarMarginRel * d_med_c) +
-                                    kSelfSealPlanarStepPad * max_step;
-                                if (d_back_planar < d_back) {
-                                    d_back = d_back_planar;
-                                    is_planar = true;
-                                }
-                            }
-                        }
-                        if constexpr (HasRayGrid) {
-                            const float ray_len = ray_grid.ray_length(x, y);
-                            if (ray_len > 0.0f) {
-                                d_back /= ray_len;
-                            }
-                        }
-                        if (d_back > kFreeSpaceMinLimitM && isfinite(d_back)) {
-                            bk_limit_out = is_planar ? -d_back : d_back;
-                            bk_weight_out = per_pixel_weight * w;
-                        }
-                    }
-                }
-            }
-            if (behind_limit_out != nullptr) {
-                behind_limit_out[idx] = bk_limit_out;
-            }
-            if (behind_weight_out != nullptr) {
-                behind_weight_out[idx] = bk_weight_out;
             }
         }
     } // namespace
@@ -1874,9 +1568,7 @@ namespace geosun::splat::training::kernels {
         float* free_space_weight_out,
         cudaStream_t stream,
         const float* pixel_weight,
-        const DepthRayGrid* ray_grid,
-        const float* median_depth,
-        const float* target_normal) {
+        const DepthRayGrid* ray_grid) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -1888,94 +1580,25 @@ namespace geosun::splat::training::kernels {
         if (pixel_weight) {
             if (ray_grid) {
                 build_free_space_map_kernel<true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, pixel_weight, median_depth, target_normal, free_space_limit_out, free_space_weight_out,
+                    target_depth, pixel_weight, free_space_limit_out, free_space_weight_out,
                     width, height, anchor_scale, anchor_shift, base_weight, grid);
             } else {
                 build_free_space_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, pixel_weight, median_depth, target_normal, free_space_limit_out, free_space_weight_out,
+                    target_depth, pixel_weight, free_space_limit_out, free_space_weight_out,
                     width, height, anchor_scale, anchor_shift, base_weight, grid);
             }
         } else {
             if (ray_grid) {
                 build_free_space_map_kernel<false, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, nullptr, median_depth, target_normal, free_space_limit_out, free_space_weight_out,
+                    target_depth, nullptr, free_space_limit_out, free_space_weight_out,
                     width, height, anchor_scale, anchor_shift, base_weight, grid);
             } else {
                 build_free_space_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, nullptr, median_depth, target_normal, free_space_limit_out, free_space_weight_out,
+                    target_depth, nullptr, free_space_limit_out, free_space_weight_out,
                     width, height, anchor_scale, anchor_shift, base_weight, grid);
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_free_space_map");
-    }
-
-    void launch_build_self_sealing_map(
-        const float* median_depth,
-        const float* rendered_alpha,
-        const float* pixel_weight,
-        const uint8_t* solid_mask_u8,
-        const float* solid_mask_f32,
-        const bool solid_mask_is_band,
-        const uint8_t* solid_override_u8,
-        const int width,
-        const int height,
-        const float behind_base_weight,
-        float* behind_limit_out,
-        float* behind_weight_out,
-        cudaStream_t stream,
-        const DepthRayGrid* ray_grid,
-        const float* prior_depth,
-        const float prior_scale,
-        const float prior_shift,
-        const bool prior_is_ray_distance,
-        const float* rendered_normal,
-        const float* target_normal) {
-        stream = resolve_stream(stream);
-        const size_t num_pixels = static_cast<size_t>(width) * height;
-        if (num_pixels == 0) {
-            return;
-        }
-        const int blocks = static_cast<int>((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
-        const float per_pixel_weight = behind_base_weight / static_cast<float>(num_pixels);
-        const DepthRayGrid grid = ray_grid ? *ray_grid : DepthRayGrid{};
-        if (pixel_weight) {
-            if (ray_grid) {
-                build_self_sealing_map_kernel<true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    median_depth, rendered_alpha, pixel_weight,
-                    solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
-                    behind_limit_out, behind_weight_out,
-                    width, height, per_pixel_weight, grid,
-                    prior_depth, prior_scale, prior_shift, prior_is_ray_distance,
-                    rendered_normal, target_normal);
-            } else {
-                build_self_sealing_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    median_depth, rendered_alpha, pixel_weight,
-                    solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
-                    behind_limit_out, behind_weight_out,
-                    width, height, per_pixel_weight, grid,
-                    prior_depth, prior_scale, prior_shift, prior_is_ray_distance,
-                    rendered_normal, target_normal);
-            }
-        } else {
-            if (ray_grid) {
-                build_self_sealing_map_kernel<false, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    median_depth, rendered_alpha, nullptr,
-                    solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
-                    behind_limit_out, behind_weight_out,
-                    width, height, per_pixel_weight, grid,
-                    prior_depth, prior_scale, prior_shift, prior_is_ray_distance,
-                    rendered_normal, target_normal);
-            } else {
-                build_self_sealing_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    median_depth, rendered_alpha, nullptr,
-                    solid_mask_u8, solid_mask_f32, solid_mask_is_band, solid_override_u8,
-                    behind_limit_out, behind_weight_out,
-                    width, height, per_pixel_weight, grid,
-                    prior_depth, prior_scale, prior_shift, prior_is_ray_distance,
-                    rendered_normal, target_normal);
-            }
-        }
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.build_self_sealing_map");
     }
 
 } // namespace geosun::splat::training::kernels

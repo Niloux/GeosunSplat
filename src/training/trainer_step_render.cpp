@@ -560,18 +560,11 @@ namespace geosun::splat::training {
                                              step_params.sb_color_reg, step_params.sb_chroma_reg,
                                              step_params.sb_strip_on_export);
                                 }
-                                const float render_progress = std::clamp(
-                                    static_cast<float>(iter) /
-                                        static_cast<float>(std::max(1, step_params.resolved_total_iterations())),
-                                    0.0f, 1.0f);
-                                const bool self_sealing_needs_median =
-                                    normal_supervision_started && render_progress >= 0.30f;
                                 auto rasterize_result = gsplat_rasterize_forward(
                                     *cam, model_for_fwd, bg,
                                     0, 0, 0, 0,
                                     1.0f,
                                     (normal_loss_weight_now > 0.f ||
-                                     self_sealing_needs_median ||
                                      (normal_supervision_started &&
                                       (step_params.depth_distortion_weight > 0.f ||
                                        (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&

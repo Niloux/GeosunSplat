@@ -169,7 +169,7 @@ namespace gsplat_lfs {
                 in_range ? reinterpret_cast<const float4*>(compact_vjp.aos + vid) : nullptr;
             // Sector 2 first: v4 = (rgb0, rgb1, rgb2, blend_peak).
             // Fast path: whenever blend_peak_out is active, bwd_micro_kernel writes
-            // f[19] >= kBehindDeadBlendPeak > 0 on every hitting splat. If f[19] == 0,
+            // f[19] = fac > 0 on every hitting splat. If f[19] == 0,
             // no pixel hit this splat and all slots are guaranteed zero — skip reading
             // the remaining 96 bytes of CompactVjpLine (and skip clearing it).
             const float4 v4 = in_range ? line4[4] : make_float4(0.f, 0.f, 0.f, 0.f);

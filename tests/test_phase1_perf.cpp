@@ -730,8 +730,6 @@ namespace {
         std::vector<float> h_v_med(kPixels);
         std::vector<float> h_fs_lim(kPixels);
         std::vector<float> h_fs_w(kPixels);
-        std::vector<float> h_bk_lim(kPixels);
-        std::vector<float> h_bk_w(kPixels);
         std::vector<float> h_v_d_vo(kPixels);
         std::vector<float> h_cv_pw(kPixels);
         std::vector<float> h_err(kPixels);
@@ -747,14 +745,6 @@ namespace {
             h_v_med[p] = 0.2f * std::sin(fp * 0.23f + 0.4f);
             h_fs_lim[p] = (p % 3 == 0) ? 0.0f : (3.2f + 0.5f * static_cast<float>(p % 4));
             h_fs_w[p] = (p % 3 == 0) ? 0.0f : (0.05f + 0.01f * static_cast<float>(p % 5));
-            // Mix inactive (0.0) and active positive self-sealing behind limits.
-            if (p % 5 == 0 || p % 5 == 1) {
-                h_bk_lim[p] = 0.0f;
-                h_bk_w[p] = 0.0f;
-            } else {
-                h_bk_lim[p] = 3.0f + 0.4f * static_cast<float>(p % 5);
-                h_bk_w[p] = 0.08f + 0.015f * static_cast<float>(p % 3);
-            }
             h_v_d_vo[p] = 0.09f * std::cos(fp * 0.29f);
             h_cv_pw[p] = 0.2f + 0.1f * static_cast<float>(p % 7);
             cv_pw_sum += h_cv_pw[p];
@@ -767,8 +757,6 @@ namespace {
         const Tensor v_med = Tensor::from_vector(h_v_med, {kH, kW}, Device::CUDA);
         const Tensor fs_lim = Tensor::from_vector(h_fs_lim, {kH, kW}, Device::CUDA);
         const Tensor fs_w = Tensor::from_vector(h_fs_w, {kH, kW}, Device::CUDA);
-        const Tensor bk_lim = Tensor::from_vector(h_bk_lim, {kH, kW}, Device::CUDA);
-        const Tensor bk_w = Tensor::from_vector(h_bk_w, {kH, kW}, Device::CUDA);
         const Tensor v_d_vo = Tensor::from_vector(h_v_d_vo, {kH, kW}, Device::CUDA);
         const Tensor cv_pw = Tensor::from_vector(h_cv_pw, {kH, kW}, Device::CUDA);
         const Tensor cv_pw_sum_t = Tensor::from_vector({static_cast<float>(cv_pw_sum)}, {1}, Device::CUDA);
@@ -818,8 +806,6 @@ namespace {
             ed.median_deltas = med_deltas.ptr<float>();
             ed.free_space_limit = fs_lim.ptr<float>();
             ed.free_space_weight = fs_w.ptr<float>();
-            ed.behind_surface_limit = bk_lim.ptr<float>();
-            ed.behind_surface_weight = bk_w.ptr<float>();
             ed.v_depth_value_only = v_d_vo.ptr<float>();
             ed.value_only_depth_channel = false;
             ed.value_only_normal_grad = value_only_geom;
@@ -2138,8 +2124,6 @@ namespace {
                     std::exp(double(h_scales[gid * 3u + 1u])),
                     std::exp(double(h_scales[gid * 3u + 2u])),
                 };
-                const float exp_smid = gsplat_lfs::free_space_mid_scale(
-                    static_cast<float>(raw_s[0]), static_cast<float>(raw_s[1]), static_cast<float>(raw_s[2]));
                 const double sigma2 = cfg.calc_comp ? double(ref_dil[ri]) : 0.0;
                 const double eff_s[3] = {
                     std::sqrt(raw_s[0] * raw_s[0] + sigma2),
@@ -2189,10 +2173,10 @@ namespace {
                 EXPECT_NEAR(vs.xyz_or_gro_opac.y, static_cast<float>(ex_y), pos_tol(1)) << cfg.name << " gid=" << gid;
                 EXPECT_NEAR(vs.xyz_or_gro_opac.z, static_cast<float>(ex_z), pos_tol(2)) << cfg.name << " gid=" << gid;
                 EXPECT_NEAR(vs.xyz_or_gro_opac.w, static_cast<float>(opac_eff), 1e-6f) << cfg.name << " gid=" << gid;
-                EXPECT_NEAR(vs.mt_c0_smid.x, static_cast<float>(Mt[0][0]), mt_tol(0)) << cfg.name << " gid=" << gid;
-                EXPECT_NEAR(vs.mt_c0_smid.y, static_cast<float>(Mt[0][1]), mt_tol(1)) << cfg.name << " gid=" << gid;
-                EXPECT_NEAR(vs.mt_c0_smid.z, static_cast<float>(Mt[0][2]), mt_tol(2)) << cfg.name << " gid=" << gid;
-                EXPECT_NEAR(vs.mt_c0_smid.w, exp_smid, 1e-6f * std::max(1.0f, exp_smid)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c0_pad.x, static_cast<float>(Mt[0][0]), mt_tol(0)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c0_pad.y, static_cast<float>(Mt[0][1]), mt_tol(1)) << cfg.name << " gid=" << gid;
+                EXPECT_NEAR(vs.mt_c0_pad.z, static_cast<float>(Mt[0][2]), mt_tol(2)) << cfg.name << " gid=" << gid;
+                EXPECT_EQ(vs.mt_c0_pad.w, 0.0f) << cfg.name << " gid=" << gid;
                 EXPECT_NEAR(vs.mt_c1_maxgd.x, static_cast<float>(Mt[1][0]), mt_tol(0)) << cfg.name << " gid=" << gid;
                 EXPECT_NEAR(vs.mt_c1_maxgd.y, static_cast<float>(Mt[1][1]), mt_tol(1)) << cfg.name << " gid=" << gid;
                 EXPECT_NEAR(vs.mt_c1_maxgd.z, static_cast<float>(Mt[1][2]), mt_tol(2)) << cfg.name << " gid=" << gid;
@@ -2574,8 +2558,6 @@ namespace {
             std::vector<float> h_vmed(static_cast<size_t>(kH) * kW, 0.1f);
             std::vector<float> h_fslim(static_cast<size_t>(kH) * kW, 4.0f);
             std::vector<float> h_fsw(static_cast<size_t>(kH) * kW, 0.05f);
-            std::vector<float> h_bklim(static_cast<size_t>(kH) * kW, 5.5f);
-            std::vector<float> h_bkw(static_cast<size_t>(kH) * kW, 0.04f);
             std::vector<float> h_vdvo(static_cast<size_t>(kH) * kW, 0.03f);
             std::uniform_real_distribution<float> u_grad(-0.2f, 0.2f);
             for (float& v : h_vr) v = u_grad(rng);
@@ -2585,8 +2567,6 @@ namespace {
             const Tensor d_vmed = Tensor::from_vector(h_vmed, {kH, kW}, Device::CUDA);
             const Tensor d_fslim = Tensor::from_vector(h_fslim, {kH, kW}, Device::CUDA);
             const Tensor d_fsw = Tensor::from_vector(h_fsw, {kH, kW}, Device::CUDA);
-            const Tensor d_bklim = Tensor::from_vector(h_bklim, {kH, kW}, Device::CUDA);
-            const Tensor d_bkw = Tensor::from_vector(h_bkw, {kH, kW}, Device::CUDA);
             const Tensor d_vdvo = Tensor::from_vector(h_vdvo, {kH, kW}, Device::CUDA);
 
             gsplat_lfs::ExtraDepthBwd ed{};
@@ -2596,8 +2576,6 @@ namespace {
                 ed.median_deltas = mdel_ref.ptr<float>();
                 ed.free_space_limit = d_fslim.ptr<float>();
                 ed.free_space_weight = d_fsw.ptr<float>();
-                ed.behind_surface_limit = d_bklim.ptr<float>();
-                ed.behind_surface_weight = d_bkw.ptr<float>();
                 ed.v_depth_value_only = d_vdvo.ptr<float>();
                 ed.value_only_normal_grad = true;
                 ed.value_only_median_alpha = true;
@@ -4088,8 +4066,6 @@ namespace {
             const Tensor d_vmed = Tensor::full({kH, kW}, 0.12f, Device::CUDA);
             const Tensor d_fslim = Tensor::full({kH, kW}, 4.5f, Device::CUDA);
             const Tensor d_fsw = Tensor::full({kH, kW}, 0.06f, Device::CUDA);
-            const Tensor d_bklim = Tensor::full({kH, kW}, 5.0f, Device::CUDA);
-            const Tensor d_bkw = Tensor::full({kH, kW}, 0.05f, Device::CUDA);
             const Tensor d_vdvo = Tensor::full({kH, kW}, 0.04f, Device::CUDA);
 
             struct Outputs {
@@ -4116,8 +4092,6 @@ namespace {
                     ed.median_deltas = d_mdel.ptr<float>();
                     ed.free_space_limit = d_fslim.ptr<float>();
                     ed.free_space_weight = d_fsw.ptr<float>();
-                    ed.behind_surface_limit = d_bklim.ptr<float>();
-                    ed.behind_surface_weight = d_bkw.ptr<float>();
                     ed.v_depth_value_only = d_vdvo.ptr<float>();
                     ed.value_only_normal_grad = true;
                     ed.value_only_median_alpha = true;

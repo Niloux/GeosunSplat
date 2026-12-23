@@ -337,7 +337,7 @@
 
         // Compile-time cold read-only per-pixel SMEM slot offsets (bank-conflict-free [slots][32]).
         constexpr int kOffExtra = 0;
-        constexpr int kCntExtra = (kHasRayDepth && kExtraDepth) ? 6 : 0; // bk_lim, bk_w, fs_lim, fs_w, v_med, v_d_vo
+        constexpr int kCntExtra = (kHasRayDepth && kExtraDepth) ? 4 : 0; // fs_lim, fs_w, v_med, v_d_vo
         constexpr int kOffNorm8 = kOffExtra + kCntExtra;
         constexpr int kCntNorm8 = (CDIM == 8) ? 8 : 0; // vn0, vn1, vn2, vd2, np0, np1, np2, npw
         constexpr int kOffCv = kOffNorm8 + kCntNorm8;
@@ -350,7 +350,7 @@
 
         struct alignas(16) StageBuf {
             float4 gro0_opac[kBwdStage];  // xyz = gro0 (GS or linear_rs) or mu (nonlin_rs); w = opac
-            float4 mt0_smid[kBwdStage];   // xyz = Mt col0; w = fs_s_mid
+            float4 mt0_pad[kBwdStage];    // xyz = Mt col0; w = 0.0f padding
             float4 mt1_mgd[kBwdStage];    // xyz = Mt col1; w = max_grayDist
             float4 mt2_pad[kBwdStage];    // xyz = Mt col2; w = 0.0f padding
             float4 rgb_vid[kBwdStage];    // xyz = r, g, b; w = int_as_float(vid)
@@ -478,13 +478,11 @@
         float cv_buf = 0.f;
         float med_pw = 0.f;
         float med_up = 0.f;
-        float bk_buf = 0.f;
         float depth_scale = 1.0f;
         int32_t med_id = -1;
 
         bool f_med = false;
         bool f_free = false;
-        bool f_behind = false;
         bool f_vdvo = false;
         bool f_cv = false;
         bool f_edge = false;
@@ -528,8 +526,6 @@
                 float v_med = 0.f;
                 float fs_lim = 0.f;
                 float fs_w = 0.f;
-                float bk_lim = 0.f;
-                float bk_w = 0.f;
                 float v_d_vo = 0.f;
                 if constexpr (kExtraDepth && kHasRayDepth) {
                     if (extra_depth.has_median()) {
@@ -541,16 +537,9 @@
                     }
                     if (extra_depth.has_free_space()) {
                         fs_lim = __ldg(extra_depth.free_space_limit + pix);
-                        if (is_free_space_limit_active(fs_lim)) {
+                        if (fs_lim > 0.f) {
                             fs_w = __ldg(extra_depth.free_space_weight + pix);
-                            has_gradient |= (fs_w != 0.f);
-                        }
-                    }
-                    if (extra_depth.has_behind_surface()) {
-                        bk_lim = __ldg(extra_depth.behind_surface_limit + pix);
-                        if (is_behind_limit_active(bk_lim)) {
-                            bk_w = __ldg(extra_depth.behind_surface_weight + pix);
-                            has_gradient |= (bk_w > 0.f);
+                            has_gradient |= (fs_w > 0.f);
                         }
                     }
                     if (extra_depth.has_value_only_depth()) {
@@ -658,16 +647,13 @@
                             }
                         }
                         if constexpr (kHasRayDepth && kExtraDepth) {
-                            s_ro[kOffExtra + 0][lane] = bk_lim;
-                            s_ro[kOffExtra + 1][lane] = bk_w;
-                            s_ro[kOffExtra + 2][lane] = fs_lim;
-                            s_ro[kOffExtra + 3][lane] = fs_w;
-                            s_ro[kOffExtra + 4][lane] = v_med;
-                            s_ro[kOffExtra + 5][lane] = v_d_vo;
+                            s_ro[kOffExtra + 0][lane] = fs_lim;
+                            s_ro[kOffExtra + 1][lane] = fs_w;
+                            s_ro[kOffExtra + 2][lane] = v_med;
+                            s_ro[kOffExtra + 3][lane] = v_d_vo;
                             med_id = med_id_l;
                             f_med = (med_id_l >= 0 && v_med != 0.f);
-                            f_free = (is_free_space_limit_active(fs_lim) && fs_w != 0.f);
-                            f_behind = (is_behind_limit_active(bk_lim) && bk_w > 0.f);
+                            f_free = (fs_lim > 0.f && fs_w > 0.f);
                             f_vdvo = (v_d_vo != 0.f);
                         }
                     }
@@ -686,18 +672,16 @@
 
         constexpr uint32_t kFlagMed = 1u << 0;
         constexpr uint32_t kFlagFree = 1u << 1;
-        constexpr uint32_t kFlagBehind = 1u << 2;
-        constexpr uint32_t kFlagVdVo = 1u << 3;
-        constexpr uint32_t kFlagCv = 1u << 4;
-        constexpr uint32_t kFlagEdge = 1u << 5;
-        constexpr uint32_t kFlagVNorm = 1u << 6;
-        constexpr uint32_t kFlagVd2 = 1u << 7;
-        constexpr uint32_t kFlagNormPrior = 1u << 8;
+        constexpr uint32_t kFlagVdVo = 1u << 2;
+        constexpr uint32_t kFlagCv = 1u << 3;
+        constexpr uint32_t kFlagEdge = 1u << 4;
+        constexpr uint32_t kFlagVNorm = 1u << 5;
+        constexpr uint32_t kFlagVd2 = 1u << 6;
+        constexpr uint32_t kFlagNormPrior = 1u << 7;
         uint32_t warp_flags = 0u;
         if constexpr (kHasRayDepth && kExtraDepth) {
             if (__any_sync(0xffffffffu, f_med)) warp_flags |= kFlagMed;
             if (__any_sync(0xffffffffu, f_free)) warp_flags |= kFlagFree;
-            if (__any_sync(0xffffffffu, f_behind)) warp_flags |= kFlagBehind;
             if (__any_sync(0xffffffffu, f_vdvo)) warp_flags |= kFlagVdVo;
         }
         if constexpr (kUseCv) {
@@ -772,7 +756,7 @@
                     const float4 f1 = __ldg(vs_ptr + 1);
                     const float4 f2 = __ldg(vs_ptr + 2);
                     const float4 f3 = __ldg(vs_ptr + 3);
-                    s_u.st.mt0_smid[lane] = f1;
+                    s_u.st.mt0_pad[lane] = f1;
                     s_u.st.mt1_mgd[lane] = f2;
                     s_u.st.mt2_pad[lane] = f3;
                     if constexpr (!kGlobalShutter && kLinRs) {
@@ -811,7 +795,7 @@
                     const float4 dg_is = s_u.st.dgro_isect[t];
                     const int32_t isect_idx = __float_as_int(dg_is.w);
                     const float4 g0_op = s_u.st.gro0_opac[t];
-                    const float4 mt0 = s_u.st.mt0_smid[t];
+                    const float4 mt0 = s_u.st.mt0_pad[t];
                     const float4 mt1 = s_u.st.mt1_mgd[t];
                     const float4 mt2 = s_u.st.mt2_pad[t];
                     const mat3 Mt(
@@ -885,40 +869,6 @@
 
                         float v_depth = 0.f;
                         float v_opac_extra = 0.f;
-                        bool suppress_ghost_meta = false;
-                        [[maybe_unused]] bool has_bk_pix = false;
-                        [[maybe_unused]] float bk_lim_cur = 0.f;
-                        [[maybe_unused]] float bk_w_cur = 0.f;
-                        [[maybe_unused]] BehindSurfaceEval bk_eval{};
-                        if constexpr (kHasRayDepth && kExtraDepth) {
-                            if (warp_flags & kFlagBehind) {
-                                bk_lim_cur = s_ro[kOffExtra + 0][lane];
-                                bk_w_cur = s_ro[kOffExtra + 1][lane];
-                                has_bk_pix = (is_behind_limit_active(bk_lim_cur) && bk_w_cur > 0.f);
-                                if (has_bk_pix) {
-                                    bool has_ref = false;
-                                    float sr = 0.f, sg = 0.f, sb = 0.f;
-                                    float rr = 0.f, rg = 0.f, rb = 0.f;
-                                    if constexpr (kUseCv && kSplatColors >= 3u) {
-                                        if (warp_flags & kFlagCv) {
-                                            if (s_ro[kOffCv + 3][lane] > 0.f) {
-                                                has_ref = true;
-                                                sr = rgb_v.x;
-                                                sg = rgb_v.y;
-                                                sb = rgb_v.z;
-                                                rr = s_ro[kOffCv + 0][lane];
-                                                rg = s_ro[kOffCv + 1][lane];
-                                                rb = s_ro[kOffCv + 2][lane];
-                                            }
-                                        }
-                                    }
-                                    bk_eval = eval_behind_surface(
-                                        depth, T_cur, bk_lim_cur, bk_w_cur, has_ref,
-                                        sr, sg, sb, rr, rg, rb);
-                                    suppress_ghost_meta = bk_eval.suppress_ghost_meta;
-                                }
-                            }
-                        }
 
                         [[maybe_unused]] float v_alpha_med = 0.f;
                         float color_dot = 0.f;
@@ -933,18 +883,16 @@
                                 const float vn0 = s_ro[kOffNorm8 + 0][lane];
                                 const float vn1 = s_ro[kOffNorm8 + 1][lane];
                                 const float vn2 = s_ro[kOffNorm8 + 2][lane];
-                                if (!suppress_ghost_meta) {
-                                    p1[8] = fac * vn0;
-                                    p1[9] = fac * vn1;
-                                    p1[10] = fac * vn2;
-                                }
+                                p1[8] = fac * vn0;
+                                p1[9] = fac * vn1;
+                                p1[10] = fac * vn2;
                                 if (!(kExtraDepth && extra_depth.value_only_normal_grad)) {
                                     const float* const c_ptr = colors + static_cast<size_t>(vid_t) * CDIM;
                                     color_dot +=
                                         __ldg(c_ptr + 4) * vn0 + __ldg(c_ptr + 5) * vn1 + __ldg(c_ptr + 6) * vn2;
                                 }
                             }
-                            if ((warp_flags & kFlagNormPrior) && !suppress_ghost_meta) {
+                            if (warp_flags & kFlagNormPrior) {
                                 const float npw_p = s_ro[kOffNorm8 + 7][lane];
                                 if (npw_p > 0.f) {
                                     p1[12] = fac * s_ro[kOffNorm8 + 4][lane];
@@ -962,7 +910,7 @@
                             v_depth += fac * v_d;
                             if constexpr (kExtraDepth) {
                                 if (warp_flags & kFlagVdVo) {
-                                    const float v_d_vo = s_ro[kOffExtra + 5][lane];
+                                    const float v_d_vo = s_ro[kOffExtra + 3][lane];
                                     if (v_d_vo != 0.f) {
                                         v_depth += fac * v_d_vo;
                                     }
@@ -978,7 +926,7 @@
                             if constexpr (kExtraDepth) {
                                 if (warp_flags & kFlagMed) {
                                     if (med_id >= 0 && isect_idx <= med_id) {
-                                        const float v_med_p = s_ro[kOffExtra + 4][lane];
+                                        const float v_med_p = s_ro[kOffExtra + 2][lane];
                                         if (v_med_p != 0.f) {
                                             if (isect_idx == med_id) {
                                                 if (T_cur >= 0.999f) {
@@ -1018,34 +966,12 @@
                                         }
                                     }
                                 }
-                                float fs_lim_abs = 0.f;
                                 if (warp_flags & kFlagFree) {
-                                    const float fs_lim_cur = s_ro[kOffExtra + 2][lane];
-                                    if (is_free_space_limit_active(fs_lim_cur)) {
-                                        fs_lim_abs = fabsf(fs_lim_cur);
-                                        if (depth > 0.f && depth < fs_lim_abs) {
-                                            const float fs_w_cur = s_ro[kOffExtra + 3][lane];
-                                            const float fs_eff =
-                                                free_space_effective_weight(depth, t_hit, fs_lim_cur, fs_w_cur, mt0.w);
-                                            if (fs_eff > 0.f) {
-                                                v_opac_extra += vis * fs_eff;
-                                            }
-                                        }
-                                    }
-                                }
-                                if (warp_flags & kFlagBehind) {
-                                    if (has_bk_pix) {
-                                        const float bk_lim_abs = fabsf(bk_lim_cur);
-                                        const bool in_front_surface_band =
-                                            (fs_lim_abs > 0.f) ? (depth >= fs_lim_abs) : (depth >= 0.75f * bk_lim_abs);
-                                        if (bk_eval.is_deep) {
-                                            v_opac_extra += vis * bk_eval.opac_weight;
-                                            bk_buf += (0.4f * bk_w_cur) * fac;
-                                        } else if (bk_eval.is_shallow_discordant) {
-                                            v_opac_extra += vis * bk_eval.opac_weight;
-                                        } else if (in_front_surface_band && not_clamped) {
-                                            v_opac_extra += vis * (-bk_buf * ra);
-                                        }
+                                    const float fs_lim_cur = s_ro[kOffExtra + 0][lane];
+                                    const float fs_w_cur = s_ro[kOffExtra + 1][lane];
+                                    const float fs_eff = free_space_effective_weight(depth, fs_lim_cur, fs_w_cur);
+                                    if (fs_eff > 0.f) {
+                                        v_opac_extra += vis * fs_eff;
                                     }
                                 }
                             }
@@ -1075,22 +1001,20 @@
                             }
                         }
 
-                        if (!suppress_ghost_meta) {
-                            if (do_dens) {
-                                p1[4] = fac;
-                                p1[5] = fac * err;
-                            }
-                            if constexpr (kEdgeScoring) {
-                                if (warp_flags & kFlagEdge) {
-                                    const float ec = fac * edge;
-                                    if (edge > 0.0f && isfinite(ec)) {
-                                        p1[6] = ec;
-                                    }
+                        if (do_dens) {
+                            p1[4] = fac;
+                            p1[5] = fac * err;
+                        }
+                        if constexpr (kEdgeScoring) {
+                            if (warp_flags & kFlagEdge) {
+                                const float ec = fac * edge;
+                                if (edge > 0.0f && isfinite(ec)) {
+                                    p1[6] = ec;
                                 }
                             }
                         }
                         if (want_blend_peak) {
-                            p1[3] = suppress_ghost_meta ? kBehindDeadBlendPeak : fac;
+                            p1[3] = fac;
                         }
 
                         const bool depth_grad = kHasRayDepth && (v_depth != 0.f && t_hit > 0.f && inv_grd_len > 0.f);

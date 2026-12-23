@@ -551,7 +551,6 @@ namespace gsplat_lfs {
             }
             if (visible_splats_out != nullptr) {
                 const float opac_eff = opac_act * (kCalcMip ? compensation : 1.0f);
-                const float smid = free_space_mid_scale(scale.x, scale.y, scale.z);
                 const vec3 scale_eff_raw = kCalcMip ? dilated_scale(scale, sigma2) : scale;
                 // Keep sqrt + rcp separate (matching bwd_splat_kernel's runtime-branched dilated_scale + 1/s)
                 // so --use_fast_math does not contract 1/sqrt(s^2+sigma2) into MUFU.RSQ.
@@ -571,7 +570,7 @@ namespace gsplat_lfs {
                                                 : -1.f;
                 VisibleSplat vs;
                 vs.xyz_or_gro_opac = make_float4(pos_or_gro.x, pos_or_gro.y, pos_or_gro.z, opac_eff);
-                vs.mt_c0_smid = make_float4(Mt[0][0], Mt[0][1], Mt[0][2], smid);
+                vs.mt_c0_pad = make_float4(Mt[0][0], Mt[0][1], Mt[0][2], 0.0f);
                 vs.mt_c1_maxgd = make_float4(Mt[1][0], Mt[1][1], Mt[1][2], max_gray_dist);
                 vs.mt_c2_pad = make_float4(Mt[2][0], Mt[2][1], Mt[2][2], 0.0f);
                 visible_splats_out[slot] = vs;

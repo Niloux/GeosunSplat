@@ -214,8 +214,6 @@ namespace geosun::splat::training {
         const geosun::splat::core::Tensor& free_space_weight = {},
         const geosun::splat::core::Tensor& grad_depth_value_only = {},
         bool value_only_geometry_grad = false,
-        const geosun::splat::core::Tensor& behind_surface_limit = {},
-        const geosun::splat::core::Tensor& behind_surface_weight = {},
         const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd = nullptr,
         bool* out_mrnf_fused_applied = nullptr,
         const geosun::splat::core::Tensor& normal_prior = {},

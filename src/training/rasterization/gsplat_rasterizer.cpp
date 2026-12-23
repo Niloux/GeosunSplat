@@ -1431,8 +1431,6 @@ namespace geosun::splat::training {
         const core::Tensor& free_space_weight,
         const core::Tensor& grad_depth_value_only,
         const bool value_only_geometry_grad,
-        const core::Tensor& behind_surface_limit,
-        const core::Tensor& behind_surface_weight,
         const gsplat_lfs::FusedScatterPostBwd* mrnf_fused_post_bwd,
         bool* out_mrnf_fused_applied,
         const geosun::splat::core::Tensor& normal_prior,
@@ -1463,7 +1461,7 @@ namespace geosun::splat::training {
             for (const core::Tensor* gradient :
                  {static_cast<const core::Tensor*>(&grad_image), &grad_alpha, &grad_depth, &grad_normal, &grad_depth_sq,
                   &grad_median_depth, &free_space_limit, &free_space_weight, &grad_depth_value_only,
-                  &behind_surface_limit, &behind_surface_weight, &normal_prior}) {
+                  &normal_prior}) {
                 if (gradient->is_valid() && gradient->numel() > 0) {
                     gradient->sync_to_stream(stream);
                 }
@@ -1822,18 +1820,6 @@ namespace geosun::splat::training {
                     core::pin_operands({&free_space_limit, &free_space_weight});
                     extra_depth.free_space_limit = free_space_limit.ptr<float>();
                     extra_depth.free_space_weight = free_space_weight.ptr<float>();
-                }
-                if (behind_surface_limit.is_valid() && behind_surface_limit.numel() > 0 &&
-                    behind_surface_weight.is_valid() && behind_surface_weight.numel() > 0) {
-                    LFS_ASSERT_MSG(behind_surface_limit.numel() == static_cast<size_t>(H) * W &&
-                                       behind_surface_weight.numel() == static_cast<size_t>(H) * W &&
-                                       behind_surface_limit.is_contiguous() && behind_surface_weight.is_contiguous() &&
-                                       behind_surface_limit.device() == core::Device::CUDA &&
-                                       behind_surface_weight.device() == core::Device::CUDA,
-                                   "GUT behind-surface buffer shape/device mismatch");
-                    core::pin_operands({&behind_surface_limit, &behind_surface_weight});
-                    extra_depth.behind_surface_limit = behind_surface_limit.ptr<float>();
-                    extra_depth.behind_surface_weight = behind_surface_weight.ptr<float>();
                 }
             }
 

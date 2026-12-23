@@ -186,16 +186,10 @@ namespace geosun::splat::training::kernels {
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr);
 
-    // Builds conservative per-pixel empty-air depth limit from verified LAS depth:
-    //   d_free_las = d_min - max(0.20m, 0.10 * d_min)
-    // Support requires all 9 valid 3x3 neighbors, or >= 5 smooth valid neighbors when a
-    // dense target_normal map confirms the entire 3x3 patch lies on a smooth continuous surface
-    // (cos >= 0.80, preventing sparse-LAS hole dropout while preserving foreground silhouettes).
-    // Encoding of free_space_limit_out (converted by 1/ray_len when ray_grid != nullptr):
-    //   0   : inactive
-    //   > 0 : unobstructed verified LAS limit (d_med absent or >= d_free_las), full wide-air boost
-    //   < 0 : opaque rendered front layer violates verified LAS (d_med < d_free_las), encoded as
-    //         -d_free_las so rasterizer backward applies bounded 1x base weight without wide-air boost.
+    // Builds conservative per-pixel empty-air depth limit from verified 3x3 all-valid LAS depth:
+    //   d_free = d_min - max(0.20m, 0.10 * d_min)
+    // Converted by 1 / ray_len when ray_grid != nullptr (pinhole camera-z convention).
+    // Emits > 0 with uniform 1x per-pixel weight (base_weight * pixel_weight), or 0 when inactive.
     void launch_build_free_space_map(
         const float* target_depth,
         int width,
@@ -207,39 +201,6 @@ namespace geosun::splat::training::kernels {
         float* free_space_weight_out,
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
-        const DepthRayGrid* ray_grid = nullptr,
-        const float* median_depth = nullptr,
-        const float* target_normal = nullptr);
-
-    // Builds external-depth-independent self-sealing behind-surface limits strictly from
-    // rendered median_depth and rendered_alpha on 3x3 all-Solid smooth opaque patches
-    // (alpha >= 0.85, d_med_max - d_med_min <= max(0.04m, 0.05 * d_med)).
-    // Encoding of behind_limit_out (converted by 1/ray_len when ray_grid != nullptr):
-    //   0   : inactive (border, non-Solid neighbor, semi-transparent, or silhouette edge)
-    //   > 0 : coarse unconditional limit d_med_max + max(0.04m, 0.03 * d_med_c)
-    //   < 0 : non-grazing planar shallow limit -(d_med_c + max(0.012m, 0.0015 * d_med_c) + 0.5 * max_step)
-    //         when 3x3 is all-opaque (>= 0.85), center alpha >= 0.90, and 4-neighbor planarity/step
-    //         checks pass; decoded by eval_behind_surface() for color-discordant occluded ghosts.
-    void launch_build_self_sealing_map(
-        const float* median_depth,
-        const float* rendered_alpha,
-        const float* pixel_weight,
-        const uint8_t* solid_mask_u8,
-        const float* solid_mask_f32,
-        bool solid_mask_is_band,
-        const uint8_t* solid_override_u8,
-        int width,
-        int height,
-        float behind_base_weight,
-        float* behind_limit_out,
-        float* behind_weight_out,
-        cudaStream_t stream = nullptr,
-        const DepthRayGrid* ray_grid = nullptr,
-        const float* prior_depth = nullptr,
-        float prior_scale = 0.0f,
-        float prior_shift = 0.0f,
-        bool prior_is_ray_distance = true,
-        const float* rendered_normal = nullptr,
-        const float* target_normal = nullptr);
+        const DepthRayGrid* ray_grid = nullptr);
 
 } // namespace geosun::splat::training::kernels

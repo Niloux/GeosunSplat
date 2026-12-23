@@ -849,8 +849,6 @@ namespace geosun::splat::training {
         core::Tensor median_depth_grad_;
         core::Tensor free_space_limit_;
         core::Tensor free_space_weight_;
-        core::Tensor behind_surface_limit_;
-        core::Tensor behind_surface_weight_;
         core::Tensor bilateral_depth_guide_;
         core::Tensor bilateral_depth_reduce_buf_;
         core::Tensor bilateral_depth_bounds_buf_;
