@@ -1121,10 +1121,10 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     //   1: many-view corridor wall   (op=0.85, 20 views, cov=3.0, peak=0.85 -> w_peak=0.85, eff_reach=1.0, area=3.0->cap 2)
     //   2: occluded floor blob       (op=0.85, 20 views, cov=3.0, peak=0.20 -> w_peak=0.20, eff_reach=0.235)
     //   3: translucent veil          (op=0.08, 20 views, cov=30.0, peak=0.08 -> w_peak=0.08, eff_reach=0.08/0.35=0.229)
-    //   4: stale low-view occluded   (op=0.85, decayed views=0.167, imp=0.333, w_peak=0.85, bp=0.05 -> eff_peak=0.143)
+    //   4: stale low-view occluded   (op=0.85, decayed views=0.167, imp=0.333, w_peak=0.85, bp=0.03 -> eff_peak=0.15)
     //   5: corrupted NaN / zero row  -> must score 0.0 and be evicted first without NaN propagation
-    //   6: high-v0 newly occluded    (op=0.85, stale views=20.0, imp=60.0, w_peak=0.85, bp=0.05 -> MUST NOT freeze!)
-    //   7: active 1-view end-of-epoch(op=0.85, decayed views=0.58, imp=1.16, w_peak=0.85, bp=0.51 -> MUST survive!)
+    //   6: high-v0 newly occluded    (op=0.85, stale views=20.0, imp=60.0, w_peak=0.85, bp=0.03 -> MUST NOT freeze!)
+    //   7: active 1-view cross-epoch (op=0.85, decayed views=0.58, imp=1.16, w_peak=0.85, bp=0.18 -> MUST survive!)
     splats.opacity_raw().copy_from(Tensor::from_vector(
         {logit_f(0.50f), logit_f(0.85f), logit_f(0.85f), logit_f(0.08f),
          logit_f(0.85f), logit_f(0.85f), logit_f(0.85f), logit_f(0.85f)},
@@ -1186,13 +1186,13 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     mrnf._exchange_windows = 100;
     mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
     mrnf._refine_weight_max = Tensor::full({N}, 0.2f, Device::CUDA);
-    // Global _blend_peak:
-    //   0: decayed 0.25 (still >= 0.35 * 0.50 -> full eff_reach=1.0)
-    //   4: decayed 0.05 (stale low-v occluded -> eff_peak=0.143)
-    //   6: decayed 0.05 (stale high-v=20 newly occluded -> eff_peak=0.143, score=0.238 < veil 0.323!)
-    //   7: decayed 0.51 (active 1-view end-of-epoch, views=0.58, imp=1.16 -> eff_reach=1.0, score=1.08!)
+    // Global _blend_peak (MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR = 0.20):
+    //   0: decayed 0.25 (still >= 0.20 * 0.50 -> full eff_reach=1.0)
+    //   4: decayed 0.03 (stale low-v occluded -> eff_peak=0.15)
+    //   6: decayed 0.03 (stale high-v=20 newly occluded -> eff_peak=0.15, score=0.250 < veil 0.323!)
+    //   7: decayed 0.18 (active 1-view ~1.7x epoch shuffled gap, views=0.58, imp=1.16 -> eff_reach=1.0, score=1.08!)
     mrnf._blend_peak = Tensor::from_vector(
-        {0.25f, 0.85f, 0.20f, 0.08f, 0.05f, std::numeric_limits<float>::quiet_NaN(), 0.05f, 0.51f},
+        {0.25f, 0.85f, 0.20f, 0.08f, 0.03f, std::numeric_limits<float>::quiet_NaN(), 0.03f, 0.18f},
         {N}, Device::CUDA);
     mrnf._blend_peak_scale = 1.0;
 
@@ -1201,6 +1201,7 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     auto peak_h = mrnf._exchange_peak_sum.cpu().to_vector();
     imp_h[5] = std::numeric_limits<float>::quiet_NaN();
     views_h[5] = std::numeric_limits<float>::quiet_NaN();
+    peak_h[5] = std::numeric_limits<float>::quiet_NaN();
     views_h[7] = 0.58f;
     imp_h[7] = 1.16f;
     peak_h[7] = 1.16f * 0.85f;
@@ -1213,9 +1214,9 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     const auto v = victims.cpu().to_vector_int64();
     ASSERT_EQ(v.size(), 5u);
     // Exact victim order:
-    //   5 (NaN -> 0.0) < 4 (stale low-v -> 0.097) < 6 (stale high-v=20 newly occluded -> 0.238)
+    //   5 (NaN -> 0.0) < 4 (stale low-v -> 0.102) < 6 (stale high-v=20 newly occluded -> 0.250)
     //   < 3 (translucent veil -> 0.323) < 2 (occluded floor blob -> 0.333).
-    // All 3 active solid surfaces survive: 7 (1-view end-of-epoch, 1.08), 0 (2-view back wall, 1.41), 1 (20-view wall, 1.41)!
+    // All 3 active solid surfaces survive: 7 (1-view cross-epoch gap, 1.08), 0 (2-view back wall, 1.41), 1 (20-view wall, 1.41)!
     EXPECT_EQ(v[0], 5);
     EXPECT_EQ(v[1], 4);
     EXPECT_EQ(v[2], 6);
@@ -1474,12 +1475,12 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     mrnf._blend_peak_scale = 1.0;
 
     std::vector<float> bp(N, 0.85f);
-    bp[0] = 0.30f;    // decayed global peak on active 2-view solid wall -> lifted to 0.85 (reach 1.0)
+    bp[0] = 0.18f;    // 1-view ~1.7x cross-epoch shuffled gap -> lifted to 0.85 (reach 1.0) under floor=0.20
     bp[1] = 0.35f;    // occluded floor blob -> reach 0.35 / 0.85 = 0.412
-    bp[2] = 0.05f;    // low-v newly occluded -> lifted to 0.05/0.35 = 0.143 -> reach 0.168
+    bp[2] = 0.05f;    // low-v newly occluded -> lifted to 0.05/0.20 = 0.250 -> reach 0.294 (< 0.412!)
     bp[3] = 0.00f;    // dead splat -> key = -1.0
     bp[332] = 0.005f; // high-v0 dead splat (< dead_peak 0.01) -> MUST remain dead (key = -0.995)!
-    bp[333] = 0.05f;  // high-v0 newly occluded decaying splat -> lifted to 0.05/0.35 = 0.143 -> reach 0.168 (< 0.412!)
+    bp[333] = 0.05f;  // high-v0 newly occluded decaying splat -> lifted to 0.05/0.20 = 0.250 -> reach 0.294 (< 0.412!)
     mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
 
     // Retire 5 splats: must take dead (3, 332), newly-occluded (2, 333), and occluded blob (1), SPARING 2-view wall (0)!
@@ -1506,4 +1507,169 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     EXPECT_TRUE(p4[333]) << "High-v0 newly-occluded splat 333 must retire before occluded blob 1";
     EXPECT_FALSE(p4[1]);
     EXPECT_FALSE(p4[0]);
+}
+
+TEST(MRNFStrategyTest, DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeWindow) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    // 1) Below-cap dead-splat sweep: live-reach quota is 0, yet strictly dead mature splats
+    //    (renders >= 30, peak < 0.01 or NaN) must still be retired while sparing newborns and live rows.
+    {
+        constexpr size_t N = 20;
+        auto splats = make_test_splats(N);
+        splats.opacity_raw().copy_from(Tensor::full({N, 1}, logit_f(0.85f), Device::CUDA));
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = 1000; // far above N=20 -> below cap!
+        opt.refine_every = 10;
+        opt.start_refine = 0;
+        opt.stop_refine = 1000;
+        opt.grow_until_iter = 800;
+        mrnf.initialize(opt);
+        mrnf.ensure_peak_rows();
+
+        std::vector<float> bp(N, 0.85f);
+        std::vector<float> rnd(N, 40.0f);
+        bp[0] = 0.005f;                                  // mature dead occluded -> RETIRE
+        bp[1] = std::numeric_limits<float>::quiet_NaN(); // mature NaN peak -> RETIRE
+        bp[2] = 0.002f;                                  // newborn dead peak (renders < 30) -> SPARE
+        rnd[2] = 10.0f;
+        bp[3] = 0.15f;                                   // live low-reach (>= 0.01) -> SPARE below cap
+        mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
+        mrnf._renders.copy_from(Tensor::from_vector(rnd, {N}, Device::CUDA));
+        mrnf._blend_peak_scale = 1.0;
+
+        // Large-view warmup gate: iter < min_retire_iter() must not sweep dead splats yet.
+        mrnf.set_training_dataset(make_dummy_mrnf_views(1200)); // min_retire_iter = min(600, 200) = 200
+        Tensor early_mask = Tensor::zeros_bool({N}, Device::CUDA);
+        EXPECT_EQ(mrnf.mark_retirees(100, early_mask), 0u);
+
+        // Once iter >= min_retire_iter(), strictly dead rows (0, 1) retire even below cap.
+        Tensor prune_mask = Tensor::zeros_bool({N}, Device::CUDA);
+        const size_t marked = mrnf.mark_retirees(250, prune_mask);
+        EXPECT_EQ(marked, 2u);
+        const auto bits = prune_mask.cpu().to_vector_bool();
+        EXPECT_TRUE(bits[0]);
+        EXPECT_TRUE(bits[1]);
+        EXPECT_FALSE(bits[2]) << "Newborn below grace must not retire";
+        EXPECT_FALSE(bits[3]) << "Live low-reach row must not retire below cap";
+        EXPECT_FALSE(bits[4]);
+    }
+
+    // 2) stop_refine prune_at_step(iter, retire_dead=true) sweeps dead splats only (never live quota),
+    //    even if stop_refine < grow_until_iter and model is at cap.
+    {
+        constexpr size_t N = 100;
+        auto splats = make_test_splats(N);
+        splats.opacity_raw().copy_from(Tensor::full({N, 1}, logit_f(0.85f), Device::CUDA));
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = static_cast<int>(N);
+        opt.refine_every = 10;
+        opt.start_refine = 0;
+        opt.stop_refine = 500;
+        opt.grow_until_iter = 800; // intentionally > stop_refine to test dead_only guard
+        opt.iterations = 1000;
+        mrnf.initialize(opt);
+        mrnf.ensure_peak_rows();
+
+        std::vector<float> bp(N, 0.85f);
+        bp[0] = 0.004f; // dead -> must be soft-deleted at stop_refine
+        bp[1] = 0.15f;  // lowest live reach -> must NOT be deleted by stop_refine dead_only sweep
+        mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
+        mrnf._renders = Tensor::full({N}, 50.0f, Device::CUDA);
+        mrnf._blend_peak_scale = 1.0;
+
+        mrnf.prune_at_step(500, /*retire_dead=*/true);
+        ASSERT_TRUE(mrnf._free_mask.is_valid());
+        const auto freed = mrnf._free_mask.slice(0, 0, N).cpu().to_vector_bool();
+        EXPECT_TRUE(freed[0]) << "Dead splat must be swept at stop_refine";
+        EXPECT_FALSE(freed[1]) << "Live low-reach splat must NOT be swept by dead_only stop_refine";
+    }
+
+    // 3) MRNF::refine() must fold current window's exchange stats BEFORE retire_lowest_reach:
+    //    with views == refine_every (keep = 0), Window 2 completely replaces Window 1.
+    //    Window 1 had row 0 solid (w_peak=0.85) and row 1 unseen (w_peak=0).
+    //    Window 2 (current window) has row 0 newly dim/occluded (w_peak=0.25) and row 1 solid (w_peak=0.85).
+    //    With global bp[0]=0.25, bp[1]=0.18, retire must see fresh Window 2 and retire row 0 (not row 1!).
+    {
+        constexpr size_t N = 100; // at cap -> 1 retiree (floor(0.015 * 100) = 1)
+        auto splats = make_test_splats(N);
+        // Place splats well outside the dummy cameras at origin so camera free-space capsules do not prune them.
+        std::vector<float> far_pos(N * 3, 0.0f);
+        for (size_t i = 0; i < N; ++i) {
+            far_pos[i * 3 + 0] = static_cast<float>(i);
+            far_pos[i * 3 + 2] = 20.0f;
+        }
+        splats.means().copy_from(Tensor::from_vector(far_pos, {N, 3}, Device::CUDA));
+        splats.opacity_raw().copy_from(Tensor::full({N, 1}, logit_f(0.85f), Device::CUDA));
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = static_cast<int>(N);
+        opt.refine_every = 10;
+        opt.start_refine = 0;
+        opt.stop_refine = 1000;
+        opt.grow_until_iter = 800;
+        opt.growth_exchange = true;
+        opt.use_edge_map = false;
+        mrnf.initialize(opt);
+        mrnf.ensure_densification_info_shape();
+        mrnf.ensure_peak_rows();
+        mrnf.set_training_dataset(make_dummy_mrnf_views(10)); // keep = 1 - 10/10 = 0.0f
+        mrnf._camera_free_space_capsules = {};
+
+        auto fold_step = [&](const std::vector<float>& cov, const std::vector<float>& peak, const int iter) {
+            auto info = splats._densification_info.cpu().to_vector();
+            for (size_t i = 0; i < N; ++i) {
+                info[i] = cov[i];
+                info[N + i] = 0.0f;
+            }
+            splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+            mrnf._step_blend_peak.copy_from(Tensor::from_vector(peak, {N}, Device::CUDA));
+            mrnf._has_step_vis_gids = false;
+            mrnf.fold_step_error(iter);
+        };
+
+        // Window 1 (stale): row 0 solid, row 1 unseen, rows 2..99 solid.
+        splats._densification_info.zero_();
+        {
+            std::vector<float> cov(N, 3.0f), pk(N, 0.85f);
+            cov[1] = 0.0f;
+            pk[1] = 0.0f;
+            fold_step(cov, pk, 10);
+        }
+        mrnf.update_exchange_importance();
+        mrnf._exchange_windows = mrnf.exchange_warmup_windows() + 5;
+
+        // Window 2 (current, NOT yet folded into _exchange_* before refine()):
+        // row 0 became occluded (w_peak=0.25), row 1 is now solid (w_peak=0.85).
+        splats._densification_info.zero_();
+        {
+            std::vector<float> cov(N, 3.0f), pk(N, 0.85f);
+            pk[0] = 0.25f;
+            fold_step(cov, pk, 20);
+        }
+
+        // Global blend_peak: row 0 = 0.25, row 1 = 0.18 (needs fresh Window 2 w_peak=0.85 to lift to 0.85!).
+        std::vector<float> bp(N, 0.85f);
+        bp[0] = 0.25f;
+        bp[1] = 0.18f;
+        mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
+        mrnf._renders = Tensor::full({N}, 50.0f, Device::CUDA);
+        mrnf._blend_peak_scale = 1.0;
+        mrnf._refine_weight_max = Tensor::zeros({N}, Device::CUDA);
+
+        mrnf.refine(100);
+        EXPECT_EQ(mrnf._last_retired, 1u);
+        // soft_delete_rows resets peak/renders to 0 on the retired slot (even after grow_and_split refills it).
+        const auto renders_after = mrnf._renders.cpu().to_vector();
+        const auto bp_after = mrnf._blend_peak.cpu().to_vector();
+        EXPECT_FLOAT_EQ(renders_after[0], 0.0f)
+            << "refine() must retire row 0 using fresh current-window w_peak=0.25";
+        EXPECT_FLOAT_EQ(bp_after[0], 0.0f);
+        EXPECT_FLOAT_EQ(renders_after[1], 50.0f)
+            << "refine() must spare row 1 using fresh current-window w_peak=0.85";
+        EXPECT_NEAR(bp_after[1], 0.18f, 1e-6f);
+    }
 }

@@ -185,10 +185,12 @@ namespace geosun::splat::training::mrnf_strategy {
     // cannot outscore solid geometry.
     inline constexpr float MRNF_RETIRE_REACH_OPACITY_FLOOR = 0.35f;
     // Active-epoch peak decay floor derived from peak_half_life_steps = max(800, 0.75 * N_views):
-    // a splat observed at least once per epoch decays by at most 2^(-4/3) = 0.397 between visits.
-    // Bounding exchange-lifted peak by min(blend_peak / 0.35, w_peak) eliminates both the 1-view
-    // end-of-epoch dip and the multi-epoch ln(v_0) eviction freeze for newly-occluded high-view splats.
-    inline constexpr float MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR = 0.35f;
+    // under per-epoch shuffled sampling (InfiniteRandomSampler), a 1-view splat's inter-visit gap
+    // spans [1, 2 * N_views - 1] (triangular distribution; worst-case decay 2^(-8/3) = 0.1575).
+    // Floor 0.20 covers gaps up to 1.74 * N_views (~96.7% of 1-view cross-epoch transitions, and
+    // >= 79% reach even at the 2 * N_views tail) while bounding newly-occluded grace to ~1.74 epochs
+    // independent of prior view count v_0.
+    inline constexpr float MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR = 0.20f;
 
     // Growth at the cap (mrnf_growth_kernels.cu).
     // Folds one view of a [4, N] densification_info into the window. Rows 0 and 1 hold this view's
@@ -274,10 +276,13 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    // Growth exchange victim score: vis_factor * eff_reach * sqrt(min(mean_area, area_cap))
-    // using coverage-weighted peak (peak_cov_sum / importance_sum) normalized by solid opacity
-    // max(sigmoid(raw_opacities), MRNF_RETIRE_REACH_OPACITY_FLOOR) when provided, else falling back
-    // to blend_peak or mean_area. Also clears eligible_inout[i] when refine_need[i] > need_protect_threshold.
+    // Growth exchange victim score: eff_reach * sqrt(min(mean_area, area_cap)), where
+    // eff_peak = min(blend_peak / MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR, w_peak) (w_peak = min(peak_cov_sum / importance_sum, 1))
+    // caps single-pixel pinhole spikes by coverage-weighted peak, then normalizes by solid opacity
+    // max(sigmoid(raw_opacities), MRNF_RETIRE_REACH_OPACITY_FLOOR). Falls back to
+    // vis_factor * w_peak (when blend_peak is null), raw blend_peak (when peak_cov_sum is null or zero),
+    // or vis_factor * mean_area (when both are null). Also clears eligible_inout[i] when
+    // refine_need[i] > need_protect_threshold.
     void launch_exchange_victim_scores(
         const float* importance_sum,
         const float* views,
@@ -353,8 +358,9 @@ namespace geosun::splat::training::mrnf_strategy {
     // Retire rank key, ascending: peak - 1 for a dead row (peak < dead_peak), so dead rows come first, by peak;
     // opacity-normalized reach for every other row. When warm 1-epoch exchange stats
     // (exchange_peak_sum, exchange_importance_sum, exchange_view_count) are provided, effective peak is
-    // lifted by min(peak_sum / importance_sum, 1) * min(views, 1) so few-view active solid surfaces do not
-    // lose reach solely to global step-based half-life decay.
+    // lifted via max(peak, min(peak / MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR, min(peak_sum / importance_sum, 1)))
+    // so few-view active solid surfaces do not lose reach to global step-based half-life decay while
+    // newly-occluded splats still decay promptly without multi-epoch freezing.
     void launch_mrnf_retire_key(
         const float* peak,
         const float* raw_opacities,

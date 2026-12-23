@@ -241,17 +241,28 @@ namespace geosun::splat::training::mrnf_strategy {
         const float imp = isfinite(importance_sum[i]) ? fmaxf(importance_sum[i], 0.0f) : 0.0f;
         const float mean_area = imp / fmaxf(v, 1e-6f);
         if (blend_peak != nullptr || peak_cov_sum != nullptr) {
+            if (peak_cov_sum != nullptr && !isfinite(peak_cov_sum[i])) {
+                out_scores[i] = 0.0f;
+                return;
+            }
             float eff_peak = 0.0f;
             if (peak_cov_sum != nullptr && imp > 0.0f) {
                 const float ps = peak_cov_sum[i];
-                if (isfinite(ps) && ps > 0.0f) {
+                if (ps > 0.0f) {
                     const float w_peak = fminf(ps / imp, 1.0f);
                     if (blend_peak != nullptr) {
+                        // Intentionally capped at w_peak (unlike mrnf_retire_key_kernel's max(p, ex_p))
+                        // so a single-pixel pinhole spike cannot shield a mostly-occluded splat from exchange.
                         const float bp = isfinite(blend_peak[i]) ? fmaxf(blend_peak[i], 0.0f) : 0.0f;
                         eff_peak = fminf(bp / MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR, w_peak);
                     } else {
                         eff_peak = w_peak * (has_views ? fminf(raw_v, 1.0f) : 1.0f);
                     }
+                } else if (blend_peak != nullptr) {
+                    // Degenerate case (imp > 0 with unpopulated step_blend_peak): fall back to blend_peak.
+                    const float bp = blend_peak[i];
+                    if (isfinite(bp) && bp > 0.0f)
+                        eff_peak = bp;
                 }
             } else if (peak_cov_sum == nullptr && blend_peak != nullptr) {
                 const float bp = blend_peak[i];

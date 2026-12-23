@@ -238,7 +238,8 @@ namespace geosun::splat::training {
     float MRNF::exchange_view_floor() const {
         // Unit floor keeps per-view area invariant to how many cameras observe a surface
         // (1-2 view rooms/alcoves/corners are not penalized vs 40-view corridors), while
-        // sub-unit decayed view counts (< 1.0) attenuate unseen/newly-occluded splats via vis_factor.
+        // unseen/newly-occluded splats attenuate via EMA importance decay (over floored 1.0)
+        // and global blend_peak decay (bounded by MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR).
         return 1.0f;
     }
 

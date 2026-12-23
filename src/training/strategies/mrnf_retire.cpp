@@ -157,17 +157,18 @@ namespace geosun::splat::training {
                                                 clear_step_peak);
     }
 
-    // Retire quota: at the cap, each refine also frees the dead splats (peak blend weight below
-    // MRNF_RETIRE_DEAD_PEAK) and then those with the lowest reach. A faint splat that shows all of its
-    // opacity stays; one that never reaches a photo, or only a small share of its opacity, goes. Their
-    // slots go to growth where the error is. Adds them to prune_mask.
-    void MRNF::retire_lowest_reach(const int iter, geosun::splat::core::Tensor& prune_mask) {
+    // Retire quota: frees strictly dead splats (peak blend weight below MRNF_RETIRE_DEAD_PEAK after
+    // grace, including below-cap runs and at stop_refine), and at the cap additionally retires those
+    // with the lowest reach up to the tapered quota. A faint splat that shows all of its opacity stays;
+    // one that never reaches a photo, or only a small share of its opacity, goes. Adds them to prune_mask.
+    void MRNF::retire_lowest_reach(const int iter, geosun::splat::core::Tensor& prune_mask,
+                                   const bool dead_only) {
         flush_blend_peak_scale();
         _last_retired = 0;
         if (!peak_rows_on()) {
             return;
         }
-        _last_retired = mark_retirees(iter, prune_mask);
+        _last_retired = mark_retirees(iter, prune_mask, dead_only);
     }
 
     size_t MRNF::retire_count(const int iter, const int first_iter, const int stop, const size_t live) {
@@ -177,18 +178,24 @@ namespace geosun::splat::training {
         return static_cast<size_t>(MRNF_RETIRE_SHARE * taper * static_cast<float>(live));
     }
 
-    size_t MRNF::mark_retirees(const int iter, geosun::splat::core::Tensor& prune_mask) {
+    size_t MRNF::mark_retirees(const int iter, geosun::splat::core::Tensor& prune_mask,
+                               const bool dead_only) {
         using namespace geosun::splat::core;
+        flush_blend_peak_scale();
         const size_t n = static_cast<size_t>(_splat_data->size());
-        const size_t active = active_count();
-        if (_retire_first_iter < 0 && at_cap(active) && iter >= min_retire_iter()) {
-            _retire_first_iter = iter;
+        size_t count = 0;
+        if (!dead_only) {
+            const size_t active = active_count();
+            if (_retire_first_iter < 0 && at_cap(active) && iter >= min_retire_iter()) {
+                _retire_first_iter = iter;
+            }
+            const size_t natural = prune_mask.count_nonzero();
+            count = retire_count(iter, _retire_first_iter, static_cast<int>(_params->grow_until_iter),
+                                 active > natural ? active - natural : 0);
         }
-        const size_t natural = prune_mask.count_nonzero();
-        const size_t count = retire_count(iter, _retire_first_iter, static_cast<int>(_params->grow_until_iter),
-                                          active > natural ? active - natural : 0);
         ensure_peak_rows();
-        if (count == 0 || n == 0 || _blend_peak.numel() != n || _renders.numel() != n) {
+        const bool sweep_dead = (iter >= min_retire_iter());
+        if ((count == 0 && !sweep_dead) || n == 0 || _blend_peak.numel() != n || _renders.numel() != n) {
             return 0;
         }
         // Rows that can retire: rendered past the grace, not pruned or free.
@@ -197,6 +204,26 @@ namespace geosun::splat::training {
             eligible = eligible.logical_and(_free_mask.slice(0, 0, n).logical_not());
         }
         eligible = eligible.contiguous();
+
+        // Strictly dead rows (peak < dead_peak or NaN, matching mrnf_retire_key_kernel) always
+        // rank strictly below every live row in [0, 1] and are swept even below cap or after
+        // grow_until_iter (when live-reach quota is 0 and opacity_decay_rendered_only skips occluded rows).
+        if (sweep_dead) {
+            const Tensor dead =
+                eligible.logical_and((_blend_peak >= MRNF_RETIRE_DEAD_PEAK).logical_not()).contiguous();
+            const size_t dead_count = static_cast<size_t>(dead.count_nonzero());
+            if (dead_count >= count) {
+                if (dead_count == 0) {
+                    return 0;
+                }
+                prune_mask = prune_mask.logical_or(dead).contiguous();
+                return dead_count;
+            }
+        }
+        if (count == 0) {
+            return 0;
+        }
+
         const size_t marked = std::min(count, static_cast<size_t>(eligible.count_nonzero()));
         if (marked == 0) {
             return 0;
@@ -231,7 +258,8 @@ namespace geosun::splat::training {
         mrnf_strategy::launch_lowest_eligible_rows(key.ptr<float>(), eligible.ptr<bool>(), n, marked,
                                                    rows.ptr<int64_t>(), cur_stream);
         Tensor retired = Tensor::zeros_bool({n}, Device::CUDA);
-        mrnf_strategy::launch_fill_index_mask(rows.ptr<int64_t>(), marked, retired.ptr<bool>());
+        retired.set_stream(cur_stream);
+        mrnf_strategy::launch_fill_index_mask(rows.ptr<int64_t>(), marked, retired.ptr<bool>(), cur_stream);
         prune_mask = prune_mask.logical_or(retired).contiguous();
         return marked;
     }

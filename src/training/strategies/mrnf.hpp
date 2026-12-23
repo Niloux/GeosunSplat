@@ -68,6 +68,7 @@ class MRNFStrategyTest_ScreenShareClipHingeAndOversizeSplitControlNearWallGiants
 class MRNFStrategyTest_GrowthExchangeViewFrequencyInvarianceAndOpacityReach_Test;
 class MRNFStrategyTest_GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths_Test;
 class MRNFStrategyTest_RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingOccludedRetirement_Test;
+class MRNFStrategyTest_DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeWindow_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -194,6 +195,7 @@ namespace geosun::splat::training {
         friend class ::MRNFStrategyTest_GrowthExchangeViewFrequencyInvarianceAndOpacityReach_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths_Test;
         friend class ::MRNFStrategyTest_RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingOccludedRetirement_Test;
+        friend class ::MRNFStrategyTest_DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeWindow_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -236,14 +238,14 @@ namespace geosun::splat::training {
         void fold_blend_peak(bool clear_step_peak = true);
         [[nodiscard]] double peak_half_life_steps() const;
         [[nodiscard]] int min_retire_iter() const;
-        void retire_lowest_reach(int iter, geosun::splat::core::Tensor& prune_mask);
+        void retire_lowest_reach(int iter, geosun::splat::core::Tensor& prune_mask, bool dead_only = false);
         // MRNF_RETIRE_SHARE x live at iter, tapering linearly from first_iter (the first refine at the
         // cap) to 0 at stop; 0 before the cap.
         [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live);
         // Adds the retirees to prune_mask and returns their count.
-        size_t mark_retirees(int iter, geosun::splat::core::Tensor& prune_mask);
+        size_t mark_retirees(int iter, geosun::splat::core::Tensor& prune_mask, bool dead_only = false);
         [[nodiscard]] geosun::splat::core::Tensor build_prune_mask();
-        void prune_at_step(bool flush_peaks);
+        void prune_at_step(int iter, bool retire_dead);
 
         void refine(int iter);
         struct GrowthResult {

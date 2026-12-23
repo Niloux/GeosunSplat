@@ -2205,45 +2205,44 @@ namespace geosun::splat::training {
                         }
 
                         // Pure physical empty-ray free-space constraint from verified 3x3 all-valid LAS depth:
-                        // uniform 1x constant weight active whenever normal supervision and metric depth loss are active.
+                        // uniform 1x constant weight active once early warm-up completes (decoupled from use_normal_loss).
+                        constexpr float kFreeSpaceStartFraction = 0.08f;
                         constexpr float kFreeSpaceWeight = 0.05f;
+                        const int free_space_start_iter = static_cast<int>(
+                            kFreeSpaceStartFraction *
+                            static_cast<float>(std::max(1, step_params.resolved_total_iterations())));
                         const bool free_space_active =
-                            gsplat_ctx && run_gut_gaussian_backward && normal_supervision_started &&
+                            gsplat_ctx && run_gut_gaussian_backward && iter >= free_space_start_iter &&
                             step_params.use_depth_loss && step_params.depth_loss_weight > 0.0f &&
                             active_depth_anchor && active_depth_anchor->metric_exact &&
-                            adapted_target_depth.is_valid() && adapted_target_depth.numel() > 0 &&
-                            output.depth.is_valid() && output.depth.numel() > 0 &&
-                            output.alpha.is_valid() && output.alpha.numel() > 0;
+                            adapted_target_depth.is_valid() && adapted_target_depth.ndim() == 2 &&
+                            adapted_target_depth.numel() > 0;
                         if (free_space_active) {
-                            geosun::splat::core::Tensor map_rendered_depth = output.depth;
-                            if (map_rendered_depth.ndim() == 3 && map_rendered_depth.shape()[0] == 1) {
-                                map_rendered_depth = map_rendered_depth.squeeze(0);
-                            }
-                            if (!map_rendered_depth.is_contiguous()) {
-                                map_rendered_depth = map_rendered_depth.contiguous();
-                            }
-                            const cudaStream_t map_stream = map_rendered_depth.stream();
-                            const int map_w = static_cast<int>(map_rendered_depth.shape()[1]);
-                            const int map_h = static_cast<int>(map_rendered_depth.shape()[0]);
+                            geosun::splat::core::Tensor fs_target_depth =
+                                adapted_target_depth.is_contiguous()
+                                    ? adapted_target_depth
+                                    : adapted_target_depth.contiguous();
+                            const cudaStream_t map_stream = fs_target_depth.stream();
+                            const int map_w = static_cast<int>(fs_target_depth.shape()[1]);
+                            const int map_h = static_cast<int>(fs_target_depth.shape()[0]);
                             const float* const map_pixel_weight = normal_weight_ptr_on_stream(map_stream);
 
-                            adapted_target_depth.sync_to_stream(map_stream);
                             if (!free_space_limit_.is_valid() ||
-                                free_space_limit_.shape() != map_rendered_depth.shape()) {
+                                free_space_limit_.shape() != fs_target_depth.shape()) {
                                 free_space_limit_ = geosun::splat::core::Tensor::empty(
-                                    map_rendered_depth.shape(), geosun::splat::core::Device::CUDA);
+                                    fs_target_depth.shape(), geosun::splat::core::Device::CUDA);
                             }
                             free_space_limit_.set_stream(map_stream);
                             if (!free_space_weight_.is_valid() ||
-                                free_space_weight_.shape() != map_rendered_depth.shape()) {
+                                free_space_weight_.shape() != fs_target_depth.shape()) {
                                 free_space_weight_ = geosun::splat::core::Tensor::empty(
-                                    map_rendered_depth.shape(), geosun::splat::core::Device::CUDA);
+                                    fs_target_depth.shape(), geosun::splat::core::Device::CUDA);
                             }
                             free_space_weight_.set_stream(map_stream);
                             geosun::splat::core::pin_operands(
-                                {&adapted_target_depth, &free_space_limit_, &free_space_weight_});
+                                {&fs_target_depth, &free_space_limit_, &free_space_weight_});
                             geosun::splat::training::kernels::launch_build_free_space_map(
-                                adapted_target_depth.ptr<float>(),
+                                fs_target_depth.ptr<float>(),
                                 map_w,
                                 map_h,
                                 active_depth_anchor->scale,

@@ -824,7 +824,7 @@ namespace geosun::splat::training {
 
         if (iter == static_cast<int>(_params->stop_refine)) {
             clip_and_decay_screen_share();
-            prune_at_step(/*flush_peaks=*/true);
+            prune_at_step(iter, /*retire_dead=*/true);
             _splat_data->_densification_info = Tensor::empty({0});
             if (iter >= static_cast<int>(_params->iterations)) {
                 _splat_data->_max_screen_share = Tensor::empty({0});
@@ -862,7 +862,7 @@ namespace geosun::splat::training {
                     clip_and_decay_screen_share();
                 }
                 if (final_iter) {
-                    prune_at_step(/*flush_peaks=*/false);
+                    prune_at_step(iter, /*retire_dead=*/false);
                     _splat_data->_max_screen_share = Tensor::empty({0});
                     publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
                 }
@@ -1151,12 +1151,13 @@ namespace geosun::splat::training {
                 iter % _params->refine_every == 0);
     }
 
-    void MRNF::prune_at_step(const bool flush_peaks) {
+    void MRNF::prune_at_step(const int iter, const bool retire_dead) {
         if (!_splat_data || _splat_data->size() == 0 || !_optimizer)
             return;
-        if (flush_peaks)
-            flush_blend_peak_scale();
-        const geosun::splat::core::Tensor prune_mask = build_prune_mask();
+        auto prune_mask = build_prune_mask();
+        if (retire_dead && prune_mask.is_valid()) {
+            retire_lowest_reach(iter, prune_mask, /*dead_only=*/true);
+        }
         const size_t pruned_count = prune_mask.is_valid() ? prune_mask.count_nonzero() : 0;
         if (pruned_count > 0) {
             soft_delete_rows(compact_bool_indices(prune_mask, pruned_count));
@@ -1290,6 +1291,18 @@ namespace geosun::splat::training {
         const auto& means = _splat_data->means();
         assert(means.shape()[0] == n && means.shape()[1] == 3);
 
+        // Fold the current refine window into exchange stats BEFORE retire_lowest_reach so
+        // mark_retirees and select_exchange_victims see the exact same up-to-date window data.
+        const bool exchanging = growth_exchange_active(iter);
+        if (exchanging) {
+            update_exchange_importance();
+        } else if (_exchange_importance_sum.is_valid() ||
+                   _exchange_birth.is_valid() || _exchange_view_count.is_valid() ||
+                   _exchange_window_views.is_valid() || _exchange_peak_sum.is_valid() ||
+                   _exchange_window_peak_sum.is_valid()) {
+            reset_exchange_state();
+        }
+
         auto prune_mask = build_prune_mask();
         // Retirees join the pruned rows: freed now, refilled by this refine.
         retire_lowest_reach(iter, prune_mask);
@@ -1325,11 +1338,9 @@ namespace geosun::splat::training {
         // Every reader below (candidates, growth draw, NEED, refill) sees the window mean.
         average_refine_error_over_views();
         Tensor refine_candidates = compute_refine_candidates();
-        const bool exchanging = growth_exchange_active(iter);
         bool exchange_ready = false;
         size_t quota = 0;
         if (exchanging) {
-            update_exchange_importance();
             const size_t active = active_count();
             // Retirees count as present: their slots are refilled by this refine.
             exchange_ready = _exchange_windows > exchange_warmup_windows() && at_cap(active + _last_retired);
@@ -1337,11 +1348,6 @@ namespace geosun::splat::training {
                 // The rows this refine freed already (pruned and retired) count against the quota.
                 quota = exchange_quota(iter, active, static_cast<size_t>(pruned_count));
             }
-        } else if (_exchange_importance_sum.is_valid() ||
-                   _exchange_birth.is_valid() || _exchange_view_count.is_valid() ||
-                   _exchange_window_views.is_valid() || _exchange_peak_sum.is_valid() ||
-                   _exchange_window_peak_sum.is_valid()) {
-            reset_exchange_state();
         }
 
         auto growth = grow_and_split(
@@ -2562,6 +2568,7 @@ namespace geosun::splat::training {
             compact(_edge_view_counts);
         const bool has_exchange_state = _exchange_importance_sum.is_valid() ||
                                         _exchange_birth.is_valid() ||
+                                        _exchange_view_count.is_valid() ||
                                         _exchange_peak_sum.is_valid();
         const bool exchange_state_aligned =
             !has_exchange_state ||
