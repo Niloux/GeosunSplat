@@ -1700,43 +1700,6 @@ namespace geosun::splat::training::kernels {
                 behind_weight_out[idx] = bk_weight_out;
             }
         }
-
-        template <bool HasRayGrid>
-        __global__ void decode_prior_depth_kernel(
-            const float* __restrict__ target_depth,
-            float* __restrict__ prior_depth_out,
-            const int width,
-            const int height,
-            const float a,
-            const float b,
-            const DepthRayGrid ray_grid) {
-            const size_t num_pixels = static_cast<size_t>(width) * height;
-            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (idx >= num_pixels) {
-                return;
-            }
-            float out = 0.0f;
-            if (a > 0.0f && target_depth != nullptr) {
-                const float tc = target_depth[idx];
-                if (tc >= kMetricMinTargetCode && isfinite(tc)) {
-                    float dc = a * tc + b;
-                    if (dc >= kMetricMinTargetDepth && isfinite(dc)) {
-                        if constexpr (HasRayGrid) {
-                            const int x = static_cast<int>(idx % width);
-                            const int y = static_cast<int>(idx / width);
-                            const float ray_len = ray_grid.ray_length(x, y);
-                            if (ray_len > 0.0f) {
-                                dc /= ray_len;
-                            }
-                        }
-                        if (dc > kFreeSpaceMinLimitM && isfinite(dc)) {
-                            out = dc;
-                        }
-                    }
-                }
-            }
-            prior_depth_out[idx] = out;
-        }
     } // namespace
 
     void launch_depth_loss(
@@ -2013,32 +1976,6 @@ namespace geosun::splat::training::kernels {
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_self_sealing_map");
-    }
-
-    void launch_decode_prior_depth(
-        const float* target_depth,
-        const int width,
-        const int height,
-        const float anchor_scale,
-        const float anchor_shift,
-        float* prior_depth_out,
-        cudaStream_t stream,
-        const DepthRayGrid* ray_grid) {
-        stream = resolve_stream(stream);
-        const size_t num_pixels = static_cast<size_t>(width) * height;
-        if (num_pixels == 0 || prior_depth_out == nullptr) {
-            return;
-        }
-        const int blocks = static_cast<int>((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
-        const DepthRayGrid grid = ray_grid ? *ray_grid : DepthRayGrid{};
-        if (ray_grid) {
-            decode_prior_depth_kernel<true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                target_depth, prior_depth_out, width, height, anchor_scale, anchor_shift, grid);
-        } else {
-            decode_prior_depth_kernel<false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                target_depth, prior_depth_out, width, height, anchor_scale, anchor_shift, grid);
-        }
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.decode_prior_depth");
     }
 
 } // namespace geosun::splat::training::kernels

@@ -702,61 +702,6 @@ namespace geosun::splat::training {
                                 }
                             }
                         }
-                        if (update_gaussians_this_iter &&
-                            grazing_surfel_prior_ && grazing_surfel_prior_->is_ready() &&
-                            n > 0 && iter >= grazing_surfel_start_iter_) {
-                            const cudaStream_t gsp_stream = geosun::splat::core::getCurrentCUDAStream();
-                            if (grazing_surfel_last_count_iter_ < 0 ||
-                                (iter - grazing_surfel_last_count_iter_) >= 100) {
-                                grazing_surfel_prior_->refresh_live_counts(model, gsp_stream);
-                                grazing_surfel_last_count_iter_ = iter;
-                            }
-                            if (!grazing_surfel_logged_active_) {
-                                const auto stats = grazing_surfel_prior_->observability_stats(gsp_stream);
-                                LOG_INFO("GrazingSurfelPrior active at iter {}: total={}, observed={}, "
-                                         "grazing(cos<0.35)={}, strong(cos<0.15)={}, rejected={}",
-                                         iter, stats.total_surfels, stats.observed_surfels,
-                                         stats.grazing_surfels, stats.strong_grazing_surfels,
-                                         stats.rejected_surfels);
-                                grazing_surfel_logged_active_ = true;
-                            }
-                            const float gsp_ramp = std::clamp(
-                                static_cast<float>(iter - grazing_surfel_start_iter_) / 1000.0f,
-                                0.0f, 1.0f);
-                            const float gsp_img_w = static_cast<float>(cam->image_width());
-                            const float gsp_img_h = static_cast<float>(cam->image_height());
-                            const float gsp_inv_pixels =
-                                (gsp_img_w > 0.0f && gsp_img_h > 0.0f) ? (1.0f / (gsp_img_w * gsp_img_h)) : 0.0f;
-                            const geosun::splat::core::Tensor* gsp_vis_gids = nullptr;
-                            bool gsp_skip_empty_vis = false;
-                            if (r_output.has_vis_gids &&
-                                r_output.vis_gids_model_size == static_cast<size_t>(n)) {
-                                if (r_output.vis_gids.is_valid() && r_output.vis_gids.numel() > 0) {
-                                    gsp_vis_gids = &r_output.vis_gids;
-                                } else {
-                                    gsp_skip_empty_vis = true;
-                                }
-                            }
-                            if (!gsp_skip_empty_vis && gsp_ramp > 0.0f && gsp_inv_pixels > 0.0f) {
-                                const geosun::splat::core::Tensor* const gsp_blend_peak =
-                                    (gut_rendered_only && blend_peak_rows.is_valid() &&
-                                     blend_peak_rows.numel() == static_cast<size_t>(n))
-                                        ? &blend_peak_rows
-                                        : nullptr;
-                                geosun::splat::core::Tensor* const gsp_means_grad =
-                                    &gaussian_optimizer.get_grad(ParamType::Means);
-                                geosun::splat::core::Tensor* const gsp_quats_grad =
-                                    &gaussian_optimizer.get_grad(ParamType::Rotation);
-                                geosun::splat::core::Tensor* const gsp_scales_grad =
-                                    &gaussian_optimizer.get_grad(ParamType::Scaling);
-                                geosun::splat::core::Tensor* const gsp_opacity_grad =
-                                    &gaussian_optimizer.get_grad(ParamType::Opacity);
-                                grazing_surfel_prior_->apply_regularization(
-                                    model, gsp_blend_peak, gsp_vis_gids,
-                                    gsp_means_grad, gsp_quats_grad, gsp_scales_grad, gsp_opacity_grad,
-                                    gsp_inv_pixels, gsp_ramp, gsp_stream);
-                            }
-                        }
                     }
                     if (need_loss_readback) {
                         if (fused_erank_reg_loss_gpu.is_valid()) {

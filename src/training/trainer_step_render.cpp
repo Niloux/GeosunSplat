@@ -566,16 +566,12 @@ namespace geosun::splat::training {
                                     0.0f, 1.0f);
                                 const bool self_sealing_needs_median =
                                     normal_supervision_started && render_progress >= 0.30f;
-                                const bool grazing_needs_median =
-                                    grazing_surfel_prior_ && grazing_surfel_prior_->is_ready() &&
-                                    iter >= std::max(grazing_surfel_start_iter_, 1000) && (iter % 4 == 0);
                                 auto rasterize_result = gsplat_rasterize_forward(
                                     *cam, model_for_fwd, bg,
                                     0, 0, 0, 0,
                                     1.0f,
                                     (normal_loss_weight_now > 0.f ||
                                      self_sealing_needs_median ||
-                                     grazing_needs_median ||
                                      (normal_supervision_started &&
                                       (step_params.depth_distortion_weight > 0.f ||
                                        (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&

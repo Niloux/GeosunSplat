@@ -242,16 +242,4 @@ namespace geosun::splat::training::kernels {
         const float* rendered_normal = nullptr,
         const float* target_normal = nullptr);
 
-    // Lightweight metric prior depth decode (ray-parameter / z units) for read-only
-    // consumers such as GrazingSurfelPrior observability, decoupled from raster backward.
-    void launch_decode_prior_depth(
-        const float* target_depth,
-        int width,
-        int height,
-        float anchor_scale,
-        float anchor_shift,
-        float* prior_depth_out,
-        cudaStream_t stream = nullptr,
-        const DepthRayGrid* ray_grid = nullptr);
-
 } // namespace geosun::splat::training::kernels

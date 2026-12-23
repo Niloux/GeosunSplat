@@ -39,7 +39,6 @@ set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/mask_preprocess.cu
     kernels/calibration_correction.cu
     kernels/background_sh.cu
-    kernels/grazing_surfel_kernels.cu
 )
 
 # Create CUDA kernels library
@@ -103,7 +102,6 @@ set(TRAINING_NEW_SOURCES
     components/calibration_correction.cpp
     components/corner_wedges.cpp
     components/background_sh.cpp
-    components/grazing_surfel_prior.cpp
     components/host_camera_map_cache.cpp
     components/rolling_shutter.cpp
     metrics/eval_image_labels.cpp

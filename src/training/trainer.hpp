@@ -9,7 +9,6 @@
 #include "components/bilateral_grid.hpp"
 #include "components/camera_veiling_glare.hpp"
 #include "components/corner_wedges.hpp"
-#include "components/grazing_surfel_prior.hpp"
 #include "components/host_camera_map_cache.hpp"
 #include "components/ppisp.hpp"
 #include "core/camera.hpp"
@@ -852,7 +851,6 @@ namespace geosun::splat::training {
         core::Tensor free_space_weight_;
         core::Tensor behind_surface_limit_;
         core::Tensor behind_surface_weight_;
-        core::Tensor prior_surface_depth_;
         core::Tensor bilateral_depth_guide_;
         core::Tensor bilateral_depth_reduce_buf_;
         core::Tensor bilateral_depth_bounds_buf_;
@@ -920,10 +918,6 @@ namespace geosun::splat::training {
         core::Tensor densification_error_map_;
         core::Tensor gut_view_compensation_;
         core::Tensor gut_sky_nullspace_eligible_;
-        std::unique_ptr<GrazingSurfelPrior> grazing_surfel_prior_;
-        int grazing_surfel_start_iter_ = 0;
-        int grazing_surfel_last_count_iter_ = -1;
-        bool grazing_surfel_logged_active_ = false;
 
         // Reusable double-buffered GPU maps for async H2D prefetch overlapped with forward rasterization.
         // `*_backing_` holds grow-only 1D storage so L/R cameras with different resolutions reuse slots
