@@ -596,7 +596,7 @@ namespace {
         }
     }
 
-    TEST(Batch5UnitTests, OomPolicyMrnfAutoAndGpuSelection) {
+    TEST(MicroSceneE2E, OomPolicyMrnfAutoAndGpuSelection) {
         using geosun::splat::core::param::OptimizationParameters;
         using geosun::splat::training::TrainerOomPolicyTestAccess;
 

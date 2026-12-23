@@ -109,9 +109,16 @@ namespace {
             ofs << "dummy";
         }
         const std::string bogus_utf8 = geosun::splat::core::path_to_utf8(bogus_file);
-        const char* argv[] = {"GeosunSplat.exe", bogus_utf8.c_str()};
-        auto res = geosun::splat::app::parse_cli(2, argv, true);
-        EXPECT_FALSE(res.has_value());
+        {
+            const char* argv[] = {"GeosunSplat.exe", bogus_utf8.c_str()};
+            auto res = geosun::splat::app::parse_cli(2, argv, true);
+            EXPECT_FALSE(res.has_value());
+        }
+        {
+            const char* argv[] = {"GeosunSplat.exe", "--unknown-cli-flag"};
+            auto res = geosun::splat::app::parse_cli(2, argv, true);
+            EXPECT_FALSE(res.has_value());
+        }
     }
 
     TEST(CliAndParamsTest, DoesNotAutoDiscoverLegacyTrainerJsonInDataDir) {
@@ -755,7 +762,8 @@ namespace {
         const auto json = geosun::splat::core::param::OptimizationParameters::mrnf_defaults().to_json();
         for (const char* key : {"sh_degree", "sh_degree_interval", "sh_rest_reg", "export_sh_degree",
                                 "gut", "bg_modulation", "colors_only", "undistort",
-                                "eval_green_infill", "depth_auto_generate",
+                                "eval_green_infill", "depth_auto_generate", "normal_auto_generate",
+                                "eval_space", "behind_surface", "ppisp_exposure_from_exif",
                                 "auto_train", "normal_consistency_weight", "normal_flatten_weight",
                                 "mip_filter", "bg_image_path", "bg_match_luminance",
                                 "use_bilateral_grid", "bilateral_grid_lr", "bilateral_grid_adagrad_lr",
@@ -764,7 +772,7 @@ namespace {
             EXPECT_FALSE(json.contains(key)) << "Removed JSON key still present: " << key;
         }
 
-        // Active v1.2.4 Delivery/training flags remain accepted.
+        // Active Delivery/training flags remain accepted.
         {
             const char* argv[] = {
                 "GeosunSplat.exe", "--headless", "-d", data_utf8.c_str(), "-o", out_utf8.c_str(),

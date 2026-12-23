@@ -1686,7 +1686,7 @@ namespace gsplat_lfs {
         constexpr uint32_t kSplatColors = fwd_splat_color_count<CDIM>();
         constexpr uint32_t kSmemColors = kSplatColors > 0u ? kSplatColors : 1u;
 
-        __shared__ vec4 s_xyz_opacity[kMicroStage];
+        __shared__ alignas(16) vec4 s_xyz_opacity[kMicroStage];
         __shared__ mat3 s_iscl_rot[kMicroStage];
         __shared__ float s_max_gd[kMicroStage];
         __shared__ float s_rgbs[kMicroStage * kSmemColors];
@@ -1889,7 +1889,7 @@ namespace gsplat_lfs {
         constexpr uint32_t kSplatColors = fwd_splat_color_count<CDIM>();
         constexpr uint32_t kSmemColors = kSplatColors > 0u ? kSplatColors : 1u;
 
-        __shared__ vec4 s_xyz_opacity[kMicroStage];
+        __shared__ alignas(16) vec4 s_xyz_opacity[kMicroStage];
         __shared__ mat3 s_iscl_rot[kMicroStage];
         __shared__ float s_max_gd[kMicroStage];
         __shared__ float s_rgbs[kMicroStage * kSmemColors];
