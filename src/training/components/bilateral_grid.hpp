@@ -56,7 +56,12 @@ namespace geosun::splat::training {
                                 const geosun::splat::core::Tensor& guidance = {});
         /// Forward pass: apply color correction into a caller-owned reusable output buffer.
         void apply_to(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& output, int image_idx,
-                      const geosun::splat::core::Tensor& guidance = {});
+                      const geosun::splat::core::Tensor& guidance = {},
+                      int modulation_frame_idx = -1,
+                      const float* ppisp_ev_ptr = nullptr,
+                      geosun::splat::core::Tensor* obs_weight_out = nullptr,
+                      const geosun::splat::core::Tensor* prev_ev_in = nullptr,
+                      geosun::splat::core::Tensor* ev_out = nullptr);
         /// Forward pass that overwrites the contiguous rgb with its corrected colors.
         void apply_in_place(geosun::splat::core::Tensor& rgb, int image_idx,
                             const geosun::splat::core::Tensor& guidance = {});
@@ -65,13 +70,16 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor backward(const geosun::splat::core::Tensor& rgb,
                                    const geosun::splat::core::Tensor& grad_output,
                                    int image_idx,
-                                   const geosun::splat::core::Tensor& guidance = {});
+                                   const geosun::splat::core::Tensor& guidance = {},
+                                   int modulation_frame_idx = -1);
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
         void backward_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int image_idx,
-                               const geosun::splat::core::Tensor& guidance = {});
+                               const geosun::splat::core::Tensor& guidance = {},
+                               int modulation_frame_idx = -1);
         /// Backward pass computing only dL/drgb without accumulating into slice_grad_.
         void backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int image_idx,
-                                        const geosun::splat::core::Tensor& guidance = {});
+                                        const geosun::splat::core::Tensor& guidance = {},
+                                        int modulation_frame_idx = -1);
         /// Fused dual backward: accumulates slice_grad_ from main_grad, transforms main_grad in-place,
         /// and transforms aux_grad in-place (or adds transformed aux_grad into main_grad when add_aux_to_main is true)
         /// without accumulating aux_grad into slice_grad_.
@@ -80,7 +88,8 @@ namespace geosun::splat::training {
                                     geosun::splat::core::Tensor& aux_grad,
                                     int image_idx,
                                     const geosun::splat::core::Tensor& guidance = {},
-                                    bool add_aux_to_main = false);
+                                    bool add_aux_to_main = false,
+                                    int modulation_frame_idx = -1);
 
         /// Check whether two distinct grids can execute in a single fused series pass
         /// (same L/H/W grid dims, CHW float32 CUDA image, non-null guidance maps).
@@ -100,7 +109,10 @@ namespace geosun::splat::training {
                                   const geosun::splat::core::Tensor& rgb,
                                   geosun::splat::core::Tensor& output,
                                   const geosun::splat::core::Tensor& glare_grid = {},
-                                  int glare_cam_slot = -1);
+                                  int glare_cam_slot = -1,
+                                  int first_modulation_frame_idx = -1,
+                                  const float* ppisp_ev_ptr = nullptr,
+                                  geosun::splat::core::Tensor* obs_weight_out = nullptr);
 
         /// Fused series-pair backward: recomputes intermediate in registers, accumulates both
         /// slice_grad_ buffers, and overwrites main_grad with the chained dL/drgb (merging
@@ -112,7 +124,37 @@ namespace geosun::splat::training {
                                            const geosun::splat::core::Tensor& second_guidance,
                                            const geosun::splat::core::Tensor& rgb,
                                            geosun::splat::core::Tensor& main_grad,
-                                           const geosun::splat::core::Tensor& aux_grad = {});
+                                           const geosun::splat::core::Tensor& aux_grad = {},
+                                           int first_modulation_frame_idx = -1);
+
+        /// Enable per-frame scalar modulation gate m_i in [0, 1] (used by shared CameraLightGrid).
+        void enable_frame_modulation(int num_frames);
+        void reset_frame_modulation();
+        void step_frame_gate(int frame_idx);
+        [[nodiscard]] bool has_frame_modulation() const noexcept { return num_mod_frames_ > 0; }
+        [[nodiscard]] int num_modulation_frames() const noexcept { return num_mod_frames_; }
+        [[nodiscard]] geosun::splat::core::Tensor frame_gates_cpu() const;
+        [[nodiscard]] const geosun::splat::core::Tensor& gate_grad() const noexcept { return gate_grad_dev_; }
+        [[nodiscard]] const std::vector<int64_t>& gate_steps() const noexcept { return gate_steps_; }
+
+        /// Visit-1 cold-start closed-form radiometric exposure initialization for ch0 of one slice.
+        void initialize_image_exposure_from_luminance(
+            int image_idx,
+            const geosun::splat::core::Tensor& input_rgb_chw,
+            const geosun::splat::core::Tensor& target_rgb_chw,
+            const geosun::splat::core::Tensor& guidance_hw,
+            const geosun::splat::core::Tensor& alpha_hw = {},
+            const geosun::splat::core::Tensor& mask_hw = {},
+            bool mask_segment_and_ignore = false,
+            bool mask_ignore = false,
+            const float* ppisp_ev_ptr = nullptr,
+            const geosun::splat::core::Tensor& bg_rgb_chw = {});
+
+        [[nodiscard]] int64_t image_step_count(const int image_idx) const {
+            if (image_idx < 0 || static_cast<size_t>(image_idx) >= image_steps_.size())
+                return 0;
+            return image_steps_[static_cast<size_t>(image_idx)];
+        }
 
         /// Compute TV loss for regularization (returns GPU tensor for async accumulation)
         geosun::splat::core::Tensor tv_loss_gpu();
@@ -174,13 +216,21 @@ namespace geosun::splat::training {
 
     private:
         void apply_into(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& output, int image_idx,
-                        const geosun::splat::core::Tensor& guidance);
+                        const geosun::splat::core::Tensor& guidance,
+                        int modulation_frame_idx = -1,
+                        const float* ppisp_ev_ptr = nullptr,
+                        geosun::splat::core::Tensor* obs_weight_out = nullptr,
+                        const geosun::splat::core::Tensor* prev_ev_in = nullptr,
+                        geosun::splat::core::Tensor* ev_out = nullptr);
         void backward_into(const geosun::splat::core::Tensor& rgb,
                            const geosun::splat::core::Tensor& grad_output,
                            geosun::splat::core::Tensor& grad_rgb,
                            int image_idx,
                            const geosun::splat::core::Tensor& guidance,
-                           bool accumulate_grid_grad = true);
+                           bool accumulate_grid_grad = true,
+                           int modulation_frame_idx = -1);
+        [[nodiscard]] const float* modulation_gate_ptr(int frame_idx, cudaStream_t stream) const;
+        [[nodiscard]] float* prepare_modulation_gate_grad(int frame_idx, cudaStream_t stream);
         void compute_bias_corrections(float& bc1_rcp, float& bc2_sqrt_rcp) const {
             const double bc1 = 1.0 - std::pow(config_.beta1, step_ + 1);
             const double bc2 = 1.0 - std::pow(config_.beta2, step_ + 1);
@@ -234,6 +284,16 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor identity_mean_;  // [C]
         geosun::splat::core::Tensor shared_offset_;  // [C]
         geosun::splat::core::Tensor channel_sum_;    // [C]
+        geosun::splat::core::Tensor init_scratch_;   // Lazy [3, L, H, W] scratch for visit-1 exposure init
+
+        // Optional per-frame scalar modulation gate m_i in [0, 1] (for shared CameraLightGrid).
+        int num_mod_frames_ = 0;
+        geosun::splat::core::Tensor frame_gates_dev_;     // [num_mod_frames_] CUDA float32
+        geosun::splat::core::Tensor gate_exp_avg_dev_;    // [num_mod_frames_] CUDA float32
+        geosun::splat::core::Tensor gate_exp_avg_sq_dev_; // [num_mod_frames_] CUDA float32
+        geosun::splat::core::Tensor gate_grad_dev_;       // [1] CUDA float32
+        bool gate_grad_zeroed_ = true;
+        std::vector<int64_t> gate_steps_;
 
         Config config_;
         int64_t step_ = 0;

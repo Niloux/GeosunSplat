@@ -128,6 +128,11 @@ namespace geosun::splat::training {
         }
 
         try {
+            auto slots = camera_slot_count();
+            if (!slots)
+                return std::unexpected(std::string(slots.error().user_message()));
+            const int camera_slots = *slots;
+
             if (params_.optimization.use_exposure_correction && train_dataset_) {
                 std::vector<int> unique_cam_ids;
                 for (const auto& cam : train_dataset_->get_cameras()) {
@@ -156,12 +161,18 @@ namespace geosun::splat::training {
                     cam_cfg.lr = std::clamp(0.04 * static_cast<double>(num_physical_cams), 0.05, 0.20);
                     camera_light_grid_ = std::make_unique<BilateralGrid>(
                         num_physical_cams,
-                        16, 16, 8,
+                        params_.optimization.bilateral_grid_X,
+                        params_.optimization.bilateral_grid_Y,
+                        params_.optimization.bilateral_grid_W,
                         std::max(1, get_total_iterations()),
                         cam_cfg,
                         BilateralGridParameterization::ExposureChroma);
-                    LOG_INFO("Camera active-light grid initialized: 16x16x8 for {} physical cameras ({} train images, PerCameraAdam, lr={:.2e})",
-                             num_physical_cams, train_dataset_size_, cam_cfg.lr);
+                    camera_light_grid_->enable_frame_modulation(camera_slots);
+                    LOG_INFO("Camera active-light grid initialized: {}x{}x{} for {} physical cameras, {} frame gates ({} train images, PerCameraAdam, lr={:.2e})",
+                             params_.optimization.bilateral_grid_X,
+                             params_.optimization.bilateral_grid_Y,
+                             params_.optimization.bilateral_grid_W,
+                             num_physical_cams, camera_slots, train_dataset_size_, cam_cfg.lr);
 
                     CameraVeilingGlare::Config glare_cfg;
                     glare_cfg.height = 32;
@@ -201,10 +212,6 @@ namespace geosun::splat::training {
             config.final_lr_factor = 0.05;
             config.lr = std::clamp(0.45 * (50.0 / v_est), 0.05, 0.55);
 
-            auto slots = camera_slot_count();
-            if (!slots)
-                return std::unexpected(std::string(slots.error().user_message()));
-            const int camera_slots = *slots;
             bilateral_grid_ = std::make_unique<BilateralGrid>(
                 camera_slots,
                 params_.optimization.bilateral_grid_X,

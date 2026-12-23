@@ -1234,9 +1234,9 @@ namespace geosun::splat::core {
             p.dc_reg = 0.001f;
             p.sb_params_lr = 0.0025f;
             p.sb_start_iter = 300;
-            p.sb_color_reg = 0.15f;
-            p.sb_chroma_reg = 0.6f;
-            p.sb_min_beta = 0.25f;
+            p.sb_color_reg = 0.25f;
+            p.sb_chroma_reg = 0.8f;
+            p.sb_min_beta = 1.0f;
             p.vis_opacity_entropy_reg = 0.9f;
             p.gut_vis_opacity_entropy_reg = 0.9f;
             p.sky_nullspace_reg = 0.025f;

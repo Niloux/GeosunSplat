@@ -337,6 +337,10 @@ namespace geosun::splat::training::kernels {
                     }
                 }
 
+                if (p.obs_weight != nullptr) {
+                    err *= p.obs_weight[idx];
+                }
+
                 if constexpr (kHasSolidAlpha) {
                     const float cdef = s_ndef[ly + 2][tx + 2];
                     if (cdef >= 0.0f) {

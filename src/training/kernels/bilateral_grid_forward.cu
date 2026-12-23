@@ -4,6 +4,7 @@
 #include "core/cuda_error.hpp"
 #include "training/core/memory_ops.cuh"
 #include "training/kernels/bilateral_grid.cuh"
+#include "training/kernels/mask_preprocess.hpp"
 #include "ppisp_math.cuh"
 #include <cassert>
 #include <cuda_runtime.h>
@@ -15,6 +16,20 @@ namespace geosun::splat::training::kernels {
     using namespace geosun::splat::core;
 
     constexpr int BLOCK_SIZE = 256;
+
+    // Heteroscedastic Wiener radiometric observability weight:
+    // At g_eff >= 1.0 (EV >= 0), weight = 1.0 (zero bright-wall starvation).
+    // Below g_cut = 0.08 (-3.64 EV, <4.3 bits in 8-bit JPEG), weight = 0.0 (blocks Adam 1/g noise amplification).
+    constexpr float kObsGainCutoff = 0.08f;
+    constexpr float kInvObsGainSpan = 1.0f / (1.0f - kObsGainCutoff);
+    constexpr float kObsWienerTauSq = 0.25f * 0.25f;
+
+    __device__ __forceinline__ float compute_radiometric_obs_weight(const float total_ev) {
+        const float g_eff = exp2f(fminf(total_ev, 0.0f));
+        const float u = fminf(1.0f, fmaxf(0.0f, (g_eff - kObsGainCutoff) * kInvObsGainSpan));
+        const float u2 = u * u;
+        return u2 * (1.0f + kObsWienerTauSq) / (u2 + kObsWienerTauSq);
+    }
 
     // HWC layout forward kernel
     __device__ __forceinline__ float load_grid_offset(const float* __restrict__ shared_offset, int ci) {
@@ -155,10 +170,23 @@ namespace geosun::splat::training::kernels {
         const int L, const int H, const int W,
         const int h, const int w,
         const float* __restrict__ shared_offset,
-        const float* __restrict__ guidance_map) {
+        const float* __restrict__ guidance_map,
+        const float* __restrict__ gate_ptr,
+        const float* __restrict__ ppisp_ev_ptr,
+        float* obs_weight_out,
+        const float* prev_ev_hw,
+        float* ev_out_hw) {
         __shared__ float s_off[9];
+        __shared__ float s_gate;
+        __shared__ float s_ppisp_ev;
         if (threadIdx.x < 9) {
             s_off[threadIdx.x] = shared_offset ? shared_offset[threadIdx.x] : 0.0f;
+        }
+        if (threadIdx.x == 0) {
+            const float g = gate_ptr ? *gate_ptr : 1.0f;
+            s_gate = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 1.0f;
+            const float pev = ppisp_ev_ptr ? *ppisp_ev_ptr : 0.0f;
+            s_ppisp_ev = ppisp_exposure_value(pev);
         }
         __syncthreads();
 
@@ -200,6 +228,22 @@ namespace geosun::splat::training::kernels {
 
         float sampled[9];
         sample_exposure_chroma_grid(grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, s_off, sampled);
+        if (gate_ptr != nullptr) {
+#pragma unroll
+            for (int ci = 0; ci < 9; ++ci) {
+                sampled[ci] *= s_gate;
+            }
+        }
+
+        const float eff_ev = ppisp_exposure_value(sampled[0]);
+        if (obs_weight_out != nullptr) {
+            const float prev_ev = (prev_ev_hw != nullptr && isfinite(prev_ev_hw[idx])) ? prev_ev_hw[idx] : 0.0f;
+            const float total_ev = eff_ev + prev_ev + s_ppisp_ev;
+            obs_weight_out[idx] = compute_radiometric_obs_weight(total_ev);
+        }
+        if (ev_out_hw != nullptr) {
+            ev_out_hw[idx] = eff_ev;
+        }
 
         float dr, dg, db;
         apply_sampled_exposure_chroma(sr, sg, sb, sampled, dr, dg, db);
@@ -214,13 +258,19 @@ namespace geosun::splat::training::kernels {
         int L, int H, int W, int h, int w,
         const float* shared_offset,
         const float* guidance_map,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float* gate_ptr,
+        const float* ppisp_ev_ptr,
+        float* obs_weight_out,
+        const float* prev_ev_hw,
+        float* ev_out_hw) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
         bilateral_grid_slice_forward_exposure_chroma_chw_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, output, L, H, W, h, w, shared_offset, guidance_map);
+            grid, rgb, output, L, H, W, h, w, shared_offset, guidance_map,
+            gate_ptr, ppisp_ev_ptr, obs_weight_out, prev_ev_hw, ev_out_hw);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw");
     }
 
@@ -237,12 +287,23 @@ namespace geosun::splat::training::kernels {
         const int h, const int w,
         const float* __restrict__ glare_grid,
         const int glare_H,
-        const int glare_W) {
+        const int glare_W,
+        const float* __restrict__ gate1_ptr,
+        const float* __restrict__ ppisp_ev_ptr,
+        float* __restrict__ obs_weight_out) {
         __shared__ float s_off1[9];
         __shared__ float s_off2[9];
+        __shared__ float s_gate1;
+        __shared__ float s_ppisp_ev;
         if (threadIdx.x < 9) {
             s_off1[threadIdx.x] = shared_offset1 ? shared_offset1[threadIdx.x] : 0.0f;
             s_off2[threadIdx.x] = shared_offset2 ? shared_offset2[threadIdx.x] : 0.0f;
+        }
+        if (threadIdx.x == 0) {
+            const float g = gate1_ptr ? *gate1_ptr : 1.0f;
+            s_gate1 = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 1.0f;
+            const float pev = ppisp_ev_ptr ? *ppisp_ev_ptr : 0.0f;
+            s_ppisp_ev = ppisp_exposure_value(pev);
         }
         __syncthreads();
 
@@ -284,6 +345,13 @@ namespace geosun::splat::training::kernels {
 
         float sampled[9];
         sample_exposure_chroma_grid(grid1, L, H, W, x0, y0, z10, x1, y1, z11, fx, fy, fz1, s_off1, sampled);
+        if (gate1_ptr != nullptr) {
+#pragma unroll
+            for (int ci = 0; ci < 9; ++ci) {
+                sampled[ci] *= s_gate1;
+            }
+        }
+        const float ev1 = ppisp_exposure_value(sampled[0]);
         float m1r, m1g, m1b;
         apply_sampled_exposure_chroma(sr, sg, sb, sampled, m1r, m1g, m1b);
         m1r = isfinite(m1r) ? m1r : 0.5f;
@@ -305,6 +373,10 @@ namespace geosun::splat::training::kernels {
         const float fz2 = z2f - z20;
 
         sample_exposure_chroma_grid(grid2, L, H, W, x0, y0, z20, x1, y1, z21, fx, fy, fz2, s_off2, sampled);
+        if (obs_weight_out != nullptr) {
+            const float total_ev = ev1 + ppisp_exposure_value(sampled[0]) + s_ppisp_ev;
+            obs_weight_out[idx] = compute_radiometric_obs_weight(total_ev);
+        }
         float out_r, out_g, out_b;
         apply_sampled_exposure_chroma(m1r, m1g, m1b, sampled, out_r, out_g, out_b);
 
@@ -357,7 +429,10 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream,
         const float* glare_grid,
         int glare_H,
-        int glare_W) {
+        int glare_W,
+        const float* gate1_ptr,
+        const float* ppisp_ev_ptr,
+        float* obs_weight_out) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
@@ -366,7 +441,8 @@ namespace geosun::splat::training::kernels {
             grid1, shared_offset1, guidance_map1,
             grid2, shared_offset2, guidance_map2,
             rgb, output, L, H, W, h, w,
-            glare_grid, glare_H, glare_W);
+            glare_grid, glare_H, glare_W,
+            gate1_ptr, ppisp_ev_ptr, obs_weight_out);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw_pair");
     }
 
@@ -673,6 +749,296 @@ namespace geosun::splat::training::kernels {
             rendered_depth, rendered_alpha, target_depth,
             anchor_scale, anchor_shift, use_target_depth, bounds_buf, guidance_out, hw);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.build_auto_depth_guidance");
+    }
+
+    __global__ void fill_obs_weight_from_ppisp_ev_kernel(
+        const float* __restrict__ ppisp_ev_ptr,
+        float* __restrict__ obs_weight_out,
+        const int hw) {
+        __shared__ float s_weight;
+        if (threadIdx.x == 0) {
+            const float pev = ppisp_ev_ptr ? ppisp_exposure_value(*ppisp_ev_ptr) : 0.0f;
+            s_weight = compute_radiometric_obs_weight(pev);
+        }
+        __syncthreads();
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx < hw) {
+            obs_weight_out[idx] = s_weight;
+        }
+    }
+
+    void launch_fill_obs_weight_from_ppisp_ev(
+        const float* ppisp_ev_ptr,
+        float* obs_weight_out,
+        const int h, const int w,
+        cudaStream_t stream) {
+        assert(h > 0 && w > 0 && obs_weight_out != nullptr);
+        stream = resolve_stream(stream);
+        const int hw = h * w;
+        const int blocks = (hw + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        fill_obs_weight_from_ppisp_ev_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
+            ppisp_ev_ptr, obs_weight_out, hw);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.fill_obs_weight_from_ppisp_ev");
+    }
+
+    __global__ void apply_obs_weight_chw_inplace_kernel(
+        float* __restrict__ grad_chw,
+        const float* __restrict__ obs_weight_hw,
+        const int hw) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= hw)
+            return;
+        const float w = obs_weight_hw[idx];
+        if (w == 1.0f)
+            return;
+        grad_chw[0 * hw + idx] *= w;
+        grad_chw[1 * hw + idx] *= w;
+        grad_chw[2 * hw + idx] *= w;
+    }
+
+    void launch_apply_obs_weight_chw_inplace(
+        float* grad_chw,
+        const float* obs_weight_hw,
+        const int h, const int w,
+        cudaStream_t stream) {
+        assert(h > 0 && w > 0 && grad_chw != nullptr && obs_weight_hw != nullptr);
+        stream = resolve_stream(stream);
+        const int hw = h * w;
+        const int blocks = (hw + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        apply_obs_weight_chw_inplace_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
+            grad_chw, obs_weight_hw, hw);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.apply_obs_weight_chw_inplace");
+    }
+
+    __global__ void bilateral_grid_init_exposure_accum_kernel(
+        float* __restrict__ scratch_3lhw,
+        const float* __restrict__ input_rgb_chw,
+        const float* __restrict__ target_f32_chw,
+        const unsigned char* __restrict__ target_u8_chw,
+        const float* __restrict__ guidance_hw,
+        const float* __restrict__ alpha_hw,
+        const float* __restrict__ mask_f32_hw,
+        const unsigned char* __restrict__ mask_u8_hw,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore,
+        const float* __restrict__ ppisp_ev_ptr,
+        const float* __restrict__ bg_rgb_chw,
+        const int L, const int H, const int W,
+        const int h, const int w) {
+        __shared__ float s_ppisp_gain;
+        if (threadIdx.x == 0) {
+            const float pev = ppisp_ev_ptr ? ppisp_exposure_value(*ppisp_ev_ptr) : 0.0f;
+            s_ppisp_gain = exp2f(pev);
+        }
+        __syncthreads();
+
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const int hw = h * w;
+        if (idx >= hw)
+            return;
+
+        if (mask_segment_and_ignore) {
+            if (mask_f32_hw != nullptr) {
+                if (!(mask_f32_hw[idx] > kMaskKeepMin))
+                    return;
+            } else if (mask_u8_hw != nullptr) {
+                if (!(static_cast<float>(mask_u8_hw[idx]) > static_cast<float>(kMaskKeepByteMin)))
+                    return;
+            }
+        } else if (mask_ignore) {
+            if (mask_f32_hw != nullptr) {
+                if (!(mask_f32_hw[idx] > 0.5f))
+                    return;
+            } else if (mask_u8_hw != nullptr) {
+                if (mask_u8_hw[idx] == 0u)
+                    return;
+            }
+        }
+
+        float alpha = 1.0f;
+        if (alpha_hw != nullptr) {
+            alpha = alpha_hw[idx];
+            if (!isfinite(alpha) || alpha < 0.80f)
+                return;
+            alpha = fminf(1.0f, alpha);
+        }
+
+        const float ir = input_rgb_chw[0 * hw + idx];
+        const float ig = input_rgb_chw[1 * hw + idx];
+        const float ib = input_rgb_chw[2 * hw + idx];
+        if (!isfinite(ir) || !isfinite(ig) || !isfinite(ib))
+            return;
+        const float y_in = fmaxf(0.0f, (0.2126f * ir + 0.7152f * ig + 0.0722f * ib) * s_ppisp_gain);
+
+        float tr = 0.0f, tg = 0.0f, tb = 0.0f;
+        if (target_f32_chw != nullptr) {
+            tr = target_f32_chw[0 * hw + idx];
+            tg = target_f32_chw[1 * hw + idx];
+            tb = target_f32_chw[2 * hw + idx];
+        } else if (target_u8_chw != nullptr) {
+            constexpr float kInv255 = 1.0f / 255.0f;
+            tr = static_cast<float>(target_u8_chw[0 * hw + idx]) * kInv255;
+            tg = static_cast<float>(target_u8_chw[1 * hw + idx]) * kInv255;
+            tb = static_cast<float>(target_u8_chw[2 * hw + idx]) * kInv255;
+        } else {
+            return;
+        }
+        if (!isfinite(tr) || !isfinite(tg) || !isfinite(tb))
+            return;
+        float y_gt = fmaxf(0.0f, 0.2126f * tr + 0.7152f * tg + 0.0722f * tb);
+        if (bg_rgb_chw != nullptr && alpha < 1.0f) {
+            const float br = bg_rgb_chw[0 * hw + idx];
+            const float bg = bg_rgb_chw[1 * hw + idx];
+            const float bb = bg_rgb_chw[2 * hw + idx];
+            if (isfinite(br) && isfinite(bg) && isfinite(bb)) {
+                const float y_bg = fmaxf(0.0f, (0.2126f * br + 0.7152f * bg + 0.0722f * bb) * s_ppisp_gain);
+                y_gt = fmaxf(0.0f, y_gt - (1.0f - alpha) * y_bg);
+            }
+        }
+
+        const int hi = idx / w;
+        const int wi = idx % w;
+        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
+        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        float guidance;
+        if (guidance_hw != nullptr) {
+            const float g = guidance_hw[idx];
+            guidance = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 0.5f;
+        } else {
+            guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * ir + kC2G_g * ig + kC2G_b * ib));
+        }
+        const float z = guidance * (L - 1);
+
+        const int x0 = static_cast<int>(floorf(x));
+        const int y0 = static_cast<int>(floorf(y));
+        const int z_fl = static_cast<int>(floorf(z));
+        const int x1 = min(x0 + 1, W - 1);
+        const int y1 = min(y0 + 1, H - 1);
+        const int z0 = min(max(z_fl, 0), L - 1);
+        const int z1 = min(max(z_fl + 1, 0), L - 1);
+        const float fx = x - x0, fy = y - y0, fz = z - z0;
+        const float omx = 1.0f - fx, omy = 1.0f - fy, omz = 1.0f - fz;
+
+        const float ws[8] = {
+            omx * omy * omz * alpha, fx * omy * omz * alpha,
+            omx * fy * omz * alpha,  fx * fy * omz * alpha,
+            omx * omy * fz * alpha,  fx * omy * fz * alpha,
+            omx * fy * fz * alpha,   fx * fy * fz * alpha};
+        const int cidx[8] = {
+            (z0 * H + y0) * W + x0, (z0 * H + y0) * W + x1,
+            (z0 * H + y1) * W + x0, (z0 * H + y1) * W + x1,
+            (z1 * H + y0) * W + x0, (z1 * H + y0) * W + x1,
+            (z1 * H + y1) * W + x0, (z1 * H + y1) * W + x1};
+
+        const int stride = L * H * W;
+        float* const sum_w = scratch_3lhw + 0 * stride;
+        float* const sum_in = scratch_3lhw + 1 * stride;
+        float* const sum_gt = scratch_3lhw + 2 * stride;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float wk = ws[k];
+            if (wk > 0.0f) {
+                const int ci = cidx[k];
+                atomicAdd(&sum_w[ci], wk);
+                atomicAdd(&sum_in[ci], wk * y_in);
+                atomicAdd(&sum_gt[ci], wk * y_gt);
+            }
+        }
+    }
+
+    __global__ void bilateral_grid_init_exposure_finalize_kernel(
+        float* __restrict__ grid_ch0,
+        const float* __restrict__ scratch_3lhw,
+        const int stride) {
+        const int ci = blockIdx.x * blockDim.x + threadIdx.x;
+        if (ci >= stride)
+            return;
+        const float w = scratch_3lhw[0 * stride + ci];
+        if (!(w > 1.0f) || !isfinite(w))
+            return;
+        const float mean_in = scratch_3lhw[1 * stride + ci] / w;
+        const float mean_gt = scratch_3lhw[2 * stride + ci] / w;
+        constexpr float kEps = 0.005f;
+        constexpr float kSupportHalf = 16.0f;
+        const float conf = w / (w + kSupportHalf);
+        const float ev = 0.85f * conf * log2f((mean_gt + kEps) / (mean_in + kEps));
+        if (isfinite(ev)) {
+            grid_ch0[ci] = fminf(fmaxf(ev, -3.5f), 1.5f);
+        }
+    }
+
+    void launch_bilateral_grid_init_exposure_from_luminance(
+        float* grid_ch0,
+        float* scratch_3lhw,
+        const float* input_rgb_chw,
+        const float* target_f32_chw,
+        const unsigned char* target_u8_chw,
+        const float* guidance_hw,
+        const float* alpha_hw,
+        const float* mask_f32_hw,
+        const unsigned char* mask_u8_hw,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore,
+        const float* ppisp_ev_ptr,
+        const int L, const int H, const int W,
+        const int h, const int w,
+        cudaStream_t stream,
+        const float* bg_rgb_chw) {
+        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        assert(grid_ch0 != nullptr && scratch_3lhw != nullptr && input_rgb_chw != nullptr);
+        stream = resolve_stream(stream);
+        const int stride = L * H * W;
+        LFS_CUDA_CHECK(cudaMemsetAsync(scratch_3lhw, 0, static_cast<size_t>(3 * stride) * sizeof(float), stream));
+        const int hw = h * w;
+        const int pix_blocks = (hw + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        bilateral_grid_init_exposure_accum_kernel<<<pix_blocks, BLOCK_SIZE, 0, stream>>>(
+            scratch_3lhw, input_rgb_chw, target_f32_chw, target_u8_chw, guidance_hw, alpha_hw,
+            mask_f32_hw, mask_u8_hw, mask_segment_and_ignore, mask_ignore, ppisp_ev_ptr, bg_rgb_chw,
+            L, H, W, h, w);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.init_exposure_accum");
+        const int cell_blocks = (stride + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        bilateral_grid_init_exposure_finalize_kernel<<<cell_blocks, BLOCK_SIZE, 0, stream>>>(
+            grid_ch0, scratch_3lhw, stride);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.init_exposure_finalize");
+    }
+
+    __global__ void bilateral_grid_gate_adam_step_kernel(
+        float* __restrict__ gate_slot,
+        float* __restrict__ exp_avg_slot,
+        float* __restrict__ exp_avg_sq_slot,
+        float* __restrict__ grad_scalar,
+        const float lr, const float beta1, const float beta2,
+        const float bias_corr1_rcp, const float bias_corr2_sqrt_rcp, const float eps) {
+        if (threadIdx.x != 0 || blockIdx.x != 0)
+            return;
+        const float g_raw = *grad_scalar;
+        *grad_scalar = 0.0f;
+        const float g = isfinite(g_raw) ? g_raw : 0.0f;
+        float m = beta1 * (*exp_avg_slot) + (1.0f - beta1) * g;
+        float v = beta2 * (*exp_avg_sq_slot) + (1.0f - beta2) * g * g;
+        *exp_avg_slot = m;
+        *exp_avg_sq_slot = v;
+        const float m_hat = m * bias_corr1_rcp;
+        const float v_hat = v * bias_corr2_sqrt_rcp * bias_corr2_sqrt_rcp;
+        const float next = (*gate_slot) - lr * m_hat / (sqrtf(v_hat) + eps);
+        *gate_slot = isfinite(next) ? fminf(1.0f, fmaxf(0.0f, next)) : 0.5f;
+    }
+
+    void launch_bilateral_grid_gate_adam_step(
+        float* gate_slot,
+        float* exp_avg_slot,
+        float* exp_avg_sq_slot,
+        float* grad_scalar,
+        const float lr, const float beta1, const float beta2,
+        const float bias_corr1_rcp, const float bias_corr2_sqrt_rcp, const float eps,
+        cudaStream_t stream) {
+        assert(gate_slot != nullptr && exp_avg_slot != nullptr &&
+               exp_avg_sq_slot != nullptr && grad_scalar != nullptr);
+        stream = resolve_stream(stream);
+        bilateral_grid_gate_adam_step_kernel<<<1, 1, 0, stream>>>(
+            gate_slot, exp_avg_slot, exp_avg_sq_slot, grad_scalar,
+            lr, beta1, beta2, bias_corr1_rcp, bias_corr2_sqrt_rcp, eps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.gate_adam_step");
     }
 
 } // namespace geosun::splat::training::kernels

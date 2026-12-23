@@ -195,6 +195,7 @@ namespace geosun::splat::training::kernels {
         const uint8_t* solid_override = nullptr;  // [H, W] optional
         float solid_boost = 0.0f;
         const float* photo_weight = nullptr;      // [H, W] optional photometric weight (applied before solid-alpha hole boost)
+        const float* obs_weight = nullptr;        // [H, W] optional radiometric observability weight (applied before solid-alpha hole boost)
         const float* roi_weight = nullptr;        // [H, W] optional
         const float* structure_f32 = nullptr;     // [H, W] optional
         const uint8_t* structure_u8 = nullptr;    // [H, W] optional

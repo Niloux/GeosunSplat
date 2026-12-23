@@ -235,18 +235,42 @@ namespace geosun::splat::training::kernels {
     }
 
     constexpr float kLn2 = 0.6931471805599453f;
-    constexpr float kGainEvMin = -12.0f;
-    constexpr float kGainEvMax = 8.0f;
+    // Gain-space coordinate preserves TV scaling across [-5.5, 0] EV so small dark tunnel patches
+    // can still drop to -5..-6 EV; below -5.5 EV it continues linearly with a positive slope floor
+    // so spatial TV never collapses to zero. Outside the 10-stop physical range [-6, +4] EV, a
+    // C1-smooth quadratic range barrier prevents unphysical -9..-12 EV runaway.
+    constexpr float kGainEvFloor = -5.5f;
+    constexpr float kEvRangeSoftMin = -6.0f;
+    constexpr float kEvRangeSoftMax = 4.0f;
+    constexpr float kEvRangeBarrierWeight = 0.25f;
 
     __device__ __forceinline__ float ev_to_tv_coord(const float ev) {
-        const float clamped = fminf(fmaxf(ev, kGainEvMin), kGainEvMax);
-        return (clamped <= 0.0f) ? (exp2f(clamped) - 1.0f) : (clamped * kLn2);
+        if (ev > 0.0f) {
+            return ev * kLn2;
+        }
+        if (ev >= kGainEvFloor) {
+            return exp2f(ev) - 1.0f;
+        }
+        const float g_floor = exp2f(kGainEvFloor);
+        return (g_floor - 1.0f) + (ev - kGainEvFloor) * (g_floor * kLn2);
     }
 
     __device__ __forceinline__ float ev_to_tv_deriv(const float ev) {
-        if (ev <= kGainEvMin || ev >= kGainEvMax)
-            return 0.0f;
-        return (ev <= 0.0f) ? (exp2f(ev) * kLn2) : kLn2;
+        if (ev > 0.0f) {
+            return kLn2;
+        }
+        if (ev >= kGainEvFloor) {
+            return exp2f(ev) * kLn2;
+        }
+        return exp2f(kGainEvFloor) * kLn2;
+    }
+
+    __device__ __forceinline__ float ev_range_excess(const float ev) {
+        if (ev < kEvRangeSoftMin)
+            return ev - kEvRangeSoftMin;
+        if (ev > kEvRangeSoftMax)
+            return ev - kEvRangeSoftMax;
+        return 0.0f;
     }
 
     __global__ void bilateral_grid_charbonnier_tv_forward_stage1_kernel(
@@ -263,8 +287,9 @@ namespace geosun::splat::training::kernels {
         const float inv_x = (W > 1) ? (1.0f / static_cast<float>(L * H * (W - 1))) : 0.0f;
         const float inv_y = (H > 1) ? (1.0f / static_cast<float>(L * (H - 1) * W)) : 0.0f;
         const float inv_z = (L > 1) ? (z_weight / static_cast<float>((L - 1) * H * W)) : 0.0f;
+        const float inv_cell = 1.0f / static_cast<float>(L * H * W);
         const float inv_0 = (zero_prior_rel_weight > 0.0f)
-                                ? (zero_prior_rel_weight / static_cast<float>(L * H * W))
+                                ? (zero_prior_rel_weight * inv_cell)
                                 : 0.0f;
 
         for (int idx = tid; idx < total; idx += stride) {
@@ -301,6 +326,12 @@ namespace geosun::splat::training::kernels {
                 if (inv_0 > 0.0f) {
                     local_sum += charbonnier(val, eps) * inv_0;
                 }
+                if (ci == 0) {
+                    const float excess = ev_range_excess(raw_val);
+                    if (excess != 0.0f) {
+                        local_sum += 0.5f * kEvRangeBarrierWeight * excess * excess * inv_cell;
+                    }
+                }
             }
         }
 
@@ -333,6 +364,7 @@ namespace geosun::splat::training::kernels {
         const float sx = (W > 1) ? (s / static_cast<float>(L * H * (W - 1))) : 0.0f;
         const float sy = (H > 1) ? (s / static_cast<float>(L * (H - 1) * W)) : 0.0f;
         const float sz = (L > 1) ? (s * z_weight / static_cast<float>((L - 1) * H * W)) : 0.0f;
+        const float s_cell = s / static_cast<float>(L * H * W);
         const float s0 = (zero_prior_rel_weight > 0.0f)
                              ? (s * zero_prior_rel_weight / static_cast<float>(L * H * W))
                              : 0.0f;
@@ -378,7 +410,9 @@ namespace geosun::splat::training::kernels {
             }
 
             if (ci == 0) {
-                grad_grids[cell_idx] += g_acc * ev_to_tv_deriv(raw_val);
+                const float excess = ev_range_excess(raw_val);
+                const float range_grad = (excess != 0.0f) ? (kEvRangeBarrierWeight * excess * s_cell) : 0.0f;
+                grad_grids[cell_idx] += g_acc * ev_to_tv_deriv(raw_val) + range_grad;
             } else {
                 grad_grids[cell_idx] += g_acc;
             }

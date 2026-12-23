@@ -645,6 +645,7 @@ namespace geosun::splat::training {
         cam_light_out_buf_ = {};
         bilat_out_buf_ = {};
         scene_lit_buf_ = {};
+        obs_weight_map_ = {};
         grad_scene_total_buf_ = {};
         raw_grad_buf_ = {};
         prev_vis_gids_ = {};

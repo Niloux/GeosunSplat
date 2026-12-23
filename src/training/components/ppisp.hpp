@@ -91,6 +91,12 @@ namespace geosun::splat::training {
         /// Per-frame exposure in EV (same units as the optimiser).
         [[nodiscard]] geosun::splat::core::Tensor& exposure_params() { return exposure_params_; }
         [[nodiscard]] const geosun::splat::core::Tensor& exposure_params() const { return exposure_params_; }
+        /// Direct GPU pointer to a single frame's exposure EV parameter (no host sync), or nullptr.
+        [[nodiscard]] const float* frame_exposure_ptr(const int uid) const {
+            if (!finalized_ || !is_known_frame(uid) || !exposure_params_.is_valid())
+                return nullptr;
+            return exposure_params_.ptr<float>() + translate_frame(uid);
+        }
         [[nodiscard]] geosun::splat::core::Tensor& vignetting_params() { return vignetting_params_; }
         [[nodiscard]] const geosun::splat::core::Tensor& vignetting_params() const { return vignetting_params_; }
         [[nodiscard]] geosun::splat::core::Tensor& color_params() { return color_params_; }

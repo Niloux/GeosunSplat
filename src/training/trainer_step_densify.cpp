@@ -748,6 +748,7 @@ namespace geosun::splat::training {
                             }
                             camera_light_grid_->step_image(cam_light_slot, cam_tv_weight);
                             camera_light_grid_->anchor_mid_depth_gauge(cam_light_slot);
+                            camera_light_grid_->step_frame_gate(cam->uid());
                             ++mutation_epoch_;
                             persistent_commit = true;
                         }

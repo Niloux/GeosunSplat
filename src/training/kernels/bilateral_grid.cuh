@@ -40,7 +40,12 @@ namespace geosun::splat::training::kernels {
         int L, int H, int W, int h, int w,
         const float* shared_offset,
         const float* guidance_map = nullptr,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* gate_ptr = nullptr,
+        const float* ppisp_ev_ptr = nullptr,
+        float* obs_weight_out = nullptr,
+        const float* prev_ev_hw = nullptr,
+        float* ev_out_hw = nullptr);
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
         const float* grid, const float* rgb, const float* grad_output,
@@ -48,7 +53,9 @@ namespace geosun::splat::training::kernels {
         int L, int H, int W, int h, int w,
         const float* shared_offset,
         const float* guidance_map = nullptr,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* gate_ptr = nullptr,
+        float* grad_gate_out = nullptr);
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw_rgb_only(
         const float* grid, const float* rgb, const float* grad_output,
@@ -56,7 +63,8 @@ namespace geosun::splat::training::kernels {
         int L, int H, int W, int h, int w,
         const float* shared_offset,
         const float* guidance_map = nullptr,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* gate_ptr = nullptr);
 
     // Fused dual-gradient CHW backward (requires non-null guidance_map):
     // Accumulates grid gradient from grad_output, writes dL_main/drgb to grad_rgb,
@@ -69,7 +77,9 @@ namespace geosun::splat::training::kernels {
         int L, int H, int W, int h, int w,
         const float* shared_offset,
         const float* guidance_map,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* gate_ptr = nullptr,
+        float* grad_gate_out = nullptr);
 
     // Fused series-pair CHW forward: applies grid1(rgb, guide1) -> rgb1 -> grid2(rgb1, guide2)
     // (+ optional additive non-negative bilinear veiling-glare field) -> output
@@ -82,7 +92,10 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream = nullptr,
         const float* glare_grid = nullptr,
         int glare_H = 0,
-        int glare_W = 0);
+        int glare_W = 0,
+        const float* gate1_ptr = nullptr,
+        const float* ppisp_ev_ptr = nullptr,
+        float* obs_weight_out = nullptr);
 
     // Fused series-pair CHW backward (requires identical grid dims L, H, W and non-null guidance maps):
     // Recomputes rgb1 = grid1(rgb, guide1) in registers, runs grid2 backward (accumulating grad_grid2),
@@ -93,6 +106,49 @@ namespace geosun::splat::training::kernels {
         const float* rgb, const float* grad_output, float* grad_rgb,
         const float* aux_grad_in,
         int L, int H, int W, int h, int w,
+        cudaStream_t stream = nullptr,
+        const float* gate1_ptr = nullptr,
+        float* grad_gate1_out = nullptr);
+
+    // Radiometric observability weight helpers (Wiener SNR coupling for heavily attenuated pixels).
+    void launch_fill_obs_weight_from_ppisp_ev(
+        const float* ppisp_ev_ptr,
+        float* obs_weight_out,
+        int h, int w,
+        cudaStream_t stream = nullptr);
+
+    void launch_apply_obs_weight_chw_inplace(
+        float* grad_chw,
+        const float* obs_weight_hw,
+        int h, int w,
+        cudaStream_t stream = nullptr);
+
+    // Visit-1 cold-start closed-form exposure initialization for ch0 of one bilateral grid slice.
+    void launch_bilateral_grid_init_exposure_from_luminance(
+        float* grid_ch0,
+        float* scratch_3lhw,
+        const float* input_rgb_chw,
+        const float* target_f32_chw,
+        const unsigned char* target_u8_chw,
+        const float* guidance_hw,
+        const float* alpha_hw,
+        const float* mask_f32_hw,
+        const unsigned char* mask_u8_hw,
+        bool mask_segment_and_ignore,
+        bool mask_ignore,
+        const float* ppisp_ev_ptr,
+        int L, int H, int W, int h, int w,
+        cudaStream_t stream = nullptr,
+        const float* bg_rgb_chw = nullptr);
+
+    // Single-scalar projected Adam update on frame modulation gate m_i in [0, 1] (zeroes grad inline).
+    void launch_bilateral_grid_gate_adam_step(
+        float* gate_slot,
+        float* exp_avg_slot,
+        float* exp_avg_sq_slot,
+        float* grad_scalar,
+        float lr, float beta1, float beta2,
+        float bias_corr1_rcp, float bias_corr2_sqrt_rcp, float eps,
         cudaStream_t stream = nullptr);
 
     inline constexpr int kAutoDepthGuidanceReduceBlocks = 256;

@@ -83,9 +83,9 @@ TEST(SphericalBetaTest, SymmetricSphereInitAndMrnfDefaults) {
     EXPECT_TRUE(mrnf.sb_strip_on_export);
     EXPECT_FLOAT_EQ(mrnf.sb_params_lr, 0.0025f);
     EXPECT_EQ(mrnf.sb_start_iter, 300);
-    EXPECT_FLOAT_EQ(mrnf.sb_min_beta, 0.25f);
-    EXPECT_FLOAT_EQ(mrnf.sb_color_reg, 0.15f);
-    EXPECT_FLOAT_EQ(mrnf.sb_chroma_reg, 0.6f);
+    EXPECT_FLOAT_EQ(mrnf.sb_min_beta, 1.0f);
+    EXPECT_FLOAT_EQ(mrnf.sb_color_reg, 0.25f);
+    EXPECT_FLOAT_EQ(mrnf.sb_chroma_reg, 0.8f);
     EXPECT_EQ(mrnf.exposure_correction_grid_start_iter, 200);
 }
 

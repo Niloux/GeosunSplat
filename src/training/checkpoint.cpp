@@ -331,7 +331,7 @@ namespace geosun::splat::training {
             if (appearance_read<uint32_t>(source) != 0x4C464247)
                 throw std::runtime_error("Invalid appearance checkpoint grid");
             const auto version = appearance_read<uint32_t>(source);
-            if (version < 1 || version > 3)
+            if (version < 1 || version > 5)
                 throw std::runtime_error("Unsupported appearance checkpoint grid version");
             const auto images = appearance_read<int>(source);
             if (images <= 0)
@@ -354,6 +354,18 @@ namespace geosun::splat::training {
                 geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
             if (version >= 3)
                 appearance_skip(source, uint64_t{static_cast<uint32_t>(images)} * sizeof(int64_t));
+            if (version >= 4)
+                appearance_skip(source, uint64_t{static_cast<uint32_t>(images)} * sizeof(int64_t));
+            if (version >= 5) {
+                const auto mod_frames = appearance_read<int32_t>(source);
+                if (mod_frames < 0 || mod_frames > 10'000'000)
+                    throw std::runtime_error("Invalid appearance checkpoint grid modulation count");
+                if (mod_frames > 0) {
+                    for (int i = 0; i < 3; ++i)
+                        geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
+                    appearance_skip(source, uint64_t{static_cast<uint32_t>(mod_frames)} * sizeof(int64_t));
+                }
+            }
         }
     } // namespace
 
@@ -928,6 +940,17 @@ namespace geosun::splat::training {
                         std::max(1, static_cast<int>(loaded_params.optimization.iterations)),
                         camera_light_grid->get_config(),
                         camera_light_grid->parameterization());
+                    if (camera_light_grid->has_frame_modulation()) {
+                        loaded_camera_light_grid->enable_frame_modulation(camera_light_grid->num_modulation_frames());
+                    }
+                } else if (camera_light_grid->has_frame_modulation() &&
+                           loaded_camera_light_grid->num_modulation_frames() != camera_light_grid->num_modulation_frames()) {
+                    if (loaded_camera_light_grid->has_frame_modulation()) {
+                        LOG_WARN("CameraLightGrid checkpoint frame-gate count differs ({} vs {}); resetting frame gates",
+                                 loaded_camera_light_grid->num_modulation_frames(),
+                                 camera_light_grid->num_modulation_frames());
+                    }
+                    loaded_camera_light_grid->enable_frame_modulation(camera_light_grid->num_modulation_frames());
                 }
             }
 
