@@ -444,7 +444,15 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
             const float catchup_b2 = std::pow(kBeta2, gf);
             const float rho = kBeta1 / std::sqrt(kBeta2);
             const float catchup_geom = rho * (1.0f - std::pow(rho, gf)) / (1.0f - rho);
+            const float j_bar = (kGap == 1)
+                                    ? 1.0f
+                                    : std::fmin(0.5f * static_cast<float>(kGap + 1),
+                                                1.0f / std::fmax(1.0f - rho, 1e-6f));
+            const float k_eff = std::fmax(1.0f, 1.0f + j_bar);
+            const float catchup_bc1_rcp = 1.0f / std::fmax(1.0f - std::pow(kBeta1, k_eff), 1e-12f);
+            const float catchup_bc2_sqrt_rcp = 1.0f / std::sqrt(std::fmax(1.0f - std::pow(kBeta2, k_eff), 1e-12f));
             const float step_size = kLr * bc1_rcp;
+            const float catchup_step_size = kLr * catchup_bc1_rcp;
             const std::array<float, 4> mm = {h_bounds_pre[0], h_bounds_pre[1], h_bounds_pre[2], h_bounds_pre[3]};
             (void)g1g2_to_us;
 
@@ -457,11 +465,12 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
                     for (int comp = 0; comp < 6; ++comp) {
                         const int cell = base + comp;
                         const float comp_step = step_size * comp_lr_mult(comp);
+                        const float comp_catchup_step = catchup_step_size * comp_lr_mult(comp);
                         const auto mv = decode_packed(h_packed_pre, cell, bits, mm);
                         float catchup_delta = 0.0f;
                         if (mv.first != 0.0f) {
-                            const float denom_c = std::sqrt(mv.second) * bc2_sqrt_rcp + kEps;
-                            catchup_delta = (comp_step * catchup_geom) * mv.first / denom_c;
+                            const float denom_c = std::sqrt(mv.second) * catchup_bc2_sqrt_rcp + kEps;
+                            catchup_delta = (comp_catchup_step * catchup_geom) * mv.first / denom_c;
                         }
                         float m = mv.first * catchup_b1;
                         float v = mv.second * catchup_b2;
@@ -490,7 +499,7 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
                             (2.0f * a0 - a1 - a2) / 3.0f,
                             (2.0f * a1 - a0 - a2) / 3.0f,
                             (2.0f * a2 - a0 - a1) / 3.0f};
-                        const float lobe_beta = std::fmin(std::fmax(h_sb_pre[static_cast<size_t>(base + 5)], kMinBeta), kMaxBeta);
+                        const float lobe_beta = h_sb_exp[static_cast<size_t>(base + 5)];
                         const float eff_color_decay = kColorDecay * std::exp(-std::fmax(lobe_beta, 0.0f));
                         for (int c = 0; c < 3; ++c) {
                             lobe_rgb[static_cast<size_t>(c)] -=

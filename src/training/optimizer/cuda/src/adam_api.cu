@@ -329,7 +329,7 @@ namespace fast_lfs::optimizer {
 
     void joint_transcode_gathered_rows_at_indices(
         std::uint8_t* packed,
-        const float* bounds,
+        float* bounds,
         const int64_t* indices_device,
         const int n_new,
         const int old_N,
@@ -343,18 +343,37 @@ namespace fast_lfs::optimizer {
             return;
         if (n_attr <= 0)
             throw std::runtime_error("n_attr must be positive");
-        const dim3 grid(div_round_up(n_new, config::block_size_adam_step));
-        const dim3 block(config::block_size_adam_step);
-        if (bits == 16) {
-            kernels::adam::joint_transcode_gathered_rows_cu<16><<<grid, block, 0, stream>>>(
-                packed, bounds, indices_device, n_new, old_N, n_attr);
-        } else if (bits == 8) {
-            kernels::adam::joint_transcode_gathered_rows_cu<8><<<grid, block, 0, stream>>>(
-                packed, bounds, indices_device, n_new, old_N, n_attr);
-        } else {
+        if (bits != 16 && bits != 8)
             throw std::runtime_error("joint_transcode_gathered_rows: bits must be 8 or 16");
+
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+        const int first_bidx = old_N / kBS;
+        const int last_bidx = (old_N + n_new - 1) / kBS;
+        const bool has_partial_tail = (old_N % kBS) != 0;
+        const dim3 block(kBS);
+
+        auto launch_range = [&](const int start_bidx, const int num_blocks) {
+            if (num_blocks <= 0)
+                return;
+            const dim3 grid(static_cast<unsigned int>(num_blocks));
+            if (bits == 16) {
+                kernels::adam::joint_transcode_gathered_rows_cu<16><<<grid, block, 0, stream>>>(
+                    packed, bounds, indices_device, n_new, old_N, n_attr, start_bidx);
+            } else {
+                kernels::adam::joint_transcode_gathered_rows_cu<8><<<grid, block, 0, stream>>>(
+                    packed, bounds, indices_device, n_new, old_N, n_attr, start_bidx);
+            }
+            LFS_CUDA_LAUNCH_CHECK(stream, "joint_transcode_gathered_rows_at_indices");
+        };
+
+        // Pass 1: strictly new blocks (bidx > first_bidx when tail is partial) never alias any
+        // source block (src < old_N => src/kBS <= first_bidx), so bounds reads are race-free.
+        const int new_start_bidx = has_partial_tail ? (first_bidx + 1) : first_bidx;
+        launch_range(new_start_bidx, last_bidx - new_start_bidx + 1);
+        // Pass 2: update the single partially-filled tail block after Pass 1 has finished reading it.
+        if (has_partial_tail) {
+            launch_range(first_bidx, 1);
         }
-        LFS_CUDA_LAUNCH_CHECK(stream, "joint_transcode_gathered_rows_at_indices");
     }
 
 } // namespace fast_lfs::optimizer

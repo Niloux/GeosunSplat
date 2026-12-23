@@ -475,7 +475,7 @@ namespace geosun::splat::training {
 
                     if (!gut_rendered_only && step_params.scale_reg_at(iter) > 0.0f) {
                         nvtxRangePush("compute_scale_reg_loss");
-                        auto scale_loss_result = compute_scale_reg_loss(strategy_->get_model(), gaussian_optimizer, step_params);
+                        auto scale_loss_result = compute_scale_reg_loss(strategy_->get_model(), gaussian_optimizer, step_params, iter);
                         if (!scale_loss_result) {
                             return geosun::splat::Status::failure(geosun::splat::from_legacy_expected<StepDisposition>(
                                        std::unexpected(scale_loss_result.error()),

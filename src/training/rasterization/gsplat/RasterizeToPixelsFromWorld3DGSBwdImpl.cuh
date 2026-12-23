@@ -165,10 +165,11 @@ namespace gsplat_lfs {
         const float grayDist = glm::dot(gcrod, gcrod);
         const float power = -0.5f * grayDist;
         const float vis = __expf(power);
-        const float alpha = min(0.999f, opac * vis);
-        if (power > 0.f || alpha < 1.f / 255.f) {
+        const float raw_alpha = opac * vis;
+        if (power > 0.f || !(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha)) {
             return false;
         }
+        const float alpha = fminf(0.999f, raw_alpha);
 
         const float ra = 1.0f / (1.0f - alpha);
         pix.T *= ra;
@@ -483,11 +484,7 @@ namespace gsplat_lfs {
                 scale_batch[slot] = scale_act;
                 quat_batch[slot] = quat;
                 const mat3 R = quat_to_rotmat(quat);
-                const mat3 S = mat3(
-                    1.0f / scale_act[0], 0.f, 0.f,
-                    0.f, 1.0f / scale_act[1], 0.f,
-                    0.f, 0.f, 1.0f / scale_act[2]);
-                mt_batch[slot] = glm::transpose(R * S);
+                mt_batch[slot] = glm::transpose(R * inverse_scale_matrix(scale_act));
                 if (dilations != nullptr) { // mip filter; kept apart so the unfiltered path is computed as before
                     scale_batch[slot] = dilated_scale(scale_act, dilations[vid]);
                     mt_batch[slot] = glm::transpose(R * inverse_scale_matrix(scale_batch[slot]));
@@ -960,11 +957,7 @@ namespace gsplat_lfs {
                 scale_batch[tr] = scale_act;
                 quat_batch[tr] = quat;
                 const mat3 R = quat_to_rotmat(quat);
-                const mat3 S = mat3(
-                    1.0f / scale_act[0], 0.f, 0.f,
-                    0.f, 1.0f / scale_act[1], 0.f,
-                    0.f, 0.f, 1.0f / scale_act[2]);
-                mt_batch[tr] = glm::transpose(R * S);
+                mt_batch[tr] = glm::transpose(R * inverse_scale_matrix(scale_act));
                 if (dilations != nullptr) { // mip filter, as above
                     scale_batch[tr] = dilated_scale(scale_act, dilations[vid]);
                     mt_batch[tr] = glm::transpose(R * inverse_scale_matrix(scale_batch[tr]));
@@ -1011,8 +1004,9 @@ namespace gsplat_lfs {
                         power = -0.5f * grayDist;
                     }
                     vis = __expf(power);
-                    alpha = min(0.999f, opac * vis);
-                    if (power > 0.f || alpha < 1.f / 255.f) {
+                    const float raw_alpha = opac * vis;
+                    alpha = fminf(0.999f, raw_alpha);
+                    if (power > 0.f || !(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha)) {
                         valid = false;
                     }
                 }
@@ -1106,7 +1100,8 @@ namespace gsplat_lfs {
                         if constexpr (kHasRayDepth) {
                             if (med_id >= 0 && v_med != 0.f) {
                                 if (isect_idx == med_id) {
-                                    if (T >= 0.999f) {
+                                    // Midpoint between 1.0 and max 2nd-splat transmittance (1 - 1/255 = 0.99608).
+                                    if (T >= 0.998f) {
                                         v_depth += v_med;
                                     } else {
                                         const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);
@@ -1462,7 +1457,7 @@ namespace gsplat_lfs {
                 const RollingShutterParameters rs_params(viewmats0 + cid * 16, nullptr);
                 const ShutterPose pose = interpolate_shutter_pose(0.f, rs_params);
                 const mat3 R_inv = glm::mat3_cast(glm::inverse(pose.q));
-                const vec3 org = -(R_inv * pose.t);
+                const vec3 org = pose.c;
                 s_ray_o[0] = make_float3(org.x, org.y, org.z);
                 if constexpr (kCachedRays) {
 #pragma unroll
@@ -1490,7 +1485,7 @@ namespace gsplat_lfs {
                 viewmats1 == nullptr ? nullptr : viewmats1 + cid * 16);
             const ShutterPose pose = interpolate_shutter_pose(t_shutter, rs_params);
             const mat3 R_inv = glm::mat3_cast(glm::inverse(pose.q));
-            const vec3 org = -(R_inv * pose.t);
+            const vec3 org = pose.c;
             s_ray_o[lane] = make_float3(org.x, org.y, org.z);
             if constexpr (kCachedRays) {
 #pragma unroll
@@ -1866,11 +1861,7 @@ namespace gsplat_lfs {
                         if (dilations != nullptr)
                             scale_init = dilated_scale(scale_init, dilations[vid]);
                         const vec4 quat_init = quats[g];
-                        const mat3 S = mat3(
-                            1.0f / scale_init[0], 0.f, 0.f,
-                            0.f, 1.0f / scale_init[1], 0.f,
-                            0.f, 0.f, 1.0f / scale_init[2]);
-                        Mt = glm::transpose(quat_to_rotmat(quat_init) * S);
+                        Mt = inverse_scale_matrix(scale_init) * glm::transpose(quat_to_rotmat(quat_init));
                         if constexpr (kGlobalShutter) {
                             const float3 o3 = s_ray_o[0];
                             splat_pos_or_gro = Mt * (vec3{o3.x, o3.y, o3.z} - xyz);
@@ -2036,7 +2027,7 @@ namespace gsplat_lfs {
                                                 const float v_med_p = s_v_median[p];
                                                 if (v_med_p != 0.f) {
                                                     if (isect_idx == med_id_p) {
-                                                        if (T >= 0.999f) {
+                                                        if (T >= 0.998f) {
                                                             v_depth += v_med_p;
                                                         } else {
                                                             const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);

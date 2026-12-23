@@ -13,38 +13,56 @@ namespace geosun::splat::training::kernels {
                                             float inv_count, float rw, float tw, float eps) {
             if (i >= n || (active && !active[i]))
                 return 0;
-            // Double intermediates retain the near-rank-one derivative. The parameter
-            // and accumulated gradient remain FP32, matching the model's storage.
-            double scales[3], eigen[3], p[3], dh[3];
-            double sum = 0;
-            int minimum = 0;
-            for (int d = 0; d < 3; ++d) {
-                scales[d] = exp(static_cast<double>(raw[3 * i + d]));
-                eigen[d] = scales[d] * scales[d];
-                sum += eigen[d];
-                if (scales[d] < scales[minimum])
-                    minimum = d;
+            const double r0 = static_cast<double>(raw[3 * i + 0]);
+            const double r1 = static_cast<double>(raw[3 * i + 1]);
+            const double r2 = static_cast<double>(raw[3 * i + 2]);
+            if (!isfinite(r0) || !isfinite(r1) || !isfinite(r2))
+                return 0;
+            const double r[3] = {r0, r1, r2};
+            int hi = (r1 > r0) ? 1 : 0;
+            if (r2 > r[hi])
+                hi = 2;
+            int minimum = (r1 < r0) ? 1 : 0;
+            if (r2 < r[minimum])
+                minimum = 2;
+            const double peak = r[hi];
+
+            // Peak-shifted log-space evaluation preserves exact scale invariance and prevents
+            // FP64 overflow for large raw log-scales and underflow for small isotropic spheres.
+            double d[3] = {0.0, 0.0, 0.0};
+            double q[3] = {1.0, 1.0, 1.0};
+            double q_rest = 0.0;
+            for (int a = 0; a < 3; ++a) {
+                if (a != hi) {
+                    d[a] = 2.0 * (r[a] - peak);
+                    q[a] = exp(d[a]);
+                    q_rest += q[a];
+                }
             }
-            const double denom = fmax(sum, static_cast<double>(eps));
-            double entropy = 0, weighted_dh = 0;
-            for (int d = 0; d < 3; ++d) {
-                p[d] = eigen[d] / denom;
-                const double logp = log(fmax(p[d], static_cast<double>(eps)));
-                entropy -= p[d] * logp;
-                dh[d] = -logp - (p[d] >= eps ? 1.0 : 0.0);
-                weighted_dh += p[d] * dh[d];
+            const double inv_mass = 1.0 / (1.0 + q_rest);
+            const double log_mass = log1p(q_rest);
+            double p[3];
+            double d_bar = 0.0;
+            for (int a = 0; a < 3; ++a) {
+                p[a] = (a == hi) ? inv_mass : (q[a] * inv_mass);
+                if (a != hi && p[a] > 0.0) {
+                    d_bar += p[a] * d[a];
+                }
             }
-            const double rank = exp(entropy);
-            const double argument = rank - 1.0 + eps;
-            const double needle = fmax(-log(argument), 0.0);
-            const float contribution = static_cast<float>((rw * needle + tw * scales[minimum]) * inv_count);
+            const double entropy = log_mass - d_bar;
+            const double expm1_h = expm1(entropy);
+            const double rank = 1.0 + expm1_h;
+            const double argument = expm1_h + static_cast<double>(eps);
+            const double needle = (argument > 0.0 && argument < 1.0) ? -log(argument) : 0.0;
+            const double thin_term = (tw != 0.0f) ? (static_cast<double>(tw) * exp(r[minimum])) : 0.0;
+            const float contribution = static_cast<float>((rw * needle + thin_term) * inv_count);
             if (!grad || (frozen && frozen[i]))
                 return contribution;
-            const double rank_factor = argument <= 1.0 ? -rw * rank / argument : 0.0;
-            for (int d = 0; d < 3; ++d) {
-                const double dh_dlog = 2.0 * p[d] * (dh[d] - (sum >= eps ? weighted_dh : 0.0));
-                const double thin_grad = d == minimum ? tw * scales[d] : 0.0;
-                grad[3 * i + d] += static_cast<float>((rank_factor * dh_dlog + thin_grad) * inv_count);
+            const double rank_factor = (argument > 0.0 && argument < 1.0) ? (-rw * rank / argument) : 0.0;
+            for (int a = 0; a < 3; ++a) {
+                const double dh_dlog = (p[a] > 0.0) ? (2.0 * p[a] * (d_bar - d[a])) : 0.0;
+                const double thin_grad = a == minimum ? thin_term : 0.0;
+                grad[3 * i + a] += static_cast<float>((rank_factor * dh_dlog + thin_grad) * inv_count);
             }
             return contribution;
         }

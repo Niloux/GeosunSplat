@@ -268,6 +268,7 @@ namespace geosun::splat::training {
           splat_data_(splat_data) {}
 
     void AdamOptimizer::set_crop_damping_mask(geosun::splat::core::Tensor mask) {
+        flush_lazy_steps();
         if (mask.is_valid()) {
             LFS_ASSERT_MSG(
                 mask.dtype() == geosun::splat::core::DataType::Bool && mask.ndim() == 1,
@@ -320,6 +321,7 @@ namespace geosun::splat::training {
     }
 
     void AdamOptimizer::set_cropbox_lr_scale(const float scale) {
+        flush_lazy_steps();
         LFS_ASSERT_MSG(
             std::isfinite(scale) && scale >= 0.0f && scale <= 1.0f,
             "AdamOptimizer crop box LR scale must be finite and within [0, 1]");
@@ -674,6 +676,9 @@ namespace geosun::splat::training {
                 if (gut_cfg.blend_peak != nullptr) {
                     geosun::splat::core::waitForCUDAStream(sb.stream(), geosun::splat::core::getCurrentCUDAStream());
                 }
+                if (crop_damping_mask_.is_valid()) {
+                    crop_damping_mask_.sync_to_stream(sb.stream());
+                }
                 const float sb_lr = static_cast<float>(get_param_lr(ParamType::SbParams));
                 kernels::launch_gut_sb_post_step(
                     sb.ptr<float>(),
@@ -684,7 +689,10 @@ namespace geosun::splat::training {
                     sb_lr * sb_color_reg_,
                     sb_lr * sb_chroma_reg_,
                     gut_cfg.blend_peak,
-                    sb.stream());
+                    sb.stream(),
+                    crop_damping_mask_ptr(),
+                    crop_damping_mask_size(),
+                    cropbox_lr_scale_);
             }
         }
         gut_sh0_fusion_enabled_ = false;
@@ -1725,6 +1733,7 @@ namespace geosun::splat::training {
                         idx_ptr = indices.ptr<int64_t>();
                     } else {
                         idx64 = indices.to(geosun::splat::core::DataType::Int64);
+                        geosun::splat::core::waitForCUDAStream(stream, idx64.stream());
                         idx_ptr = idx64.ptr<int64_t>();
                     }
                     fast_lfs::optimizer::joint_transcode_gathered_rows_at_indices(
@@ -1737,6 +1746,7 @@ namespace geosun::splat::training {
                         state.joint_bits,
                         stream);
                     state.exp_avg.set_stream(stream);
+                    state.joint_bounds.set_stream(stream);
                 }
             }
             state.size = new_size;

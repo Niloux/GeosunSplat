@@ -10,6 +10,7 @@ add_executable(geosunsplat_tests
     test_cross_repo_contracts.cpp
     test_eval_rulers.cpp
     test_export_prepare.cpp
+    test_math_audit_fixes.cpp
     test_micro_scene_e2e.cpp
     test_mrnf_fixes.cpp
     test_nvjpeg_io.cpp

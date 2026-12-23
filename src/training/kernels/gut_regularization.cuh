@@ -114,6 +114,9 @@ namespace geosun::splat::training::kernels {
         float color_decay,
         float chroma_decay = 0.0f,
         const float* blend_peak = nullptr, // [N], nullable; when non-null, decays visible splats only
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const bool* crop_damping_mask = nullptr,
+        int crop_damping_mask_size = 0,
+        float cropbox_lr_scale = 1.0f);
 
 } // namespace geosun::splat::training::kernels

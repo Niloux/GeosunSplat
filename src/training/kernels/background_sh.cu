@@ -88,6 +88,8 @@ namespace geosun::splat::training::kernels {
                     dist.radial[i] = camera.radial[i];
                 for (int i = 0; i < 4; ++i)
                     dist.tangential[i] = camera.tangential[i];
+                dist.fisheye_max_angle = camera.fisheye_max_angle;
+                dist.fisheye_max_norm_dist = camera.fisheye_max_norm_dist;
             }
             bool ray_valid = true;
             sky::camera_ray<float>(camera.model, x, y, camera.width, camera.height,

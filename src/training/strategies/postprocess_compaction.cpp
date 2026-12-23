@@ -68,6 +68,11 @@ namespace geosun::splat::training {
                 model.opacity_raw().index_select(0, keep_indices),
                 model.get_scene_scale());
             staged_model.set_active_sh_degree(model.get_active_sh_degree());
+            if (model.has_spherical_beta()) {
+                staged_model.set_sb_params(
+                    model.sb_params().index_select(0, keep_indices).contiguous(),
+                    model.get_sb_lobes());
+            }
 
             auto staged_strategy = std::make_unique<MRNF>(staged_model);
             auto compact_params = params;
@@ -83,7 +88,8 @@ namespace geosun::splat::training {
             // Surface asynchronous gather failures while the old graph is intact.
             for (const auto* tensor : {&staged_model.means(), &staged_model.sh0(),
                                        &staged_model.shN_raw(), &staged_model.scaling_raw(),
-                                       &staged_model.rotation_raw(), &staged_model.opacity_raw()}) {
+                                       &staged_model.rotation_raw(), &staged_model.opacity_raw(),
+                                       &staged_model.sb_params()}) {
                 if (tensor->is_valid())
                     LFS_CUDA_CHECK(cudaStreamSynchronize(tensor->stream()));
             }

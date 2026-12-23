@@ -835,6 +835,14 @@ namespace geosun::splat::training {
                 .model = static_cast<int>(camera.camera_model_type())};
             out.has_distortion = extract_camera_distortion(
                 camera, out.model, out.radial, out.tangential);
+            if (out.has_distortion &&
+                (out.model == sky::kModelFisheye || out.model == sky::kModelThinPrismFisheye)) {
+                out.fisheye_max_angle = sky::detail::fisheye_max_angle<float>(
+                    out.radial[0], out.radial[1], out.radial[2], out.radial[3],
+                    out.width, out.height, out.fx, out.fy, out.cx, out.cy);
+                const std::array<float, 5> fwd{1.0f, out.radial[0], out.radial[1], out.radial[2], out.radial[3]};
+                out.fisheye_max_norm_dist = sky::detail::eval_poly_odd_horner(fwd, out.fisheye_max_angle);
+            }
             if (camera.rolling_shutter().has_value() && out.model != sky::kModelEquirectangular) {
                 const auto& rs = *camera.rolling_shutter();
                 out.has_rolling_shutter = true;

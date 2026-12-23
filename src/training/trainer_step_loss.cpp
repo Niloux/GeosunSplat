@@ -545,8 +545,9 @@ namespace geosun::splat::training {
     std::expected<geosun::splat::core::Tensor, std::string> Trainer::compute_scale_reg_loss(
         geosun::splat::core::SplatData& splatData,
         AdamOptimizer& optimizer,
-        const geosun::splat::core::param::OptimizationParameters& opt_params) {
-        geosun::splat::training::losses::ScaleRegularization::Params params{.weight = opt_params.scale_reg};
+        const geosun::splat::core::param::OptimizationParameters& opt_params,
+        const int iteration) {
+        geosun::splat::training::losses::ScaleRegularization::Params params{.weight = opt_params.scale_reg_at(iteration)};
         return geosun::splat::training::losses::ScaleRegularization::forward(splatData.scaling_raw(), optimizer.get_grad(ParamType::Scaling), params);
     }
 
@@ -2826,6 +2827,7 @@ namespace geosun::splat::training {
                         geosun::splat::core::Tensor raster_grad = tile_grad;
                         geosun::splat::core::Tensor grad_scene_total;
                         const bool had_raw_terms = tile_raw_gradient.has_value() || tile_raw_residual.has_value();
+                        bool cleared_raw_outside = false;
                         if (exposure_correction) {
                             const bool use_raw_grad = (any_spatial_grid || glare_active) && had_raw_terms;
                             geosun::splat::core::Tensor raw_grad;
@@ -3017,7 +3019,18 @@ namespace geosun::splat::training {
                                 raster_grad.add_(raw_grad);
                             }
                             if (bg_separate) {
-                                const cudaStream_t grad_stream = raster_grad.stream();
+                                if (!raster_grad.is_contiguous()) {
+                                    raster_grad = raster_grad.contiguous();
+                                }
+                                if (fit && had_raw_terms) {
+                                    fit->clear_outside(raster_grad);
+                                    if (grad_scene_total.is_valid())
+                                        fit->clear_outside(grad_scene_total);
+                                    cleared_raw_outside = true;
+                                }
+                                const cudaStream_t grad_stream = geosun::splat::core::getCurrentCUDAStream()
+                                                                     ? geosun::splat::core::getCurrentCUDAStream()
+                                                                     : raster_grad.stream();
                                 const int rad_h = static_cast<int>(output.image.shape()[1]);
                                 const int rad_w = static_cast<int>(output.image.shape()[2]);
                                 if (!tile_grad_alpha.is_valid() || tile_grad_alpha.numel() == 0) {
@@ -3032,6 +3045,17 @@ namespace geosun::splat::training {
                                         tile_grad_alpha = tile_grad_alpha.contiguous();
                                     }
                                 }
+                                const float* obs_w_ptr = nullptr;
+                                if (obs_weight_valid && obs_weight_map_.is_valid() &&
+                                    obs_weight_map_.ndim() == 2 &&
+                                    obs_weight_map_.shape()[0] == static_cast<size_t>(rad_h) &&
+                                    obs_weight_map_.shape()[1] == static_cast<size_t>(rad_w) &&
+                                    obs_weight_map_.device() == geosun::splat::core::Device::CUDA &&
+                                    obs_weight_map_.dtype() == geosun::splat::core::DataType::Float32) {
+                                    obs_weight_map_.sync_to_stream(grad_stream);
+                                    obs_w_ptr = obs_weight_map_.ptr<float>();
+                                }
+                                raster_grad.sync_to_stream(grad_stream);
                                 tile_grad_alpha.sync_to_stream(grad_stream);
                                 bg_tile_contig.sync_to_stream(grad_stream);
                                 grad_scene_total.sync_to_stream(grad_stream);
@@ -3040,7 +3064,8 @@ namespace geosun::splat::training {
                                     grad_scene_total.ptr<float>(),
                                     bg_tile_contig.ptr<float>(),
                                     tile_grad_alpha.ptr<float>(),
-                                    rad_h, rad_w, grad_stream);
+                                    rad_h, rad_w, grad_stream, obs_w_ptr);
+                                tile_grad_alpha.set_stream(grad_stream);
                             }
                             scene_lit = {};
                             fg_base = {};
@@ -3067,6 +3092,7 @@ namespace geosun::splat::training {
 
                         if (tile_raw_gradient) {
                             geosun::splat::training::kernels::accumulate_decoupled_raw_gradient(*tile_raw_gradient, raster_grad);
+                            cleared_raw_outside = false;
                         }
                         if (tile_raw_residual) {
                             const auto residual_loss = kernels::gradient_residual_loss_gradient(
@@ -3078,8 +3104,9 @@ namespace geosun::splat::training {
                             accum_term(loss_breakdown.grad_res, residual_loss);
                             if (reported_image_loss.is_valid())
                                 reported_image_loss = reported_image_loss + residual_loss;
+                            cleared_raw_outside = false;
                         }
-                        if (fit && had_raw_terms) {
+                        if (fit && had_raw_terms && !cleared_raw_outside) {
                             fit->clear_outside(raster_grad);
                             if (grad_scene_total.is_valid())
                                 fit->clear_outside(grad_scene_total);

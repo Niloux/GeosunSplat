@@ -397,12 +397,42 @@ namespace geosun::splat::training {
         return apply_forward(rgb, translate_camera(camera_id), 0, exposure.ptr<float>(), color.ptr<float>(), 1, {});
     }
 
+    namespace {
+        bool has_crf_override(const PPISPRenderOverrides& ov) {
+            return ov.crf_toe != 0.0f || ov.crf_shoulder != 0.0f ||
+                   (std::isfinite(ov.gamma_multiplier) && ov.gamma_multiplier != 1.0f) ||
+                   ov.gamma_red != 0.0f || ov.gamma_green != 0.0f || ov.gamma_blue != 0.0f;
+        }
+
+        void apply_crf_overrides_host(float* crf_ptr, const int camera_idx, const PPISPRenderOverrides& ov) {
+            constexpr float kMinGamma = 0.1f;
+            constexpr float kMaxShapeRaw = 32.0f; // Matches PPISP_MAX_SHAPE_RAW in ppisp_math.cuh
+            const float gamma_offsets[3] = {ov.gamma_red, ov.gamma_green, ov.gamma_blue};
+            const bool scale_gamma = std::isfinite(ov.gamma_multiplier) && ov.gamma_multiplier != 1.0f;
+            const float safe_mult = std::isfinite(ov.gamma_multiplier) ? std::max(ov.gamma_multiplier, 1e-4f) : 1.0f;
+            for (int ch = 0; ch < 3; ++ch) {
+                const size_t base = static_cast<size_t>(camera_idx) * 12 + static_cast<size_t>(ch) * 4;
+                crf_ptr[base + 0] += ov.crf_toe;
+                crf_ptr[base + 1] += ov.crf_shoulder;
+                float raw_gamma = crf_ptr[base + 2];
+                if (scale_gamma) {
+                    const float finite_raw = std::isfinite(raw_gamma) ? std::min(raw_gamma, kMaxShapeRaw) : 0.0f;
+                    const float softplus = std::max(finite_raw, 0.0f) + std::log1p(std::exp(-std::abs(finite_raw)));
+                    const float target_pos = std::clamp((kMinGamma + softplus) * safe_mult - kMinGamma, 1e-5f, kMaxShapeRaw);
+                    raw_gamma = (target_pos > 20.0f) ? target_pos : std::log(std::expm1(target_pos));
+                }
+                crf_ptr[base + 2] = raw_gamma + gamma_offsets[ch];
+            }
+        }
+    } // namespace
+
     geosun::splat::core::Tensor PPISP::apply_with_exposure(const geosun::splat::core::Tensor& rgb, int camera_id, float exposure_ev,
                                                  const PPISPRegion& region) {
         assert(finalized_ && "Must call finalize() before apply_with_exposure()");
         const int camera_idx = translate_camera(camera_id);
         const float clamped = std::clamp(exposure_ev, -16.0f, 16.0f); // PPISP_MIN/MAX_EXPOSURE_EV
         override_exposure_.fill_(clamped);
+        override_color_.zero_();
         return apply_forward(rgb, camera_idx, 0, override_exposure_.ptr<float>(), override_color_.ptr<float>(), 1,
                              region);
     }
@@ -462,23 +492,14 @@ namespace geosun::splat::training {
         {
             auto crf_cpu = crf_modified.cpu();
             float* crf_ptr = crf_cpu.ptr<float>();
-            const float gamma_offsets[3] = {ov.gamma_red, ov.gamma_green, ov.gamma_blue};
-            const float log_gamma_mult = std::log(ov.gamma_multiplier);
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 12 + static_cast<size_t>(ch) * 4;
-                crf_ptr[base + 0] += ov.crf_toe;
-                crf_ptr[base + 1] += ov.crf_shoulder;
-                crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
-            }
+            apply_crf_overrides_host(crf_ptr, camera_idx, ov);
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
             LFS_CUDA_CHECK(cudaMemcpy(
                 crf_modified.ptr<float>() + copy_offset, crf_ptr + copy_offset, 12 * sizeof(float),
                 cudaMemcpyHostToDevice));
         }
 
-        const bool apply_crf = ov.crf_toe != 0.0f || ov.crf_shoulder != 0.0f ||
-                               ov.gamma_multiplier != 1.0f || ov.gamma_red != 0.0f || ov.gamma_green != 0.0f ||
-                               ov.gamma_blue != 0.0f;
+        const bool apply_crf = has_crf_override(ov);
         kernels::launch_ppisp_forward_chw_region(override_exposure_.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  override_color_.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
@@ -588,23 +609,14 @@ namespace geosun::splat::training {
         {
             auto crf_cpu = crf_modified.cpu();
             float* crf_ptr = crf_cpu.ptr<float>();
-            const float gamma_offsets[3] = {ov.gamma_red, ov.gamma_green, ov.gamma_blue};
-            const float log_gamma_mult = std::log(ov.gamma_multiplier);
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 12 + static_cast<size_t>(ch) * 4;
-                crf_ptr[base + 0] += ov.crf_toe;
-                crf_ptr[base + 1] += ov.crf_shoulder;
-                crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
-            }
+            apply_crf_overrides_host(crf_ptr, camera_idx, ov);
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
             LFS_CUDA_CHECK(cudaMemcpy(
                 crf_modified.ptr<float>() + copy_offset, crf_ptr + copy_offset, 12 * sizeof(float),
                 cudaMemcpyHostToDevice));
         }
 
-        const bool apply_crf = ov.crf_toe != 0.0f || ov.crf_shoulder != 0.0f ||
-                               ov.gamma_multiplier != 1.0f || ov.gamma_red != 0.0f || ov.gamma_green != 0.0f ||
-                               ov.gamma_blue != 0.0f;
+        const bool apply_crf = has_crf_override(ov);
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_temp.ptr<float>(), crf_modified.ptr<float>(), rgb.ptr<float>(),
                                                  output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
@@ -682,14 +694,7 @@ namespace geosun::splat::training {
         {
             auto crf_cpu = crf_modified.cpu();
             float* crf_ptr = crf_cpu.ptr<float>();
-            const float gamma_offsets[3] = {ov.gamma_red, ov.gamma_green, ov.gamma_blue};
-            const float log_gamma_mult = std::log(ov.gamma_multiplier);
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 12 + static_cast<size_t>(ch) * 4;
-                crf_ptr[base + 0] += ov.crf_toe;
-                crf_ptr[base + 1] += ov.crf_shoulder;
-                crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
-            }
+            apply_crf_overrides_host(crf_ptr, camera_idx, ov);
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
             LFS_CUDA_CHECK(cudaMemcpy(
                 crf_modified.ptr<float>() + copy_offset, crf_ptr + copy_offset, 12 * sizeof(float),
@@ -697,9 +702,7 @@ namespace geosun::splat::training {
         }
 
         const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-        const bool apply_crf = ov.crf_toe != 0.0f || ov.crf_shoulder != 0.0f ||
-                               ov.gamma_multiplier != 1.0f || ov.gamma_red != 0.0f || ov.gamma_green != 0.0f ||
-                               ov.gamma_blue != 0.0f;
+        const bool apply_crf = has_crf_override(ov);
         kernels::launch_ppisp_forward_chw_region(exposure_modified.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_modified.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
@@ -1514,6 +1517,8 @@ namespace geosun::splat::training {
         auto ctrl_bwd_vignetting = geosun::splat::core::Tensor::zeros({vig_size}, geosun::splat::core::Device::CUDA);
         auto ctrl_bwd_output = geosun::splat::core::Tensor::empty({9}, geosun::splat::core::Device::CUDA);
         auto vig_reg_loss = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
+        auto override_exposure = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
+        auto override_color = geosun::splat::core::Tensor::zeros({8}, geosun::splat::core::Device::CUDA);
 
         num_cameras_ = num_cameras;
         num_frames_ = num_frames;
@@ -1546,6 +1551,8 @@ namespace geosun::splat::training {
         ctrl_bwd_vignetting_ = std::move(ctrl_bwd_vignetting);
         ctrl_bwd_output_ = std::move(ctrl_bwd_output);
         vig_reg_loss_ = std::move(vig_reg_loss);
+        override_exposure_ = std::move(override_exposure);
+        override_color_ = std::move(override_color);
         ctrl_bwd_rgb_h_ = 0;
         ctrl_bwd_rgb_w_ = 0;
 
@@ -1579,6 +1586,8 @@ namespace geosun::splat::training {
         std::swap(ctrl_bwd_rgb_h_, loaded.ctrl_bwd_rgb_h_);
         std::swap(ctrl_bwd_rgb_w_, loaded.ctrl_bwd_rgb_w_);
         std::swap(vig_reg_loss_, loaded.vig_reg_loss_);
+        std::swap(override_exposure_, loaded.override_exposure_);
+        std::swap(override_color_, loaded.override_color_);
         std::swap(config_, loaded.config_);
         std::swap(step_, loaded.step_);
         std::swap(current_lr_, loaded.current_lr_);
@@ -1650,6 +1659,12 @@ namespace geosun::splat::training {
         init_color_pinv_block_diag();
         if (!vig_reg_loss_.is_valid()) {
             vig_reg_loss_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
+        }
+        if (!override_exposure_.is_valid()) {
+            override_exposure_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
+        }
+        if (!override_color_.is_valid()) {
+            override_color_ = geosun::splat::core::Tensor::zeros({8}, geosun::splat::core::Device::CUDA);
         }
         finalized_ = true;
     }

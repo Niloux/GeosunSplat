@@ -853,10 +853,10 @@ namespace geosun::splat::io {
                         sh0_ptr[i * sh0_dim1 * sh0_dim2 + 1] = meta.sh0_codebook[idx1];
                         sh0_ptr[i * sh0_dim1 * sh0_dim2 + 2] = meta.sh0_codebook[idx2];
 
-                        // Decode opacity (inverse sigmoid)
-                        // Alpha=1 encodes opacity=0 (prevents WebP discarding RGB)
+                        // Decode opacity (inverse sigmoid).
+                        // WebP is encoded with exact=1 so alpha=0 preserves RGB; only alpha=0 maps to floor 1e-5f.
                         const uint8_t alpha = sh0_img[ti + 3];
-                        float opacity_norm = (alpha <= 1) ? 1e-5f : alpha / 255.0f;
+                        float opacity_norm = (alpha == 0) ? 1e-5f : alpha / 255.0f;
                         opacity_norm = std::clamp(opacity_norm, 1e-5f, 1.0f - 1e-5f);
                         opacity_ptr[i] = std::log(opacity_norm / (1.0f - opacity_norm));
                     });
@@ -1571,15 +1571,18 @@ namespace geosun::splat::io {
                 1, std::min<size_t>(hw_threads, (total_points + 65535) / 65536));
 
             bool use_hints = false;
-            auto accumulate_range = [&](size_t begin, size_t end, const bool write_labels, LocalAccum& accum) {
+            auto accumulate_range = [&](size_t begin, size_t end, LocalAccum& accum) {
                 for (size_t linear = begin; linear < end; ++linear) {
                     const int col = static_cast<int>(linear / static_cast<size_t>(num_rows));
                     const int row = static_cast<int>(linear - static_cast<size_t>(col) * static_cast<size_t>(num_rows));
                     const float value = data[row * num_columns + col];
+                    if (!std::isfinite(value)) {
+                        continue;
+                    }
                     const int label = nearest_centroid_1d(centroid_vals, value,
                                                           use_hints ? result.labels[linear] : -1);
 
-                    if (write_labels || pooled) {
+                    if (pooled) {
                         result.labels[linear] = static_cast<uint8_t>(label);
                     }
                     accum.sums[label] += static_cast<double>(value);
@@ -1590,17 +1593,16 @@ namespace geosun::splat::io {
             const int effective_iterations = std::max(0, iterations);
             for (int iter = 0; iter < effective_iterations; ++iter) {
                 std::vector<LocalAccum> accumulators(worker_count);
-                const bool write_labels = (iter == effective_iterations - 1);
 
                 if (worker_count == 1) {
-                    accumulate_range(0, total_points, write_labels, accumulators[0]);
+                    accumulate_range(0, total_points, accumulators[0]);
                 } else if (pooled) {
                     // Preserve the reference reduction ranges and order, while
                     // sharing existing workers across simultaneous SSOG units.
                     tbb::parallel_for(size_t{0}, worker_count, [&](size_t worker) {
                         accumulate_range(total_points * worker / worker_count,
                                          total_points * (worker + 1) / worker_count,
-                                         write_labels, accumulators[worker]);
+                                         accumulators[worker]);
                     });
                 } else {
                     std::vector<std::thread> workers;
@@ -1608,7 +1610,7 @@ namespace geosun::splat::io {
                     for (size_t worker = 0; worker < worker_count; ++worker) {
                         const size_t begin = total_points * worker / worker_count;
                         const size_t end = total_points * (worker + 1) / worker_count;
-                        workers.emplace_back(accumulate_range, begin, end, write_labels, std::ref(accumulators[worker]));
+                        workers.emplace_back(accumulate_range, begin, end, std::ref(accumulators[worker]));
                     }
                     for (auto& worker : workers) {
                         worker.join();
@@ -1623,33 +1625,62 @@ namespace geosun::splat::io {
                         count += accum.counts[c];
                     }
                     if (count > 0) {
-                        centroid_vals[c] = static_cast<float>(sum / static_cast<double>(count));
+                        const float mean = static_cast<float>(sum / static_cast<double>(count));
+                        if (std::isfinite(mean)) {
+                            centroid_vals[c] = mean;
+                        }
                     }
                 }
-                use_hints = pooled && std::is_sorted(centroid_vals.begin(), centroid_vals.end()) &&
-                            std::all_of(centroid_vals.begin(), centroid_vals.end(), [](float v) { return std::isfinite(v); });
+                const bool was_sorted = std::is_sorted(centroid_vals.begin(), centroid_vals.end());
+                if (!was_sorted) {
+                    std::sort(centroid_vals.begin(), centroid_vals.end());
+                }
+                use_hints = pooled && was_sorted;
             }
 
-            std::vector<int> order(K);
-            for (int i = 0; i < K; ++i)
-                order[i] = i;
-            std::sort(order.begin(), order.end(), [&](int a, int b) {
-                return centroid_vals[a] < centroid_vals[b];
-            });
-
-            std::vector<float> ordered_centroids(K);
-            for (int i = 0; i < K; ++i) {
-                ordered_centroids[i] = centroid_vals[order[i]];
+            for (float& c : centroid_vals) {
+                if (!std::isfinite(c)) {
+                    c = min_val;
+                }
             }
+            std::sort(centroid_vals.begin(), centroid_vals.end());
+            result.centroids = centroid_vals;
 
-            std::vector<int> inv_order(K);
-            for (int i = 0; i < K; ++i) {
-                inv_order[order[i]] = i;
-            }
+            // Final exact Voronoi label assignment against the final sorted centroids
+            // (fixes 1-iteration label lag and iterations == 0 collapse).
+            auto assign_range = [&](size_t begin, size_t end) {
+                for (size_t linear = begin; linear < end; ++linear) {
+                    const int col = static_cast<int>(linear / static_cast<size_t>(num_rows));
+                    const int row = static_cast<int>(linear - static_cast<size_t>(col) * static_cast<size_t>(num_rows));
+                    const float value = data[row * num_columns + col];
+                    if (!std::isfinite(value)) {
+                        result.labels[linear] = (value > 0.0f) ? static_cast<uint8_t>(K - 1) : uint8_t{0};
+                        continue;
+                    }
+                    const int label = nearest_centroid_1d(result.centroids, value,
+                                                          use_hints ? result.labels[linear] : -1);
+                    result.labels[linear] = static_cast<uint8_t>(label);
+                }
+            };
 
-            result.centroids = ordered_centroids;
-            for (uint8_t& label : result.labels) {
-                label = static_cast<uint8_t>(inv_order[label]);
+            if (worker_count == 1) {
+                assign_range(0, total_points);
+            } else if (pooled) {
+                tbb::parallel_for(size_t{0}, worker_count, [&](size_t worker) {
+                    assign_range(total_points * worker / worker_count,
+                                 total_points * (worker + 1) / worker_count);
+                });
+            } else {
+                std::vector<std::thread> workers;
+                workers.reserve(worker_count);
+                for (size_t worker = 0; worker < worker_count; ++worker) {
+                    const size_t begin = total_points * worker / worker_count;
+                    const size_t end = total_points * (worker + 1) / worker_count;
+                    workers.emplace_back(assign_range, begin, end);
+                }
+                for (auto& worker : workers) {
+                    worker.join();
+                }
             }
 
             return result;
@@ -1948,8 +1979,10 @@ namespace geosun::splat::io {
                     const int64_t idx = source_index(static_cast<int64_t>(i));
                     for (int d = 0; d < 3; ++d) {
                         const double v = log_transform(static_cast<double>(means_ptr[idx * 3 + d]));
-                        bounds[d][0] = std::min(bounds[d][0], v);
-                        bounds[d][1] = std::max(bounds[d][1], v);
+                        if (std::isfinite(v)) {
+                            bounds[d][0] = std::min(bounds[d][0], v);
+                            bounds[d][1] = std::max(bounds[d][1], v);
+                        }
                     }
                 }
             });
@@ -1959,10 +1992,33 @@ namespace geosun::splat::io {
                     means_min_max[d][1] = std::max(means_min_max[d][1], bounds[d][1]);
                 }
             }
+            for (int d = 0; d < 3; ++d) {
+                if (!std::isfinite(means_min_max[d][0]) || !std::isfinite(means_min_max[d][1]) ||
+                    means_min_max[d][0] > means_min_max[d][1]) {
+                    means_min_max[d][0] = 0.0;
+                    means_min_max[d][1] = 0.0;
+                }
+            }
             pack_ms += milliseconds(means_bounds_started, std::chrono::steady_clock::now());
 
             std::vector<uint8_t> means_l(width * height * CHANNELS, 0);
             std::vector<uint8_t> means_u(width * height * CHANNELS, 0);
+
+            const double means_span[3] = {
+                means_min_max[0][1] - means_min_max[0][0],
+                means_min_max[1][1] - means_min_max[1][0],
+                means_min_max[2][1] - means_min_max[2][0],
+            };
+            const auto norm_mean_u16 = [&](const double val, const int d) -> uint16_t {
+                if (!(means_span[d] > 0.0) || !std::isfinite(val)) {
+                    return 0u;
+                }
+                const double scaled = 65535.0 * (log_transform(val) - means_min_max[d][0]) / means_span[d];
+                if (!std::isfinite(scaled)) {
+                    return 0u;
+                }
+                return static_cast<uint16_t>(std::clamp(std::llround(scaled), 0LL, 65535LL));
+            };
 
             const auto means_pack_started = std::chrono::steady_clock::now();
             tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
@@ -1970,16 +2026,9 @@ namespace geosun::splat::io {
                 const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
                 for (size_t i = begin; i < end; ++i) {
                     const int64_t idx = source_index(static_cast<int64_t>(i));
-                    const double x = 65535.0 * (log_transform(static_cast<double>(means_ptr[idx * 3 + 0])) - means_min_max[0][0]) /
-                                     (means_min_max[0][1] - means_min_max[0][0]);
-                    const double y = 65535.0 * (log_transform(static_cast<double>(means_ptr[idx * 3 + 1])) - means_min_max[1][0]) /
-                                     (means_min_max[1][1] - means_min_max[1][0]);
-                    const double z = 65535.0 * (log_transform(static_cast<double>(means_ptr[idx * 3 + 2])) - means_min_max[2][0]) /
-                                     (means_min_max[2][1] - means_min_max[2][0]);
-
-                    const auto x16 = static_cast<uint16_t>(std::clamp(std::llround(x), 0LL, 65535LL));
-                    const auto y16 = static_cast<uint16_t>(std::clamp(std::llround(y), 0LL, 65535LL));
-                    const auto z16 = static_cast<uint16_t>(std::clamp(std::llround(z), 0LL, 65535LL));
+                    const uint16_t x16 = norm_mean_u16(static_cast<double>(means_ptr[idx * 3 + 0]), 0);
+                    const uint16_t y16 = norm_mean_u16(static_cast<double>(means_ptr[idx * 3 + 1]), 1);
+                    const uint16_t z16 = norm_mean_u16(static_cast<double>(means_ptr[idx * 3 + 2]), 2);
 
                     means_l[i * 4 + 0] = x16 & 0xff;
                     means_l[i * 4 + 1] = y16 & 0xff;
@@ -2025,8 +2074,15 @@ namespace geosun::splat::io {
                     float q[4] = {rot_ptr[idx * 4 + 0], rot_ptr[idx * 4 + 1], rot_ptr[idx * 4 + 2], rot_ptr[idx * 4 + 3]};
 
                     const float len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-                    for (float& j : q)
-                        j /= len;
+                    if (len > 0.0f && std::isfinite(len)) {
+                        for (float& j : q)
+                            j /= len;
+                    } else {
+                        q[0] = 1.0f;
+                        q[1] = 0.0f;
+                        q[2] = 0.0f;
+                        q[3] = 0.0f;
+                    }
 
                     int max_comp = 0;
                     for (int j = 1; j < 4; ++j) {
@@ -2102,8 +2158,10 @@ namespace geosun::splat::io {
                     sh0_data[i * 4 + 0] = color_result.labels[0 * num_rows + idx];
                     sh0_data[i * 4 + 1] = color_result.labels[1 * num_rows + idx];
                     sh0_data[i * 4 + 2] = color_result.labels[2 * num_rows + idx];
+                    const double op = static_cast<double>(opacity_ptr[idx]);
+                    const double alpha = std::isfinite(op) ? sigmoid(op) : 0.0;
                     sh0_data[i * 4 + 3] = static_cast<uint8_t>(
-                        std::clamp(std::lround(sigmoid(static_cast<double>(opacity_ptr[idx])) * 255.0), 0L, 255L));
+                        std::clamp(std::lround(alpha * 255.0), 0L, 255L));
                 }
             });
             pack_ms += milliseconds(sh0_pack_started, std::chrono::steady_clock::now());

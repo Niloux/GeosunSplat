@@ -381,7 +381,7 @@
                 const RollingShutterParameters rs_params(viewmats0, nullptr);
                 const ShutterPose pose = interpolate_shutter_pose(0.f, rs_params);
                 const mat3 R_inv = glm::mat3_cast(glm::inverse(pose.q));
-                const vec3 org = -(R_inv * pose.t);
+                const vec3 org = pose.c;
                 s_ray_o[0] = make_float3(org.x, org.y, org.z);
                 if constexpr (kCachedRays) {
 #pragma unroll
@@ -412,7 +412,7 @@
                 const RollingShutterParameters rs_params(viewmats0, viewmats1);
                 const ShutterPose pose = interpolate_shutter_pose(t_shutter, rs_params);
                 const mat3 R_inv = glm::mat3_cast(glm::inverse(pose.q));
-                const vec3 org = -(R_inv * pose.t);
+                const vec3 org = pose.c;
                 s_ray_o[lane] = make_float3(org.x, org.y, org.z);
                 if constexpr (kCachedRays) {
 #pragma unroll
@@ -929,7 +929,7 @@
                                         const float v_med_p = s_ro[kOffExtra + 2][lane];
                                         if (v_med_p != 0.f) {
                                             if (isect_idx == med_id) {
-                                                if (T_cur >= 0.999f) {
+                                                if (T_cur >= 0.998f) {
                                                     v_depth += v_med_p;
                                                 } else {
                                                     const float denom = fmaxf(-__logf(1.0f - alpha), 1e-6f);

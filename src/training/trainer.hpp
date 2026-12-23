@@ -640,7 +640,8 @@ namespace geosun::splat::training {
         std::expected<geosun::splat::core::Tensor, std::string> compute_scale_reg_loss(
             geosun::splat::core::SplatData& splatData,
             AdamOptimizer& optimizer,
-            const geosun::splat::core::param::OptimizationParameters& opt_params);
+            const geosun::splat::core::param::OptimizationParameters& opt_params,
+            int iteration = 0);
 
         // Returns GPU tensor for loss (avoid sync!)
         std::expected<geosun::splat::core::Tensor, std::string> compute_opacity_reg_loss(

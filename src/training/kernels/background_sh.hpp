@@ -22,6 +22,8 @@ namespace geosun::splat::training::kernels {
         float radial[6]{};
         float tangential[4]{};
         bool has_distortion = false;
+        float fisheye_max_angle = 0.0f;
+        float fisheye_max_norm_dist = 0.0f;
         float rolling_shutter_rot[3]{};
         bool has_rolling_shutter = false;
         bool rolling_shutter_rows = true;

@@ -88,7 +88,11 @@ namespace gsplat_lfs {
     }
 
     inline __device__ mat3 inverse_scale_matrix(const vec3 scale) {
-        return mat3(1.0f / scale[0], 0.f, 0.f, 0.f, 1.0f / scale[1], 0.f, 0.f, 0.f, 1.0f / scale[2]);
+        // Keep expf/sqrtf + rcp separate (via fmaxf(..., 0.f)) so --use_fast_math never
+        // contracts 1/expf(x) -> expf(-x) or 1/sqrtf(x) -> rsqrtf(x) inconsistently across kernels.
+        return mat3(1.0f / fmaxf(scale[0], 0.f), 0.f, 0.f,
+                    0.f, 1.0f / fmaxf(scale[1], 0.f), 0.f,
+                    0.f, 0.f, 1.0f / fmaxf(scale[2], 0.f));
     }
 
     inline __device__ int32_t chw_pix(const uint32_t channel,
@@ -207,17 +211,34 @@ namespace gsplat_lfs {
 
     inline __device__ vec3 safe_normalize(vec3 v) {
         const float l = v.x * v.x + v.y * v.y + v.z * v.z;
-        return l > 0.0f ? (v * rsqrtf(l)) : v;
+        if (l > 0.0f && isfinite(l)) {
+            return v * rsqrtf(l);
+        }
+        if (l > 0.0f && isfinite(v.x) && isfinite(v.y) && isfinite(v.z)) {
+            // Exact power-of-two rescaling (2^-66): immune to --use_fast_math FTZ on 1/m when m > 2^126.
+            constexpr float kScaleDown = 1.35525272e-20f;
+            const vec3 s = v * kScaleDown;
+            return s * rsqrtf(s.x * s.x + s.y * s.y + s.z * s.z);
+        }
+        return vec3{0.0f, 0.0f, 0.0f};
     }
 
     inline __device__ vec3 safe_normalize_bw(const vec3& v, const vec3& d_out) {
         const float l = v.x * v.x + v.y * v.y + v.z * v.z;
-        if (l > 0.0f) {
+        if (l > 0.0f && isfinite(l)) {
             const float il = rsqrtf(l);
-            const float il3 = (il * il * il);
-            return il * d_out - il3 * glm::dot(d_out, v) * v;
+            const vec3 v_n = v * il;
+            return il * (d_out - glm::dot(d_out, v_n) * v_n);
         }
-        return d_out;
+        if (l > 0.0f && isfinite(v.x) && isfinite(v.y) && isfinite(v.z)) {
+            constexpr float kScaleDown = 1.35525272e-20f;
+            const vec3 s = v * kScaleDown;
+            const float inv_s = rsqrtf(s.x * s.x + s.y * s.y + s.z * s.z);
+            const vec3 v_n = s * inv_s;
+            const float inv_len = inv_s * kScaleDown;
+            return inv_len * (d_out - glm::dot(d_out, v_n) * v_n);
+        }
+        return (l == 0.0f) ? d_out : vec3{0.0f, 0.0f, 0.0f};
     }
 
     inline __device__ __forceinline__ vec3 safe_normalize_bw_precomp(
@@ -239,17 +260,26 @@ namespace gsplat_lfs {
         float& depth,
         float& power) {
         const float l2 = grd.x * grd.x + grd.y * grd.y + grd.z * grd.z;
-        if (l2 > 0.0f) {
+        if (l2 > 0.0f && isfinite(l2)) {
             inv_grd_len = rsqrtf(l2);
             grd_n = grd * inv_grd_len;
-            t_hit = -glm::dot(grd_n, gro) * inv_grd_len;
-            depth = t_hit > 0.0f ? t_hit * depth_scale : 0.0f;
+        } else if (l2 > 0.0f && isfinite(grd.x) && isfinite(grd.y) && isfinite(grd.z)) {
+            constexpr float kScaleDown = 1.35525272e-20f;
+            const vec3 gs = grd * kScaleDown;
+            const float inv_s = rsqrtf(gs.x * gs.x + gs.y * gs.y + gs.z * gs.z);
+            grd_n = gs * inv_s;
+            inv_grd_len = inv_s * kScaleDown;
         } else {
             inv_grd_len = 0.0f;
-            grd_n = grd;
+            grd_n = vec3{0.0f, 0.0f, 0.0f};
+            gcrod = vec3{0.0f, 0.0f, 0.0f};
             t_hit = 0.0f;
             depth = 0.0f;
+            power = (l2 == 0.0f) ? 0.0f : -INFINITY;
+            return;
         }
+        t_hit = -glm::dot(grd_n, gro) * inv_grd_len;
+        depth = t_hit > 0.0f ? t_hit * depth_scale : 0.0f;
         gcrod = glm::cross(grd_n, gro);
         power = -0.5f * glm::dot(gcrod, gcrod);
     }
@@ -264,12 +294,21 @@ namespace gsplat_lfs {
         float& inv_grd_len,
         float& grayDist) {
         const float l2 = grd.x * grd.x + grd.y * grd.y + grd.z * grd.z;
-        if (l2 > 0.0f) {
+        if (l2 > 0.0f && isfinite(l2)) {
             inv_grd_len = rsqrtf(l2);
             grd_n = grd * inv_grd_len;
+        } else if (l2 > 0.0f && isfinite(grd.x) && isfinite(grd.y) && isfinite(grd.z)) {
+            constexpr float kScaleDown = 1.35525272e-20f;
+            const vec3 gs = grd * kScaleDown;
+            const float inv_s = rsqrtf(gs.x * gs.x + gs.y * gs.y + gs.z * gs.z);
+            grd_n = gs * inv_s;
+            inv_grd_len = inv_s * kScaleDown;
         } else {
             inv_grd_len = 0.0f;
-            grd_n = grd;
+            grd_n = vec3{0.0f, 0.0f, 0.0f};
+            gcrod = vec3{0.0f, 0.0f, 0.0f};
+            grayDist = (l2 == 0.0f) ? 0.0f : INFINITY;
+            return;
         }
         gcrod = glm::cross(grd_n, gro);
         grayDist = glm::dot(gcrod, gcrod);

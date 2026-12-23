@@ -124,25 +124,29 @@ namespace gsplat_lfs {
         bool done = (!inside) || (!ray.valid_flag);
 
         // when the mask is provided, render the background color and return
-        // if this tile is labeled as False
-        if (masks != nullptr && inside && !masks[tile_id]) {
+        // if this tile is labeled as False (whole block returns together to avoid barrier deadlock)
+        if (masks != nullptr && !masks[tile_id]) {
+            if (inside) {
 #pragma unroll
-            for (uint32_t k = 0; k < CDIM; ++k) {
-                float bg_val = 0.0f;
-                if (bg_images != nullptr && k < 3u) {
-                    // bg_images is [CDIM, H, W] for this camera
-                    bg_val = bg_images[k * image_height * image_width + pix_id];
-                } else if (backgrounds != nullptr && k < 3u) {
-                    bg_val = backgrounds[k];
+                for (uint32_t k = 0; k < CDIM; ++k) {
+                    float bg_val = 0.0f;
+                    if (bg_images != nullptr && k < 3u) {
+                        // bg_images is [CDIM, H, W] for this camera
+                        bg_val = bg_images[k * image_height * image_width + pix_id];
+                    } else if (backgrounds != nullptr && k < 3u) {
+                        bg_val = backgrounds[k];
+                    }
+                    render_colors[chw_pix(k, pix_id, image_height, image_width)] = bg_val;
                 }
-                render_colors[chw_pix(k, pix_id, image_height, image_width)] = bg_val;
+                render_alphas[pix_id] = 0.0f;
+                last_ids[pix_id] = -1;
+                if (median_out != nullptr)
+                    median_out[pix_id] = 0.0f;
+                if (median_ids_out != nullptr)
+                    median_ids_out[pix_id] = -1;
+                if (median_deltas_out != nullptr)
+                    median_deltas_out[pix_id] = 0.0f;
             }
-            if (median_out != nullptr)
-                median_out[pix_id] = 0.0f;
-            if (median_ids_out != nullptr)
-                median_ids_out[pix_id] = -1;
-            if (median_deltas_out != nullptr)
-                median_deltas_out[pix_id] = 0.0f;
             return;
         }
 
@@ -206,17 +210,7 @@ namespace gsplat_lfs {
                 const vec4 quat = quats[g];
                 vec3 scale = activated_scale(scales[g]);
                 mat3 R = quat_to_rotmat(quat);
-                mat3 S = mat3(
-                    1.0f / scale[0],
-                    0.f,
-                    0.f,
-                    0.f,
-                    1.0f / scale[1],
-                    0.f,
-                    0.f,
-                    0.f,
-                    1.0f / scale[2]);
-                iscl_rot_batch[tr] = S * glm::transpose(R);
+                iscl_rot_batch[tr] = inverse_scale_matrix(scale) * glm::transpose(R);
                 if constexpr (kMipFilter)
                     iscl_rot_batch[tr] = inverse_scale_matrix(dilated_scale(scale, dilations[vid])) * glm::transpose(R);
                 if constexpr (CDIM == 3) {
@@ -266,10 +260,11 @@ namespace gsplat_lfs {
                     power = -0.5f * grayDist;
                 }
 
-                float alpha = min(0.999f, opac * __expf(power));
-                if (alpha < 1.f / 255.f) {
+                const float raw_alpha = opac * __expf(power);
+                if (!(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha)) {
                     continue;
                 }
+                float alpha = fminf(0.999f, raw_alpha);
                 if constexpr (kRingMode) {
                     constexpr float kAlphaThreshold = 1.0f / 255.0f;
                     const float ring_outer = kAlphaThreshold * (1.0f + fmaxf(ring_width, 0.0f) * 20.0f);
@@ -441,7 +436,7 @@ namespace gsplat_lfs {
                     const RollingShutterParameters rs_params(viewmats0 + cid * 16, nullptr);
                     const ShutterPose pose = interpolate_shutter_pose(0.f, rs_params);
                     const mat3 R_inv = glm::mat3_cast(glm::inverse(pose.q));
-                    const vec3 org = -(R_inv * pose.t);
+                    const vec3 org = pose.c;
                     s_ray_o[0] = make_float3(org.x, org.y, org.z);
 #pragma unroll
                     for (int c = 0; c < 3; ++c) {
@@ -467,7 +462,7 @@ namespace gsplat_lfs {
                     viewmats1 == nullptr ? nullptr : viewmats1 + cid * 16);
                 const ShutterPose pose = interpolate_shutter_pose(t_shutter, rs_params);
                 const mat3 R_inv = glm::mat3_cast(glm::inverse(pose.q));
-                const vec3 org = -(R_inv * pose.t);
+                const vec3 org = pose.c;
                 s_ray_o[tr] = make_float3(org.x, org.y, org.z);
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
@@ -891,10 +886,11 @@ namespace gsplat_lfs {
                     continue;
                 }
 
-                const float alpha = min(0.999f, xyz_opac.w * __expf(-0.5f * grayDist));
-                if (alpha < 1.f / 255.f) {
+                const float raw_alpha = xyz_opac.w * __expf(-0.5f * grayDist);
+                if (!(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha)) {
                     continue;
                 }
+                const float alpha = fminf(0.999f, raw_alpha);
                 const float next_T = T * (1.0f - alpha);
                 if (next_T <= 1e-4f) { // this pixel is done: exclusive
                     done = true;
@@ -1163,7 +1159,7 @@ namespace gsplat_lfs {
                     const RollingShutterParameters rs_params(viewmats0, viewmats1);
                     const ShutterPose pose = interpolate_shutter_pose(t_shutter, rs_params);
                     const mat3 R_inv = glm::mat3_cast(glm::inverse(pose.q));
-                    const vec3 org = -(R_inv * pose.t);
+                    const vec3 org = pose.c;
                     s_ray_o[tr] = make_float3(org.x, org.y, org.z);
 #pragma unroll
                     for (int c = 0; c < 3; ++c) {

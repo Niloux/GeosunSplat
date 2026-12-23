@@ -411,10 +411,21 @@ namespace geosun::splat::training::kernels {
             const float max_beta,
             const float color_decay,
             const float chroma_decay,
-            const float* __restrict__ blend_peak) {
+            const float* __restrict__ blend_peak,
+            const bool* __restrict__ crop_damping_mask,
+            const int crop_damping_mask_size,
+            const float cropbox_lr_scale) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n) {
                 return;
+            }
+            float decay_scale = 1.0f;
+            if (crop_damping_mask != nullptr && i < static_cast<size_t>(crop_damping_mask_size) &&
+                crop_damping_mask[i]) {
+                if (!(cropbox_lr_scale > 0.0f)) {
+                    return;
+                }
+                decay_scale = cropbox_lr_scale;
             }
             const bool visible = (blend_peak == nullptr || blend_peak[i] > 0.0f);
             const size_t stride = static_cast<size_t>(sb_lobes) * 6u;
@@ -434,8 +445,8 @@ namespace geosun::splat::training::kernels {
                         dev[2] = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
                     }
                     const float pos_beta = fmaxf(lobe_beta, 0.0f);
-                    const float eff_color_decay = color_decay * expf(-pos_beta);
-                    const float eff_chroma_decay = chroma_decay;
+                    const float eff_color_decay = (color_decay * decay_scale) * expf(-pos_beta);
+                    const float eff_chroma_decay = chroma_decay * decay_scale;
                     for (int c = 0; c < 3; ++c) {
                         rgb[c] -= (eff_color_decay + eff_chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
                     }
@@ -457,14 +468,18 @@ namespace geosun::splat::training::kernels {
         const float color_decay,
         const float chroma_decay,
         const float* blend_peak,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const bool* crop_damping_mask,
+        const int crop_damping_mask_size,
+        const float cropbox_lr_scale) {
         stream = resolve_stream(stream);
         if (n == 0 || sb_lobes <= 0 || sb_params == nullptr) {
             return;
         }
         constexpr size_t kBlock = 256;
         gut_sb_post_step_kernel<<<static_cast<unsigned int>((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-            sb_params, n, sb_lobes, min_beta, max_beta, color_decay, chroma_decay, blend_peak);
+            sb_params, n, sb_lobes, min_beta, max_beta, color_decay, chroma_decay, blend_peak,
+            crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.gut_sb_post_step");
     }
 

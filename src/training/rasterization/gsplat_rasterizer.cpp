@@ -311,7 +311,15 @@ namespace geosun::splat::training {
             };
             auto means = ensure_contiguous(gaussian_model.get_means());
             auto opacities = ensure_contiguous(gaussian_model.opacity_raw());
+            if (!(scaling_modifier > 0.0f) || !std::isfinite(scaling_modifier)) {
+                throw std::invalid_argument(std::format(
+                    "gsplat_rasterize_forward: scaling_modifier must be finite and positive (got {})",
+                    scaling_modifier));
+            }
             auto scales = ensure_contiguous(gaussian_model.scaling_raw());
+            if (scaling_modifier != 1.0f) {
+                scales = scales.add(std::log(scaling_modifier));
+            }
             auto quats = ensure_contiguous(gaussian_model.rotation_raw());
             auto sh0 = ensure_contiguous(gaussian_model.sh0());
             auto shN = gaussian_model.shN().is_valid() ? ensure_contiguous(gaussian_model.shN()) : core::Tensor{};

@@ -999,15 +999,6 @@ namespace geosun::splat::training {
         return tv_loss_scalar_;
     }
 
-    void BilateralGrid::tv_backward(float tv_weight) {
-        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-        for (int i = 0; i < num_images_; ++i) {
-            LFS_CUDA_CHECK(cudaMemsetAsync(
-                slice_grad_.ptr<float>(), 0, slice_elements() * sizeof(float), stream));
-            tv_backward(tv_weight, i);
-        }
-    }
-
     void BilateralGrid::tv_backward(float tv_weight, int image_idx) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::tv_backward: image_idx out of range");
@@ -1027,13 +1018,6 @@ namespace geosun::splat::training {
                 1, channels_, grid_guidance_, grid_height_, grid_width_,
                 1, stream);
         }
-    }
-
-    void BilateralGrid::optimizer_step() {
-        for (int i = 0; i < num_images_; ++i) {
-            optimizer_step(i);
-        }
-        flush_resident();
     }
 
     void BilateralGrid::optimizer_step(int image_idx, const bool zero_grad_after) {

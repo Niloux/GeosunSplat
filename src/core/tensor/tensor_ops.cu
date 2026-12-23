@@ -645,17 +645,22 @@ namespace geosun::splat::core::tensor_ops {
     __global__ void scale_inplace_kernel(float* __restrict__ data, float scale, size_t n) {
         const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
-        const size_t n_vec = n / 4;
-        for (size_t vec = tid; vec < n_vec; vec += stride) {
-            float4 v = reinterpret_cast<float4*>(data)[vec];
-            v.x *= scale;
-            v.y *= scale;
-            v.z *= scale;
-            v.w *= scale;
-            reinterpret_cast<float4*>(data)[vec] = v;
-        }
-        if (tid == 0) {
-            for (size_t i = n_vec * 4; i < n; ++i)
+        if ((reinterpret_cast<uintptr_t>(data) & 15u) == 0u) {
+            const size_t n_vec = n / 4;
+            for (size_t vec = tid; vec < n_vec; vec += stride) {
+                float4 v = reinterpret_cast<float4*>(data)[vec];
+                v.x *= scale;
+                v.y *= scale;
+                v.z *= scale;
+                v.w *= scale;
+                reinterpret_cast<float4*>(data)[vec] = v;
+            }
+            if (tid == 0) {
+                for (size_t i = n_vec * 4; i < n; ++i)
+                    data[i] *= scale;
+            }
+        } else {
+            for (size_t i = tid; i < n; i += stride)
                 data[i] *= scale;
         }
     }
@@ -674,8 +679,8 @@ namespace geosun::splat::core::tensor_ops {
             return;
         }
         constexpr int BLOCK = 256;
-        const size_t n_vec = n / 4;
-        const size_t work = n_vec > 0 ? n_vec : n;
+        const bool aligned = (reinterpret_cast<uintptr_t>(data) & 15u) == 0u;
+        const size_t work = (aligned && n >= 4) ? (n / 4) : n;
         int grid = static_cast<int>((work + BLOCK - 1) / BLOCK);
         if (grid < 1)
             grid = 1;
@@ -698,8 +703,9 @@ namespace geosun::splat::core::tensor_ops {
         size_t rank;
     };
 
-    __global__ void permute_copy_kernel(const float* __restrict__ in,
-                                        float* __restrict__ out,
+    template <typename T>
+    __global__ void permute_copy_kernel(const T* __restrict__ in,
+                                        T* __restrict__ out,
                                         PermuteGeom geom,
                                         size_t n) {
         const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
@@ -717,7 +723,8 @@ namespace geosun::splat::core::tensor_ops {
         }
     }
 
-    void launch_permute_copy(const float* in, float* out, const PermuteGeom& geom,
+    template <typename T>
+    void launch_permute_copy(const T* in, T* out, const PermuteGeom& geom,
                              size_t n, cudaStream_t stream) {
         if (n == 0)
             return;
@@ -728,7 +735,7 @@ namespace geosun::splat::core::tensor_ops {
             grid = optimal;
         if (grid < 1)
             grid = 1;
-        permute_copy_kernel<<<grid, BLOCK, 0, stream>>>(in, out, geom, n);
+        permute_copy_kernel<T><<<grid, BLOCK, 0, stream>>>(in, out, geom, n);
         LFS_CUDA_LAUNCH_CHECK(stream, "tensor.ops.permute_copy");
     }
 
@@ -1619,7 +1626,8 @@ namespace geosun::splat::core::tensor_ops {
             for (size_t i = dim + 1; i < rank; ++i)
                 inner_size *= shape[i];
 
-            // For multi-axis, extend reduce_size to cover all reduced dims
+            // For multi-axis, verify whether reduced axes form a contiguous block;
+            // if non-contiguous, permute kept axes first and reduced axes trailing.
             if (num_axes > 1) {
                 std::vector<bool> is_reduced(rank, false);
                 for (size_t i = 0; i < num_axes; ++i)
@@ -1629,29 +1637,79 @@ namespace geosun::splat::core::tensor_ops {
                 for (size_t i = 0; i < rank; ++i) {
                     if (is_reduced[i]) {
                         if (first < 0)
-                            first = i;
-                        last = i;
+                            first = static_cast<int>(i);
+                        last = static_cast<int>(i);
                     }
                 }
 
-                outer_size = 1;
-                for (int i = 0; i < first; ++i)
-                    outer_size *= shape[i];
+                bool contiguous = true;
+                for (int i = first; i <= last; ++i) {
+                    if (!is_reduced[static_cast<size_t>(i)]) {
+                        contiguous = false;
+                        break;
+                    }
+                }
 
+                if (contiguous) {
+                    outer_size = 1;
+                    for (int i = 0; i < first; ++i)
+                        outer_size *= shape[i];
+
+                    size_t reduce_combined = 1;
+                    for (int i = first; i <= last; ++i)
+                        reduce_combined *= shape[i];
+
+                    inner_size = 1;
+                    for (size_t i = static_cast<size_t>(last) + 1; i < rank; ++i)
+                        inner_size *= shape[i];
+
+                    const size_t output_size = outer_size * inner_size;
+                    const int threads = 256;
+                    const int blocks = static_cast<int>((output_size + threads - 1) / threads);
+
+                    bool_reduce_axis_kernel<<<blocks, threads, 0, stream>>>(
+                        d_in, d_out_bool, outer_size, reduce_combined, inner_size, op == ReduceOp::All);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "tensor.ops.bool_reduce_axis");
+                    return;
+                }
+
+                LFS_ASSERT_MSG(rank <= MAX_TENSOR_RANK, "Bool reduction rank exceeds MAX_TENSOR_RANK");
+                PermuteGeom geom{};
+                geom.rank = rank;
+                size_t in_stride = 1;
+                for (size_t i = rank; i-- > 0;) {
+                    geom.in_strides[i] = in_stride;
+                    in_stride *= shape[i];
+                }
+                size_t kept_size = 1;
                 size_t reduce_combined = 1;
-                for (int i = first; i <= last; ++i)
-                    reduce_combined *= shape[i];
+                size_t p_idx = 0;
+                for (size_t i = 0; i < rank; ++i) {
+                    if (!is_reduced[i]) {
+                        geom.perm[p_idx++] = static_cast<int>(i);
+                        kept_size *= shape[i];
+                    }
+                }
+                for (size_t i = 0; i < rank; ++i) {
+                    if (is_reduced[i]) {
+                        geom.perm[p_idx++] = static_cast<int>(i);
+                        reduce_combined *= shape[i];
+                    }
+                }
+                size_t out_stride = 1;
+                for (size_t oa = rank; oa-- > 0;) {
+                    geom.out_strides[oa] = out_stride;
+                    out_stride *= shape[geom.perm[oa]];
+                }
 
-                inner_size = 1;
-                for (size_t i = last + 1; i < rank; ++i)
-                    inner_size *= shape[i];
+                ScopedDeviceBuffer permuted(n * sizeof(bool), stream, "tensor.bool_reduce_permute");
+                auto* d_perm = permuted.as<bool>();
+                launch_permute_copy(d_in, d_perm, geom, n, stream);
 
-                const size_t output_size = outer_size * inner_size;
                 const int threads = 256;
-                const int blocks = (output_size + threads - 1) / threads;
-
+                const int blocks = static_cast<int>((kept_size + threads - 1) / threads);
                 bool_reduce_axis_kernel<<<blocks, threads, 0, stream>>>(
-                    d_in, d_out_bool, outer_size, reduce_combined, inner_size, op == ReduceOp::All);
+                    d_perm, d_out_bool, kept_size, reduce_combined, 1, op == ReduceOp::All);
                 LFS_CUDA_LAUNCH_CHECK(stream, "tensor.ops.bool_reduce_axis");
                 return;
             }
@@ -2111,7 +2169,10 @@ namespace geosun::splat::core::tensor_ops {
         };
 
         if (p == 2.0f) {
-            if (D >= 128 && D % 4 == 0) {
+            const bool aligned_ab =
+                ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(b) & 15u) == 0u);
+            if (D >= 128 && D % 4 == 0 && aligned_ab) {
                 dim3 block(BLOCK_SIZE, BLOCK_SIZE);
                 dim3 grid = make_grid_3d(M, N, BLOCK_SIZE);
                 cdist_l2_vectorized_kernel<<<grid, block, 0, stream>>>(a, b, out, N, M, D);

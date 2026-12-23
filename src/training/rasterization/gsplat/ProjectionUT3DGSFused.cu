@@ -238,6 +238,7 @@ namespace gsplat_lfs {
                 assert(full_image_height >= image_height && "full_image_height must be >= image_height");
                 EquirectangularCameraModel::Parameters cm_params = {};
                 cm_params.resolution = {full_image_width, full_image_height};
+                cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
                 new (s_cam_storage) EquirectangularCameraModel(cm_params);
             } else {
                 ThinPrismFisheyeCameraModel<>::Parameters cm_params = {};
@@ -261,11 +262,11 @@ namespace gsplat_lfs {
                     s_fisheye_min_cos = (guard_ang >= static_cast<float>(PI) - 1e-6f) ? -2.0f : cosf(guard_ang);
                 } else {
                     // Conservative angular bound from mid_pose to any shutter time t in [0, 1].
+                    // World camera center C(t) is interpolated linearly, so |C(t) - C(0.5)| <= 0.5 |c_end - c_start|.
                     const float cos_half = fminf(1.0f, fabsf(glm::dot(rs_ptr->q_start, rs_ptr->q_end)));
                     const float half_rot = acosf(cos_half);
                     const float trans_err =
-                        0.5f * glm::length(rs_ptr->t_end - rs_ptr->t_start) +
-                        2.0f * sinf(0.5f * half_rot) * glm::length(mid_pose.t) + 1e-3f;
+                        0.5f * glm::length(rs_ptr->c_end - rs_ptr->c_start) + 1e-3f;
                     const float min_d = fmaxf(near_plane, 8.0f * trans_err);
                     s_rs_cull_min_d = min_d;
                     const float disp_ang = asinf(fminf(1.0f, trans_err / fmaxf(min_d, 1e-6f)));
@@ -277,8 +278,7 @@ namespace gsplat_lfs {
             }
             if constexpr (kCompact) {
                 if (!kRollingShutter && rs_type == ShutterType::GLOBAL && viewmats1 == nullptr) {
-                    const mat3 R_inv = glm::mat3_cast(glm::inverse(mid_pose.q));
-                    const vec3 org = -(R_inv * mid_pose.t);
+                    const vec3 org = mid_pose.c;
                     s_cam_o = make_float3(org.x, org.y, org.z);
                     s_use_global_gro = true;
                 } else {
@@ -352,6 +352,12 @@ namespace gsplat_lfs {
                 qz * q_inv_norm}; // w,x,y,z quaternion
             const glm::fvec3 scale_raw = glm::make_vec3(scales + gid * 3);
             scale = glm::fvec3(expf(scale_raw.x), expf(scale_raw.y), expf(scale_raw.z));
+            if (!isfinite(scale.x) || !isfinite(scale.y) || !isfinite(scale.z)) {
+                return false;
+            }
+            if (!kCalcMip && !(scale.x > 0.f && scale.y > 0.f && scale.z > 0.f)) {
+                return false;
+            }
             return true;
         };
 
@@ -359,19 +365,19 @@ namespace gsplat_lfs {
             if (out_idx >= count) {
                 return false;
             }
-            // Mip compensation is always <= 1, so raw opacity below ALPHA_THRESHOLD can never survive.
+            // Mip compensation is always <= 1, so raw opacity below ALPHA_THRESHOLD (or NaN) can never survive.
             if (opacities != nullptr) {
                 opac_act = activated_opacity(opacities[gid]);
-                if (opac_act < ALPHA_THRESHOLD) {
+                if (!(opac_act >= ALPHA_THRESHOLD) || !isfinite(opac_act)) {
                     return false;
                 }
             }
 
             // transform Gaussian center to camera space before loading quats/scales
             mean = glm::make_vec3(means + gid * 3);
-            mean_c = R_mid * mean + shutter_pose.t;
+            mean_c = R_mid * (mean - shutter_pose.c);
             cull_depth = kIsPinhole ? mean_c.z : glm::length(mean_c);
-            if (cull_depth < near_plane || cull_depth > far_plane) {
+            if (!(cull_depth >= near_plane && cull_depth <= far_plane)) {
                 return false;
             }
 
@@ -455,7 +461,7 @@ namespace gsplat_lfs {
 
                 if (opacities != nullptr) {
                     const float opacity = opac_act * compensation;
-                    if (opacity < ALPHA_THRESHOLD) {
+                    if (!(opacity >= ALPHA_THRESHOLD) || !isfinite(opacity)) {
                         return false;
                     }
                     extend = min(extend, sqrtf(2.0f * __logf(opacity / ALPHA_THRESHOLD)));

@@ -297,7 +297,8 @@ namespace geosun::splat::core::tensor_ops {
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
 
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize = ((segment_size % 4) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -341,7 +342,8 @@ namespace geosun::splat::core::tensor_ops {
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
         const float inv_size = 1.0f / static_cast<float>(segment_size);
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize = ((segment_size % 4) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -383,7 +385,8 @@ namespace geosun::splat::core::tensor_ops {
         const int warp_id = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize = ((segment_size % 4) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -425,7 +428,8 @@ namespace geosun::splat::core::tensor_ops {
         const int warp_id = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize = ((segment_size % 4) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -464,7 +468,8 @@ namespace geosun::splat::core::tensor_ops {
         const int warp_id = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize = ((segment_size % 4) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;

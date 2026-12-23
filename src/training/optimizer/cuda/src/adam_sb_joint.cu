@@ -143,6 +143,8 @@ namespace fast_lfs::optimizer {
             float catchup_b1 = 1.0f;
             float catchup_b2 = 1.0f;
             float catchup_geom = 0.0f;
+            float catchup_bc1_rcp = bias_correction1_rcp;
+            float catchup_bc2_sqrt_rcp = bias_correction2_sqrt_rcp;
             if (gap > 0) {
                 if ((threadIdx.x & 31) == 0) {
                     const float gf = static_cast<float>(gap);
@@ -153,10 +155,19 @@ namespace fast_lfs::optimizer {
                     catchup_geom = (fabsf(one_minus_rho) > 1e-6f)
                                        ? (rho * (1.0f - powf(rho, gf)) / one_minus_rho)
                                        : gf;
+                    const float j_bar = (gap == 1)
+                                            ? 1.0f
+                                            : fminf(0.5f * static_cast<float>(gap + 1),
+                                                    1.0f / fmaxf(one_minus_rho, 1e-6f));
+                    const float k_eff = fmaxf(1.0f, static_cast<float>(last_step) + j_bar);
+                    catchup_bc2_sqrt_rcp = rsqrtf(fmaxf(1.0f - powf(beta2, k_eff), 1e-12f));
+                    catchup_bc1_rcp = 1.0f / fmaxf(1.0f - powf(beta1, k_eff), 1e-12f);
                 }
                 catchup_b1 = __shfl_sync(0xffffffffu, catchup_b1, 0);
                 catchup_b2 = __shfl_sync(0xffffffffu, catchup_b2, 0);
                 catchup_geom = __shfl_sync(0xffffffffu, catchup_geom, 0);
+                catchup_bc1_rcp = __shfl_sync(0xffffffffu, catchup_bc1_rcp, 0);
+                catchup_bc2_sqrt_rcp = __shfl_sync(0xffffffffu, catchup_bc2_sqrt_rcp, 0);
             }
 
             float g_sb[kMaxAttr];
@@ -274,6 +285,7 @@ namespace fast_lfs::optimizer {
             }
 
             float row_lr = lr;
+            float decay_scale = 1.0f;
             bool apply_step = in_range;
             if (in_range && crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
                 crop_damping_mask[prim]) {
@@ -281,6 +293,7 @@ namespace fast_lfs::optimizer {
                     apply_step = false;
                 } else {
                     row_lr *= cropbox_lr_scale;
+                    decay_scale = cropbox_lr_scale;
                 }
             }
 
@@ -292,6 +305,7 @@ namespace fast_lfs::optimizer {
             float local_u_min = kInf, local_u_max = -kInf;
             float local_s_min = kInf, local_s_max = -kInf;
             const float step_size = row_lr * bias_correction1_rcp;
+            const float catchup_step_size = row_lr * catchup_bc1_rcp;
             const float beta1_comp = 1.0f - beta1;
             const float beta2_comp = 1.0f - beta2;
             const bool skip_noop_clamps = allow_lazy && trust_blend_peak && (blend_peak != nullptr);
@@ -311,10 +325,10 @@ namespace fast_lfs::optimizer {
                     C::decode_g1g2_from_us(us_in.x, us_in.y, m, v, sqrt_v);
 
                     float catchup_delta = 0.0f;
-                    if (gap > 0) {
-                        if (apply_step && m != 0.0f) {
-                            const float denom_c = sqrt_v * bias_correction2_sqrt_rcp + eps;
-                            catchup_delta = (comp_step_size * catchup_geom) * m / denom_c;
+                    if (gap > 0 && apply_step) {
+                        if (m != 0.0f) {
+                            const float denom_c = sqrt_v * catchup_bc2_sqrt_rcp + eps;
+                            catchup_delta = (catchup_step_size * lr_mult * catchup_geom) * m / denom_c;
                         }
                         m *= catchup_b1;
                         v *= catchup_b2;
@@ -354,6 +368,9 @@ namespace fast_lfs::optimizer {
                                                     const float cd3, const float sd3,
                                                     const float cd4, const float sd4,
                                                     const float cd5, const float sd5) {
+                    if (!apply_step) {
+                        return;
+                    }
                     const bool do_decay = !flush_only && visible && (color_decay > 0.0f || chroma_decay > 0.0f);
                     const bool rgb_moved = (cd0 != 0.0f || sd0 != 0.0f ||
                                             cd1 != 0.0f || sd1 != 0.0f ||
@@ -390,12 +407,13 @@ namespace fast_lfs::optimizer {
                                 dg_sp = sb_softplus_deriv(rgb_g);
                                 db_sp = sb_softplus_deriv(rgb_b);
                             }
-                            const float lobe_beta = fminf(fmaxf(orig_beta, min_beta), max_beta);
+                            const float lobe_beta = fminf(fmaxf(orig_beta - cd5 - sd5, min_beta), max_beta);
                             const float pos_beta = fmaxf(lobe_beta, 0.0f);
-                            const float eff_color_decay = color_decay * expf(-pos_beta);
-                            rgb_r -= (eff_color_decay + chroma_decay * dev_r) * dr_sp;
-                            rgb_g -= (eff_color_decay + chroma_decay * dev_g) * dg_sp;
-                            rgb_b -= (eff_color_decay + chroma_decay * dev_b) * db_sp;
+                            const float eff_color_decay = (color_decay * decay_scale) * expf(-pos_beta);
+                            const float eff_chroma_decay = chroma_decay * decay_scale;
+                            rgb_r -= (eff_color_decay + eff_chroma_decay * dev_r) * dr_sp;
+                            rgb_g -= (eff_color_decay + eff_chroma_decay * dev_g) * dg_sp;
+                            rgb_b -= (eff_color_decay + eff_chroma_decay * dev_b) * db_sp;
                         }
                         const float clamped_r = fminf(fmaxf(rgb_r, kSbMinRawRgb), kSbMaxRawRgb);
                         const float clamped_g = fminf(fmaxf(rgb_g, kSbMinRawRgb), kSbMaxRawRgb);

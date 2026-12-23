@@ -1068,10 +1068,9 @@ namespace gsplat_lfs {
         }
         GutSubstageProfiler::instance().end_bwd();
 
-        // Apply scaling modifier to scale gradients
-        if (scaling_modifier != 1.0f) {
-            // TODO: Scale v_scales by scaling_modifier
-        }
+        // Log-scale shift (u_eff = u + log(scaling_modifier)) is applied in gsplat_rasterize_forward
+        // and retained in ctx.scales, so dL/du == dL/du_eff with no post-scaling needed here.
+        (void)scaling_modifier;
     }
 
 } // namespace gsplat_lfs

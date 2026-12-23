@@ -350,6 +350,9 @@ namespace fast_lfs::optimizer::kernels::adam {
         float catchup_geom = 0.0f;
         float catchup_rho = 1.0f;
         float catchup_dlog_s = 0.0f;
+        float catchup_bc1_rcp = bias_correction1_rcp;
+        float catchup_bc2_sqrt_rcp = bias_correction2_sqrt_rcp;
+        float catchup_inv_bc2 = inv_bc2;
         if (gap > 0) {
             if ((threadIdx.x & 31) == 0) {
                 const float gf = static_cast<float>(gap);
@@ -361,6 +364,18 @@ namespace fast_lfs::optimizer::kernels::adam {
                 catchup_geom = (fabsf(one_minus_rho) > 1e-6f)
                                    ? (rho * (1.0f - rho_pow) / one_minus_rho)
                                    : gf;
+                // Evaluate bias correction at the geometric-weight center-of-mass step k_eff
+                // across the skipped window [last_step+1, last_step+gap] instead of freezing
+                // wake-step t (avoids early-training bias_correction2 overshoot).
+                const float j_bar = (gap == 1)
+                                        ? 1.0f
+                                        : fminf(0.5f * static_cast<float>(gap + 1),
+                                                1.0f / fmaxf(one_minus_rho, 1e-6f));
+                const float k_eff = fmaxf(1.0f, static_cast<float>(last_step) + j_bar);
+                const float bc2_k = fmaxf(1.0f - powf(beta2, k_eff), 1e-12f);
+                catchup_bc2_sqrt_rcp = rsqrtf(bc2_k);
+                catchup_inv_bc2 = sqrtf(bc2_k);
+                catchup_bc1_rcp = 1.0f / fmaxf(1.0f - powf(beta1, k_eff), 1e-12f);
                 if (fast_zero_ok) {
                     catchup_rho = rho_pow;
                     catchup_dlog_s = gf * half_log_b2;
@@ -371,6 +386,9 @@ namespace fast_lfs::optimizer::kernels::adam {
             catchup_geom = __shfl_sync(0xffffffffu, catchup_geom, 0);
             catchup_rho = __shfl_sync(0xffffffffu, catchup_rho, 0);
             catchup_dlog_s = __shfl_sync(0xffffffffu, catchup_dlog_s, 0);
+            catchup_bc1_rcp = __shfl_sync(0xffffffffu, catchup_bc1_rcp, 0);
+            catchup_bc2_sqrt_rcp = __shfl_sync(0xffffffffu, catchup_bc2_sqrt_rcp, 0);
+            catchup_inv_bc2 = __shfl_sync(0xffffffffu, catchup_inv_bc2, 0);
         }
 
         float row_lr = lr;
@@ -408,6 +426,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         float local_s_min = kInf, local_s_max = -kInf;
         const int row = in_range ? min(n_attr, kMaxAttr) : 0;
         const float step_size = row_lr * bias_correction1_rcp;
+        const float catchup_step_size = row_lr * catchup_bc1_rcp;
         const float beta1_comp = 1.0f - beta1;
         const float beta2_comp = 1.0f - beta2;
 
@@ -510,7 +529,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             const bool ss_active_prim =
                 do_step && has_ss && screen_share_limit > 0.0f && screen_share_limit < 1.0f &&
                 screen_share_penalty > 0.0f && ss_val > screen_share_limit;
-            const float step_dlog_s = catchup_dlog_s + (do_step ? half_log_b2 : 0.0f);
+            const float step_dlog_s = apply_step ? (catchup_dlog_s + (do_step ? half_log_b2 : 0.0f)) : 0.0f;
 
             bool scale_updated = false;
 #pragma unroll
@@ -548,9 +567,9 @@ namespace fast_lfs::optimizer::kernels::adam {
                 } else if (grad == 0.0f && !ss_active_prim && fast_zero_ok &&
                            us_in.y <= 75.0f && (us_in.y + step_dlog_s) >= 22.0f) {
                     float u_cur = us_in.x;
-                    if (gap > 0) {
-                        if (apply_step && u_cur != 0.0f) {
-                            param_sub += (step_size * catchup_geom * inv_bc2) * u_cur;
+                    if (gap > 0 && apply_step) {
+                        if (u_cur != 0.0f) {
+                            param_sub += (catchup_step_size * catchup_geom * catchup_inv_bc2) * u_cur;
                         }
                         u_cur *= catchup_rho;
                     }
@@ -564,10 +583,10 @@ namespace fast_lfs::optimizer::kernels::adam {
                 } else {
                     float m, v, sqrt_v;
                     C::decode_g1g2_from_us(us_in.x, us_in.y, m, v, sqrt_v);
-                    if (gap > 0) {
-                        if (apply_step && m != 0.0f) {
-                            const float denom_c = sqrt_v * bias_correction2_sqrt_rcp + eps;
-                            param_sub += (step_size * catchup_geom) * m / denom_c;
+                    if (gap > 0 && apply_step) {
+                        if (m != 0.0f) {
+                            const float denom_c = sqrt_v * catchup_bc2_sqrt_rcp + eps;
+                            param_sub += (catchup_step_size * catchup_geom) * m / denom_c;
                         }
                         m *= catchup_b1;
                         v *= catchup_b2;
@@ -830,37 +849,81 @@ namespace fast_lfs::optimizer::kernels::adam {
         }
     }
 
-    // after raw gather of packed codes across blocks, re-encode each new
-    // row under its destination block bounds (decode under source bounds).
+    // After raw gather of packed codes across blocks, compute exact block bounds covering
+    // all rows (existing tail rows + newly gathered rows) and re-encode each row under its
+    // destination block bounds.
     template <int BITS>
     __global__ void joint_transcode_gathered_rows_cu(
         uint8_t* packed,
-        const float* bounds,
+        float* bounds,
         const int64_t* indices,
         const int n_new,
         const int old_N,
-        const int n_attr) {
+        const int n_attr,
+        const int start_bidx) {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
-        const int k = blockIdx.x * blockDim.x + threadIdx.x;
-        if (k >= n_new)
-            return;
-        const int64_t src = indices[k];
-        const int64_t dst = static_cast<int64_t>(old_N) + k;
-        if (src < 0)
-            return;
-        const float4 src_mm = *reinterpret_cast<const float4*>(bounds + 4 * static_cast<int>(src / 256));
-        const float4 dst_mm = *reinterpret_cast<const float4*>(bounds + 4 * static_cast<int>(dst / 256));
-        // Same block + identical bounds: codes already correct after raw gather.
-        if (src_mm.x == dst_mm.x && src_mm.y == dst_mm.y &&
-            src_mm.z == dst_mm.z && src_mm.w == dst_mm.w &&
-            (src / 256) == (dst / 256)) {
-            return;
+        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+        constexpr float kInf = 3.402823466e+38f;
+        const int bidx = start_bidx + static_cast<int>(blockIdx.x);
+        const int t = static_cast<int>(threadIdx.x);
+        const int new_N = old_N + n_new;
+        const int p = bidx * kBS + t;
+        const bool in_range = (p < new_N);
+
+        float4 row_mm = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        bool valid_row = false;
+        if (in_range) {
+            if (p < old_N) {
+                row_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
+                valid_row = true;
+            } else {
+                const int64_t src = indices[p - old_N];
+                if (src >= 0 && src < old_N) {
+                    row_mm = *reinterpret_cast<const float4*>(bounds + 4 * static_cast<int>(src / kBS));
+                    valid_row = true;
+                }
+            }
         }
-        for (int a = 0; a < n_attr; ++a) {
-            // Raw gather left src codes at dst; decode with src bounds, encode with dst.
-            const int64_t dst_cell = dst * n_attr + a;
-            const float2 us = C::decode_us(packed, dst_cell, src_mm);
-            C::encode_us(packed, dst_cell, us.x, us.y, dst_mm);
+
+        float local_u_min = kInf, local_u_max = -kInf;
+        float local_s_min = kInf, local_s_max = -kInf;
+        if (valid_row) {
+            const int64_t base_cell = static_cast<int64_t>(p) * n_attr;
+            for (int a = 0; a < n_attr; ++a) {
+                const float2 us = C::decode_us(packed, base_cell + a, row_mm);
+                local_u_min = fminf(local_u_min, us.x);
+                local_u_max = fmaxf(local_u_max, us.x);
+                local_s_min = fminf(local_s_min, us.y);
+                local_s_max = fmaxf(local_s_max, us.y);
+            }
+        }
+
+        const float4 red = geosun::splat::core::warp_ops::block_reduce_min4(
+            make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
+        const float u_min = red.x;
+        const float u_max = -red.y;
+        const float s_min = red.z;
+        const float s_max = -red.w;
+
+        __shared__ float4 sm_new_mm;
+        if (t == 0) {
+            sm_new_mm = (u_min > u_max)
+                            ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                            : make_float4(u_min, u_max, s_min, s_max);
+        }
+        __syncthreads();
+        const float4 new_mm = sm_new_mm;
+
+        if (valid_row && !joint_bounds_equal(row_mm, new_mm)) {
+            const int64_t base_cell = static_cast<int64_t>(p) * n_attr;
+            for (int a = 0; a < n_attr; ++a) {
+                const float2 us = C::decode_us(packed, base_cell + a, row_mm);
+                C::encode_us(packed, base_cell + a, us.x, us.y, new_mm);
+            }
+        }
+        __syncthreads();
+        if (t == 0) {
+            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
         }
     }
 

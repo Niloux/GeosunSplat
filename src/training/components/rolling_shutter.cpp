@@ -17,8 +17,9 @@
 namespace geosun::splat::training {
 
     namespace {
-        // GeosunPre's operating range for the SO(3) rolling-shutter model, in radians and seconds.
-        constexpr double MAX_ROTATION = 0.10;
+        // GeosunPre's operating range for the SO(3) rolling-shutter model, in radians and seconds
+        // (must match GeosunPre docs/output.md ShutterRotationBound = 0.25 rad).
+        constexpr double MAX_ROTATION = 0.25;
         constexpr double MAX_READOUT = 0.05;
         constexpr double TRANSLATION_TOLERANCE = 1e-8;
 
@@ -147,9 +148,9 @@ namespace geosun::splat::training {
         }
 
         // World-to-camera of readout coordinate s for gsplat, which slerps the rotation and
-        // lerps the translation between two such poses. GeosunPre's SO(3) model is
-        //   exp(s [w]x) (R X + t - s d)
-        // so the exact translation at readout coordinate s is exp(s [w]x) (t - s d).
+        // linearly interpolates the world camera center C(s) = -R(s)^T t(s) between two such poses.
+        // GeosunPre's SO(3) model is exp(s [w]x) (R X + t - s d), under which
+        // C(s) = -R^T t + s R^T d is strictly linear in s and t(s) = exp(s [w]x) (t - s d).
         std::array<float, 16> readout_pose(const core::RollingShutterMotion& motion,
                                            const std::array<float, 9>& rotation,
                                            const std::array<float, 3>& translation,

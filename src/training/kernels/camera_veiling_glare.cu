@@ -54,6 +54,7 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ grad_fg_chw,
             const float* __restrict__ grad_scene_chw,
             const float* __restrict__ bg_chw,
+            const float* __restrict__ obs_weight_hw,
             float* __restrict__ grad_alpha_hw,
             const int hw) {
             const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -65,7 +66,8 @@ namespace geosun::splat::training::kernels {
                 const int off = c * hw + idx;
                 corr += (grad_fg_chw[off] - grad_scene_chw[off]) * bg_chw[off];
             }
-            grad_alpha_hw[idx] += corr;
+            const float weight = (obs_weight_hw != nullptr) ? obs_weight_hw[idx] : 1.0f;
+            grad_alpha_hw[idx] += weight * corr;
         }
 
         __global__ void veiling_glare_forward_chw_kernel(
@@ -360,14 +362,15 @@ namespace geosun::splat::training::kernels {
         float* grad_alpha_hw,
         const int h,
         const int w,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float* obs_weight_hw) {
         const int hw = h * w;
         if (hw <= 0)
             return;
         stream = resolve_stream(stream);
         const int blocks = (hw + kBlockSize - 1) / kBlockSize;
         accumulate_bg_alpha_grad_correction_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            grad_fg_chw, grad_scene_chw, bg_chw, grad_alpha_hw, hw);
+            grad_fg_chw, grad_scene_chw, bg_chw, obs_weight_hw, grad_alpha_hw, hw);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.veiling_glare.bg_alpha_grad_corr");
     }
 

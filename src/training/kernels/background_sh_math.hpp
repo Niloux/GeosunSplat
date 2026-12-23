@@ -8,6 +8,7 @@
 // with d the unit world direction of the pixel's ray and Y_k the real spherical harmonics up to degree three. Zero
 // coefficients give a neutral grey. Host and device share these functions, so tests evaluate the same model in double.
 
+#include "core/fisheye_model.hpp"
 #include "core/skybox_sh_snapshot.hpp"
 
 #include <algorithm>
@@ -48,6 +49,9 @@ namespace geosun::splat::training::background_sh {
         T radial[6]{};
         T tangential[4]{};
         bool has_distortion = false;
+        // Optional precomputed fisheye monotonic domain cap (computed once on host for GPU hot paths).
+        T fisheye_max_angle = T(0);
+        T fisheye_max_norm_dist = T(0);
     };
 
     namespace detail {
@@ -80,111 +84,33 @@ namespace geosun::splat::training::background_sh {
             return eval_poly_horner(coeffs, x * x);
         }
 
-        // Mirrors compute_opencv_fisheye_max_angle in gsplat/Cameras.cuh.
-        template <typename T>
-        LFS_SKY_HD T compute_opencv_fisheye_max_angle(const T a, const T b, const T c) {
-            const T inf_val = std::numeric_limits<T>::max();
-            if (c == T(0)) {
-                if (b == T(0)) {
-                    return a >= T(0) ? inf_val : (-T(1) / a);
-                }
-                T delta = a * a - T(4) * b;
-                if (delta >= T(0)) {
-                    delta = std::sqrt(delta) - a;
-                    if (delta > T(0)) {
-                        return T(2) / delta;
-                    }
-                }
-            } else {
-                const T boc = b / c;
-                const T boc2 = boc * boc;
-                const T t1 = (T(9) * a * boc - T(2) * b * boc2 - T(27)) / c;
-                const T t2 = T(3) * a / c - boc2;
-                const T delta = t1 * t1 + T(4) * t2 * t2 * t2;
-                if (delta >= T(0)) {
-                    const T d2 = std::sqrt(delta);
-                    const T cube_root = std::cbrt((d2 + t1) / T(2));
-                    if (cube_root != T(0)) {
-                        const T soln = (cube_root - (t2 / cube_root) - boc) / T(3);
-                        if (soln > T(0)) {
-                            return soln;
-                        }
-                    }
-                } else {
-                    const T theta = std::atan2(std::sqrt(-delta), t1) / T(3);
-                    constexpr T two_third_pi = T(2) * T(3.14159265358979323846) / T(3);
-                    const T t3 = T(2) * std::sqrt(-t2);
-                    T soln = inf_val;
-                    for (int i = -1; i <= 1; ++i) {
-                        const T angle = theta + static_cast<T>(i) * two_third_pi;
-                        const T s = (t3 * std::cos(angle) - boc) / T(3);
-                        if (s > T(0)) {
-                            soln = std::min(soln, s);
-                        }
-                    }
-                    return soln;
-                }
-            }
-            return inf_val;
-        }
-
+        // Delegates to shared core/fisheye_model.hpp (matches gsplat/Cameras.cuh identically).
         template <typename T>
         LFS_SKY_HD T solve_fisheye_theta(const std::array<T, 5>& forward_poly_odd,
                                          const std::array<T, 5>& dforward_poly_even,
                                          const T init_slope,
+                                         const T max_angle,
+                                         const T max_norm_dist,
                                          const T target_delta,
                                          bool& converged) {
-            T theta = init_slope * target_delta;
-            converged = false;
-            for (int iter = 0; iter < 20; ++iter) {
-                const T dfdx = eval_poly_even_horner(dforward_poly_even, theta);
-                if (dfdx == T(0) || !is_finite(dfdx)) {
-                    break;
-                }
-                const T residual = eval_poly_odd_horner(forward_poly_odd, theta) - target_delta;
-                const T dx = residual / dfdx;
-                theta -= dx;
-                if (std::abs(dx) < T(1e-6)) {
-                    converged = true;
-                    break;
-                }
-            }
-            return theta;
+            return geosun::splat::core::fisheye::eval_fisheye_inverse_bounded<20, T>(
+                forward_poly_odd, dforward_poly_even, init_slope, max_angle, max_norm_dist, target_delta, converged);
         }
 
         template <typename T>
-        LFS_SKY_HD T fisheye_max_angle(const T k1, const T k2, const T k3, const T k4,
+        LFS_SKY_HD T fisheye_max_angle(const T k1_in, const T k2_in, const T k3_in, const T k4_in,
                                        const int width, const int height,
-                                       const T fx, const T fy, const T cx, const T cy,
-                                       const std::array<T, 5>& dforward_poly_even) {
-            constexpr T pi_val = T(3.14159265358979323846);
-            T max_angle = std::numeric_limits<T>::max();
-            if (k4 == T(0)) {
-                const T r = compute_opencv_fisheye_max_angle(T(3) * k1, T(5) * k2, T(7) * k3);
-                max_angle = r > T(0) && is_finite(r) ? std::sqrt(r) : std::numeric_limits<T>::max();
-            } else {
-                const std::array<T, 4> ddforward_poly_odd{T(6) * k1, T(20) * k2, T(42) * k3, T(72) * k4};
-                T x = T(1.57);
-                bool converged = false;
-                for (int iter = 0; iter < 20; ++iter) {
-                    const T dfdx = eval_poly_odd_horner(ddforward_poly_odd, x);
-                    if (dfdx == T(0) || !is_finite(dfdx)) {
-                        break;
-                    }
-                    const T dx = eval_poly_even_horner(dforward_poly_even, x) / dfdx;
-                    x -= dx;
-                    if (std::abs(dx) < T(1e-6)) {
-                        converged = true;
-                        break;
-                    }
-                }
-                max_angle = (converged && x > T(0)) ? x : std::numeric_limits<T>::max();
-            }
-            const T max_diag_x = std::max(static_cast<T>(width) - cx, cx);
-            const T max_diag_y = std::max(static_cast<T>(height) - cy, cy);
-            const T max_radius_pixels = std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
-            return std::min(std::min(max_angle, pi_val),
-                            std::max(max_radius_pixels / fx, max_radius_pixels / fy));
+                                       const T fx, const T fy, const T cx, const T cy) {
+            const double max_diag_x = std::max(static_cast<double>(width) - static_cast<double>(cx),
+                                               static_cast<double>(cx));
+            const double max_diag_y = std::max(static_cast<double>(height) - static_cast<double>(cy),
+                                               static_cast<double>(cy));
+            const double max_radius_pixels = std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
+            const double max_distorted_radius = std::max(
+                max_radius_pixels / static_cast<double>(fx),
+                max_radius_pixels / static_cast<double>(fy));
+            return geosun::splat::core::fisheye::compute_fisheye_max_angle<T>(
+                k1_in, k2_in, k3_in, k4_in, static_cast<T>(max_distorted_radius));
         }
 
     } // namespace detail
@@ -227,14 +153,18 @@ namespace geosun::splat::training::background_sh {
                 const T k4 = dist.radial[3];
                 const std::array<T, 5> forward_poly_odd{T(1), k1, k2, k3, k4};
                 const std::array<T, 5> dforward_poly_even{T(1), T(3) * k1, T(5) * k2, T(7) * k3, T(9) * k4};
-                const T max_angle = detail::fisheye_max_angle(k1, k2, k3, k4, width, height, fx, fy, cx, cy,
-                                                              dforward_poly_even);
-                const T max_norm_dist = detail::eval_poly_odd_horner(forward_poly_odd, max_angle);
+                const T max_angle = (dist.fisheye_max_angle > T(0))
+                                        ? dist.fisheye_max_angle
+                                        : detail::fisheye_max_angle(k1, k2, k3, k4, width, height, fx, fy, cx, cy);
+                const T max_norm_dist = (dist.fisheye_max_norm_dist > T(0))
+                                            ? dist.fisheye_max_norm_dist
+                                            : detail::eval_poly_odd_horner(forward_poly_odd, max_angle);
                 const T delta = std::sqrt(u * u + v * v);
                 if (max_norm_dist > T(0) && detail::is_finite(max_norm_dist)) {
                     bool converged = false;
                     const T theta = detail::solve_fisheye_theta(
-                        forward_poly_odd, dforward_poly_even, max_angle / max_norm_dist, delta, converged);
+                        forward_poly_odd, dforward_poly_even, max_angle / max_norm_dist,
+                        max_angle, max_norm_dist, delta, converged);
                     if (converged && theta >= T(0) && theta < max_angle) {
                         if (delta >= T(1e-6)) {
                             const T s = std::sin(theta) / delta;
@@ -271,11 +201,12 @@ namespace geosun::splat::training::background_sh {
                 const T sy1 = dist.tangential[3];
                 const std::array<T, 5> forward_poly_odd{T(1), k1, k2, k3, k4};
                 const std::array<T, 5> dforward_poly_even{T(1), T(3) * k1, T(5) * k2, T(7) * k3, T(9) * k4};
-                const T max_angle = detail::fisheye_max_angle(k1, k2, k3, k4, width, height, fx, fy, cx, cy,
-                                                              dforward_poly_even);
-                const T max_norm_dist = std::max(
-                    static_cast<T>(width) / T(2) / fx,
-                    static_cast<T>(height) / T(2) / fy);
+                const T max_angle = (dist.fisheye_max_angle > T(0))
+                                        ? dist.fisheye_max_angle
+                                        : detail::fisheye_max_angle(k1, k2, k3, k4, width, height, fx, fy, cx, cy);
+                const T max_norm_dist = (dist.fisheye_max_norm_dist > T(0))
+                                            ? dist.fisheye_max_norm_dist
+                                            : detail::eval_poly_odd_horner(forward_poly_odd, max_angle);
                 if (max_norm_dist > T(0) && detail::is_finite(max_norm_dist)) {
                     const T init_slope = max_angle / max_norm_dist;
                     T rx = u;
@@ -295,7 +226,8 @@ namespace geosun::splat::training::background_sh {
                         const T thetad = std::sqrt(rx * rx + ry * ry);
                         bool converged = false;
                         theta = detail::solve_fisheye_theta(
-                            forward_poly_odd, dforward_poly_even, init_slope, thetad, converged);
+                            forward_poly_odd, dforward_poly_even, init_slope,
+                            max_angle, max_norm_dist, thetad, converged);
                         if (!converged || theta < T(0) || theta >= max_angle) {
                             ok = false;
                             break;

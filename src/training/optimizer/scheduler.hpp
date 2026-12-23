@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <istream>
 #include <ostream>
+#include <unordered_map>
 #include <vector>
 
 namespace geosun::splat::training {
@@ -127,6 +128,7 @@ namespace geosun::splat::training {
         int current_step_;
         double initial_lr_;
         std::vector<ParamType> params_to_update_; // Empty = only global LR
+        std::unordered_map<ParamType, double> initial_param_lrs_;
     };
 
 } // namespace geosun::splat::training

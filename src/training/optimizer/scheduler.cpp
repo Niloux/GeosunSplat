@@ -25,8 +25,19 @@ namespace geosun::splat::training {
           warmup_start_factor_(warmup_start_factor),
           current_step_(0),
           params_to_update_(params_to_update) {
-        // Store initial learning rate
+        // Store initial learning rates before applying initial warmup factor for step 0.
         initial_lr_ = optimizer.get_lr();
+        for (auto param_type : params_to_update_) {
+            if (optimizer.has_param_lr(param_type)) {
+                initial_param_lrs_[param_type] = optimizer.get_param_lr(param_type);
+            }
+        }
+        if (warmup_steps_ > 0 && warmup_start_factor_ != 1.0) {
+            optimizer_.set_lr(static_cast<float>(initial_lr_ * warmup_start_factor_));
+            for (const auto& [param_type, base_lr] : initial_param_lrs_) {
+                optimizer_.set_param_lr(param_type, base_lr * warmup_start_factor_);
+            }
+        }
     }
 
     void ExponentialLR::step() {
@@ -126,18 +137,21 @@ namespace geosun::splat::training {
                 }
             }
         } else {
-            // Update specified per-parameter LRs
-            double lr_ratio = new_global_lr / old_global_lr;
-            LOG_DEBUG("WarmupExponentialLR::step() [{}] - step {}/{}: ratio={:.6f}",
-                      phase, current_step_, warmup_steps_, lr_ratio);
+            // Update specified per-parameter LRs directly from stored initial LRs (immune to
+            // old_global_lr == 0 when warmup_start_factor_ == 0 and free of cumulative drift).
+            const double lr_ratio = (old_global_lr > 0.0) ? (new_global_lr / old_global_lr) : 0.0;
+            LOG_DEBUG("WarmupExponentialLR::step() [{}] - step {}/{}: scale={:.6f}",
+                      phase, current_step_, warmup_steps_, scale_factor);
 
             for (auto param_type : params_to_update_) {
                 if (optimizer_.has_param_lr(param_type)) {
-                    // Use double precision to avoid LR drift!
-                    double current_param_lr = optimizer_.get_param_lr(param_type);
-                    double new_param_lr = current_param_lr * lr_ratio;
-                    LOG_DEBUG("  {} LR: {:.15e} → {:.15e} (ratio: {:.6f})",
-                              param_names.at(param_type), current_param_lr, new_param_lr, lr_ratio);
+                    const double current_param_lr = optimizer_.get_param_lr(param_type);
+                    const auto base_it = initial_param_lrs_.find(param_type);
+                    const double new_param_lr = (base_it != initial_param_lrs_.end())
+                                                    ? (base_it->second * scale_factor)
+                                                    : (current_param_lr * lr_ratio);
+                    LOG_DEBUG("  {} LR: {:.15e} → {:.15e} (scale: {:.6f})",
+                              param_names.at(param_type), current_param_lr, new_param_lr, scale_factor);
                     optimizer_.set_param_lr(param_type, new_param_lr);
                 } else {
                     LOG_WARN("  {} LR: not explicitly set, cannot update", param_names.at(param_type));
@@ -156,6 +170,7 @@ namespace geosun::splat::training {
         constexpr uint32_t SCHED_EXPONENTIAL_MAGIC = 0x4C465345; // "LFSE"
         constexpr uint32_t SCHED_WARMUP_MAGIC = 0x4C465357;      // "LFSW"
         constexpr uint32_t SCHED_VERSION = 1;
+        constexpr uint32_t SCHED_WARMUP_VERSION = 2;
     } // namespace
 
     void ExponentialLR::serialize(std::ostream& os) const {
@@ -222,7 +237,7 @@ namespace geosun::splat::training {
 
     void WarmupExponentialLR::serialize(std::ostream& os) const {
         os.write(reinterpret_cast<const char*>(&SCHED_WARMUP_MAGIC), sizeof(SCHED_WARMUP_MAGIC));
-        os.write(reinterpret_cast<const char*>(&SCHED_VERSION), sizeof(SCHED_VERSION));
+        os.write(reinterpret_cast<const char*>(&SCHED_WARMUP_VERSION), sizeof(SCHED_WARMUP_VERSION));
 
         // Write state
         os.write(reinterpret_cast<const char*>(&gamma_), sizeof(gamma_));
@@ -239,6 +254,23 @@ namespace geosun::splat::training {
             os.write(reinterpret_cast<const char*>(&param_val), sizeof(param_val));
         }
 
+        // Write initial_param_lrs_ explicitly so step-0 warmup_start_factor == 0 checkpoints
+        // preserve per-parameter base learning rates cleanly across resume.
+        std::vector<std::pair<uint8_t, double>> initial_lrs_ordered;
+        initial_lrs_ordered.reserve(initial_param_lrs_.size());
+        for (const auto param : AdamOptimizer::all_param_types()) {
+            const auto it = initial_param_lrs_.find(param);
+            if (it != initial_param_lrs_.end()) {
+                initial_lrs_ordered.emplace_back(static_cast<uint8_t>(param), it->second);
+            }
+        }
+        const uint32_t num_initial_lrs = static_cast<uint32_t>(initial_lrs_ordered.size());
+        os.write(reinterpret_cast<const char*>(&num_initial_lrs), sizeof(num_initial_lrs));
+        for (const auto& [param_val, base_lr] : initial_lrs_ordered) {
+            os.write(reinterpret_cast<const char*>(&param_val), sizeof(param_val));
+            os.write(reinterpret_cast<const char*>(&base_lr), sizeof(base_lr));
+        }
+
         LOG_DEBUG("Serialized WarmupExponentialLR: step={}, initial_lr={}", current_step_, initial_lr_);
     }
 
@@ -250,7 +282,7 @@ namespace geosun::splat::training {
         if (magic != SCHED_WARMUP_MAGIC) {
             throw std::runtime_error("Invalid WarmupExponentialLR checkpoint: wrong magic");
         }
-        if (version != SCHED_VERSION) {
+        if (version != SCHED_VERSION && version != SCHED_WARMUP_VERSION) {
             throw std::runtime_error("Unsupported WarmupExponentialLR checkpoint version");
         }
 
@@ -292,12 +324,50 @@ namespace geosun::splat::training {
             params_to_update.push_back(static_cast<ParamType>(param_val));
         }
 
+        std::unordered_map<ParamType, double> initial_param_lrs;
+        if (version == SCHED_WARMUP_VERSION) {
+            uint32_t num_initial_lrs = 0;
+            geosun::splat::core::serialization_detail::read_exact(
+                is, &num_initial_lrs, sizeof(num_initial_lrs), "warmup scheduler initial param lr count");
+            if (num_initial_lrs > AdamOptimizer::all_param_types().size())
+                throw std::runtime_error("Invalid WarmupExponentialLR checkpoint: too many initial param lrs");
+            std::array<bool, 6> seen_initial{};
+            for (uint32_t i = 0; i < num_initial_lrs; ++i) {
+                uint8_t param_val = 0;
+                double base_lr = 0.0;
+                geosun::splat::core::serialization_detail::read_exact(
+                    is, &param_val, sizeof(param_val), "warmup scheduler initial param id");
+                geosun::splat::core::serialization_detail::read_exact(
+                    is, &base_lr, sizeof(base_lr), "warmup scheduler initial param lr");
+                if (param_val >= seen_initial.size() || seen_initial[param_val] ||
+                    !std::isfinite(base_lr) || base_lr < 0.0) {
+                    throw std::runtime_error("Invalid WarmupExponentialLR checkpoint: invalid initial param lr");
+                }
+                seen_initial[param_val] = true;
+                initial_param_lrs[static_cast<ParamType>(param_val)] = base_lr;
+            }
+        } else {
+            const double current_scale =
+                (warmup_steps > 0 && current_step <= warmup_steps)
+                    ? (warmup_start_factor + (1.0 - warmup_start_factor) *
+                                                 (static_cast<double>(current_step) / warmup_steps))
+                    : std::pow(gamma, std::max(0, current_step - warmup_steps));
+            if (current_scale > 0.0) {
+                for (auto param_type : params_to_update) {
+                    if (optimizer_.has_param_lr(param_type)) {
+                        initial_param_lrs[param_type] = optimizer_.get_param_lr(param_type) / current_scale;
+                    }
+                }
+            }
+        }
+
         gamma_ = gamma;
         warmup_steps_ = warmup_steps;
         warmup_start_factor_ = warmup_start_factor;
         current_step_ = current_step;
         initial_lr_ = initial_lr;
         params_to_update_ = std::move(params_to_update);
+        initial_param_lrs_ = std::move(initial_param_lrs);
 
         LOG_DEBUG("Deserialized WarmupExponentialLR: step={}, initial_lr={}", current_step_, initial_lr_);
     }
@@ -309,6 +379,7 @@ namespace geosun::splat::training {
         std::swap(current_step_, loaded.current_step_);
         std::swap(initial_lr_, loaded.initial_lr_);
         params_to_update_.swap(loaded.params_to_update_);
+        initial_param_lrs_.swap(loaded.initial_param_lrs_);
     }
 
 } // namespace geosun::splat::training

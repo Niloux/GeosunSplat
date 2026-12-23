@@ -32,7 +32,8 @@ namespace geosun::splat::training::kernels {
 
     // Chain-rule correction to dL/d(alpha) when spatial lighting acts only on foreground F
     // and not on background B (where R = F + (1 - alpha) * B):
-    //   grad_alpha += sum_{c=0..2} (grad_fg[c] - grad_scene[c]) * bg[c]
+    //   grad_alpha += w * sum_{c=0..2} (grad_fg[c] - grad_scene[c]) * bg[c]
+    // where w = obs_weight_hw[idx] if provided (matching obs_weight scaling of grad_fg), else 1.
     void launch_accumulate_bg_alpha_grad_correction(
         const float* grad_fg_chw,
         const float* grad_scene_chw,
@@ -40,7 +41,8 @@ namespace geosun::splat::training::kernels {
         float* grad_alpha_hw,
         int h,
         int w,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* obs_weight_hw = nullptr);
 
     // Non-negative bilinear additive veiling-glare field forward (in-place on rgb_chw [3, h, w]):
     //   rgb[c, y, x] += max(0, bilinear(grid_cam[c], y, x))

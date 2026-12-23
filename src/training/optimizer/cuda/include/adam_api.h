@@ -225,15 +225,15 @@ namespace fast_lfs::optimizer {
         std::uint16_t value,
         cudaStream_t stream = nullptr);
 
-    // re-encode gathered joint rows under destination block bounds.
+    // Re-encode gathered joint rows and update destination block bounds.
     void joint_transcode_gathered_rows_at_indices(
         std::uint8_t* packed,
-        const float* bounds,
+        float* bounds,
         const int64_t* indices_device,
-        const int n_new,
-        const int old_N,
-        const int n_attr,
-        const int bits,
+        int n_new,
+        int old_N,
+        int n_attr,
+        int bits,
         cudaStream_t stream = nullptr);
 
 } // namespace fast_lfs::optimizer

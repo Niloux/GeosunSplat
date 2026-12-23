@@ -160,15 +160,13 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor tv_loss_gpu();
         geosun::splat::core::Tensor tv_loss_gpu(int image_idx);
 
-        /// Accumulate TV loss gradients into the current image slice (+=).
-        void tv_backward(float tv_weight);
+        /// Accumulate TV loss gradients into the specified image slice (+=).
         void tv_backward(float tv_weight, int image_idx);
 
         /// Adam + projection + scheduler for the image trained this iteration.
         void step_image(int image_idx, float tv_weight);
 
-        /// Apply Adam with all accumulated gradients
-        void optimizer_step();
+        /// Apply Adam with all accumulated gradients for the specified image slice
         void optimizer_step(int image_idx, bool zero_grad_after = false);
 
         /// Clear gradients for next iteration

@@ -23,6 +23,7 @@
 #pragma nv_diag_default = esa_on_defaulted_function_ignored
 
 #include "Cameras.h"
+#include "core/fisheye_model.hpp"
 
 template <typename T, std::size_t N>
 __device__ std::array<T, N> make_array(const T* ptr) {
@@ -39,11 +40,13 @@ struct RollingShutterParameters {
     glm::fquat q_start;
     glm::fvec3 t_end;
     glm::fquat q_end;
+    glm::fvec3 c_start; // World camera center at shutter start: -R_start^T t_start
+    glm::fvec3 c_end;   // World camera center at shutter end:   -R_end^T t_end
 
     __device__
     RollingShutterParameters(const float* se3_start, const float* se3_end) {
         // input is row-major, but glm is column-major
-        q_start = glm::quat_cast(glm::mat3(
+        const glm::mat3 R_start(
             se3_start[0],
             se3_start[4],
             se3_start[8],
@@ -52,14 +55,17 @@ struct RollingShutterParameters {
             se3_start[9],
             se3_start[2],
             se3_start[6],
-            se3_start[10]));
+            se3_start[10]);
+        q_start = glm::quat_cast(R_start);
         t_start = glm::fvec3(se3_start[3], se3_start[7], se3_start[11]);
+        c_start = -(glm::transpose(R_start) * t_start);
 
         if (se3_end == nullptr) {
             q_end = q_start;
             t_end = t_start;
+            c_end = c_start;
         } else {
-            q_end = glm::quat_cast(glm::mat3(
+            const glm::mat3 R_end(
                 se3_end[0],
                 se3_end[4],
                 se3_end[8],
@@ -68,8 +74,10 @@ struct RollingShutterParameters {
                 se3_end[9],
                 se3_end[2],
                 se3_end[6],
-                se3_end[10]));
+                se3_end[10]);
+            q_end = glm::quat_cast(R_end);
             t_end = glm::fvec3(se3_end[3], se3_end[7], se3_end[11]);
+            c_end = -(glm::transpose(R_end) * t_end);
         }
     }
 };
@@ -258,15 +266,16 @@ struct CameraRay {
 struct ShutterPose {
     glm::fvec3 t;
     glm::fquat q;
+    glm::fvec3 c; // World camera center: -R^T t (interpolated linearly across rolling-shutter scanlines)
 
     inline __device__ auto camera_world_position() const -> glm::fvec3 {
-        return glm::rotate(glm::inverse(q), -t);
+        return c;
     }
 
     inline __device__ auto camera_ray_to_world_ray(glm::fvec3 const& camera_ray) const -> WorldRay {
         auto const R_inv = glm::mat3_cast(glm::inverse(q));
 
-        return {-R_inv * t, R_inv * camera_ray, true, camera_ray.z};
+        return {c, R_inv * camera_ray, true, camera_ray.z};
     }
 };
 
@@ -289,7 +298,9 @@ inline __device__ float slerp_sin_f32(float x) {
 
 struct FastRollingShutter {
     glm::fvec3 t_start;
-    glm::fvec3 dt;
+    glm::fvec3 t_end;
+    glm::fvec3 c_start;
+    glm::fvec3 dc;
     glm::fquat q_start;
     glm::fquat q_end; // hemisphere-aligned with q_start (dot >= 0)
     float angle;
@@ -297,7 +308,9 @@ struct FastRollingShutter {
 
     __device__ void init(RollingShutterParameters const& rs) {
         t_start = rs.t_start;
-        dt = rs.t_end - rs.t_start;
+        t_end = rs.t_end;
+        c_start = rs.c_start;
+        dc = rs.c_end - rs.c_start;
         q_start = rs.q_start;
         q_end = rs.q_end;
         float c = glm::dot(q_start, q_end);
@@ -321,17 +334,21 @@ inline __device__ auto interpolate_shutter_pose_fast(
     float relative_frame_time,
     FastRollingShutter const& frs) -> ShutterPose {
     if (relative_frame_time == 0.0f) {
-        return {frs.t_start, frs.q_start};
+        return {frs.t_start, frs.q_start, frs.c_start};
     }
-    const auto translation = frs.t_start + relative_frame_time * frs.dt;
+    glm::fquat rotation;
     if (frs.use_nlerp) {
-        const auto rotation = fast_normalize_quat(frs.q_start + relative_frame_time * (frs.q_end - frs.q_start));
-        return {translation, rotation};
+        rotation = fast_normalize_quat(frs.q_start + relative_frame_time * (frs.q_end - frs.q_start));
+    } else {
+        const float start_weight = slerp_sin_f32((1.0f - relative_frame_time) * frs.angle);
+        const float end_weight = slerp_sin_f32(relative_frame_time * frs.angle);
+        rotation = fast_normalize_quat(start_weight * frs.q_start + end_weight * frs.q_end);
     }
-    const float start_weight = slerp_sin_f32((1.0f - relative_frame_time) * frs.angle);
-    const float end_weight = slerp_sin_f32(relative_frame_time * frs.angle);
-    const auto rotation = fast_normalize_quat(start_weight * frs.q_start + end_weight * frs.q_end);
-    return {translation, rotation};
+    // Interpolate world camera center C(t) linearly and reconstruct w2c translation t(t) = -R(t) C(t)
+    // to preserve world translation invariance and match GeosunPre's SO(3) rolling-shutter model exactly.
+    const glm::fvec3 center = frs.c_start + relative_frame_time * frs.dc;
+    const glm::fvec3 translation = -glm::rotate(rotation, center);
+    return {translation, rotation, center};
 }
 
 inline __device__ auto interpolate_shutter_pose(
@@ -340,9 +357,8 @@ inline __device__ auto interpolate_shutter_pose(
     auto const t_start = rolling_shutter_parameters.t_start;
     auto const q_start = rolling_shutter_parameters.q_start;
     if (relative_frame_time == 0.0f) {
-        return {t_start, q_start};
+        return {t_start, q_start, rolling_shutter_parameters.c_start};
     }
-    auto const t_end = rolling_shutter_parameters.t_end;
     auto q_end = rolling_shutter_parameters.q_end;
     float cosine = glm::dot(q_start, q_end);
     if (cosine < 0.0f) {
@@ -350,19 +366,21 @@ inline __device__ auto interpolate_shutter_pose(
         cosine = -cosine;
     }
 
-    const auto translation = t_start + relative_frame_time * (t_end - t_start);
+    glm::fquat rotation;
     // Interpolate nearby rotations without trigonometry and normalize both paths.
     if (cosine > 0.9995f) {
-        const auto rotation = fast_normalize_quat(q_start + relative_frame_time * (q_end - q_start));
-        return {translation, rotation};
+        rotation = fast_normalize_quat(q_start + relative_frame_time * (q_end - q_start));
+    } else {
+        const float angle = acosf(fminf(1.0f, cosine));
+        const float start_weight = slerp_sin_f32((1.0f - relative_frame_time) * angle);
+        const float end_weight = slerp_sin_f32(relative_frame_time * angle);
+        // Normalization cancels the common Slerp denominator sin(angle).
+        rotation = fast_normalize_quat(start_weight * q_start + end_weight * q_end);
     }
-
-    const float angle = acosf(fminf(1.0f, cosine));
-    const float start_weight = slerp_sin_f32((1.0f - relative_frame_time) * angle);
-    const float end_weight = slerp_sin_f32(relative_frame_time * angle);
-    // Normalization cancels the common Slerp denominator sin(angle).
-    const auto rotation = fast_normalize_quat(start_weight * q_start + end_weight * q_end);
-    return {translation, rotation};
+    const glm::fvec3 center = rolling_shutter_parameters.c_start +
+                              relative_frame_time * (rolling_shutter_parameters.c_end - rolling_shutter_parameters.c_start);
+    const glm::fvec3 translation = -glm::rotate(rotation, center);
+    return {translation, rotation, center};
 }
 
 template <class DerivedCameraModel>
@@ -443,7 +461,6 @@ struct BaseCameraModel {
 
         auto const t_start = rolling_shutter_parameters.t_start;
         auto const q_start = rolling_shutter_parameters.q_start;
-        auto const t_end = rolling_shutter_parameters.t_end;
         auto const q_end = rolling_shutter_parameters.q_end;
 
         if (derived->parameters.shutter_type == ShutterType::GLOBAL) {
@@ -456,16 +473,18 @@ struct BaseCameraModel {
         }
 
         auto image_points_rs_prev = glm::fvec2{};
-        auto prev_t = -1.f;
+        auto prev_t = 0.f;
+        bool has_prev_t = false;
         uint32_t start_iter = 0;
 
         if (init_relative_time >= 0.f) {
             const auto pose = interpolate_shutter_pose(init_relative_time, rolling_shutter_parameters);
             auto const proj_init = derived->camera_ray_to_image_point(
-                glm::rotate(pose.q, world_point) + pose.t, margin_factor);
+                glm::rotate(pose.q, world_point - pose.c), margin_factor);
             if (proj_init.valid_flag) {
                 image_points_rs_prev = proj_init.imagePoint;
                 prev_t = init_relative_time;
+                has_prev_t = true;
                 start_iter = 1;
             }
         }
@@ -474,12 +493,12 @@ struct BaseCameraModel {
             // Always perform transformation using start pose first; only project
             // end pose if start projection fails.
             auto const projection_start = derived->camera_ray_to_image_point(
-                glm::rotate(q_start, world_point) + t_start, margin_factor);
+                glm::rotate(q_start, world_point - rolling_shutter_parameters.c_start), margin_factor);
             if (projection_start.valid_flag) {
                 image_points_rs_prev = projection_start.imagePoint;
             } else {
                 auto const projection_end = derived->camera_ray_to_image_point(
-                    glm::rotate(q_end, world_point) + t_end, margin_factor);
+                    glm::rotate(q_end, world_point - rolling_shutter_parameters.c_end), margin_factor);
                 if (projection_end.valid_flag) {
                     image_points_rs_prev = projection_end.imagePoint;
                 } else {
@@ -489,18 +508,22 @@ struct BaseCameraModel {
         }
 
         // Compute the new timestamp and project again
-        auto relative_frame_time = prev_t >= 0.f ? prev_t : 0.f;
+        auto relative_frame_time = has_prev_t ? prev_t : 0.f;
         for (size_t j = start_iter; j < N_ROLLING_SHUTTER_ITERATIONS; ++j) {
             relative_frame_time =
                 shutter_relative_frame_time(image_points_rs_prev);
-            if (prev_t >= 0.f && fabsf(relative_frame_time - prev_t) < 1e-4f) {
+            if (has_prev_t && fabsf(relative_frame_time - prev_t) < 1e-4f) {
                 break;
             }
             prev_t = relative_frame_time;
+            has_prev_t = true;
 
             const auto pose = interpolate_shutter_pose(relative_frame_time, rolling_shutter_parameters);
             auto const projection_rs = derived->camera_ray_to_image_point(
-                glm::rotate(pose.q, world_point) + pose.t, margin_factor);
+                glm::rotate(pose.q, world_point - pose.c), margin_factor);
+            if (!projection_rs.valid_flag) {
+                return {{0.f, 0.f}, false};
+            }
             image_points_rs_prev = projection_rs.imagePoint;
         }
         if (out_relative_time != nullptr) {
@@ -523,7 +546,7 @@ struct BaseCameraModel {
             auto const projection_start = derived->camera_ray_to_image_point(
                 (precomp_cam_pt != nullptr && precomp_t == 0.f)
                     ? *precomp_cam_pt
-                    : (glm::rotate(frs.q_start, world_point) + frs.t_start),
+                    : glm::rotate(frs.q_start, world_point - frs.c_start),
                 margin_factor);
             if (out_relative_time != nullptr) {
                 *out_relative_time = 0.f;
@@ -532,7 +555,8 @@ struct BaseCameraModel {
         }
 
         glm::fvec2 image_points_rs_prev{};
-        float prev_t = -1.f;
+        float prev_t = 0.f;
+        bool has_prev_t = false;
         uint32_t start_iter = 0;
 
         if (precomp_cam_pt != nullptr && precomp_t >= 0.f) {
@@ -540,17 +564,18 @@ struct BaseCameraModel {
             if (proj_init.valid_flag) {
                 image_points_rs_prev = proj_init.imagePoint;
                 prev_t = precomp_t;
+                has_prev_t = true;
                 start_iter = 1;
             }
         }
         if (start_iter == 0) {
             auto const projection_start = derived->camera_ray_to_image_point(
-                glm::rotate(frs.q_start, world_point) + frs.t_start, margin_factor);
+                glm::rotate(frs.q_start, world_point - frs.c_start), margin_factor);
             if (projection_start.valid_flag) {
                 image_points_rs_prev = projection_start.imagePoint;
             } else {
                 auto const projection_end = derived->camera_ray_to_image_point(
-                    glm::rotate(frs.q_end, world_point) + (frs.t_start + frs.dt), margin_factor);
+                    glm::rotate(frs.q_end, world_point - (frs.c_start + frs.dc)), margin_factor);
                 if (projection_end.valid_flag) {
                     image_points_rs_prev = projection_end.imagePoint;
                 } else {
@@ -559,17 +584,21 @@ struct BaseCameraModel {
             }
         }
 
-        float relative_frame_time = prev_t >= 0.f ? prev_t : 0.f;
+        float relative_frame_time = has_prev_t ? prev_t : 0.f;
 #pragma unroll 1
         for (size_t j = start_iter; j < N_ROLLING_SHUTTER_ITERATIONS; ++j) {
             relative_frame_time = shutter_relative_frame_time(image_points_rs_prev);
-            if (prev_t >= 0.f && fabsf(relative_frame_time - prev_t) < 1e-4f) {
+            if (has_prev_t && fabsf(relative_frame_time - prev_t) < 1e-4f) {
                 break;
             }
             prev_t = relative_frame_time;
+            has_prev_t = true;
             const auto pose = interpolate_shutter_pose_fast(relative_frame_time, frs);
             auto const projection_rs = derived->camera_ray_to_image_point(
-                glm::rotate(pose.q, world_point) + pose.t, margin_factor);
+                glm::rotate(pose.q, world_point - pose.c), margin_factor);
+            if (!projection_rs.valid_flag) {
+                return {{0.f, 0.f}, false};
+            }
             image_points_rs_prev = projection_rs.imagePoint;
         }
         if (out_relative_time != nullptr) {
@@ -943,62 +972,24 @@ struct OpenCVPinholeCameraModel
 
 #define PI 3.14159265358979323846f
 
-// solve 1 + ax + bx^2 + cx^3 = 0
-inline __host__ __device__ float
-compute_opencv_fisheye_max_angle(float a, float b, float c) {
-    const float INF = std::numeric_limits<float>::max();
+// Delegate OpenCV fisheye turning-point and bounded inverse solvers to the shared core header.
+inline __host__ __device__ float compute_fisheye_max_angle(
+    float k1_f, float k2_f, float k3_f, float k4_f, float max_distorted_radius_f) {
+    return geosun::splat::core::fisheye::compute_fisheye_max_angle<float>(
+        k1_f, k2_f, k3_f, k4_f, max_distorted_radius_f);
+}
 
-    if (c == 0.0f) {
-        if (b == 0.0f) {
-            if (a >= 0.0f) {
-                return INF;
-            } else {
-                return -1.0f / a;
-            }
-        }
-        float delta = a * a - 4.0f * b;
-        if (delta >= 0.0f) {
-            delta = std::sqrt(delta) - a;
-            if (delta > 0.0f) {
-                return 2.0f / delta;
-            }
-        }
-    } else {
-        float boc = b / c;
-        float boc2 = boc * boc;
-
-        float t1 = (9.0f * a * boc - 2.0f * b * boc2 - 27.0f) / c;
-        float t2 = 3.0f * a / c - boc2;
-        float delta = t1 * t1 + 4.0f * t2 * t2 * t2;
-
-        if (delta >= 0.0f) {
-            float d2 = std::sqrt(delta);
-            float cube_root = std::cbrt((d2 + t1) / 2.0f);
-            if (cube_root != 0.0f) {
-                float soln = (cube_root - (t2 / cube_root) - boc) / 3.0f;
-                if (soln > 0.0f) {
-                    return soln;
-                }
-            }
-        } else {
-            // Complex root case (delta < 0): 3 real roots
-            float theta = std::atan2(std::sqrt(-delta), t1) / 3.0f;
-            constexpr float two_third_pi = 2.0f * PI / 3.0f;
-
-            float t3 = 2.0f * std::sqrt(-t2);
-            float soln = INF;
-            for (int i : {-1, 0, 1}) {
-                float angle = theta + i * two_third_pi;
-                float s = (t3 * std::cos(angle) - boc) / 3.0f;
-                if (s > 0.0f) {
-                    soln = std::min(soln, s);
-                }
-            }
-            return soln;
-        }
-    }
-
-    return INF;
+template <size_t N_NEWTON_ITERATIONS>
+inline __host__ __device__ float eval_fisheye_inverse_bounded(
+    std::array<float, 5> const& forward_poly_odd,
+    std::array<float, 5> const& dforward_poly_even,
+    float init_slope,
+    float max_angle,
+    float max_normalized_dist,
+    float target_delta,
+    bool& converged) {
+    return geosun::splat::core::fisheye::eval_fisheye_inverse_bounded<N_NEWTON_ITERATIONS, float>(
+        forward_poly_odd, dforward_poly_even, init_slope, max_angle, max_normalized_dist, target_delta, converged);
 }
 
 template <size_t N_NEWTON_ITERATIONS = 20>
@@ -1040,40 +1031,13 @@ struct OpenCVFisheyeCameraModel
                 parameters.principal_point[1]);
         auto const max_radius_pixels =
             std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
+        auto const max_distorted_radius =
+            max(max_radius_pixels / parameters.focal_length[0],
+                max_radius_pixels / parameters.focal_length[1]);
 
-        if (k4 == 0) {
-            max_angle = std::sqrt(
-                compute_opencv_fisheye_max_angle(3.f * k1, 5.f * k2, 7.f * k3));
-        } else {
-            std::array<float, 4> ddforward_poly_odd = {
-                6 * k1, 20 * k2, 42 * k3, 72 * k4};
-            std::array<float, 1> approx = {1.57f};
-
-            bool converged = false;
-            max_angle = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
-                PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
-                PolynomialProxy<PolynomialType::ODD, 4>{ddforward_poly_odd},
-                PolynomialProxy<PolynomialType::EVEN, 1>{approx},
-                0.f,
-                converged);
-            if (!converged || max_angle <= 0.f) {
-                max_angle = std::numeric_limits<float>::max();
-            }
-        }
-
-        max_angle =
-            min(min(max_angle, static_cast<float>(PI)),
-                max(max_radius_pixels / parameters.focal_length[0],
-                    max_radius_pixels / parameters.focal_length[1]));
-
-        // approximate backward poly (mapping normalized distances to angles)
-        // *very crudely* by the line through the origin and the radius the
-        // lens reaches at max_angle, so that Newton starts below the turning
-        // point for every radius up to it; a lens whose widest angle lies
-        // beyond half the image width keeps its rim
-        auto const max_normalized_dist =
-            eval_poly_odd_horner(forward_poly_odd, max_angle);
-        approx_backward_poly = {0.f, max_angle / max_normalized_dist};
+        max_angle = compute_fisheye_max_angle(k1, k2, k3, k4, max_distorted_radius);
+        max_normalized_dist = eval_poly_odd_horner(forward_poly_odd, max_angle);
+        approx_backward_poly = {0.f, max_normalized_dist > 0.f ? (max_angle / max_normalized_dist) : 1.f};
     }
 
     Parameters parameters;
@@ -1082,6 +1046,7 @@ struct OpenCVFisheyeCameraModel
     std::array<float, 5> dforward_poly_even;
     std::array<float, 2> approx_backward_poly;
     float max_angle;
+    float max_normalized_dist;
 
     inline __device__ auto camera_ray_to_image_point(
         glm::fvec3 const& cam_ray, float margin_factor) const -> typename Base::ImagePointReturn {
@@ -1165,10 +1130,12 @@ struct OpenCVFisheyeCameraModel
 
         // Evaluate the inverse polynomial to find the angle theta
         bool converged = false;
-        auto const theta = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
-            PolynomialProxy<PolynomialType::ODD, 5>{forward_poly_odd},
-            PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
-            PolynomialProxy<PolynomialType::FULL, 2>{approx_backward_poly},
+        auto const theta = eval_fisheye_inverse_bounded<N_NEWTON_ITERATIONS>(
+            forward_poly_odd,
+            dforward_poly_even,
+            approx_backward_poly[1],
+            max_angle,
+            max_normalized_dist,
             delta,
             converged);
 
@@ -1204,17 +1171,22 @@ struct EquirectangularCameraModel : BaseCameraModel<EquirectangularCameraModel> 
     Parameters parameters;
 
     inline __device__ auto camera_ray_to_image_point(glm::fvec3 const& cam_ray, float margin_factor) const -> typename Base::ImagePointReturn {
+        auto const ray_len = length(cam_ray);
+        if (!(ray_len > 0.f) || !isfinite(ray_len)) {
+            return {{0.f, 0.f}, false};
+        }
         auto azimuth = std::atan2(cam_ray.x, cam_ray.z);
-        auto elevation = std::asin(cam_ray.y / length(cam_ray));
+        auto sin_elev = fminf(1.0f, fmaxf(-1.0f, cam_ray.y / ray_len));
+        auto elevation = std::asin(sin_elev);
 
         auto px = (azimuth / (2.0f * PI) + 0.5f) * parameters.resolution[0];
         auto py = (elevation / PI + 0.5f) * parameters.resolution[1];
         auto p = glm::fvec2(px, py);
-        auto valid = true;
+        auto valid = isfinite(p.x) && isfinite(p.y);
         valid &= image_point_in_image_bounds_margin(
             p, parameters.resolution, margin_factor);
 
-        return {p, true};
+        return {p, valid};
     }
 
     inline __device__ CameraRay image_point_to_camera_ray(glm::fvec2 image_point) const {
@@ -1263,32 +1235,13 @@ struct ThinPrismFisheyeCameraModel
                 parameters.principal_point[1]);
         auto const max_radius_pixels =
             std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
+        auto const max_distorted_radius =
+            max(max_radius_pixels / parameters.focal_length[0],
+                max_radius_pixels / parameters.focal_length[1]);
 
-        if (k4 == 0) {
-            max_angle = std::sqrt(
-                compute_opencv_fisheye_max_angle(3.f * k1, 5.f * k2, 7.f * k3));
-        } else {
-            std::array<float, 4> ddforward_poly_odd = {6 * k1, 20 * k2, 42 * k3, 72 * k4};
-            std::array<float, 1> approx = {1.57f};
-            bool converged = false;
-            max_angle = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
-                PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
-                PolynomialProxy<PolynomialType::ODD, 4>{ddforward_poly_odd},
-                PolynomialProxy<PolynomialType::EVEN, 1>{approx},
-                0.f, converged);
-            if (!converged || max_angle <= 0.f) {
-                max_angle = std::numeric_limits<float>::max();
-            }
-        }
-
-        max_angle = min(min(max_angle, static_cast<float>(PI)),
-                        max(max_radius_pixels / parameters.focal_length[0],
-                            max_radius_pixels / parameters.focal_length[1]));
-
-        auto const max_normalized_dist = std::max(
-            parameters.resolution[0] / 2.f / parameters.focal_length[0],
-            parameters.resolution[1] / 2.f / parameters.focal_length[1]);
-        approx_backward_poly = {0.f, max_angle / max_normalized_dist};
+        max_angle = compute_fisheye_max_angle(k1, k2, k3, k4, max_distorted_radius);
+        max_normalized_dist = eval_poly_odd_horner(forward_poly_odd, max_angle);
+        approx_backward_poly = {0.f, max_normalized_dist > 0.f ? (max_angle / max_normalized_dist) : 1.f};
     }
 
     Parameters parameters;
@@ -1297,6 +1250,7 @@ struct ThinPrismFisheyeCameraModel
     std::array<float, 5> dforward_poly_even;
     std::array<float, 2> approx_backward_poly;
     float max_angle;
+    float max_normalized_dist;
 
     inline __device__ auto camera_ray_to_image_point(
         glm::fvec3 const& cam_ray, float margin_factor) const -> typename Base::ImagePointReturn {
@@ -1351,11 +1305,14 @@ struct ThinPrismFisheyeCameraModel
                 radially_distorted = uv - thin_prism_terms(theta_point);
             auto const thetad = length(radially_distorted);
             bool converged = false;
-            theta = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
-                PolynomialProxy<PolynomialType::ODD, 5>{forward_poly_odd},
-                PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
-                PolynomialProxy<PolynomialType::FULL, 2>{approx_backward_poly},
-                thetad, converged);
+            theta = eval_fisheye_inverse_bounded<N_NEWTON_ITERATIONS>(
+                forward_poly_odd,
+                dforward_poly_even,
+                approx_backward_poly[1],
+                max_angle,
+                max_normalized_dist,
+                thetad,
+                converged);
             if (theta < 0.f || theta >= max_angle || !converged) {
                 return {glm::fvec3{0.f, 0.f, 1.f}, false};
             }

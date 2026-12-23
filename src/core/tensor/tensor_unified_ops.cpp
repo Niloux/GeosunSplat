@@ -1237,15 +1237,6 @@ namespace geosun::splat::core {
             !args.axes.empty() && args.axes.size() != shape_.rank()) {
             LFS_ASSERT_MSG(op == ReduceOp::Any || op == ReduceOp::All,
                            "partial CUDA Bool reductions currently support only any and all");
-            std::vector<int> sorted_axes = args.axes;
-            for (int& axis : sorted_axes) {
-                axis = resolve_dim(axis);
-            }
-            std::sort(sorted_axes.begin(), sorted_axes.end());
-            for (size_t i = 1; i < sorted_axes.size(); ++i) {
-                LFS_ASSERT_MSG(sorted_axes[i] == sorted_axes[i - 1] + 1,
-                               "multi-axis CUDA Bool reductions require contiguous axes");
-            }
         }
 
         // Fused transform-reduce: consume pending pointwise chain
