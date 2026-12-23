@@ -26,8 +26,10 @@ namespace geosun::splat::training {
         constexpr double MRNF_EXCHANGE_MIN_CAP_FILL = 0.98;
         // Exchange victims per refine as a share of the active splats; tapers on a cosine to 0 at grow_until_iter.
         constexpr double MRNF_EXCHANGE_SHARE = 0.05;
-        // Exponent of NEED: growth and refill draw in proportion to (error / mean error)^3.
-        constexpr float MRNF_REFINE_NEED_POWER = 3.0f;
+        // Exponent of NEED: growth and refill draw in proportion to (error / mean error)^1.5.
+        // With linear coverage-weighted pixel error (no 5th-root compression), 1.5 preserves true
+        // error dynamic range without extreme outlier monopolization.
+        constexpr float MRNF_REFINE_NEED_POWER = 1.5f;
         // Upper clamp of error / mean error before the power, so a few outliers cannot take all growth.
         constexpr float MRNF_NEED_ERROR_MAX = 20.0f;
         // Area cap (in pixels) when combining solid reach with mean area in victim scoring.
@@ -41,14 +43,16 @@ namespace geosun::splat::training {
 
     } // namespace
 
-    // Adds this step's per-view error to the window. Each view's error sum is compressed before it is
-    // added, so a large footprint cannot outweigh a high error per pixel; the views that saw each
-    // splat are counted for the exchange ranking.
+    // Adds this step's per-view error to the window with coverage weighting:
+    // accumulates E = sum(w * eps) and denominator W (floored at MRNF_REFINE_MIN_COVERAGE on finalize),
+    // yielding the pure coverage-weighted mean pixel error E_sum / max(W_sum, floor) with zero
+    // footprint-exponent bias; also accumulates exchange view counts, coverage*peak, and coverage^2.
     void MRNF::fold_step_error(const int iter) {
         using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         float* coverage_views = nullptr;
         float* coverage_peak_sum = nullptr;
+        float* coverage_sq_sum = nullptr;
         const float* step_blend_peak = nullptr;
         if (growth_exchange_active(iter)) {
             if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
@@ -57,6 +61,11 @@ namespace geosun::splat::training {
                 _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device());
             coverage_views = _exchange_window_views.ptr<float>();
             coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
+            if (_params->use_error_map) {
+                if (!_exchange_window_cov_sq.is_valid() || _exchange_window_cov_sq.numel() != n)
+                    _exchange_window_cov_sq = Tensor::zeros({n}, _splat_data->means().device());
+                coverage_sq_sum = _exchange_window_cov_sq.ptr<float>();
+            }
             if (_step_blend_peak.is_valid() && _step_blend_peak.numel() == n &&
                 _step_blend_peak.device() == _splat_data->means().device()) {
                 step_blend_peak = _step_blend_peak.ptr<float>();
@@ -73,6 +82,8 @@ namespace geosun::splat::training {
                     _exchange_window_views.sync_to_stream(cur_stream);
                 if (coverage_peak_sum != nullptr)
                     _exchange_window_peak_sum.sync_to_stream(cur_stream);
+                if (coverage_sq_sum != nullptr)
+                    _exchange_window_cov_sq.sync_to_stream(cur_stream);
                 if (step_blend_peak != nullptr)
                     _step_blend_peak.sync_to_stream(cur_stream);
                 mrnf_strategy::launch_fold_densification_error_view_sum_and_zero_sparse(
@@ -84,13 +95,16 @@ namespace geosun::splat::training {
                     coverage_views,
                     cur_stream,
                     step_blend_peak,
-                    coverage_peak_sum);
+                    coverage_peak_sum,
+                    coverage_sq_sum);
                 _refine_weight_max.set_stream(cur_stream);
                 _splat_data->_densification_info.set_stream(cur_stream);
                 if (coverage_views != nullptr)
                     _exchange_window_views.set_stream(cur_stream);
                 if (coverage_peak_sum != nullptr)
                     _exchange_window_peak_sum.set_stream(cur_stream);
+                if (coverage_sq_sum != nullptr)
+                    _exchange_window_cov_sq.set_stream(cur_stream);
             }
             return;
         }
@@ -101,22 +115,26 @@ namespace geosun::splat::training {
             _exchange_window_views.sync_to_stream(cur_stream);
         if (coverage_peak_sum != nullptr)
             _exchange_window_peak_sum.sync_to_stream(cur_stream);
+        if (coverage_sq_sum != nullptr)
+            _exchange_window_cov_sq.sync_to_stream(cur_stream);
         if (step_blend_peak != nullptr)
             _step_blend_peak.sync_to_stream(cur_stream);
         mrnf_strategy::launch_fold_densification_error_view_sum_and_zero(
             _refine_weight_max.ptr<float>(),
             _splat_data->_densification_info.ptr<float>(),
-            n, coverage_views, cur_stream, step_blend_peak, coverage_peak_sum);
+            n, coverage_views, cur_stream, step_blend_peak, coverage_peak_sum, coverage_sq_sum);
         _refine_weight_max.set_stream(cur_stream);
         _splat_data->_densification_info.set_stream(cur_stream);
         if (coverage_views != nullptr)
             _exchange_window_views.set_stream(cur_stream);
         if (coverage_peak_sum != nullptr)
             _exchange_window_peak_sum.set_stream(cur_stream);
+        if (coverage_sq_sum != nullptr)
+            _exchange_window_cov_sq.set_stream(cur_stream);
     }
 
-    // Turns the window's error sum into the mean over the views that saw an error, so a splat seen
-    // from many views does not outrank one seen from few for that alone.
+    // Normalizes the window's accumulated error by its coverage-weight denominator (row 3, floored
+    // at MRNF_REFINE_MIN_COVERAGE), yielding the coverage-weighted mean pixel error per splat.
     void MRNF::average_refine_error_over_views() {
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (_refine_weight_max.numel() == n) {
@@ -191,13 +209,21 @@ namespace geosun::splat::training {
         LFS_ASSERT_MSG(window_coverage.is_valid() && window_coverage.numel() == n,
                        "MRNF growth exchange: coverage does not match the splat count");
         const auto dev = _splat_data->means().device();
-        // This window's covering view counts and coverage-weighted peak sums; read before window reset.
+        // This window's covering view counts, coverage-weighted peak sums, and coverage^2 sums;
+        // read before window reset.
         const Tensor window_views = _exchange_window_views.is_valid() && _exchange_window_views.numel() == n
                                         ? _exchange_window_views
                                         : Tensor::zeros({n}, dev);
         const Tensor window_peak_sum = _exchange_window_peak_sum.is_valid() && _exchange_window_peak_sum.numel() == n
                                            ? _exchange_window_peak_sum
                                            : Tensor::zeros({n}, dev);
+        const bool track_cov_sq = _params && _params->use_error_map;
+        const Tensor window_cov_sq =
+            track_cov_sq
+                ? (_exchange_window_cov_sq.is_valid() && _exchange_window_cov_sq.numel() == n
+                       ? _exchange_window_cov_sq
+                       : Tensor::zeros({n}, dev))
+                : Tensor();
         reset_exchange_window_outputs();
         const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
         const auto make_direct_copy = [&](const Tensor& src) {
@@ -211,6 +237,7 @@ namespace geosun::splat::training {
             _exchange_importance_sum = make_direct_copy(window_coverage);
             _exchange_view_count = make_direct_copy(window_views);
             _exchange_peak_sum = make_direct_copy(window_peak_sum);
+            _exchange_cov_sq_sum = track_cov_sq ? make_direct_copy(window_cov_sq) : Tensor();
             _exchange_birth = dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev) : Tensor::zeros({n}, dev);
             _exchange_windows = 1;
             return;
@@ -231,6 +258,15 @@ namespace geosun::splat::training {
             _exchange_peak_sum.mul_(keep).add_(window_peak_sum);
         } else {
             _exchange_peak_sum = make_direct_copy(window_peak_sum);
+        }
+        if (track_cov_sq) {
+            if (_exchange_cov_sq_sum.is_valid() && _exchange_cov_sq_sum.numel() == n) {
+                _exchange_cov_sq_sum.mul_(keep).add_(window_cov_sq);
+            } else {
+                _exchange_cov_sq_sum = make_direct_copy(window_cov_sq);
+            }
+        } else {
+            _exchange_cov_sq_sum = Tensor();
         }
         ++_exchange_windows;
     }
@@ -274,6 +310,10 @@ namespace geosun::splat::training {
         const bool use_exchange_peak = _exchange_peak_sum.is_valid() &&
                                        _exchange_peak_sum.numel() == n &&
                                        _exchange_peak_sum.device() == Device::CUDA;
+        const bool use_exchange_cov_sq = _params->use_error_map &&
+                                         _exchange_cov_sq_sum.is_valid() &&
+                                         _exchange_cov_sq_sum.numel() == n &&
+                                         _exchange_cov_sq_sum.device() == Device::CUDA;
         const bool has_opac = _splat_data->opacity_raw().is_valid() &&
                               _splat_data->opacity_raw().numel() == n &&
                               _splat_data->opacity_raw().device() == Device::CUDA;
@@ -291,6 +331,9 @@ namespace geosun::splat::training {
         }
         if (use_exchange_peak) {
             _exchange_peak_sum.sync_to_stream(cur_stream);
+        }
+        if (use_exchange_cov_sq) {
+            _exchange_cov_sq_sum.sync_to_stream(cur_stream);
         }
         if (has_opac) {
             _splat_data->opacity_raw().sync_to_stream(cur_stream);
@@ -314,7 +357,8 @@ namespace geosun::splat::training {
             eligible.ptr<bool>(),
             cur_stream,
             use_exchange_peak ? _exchange_peak_sum.ptr<float>() : nullptr,
-            has_opac ? _splat_data->opacity_raw().ptr<float>() : nullptr);
+            has_opac ? _splat_data->opacity_raw().ptr<float>() : nullptr,
+            use_exchange_cov_sq ? _exchange_cov_sq_sum.ptr<float>() : nullptr);
         eligible.set_stream(cur_stream);
 
         count = std::min(count, static_cast<size_t>(eligible.count_nonzero()));
@@ -344,7 +388,8 @@ namespace geosun::splat::training {
         LFS_ASSERT_MSG(_exchange_free_before_growth.is_valid() && n >= before &&
                            _exchange_importance_sum.numel() == before && _exchange_birth.numel() == before &&
                            (!_exchange_view_count.is_valid() || _exchange_view_count.numel() == before) &&
-                           (!_exchange_peak_sum.is_valid() || _exchange_peak_sum.numel() == before),
+                           (!_exchange_peak_sum.is_valid() || _exchange_peak_sum.numel() == before) &&
+                           (!_exchange_cov_sq_sum.is_valid() || _exchange_cov_sq_sum.numel() == before),
                        "MRNF growth exchange: importance does not match the splat count");
         // Children landed in previously free slots or in appended rows. They start without
         // importance and are ranked once a full pass has scored them.
@@ -362,6 +407,7 @@ namespace geosun::splat::training {
         extend_splat_vector_with_zeros(_exchange_importance_sum, n, cap);
         extend_splat_vector_with_zeros(_exchange_view_count, n, cap);
         extend_splat_vector_with_zeros(_exchange_peak_sum, n, cap);
+        extend_splat_vector_with_zeros(_exchange_cov_sq_sum, n, cap);
         extend_splat_vector_with_zeros(_exchange_birth, n, cap);
         _exchange_importance_sum.masked_fill_(born, 0.0f);
         if (_exchange_view_count.is_valid()) {
@@ -370,6 +416,9 @@ namespace geosun::splat::training {
         if (_exchange_peak_sum.is_valid()) {
             _exchange_peak_sum.masked_fill_(born, 0.0f);
         }
+        if (_exchange_cov_sq_sum.is_valid()) {
+            _exchange_cov_sq_sum.masked_fill_(born, 0.0f);
+        }
         _exchange_birth.masked_fill_(born, static_cast<float>(_exchange_windows));
         _exchange_free_before_growth = Tensor();
     }
@@ -377,12 +426,14 @@ namespace geosun::splat::training {
     void MRNF::reset_exchange_window_outputs() {
         _exchange_window_views = geosun::splat::core::Tensor();
         _exchange_window_peak_sum = geosun::splat::core::Tensor();
+        _exchange_window_cov_sq = geosun::splat::core::Tensor();
     }
 
     void MRNF::reset_exchange_state() {
         _exchange_importance_sum = geosun::splat::core::Tensor();
         _exchange_view_count = geosun::splat::core::Tensor();
         _exchange_peak_sum = geosun::splat::core::Tensor();
+        _exchange_cov_sq_sum = geosun::splat::core::Tensor();
         _exchange_birth = geosun::splat::core::Tensor();
         reset_exchange_window_outputs();
         _exchange_free_before_growth = geosun::splat::core::Tensor();

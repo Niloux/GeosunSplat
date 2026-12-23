@@ -192,13 +192,17 @@ namespace geosun::splat::training::mrnf_strategy {
     // independent of prior view count v_0.
     inline constexpr float MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR = 0.20f;
 
+    // Minimum accumulated pixel coverage floor when normalizing coverage-weighted window error.
+    inline constexpr float MRNF_REFINE_MIN_COVERAGE = 0.5f;
+
     // Growth at the cap (mrnf_growth_kernels.cu).
     // Folds one view of a [4, N] densification_info into the window. Rows 0 and 1 hold this view's
-    // coverage and error, row 2 the window coverage and row 3 the count of views with error. Adds
-    // s^0.2 of this view's error s to refine_weight, moves the coverage to row 2 and clears rows 0
-    // and 1. With coverage_views ([N]), also counts views with coverage > 0; with step_blend_peak
-    // and coverage_peak_sum ([N]), also accumulates coverage * step_blend_peak for view-frequency-
-    // invariant coverage-weighted peak scoring.
+    // coverage W and weighted error sum E, row 2 the window coverage sum, and row 3 the coverage-weight
+    // denominator for views with error > 0. Adds E to refine_weight and W (or 1 when W <= 0) to row 3
+    // so finalize computes the exact coverage-weighted mean pixel error E_sum / max(W_sum, floor)
+    // without far-view dilution, 5th-root floor inflation, or large-footprint outlier amplification.
+    // With coverage_views / coverage_peak_sum / coverage_sq_sum, also accumulates view counts,
+    // coverage * step_blend_peak, and coverage^2 for contraharmonic exchange.
     void launch_fold_densification_error_view_sum_and_zero(
         float* refine_weight,
         float* densification_info,
@@ -206,7 +210,8 @@ namespace geosun::splat::training::mrnf_strategy {
         float* coverage_views = nullptr,
         void* stream = nullptr,
         const float* step_blend_peak = nullptr,
-        float* coverage_peak_sum = nullptr);
+        float* coverage_peak_sum = nullptr,
+        float* coverage_sq_sum = nullptr);
 
     void launch_fold_densification_error_view_sum_and_zero_sparse(
         float* refine_weight,
@@ -217,7 +222,8 @@ namespace geosun::splat::training::mrnf_strategy {
         float* coverage_views = nullptr,
         void* stream = nullptr,
         const float* step_blend_peak = nullptr,
-        float* coverage_peak_sum = nullptr);
+        float* coverage_peak_sum = nullptr,
+        float* coverage_sq_sum = nullptr);
 
     // Fused per-step sparse MRNF post-backward over a single vis_gids pass:
     // combines fold_densification_error_view_sum_and_zero_sparse + blend_peak_update_sparse
@@ -232,6 +238,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float* densification_info = nullptr;
         float* coverage_views = nullptr;
         float* coverage_peak_sum = nullptr;
+        float* coverage_sq_sum = nullptr;
 
         // Group 2: blend peak update
         float* step_blend_peak = nullptr;
@@ -249,7 +256,7 @@ namespace geosun::splat::training::mrnf_strategy {
         const MrnfPostBackwardSparseArgs& args,
         void* stream = nullptr);
 
-    // refine_weight = refine_weight / max(view count, 1), with the count in row 3.
+    // refine_weight = refine_weight / max(row 3 coverage weight, MRNF_REFINE_MIN_COVERAGE) when row 3 > 0.
     void launch_refine_error_view_mean(
         float* refine_weight,
         const float* densification_info,
@@ -276,12 +283,13 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    // Growth exchange victim score: eff_reach * sqrt(min(mean_area, area_cap)), where
+    // Growth exchange victim score: eff_reach * sqrt(min(eff_area, area_cap)), where
+    // eff_area = min(cov_sq_sum / importance_sum, importance_sum) when cov_sq_sum is provided
+    // (contraharmonic mean: view-frequency invariant and immune to far-view dilution, while still
+    // attenuating unseen splats as EMA importance_sum decays), falling back to importance_sum / v.
     // eff_peak = min(blend_peak / MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR, w_peak) (w_peak = min(peak_cov_sum / importance_sum, 1))
     // caps single-pixel pinhole spikes by coverage-weighted peak, then normalizes by solid opacity
-    // max(sigmoid(raw_opacities), MRNF_RETIRE_REACH_OPACITY_FLOOR). Falls back to
-    // vis_factor * w_peak (when blend_peak is null), raw blend_peak (when peak_cov_sum is null or zero),
-    // or vis_factor * mean_area (when both are null). Also clears eligible_inout[i] when
+    // max(sigmoid(raw_opacities), MRNF_RETIRE_REACH_OPACITY_FLOOR). Also clears eligible_inout[i] when
     // refine_need[i] > need_protect_threshold.
     void launch_exchange_victim_scores(
         const float* importance_sum,
@@ -296,7 +304,8 @@ namespace geosun::splat::training::mrnf_strategy {
         bool* eligible_inout,
         void* stream = nullptr,
         const float* peak_cov_sum = nullptr,
-        const float* raw_opacities = nullptr);
+        const float* raw_opacities = nullptr,
+        const float* cov_sq_sum = nullptr);
 
     // Edge-map scoring: normalize per-view accumulated edge weight by per-splat pixel coverage.
     void launch_normalize_edge_by_coverage(
@@ -306,21 +315,24 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    // Edge-map scoring: add normalized per-view scores into score_sum and count visible views per splat.
+    // Edge-map scoring: add normalized per-view scores into score_sum and accumulate per-splat
+    // coverage weights (when weight_by_visibility is true) or visible view counts (when false).
     void launch_accumulate_edge_scores(
         const float* view_scores,
         const float* visibility,
         float* score_sum,
         float* view_counts,
         size_t N,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        bool weight_by_visibility = false);
 
-    // Edge-map scoring: divide accumulated edge scores by each splat's own visible view count.
+    // Edge-map scoring: divide accumulated edge scores by each splat's accumulated weight/count.
     void launch_finalize_edge_scores(
         float* scores_inout,
         const float* view_counts,
         size_t N,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        float min_weight = 1.0f);
 
     // Retire quota (mrnf_retire_kernels.cu).
     // Peak blend weight, one launch per training step after the backward: renders += 1 where step_peak > 0,

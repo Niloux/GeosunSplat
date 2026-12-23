@@ -361,12 +361,14 @@ namespace gsplat_lfs {
         float* dens_err_cnt = nullptr; // densification_info + 3 * N
         float* coverage_views = nullptr;
         float* coverage_peak_sum = nullptr;
+        float* coverage_sq_sum = nullptr;
         float* blend_peak = nullptr;
         float* renders = nullptr;
         float* rendered_count = nullptr;
         float blend_peak_inv_scale = 1.0f;
-        // Compact per-vis-splat normalized edge score [nnz] + view count accumulator [N].
+        // Compact per-vis-splat normalized edge score [nnz], optional weight [nnz], + weight/count accumulator [N].
         float* edge_score_compact = nullptr;
+        float* edge_weight_compact = nullptr;
         float* edge_view_counts = nullptr;
         float edge_min_coverage = 0.0f;
         // Per-256-splat-block active blend_peak flag [ceil(N/256)] for fast lazy-Adam early exit.

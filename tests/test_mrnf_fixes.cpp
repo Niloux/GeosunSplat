@@ -1673,3 +1673,451 @@ TEST(MRNFStrategyTest, DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeW
         EXPECT_NEAR(bp_after[1], 0.18f, 1e-6f);
     }
 }
+
+TEST(MRNFStrategyTest, CoverageWeightedRefineErrorResistsFarViewDilutionAndFloorInflation) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 6;
+    // Across a 41-view window (1 close view + 40 far views):
+    //   0: multi-scale close-up plaque (1 close view cov=100, err=6.4 -> eps=0.064; 40 far views cov=1.0, err=0.002)
+    //   1: converged terrazzo floor    (41 views cov=8.0, err=0.0128 -> eps=0.0016)
+    //   2: 1-view alcove detail        (1 close view cov=4.0, err=0.256 -> eps=0.064, small 4px text stroke)
+    //   3: 41-view identical detail    (41 views cov=4.0, err=0.256 -> must equal row 2: view-frequency invariant!)
+    //   4: sub-pixel ghost             (1 view cov=0.01, err=0.00064 -> eps=0.064, damped by min coverage floor)
+    //   5: giant near-rim outlier      (1 view cov=500.0, err=32.0 -> eps=0.064, must equal row 2: no area inflation!)
+    enum class FoldPath { UnfusedDense, FusedSparse, FusedAoSScatter };
+
+    auto run_path = [&](const FoldPath path) {
+        auto splats = make_test_splats(N);
+        splats.opacity_raw().copy_from(Tensor::full({N, 1}, logit_f(0.85f), Device::CUDA));
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = 100;
+        opt.refine_every = 50;
+        opt.start_refine = 0;
+        opt.stop_refine = 1000;
+        opt.grow_until_iter = 800;
+        opt.growth_exchange = true;
+        opt.means_noise_weight = 0.0f;
+        opt.use_edge_map = false;
+        mrnf.initialize(opt);
+        mrnf.ensure_densification_info_shape();
+        mrnf.ensure_peak_rows();
+        mrnf.set_training_dataset(make_dummy_mrnf_views(100));
+
+        const std::vector<int32_t> all_gids = {0, 1, 2, 3, 4, 5};
+        const Tensor vis_gids_t = Tensor::from_vector(all_gids, {N}, Device::CUDA);
+
+        Tensor vm = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vq = Tensor::zeros({N, 4}, Device::CUDA);
+        Tensor vs = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vc = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vo = Tensor::zeros({N}, Device::CUDA);
+        Tensor viewmat = Tensor::eye(4, Device::CUDA);
+        std::vector<gsplat_lfs::VisibleSplat> vs_host(N);
+        std::memset(vs_host.data(), 0, sizeof(gsplat_lfs::VisibleSplat) * N);
+        Tensor vs_dev = Tensor::empty({N * sizeof(gsplat_lfs::VisibleSplat)}, Device::CUDA, DataType::UInt8);
+        EXPECT_EQ(cudaMemcpy(vs_dev.data_ptr(), vs_host.data(),
+                             N * sizeof(gsplat_lfs::VisibleSplat), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        Tensor aos_dev = Tensor::empty({N * sizeof(gsplat_lfs::CompactVjpLine)}, Device::CUDA, DataType::UInt8);
+
+        for (int step = 0; step < 41; ++step) {
+            const bool close = (step == 0);
+            const std::vector<float> cov = {
+                close ? 100.0f : 1.0f,
+                8.0f,
+                close ? 4.0f : 0.0f,
+                4.0f,
+                close ? 0.01f : 0.0f,
+                close ? 500.0f : 0.0f,
+            };
+            const std::vector<float> err = {
+                close ? 6.4f : 0.002f,
+                0.0128f,
+                close ? 0.256f : 0.0f,
+                0.256f,
+                close ? 0.00064f : 0.0f,
+                close ? 32.0f : 0.0f,
+            };
+            const std::vector<float> pk = {
+                0.85f, 0.70f, close ? 0.85f : 0.0f, 0.85f, close ? 0.50f : 0.0f, close ? 0.85f : 0.0f,
+            };
+            const int iter = step + 1;
+
+            if (path == FoldPath::UnfusedDense) {
+                auto info = splats._densification_info.cpu().to_vector();
+                for (size_t i = 0; i < N; ++i) {
+                    info[i] = cov[i];
+                    info[N + i] = err[i];
+                }
+                splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+                mrnf._step_blend_peak.copy_from(Tensor::from_vector(pk, {N}, Device::CUDA));
+                mrnf._has_step_vis_gids = false;
+                mrnf.fold_step_error(iter);
+            } else if (path == FoldPath::FusedSparse) {
+                auto info = splats._densification_info.cpu().to_vector();
+                for (size_t i = 0; i < N; ++i) {
+                    info[i] = cov[i];
+                    info[N + i] = err[i];
+                }
+                splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+                mrnf._step_blend_peak.copy_from(Tensor::from_vector(pk, {N}, Device::CUDA));
+                mrnf._step_vis_gids = vis_gids_t.clone();
+                mrnf._step_vis_gids_model_size = N;
+                mrnf._has_step_vis_gids = true;
+                RenderOutput dummy{};
+                mrnf.post_backward(iter, dummy);
+            } else {
+                std::vector<gsplat_lfs::CompactVjpLine> lines(N);
+                std::memset(lines.data(), 0, sizeof(gsplat_lfs::CompactVjpLine) * N);
+                for (size_t i = 0; i < N; ++i) {
+                    lines[i].f[19] = pk[i];
+                    lines[i].f[20] = cov[i];
+                    lines[i].f[21] = err[i];
+                }
+                EXPECT_EQ(cudaMemcpy(aos_dev.data_ptr(), lines.data(),
+                                     N * sizeof(gsplat_lfs::CompactVjpLine), cudaMemcpyHostToDevice),
+                          cudaSuccess);
+                gsplat_lfs::CompactVjpGradBuf cvjp{};
+                cvjp.nnz = static_cast<uint32_t>(N);
+                cvjp.aos = reinterpret_cast<gsplat_lfs::CompactVjpLine*>(aos_dev.data_ptr());
+
+                gsplat_lfs::FusedScatterPostBwd fused{};
+                EXPECT_TRUE(mrnf.prepare_fused_post_backward(
+                    iter, false, N, N, vis_gids_t.ptr<int32_t>(), nullptr, fused));
+                gsplat_lfs::launch_visible_splat_aos_vjp_scatter_kernel(
+                    reinterpret_cast<const gsplat_lfs::VisibleSplat*>(vs_dev.data_ptr()),
+                    splats.means().ptr<float>(), splats.rotation_raw().ptr<float>(),
+                    splats.scaling_raw().ptr<float>(), splats.opacity_raw().ptr<float>(),
+                    nullptr, nullptr, vis_gids_t.ptr<int32_t>(),
+                    viewmat.ptr<float>(), true, 3u, cvjp,
+                    vm.ptr<float>(), vq.ptr<float>(), vs.ptr<float>(), vc.ptr<float>(), vo.ptr<float>(),
+                    nullptr, nullptr, nullptr, mrnf._step_blend_peak.ptr<float>(),
+                    true, nullptr, nullptr, false, true, fused);
+                mrnf.mark_fused_post_backward_applied(iter, nullptr);
+            }
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        }
+
+        mrnf.average_refine_error_over_views();
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto scores = mrnf._refine_weight_max.cpu().to_vector();
+
+        mrnf.fold_need_into_refine_weights();
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto needs = mrnf._refine_weight_max.cpu().to_vector();
+        return std::pair{scores, needs};
+    };
+
+    const auto [s_dense, n_dense] = run_path(FoldPath::UnfusedDense);
+    const auto [s_sparse, n_sparse] = run_path(FoldPath::FusedSparse);
+    const auto [s_aos, n_aos] = run_path(FoldPath::FusedAoSScatter);
+
+    for (size_t i = 0; i < N; ++i) {
+        EXPECT_NEAR(s_sparse[i], s_dense[i], 1e-5f) << "sparse mismatch at " << i;
+        EXPECT_NEAR(s_aos[i], s_dense[i], 1e-5f) << "aos mismatch at " << i;
+        EXPECT_NEAR(n_sparse[i], n_dense[i], 1e-4f) << "sparse need mismatch at " << i;
+        EXPECT_NEAR(n_aos[i], n_dense[i], 1e-4f) << "aos need mismatch at " << i;
+    }
+
+    // 1. Strict view-frequency invariance (41 identical views == 1 alcove view).
+    EXPECT_NEAR(s_dense[3], s_dense[2], 1e-5f);
+    // 2. Strict footprint-area invariance (500px near-rim outlier == 4px fine text stroke at equal per-pixel error).
+    EXPECT_NEAR(s_dense[5], s_dense[2], 1e-5f);
+    // 3. Far-view dilution resistance: 1 close view + 40 far views retains > 50% of pure close-view score.
+    EXPECT_GT(s_dense[0], 0.50f * s_dense[2]);
+    // 4. Converged floor rejection: blurry close-up plaque outscores converged floor by > 20x.
+    EXPECT_GT(s_dense[0], 20.0f * s_dense[1]);
+    // 5. Sub-pixel ghost damping.
+    EXPECT_LT(s_dense[4], 0.05f * s_dense[0]);
+    // 6. NEED protection: blurry close-up plaque stays above exchange NEED protect threshold (1.0),
+    //    while converged floor drops well below 0.5 so it can donate slots.
+    EXPECT_GT(n_dense[0], 1.0f);
+    EXPECT_LT(n_dense[1], 0.5f);
+}
+
+TEST(MRNFStrategyTest, GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDetail) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 3;
+    //   0: multi-scale close-up text splat (2 close views cov=8.0, peak=0.85 + 50 far views cov=0.05, peak=0.40)
+    //      -> contraharmonic eff_area ~ 6.93 (capped at 2.0), w_peak ~ 0.79 -> high score (~1.31), MUST survive!
+    //   1: redundant dimmer floor blob (52 views cov=1.2, peak=0.65)
+    //      -> eff_area = 1.2, reach = 0.765 -> score ~ 0.838, MUST be evicted before close-up text!
+    //   2: truly sub-pixel far noise (52 views cov=0.05, peak=0.85)
+    //      -> eff_area = 0.05, reach = 1.0 -> score ~ 0.224, MUST be evicted first!
+    enum class FoldPath { UnfusedDense, FusedSparse, FusedAoSScatter };
+
+    auto run_path = [&](const FoldPath path) {
+        auto splats = make_test_splats(N);
+        splats.opacity_raw().copy_from(Tensor::full({N, 1}, logit_f(0.85f), Device::CUDA));
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = 100;
+        opt.refine_every = 60;
+        opt.start_refine = 0;
+        opt.stop_refine = 1000;
+        opt.grow_until_iter = 800;
+        opt.growth_exchange = true;
+        opt.means_noise_weight = 0.0f;
+        opt.use_edge_map = false;
+        mrnf.initialize(opt);
+        mrnf.ensure_densification_info_shape();
+        mrnf.ensure_peak_rows();
+        mrnf.set_training_dataset(make_dummy_mrnf_views(120));
+
+        const std::vector<int32_t> all_gids = {0, 1, 2};
+        const Tensor vis_gids_t = Tensor::from_vector(all_gids, {N}, Device::CUDA);
+
+        Tensor vm = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vq = Tensor::zeros({N, 4}, Device::CUDA);
+        Tensor vs = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vc = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vo = Tensor::zeros({N}, Device::CUDA);
+        Tensor viewmat = Tensor::eye(4, Device::CUDA);
+        std::vector<gsplat_lfs::VisibleSplat> vs_host(N);
+        std::memset(vs_host.data(), 0, sizeof(gsplat_lfs::VisibleSplat) * N);
+        Tensor vs_dev = Tensor::empty({N * sizeof(gsplat_lfs::VisibleSplat)}, Device::CUDA, DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(vs_dev.data_ptr(), vs_host.data(),
+                             N * sizeof(gsplat_lfs::VisibleSplat), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        Tensor aos_dev = Tensor::empty({N * sizeof(gsplat_lfs::CompactVjpLine)}, Device::CUDA, DataType::UInt8);
+
+        for (int step = 0; step < 52; ++step) {
+            const bool close = (step < 2);
+            const std::vector<float> cov = {close ? 8.0f : 0.05f, 1.2f, 0.05f};
+            const std::vector<float> pk = {close ? 0.85f : 0.40f, 0.65f, 0.85f};
+            const int iter = step + 1;
+
+            if (path == FoldPath::UnfusedDense) {
+                auto info = splats._densification_info.cpu().to_vector();
+                for (size_t i = 0; i < N; ++i) {
+                    info[i] = cov[i];
+                    info[N + i] = 0.0f;
+                }
+                splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+                mrnf._step_blend_peak.copy_from(Tensor::from_vector(pk, {N}, Device::CUDA));
+                mrnf._has_step_vis_gids = false;
+                mrnf.fold_step_error(iter);
+            } else if (path == FoldPath::FusedSparse) {
+                auto info = splats._densification_info.cpu().to_vector();
+                for (size_t i = 0; i < N; ++i) {
+                    info[i] = cov[i];
+                    info[N + i] = 0.0f;
+                }
+                splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+                mrnf._step_blend_peak.copy_from(Tensor::from_vector(pk, {N}, Device::CUDA));
+                mrnf._step_vis_gids = vis_gids_t.clone();
+                mrnf._step_vis_gids_model_size = N;
+                mrnf._has_step_vis_gids = true;
+                RenderOutput dummy{};
+                mrnf.post_backward(iter, dummy);
+            } else {
+                std::vector<gsplat_lfs::CompactVjpLine> lines(N);
+                std::memset(lines.data(), 0, sizeof(gsplat_lfs::CompactVjpLine) * N);
+                for (size_t i = 0; i < N; ++i) {
+                    lines[i].f[19] = pk[i];
+                    lines[i].f[20] = cov[i];
+                }
+                ASSERT_EQ(cudaMemcpy(aos_dev.data_ptr(), lines.data(),
+                                     N * sizeof(gsplat_lfs::CompactVjpLine), cudaMemcpyHostToDevice),
+                          cudaSuccess);
+                gsplat_lfs::CompactVjpGradBuf cvjp{};
+                cvjp.nnz = static_cast<uint32_t>(N);
+                cvjp.aos = reinterpret_cast<gsplat_lfs::CompactVjpLine*>(aos_dev.data_ptr());
+
+                gsplat_lfs::FusedScatterPostBwd fused{};
+                ASSERT_TRUE(mrnf.prepare_fused_post_backward(
+                    iter, false, N, N, vis_gids_t.ptr<int32_t>(), nullptr, fused));
+                gsplat_lfs::launch_visible_splat_aos_vjp_scatter_kernel(
+                    reinterpret_cast<const gsplat_lfs::VisibleSplat*>(vs_dev.data_ptr()),
+                    splats.means().ptr<float>(), splats.rotation_raw().ptr<float>(),
+                    splats.scaling_raw().ptr<float>(), splats.opacity_raw().ptr<float>(),
+                    nullptr, nullptr, vis_gids_t.ptr<int32_t>(),
+                    viewmat.ptr<float>(), true, 3u, cvjp,
+                    vm.ptr<float>(), vq.ptr<float>(), vs.ptr<float>(), vc.ptr<float>(), vo.ptr<float>(),
+                    nullptr, nullptr, nullptr, mrnf._step_blend_peak.ptr<float>(),
+                    true, nullptr, nullptr, false, true, fused);
+                mrnf.mark_fused_post_backward_applied(iter, nullptr);
+            }
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        }
+
+        mrnf.update_exchange_importance();
+        ASSERT_TRUE(mrnf._exchange_cov_sq_sum.is_valid());
+        const auto cov_sq_h = mrnf._exchange_cov_sq_sum.cpu().to_vector();
+        ASSERT_EQ(cov_sq_h.size(), N);
+        EXPECT_NEAR(cov_sq_h[0], 2.0f * 64.0f + 50.0f * 0.0025f, 1e-3f);
+        EXPECT_NEAR(cov_sq_h[1], 52.0f * 1.44f, 1e-3f);
+        EXPECT_NEAR(cov_sq_h[2], 52.0f * 0.0025f, 1e-4f);
+
+        mrnf._exchange_windows = 100;
+        mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
+        mrnf._refine_weight_max = Tensor::full({N}, 0.2f, Device::CUDA);
+        mrnf._blend_peak = Tensor::from_vector({0.85f, 0.65f, 0.85f}, {N}, Device::CUDA);
+        mrnf._blend_peak_scale = 1.0;
+
+        const auto victims = mrnf.select_exchange_victims(2).cpu().to_vector_int64();
+        ASSERT_EQ(victims.size(), 2u);
+        EXPECT_EQ(victims[0], 2) << "Sub-pixel noise row 2 must be evicted first on path " << static_cast<int>(path);
+        EXPECT_EQ(victims[1], 1) << "Dimmer floor blob row 1 must be evicted before close-up text row 0 on path "
+                                 << static_cast<int>(path);
+
+        // Verify compact_splats and record_exchange_births maintain _exchange_cov_sq_sum alignment.
+        mrnf.compact_splats(Tensor::from_vector({true, false, true}, {N}, Device::CUDA));
+        ASSERT_EQ(mrnf._exchange_cov_sq_sum.numel(), 2u);
+        const auto compacted_c2 = mrnf._exchange_cov_sq_sum.cpu().to_vector();
+        EXPECT_NEAR(compacted_c2[0], 2.0f * 64.0f + 50.0f * 0.0025f, 1e-3f);
+        EXPECT_NEAR(compacted_c2[1], 52.0f * 0.0025f, 1e-4f);
+
+        mrnf._exchange_free_before_growth = Tensor::zeros_bool({2}, Device::CUDA);
+        splats.means() = Tensor::cat({splats.means(), Tensor::zeros({1, 3}, Device::CUDA)}, 0);
+        splats.sh0() = Tensor::cat({splats.sh0(), Tensor::zeros({1, 1, 3}, Device::CUDA)}, 0);
+        splats.scaling_raw() = Tensor::cat({splats.scaling_raw(), Tensor::full({1, 3}, -3.0f, Device::CUDA)}, 0);
+        splats.rotation_raw() = Tensor::cat({splats.rotation_raw(), Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA)}, 0);
+        splats.opacity_raw() = Tensor::cat({splats.opacity_raw(), Tensor::full({1, 1}, logit_f(0.85f), Device::CUDA)}, 0);
+        mrnf._free_mask = Tensor::zeros_bool({3}, Device::CUDA);
+        mrnf.record_exchange_births(Tensor::zeros({1}, Device::CUDA, DataType::Int64));
+        ASSERT_EQ(mrnf._exchange_cov_sq_sum.numel(), 3u);
+        const auto birth_c2 = mrnf._exchange_cov_sq_sum.cpu().to_vector();
+        EXPECT_FLOAT_EQ(birth_c2[0], 0.0f);
+        EXPECT_NEAR(birth_c2[1], 52.0f * 0.0025f, 1e-4f);
+        EXPECT_FLOAT_EQ(birth_c2[2], 0.0f);
+    };
+
+    run_path(FoldPath::UnfusedDense);
+    run_path(FoldPath::FusedSparse);
+    run_path(FoldPath::FusedAoSScatter);
+
+    // When use_error_map is disabled, row 0 holds 3D mean gradient norms rather than pixel coverage;
+    // _exchange_window_cov_sq must stay unallocated rather than squaring gradient norms.
+    {
+        auto splats = make_test_splats(N);
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = 100;
+        opt.refine_every = 50;
+        opt.start_refine = 0;
+        opt.stop_refine = 1000;
+        opt.grow_until_iter = 800;
+        opt.growth_exchange = true;
+        opt.use_error_map = false;
+        opt.use_edge_map = false;
+        mrnf.initialize(opt);
+        mrnf.ensure_densification_info_shape();
+        mrnf._has_step_vis_gids = false;
+        mrnf.fold_step_error(1);
+        EXPECT_FALSE(mrnf._exchange_window_cov_sq.is_valid());
+        mrnf.update_exchange_importance();
+        EXPECT_FALSE(mrnf._exchange_cov_sq_sum.is_valid());
+    }
+}
+
+TEST(MRNFStrategyTest, CoverageWeightedEdgeScoresResistFarViewDilutionAcrossDenseAndFusedPaths) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 3;
+    // Across 21 views (1 close view + 20 far views):
+    //   0: multi-scale close-up text stroke (1 close view cov=8.0, raw_edge=8.0; 20 far views cov=0.05, raw_edge=0.0)
+    //      -> coverage-weighted edge density ~ 8/(8 + 1) = 0.89
+    //   1: medium distant edge (21 views cov=4.0, raw_edge=2.0 -> density 0.50)
+    //   2: large floor blob clipping an edge (21 views cov=100.0, raw_edge=10.0 -> density 0.10)
+    auto run_edge_window = [&](const bool fused_scatter) {
+        auto splats = make_test_splats(N);
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = 100;
+        opt.refine_every = 21;
+        opt.start_refine = 0;
+        opt.stop_refine = 100;
+        opt.grow_until_iter = 80;
+        opt.use_edge_map = true;
+        opt.use_error_map = true;
+        mrnf.initialize(opt);
+        mrnf.ensure_densification_info_shape();
+        mrnf.ensure_peak_rows();
+
+        const std::vector<int32_t> all_gids = {0, 1, 2};
+        const Tensor vis_gids_t = Tensor::from_vector(all_gids, {N}, Device::CUDA);
+        Tensor vm = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vq = Tensor::zeros({N, 4}, Device::CUDA);
+        Tensor vs = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vc = Tensor::zeros({N, 3}, Device::CUDA);
+        Tensor vo = Tensor::zeros({N}, Device::CUDA);
+        Tensor viewmat = Tensor::eye(4, Device::CUDA);
+        std::vector<gsplat_lfs::VisibleSplat> vs_host(N);
+        std::memset(vs_host.data(), 0, sizeof(gsplat_lfs::VisibleSplat) * N);
+        Tensor vs_dev = Tensor::empty({N * sizeof(gsplat_lfs::VisibleSplat)}, Device::CUDA, DataType::UInt8);
+        EXPECT_EQ(cudaMemcpy(vs_dev.data_ptr(), vs_host.data(),
+                             N * sizeof(gsplat_lfs::VisibleSplat), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        Tensor aos_dev = Tensor::empty({N * sizeof(gsplat_lfs::CompactVjpLine)}, Device::CUDA, DataType::UInt8);
+
+        for (int step = 0; step < 21; ++step) {
+            const int iter = step + 1;
+            const bool close = (step == 0);
+            const std::vector<float> cov = {close ? 8.0f : 0.05f, 4.0f, 100.0f};
+            const std::vector<float> edge = {close ? 8.0f : 0.0f, 2.0f, 10.0f};
+            auto scratch = mrnf.edge_score_scratch(iter);
+            EXPECT_TRUE(scratch.is_valid());
+
+            if (!fused_scatter) {
+                scratch.copy_from(Tensor::from_vector(edge, {N}, Device::CUDA));
+                EXPECT_EQ(cudaMemcpy(splats._densification_info.ptr<float>(),
+                                     Tensor::from_vector(cov, {N}, Device::CUDA).ptr<float>(),
+                                     N * sizeof(float), cudaMemcpyDeviceToDevice),
+                          cudaSuccess);
+                mrnf.on_edge_score_accumulated(iter);
+            } else {
+                std::vector<gsplat_lfs::CompactVjpLine> lines(N);
+                std::memset(lines.data(), 0, sizeof(gsplat_lfs::CompactVjpLine) * N);
+                for (size_t i = 0; i < N; ++i) {
+                    lines[i].f[19] = 0.85f;
+                    lines[i].f[20] = cov[i];
+                    lines[i].f[22] = edge[i]; // edge_score (v5.z)
+                }
+                EXPECT_EQ(cudaMemcpy(aos_dev.data_ptr(), lines.data(),
+                                     N * sizeof(gsplat_lfs::CompactVjpLine), cudaMemcpyHostToDevice),
+                          cudaSuccess);
+                gsplat_lfs::CompactVjpGradBuf cvjp{};
+                cvjp.nnz = static_cast<uint32_t>(N);
+                cvjp.aos = reinterpret_cast<gsplat_lfs::CompactVjpLine*>(aos_dev.data_ptr());
+                gsplat_lfs::FusedScatterPostBwd fused{};
+                EXPECT_TRUE(mrnf.prepare_fused_post_backward(
+                    iter, false, N, N, vis_gids_t.ptr<int32_t>(), nullptr, fused));
+                gsplat_lfs::launch_visible_splat_aos_vjp_scatter_kernel(
+                    reinterpret_cast<const gsplat_lfs::VisibleSplat*>(vs_dev.data_ptr()),
+                    splats.means().ptr<float>(), splats.rotation_raw().ptr<float>(),
+                    splats.scaling_raw().ptr<float>(), splats.opacity_raw().ptr<float>(),
+                    nullptr, nullptr, vis_gids_t.ptr<int32_t>(),
+                    viewmat.ptr<float>(), true, 3u, cvjp,
+                    vm.ptr<float>(), vq.ptr<float>(), vs.ptr<float>(), vc.ptr<float>(), vo.ptr<float>(),
+                    nullptr, nullptr, nullptr, mrnf._step_blend_peak.ptr<float>(),
+                    true, nullptr, nullptr, false, true, fused);
+                mrnf.mark_fused_post_backward_applied(iter, nullptr);
+                mrnf.on_edge_score_accumulated(iter);
+            }
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        }
+
+        RenderOutput dummy_output{};
+        mrnf.pre_step(21, dummy_output);
+        EXPECT_TRUE(mrnf._edge_precompute_valid);
+        return mrnf._precomputed_edge_scores.cpu().to_vector();
+    };
+
+    const auto dense_scores = run_edge_window(false);
+    const auto fused_scores = run_edge_window(true);
+    ASSERT_EQ(dense_scores.size(), N);
+    ASSERT_EQ(fused_scores.size(), N);
+    for (size_t i = 0; i < N; ++i) {
+        EXPECT_NEAR(fused_scores[i], dense_scores[i], 1e-4f) << "fused/dense edge mismatch at " << i;
+    }
+    EXPECT_GT(dense_scores[0], dense_scores[1]) << "Close-up text edge must not be diluted below medium distant edge";
+    EXPECT_GT(dense_scores[1], dense_scores[2]);
+    EXPECT_GT(dense_scores[0], 5.0f * dense_scores[2]);
+}

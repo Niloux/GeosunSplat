@@ -148,14 +148,15 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream = nullptr);
 
     /// Compute the positive median over compact finite scores[0..nnz) and accumulate
-    /// scores[vid] / max(median, 1e-9) into score_sum[vis_gids[vid]] for positive scores.
+    /// (scores[vid] / max(median, 1e-9)) * weight[vid] into score_sum[vis_gids[vid]] for positive scores.
     void launch_accumulate_normalized_by_positive_median_sparse(
         const float* compact_scores,
         const int32_t* vis_gids,
         size_t nnz,
         float* score_sum,
         size_t n_total,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* compact_weights = nullptr);
 
     /// Exact (n/2)-th smallest of all n values in cub::DeviceRadixSort float
     /// order. Synchronizes the stream to return the value.

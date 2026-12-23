@@ -69,6 +69,9 @@ class MRNFStrategyTest_GrowthExchangeViewFrequencyInvarianceAndOpacityReach_Test
 class MRNFStrategyTest_GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths_Test;
 class MRNFStrategyTest_RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingOccludedRetirement_Test;
 class MRNFStrategyTest_DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeWindow_Test;
+class MRNFStrategyTest_CoverageWeightedRefineErrorResistsFarViewDilutionAndFloorInflation_Test;
+class MRNFStrategyTest_GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDetail_Test;
+class MRNFStrategyTest_CoverageWeightedEdgeScoresResistFarViewDilutionAcrossDenseAndFusedPaths_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -196,6 +199,9 @@ namespace geosun::splat::training {
         friend class ::MRNFStrategyTest_GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths_Test;
         friend class ::MRNFStrategyTest_RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingOccludedRetirement_Test;
         friend class ::MRNFStrategyTest_DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeWindow_Test;
+        friend class ::MRNFStrategyTest_CoverageWeightedRefineErrorResistsFarViewDilutionAndFloorInflation_Test;
+        friend class ::MRNFStrategyTest_GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDetail_Test;
+        friend class ::MRNFStrategyTest_CoverageWeightedEdgeScoresResistFarViewDilutionAcrossDenseAndFusedPaths_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -358,6 +364,8 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor _exchange_window_views;       // [N] window count of covering views
         geosun::splat::core::Tensor _exchange_peak_sum;           // [N] faded summed (coverage * step_peak) over about one pass
         geosun::splat::core::Tensor _exchange_window_peak_sum;    // [N] window sum of (coverage * step_peak)
+        geosun::splat::core::Tensor _exchange_cov_sq_sum;         // [N] faded summed coverage^2 for contraharmonic effective area
+        geosun::splat::core::Tensor _exchange_window_cov_sq;      // [N] window sum of coverage^2
         geosun::splat::core::Tensor _exchange_free_before_growth; // free slots right before growth
         int _exchange_windows = 0;                      // windows in the current importance memory
 
@@ -369,7 +377,8 @@ namespace geosun::splat::training {
         int _fused_post_bwd_iter = -1;
         bool _pending_fused_peak_active = false;
         double _pending_fused_peak_scale = 1.0;
-        geosun::splat::core::Tensor _edge_compact_scores; // [>=nnz] compact coverage-normalized edge scores
+        geosun::splat::core::Tensor _edge_compact_scores;  // [>=nnz] compact coverage-normalized edge scores
+        geosun::splat::core::Tensor _edge_compact_weights; // [>=nnz] compact coverage weights for edge accumulation
         int _fused_edge_iter = -1;
         size_t _pending_fused_edge_nnz = 0;
         const int32_t* _pending_fused_edge_vis_gids = nullptr;

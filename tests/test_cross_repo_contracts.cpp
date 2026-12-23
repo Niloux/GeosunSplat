@@ -498,6 +498,46 @@ namespace {
             EXPECT_LT(params.optimization.stop_refine, 10000u);
             EXPECT_EQ(params.optimization.eval_steps.back(), 10000u);
         }
+
+        // 4. Adaptive near-fine PLY (init_point_count > coarse 5cm geom_point_count, e.g. indoor hall):
+        //    cap_geom uses max(3.0 * geom_point_count, 2.0 * init_point_count) so dense near-field seeds
+        //    are never truncated at 0.75 * max_cap while balancing runtime speed and output size.
+        {
+            TrainingParameters params;
+            params.optimization = OptimizationParameters::mrnf_defaults();
+            geosun::splat::io::SceneBundle bundle;
+            bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision |
+                           geosun::splat::io::SceneBundle::kFlagHasMasks;
+            bundle.registered_images = 588;
+            bundle.geom_point_count = 875869;
+            bundle.init_point_count = 1970685;
+
+            geosun::splat::io::ScenePolicyOptions opts;
+            opts.vram_gb_override = 16.0;
+            ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
+            // max(3.0 * 875,869 = 2,627,607, 2.0 * 1,970,685 = 3,941,370) -> rounded to 3,900,000.
+            EXPECT_EQ(params.optimization.max_cap, 3900000);
+            EXPECT_GT(0.75 * static_cast<double>(params.optimization.max_cap),
+                      static_cast<double>(bundle.init_point_count));
+        }
+
+        // 5. Large outdoor bundle (coarse geom_point_count > capped init_point_count):
+        //    3.0 * geom_point_count continues to govern capacity unchanged.
+        {
+            TrainingParameters params;
+            params.optimization = OptimizationParameters::mrnf_defaults();
+            geosun::splat::io::SceneBundle bundle;
+            bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision |
+                           geosun::splat::io::SceneBundle::kFlagHasMasks;
+            bundle.registered_images = 1500;
+            bundle.geom_point_count = 4000000;
+            bundle.init_point_count = 2000000;
+
+            geosun::splat::io::ScenePolicyOptions opts;
+            opts.vram_gb_override = 16.0;
+            ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
+            EXPECT_EQ(params.optimization.max_cap, 12000000);
+        }
     }
 
     TEST(CrossRepoContracts, SceneBundleCacheAvoidsRedundantReads) {

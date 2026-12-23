@@ -881,7 +881,8 @@ namespace geosun::splat::training::kernels {
         const size_t nnz,
         const radix_select::State* __restrict__ median,
         float* __restrict__ score_sum,
-        const size_t n_total) {
+        const size_t n_total,
+        const float* __restrict__ compact_weights) {
         const size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (vid >= nnz || median->total == 0u) {
             return;
@@ -895,8 +896,10 @@ namespace geosun::splat::training::kernels {
             return;
         }
         const float norm = raw / fmaxf(median->value, 1e-9f);
-        if (norm > 0.0f && isfinite(norm)) {
-            score_sum[g] += norm;
+        const float w = (compact_weights != nullptr) ? compact_weights[vid] : 1.0f;
+        const float contrib = norm * w;
+        if (contrib > 0.0f && isfinite(contrib)) {
+            score_sum[g] += contrib;
         }
     }
 
@@ -906,7 +909,8 @@ namespace geosun::splat::training::kernels {
         const size_t nnz,
         float* score_sum,
         const size_t n_total,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float* compact_weights) {
         stream = resolve_stream(stream);
         if (nnz == 0 || n_total == 0 || compact_scores == nullptr || vis_gids == nullptr || score_sum == nullptr) {
             return;
@@ -918,7 +922,7 @@ namespace geosun::splat::training::kernels {
         constexpr int block = 256;
         const int grid = static_cast<int>((nnz + block - 1) / block);
         accum_div_by_positive_median_sparse_kernel<<<grid, block, 0, stream>>>(
-            compact_scores, vis_gids, nnz, workspace.state, score_sum, n_total);
+            compact_scores, vis_gids, nnz, workspace.state, score_sum, n_total, compact_weights);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accum_div_by_median_sparse");
     }
 

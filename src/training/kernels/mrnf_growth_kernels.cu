@@ -6,18 +6,11 @@
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
 #include "mrnf_kernels.hpp"
+#include "training/mrnf_fold.cuh"
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 
 namespace geosun::splat::training::mrnf_strategy {
-
-    namespace {
-
-        // Exponent applied to each view's per-splat error sum before it enters the window, so a large
-        // footprint cannot outweigh a high error per pixel.
-        constexpr float REFINE_ERROR_COMPRESS_VIEW_POWER = 0.2f;
-
-    } // namespace
 
     __global__ void fold_need_kernel(float* __restrict__ error, const float error_scale, const float error_max,
                                      const float power, const size_t N) {
@@ -46,28 +39,25 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         float* __restrict__ coverage_views,
         const float* __restrict__ step_blend_peak,
-        float* __restrict__ coverage_peak_sum) {
+        float* __restrict__ coverage_peak_sum,
+        float* __restrict__ coverage_sq_sum) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
 
         const float coverage = densification_info[idx];
-        if (coverage > 0.0f) {
-            if (coverage_views != nullptr)
-                coverage_views[idx] += 1.0f;
-            if (coverage_peak_sum != nullptr && step_blend_peak != nullptr && isfinite(coverage)) {
-                const float sp = step_blend_peak[idx];
-                if (sp > 0.0f && isfinite(sp))
-                    coverage_peak_sum[idx] += coverage * sp;
-            }
-        }
         const float error = densification_info[N + idx];
-        const float s = error > 0.0f ? powf(error, REFINE_ERROR_COMPRESS_VIEW_POWER) : 0.0f;
-        refine_weight[idx] += s;
-        if (s > 0.0f)
-            densification_info[3 * N + idx] += 1.0f;
-        densification_info[2 * N + idx] += coverage;
+        const float step_peak =
+            (coverage_peak_sum != nullptr && step_blend_peak != nullptr) ? step_blend_peak[idx] : 0.0f;
+        mrnf_fold_step_stats_at(
+            idx, coverage, error, step_peak,
+            refine_weight,
+            densification_info + 2 * N,
+            densification_info + 3 * N,
+            coverage_views,
+            coverage_peak_sum,
+            coverage_sq_sum);
         densification_info[idx] = 0.0f;
         densification_info[N + idx] = 0.0f;
     }
@@ -79,14 +69,16 @@ namespace geosun::splat::training::mrnf_strategy {
         float* coverage_views,
         void* stream,
         const float* step_blend_peak,
-        float* coverage_peak_sum) {
+        float* coverage_peak_sum,
+        float* coverage_sq_sum) {
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
         fold_densification_error_view_sum_and_zero_kernel<<<blocks, threads, 0, s>>>(
-            refine_weight, densification_info, N, coverage_views, step_blend_peak, coverage_peak_sum);
+            refine_weight, densification_info, N, coverage_views, step_blend_peak,
+            coverage_peak_sum, coverage_sq_sum);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.fold_densification_error_view_sum_and_zero");
     }
 
@@ -98,7 +90,8 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t vis_count,
         float* __restrict__ coverage_views,
         const float* __restrict__ step_blend_peak,
-        float* __restrict__ coverage_peak_sum) {
+        float* __restrict__ coverage_peak_sum,
+        float* __restrict__ coverage_sq_sum) {
 
         const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (tid >= vis_count)
@@ -108,21 +101,17 @@ namespace geosun::splat::training::mrnf_strategy {
             return;
 
         const float coverage = densification_info[idx];
-        if (coverage > 0.0f) {
-            if (coverage_views != nullptr)
-                coverage_views[idx] += 1.0f;
-            if (coverage_peak_sum != nullptr && step_blend_peak != nullptr && isfinite(coverage)) {
-                const float sp = step_blend_peak[idx];
-                if (sp > 0.0f && isfinite(sp))
-                    coverage_peak_sum[idx] += coverage * sp;
-            }
-        }
         const float error = densification_info[N + idx];
-        const float s = error > 0.0f ? powf(error, REFINE_ERROR_COMPRESS_VIEW_POWER) : 0.0f;
-        refine_weight[idx] += s;
-        if (s > 0.0f)
-            densification_info[3 * N + idx] += 1.0f;
-        densification_info[2 * N + idx] += coverage;
+        const float step_peak =
+            (coverage_peak_sum != nullptr && step_blend_peak != nullptr) ? step_blend_peak[idx] : 0.0f;
+        mrnf_fold_step_stats_at(
+            idx, coverage, error, step_peak,
+            refine_weight,
+            densification_info + 2 * N,
+            densification_info + 3 * N,
+            coverage_views,
+            coverage_peak_sum,
+            coverage_sq_sum);
         densification_info[idx] = 0.0f;
         densification_info[N + idx] = 0.0f;
     }
@@ -136,7 +125,8 @@ namespace geosun::splat::training::mrnf_strategy {
         float* coverage_views,
         void* stream,
         const float* step_blend_peak,
-        float* coverage_peak_sum) {
+        float* coverage_peak_sum,
+        float* coverage_sq_sum) {
         if (N == 0 || vis_count == 0 || vis_gids == nullptr)
             return;
         constexpr int threads = 256;
@@ -144,7 +134,7 @@ namespace geosun::splat::training::mrnf_strategy {
         cudaStream_t s = resolve_stream(stream);
         fold_densification_error_view_sum_and_zero_sparse_kernel<<<blocks, threads, 0, s>>>(
             refine_weight, densification_info, N, vis_gids, vis_count, coverage_views,
-            step_blend_peak, coverage_peak_sum);
+            step_blend_peak, coverage_peak_sum, coverage_sq_sum);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.fold_densification_error_view_sum_and_zero_sparse");
     }
 
@@ -156,7 +146,11 @@ namespace geosun::splat::training::mrnf_strategy {
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
-        refine_weight[idx] /= fmaxf(densification_info[3 * N + idx], 1.0f);
+        const float raw_w = densification_info[3 * N + idx];
+        const float denom = (raw_w > 0.0f && isfinite(raw_w))
+                                ? fmaxf(raw_w, MRNF_REFINE_MIN_COVERAGE)
+                                : 1.0f;
+        refine_weight[idx] /= denom;
     }
 
     void launch_refine_error_view_mean(
@@ -220,7 +214,8 @@ namespace geosun::splat::training::mrnf_strategy {
         float* __restrict__ out_scores,
         bool* __restrict__ eligible_inout,
         const float* __restrict__ peak_cov_sum,
-        const float* __restrict__ raw_opacities) {
+        const float* __restrict__ raw_opacities,
+        const float* __restrict__ cov_sq_sum) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (i >= N)
             return;
@@ -239,7 +234,17 @@ namespace geosun::splat::training::mrnf_strategy {
         const float raw_v = has_views ? fmaxf(views[i], 0.0f) : view_floor;
         const float v = has_views ? fmaxf(raw_v, view_floor) : view_floor;
         const float imp = isfinite(importance_sum[i]) ? fmaxf(importance_sum[i], 0.0f) : 0.0f;
-        const float mean_area = imp / fmaxf(v, 1e-6f);
+        float eff_area = imp / fmaxf(v, 1e-6f);
+        if (cov_sq_sum != nullptr) {
+            const float c2 = cov_sq_sum[i];
+            if (!isfinite(c2)) {
+                out_scores[i] = 0.0f;
+                return;
+            }
+            if (imp > 0.0f && c2 > 0.0f) {
+                eff_area = fminf(c2 / imp, imp);
+            }
+        }
         if (blend_peak != nullptr || peak_cov_sum != nullptr) {
             if (peak_cov_sum != nullptr && !isfinite(peak_cov_sum[i])) {
                 out_scores[i] = 0.0f;
@@ -276,11 +281,11 @@ namespace geosun::splat::training::mrnf_strategy {
                 const float denom = fmaxf(op, MRNF_RETIRE_REACH_OPACITY_FLOOR);
                 eff_reach = (eff_peak >= denom) ? 1.0f : fminf(fmaxf(eff_peak / denom, 0.0f), 1.0f);
             }
-            const float score = eff_reach * sqrtf(fminf(mean_area, area_cap));
+            const float score = eff_reach * sqrtf(fminf(eff_area, area_cap));
             out_scores[i] = isfinite(score) ? score : 0.0f;
         } else {
             const float vis_factor = has_views ? fminf(raw_v, 1.0f) : 1.0f;
-            const float score = vis_factor * mean_area;
+            const float score = vis_factor * eff_area;
             out_scores[i] = isfinite(score) ? score : 0.0f;
         }
     }
@@ -298,7 +303,8 @@ namespace geosun::splat::training::mrnf_strategy {
         bool* eligible_inout,
         void* stream,
         const float* peak_cov_sum,
-        const float* raw_opacities) {
+        const float* raw_opacities,
+        const float* cov_sq_sum) {
         if (N == 0)
             return;
         constexpr int threads = 256;
@@ -306,7 +312,7 @@ namespace geosun::splat::training::mrnf_strategy {
         cudaStream_t s = resolve_stream(stream);
         exchange_victim_scores_kernel<<<blocks, threads, 0, s>>>(
             importance_sum, views, blend_peak, refine_need, view_floor, area_cap, need_protect_threshold, N,
-            out_scores, eligible_inout, peak_cov_sum, raw_opacities);
+            out_scores, eligible_inout, peak_cov_sum, raw_opacities, cov_sq_sum);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.exchange_victim_scores");
     }
 
@@ -345,18 +351,31 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* __restrict__ visibility,
         float* __restrict__ score_sum,
         float* __restrict__ view_counts,
-        const size_t N) {
+        const size_t N,
+        const bool weight_by_visibility) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (i >= N)
             return;
         const float s = view_scores[i];
         const bool pos = (s > 0.0f && isfinite(s));
-        if (pos) {
-            score_sum[i] += s;
-        }
-        const bool vis = pos || (visibility != nullptr && visibility[i] > 0.0f && isfinite(visibility[i]));
-        if (vis) {
-            view_counts[i] += 1.0f;
+        const float vis_val = (visibility != nullptr && visibility[i] > 0.0f && isfinite(visibility[i]))
+                                  ? visibility[i]
+                                  : 0.0f;
+        if (weight_by_visibility) {
+            const float w = vis_val > 0.0f ? vis_val : (pos ? 1.0f : 0.0f);
+            if (pos) {
+                score_sum[i] += w * s;
+            }
+            if (w > 0.0f) {
+                view_counts[i] += w;
+            }
+        } else {
+            if (pos) {
+                score_sum[i] += s;
+            }
+            if (pos || vis_val > 0.0f) {
+                view_counts[i] += 1.0f;
+            }
         }
     }
 
@@ -366,25 +385,28 @@ namespace geosun::splat::training::mrnf_strategy {
         float* score_sum,
         float* view_counts,
         const size_t N,
-        void* stream) {
+        void* stream,
+        const bool weight_by_visibility) {
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
         accumulate_edge_scores_kernel<<<blocks, threads, 0, s>>>(
-            view_scores, visibility, score_sum, view_counts, N);
+            view_scores, visibility, score_sum, view_counts, N, weight_by_visibility);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.accumulate_edge_scores");
     }
 
     __global__ void finalize_edge_scores_kernel(
         float* __restrict__ scores_inout,
         const float* __restrict__ view_counts,
-        const size_t N) {
+        const size_t N,
+        const float min_weight) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (i >= N)
             return;
-        const float c = (view_counts != nullptr && isfinite(view_counts[i])) ? fmaxf(view_counts[i], 1.0f) : 1.0f;
+        const float floor_w = fmaxf(min_weight, 1e-6f);
+        const float c = (view_counts != nullptr && isfinite(view_counts[i])) ? fmaxf(view_counts[i], floor_w) : floor_w;
         scores_inout[i] /= c;
     }
 
@@ -392,13 +414,14 @@ namespace geosun::splat::training::mrnf_strategy {
         float* scores_inout,
         const float* view_counts,
         const size_t N,
-        void* stream) {
+        void* stream,
+        const float min_weight) {
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
-        finalize_edge_scores_kernel<<<blocks, threads, 0, s>>>(scores_inout, view_counts, N);
+        finalize_edge_scores_kernel<<<blocks, threads, 0, s>>>(scores_inout, view_counts, N, min_weight);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.finalize_edge_scores");
     }
 

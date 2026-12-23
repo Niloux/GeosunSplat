@@ -248,15 +248,24 @@ namespace geosun::splat::io {
 
         if (explicit_max_cap) {
             opt.max_cap = *explicit_max_cap;
-        } else if (options.apply_adaptive_schedule && (train_images > 0 || bundle.geom_point_count > 0)) {
+        } else if (options.apply_adaptive_schedule &&
+                   (train_images > 0 || bundle.geom_point_count > 0 || bundle.init_point_count > 0)) {
             const double vram_gb =
                 (options.vram_gb_override && std::isfinite(*options.vram_gb_override) &&
                  *options.vram_gb_override > 0.0)
                     ? *options.vram_gb_override
                     : query_training_gpu_vram_gib().value_or(12.0);
-            const uint64_t cap_geom =
+            const uint64_t cap_geom_coarse =
                 bundle.geom_point_count > 0
                     ? static_cast<uint64_t>(std::llround(3.0 * static_cast<double>(bundle.geom_point_count)))
+                    : 0ULL;
+            const uint64_t cap_geom_init =
+                bundle.init_point_count > 0
+                    ? static_cast<uint64_t>(std::llround(2.0 * static_cast<double>(bundle.init_point_count)))
+                    : 0ULL;
+            const uint64_t cap_geom =
+                (cap_geom_coarse > 0 || cap_geom_init > 0)
+                    ? std::max(cap_geom_coarse, cap_geom_init)
                     : std::numeric_limits<uint64_t>::max();
             const uint64_t cap_views =
                 train_images > 0

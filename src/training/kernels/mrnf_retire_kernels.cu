@@ -5,6 +5,7 @@
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
 #include "mrnf_kernels.hpp"
+#include "training/mrnf_fold.cuh"
 #include <cuda_runtime.h>
 
 namespace geosun::splat::training::mrnf_strategy {
@@ -291,26 +292,20 @@ namespace geosun::splat::training::mrnf_strategy {
 
         // 1) Fold densification error & view coverage
         if (args.refine_weight != nullptr && args.densification_info != nullptr) {
-            constexpr float kCompressPower = 0.2f;
             const float coverage = args.densification_info[idx];
+            const float error = args.densification_info[N + idx];
+            mrnf_fold_step_stats_at(
+                idx, coverage, error, step_bp,
+                args.refine_weight,
+                args.densification_info + 2 * N,
+                args.densification_info + 3 * N,
+                args.coverage_views,
+                args.coverage_peak_sum,
+                args.coverage_sq_sum);
             if (coverage != 0.0f) {
-                if (coverage > 0.0f) {
-                    if (args.coverage_views != nullptr)
-                        args.coverage_views[idx] += 1.0f;
-                    if (args.coverage_peak_sum != nullptr && step_bp > 0.0f && isfinite(coverage) && isfinite(step_bp))
-                        args.coverage_peak_sum[idx] += coverage * step_bp;
-                }
-                args.densification_info[2 * N + idx] += coverage;
                 args.densification_info[idx] = 0.0f;
             }
-            const float error = args.densification_info[N + idx];
             if (error != 0.0f) {
-                if (error > 0.0f) {
-                    const float s = powf(error, kCompressPower);
-                    args.refine_weight[idx] += s;
-                    if (s > 0.0f)
-                        args.densification_info[3 * N + idx] += 1.0f;
-                }
                 args.densification_info[N + idx] = 0.0f;
             }
         }

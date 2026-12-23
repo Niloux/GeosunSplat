@@ -4,6 +4,7 @@
 
 #include "NormalFlatness.cuh"
 #include "RasterizeToPixelsFromWorld3DGSBwdImpl.cuh"
+#include "training/mrnf_fold.cuh"
 #include "training/screen_share.cuh"
 
 namespace gsplat_lfs {
@@ -181,6 +182,9 @@ namespace gsplat_lfs {
                 if (fused.edge_score_compact != nullptr) {
                     fused.edge_score_compact[vid] = 0.f;
                 }
+                if (fused.edge_weight_compact != nullptr) {
+                    fused.edge_weight_compact[vid] = 0.f;
+                }
                 if (need_share) {
                     const int32_t g_sh = (vis_gids != nullptr) ? vis_gids[vid] : static_cast<int32_t>(vid);
                     const float* const mp = means + static_cast<size_t>(g_sh) * 3u;
@@ -303,6 +307,9 @@ namespace gsplat_lfs {
                 if (fused.edge_score_compact != nullptr) {
                     fused.edge_score_compact[vid] = 0.f;
                 }
+                if (fused.edge_weight_compact != nullptr) {
+                    fused.edge_weight_compact[vid] = 0.f;
+                }
                 return;
             }
 
@@ -415,24 +422,14 @@ namespace gsplat_lfs {
             }
             if (has_meta) {
                 if (fused.mrnf_fold && fused.refine_weight != nullptr && fused.dens_cov_sum != nullptr) {
-                    if (v5.x != 0.f) {
-                        if (v5.x > 0.f) {
-                            if (fused.coverage_views != nullptr) {
-                                fused.coverage_views[g] += 1.0f;
-                            }
-                            if (fused.coverage_peak_sum != nullptr && v4.w > 0.f && isfinite(v5.x) && isfinite(v4.w)) {
-                                fused.coverage_peak_sum[g] += v5.x * v4.w;
-                            }
-                        }
-                        fused.dens_cov_sum[g] += v5.x;
-                    }
-                    if (v5.y > 0.f) {
-                        const float s = powf(v5.y, 0.2f);
-                        fused.refine_weight[g] += s;
-                        if (s > 0.f && fused.dens_err_cnt != nullptr) {
-                            fused.dens_err_cnt[g] += 1.0f;
-                        }
-                    }
+                    geosun::splat::training::mrnf_fold_step_stats_at(
+                        static_cast<size_t>(g), v5.x, v5.y, v4.w,
+                        fused.refine_weight,
+                        fused.dens_cov_sum,
+                        fused.dens_err_cnt,
+                        fused.coverage_views,
+                        fused.coverage_peak_sum,
+                        fused.coverage_sq_sum);
                 } else {
                     if (densification_weight != nullptr && v5.x != 0.f) {
                         densification_weight[g] += v5.x;
@@ -443,18 +440,20 @@ namespace gsplat_lfs {
                 }
                 if (fused.edge_score_compact != nullptr) {
                     float s_norm = (v5.z > 0.f && isfinite(v5.z)) ? v5.z : 0.f;
-                    if (s_norm > 0.f && fused.edge_min_coverage > 0.f && v5.x > 0.f && isfinite(v5.x)) {
+                    const bool use_cov_w = (fused.edge_min_coverage > 0.f);
+                    const bool cov_ok = (v5.x > 0.f && isfinite(v5.x));
+                    if (s_norm > 0.f && use_cov_w && cov_ok) {
                         s_norm /= fmaxf(v5.x, fused.edge_min_coverage);
                     }
                     fused.edge_score_compact[vid] = s_norm;
-                    if (fused.edge_view_counts != nullptr) {
-                        const bool vis_edge =
-                            (s_norm > 0.f) ||
-                            (fused.edge_min_coverage > 0.f ? (v5.x > 0.f && isfinite(v5.x))
-                                                           : (v4.w > 0.f && isfinite(v4.w)));
-                        if (vis_edge) {
-                            fused.edge_view_counts[g] += 1.0f;
-                        }
+                    const float ew = use_cov_w
+                                         ? (cov_ok ? v5.x : (s_norm > 0.f ? 1.0f : 0.f))
+                                         : ((s_norm > 0.f || (v4.w > 0.f && isfinite(v4.w))) ? 1.0f : 0.f);
+                    if (fused.edge_weight_compact != nullptr) {
+                        fused.edge_weight_compact[vid] = ew;
+                    }
+                    if (fused.edge_view_counts != nullptr && ew > 0.f) {
+                        fused.edge_view_counts[g] += ew;
                     }
                 } else if (edge_score_out != nullptr && v5.z != 0.f) {
                     edge_score_out[g] += v5.z;
@@ -475,8 +474,13 @@ namespace gsplat_lfs {
                         fused.blend_peak[g] = scaled;
                     }
                 }
-            } else if (fused.edge_score_compact != nullptr) {
-                fused.edge_score_compact[vid] = 0.f;
+            } else {
+                if (fused.edge_score_compact != nullptr) {
+                    fused.edge_score_compact[vid] = 0.f;
+                }
+                if (fused.edge_weight_compact != nullptr) {
+                    fused.edge_weight_compact[vid] = 0.f;
+                }
             }
             }; // process_lane
             process_lane();
