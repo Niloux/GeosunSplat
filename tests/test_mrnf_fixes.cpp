@@ -203,17 +203,34 @@ TEST(MRNFStrategyTest, LargeViewCountScalesPeakHalfLifeAndDelaysRetirement) {
     EXPECT_EQ(mrnf.min_retire_iter(), 945);
 }
 
-TEST(MRNFStrategyTest, DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders) {
+TEST(MRNFStrategyTest, BuildPruneMaskOnlyPrunesInvalidAndCapsuleSplats) {
     using namespace geosun::splat::core;
-    constexpr size_t N = 4;
+    constexpr size_t N = 6;
     auto splats = make_test_splats(N);
-    // Raw opacities:
-    //   row 0: op < 0.04 (-4.0 -> ~0.018), mature birth (0 < 8), low peak, low renders (5 < 30) -> PRUNE
-    //   row 1: op < 0.04 (-4.0 -> ~0.018), newborn birth (9 >= 8), low peak, low renders (5) -> SPARE
-    //   row 2: op ~ 0.60 (+0.40 -> ~0.599), mature birth (0 < 8), low peak, low renders (5) -> SPARE (occluded backing)
-    //   row 3: op < 0.04 (-4.0 -> ~0.018), mature birth (0 < 8), high peak (0.05), low renders (5) -> SPARE
+    //   row 0: op < 1/255 (-6.0) -> PRUNE
+    //   row 1: mature low-opacity (op ~ 0.02, -3.9), low peak, high renders -> SPARE (handled by retire/exchange)
+    //   row 2: zero quaternion -> PRUNE
+    //   row 3: all 3 axes collapsed (-24) -> PRUNE
+    //   row 4: single thin surfel axis (-24, -2, -2) -> SPARE
+    //   row 5: healthy splat inside camera capsule -> PRUNE
     splats.opacity_raw().copy_from(
-        Tensor::from_vector({-4.0f, -4.0f, 0.40f, -4.0f}, {N, 1}, Device::CUDA));
+        Tensor::from_vector({-6.0f, -3.9f, 1.0f, 1.0f, 1.0f, 1.0f}, {N, 1}, Device::CUDA));
+    std::vector<float> rots(N * 4, 0.0f);
+    for (size_t i = 0; i < N; ++i) {
+        rots[i * 4 + 0] = (i == 2) ? 0.0f : 1.0f;
+    }
+    splats.rotation_raw().copy_from(Tensor::from_vector(rots, {N, 4}, Device::CUDA));
+    std::vector<float> scales(N * 3, -2.0f);
+    scales[3 * 3 + 0] = -24.0f;
+    scales[3 * 3 + 1] = -24.0f;
+    scales[3 * 3 + 2] = -24.0f;
+    scales[4 * 3 + 0] = -24.0f;
+    splats.scaling_raw().copy_from(Tensor::from_vector(scales, {N, 3}, Device::CUDA));
+    std::vector<float> means(N * 3, 10.0f);
+    means[5 * 3 + 0] = 0.0f;
+    means[5 * 3 + 1] = 0.0f;
+    means[5 * 3 + 2] = 0.0f;
+    splats.means().copy_from(Tensor::from_vector(means, {N, 3}, Device::CUDA));
 
     geosun::splat::training::MRNF mrnf(splats);
     auto opt = param::OptimizationParameters::mrnf_defaults();
@@ -225,21 +242,76 @@ TEST(MRNFStrategyTest, DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRende
     opt.grow_until_iter = 8000;
     mrnf.initialize(opt);
 
-    mrnf._exchange_windows = 10; // warmup == 2 -> mature cutoff == 8.0f
-    mrnf._exchange_birth = Tensor::from_vector({0.0f, 9.0f, 0.0f, 0.0f}, {N}, Device::CUDA);
-    mrnf._blend_peak = Tensor::from_vector({0.002f, 0.002f, 0.002f, 0.05f}, {N}, Device::CUDA);
+    mrnf._exchange_windows = 10;
+    mrnf._exchange_birth = Tensor::full({N}, 0.0f, Device::CUDA);
+    mrnf._blend_peak = Tensor::full({N}, 0.002f, Device::CUDA);
     mrnf._blend_peak_scale = 1.0;
-    mrnf._renders = Tensor::from_vector({5.0f, 5.0f, 5.0f, 5.0f}, {N}, Device::CUDA);
+    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA);
+    mrnf._camera_free_space_capsules = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {1, 8}, Device::CUDA);
 
-    // Must run on CUDA fused path.
-    const Tensor mask_cuda = mrnf.build_prune_mask(5000);
-    ASSERT_TRUE(mask_cuda.is_valid());
-    const auto cuda_bits = mask_cuda.cpu().to_vector_bool();
-    ASSERT_EQ(cuda_bits.size(), N);
-    EXPECT_TRUE(cuda_bits[0]);
-    EXPECT_FALSE(cuda_bits[1]);
-    EXPECT_FALSE(cuda_bits[2]);
-    EXPECT_FALSE(cuda_bits[3]);
+    // Must prune strictly invalid + capsule splats (no dead_ghost).
+    const Tensor mask = mrnf.build_prune_mask();
+    ASSERT_TRUE(mask.is_valid());
+    const auto bits = mask.cpu().to_vector_bool();
+    ASSERT_EQ(bits.size(), N);
+    EXPECT_TRUE(bits[0]);
+    EXPECT_FALSE(bits[1]) << "op~0.02 must not be dead_ghost-pruned";
+    EXPECT_TRUE(bits[2]);
+    EXPECT_TRUE(bits[3]);
+    EXPECT_FALSE(bits[4]);
+    EXPECT_TRUE(bits[5]);
+}
+
+TEST(MRNFStrategyTest, RetireAndDecayDoNotExemptLargeCoveredSplats) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 100;
+    auto splats = make_test_splats(N);
+    const float op85 = std::log(0.85f / 0.15f);
+    splats.opacity_raw().copy_from(Tensor::full({N, 1}, op85, Device::CUDA));
+
+    // Row 0 is a huge (>= 6x median) covered splat (reach ~ 0.176 < 0.5, peak > dead_peak 0.01).
+    // Rows 1..99 are normal healthy splats (reach == 1.0).
+    std::vector<float> scales(N * 3, -2.0f);
+    scales[0] = 2.0f;
+    scales[1] = 2.0f;
+    scales[2] = 2.0f;
+    splats.scaling_raw().copy_from(Tensor::from_vector(scales, {N, 3}, Device::CUDA));
+
+    MRNF mrnf(splats);
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = static_cast<int>(N);
+    opt.refine_every = 10;
+    opt.start_refine = 0;
+    opt.stop_refine = 1000;
+    opt.grow_until_iter = 800;
+    opt.iterations = 1000;
+    opt.opacity_decay = 0.10f;
+    opt.scale_decay = 0.0f;
+    opt.opacity_decay_rendered_only = false;
+    mrnf.initialize(opt);
+    mrnf.ensure_peak_rows();
+
+    std::vector<float> bp(N, 0.85f);
+    bp[0] = 0.15f;
+    mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
+    mrnf._blend_peak_scale = 1.0;
+    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA);
+
+    // 1) retire_lowest_reach must retire row 0 (lowest reach) rather than exempting it via keep_covered.
+    Tensor prune_mask = Tensor::zeros_bool({N}, Device::CUDA);
+    mrnf.retire_lowest_reach(100, prune_mask);
+    const auto bits = prune_mask.cpu().to_vector_bool();
+    EXPECT_TRUE(bits[0]) << "Large covered splat must NOT be exempt from retire_lowest_reach";
+    EXPECT_FALSE(bits[1]);
+
+    // 2) apply_decay must decay row 0 at the exact same uniform rate as row 1 (no covered_factor slowdown).
+    mrnf.apply_decay(0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto decayed = splats.opacity_raw().cpu().to_vector();
+    EXPECT_NEAR(decayed[0], decayed[1], 1e-5f) << "Large covered splat must NOT have slowed opacity decay";
 }
 
 TEST(MRNFStrategyTest, AnisotropicScreenShareMatchesExactEllipsoidAndRotationInvariance) {

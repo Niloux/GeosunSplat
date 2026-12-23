@@ -96,8 +96,6 @@ namespace geosun::splat::training::mrnf_strategy {
      * @param train_t — current training progress [0, 1]
      * @param N — number of splats
      * @param stream — CUDA stream
-     * @param reach [N] — optional per-row factor; a row with r < 1 takes opacity_decay x r and scale_decay x r
-     *        (r <= 0 leaves it as it is), r >= 1 decays as without it
      */
     void launch_mrnf_decay(
         float* raw_opacities,
@@ -107,8 +105,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float train_t,
         size_t N,
         void* stream = nullptr,
-        const float* rendered_count = nullptr,
-        const float* reach = nullptr);
+        const float* rendered_count = nullptr);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -161,16 +158,6 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t K,
         uint64_t seed,
         int64_t* output_indices,
-        void* stream = nullptr);
-
-    // The K-th largest of values[i] over the rows where include[i] is set
-    // (all rows when include is null), without sorting. Needs K <= N and,
-    // with include, K <= the included rows.
-    [[nodiscard]] float launch_kth_largest(
-        const float* values,
-        const bool* include,
-        size_t N,
-        size_t K,
         void* stream = nullptr);
 
     void launch_far_field_mask(
@@ -363,28 +350,8 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    // Keep covered. A row's reach: for a row rendered at least grace times, clamp(peak / max(sigmoid(raw
-    // opacity), 1e-6), 0, 1), the share of its opacity that reached a photo in its best recent view; 1 for the
-    // others. factor: the reach for a kept row (reach < keep_reach and largest log-scale >= log_size_floor), 1 for
-    // every other row.
-    void launch_mrnf_covered_factor(
-        const float* peak,
-        const float* renders,
-        const float* raw_opacities,
-        const float* log_scales,
-        float grace,
-        float keep_reach,
-        float log_size_floor,
-        size_t N,
-        float* factor,
-        void* stream = nullptr,
-        float dead_peak = 0.01f,
-        const float* max_screen_share = nullptr,
-        float max_screen_share_limit = 0.0f,
-        float max_needle_ratio = 4.0f);
-
     // Retire rank key, ascending: peak - 1 for a dead row (peak < dead_peak), so dead rows come first, by peak;
-    // the reach of every other row, as in launch_mrnf_covered_factor. When warm 1-epoch exchange stats
+    // opacity-normalized reach for every other row. When warm 1-epoch exchange stats
     // (exchange_peak_sum, exchange_importance_sum, exchange_view_count) are provided, effective peak is
     // lifted by min(peak_sum / importance_sum, 1) * min(views, 1) so few-view active solid surfaces do not
     // lose reach solely to global step-based half-life decay.
@@ -420,21 +387,12 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* raw_opacities,
         const float* rotation_raw,
         const float* log_scales,
-        const float* blend_peak,
-        const float* renders,
         const bool* free_mask,
         float raw_opacity_thresh,
         float log_min_scale_thresh,
-        bool prune_ghost_unconditional,
-        bool prune_ghost_by_peak,
-        float ghost_raw_opacity_thresh,
-        float ghost_peak_thresh,
-        float ghost_min_renders,
         size_t N,
         bool* prune_mask_out,
-        void* stream = nullptr,
-        const float* exchange_birth = nullptr,
-        float mature_birth_cutoff = 0.0f);
+        void* stream = nullptr);
 
     void launch_mark_camera_free_space_prune(
         const float* means,

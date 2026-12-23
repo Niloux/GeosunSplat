@@ -9,13 +9,6 @@
 
 namespace geosun::splat::training::mrnf_strategy {
 
-    // A row's reach: clamp(peak / max(sigmoid(raw opacity), 1e-6), 0, 1).
-    __device__ __forceinline__ float row_reach(const float peak, const float raw_opacity) {
-        const float opacity = fmaxf(1.0f / (1.0f + expf(-raw_opacity)), 1e-6f);
-        // Explicit at and above the opacity: the fast-math division need not give exactly 1 there.
-        return peak >= opacity ? 1.0f : fminf(fmaxf(peak / opacity, 0.0f), 1.0f);
-    }
-
     template <bool ClearStepPeak>
     __global__ void blend_peak_update_kernel(float* __restrict__ step_peak, float* __restrict__ peak,
                                              float* __restrict__ renders, const float peak_decay, const size_t N,
@@ -201,69 +194,6 @@ namespace geosun::splat::training::mrnf_strategy {
         cudaStream_t s = resolve_stream(stream);
         zero_float_at_indices_kernel<<<blocks, threads, 0, s>>>(data, indices, count, N);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.zero_float_at_indices");
-    }
-    __global__ void mrnf_covered_factor_kernel(
-        const float* __restrict__ peak,
-        const float* __restrict__ renders,
-        const float* __restrict__ raw_opacities,
-        const float* __restrict__ log_scales,
-        float grace,
-        float keep_reach,
-        float log_size_floor,
-        size_t N,
-        float* __restrict__ factor,
-        float dead_peak,
-        const float* __restrict__ max_screen_share,
-        float max_screen_share_limit,
-        float max_needle_ratio) {
-
-        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-        if (idx >= N)
-            return;
-        // Within the grace: unknown, treated as visible.
-        const float op = 1.0f / (1.0f + expf(-raw_opacities[idx]));
-        const float r = renders[idx] >= grace ? row_reach(peak[idx], raw_opacities[idx]) : 1.0f;
-        const float sx = log_scales[idx * 3 + 0];
-        const float sy = log_scales[idx * 3 + 1];
-        const float sz = log_scales[idx * 3 + 2];
-        const float largest = fmaxf(fmaxf(sx, sy), sz);
-        const float smallest = fminf(fminf(sx, sy), sz);
-        const float second = (sx + sy + sz) - largest - smallest;
-        const bool is_needle = (max_needle_ratio > 1.0f) && ((largest - second) > logf(max_needle_ratio));
-        const bool is_dead = peak[idx] < dead_peak;
-        const bool is_oversize = max_screen_share != nullptr &&
-                                 max_screen_share_limit > 0.0f && max_screen_share_limit < 1.0f &&
-                                 max_screen_share[idx] > max_screen_share_limit;
-        factor[idx] = (!is_dead && !is_oversize && !is_needle &&
-                       op >= MRNF_RETIRE_REACH_OPACITY_FLOOR && r < keep_reach && largest >= log_size_floor)
-                          ? r
-                          : 1.0f;
-    }
-    void launch_mrnf_covered_factor(
-        const float* peak,
-        const float* renders,
-        const float* raw_opacities,
-        const float* log_scales,
-        float grace,
-        float keep_reach,
-        float log_size_floor,
-        size_t N,
-        float* factor,
-        void* stream,
-        float dead_peak,
-        const float* max_screen_share,
-        float max_screen_share_limit,
-        float max_needle_ratio) {
-
-        if (N == 0)
-            return;
-        constexpr int threads = 256;
-        const int blocks = static_cast<int>((N + threads - 1) / threads);
-        cudaStream_t s = resolve_stream(stream);
-        mrnf_covered_factor_kernel<<<blocks, threads, 0, s>>>(
-            peak, renders, raw_opacities, log_scales, grace, keep_reach, log_size_floor, N, factor,
-            dead_peak, max_screen_share, max_screen_share_limit, max_needle_ratio);
-        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.covered_factor");
     }
 
     __global__ void mrnf_retire_key_kernel(

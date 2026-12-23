@@ -39,10 +39,6 @@ namespace geosun::splat::training {
         constexpr float MRNF_EDGE_MIN_COVERAGE = 0.25f;
         constexpr int MRNF_BOUNDS_RECOMPUTE_INTERVAL_REFINES = 5;
         constexpr float MRNF_RAW_OPACITY_PRUNE_THRESHOLD = -5.54126358f; // logit(1 / 255)
-        constexpr float MRNF_GHOST_RAW_OPACITY_THRESHOLD = -3.17805383f; // logit(0.04)
-        constexpr float MRNF_GHOST_PEAK_THRESHOLD = 0.04f;
-        constexpr float MRNF_GHOST_MIN_RENDERS = 30.0f;
-        constexpr int MRNF_GHOST_PRUNE_START_ITER = 3000;
         constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f; // log(1e-10)
         constexpr float MRNF_SH_C0 = 0.28209479177387814f;
 
@@ -1155,19 +1151,19 @@ namespace geosun::splat::training {
                 iter % _params->refine_every == 0);
     }
 
-    void MRNF::prune_at_step(const int iter, const bool flush_peaks) {
+    void MRNF::prune_at_step(const int /*iter*/, const bool flush_peaks) {
         if (!_splat_data || _splat_data->size() == 0 || !_optimizer)
             return;
         if (flush_peaks)
             flush_blend_peak_scale();
-        const geosun::splat::core::Tensor prune_mask = build_prune_mask(iter);
+        const geosun::splat::core::Tensor prune_mask = build_prune_mask();
         const size_t pruned_count = prune_mask.is_valid() ? prune_mask.count_nonzero() : 0;
         if (pruned_count > 0) {
             soft_delete_rows(compact_bool_indices(prune_mask, pruned_count));
         }
     }
 
-    geosun::splat::core::Tensor MRNF::build_prune_mask(const int iter) {
+    geosun::splat::core::Tensor MRNF::build_prune_mask() {
         using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
         auto raw_opacities = _splat_data->opacity_raw();
@@ -1181,27 +1177,6 @@ namespace geosun::splat::training {
         if (raw_opacities.device() == Device::CUDA && n > 0 &&
             raw_opacities.is_contiguous() && rotations.is_contiguous() && log_scales.is_contiguous()) {
             const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
-            const bool ghost_due = (iter >= MRNF_GHOST_PRUNE_START_ITER);
-            const bool ghost_unconditional =
-                ghost_due &&
-                (iter == static_cast<int>(_params->iterations) && iter > static_cast<int>(_params->stop_refine));
-            const bool ghost_by_peak =
-                ghost_due && !ghost_unconditional && peak_rows_on() &&
-                _blend_peak.is_valid() && _blend_peak.numel() == n &&
-                _renders.is_valid() && _renders.numel() == n;
-            const bool has_mature_birth =
-                _exchange_birth.is_valid() && _exchange_birth.numel() == n &&
-                _exchange_windows > exchange_warmup_windows();
-            const float mature_birth_cutoff =
-                has_mature_birth ? static_cast<float>(_exchange_windows - exchange_warmup_windows()) : 0.0f;
-            if (ghost_by_peak) {
-                flush_blend_peak_scale();
-                _blend_peak.sync_to_stream(cur_stream);
-                _renders.sync_to_stream(cur_stream);
-                if (has_mature_birth) {
-                    _exchange_birth.sync_to_stream(cur_stream);
-                }
-            }
             raw_opacities.sync_to_stream(cur_stream);
             rotations.sync_to_stream(cur_stream);
             log_scales.sync_to_stream(cur_stream);
@@ -1218,21 +1193,12 @@ namespace geosun::splat::training {
                 raw_opacities.ptr<float>(),
                 rotations.ptr<float>(),
                 log_scales.ptr<float>(),
-                ghost_by_peak ? _blend_peak.ptr<float>() : nullptr,
-                ghost_by_peak ? _renders.ptr<float>() : nullptr,
                 free_ptr,
                 MRNF_RAW_OPACITY_PRUNE_THRESHOLD,
                 MRNF_LOG_MIN_SCALE_THRESHOLD,
-                ghost_unconditional,
-                ghost_by_peak,
-                MRNF_GHOST_RAW_OPACITY_THRESHOLD,
-                MRNF_GHOST_PEAK_THRESHOLD,
-                MRNF_GHOST_MIN_RENDERS,
                 n,
                 prune_mask.ptr<bool>(),
-                cur_stream,
-                has_mature_birth ? _exchange_birth.ptr<float>() : nullptr,
-                mature_birth_cutoff);
+                cur_stream);
 
             if (_camera_free_space_capsules.is_valid() &&
                 _camera_free_space_capsules.ndim() == 2 &&
@@ -1259,32 +1225,6 @@ namespace geosun::splat::training {
         auto prune_mask = (raw_opacities < MRNF_RAW_OPACITY_PRUNE_THRESHOLD) |
                           compute_near_zero_rotation_mask(_splat_data->rotation_raw()) |
                           (scale_max < MRNF_LOG_MIN_SCALE_THRESHOLD);
-
-        // Recycle dead low-importance ghosts whose running peak blend weight stayed below
-        // MRNF_GHOST_PEAK_THRESHOLD after enough rendered views (sparing newborns, occluded
-        // backing with renders < grace, and real high-peak edges/twigs). On the final polish
-        // iteration (when peak rows are freed and no newborns exist), prune any remaining
-        // sub-4% opacity ghosts directly.
-        if (iter >= MRNF_GHOST_PRUNE_START_ITER) {
-            if (iter == static_cast<int>(_params->iterations) && iter > static_cast<int>(_params->stop_refine)) {
-                prune_mask = prune_mask.logical_or(raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD);
-            } else if (peak_rows_on() &&
-                       _blend_peak.is_valid() && _blend_peak.numel() == n &&
-                       _renders.is_valid() && _renders.numel() == n) {
-                flush_blend_peak_scale();
-                Tensor mature = (_renders >= MRNF_GHOST_MIN_RENDERS);
-                if (_exchange_birth.is_valid() && _exchange_birth.numel() == n &&
-                    _exchange_windows > exchange_warmup_windows()) {
-                    const float mature_birth_cutoff =
-                        static_cast<float>(_exchange_windows - exchange_warmup_windows());
-                    mature = mature.logical_or(_exchange_birth < mature_birth_cutoff);
-                }
-                const Tensor dead_ghost = (raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD)
-                                              .logical_and(_blend_peak < MRNF_GHOST_PEAK_THRESHOLD)
-                                              .logical_and(mature);
-                prune_mask = prune_mask.logical_or(dead_ghost);
-            }
-        }
 
         if (_camera_free_space_capsules.is_valid() &&
             _camera_free_space_capsules.ndim() == 2 &&
@@ -1350,7 +1290,7 @@ namespace geosun::splat::training {
         const auto& means = _splat_data->means();
         assert(means.shape()[0] == n && means.shape()[1] == 3);
 
-        auto prune_mask = build_prune_mask(iter);
+        auto prune_mask = build_prune_mask();
         // Retirees join the pruned rows: freed now, refilled by this refine.
         retire_lowest_reach(iter, prune_mask);
 
@@ -2700,12 +2640,6 @@ namespace geosun::splat::training {
         const float train_t = static_cast<float>(iter) / static_cast<float>(_params->iterations);
 
         assert(!_params->opacity_decay_rendered_only || _rendered_count.numel() == n);
-        geosun::splat::core::Tensor reach;
-        if (peak_rows_on()) {
-            flush_blend_peak_scale();
-            ensure_peak_rows(); // rows appended by this refine start within the grace: factor 1
-            reach = covered_factor();
-        }
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),
@@ -2713,8 +2647,7 @@ namespace geosun::splat::training {
             _params->scale_decay,
             train_t,
             n, nullptr,
-            _params->opacity_decay_rendered_only ? _rendered_count.ptr<float>() : nullptr,
-            reach.is_valid() ? reach.ptr<float>() : nullptr);
+            _params->opacity_decay_rendered_only ? _rendered_count.ptr<float>() : nullptr);
     }
 
     void MRNF::enforce_max_cap() {

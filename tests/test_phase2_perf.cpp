@@ -529,8 +529,8 @@ namespace {
         // 1: zero quat -> prune
         // 2: all 3 scales collapsed (-24) -> prune
         // 3: 1-axis pancake (-24, -2, -2) -> MUST NOT prune
-        // 4: dead ghost (op=-4.0, peak=0.01, renders=40) -> prune
-        // 5: newborn ghost (op=-4.0, peak=0.01, renders=10) -> keep
+        // 4: low-opacity (~0.018, > 1/255) -> MUST NOT prune (handled by retire/exchange)
+        // 5: low-opacity (~0.018, > 1/255) -> MUST NOT prune
         // 6: free slot with low opacity -> false (already free)
         // 7: healthy splat inside camera capsule -> prune by capsule
         const std::vector<float> opacities = {
@@ -545,10 +545,6 @@ namespace {
         scales[2 * 3 + 2] = -24.0f;
         scales[3 * 3 + 0] = -24.0f; // single thin axis only
 
-        const std::vector<float> peaks(kN, 0.01f);
-        std::vector<float> renders(kN, 40.0f);
-        renders[5] = 10.0f;
-
         std::vector<uint8_t> free_h(kN, 0);
         free_h[6] = 1;
 
@@ -560,8 +556,6 @@ namespace {
         const Tensor t_op = Tensor::from_vector(opacities, {kN}, Device::CUDA);
         const Tensor t_rot = Tensor::from_vector(rots, {kN, 4}, Device::CUDA);
         const Tensor t_sc = Tensor::from_vector(scales, {kN, 3}, Device::CUDA);
-        const Tensor t_pk = Tensor::from_vector(peaks, {kN}, Device::CUDA);
-        const Tensor t_rnd = Tensor::from_vector(renders, {kN}, Device::CUDA);
         const Tensor t_means = Tensor::from_vector(means_h, {kN, 3}, Device::CUDA);
         const Tensor t_caps = Tensor::from_vector(
             std::vector<float>{0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {1, 8}, Device::CUDA);
@@ -572,10 +566,8 @@ namespace {
         Tensor t_mask = Tensor::empty({kN}, Device::CUDA, DataType::Bool);
         launch_build_mrnf_prune_mask(
             t_op.ptr<float>(), t_rot.ptr<float>(), t_sc.ptr<float>(),
-            t_pk.ptr<float>(), t_rnd.ptr<float>(),
             t_free.ptr<bool>(),
             -5.54126358f, -23.0258509f,
-            false, true, -3.17805383f, 0.04f, 30.0f,
             kN, t_mask.ptr<bool>());
         launch_mark_camera_free_space_prune(
             t_means.ptr<float>(), t_caps.ptr<float>(), 1, kN,
@@ -584,7 +576,7 @@ namespace {
 
         uint8_t got[kN]{};
         ASSERT_EQ(cudaMemcpy(got, t_mask.ptr<bool>(), kN, cudaMemcpyDeviceToHost), cudaSuccess);
-        const uint8_t expected[kN] = {1, 1, 1, 0, 1, 0, 0, 1};
+        const uint8_t expected[kN] = {1, 1, 1, 0, 0, 0, 0, 1};
         for (size_t i = 0; i < kN; ++i) {
             EXPECT_EQ(got[i] != 0, expected[i] != 0) << "prune mask mismatch at " << i;
         }

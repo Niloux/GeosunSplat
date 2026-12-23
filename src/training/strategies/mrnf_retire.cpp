@@ -24,15 +24,10 @@ namespace geosun::splat::training {
         // Retirees per refine as a share of the live splats, from the first refine at the cap,
         // tapering linearly to 0 at grow_until_iter.
         constexpr float MRNF_RETIRE_SHARE = 0.015f;
-        // Renders [steps] since birth before a splat can retire or count as covered.
+        // Renders [steps] since birth before a splat can retire.
         constexpr float MRNF_RETIRE_GRACE = 30.0f;
         // Half-life [steps] of the running peak blend weight.
         constexpr float MRNF_PEAK_HALF_LIFE_STEPS = 800.0f;
-        // Reach [0, 1] below which a splat is covered: its best recent view saw less than this share
-        // of its opacity.
-        constexpr float MRNF_COVERED_REACH = 0.5f;
-        // Keep covered applies to splats whose largest axis is at least this many times the live median.
-        constexpr float MRNF_KEEP_COVERED_SIZE_FACTOR = 6.0f;
         // Peak blend weight below which a splat is dead: the retire quota takes dead splats first.
         constexpr float MRNF_RETIRE_DEAD_PEAK = 0.01f;
 
@@ -173,7 +168,6 @@ namespace geosun::splat::training {
         if (!peak_rows_on()) {
             return;
         }
-        update_covered_size_floor(prune_mask);
         _last_retired = mark_retirees(iter, prune_mask);
     }
 
@@ -202,10 +196,6 @@ namespace geosun::splat::training {
         Tensor eligible = (_renders >= MRNF_RETIRE_GRACE).logical_and(prune_mask.logical_not());
         if (_free_mask.is_valid()) {
             eligible = eligible.logical_and(_free_mask.slice(0, 0, n).logical_not());
-        }
-        if (const Tensor factor = covered_factor(); factor.is_valid()) {
-            // Kept rows leave the pool before the pick; the quota is taken from the others.
-            eligible = eligible.logical_and((factor < MRNF_COVERED_REACH).logical_not());
         }
         eligible = eligible.contiguous();
         const size_t marked = std::min(count, static_cast<size_t>(eligible.count_nonzero()));
@@ -245,63 +235,6 @@ namespace geosun::splat::training {
         mrnf_strategy::launch_fill_index_mask(rows.ptr<int64_t>(), marked, retired.ptr<bool>());
         prune_mask = prune_mask.logical_or(retired).contiguous();
         return marked;
-    }
-
-    // Keep covered, size floor of this refine: MRNF_KEEP_COVERED_SIZE_FACTOR times the median largest
-    // axis of the splats that stay live.
-    void MRNF::update_covered_size_floor(const geosun::splat::core::Tensor& prune_mask) {
-        using namespace geosun::splat::core;
-        _covered_log_size_floor = std::numeric_limits<float>::infinity();
-        const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
-        if (n == 0) {
-            return;
-        }
-        Tensor live = prune_mask.is_valid() && prune_mask.numel() == n ? prune_mask.logical_not()
-                                                                       : Tensor::ones_bool({n}, Device::CUDA);
-        if (_free_mask.is_valid()) {
-            live = live.logical_and(_free_mask.slice(0, 0, n).logical_not());
-        }
-        live = live.contiguous();
-        const size_t count = live.count_nonzero();
-        if (count == 0) {
-            return;
-        }
-        // The median of the largest log-scale is the log of the median largest axis (exp is monotone).
-        const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
-        const Tensor largest = _splat_data->scaling_raw().max(1).contiguous();
-        largest.sync_to_stream(cur_stream);
-        live.sync_to_stream(cur_stream);
-        const size_t k = (count + 1) / 2;
-        const float median_log =
-            mrnf_strategy::launch_kth_largest(largest.ptr<float>(), live.ptr<bool>(), n, k, cur_stream);
-        if (std::isfinite(median_log)) {
-            _covered_log_size_floor = median_log + std::log(MRNF_KEEP_COVERED_SIZE_FACTOR);
-        }
-    }
-
-    // Keep covered: a large splat whose reach (peak blend weight over opacity) is below
-    // MRNF_COVERED_REACH sits behind others, so it cannot earn its opacity back. Its decays scale by
-    // its reach and it is never retired. Returns that factor per row, 1 for every other row.
-    geosun::splat::core::Tensor MRNF::covered_factor() const {
-        using namespace geosun::splat::core;
-        const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
-        if (!peak_rows_on() || n == 0 || _blend_peak.numel() != n || _renders.numel() != n) {
-            return {};
-        }
-        const Tensor peak =
-            _blend_peak_scale == 1.0 ? _blend_peak : _blend_peak.mul(static_cast<float>(_blend_peak_scale));
-        Tensor factor = Tensor::empty({n}, Device::CUDA, DataType::Float32);
-        const float* shares = (_splat_data->_max_screen_share.is_valid() &&
-                               _splat_data->_max_screen_share.numel() == n)
-                                  ? _splat_data->_max_screen_share.ptr<float>()
-                                  : nullptr;
-        const float share_limit = _params ? _params->max_screen_share : 0.0f;
-        mrnf_strategy::launch_mrnf_covered_factor(
-            peak.ptr<float>(), _renders.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
-            _splat_data->scaling_raw().ptr<float>(), MRNF_RETIRE_GRACE, MRNF_COVERED_REACH,
-            _covered_log_size_floor, n, factor.ptr<float>(), nullptr,
-            MRNF_RETIRE_DEAD_PEAK, shares, share_limit, 4.0f);
-        return factor;
     }
 
 } // namespace geosun::splat::training

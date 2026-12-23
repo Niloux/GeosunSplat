@@ -423,7 +423,7 @@ TEST(Phase1PhotometricTest, MrnfCameraFreeSpaceEnvelope) {
         splats.means().copy_from(Tensor::from_vector(updated_pos, {total_n, 3}, Device::CUDA));
     }
 
-    const Tensor prune = mrnf.build_prune_mask(0).cpu().contiguous();
+    const Tensor prune = mrnf.build_prune_mask().cpu().contiguous();
     ASSERT_EQ(prune.numel(), total_n);
     const bool* p = prune.ptr<bool>();
     for (size_t i = 0; i < wall_count; ++i) {
@@ -523,7 +523,7 @@ TEST(Phase1PhotometricTest, MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWide
         splats.means().copy_from(Tensor::from_vector(updated_pos, {total_n, 3}, Device::CUDA));
     }
 
-    const Tensor prune = mrnf.build_prune_mask(0).cpu().contiguous();
+    const Tensor prune = mrnf.build_prune_mask().cpu().contiguous();
     ASSERT_EQ(prune.numel(), total_n);
     const bool* p = prune.ptr<bool>();
     for (size_t i = 0; i < wall_count; ++i) {

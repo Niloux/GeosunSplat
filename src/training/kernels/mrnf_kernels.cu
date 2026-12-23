@@ -303,18 +303,14 @@ namespace geosun::splat::training::mrnf_strategy {
         float scale_decay,
         float train_t,
         size_t N,
-        const float* __restrict__ rendered_count,
-        const float* __restrict__ reach) {
+        const float* __restrict__ rendered_count) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
 
-        // Opacity decay scales by reach so covered surfaces fade slowly; scale decay
-        // runs at full schedule so hidden oversized splats still shrink.
-        const float r = reach != nullptr ? fminf(fmaxf(reach[idx], 0.0f), 1.0f) : 1.0f;
         const float t_scale = 1.0f - train_t;
-        const float opacity_delta = opacity_decay * t_scale * r;
+        const float opacity_delta = opacity_decay * t_scale;
         // A sigmoid/logit round trip loses finite saturated logits even when
         // decay is disabled. Still repair infinities from older checkpoints.
         if ((!RenderedOnly || rendered_count[idx] > 0.0f) &&
@@ -351,8 +347,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float train_t,
         size_t N,
         void* stream,
-        const float* rendered_count,
-        const float* reach) {
+        const float* rendered_count) {
 
         if (N == 0)
             return;
@@ -364,12 +359,12 @@ namespace geosun::splat::training::mrnf_strategy {
         if (rendered_count != nullptr) {
             mrnf_decay_kernel<true><<<blocks, threads, 0, s>>>(
                 raw_opacities, log_scales,
-                opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                opacity_decay, scale_decay, train_t, N, rendered_count);
             LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
         } else {
             mrnf_decay_kernel<false><<<blocks, threads, 0, s>>>(
                 raw_opacities, log_scales,
-                opacity_decay, scale_decay, train_t, N, nullptr, reach);
+                opacity_decay, scale_decay, train_t, N, nullptr);
             LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
         }
     }
@@ -585,10 +580,6 @@ namespace geosun::splat::training::mrnf_strategy {
             return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
         }
 
-        __host__ __device__ __forceinline__ uint32_t float_bits_from_orderable(const uint32_t bits) {
-            return (bits & 0x80000000u) ? (bits & 0x7fffffffu) : ~bits;
-        }
-
         // Non-positive and NaN weights get 0, below every real key.
         __global__ void gumbel_key_bits_kernel(
             const float* __restrict__ weights,
@@ -612,17 +603,6 @@ namespace geosun::splat::training::mrnf_strategy {
             u = fminf(u, 1.0f - 1e-7f);
 
             key_bits[idx] = orderable_bits(__float_as_uint(-logf(-logf(u)) + logf(w)));
-        }
-
-        __global__ void orderable_value_bits_kernel(
-            const float* __restrict__ values,
-            const bool* __restrict__ include,
-            uint32_t* __restrict__ key_bits,
-            const size_t N) {
-            const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-            if (idx < N) {
-                key_bits[idx] = include && !include[idx] ? 0u : orderable_bits(__float_as_uint(values[idx]));
-            }
         }
 
         // Radix select state: bits decided so far, how many keys rank above
@@ -813,29 +793,6 @@ namespace geosun::splat::training::mrnf_strategy {
             LFS_CUDA_LAUNCH_CHECK(s, "MRNF top-k uint32 output widening");
         }
     } // namespace
-
-    float launch_kth_largest(
-        const float* values,
-        const bool* include,
-        const size_t N,
-        const size_t K,
-        void* stream) {
-        LFS_ASSERT(K > 0 && K <= N);
-        LFS_ASSERT_MSG(N <= static_cast<size_t>(std::numeric_limits<int>::max()),
-                       "k-th largest input exceeds CUB's int item-count limit");
-        const cudaStream_t s = resolve_stream(stream);
-        cuda_scratch::DeviceBuffer key_buffer(
-            cuda_scratch::checked_bytes(N, sizeof(uint32_t), "k-th largest keys"), s, "mrnf.kth.keys");
-        constexpr int threads = 256;
-        orderable_value_bits_kernel<<<static_cast<int>((N + threads - 1) / threads), threads, 0, s>>>(
-            values, include, key_buffer.as<uint32_t>(), N);
-        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.kth_keys");
-        const auto threshold = radix_select_largest(key_buffer.as<uint32_t>(), N, K, s);
-        const uint32_t bits = float_bits_from_orderable(threshold.bits);
-        float value = 0.0f;
-        std::memcpy(&value, &bits, sizeof(value));
-        return value;
-    }
 
     void launch_gumbel_topk(
         const float* weights,
@@ -1121,18 +1078,9 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* __restrict__ raw_opacities,
         const float* __restrict__ rotation_raw,
         const float* __restrict__ log_scales,
-        const float* __restrict__ blend_peak,
-        const float* __restrict__ renders,
         const bool* __restrict__ free_mask,
         const float raw_opacity_thresh,
         const float log_min_scale_thresh,
-        const bool prune_ghost_unconditional,
-        const bool prune_ghost_by_peak,
-        const float ghost_raw_opacity_thresh,
-        const float ghost_peak_thresh,
-        const float ghost_min_renders,
-        const float* __restrict__ exchange_birth,
-        const float mature_birth_cutoff,
         const size_t N,
         bool* __restrict__ prune_mask_out) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1154,14 +1102,6 @@ namespace geosun::splat::training::mrnf_strategy {
             const float s2 = log_scales[i * 3 + 2];
             prune = (fmaxf(s0, fmaxf(s1, s2)) < log_min_scale_thresh);
         }
-        if (!prune && prune_ghost_unconditional) {
-            prune = (op < ghost_raw_opacity_thresh);
-        } else if (!prune && prune_ghost_by_peak && op < ghost_raw_opacity_thresh) {
-            const bool mature =
-                (renders[i] >= ghost_min_renders) ||
-                (exchange_birth != nullptr && exchange_birth[i] < mature_birth_cutoff);
-            prune = (blend_peak[i] < ghost_peak_thresh) && mature;
-        }
         prune_mask_out[i] = prune;
     }
 
@@ -1169,38 +1109,23 @@ namespace geosun::splat::training::mrnf_strategy {
         const float* raw_opacities,
         const float* rotation_raw,
         const float* log_scales,
-        const float* blend_peak,
-        const float* renders,
         const bool* free_mask,
         const float raw_opacity_thresh,
         const float log_min_scale_thresh,
-        const bool prune_ghost_unconditional,
-        const bool prune_ghost_by_peak,
-        const float ghost_raw_opacity_thresh,
-        const float ghost_peak_thresh,
-        const float ghost_min_renders,
         const size_t N,
         bool* prune_mask_out,
-        void* stream,
-        const float* exchange_birth,
-        const float mature_birth_cutoff) {
+        void* stream) {
         if (N == 0)
             return;
         LFS_ASSERT(raw_opacities != nullptr && rotation_raw != nullptr && log_scales != nullptr &&
                    prune_mask_out != nullptr);
-        if (prune_ghost_by_peak) {
-            LFS_ASSERT(blend_peak != nullptr && renders != nullptr);
-        }
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
         build_mrnf_prune_mask_kernel<<<blocks, threads, 0, s>>>(
-            raw_opacities, rotation_raw, log_scales, blend_peak, renders,
+            raw_opacities, rotation_raw, log_scales,
             free_mask,
             raw_opacity_thresh, log_min_scale_thresh,
-            prune_ghost_unconditional, prune_ghost_by_peak,
-            ghost_raw_opacity_thresh, ghost_peak_thresh, ghost_min_renders,
-            exchange_birth, mature_birth_cutoff,
             N, prune_mask_out);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.build_prune_mask");
     }

@@ -27,7 +27,6 @@ class MRNFStrategyTest_NeedGuidedGrowthAtTheCap_Test;
 class MRNFStrategyTest_RefineErrorIsTheCompressedViewMean_Test;
 class MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
 class MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
-class MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
 class MRNFStrategyTest_LateLrAnnealDecaysOpacityAndColorAfterGrowth_Test;
 class MRNFStrategyTest_EdgeGuidanceFactorPrefersHigherPrecomputedEdgeScores_Test;
 class MRNFStrategyTest_GrowAndSplitResetsOptimizerStateForParents_Test;
@@ -58,13 +57,13 @@ class MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Te
 class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
 class MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
 class MRNFStrategyTest_CheckpointRoundTripPreservesDensificationCycleStatsAndRenderedOnlyDecay_Test;
-class MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
 class MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
 class MRNFStrategyTest_LargeViewCountScalesPeakHalfLifeAndDelaysRetirement_Test;
-class MRNFStrategyTest_DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders_Test;
+class MRNFStrategyTest_BuildPruneMaskOnlyPrunesInvalidAndCapsuleSplats_Test;
+class MRNFStrategyTest_RetireAndDecayDoNotExemptLargeCoveredSplats_Test;
 class MRNFStrategyTest_ScreenShareClipHingeAndOversizeSplitControlNearWallGiants_Test;
 class MRNFStrategyTest_GrowthExchangeViewFrequencyInvarianceAndOpacityReach_Test;
 class MRNFStrategyTest_GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths_Test;
@@ -182,16 +181,15 @@ namespace geosun::splat::training {
         friend class ::MRNFStrategyTest_RefineErrorIsTheCompressedViewMean_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
         friend class ::MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
-        friend class ::MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
         friend class ::MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
         friend class ::MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
         friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
         friend class ::MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
         friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesDensificationCycleStatsAndRenderedOnlyDecay_Test;
-        friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeAndEdgeNormalization_Test;
         friend class ::MRNFStrategyTest_LargeViewCountScalesPeakHalfLifeAndDelaysRetirement_Test;
-        friend class ::MRNFStrategyTest_DeadGhostPruningRecyclesMatureLowOpacityRegardlessOfRenders_Test;
+        friend class ::MRNFStrategyTest_BuildPruneMaskOnlyPrunesInvalidAndCapsuleSplats_Test;
+        friend class ::MRNFStrategyTest_RetireAndDecayDoNotExemptLargeCoveredSplats_Test;
         friend class ::MRNFStrategyTest_ScreenShareClipHingeAndOversizeSplitControlNearWallGiants_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeViewFrequencyInvarianceAndOpacityReach_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFoldsAllPaths_Test;
@@ -224,7 +222,7 @@ namespace geosun::splat::training {
         void reset_exchange_window_outputs();
         void reset_exchange_state();
 
-        // Retire quota and keep covered (mrnf_retire.cpp).
+        // Retire quota (mrnf_retire.cpp).
         [[nodiscard]] bool peak_rows_on() const;
         // Sizes the peak rows to the model (new rows zero), or drops them without peak rows.
         void ensure_peak_rows();
@@ -244,9 +242,7 @@ namespace geosun::splat::training {
         [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live);
         // Adds the retirees to prune_mask and returns their count.
         size_t mark_retirees(int iter, geosun::splat::core::Tensor& prune_mask);
-        void update_covered_size_floor(const geosun::splat::core::Tensor& prune_mask);
-        [[nodiscard]] geosun::splat::core::Tensor covered_factor() const;
-        [[nodiscard]] geosun::splat::core::Tensor build_prune_mask(int iter);
+        [[nodiscard]] geosun::splat::core::Tensor build_prune_mask();
         void prune_at_step(int iter, bool flush_peaks);
 
         void refine(int iter);
@@ -381,7 +377,6 @@ namespace geosun::splat::training {
         int _retire_first_iter = -1;                                            // first refine at the cap
         int _cap_seed_step = 0;                                                 // deterministic counter for enforce_max_cap
         size_t _last_retired = 0;                                               // retirees of the current refine
-        float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
 
         DensifyNScratch _densify_n_scratch;
         geosun::splat::core::Tensor _refine_counts_dev;
