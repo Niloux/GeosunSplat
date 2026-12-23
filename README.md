@@ -13,7 +13,7 @@ Derived from [LichtFeld Studio](https://github.com/MrNeRF/LichtFeld-Studio) and 
 GeosunSplat.exe
 GeosunSplat.exe path\to\dataset
 
-# Headless training (uses built-in tuned defaults; optional --config path\to\override.json and --gpu <index>)
+# Headless training (uses built-in tuned defaults; optional --config path\to\override.json and --gpu <index> / GEOSUN_GPU_DEVICE / GSPLAT_GPU_DEVICE)
 GeosunSplat.exe --headless -d path\to\dataset -o path\to\output --export ply
 ```
 
@@ -42,7 +42,7 @@ scripts\build-windows-release.cmd test
 ### Packaging OEM Delivery Trainer (`windows-delivery`)
 
 ```cmd
-:: Build multi-SM gs_train.exe (SM 80+ PTX + SASS 86/89/120) and create zip + sha256
+:: Build multi-SM gs_train.exe (SM 80+ PTX + SASS 86/89/120) and create build-delivery\gs_train-sm80-<timestamp> (.zip + .zip.sha256)
 scripts\package-windows-trainer.cmd [output-dir]
 ```
 
