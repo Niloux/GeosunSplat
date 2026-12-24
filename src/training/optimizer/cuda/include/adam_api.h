@@ -47,6 +47,10 @@ namespace fast_lfs::optimizer {
         std::uint8_t* sh0_oob_block = nullptr;
         // Per-256-splat-block active screen-share (> limit) bitset for Scaling lazy early exit
         std::uint8_t* ss_active_block = nullptr;
+        // Optional per-256-splat-block world AABB [n_blocks * 8] (float4 min/max pairs, Means only).
+        float* chunk_aabb = nullptr;
+        // Optional per-256-splat-block max log-scale [n_blocks] (Scaling only).
+        float* chunk_max_log_scale = nullptr;
     };
 
     struct GutRegularizationArgs {
@@ -64,6 +68,7 @@ namespace fast_lfs::optimizer {
         const std::uint8_t* active_block_bp = nullptr;
         // Optional per-splat minimum log-scale ratio relative to max axis (negative enables clamp, e.g. log(0.025) = 40:1).
         float min_scale_axis_log_ratio = 0.0f;
+        float* opacity_loss_out = nullptr;
     };
 
     // Ray-depth coordinate around the unfused Adam step (lfs/training/ray_depth_step.cuh).
@@ -86,6 +91,12 @@ namespace fast_lfs::optimizer {
         const bool* mean_step_far_mask = nullptr;
         int mean_step_far_mask_n = 0;
         float mean_step_median_extent = 0.0f;
+        // Optional per-256-splat-block active blend_peak flag [ceil(n/256)] to skip zero-gradient blocks.
+        const std::uint8_t* active_block_bp = nullptr;
+        // Optional per-256-splat-block world AABB [n_blocks * 8] expanded when commit moves means.
+        float* chunk_aabb = nullptr;
+        // Optional per-256-splat-block max log-scale [n_blocks] expanded when commit shifts log_scales.
+        float* chunk_max_log_scale = nullptr;
     };
 
     // Before the step: steps 1-7 from the rendered parameters into proposals.

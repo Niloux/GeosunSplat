@@ -52,6 +52,7 @@
 #include "optimizer/adam_optimizer.hpp"
 #include "training/depth_anchor/lens_priors.hpp"
 #include "rasterization/gsplat/GeometryFeatures.h"
+#include "rasterization/gsplat/GutProfile.h"
 #include "rasterization/gsplat/Ops.h"
 #include "rasterization/gsplat_rasterizer.hpp"
 #include "strategies/mrnf.hpp"

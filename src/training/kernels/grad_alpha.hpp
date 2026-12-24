@@ -148,6 +148,37 @@ namespace geosun::splat::training::kernels {
         float threshold,
         cudaStream_t stream = nullptr);
 
+    // Fused mutual saturation mask + thin-structure photometric weight in a single pass:
+    // writes both out_sat_weight (for base denominator normalization) and
+    // out_struct_weight = out_sat_weight * (1 + structure_gain * decode(structure)).
+    void launch_apply_saturation_and_structure_weight(
+        const float* rendered,
+        const float* target,
+        const float* existing_weight,
+        const void* structure,
+        bool structure_is_u8,
+        float* out_sat_weight,
+        float* out_struct_weight,
+        int H, int W,
+        float threshold,
+        float structure_gain,
+        bool valid_padding = false,
+        cudaStream_t stream = nullptr);
+
+    void launch_apply_saturation_and_structure_weight_u8(
+        const float* rendered,
+        const uint8_t* target,
+        const float* existing_weight,
+        const void* structure,
+        bool structure_is_u8,
+        float* out_sat_weight,
+        float* out_struct_weight,
+        int H, int W,
+        float threshold,
+        float structure_gain,
+        bool valid_padding = false,
+        cudaStream_t stream = nullptr);
+
     struct LossScalarGatherArgs {
         static constexpr int kMaxScalars = 16;
         const float* ptrs[kMaxScalars]{};

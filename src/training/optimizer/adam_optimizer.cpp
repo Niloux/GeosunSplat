@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "adam_optimizer.hpp"
+#include "rasterization/gsplat/GutProfile.h"
 #include "adam_api.h"
 #include "core/assert.hpp"
 #include "core/checkpoint_format.hpp"
@@ -268,6 +269,9 @@ namespace geosun::splat::training {
           splat_data_(splat_data) {}
 
     void AdamOptimizer::set_crop_damping_mask(geosun::splat::core::Tensor mask) {
+        if (!mask.is_valid() && !crop_damping_mask_.is_valid()) {
+            return;
+        }
         flush_lazy_steps();
         if (mask.is_valid()) {
             LFS_ASSERT_MSG(
@@ -321,10 +325,15 @@ namespace geosun::splat::training {
     }
 
     void AdamOptimizer::set_cropbox_lr_scale(const float scale) {
-        flush_lazy_steps();
         LFS_ASSERT_MSG(
             std::isfinite(scale) && scale >= 0.0f && scale <= 1.0f,
             "AdamOptimizer crop box LR scale must be finite and within [0, 1]");
+        if (scale == cropbox_lr_scale_) {
+            return;
+        }
+        if (crop_damping_mask_.is_valid()) {
+            flush_lazy_steps();
+        }
         cropbox_lr_scale_ = scale;
     }
 
@@ -509,17 +518,31 @@ namespace geosun::splat::training {
             e.lr = param_lr;
             e.bias_correction1_rcp = static_cast<float>(bias_correction1_rcp);
             e.bias_correction2_sqrt_rcp = static_cast<float>(bias_correction2_sqrt_rcp);
-            if (type == ParamType::Means && per_splat_mean_step_) {
-                auto& scaling = splat_data_.scaling_raw();
-                if (scaling.is_valid() && scaling.numel() > 0) {
-                    geosun::splat::core::waitForCUDAStream(batch_stream, scaling.stream());
-                    batch_mean_step_scale_raw = scaling.ptr<float>();
-                    batch_mean_step_scale_n = static_cast<int>(scaling.numel());
-                    e.apply_mean_step = 1;
+            if (type == ParamType::Means) {
+                static_assert(geosun::splat::core::SplatData::kChunkAabbBlockSize == 256,
+                              "Adam block size (256) must match SplatData::kChunkAabbBlockSize");
+                if (splat_data_.has_valid_chunk_aabb(param_size)) {
+                    splat_data_.chunk_aabb_tensor().sync_to_stream(batch_stream);
+                    e.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(param_size);
+                    splat_data_.chunk_aabb_tensor().set_stream(batch_stream);
+                }
+                if (per_splat_mean_step_) {
+                    auto& scaling = splat_data_.scaling_raw();
+                    if (scaling.is_valid() && scaling.numel() > 0) {
+                        geosun::splat::core::waitForCUDAStream(batch_stream, scaling.stream());
+                        batch_mean_step_scale_raw = scaling.ptr<float>();
+                        batch_mean_step_scale_n = static_cast<int>(scaling.numel());
+                        e.apply_mean_step = 1;
+                    }
                 }
             }
             if (type == ParamType::Scaling) {
                 e.apply_gut_scale_reg = 1;
+                if (splat_data_.has_valid_chunk_max_log_scale(param_size)) {
+                    splat_data_.chunk_max_log_scale_tensor().sync_to_stream(batch_stream);
+                    e.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(param_size);
+                    splat_data_.chunk_max_log_scale_tensor().set_stream(batch_stream);
+                }
                 if (screen_share_max_ != nullptr &&
                     screen_share_n_ == static_cast<int>(param_size) &&
                     splat_data_._max_screen_share.is_valid()) {
@@ -570,8 +593,16 @@ namespace geosun::splat::training {
                         screen_share_limit_, batch_stream);
                 }
             }
+            if (gut_cfg.blend_peak != nullptr ||
+                gut_cfg.scale_loss_out != nullptr || gut_cfg.erank_loss_out != nullptr ||
+                gut_cfg.dc_loss_out != nullptr || gut_cfg.opacity_loss_out != nullptr) {
+                geosun::splat::core::waitForCUDAStream(batch_stream, geosun::splat::core::getCurrentCUDAStream());
+            }
+            const uint8_t* active_bp =
+                active_block_bp_for(gut_cfg.blend_peak, static_cast<size_t>(splat_data_.size()), batch_stream);
             fast_lfs::optimizer::RayDepthStepArgs ray_depth;
             bool ray_depth_proposed = false;
+            bool ray_depth_sparse = false;
             const auto* means_state = get_state(ParamType::Means);
             if (ray_depth_camera != nullptr && !ray_depth_skipped && ray_depth_bound() && means_state != nullptr &&
                 means_state->grad.is_valid() && means_state->grad.numel() > 0) {
@@ -583,6 +614,9 @@ namespace geosun::splat::training {
                 ray_depth_state_.sync_to_stream(batch_stream);
                 rotations.sync_to_stream(batch_stream);
                 ray_depth_scratch_.sync_to_stream(batch_stream);
+                ray_depth_sparse =
+                    gut_cfg.trust_blend_peak_for_active && active_bp != nullptr &&
+                    static_cast<size_t>(splat_data_.size()) == n;
                 ray_depth.state = ray_depth_state_.ptr<float>();
                 ray_depth.means = splat_data_.means().ptr<float>();
                 ray_depth.log_scales = splat_data_.scaling_raw().ptr<float>();
@@ -602,7 +636,21 @@ namespace geosun::splat::training {
                     ray_depth.mean_step_far_mask_n = mean_step_far_mask_n_;
                     ray_depth.mean_step_median_extent = mean_step_median_extent_;
                 }
-                fast_lfs::optimizer::ray_depth_propose(ray_depth, batch_stream);
+                ray_depth.active_block_bp = ray_depth_sparse ? active_bp : nullptr;
+                if (splat_data_.has_valid_chunk_aabb(n)) {
+                    splat_data_.chunk_aabb_tensor().sync_to_stream(batch_stream);
+                    ray_depth.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(n);
+                    splat_data_.chunk_aabb_tensor().set_stream(batch_stream);
+                }
+                if (splat_data_.has_valid_chunk_max_log_scale(n)) {
+                    splat_data_.chunk_max_log_scale_tensor().sync_to_stream(batch_stream);
+                    ray_depth.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(n);
+                    splat_data_.chunk_max_log_scale_tensor().set_stream(batch_stream);
+                }
+                {
+                    gsplat_lfs::GutProfScope prof_rdp(gsplat_lfs::GutProfStage::OptRayDepthProp, batch_stream);
+                    fast_lfs::optimizer::ray_depth_propose(ray_depth, batch_stream);
+                }
                 ray_depth_proposed = true;
             }
             bool any_lazy = false;
@@ -615,7 +663,7 @@ namespace geosun::splat::training {
                     switch (entry_types[i]) {
                     case ParamType::Means:
                     case ParamType::Scaling:
-                        if (!ray_depth_proposed) {
+                        if (!ray_depth_proposed || ray_depth_sparse) {
                             entries[i].allow_lazy = 1;
                             entries[i].check_grad_for_active = check_grad;
                             any_lazy = true;
@@ -633,39 +681,46 @@ namespace geosun::splat::training {
                     }
                 }
             }
-            if (gut_cfg.blend_peak != nullptr) {
-                geosun::splat::core::waitForCUDAStream(batch_stream, geosun::splat::core::getCurrentCUDAStream());
-            }
             has_lazy_pending_ = has_lazy_pending_ || any_lazy;
-            const uint8_t* active_bp =
-                active_block_bp_for(gut_cfg.blend_peak, static_cast<size_t>(splat_data_.size()), batch_stream);
             const fast_lfs::optimizer::GutRegularizationArgs gut_reg{
-                gut_cfg.blend_peak,
-                gut_cfg.log_scale_weight,
-                gut_cfg.erank_weight,
-                gut_cfg.flatten_weight,
-                gut_cfg.dc_weight,
-                nullptr, nullptr, nullptr,
-                gut_cfg.dc_max_rgb,
-                gut_cfg.opacity_reg_weight,
-                active_bp,
-                min_scale_axis_log_ratio_};
-            fast_lfs::optimizer::adam_step_joint_contiguous_batched(
-                entries, n_entries,
-                crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
-                static_cast<float>(config_.beta1),
-                static_cast<float>(config_.beta2),
-                static_cast<float>(config_.eps),
-                batch_stream,
-                batch_mean_step_scale_raw, batch_mean_step_scale_n,
-                mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
-                batch_screen_share_max, batch_screen_share_n, screen_share_limit_, screen_share_penalty_,
-                gut_reg);
+                .blend_peak = gut_cfg.blend_peak,
+                .log_scale_weight = gut_cfg.log_scale_weight,
+                .erank_weight = gut_cfg.erank_weight,
+                .flatten_weight = gut_cfg.flatten_weight,
+                .dc_weight = gut_cfg.dc_weight,
+                .scale_loss_out = gut_cfg.scale_loss_out,
+                .erank_loss_out = gut_cfg.erank_loss_out,
+                .dc_loss_out = gut_cfg.dc_loss_out,
+                .dc_max_rgb = gut_cfg.dc_max_rgb,
+                .opacity_reg_weight = gut_cfg.opacity_reg_weight,
+                .active_block_bp = active_bp,
+                .min_scale_axis_log_ratio = min_scale_axis_log_ratio_,
+                .opacity_loss_out = gut_cfg.opacity_loss_out};
+            if (active_bp != nullptr) {
+                gsplat_lfs::GutSubstageProfiler::instance().sample_active_blocks(
+                    active_bp, static_cast<uint32_t>((splat_data_.size() + 255u) / 256u), batch_stream);
+            }
+            {
+                gsplat_lfs::GutProfScope prof_adam(gsplat_lfs::GutProfStage::OptAdamBatch, batch_stream);
+                fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+                    entries, n_entries,
+                    crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
+                    static_cast<float>(config_.beta1),
+                    static_cast<float>(config_.beta2),
+                    static_cast<float>(config_.eps),
+                    batch_stream,
+                    batch_mean_step_scale_raw, batch_mean_step_scale_n,
+                    mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
+                    batch_screen_share_max, batch_screen_share_n, screen_share_limit_, screen_share_penalty_,
+                    gut_reg);
+            }
             if (batch_screen_share_max != nullptr) {
                 splat_data_._max_screen_share.set_stream(batch_stream);
             }
-            if (ray_depth_proposed)
+            if (ray_depth_proposed) {
+                gsplat_lfs::GutProfScope prof_rdc(gsplat_lfs::GutProfStage::OptRayDepthComm, batch_stream);
                 fast_lfs::optimizer::ray_depth_commit(ray_depth, batch_stream);
+            }
         }
         if (fused_sb_iteration_ == iteration) {
             zeroed_in_step_mask_ |= static_cast<uint8_t>(1u << static_cast<int>(ParamType::SbParams));
@@ -695,9 +750,11 @@ namespace geosun::splat::training {
                     cropbox_lr_scale_);
             }
         }
+        last_step_stream_ = batch_stream;
         gut_sh0_fusion_enabled_ = false;
         gut_sh0_dc_weight_ = 0.0f;
         gut_sh0_dc_max_rgb_ = 1.0f;
+        gut_sh0_dc_loss_out_ = nullptr;
         clear_active_block_bp();
     }
 
@@ -836,14 +893,23 @@ namespace geosun::splat::training {
             e.lr = static_cast<float>(get_param_lr(type));
             e.bias_correction1_rcp = static_cast<float>(bias_correction1_rcp);
             e.bias_correction2_sqrt_rcp = static_cast<float>(bias_correction2_sqrt_rcp);
-            if (type == ParamType::Means && per_splat_mean_step_) {
-                auto& scaling = splat_data_.scaling_raw();
-                if (scaling.is_valid() && scaling.numel() > 0) {
-                    geosun::splat::core::waitForCUDAStream(batch_stream, scaling.stream());
-                    batch_mean_step_scale_raw = scaling.ptr<float>();
-                    batch_mean_step_scale_n = static_cast<int>(scaling.numel());
-                    e.apply_mean_step = 1;
-                    need_mean_step_far = true;
+            if (type == ParamType::Means) {
+                static_assert(geosun::splat::core::SplatData::kChunkAabbBlockSize == 256,
+                              "Adam block size (256) must match SplatData::kChunkAabbBlockSize");
+                if (splat_data_.has_valid_chunk_aabb(param_size)) {
+                    splat_data_.chunk_aabb_tensor().sync_to_stream(batch_stream);
+                    e.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(param_size);
+                    splat_data_.chunk_aabb_tensor().set_stream(batch_stream);
+                }
+                if (per_splat_mean_step_) {
+                    auto& scaling = splat_data_.scaling_raw();
+                    if (scaling.is_valid() && scaling.numel() > 0) {
+                        geosun::splat::core::waitForCUDAStream(batch_stream, scaling.stream());
+                        batch_mean_step_scale_raw = scaling.ptr<float>();
+                        batch_mean_step_scale_n = static_cast<int>(scaling.numel());
+                        e.apply_mean_step = 1;
+                        need_mean_step_far = true;
+                    }
                 }
             }
             e.sr_seed = joint_adam::stochastic_rounding_enabled()
@@ -857,6 +923,11 @@ namespace geosun::splat::training {
             state.lazy_step.set_stream(batch_stream);
             if (type == ParamType::Scaling) {
                 e.apply_gut_scale_reg = 1;
+                if (splat_data_.has_valid_chunk_max_log_scale(param_size)) {
+                    splat_data_.chunk_max_log_scale_tensor().sync_to_stream(batch_stream);
+                    e.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(param_size);
+                    splat_data_.chunk_max_log_scale_tensor().set_stream(batch_stream);
+                }
                 if (screen_share_max_ != nullptr &&
                     screen_share_n_ == static_cast<int>(param_size) &&
                     splat_data_._max_screen_share.is_valid()) {
@@ -1333,6 +1404,12 @@ namespace geosun::splat::training {
                 state.lazy_step.fill_(static_cast<float>(state.step_count), execution_stream);
                 state.lazy_step.set_stream(execution_stream);
             }
+            if (type == ParamType::Means) {
+                splat_data_.invalidate_chunk_aabb();
+            }
+            if (type == ParamType::Scaling) {
+                splat_data_.invalidate_chunk_max_log_scale();
+            }
             if (type == ParamType::Sh0) {
                 mark_sh0_oob_dirty();
             }
@@ -1424,17 +1501,19 @@ namespace geosun::splat::training {
             has_lazy_pending_ = true;
         }
 
+        if (gut_sh0_dc_loss_out_ != nullptr) {
+            const cudaStream_t caller_stream = geosun::splat::core::getCurrentCUDAStream();
+            if (caller_stream != execution_stream) {
+                geosun::splat::core::waitForCUDAStream(execution_stream, caller_stream);
+            }
+        }
         const uint8_t* active_bp = active_block_bp_for(blend_peak, param_size, execution_stream);
         const fast_lfs::optimizer::GutRegularizationArgs gut_reg{
-            blend_peak,
-            0.0f,
-            0.0f,
-            0.0f,
-            gut_sh0_dc_weight_,
-            nullptr, nullptr, nullptr,
-            gut_sh0_dc_max_rgb_,
-            0.0f,
-            active_bp};
+            .blend_peak = blend_peak,
+            .dc_weight = gut_sh0_dc_weight_,
+            .dc_loss_out = gut_sh0_dc_loss_out_,
+            .dc_max_rgb = gut_sh0_dc_max_rgb_,
+            .active_block_bp = active_bp};
         fast_lfs::optimizer::adam_step_joint_contiguous_batched(
             &entry, 1,
             crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
@@ -1456,6 +1535,7 @@ namespace geosun::splat::training {
         gut_sh0_fusion_enabled_ = false;
         gut_sh0_dc_weight_ = 0.0f;
         gut_sh0_dc_max_rgb_ = 1.0f;
+        gut_sh0_dc_loss_out_ = nullptr;
         fused_sh0_iteration_ = iteration;
         return true;
     }
@@ -1751,6 +1831,12 @@ namespace geosun::splat::training {
             }
             state.size = new_size;
             state.capacity = state.exp_avg.capacity();
+            if (type == ParamType::Means) {
+                splat_data_.invalidate_chunk_aabb();
+            }
+            if (type == ParamType::Scaling) {
+                splat_data_.invalidate_chunk_max_log_scale();
+            }
             if (type == ParamType::Sh0) {
                 mark_sh0_oob_dirty();
             }
@@ -1862,6 +1948,12 @@ namespace geosun::splat::training {
                 }
                 state.exp_avg.set_stream(stream);
                 state.joint_bounds.set_stream(stream);
+            }
+            if (type == ParamType::Means) {
+                splat_data_.invalidate_chunk_aabb();
+            }
+            if (type == ParamType::Scaling) {
+                splat_data_.invalidate_chunk_max_log_scale();
             }
             if (type == ParamType::Sh0) {
                 mark_sh0_oob_dirty();
@@ -2060,6 +2152,12 @@ namespace geosun::splat::training {
                     stream);
             }
             state.exp_avg.set_stream(stream);
+            if (type == ParamType::Means) {
+                splat_data_.invalidate_chunk_aabb();
+            }
+            if (type == ParamType::Scaling) {
+                splat_data_.invalidate_chunk_max_log_scale();
+            }
             if (type == ParamType::Sh0) {
                 mark_sh0_oob_dirty();
             }
@@ -2367,6 +2465,14 @@ namespace geosun::splat::training {
         states_ = std::move(loaded.states_);
         has_lazy_pending_ = loaded.has_lazy_pending_;
         last_dc_max_rgb_ = 0.0f;
+        fused_sh0_iteration_ = -1;
+        fused_sb_iteration_ = -1;
+        last_step_stream_ = nullptr;
+        gut_sh0_fusion_enabled_ = false;
+        gut_sh0_dc_weight_ = 0.0f;
+        gut_sh0_dc_max_rgb_ = 1.0f;
+        gut_sh0_dc_loss_out_ = nullptr;
+        gut_reg_ = {};
         if (auto it = states_.find(param_name(ParamType::Sh0)); it != states_.end()) {
             it->second.sh0_oob_block = {};
         }

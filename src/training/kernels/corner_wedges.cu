@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <type_traits>
 
 namespace geosun::splat::training::kernels {
     namespace {
@@ -18,17 +19,24 @@ namespace geosun::splat::training::kernels {
         constexpr size_t kMaxBlocks = 65535;
         constexpr float kBlackLevel = 0.5f / 255.0f;
 
-        __device__ bool black(const float* image, const size_t plane, const int channels, const size_t pixel) {
+        template <typename T>
+        __device__ bool black(const T* image, const size_t plane, const int channels, const size_t pixel) {
             for (int c = 0; c < channels; ++c) {
-                if (image[c * plane + pixel] > kBlackLevel)
-                    return false;
+                if constexpr (std::is_same_v<T, uint8_t>) {
+                    if (image[c * plane + pixel] != 0u)
+                        return false;
+                } else {
+                    if (image[c * plane + pixel] > kBlackLevel)
+                        return false;
+                }
             }
             return true;
         }
 
         // Lines of `length` pixels `step` apart, line i starting at pixel i * stride: the black run in from each end.
         // A line black all along has both runs the whole line.
-        __global__ void edge_black_runs_kernel(const float* image, const int channels, const size_t plane,
+        template <typename T>
+        __global__ void edge_black_runs_kernel(const T* image, const int channels, const size_t plane,
                                                const int lines, const size_t stride, const int length,
                                                const size_t step, int* first, int* last) {
             for (int line = blockIdx.x * blockDim.x + threadIdx.x; line < lines; line += blockDim.x * gridDim.x) {
@@ -74,12 +82,28 @@ namespace geosun::splat::training::kernels {
         LFS_ASSERT_MSG(channels > 0 && height > 0 && width > 0, "edge black runs need a non-empty image");
         stream = resolve_stream(stream);
         const size_t plane = static_cast<size_t>(height) * width;
-        edge_black_runs_kernel<<<blocks_for(static_cast<size_t>(height)), kThreadsPerBlock, 0, stream>>>(
+        edge_black_runs_kernel<float><<<blocks_for(static_cast<size_t>(height)), kThreadsPerBlock, 0, stream>>>(
             image, channels, plane, height, static_cast<size_t>(width), width, 1, runs.left, runs.right);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.edge_black_runs.rows");
-        edge_black_runs_kernel<<<blocks_for(static_cast<size_t>(width)), kThreadsPerBlock, 0, stream>>>(
+        edge_black_runs_kernel<float><<<blocks_for(static_cast<size_t>(width)), kThreadsPerBlock, 0, stream>>>(
             image, channels, plane, width, 1, height, static_cast<size_t>(width), runs.top, runs.bottom);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.edge_black_runs.columns");
+    }
+
+    void launch_edge_black_runs_u8(const uint8_t* image, const int channels, const int height, const int width,
+                                   const EdgeRuns<int> runs, cudaStream_t stream) {
+        LFS_ASSERT_MSG(image != nullptr && runs.left != nullptr && runs.right != nullptr && runs.top != nullptr &&
+                           runs.bottom != nullptr,
+                       "edge black runs need buffers");
+        LFS_ASSERT_MSG(channels > 0 && height > 0 && width > 0, "edge black runs need a non-empty image");
+        stream = resolve_stream(stream);
+        const size_t plane = static_cast<size_t>(height) * width;
+        edge_black_runs_kernel<uint8_t><<<blocks_for(static_cast<size_t>(height)), kThreadsPerBlock, 0, stream>>>(
+            image, channels, plane, height, static_cast<size_t>(width), width, 1, runs.left, runs.right);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.edge_black_runs_u8.rows");
+        edge_black_runs_kernel<uint8_t><<<blocks_for(static_cast<size_t>(width)), kThreadsPerBlock, 0, stream>>>(
+            image, channels, plane, width, 1, height, static_cast<size_t>(width), runs.top, runs.bottom);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.edge_black_runs_u8.columns");
     }
 
     void launch_corner_wedge_weight(const EdgeRuns<const int> runs, const int full_height, const int full_width,

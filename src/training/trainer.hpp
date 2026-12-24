@@ -771,6 +771,7 @@ namespace geosun::splat::training {
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         geosun::splat::core::Tensor skybox_bg_buffer_{};
+        geosun::splat::core::Tensor sky_target_buf_{};
         geosun::splat::core::Tensor legacy_solid_mask_{};
         bool mask_solid_band_authored_ = false;
         geosun::splat::core::Tensor eval_skybox_bg_buffer_{};
@@ -825,6 +826,7 @@ namespace geosun::splat::training {
         core::Tensor loss_accumulator_;
         size_t last_morton_size_ = 0;
         int last_morton_iter_ = 0;
+        int last_refine_iter_ = 0;
         // Persistent GUT regularization loss scalars
         core::Tensor fused_scale_reg_loss_;
         core::Tensor fused_erank_reg_loss_;
@@ -864,6 +866,7 @@ namespace geosun::splat::training {
         core::Tensor cam_light_out_buf_;
         core::Tensor bilat_out_buf_;
         core::Tensor scene_lit_buf_;
+        core::Tensor corrected_image_buf_;
         core::Tensor obs_weight_map_;
         core::Tensor grad_scene_total_buf_;
         core::Tensor raw_grad_buf_;
@@ -874,6 +877,7 @@ namespace geosun::splat::training {
         float global_depth_log_hi_ = 2.3f;
         float global_depth_max_d_ = 10.0f;
         core::Tensor roi_weight_map_;
+        core::Tensor corner_wedge_weight_map_;
         struct PhotoCornerWedges {
             int height = 0;
             int width = 0;

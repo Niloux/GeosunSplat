@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include <cooperative_groups.h>
+#include <cstdint>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
 #include <new>
@@ -120,6 +121,150 @@ namespace gsplat_lfs {
         using Type = ThinPrismFisheyeCameraModel<>;
     };
 
+    template <UtCameraTag kCamTag, bool kRollingShutter, bool kRequireAllSigma>
+    __device__ __noinline__ bool chunk_aabb_is_culled(
+        const float4 a0,
+        const float4 a1,
+        const glm::fmat3& R_mid,
+        const glm::fvec3& cam_c,
+        const float near_plane,
+        const float far_plane,
+        const vec2 focal_length,
+        const vec2 principal_point,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const float in_image_margin_factor,
+        const float max_ang,
+        const float half_rot,
+        const float trans_err,
+        const float fisheye_min_cos_global) {
+        // Empty / all-non-finite block: every splat fails finite depth check.
+        if (a0.x > a1.x || a0.y > a1.y || a0.z > a1.z) {
+            return true;
+        }
+        const glm::fvec3 bmin(a0.x, a0.y, a0.z);
+        const glm::fvec3 bmax(a1.x, a1.y, a1.z);
+        const glm::fvec3 c_w = 0.5f * bmin + 0.5f * bmax;
+        const glm::fvec3 h_w = 0.5f * bmax - 0.5f * bmin;
+        if (!isfinite(c_w.x) || !isfinite(c_w.y) || !isfinite(c_w.z) ||
+            !isfinite(h_w.x) || !isfinite(h_w.y) || !isfinite(h_w.z) ||
+            h_w.x < 0.0f || h_w.y < 0.0f || h_w.z < 0.0f) {
+            return false;
+        }
+
+        const glm::fvec3 d_w = c_w - cam_c;
+        const glm::fvec3 c_c = R_mid * d_w;
+        // GLM mat3 is column-major: R_mid[col] multiplies world axis `col`.
+        const glm::fvec3 h_c_raw =
+            glm::abs(R_mid[0]) * h_w.x +
+            glm::abs(R_mid[1]) * h_w.y +
+            glm::abs(R_mid[2]) * h_w.z;
+        const float pos_mag =
+            fabsf(c_c.x) + fabsf(c_c.y) + fabsf(c_c.z) +
+            h_c_raw.x + h_c_raw.y + h_c_raw.z +
+            fabsf(c_w.x) + fabsf(c_w.y) + fabsf(c_w.z) +
+            fabsf(cam_c.x) + fabsf(cam_c.y) + fabsf(cam_c.z);
+        const float eps_c = 1e-5f * fmaxf(1.0f, pos_mag);
+        const glm::fvec3 h_c = h_c_raw + glm::fvec3(eps_c);
+        if (!isfinite(c_c.x) || !isfinite(c_c.y) || !isfinite(c_c.z) ||
+            !isfinite(h_c.x) || !isfinite(h_c.y) || !isfinite(h_c.z)) {
+            return false;
+        }
+
+        constexpr bool kIsPinhole =
+            (kCamTag == UtCameraTag::PERFECT_PINHOLE || kCamTag == UtCameraTag::OPENCV_PINHOLE);
+        constexpr bool kIsFisheye =
+            (kCamTag == UtCameraTag::FISHEYE || kCamTag == UtCameraTag::THIN_PRISM_FISHEYE);
+
+        const float z_lo = c_c.z - h_c.z;
+        const float z_hi = c_c.z + h_c.z;
+
+        if constexpr (kIsPinhole) {
+            if (z_hi < near_plane || z_lo > far_plane) {
+                return true;
+            }
+            if constexpr (kRequireAllSigma && !kRollingShutter) {
+                if (z_hi <= 0.0f) {
+                    return true;
+                }
+            }
+            if constexpr (kRequireAllSigma && !kRollingShutter && kCamTag == UtCameraTag::PERFECT_PINHOLE) {
+                if (focal_length.x > 0.0f && focal_length.y > 0.0f) {
+                    const float margin_x = static_cast<float>(image_width) * in_image_margin_factor;
+                    const float margin_y = static_cast<float>(image_height) * in_image_margin_factor;
+                    const float u_min = (-margin_x - principal_point.x) / focal_length.x;
+                    const float u_max = (static_cast<float>(image_width) + margin_x - principal_point.x) / focal_length.x;
+                    const float v_min = (-margin_y - principal_point.y) / focal_length.y;
+                    const float v_max = (static_cast<float>(image_height) + margin_y - principal_point.y) / focal_length.y;
+                    const float guard = 1e-4f * fmaxf(1.0f, z_hi);
+                    if ((c_c.x - u_min * c_c.z) + (h_c.x + fabsf(u_min) * h_c.z) < -guard) {
+                        return true;
+                    }
+                    if ((u_max * c_c.z - c_c.x) + (fabsf(u_max) * h_c.z + h_c.x) < -guard) {
+                        return true;
+                    }
+                    if ((c_c.y - v_min * c_c.z) + (h_c.y + fabsf(v_min) * h_c.z) < -guard) {
+                        return true;
+                    }
+                    if ((v_max * c_c.z - c_c.y) + (fabsf(v_max) * h_c.z + h_c.y) < -guard) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } else {
+            const float dx = fmaxf(0.0f, fabsf(c_c.x) - h_c.x);
+            const float dy = fmaxf(0.0f, fabsf(c_c.y) - h_c.y);
+            const float dz = fmaxf(0.0f, fabsf(c_c.z) - h_c.z);
+            const float r_min = hypotf(dx, dy);
+            const float d_min = hypotf(r_min, dz);
+            const float fx = fabsf(c_c.x) + h_c.x;
+            const float fy = fabsf(c_c.y) + h_c.y;
+            const float fz = fabsf(c_c.z) + h_c.z;
+            const float r_max = hypotf(fx, fy);
+            const float d_max = hypotf(r_max, fz);
+            if (!isfinite(d_min) || !isfinite(d_max)) {
+                return false;
+            }
+            if (d_max < near_plane || d_min > far_plane) {
+                return true;
+            }
+
+            if constexpr (kRequireAllSigma && kIsFisheye) {
+                float min_cos = fisheye_min_cos_global;
+                if constexpr (kRollingShutter) {
+                    if (!(d_min > trans_err)) {
+                        return false;
+                    }
+                    const float disp_ang = asinf(fminf(1.0f, trans_err / d_min));
+                    const float guard_ang = fminf(max_ang + half_rot + disp_ang + 5e-3f, static_cast<float>(PI));
+                    min_cos = (guard_ang >= static_cast<float>(PI) - 1e-6f) ? -2.0f : cosf(guard_ang);
+                }
+                if (min_cos > -1.0f) {
+                    if (z_hi < 0.0f) {
+                        if (min_cos >= 0.0f) {
+                            return true;
+                        }
+                        const float denom_hi = hypotf(r_max, z_hi);
+                        if (isfinite(denom_hi) && z_hi < denom_hi * (min_cos - 1e-4f)) {
+                            return true;
+                        }
+                    } else if (min_cos > 0.0f) {
+                        const float denom_lo = hypotf(r_min, z_hi);
+                        if (denom_lo > 0.0f && isfinite(denom_lo)) {
+                            if (z_hi < denom_lo * (min_cos - 1e-4f)) {
+                                return true;
+                            }
+                        } else if (denom_lo == 0.0f && z_hi <= 0.0f && near_plane > 0.0f) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
     template <typename scalar_t, UtCameraTag kCamTag, bool kRollingShutter, bool kCullOnly,
               bool kCompact = false, bool kCalcMip = false, bool kRequireAllSigma = true>
     __global__ void __launch_bounds__(256, 3) projection_ut_3dgs_fused_kernel(
@@ -157,7 +302,10 @@ namespace gsplat_lfs {
         const uint32_t max_vis_cap = 0u,
         int32_t* __restrict__ vis_gids_out = nullptr,
         VisibleSplat* __restrict__ visible_splats_out = nullptr,
-        uint32_t* __restrict__ d_nnz_out = nullptr
+        uint32_t* __restrict__ d_nnz_out = nullptr,
+        const float4* __restrict__ chunk_aabb = nullptr,
+        uint32_t* __restrict__ d_culled_blocks_out = nullptr,
+        const float precomputed_fisheye_max_angle = -1.0f
     ) {
         using CameraModelT = typename UtCameraModelSelector<kCamTag>::Type;
 
@@ -175,6 +323,7 @@ namespace gsplat_lfs {
         __shared__ float s_rs_cull_min_d;
         __shared__ float3 s_cam_o;
         __shared__ bool s_use_global_gro;
+        __shared__ bool s_block_culled;
 
         if (threadIdx.x == 0) {
             const float* const vm0 = viewmats0 + cid * 16;
@@ -189,74 +338,35 @@ namespace gsplat_lfs {
             frs_ptr->init(*rs_ptr);
             const ShutterPose mid_pose = interpolate_shutter_pose_fast(vm1 != nullptr ? 0.5f : 0.0f, *frs_ptr);
             new (s_pose_storage) ShutterPose(mid_pose);
-            new (s_R_mid_storage) glm::fmat3(glm::mat3_cast(mid_pose.q));
+            const glm::fmat3 R_mid_local = glm::mat3_cast(mid_pose.q);
+            new (s_R_mid_storage) glm::fmat3(R_mid_local);
 
             const vec2 focal_length = {Ks[cid * 9 + 0], Ks[cid * 9 + 4]};
             const vec2 principal_point = {Ks[cid * 9 + 2], Ks[cid * 9 + 5]};
             s_tile_offset_x = 0.f;
             s_tile_offset_y = 0.f;
 
-            if constexpr (kCamTag == UtCameraTag::PERFECT_PINHOLE) {
-                PerfectPinholeCameraModel::Parameters cm_params = {};
-                cm_params.resolution = {image_width, image_height};
-                cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
-                cm_params.principal_point = {principal_point.x, principal_point.y};
-                cm_params.focal_length = {focal_length.x, focal_length.y};
-                new (s_cam_storage) PerfectPinholeCameraModel(cm_params);
-            } else if constexpr (kCamTag == UtCameraTag::OPENCV_PINHOLE) {
-                OpenCVPinholeCameraModel<>::Parameters cm_params = {};
-                cm_params.resolution = {image_width, image_height};
-                cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
-                cm_params.principal_point = {principal_point.x, principal_point.y};
-                cm_params.focal_length = {focal_length.x, focal_length.y};
-                if (radial_coeffs != nullptr) {
-                    cm_params.radial_coeffs = make_array<float, 6>(radial_coeffs + cid * 6);
-                }
-                if (tangential_coeffs != nullptr) {
-                    cm_params.tangential_coeffs = make_array<float, 2>(tangential_coeffs + cid * 2);
-                }
-                if (thin_prism_coeffs != nullptr) {
-                    cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
-                }
-                new (s_cam_storage) OpenCVPinholeCameraModel(cm_params);
-            } else if constexpr (kCamTag == UtCameraTag::FISHEYE) {
-                OpenCVFisheyeCameraModel<>::Parameters cm_params = {};
-                cm_params.resolution = {image_width, image_height};
-                cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
-                cm_params.principal_point = {principal_point.x, principal_point.y};
-                cm_params.focal_length = {focal_length.x, focal_length.y};
-                if (radial_coeffs != nullptr) {
-                    cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
-                }
-                new (s_cam_storage) OpenCVFisheyeCameraModel(cm_params);
-            } else if constexpr (kCamTag == UtCameraTag::EQUIRECTANGULAR) {
-                const uint32_t full_image_width = static_cast<uint32_t>(focal_length.x);
-                const uint32_t full_image_height = static_cast<uint32_t>(focal_length.y);
-                s_tile_offset_x = principal_point.x;
-                s_tile_offset_y = principal_point.y;
-                assert(full_image_width >= image_width && "full_image_width must be >= image_width");
-                assert(full_image_height >= image_height && "full_image_height must be >= image_height");
-                EquirectangularCameraModel::Parameters cm_params = {};
-                cm_params.resolution = {full_image_width, full_image_height};
-                cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
-                new (s_cam_storage) EquirectangularCameraModel(cm_params);
-            } else {
-                ThinPrismFisheyeCameraModel<>::Parameters cm_params = {};
-                cm_params.resolution = {image_width, image_height};
-                cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
-                cm_params.principal_point = {principal_point.x, principal_point.y};
-                cm_params.focal_length = {focal_length.x, focal_length.y};
-                if (radial_coeffs != nullptr) {
-                    cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
-                }
-                if (thin_prism_coeffs != nullptr) {
-                    cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
-                }
-                new (s_cam_storage) ThinPrismFisheyeCameraModel(cm_params);
-            }
+            float max_ang = 0.0f;
+            float half_rot = 0.0f;
+            float trans_err = 0.0f;
             s_rs_cull_min_d = 0.0f;
             if constexpr (kCamTag == UtCameraTag::FISHEYE || kCamTag == UtCameraTag::THIN_PRISM_FISHEYE) {
-                const float max_ang = reinterpret_cast<const CameraModelT*>(s_cam_storage)->max_angle;
+                if (precomputed_fisheye_max_angle > 0.0f) {
+                    max_ang = precomputed_fisheye_max_angle;
+                } else {
+                    float k1 = 0.0f, k2 = 0.0f, k3 = 0.0f, k4 = 0.0f;
+                    if (radial_coeffs != nullptr) {
+                        k1 = radial_coeffs[cid * 4 + 0];
+                        k2 = radial_coeffs[cid * 4 + 1];
+                        k3 = radial_coeffs[cid * 4 + 2];
+                        k4 = radial_coeffs[cid * 4 + 3];
+                    }
+                    const float max_diag_x = fmaxf(static_cast<float>(image_width) - principal_point.x, principal_point.x);
+                    const float max_diag_y = fmaxf(static_cast<float>(image_height) - principal_point.y, principal_point.y);
+                    const float max_r_px = sqrtf(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
+                    const float max_dist_r = fmaxf(max_r_px / focal_length.x, max_r_px / focal_length.y);
+                    max_ang = compute_fisheye_max_angle(k1, k2, k3, k4, max_dist_r);
+                }
                 if constexpr (!kRollingShutter) {
                     const float guard_ang = fminf(max_ang + 1e-3f, static_cast<float>(PI));
                     s_fisheye_min_cos = (guard_ang >= static_cast<float>(PI) - 1e-6f) ? -2.0f : cosf(guard_ang);
@@ -264,9 +374,8 @@ namespace gsplat_lfs {
                     // Conservative angular bound from mid_pose to any shutter time t in [0, 1].
                     // World camera center C(t) is interpolated linearly, so |C(t) - C(0.5)| <= 0.5 |c_end - c_start|.
                     const float cos_half = fminf(1.0f, fabsf(glm::dot(rs_ptr->q_start, rs_ptr->q_end)));
-                    const float half_rot = acosf(cos_half);
-                    const float trans_err =
-                        0.5f * glm::length(rs_ptr->c_end - rs_ptr->c_start) + 1e-3f;
+                    half_rot = acosf(cos_half);
+                    trans_err = 0.5f * glm::length(rs_ptr->c_end - rs_ptr->c_start) + 1e-3f;
                     const float min_d = fmaxf(near_plane, 8.0f * trans_err);
                     s_rs_cull_min_d = min_d;
                     const float disp_ang = asinf(fminf(1.0f, trans_err / fmaxf(min_d, 1e-6f)));
@@ -276,18 +385,104 @@ namespace gsplat_lfs {
             } else {
                 s_fisheye_min_cos = -2.0f;
             }
+
+            bool block_culled = false;
             if constexpr (kCompact) {
-                if (!kRollingShutter && rs_type == ShutterType::GLOBAL && viewmats1 == nullptr) {
-                    const vec3 org = mid_pose.c;
-                    s_cam_o = make_float3(org.x, org.y, org.z);
-                    s_use_global_gro = true;
+                if (chunk_aabb != nullptr) {
+                    const float4 a0 = chunk_aabb[static_cast<size_t>(blockIdx.x) * 2u + 0u];
+                    const float4 a1 = chunk_aabb[static_cast<size_t>(blockIdx.x) * 2u + 1u];
+                    block_culled = chunk_aabb_is_culled<kCamTag, kRollingShutter, kRequireAllSigma>(
+                        a0, a1, R_mid_local, mid_pose.c,
+                        near_plane, far_plane,
+                        focal_length, principal_point,
+                        image_width, image_height,
+                        ut_params.in_image_margin_factor,
+                        max_ang, half_rot, trans_err, s_fisheye_min_cos);
+                    if (block_culled && d_culled_blocks_out != nullptr) {
+                        atomicAdd(d_culled_blocks_out, 1u);
+                    }
+                }
+            }
+            s_block_culled = block_culled;
+
+            if (!block_culled) {
+                if constexpr (kCamTag == UtCameraTag::PERFECT_PINHOLE) {
+                    PerfectPinholeCameraModel::Parameters cm_params = {};
+                    cm_params.resolution = {image_width, image_height};
+                    cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
+                    cm_params.principal_point = {principal_point.x, principal_point.y};
+                    cm_params.focal_length = {focal_length.x, focal_length.y};
+                    new (s_cam_storage) PerfectPinholeCameraModel(cm_params);
+                } else if constexpr (kCamTag == UtCameraTag::OPENCV_PINHOLE) {
+                    OpenCVPinholeCameraModel<>::Parameters cm_params = {};
+                    cm_params.resolution = {image_width, image_height};
+                    cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
+                    cm_params.principal_point = {principal_point.x, principal_point.y};
+                    cm_params.focal_length = {focal_length.x, focal_length.y};
+                    if (radial_coeffs != nullptr) {
+                        cm_params.radial_coeffs = make_array<float, 6>(radial_coeffs + cid * 6);
+                    }
+                    if (tangential_coeffs != nullptr) {
+                        cm_params.tangential_coeffs = make_array<float, 2>(tangential_coeffs + cid * 2);
+                    }
+                    if (thin_prism_coeffs != nullptr) {
+                        cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
+                    }
+                    new (s_cam_storage) OpenCVPinholeCameraModel(cm_params);
+                } else if constexpr (kCamTag == UtCameraTag::FISHEYE) {
+                    OpenCVFisheyeCameraModel<>::Parameters cm_params = {};
+                    cm_params.resolution = {image_width, image_height};
+                    cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
+                    cm_params.principal_point = {principal_point.x, principal_point.y};
+                    cm_params.focal_length = {focal_length.x, focal_length.y};
+                    if (radial_coeffs != nullptr) {
+                        cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
+                    }
+                    new (s_cam_storage) OpenCVFisheyeCameraModel(cm_params, 1e-6f, max_ang);
+                } else if constexpr (kCamTag == UtCameraTag::EQUIRECTANGULAR) {
+                    const uint32_t full_image_width = static_cast<uint32_t>(focal_length.x);
+                    const uint32_t full_image_height = static_cast<uint32_t>(focal_length.y);
+                    s_tile_offset_x = principal_point.x;
+                    s_tile_offset_y = principal_point.y;
+                    assert(full_image_width >= image_width && "full_image_width must be >= image_width");
+                    assert(full_image_height >= image_height && "full_image_height must be >= image_height");
+                    EquirectangularCameraModel::Parameters cm_params = {};
+                    cm_params.resolution = {full_image_width, full_image_height};
+                    cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
+                    new (s_cam_storage) EquirectangularCameraModel(cm_params);
                 } else {
-                    s_cam_o = make_float3(0.f, 0.f, 0.f);
-                    s_use_global_gro = false;
+                    ThinPrismFisheyeCameraModel<>::Parameters cm_params = {};
+                    cm_params.resolution = {image_width, image_height};
+                    cm_params.shutter_type = kRollingShutter ? rs_type : ShutterType::GLOBAL;
+                    cm_params.principal_point = {principal_point.x, principal_point.y};
+                    cm_params.focal_length = {focal_length.x, focal_length.y};
+                    if (radial_coeffs != nullptr) {
+                        cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
+                    }
+                    if (thin_prism_coeffs != nullptr) {
+                        cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
+                    }
+                    new (s_cam_storage) ThinPrismFisheyeCameraModel(cm_params, 1e-6f, max_ang);
+                }
+                if constexpr (kCompact) {
+                    if (!kRollingShutter && rs_type == ShutterType::GLOBAL && viewmats1 == nullptr) {
+                        const vec3 org = mid_pose.c;
+                        s_cam_o = make_float3(org.x, org.y, org.z);
+                        s_use_global_gro = true;
+                    } else {
+                        s_cam_o = make_float3(0.f, 0.f, 0.f);
+                        s_use_global_gro = false;
+                    }
                 }
             }
         }
         __syncthreads();
+
+        if constexpr (kCompact) {
+            if (s_block_culled) {
+                return;
+            }
+        }
 
         if constexpr (!kCompact) {
             if (out_idx >= count) {
@@ -644,9 +839,15 @@ namespace gsplat_lfs {
             uint32_t max_vis_cap = 0u,
             int32_t* vis_gids_out = nullptr,
             VisibleSplat* visible_splats_out = nullptr,
-            uint32_t* d_nnz_out = nullptr) {
+            uint32_t* d_nnz_out = nullptr,
+            const float* chunk_aabb = nullptr,
+            uint32_t* d_culled_blocks_out = nullptr,
+            float precomputed_fisheye_max_angle = -1.0f) {
             if (count == 0 || C == 0) {
                 return;
+            }
+            if (chunk_aabb != nullptr && (reinterpret_cast<uintptr_t>(chunk_aabb) & 15u) != 0u) {
+                throw std::invalid_argument("launch_projection_ut_dispatch: chunk_aabb must be 16-byte aligned");
             }
             dim3 threads(256);
             dim3 grid((count + threads.x - 1) / threads.x, C);
@@ -664,7 +865,10 @@ namespace gsplat_lfs {
                             ut_params, rs_type,
                             radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                             vis_mask, radii, means2d, depths, conics, compensations, dilations,
-                            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out);
+                            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out,
+                            reinterpret_cast<const float4*>(chunk_aabb),
+                            d_culled_blocks_out,
+                            precomputed_fisheye_max_angle);
                 };
                 if (!calc_mip && req_all) {
                     run.template operator()<false, true>();
@@ -702,6 +906,76 @@ namespace gsplat_lfs {
                 dispatch_cam.template operator()<UtCameraTag::THIN_PRISM_FISHEYE>();
             } else {
                 assert(false);
+            }
+        }
+
+        __global__ void build_chunk_aabb_kernel(
+            const float* __restrict__ means,
+            const uint32_t N,
+            float4* __restrict__ chunk_aabb) {
+            constexpr float kAabbMax = 3.402823466e+38f;
+            const uint32_t gid = blockIdx.x * 256u + threadIdx.x;
+            float mx = kAabbMax, my = kAabbMax, mz = kAabbMax;
+            float Mx = -kAabbMax, My = -kAabbMax, Mz = -kAabbMax;
+            if (gid < N) {
+                const size_t base = static_cast<size_t>(gid) * 3u;
+                const float px = means[base + 0];
+                const float py = means[base + 1];
+                const float pz = means[base + 2];
+                if (isfinite(px) && isfinite(py) && isfinite(pz)) {
+                    mx = Mx = px;
+                    my = My = py;
+                    mz = Mz = pz;
+                }
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                mx = fminf(mx, __shfl_xor_sync(0xffffffffu, mx, offset));
+                my = fminf(my, __shfl_xor_sync(0xffffffffu, my, offset));
+                mz = fminf(mz, __shfl_xor_sync(0xffffffffu, mz, offset));
+                Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, offset));
+                My = fmaxf(My, __shfl_xor_sync(0xffffffffu, My, offset));
+                Mz = fmaxf(Mz, __shfl_xor_sync(0xffffffffu, Mz, offset));
+            }
+            __shared__ float sm[8][6];
+            const uint32_t lane = threadIdx.x & 31u;
+            const uint32_t warp_id = threadIdx.x >> 5u;
+            if (lane == 0u) {
+                sm[warp_id][0] = mx;
+                sm[warp_id][1] = my;
+                sm[warp_id][2] = mz;
+                sm[warp_id][3] = Mx;
+                sm[warp_id][4] = My;
+                sm[warp_id][5] = Mz;
+            }
+            __syncthreads();
+            if (warp_id == 0u) {
+                const bool vw = lane < 8u;
+                mx = vw ? sm[lane][0] : kAabbMax;
+                my = vw ? sm[lane][1] : kAabbMax;
+                mz = vw ? sm[lane][2] : kAabbMax;
+                Mx = vw ? sm[lane][3] : -kAabbMax;
+                My = vw ? sm[lane][4] : -kAabbMax;
+                Mz = vw ? sm[lane][5] : -kAabbMax;
+#pragma unroll
+                for (int offset = 4; offset > 0; offset >>= 1) {
+                    mx = fminf(mx, __shfl_xor_sync(0xffffffffu, mx, offset));
+                    my = fminf(my, __shfl_xor_sync(0xffffffffu, my, offset));
+                    mz = fminf(mz, __shfl_xor_sync(0xffffffffu, mz, offset));
+                    Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, offset));
+                    My = fmaxf(My, __shfl_xor_sync(0xffffffffu, My, offset));
+                    Mz = fmaxf(Mz, __shfl_xor_sync(0xffffffffu, Mz, offset));
+                }
+                if (lane == 0u) {
+                    const size_t b = static_cast<size_t>(blockIdx.x) * 2u;
+                    if (mx > Mx || my > My || mz > Mz) {
+                        chunk_aabb[b + 0] = make_float4(kAabbMax, kAabbMax, kAabbMax, 0.0f);
+                        chunk_aabb[b + 1] = make_float4(-kAabbMax, -kAabbMax, -kAabbMax, 0.0f);
+                    } else {
+                        chunk_aabb[b + 0] = make_float4(mx, my, mz, 0.0f);
+                        chunk_aabb[b + 1] = make_float4(Mx, My, Mz, 0.0f);
+                    }
+                }
             }
         }
 
@@ -785,6 +1059,23 @@ namespace gsplat_lfs {
             "cub::DeviceSelect::Flagged");
     }
 
+    void launch_build_chunk_aabb(
+        const float* means,
+        uint32_t N,
+        float* chunk_aabb,
+        cudaStream_t stream) {
+        if (N == 0u || means == nullptr || chunk_aabb == nullptr) {
+            return;
+        }
+        if ((reinterpret_cast<uintptr_t>(chunk_aabb) & 15u) != 0u) {
+            throw std::invalid_argument("launch_build_chunk_aabb: chunk_aabb must be 16-byte aligned");
+        }
+        const uint32_t blocks = (N + 255u) / 256u;
+        build_chunk_aabb_kernel<<<blocks, 256, 0, stream>>>(
+            means, N, reinterpret_cast<float4*>(chunk_aabb));
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.build_chunk_aabb");
+    }
+
     void projection_ut_3dgs_compact(
         const float* means,
         const float* quats,
@@ -817,10 +1108,24 @@ namespace gsplat_lfs {
         float* dilations_out,
         VisibleSplat* visible_splats_out,
         uint32_t* d_nnz_out,
-        cudaStream_t stream) {
-        LFS_CUDA_CHECK_MSG(
-            cudaMemsetAsync(d_nnz_out, 0, sizeof(uint32_t), stream),
-            "gsplat compact projection zero nnz");
+        cudaStream_t stream,
+        const float* chunk_aabb,
+        uint32_t* d_culled_blocks_out,
+        float precomputed_fisheye_max_angle) {
+        if (d_culled_blocks_out == d_nnz_out + 1) {
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(d_nnz_out, 0, 2u * sizeof(uint32_t), stream),
+                "gsplat compact projection zero nnz+culled");
+        } else {
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(d_nnz_out, 0, sizeof(uint32_t), stream),
+                "gsplat compact projection zero nnz");
+            if (d_culled_blocks_out != nullptr) {
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemsetAsync(d_culled_blocks_out, 0, sizeof(uint32_t), stream),
+                    "gsplat compact projection zero culled");
+            }
+        }
         if (N == 0) {
             return;
         }
@@ -834,7 +1139,8 @@ namespace gsplat_lfs {
             radial_coeffs, tangential_coeffs, thin_prism_coeffs,
             nullptr, radii_out, means2d_out, depths_out, conics_out,
             compensations_out, dilations_out, stream,
-            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out);
+            max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out,
+            chunk_aabb, d_culled_blocks_out, precomputed_fisheye_max_angle);
     }
 
     void launch_scatter_gid_to_vis(

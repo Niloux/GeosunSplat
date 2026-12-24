@@ -363,52 +363,130 @@ namespace geosun::splat::training {
             (user_masks_photometric && normal_terms_on) || opt_params.loss_saturation_threshold > 0.0f);
 
         Tensor effective_base_weight = base_photometric_weight;
-        if (opt_params.loss_saturation_threshold > 0.0f &&
+        Tensor photometric_weight = effective_base_weight;
+        float base_denominator = 0.0f;
+        Tensor base_denominator_weight;
+        bool fused_sat_and_struct = false;
+        const bool apply_sat_mask =
+            opt_params.loss_saturation_threshold > 0.0f &&
             corrected.is_valid() && gt_image.is_valid() &&
             corrected.dtype() == DataType::Float32 &&
             (gt_image.dtype() == DataType::Float32 || gt_image.dtype() == DataType::UInt8) &&
-            corrected.shape() == gt_image.shape() && corrected.ndim() == 3) {
+            corrected.shape() == gt_image.shape() && corrected.ndim() == 3;
+        if (apply_sat_mask) {
             const auto corr_contig = corrected.is_contiguous() ? corrected : corrected.contiguous();
             const auto gt_contig = gt_image.is_contiguous() ? gt_image : gt_image.contiguous();
             const int sat_h = static_cast<int>(corr_contig.shape()[1]);
             const int sat_w = static_cast<int>(corr_contig.shape()[2]);
             const TensorShape sat_shape{static_cast<size_t>(sat_h), static_cast<size_t>(sat_w)};
-            if (!sat_mask_buffer_.is_valid() || sat_mask_buffer_.shape() != sat_shape) {
+            if (!sat_mask_buffer_.is_valid() ||
+                sat_mask_buffer_.device() != Device::CUDA ||
+                sat_mask_buffer_.dtype() != DataType::Float32 ||
+                sat_mask_buffer_.shape() != sat_shape ||
+                !sat_mask_buffer_.is_contiguous()) {
                 sat_mask_buffer_ = Tensor::empty(sat_shape, Device::CUDA, DataType::Float32);
             }
             const cudaStream_t sat_stream = corr_contig.stream();
+            sat_mask_buffer_.sync_to_stream(sat_stream);
             sat_mask_buffer_.set_stream(sat_stream);
-            if (base_photometric_weight.is_valid())
-                base_photometric_weight.sync_to_stream(sat_stream);
-            gt_contig.sync_to_stream(sat_stream);
-            const float* const base_ptr =
-                base_photometric_weight.is_valid() ? base_photometric_weight.ptr<float>() : nullptr;
-            if (gt_contig.dtype() == DataType::UInt8) {
-                kernels::launch_apply_saturation_mask_u8(
-                    corr_contig.ptr<float>(),
-                    gt_contig.ptr<uint8_t>(),
-                    base_ptr,
-                    sat_mask_buffer_.ptr<float>(),
-                    sat_h, sat_w,
-                    opt_params.loss_saturation_threshold,
-                    sat_stream);
-            } else {
-                kernels::launch_apply_saturation_mask(
-                    corr_contig.ptr<float>(),
-                    gt_contig.ptr<float>(),
-                    base_ptr,
-                    sat_mask_buffer_.ptr<float>(),
-                    sat_h, sat_w,
-                    opt_params.loss_saturation_threshold,
-                    sat_stream);
+            Tensor base_contig;
+            const float* base_ptr = nullptr;
+            if (base_photometric_weight.is_valid() && base_photometric_weight.numel() > 0) {
+                LFS_ASSERT_MSG(
+                    base_photometric_weight.device() == Device::CUDA &&
+                        base_photometric_weight.dtype() == DataType::Float32 &&
+                        base_photometric_weight.shape() == sat_shape,
+                    "saturation mask requires CUDA Float32 [H, W] base photometric weight");
+                base_contig = base_photometric_weight.is_contiguous()
+                                  ? base_photometric_weight
+                                  : base_photometric_weight.contiguous();
+                base_contig.sync_to_stream(sat_stream);
+                base_ptr = base_contig.ptr<float>();
             }
-            effective_base_weight = sat_mask_buffer_;
+            gt_contig.sync_to_stream(sat_stream);
+
+            const bool fuse_sat_and_struct =
+                structure_map.is_valid() &&
+                structure_map.device() == Device::CUDA &&
+                structure_map.ndim() == 2 &&
+                structure_map.shape() == sat_shape &&
+                (structure_map.dtype() == DataType::UInt8 || structure_map.dtype() == DataType::Float32);
+            if (fuse_sat_and_struct) {
+                const auto struct_contig =
+                    structure_map.is_contiguous() ? structure_map : structure_map.contiguous();
+                struct_contig.sync_to_stream(sat_stream);
+                if (!thin_structure_weight_buffer_.is_valid() ||
+                    thin_structure_weight_buffer_.device() != Device::CUDA ||
+                    thin_structure_weight_buffer_.dtype() != DataType::Float32 ||
+                    thin_structure_weight_buffer_.shape() != sat_shape ||
+                    !thin_structure_weight_buffer_.is_contiguous()) {
+                    thin_structure_weight_buffer_ = Tensor::empty(sat_shape, Device::CUDA, DataType::Float32);
+                }
+                thin_structure_weight_buffer_.sync_to_stream(sat_stream);
+                thin_structure_weight_buffer_.set_stream(sat_stream);
+                const bool struct_is_u8 = (struct_contig.dtype() == DataType::UInt8);
+                const void* const struct_ptr =
+                    struct_is_u8 ? static_cast<const void*>(struct_contig.ptr<uint8_t>())
+                                 : static_cast<const void*>(struct_contig.ptr<float>());
+                if (gt_contig.dtype() == DataType::UInt8) {
+                    kernels::launch_apply_saturation_and_structure_weight_u8(
+                        corr_contig.ptr<float>(),
+                        gt_contig.ptr<uint8_t>(),
+                        base_ptr,
+                        struct_ptr,
+                        struct_is_u8,
+                        sat_mask_buffer_.ptr<float>(),
+                        thin_structure_weight_buffer_.ptr<float>(),
+                        sat_h, sat_w,
+                        opt_params.loss_saturation_threshold,
+                        opt_params.thin_structure_weight,
+                        /*valid_padding=*/false,
+                        sat_stream);
+                } else {
+                    kernels::launch_apply_saturation_and_structure_weight(
+                        corr_contig.ptr<float>(),
+                        gt_contig.ptr<float>(),
+                        base_ptr,
+                        struct_ptr,
+                        struct_is_u8,
+                        sat_mask_buffer_.ptr<float>(),
+                        thin_structure_weight_buffer_.ptr<float>(),
+                        sat_h, sat_w,
+                        opt_params.loss_saturation_threshold,
+                        opt_params.thin_structure_weight,
+                        /*valid_padding=*/false,
+                        sat_stream);
+                }
+                effective_base_weight = sat_mask_buffer_;
+                photometric_weight = thin_structure_weight_buffer_;
+                base_denominator_weight = sat_mask_buffer_;
+                fused_sat_and_struct = true;
+            } else {
+                if (gt_contig.dtype() == DataType::UInt8) {
+                    kernels::launch_apply_saturation_mask_u8(
+                        corr_contig.ptr<float>(),
+                        gt_contig.ptr<uint8_t>(),
+                        base_ptr,
+                        sat_mask_buffer_.ptr<float>(),
+                        sat_h, sat_w,
+                        opt_params.loss_saturation_threshold,
+                        sat_stream);
+                } else {
+                    kernels::launch_apply_saturation_mask(
+                        corr_contig.ptr<float>(),
+                        gt_contig.ptr<float>(),
+                        base_ptr,
+                        sat_mask_buffer_.ptr<float>(),
+                        sat_h, sat_w,
+                        opt_params.loss_saturation_threshold,
+                        sat_stream);
+                }
+                effective_base_weight = sat_mask_buffer_;
+                photometric_weight = effective_base_weight;
+            }
         }
 
-        Tensor photometric_weight = effective_base_weight;
-        float base_denominator = 0.0f;
-        Tensor base_denominator_weight;
-        if (structure_map.is_valid()) {
+        if (structure_map.is_valid() && !fused_sat_and_struct) {
             kernels::structure_photometric_weight(
                 structure_map, effective_base_weight, thin_structure_weight_buffer_,
                 opt_params.thin_structure_weight,
@@ -1531,6 +1609,8 @@ namespace geosun::splat::training {
                             (exposure_correction && ppisp_on) ? ppisp_->frame_exposure_ptr(cam->uid()) : nullptr;
                         bool obs_weight_valid = false;
                         if (exposure_correction) {
+                            gsplat_lfs::GutProfScope prof_afwd(
+                                gsplat_lfs::GutProfStage::LossAppearFwd, geosun::splat::core::getCurrentCUDAStream());
                             auto ensure_img_buf = [](geosun::splat::core::Tensor& buf,
                                                      const geosun::splat::core::TensorShape& shape,
                                                      const cudaStream_t stream) {
@@ -1546,6 +1626,14 @@ namespace geosun::splat::training {
                                 buf.set_stream(stream);
                             };
 
+                            const bool need_cold_init =
+                                grid_active_this_iter && bilateral_grid_->image_step_count(cam->uid()) == 0;
+                            bilateral_pair_fused =
+                                cam_light_active && grid_active_this_iter &&
+                                BilateralGrid::can_fuse_pair(
+                                    *camera_light_grid_, *bilateral_grid_,
+                                    output.image, global_depth_guide, depth_guide);
+                            const bool fuse_bg_in_pair = bilateral_pair_fused && bg_separate;
                             if (bg_separate) {
                                 const cudaStream_t rad_stream = output.image.stream();
                                 const int rad_h = static_cast<int>(output.image.shape()[1]);
@@ -1559,19 +1647,21 @@ namespace geosun::splat::training {
                                 if (!alpha_2d_contig.is_contiguous())
                                     alpha_2d_contig = alpha_2d_contig.contiguous();
                                 alpha_2d_contig.sync_to_stream(rad_stream);
-                                ensure_img_buf(fg_base_buf_, output.image.shape(), rad_stream);
-                                kernels::launch_extract_foreground_radiance_chw(
-                                    output.image.ptr<float>(),
-                                    bg_tile_contig.ptr<float>(),
-                                    alpha_2d_contig.ptr<float>(),
-                                    fg_base_buf_.ptr<float>(),
-                                    rad_h, rad_w, rad_stream);
-                                fg_base = fg_base_buf_;
+                                if (!fuse_bg_in_pair || need_cold_init) {
+                                    ensure_img_buf(fg_base_buf_, output.image.shape(), rad_stream);
+                                    kernels::launch_extract_foreground_radiance_chw(
+                                        output.image.ptr<float>(),
+                                        bg_tile_contig.ptr<float>(),
+                                        alpha_2d_contig.ptr<float>(),
+                                        fg_base_buf_.ptr<float>(),
+                                        rad_h, rad_w, rad_stream);
+                                    fg_base = fg_base_buf_;
+                                }
                             } else {
                                 fg_base = output.image;
                             }
 
-                            if (grid_active_this_iter && bilateral_grid_->image_step_count(cam->uid()) == 0) {
+                            if (need_cold_init) {
                                 nvtxRangePush("bilateral_grid_cold_start_init");
                                 const bool init_seg_ign =
                                     use_mask &&
@@ -1594,13 +1684,28 @@ namespace geosun::splat::training {
                             }
 
                             geosun::splat::core::Tensor grid_out;
-                            bilateral_pair_fused =
-                                cam_light_active && grid_active_this_iter &&
-                                BilateralGrid::can_fuse_pair(
-                                    *camera_light_grid_, *bilateral_grid_,
-                                    fg_base, global_depth_guide, depth_guide);
                             bool glare_fused_in_pair = false;
-                            if (bilateral_pair_fused && !bg_separate && glare_active) {
+                            if (fuse_bg_in_pair) {
+                                nvtxRangePush("bilateral_grid_pair_bg_glare_forward");
+                                const bool extract_fg_inline = !need_cold_init;
+                                BilateralGrid::apply_pair_to(
+                                    *camera_light_grid_, cam_light_slot, global_depth_guide,
+                                    *bilateral_grid_, cam->uid(), depth_guide,
+                                    extract_fg_inline ? output.image : fg_base,
+                                    scene_lit_buf_,
+                                    glare_active ? camera_veiling_glare_->grid() : geosun::splat::core::Tensor{},
+                                    glare_active ? cam_light_slot : -1,
+                                    cam->uid(), ppisp_ev_ptr, &obs_weight_map_,
+                                    bg_tile_contig, alpha_2d_contig,
+                                    extract_fg_inline ? &fg_base_buf_ : nullptr);
+                                if (extract_fg_inline) {
+                                    fg_base = fg_base_buf_;
+                                }
+                                scene_lit = scene_lit_buf_;
+                                glare_fused_in_pair = true;
+                                obs_weight_valid = true;
+                                nvtxRangePop();
+                            } else if (bilateral_pair_fused && !bg_separate && glare_active) {
                                 nvtxRangePush("bilateral_grid_pair_glare_forward");
                                 BilateralGrid::apply_pair_to(
                                     *camera_light_grid_, cam_light_slot, global_depth_guide,
@@ -1715,8 +1820,9 @@ namespace geosun::splat::training {
 
                             if (ppisp_on) {
                                 nvtxRangePush("ppisp_forward");
-                                corrected_image = ppisp_->apply(
-                                    scene_lit, cam->camera_id(), cam->uid(), {}, true);
+                                ppisp_->apply_to(
+                                    scene_lit, corrected_image_buf_, cam->camera_id(), cam->uid(), {}, true);
+                                corrected_image = corrected_image_buf_;
                                 nvtxRangePop();
                             } else {
                                 corrected_image = scene_lit;
@@ -1829,6 +1935,8 @@ namespace geosun::splat::training {
                                step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore))) &&
                             step_params.lambda_dssim > 0.0f;
                         {
+                            gsplat_lfs::GutProfScope prof_photo(
+                                gsplat_lfs::GutProfStage::LossPhoto, geosun::splat::core::getCurrentCUDAStream());
                             geosun::splat::core::Tensor tile_pure_photo_loss;
                             geosun::splat::core::Tensor tile_grad_residual_loss;
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
@@ -1918,6 +2026,8 @@ namespace geosun::splat::training {
                             output.depth.numel() > 0 &&
                             output.alpha.is_valid() &&
                             output.alpha.numel() > 0) {
+                            gsplat_lfs::GutProfScope prof_depth(
+                                gsplat_lfs::GutProfStage::LossDepth, geosun::splat::core::getCurrentCUDAStream());
 
                             geosun::splat::core::Tensor target_depth;
                             bool depth_own_size = false;
@@ -2151,6 +2261,8 @@ namespace geosun::splat::training {
                             output.normal.numel() > 0 &&
                             output.alpha.is_valid() &&
                             output.alpha.numel() > 0) {
+                            gsplat_lfs::GutProfScope prof_norm(
+                                gsplat_lfs::GutProfStage::LossNormal, geosun::splat::core::getCurrentCUDAStream());
 
                             geosun::splat::core::Tensor target_normal;
                             bool normal_own_size = false;
@@ -2383,6 +2495,8 @@ namespace geosun::splat::training {
                         if (gsplat_ctx && normal_supervision_started &&
                             step_params.depth_distortion_weight > 0.0f &&
                             output.depth_sq.is_valid() && output.depth_sq.numel() > 0) {
+                            gsplat_lfs::GutProfScope prof_dist(
+                                gsplat_lfs::GutProfStage::LossDistort, geosun::splat::core::getCurrentCUDAStream());
                             geosun::splat::core::Tensor rendered_depth = output.depth.squeeze(0).contiguous();
                             geosun::splat::core::Tensor rendered_depth_sq = output.depth_sq.squeeze(0).contiguous();
                             geosun::splat::core::Tensor rendered_alpha = output.alpha.squeeze(0).contiguous();
@@ -2550,6 +2664,8 @@ namespace geosun::splat::training {
                         bool densify_error_post_fused = false;
                         bool densify_error_scale_fused = false;
                         if (use_pixel_error_densification) {
+                            gsplat_lfs::GutProfScope prof_err(
+                                gsplat_lfs::GutProfStage::LossErrMap, geosun::splat::core::getCurrentCUDAStream());
                             // The blur-tolerant SSIM always fills the decoupled workspaces; its error map is
                             // squared, so well-fit pixels add little and strong structure errors lead, and keeps
                             // its scale across views (no per-view normalization below).
@@ -2881,7 +2997,14 @@ namespace geosun::splat::training {
                         geosun::splat::core::Tensor grad_scene_total;
                         const bool had_raw_terms = tile_raw_gradient.has_value() || tile_raw_residual.has_value();
                         bool cleared_raw_outside = false;
+                        bool obs_weight_applied = false;
+                        const bool skybox_uses_grad_scene_total =
+                            skybox_learns && skybox_ && bg_image.is_valid() && output.alpha.is_valid() &&
+                            !(step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
+                              use_mask && mask_tile.is_valid() && gt_tile.is_valid());
                         if (exposure_correction) {
+                            gsplat_lfs::GutProfScope prof_abwd(
+                                gsplat_lfs::GutProfStage::LossAppearBwd, geosun::splat::core::getCurrentCUDAStream());
                             const bool use_raw_grad = (any_spatial_grid || glare_active) && had_raw_terms;
                             geosun::splat::core::Tensor raw_grad;
                             geosun::splat::core::Tensor raw_grad_precomputed_owner;
@@ -2939,6 +3062,14 @@ namespace geosun::splat::training {
                                     }
                                     tile_raw_residual.reset();
                                 }
+                                // Zero raw_grad outside the photograph once before PPISP/bilateral backward
+                                // (both VJPs are pixel-wise linear, preserving 0 -> 0) instead of clearing both
+                                // raster_grad and grad_scene_total after backward.
+                                if (fit) {
+                                    fit->clear_outside(raw_grad);
+                                    raw_grad.set_stream(geosun::splat::core::getCurrentCUDAStream());
+                                    cleared_raw_outside = true;
+                                }
                                 bool fuse_mask_raw_in_ppisp = false;
                                 if (raw_loss_input.is_valid()) {
                                     if (ppisp_on) {
@@ -2991,7 +3122,40 @@ namespace geosun::splat::training {
                                 camera_veiling_glare_->backward(raster_grad, cam_light_slot);
                                 nvtxRangePop();
                             }
-                            if (bg_separate) {
+                            const bool fuse_bg_bwd_in_pair =
+                                bg_separate && bilateral_pair_fused && !skybox_uses_grad_scene_total &&
+                                !tile_raw_gradient.has_value() && !tile_raw_residual.has_value();
+                            const auto prepare_grad_alpha_and_obs = [&](const cudaStream_t grad_stream,
+                                                                        const int rad_h,
+                                                                        const int rad_w,
+                                                                        geosun::splat::core::Tensor& obs_tensor_out) -> const float* {
+                                if (!tile_grad_alpha.is_valid() || tile_grad_alpha.numel() == 0) {
+                                    tile_grad_alpha = geosun::splat::core::Tensor::zeros(
+                                        {static_cast<size_t>(rad_h), static_cast<size_t>(rad_w)},
+                                        geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+                                } else {
+                                    if (tile_grad_alpha.ndim() == 3 && tile_grad_alpha.shape()[0] == 1) {
+                                        tile_grad_alpha = tile_grad_alpha.squeeze(0);
+                                    }
+                                    if (!tile_grad_alpha.is_contiguous()) {
+                                        tile_grad_alpha = tile_grad_alpha.contiguous();
+                                    }
+                                }
+                                tile_grad_alpha.sync_to_stream(grad_stream);
+                                if (obs_weight_valid && obs_weight_map_.is_valid() &&
+                                    obs_weight_map_.ndim() == 2 &&
+                                    obs_weight_map_.shape()[0] == static_cast<size_t>(rad_h) &&
+                                    obs_weight_map_.shape()[1] == static_cast<size_t>(rad_w) &&
+                                    obs_weight_map_.device() == geosun::splat::core::Device::CUDA &&
+                                    obs_weight_map_.dtype() == geosun::splat::core::DataType::Float32) {
+                                    obs_weight_map_.sync_to_stream(grad_stream);
+                                    obs_tensor_out = obs_weight_map_;
+                                    return obs_weight_map_.ptr<float>();
+                                }
+                                obs_tensor_out = {};
+                                return nullptr;
+                            };
+                            if (bg_separate && !fuse_bg_bwd_in_pair) {
                                 const auto rg_contig = raster_grad.is_contiguous() ? raster_grad : raster_grad.contiguous();
                                 const cudaStream_t copy_stream = geosun::splat::core::getCurrentCUDAStream()
                                                                      ? geosun::splat::core::getCurrentCUDAStream()
@@ -3030,7 +3194,28 @@ namespace geosun::splat::training {
                             bool raw_grad_merged = false;
                             if (bilateral_pair_fused) {
                                 nvtxRangePush("bilateral_grid_pair_backward");
-                                if (use_raw_grad) {
+                                if (fuse_bg_bwd_in_pair) {
+                                    const cudaStream_t grad_stream = geosun::splat::core::getCurrentCUDAStream()
+                                                                         ? geosun::splat::core::getCurrentCUDAStream()
+                                                                         : raster_grad.stream();
+                                    const int rad_h = static_cast<int>(output.image.shape()[1]);
+                                    const int rad_w = static_cast<int>(output.image.shape()[2]);
+                                    geosun::splat::core::Tensor obs_tensor;
+                                    const float* const obs_w_ptr =
+                                        prepare_grad_alpha_and_obs(grad_stream, rad_h, rad_w, obs_tensor);
+                                    const bool scale_fg_inline = (obs_w_ptr != nullptr);
+                                    BilateralGrid::backward_pair_in_place(
+                                        *camera_light_grid_, cam_light_slot, global_depth_guide,
+                                        *bilateral_grid_, cam->uid(), depth_guide,
+                                        fg_base, raster_grad,
+                                        use_raw_grad ? raw_grad : geosun::splat::core::Tensor{},
+                                        cam->uid(),
+                                        bg_tile_contig, obs_tensor, &tile_grad_alpha, scale_fg_inline);
+                                    if (use_raw_grad)
+                                        raw_grad_merged = true;
+                                    if (scale_fg_inline)
+                                        obs_weight_applied = true;
+                                } else if (use_raw_grad) {
                                     BilateralGrid::backward_pair_in_place(
                                         *camera_light_grid_, cam_light_slot, global_depth_guide,
                                         *bilateral_grid_, cam->uid(), depth_guide,
@@ -3073,11 +3258,11 @@ namespace geosun::splat::training {
                             if (use_raw_grad && !raw_grad_merged) {
                                 raster_grad.add_(raw_grad);
                             }
-                            if (bg_separate) {
+                            if (bg_separate && !fuse_bg_bwd_in_pair) {
                                 if (!raster_grad.is_contiguous()) {
                                     raster_grad = raster_grad.contiguous();
                                 }
-                                if (fit && had_raw_terms) {
+                                if (fit && had_raw_terms && !cleared_raw_outside) {
                                     fit->clear_outside(raster_grad);
                                     if (grad_scene_total.is_valid())
                                         fit->clear_outside(grad_scene_total);
@@ -3088,30 +3273,13 @@ namespace geosun::splat::training {
                                                                      : raster_grad.stream();
                                 const int rad_h = static_cast<int>(output.image.shape()[1]);
                                 const int rad_w = static_cast<int>(output.image.shape()[2]);
-                                if (!tile_grad_alpha.is_valid() || tile_grad_alpha.numel() == 0) {
-                                    tile_grad_alpha = geosun::splat::core::Tensor::zeros(
-                                        {static_cast<size_t>(rad_h), static_cast<size_t>(rad_w)},
-                                        geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
-                                } else {
-                                    if (tile_grad_alpha.ndim() == 3 && tile_grad_alpha.shape()[0] == 1) {
-                                        tile_grad_alpha = tile_grad_alpha.squeeze(0);
-                                    }
-                                    if (!tile_grad_alpha.is_contiguous()) {
-                                        tile_grad_alpha = tile_grad_alpha.contiguous();
-                                    }
-                                }
-                                const float* obs_w_ptr = nullptr;
-                                if (obs_weight_valid && obs_weight_map_.is_valid() &&
-                                    obs_weight_map_.ndim() == 2 &&
-                                    obs_weight_map_.shape()[0] == static_cast<size_t>(rad_h) &&
-                                    obs_weight_map_.shape()[1] == static_cast<size_t>(rad_w) &&
-                                    obs_weight_map_.device() == geosun::splat::core::Device::CUDA &&
-                                    obs_weight_map_.dtype() == geosun::splat::core::DataType::Float32) {
-                                    obs_weight_map_.sync_to_stream(grad_stream);
-                                    obs_w_ptr = obs_weight_map_.ptr<float>();
-                                }
+                                geosun::splat::core::Tensor obs_tensor;
+                                const float* const obs_w_ptr =
+                                    prepare_grad_alpha_and_obs(grad_stream, rad_h, rad_w, obs_tensor);
+                                const bool scale_fg_inline =
+                                    (obs_w_ptr != nullptr) &&
+                                    !tile_raw_gradient.has_value() && !tile_raw_residual.has_value();
                                 raster_grad.sync_to_stream(grad_stream);
-                                tile_grad_alpha.sync_to_stream(grad_stream);
                                 bg_tile_contig.sync_to_stream(grad_stream);
                                 grad_scene_total.sync_to_stream(grad_stream);
                                 kernels::launch_accumulate_bg_alpha_grad_correction(
@@ -3119,8 +3287,13 @@ namespace geosun::splat::training {
                                     grad_scene_total.ptr<float>(),
                                     bg_tile_contig.ptr<float>(),
                                     tile_grad_alpha.ptr<float>(),
-                                    rad_h, rad_w, grad_stream, obs_w_ptr);
+                                    rad_h, rad_w, grad_stream, obs_w_ptr,
+                                    scale_fg_inline ? raster_grad.ptr<float>() : nullptr);
                                 tile_grad_alpha.set_stream(grad_stream);
+                                if (scale_fg_inline) {
+                                    raster_grad.set_stream(grad_stream);
+                                    obs_weight_applied = true;
+                                }
                             }
                             scene_lit = {};
                             fg_base = {};
@@ -3173,6 +3346,8 @@ namespace geosun::splat::training {
                         // raster_grad is dL/d(render) and the render shows the sky through 1 - alpha.
                         // Accumulate here and commit skybox_->step() only after Gaussian optimizer commit succeeds.
                         if (skybox_learns && skybox_ && bg_image.is_valid() && output.alpha.is_valid()) {
+                            gsplat_lfs::GutProfScope prof_skybwd(
+                                gsplat_lfs::GutProfStage::LossSkyboxBwd, geosun::splat::core::getCurrentCUDAStream());
                             nvtxRangePush("skybox_backward");
                             if (step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
                                 use_mask && mask_tile.is_valid() && gt_tile.is_valid()) {
@@ -3180,13 +3355,8 @@ namespace geosun::splat::training {
                                 if (ppisp_on && ppisp_->is_known_frame(cam->uid()) &&
                                     ppisp_->is_known_camera(cam->camera_id())) {
                                     const cudaStream_t sky_stream = geosun::splat::core::getCurrentCUDAStream();
-                                    geosun::splat::core::Tensor gt_f32 =
-                                        gt_tile.dtype() == geosun::splat::core::DataType::UInt8
-                                            ? (gt_tile.to(geosun::splat::core::DataType::Float32) * (1.0f / 255.0f))
-                                            : (gt_tile.is_contiguous() ? gt_tile : gt_tile.contiguous());
-                                    gt_f32.sync_to_stream(sky_stream);
-                                    sky_target = ppisp_->invert(gt_f32, cam->camera_id(), cam->uid(), sky_stream);
-                                    sky_target.set_stream(sky_stream);
+                                    ppisp_->invert_to(gt_tile, sky_target_buf_, cam->camera_id(), cam->uid(), sky_stream);
+                                    sky_target = sky_target_buf_;
                                 }
                                 const bool is_seg_ignore =
                                     step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
@@ -3204,7 +3374,7 @@ namespace geosun::splat::training {
 
                         // Heteroscedastic radiometric observability weighting on 3D splat photometric gradients:
                         // applied strictly after appearance backward, bg_separate alpha correction, and skybox backward.
-                        if (obs_weight_valid && obs_weight_map_.is_valid() &&
+                        if (!obs_weight_applied && obs_weight_valid && obs_weight_map_.is_valid() &&
                             raster_grad.is_valid() && raster_grad.ndim() == 3 &&
                             raster_grad.shape()[0] == 3 &&
                             raster_grad.shape()[1] == obs_weight_map_.shape()[0] &&
@@ -3355,12 +3525,27 @@ namespace geosun::splat::training {
                                 }
                                 ctx.release_tile_context_guard();
                                 if (fuse_gut_shN) {
+                                    float* sh0_dc_loss_ptr = nullptr;
+                                    if (step_params.dc_reg > 0.0f && is_loss_readback_iteration(iter) &&
+                                        tiles_processed == 1) {
+                                        if (!fused_dc_reg_loss_.is_valid()) {
+                                            fused_dc_reg_loss_ = geosun::splat::core::Tensor::zeros(
+                                                {1}, geosun::splat::core::Device::CUDA);
+                                        }
+                                        fused_dc_reg_loss_.sync_to_stream(gsplat_ctx->stream);
+                                        LFS_CUDA_CHECK(cudaMemsetAsync(
+                                            fused_dc_reg_loss_.ptr<float>(), 0, sizeof(float), gsplat_ctx->stream));
+                                        fused_dc_reg_loss_.set_stream(gsplat_ctx->stream);
+                                        ctx.fused_dc_reg_loss_gpu = fused_dc_reg_loss_;
+                                        sh0_dc_loss_ptr = ctx.fused_dc_reg_loss_gpu.ptr<float>();
+                                    }
                                     gaussian_optimizer.set_gut_sh0_fusion(
-                                        step_params.dc_reg == 0.0f || !is_loss_readback_iteration(iter),
+                                        true,
                                         step_params.dc_reg,
-                                        cached_dc_max_rgb_);
+                                        cached_dc_max_rgb_,
+                                        sh0_dc_loss_ptr);
                                 } else {
-                                    gaussian_optimizer.set_gut_sh0_fusion(false, 0.0f, 1.0f);
+                                    gaussian_optimizer.set_gut_sh0_fusion(false, 0.0f, 1.0f, nullptr);
                                 }
                                 const size_t reset_model_size =
                                     strategy_ ? static_cast<size_t>(strategy_->get_model().size()) : 0u;

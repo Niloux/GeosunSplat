@@ -347,7 +347,9 @@ namespace gsplat_lfs {
         const uint32_t active_n = compact ? nnz : N;
         const int32_t* const active_vis_gids = compact ? vis_gids : nullptr;
 
-        GutSubstageProfiler::instance().begin_fwd(N, stream);
+        if (!result.profile_fwd_started) {
+            GutSubstageProfiler::instance().begin_fwd(N, stream);
+        }
 
         if (compact && nnz == 0) {
             const size_t tile_offsets_bytes =

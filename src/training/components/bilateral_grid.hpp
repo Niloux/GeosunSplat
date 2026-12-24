@@ -100,7 +100,7 @@ namespace geosun::splat::training {
                                   const geosun::splat::core::Tensor& second_guidance);
 
         /// Fused series-pair forward: output = second(first(rgb, first_guidance), second_guidance)
-        /// (+ optional additive veiling glare slice from [N_cam, 3, H_g, W_g])
+        /// (+ optional bg_separate fg extraction/recomposite and additive veiling glare slice from [N_cam, 3, H_g, W_g])
         /// without materializing intermediate images in DRAM.
         static void apply_pair_to(BilateralGrid& first, int first_image_idx,
                                   const geosun::splat::core::Tensor& first_guidance,
@@ -112,12 +112,16 @@ namespace geosun::splat::training {
                                   int glare_cam_slot = -1,
                                   int first_modulation_frame_idx = -1,
                                   const float* ppisp_ev_ptr = nullptr,
-                                  geosun::splat::core::Tensor* obs_weight_out = nullptr);
+                                  geosun::splat::core::Tensor* obs_weight_out = nullptr,
+                                  const geosun::splat::core::Tensor& bg_rgb = {},
+                                  const geosun::splat::core::Tensor& alpha_hw = {},
+                                  geosun::splat::core::Tensor* fg_out = nullptr);
 
         /// Fused series-pair backward: recomputes intermediate in registers, accumulates both
         /// slice_grad_ buffers, and overwrites main_grad with the chained dL/drgb (merging
         /// transformed aux_grad into main_grad when aux_grad is valid, without accumulating
-        /// aux_grad into either slice_grad_).
+        /// aux_grad into either slice_grad_). Optionally fuses bg_separate alpha gradient correction
+        /// and obs_weight scaling of main_grad in registers.
         static void backward_pair_in_place(BilateralGrid& first, int first_image_idx,
                                            const geosun::splat::core::Tensor& first_guidance,
                                            BilateralGrid& second, int second_image_idx,
@@ -125,7 +129,11 @@ namespace geosun::splat::training {
                                            const geosun::splat::core::Tensor& rgb,
                                            geosun::splat::core::Tensor& main_grad,
                                            const geosun::splat::core::Tensor& aux_grad = {},
-                                           int first_modulation_frame_idx = -1);
+                                           int first_modulation_frame_idx = -1,
+                                           const geosun::splat::core::Tensor& bg_rgb = {},
+                                           const geosun::splat::core::Tensor& obs_weight_hw = {},
+                                           geosun::splat::core::Tensor* grad_alpha_hw = nullptr,
+                                           bool scale_grad_fg_by_obs = false);
 
         /// Enable per-frame scalar modulation gate m_i in [0, 1] (used by shared CameraLightGrid).
         void enable_frame_modulation(int num_frames);

@@ -813,6 +813,8 @@ namespace geosun::splat::app {
                 mode_group, "config_file", "Training configuration file (JSON)", {'c', "config"});
             ::args::ValueFlag<std::string> init_path(
                 mode_group, "path", "Initialize from a splat or point cloud file", {"init"});
+            ::args::ValueFlag<std::string> resume_path(
+                mode_group, "path", "Resume training from a .resume checkpoint file", {"resume"});
             ::args::PositionalList<std::string> positional_args(
                 parser, "source", "Dataset directory, model file (.ply/.sog/.resume), or config JSON");
 
@@ -1235,6 +1237,25 @@ namespace geosun::splat::app {
                     return std::unexpected(std::format("Initialization file does not exist: {}", path_str));
                 }
                 params->init_path = geosun::splat::core::path_to_utf8(absolute_input_path(path_str));
+            }
+            if (resume_path) {
+                if (!is_headless) {
+                    return std::unexpected("--resume requires --headless");
+                }
+                if (!resolved_view_path.empty()) {
+                    return std::unexpected("--resume cannot be combined with --view");
+                }
+                if (init_path) {
+                    return std::unexpected("--resume cannot be combined with --init");
+                }
+                if (is_eval_only) {
+                    return std::unexpected("--resume cannot be combined with --eval-only");
+                }
+                const auto path_str = ::args::get(resume_path);
+                if (!geosun::splat::core::native_fs::is_regular_file(geosun::splat::core::utf8_to_path(path_str))) {
+                    return std::unexpected(std::format("Resume checkpoint does not exist: {}", path_str));
+                }
+                params->resume_checkpoint = absolute_input_path(path_str);
             }
             if (cropbox) {
                 const auto box = geosun::splat::core::param::parse_cropbox_bounds(::args::get(cropbox));

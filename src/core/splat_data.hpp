@@ -436,6 +436,65 @@ namespace geosun::splat::core {
         }
         void note_param_layout_changed() noexcept {
             ++_param_layout_generation;
+            invalidate_chunk_aabb();
+        }
+        // Per-256-splat world AABB cache ([n_blocks, 8] float32 = float4[2] min/max per block)
+        // for conservative hierarchical culling in compact UT projection.
+        static constexpr std::size_t kChunkAabbBlockSize = 256u;
+        [[nodiscard]] bool has_valid_chunk_aabb(std::size_t n) const noexcept {
+            if (!_chunk_aabb_valid || _chunk_aabb_n != n || n == 0 ||
+                !_chunk_aabb.is_valid() || _chunk_aabb.device() != Device::CUDA ||
+                _chunk_aabb.dtype() != DataType::Float32 || !_chunk_aabb.is_contiguous()) {
+                return false;
+            }
+            const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
+            return _chunk_aabb.numel() >= need_blocks * 8u;
+        }
+        [[nodiscard]] float* chunk_aabb_ptr_if_valid(std::size_t n) noexcept {
+            return has_valid_chunk_aabb(n) ? _chunk_aabb.ptr<float>() : nullptr;
+        }
+        [[nodiscard]] const float* chunk_aabb_ptr_if_valid(std::size_t n) const noexcept {
+            return has_valid_chunk_aabb(n) ? _chunk_aabb.ptr<float>() : nullptr;
+        }
+        [[nodiscard]] Tensor& chunk_aabb_tensor() noexcept { return _chunk_aabb; }
+        [[nodiscard]] const Tensor& chunk_aabb_tensor() const noexcept { return _chunk_aabb; }
+        float* ensure_chunk_aabb(std::size_t n, cudaStream_t stream);
+        void mark_chunk_aabb_valid(std::size_t n) noexcept {
+            _chunk_aabb_n = n;
+            _chunk_aabb_valid = (n > 0 && _chunk_aabb.is_valid());
+        }
+        void invalidate_chunk_aabb() noexcept {
+            _chunk_aabb_valid = false;
+            _chunk_aabb_n = 0;
+            invalidate_chunk_max_log_scale();
+        }
+        // Per-256-splat max log-scale cache ([n_blocks] float32) paired with _chunk_aabb
+        // for conservative hierarchical culling in culled front screen-share scans.
+        [[nodiscard]] bool has_valid_chunk_max_log_scale(std::size_t n) const noexcept {
+            if (!_chunk_max_log_scale_valid || _chunk_max_log_scale_n != n || n == 0 ||
+                !_chunk_max_log_scale.is_valid() || _chunk_max_log_scale.device() != Device::CUDA ||
+                _chunk_max_log_scale.dtype() != DataType::Float32 || !_chunk_max_log_scale.is_contiguous()) {
+                return false;
+            }
+            const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
+            return _chunk_max_log_scale.numel() >= need_blocks;
+        }
+        [[nodiscard]] float* chunk_max_log_scale_ptr_if_valid(std::size_t n) noexcept {
+            return has_valid_chunk_max_log_scale(n) ? _chunk_max_log_scale.ptr<float>() : nullptr;
+        }
+        [[nodiscard]] const float* chunk_max_log_scale_ptr_if_valid(std::size_t n) const noexcept {
+            return has_valid_chunk_max_log_scale(n) ? _chunk_max_log_scale.ptr<float>() : nullptr;
+        }
+        [[nodiscard]] Tensor& chunk_max_log_scale_tensor() noexcept { return _chunk_max_log_scale; }
+        [[nodiscard]] const Tensor& chunk_max_log_scale_tensor() const noexcept { return _chunk_max_log_scale; }
+        float* ensure_chunk_max_log_scale(std::size_t n, cudaStream_t stream);
+        void mark_chunk_max_log_scale_valid(std::size_t n) noexcept {
+            _chunk_max_log_scale_n = n;
+            _chunk_max_log_scale_valid = (n > 0 && _chunk_max_log_scale.is_valid());
+        }
+        void invalidate_chunk_max_log_scale() noexcept {
+            _chunk_max_log_scale_valid = false;
+            _chunk_max_log_scale_n = 0;
         }
         // needed_rows growth hook. When layout_changed is non-null, sets it true
         // iff the hook rebased parameter tensors (generation advanced). Callers
@@ -509,6 +568,15 @@ namespace geosun::splat::core {
         CapacityEnsureFn _capacity_ensure;
         // Monotonic; advanced when layout changes rewrite param tensors.
         std::uint64_t _param_layout_generation = 0;
+
+        // Per-256-splat world AABB cache ([cap_blocks, 8] float32 = float4 min/max pairs).
+        Tensor _chunk_aabb;
+        std::size_t _chunk_aabb_n = 0;
+        bool _chunk_aabb_valid = false;
+        // Per-256-splat max log-scale cache ([cap_blocks] float32).
+        Tensor _chunk_max_log_scale;
+        std::size_t _chunk_max_log_scale_n = 0;
+        bool _chunk_max_log_scale_valid = false;
 
         // Allow free functions in splat_data_transform.cpp to access private members
         friend LFS_CORE_API SplatData& transform(SplatData&, const glm::mat4&);

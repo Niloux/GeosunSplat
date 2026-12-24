@@ -973,10 +973,24 @@ struct OpenCVPinholeCameraModel
 #define PI 3.14159265358979323846f
 
 // Delegate OpenCV fisheye turning-point and bounded inverse solvers to the shared core header.
-inline __host__ __device__ float compute_fisheye_max_angle(
+// Keep the rare device-side fallback out-of-line so the FP64 Rolle/Newton loops never bloat
+// caller kernels' instruction size or perturb NVCC inlining budgets on hot projection loops.
+#ifdef __CUDACC__
+__device__ __noinline__ static float compute_fisheye_max_angle_device(
     float k1_f, float k2_f, float k3_f, float k4_f, float max_distorted_radius_f) {
     return geosun::splat::core::fisheye::compute_fisheye_max_angle<float>(
         k1_f, k2_f, k3_f, k4_f, max_distorted_radius_f);
+}
+#endif
+
+inline __host__ __device__ float compute_fisheye_max_angle(
+    float k1_f, float k2_f, float k3_f, float k4_f, float max_distorted_radius_f) {
+#ifdef __CUDA_ARCH__
+    return compute_fisheye_max_angle_device(k1_f, k2_f, k3_f, k4_f, max_distorted_radius_f);
+#else
+    return geosun::splat::core::fisheye::compute_fisheye_max_angle<float>(
+        k1_f, k2_f, k3_f, k4_f, max_distorted_radius_f);
+#endif
 }
 
 template <size_t N_NEWTON_ITERATIONS>
@@ -1006,7 +1020,7 @@ struct OpenCVFisheyeCameraModel
     };
 
     __host__ __device__ OpenCVFisheyeCameraModel(
-        Parameters const& parameters, float min_2d_norm = 1e-6f)
+        Parameters const& parameters, float min_2d_norm = 1e-6f, float precomputed_max_angle = -1.f)
         : parameters(parameters),
           min_2d_norm(min_2d_norm) {
         // initialize ninth-degree odd-only forward polynomial (mapping angles
@@ -1023,19 +1037,23 @@ struct OpenCVFisheyeCameraModel
         // 5*k2*theta^4 + 7*k3*theta^6 + 9*k4*theta^8
         dforward_poly_even = {1, 3 * k1, 5 * k2, 7 * k3, 9 * k4};
 
-        auto const max_diag_x =
-            max(parameters.resolution[0] - parameters.principal_point[0],
-                parameters.principal_point[0]);
-        auto const max_diag_y =
-            max(parameters.resolution[1] - parameters.principal_point[1],
-                parameters.principal_point[1]);
-        auto const max_radius_pixels =
-            std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
-        auto const max_distorted_radius =
-            max(max_radius_pixels / parameters.focal_length[0],
-                max_radius_pixels / parameters.focal_length[1]);
+        if (precomputed_max_angle > 0.f) {
+            max_angle = precomputed_max_angle;
+        } else {
+            auto const max_diag_x =
+                max(parameters.resolution[0] - parameters.principal_point[0],
+                    parameters.principal_point[0]);
+            auto const max_diag_y =
+                max(parameters.resolution[1] - parameters.principal_point[1],
+                    parameters.principal_point[1]);
+            auto const max_radius_pixels =
+                std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
+            auto const max_distorted_radius =
+                max(max_radius_pixels / parameters.focal_length[0],
+                    max_radius_pixels / parameters.focal_length[1]);
 
-        max_angle = compute_fisheye_max_angle(k1, k2, k3, k4, max_distorted_radius);
+            max_angle = compute_fisheye_max_angle(k1, k2, k3, k4, max_distorted_radius);
+        }
         max_normalized_dist = eval_poly_odd_horner(forward_poly_odd, max_angle);
         approx_backward_poly = {0.f, max_normalized_dist > 0.f ? (max_angle / max_normalized_dist) : 1.f};
     }
@@ -1216,7 +1234,7 @@ struct ThinPrismFisheyeCameraModel
     };
 
     __host__ __device__ ThinPrismFisheyeCameraModel(
-        Parameters const& parameters, float min_2d_norm = 1e-6f)
+        Parameters const& parameters, float min_2d_norm = 1e-6f, float precomputed_max_angle = -1.f)
         : parameters(parameters),
           min_2d_norm(min_2d_norm) {
         auto const& radial = parameters.radial_coeffs;
@@ -1227,19 +1245,23 @@ struct ThinPrismFisheyeCameraModel
         forward_poly_odd = {1.f, k1, k2, k3, k4};
         dforward_poly_even = {1, 3 * k1, 5 * k2, 7 * k3, 9 * k4};
 
-        auto const max_diag_x =
-            max(parameters.resolution[0] - parameters.principal_point[0],
-                parameters.principal_point[0]);
-        auto const max_diag_y =
-            max(parameters.resolution[1] - parameters.principal_point[1],
-                parameters.principal_point[1]);
-        auto const max_radius_pixels =
-            std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
-        auto const max_distorted_radius =
-            max(max_radius_pixels / parameters.focal_length[0],
-                max_radius_pixels / parameters.focal_length[1]);
+        if (precomputed_max_angle > 0.f) {
+            max_angle = precomputed_max_angle;
+        } else {
+            auto const max_diag_x =
+                max(parameters.resolution[0] - parameters.principal_point[0],
+                    parameters.principal_point[0]);
+            auto const max_diag_y =
+                max(parameters.resolution[1] - parameters.principal_point[1],
+                    parameters.principal_point[1]);
+            auto const max_radius_pixels =
+                std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
+            auto const max_distorted_radius =
+                max(max_radius_pixels / parameters.focal_length[0],
+                    max_radius_pixels / parameters.focal_length[1]);
 
-        max_angle = compute_fisheye_max_angle(k1, k2, k3, k4, max_distorted_radius);
+            max_angle = compute_fisheye_max_angle(k1, k2, k3, k4, max_distorted_radius);
+        }
         max_normalized_dist = eval_poly_odd_horner(forward_poly_odd, max_angle);
         approx_backward_poly = {0.f, max_normalized_dist > 0.f ? (max_angle / max_normalized_dist) : 1.f};
     }

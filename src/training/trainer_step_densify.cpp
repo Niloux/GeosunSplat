@@ -3,17 +3,30 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "trainer_step_internal.hpp"
+#include "rasterization/gsplat/GutProfile.h"
 
 namespace geosun::splat::training {
     using namespace trainer_detail;
     bool Trainer::morton_reorder_due(const int iter) const {
-        return morton::should_reorder(
-            iter,
-            params_.optimization.morton_reorder_interval,
-            params_.optimization.stop_refine);
+        if (!morton::should_reorder(
+                iter,
+                params_.optimization.morton_reorder_interval,
+                params_.optimization.stop_refine)) {
+            return false;
+        }
+        // Skip redundant scheduled reorder only when a reorder already ran at or after
+        // the most recent refine (zero topology churn since last_morton_iter_).
+        if (last_morton_iter_ > 0 && last_morton_iter_ >= last_refine_iter_ &&
+            iter > last_morton_iter_) {
+            return false;
+        }
+        return true;
     }
 
     void Trainer::maybe_morton_reorder(const int iter, const bool after_refine) {
+        if (after_refine) {
+            last_refine_iter_ = iter;
+        }
         if (!strategy_ || params_.optimization.morton_reorder_interval == 0) {
             return;
         }
@@ -23,10 +36,20 @@ namespace geosun::splat::training {
         const bool growth_due = after_refine && morton::should_reorder_after_refine(
             iter, params_.optimization.morton_reorder_interval, params_.optimization.stop_refine,
             n, last_morton_size_, static_cast<size_t>(std::max(0, params_.optimization.max_cap)));
-        constexpr bool refine_cadence_due = false;
+        const size_t configured_interval = params_.optimization.morton_reorder_interval;
+        const size_t min_cadence =
+            (configured_interval > 1000u) ? configured_interval : std::min<size_t>(configured_interval, 100u);
+        const bool refine_cadence_due =
+            after_refine &&
+            n >= morton::kGrowthMortonMinSplats &&
+            static_cast<size_t>(iter) <= params_.optimization.stop_refine &&
+            (last_morton_iter_ <= 0 ||
+             (iter > last_morton_iter_ &&
+              static_cast<size_t>(iter - last_morton_iter_) >= min_cadence));
         if (!scheduled && !growth_due && !refine_cadence_due) {
             return;
         }
+        const auto t0 = std::chrono::steady_clock::now();
         const auto res = morton::apply_morton_reorder(
             model, &strategy_->get_optimizer(), nullptr,
             [this](const morton::RowVisitor& visit) { strategy_->for_each_gaussian_row(visit); });
@@ -34,6 +57,13 @@ namespace geosun::splat::training {
             sparse_row_reset_.invalidate();
             last_morton_size_ = n;
             last_morton_iter_ = iter;
+            if (gsplat_lfs::gut_profile_enabled()) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count();
+                LOG_INFO("[MORTON_REORDER iter={} n={} after_refine={} ms={:.1f}]",
+                         iter, n, after_refine ? 1 : 0, ms);
+            }
         }
     }
 
@@ -258,11 +288,16 @@ namespace geosun::splat::training {
                     geosun::splat::core::Tensor opacity_roi_weight;
                     geosun::splat::core::Tensor roi_report_weight;
                     const bool fuse_gut_shN = update_gaussians_this_iter && strategy_ &&
+                                              iter < static_cast<int>(step_params.iterations) &&
                                               !refining_this_step && !morton_due;
                     if (strategy_ && fuse_gut_shN)
                         install_cropbox_view_damping(strategy_->get_model(), gaussian_optimizer, *cam);
                     const bool roi_loss_weighting = cropbox_ && step_params.cropbox_loss_weight < 1.0f;
                     const bool roi_loss_report = cropbox_ && is_loss_readback_iteration(iter);
+                    const auto* const wedges = corner_wedges_of(*cam, source_gt);
+                    const int wedge_x0 = gsplat_ctx ? gsplat_ctx->render_tile_x_offset : 0;
+                    const int wedge_y0 = gsplat_ctx ? gsplat_ctx->render_tile_y_offset : 0;
+                    bool wedges_applied_in_roi = false;
                     if (roi_loss_weighting || roi_loss_report) {
                         LFS_ASSERT_MSG(
                             output.width > 0 && output.height > 0,
@@ -344,7 +379,8 @@ namespace geosun::splat::training {
                         }
                         const auto launch_roi_map = [&](const float outside_weight,
                                                         geosun::splat::core::Tensor& map,
-                                                        geosun::splat::core::Tensor* map_zero_outside = nullptr) {
+                                                        geosun::splat::core::Tensor* map_zero_outside = nullptr,
+                                                        geosun::splat::core::Tensor* map_wedges_only = nullptr) {
                             if (!map.is_valid() || map.shape() != roi_shape)
                                 map = geosun::splat::core::Tensor::empty(roi_shape, geosun::splat::core::Device::CUDA,
                                                                geosun::splat::core::DataType::Float32);
@@ -359,6 +395,31 @@ namespace geosun::splat::training {
                                 if (map_zero_outside->stream() != roi_stream)
                                     map_zero_outside->set_stream(roi_stream);
                                 zero_ptr = map_zero_outside->ptr<float>();
+                            }
+                            float* wedges_only_ptr = nullptr;
+                            if (map_wedges_only != nullptr && wedges != nullptr) {
+                                if (!map_wedges_only->is_valid() || map_wedges_only->shape() != roi_shape)
+                                    *map_wedges_only = geosun::splat::core::Tensor::empty(
+                                        roi_shape, geosun::splat::core::Device::CUDA,
+                                        geosun::splat::core::DataType::Float32);
+                                if (map_wedges_only->stream() != roi_stream)
+                                    map_wedges_only->set_stream(roi_stream);
+                                wedges_only_ptr = map_wedges_only->ptr<float>();
+                            }
+                            geosun::splat::training::kernels::EdgeRuns<const int> wedge_runs{};
+                            int wedge_full_h = 0;
+                            int wedge_full_w = 0;
+                            if (wedges != nullptr) {
+                                for (const auto* r : {&wedges->left, &wedges->right, &wedges->top, &wedges->bottom})
+                                    r->sync_to_stream(roi_stream);
+                                wedge_runs = {
+                                    .left = wedges->left.ptr<int>(),
+                                    .right = wedges->right.ptr<int>(),
+                                    .top = wedges->top.ptr<int>(),
+                                    .bottom = wedges->bottom.ptr<int>(),
+                                };
+                                wedge_full_h = wedges->height;
+                                wedge_full_w = wedges->width;
                             }
                             geosun::splat::training::kernels::launch_roi_weight_map(
                                 cam->world_view_transform_ptr(),
@@ -383,37 +444,58 @@ namespace geosun::splat::training {
                                 unrendered_solid_u8,
                                 unrendered_solid_f32,
                                 solid_mask_is_band,
-                                zero_ptr);
+                                zero_ptr,
+                                wedge_runs,
+                                wedge_full_h,
+                                wedge_full_w,
+                                wedge_x0,
+                                wedge_y0,
+                                wedges_only_ptr);
                             const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
                             map.sync_to_stream(cur_stream);
                             if (map_zero_outside != nullptr)
                                 map_zero_outside->sync_to_stream(cur_stream);
+                            if (wedges_only_ptr != nullptr)
+                                map_wedges_only->sync_to_stream(cur_stream);
                         };
                         const bool roi_surface_applied = roi_loss_weighting && roi_surface;
                         if (roi_loss_weighting) {
                             const bool fuse_report = roi_loss_report && step_params.cropbox_loss_weight != 0.0f;
+                            const bool need_wedges_only = (wedges != nullptr) && roi_surface_applied;
                             launch_roi_map(step_params.cropbox_loss_weight, roi_weight_map_,
-                                           fuse_report ? &roi_report_weight_map_ : nullptr);
+                                           fuse_report ? &roi_report_weight_map_ : nullptr,
+                                           need_wedges_only ? &corner_wedge_weight_map_ : nullptr);
                             roi_weight = roi_weight_map_;
                             // When camera is inside the CropBox (roi_surface), low-alpha sky pixels
-                            // would otherwise drop to cropbox_loss_weight; keep full opacity penalty there.
+                            // would otherwise drop to cropbox_loss_weight; keep full opacity penalty there
+                            // (still excluding corner wedges if present).
                             if (!roi_surface_applied)
                                 opacity_roi_weight = roi_weight;
+                            else if (need_wedges_only)
+                                opacity_roi_weight = corner_wedge_weight_map_;
                             // Color variance weights its pixels like the photometric loss.
                             if (color_variance.weight > 0.0f)
                                 color_variance.pixel_weight = roi_weight;
                             if (roi_loss_report) {
                                 roi_report_weight = fuse_report ? roi_report_weight_map_ : roi_weight;
                             }
+                            wedges_applied_in_roi = (wedges != nullptr);
                         } else if (roi_loss_report) {
-                            launch_roi_map(0.0f, roi_report_weight_map_);
+                            const bool need_wedges_only = (wedges != nullptr);
+                            launch_roi_map(0.0f, roi_report_weight_map_, nullptr,
+                                           need_wedges_only ? &corner_wedge_weight_map_ : nullptr);
                             roi_report_weight = roi_report_weight_map_;
+                            if (need_wedges_only) {
+                                roi_weight = corner_wedge_weight_map_;
+                                opacity_roi_weight = corner_wedge_weight_map_;
+                                if (color_variance.weight > 0.0f)
+                                    color_variance.pixel_weight = roi_weight;
+                                wedges_applied_in_roi = true;
+                            }
                         }
                     }
-                    if (const auto* wedges = corner_wedges_of(*cam, source_gt)) {
-                        const int x0 = gsplat_ctx ? gsplat_ctx->render_tile_x_offset : 0;
-                        const int y0 = gsplat_ctx ? gsplat_ctx->render_tile_y_offset : 0;
-                        const auto outside_wedges = corner_wedge_weight(*wedges, x0, y0, output.width, output.height);
+                    if (wedges != nullptr && !wedges_applied_in_roi) {
+                        const auto outside_wedges = corner_wedge_weight(*wedges, wedge_x0, wedge_y0, output.width, output.height);
                         roi_weight = roi_weight.is_valid() ? roi_weight * outside_wedges : outside_wedges;
                         opacity_roi_weight = opacity_roi_weight.is_valid()
                                                  ? opacity_roi_weight * outside_wedges
@@ -460,6 +542,8 @@ namespace geosun::splat::training {
         auto& fused_scale_reg_loss_gpu = ctx.fused_scale_reg_loss_gpu;
         auto& fused_erank_reg_loss_gpu = ctx.fused_erank_reg_loss_gpu;
         auto& fused_dc_reg_loss_gpu = ctx.fused_dc_reg_loss_gpu;
+        geosun::splat::core::Tensor fused_opacity_reg_loss_gpu;
+        bool gut_reg_folded_this_step = false;
         const auto accum_term = [&ctx](geosun::splat::core::Tensor& dst, const geosun::splat::core::Tensor& src) {
             ctx.accum_term(dst, src);
         };
@@ -597,6 +681,8 @@ namespace geosun::splat::training {
                                     }
                                 }
                                 if (!skip_empty_vis) {
+                                    gsplat_lfs::GutProfScope prof_vis_reg(
+                                        gsplat_lfs::GutProfStage::OptVisReg, stream);
                                     kernels::launch_gut_visible_opacity_regularization(
                                         model.opacity_raw().ptr<float>(), coverage,
                                         gut_view_compensation.is_valid() ? gut_view_compensation.ptr<float>() : nullptr,
@@ -615,7 +701,8 @@ namespace geosun::splat::training {
                             gut_rendered_only && update_gaussians_this_iter ? step_params.opacity_reg : 0.0f;
                         const bool can_fold_gut_reg =
                             update_gaussians_this_iter &&
-                            !refining_this_step && !morton_due && !is_loss_readback_iteration(iter);
+                            iter < static_cast<int>(step_params.iterations) &&
+                            !refining_this_step && !morton_due;
                         const bool has_gut_reg_weights =
                             erank_weight > 0.0f || dc_weight > 0.0f || log_scale_weight > 0.0f ||
                             flatten_weight > 0.0f || gut_opacity_reg_weight > 0.0f;
@@ -624,7 +711,40 @@ namespace geosun::splat::training {
                             blend_peak_rows.is_valid() && blend_peak_rows.numel() == static_cast<size_t>(n);
                         if (n > 0 && (has_gut_reg_weights || has_gut_lazy_peak)) {
                             const float* blend_peak = gut_rendered_only ? blend_peak_rows.ptr<float>() : nullptr;
+                            const cudaStream_t reg_scalar_stream = geosun::splat::core::getCurrentCUDAStream();
+                            const auto device_scalar = [reg_scalar_stream](geosun::splat::core::Tensor& t) -> geosun::splat::core::Tensor {
+                                if (!t.is_valid())
+                                    t = geosun::splat::core::Tensor::empty({1}, geosun::splat::core::Device::CUDA,
+                                                                           geosun::splat::core::DataType::Float32);
+                                t.sync_to_stream(reg_scalar_stream);
+                                LFS_CUDA_CHECK(cudaMemsetAsync(t.ptr<float>(), 0, sizeof(float), reg_scalar_stream));
+                                t.set_stream(reg_scalar_stream);
+                                return t;
+                            };
                             if (can_fold_gut_reg) {
+                                gut_reg_folded_this_step = true;
+                                float* scale_loss_ptr = nullptr;
+                                float* erank_loss_ptr = nullptr;
+                                float* dc_loss_ptr = nullptr;
+                                float* opacity_loss_ptr = nullptr;
+                                if (need_loss_readback) {
+                                    if (log_scale_weight > 0.0f) {
+                                        fused_scale_reg_loss_gpu = device_scalar(fused_scale_reg_loss_);
+                                        scale_loss_ptr = fused_scale_reg_loss_gpu.ptr<float>();
+                                    }
+                                    if (erank_weight > 0.0f) {
+                                        fused_erank_reg_loss_gpu = device_scalar(fused_erank_reg_loss_);
+                                        erank_loss_ptr = fused_erank_reg_loss_gpu.ptr<float>();
+                                    }
+                                    if (gut_opacity_reg_weight > 0.0f) {
+                                        fused_opacity_reg_loss_gpu = device_scalar(fused_opacity_reg_loss_);
+                                        opacity_loss_ptr = fused_opacity_reg_loss_gpu.ptr<float>();
+                                    }
+                                    if (dc_weight > 0.0f && !gaussian_optimizer.fused_sh0_ran_for(iter)) {
+                                        fused_dc_reg_loss_gpu = device_scalar(fused_dc_reg_loss_);
+                                        dc_loss_ptr = fused_dc_reg_loss_gpu.ptr<float>();
+                                    }
+                                }
                                 gaussian_optimizer.set_gut_regularization({
                                     .blend_peak = blend_peak,
                                     .log_scale_weight = log_scale_weight,
@@ -633,21 +753,18 @@ namespace geosun::splat::training {
                                     .dc_weight = dc_weight,
                                     .dc_max_rgb = cached_dc_max_rgb_,
                                     .opacity_reg_weight = gut_opacity_reg_weight,
-                                    .trust_blend_peak_for_active = gut_rendered_only && (blend_peak != nullptr)});
+                                    .trust_blend_peak_for_active = gut_rendered_only && (blend_peak != nullptr),
+                                    .scale_loss_out = scale_loss_ptr,
+                                    .erank_loss_out = erank_loss_ptr,
+                                    .dc_loss_out = dc_loss_ptr,
+                                    .opacity_loss_out = opacity_loss_ptr});
                             } else {
-                                const auto device_scalar = [](geosun::splat::core::Tensor& t) -> geosun::splat::core::Tensor {
-                                    if (!t.is_valid())
-                                        t = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA);
-                                    t.zero_();
-                                    return t;
-                                };
                                 if (log_scale_weight > 0.0f)
                                     fused_scale_reg_loss_gpu = device_scalar(fused_scale_reg_loss_);
                                 if (erank_weight > 0.0f)
                                     fused_erank_reg_loss_gpu = device_scalar(fused_erank_reg_loss_);
                                 if (dc_weight > 0.0f)
                                     fused_dc_reg_loss_gpu = device_scalar(fused_dc_reg_loss_);
-                                geosun::splat::core::Tensor fused_opacity_reg_loss_gpu;
                                 if (gut_opacity_reg_weight > 0.0f)
                                     fused_opacity_reg_loss_gpu = device_scalar(fused_opacity_reg_loss_);
                                 auto& sh0 = model.sh0();
@@ -690,27 +807,7 @@ namespace geosun::splat::training {
                                         .opacity_loss_out = gut_opacity_reg_weight > 0.0f ? fused_opacity_reg_loss_gpu.ptr<float>() : nullptr});
                                 gsplat_lfs::flatten_scale_grad(model.scaling_raw().ptr<float>(), scaling_grad.ptr<float>(),
                                                                n, flatten_weight, reg_stream, blend_peak);
-                                if (need_loss_readback) {
-                                    if (log_scale_weight > 0.0f) {
-                                        loss_tensor_gpu = loss_tensor_gpu + fused_scale_reg_loss_gpu;
-                                        accum_term(loss_breakdown.scale_reg, fused_scale_reg_loss_gpu);
-                                    }
-                                    if (fused_opacity_reg_loss_gpu.is_valid()) {
-                                        loss_tensor_gpu = loss_tensor_gpu + fused_opacity_reg_loss_gpu;
-                                        accum_term(loss_breakdown.opacity_reg, fused_opacity_reg_loss_gpu);
-                                    }
-                                }
                             }
-                        }
-                    }
-                    if (need_loss_readback) {
-                        if (fused_erank_reg_loss_gpu.is_valid()) {
-                            loss_tensor_gpu = loss_tensor_gpu + fused_erank_reg_loss_gpu;
-                            accum_term(loss_breakdown.erank_reg, fused_erank_reg_loss_gpu);
-                        }
-                        if (fused_dc_reg_loss_gpu.is_valid()) {
-                            loss_tensor_gpu = loss_tensor_gpu + fused_dc_reg_loss_gpu;
-                            accum_term(loss_breakdown.dc_reg, fused_dc_reg_loss_gpu);
                         }
                     }
 
@@ -736,6 +833,9 @@ namespace geosun::splat::training {
                         nvtxRangePop();
                     }
 
+                    {
+                    gsplat_lfs::GutProfScope prof_appear(
+                        gsplat_lfs::GutProfStage::OptAppear, geosun::splat::core::getCurrentCUDAStream());
                     if (camera_light_grid_ && step_params.use_exposure_correction) {
                         const int cam_light_slot = camera_light_slot_for(cam->camera_id());
                         if (cam_light_slot >= 0) {
@@ -817,32 +917,7 @@ namespace geosun::splat::training {
 
                         nvtxRangePop();
                     }
-                }
-
-                // Loss readback at intervals, async: enqueue the D2H into the
-                // pinned ring and report harvested samples from earlier iterations
-                // — no pipeline stall.
-                if (is_loss_readback_iteration(iter)) {
-                    geosun::splat::core::Tensor total_loss = loss_tensor_gpu;
-                    // With a crop box, the image terms measure only the box, whatever weight the pixels
-                    // outside it train with; the regularizers stay as they are.
-                    geosun::splat::core::Tensor region_weight;
-                    if (reported_image_loss.is_valid()) {
-                        total_loss = total_loss - reported_image_loss + region_image_loss;
-                        region_weight = roi_report_loss_.mask_sum;
-                    }
-                    if (auto harvested = harvestLossReadbacks(false); !harvested) {
-                        return geosun::splat::Status::failure(geosun::splat::from_legacy_expected<StepDisposition>(
-                                   std::unexpected(harvested.error()),
-                                   geosun::splat::LegacyErrorContext{
-                                       .code = geosun::splat::ErrorCode::Internal,
-                                       .domain = geosun::splat::ErrorDomain::Training,
-                                       .operation = "harvest loss readbacks",
-                                       .source = LFS_SOURCE_SITE_CURRENT(),
-                                   })
-                            .error());
-                    }
-                    submitLossReadback(total_loss, iter, region_weight, loss_breakdown);
+                    } // prof_appear
                 }
 
                 if (update_gaussians_this_iter) {
@@ -884,7 +959,11 @@ namespace geosun::splat::training {
                                 sparse_row_reset_.invalidate();
                                 record_timing_densify_start();
                             }
-                            post_backward_or_undo(iter, r_output, refine_undone);
+                            {
+                                gsplat_lfs::GutProfScope prof_pbwd(
+                                    gsplat_lfs::GutProfStage::OptPostBwd, geosun::splat::core::getCurrentCUDAStream());
+                                post_backward_or_undo(iter, r_output, refine_undone);
+                            }
                             if (refining) {
                                 record_timing_densify_end();
                             }
@@ -907,6 +986,8 @@ namespace geosun::splat::training {
                             gaussian_optimizer.release_grad(ParamType::Sh0);
                             gaussian_optimizer.release_grad(ParamType::SbParams);
                             if (skybox_grad_accumulated && skybox_) {
+                                gsplat_lfs::GutProfScope prof_sky(
+                                    gsplat_lfs::GutProfStage::OptSkybox, geosun::splat::core::getCurrentCUDAStream());
                                 nvtxRangePush("skybox_step");
                                 skybox_->step();
                                 nvtxRangePop();
@@ -935,6 +1016,56 @@ namespace geosun::splat::training {
                         if (refining) {
                             resize_rasterizer_arena_at_boundary("B1 refine", false);
                         }
+                    }
+
+                    // Loss readback at intervals, async: enqueue the D2H into the
+                    // pinned ring after strategy_->step() so folded GUT regularizer
+                    // scalars (scale/erank/opacity/dc) are populated without
+                    // disabling lazy Adam or fused Sh0 on readback steps.
+                    if (is_loss_readback_iteration(iter)) {
+                        gsplat_lfs::GutProfScope prof_rb(gsplat_lfs::GutProfStage::OptReadback, training_stream_);
+                        if (gut_reg_folded_this_step) {
+                            const cudaStream_t opt_stream = gaussian_optimizer.last_step_stream();
+                            if (opt_stream != training_stream_) {
+                                geosun::splat::core::waitForCUDAStream(training_stream_, opt_stream);
+                            }
+                        }
+                        if (fused_scale_reg_loss_gpu.is_valid()) {
+                            loss_tensor_gpu = loss_tensor_gpu + fused_scale_reg_loss_gpu;
+                            accum_term(loss_breakdown.scale_reg, fused_scale_reg_loss_gpu);
+                        }
+                        if (fused_opacity_reg_loss_gpu.is_valid()) {
+                            loss_tensor_gpu = loss_tensor_gpu + fused_opacity_reg_loss_gpu;
+                            accum_term(loss_breakdown.opacity_reg, fused_opacity_reg_loss_gpu);
+                        }
+                        if (fused_erank_reg_loss_gpu.is_valid()) {
+                            loss_tensor_gpu = loss_tensor_gpu + fused_erank_reg_loss_gpu;
+                            accum_term(loss_breakdown.erank_reg, fused_erank_reg_loss_gpu);
+                        }
+                        if (fused_dc_reg_loss_gpu.is_valid()) {
+                            loss_tensor_gpu = loss_tensor_gpu + fused_dc_reg_loss_gpu;
+                            accum_term(loss_breakdown.dc_reg, fused_dc_reg_loss_gpu);
+                        }
+                        geosun::splat::core::Tensor total_loss = loss_tensor_gpu;
+                        // With a crop box, the image terms measure only the box, whatever weight the pixels
+                        // outside it train with; the regularizers stay as they are.
+                        geosun::splat::core::Tensor region_weight;
+                        if (reported_image_loss.is_valid()) {
+                            total_loss = total_loss - reported_image_loss + region_image_loss;
+                            region_weight = roi_report_loss_.mask_sum;
+                        }
+                        if (auto harvested = harvestLossReadbacks(false); !harvested) {
+                            return geosun::splat::Status::failure(geosun::splat::from_legacy_expected<StepDisposition>(
+                                       std::unexpected(harvested.error()),
+                                       geosun::splat::LegacyErrorContext{
+                                           .code = geosun::splat::ErrorCode::Internal,
+                                           .domain = geosun::splat::ErrorDomain::Training,
+                                           .operation = "harvest loss readbacks",
+                                           .source = LFS_SOURCE_SITE_CURRENT(),
+                                       })
+                                .error());
+                        }
+                        submitLossReadback(total_loss, iter, region_weight, loss_breakdown);
                     }
 
                     if (skybox_grad_accumulated && skybox_ && (iter == 1 || iter % 50 == 0)) {

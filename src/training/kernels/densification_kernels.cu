@@ -1002,6 +1002,44 @@ namespace geosun::splat::training::kernels {
     }
 
     namespace {
+        __global__ void build_chunk_max_log_scale_kernel(
+            const float* __restrict__ log_scales,
+            const size_t n,
+            float* __restrict__ chunk_max_log_scale) {
+            constexpr float kNegMax = -3.402823466e+38f;
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            float smax = kNegMax;
+            if (idx < n) {
+                const float s0 = log_scales[idx * 3 + 0];
+                const float s1 = log_scales[idx * 3 + 1];
+                const float s2 = log_scales[idx * 3 + 2];
+                if (!isnan(s0)) smax = fmaxf(smax, s0);
+                if (!isnan(s1)) smax = fmaxf(smax, s1);
+                if (!isnan(s2)) smax = fmaxf(smax, s2);
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, offset));
+            }
+            __shared__ float sm_max[8];
+            const int lane = static_cast<int>(threadIdx.x) & 31;
+            const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+            if (lane == 0) {
+                sm_max[warp_id] = smax;
+            }
+            __syncthreads();
+            if (warp_id == 0) {
+                smax = (lane < 8) ? sm_max[lane] : kNegMax;
+#pragma unroll
+                for (int offset = 4; offset > 0; offset >>= 1) {
+                    smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, offset));
+                }
+                if (lane == 0) {
+                    chunk_max_log_scale[blockIdx.x] = smax;
+                }
+            }
+        }
+
         __global__ void accumulate_culled_front_screen_share_kernel(
             const float* __restrict__ means,
             const float* __restrict__ log_scales,
@@ -1016,13 +1054,43 @@ namespace geosun::splat::training::kernels {
             float* __restrict__ shares,
             const size_t n,
             int32_t* __restrict__ gid_to_vis_clear,
-            uint8_t* __restrict__ ss_active_block) {
+            uint8_t* __restrict__ ss_active_block,
+            const float* __restrict__ chunk_aabb,
+            const float* __restrict__ chunk_max_log_scale,
+            const bool clear_gid_to_vis) {
+            constexpr float kMaxExtend = 3.33f;
+            const float k_ratio = (2.0f * limit) / (1.0f + limit * limit);
+            if (chunk_aabb != nullptr && chunk_max_log_scale != nullptr) {
+                const float4 bmin = reinterpret_cast<const float4*>(chunk_aabb)[static_cast<size_t>(blockIdx.x) * 2u + 0u];
+                const float4 bmax = reinterpret_cast<const float4*>(chunk_aabb)[static_cast<size_t>(blockIdx.x) * 2u + 1u];
+                const float smax = chunk_max_log_scale[blockIdx.x];
+                if (bmin.x > bmax.x || bmin.y > bmax.y || bmin.z > bmax.z || smax <= -3.0e38f) {
+                    return;
+                }
+                const float r_hi_blk = expf(smax) * kMaxExtend;
+                if (isfinite(r_hi_blk)) {
+                    const float cx = cam_pos[0];
+                    const float cy = cam_pos[1];
+                    const float cz = cam_pos[2];
+                    const float dx = fmaxf(0.0f, fmaxf(bmin.x - cx, cx - bmax.x));
+                    const float dy = fmaxf(0.0f, fmaxf(bmin.y - cy, cy - bmax.y));
+                    const float dz = fmaxf(0.0f, fmaxf(bmin.z - cz, cz - bmax.z));
+                    const float d2_min = dx * dx + dy * dy + dz * dz;
+                    const float r_safe = r_hi_blk * (1.0f + 1e-4f);
+                    const float d2_safe = d2_min * (1.0f - 1e-4f);
+                    if (isfinite(d2_safe) && isfinite(r_safe * r_safe) &&
+                        !(r_safe * r_safe > (k_ratio * k_ratio) * d2_safe)) {
+                        return;
+                    }
+                }
+            }
+
             const size_t dst = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (dst >= n)
                 return;
 
             const bool is_vis = (gid_to_vis_clear != nullptr && gid_to_vis_clear[dst] >= 0);
-            if (is_vis) {
+            if (clear_gid_to_vis && is_vis) {
                 gid_to_vis_clear[dst] = -1;
             }
 
@@ -1057,8 +1125,6 @@ namespace geosun::splat::training::kernels {
             const float sz = log_scales[dst * 3 + 2];
             const float max_log = fmaxf(sx, fmaxf(sy, sz));
 
-            constexpr float kMaxExtend = 3.33f;
-            const float k_ratio = (2.0f * limit) / (1.0f + limit * limit);
             const float r_hi = expf(max_log) * kMaxExtend;
             if (!(r_hi * r_hi > (k_ratio * k_ratio) * d2))
                 return;
@@ -1095,6 +1161,21 @@ namespace geosun::splat::training::kernels {
         }
     } // namespace
 
+    void launch_build_chunk_max_log_scale(
+        const float* log_scales,
+        const size_t n,
+        float* chunk_max_log_scale,
+        cudaStream_t stream) {
+        if (n == 0 || log_scales == nullptr || chunk_max_log_scale == nullptr)
+            return;
+        stream = geosun::splat::resolve_stream(stream);
+        constexpr int kBlock = 256;
+        const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
+        build_chunk_max_log_scale_kernel<<<blocks, kBlock, 0, stream>>>(
+            log_scales, n, chunk_max_log_scale);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.build_chunk_max_log_scale");
+    }
+
     void launch_accumulate_culled_front_screen_share(
         const float* means,
         const float* log_scales,
@@ -1110,18 +1191,29 @@ namespace geosun::splat::training::kernels {
         const size_t n,
         cudaStream_t stream,
         int32_t* gid_to_vis_clear,
-        uint8_t* ss_active_block) {
+        uint8_t* ss_active_block,
+        const float* chunk_aabb,
+        const float* chunk_max_log_scale,
+        const bool clear_gid_to_vis) {
         if (n == 0 || !(limit > 0.0f) || !(limit < 1.0f) ||
             means == nullptr || log_scales == nullptr || raw_opacities == nullptr ||
             viewmat == nullptr || cam_pos == nullptr || shares == nullptr)
             return;
+        const bool use_chunk_cull = (chunk_aabb != nullptr && chunk_max_log_scale != nullptr);
+        LFS_ASSERT_MSG(!(use_chunk_cull && clear_gid_to_vis && gid_to_vis_clear != nullptr),
+                       "launch_accumulate_culled_front_screen_share: chunk culling requires sparse gid_to_vis clear (clear_gid_to_vis=false)");
+        LFS_ASSERT_MSG(!use_chunk_cull || (reinterpret_cast<uintptr_t>(chunk_aabb) & 15u) == 0u,
+                       "launch_accumulate_culled_front_screen_share: chunk_aabb must be 16-byte aligned");
         stream = geosun::splat::resolve_stream(stream);
         constexpr int kBlock = 256;
         const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
         accumulate_culled_front_screen_share_kernel<<<blocks, kBlock, 0, stream>>>(
             means, log_scales, raw_opacities, quats, viewmat, cam_pos,
             is_fisheye_or_wide, tan_half_fov_x, tan_half_fov_y, limit, shares, n,
-            gid_to_vis_clear, ss_active_block);
+            gid_to_vis_clear, ss_active_block,
+            use_chunk_cull ? chunk_aabb : nullptr,
+            use_chunk_cull ? chunk_max_log_scale : nullptr,
+            clear_gid_to_vis);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accumulate_culled_front_screen_share");
     }
 

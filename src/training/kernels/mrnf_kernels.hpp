@@ -81,7 +81,8 @@ namespace geosun::splat::training::mrnf_strategy {
         float median_scale,
         size_t N,
         uint64_t seed,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        float* chunk_aabb = nullptr);
 
     /**
      * Time-dependent opacity and scale decay.

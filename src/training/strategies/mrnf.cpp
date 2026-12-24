@@ -13,6 +13,7 @@
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
+#include "rasterization/gsplat/GutProfile.h"
 #include "rasterization/gsplat/Ops.h"
 #include "training/mean_step_scale.cuh"
 #include "training/ray_depth_step.cuh"
@@ -833,6 +834,7 @@ namespace geosun::splat::training {
                 _params->max_screen_share,
                 n,
                 cur_stream);
+            _splat_data->invalidate_chunk_max_log_scale();
             kernels::launch_decay_screen_share_after_clip(
                 _splat_data->_max_screen_share.ptr<float>(),
                 _params->max_screen_share,
@@ -1434,6 +1436,7 @@ namespace geosun::splat::training {
                     _params->max_screen_share,
                     share_n,
                     cur_stream);
+                _splat_data->invalidate_chunk_max_log_scale();
                 kernels::launch_decay_screen_share_after_clip(
                     _splat_data->_max_screen_share.ptr<float>(),
                     _params->max_screen_share,
@@ -2310,6 +2313,9 @@ namespace geosun::splat::training {
         if (sync_parent_shares) {
             _splat_data->_max_screen_share.sync_to_stream(split_stream);
         }
+        // Invalidate chunk bounds before in-place parent edits so a recoverable OOM mid-split
+        // cannot leave stale pre-split bounds marked valid.
+        _splat_data->invalidate_chunk_aabb();
         for (size_t first = 0; first < K; first += chunk_rows) {
             const size_t count = std::min(chunk_rows, K - first);
             const Tensor chunk_indices = split_indices.slice(0, first, first + count);
@@ -2459,6 +2465,7 @@ namespace geosun::splat::training {
         };
 
         compact(_splat_data->means());
+        _splat_data->invalidate_chunk_aabb();
         compact(_splat_data->sh0());
         if (_splat_data->shN().is_valid() && _splat_data->shN().numel() > 0) {
             compact(_splat_data->shN());
@@ -2684,19 +2691,32 @@ namespace geosun::splat::training {
 
         const uint64_t seed = derive_mrnf_seed(
             _params ? _params->seed : std::nullopt, iter, 0x2222222222222222ULL);
+        const cudaStream_t noise_stream = geosun::splat::core::getCurrentCUDAStream();
         auto vis = visibility_accumulator();
         if (vis.is_valid()) {
-            vis.sync_to_stream(geosun::splat::core::getCurrentCUDAStream());
+            vis.sync_to_stream(noise_stream);
+        }
+        _splat_data->means().sync_to_stream(noise_stream);
+        _splat_data->opacity_raw().sync_to_stream(noise_stream);
+        float* chunk_aabb_ptr = nullptr;
+        if (_splat_data->has_valid_chunk_aabb(n)) {
+            _splat_data->chunk_aabb_tensor().sync_to_stream(noise_stream);
+            chunk_aabb_ptr = _splat_data->chunk_aabb_ptr_if_valid(n);
+            _splat_data->chunk_aabb_tensor().set_stream(noise_stream);
         }
 
-        mrnf_strategy::launch_mrnf_noise_injection(
-            _splat_data->means().ptr<float>(),
-            _splat_data->opacity_raw().ptr<float>(),
-            vis.ptr<float>(),
-            lr_mean,
-            _params->means_noise_weight,
-            _bounds.median_size,
-            n, seed);
+        {
+            gsplat_lfs::GutProfScope prof_noise(gsplat_lfs::GutProfStage::OptNoise, noise_stream);
+            mrnf_strategy::launch_mrnf_noise_injection(
+                _splat_data->means().ptr<float>(),
+                _splat_data->opacity_raw().ptr<float>(),
+                vis.ptr<float>(),
+                lr_mean,
+                _params->means_noise_weight,
+                _bounds.median_size,
+                n, seed, noise_stream, chunk_aabb_ptr);
+        }
+        _splat_data->means().set_stream(noise_stream);
     }
 
     void MRNF::clear_rendered_support(const geosun::splat::core::Tensor& indices) {
@@ -2720,6 +2740,7 @@ namespace geosun::splat::training {
             train_t,
             n, nullptr,
             _params->opacity_decay_rendered_only ? _rendered_count.ptr<float>() : nullptr);
+        _splat_data->invalidate_chunk_max_log_scale();
     }
 
     void MRNF::enforce_max_cap() {
@@ -2892,6 +2913,7 @@ namespace geosun::splat::training {
 
         clear_rendered_support(target_indices);
         set_deleted_mask_rows(*_splat_data, _free_mask, target_indices, false);
+        _splat_data->invalidate_chunk_aabb();
         if (_optimizer != nullptr) {
             _optimizer->mark_sh0_oob_dirty();
         }
@@ -3172,36 +3194,40 @@ namespace geosun::splat::training {
                 ensure_ray_depth_rows(static_cast<size_t>(_splat_data->size()));
             }
             _optimizer->step(iter);
-            _optimizer->zero_grad(iter);
-            if (_step_blend_peak.is_valid() && _step_blend_peak.numel() > 0) {
-                const cudaStream_t clear_stream = geosun::splat::core::getCurrentCUDAStream();
-                _step_blend_peak.set_stream(clear_stream);
-                if (_splat_data->means().is_valid()) {
-                    geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->means().stream());
-                }
-                if (_splat_data->scaling_raw().is_valid()) {
-                    geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->scaling_raw().stream());
-                }
-                if (_splat_data->opacity_raw().is_valid()) {
-                    geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->opacity_raw().stream());
-                }
-                if (_splat_data->has_spherical_beta() && _splat_data->sb_params().is_valid()) {
-                    geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->sb_params().stream());
-                }
-                const size_t peak_n = static_cast<size_t>(_step_blend_peak.numel());
-                if (_has_step_vis_gids && _step_vis_gids_model_size == peak_n &&
-                    _step_blend_peak.device() == geosun::splat::core::Device::CUDA) {
-                    if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
-                        _step_vis_gids.sync_to_stream(clear_stream);
-                        mrnf_strategy::launch_zero_float_at_indices(
-                            _step_blend_peak.ptr<float>(),
-                            _step_vis_gids.ptr<int32_t>(),
-                            _step_vis_gids.numel(),
-                            peak_n,
-                            clear_stream);
+            {
+                const cudaStream_t post_stream = geosun::splat::core::getCurrentCUDAStream();
+                gsplat_lfs::GutProfScope prof_post(gsplat_lfs::GutProfStage::OptPostStep, post_stream);
+                _optimizer->zero_grad(iter);
+                if (_step_blend_peak.is_valid() && _step_blend_peak.numel() > 0) {
+                    const cudaStream_t clear_stream = post_stream;
+                    _step_blend_peak.set_stream(clear_stream);
+                    if (_splat_data->means().is_valid()) {
+                        geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->means().stream());
                     }
-                } else {
-                    _step_blend_peak.zero_();
+                    if (_splat_data->scaling_raw().is_valid()) {
+                        geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->scaling_raw().stream());
+                    }
+                    if (_splat_data->opacity_raw().is_valid()) {
+                        geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->opacity_raw().stream());
+                    }
+                    if (_splat_data->has_spherical_beta() && _splat_data->sb_params().is_valid()) {
+                        geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->sb_params().stream());
+                    }
+                    const size_t peak_n = static_cast<size_t>(_step_blend_peak.numel());
+                    if (_has_step_vis_gids && _step_vis_gids_model_size == peak_n &&
+                        _step_blend_peak.device() == geosun::splat::core::Device::CUDA) {
+                        if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
+                            _step_vis_gids.sync_to_stream(clear_stream);
+                            mrnf_strategy::launch_zero_float_at_indices(
+                                _step_blend_peak.ptr<float>(),
+                                _step_vis_gids.ptr<int32_t>(),
+                                _step_vis_gids.numel(),
+                                peak_n,
+                                clear_stream);
+                        }
+                    } else {
+                        _step_blend_peak.zero_();
+                    }
                 }
             }
             _has_step_vis_gids = false;
@@ -3230,6 +3256,10 @@ namespace geosun::splat::training {
         _optimizer->set_param_lr(ParamType::Sh0, static_cast<double>(_params->shs_lr) * factor);
         if (_splat_data->has_spherical_beta()) {
             _optimizer->set_param_lr(ParamType::SbParams, static_cast<double>(_params->sb_params_lr) * factor);
+        } else {
+            if (_optimizer) {
+                _optimizer->set_gut_regularization({});
+            }
         }
     }
 

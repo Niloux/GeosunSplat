@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "corner_wedges.hpp"
 #include <cuda_runtime.h>
 #include <glm/glm.hpp>
 
@@ -34,7 +35,13 @@ namespace geosun::splat::training::kernels {
         const uint8_t* unrendered_solid_u8 = nullptr,
         const float* unrendered_solid_f32 = nullptr,
         bool solid_mask_is_band = false,
-        float* output_zero_outside = nullptr); // optional [H,W] CUDA with outside_weight=0.0f
+        float* output_zero_outside = nullptr, // optional [H,W] CUDA with outside_weight=0.0f
+        EdgeRuns<const int> wedge_runs = {},  // optional corner wedge runs fused inline (zeros wedge pixels)
+        int wedge_full_height = 0,
+        int wedge_full_width = 0,
+        int wedge_x0 = 0,
+        int wedge_y0 = 0,
+        float* output_wedges_only = nullptr); // optional [H,W] CUDA: 0 on wedges, 1 elsewhere
 
     // Largest stretch of the model-to-box transform: box units per model unit.
     [[nodiscard]] float box_units_per_model_unit(const glm::mat4& model_to_cropbox);

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace geosun::splat::training::kernels {
@@ -27,6 +28,10 @@ namespace geosun::splat::training::kernels {
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                   const float* rgb_in, float* rgb_out, int height, int width,
                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+
+    void launch_ppisp_inverse_chw_u8(const float* exposure_params, const float* vignetting_params, const float* color_params,
+                                     const uint8_t* rgb_in, float* rgb_out, int height, int width,
+                                     int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
 
     // Backward pass (CHW layout). Parameter gradient pointers may all be null for RGB-only backward.
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,

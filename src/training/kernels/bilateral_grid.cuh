@@ -82,8 +82,12 @@ namespace geosun::splat::training::kernels {
         float* grad_gate_out = nullptr);
 
     // Fused series-pair CHW forward: applies grid1(rgb, guide1) -> rgb1 -> grid2(rgb1, guide2)
-    // (+ optional additive non-negative bilinear veiling-glare field) -> output
+    // (+ optional bg foreground extraction / skybox recomposite + additive non-negative veiling glare) -> output
     // in one pass without materializing intermediate images in DRAM.
+    // When bg_chw and alpha_hw are non-null:
+    //   - If fg_out_chw is non-null, rgb is the full render; extracts fg = max(0, rgb - max(0, 1 - alpha) * bg),
+    //     stores fg into fg_out_chw, applies grid1+grid2 to fg, then recomposites + max(0, 1 - alpha) * bg.
+    //   - If fg_out_chw is null, rgb is already extracted fg; applies grid1+grid2, then recomposites + max(0, 1 - alpha) * bg.
     void launch_bilateral_grid_slice_forward_exposure_chroma_chw_pair(
         const float* grid1, const float* shared_offset1, const float* guidance_map1,
         const float* grid2, const float* shared_offset2, const float* guidance_map2,
@@ -95,11 +99,16 @@ namespace geosun::splat::training::kernels {
         int glare_W = 0,
         const float* gate1_ptr = nullptr,
         const float* ppisp_ev_ptr = nullptr,
-        float* obs_weight_out = nullptr);
+        float* obs_weight_out = nullptr,
+        const float* bg_chw = nullptr,
+        const float* alpha_hw = nullptr,
+        float* fg_out_chw = nullptr);
 
     // Fused series-pair CHW backward (requires identical grid dims L, H, W and non-null guidance maps):
     // Recomputes rgb1 = grid1(rgb, guide1) in registers, runs grid2 backward (accumulating grad_grid2),
     // chains into grid1 backward (accumulating grad_grid1), and writes final grad_rgb (merging aux if kDualAux).
+    // When bg_chw and grad_alpha_hw are non-null, also fuses bg_separate alpha gradient correction
+    // (using grad_scene = grad_output + aux_grad_in in registers) and optionally scales grad_rgb by obs_weight_hw.
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw_pair(
         const float* grid1, const float* shared_offset1, const float* guidance_map1, float* grad_grid1,
         const float* grid2, const float* shared_offset2, const float* guidance_map2, float* grad_grid2,
@@ -108,7 +117,11 @@ namespace geosun::splat::training::kernels {
         int L, int H, int W, int h, int w,
         cudaStream_t stream = nullptr,
         const float* gate1_ptr = nullptr,
-        float* grad_gate1_out = nullptr);
+        float* grad_gate1_out = nullptr,
+        const float* bg_chw = nullptr,
+        const float* obs_weight_hw = nullptr,
+        float* grad_alpha_hw = nullptr,
+        bool scale_grad_fg_by_obs = false);
 
     // Radiometric observability weight helpers (Wiener SNR coupling for heavily attenuated pixels).
     void launch_fill_obs_weight_from_ppisp_ev(

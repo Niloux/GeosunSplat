@@ -723,7 +723,10 @@ namespace gsplat_lfs {
                 return (bytes + 255u) & ~size_t{255};
             };
 
-            constexpr int64_t kBandPairBudget = 8LL << 20;
+            constexpr int64_t kMinBandPairBudget = 8LL << 20;
+            constexpr int64_t kMaxBandPairBudget = 32LL << 20;
+            const int64_t band_pair_budget = std::clamp<int64_t>(
+                static_cast<int64_t>(budget / 8u), kMinBandPairBudget, kMaxBandPairBudget);
             const bool sentinel_safe =
                 use_keys32 ? ((mask_bits + tile_n_bits + cam_n_bits) <= 32u)
                            : ((tile_n_bits + cam_n_bits) <= 31u);
@@ -737,7 +740,7 @@ namespace gsplat_lfs {
             if (can_speculate) {
                 if (spec_cap_override > 0) {
                     if (spec_cap_override <= static_cast<int64_t>(budget) &&
-                        spec_cap_override <= kBandPairBudget) {
+                        spec_cap_override <= band_pair_budget) {
                         spec_cap = spec_cap_override;
                     }
                 } else if (cache.isect_peak.has_samples() && cache.isect_peak.peak() > 0) {
@@ -745,8 +748,8 @@ namespace gsplat_lfs {
                     const size_t headroom = std::max<size_t>(peak / 8u, size_t{256});
                     const size_t cand = (peak <= std::numeric_limits<size_t>::max() - headroom)
                                             ? (peak + headroom)
-                                            : static_cast<size_t>(kBandPairBudget);
-                    if (cand <= static_cast<size_t>(kBandPairBudget) && cand <= budget) {
+                                            : static_cast<size_t>(band_pair_budget);
+                    if (cand <= static_cast<size_t>(band_pair_budget) && cand <= budget) {
                         spec_cap = static_cast<int64_t>(cand);
                     }
                 }
@@ -1216,7 +1219,7 @@ namespace gsplat_lfs {
                         band_r_start = r + 1;
                         continue;
                     }
-                    if (band_acc > 0 && band_acc + row_n > kBandPairBudget) {
+                    if (band_acc > 0 && band_acc + row_n > band_pair_budget) {
                         TileRange tr{
                             std::max(active_begin, band_r_start * tile_width),
                             std::min(active_end, r * tile_width)};

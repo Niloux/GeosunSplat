@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
 #include "training/core/warp_reduce.cuh"
@@ -50,23 +51,29 @@ namespace geosun::splat::training::kernels {
             }
         }
 
+        template <bool kScaleGradFg>
         __global__ void accumulate_bg_alpha_grad_correction_kernel(
-            const float* __restrict__ grad_fg_chw,
+            const float* grad_fg_chw,
             const float* __restrict__ grad_scene_chw,
             const float* __restrict__ bg_chw,
             const float* __restrict__ obs_weight_hw,
             float* __restrict__ grad_alpha_hw,
+            float* grad_fg_scale_out,
             const int hw) {
             const int idx = blockIdx.x * blockDim.x + threadIdx.x;
             if (idx >= hw)
                 return;
+            const float weight = (obs_weight_hw != nullptr) ? obs_weight_hw[idx] : 1.0f;
             float corr = 0.0f;
 #pragma unroll
             for (int c = 0; c < 3; ++c) {
                 const int off = c * hw + idx;
-                corr += (grad_fg_chw[off] - grad_scene_chw[off]) * bg_chw[off];
+                const float gfg = grad_fg_chw[off];
+                corr += (gfg - grad_scene_chw[off]) * bg_chw[off];
+                if constexpr (kScaleGradFg) {
+                    grad_fg_scale_out[off] = gfg * weight;
+                }
             }
-            const float weight = (obs_weight_hw != nullptr) ? obs_weight_hw[idx] : 1.0f;
             grad_alpha_hw[idx] += weight * corr;
         }
 
@@ -363,14 +370,22 @@ namespace geosun::splat::training::kernels {
         const int h,
         const int w,
         cudaStream_t stream,
-        const float* obs_weight_hw) {
+        const float* obs_weight_hw,
+        float* grad_fg_scale_out) {
         const int hw = h * w;
         if (hw <= 0)
             return;
+        LFS_ASSERT_MSG(grad_fg_scale_out == nullptr || obs_weight_hw != nullptr,
+                       "launch_accumulate_bg_alpha_grad_correction: grad_fg_scale_out requires non-null obs_weight_hw");
         stream = resolve_stream(stream);
         const int blocks = (hw + kBlockSize - 1) / kBlockSize;
-        accumulate_bg_alpha_grad_correction_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            grad_fg_chw, grad_scene_chw, bg_chw, obs_weight_hw, grad_alpha_hw, hw);
+        if (grad_fg_scale_out != nullptr && obs_weight_hw != nullptr) {
+            accumulate_bg_alpha_grad_correction_kernel<true><<<blocks, kBlockSize, 0, stream>>>(
+                grad_fg_chw, grad_scene_chw, bg_chw, obs_weight_hw, grad_alpha_hw, grad_fg_scale_out, hw);
+        } else {
+            accumulate_bg_alpha_grad_correction_kernel<false><<<blocks, kBlockSize, 0, stream>>>(
+                grad_fg_chw, grad_scene_chw, bg_chw, obs_weight_hw, grad_alpha_hw, nullptr, hw);
+        }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.veiling_glare.bg_alpha_grad_corr");
     }
 

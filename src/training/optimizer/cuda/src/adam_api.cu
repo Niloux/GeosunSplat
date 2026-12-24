@@ -121,6 +121,15 @@ namespace fast_lfs::optimizer {
             if (host_entries[i].sh0_oob_block != nullptr) {
                 LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].sh0_oob_block, "sh0_oob_block");
             }
+            if (host_entries[i].chunk_aabb != nullptr) {
+                LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].chunk_aabb, "chunk_aabb");
+                if ((reinterpret_cast<uintptr_t>(host_entries[i].chunk_aabb) & 15u) != 0u) {
+                    throw std::runtime_error("adam_step_joint_contiguous_batched: chunk_aabb must be 16-byte aligned");
+                }
+            }
+            if (host_entries[i].chunk_max_log_scale != nullptr) {
+                LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].chunk_max_log_scale, "chunk_max_log_scale");
+            }
             if (host_entries[i].n_prims <= 0 || host_entries[i].n_attr <= 0 || host_entries[i].n_attr > 4) {
                 throw std::runtime_error("adam_step_joint_contiguous_batched: n_prims/n_attr (n_attr must be 1..4)");
             }
@@ -138,6 +147,18 @@ namespace fast_lfs::optimizer {
         }
         if (gut_reg.blend_peak != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.blend_peak, "gut_reg.blend_peak");
+        }
+        if (gut_reg.scale_loss_out != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.scale_loss_out, "gut_reg.scale_loss_out");
+        }
+        if (gut_reg.erank_loss_out != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.erank_loss_out, "gut_reg.erank_loss_out");
+        }
+        if (gut_reg.dc_loss_out != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.dc_loss_out, "gut_reg.dc_loss_out");
+        }
+        if (gut_reg.opacity_loss_out != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.opacity_loss_out, "gut_reg.opacity_loss_out");
         }
         kernels::adam::JointContiguousBatch batch{};
         std::copy_n(host_entries, n_entries, batch.entries);
@@ -169,7 +190,11 @@ namespace fast_lfs::optimizer {
         LFS_VALIDATE_CUDA_DEVICE_POINTER(args.means_grad, "means_grad");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(args.camera, "ray_depth_camera");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(args.proposals, "ray_depth_proposals");
+        if (args.active_block_bp != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(args.active_block_bp, "ray_depth_active_block_bp");
+        }
         constexpr int kBS = 256;
+        static_assert(kBS == geosun::splat::training::joint_adam::kBlockSizeDevice);
         kernels::adam::ray_depth_propose_cu<<<(args.n + kBS - 1) / kBS, kBS, 0, stream>>>(args);
         LFS_CUDA_LAUNCH_CHECK(stream, "ray_depth_propose");
     }
@@ -177,7 +202,20 @@ namespace fast_lfs::optimizer {
     void ray_depth_commit(const RayDepthStepArgs& args, cudaStream_t stream) {
         if (args.n <= 0)
             return;
+        if (args.active_block_bp != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(args.active_block_bp, "ray_depth_active_block_bp");
+        }
+        if (args.chunk_aabb != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(args.chunk_aabb, "ray_depth_chunk_aabb");
+            if ((reinterpret_cast<uintptr_t>(args.chunk_aabb) & 15u) != 0u) {
+                throw std::runtime_error("ray_depth_commit: chunk_aabb must be 16-byte aligned");
+            }
+        }
+        if (args.chunk_max_log_scale != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(args.chunk_max_log_scale, "ray_depth_chunk_max_log_scale");
+        }
         constexpr int kBS = 256;
+        static_assert(kBS == geosun::splat::training::joint_adam::kBlockSizeDevice);
         kernels::adam::ray_depth_commit_cu<<<(args.n + kBS - 1) / kBS, kBS, 0, stream>>>(args);
         LFS_CUDA_LAUNCH_CHECK(stream, "ray_depth_commit");
     }

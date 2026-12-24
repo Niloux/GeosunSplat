@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace geosun::splat::training::kernels {
@@ -22,6 +23,14 @@ namespace geosun::splat::training::kernels {
 
     void launch_edge_black_runs(
         const float* image,
+        int channels,
+        int height,
+        int width,
+        EdgeRuns<int> runs,
+        cudaStream_t stream = nullptr);
+
+    void launch_edge_black_runs_u8(
+        const uint8_t* image,
         int channels,
         int height,
         int width,

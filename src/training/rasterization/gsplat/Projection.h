@@ -78,6 +78,12 @@ namespace gsplat_lfs {
         size_t cub_ws_bytes,
         cudaStream_t stream);
 
+    void launch_build_chunk_aabb(
+        const float* means,
+        uint32_t N,
+        float* chunk_aabb,
+        cudaStream_t stream);
+
     void projection_ut_3dgs_compact(
         const float* means,
         const float* quats,
@@ -110,7 +116,10 @@ namespace gsplat_lfs {
         float* dilations_out,
         VisibleSplat* visible_splats_out,
         uint32_t* d_nnz_out,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        const float* chunk_aabb,
+        uint32_t* d_culled_blocks_out,
+        float precomputed_fisheye_max_angle);
 
     void launch_scatter_gid_to_vis(
         const int32_t* vis_gids,

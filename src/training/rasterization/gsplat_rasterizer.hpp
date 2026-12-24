@@ -108,6 +108,8 @@ namespace geosun::splat::training {
         uint32_t N = 0;
         uint32_t nnz = 0;
         int32_t* vis_gids_ptr = nullptr; // [nnz] sorted surviving global Gaussian ids (nullptr when dense)
+        geosun::splat::core::Tensor vis_gids; // Keeps vis_gids_ptr alive when written directly into TLS cache
+        bool chunk_culling_enabled = false;
         uint32_t K_sh = 0;
         uint32_t channels = 0;
         uint32_t tile_width = 0;
@@ -180,7 +182,8 @@ namespace geosun::splat::training {
         bool enable_sb = true,
         float ring_width = 0.0f,
         bool allow_speculative = true,
-        int64_t spec_cap_override = 0);
+        int64_t spec_cap_override = 0,
+        bool use_chunk_culling = false);
 
     struct GsplatColorVarianceLoss {
         geosun::splat::core::Tensor loss;

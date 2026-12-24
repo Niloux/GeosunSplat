@@ -393,6 +393,12 @@ namespace gsplat_lfs {
         bool skip_untouched_v_colors = false,
         const FusedScatterPostBwd& fused_post_bwd = {});
 
+    void launch_build_chunk_aabb(
+        const float* means,
+        uint32_t N,
+        float* chunk_aabb,
+        cudaStream_t stream = nullptr);
+
     void projection_ut_3dgs_compact(
         const float* means,
         const float* quats,
@@ -425,7 +431,10 @@ namespace gsplat_lfs {
         float* dilations_out,
         VisibleSplat* visible_splats_out,
         uint32_t* d_nnz_out,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* chunk_aabb = nullptr,
+        uint32_t* d_culled_blocks_out = nullptr,
+        float precomputed_fisheye_max_angle = -1.0f);
 
     struct PersistentGidToVis {
         int32_t* buffer = nullptr;
@@ -658,6 +667,7 @@ namespace gsplat_lfs {
         float* dilations;         // [C, N] optional (can be nullptr)
         VisibleSplat* visible_splats = nullptr;
         bool skip_projection = false;
+        bool profile_fwd_started = false;
         // Borrowed from TLS high-water isect cache — do NOT cudaFree.
         int64_t* isect_ids;                  // [n_isects]
         uint32_t* isect_keys32 = nullptr;    // [n_sort] optional 32-bit packed keys

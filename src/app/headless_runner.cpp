@@ -7,6 +7,7 @@
 #include "app/headless_run_coordinator.hpp"
 #include "app/run_artifacts.hpp"
 #include "app/runtime_context.hpp"
+#include "core/environment.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
@@ -97,6 +98,26 @@ namespace geosun::splat::app {
             }
             return "other";
         }
+
+#ifndef GSPLAT_DELIVERY_MODE
+        void log_headless_perf_summary(const geosun::splat::training::Trainer& trainer) {
+            const auto prof = geosun::splat::core::environment::value("GSPLAT_GUT_PROFILE");
+            if (!prof || prof->empty() || (*prof)[0] == '0') {
+                return;
+            }
+            const auto ps = trainer.perf_snapshot();
+            if (!ps.timing_valid) {
+                return;
+            }
+            LOG_INFO(
+                "[STEP_TIMING_EMA iter={} samples={} splats={}] fwd={:.2f}ms bwd={:.2f}ms loss={:.2f}ms "
+                "optim={:.2f}ms densify_amort={:.2f}ms gpu_total={:.2f}ms wall={:.2f}ms prefetch={:.2f}ms",
+                ps.sample_iter, ps.sample_count, ps.splat_count,
+                ps.raster_fwd_ms, ps.raster_bwd_ms, ps.loss_ms,
+                ps.optim_ms, ps.densify_amortized_ms, ps.total_ms,
+                trainer.last_wall_step_ms(), trainer.last_prefetch_wait_ms());
+        }
+#endif
 
 #ifdef GSPLAT_DELIVERY_MODE
         [[nodiscard]] std::string classify_delivery_init_error(
@@ -300,6 +321,9 @@ namespace geosun::splat::app {
                 {"current_iteration", cur_iter},
                 {"total_iterations", total_iters},
             });
+#ifndef GSPLAT_DELIVERY_MODE
+            log_headless_perf_summary(*trainer);
+#endif
             trainer->shutdown();
             static_cast<void>(trainer.release());
             teardown_and_exit(coordinator.interrupted_exit_code(), true);
@@ -307,6 +331,9 @@ namespace geosun::splat::app {
 
         const int cur_export_iter = trainer->get_current_iteration();
         const int total_export_iters = trainer->get_total_iterations();
+#ifndef GSPLAT_DELIVERY_MODE
+        log_headless_perf_summary(*trainer);
+#endif
         progress.emit({
             {"type", "stage"},
             {"stage", "exporting"},

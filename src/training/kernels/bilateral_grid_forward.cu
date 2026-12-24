@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "training/core/memory_ops.cuh"
 #include "training/kernels/bilateral_grid.cuh"
@@ -274,6 +275,7 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw");
     }
 
+    template <bool kHasBg>
     __global__ void __launch_bounds__(BLOCK_SIZE, 4) bilateral_grid_slice_forward_exposure_chroma_chw_pair_kernel(
         const float* __restrict__ grid1,
         const float* __restrict__ shared_offset1,
@@ -290,7 +292,10 @@ namespace geosun::splat::training::kernels {
         const int glare_W,
         const float* __restrict__ gate1_ptr,
         const float* __restrict__ ppisp_ev_ptr,
-        float* __restrict__ obs_weight_out) {
+        float* __restrict__ obs_weight_out,
+        const float* __restrict__ bg_chw,
+        const float* __restrict__ alpha_hw,
+        float* __restrict__ fg_out_chw) {
         __shared__ float s_off1[9];
         __shared__ float s_off2[9];
         __shared__ float s_gate1;
@@ -315,9 +320,26 @@ namespace geosun::splat::training::kernels {
         const int hi = idx / w;
         const int wi = idx % w;
 
-        const float sr0 = rgb[0 * hw + idx];
-        const float sg0 = rgb[1 * hw + idx];
-        const float sb0 = rgb[2 * hw + idx];
+        float sr0 = rgb[0 * hw + idx];
+        float sg0 = rgb[1 * hw + idx];
+        float sb0 = rgb[2 * hw + idx];
+        float bg_contrib_r = 0.0f;
+        float bg_contrib_g = 0.0f;
+        float bg_contrib_b = 0.0f;
+        if constexpr (kHasBg) {
+            const float bg_w = fmaxf(0.0f, 1.0f - alpha_hw[idx]);
+            bg_contrib_r = bg_w * bg_chw[0 * hw + idx];
+            bg_contrib_g = bg_w * bg_chw[1 * hw + idx];
+            bg_contrib_b = bg_w * bg_chw[2 * hw + idx];
+            if (fg_out_chw != nullptr) {
+                sr0 = fmaxf(0.0f, sr0 - bg_contrib_r);
+                sg0 = fmaxf(0.0f, sg0 - bg_contrib_g);
+                sb0 = fmaxf(0.0f, sb0 - bg_contrib_b);
+                fg_out_chw[0 * hw + idx] = sr0;
+                fg_out_chw[1 * hw + idx] = sg0;
+                fg_out_chw[2 * hw + idx] = sb0;
+            }
+        }
         const float sr = isfinite(sr0) ? sr0 : 0.5f;
         const float sg = isfinite(sg0) ? sg0 : 0.5f;
         const float sb = isfinite(sb0) ? sb0 : 0.5f;
@@ -383,6 +405,11 @@ namespace geosun::splat::training::kernels {
         float r_fin = isfinite(out_r) ? out_r : 0.5f;
         float g_fin = isfinite(out_g) ? out_g : 0.5f;
         float b_fin = isfinite(out_b) ? out_b : 0.5f;
+        if constexpr (kHasBg) {
+            r_fin += bg_contrib_r;
+            g_fin += bg_contrib_g;
+            b_fin += bg_contrib_b;
+        }
         if (glare_grid != nullptr) {
             const float gx = (w > 1 && glare_W > 1)
                                  ? (static_cast<float>(wi) * static_cast<float>(glare_W - 1) / static_cast<float>(w - 1))
@@ -432,17 +459,36 @@ namespace geosun::splat::training::kernels {
         int glare_W,
         const float* gate1_ptr,
         const float* ppisp_ev_ptr,
-        float* obs_weight_out) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        float* obs_weight_out,
+        const float* bg_chw,
+        const float* alpha_hw,
+        float* fg_out_chw) {
+        LFS_ASSERT_MSG(L > 0 && H > 0 && W > 0 && h > 0 && w > 0,
+                       "launch_bilateral_grid_slice_forward_exposure_chroma_chw_pair: dimensions must be positive");
+        LFS_ASSERT_MSG((bg_chw == nullptr) == (alpha_hw == nullptr),
+                       "launch_bilateral_grid_slice_forward_exposure_chroma_chw_pair: bg_chw and alpha_hw must be paired");
+        LFS_ASSERT_MSG(fg_out_chw == nullptr || (bg_chw != nullptr && alpha_hw != nullptr),
+                       "launch_bilateral_grid_slice_forward_exposure_chroma_chw_pair: fg_out_chw requires bg_chw and alpha_hw");
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_slice_forward_exposure_chroma_chw_pair_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid1, shared_offset1, guidance_map1,
-            grid2, shared_offset2, guidance_map2,
-            rgb, output, L, H, W, h, w,
-            glare_grid, glare_H, glare_W,
-            gate1_ptr, ppisp_ev_ptr, obs_weight_out);
+        if (bg_chw != nullptr && alpha_hw != nullptr) {
+            bilateral_grid_slice_forward_exposure_chroma_chw_pair_kernel<true><<<blocks, BLOCK_SIZE, 0, stream>>>(
+                grid1, shared_offset1, guidance_map1,
+                grid2, shared_offset2, guidance_map2,
+                rgb, output, L, H, W, h, w,
+                glare_grid, glare_H, glare_W,
+                gate1_ptr, ppisp_ev_ptr, obs_weight_out,
+                bg_chw, alpha_hw, fg_out_chw);
+        } else {
+            bilateral_grid_slice_forward_exposure_chroma_chw_pair_kernel<false><<<blocks, BLOCK_SIZE, 0, stream>>>(
+                grid1, shared_offset1, guidance_map1,
+                grid2, shared_offset2, guidance_map2,
+                rgb, output, L, H, W, h, w,
+                glare_grid, glare_H, glare_W,
+                gate1_ptr, ppisp_ev_ptr, obs_weight_out,
+                nullptr, nullptr, nullptr);
+        }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw_pair");
     }
 

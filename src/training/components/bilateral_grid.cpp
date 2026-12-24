@@ -763,7 +763,10 @@ namespace geosun::splat::training {
                                       int glare_cam_slot,
                                       const int first_modulation_frame_idx,
                                       const float* ppisp_ev_ptr,
-                                      geosun::splat::core::Tensor* obs_weight_out) {
+                                      geosun::splat::core::Tensor* obs_weight_out,
+                                      const geosun::splat::core::Tensor& bg_rgb,
+                                      const geosun::splat::core::Tensor& alpha_hw,
+                                      geosun::splat::core::Tensor* fg_out) {
         if (first_image_idx < 0 || first_image_idx >= first.num_images_)
             throw std::out_of_range("BilateralGrid::apply_pair_to: first_image_idx out of range");
         if (second_image_idx < 0 || second_image_idx >= second.num_images_)
@@ -789,6 +792,67 @@ namespace geosun::splat::training {
         guide1.sync_to_stream(stream);
         guide2.sync_to_stream(stream);
         output.sync_to_stream(stream);
+        if (output.data_ptr() == rgb_cont.data_ptr()) {
+            throw std::invalid_argument("BilateralGrid::apply_pair_to: output must not alias rgb");
+        }
+
+        const bool has_bg = bg_rgb.is_valid() && bg_rgb.numel() > 0;
+        const bool has_alpha = alpha_hw.is_valid() && alpha_hw.numel() > 0;
+        if (has_bg != has_alpha) {
+            throw std::invalid_argument("BilateralGrid::apply_pair_to: bg_rgb and alpha_hw must be set together");
+        }
+        if (fg_out != nullptr && !has_bg) {
+            throw std::invalid_argument("BilateralGrid::apply_pair_to: fg_out requires bg_rgb and alpha_hw");
+        }
+        geosun::splat::core::Tensor bg_cont;
+        geosun::splat::core::Tensor alpha_cont;
+        const float* bg_ptr = nullptr;
+        const float* alpha_ptr = nullptr;
+        float* fg_out_ptr = nullptr;
+        if (has_bg) {
+            const ImageLayout bg_layout = validate_image_tensor(bg_rgb, "BilateralGrid::apply_pair_to(bg)");
+            if (!bg_layout.chw || bg_rgb.shape() != rgb_cont.shape()) {
+                throw std::invalid_argument("BilateralGrid::apply_pair_to: bg_rgb shape/layout must match rgb");
+            }
+            bg_cont = bg_rgb.is_contiguous() ? bg_rgb : bg_rgb.contiguous();
+            bg_cont.sync_to_stream(stream);
+            bg_ptr = bg_cont.ptr<float>();
+            if (output.data_ptr() == bg_cont.data_ptr()) {
+                throw std::invalid_argument("BilateralGrid::apply_pair_to: output must not alias bg_rgb");
+            }
+
+            geosun::splat::core::Tensor a2d =
+                (alpha_hw.ndim() == 3 && alpha_hw.shape()[0] == 1) ? alpha_hw.squeeze(0) : alpha_hw;
+            if (a2d.device() != geosun::splat::core::Device::CUDA ||
+                a2d.dtype() != geosun::splat::core::DataType::Float32 ||
+                a2d.ndim() != 2 ||
+                static_cast<int>(a2d.shape()[0]) != layout.height ||
+                static_cast<int>(a2d.shape()[1]) != layout.width) {
+                throw std::invalid_argument("BilateralGrid::apply_pair_to: alpha_hw must be CUDA Float32 [H, W]");
+            }
+            alpha_cont = a2d.is_contiguous() ? a2d : a2d.contiguous();
+            alpha_cont.sync_to_stream(stream);
+            alpha_ptr = alpha_cont.ptr<float>();
+
+            if (fg_out != nullptr) {
+                if (!fg_out->is_valid() ||
+                    fg_out->device() != geosun::splat::core::Device::CUDA ||
+                    fg_out->dtype() != geosun::splat::core::DataType::Float32 ||
+                    fg_out->shape() != rgb_cont.shape() ||
+                    !fg_out->is_contiguous()) {
+                    *fg_out = geosun::splat::core::Tensor::empty(
+                        rgb_cont.shape(), geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+                }
+                fg_out->sync_to_stream(stream);
+                fg_out->set_stream(stream);
+                fg_out_ptr = fg_out->ptr<float>();
+                if (fg_out->data_ptr() == output.data_ptr() ||
+                    fg_out->data_ptr() == rgb_cont.data_ptr() ||
+                    fg_out->data_ptr() == bg_cont.data_ptr()) {
+                    throw std::invalid_argument("BilateralGrid::apply_pair_to: fg_out must not alias output, rgb, or bg_rgb");
+                }
+            }
+        }
 
         const float* glare_ptr = nullptr;
         int glare_h = 0;
@@ -820,7 +884,8 @@ namespace geosun::splat::training {
             first.grid_guidance_, first.grid_height_, first.grid_width_,
             layout.height, layout.width, stream,
             glare_ptr, glare_h, glare_w,
-            gate1_ptr, ppisp_ev_ptr, obs_ptr);
+            gate1_ptr, ppisp_ev_ptr, obs_ptr,
+            bg_ptr, alpha_ptr, fg_out_ptr);
         output.set_stream(stream);
     }
 
@@ -831,7 +896,11 @@ namespace geosun::splat::training {
                                                const geosun::splat::core::Tensor& rgb,
                                                geosun::splat::core::Tensor& main_grad,
                                                const geosun::splat::core::Tensor& aux_grad,
-                                               const int first_modulation_frame_idx) {
+                                               const int first_modulation_frame_idx,
+                                               const geosun::splat::core::Tensor& bg_rgb,
+                                               const geosun::splat::core::Tensor& obs_weight_hw,
+                                               geosun::splat::core::Tensor* grad_alpha_hw,
+                                               const bool scale_grad_fg_by_obs) {
         LFS_ASSERT(main_grad.is_contiguous());
         if (first_image_idx < 0 || first_image_idx >= first.num_images_)
             throw std::out_of_range("BilateralGrid::backward_pair_in_place: first_image_idx out of range");
@@ -863,8 +932,72 @@ namespace geosun::splat::training {
         guide1.sync_to_stream(stream);
         guide2.sync_to_stream(stream);
         main_grad.sync_to_stream(stream);
-        if (has_aux)
+        if (main_grad.data_ptr() == rgb_cont.data_ptr()) {
+            throw std::invalid_argument("BilateralGrid::backward_pair_in_place: main_grad must not alias rgb");
+        }
+        if (has_aux) {
             aux_cont.sync_to_stream(stream);
+            if (aux_cont.data_ptr() == main_grad.data_ptr()) {
+                throw std::invalid_argument("BilateralGrid::backward_pair_in_place: aux_grad must not alias main_grad");
+            }
+        }
+
+        const bool has_bg = bg_rgb.is_valid() && bg_rgb.numel() > 0;
+        const bool has_obs = obs_weight_hw.is_valid() && obs_weight_hw.numel() > 0;
+        if (has_bg != (grad_alpha_hw != nullptr)) {
+            throw std::invalid_argument("BilateralGrid::backward_pair_in_place: bg_rgb and grad_alpha_hw must be set together");
+        }
+        if (!has_bg && has_obs) {
+            throw std::invalid_argument("BilateralGrid::backward_pair_in_place: obs_weight_hw requires bg_rgb and grad_alpha_hw");
+        }
+        if (scale_grad_fg_by_obs && (!has_bg || !has_obs)) {
+            throw std::invalid_argument("BilateralGrid::backward_pair_in_place: scale_grad_fg_by_obs requires bg_rgb, grad_alpha_hw, and obs_weight_hw");
+        }
+        geosun::splat::core::Tensor bg_cont;
+        geosun::splat::core::Tensor obs_cont;
+        const float* bg_ptr = nullptr;
+        const float* obs_ptr = nullptr;
+        float* grad_alpha_ptr = nullptr;
+        if (has_bg) {
+            const ImageLayout bg_layout = validate_image_tensor(bg_rgb, "BilateralGrid::backward_pair_in_place(bg)");
+            if (!bg_layout.chw || bg_rgb.shape() != rgb_cont.shape()) {
+                throw std::invalid_argument("BilateralGrid::backward_pair_in_place: bg_rgb shape/layout must match rgb");
+            }
+            bg_cont = bg_rgb.is_contiguous() ? bg_rgb : bg_rgb.contiguous();
+            bg_cont.sync_to_stream(stream);
+            bg_ptr = bg_cont.ptr<float>();
+            if (main_grad.data_ptr() == bg_cont.data_ptr()) {
+                throw std::invalid_argument("BilateralGrid::backward_pair_in_place: main_grad must not alias bg_rgb");
+            }
+
+            if (!grad_alpha_hw->is_valid() ||
+                grad_alpha_hw->device() != geosun::splat::core::Device::CUDA ||
+                grad_alpha_hw->dtype() != geosun::splat::core::DataType::Float32 ||
+                grad_alpha_hw->ndim() != 2 ||
+                static_cast<int>(grad_alpha_hw->shape()[0]) != layout.height ||
+                static_cast<int>(grad_alpha_hw->shape()[1]) != layout.width ||
+                !grad_alpha_hw->is_contiguous()) {
+                throw std::invalid_argument("BilateralGrid::backward_pair_in_place: grad_alpha_hw must be contiguous CUDA Float32 [H, W]");
+            }
+            grad_alpha_hw->sync_to_stream(stream);
+            grad_alpha_ptr = grad_alpha_hw->ptr<float>();
+
+            if (obs_weight_hw.is_valid() && obs_weight_hw.numel() > 0) {
+                if (obs_weight_hw.device() != geosun::splat::core::Device::CUDA ||
+                    obs_weight_hw.dtype() != geosun::splat::core::DataType::Float32 ||
+                    obs_weight_hw.ndim() != 2 ||
+                    static_cast<int>(obs_weight_hw.shape()[0]) != layout.height ||
+                    static_cast<int>(obs_weight_hw.shape()[1]) != layout.width) {
+                    throw std::invalid_argument("BilateralGrid::backward_pair_in_place: obs_weight_hw must be CUDA Float32 [H, W]");
+                }
+                obs_cont = obs_weight_hw.is_contiguous() ? obs_weight_hw : obs_weight_hw.contiguous();
+                obs_cont.sync_to_stream(stream);
+                obs_ptr = obs_cont.ptr<float>();
+                if (grad_alpha_hw->data_ptr() == obs_cont.data_ptr()) {
+                    throw std::invalid_argument("BilateralGrid::backward_pair_in_place: grad_alpha_hw must not alias obs_weight_hw");
+                }
+            }
+        }
 
         const float* grid1_ptr = first.device_slice(first.resident_grids_, first.resident_slot(first_image_idx));
         const float* grid2_ptr = second.device_slice(second.resident_grids_, second.resident_slot(second_image_idx));
@@ -888,8 +1021,12 @@ namespace geosun::splat::training {
             rgb_cont.ptr<float>(), main_grad.ptr<float>(), main_grad.ptr<float>(),
             has_aux ? aux_cont.ptr<float>() : nullptr,
             first.grid_guidance_, first.grid_height_, first.grid_width_,
-            layout.height, layout.width, stream, gate1_ptr, grad_gate1_ptr);
+            layout.height, layout.width, stream, gate1_ptr, grad_gate1_ptr,
+            bg_ptr, obs_ptr, grad_alpha_ptr, scale_grad_fg_by_obs);
         main_grad.set_stream(stream);
+        if (grad_alpha_hw != nullptr) {
+            grad_alpha_hw->set_stream(stream);
+        }
     }
 
     void BilateralGrid::backward_into(const geosun::splat::core::Tensor& rgb,

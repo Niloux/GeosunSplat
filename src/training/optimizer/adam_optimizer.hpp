@@ -95,6 +95,10 @@ namespace geosun::splat::training {
         float dc_max_rgb = 1.0f;
         float opacity_reg_weight = 0.0f;
         bool trust_blend_peak_for_active = false;
+        float* scale_loss_out = nullptr;
+        float* erank_loss_out = nullptr;
+        float* dc_loss_out = nullptr;
+        float* opacity_loss_out = nullptr;
     };
 
     class AdamOptimizer {
@@ -108,12 +112,19 @@ namespace geosun::splat::training {
         // Run a single optimization step.
         void step(int iteration);
         void flush_lazy_steps();
+        [[nodiscard]] bool has_lazy_pending() const noexcept { return has_lazy_pending_; }
         void set_gut_sh0_fusion(const bool enabled, const float dc_weight = 0.0f,
-                                const float dc_max_rgb = 1.0f) noexcept {
+                                const float dc_max_rgb = 1.0f,
+                                float* dc_loss_out = nullptr) noexcept {
             gut_sh0_fusion_enabled_ = enabled;
             gut_sh0_dc_weight_ = dc_weight;
             gut_sh0_dc_max_rgb_ = dc_max_rgb;
+            gut_sh0_dc_loss_out_ = enabled ? dc_loss_out : nullptr;
         }
+        [[nodiscard]] bool fused_sh0_ran_for(const int iteration) const noexcept {
+            return fused_sh0_iteration_ == iteration;
+        }
+        [[nodiscard]] cudaStream_t last_step_stream() const noexcept { return last_step_stream_; }
         [[nodiscard]] bool can_fuse_gut_sh0(int iteration) const;
         bool step_gut_fused_sh0(int iteration, const float* v_colors, int color_stride,
                                 const float* blend_peak, cudaStream_t stream,
@@ -300,6 +311,8 @@ namespace geosun::splat::training {
         bool gut_sh0_fusion_enabled_ = false;
         float gut_sh0_dc_weight_ = 0.0f;
         float gut_sh0_dc_max_rgb_ = 1.0f;
+        float* gut_sh0_dc_loss_out_ = nullptr;
+        cudaStream_t last_step_stream_ = nullptr;
         float last_dc_max_rgb_ = 0.0f; // 0 = Sh0 OOB bitset untracked/dirty
         uint8_t zeroed_in_step_mask_ = 0;
         bool has_lazy_pending_ = false;

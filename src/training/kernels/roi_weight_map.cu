@@ -121,7 +121,13 @@ namespace geosun::splat::training::kernels {
             const uint8_t* __restrict__ unrendered_solid_u8,
             const float* __restrict__ unrendered_solid_f32,
             const bool solid_mask_is_band,
-            float* __restrict__ output_zero_outside) {
+            float* __restrict__ output_zero_outside,
+            const EdgeRuns<const int> wedge_runs,
+            const int wedge_full_height,
+            const int wedge_full_width,
+            const int wedge_x0,
+            const int wedge_y0,
+            float* __restrict__ output_wedges_only) {
             // Hoist camera-to-cropbox matrix and origin once per block (constant for all pixels).
             __shared__ float s_cam_to_box[12]; // 3x3 linear (row-major) + origin_in_box[3]
             if (threadIdx.x == 0) {
@@ -145,9 +151,27 @@ namespace geosun::splat::training::kernels {
             const float3 origin_in_box = make_float3(s_cam_to_box[9], s_cam_to_box[10], s_cam_to_box[11]);
 
             const size_t num_pixels = static_cast<size_t>(width) * height;
+            const bool has_wedges = (wedge_runs.left != nullptr);
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < num_pixels;
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
+                if (has_wedges) {
+                    const int px = static_cast<int>(idx % width);
+                    const int py = static_cast<int>(idx / width);
+                    const int wrow = wedge_y0 + py;
+                    const int wcol = wedge_x0 + px;
+                    const bool is_wedge =
+                        wcol < wedge_runs.left[wrow] || wcol >= wedge_full_width - wedge_runs.right[wrow] ||
+                        wrow < wedge_runs.top[wcol] || wrow >= wedge_full_height - wedge_runs.bottom[wcol];
+                    if (output_wedges_only != nullptr)
+                        output_wedges_only[idx] = is_wedge ? 0.0f : 1.0f;
+                    if (is_wedge) {
+                        output[idx] = 0.0f;
+                        if (output_zero_outside != nullptr)
+                            output_zero_outside[idx] = 0.0f;
+                        continue;
+                    }
+                }
                 float3 camera_direction;
                 if (camera_rays) {
                     camera_direction = make_float3(
@@ -347,7 +371,13 @@ namespace geosun::splat::training::kernels {
         const uint8_t* unrendered_solid_u8,
         const float* unrendered_solid_f32,
         const bool solid_mask_is_band,
-        float* output_zero_outside) {
+        float* output_zero_outside,
+        const EdgeRuns<const int> wedge_runs,
+        const int wedge_full_height,
+        const int wedge_full_width,
+        const int wedge_x0,
+        const int wedge_y0,
+        float* output_wedges_only) {
         LFS_ASSERT_MSG(world_to_camera != nullptr, "ROI world-to-camera pointer must not be null");
         LFS_ASSERT_MSG(camera_position != nullptr, "ROI camera-position pointer must not be null");
         LFS_ASSERT_MSG(output != nullptr, "ROI output pointer must not be null");
@@ -357,6 +387,21 @@ namespace geosun::splat::training::kernels {
         LFS_ASSERT_MSG(
             std::isfinite(outside_weight) && outside_weight >= 0.0f && outside_weight <= 1.0f,
             "ROI outside weight must be finite and within [0, 1]");
+        if (wedge_runs.left != nullptr) {
+            LFS_ASSERT_MSG(
+                wedge_runs.right != nullptr && wedge_runs.top != nullptr && wedge_runs.bottom != nullptr,
+                "ROI corner wedge runs must all be non-null");
+            LFS_ASSERT_MSG(
+                wedge_x0 >= 0 && wedge_y0 >= 0 &&
+                    wedge_x0 + width <= wedge_full_width && wedge_y0 + height <= wedge_full_height,
+                "ROI corner wedge window must lie inside the full image");
+        } else {
+            LFS_ASSERT_MSG(
+                wedge_runs.right == nullptr && wedge_runs.top == nullptr && wedge_runs.bottom == nullptr,
+                "ROI corner wedge runs must either all be non-null or all be null");
+            LFS_ASSERT_MSG(output_wedges_only == nullptr,
+                           "output_wedges_only requires corner wedge runs");
+        }
 
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
@@ -384,7 +429,13 @@ namespace geosun::splat::training::kernels {
             unrendered_solid_u8,
             unrendered_solid_f32,
             solid_mask_is_band,
-            output_zero_outside);
+            output_zero_outside,
+            wedge_runs,
+            wedge_full_height,
+            wedge_full_width,
+            wedge_x0,
+            wedge_y0,
+            output_wedges_only);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.roi_weight_map");
     }
 

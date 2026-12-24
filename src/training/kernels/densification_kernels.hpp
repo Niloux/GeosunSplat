@@ -188,9 +188,20 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream,
         const int32_t* vis_gids = nullptr);
 
+    /// Build per-256-splat-block max log-scale cache ([ceil(n/256)] float32)
+    /// paired with SplatData::_chunk_aabb for conservative block culling.
+    void launch_build_chunk_max_log_scale(
+        const float* log_scales,
+        size_t n,
+        float* chunk_max_log_scale,
+        cudaStream_t stream = nullptr);
+
     /// Accumulate angular screen share for near-camera or wide-angle front-hemisphere
     /// splats culled by GUT unscented sigma-point projection so giant close splats
     /// cannot evade max_screen_share enforcement.
+    /// When both `chunk_aabb` and `chunk_max_log_scale` are supplied, `clear_gid_to_vis`
+    /// must be false (callers clear `gid_to_vis` sparsely over `vis_gids`) and blocks
+    /// provably unable to exceed `limit` exit in O(1) without scanning splats.
     void launch_accumulate_culled_front_screen_share(
         const float* means,
         const float* log_scales,
@@ -206,7 +217,10 @@ namespace geosun::splat::training::kernels {
         size_t n,
         cudaStream_t stream = nullptr,
         int32_t* gid_to_vis_clear = nullptr,
-        uint8_t* ss_active_block = nullptr);
+        uint8_t* ss_active_block = nullptr,
+        const float* chunk_aabb = nullptr,
+        const float* chunk_max_log_scale = nullptr,
+        bool clear_gid_to_vis = true);
 
     /// Clamp axes exceeding max_log - min(log(share/limit), log(2.0)) when share > limit,
     /// shrinking both major axes on flat 2D pancakes while leaving thinner axes unchanged.

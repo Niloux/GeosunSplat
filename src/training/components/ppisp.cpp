@@ -349,14 +349,102 @@ namespace geosun::splat::training {
                              num_frames_, region, clamp_without_crf);
     }
 
-    geosun::splat::core::Tensor PPISP::invert(const geosun::splat::core::Tensor& photo, const int camera_id, const int uid, const cudaStream_t stream) const {
-        assert(finalized_ && "Must call finalize() before invert()");
+    void PPISP::apply_to(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& output,
+                         int camera_id, int uid, const PPISPRegion& region, bool clamp_without_crf) {
+        if (!finalized_) {
+            throw std::logic_error("PPISP::apply_to: must call finalize() first");
+        }
+        if (!rgb.is_valid() || rgb.device() != geosun::splat::core::Device::CUDA ||
+            rgb.dtype() != geosun::splat::core::DataType::Float32 ||
+            rgb.shape().rank() != 3 || rgb.shape()[0] != 3) {
+            throw std::invalid_argument("PPISP::apply_to: expected CUDA Float32 [3, H, W] input");
+        }
+        const auto& shape = rgb.shape();
+        const int h = static_cast<int>(shape[1]);
+        const int w = static_cast<int>(shape[2]);
+        const int full_h = region.full_height > 0 ? region.full_height : h;
+        if (h <= 0 || w <= 0 || region.y_offset < 0 || region.y_offset + h > full_h) {
+            throw std::invalid_argument("PPISP::apply_to: invalid image dimensions or PPISP region bounds");
+        }
+        const auto rgb_contig = rgb.is_contiguous() ? rgb : rgb.contiguous();
+        const geosun::splat::core::TensorShape out_shape{3, shape[1], shape[2]};
+        if (!output.is_valid() ||
+            output.device() != geosun::splat::core::Device::CUDA ||
+            output.dtype() != geosun::splat::core::DataType::Float32 ||
+            output.shape() != out_shape ||
+            !output.is_contiguous()) {
+            output = geosun::splat::core::Tensor::empty(
+                out_shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        }
+        if (output.data_ptr() == rgb_contig.data_ptr()) {
+            throw std::invalid_argument("PPISP::apply_to: output must not alias rgb");
+        }
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+        rgb_contig.sync_to_stream(stream);
+        output.sync_to_stream(stream);
+        const int camera_idx = translate_camera(camera_id);
+        const int frame_idx = translate_frame(uid);
+        kernels::launch_ppisp_forward_chw_region(
+            exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(),
+            color_params_.ptr<float>(), crf_params_.ptr<float>(),
+            rgb_contig.ptr<float>(), output.ptr<float>(),
+            h, w, region.y_offset, full_h, num_cameras_, num_frames_,
+            camera_idx, frame_idx, stream, false, clamp_without_crf);
+        output.set_stream(stream);
+    }
+
+    void PPISP::invert_to(const geosun::splat::core::Tensor& photo, geosun::splat::core::Tensor& output,
+                          const int camera_id, const int uid, const cudaStream_t stream) const {
+        if (!finalized_) {
+            throw std::logic_error("PPISP::invert_to: must call finalize() first");
+        }
+        if (!photo.is_valid() || photo.device() != geosun::splat::core::Device::CUDA ||
+            photo.shape().rank() != 3 || photo.shape()[0] != 3 ||
+            (photo.dtype() != geosun::splat::core::DataType::Float32 &&
+             photo.dtype() != geosun::splat::core::DataType::UInt8)) {
+            throw std::invalid_argument("PPISP::invert_to: expected CUDA Float32 or UInt8 [3, H, W] photo");
+        }
         const auto& shape = photo.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
-        auto output = geosun::splat::core::Tensor::empty({3, shape[1], shape[2]}, geosun::splat::core::Device::CUDA);
-        kernels::launch_ppisp_inverse_chw(exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
-                                          photo.ptr<float>(), output.ptr<float>(), static_cast<int>(shape[1]),
-                                          static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), stream);
+        if (shape[1] == 0 || shape[2] == 0) {
+            throw std::invalid_argument("PPISP::invert_to: photo height and width must be positive");
+        }
+        const auto photo_contig = photo.is_contiguous() ? photo : photo.contiguous();
+        const geosun::splat::core::TensorShape out_shape{3, shape[1], shape[2]};
+        if (!output.is_valid() ||
+            output.device() != geosun::splat::core::Device::CUDA ||
+            output.dtype() != geosun::splat::core::DataType::Float32 ||
+            output.shape() != out_shape ||
+            !output.is_contiguous()) {
+            output = geosun::splat::core::Tensor::empty(
+                out_shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        }
+        if (output.data_ptr() == photo_contig.data_ptr()) {
+            throw std::invalid_argument("PPISP::invert_to: output must not alias photo");
+        }
+        const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
+        const cudaStream_t eff_stream = stream ? stream : cur_stream;
+        if (eff_stream != cur_stream) {
+            geosun::splat::core::waitForCUDAStream(eff_stream, cur_stream);
+        }
+        photo_contig.sync_to_stream(eff_stream);
+        output.sync_to_stream(eff_stream);
+        if (photo_contig.dtype() == geosun::splat::core::DataType::UInt8) {
+            kernels::launch_ppisp_inverse_chw_u8(
+                exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
+                photo_contig.ptr<uint8_t>(), output.ptr<float>(), static_cast<int>(shape[1]),
+                static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), eff_stream);
+        } else {
+            kernels::launch_ppisp_inverse_chw(
+                exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
+                photo_contig.ptr<float>(), output.ptr<float>(), static_cast<int>(shape[1]),
+                static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), eff_stream);
+        }
+        output.set_stream(eff_stream);
+    }
+
+    geosun::splat::core::Tensor PPISP::invert(const geosun::splat::core::Tensor& photo, const int camera_id, const int uid, const cudaStream_t stream) const {
+        geosun::splat::core::Tensor output;
+        invert_to(photo, output, camera_id, uid, stream);
         return output;
     }
 

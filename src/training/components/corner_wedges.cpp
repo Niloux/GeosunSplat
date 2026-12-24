@@ -19,32 +19,77 @@ namespace geosun::splat::training {
         constexpr float kMaxWedgeShare = 0.1f;
 
         // Clears the runs outside the unbroken spans of lines with a run that start at the first or the last line.
-        void keep_corner_spans(std::vector<int>& runs) {
-            const auto lines = static_cast<std::ptrdiff_t>(runs.size());
-            std::ptrdiff_t first = 0;
+        void keep_corner_spans(int* const runs, const int lines) {
+            int first = 0;
             while (first < lines && runs[first] > 0)
                 ++first;
-            std::ptrdiff_t last = lines;
+            int last = lines;
             while (last > first && runs[last - 1] > 0)
                 --last;
-            std::fill(runs.begin() + first, runs.begin() + last, 0);
+            std::fill(runs + first, runs + last, 0);
         }
 
-        [[nodiscard]] std::vector<int> kept_runs(const Tensor& runs) {
-            auto values = runs.to_vector_int();
-            keep_corner_spans(values);
-            return values;
+        [[nodiscard]] bool any_run(const int* const runs, const int count) {
+            for (int i = 0; i < count; ++i) {
+                if (runs[i] > 0)
+                    return true;
+            }
+            return false;
         }
 
-        [[nodiscard]] bool any_run(const std::vector<int>& runs) {
-            return std::ranges::any_of(runs, [](const int run) { return run > 0; });
-        }
-
-        [[nodiscard]] Tensor grown_on_device(std::vector<int> runs, const int reach, const int length) {
-            for (int& run : runs)
-                if (run > 0)
-                    run = std::min(run + reach, length);
-            return Tensor::from_vector(runs, {runs.size()});
+        // Exact integer pixel count covered by the union of the 4 edge runs (avoids GPU round-trip).
+        [[nodiscard]] float compute_wedge_share_host(const int* const left,
+                                                     const int* const right,
+                                                     const int* const top,
+                                                     const int* const bottom,
+                                                     const int height,
+                                                     const int width) {
+            int max_top = 0;
+            int max_bottom = 0;
+            std::vector<int> top_cols;
+            std::vector<int> bot_cols;
+            top_cols.reserve(static_cast<size_t>(width));
+            bot_cols.reserve(static_cast<size_t>(width));
+            for (int c = 0; c < width; ++c) {
+                if (top[c] > 0) {
+                    max_top = std::max(max_top, top[c]);
+                    top_cols.push_back(c);
+                }
+                if (bottom[c] > 0) {
+                    max_bottom = std::max(max_bottom, bottom[c]);
+                    bot_cols.push_back(c);
+                }
+            }
+            int64_t wedge_pixels = 0;
+            for (int r = 0; r < height; ++r) {
+                const int c_lo = std::clamp(left[r], 0, width);
+                const int c_hi = std::max(c_lo, width - std::clamp(right[r], 0, width));
+                wedge_pixels += static_cast<int64_t>(width - (c_hi - c_lo));
+                if (c_lo < c_hi) {
+                    const bool in_top = (r < max_top);
+                    const bool in_bot = (r >= height - max_bottom);
+                    if (in_top && in_bot) {
+                        for (int c = c_lo; c < c_hi; ++c) {
+                            if (r < top[c] || r >= height - bottom[c])
+                                ++wedge_pixels;
+                        }
+                    } else if (in_top) {
+                        for (const int c : top_cols) {
+                            if (c >= c_lo && c < c_hi && r < top[c])
+                                ++wedge_pixels;
+                        }
+                    } else if (in_bot) {
+                        for (const int c : bot_cols) {
+                            if (c >= c_lo && c < c_hi && r >= height - bottom[c])
+                                ++wedge_pixels;
+                        }
+                    }
+                }
+            }
+            const int64_t total_pixels = static_cast<int64_t>(height) * static_cast<int64_t>(width);
+            return total_pixels > 0
+                       ? static_cast<float>(static_cast<double>(wedge_pixels) / static_cast<double>(total_pixels))
+                       : 0.0f;
         }
 
         [[nodiscard]] kernels::EdgeRuns<const int> runs_of(const CornerWedges& wedges) {
@@ -61,42 +106,79 @@ namespace geosun::splat::training {
                        "corner wedges need a [channels, height, width] CUDA image");
         LFS_ASSERT_MSG(reach >= 0, "corner wedge reach must not be negative");
         const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-        const auto source = image.dtype() == DataType::Float32 ? image.contiguous() : image.to(DataType::Float32);
-        source.sync_to_stream(stream);
-        const int channels = static_cast<int>(source.shape()[0]);
-        const int height = static_cast<int>(source.shape()[1]);
-        const int width = static_cast<int>(source.shape()[2]);
-        const auto line_runs = [](const int lines) {
-            return Tensor::empty({static_cast<size_t>(lines)}, Device::CUDA, DataType::Int32);
+        const int channels = static_cast<int>(image.shape()[0]);
+        const int height = static_cast<int>(image.shape()[1]);
+        const int width = static_cast<int>(image.shape()[2]);
+
+        // Pack all four edge-run arrays into one contiguous GPU buffer so readback takes a single D2H sync.
+        const size_t packed_len = static_cast<size_t>(2 * height + 2 * width);
+        auto packed_gpu = Tensor::empty({packed_len}, Device::CUDA, DataType::Int32);
+        packed_gpu.set_stream(stream);
+        int* const packed_ptr = packed_gpu.ptr<int>();
+        const kernels::EdgeRuns<int> gpu_runs{
+            .left = packed_ptr,
+            .right = packed_ptr + height,
+            .top = packed_ptr + 2 * height,
+            .bottom = packed_ptr + 2 * height + width,
         };
-        auto left = line_runs(height);
-        auto right = line_runs(height);
-        auto top = line_runs(width);
-        auto bottom = line_runs(width);
-        kernels::launch_edge_black_runs(
-            source.ptr<float>(), channels, height, width,
-            {.left = left.ptr<int>(), .right = right.ptr<int>(), .top = top.ptr<int>(), .bottom = bottom.ptr<int>()},
-            stream);
-        const auto left_runs = kept_runs(left);
-        const auto right_runs = kept_runs(right);
-        const auto top_runs = kept_runs(top);
-        const auto bottom_runs = kept_runs(bottom);
-        if (!any_run(left_runs) && !any_run(right_runs) && !any_run(top_runs) && !any_run(bottom_runs))
+        if (image.dtype() == DataType::UInt8) {
+            const auto source = image.is_contiguous() ? image : image.contiguous();
+            source.sync_to_stream(stream);
+            kernels::launch_edge_black_runs_u8(
+                source.ptr<uint8_t>(), channels, height, width, gpu_runs, stream);
+        } else {
+            const auto source = image.dtype() == DataType::Float32
+                                    ? (image.is_contiguous() ? image : image.contiguous())
+                                    : image.to(DataType::Float32);
+            source.sync_to_stream(stream);
+            kernels::launch_edge_black_runs(
+                source.ptr<float>(), channels, height, width, gpu_runs, stream);
+        }
+
+        std::vector<int> packed_host = packed_gpu.to_vector_int();
+        int* const left_h = packed_host.data();
+        int* const right_h = left_h + height;
+        int* const top_h = right_h + height;
+        int* const bottom_h = top_h + width;
+        keep_corner_spans(left_h, height);
+        keep_corner_spans(right_h, height);
+        keep_corner_spans(top_h, width);
+        keep_corner_spans(bottom_h, width);
+        if (!any_run(left_h, height) && !any_run(right_h, height) &&
+            !any_run(top_h, width) && !any_run(bottom_h, width)) {
             return std::nullopt;
-        const auto with_reach = [&](const int grow) {
-            return CornerWedges{
-                .height = height,
-                .width = width,
-                .left = grown_on_device(left_runs, grow, width),
-                .right = grown_on_device(right_runs, grow, width),
-                .top = grown_on_device(top_runs, grow, height),
-                .bottom = grown_on_device(bottom_runs, grow, height),
-            };
-        };
-        const float share = 1.0f - corner_wedge_weight(with_reach(0), 0, 0, width, height).mean().item<float>();
+        }
+
+        const float share = compute_wedge_share_host(left_h, right_h, top_h, bottom_h, height, width);
         if (share < kMinWedgeShare || share > kMaxWedgeShare)
             return std::nullopt;
-        return with_reach(reach);
+
+        if (reach > 0) {
+            const auto grow = [reach](int* const runs, const int count, const int limit) {
+                for (int i = 0; i < count; ++i) {
+                    if (runs[i] > 0)
+                        runs[i] = std::min(runs[i] + reach, limit);
+                }
+            };
+            grow(left_h, height, width);
+            grow(right_h, height, width);
+            grow(top_h, width, height);
+            grow(bottom_h, width, height);
+        }
+
+        // Single H2D upload shared across all 4 contiguous run slices.
+        auto uploaded = Tensor::from_vector(packed_host, {packed_len});
+        const int h_off = height;
+        const int t_off = 2 * height;
+        const int b_off = 2 * height + width;
+        return CornerWedges{
+            .height = height,
+            .width = width,
+            .left = uploaded.slice(0, 0, h_off),
+            .right = uploaded.slice(0, h_off, t_off),
+            .top = uploaded.slice(0, t_off, b_off),
+            .bottom = uploaded.slice(0, b_off, static_cast<int>(packed_len)),
+        };
     }
 
     Tensor corner_wedge_weight(const CornerWedges& wedges, const int x0, const int y0, const int width,

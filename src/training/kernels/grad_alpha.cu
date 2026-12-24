@@ -1,8 +1,10 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "grad_alpha.hpp"
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -485,6 +487,136 @@ namespace geosun::splat::training::kernels {
         apply_saturation_mask_kernel<uint8_t><<<blocks, kThreadsPerBlock, 0, stream>>>(
             rendered, target, existing_weight, out_weight, HW, threshold);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_mask_u8");
+    }
+
+    template <typename TargetT, typename StructT>
+    __global__ void apply_saturation_and_structure_kernel(
+        const float* __restrict__ rendered,
+        const TargetT* __restrict__ target,
+        const float* __restrict__ existing_weight,
+        const StructT* __restrict__ structure,
+        float* __restrict__ out_sat_weight,
+        float* __restrict__ out_struct_weight,
+        const int H, const int W,
+        const float threshold,
+        const float structure_gain,
+        const bool valid_padding) {
+        const int HW = H * W;
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= HW)
+            return;
+
+        const float base_w = existing_weight ? existing_weight[idx] : 1.0f;
+        float sat_w = 0.0f;
+        if (base_w > 0.0f) {
+            float tr, tg, tb;
+            if constexpr (std::is_same_v<TargetT, uint8_t>) {
+                constexpr float kInv255 = 1.0f / 255.0f;
+                tr = static_cast<float>(target[idx]) * kInv255;
+                tg = static_cast<float>(target[HW + idx]) * kInv255;
+                tb = static_cast<float>(target[2 * HW + idx]) * kInv255;
+            } else {
+                tr = target[idx];
+                tg = target[HW + idx];
+                tb = target[2 * HW + idx];
+            }
+            const float gt_min = fminf(tr, fminf(tg, tb));
+            const float pred_min = fminf(rendered[idx], fminf(rendered[HW + idx], rendered[2 * HW + idx]));
+            const bool both_saturated = (gt_min >= threshold) && (pred_min >= threshold);
+            sat_w = both_saturated ? 0.0f : base_w;
+        }
+        out_sat_weight[idx] = sat_w;
+
+        if (!(sat_w > 0.0f)) {
+            out_struct_weight[idx] = 0.0f;
+            return;
+        }
+
+        bool inside = true;
+        if (valid_padding && H > 10 && W > 10) {
+            const int x = idx % W;
+            const int y = idx / W;
+            inside = (x >= 5 && x < W - 5 && y >= 5 && y < H - 5);
+        }
+        constexpr float kStructureCap = 4.0f;
+        constexpr float kStructureU8Scale = kStructureCap / 255.0f;
+        float s_val;
+        if constexpr (std::is_same_v<StructT, uint8_t>) {
+            s_val = static_cast<float>(structure[idx]) * kStructureU8Scale;
+        } else {
+            s_val = fminf(fmaxf(structure[idx], 0.0f), kStructureCap);
+        }
+        out_struct_weight[idx] = inside ? sat_w * (1.0f + structure_gain * s_val) : 0.0f;
+    }
+
+    void launch_apply_saturation_and_structure_weight(
+        const float* rendered,
+        const float* target,
+        const float* existing_weight,
+        const void* structure,
+        const bool structure_is_u8,
+        float* out_sat_weight,
+        float* out_struct_weight,
+        const int H, const int W,
+        const float threshold,
+        const float structure_gain,
+        const bool valid_padding,
+        cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        const int HW = H * W;
+        if (HW <= 0)
+            return;
+        LFS_ASSERT_MSG(rendered != nullptr && target != nullptr && structure != nullptr &&
+                           out_sat_weight != nullptr && out_struct_weight != nullptr,
+                       "launch_apply_saturation_and_structure_weight: required buffers must not be null");
+        LFS_ASSERT_MSG(std::isfinite(structure_gain) && structure_gain >= 0.0f && structure_gain <= 4.0f,
+                       "launch_apply_saturation_and_structure_weight: structure_gain must be finite and in [0, 4]");
+        const unsigned int blocks = num_blocks_1d(HW);
+        if (structure_is_u8) {
+            apply_saturation_and_structure_kernel<float, uint8_t><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                rendered, target, existing_weight, static_cast<const uint8_t*>(structure),
+                out_sat_weight, out_struct_weight, H, W, threshold, structure_gain, valid_padding);
+        } else {
+            apply_saturation_and_structure_kernel<float, float><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                rendered, target, existing_weight, static_cast<const float*>(structure),
+                out_sat_weight, out_struct_weight, H, W, threshold, structure_gain, valid_padding);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_and_structure");
+    }
+
+    void launch_apply_saturation_and_structure_weight_u8(
+        const float* rendered,
+        const uint8_t* target,
+        const float* existing_weight,
+        const void* structure,
+        const bool structure_is_u8,
+        float* out_sat_weight,
+        float* out_struct_weight,
+        const int H, const int W,
+        const float threshold,
+        const float structure_gain,
+        const bool valid_padding,
+        cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        const int HW = H * W;
+        if (HW <= 0)
+            return;
+        LFS_ASSERT_MSG(rendered != nullptr && target != nullptr && structure != nullptr &&
+                           out_sat_weight != nullptr && out_struct_weight != nullptr,
+                       "launch_apply_saturation_and_structure_weight_u8: required buffers must not be null");
+        LFS_ASSERT_MSG(std::isfinite(structure_gain) && structure_gain >= 0.0f && structure_gain <= 4.0f,
+                       "launch_apply_saturation_and_structure_weight_u8: structure_gain must be finite and in [0, 4]");
+        const unsigned int blocks = num_blocks_1d(HW);
+        if (structure_is_u8) {
+            apply_saturation_and_structure_kernel<uint8_t, uint8_t><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                rendered, target, existing_weight, static_cast<const uint8_t*>(structure),
+                out_sat_weight, out_struct_weight, H, W, threshold, structure_gain, valid_padding);
+        } else {
+            apply_saturation_and_structure_kernel<uint8_t, float><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                rendered, target, existing_weight, static_cast<const float*>(structure),
+                out_sat_weight, out_struct_weight, H, W, threshold, structure_gain, valid_padding);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.apply_saturation_and_structure_u8");
     }
 
     __global__ void gather_loss_scalars_kernel(const LossScalarGatherArgs args, float* __restrict__ dst) {

@@ -727,6 +727,7 @@ namespace geosun::splat::training {
         cam_light_out_buf_ = {};
         bilat_out_buf_ = {};
         scene_lit_buf_ = {};
+        corrected_image_buf_ = {};
         obs_weight_map_ = {};
         grad_scene_total_buf_ = {};
         raw_grad_buf_ = {};
@@ -739,6 +740,7 @@ namespace geosun::splat::training {
         // optimizer, and evaluator for resume.
         sat_mask_buffer_ = {};
         skybox_bg_buffer_ = {};
+        sky_target_buf_ = {};
         legacy_solid_mask_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
@@ -778,6 +780,7 @@ namespace geosun::splat::training {
         free_space_weight_ = {};
         release_step_scratch();
         roi_weight_map_ = {};
+        corner_wedge_weight_map_ = {};
         densification_ssim_workspace_ = {};
         densification_error_map_ = {};
         gut_view_compensation_ = {};
@@ -2903,15 +2906,19 @@ namespace geosun::splat::training {
         skybox_.reset();
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
+        sky_target_buf_ = {};
         legacy_solid_mask_ = {};
         mask_solid_band_authored_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
+        roi_weight_map_ = {};
+        corner_wedge_weight_map_ = {};
         cached_dc_max_rgb_ = 1.0f;
         eval_ppisp_applied_.store(0);
         eval_ppisp_nearest_.store(0);
         last_morton_size_ = 0;
         last_morton_iter_ = 0;
+        last_refine_iter_ = 0;
         evaluator_.reset();
         progress_.reset();
         train_dataset_.reset();
@@ -3496,7 +3503,10 @@ namespace geosun::splat::training {
                     });
                     loss_step_scratch_ = begin_gsplat_loss_phase(*ctx.gsplat_ctx);
                     photometric_loss_.arena().bind_step_scratch(loss_step_scratch_);
-                    execute_step_roi_and_wedges(ctx);
+                    {
+                        gsplat_lfs::GutProfScope prof_roi(gsplat_lfs::GutProfStage::LossRoi, training_stream_);
+                        execute_step_roi_and_wedges(ctx);
+                    }
 
                     current_phase = StepPhase::Loss;
                     if (auto loss_res = execute_step_normal_tile_loss_and_backward(ctx); !loss_res) {
@@ -3507,8 +3517,10 @@ namespace geosun::splat::training {
                     strategy_->post_render(iter, ctx.r_output);
                 }
 
-                if (ctx.learning_fit && ctx.tiles_processed > 0)
+                if (ctx.learning_fit && ctx.tiles_processed > 0) {
+                    gsplat_lfs::GutProfScope prof_calib(gsplat_lfs::GutProfStage::OptCalib, training_stream_);
                     ctx.learning_fit->update();
+                }
                 if (calibration_correction_ && ctx.step_params().calibration_correction &&
                     CalibrationCorrection::report_due(iter, get_total_iterations(),
                                                       ctx.step_params().calibration_correction_start_iteration()))

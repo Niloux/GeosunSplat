@@ -11,6 +11,7 @@
 #include "ppisp_math_bwd.cuh"
 #include <cassert>
 #include <cub/cub.cuh>
+#include <type_traits>
 
 #include "kernel_stream.hpp"
 
@@ -165,10 +166,11 @@ namespace geosun::splat::training::kernels {
         rgb_out[2 * num_pixels + idx] = rgb.z;
     }
 
+    template <typename InputT>
     __global__ void ppisp_inverse_chw_kernel(int height, int width, const float* __restrict__ exposure_params,
                                              const VignettingChannelParams* __restrict__ vignetting_params,
                                              const ColorPPISPParams* __restrict__ color_params,
-                                             const float* __restrict__ rgb_in, float* __restrict__ rgb_out,
+                                             const InputT* __restrict__ rgb_in, float* __restrict__ rgb_out,
                                              int camera_idx, int frame_idx) {
         __shared__ float3 s_r0, s_r1, s_r2;
         __shared__ float s_sign;
@@ -201,7 +203,15 @@ namespace geosun::splat::training::kernels {
         const int num_pixels = height * width;
         if (idx >= num_pixels)
             return;
-        const float3 raw_rgb = make_float3(rgb_in[idx], rgb_in[num_pixels + idx], rgb_in[2 * num_pixels + idx]);
+        float3 raw_rgb;
+        if constexpr (std::is_same_v<InputT, uint8_t>) {
+            constexpr float kInv255 = 1.0f / 255.0f;
+            raw_rgb = make_float3(static_cast<float>(rgb_in[idx]) * kInv255,
+                                  static_cast<float>(rgb_in[num_pixels + idx]) * kInv255,
+                                  static_cast<float>(rgb_in[2 * num_pixels + idx]) * kInv255);
+        } else {
+            raw_rgb = make_float3(rgb_in[idx], rgb_in[num_pixels + idx], rgb_in[2 * num_pixels + idx]);
+        }
         const float3 rgb_pos = make_float3(fmaxf(raw_rgb.x, 0.0f), fmaxf(raw_rgb.y, 0.0f), fmaxf(raw_rgb.z, 0.0f));
         const float intensity = rgb_pos.x + rgb_pos.y + rgb_pos.z;
         const float3 rgi_out = make_float3(rgb_pos.x, rgb_pos.y, intensity);
@@ -900,12 +910,27 @@ namespace geosun::splat::training::kernels {
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                   const float* rgb_in, float* rgb_out, int height, int width,
                                   int camera_idx, int frame_idx, cudaStream_t stream) {
+        if (height <= 0 || width <= 0)
+            return;
         stream = resolve_stream(stream);
-        ppisp_inverse_chw_kernel<<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+        ppisp_inverse_chw_kernel<float><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
             height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
             reinterpret_cast<const ColorPPISPParams*>(color_params),
             rgb_in, rgb_out, camera_idx, frame_idx);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP inverse kernel launch failed");
+    }
+
+    void launch_ppisp_inverse_chw_u8(const float* exposure_params, const float* vignetting_params, const float* color_params,
+                                     const uint8_t* rgb_in, float* rgb_out, int height, int width,
+                                     int camera_idx, int frame_idx, cudaStream_t stream) {
+        if (height <= 0 || width <= 0)
+            return;
+        stream = resolve_stream(stream);
+        ppisp_inverse_chw_kernel<uint8_t><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+            height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+            reinterpret_cast<const ColorPPISPParams*>(color_params),
+            rgb_in, rgb_out, camera_idx, frame_idx);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP inverse u8 kernel launch failed");
     }
 
     void launch_ppisp_forward_chw(const float* exposure_params, const float* vignetting_params,

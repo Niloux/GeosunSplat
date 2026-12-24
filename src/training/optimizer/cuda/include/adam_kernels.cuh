@@ -19,6 +19,118 @@ namespace fast_lfs::optimizer::kernels::adam {
 
     inline constexpr int kMaxContiguousBatch = 6;
 
+    __device__ __forceinline__ void atomic_min_float_guarded(float* addr, const float val) {
+        const float cur = __ldcg(addr);
+        if (!(val < cur))
+            return;
+        unsigned int* const uaddr = reinterpret_cast<unsigned int*>(addr);
+        unsigned int old = __float_as_uint(cur);
+        while (val < __uint_as_float(old)) {
+            const unsigned int assumed = old;
+            old = atomicCAS(uaddr, assumed, __float_as_uint(val));
+            if (old == assumed)
+                break;
+        }
+    }
+
+    __device__ __forceinline__ void atomic_max_float_guarded(float* addr, const float val) {
+        const float cur = __ldcg(addr);
+        if (!(val > cur))
+            return;
+        unsigned int* const uaddr = reinterpret_cast<unsigned int*>(addr);
+        unsigned int old = __float_as_uint(cur);
+        while (val > __uint_as_float(old)) {
+            const unsigned int assumed = old;
+            old = atomicCAS(uaddr, assumed, __float_as_uint(val));
+            if (old == assumed)
+                break;
+        }
+    }
+
+    __device__ __forceinline__ void block_reduce_aabb_256(
+        float mx, float my, float mz,
+        float Mx, float My, float Mz,
+        float4* __restrict__ out_pair) {
+        static_assert(geosun::splat::training::joint_adam::kBlockSizeDevice == 256);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            mx = fminf(mx, __shfl_xor_sync(0xffffffffu, mx, offset));
+            my = fminf(my, __shfl_xor_sync(0xffffffffu, my, offset));
+            mz = fminf(mz, __shfl_xor_sync(0xffffffffu, mz, offset));
+            Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, offset));
+            My = fmaxf(My, __shfl_xor_sync(0xffffffffu, My, offset));
+            Mz = fmaxf(Mz, __shfl_xor_sync(0xffffffffu, Mz, offset));
+        }
+        __shared__ float sm_aabb[8][6];
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+        if (lane == 0) {
+            sm_aabb[warp_id][0] = mx;
+            sm_aabb[warp_id][1] = my;
+            sm_aabb[warp_id][2] = mz;
+            sm_aabb[warp_id][3] = Mx;
+            sm_aabb[warp_id][4] = My;
+            sm_aabb[warp_id][5] = Mz;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            constexpr float kAabbMax = 3.402823466e+38f;
+            const bool valid_warp = lane < 8;
+            mx = valid_warp ? sm_aabb[lane][0] : kAabbMax;
+            my = valid_warp ? sm_aabb[lane][1] : kAabbMax;
+            mz = valid_warp ? sm_aabb[lane][2] : kAabbMax;
+            Mx = valid_warp ? sm_aabb[lane][3] : -kAabbMax;
+            My = valid_warp ? sm_aabb[lane][4] : -kAabbMax;
+            Mz = valid_warp ? sm_aabb[lane][5] : -kAabbMax;
+#pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                mx = fminf(mx, __shfl_xor_sync(0xffffffffu, mx, offset));
+                my = fminf(my, __shfl_xor_sync(0xffffffffu, my, offset));
+                mz = fminf(mz, __shfl_xor_sync(0xffffffffu, mz, offset));
+                Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, offset));
+                My = fmaxf(My, __shfl_xor_sync(0xffffffffu, My, offset));
+                Mz = fmaxf(Mz, __shfl_xor_sync(0xffffffffu, Mz, offset));
+            }
+            if (lane == 0) {
+                if (mx > Mx || my > My || mz > Mz) {
+                    out_pair[0] = make_float4(kAabbMax, kAabbMax, kAabbMax, 0.0f);
+                    out_pair[1] = make_float4(-kAabbMax, -kAabbMax, -kAabbMax, 0.0f);
+                } else {
+                    out_pair[0] = make_float4(mx, my, mz, 0.0f);
+                    out_pair[1] = make_float4(Mx, My, Mz, 0.0f);
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void block_reduce_max_256(
+        float val,
+        float* __restrict__ out_val) {
+        static_assert(geosun::splat::training::joint_adam::kBlockSizeDevice == 256);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+        }
+        __shared__ float sm_max[8];
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+        if (lane == 0) {
+            sm_max[warp_id] = val;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            constexpr float kNegMax = -3.402823466e+38f;
+            val = (lane < 8) ? sm_max[lane] : kNegMax;
+#pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+            }
+            if (lane == 0) {
+                *out_val = val;
+            }
+        }
+    }
+
     struct JointContiguousBatch {
         JointContiguousBatchEntry entries[kMaxContiguousBatch];
     };
@@ -458,6 +570,26 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
         }
 
+        float local_scale_loss = 0.0f;
+        float local_erank_loss = 0.0f;
+        float local_dc_loss = 0.0f;
+        float local_opacity_loss = 0.0f;
+        bool scale_updated = false;
+        const bool track_sh0_oob =
+            (!flush_only && ent.sh0_oob_block != nullptr &&
+             ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f);
+        const bool cache_sh0_vals =
+            in_range && n_attr == 3 &&
+            ((!flush_only && ent.apply_gut_dc_reg && gut_reg.dc_weight > 0.0f) ||
+             (!flush_only && param_grad != nullptr && ent.clamp_sh0_nonneg) ||
+             track_sh0_oob);
+        float sh0_val[3] = {0.0f, 0.0f, 0.0f};
+        if (cache_sh0_vals) {
+            sh0_val[0] = param[3 * prim + 0];
+            sh0_val[1] = param[3 * prim + 1];
+            sh0_val[2] = param[3 * prim + 2];
+        }
+
         if (in_range) {
             const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
             const bool has_ss =
@@ -468,7 +600,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             const bool need_dc_reg = (!flush_only && ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f);
             float ss_scale[3] = {0.0f, 0.0f, 0.0f};
             float ss_smax = 0.0f;
-            if (has_ss || need_scale_reg) {
+            if ((has_ss && ss_val > 0.0f) || need_scale_reg) {
                 ss_scale[0] = param[3 * prim + 0];
                 ss_scale[1] = param[3 * prim + 1];
                 ss_scale[2] = param[3 * prim + 2];
@@ -490,12 +622,20 @@ namespace fast_lfs::optimizer::kernels::adam {
                         extra_grad[1] += coef;
                     if (s2 > axis_floor)
                         extra_grad[2] += coef;
+                    if (gut_reg.scale_loss_out != nullptr) {
+                        local_scale_loss = coef * fmaxf(s0, axis_floor) +
+                                           coef * fmaxf(s1, axis_floor) +
+                                           coef * fmaxf(s2, axis_floor);
+                    }
                 }
                 if (gut_reg.erank_weight > 0.0f) {
                     const auto pen = geosun::splat::training::effective_rank_penalty(s0, s1, s2);
                     const float coef = gut_reg.erank_weight / static_cast<float>(n_prims);
                     for (int axis = 0; axis < 3; ++axis)
                         extra_grad[axis] += coef * pen.gradient[axis];
+                    if (gut_reg.erank_loss_out != nullptr) {
+                        local_erank_loss = coef * pen.value;
+                    }
                 }
                 if (gut_reg.flatten_weight > 0.0f) {
                     const int min_a = (s0 <= s1 && s0 <= s2) ? 0 : (s1 <= s2 ? 1 : 2);
@@ -508,11 +648,17 @@ namespace fast_lfs::optimizer::kernels::adam {
                 const float lo_limit = -0.5f / kSh0;
                 const float hi_limit = (fmaxf(gut_reg.dc_max_rgb, 1.0f) - 0.5f) / kSh0;
                 const float dc_scale = 2.0f * gut_reg.dc_weight / 3.0f;
+                const float dc_loss_w = (gut_reg.dc_loss_out != nullptr)
+                                            ? (gut_reg.dc_weight / (3.0f * static_cast<float>(n_prims)))
+                                            : 0.0f;
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
-                    const float v = param[3 * prim + c];
+                    const float v = sh0_val[c];
                     const float delta = v > hi_limit ? (v - hi_limit) : (v < lo_limit ? (v - lo_limit) : 0.0f);
                     extra_grad[c] += dc_scale * delta;
+                    if (gut_reg.dc_loss_out != nullptr) {
+                        local_dc_loss += dc_loss_w * delta * delta;
+                    }
                 }
             }
             if (!flush_only && ent.apply_gut_opacity_reg && n_attr == 1 && gut_reg.opacity_reg_weight > 0.0f) {
@@ -521,7 +667,11 @@ namespace fast_lfs::optimizer::kernels::adam {
                     const float x = param[prim];
                     const float sig = 1.0f / (1.0f + expf(-x));
                     const float deriv = (x > 0.0f) ? 0.25f : (sig * (1.0f - sig));
-                    extra_grad[0] += (gut_reg.opacity_reg_weight / static_cast<float>(n_prims)) * deriv;
+                    const float coef = gut_reg.opacity_reg_weight / static_cast<float>(n_prims);
+                    extra_grad[0] += coef * deriv;
+                    if (gut_reg.opacity_loss_out != nullptr) {
+                        local_opacity_loss = coef * fmaxf(sig, 0.5f + 0.25f * x);
+                    }
                 }
             }
 
@@ -531,7 +681,6 @@ namespace fast_lfs::optimizer::kernels::adam {
                 screen_share_penalty > 0.0f && ss_val > screen_share_limit;
             const float step_dlog_s = apply_step ? (catchup_dlog_s + (do_step ? half_log_b2 : 0.0f)) : 0.0f;
 
-            bool scale_updated = false;
 #pragma unroll
             for (int i = 0; i < kMaxAttr; ++i) {
                 if (i >= row)
@@ -539,7 +688,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                 const int64_t cell = base_cell + i;
                 float grad = 0.0f;
                 if (!flush_only && param_grad != nullptr) {
-                    const float p_pre = ent.clamp_sh0_nonneg ? param[cell] : 0.0f;
+                    const float p_pre = (ent.clamp_sh0_nonneg && i < 3) ? (cache_sh0_vals ? sh0_val[i] : param[cell]) : 0.0f;
                     float raw_grad = 0.0f;
                     if (grad_row >= 0) {
                         const int64_t grad_cell = static_cast<int64_t>(grad_row) * grad_stride + i;
@@ -615,7 +764,12 @@ namespace fast_lfs::optimizer::kernels::adam {
                     prim_us = C::g1g2_to_us_with_sqrt(m, sqrt_v);
                 }
                 if (param_sub != 0.0f) {
-                    param[cell] -= param_sub;
+                    if (cache_sh0_vals && i < 3) {
+                        sh0_val[i] -= param_sub;
+                        param[cell] = sh0_val[i];
+                    } else {
+                        param[cell] -= param_sub;
+                    }
                     scale_updated = true;
                 }
                 us_u[i] = prim_us.x;
@@ -653,16 +807,46 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
         }
 
-        if (!flush_only && ent.sh0_oob_block != nullptr &&
-            ent.apply_gut_dc_reg && n_attr == 3 && gut_reg.dc_weight > 0.0f) {
+        if (!flush_only) {
+            if (ent.apply_gut_scale_reg && n_attr == 3) {
+                if (gut_reg.scale_loss_out != nullptr && gut_reg.log_scale_weight > 0.0f) {
+                    const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_scale_loss);
+                    if (threadIdx.x == 0 && block_sum != 0.0f) {
+                        atomicAdd(gut_reg.scale_loss_out, block_sum);
+                    }
+                }
+                if (gut_reg.erank_loss_out != nullptr && gut_reg.erank_weight > 0.0f) {
+                    const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_erank_loss);
+                    if (threadIdx.x == 0 && block_sum != 0.0f) {
+                        atomicAdd(gut_reg.erank_loss_out, block_sum);
+                    }
+                }
+            }
+            if (ent.apply_gut_dc_reg && n_attr == 3 &&
+                gut_reg.dc_loss_out != nullptr && gut_reg.dc_weight > 0.0f) {
+                const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_dc_loss);
+                if (threadIdx.x == 0 && block_sum != 0.0f) {
+                    atomicAdd(gut_reg.dc_loss_out, block_sum);
+                }
+            }
+            if (ent.apply_gut_opacity_reg && n_attr == 1 &&
+                gut_reg.opacity_loss_out != nullptr && gut_reg.opacity_reg_weight > 0.0f) {
+                const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_opacity_loss);
+                if (threadIdx.x == 0 && block_sum != 0.0f) {
+                    atomicAdd(gut_reg.opacity_loss_out, block_sum);
+                }
+            }
+        }
+
+        if (track_sh0_oob) {
             bool still_oob = false;
             if (in_range) {
                 constexpr float kSh0 = 0.28209479177387814f;
                 const float lo_limit = -0.5f / kSh0;
                 const float hi_limit = (fmaxf(gut_reg.dc_max_rgb, 1.0f) - 0.5f) / kSh0;
-                const float v0 = param[3 * prim + 0];
-                const float v1 = param[3 * prim + 1];
-                const float v2 = param[3 * prim + 2];
+                const float v0 = sh0_val[0];
+                const float v1 = sh0_val[1];
+                const float v2 = sh0_val[2];
                 still_oob = (v0 > hi_limit || v0 < lo_limit ||
                              v1 > hi_limit || v1 < lo_limit ||
                              v2 > hi_limit || v2 < lo_limit);
@@ -670,6 +854,42 @@ namespace fast_lfs::optimizer::kernels::adam {
             const bool any_oob = (__syncthreads_or(still_oob) != 0);
             if (threadIdx.x == 0) {
                 ent.sh0_oob_block[bidx] = any_oob ? 1u : 0u;
+            }
+        }
+
+        if (ent.chunk_aabb != nullptr && n_attr == 3) {
+            if (__syncthreads_or(scale_updated)) {
+                constexpr float kAabbMax = 3.402823466e+38f;
+                float mx = kAabbMax, my = kAabbMax, mz = kAabbMax;
+                float Mx = -kAabbMax, My = -kAabbMax, Mz = -kAabbMax;
+                if (in_range) {
+                    const float px = param[static_cast<int64_t>(prim) * 3 + 0];
+                    const float py = param[static_cast<int64_t>(prim) * 3 + 1];
+                    const float pz = param[static_cast<int64_t>(prim) * 3 + 2];
+                    if (isfinite(px) && isfinite(py) && isfinite(pz)) {
+                        mx = Mx = px;
+                        my = My = py;
+                        mz = Mz = pz;
+                    }
+                }
+                block_reduce_aabb_256(mx, my, mz, Mx, My, Mz,
+                                      reinterpret_cast<float4*>(ent.chunk_aabb) + 2 * bidx);
+            }
+        }
+
+        if (ent.chunk_max_log_scale != nullptr && n_attr == 3) {
+            if (__syncthreads_or(scale_updated)) {
+                constexpr float kNegMax = -3.402823466e+38f;
+                float smax = kNegMax;
+                if (in_range) {
+                    const float s0 = param[static_cast<int64_t>(prim) * 3 + 0];
+                    const float s1 = param[static_cast<int64_t>(prim) * 3 + 1];
+                    const float s2 = param[static_cast<int64_t>(prim) * 3 + 2];
+                    if (!isnan(s0)) smax = fmaxf(smax, s0);
+                    if (!isnan(s1)) smax = fmaxf(smax, s1);
+                    if (!isnan(s2)) smax = fmaxf(smax, s2);
+                }
+                block_reduce_max_256(smax, ent.chunk_max_log_scale + bidx);
             }
         }
 
@@ -734,6 +954,8 @@ namespace fast_lfs::optimizer::kernels::adam {
 
     __global__ void ray_depth_propose_cu(const RayDepthStepArgs args) {
         namespace rd = geosun::splat::training::ray_depth;
+        if (args.active_block_bp != nullptr && args.active_block_bp[blockIdx.x] == 0u)
+            return;
         const int prim = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (prim >= args.n)
             return;
@@ -758,13 +980,43 @@ namespace fast_lfs::optimizer::kernels::adam {
 
     __global__ void ray_depth_commit_cu(const RayDepthStepArgs args) {
         namespace rd = geosun::splat::training::ray_depth;
+        if (args.active_block_bp != nullptr && args.active_block_bp[blockIdx.x] == 0u)
+            return;
         const int prim = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (prim >= args.n)
             return;
         const float dt = args.proposals[prim];
         const int64_t b3 = static_cast<int64_t>(prim) * 3;
+        const bool observed = (dt != rd::kNotObserved);
         rd::commit(args.state + static_cast<int64_t>(prim) * rd::kStateStride, args.means + b3,
-                   args.log_scales + b3, args.camera, dt, dt != rd::kNotObserved, args.far_limit);
+                   args.log_scales + b3, args.camera, dt, observed, args.far_limit);
+        if (args.chunk_aabb != nullptr && observed && dt != 0.0f) {
+            const float px = args.means[b3 + 0];
+            const float py = args.means[b3 + 1];
+            const float pz = args.means[b3 + 2];
+            if (isfinite(px) && isfinite(py) && isfinite(pz)) {
+                float* const box = args.chunk_aabb + static_cast<size_t>(blockIdx.x) * 8u;
+                atomic_min_float_guarded(box + 0, px);
+                atomic_min_float_guarded(box + 1, py);
+                atomic_min_float_guarded(box + 2, pz);
+                atomic_max_float_guarded(box + 4, px);
+                atomic_max_float_guarded(box + 5, py);
+                atomic_max_float_guarded(box + 6, pz);
+            }
+        }
+        if (args.chunk_max_log_scale != nullptr && observed && dt != 0.0f) {
+            const float s0 = args.log_scales[b3 + 0];
+            const float s1 = args.log_scales[b3 + 1];
+            const float s2 = args.log_scales[b3 + 2];
+            constexpr float kNegMax = -3.402823466e+38f;
+            float smax = kNegMax;
+            if (!isnan(s0)) smax = fmaxf(smax, s0);
+            if (!isnan(s1)) smax = fmaxf(smax, s1);
+            if (!isnan(s2)) smax = fmaxf(smax, s2);
+            if (smax > kNegMax) {
+                atomic_max_float_guarded(args.chunk_max_log_scale + blockIdx.x, smax);
+            }
+        }
     }
 
     // Expand block bounds to include (u,log_s)=(0,0) so encode_us(0,0) is

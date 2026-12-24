@@ -508,6 +508,7 @@ namespace geosun::splat::core {
             splat_data._scene_scale = new_scene_scale;
         }
 
+        splat_data.invalidate_chunk_aabb();
         LOG_DEBUG("Transformed {} gaussians", num_points);
         return splat_data;
     }
@@ -809,6 +810,7 @@ namespace geosun::splat::core {
             splat_data._scene_scale = sorted_dists.first[num_required_splat / 2].item();
         }
 
+        splat_data.invalidate_chunk_aabb();
         LOG_DEBUG("Successfully selected {} random splats in-place (scale: {:.4f} -> {:.4f})",
                   num_required_splat, old_scene_scale, splat_data._scene_scale);
     }

@@ -12,14 +12,6 @@
 
 namespace gsplat_lfs {
 
-    inline bool gut_profile_enabled() {
-        static const bool enabled = [] {
-            const char* v = std::getenv("GSPLAT_GUT_PROFILE");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
-        return enabled;
-    }
-
     enum class GutProfStage : int {
         ProjUT = 0,
         ShGeomFwd,
@@ -29,8 +21,74 @@ namespace gsplat_lfs {
         RasterFwd,
         RasterBwd,
         GeomShBwd,
+        BwdFusedSh0,
+        BwdFusedSb,
+        BwdScreenShare,
+        OptVisReg,
+        OptAppear,
+        OptNoise,
+        OptRayDepthProp,
+        OptAdamBatch,
+        OptRayDepthComm,
+        OptPostStep,
+        LossRoi,
+        LossAppearFwd,
+        LossPhoto,
+        LossDepth,
+        LossNormal,
+        LossDistort,
+        LossErrMap,
+        LossAppearBwd,
+        LossSkyboxBwd,
+        OptCalib,
+        OptPostBwd,
+        OptSkybox,
+        OptReadback,
         Count
     };
+
+#ifdef GSPLAT_DELIVERY_MODE
+
+    // Delivery builds strip all substage profiler state, env lookups, stage strings, and stderr output.
+    inline constexpr bool gut_profile_enabled() noexcept {
+        return false;
+    }
+
+    class GutSubstageProfiler {
+    public:
+        static GutSubstageProfiler& instance() noexcept {
+            static GutSubstageProfiler inst;
+            return inst;
+        }
+        void begin_fwd(uint32_t, cudaStream_t) noexcept {}
+        void begin_bwd(cudaStream_t) noexcept {}
+        void prepare_speculative_retry() noexcept {}
+        void end_bwd() noexcept {}
+        void mark_start(GutProfStage, cudaStream_t) noexcept {}
+        void mark_stop(GutProfStage, cudaStream_t) noexcept {}
+        void record_chunk_cull(uint32_t, uint32_t) noexcept {}
+        void record_vis_nnz(uint32_t) noexcept {}
+        void sample_active_blocks(const uint8_t*, uint32_t, cudaStream_t) noexcept {}
+        void sample_tiles(const int32_t*, uint32_t, int64_t, cudaStream_t) noexcept {}
+        void shutdown() noexcept {}
+    };
+
+    struct GutProfScope {
+        GutProfScope(GutProfStage, cudaStream_t) noexcept {}
+        ~GutProfScope() noexcept = default;
+        GutProfScope(const GutProfScope&) = delete;
+        GutProfScope& operator=(const GutProfScope&) = delete;
+    };
+
+#else
+
+    inline bool gut_profile_enabled() {
+        static const bool enabled = [] {
+            const char* v = std::getenv("GSPLAT_GUT_PROFILE");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        return enabled;
+    }
 
     class GutSubstageProfiler {
     public:
@@ -89,8 +147,12 @@ namespace gsplat_lfs {
             std::lock_guard lock(mu_);
             retry_pending_ = false;
             if (fwd_calls_ > kWarmupCalls && (fwd_calls_ % kReportStride == 0)) {
-                // Harvest all completed slots except the last few in flight.
-                for (auto& s : slots_) {
+                // Harvest all completed slots except the currently active one (whose post-bwd
+                // optim scopes have not finished recording yet).
+                for (int i = 0; i < kRingSize; ++i) {
+                    if (i == active_slot_)
+                        continue;
+                    auto& s = slots_[i];
                     if (s.occupied && s.mask != 0 && cudaEventQuery(s.last_event) == cudaSuccess) {
                         harvest_slot(s);
                     }
@@ -120,7 +182,49 @@ namespace gsplat_lfs {
             const int idx = static_cast<int>(stage);
             cudaEventRecord(s.stop[idx], stream);
             s.last_event = s.stop[idx];
-            s.mask |= (1u << idx);
+            s.mask |= (uint64_t{1} << idx);
+        }
+
+        void record_chunk_cull(const uint32_t culled_blocks, const uint32_t total_blocks) {
+            if (!gut_profile_enabled() || total_blocks == 0u)
+                return;
+            std::lock_guard lock(mu_);
+            if (active_slot_ < 0 || !slots_[active_slot_].occupied || slots_[active_slot_].warmup)
+                return;
+            ++chunk_cull_samples_;
+            sum_culled_blocks_ += static_cast<double>(culled_blocks);
+            sum_total_blocks_ += static_cast<double>(total_blocks);
+        }
+
+        void record_vis_nnz(const uint32_t nnz) {
+            if (!gut_profile_enabled())
+                return;
+            std::lock_guard lock(mu_);
+            if (active_slot_ < 0 || !slots_[active_slot_].occupied || slots_[active_slot_].warmup)
+                return;
+            ++vis_nnz_samples_;
+            sum_vis_nnz_ += static_cast<double>(nnz);
+        }
+
+        void sample_active_blocks(const uint8_t* active_block_bp, const uint32_t n_blocks,
+                                  cudaStream_t stream) {
+            if (!gut_profile_enabled() || active_block_bp == nullptr || n_blocks == 0u)
+                return;
+            std::lock_guard lock(mu_);
+            if (fwd_calls_ <= kWarmupCalls || (fwd_calls_ % 100 != 0))
+                return;
+            std::vector<uint8_t> host(n_blocks);
+            if (cudaMemcpyAsync(host.data(), active_block_bp, n_blocks, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+                return;
+            if (cudaStreamSynchronize(stream) != cudaSuccess)
+                return;
+            uint32_t active = 0u;
+            for (uint8_t v : host) {
+                active += (v != 0u) ? 1u : 0u;
+            }
+            ++active_block_samples_;
+            sum_active_blocks_ += static_cast<double>(active);
+            sum_active_total_blocks_ += static_cast<double>(n_blocks);
         }
 
         void sample_tiles(const int32_t* tile_offsets, uint32_t n_tiles, int64_t n_isects,
@@ -170,6 +274,31 @@ namespace gsplat_lfs {
             max_tile_max_ = std::max(max_tile_max_, mx);
         }
 
+        void shutdown() noexcept {
+            std::lock_guard lock(mu_);
+            if (!initialized_)
+                return;
+            for (auto& s : slots_) {
+                if (s.occupied) {
+                    harvest_slot(s);
+                }
+                for (int i = 0; i < kStages; ++i) {
+                    if (s.start[i]) {
+                        (void)cudaEventDestroy(s.start[i]);
+                        s.start[i] = nullptr;
+                    }
+                    if (s.stop[i]) {
+                        (void)cudaEventDestroy(s.stop[i]);
+                        s.stop[i] = nullptr;
+                    }
+                }
+            }
+            initialized_ = false;
+            if (steady_frames_ > 0) {
+                print_summary("final");
+            }
+        }
+
     private:
         static constexpr int kStages = static_cast<int>(GutProfStage::Count);
         static constexpr int kRingSize = 32;
@@ -180,7 +309,7 @@ namespace gsplat_lfs {
             bool occupied = false;
             bool warmup = false;
             uint32_t N = 0;
-            uint32_t mask = 0;
+            uint64_t mask = 0;
             int64_t n_isects = 0;
             cudaStream_t stream = nullptr;
             cudaEvent_t last_event = nullptr;
@@ -190,22 +319,7 @@ namespace gsplat_lfs {
 
         GutSubstageProfiler() = default;
         ~GutSubstageProfiler() {
-            if (!initialized_)
-                return;
-            for (auto& s : slots_) {
-                if (s.occupied) {
-                    harvest_slot(s);
-                }
-                for (int i = 0; i < kStages; ++i) {
-                    if (s.start[i])
-                        (void)cudaEventDestroy(s.start[i]);
-                    if (s.stop[i])
-                        (void)cudaEventDestroy(s.stop[i]);
-                }
-            }
-            if (steady_frames_ > 0) {
-                print_summary("final");
-            }
+            shutdown();
         }
 
         void ensure_init() {
@@ -224,12 +338,18 @@ namespace gsplat_lfs {
             if (!s.occupied)
                 return;
             if (!s.warmup && s.mask != 0) {
-                (void)cudaEventSynchronize(s.last_event);
+                // Stages within a frame may execute on multiple streams (e.g. training_stream_
+                // and Adam's batch_stream); synchronize every recorded stage stop event.
+                for (int i = 0; i < kStages; ++i) {
+                    if ((s.mask & (uint64_t{1} << i)) != 0 && s.stop[i] != nullptr) {
+                        (void)cudaEventSynchronize(s.stop[i]);
+                    }
+                }
                 ++steady_frames_;
                 sum_N_ += static_cast<double>(s.N);
                 sum_isects_ += static_cast<double>(s.n_isects);
                 for (int i = 0; i < kStages; ++i) {
-                    if ((s.mask & (1u << i)) != 0) {
+                    if ((s.mask & (uint64_t{1} << i)) != 0) {
                         float ms = 0.0f;
                         if (cudaEventElapsedTime(&ms, s.start[i], s.stop[i]) == cudaSuccess) {
                             sum_ms_[i] += static_cast<double>(ms);
@@ -247,23 +367,60 @@ namespace gsplat_lfs {
                 return;
             static constexpr const char* kNames[kStages] = {
                 "proj_ut", "sh_geom_fwd", "isect_depth_sort", "isect_count_scan",
-                "isect_fill_sort", "raster_fwd", "raster_bwd", "geom_sh_bwd"};
+                "isect_fill_sort", "raster_fwd", "raster_bwd", "geom_sh_bwd",
+                "  bwd_fused_sh0", "  bwd_fused_sb", "  bwd_screen_sh",
+                "opt_vis_reg", "opt_appear", "opt_noise",
+                "opt_ray_propose", "opt_adam_batch", "opt_ray_commit", "opt_post_step",
+                "loss_roi", "loss_appear_fwd", "loss_photo", "loss_depth",
+                "loss_normal", "loss_distort", "loss_err_map",
+                "loss_appear_bwd", "loss_skybox_bwd",
+                "opt_calib", "opt_post_bwd", "opt_skybox", "opt_readback"};
             const double inv_f = 1.0 / static_cast<double>(steady_frames_);
-            std::fprintf(stderr, "\n[GSPLAT_GUT_PROFILE:%s] steady_frames=%llu avg_N=%.0f avg_n_isects=%.0f\n",
+            const double avg_nnz = vis_nnz_samples_ > 0 ? (sum_vis_nnz_ / static_cast<double>(vis_nnz_samples_)) : 0.0;
+            std::fprintf(stderr, "\n[GSPLAT_GUT_PROFILE:%s] steady_frames=%llu avg_N=%.0f avg_nnz=%.0f avg_n_isects=%.0f\n",
                          tag, static_cast<unsigned long long>(steady_frames_),
-                         sum_N_ * inv_f, sum_isects_ * inv_f);
-            double fwd_sum = 0.0, bwd_sum = 0.0;
+                         sum_N_ * inv_f, avg_nnz, sum_isects_ * inv_f);
+            double fwd_sum = 0.0, bwd_sum = 0.0, loss_sum = 0.0, opt_sum = 0.0;
             for (int i = 0; i < kStages; ++i) {
                 const double avg = count_ms_[i] > 0 ? sum_ms_[i] / static_cast<double>(count_ms_[i]) : 0.0;
                 std::fprintf(stderr, "  %-18s: %7.3f ms (n=%llu)\n",
                              kNames[i], avg, static_cast<unsigned long long>(count_ms_[i]));
                 if (i <= static_cast<int>(GutProfStage::RasterFwd))
                     fwd_sum += avg;
-                else
+                else if (i <= static_cast<int>(GutProfStage::GeomShBwd))
                     bwd_sum += avg;
+                else if (i >= static_cast<int>(GutProfStage::LossRoi) &&
+                         i <= static_cast<int>(GutProfStage::LossSkyboxBwd))
+                    loss_sum += avg;
+                else if ((i >= static_cast<int>(GutProfStage::OptVisReg) &&
+                          i <= static_cast<int>(GutProfStage::OptPostStep)) ||
+                         i >= static_cast<int>(GutProfStage::OptCalib)) {
+                    if (i != static_cast<int>(GutProfStage::OptPostBwd))
+                        opt_sum += avg;
+                }
             }
-            std::fprintf(stderr, "  %-18s: %7.3f ms | %-18s: %7.3f ms\n",
-                         "sum_fwd_substages", fwd_sum, "sum_bwd_substages", bwd_sum);
+            std::fprintf(stderr, "  sum_fwd=%.3f ms | sum_loss=%.3f ms | sum_bwd=%.3f ms | sum_opt=%.3f ms\n",
+                         fwd_sum, loss_sum, bwd_sum, opt_sum);
+            if (chunk_cull_samples_ > 0 && sum_total_blocks_ > 0.0) {
+                const double inv_c = 1.0 / static_cast<double>(chunk_cull_samples_);
+                const double pct = 100.0 * sum_culled_blocks_ / sum_total_blocks_;
+                std::fprintf(stderr,
+                             "  %-18s: %6.2f%% (culled=%.0f/%.0f blocks, n=%llu)\n",
+                             "chunk_cull", pct,
+                             sum_culled_blocks_ * inv_c,
+                             sum_total_blocks_ * inv_c,
+                             static_cast<unsigned long long>(chunk_cull_samples_));
+            }
+            if (active_block_samples_ > 0 && sum_active_total_blocks_ > 0.0) {
+                const double inv_a = 1.0 / static_cast<double>(active_block_samples_);
+                const double pct = 100.0 * sum_active_blocks_ / sum_active_total_blocks_;
+                std::fprintf(stderr,
+                             "  %-18s: %6.2f%% (active=%.0f/%.0f blocks, n=%llu)\n",
+                             "adam_active_blk", pct,
+                             sum_active_blocks_ * inv_a,
+                             sum_active_total_blocks_ * inv_a,
+                             static_cast<unsigned long long>(active_block_samples_));
+            }
             if (tile_samples_ > 0) {
                 const double inv_t = 1.0 / static_cast<double>(tile_samples_);
                 std::fprintf(stderr,
@@ -288,6 +445,15 @@ namespace gsplat_lfs {
         double sum_isects_ = 0.0;
         std::array<double, kStages> sum_ms_{};
         std::array<uint64_t, kStages> count_ms_{};
+
+        uint64_t chunk_cull_samples_ = 0;
+        double sum_culled_blocks_ = 0.0;
+        double sum_total_blocks_ = 0.0;
+        uint64_t vis_nnz_samples_ = 0;
+        double sum_vis_nnz_ = 0.0;
+        uint64_t active_block_samples_ = 0;
+        double sum_active_blocks_ = 0.0;
+        double sum_active_total_blocks_ = 0.0;
 
         uint64_t tile_samples_ = 0;
         double sum_occ_tiles_ = 0.0;
@@ -316,5 +482,7 @@ namespace gsplat_lfs {
         GutProfScope(const GutProfScope&) = delete;
         GutProfScope& operator=(const GutProfScope&) = delete;
     };
+
+#endif // GSPLAT_DELIVERY_MODE
 
 } // namespace gsplat_lfs
