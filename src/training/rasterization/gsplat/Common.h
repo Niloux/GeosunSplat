@@ -217,6 +217,22 @@ namespace gsplat_lfs {
     }
 
     //
+    // Per-splat color/feature buffer stride in floats for a given render output channel count.
+    // Render output planes (`render_colors`, `v_render_colors`, `backgrounds`) keep full `channels`
+    // (`1`, `3`, `4`, `8`), whereas per-splat `colors` and `v_colors` drop ray-derived channels:
+    //   - channels == 8 (RGB_D_N): 6 floats [R, G, B, Nx, Ny, Nz] (Ch3 Depth & Ch7 DepthSq are ray-derived)
+    //   - channels == 4 (RGB_D):   3 floats [R, G, B]             (Ch3 Depth is ray-derived)
+    //   - channels == 3 (RGB):     3 floats [R, G, B]
+    //   - channels == 1 (D/ED):    1 float  (unused placeholder)
+    //
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    inline constexpr uint32_t splat_color_stride_for_channels(const uint32_t channels) noexcept {
+        return (channels == 8u) ? 6u : ((channels == 4u) ? 3u : channels);
+    }
+
+    //
     // Convenience typedefs for CUDA types
     //
     using vec2 = glm::vec<2, float>;

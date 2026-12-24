@@ -3587,12 +3587,16 @@ namespace geosun::splat::training::kernels {
         }
 
         // Forward: 32x16 wide tile (32x8 threads, 2 rows/thread), full-warp 128B coalescing, S=4 H / S=2 V.
+        // Fuses L1 + blur-tolerant SSIM loss sum and denominator sum directly in registers via double-precision
+        // warp/block reduction into `accum_out[2] = {loss_sum, denom_sum}`, eliminating `blend_map` and the
+        // separate full-frame reduction passes.
         template <bool Masked, bool SameInput, int R, typename TargetT, typename MaskT>
         __global__ void __launch_bounds__(BT_THREADS, 3) blurTolerantForwardCUDA(
             const int H, const int W, const int CH, const float ssim_weight, const float* __restrict__ xc,
             const float* __restrict__ xr, const TargetT* __restrict__ y, const MaskT* __restrict__ mask,
+            const float* __restrict__ denom_weight, const float fixed_denom,
             const BlurTaps taps, Half4* __restrict__ sharp, Half4* __restrict__ blurred, float* __restrict__ ssim_map,
-            float* __restrict__ cs_map, float* __restrict__ blend_map) {
+            float* __restrict__ cs_map, double* __restrict__ accum_out) {
             constexpr int EX = BT_SX + 2 * R;
             constexpr int EY = BT_SY + 2 * R;
             constexpr int kKeepWords = (EY * EX + 31) / 32;
@@ -3613,7 +3617,42 @@ namespace geosun::splat::training::kernels {
                 float rows1[EY][BT_SX];
                 MomentRows<SameInput> moments;
                 float mask_scratch[BT_SY][BT_TILE_X];
+                double reduce_buf[16];
             } s;
+
+            const auto reduce_and_atomic_add = [&](double val_loss, double val_denom) {
+                const int tid = threadIdx.y * BT_BLK_X + threadIdx.x;
+                const int warp = tid >> 5;
+                const int lane = tid & 31;
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    val_loss += __shfl_down_sync(0xffffffffu, val_loss, offset);
+                    val_denom += __shfl_down_sync(0xffffffffu, val_denom, offset);
+                }
+                __syncthreads();
+                if (lane == 0) {
+                    s.reduce_buf[warp] = val_loss;
+                    s.reduce_buf[8 + warp] = val_denom;
+                }
+                __syncthreads();
+                if (warp == 0) {
+                    double bl = (lane < 8) ? s.reduce_buf[lane] : 0.0;
+                    double bd = (lane < 8) ? s.reduce_buf[8 + lane] : 0.0;
+#pragma unroll
+                    for (int offset = 4; offset > 0; offset >>= 1) {
+                        bl += __shfl_down_sync(0xffffffffu, bl, offset);
+                        bd += __shfl_down_sync(0xffffffffu, bd, offset);
+                    }
+                    if (lane == 0) {
+                        if (bl != 0.0) {
+                            atomicAdd(&accum_out[0], bl);
+                        }
+                        if (bd != 0.0) {
+                            atomicAdd(&accum_out[1], bd);
+                        }
+                    }
+                }
+            };
 
             float inv_window[2] = {1.f, 1.f};
             float center[2] = {1.f, 1.f};
@@ -3625,6 +3664,7 @@ namespace geosun::splat::training::kernels {
                 const bool any_here = (in_image[0] && center[0] != 0.0f) || (in_image[1] && center[1] != 0.0f);
                 if (!__syncthreads_or(any_here)) { // no loss term in the block
                     const Half4 zero4 = {__float2half2_rn(0.f), __float2half2_rn(0.f)};
+                    double thr_denom = 0.0;
 #pragma unroll
                     for (int row = 0; row < 2; ++row) {
                         if (in_image[row]) {
@@ -3632,9 +3672,14 @@ namespace geosun::splat::training::kernels {
                                 sharp[(b * CH + c) * num_pix + pix[row]] = zero4;
                                 blurred[(b * CH + c) * num_pix + pix[row]] = zero4;
                             }
-                            ssim_map[b * num_pix + pix[row]] = cs_map[b * num_pix + pix[row]] =
-                                blend_map[b * num_pix + pix[row]] = 1.f;
+                            ssim_map[b * num_pix + pix[row]] = cs_map[b * num_pix + pix[row]] = 1.f;
+                            if (b == 0 && denom_weight != nullptr && fixed_denom == 0.f) {
+                                thr_denom += static_cast<double>(denom_weight[pix[row]]);
+                            }
                         }
+                    }
+                    if (b == 0 && denom_weight != nullptr && fixed_denom == 0.f) {
+                        reduce_and_atomic_add(0.0, thr_denom);
                     }
                     return;
                 }
@@ -3690,7 +3735,7 @@ namespace geosun::splat::training::kernels {
                     });
             }
 
-            float ssim_sum[2] = {0.f, 0.f}, blend_sum[2] = {0.f, 0.f}, cs_sum[2] = {0.f, 0.f};
+            float ssim_sum[2] = {0.f, 0.f}, blend_sum[2] = {0.f, 0.f}, cs_sum[2] = {0.f, 0.f}, l1_sum[2] = {0.f, 0.f};
             for (int c = 0; c < CH; ++c) {
                 const int plane = (b * CH + c) * num_pix;
                 __syncthreads();
@@ -3716,6 +3761,18 @@ namespace geosun::splat::training::kernels {
                     photo[yy + HALO][xx + HALO] = at.inside(yy, xx) ? pixel_value(y, plane + at.index(yy, xx)) : 0.f;
                 });
                 __syncthreads();
+#pragma unroll
+                for (int row = 0; row < 2; ++row) {
+                    if (in_image[row]) {
+                        const float pc = [&]() {
+                            if constexpr (SameInput)
+                                return source[ty0 + row + HALO + R][tx + HALO + R];
+                            else
+                                return source[ty0 + row + HALO + R][tx + HALO + R].x;
+                        }();
+                        l1_sum[row] += fabsf(pc - photo[ty0 + row + HALO][tx + HALO]);
+                    }
+                }
                 float mc0[2], mr0[2], mrr0[2], mry0[2], my0[2], myy0[2], mc1[2], mr1[2], mrr1[2], mry1[2];
                 if constexpr (SameInput) {
                     float ms4[2][4], mb4[2][4];
@@ -3803,14 +3860,63 @@ namespace geosun::splat::training::kernels {
                 }
             }
             const float inv_c = 1.f / static_cast<float>(CH);
+            const float l1_weight = 1.f - ssim_weight;
+            double thr_loss = 0.0;
+            double thr_denom = 0.0;
 #pragma unroll
             for (int row = 0; row < 2; ++row) {
                 if (in_image[row]) {
                     const bool kept = !Masked || center[row] > 0.f;
                     ssim_map[b * num_pix + pix[row]] = kept ? ssim_sum[row] * inv_c : 1.f;
                     cs_map[b * num_pix + pix[row]] = kept ? cs_sum[row] * inv_c : 1.f;
-                    blend_map[b * num_pix + pix[row]] = kept ? blend_sum[row] * inv_c : 1.f;
+                    const float bm = kept ? (blend_sum[row] * inv_c) : 1.f;
+                    if constexpr (Masked) {
+                        const float raw_w = at.weight(ty0 + row, tx);
+                        if (raw_w > 0.f) {
+                            thr_loss += static_cast<double>(
+                                raw_w * (l1_weight * l1_sum[row] + static_cast<float>(CH) * ssim_weight * (1.f - bm)));
+                        }
+                        if (b == 0 && fixed_denom == 0.f) {
+                            if (denom_weight != nullptr) {
+                                thr_denom += static_cast<double>(denom_weight[pix[row]]);
+                            } else {
+                                thr_denom += static_cast<double>(raw_w);
+                            }
+                        }
+                    } else if (at.valid(ty0 + row, tx)) {
+                        thr_loss += static_cast<double>(
+                            l1_weight * l1_sum[row] + static_cast<float>(CH) * ssim_weight * (1.f - bm));
+                    }
                 }
+            }
+            reduce_and_atomic_add(thr_loss, thr_denom);
+        }
+
+        __global__ void blurTolerantFinalizeLossCUDA(
+            const double* __restrict__ accum_in,
+            float* __restrict__ loss_out,
+            float* __restrict__ mask_sum_out,
+            const bool masked,
+            const float fixed_denom,
+            const double unmasked_valid_count,
+            const int N,
+            const int CH) {
+            if (threadIdx.x != 0 || blockIdx.x != 0) {
+                return;
+            }
+            if (masked) {
+                if (fixed_denom > 0.f) {
+                    loss_out[0] = static_cast<float>(accum_in[0] / static_cast<double>(fixed_denom));
+                } else {
+                    const double norm = accum_in[1] * static_cast<double>(N) * static_cast<double>(CH) +
+                                        static_cast<double>(SSIM_EPSILON);
+                    loss_out[0] = static_cast<float>(accum_in[0] / norm);
+                    if (mask_sum_out != nullptr) {
+                        mask_sum_out[0] = static_cast<float>(norm);
+                    }
+                }
+            } else {
+                loss_out[0] = static_cast<float>(accum_in[0] / unmasked_valid_count);
             }
         }
 
@@ -3986,41 +4092,46 @@ namespace geosun::splat::training::kernels {
             using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(m)>>;
             constexpr bool Masked = std::is_same_v<std::remove_reference_t<decltype(aws)>, MaskedDecoupledFusedL1SSIMWorkspace>;
             // The sharp branch, the maps and the corrected-image gradient live in the decoupled workspace. The
-            // blurred branch's partials, the branch pass's images, the map the loss reduces and the raw-render
-            // gradient are read only until the gradients are formed: step scratch.
+            // blurred branch's partials, the branch pass's images, and the raw-render gradient live in step scratch.
+            // Loss & denominator sums are reduced inline in blurTolerantForwardCUDA (no blend_map needed).
             aws.ensure_size(dims);
             const auto aligned = [](const size_t bytes) { return (bytes + 255) & ~size_t{255}; };
             const size_t image = static_cast<size_t>(N) * C * H * W, quads = aligned(image * 8), pairs = aligned(image * 4);
-            const size_t blend = aligned(static_cast<size_t>(N) * H * W * 4);
-            char* const base = arena.take_step_scratch(2 * quads + pairs + blend + (decoupled ? image * 4 : 0), "loss.blur_tolerant");
+            char* const base = arena.take_step_scratch(2 * quads + pairs + (decoupled ? image * 4 : 0), "loss.blur_tolerant");
             const auto sharp = reinterpret_cast<Half4*>(base);
             const auto blurred = reinterpret_cast<Half4*>(base + quads);
             const auto vu = reinterpret_cast<__half2*>(base + 2 * quads);
-            const auto blend_map = reinterpret_cast<float*>(base + 2 * quads + pairs);
-            Tensor raw_grad = decoupled ? Tensor::from_blob(base + 2 * quads + pairs + blend, corrected.shape(), geosun::splat::core::Device::CUDA,
+            Tensor raw_grad = decoupled ? Tensor::from_blob(base + 2 * quads + pairs, corrected.shape(), geosun::splat::core::Device::CUDA,
                                                             DataType::Float32, stream)
                                         : Tensor{};
+            auto* const accum_d = reinterpret_cast<double*>(aws.reduction_temp.template ptr<float>());
+            LFS_CUDA_CHECK(cudaMemsetAsync(accum_d, 0, 2 * sizeof(double), stream));
+            const float* const dw_ptr = Masked ? denominator_weight_ptr(denominator_weight, H, W) : nullptr;
+            const float fixed_denom = Masked ? denominator : 0.0f;
             dispatch_blur_radius(taps.radius, [&](auto radius) {
                 constexpr int R = decltype(radius)::value;
                 const bool same_input = (corrected.ptr<float>() == raw.ptr<float>());
                 if (same_input) {
                     blurTolerantForwardCUDA<Masked, true, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
-                        H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m, taps, sharp, blurred,
-                        aws.ssim_map.template ptr<float>(), aws.cs_map.template ptr<float>(), blend_map);
+                        H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m,
+                        dw_ptr, fixed_denom, taps, sharp, blurred,
+                        aws.ssim_map.template ptr<float>(), aws.cs_map.template ptr<float>(), accum_d);
                 } else {
                     blurTolerantForwardCUDA<Masked, false, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
-                        H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m, taps, sharp, blurred,
-                        aws.ssim_map.template ptr<float>(), aws.cs_map.template ptr<float>(), blend_map);
+                        H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m,
+                        dw_ptr, fixed_denom, taps, sharp, blurred,
+                        aws.ssim_map.template ptr<float>(), aws.cs_map.template ptr<float>(), accum_d);
                 }
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_forward");
                 float chain;
                 const float* mask_sum_device = nullptr;
+                const double unmasked_valid =
+                    static_cast<double>(static_cast<size_t>(N) * C * (H > 10 ? H - 10 : H) * (W > 10 ? W - 10 : W));
                 if constexpr (Masked) {
-                    launch_masked_fused_l1_ssim_mean_device(corrected.ptr<float>(), y, blend_map, m, ssim_weight,
-                                                            aws.reduction_temp.template ptr<float>(),
-                                                            aws.masked_loss.template ptr<float>(),
-                                                            aws.mask_sum.template ptr<float>(), N, C, H, W, stream, denominator,
-                                                            denominator_weight_ptr(denominator_weight, H, W));
+                    blurTolerantFinalizeLossCUDA<<<1, 1, 0, stream>>>(
+                        accum_d, aws.masked_loss.template ptr<float>(), aws.mask_sum.template ptr<float>(),
+                        true, fixed_denom, unmasked_valid, N, C);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_finalize");
                     result.loss = aws.masked_loss;
                     result.mask_sum_value = denominator;
                     result.mask_sum = aws.mask_sum;
@@ -4028,12 +4139,12 @@ namespace geosun::splat::training::kernels {
                     chain = inverse;
                     mask_sum_device = device_sum;
                 } else {
-                    launch_fused_l1_ssim_mean_device(corrected.ptr<float>(), y, blend_map, ssim_weight,
-                                                     aws.reduction_temp.template ptr<float>(),
-                                                     aws.reduction_result.template ptr<float>(), N, C, H, W,
-                                                     /*apply_valid_padding=*/true, stream);
+                    blurTolerantFinalizeLossCUDA<<<1, 1, 0, stream>>>(
+                        accum_d, aws.reduction_result.template ptr<float>(), nullptr,
+                        false, 0.0f, unmasked_valid, N, C);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_finalize");
                     result.loss = aws.reduction_result;
-                    chain = 1.0f / static_cast<float>(static_cast<size_t>(N) * C * (H > 10 ? H - 10 : H) * (W > 10 ? W - 10 : W));
+                    chain = 1.0f / static_cast<float>(unmasked_valid);
                 }
                 blurTolerantBackwardCUDA<false, Masked, false, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
                     H, W, C, ssim_weight, chain, mask_sum_device,

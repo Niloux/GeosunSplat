@@ -403,6 +403,7 @@ namespace gsplat_lfs {
         // pairs, so it is queued before the intersection waits on the host for their count.
         {
             GutProfScope prof_sh(GutProfStage::ShGeomFwd, stream);
+            const uint32_t color_stride = splat_color_stride_for_channels(channels);
             const bool use_sb = (sb_lobes > 0 && sb_params != nullptr);
             const bool can_fuse_fwd =
                 compact && sh_degree == 0u && (render_mode == 0 || render_mode >= 3) &&
@@ -420,11 +421,11 @@ namespace gsplat_lfs {
                     }
                     spherical_harmonics_streamed_fwd(
                         sh_degree, (sh_degree > 0) ? result.dirs : nullptr,
-                        sh0, shN, C, active_n, result.colors, channels, stream, result.radii, active_vis_gids);
+                        sh0, shN, C, active_n, result.colors, color_stride, stream, result.radii, active_vis_gids);
                     if (use_sb) {
                         launch_spherical_beta_add_fwd_kernel(
                             result.dirs, sb_params, result.radii,
-                            sb_lobes, C, active_n, channels, result.colors, stream, active_vis_gids);
+                            sb_lobes, C, active_n, color_stride, result.colors, stream, active_vis_gids);
                     }
                 }
                 if (channels == 8) {
@@ -702,16 +703,7 @@ namespace gsplat_lfs {
         const int32_t* const active_vis_gids = compact ? vis_gids : nullptr;
         const uint32_t color_n = compact ? std::max<uint32_t>(nnz, 1u) : N;
 
-        const size_t color_values = checked_multiply(
-            checked_multiply(static_cast<size_t>(C), static_cast<size_t>(color_n),
-                             "gsplat backward color elements"),
-            static_cast<size_t>(channels), "gsplat backward color elements");
-        const size_t color_bytes = checked_bytes(
-            color_values, sizeof(float), "gsplat backward color gradients");
-        float* const v_colors = color_grad_workspace
-                                    ? color_grad_workspace
-                                    : static_cast<float*>(ensure_gsplat_color_grad_workspace(color_bytes, stream));
-
+        const uint32_t color_stride = splat_color_stride_for_channels(channels);
         const bool global_shutter = (rs_type == ShutterType::GLOBAL && viewmats1 == nullptr);
         const bool perfect_pinhole = (camera_model == CameraModelType::PINHOLE &&
                                       radial_coeffs == nullptr && tangential_coeffs == nullptr &&
@@ -875,6 +867,21 @@ namespace gsplat_lfs {
                 compact_vjp.nnz = nnz;
             }
         }
+        const bool fused_geom_bwd = compact_vjp.aos_enabled() && (channels == 8u);
+        const bool v_colors_rgb_only =
+            fused_geom_bwd && static_cast<bool>(on_sh_colors_ready) &&
+            v_sh0 == nullptr && v_shN == nullptr && v_sb_params == nullptr;
+        const uint32_t v_color_stride = v_colors_rgb_only ? 3u : color_stride;
+        const size_t color_values = checked_multiply(
+            checked_multiply(static_cast<size_t>(C), static_cast<size_t>(color_n),
+                             "gsplat backward color elements"),
+            static_cast<size_t>(v_color_stride), "gsplat backward color elements");
+        const size_t color_bytes = checked_bytes(
+            color_values, sizeof(float), "gsplat backward color gradients");
+        float* const v_colors = color_grad_workspace
+                                    ? color_grad_workspace
+                                    : static_cast<float*>(ensure_gsplat_color_grad_workspace(color_bytes, stream));
+
         // When AoS compact VJP is active, visible_splat_aos_vjp_scatter_kernel overwrites
         // every channel of v_colors[0..nnz), so zeroing v_colors beforehand is unnecessary.
         if (!compact_vjp.aos_enabled()) {
@@ -941,10 +948,6 @@ namespace gsplat_lfs {
                     arena_hooks->rewind(batch_mark);
                 }
             }
-            const bool fused_geom_bwd = compact_vjp.aos_enabled() && (channels == 8u);
-            const bool v_colors_rgb_only =
-                fused_geom_bwd && static_cast<bool>(on_sh_colors_ready) &&
-                v_sh0 == nullptr && v_shN == nullptr && v_sb_params == nullptr;
             const bool skip_untouched_v_colors =
                 v_colors_rgb_only && blend_peak_out != nullptr && fused_colors_trust_blend_peak;
             LFS_ASSERT_MSG(
@@ -1007,13 +1010,13 @@ namespace gsplat_lfs {
             if (render_mode == 0 || render_mode >= 3) {
                 if (active_n > 0) {
                     spherical_harmonics_streamed_bwd(
-                        sh_degree, dirs, v_colors, C, active_n, channels,
+                        sh_degree, dirs, v_colors, C, active_n, v_color_stride,
                         v_sh0, v_shN, stream, active_vis_gids,
                         (sh_degree == 0u && sb_lobes > 0u) ? sh0_clamp_ref : nullptr);
                     if (sb_lobes > 0 && sb_params != nullptr && v_sb_params != nullptr && dirs != nullptr) {
                         launch_spherical_beta_bwd_kernel(
                             dirs, sb_params, v_colors,
-                            sb_lobes, C, active_n, channels, v_sb_params, v_means, stream, active_vis_gids);
+                            sb_lobes, C, active_n, v_color_stride, v_sb_params, v_means, stream, active_vis_gids);
                     }
                 }
                 if (on_sh_colors_ready) {
@@ -1031,13 +1034,13 @@ namespace gsplat_lfs {
                                 *persistent_gid_to_vis->dirty = true;
                                 launch_scatter_gid_to_vis(
                                     active_vis_gids, nnz, N, gid_to_vis, stream, /*skip_fill=*/true);
-                                on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
+                                on_sh_colors_ready(v_colors, dirs, v_color_stride, gid_to_vis, stream);
                                 if (!persistent_gid_to_vis->keep_alive_after_callback) {
                                     persistent_gid_to_vis->clear_fn(active_vis_gids, nnz, gid_to_vis, stream);
                                     *persistent_gid_to_vis->dirty = false;
                                 }
                             } else {
-                                on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
+                                on_sh_colors_ready(v_colors, dirs, v_color_stride, gid_to_vis, stream);
                             }
                         } else {
                             const size_t map_bytes = static_cast<size_t>(N) * sizeof(int32_t);
@@ -1068,10 +1071,10 @@ namespace gsplat_lfs {
                                 }
                             } guard{arena_hooks, used_arena, saved_mark, gid_to_vis, stream};
                             launch_scatter_gid_to_vis(active_vis_gids, nnz, N, gid_to_vis, stream);
-                            on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
+                            on_sh_colors_ready(v_colors, dirs, v_color_stride, gid_to_vis, stream);
                         }
                     } else {
-                        on_sh_colors_ready(v_colors, dirs, channels, nullptr, stream);
+                        on_sh_colors_ready(v_colors, dirs, v_color_stride, nullptr, stream);
                     }
                 }
             }

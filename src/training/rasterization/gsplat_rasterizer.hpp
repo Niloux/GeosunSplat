@@ -51,7 +51,7 @@ namespace geosun::splat::training {
         int32_t* radii_ptr = nullptr;        // [C, N, 2]
         float* means2d_ptr = nullptr;        // [C, N, 2]
         float* depths_ptr = nullptr;         // [C, N]
-        float* colors_ptr = nullptr;         // [C, N, channels]
+        float* colors_ptr = nullptr;         // [C, active_n, splat_color_stride_for_channels(channels)]
         float* dirs_ptr = nullptr;           // [C, N, 3]
         int32_t* tile_offsets_ptr = nullptr; // [C, tile_height, tile_width]
         int32_t* last_ids_ptr = nullptr;     // [C, H, W]

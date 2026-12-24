@@ -610,13 +610,6 @@ namespace gsplat_lfs {
     }
 
     template <uint32_t CDIM>
-    __device__ __forceinline__ constexpr uint32_t bwd_splat_channel(const uint32_t s) {
-        if constexpr (CDIM == 8)
-            return s < 3u ? s : s + 1u;
-        return s;
-    }
-
-    template <uint32_t CDIM>
     __device__ __forceinline__ float load_grad_plane(
         const RenderGradPlanes& gp,
         const float* __restrict__ v_render_colors,
@@ -696,7 +689,7 @@ namespace gsplat_lfs {
         vec3* __restrict__ v_means,                           // [N, 3]
         vec4* __restrict__ v_quats,                           // [N, 4]
         vec3* __restrict__ v_scales,                          // [N, 3]
-        scalar_t* __restrict__ v_colors,                      // [C, N, CDIM] or [nnz, CDIM]
+        scalar_t* __restrict__ v_colors,                      // [C, N, color_stride] or [nnz, color_stride]
         scalar_t* __restrict__ v_opacities,                   // [C, N] or [nnz]
         float* __restrict__ densification_weight,             // [N] or nullptr
         float* __restrict__ densification_error,              // [N] or nullptr
@@ -962,9 +955,31 @@ namespace gsplat_lfs {
                     scale_batch[tr] = dilated_scale(scale_act, dilations[vid]);
                     mt_batch[tr] = glm::transpose(R * inverse_scale_matrix(scale_batch[tr]));
                 }
+                if constexpr (CDIM == 1) {
+                    rgbs_batch[tr] = 0.f;
+                } else {
+                    constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                    const float* const c_src = colors + static_cast<size_t>(vid) * kColorStride;
+                    if constexpr (CDIM == 8) {
+                        rgbs_batch[tr * 8u + 0] = c_src[0];
+                        rgbs_batch[tr * 8u + 1] = c_src[1];
+                        rgbs_batch[tr * 8u + 2] = c_src[2];
+                        rgbs_batch[tr * 8u + 3] = 0.f;
+                        rgbs_batch[tr * 8u + 4] = c_src[3];
+                        rgbs_batch[tr * 8u + 5] = c_src[4];
+                        rgbs_batch[tr * 8u + 6] = c_src[5];
+                        rgbs_batch[tr * 8u + 7] = 0.f;
+                    } else if constexpr (CDIM == 4) {
+                        rgbs_batch[tr * 4u + 0] = c_src[0];
+                        rgbs_batch[tr * 4u + 1] = c_src[1];
+                        rgbs_batch[tr * 4u + 2] = c_src[2];
+                        rgbs_batch[tr * 4u + 3] = 0.f;
+                    } else {
 #pragma unroll
-                for (uint32_t k = 0; k < CDIM; ++k) {
-                    rgbs_batch[tr * CDIM + k] = colors[vid * CDIM + k];
+                        for (uint32_t k = 0; k < CDIM; ++k) {
+                            rgbs_batch[tr * CDIM + k] = c_src[k];
+                        }
+                    }
                 }
             }
             // wait for other threads to collect the gaussians in batch
@@ -1197,14 +1212,26 @@ namespace gsplat_lfs {
                         const int32_t vid = id_batch[t];
                         const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
                         record_blend_peak(blend_peak_out, g, blend_peak);
-                        float* v_rgb_ptr = (float*)(v_colors) + CDIM * vid;
+                        if constexpr (CDIM != 1) {
+                            constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                            float* v_rgb_ptr = (float*)(v_colors) + static_cast<size_t>(vid) * kColorStride;
+                            if constexpr (CDIM == 8) {
+                                gpuAtomicAdd(v_rgb_ptr + 0, v_rgb_local[0]);
+                                gpuAtomicAdd(v_rgb_ptr + 1, v_rgb_local[1]);
+                                gpuAtomicAdd(v_rgb_ptr + 2, v_rgb_local[2]);
+                                gpuAtomicAdd(v_rgb_ptr + 3, v_rgb_local[4]);
+                                gpuAtomicAdd(v_rgb_ptr + 4, v_rgb_local[5]);
+                                gpuAtomicAdd(v_rgb_ptr + 5, v_rgb_local[6]);
+                            } else if constexpr (CDIM == 4) {
+                                gpuAtomicAdd(v_rgb_ptr + 0, v_rgb_local[0]);
+                                gpuAtomicAdd(v_rgb_ptr + 1, v_rgb_local[1]);
+                                gpuAtomicAdd(v_rgb_ptr + 2, v_rgb_local[2]);
+                            } else {
 #pragma unroll
-                        for (uint32_t k = 0; k < CDIM; ++k) {
-                            if constexpr (kHasRayDepth) {
-                                if (k == kDepthChannel || (kHasDepthSq && k == kDepthSqChannel))
-                                    continue;
+                                for (uint32_t k = 0; k < CDIM; ++k) {
+                                    gpuAtomicAdd(v_rgb_ptr + k, v_rgb_local[k]);
+                                }
                             }
-                            gpuAtomicAdd(v_rgb_ptr + k, v_rgb_local[k]);
                         }
                         if constexpr (CDIM == 8) {
                             if (grad_planes.splat_normal_prior != nullptr && nprior_local[3] > 0.f) {
@@ -1871,9 +1898,11 @@ namespace gsplat_lfs {
                             splat_pos_or_gro = xyz;
                         }
                     }
+                    constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                    const float* const c_src = colors + static_cast<size_t>(vid) * kColorStride;
 #pragma unroll
                     for (uint32_t sc = 0; sc < kLoadColors; ++sc) {
-                        rgb[sc] = colors[vid * CDIM + bwd_splat_channel<CDIM>(sc)];
+                        rgb[sc] = __ldg(c_src + sc);
                     }
                 }
 
@@ -1974,8 +2003,9 @@ namespace gsplat_lfs {
                                 if constexpr (CDIM == 8) {
                                     if (warp_flags & kFlagVNorm) {
                                         const bool couple_norm = !(kExtraDepth && extra_depth.value_only_normal_grad);
+                                        constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
                                         const float* const norm_c_ptr =
-                                            couple_norm ? (colors + static_cast<size_t>(vid) * CDIM + 4u) : nullptr;
+                                            couple_norm ? (colors + static_cast<size_t>(vid) * kColorStride + 3u) : nullptr;
 #pragma unroll
                                         for (uint32_t sc = 3u; sc < 6u; ++sc) {
                                             const float v_c = s_v_c[sc + 1u][p];
@@ -2221,11 +2251,12 @@ namespace gsplat_lfs {
                         }
                     } else {
                     record_blend_peak(blend_peak_out, g, blend_peak);
-                    float* v_rgb_ptr = v_colors + CDIM * vid;
+                    constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                    float* v_rgb_ptr = v_colors + static_cast<size_t>(vid) * kColorStride;
 #pragma unroll
                     for (uint32_t sc = 0; sc < kSplatColors; ++sc) {
                         if (v_rgb[sc] != 0.f) {
-                            gpuAtomicAdd(v_rgb_ptr + bwd_splat_channel<CDIM>(sc), v_rgb[sc]);
+                            gpuAtomicAdd(v_rgb_ptr + sc, v_rgb[sc]);
                         }
                     }
                     if constexpr (CDIM == 8) {
@@ -2475,7 +2506,8 @@ namespace gsplat_lfs {
             tile_size >= kSplatBwdSub && (tile_size % kSplatBwdSub) == 0u &&
             safe_visible_splats != nullptr && safe_compact_vjp.aos_enabled()) {
             const uint32_t subs = tile_size / kSplatBwdSub;
-            const dim3 micro_grid = {tile_height * tile_width * subs * subs * kBwdMicroBlocksPerSub, 1u, 1u};
+            const dim3 micro_grid = {
+                tile_height * tile_width * subs * subs * kBwdMicroBlocksPerSub, 1u, 1u};
             const dim3 micro_threads = {kBwdMicroThreads, 1u, 1u};
             const bool do_dens = densification_error != nullptr && densification_error_map != nullptr;
             const bool want_blend_peak = blend_peak_out != nullptr;

@@ -778,7 +778,8 @@
                     }
                     float r_c = 0.f, g_c = 0.f, b_c = 0.f;
                     if constexpr (kSplatColors >= 3u) {
-                        const float* const c_ptr = colors + static_cast<size_t>(vid) * CDIM;
+                        constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                        const float* const c_ptr = colors + static_cast<size_t>(vid) * kColorStride;
                         r_c = __ldg(c_ptr + 0);
                         g_c = __ldg(c_ptr + 1);
                         b_c = __ldg(c_ptr + 2);
@@ -887,9 +888,10 @@
                                 p1[9] = fac * vn1;
                                 p1[10] = fac * vn2;
                                 if (!(kExtraDepth && extra_depth.value_only_normal_grad)) {
-                                    const float* const c_ptr = colors + static_cast<size_t>(vid_t) * CDIM;
+                                    constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                                    const float* const c_ptr = colors + static_cast<size_t>(vid_t) * kColorStride;
                                     color_dot +=
-                                        __ldg(c_ptr + 4) * vn0 + __ldg(c_ptr + 5) * vn1 + __ldg(c_ptr + 6) * vn2;
+                                        __ldg(c_ptr + 3) * vn0 + __ldg(c_ptr + 4) * vn1 + __ldg(c_ptr + 5) * vn2;
                                 }
                             }
                             if (warp_flags & kFlagNormPrior) {

@@ -656,7 +656,7 @@ namespace gsplat_lfs {
         float* v_means,                       // [N, 3]
         float* v_quats,                       // [N, 4]
         float* v_scales,                      // [N, 3]
-        float* v_colors,                      // [C, N, channels]
+        float* v_colors,                      // [C, active_n, splat_color_stride_for_channels(channels)]
         float* v_opacities,                   // [C, N]
         float* densification_weight,          // [N] or nullptr
         float* densification_error,           // [N] or nullptr
@@ -837,7 +837,7 @@ namespace gsplat_lfs {
         const uint32_t* tile_sub_masks = nullptr,  // the forward's, so tile batches re-cull alike
         const ColorVarianceRender& color_variance = {},
         float* blend_peak_out = nullptr,
-        float* color_grad_workspace = nullptr, // [C, N, channels]
+        float* color_grad_workspace = nullptr, // [C, active_n, v_color_stride] (stride 3 for RGB-only AoS, else splat_color_stride)
         const float* cached_unit_rays = nullptr,
         const RenderGradPlanes& grad_planes = {},
         const std::function<void(const float*, const float*, uint32_t, const int32_t*, cudaStream_t)>& on_sh_colors_ready = {},

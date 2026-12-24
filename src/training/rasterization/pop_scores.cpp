@@ -28,7 +28,7 @@ namespace geosun::splat::training {
             }));
         }
         geosun::splat::Status validate_pop(const core::Tensor& scores, size_t n, uint32_t width, uint32_t height,
-                                 const core::Tensor& background, const core::Tensor& image) {
+                                 uint32_t channels, const core::Tensor& background, const core::Tensor& image) {
             if (!scores.is_valid() || scores.ndim() != 2 || scores.shape()[0] != n || scores.shape()[1] != sizeof(double) ||
                 scores.dtype() != core::DataType::UInt8 || scores.device() != core::Device::CUDA || !scores.is_contiguous() ||
                 reinterpret_cast<uintptr_t>(scores.data_ptr()) % alignof(double) != 0)
@@ -42,13 +42,15 @@ namespace geosun::splat::training {
             for (const auto* tensor : {&background, &image}) {
                 if (!tensor->is_valid() || tensor->is_empty())
                     continue;
-                const size_t expected = tensor == &image ? 3 * pixels : 3;
+                const bool is_bg_ok = (tensor == &background) && (tensor->numel() == 3 || tensor->numel() == channels);
+                const bool is_img_ok = (tensor == &image) &&
+                                       tensor->numel() == 3 * pixels &&
+                                       tensor->ndim() == 3 && tensor->shape()[0] == 3 &&
+                                       tensor->shape()[1] == height && tensor->shape()[2] == width;
                 if (tensor->device() != core::Device::CUDA || tensor->dtype() != core::DataType::Float32 ||
-                    !tensor->is_contiguous() || tensor->numel() != expected ||
-                    (tensor == &image && (tensor->ndim() != 3 || tensor->shape()[0] != 3 ||
-                                          tensor->shape()[1] != height || tensor->shape()[2] != width)))
-                    return invalid_pop(std::format("background must be contiguous CUDA Float32 with {} elements and image layout [3,{},{}] (numel={}, ndim={}, dtype={}, device={})",
-                                                   expected, height, width, tensor->numel(), tensor->ndim(), core::dtype_name(tensor->dtype()), int(tensor->device())));
+                    !tensor->is_contiguous() || !(is_bg_ok || is_img_ok))
+                    return invalid_pop(std::format("background must be contiguous CUDA Float32 with 3/{} elements and image layout [3,{},{}] (numel={}, ndim={}, dtype={}, device={})",
+                                                   channels, height, width, tensor->numel(), tensor->ndim(), core::dtype_name(tensor->dtype()), int(tensor->device())));
             }
             return {};
         }
@@ -64,7 +66,7 @@ namespace geosun::splat::training {
     } // namespace
 
     geosun::splat::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, core::Tensor& scores) try {
-        if (auto status = validate_pop(scores, ctx.N, ctx.image_width, ctx.image_height, ctx.bg_color, ctx.bg_image); !status)
+        if (auto status = validate_pop(scores, ctx.N, ctx.image_width, ctx.image_height, ctx.channels, ctx.bg_color, ctx.bg_image); !status)
             return status;
         if (ctx.channels < 3 || ctx.channels > 4 || ctx.tile_size == 0 || ctx.n_isects < 0 || !ctx.viewmat_ptr || !ctx.K_ptr ||
             (ctx.n_isects > 0 && (!ctx.colors_ptr || !ctx.tile_offsets_ptr || !ctx.flatten_ids_ptr)))

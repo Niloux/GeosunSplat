@@ -53,6 +53,9 @@ namespace geosun::splat::training::kernels {
         const float* rendered_normal = nullptr,
         const float* target_normal = nullptr,
         const DepthRayGrid* ray_grid = nullptr,
-        bool prior_is_ray_distance = true);
+        bool prior_is_ray_distance = true,
+        bool overwrite_s1 = false,
+        bool overwrite_alpha = false,
+        bool overwrite_median = false);
 
 } // namespace geosun::splat::training::kernels

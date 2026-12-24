@@ -182,7 +182,8 @@ namespace gsplat_lfs {
                 }
             }
 
-            float* const out = colors_out + static_cast<size_t>(vid) * kChannels;
+            constexpr uint32_t kColorStride = splat_color_stride_for_channels(kChannels);
+            float* const out = colors_out + static_cast<size_t>(vid) * kColorStride;
             if constexpr (kChannels == 8u) {
                 const mat3 V(
                     s_V[0], s_V[1], s_V[2],
@@ -198,28 +199,18 @@ namespace gsplat_lfs {
                 const float nx = sign * normal.x;
                 const float ny = sign * normal.y;
                 const float nz = sign * normal.z;
-                if ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
-                    float4* const out4 = reinterpret_cast<float4*>(out);
-                    out4[0] = make_float4(cr, cg, cb, 0.f);
-                    out4[1] = make_float4(nx, ny, nz, 0.f);
+                if ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u) {
+                    float2* const out2 = reinterpret_cast<float2*>(out);
+                    out2[0] = make_float2(cr, cg);
+                    out2[1] = make_float2(cb, nx);
+                    out2[2] = make_float2(ny, nz);
                 } else {
                     out[0] = cr;
                     out[1] = cg;
                     out[2] = cb;
-                    out[3] = 0.f;
-                    out[4] = nx;
-                    out[5] = ny;
-                    out[6] = nz;
-                    out[7] = 0.f;
-                }
-            } else if constexpr (kChannels == 4u) {
-                if ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
-                    *reinterpret_cast<float4*>(out) = make_float4(cr, cg, cb, 0.f);
-                } else {
-                    out[0] = cr;
-                    out[1] = cg;
-                    out[2] = cb;
-                    out[3] = 0.f;
+                    out[3] = nx;
+                    out[4] = ny;
+                    out[5] = nz;
                 }
             } else {
                 out[0] = cr;
@@ -237,6 +228,7 @@ namespace gsplat_lfs {
                                         const int32_t* radii, const int32_t* vis_gids) {
             if (channels != 8)
                 return;
+            constexpr uint32_t kColorStride = splat_color_stride_for_channels(8u);
             __shared__ float s_v0[12];
             if (C == 1u && threadIdx.x < 12) {
                 s_v0[threadIdx.x] = views[threadIdx.x];
@@ -256,9 +248,10 @@ namespace gsplat_lfs {
                     return;
             } else {
                 if (gf != nullptr) {
-                    gf0 = gf[i * channels + 4];
-                    gf1 = gf[i * channels + 5];
-                    gf2 = gf[i * channels + 6];
+                    const float* const gf_p = gf + static_cast<size_t>(i) * kColorStride;
+                    gf0 = gf_p[3];
+                    gf1 = gf_p[4];
+                    gf2 = gf_p[5];
                     has_norm = (gf0 != 0.f || gf1 != 0.f || gf2 != 0.f);
                 }
                 if (splat_normal_prior != nullptr) {
@@ -281,8 +274,9 @@ namespace gsplat_lfs {
                 const int axis = min_axis(scales + 3 * g);
                 const vec3 normal = V * quat_rotmat_col(q, axis);
                 const float sign = dot(normal, p) > 0 ? -1.f : 1.f;
+                float* const feat_p = features + static_cast<size_t>(i) * kColorStride;
                 for (int c = 0; c < 3; ++c)
-                    features[i * channels + 4 + c] = sign * normal[c];
+                    feat_p[3 + c] = sign * normal[c];
             } else {
                 const mat3 R = quat_to_rotmat(q);
                 mat3 gR(0.f);
@@ -414,10 +408,8 @@ namespace gsplat_lfs {
         if (channels == 8u) {
             if (use_sb) launch.template operator()<true, 8u>();
             else launch.template operator()<false, 8u>();
-        } else if (channels == 4u) {
-            if (use_sb) launch.template operator()<true, 4u>();
-            else launch.template operator()<false, 4u>();
         } else {
+            // channels == 4 (RGB_D) and channels == 3 (RGB) both pack stride-3 RGB colors.
             if (use_sb) launch.template operator()<true, 3u>();
             else launch.template operator()<false, 3u>();
         }

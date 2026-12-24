@@ -72,6 +72,34 @@ namespace geosun::splat::training::kernels {
         MaskPhotoMode mode,
         cudaStream_t stream = nullptr);
 
+    /// Fuse mask band remap + optional ROI + thin-structure weight boost into a single pass.
+    /// Writes `base_out` (nullable) = base photometric weight and `struct_out` = base * (1 + gain * s).
+    void launch_fuse_photometric_mask_and_structure_weight_u8(
+        const uint8_t* mask,
+        const float* roi_weight, // nullable
+        const void* structure,
+        bool structure_is_u8,
+        float* base_out,         // nullable
+        float* struct_out,
+        int H,
+        int W,
+        MaskPhotoMode mode,
+        float gain,
+        cudaStream_t stream = nullptr);
+
+    void launch_fuse_photometric_mask_and_structure_weight_f32(
+        const float* mask,
+        const float* roi_weight, // nullable
+        const void* structure,
+        bool structure_is_u8,
+        float* base_out,         // nullable
+        float* struct_out,
+        int H,
+        int W,
+        MaskPhotoMode mode,
+        float gain,
+        cudaStream_t stream = nullptr);
+
     /// Zero `values` [H,W] wherever the mask gives no photometric weight, with the
     /// same per-mode reading as launch_fuse_photometric_mask_weight_*.
     void launch_zero_where_photometric_weight_is_zero_u8(

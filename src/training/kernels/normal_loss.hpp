@@ -63,6 +63,7 @@ namespace geosun::splat::training::kernels {
         const float* mask_f32 = nullptr,
         bool mask_is_band = false,
         float* normal_prior_out = nullptr,   // [3*H*W] CHW optional: w_tilde(p) * t_hat(p) on solid pixels
-        float* grad_alpha_out = nullptr);    // [H*W] optional exact quotient-rule -(grad_normal . n_bar)
+        float* grad_alpha_out = nullptr,     // [H*W] optional exact quotient-rule -(grad_normal . n_bar)
+        bool accumulate_grad_alpha = false); // when true, adds into grad_alpha_out instead of overwriting
 
 } // namespace geosun::splat::training::kernels

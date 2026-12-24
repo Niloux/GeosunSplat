@@ -54,6 +54,7 @@ namespace gsplat_lfs {
         double behind[3];
         for (int c = 0; c < 3; ++c)
             behind[c] = p.background_image ? p.background_image[c * pixels + pix] : (p.background ? p.background[c] : 0.f);
+        const uint32_t color_stride = splat_color_stride_for_channels(p.channels);
         double transmittance = T;
         for (int i = stop - 1; i >= begin; --i) {
             const int vid = p.ids[i];
@@ -64,7 +65,7 @@ namespace gsplat_lfs {
             transmittance /= (1.f - a);
             double score = 0;
             for (int c = 0; c < 3; ++c) {
-                const double color = p.colors[vid * p.channels + c];
+                const double color = p.colors[static_cast<size_t>(vid) * color_stride + c];
                 const double delta = transmittance * a * (color - behind[c]);
                 score += delta * delta;
                 behind[c] = a * color + (1.f - a) * behind[c];

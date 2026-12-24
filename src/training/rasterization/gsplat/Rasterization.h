@@ -111,7 +111,7 @@ namespace gsplat_lfs {
         float* v_means,                       // [N, 3]
         float* v_quats,                       // [N, 4]
         float* v_scales,                      // [N, 3]
-        float* v_colors,                      // [C, N, CDIM]
+        float* v_colors,                      // [C, active_n, splat_color_stride_for_channels(CDIM)]
         float* v_opacities,                   // [C, N]
         float* densification_weight,          // [N] or nullptr
         float* densification_error,           // [N] or nullptr

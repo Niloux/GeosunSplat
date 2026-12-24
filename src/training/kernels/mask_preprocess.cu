@@ -102,6 +102,38 @@ namespace geosun::splat::training::kernels {
             out[idx] = w;
         }
 
+        template <typename MaskT, typename StructT>
+        __global__ void fuse_photometric_mask_and_structure_weight_kernel(
+            const MaskT* __restrict__ mask,
+            const float* __restrict__ roi_weight,
+            const StructT* __restrict__ structure,
+            float* __restrict__ base_out,
+            float* __restrict__ struct_out,
+            const int n,
+            const MaskPhotoMode mode,
+            const float gain) {
+            constexpr float kStructCap = 4.0f;
+            constexpr float kStructU8Scale = 4.0f / 255.0f;
+            const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= n)
+                return;
+            float w = photo_weight(mask, idx, mode);
+            if (roi_weight != nullptr) {
+                w *= roi_weight[idx];
+            }
+            if (base_out != nullptr) {
+                base_out[idx] = w;
+            }
+            const float s = [&]() {
+                if constexpr (std::is_same_v<StructT, uint8_t>) {
+                    return static_cast<float>(structure[idx]) * kStructU8Scale;
+                } else {
+                    return fminf(fmaxf(structure[idx], 0.0f), kStructCap);
+                }
+            }();
+            struct_out[idx] = w * (1.0f + gain * s);
+        }
+
         template <typename MaskT>
         __global__ void zero_where_photometric_weight_is_zero_kernel(
             float* __restrict__ values,
@@ -755,6 +787,60 @@ namespace geosun::splat::training::kernels {
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.mask.build_densification_error_map");
+    }
+
+    void launch_fuse_photometric_mask_and_structure_weight_u8(
+        const uint8_t* mask,
+        const float* roi_weight,
+        const void* structure,
+        const bool structure_is_u8,
+        float* base_out,
+        float* struct_out,
+        const int H,
+        const int W,
+        const MaskPhotoMode mode,
+        const float gain,
+        cudaStream_t stream) {
+        const int n = H * W;
+        if (n <= 0)
+            return;
+        stream = resolve_stream(stream);
+        const int blocks = num_blocks_1d(n);
+        if (structure_is_u8) {
+            fuse_photometric_mask_and_structure_weight_kernel<uint8_t, uint8_t><<<blocks, kBlock, 0, stream>>>(
+                mask, roi_weight, static_cast<const uint8_t*>(structure), base_out, struct_out, n, mode, gain);
+        } else {
+            fuse_photometric_mask_and_structure_weight_kernel<uint8_t, float><<<blocks, kBlock, 0, stream>>>(
+                mask, roi_weight, static_cast<const float*>(structure), base_out, struct_out, n, mode, gain);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.mask.fuse_photometric_and_structure_u8");
+    }
+
+    void launch_fuse_photometric_mask_and_structure_weight_f32(
+        const float* mask,
+        const float* roi_weight,
+        const void* structure,
+        const bool structure_is_u8,
+        float* base_out,
+        float* struct_out,
+        const int H,
+        const int W,
+        const MaskPhotoMode mode,
+        const float gain,
+        cudaStream_t stream) {
+        const int n = H * W;
+        if (n <= 0)
+            return;
+        stream = resolve_stream(stream);
+        const int blocks = num_blocks_1d(n);
+        if (structure_is_u8) {
+            fuse_photometric_mask_and_structure_weight_kernel<float, uint8_t><<<blocks, kBlock, 0, stream>>>(
+                mask, roi_weight, static_cast<const uint8_t*>(structure), base_out, struct_out, n, mode, gain);
+        } else {
+            fuse_photometric_mask_and_structure_weight_kernel<float, float><<<blocks, kBlock, 0, stream>>>(
+                mask, roi_weight, static_cast<const float*>(structure), base_out, struct_out, n, mode, gain);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.mask.fuse_photometric_and_structure_f32");
     }
 
 } // namespace geosun::splat::training::kernels

@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/camera.hpp"
 #include "core/fisheye_model.hpp"
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
@@ -14,16 +15,23 @@
 #include "training/joint_adam_codec.hpp"
 #include "training/kernels/camera_veiling_glare.cuh"
 #include "training/kernels/densification_kernels.hpp"
+#include "training/kernels/depth_distortion_loss.hpp"
+#include "training/kernels/depth_loss.hpp"
 #include "training/kernels/grad_alpha.hpp"
 #include "training/kernels/gut_regularization.cuh"
+#include "training/kernels/mask_preprocess.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
+#include "training/kernels/normal_loss.hpp"
 #include "training/kernels/roi_weight_map.hpp"
+#include "training/kernels/ssim.cuh"
 #include "training/kernels/thin_structure.hpp"
+#include "training/losses/mask_loss.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/optimizer/cuda/include/adam_api.h"
 #include "training/rasterization/gsplat/Common.h"
 #include "training/rasterization/gsplat/Intersect.h"
 #include "training/rasterization/gsplat/Ops.h"
+#include "training/rasterization/gsplat_rasterizer.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1056,7 +1064,7 @@ namespace {
             std::vector<float> conics;
         };
 
-        auto run_case = [&](const CameraModelType cam_model, const ShutterType rs_type,
+        auto run_case = [&](const ::CameraModelType cam_model, const ShutterType rs_type,
                             const Tensor& K_t, const float* rad_p, const float* tan_p, const float* tp_p,
                             const float* aabb_p, const float precomp_ang) -> CompactOut {
             Tensor vis_gids = Tensor::empty({kN}, Device::CUDA, DataType::Int32);
@@ -1117,7 +1125,7 @@ namespace {
             return out;
         };
 
-        auto verify_parity = [&](const char* label, const CameraModelType cam_model, const ShutterType rs_type,
+        auto verify_parity = [&](const char* label, const ::CameraModelType cam_model, const ShutterType rs_type,
                                  const Tensor& K_t, const float* rad_p, const float* tan_p, const float* tp_p,
                                  const float precomp_ang) {
             const auto ref = run_case(cam_model, rs_type, K_t, rad_p, tan_p, tp_p, nullptr, -1.0f);
@@ -1143,21 +1151,21 @@ namespace {
             EXPECT_EQ(fast_has, ref_has) << label << " mixed-NaN block valid splat mismatch";
         };
 
-        verify_parity("FISHEYE_GLOBAL", CameraModelType::FISHEYE, ShutterType::GLOBAL,
+        verify_parity("FISHEYE_GLOBAL", ::CameraModelType::FISHEYE, ShutterType::GLOBAL,
                       K_fish, radial_fish.ptr<float>(), nullptr, nullptr, precomp_max_angle);
-        verify_parity("FISHEYE_ROLLING", CameraModelType::FISHEYE, ShutterType::ROLLING_TOP_TO_BOTTOM,
+        verify_parity("FISHEYE_ROLLING", ::CameraModelType::FISHEYE, ShutterType::ROLLING_TOP_TO_BOTTOM,
                       K_fish, radial_fish.ptr<float>(), nullptr, nullptr, precomp_max_angle);
-        verify_parity("THIN_PRISM_GLOBAL", CameraModelType::THIN_PRISM_FISHEYE, ShutterType::GLOBAL,
+        verify_parity("THIN_PRISM_GLOBAL", ::CameraModelType::THIN_PRISM_FISHEYE, ShutterType::GLOBAL,
                       K_fish, radial_fish.ptr<float>(), nullptr, thin_prism.ptr<float>(), precomp_max_angle);
-        verify_parity("THIN_PRISM_ROLLING", CameraModelType::THIN_PRISM_FISHEYE, ShutterType::ROLLING_TOP_TO_BOTTOM,
+        verify_parity("THIN_PRISM_ROLLING", ::CameraModelType::THIN_PRISM_FISHEYE, ShutterType::ROLLING_TOP_TO_BOTTOM,
                       K_fish, radial_fish.ptr<float>(), nullptr, thin_prism.ptr<float>(), precomp_max_angle);
-        verify_parity("PERFECT_PINHOLE_GLOBAL", CameraModelType::PINHOLE, ShutterType::GLOBAL,
+        verify_parity("PERFECT_PINHOLE_GLOBAL", ::CameraModelType::PINHOLE, ShutterType::GLOBAL,
                       K_pin, nullptr, nullptr, nullptr, -1.0f);
-        verify_parity("OPENCV_PINHOLE_GLOBAL", CameraModelType::PINHOLE, ShutterType::GLOBAL,
+        verify_parity("OPENCV_PINHOLE_GLOBAL", ::CameraModelType::PINHOLE, ShutterType::GLOBAL,
                       K_pin, radial_pin.ptr<float>(), tang_pin.ptr<float>(), nullptr, -1.0f);
-        verify_parity("OPENCV_PINHOLE_ROLLING", CameraModelType::PINHOLE, ShutterType::ROLLING_TOP_TO_BOTTOM,
+        verify_parity("OPENCV_PINHOLE_ROLLING", ::CameraModelType::PINHOLE, ShutterType::ROLLING_TOP_TO_BOTTOM,
                       K_pin, radial_pin.ptr<float>(), tang_pin.ptr<float>(), nullptr, -1.0f);
-        verify_parity("EQUIRECTANGULAR_GLOBAL", CameraModelType::EQUIRECTANGULAR, ShutterType::GLOBAL,
+        verify_parity("EQUIRECTANGULAR_GLOBAL", ::CameraModelType::EQUIRECTANGULAR, ShutterType::GLOBAL,
                       K_equi, nullptr, nullptr, nullptr, -1.0f);
     }
 
@@ -1227,7 +1235,7 @@ namespace {
                 means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), opacs.ptr<float>(),
                 viewmat.ptr<float>(), nullptr, K_narrow.ptr<float>(),
                 kN, kW, kH, 0.3f, 0.05f, 100.0f, 0.0f, false,
-                CameraModelType::FISHEYE, ut_params, ShutterType::GLOBAL,
+                ::CameraModelType::FISHEYE, ut_params, ShutterType::GLOBAL,
                 radial_zero.ptr<float>(), nullptr, nullptr,
                 kN, vis_gids.ptr<int32_t>(), radii.ptr<int32_t>(),
                 means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
@@ -3991,6 +3999,647 @@ namespace {
                 EXPECT_EQ(key, 0x00ffffffu) << "valid element pushed into tail at " << i;
             }
             prev_key = key;
+        }
+    }
+
+    TEST(Phase2PerfTest, TaskB1LossFusionParity) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+        using namespace geosun::splat::training::kernels;
+
+        // 1) B1.1: Fused photometric mask + ROI + structure weight vs unfused two-pass reference.
+        {
+            constexpr int kH = 32;
+            constexpr int kW = 48;
+            constexpr size_t kN = static_cast<size_t>(kH) * kW;
+            std::vector<uint8_t> mask_u8_h(kN);
+            std::vector<float> mask_f32_h(kN);
+            std::vector<float> roi_h(kN);
+            std::vector<uint8_t> struct_u8_h(kN);
+            std::vector<float> struct_f32_h(kN);
+            constexpr uint8_t kBands[4] = {0, 128, 192, 255};
+            for (size_t i = 0; i < kN; ++i) {
+                mask_u8_h[i] = kBands[i % 4];
+                mask_f32_h[i] = static_cast<float>(mask_u8_h[i]) / 255.0f;
+                roi_h[i] = (i % 5 == 0) ? 0.05f : 1.0f;
+                struct_u8_h[i] = static_cast<uint8_t>((i * 17) % 256);
+                struct_f32_h[i] = static_cast<float>((i * 13) % 500) * 0.01f; // includes values > 4.0 cap
+            }
+            Tensor mask_u8 = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
+            ASSERT_EQ(cudaMemcpy(mask_u8.ptr<uint8_t>(), mask_u8_h.data(), kN, cudaMemcpyHostToDevice), cudaSuccess);
+            const Tensor mask_f32 = Tensor::from_vector(mask_f32_h, {kH, kW}, Device::CUDA);
+            const Tensor roi = Tensor::from_vector(roi_h, {kH, kW}, Device::CUDA);
+            Tensor struct_u8 = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
+            ASSERT_EQ(cudaMemcpy(struct_u8.ptr<uint8_t>(), struct_u8_h.data(), kN, cudaMemcpyHostToDevice), cudaSuccess);
+            const Tensor struct_f32 = Tensor::from_vector(struct_f32_h, {kH, kW}, Device::CUDA);
+
+            for (const bool seg_mode : {true, false}) {
+                for (const bool use_u8_mask : {true, false}) {
+                    for (const bool use_u8_struct : {true, false}) {
+                        const Tensor& m = use_u8_mask ? mask_u8 : mask_f32;
+                        const Tensor& s = use_u8_struct ? struct_u8 : struct_f32;
+                        losses::MaskPreprocessWorkspace ws_ref, ws_fused;
+                        const Tensor base_ref = losses::fuse_photometric_mask_weight(ws_ref, m, roi, seg_mode, true);
+                        Tensor struct_ref;
+                        structure_photometric_weight(s, base_ref, struct_ref, 0.5f, false);
+
+                        Tensor struct_fused;
+                        const Tensor base_fused = losses::fuse_photometric_mask_and_structure_weight(
+                            ws_fused, m, roi, s, struct_fused, seg_mode, 0.5f);
+                        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+                        const auto br = base_ref.cpu().to_vector();
+                        const auto bf = base_fused.cpu().to_vector();
+                        const auto sr = struct_ref.cpu().to_vector();
+                        const auto sf = struct_fused.cpu().to_vector();
+                        for (size_t i = 0; i < kN; ++i) {
+                            EXPECT_NEAR(bf[i], br[i], 1e-6f);
+                            EXPECT_NEAR(sf[i], sr[i], 1e-6f);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) B1.2: Direct grad_alpha accumulation in normal_loss + overwrite flags in depth_distortion_loss
+        //    + null grad_alpha in metric_depth_loss.
+        {
+            constexpr int kW = 16;
+            constexpr int kH = 16;
+            constexpr size_t kN = static_cast<size_t>(kW) * kH;
+            std::vector<float> n_h(3 * kN, 0.0f);
+            std::vector<float> t_h(3 * kN, 0.0f);
+            std::vector<float> a_h(kN, 0.9f);
+            std::vector<float> init_ga(kN, 0.123f);
+            for (size_t i = 0; i < kN; ++i) {
+                n_h[0 * kN + i] = 0.2f;
+                n_h[2 * kN + i] = -0.85f;
+                t_h[2 * kN + i] = -1.0f;
+                if (i < 16) {
+                    a_h[i] = 0.0f; // inactive pixels must preserve init_ga under accumulate_grad_alpha=true
+                }
+            }
+            const Tensor rn = Tensor::from_vector(n_h, {3, kH, kW}, Device::CUDA);
+            const Tensor tn = Tensor::from_vector(t_h, {3, kH, kW}, Device::CUDA);
+            const Tensor alpha = Tensor::from_vector(a_h, {kH, kW}, Device::CUDA);
+            Tensor gn_ref = Tensor::empty({3, kH, kW}, Device::CUDA);
+            Tensor gn_acc = Tensor::empty({3, kH, kW}, Device::CUDA);
+            Tensor ga_ref = Tensor::empty({kH, kW}, Device::CUDA);
+            Tensor ga_acc = Tensor::from_vector(init_ga, {kH, kW}, Device::CUDA);
+            Tensor loss_ref = Tensor::zeros({1}, Device::CUDA);
+            Tensor loss_acc = Tensor::zeros({1}, Device::CUDA);
+            Tensor parts = Tensor::empty({normal_loss_partial_count(kN)}, Device::CUDA);
+
+            launch_normal_loss(rn.ptr<float>(), alpha.ptr<float>(), tn.ptr<float>(),
+                               gn_ref.ptr<float>(), loss_ref.ptr<float>(), parts.ptr<float>(),
+                               kW, kH, 0.05f, nullptr, nullptr, nullptr, nullptr, nullptr, false,
+                               nullptr, ga_ref.ptr<float>(), false);
+            ga_ref.add_(Tensor::from_vector(init_ga, {kH, kW}, Device::CUDA));
+
+            launch_normal_loss(rn.ptr<float>(), alpha.ptr<float>(), tn.ptr<float>(),
+                               gn_acc.ptr<float>(), loss_acc.ptr<float>(), parts.ptr<float>(),
+                               kW, kH, 0.05f, nullptr, nullptr, nullptr, nullptr, nullptr, false,
+                               nullptr, ga_acc.ptr<float>(), true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            const auto ga_r = ga_ref.cpu().to_vector();
+            const auto ga_a = ga_acc.cpu().to_vector();
+            for (size_t i = 0; i < kN; ++i) {
+                EXPECT_NEAR(ga_a[i], ga_r[i], 1e-6f) << "normal accum grad_alpha pixel " << i;
+            }
+            EXPECT_FLOAT_EQ(ga_a[0], 0.123f);
+
+            // depth_distortion_loss overwrite flags on dirty buffers vs zeroed buffers.
+            std::vector<float> s1_h(kN, 2.7f);
+            std::vector<float> s2_h(kN, 9.5f);
+            std::vector<float> med_h(kN, 2.5f);
+            for (size_t i = 0; i < 32; ++i) {
+                a_h[i] = 0.1f; // early-exit low-alpha pixels
+            }
+            const Tensor s1 = Tensor::from_vector(s1_h, {kH, kW}, Device::CUDA);
+            const Tensor s2 = Tensor::from_vector(s2_h, {kH, kW}, Device::CUDA);
+            const Tensor a_d = Tensor::from_vector(a_h, {kH, kW}, Device::CUDA);
+            const Tensor med = Tensor::from_vector(med_h, {kH, kW}, Device::CUDA);
+
+            Tensor gs1_ref = Tensor::zeros({kH, kW}, Device::CUDA);
+            Tensor gs2_ref = Tensor::empty({kH, kW}, Device::CUDA);
+            Tensor gda_ref = Tensor::zeros({kH, kW}, Device::CUDA);
+            Tensor gmed_ref = Tensor::zeros({kH, kW}, Device::CUDA);
+            launch_depth_distortion_loss(
+                s1.ptr<float>(), s2.ptr<float>(), a_d.ptr<float>(),
+                gs1_ref.ptr<float>(), gs2_ref.ptr<float>(), gda_ref.ptr<float>(),
+                kW, kH, 0.06f, nullptr, nullptr, med.ptr<float>(), gmed_ref.ptr<float>(), 0.015f);
+
+            Tensor gs1_ov = Tensor::full({kH, kW}, 77.0f, Device::CUDA);
+            Tensor gs2_ov = Tensor::full({kH, kW}, 77.0f, Device::CUDA);
+            Tensor gda_ov = Tensor::full({kH, kW}, 77.0f, Device::CUDA);
+            Tensor gmed_ov = Tensor::full({kH, kW}, 77.0f, Device::CUDA);
+            launch_depth_distortion_loss(
+                s1.ptr<float>(), s2.ptr<float>(), a_d.ptr<float>(),
+                gs1_ov.ptr<float>(), gs2_ov.ptr<float>(), gda_ov.ptr<float>(),
+                kW, kH, 0.06f, nullptr, nullptr, med.ptr<float>(), gmed_ov.ptr<float>(), 0.015f,
+                nullptr, 0.0f, 0.0f, nullptr, nullptr, nullptr, true,
+                /*overwrite_s1=*/true, /*overwrite_alpha=*/true, /*overwrite_median=*/true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            const auto s1_r = gs1_ref.cpu().to_vector();
+            const auto s1_o = gs1_ov.cpu().to_vector();
+            const auto a_r = gda_ref.cpu().to_vector();
+            const auto a_o = gda_ov.cpu().to_vector();
+            const auto m_r = gmed_ref.cpu().to_vector();
+            const auto m_o = gmed_ov.cpu().to_vector();
+            for (size_t i = 0; i < kN; ++i) {
+                EXPECT_FLOAT_EQ(s1_o[i], s1_r[i]);
+                EXPECT_FLOAT_EQ(a_o[i], a_r[i]);
+                EXPECT_FLOAT_EQ(m_o[i], m_r[i]);
+            }
+            EXPECT_FLOAT_EQ(s1_o[0], 0.0f);
+            EXPECT_FLOAT_EQ(a_o[0], 0.0f);
+            EXPECT_FLOAT_EQ(m_o[0], 0.0f);
+
+            // metric_depth_loss with grad_alpha == nullptr matches non-null grad_depth & loss.
+            DepthAnchor anchor{};
+            anchor.valid = true;
+            anchor.metric_exact = true;
+            anchor.scale = 10.0f;
+            anchor.shift = 0.0f;
+            const Tensor tgt_d = Tensor::full({kH, kW}, 0.35f, Device::CUDA);
+            Tensor gd_a = Tensor::empty({kH, kW}, Device::CUDA);
+            Tensor gd_b = Tensor::empty({kH, kW}, Device::CUDA);
+            Tensor gda_tmp = Tensor::empty({kH, kW}, Device::CUDA);
+            Tensor dl_a = Tensor::zeros({1}, Device::CUDA);
+            Tensor dl_b = Tensor::zeros({1}, Device::CUDA);
+            Tensor dparts = Tensor::empty({depth_loss_partial_count(kN)}, Device::CUDA);
+            launch_metric_depth_loss(s1.ptr<float>(), alpha.ptr<float>(), nullptr, tgt_d.ptr<float>(),
+                                     gd_a.ptr<float>(), gda_tmp.ptr<float>(), nullptr,
+                                     dl_a.ptr<float>(), dparts.ptr<float>(), kW, kH,
+                                     0.2f, 0.0f, 0.08f, 0.0f, &anchor);
+            launch_metric_depth_loss(s1.ptr<float>(), alpha.ptr<float>(), nullptr, tgt_d.ptr<float>(),
+                                     gd_b.ptr<float>(), nullptr, nullptr,
+                                     dl_b.ptr<float>(), dparts.ptr<float>(), kW, kH,
+                                     0.2f, 0.0f, 0.08f, 0.0f, &anchor);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_FLOAT_EQ(dl_b.cpu().to_vector()[0], dl_a.cpu().to_vector()[0]);
+            const auto gda_v = gd_a.cpu().to_vector();
+            const auto gdb_v = gd_b.cpu().to_vector();
+            for (size_t i = 0; i < kN; ++i) {
+                EXPECT_FLOAT_EQ(gdb_v[i], gda_v[i]);
+            }
+        }
+
+        // 3) B1.3: Blur-tolerant inline reduction parity (including structure weights > 1.0,
+        //    all-zero-mask tiles with denominator_weight, fixed_denominator, and unmasked).
+        {
+            constexpr int kH = 48;
+            constexpr int kW = 64;
+            constexpr size_t kPix = static_cast<size_t>(kH) * kW;
+            std::vector<float> corr_h(3 * kPix), raw_h(3 * kPix), gt_h(3 * kPix);
+            std::vector<float> mask_h(kPix, 0.0f), denom_h(kPix, 0.0f);
+            for (int y = 0; y < kH; ++y) {
+                for (int x = 0; x < kW; ++x) {
+                    const size_t p = static_cast<size_t>(y) * kW + x;
+                    // Leave the first 32x16 tile completely masked out (early-exit path test!)
+                    // while keeping denom_h non-zero on a pixel to verify early-exit denom sum.
+                    const bool in_zero_tile = (y < 16 && x < 32);
+                    if (in_zero_tile) {
+                        mask_h[p] = 0.0f;
+                        denom_h[p] = (x == 0 && y == 0) ? 1.0f : 0.0f;
+                    } else {
+                        denom_h[p] = ((x + y) % 3 == 0) ? 0.5f : 1.0f;
+                        // Structure-boosted mask values > 1.0 test raw unscaled mask weighting!
+                        mask_h[p] = denom_h[p] * (1.0f + 0.5f * static_cast<float>((x * 7 + y * 11) % 5));
+                    }
+                    for (int c = 0; c < 3; ++c) {
+                        const float u = static_cast<float>(x) / static_cast<float>(kW);
+                        const float v = static_cast<float>(y) / static_cast<float>(kH);
+                        gt_h[c * kPix + p] = 0.15f + 0.6f * (0.5f + 0.5f * std::sin(9.0f * u + 7.0f * v + c));
+                        corr_h[c * kPix + p] = std::clamp(gt_h[c * kPix + p] + 0.07f * std::cos(13.0f * u - 5.0f * v + c), 0.0f, 1.0f);
+                        raw_h[c * kPix + p] = std::clamp(gt_h[c * kPix + p] - 0.04f * std::sin(11.0f * u + 3.0f * v + c), 0.0f, 1.0f);
+                    }
+                }
+            }
+            const Tensor corr = Tensor::from_vector(corr_h, {1, 3, kH, kW}, Device::CUDA);
+            const Tensor raw = Tensor::from_vector(raw_h, {1, 3, kH, kW}, Device::CUDA);
+            const Tensor gt = Tensor::from_vector(gt_h, {1, 3, kH, kW}, Device::CUDA);
+            const Tensor mask = Tensor::from_vector(mask_h, {kH, kW}, Device::CUDA);
+            const Tensor denom_w = Tensor::from_vector(denom_h, {kH, kW}, Device::CUDA);
+
+            LossWorkspaceArena arena;
+            // Masked decoupled with structure weight > 1 + denominator_weight + early-exit zero tile.
+            auto res = blur_tolerant_loss(corr, raw, gt, mask, 0.22f, 0.65f, arena, 0.0f, denom_w);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            // Check denominator sum matches exact CPU sum of denom_h * 3 + SSIM_EPSILON.
+            double expected_denom = 0.0;
+            for (float d : denom_h) expected_denom += static_cast<double>(d);
+            expected_denom = expected_denom * 3.0 + static_cast<double>(SSIM_EPSILON);
+            const float got_denom = res.mask_sum.cpu().to_vector()[0];
+            EXPECT_NEAR(got_denom, static_cast<float>(expected_denom), 1e-3f);
+
+            // Check finite-difference gradient consistency against inline-reduced loss!
+            const float loss0 = res.loss.cpu().to_vector()[0];
+            ASSERT_TRUE(std::isfinite(loss0));
+            ASSERT_GT(loss0, 0.0f);
+            const auto gc = res.grad_corrected.cpu().to_vector();
+            constexpr float kEps = 2e-3f;
+            const size_t probe = 1 * kPix + 24 * kW + 40; // inside active region
+            auto corr_p = corr_h;
+            auto corr_m = corr_h;
+            corr_p[probe] += kEps;
+            corr_m[probe] -= kEps;
+            auto rp = blur_tolerant_loss(Tensor::from_vector(corr_p, {1, 3, kH, kW}, Device::CUDA),
+                                         raw, gt, mask, 0.22f, 0.65f, arena, 0.0f, denom_w);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float loss_p = rp.loss.cpu().to_vector()[0];
+            auto rm = blur_tolerant_loss(Tensor::from_vector(corr_m, {1, 3, kH, kW}, Device::CUDA),
+                                         raw, gt, mask, 0.22f, 0.65f, arena, 0.0f, denom_w);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float loss_m = rm.loss.cpu().to_vector()[0];
+            const float fd = (loss_p - loss_m) / (2.0f * kEps);
+            EXPECT_NEAR(gc[probe], fd, std::max(1e-5f, 2e-2f * std::fabs(fd)));
+
+            // Unmasked path finite-difference check as well.
+            auto res_u = blur_tolerant_loss(corr, Tensor{}, gt, Tensor{}, 0.22f, 0.65f, arena);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto gc_u = res_u.grad_corrected.cpu().to_vector();
+            auto rpu = blur_tolerant_loss(Tensor::from_vector(corr_p, {1, 3, kH, kW}, Device::CUDA),
+                                          Tensor{}, gt, Tensor{}, 0.22f, 0.65f, arena);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float loss_pu = rpu.loss.cpu().to_vector()[0];
+            auto rmu = blur_tolerant_loss(Tensor::from_vector(corr_m, {1, 3, kH, kW}, Device::CUDA),
+                                          Tensor{}, gt, Tensor{}, 0.22f, 0.65f, arena);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float loss_mu = rmu.loss.cpu().to_vector()[0];
+            const float fd_u = (loss_pu - loss_mu) / (2.0f * kEps);
+            EXPECT_NEAR(gc_u[probe], fd_u, std::max(1e-5f, 2e-2f * std::fabs(fd_u)));
+
+            // UInt8 GT + UInt8 mask + SameInput=true + fixed_denominator > 0.0f exact parity against Float32.
+            std::vector<uint8_t> gt_u8_h(3 * kPix), mask_u8_h(kPix);
+            std::vector<float> gt_q_h(3 * kPix), mask_q_h(kPix);
+            for (size_t i = 0; i < 3 * kPix; ++i) {
+                gt_u8_h[i] = static_cast<uint8_t>(std::clamp(std::lround(gt_h[i] * 255.0f), 0L, 255L));
+                gt_q_h[i] = static_cast<float>(gt_u8_h[i]) * (1.0f / 255.0f);
+            }
+            for (size_t i = 0; i < kPix; ++i) {
+                mask_u8_h[i] = (mask_h[i] > 0.0f) ? uint8_t{255} : uint8_t{0};
+                mask_q_h[i] = (mask_u8_h[i] > 0u) ? 1.0f : 0.0f;
+            }
+            Tensor gt_u8 = Tensor::empty({1, 3, kH, kW}, Device::CUDA, DataType::UInt8);
+            ASSERT_EQ(cudaMemcpy(gt_u8.ptr<uint8_t>(), gt_u8_h.data(), gt_u8_h.size(), cudaMemcpyHostToDevice), cudaSuccess);
+            Tensor mask_u8 = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
+            ASSERT_EQ(cudaMemcpy(mask_u8.ptr<uint8_t>(), mask_u8_h.data(), mask_u8_h.size(), cudaMemcpyHostToDevice), cudaSuccess);
+            const Tensor gt_q = Tensor::from_vector(gt_q_h, {1, 3, kH, kW}, Device::CUDA);
+            const Tensor mask_q = Tensor::from_vector(mask_q_h, {kH, kW}, Device::CUDA);
+            constexpr float kFixedDenom = 1234.5f;
+
+            auto res_u8 = blur_tolerant_loss(corr, Tensor{}, gt_u8, mask_u8, 0.22f, 0.65f, arena, kFixedDenom);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float loss_u8 = res_u8.loss.cpu().to_vector()[0];
+            const auto gc_u8 = res_u8.grad_corrected.cpu().to_vector();
+
+            auto res_f32 = blur_tolerant_loss(corr, Tensor{}, gt_q, mask_q, 0.22f, 0.65f, arena, kFixedDenom);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float loss_f32 = res_f32.loss.cpu().to_vector()[0];
+            const auto gc_f32 = res_f32.grad_corrected.cpu().to_vector();
+
+            EXPECT_NEAR(loss_u8, loss_f32, 1e-6f);
+            ASSERT_EQ(gc_u8.size(), gc_f32.size());
+            for (size_t i = 0; i < gc_u8.size(); ++i) {
+                EXPECT_NEAR(gc_u8[i], gc_f32[i], 1e-6f);
+            }
+        }
+
+        // 4) B1.4: Normal-loss direct grad_alpha + gsplat_rasterize_backward(couple_normal_alpha=true)
+        //    must cancel opacity gradient on a single-layer surface (regression guard for Critical #1).
+        {
+            constexpr int kW = 32;
+            constexpr int kH = 32;
+            constexpr size_t kPix = static_cast<size_t>(kW) * kH;
+            auto make_single_splat = []() {
+                SplatData s(0,
+                            Tensor::from_vector({0.0f, 0.0f, 3.0f}, {1, 3}, Device::CUDA),
+                            Tensor::from_vector({0.0f, 0.0f, 0.0f}, {1, 1, 3}, Device::CUDA),
+                            Tensor::empty({1, 0, 3}, Device::CUDA),
+                            Tensor::from_vector({-0.7f, -0.7f, -3.5f}, {1, 3}, Device::CUDA),
+                            Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA),
+                            Tensor::from_vector({0.2f}, {1, 1}, Device::CUDA),
+                            1.0f);
+                return s;
+            };
+            Camera cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                       32.0f, 32.0f, 16.0f, 16.0f,
+                       Tensor{}, Tensor{}, geosun::splat::core::CameraModelType::PINHOLE,
+                       "norm_cancel.png", {}, {}, kW, kH, 0, 0);
+            Tensor bg = Tensor::zeros({3}, Device::CUDA);
+            // Tilted target normal so grad_normal != 0 and -(g_n . n_bar) != 0!
+            std::vector<float> tn_h(3 * kPix, 0.0f);
+            for (size_t i = 0; i < kPix; ++i) {
+                tn_h[0 * kPix + i] = 0.6f;
+                tn_h[2 * kPix + i] = -0.8f;
+            }
+            const Tensor target_n = Tensor::from_vector(tn_h, {3, kH, kW}, Device::CUDA);
+
+            auto eval_opac_grad = [&](const bool couple_normal_alpha) -> float {
+                SplatData s = make_single_splat();
+                AdamConfig cfg{};
+                cfg.lr = 1e-3f;
+                AdamOptimizer opt(s, cfg);
+                opt.allocate_gradients();
+                opt.zero_grad(0);
+                auto fwd = gsplat_rasterize_forward(cam, s, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, false);
+                EXPECT_TRUE(fwd.has_value());
+                const Tensor rn = fwd->first.normal.contiguous();
+                const Tensor ra = fwd->first.alpha.squeeze(0).contiguous();
+                Tensor gn = Tensor::empty({3, kH, kW}, Device::CUDA);
+                Tensor ga = Tensor::zeros({kH, kW}, Device::CUDA);
+                Tensor nl = Tensor::zeros({1}, Device::CUDA);
+                Tensor parts = Tensor::empty({normal_loss_partial_count(kPix)}, Device::CUDA);
+                launch_normal_loss(rn.ptr<float>(), ra.ptr<float>(), target_n.ptr<float>(),
+                                   gn.ptr<float>(), nl.ptr<float>(), parts.ptr<float>(),
+                                   kW, kH, 0.5f, nullptr, nullptr, nullptr, nullptr, nullptr, false,
+                                   nullptr, ga.ptr<float>(), /*accumulate_grad_alpha=*/true);
+                const Tensor zero_img = Tensor::zeros({3, kH, kW}, Device::CUDA);
+                const Tensor zero_hw = Tensor::zeros({kH, kW}, Device::CUDA);
+                gsplat_rasterize_backward(
+                    fwd->second, zero_img, ga, s, opt, {}, {}, {},
+                    zero_hw, gn, 0.f, {}, {}, zero_hw, -1,
+                    Tensor{}, zero_hw, zero_hw, Tensor{}, /*value_only_geometry_grad=*/true,
+                    nullptr, nullptr, Tensor{}, couple_normal_alpha);
+                EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                return opt.get_grad(ParamType::Opacity).cpu().to_vector()[0];
+            };
+
+            const float opac_grad_coupled = eval_opac_grad(true);
+            const float opac_grad_uncoupled = eval_opac_grad(false);
+            EXPECT_NEAR(opac_grad_coupled, 0.0f, 1e-5f)
+                << "Quotient-rule normal alpha gradient must cancel on a single-layer surface";
+            EXPECT_GT(std::fabs(opac_grad_uncoupled), 1e-3f)
+                << "Uncoupled normal alpha gradient must be non-zero (confirms test sensitivity)";
+        }
+    }
+
+    TEST(Phase2PerfTest, TaskB2ColorsCompactStrideParity) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        // 1) Stride mapping invariants.
+        EXPECT_EQ(gsplat_lfs::splat_color_stride_for_channels(1u), 1u);
+        EXPECT_EQ(gsplat_lfs::splat_color_stride_for_channels(3u), 3u);
+        EXPECT_EQ(gsplat_lfs::splat_color_stride_for_channels(4u), 3u);
+        EXPECT_EQ(gsplat_lfs::splat_color_stride_for_channels(8u), 6u);
+
+        constexpr int kW = 64;
+        constexpr int kH = 48;
+        constexpr uint32_t kN = 45; // odd count exercises odd vid 8-byte alignment for stride-6 colors
+
+        std::vector<float> h_means(kN * 3), h_sh0(kN * 3), h_scales(kN * 3), h_quats(kN * 4), h_opac(kN);
+        for (uint32_t i = 0; i < kN; ++i) {
+            const float fi = static_cast<float>(i);
+            h_means[i * 3 + 0] = -0.9f + 1.8f * static_cast<float>(i % 9) / 8.0f;
+            h_means[i * 3 + 1] = -0.6f + 1.2f * static_cast<float>(i / 9) / 4.0f;
+            h_means[i * 3 + 2] = 2.5f + 0.12f * fi;
+            h_sh0[i * 3 + 0] = -0.4f + 0.8f * static_cast<float>((i * 7) % 13) / 12.0f;
+            h_sh0[i * 3 + 1] = -0.3f + 0.7f * static_cast<float>((i * 11) % 13) / 12.0f;
+            h_sh0[i * 3 + 2] = -0.5f + 0.9f * static_cast<float>((i * 5) % 13) / 12.0f;
+            h_scales[i * 3 + 0] = -1.7f + 0.05f * static_cast<float>(i % 4);
+            h_scales[i * 3 + 1] = -1.6f + 0.05f * static_cast<float>((i + 1) % 4);
+            h_scales[i * 3 + 2] = -2.8f - 0.04f * static_cast<float>(i % 3);
+            const float ang = 0.21f * fi;
+            h_quats[i * 4 + 0] = std::cos(0.5f * ang);
+            h_quats[i * 4 + 1] = 0.5f * std::sin(0.5f * ang);
+            h_quats[i * 4 + 2] = -0.6f * std::sin(0.5f * ang);
+            h_quats[i * 4 + 3] = 0.6245f * std::sin(0.5f * ang);
+            h_opac[i] = -0.4f + 0.15f * static_cast<float>(i % 7);
+        }
+
+        auto make_splats = [&]() {
+            SplatData s(
+                0,
+                Tensor::from_vector(h_means, {kN, 3}, Device::CUDA),
+                Tensor::from_vector(h_sh0, {kN, 1, 3}, Device::CUDA),
+                Tensor::empty({kN, 0, 3}, Device::CUDA),
+                Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA),
+                Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA),
+                Tensor::from_vector(h_opac, {kN, 1}, Device::CUDA),
+                1.0f);
+            s.init_spherical_beta(2, 0.0f);
+            std::vector<float> sb_h(kN * 12);
+            for (uint32_t i = 0; i < kN; ++i) {
+                for (int l = 0; l < 2; ++l) {
+                    const size_t o = (static_cast<size_t>(i) * 2 + l) * 6;
+                    sb_h[o + 0] = -0.5f + 0.1f * static_cast<float>((i + l) % 5);
+                    sb_h[o + 1] = -0.4f + 0.1f * static_cast<float>((i * 2 + l) % 5);
+                    sb_h[o + 2] = -0.6f + 0.1f * static_cast<float>((i * 3 + l) % 5);
+                    sb_h[o + 3] = 0.7f + 0.15f * static_cast<float>(l);
+                    sb_h[o + 4] = 0.3f * static_cast<float>(i % 7);
+                    sb_h[o + 5] = 0.2f * static_cast<float>(l);
+                }
+            }
+            s.sb_params().copy_from(Tensor::from_vector(sb_h, {kN, 12}, Device::CUDA).to(DataType::Float16));
+            return s;
+        };
+
+        Camera cam(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            48.0f, 48.0f, 32.0f, 24.0f, Tensor{}, Tensor{},
+            geosun::splat::core::CameraModelType::PINHOLE, "b2_compact.png", {}, {}, kW, kH, 0, 0);
+        Tensor bg = Tensor::from_vector({0.1f, 0.2f, 0.3f}, {3}, Device::CUDA);
+
+        // 2) End-to-end RGB_D_N (channels=8 -> colors stride 6) forward + backward parity:
+        //    AoS fused SH0+SB (v_colors_rgb_only -> v_colors stride 3) vs unfused non-AoS fallback (v_colors stride 6).
+        {
+            std::vector<float> g_img_h(3 * kH * kW), g_alp_h(kH * kW), g_dep_h(kH * kW), g_nrm_h(3 * kH * kW), g_d2_h(kH * kW);
+            for (int p = 0; p < kH * kW; ++p) {
+                const float fp = static_cast<float>(p);
+                g_alp_h[p] = 0.05f * std::sin(fp * 0.13f);
+                g_dep_h[p] = 0.04f * std::cos(fp * 0.17f);
+                g_d2_h[p] = 0.01f * std::sin(fp * 0.11f);
+                for (int c = 0; c < 3; ++c) {
+                    g_img_h[c * kH * kW + p] = 0.08f * std::sin(fp * 0.09f + static_cast<float>(c));
+                    g_nrm_h[c * kH * kW + p] = 0.06f * std::cos(fp * 0.07f + static_cast<float>(c));
+                }
+            }
+            const Tensor g_img = Tensor::from_vector(g_img_h, {3, kH, kW}, Device::CUDA);
+            const Tensor g_alp = Tensor::from_vector(g_alp_h, {kH, kW}, Device::CUDA);
+            const Tensor g_dep = Tensor::from_vector(g_dep_h, {1, kH, kW}, Device::CUDA);
+            const Tensor g_nrm = Tensor::from_vector(g_nrm_h, {3, kH, kW}, Device::CUDA);
+            const Tensor g_d2 = Tensor::from_vector(g_d2_h, {1, kH, kW}, Device::CUDA);
+            const Tensor zero_fs = Tensor::zeros({kH, kW}, Device::CUDA);
+
+            // Reference: unfused backward with value_only_geometry_grad=false (forces per-pixel fallback + stride-6 v_colors).
+            SplatData s_ref = make_splats();
+            AdamConfig cfg{};
+            cfg.lr = 1e-3f;
+            AdamOptimizer opt_ref(s_ref, cfg);
+            opt_ref.allocate_gradients();
+            opt_ref.zero_grad(0);
+            opt_ref.set_sb_constraints(0, 0.0f);
+            auto fwd_ref = gsplat_rasterize_forward(cam, s_ref, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, false);
+            ASSERT_TRUE(fwd_ref.has_value()) << fwd_ref.error();
+            bool ref_fused = true;
+            gsplat_lfs::FusedScatterPostBwd probe_ref{};
+            probe_ref.mrnf_fold = true;
+            gsplat_rasterize_backward(
+                fwd_ref->second, g_img, g_alp, s_ref, opt_ref, {}, {}, {},
+                g_dep, g_nrm, 0.f, {}, {}, g_d2, -1,
+                Tensor{}, zero_fs, zero_fs, Tensor{}, /*value_only_geometry_grad=*/false,
+                &probe_ref, &ref_fused, Tensor{}, /*couple_normal_alpha=*/true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_FALSE(ref_fused);
+            opt_ref.step(1);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            // Fused AoS + fused SH0 + fused SB (v_colors_rgb_only -> stride-3 v_colors) + couple_normal_alpha=true
+            // (exercises colors stride-6 normal loads inside bwd_micro_kernel + fused geometry_features_bwd in AoS scatter).
+            SplatData s_fus = make_splats();
+            AdamOptimizer opt_fus(s_fus, cfg);
+            opt_fus.allocate_gradients();
+            opt_fus.zero_grad(0);
+            opt_fus.set_sb_constraints(0, 0.0f);
+            opt_fus.set_gut_sh0_fusion(true, 0.0f, 1.0f, nullptr);
+            auto fwd_fus = gsplat_rasterize_forward(cam, s_fus, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N, false);
+            ASSERT_TRUE(fwd_fus.has_value()) << fwd_fus.error();
+            bool fus_ran = false;
+            gsplat_lfs::FusedScatterPostBwd probe_fus{};
+            probe_fus.mrnf_fold = true;
+            gsplat_rasterize_backward(
+                fwd_fus->second, g_img, g_alp, s_fus, opt_fus, {}, {}, {},
+                g_dep, g_nrm, 0.f, {}, {}, g_d2, /*fuse_shN_iteration=*/1,
+                Tensor{}, zero_fs, zero_fs, Tensor{}, /*value_only_geometry_grad=*/true,
+                &probe_fus, &fus_ran, Tensor{}, /*couple_normal_alpha=*/true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_TRUE(fus_ran);
+            opt_fus.step(1);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            // Forward renders must be bit-close across RGB, Depth, Normal, DepthSq!
+            const auto r_img0 = fwd_ref->first.image.cpu().to_vector();
+            const auto r_img1 = fwd_fus->first.image.cpu().to_vector();
+            const auto r_nrm0 = fwd_ref->first.normal.cpu().to_vector();
+            const auto r_nrm1 = fwd_fus->first.normal.cpu().to_vector();
+            const auto r_dep0 = fwd_ref->first.depth.cpu().to_vector();
+            const auto r_dep1 = fwd_fus->first.depth.cpu().to_vector();
+            for (size_t i = 0; i < r_img0.size(); ++i) EXPECT_NEAR(r_img1[i], r_img0[i], 1e-5f);
+            for (size_t i = 0; i < r_nrm0.size(); ++i) EXPECT_NEAR(r_nrm1[i], r_nrm0[i], 1e-5f);
+            for (size_t i = 0; i < r_dep0.size(); ++i) EXPECT_NEAR(r_dep1[i], r_dep0[i], 1e-5f);
+
+            // Updated parameters after 1 Adam step must match across BOTH paths!
+            auto check_param = [](const Tensor& a, const Tensor& b, const char* name, const float tol) {
+                const auto va = a.to(DataType::Float32).cpu().contiguous().to_vector();
+                const auto vb = b.to(DataType::Float32).cpu().contiguous().to_vector();
+                ASSERT_EQ(va.size(), vb.size()) << name;
+                for (size_t i = 0; i < va.size(); ++i) {
+                    EXPECT_TRUE(std::isfinite(vb[i])) << name << "[" << i << "]";
+                    EXPECT_NEAR(vb[i], va[i], tol) << name << "[" << i << "]";
+                }
+            };
+            check_param(s_ref.means(), s_fus.means(), "means", 1e-4f);
+            check_param(s_ref.rotation_raw(), s_fus.rotation_raw(), "quats", 1e-4f);
+            check_param(s_ref.scaling_raw(), s_fus.scaling_raw(), "scales", 1e-4f);
+            check_param(s_ref.opacity_raw(), s_fus.opacity_raw(), "opacities", 1e-4f);
+            check_param(s_ref.sh0(), s_fus.sh0(), "sh0", 1e-4f);
+            check_param(s_ref.sb_params(), s_fus.sb_params(), "sb_params", 2e-3f);
+        }
+
+        // 3) RGB_D (channels=4 -> colors stride 3) forward + PopScores parity against RGB (channels=3).
+        {
+            SplatData s = make_splats();
+            auto fwd_rgb = gsplat_rasterize_forward(cam, s, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB, false);
+            ASSERT_TRUE(fwd_rgb.has_value()) << fwd_rgb.error();
+            Tensor pop_rgb = Tensor::zeros({kN, sizeof(double)}, Device::CUDA, DataType::UInt8);
+            ASSERT_TRUE(gsplat_accumulate_pop_scores(fwd_rgb->second, pop_rgb).has_value());
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<double> scores_rgb(kN);
+            ASSERT_EQ(cudaMemcpy(scores_rgb.data(), pop_rgb.data_ptr(), kN * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+            GlobalArenaManager::instance().get_arena().end_frame(fwd_rgb->second.frame_id, fwd_rgb->second.stream);
+
+            auto fwd_rgbd = gsplat_rasterize_forward(cam, s, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D, false);
+            ASSERT_TRUE(fwd_rgbd.has_value()) << fwd_rgbd.error();
+            Tensor pop_rgbd = Tensor::zeros({kN, sizeof(double)}, Device::CUDA, DataType::UInt8);
+            ASSERT_TRUE(gsplat_accumulate_pop_scores(fwd_rgbd->second, pop_rgbd).has_value());
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<double> scores_rgbd(kN);
+            ASSERT_EQ(cudaMemcpy(scores_rgbd.data(), pop_rgbd.data_ptr(), kN * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+            GlobalArenaManager::instance().get_arena().end_frame(fwd_rgbd->second.frame_id, fwd_rgbd->second.stream);
+
+            double max_score = 0.0;
+            for (uint32_t i = 0; i < kN; ++i) {
+                max_score = std::max(max_score, scores_rgb[i]);
+                EXPECT_NEAR(scores_rgbd[i], scores_rgb[i], 1e-6 * std::max(1.0, scores_rgb[i])) << "pop score " << i;
+            }
+            EXPECT_GT(max_score, 1e-3);
+        }
+
+        // 4) RGB_D (channels=4 -> colors/v_colors stride 3) backward parity against RGB (channels=3),
+        //    plus D (channels=1) forward+backward end-to-end smoke check.
+        {
+            std::vector<float> g_img4_h(3 * kH * kW), g_alp4_h(kH * kW), g_dep4_h(kH * kW);
+            for (int p = 0; p < kH * kW; ++p) {
+                const float fp = static_cast<float>(p);
+                g_alp4_h[p] = 0.05f * std::sin(fp * 0.13f);
+                g_dep4_h[p] = 0.04f * std::cos(fp * 0.17f);
+                for (int c = 0; c < 3; ++c) {
+                    g_img4_h[c * kH * kW + p] = 0.08f * std::sin(fp * 0.09f + static_cast<float>(c));
+                }
+            }
+            const Tensor g_img4 = Tensor::from_vector(g_img4_h, {3, kH, kW}, Device::CUDA);
+            const Tensor g_alp4 = Tensor::from_vector(g_alp4_h, {kH, kW}, Device::CUDA);
+            const Tensor g_dep4 = Tensor::from_vector(g_dep4_h, {kH, kW}, Device::CUDA);
+            const Tensor zero_hw = Tensor::zeros({kH, kW}, Device::CUDA);
+
+            SplatData s_rgb = make_splats();
+            AdamConfig cfg{};
+            cfg.lr = 1e-3f;
+            AdamOptimizer opt_rgb(s_rgb, cfg);
+            opt_rgb.allocate_gradients();
+            opt_rgb.zero_grad(0);
+            auto fwd_rgb = gsplat_rasterize_forward(cam, s_rgb, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB, false);
+            ASSERT_TRUE(fwd_rgb.has_value()) << fwd_rgb.error();
+            gsplat_rasterize_backward(fwd_rgb->second, g_img4, g_alp4, s_rgb, opt_rgb);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            SplatData s_rgbd = make_splats();
+            AdamOptimizer opt_rgbd(s_rgbd, cfg);
+            opt_rgbd.allocate_gradients();
+            opt_rgbd.zero_grad(0);
+            auto fwd_rgbd = gsplat_rasterize_forward(cam, s_rgbd, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D, false);
+            ASSERT_TRUE(fwd_rgbd.has_value()) << fwd_rgbd.error();
+            gsplat_rasterize_backward(fwd_rgbd->second, g_img4, g_alp4, s_rgbd, opt_rgbd, {}, {}, {}, zero_hw);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            for (const ParamType pt : {ParamType::Means, ParamType::Rotation, ParamType::Scaling,
+                                       ParamType::Opacity, ParamType::Sh0}) {
+                const auto a = opt_rgb.get_grad(pt).cpu().to_vector();
+                const auto b = opt_rgbd.get_grad(pt).cpu().to_vector();
+                ASSERT_EQ(a.size(), b.size());
+                for (size_t i = 0; i < a.size(); ++i) {
+                    EXPECT_TRUE(std::isfinite(b[i]));
+                    EXPECT_NEAR(b[i], a[i], 2e-5f * std::max(1.0f, std::fabs(a[i])));
+                }
+            }
+
+            // D (channels=1) forward+backward smoke test.
+            SplatData s_d = make_splats();
+            AdamOptimizer opt_d(s_d, cfg);
+            opt_d.allocate_gradients();
+            opt_d.zero_grad(0);
+            auto fwd_d = gsplat_rasterize_forward(cam, s_d, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::D, false);
+            ASSERT_TRUE(fwd_d.has_value()) << fwd_d.error();
+            gsplat_rasterize_backward(fwd_d->second, Tensor{}, g_alp4, s_d, opt_d, {}, {}, {}, g_dep4);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto gm_d = opt_d.get_grad(ParamType::Means).cpu().to_vector();
+            float peak_gm = 0.0f;
+            for (float v : gm_d) {
+                ASSERT_TRUE(std::isfinite(v));
+                peak_gm = std::max(peak_gm, std::fabs(v));
+            }
+            EXPECT_GT(peak_gm, 1e-4f);
         }
     }
 

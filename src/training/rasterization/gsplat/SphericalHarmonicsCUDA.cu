@@ -115,7 +115,7 @@ namespace gsplat_lfs {
                 result += b[9] * r(8) + b[10] * r(9) + b[11] * r(10) + b[12] * r(11) +
                           b[13] * r(12) + b[14] * r(13) + b[15] * r(14);
             }
-            colors[idx * color_stride + c] = result + SH_DC_OFFSET;
+            colors[static_cast<size_t>(idx) * color_stride + c] = result + SH_DC_OFFSET;
         }
     }
 

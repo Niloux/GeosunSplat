@@ -179,12 +179,13 @@ namespace {
         constexpr uint32_t kH = 16;
         constexpr uint32_t kTileSize = 16;
         constexpr uint32_t kCDIM = 8;
+        constexpr uint32_t kColorStride = gsplat_lfs::splat_color_stride_for_channels(kCDIM);
         constexpr uint32_t kN = 10240; // > kSplitKThreshold (4096) -> multi-chunk Split-K
 
         std::vector<float> h_means(kN * 3);
         std::vector<float> h_quats(kN * 4);
         std::vector<float> h_scales(kN * 3);
-        std::vector<float> h_colors(kN * kCDIM, 0.0f);
+        std::vector<float> h_colors(kN * kColorStride, 0.0f);
         std::vector<float> h_opacities(kN);
         std::vector<int32_t> h_radii(kN * 2, 16);
         std::vector<float> h_means2d(kN * 2);
@@ -212,12 +213,12 @@ namespace {
             h_scales[i * 3 + 1] = std::log(1.8f);
             h_scales[i * 3 + 2] = std::log(0.4f);
 
-            h_colors[i * kCDIM + 0] = 0.2f + 0.6f * static_cast<float>((i * 17) % 100) / 100.0f;
-            h_colors[i * kCDIM + 1] = 0.3f + 0.5f * static_cast<float>((i * 31) % 100) / 100.0f;
-            h_colors[i * kCDIM + 2] = 0.1f + 0.7f * static_cast<float>((i * 47) % 100) / 100.0f;
-            h_colors[i * kCDIM + 4] = 0.0f;
-            h_colors[i * kCDIM + 5] = 0.0f;
-            h_colors[i * kCDIM + 6] = -1.0f;
+            h_colors[i * kColorStride + 0] = 0.2f + 0.6f * static_cast<float>((i * 17) % 100) / 100.0f;
+            h_colors[i * kColorStride + 1] = 0.3f + 0.5f * static_cast<float>((i * 31) % 100) / 100.0f;
+            h_colors[i * kColorStride + 2] = 0.1f + 0.7f * static_cast<float>((i * 47) % 100) / 100.0f;
+            h_colors[i * kColorStride + 3] = 0.0f;
+            h_colors[i * kColorStride + 4] = 0.0f;
+            h_colors[i * kColorStride + 5] = -1.0f;
 
             h_opacities[i] = -5.5f; // sigmoid(-5.5) ~ 0.00407 -> gradual alpha accumulation across chunks
             h_means2d[i * 2 + 0] = px;
@@ -233,7 +234,7 @@ namespace {
         const Tensor means = Tensor::from_vector(h_means, {kN, 3}, Device::CUDA);
         const Tensor quats = Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA);
         const Tensor scales = Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA);
-        const Tensor colors = Tensor::from_vector(h_colors, {kN, kCDIM}, Device::CUDA);
+        const Tensor colors = Tensor::from_vector(h_colors, {kN, kColorStride}, Device::CUDA);
         const Tensor opacities = Tensor::from_vector(h_opacities, {kN}, Device::CUDA);
         const Tensor radii = Tensor::from_vector(h_radii, {kN, 2}, Device::CUDA);
         const Tensor means2d = Tensor::from_vector(h_means2d, {kN, 2}, Device::CUDA);
@@ -347,7 +348,7 @@ namespace {
             vm = Tensor::zeros({kN, 3}, Device::CUDA);
             Tensor vq = Tensor::zeros({kN, 4}, Device::CUDA);
             vs = Tensor::zeros({kN, 3}, Device::CUDA);
-            vc = Tensor::zeros({kN, kCDIM}, Device::CUDA);
+            vc = Tensor::zeros({kN, kColorStride}, Device::CUDA);
             vo = Tensor::zeros({kN}, Device::CUDA);
             gsplat_lfs::ScreenFootprint fp{};
             fp.means2d = means2d.ptr<float>();
@@ -648,10 +649,11 @@ namespace {
             radial.ptr<float>(), nullptr, nullptr, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
+        constexpr uint32_t kColorStride = gsplat_lfs::splat_color_stride_for_channels(kCDIM);
         std::vector<float> h_means(kN * 3);
         std::vector<float> h_quats(kN * 4);
         std::vector<float> h_scales(kN * 3);
-        std::vector<float> h_colors(kN * kCDIM, 0.0f);
+        std::vector<float> h_colors(kN * kColorStride, 0.0f);
         std::vector<float> h_opacities(kN);
         std::vector<int32_t> h_radii(kN * 2, 16);
         std::vector<float> h_means2d(kN * 2);
@@ -677,12 +679,12 @@ namespace {
             h_scales[i * 3 + 1] = std::log(1.4f + 0.12f * static_cast<float>((i + 1) % 3));
             h_scales[i * 3 + 2] = std::log(0.45f + 0.05f * static_cast<float>(i % 2));
 
-            h_colors[i * kCDIM + 0] = 0.15f + 0.07f * static_cast<float>(i);
-            h_colors[i * kCDIM + 1] = 0.85f - 0.05f * static_cast<float>(i);
-            h_colors[i * kCDIM + 2] = 0.25f + 0.06f * static_cast<float>((i * 5) % 11);
-            h_colors[i * kCDIM + 4] = 0.2f * std::sin(static_cast<float>(i));
-            h_colors[i * kCDIM + 5] = 0.2f * std::cos(static_cast<float>(i));
-            h_colors[i * kCDIM + 6] = -0.8f;
+            h_colors[i * kColorStride + 0] = 0.15f + 0.07f * static_cast<float>(i);
+            h_colors[i * kColorStride + 1] = 0.85f - 0.05f * static_cast<float>(i);
+            h_colors[i * kColorStride + 2] = 0.25f + 0.06f * static_cast<float>((i * 5) % 11);
+            h_colors[i * kColorStride + 3] = 0.2f * std::sin(static_cast<float>(i));
+            h_colors[i * kColorStride + 4] = 0.2f * std::cos(static_cast<float>(i));
+            h_colors[i * kColorStride + 5] = -0.8f;
 
             h_opacities[i] = -0.9f + 0.18f * static_cast<float>(i % 5);
             h_means2d[i * 2 + 0] = px;
@@ -696,7 +698,7 @@ namespace {
         const Tensor means = Tensor::from_vector(h_means, {kN, 3}, Device::CUDA);
         const Tensor quats = Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA);
         const Tensor scales = Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA);
-        const Tensor colors = Tensor::from_vector(h_colors, {kN, kCDIM}, Device::CUDA);
+        const Tensor colors = Tensor::from_vector(h_colors, {kN, kColorStride}, Device::CUDA);
         const Tensor opacities = Tensor::from_vector(h_opacities, {kN}, Device::CUDA);
         const Tensor radii = Tensor::from_vector(h_radii, {kN, 2}, Device::CUDA);
         const Tensor means2d = Tensor::from_vector(h_means2d, {kN, 2}, Device::CUDA);
@@ -779,7 +781,7 @@ namespace {
             o.v_means = Tensor::zeros({kN, 3}, Device::CUDA);
             o.v_quats = Tensor::zeros({kN, 4}, Device::CUDA);
             o.v_scales = Tensor::zeros({kN, 3}, Device::CUDA);
-            o.v_colors = Tensor::zeros({kN, kCDIM}, Device::CUDA);
+            o.v_colors = Tensor::zeros({kN, kColorStride}, Device::CUDA);
             o.v_opacities = Tensor::zeros({kN}, Device::CUDA);
             o.edge_score = Tensor::zeros({kN}, Device::CUDA);
             o.blend_peak = Tensor::zeros({kN}, Device::CUDA);
@@ -921,10 +923,11 @@ namespace {
             nullptr, nullptr, nullptr, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
+        constexpr uint32_t kColorStride = gsplat_lfs::splat_color_stride_for_channels(kCDIM);
         std::vector<float> h_means(kN * 3);
         std::vector<float> h_quats(kN * 4);
         std::vector<float> h_scales(kN * 3);
-        std::vector<float> h_colors(kN * kCDIM, 0.0f);
+        std::vector<float> h_colors(kN * kColorStride, 0.0f);
         std::vector<float> h_opacities(kN);
         std::vector<int32_t> h_radii(kN * 2, 16);
         std::vector<float> h_means2d(kN * 2);
@@ -950,12 +953,12 @@ namespace {
             h_scales[i * 3 + 0] = std::log(1.8f);
             h_scales[i * 3 + 1] = std::log(1.6f);
             h_scales[i * 3 + 2] = std::log(0.5f);
-            h_colors[i * kCDIM + 0] = 0.25f + 0.1f * static_cast<float>(local_i);
-            h_colors[i * kCDIM + 1] = 0.75f - 0.08f * static_cast<float>(local_i);
-            h_colors[i * kCDIM + 2] = 0.35f + 0.09f * static_cast<float>(local_i);
-            h_colors[i * kCDIM + 4] = 0.1f;
-            h_colors[i * kCDIM + 5] = -0.1f;
-            h_colors[i * kCDIM + 6] = -0.9f;
+            h_colors[i * kColorStride + 0] = 0.25f + 0.1f * static_cast<float>(local_i);
+            h_colors[i * kColorStride + 1] = 0.75f - 0.08f * static_cast<float>(local_i);
+            h_colors[i * kColorStride + 2] = 0.35f + 0.09f * static_cast<float>(local_i);
+            h_colors[i * kColorStride + 3] = 0.1f;
+            h_colors[i * kColorStride + 4] = -0.1f;
+            h_colors[i * kColorStride + 5] = -0.9f;
             h_opacities[i] = -0.3f + 0.2f * static_cast<float>(local_i);
             h_means2d[i * 2 + 0] = px;
             h_means2d[i * 2 + 1] = py;
@@ -968,7 +971,7 @@ namespace {
         const Tensor means = Tensor::from_vector(h_means, {kN, 3}, Device::CUDA);
         const Tensor quats = Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA);
         const Tensor scales = Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA);
-        const Tensor colors = Tensor::from_vector(h_colors, {kN, kCDIM}, Device::CUDA);
+        const Tensor colors = Tensor::from_vector(h_colors, {kN, kColorStride}, Device::CUDA);
         const Tensor opacities = Tensor::from_vector(h_opacities, {kN}, Device::CUDA);
         const Tensor radii = Tensor::from_vector(h_radii, {kN, 2}, Device::CUDA);
         const Tensor means2d = Tensor::from_vector(h_means2d, {kN, 2}, Device::CUDA);
@@ -1063,7 +1066,7 @@ namespace {
             Tensor v_means = Tensor::zeros({kN, 3}, Device::CUDA);
             Tensor v_quats = Tensor::zeros({kN, 4}, Device::CUDA);
             Tensor v_scales = Tensor::zeros({kN, 3}, Device::CUDA);
-            Tensor v_colors = Tensor::zeros({kN, kCDIM}, Device::CUDA);
+            Tensor v_colors = Tensor::zeros({kN, kColorStride}, Device::CUDA);
             Tensor v_opacities = Tensor::zeros({kN}, Device::CUDA);
             Tensor edge_out = Tensor::zeros({kN}, Device::CUDA);
             Tensor blend_peak = Tensor::zeros({kN}, Device::CUDA);
@@ -1138,7 +1141,7 @@ namespace {
         check_split(sm, rm, 3u, "v_means");
         check_split(sq, rq, 4u, "v_quats");
         check_split(ss, rs, 3u, "v_scales");
-        check_split(sc, rc, kCDIM, "v_colors");
+        check_split(sc, rc, kColorStride, "v_colors");
         check_split(so, ro, 1u, "v_opacities");
         check_split(se, re, 1u, "edge_score");
         check_split(sb, rb, 1u, "blend_peak");
@@ -2580,20 +2583,21 @@ namespace {
             ASSERT_GT(isect.n_sort, 0) << tc.name;
 
             // Index colors by gid (not atomicAdd vid order) so every repeat tests the exact same scene.
-            std::vector<float> h_colors_by_gid(static_cast<size_t>(kN) * tc.cdim);
+            const uint32_t cstride = gsplat_lfs::splat_color_stride_for_channels(tc.cdim);
+            std::vector<float> h_colors_by_gid(static_cast<size_t>(kN) * cstride);
             for (size_t i = 0; i < h_colors_by_gid.size(); ++i) {
                 h_colors_by_gid[i] = u_col(rng);
             }
             const auto h_vis_gids = d_vis_gids.cpu().to_vector_int();
-            std::vector<float> h_colors(static_cast<size_t>(nnz) * tc.cdim);
+            std::vector<float> h_colors(static_cast<size_t>(nnz) * cstride);
             for (uint32_t v = 0; v < nnz; ++v) {
                 const uint32_t g = static_cast<uint32_t>(h_vis_gids[v]);
-                for (uint32_t c = 0; c < tc.cdim; ++c) {
-                    h_colors[static_cast<size_t>(v) * tc.cdim + c] =
-                        h_colors_by_gid[static_cast<size_t>(g) * tc.cdim + c];
+                for (uint32_t c = 0; c < cstride; ++c) {
+                    h_colors[static_cast<size_t>(v) * cstride + c] =
+                        h_colors_by_gid[static_cast<size_t>(g) * cstride + c];
                 }
             }
-            const Tensor d_colors = Tensor::from_vector(h_colors, {nnz, tc.cdim}, Device::CUDA);
+            const Tensor d_colors = Tensor::from_vector(h_colors, {nnz, cstride}, Device::CUDA);
 
             Tensor d_unit_rays;
             if (tc.cache_rays) {
@@ -2699,7 +2703,7 @@ namespace {
                 vm = Tensor::zeros({kN, 3}, Device::CUDA);
                 vq = Tensor::zeros({kN, 4}, Device::CUDA);
                 vs = Tensor::zeros({kN, 3}, Device::CUDA);
-                vc = Tensor::zeros({nnz, tc.cdim}, Device::CUDA);
+                vc = Tensor::zeros({nnz, cstride}, Device::CUDA);
                 vo = Tensor::zeros({kN}, Device::CUDA);
                 Tensor d_vmt, d_vgro, d_vop;
                 gsplat_lfs::CompactVjpGradBuf cvjp{};
@@ -2777,7 +2781,7 @@ namespace {
             check_vec(vm0, vm_vs, "v_means_vs_only", 3u, 0.0f);
             check_vec(vq0, vq_vs, "v_quats_vs_only", 4u, 0.0f);
             check_vec(vs0, vs_vs, "v_scales_vs_only", 3u, 0.0f);
-            check_vec(vc0, vc_vs, "v_colors_vs_only", tc.cdim, 0.0f);
+            check_vec(vc0, vc_vs, "v_colors_vs_only", cstride, 0.0f);
             check_vec(vo0, vo_vs, "v_opacities_vs_only", 1u, 0.0f);
             // VisibleSplat + compact_vjp defers outerProduct(v_gro_sum, cam_o - mu) until after
             // summing across sub-tiles; when ||v_means_g|| is large (~100), v_quats/v_scales conditioning
@@ -2785,13 +2789,14 @@ namespace {
             check_vec(vm0, vm1, "v_means", 3u, 0.0f);
             check_vec(vq0, vq1, "v_quats", 4u, 0.5f);
             check_vec(vs0, vs1, "v_scales", 3u, 0.5f);
-            check_vec(vc0, vc1, "v_colors", tc.cdim, 0.0f);
+            check_vec(vc0, vc1, "v_colors", cstride, 0.0f);
             check_vec(vo0, vo1, "v_opacities", 1u, 0.0f);
         }
 
         // Dense path check: vis_gids == nullptr with compact_vjp.enabled() (nnz == kN).
         {
             constexpr uint32_t kCdim = 4u;
+            constexpr uint32_t kCstride = gsplat_lfs::splat_color_stride_for_channels(kCdim);
             Tensor d_radii = Tensor::zeros({kN, 2}, Device::CUDA, DataType::Int32);
             Tensor d_means2d = Tensor::zeros({kN, 2}, Device::CUDA, DataType::Float32);
             Tensor d_depths = Tensor::zeros({kN}, Device::CUDA, DataType::Float32);
@@ -2814,8 +2819,8 @@ namespace {
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             ASSERT_GT(isect.n_sort, 0);
 
-            std::vector<float> h_c(static_cast<size_t>(kN) * kCdim, 0.5f);
-            const Tensor d_c = Tensor::from_vector(h_c, {kN, kCdim}, Device::CUDA);
+            std::vector<float> h_c(static_cast<size_t>(kN) * kCstride, 0.5f);
+            const Tensor d_c = Tensor::from_vector(h_c, {kN, kCstride}, Device::CUDA);
             Tensor d_r = Tensor::zeros({kCdim, kH, kW}, Device::CUDA);
             Tensor d_a = Tensor::zeros({kH, kW}, Device::CUDA);
             Tensor d_lid = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Int32);
@@ -2841,10 +2846,10 @@ namespace {
             const Tensor d_va = Tensor::full({kH, kW}, 0.02f, Device::CUDA);
 
             Tensor vm0 = Tensor::zeros({kN, 3}, Device::CUDA), vq0 = Tensor::zeros({kN, 4}, Device::CUDA);
-            Tensor vs0 = Tensor::zeros({kN, 3}, Device::CUDA), vc0 = Tensor::zeros({kN, kCdim}, Device::CUDA);
+            Tensor vs0 = Tensor::zeros({kN, 3}, Device::CUDA), vc0 = Tensor::zeros({kN, kCstride}, Device::CUDA);
             Tensor vo0 = Tensor::zeros({kN}, Device::CUDA);
             Tensor vm1 = Tensor::zeros({kN, 3}, Device::CUDA), vq1 = Tensor::zeros({kN, 4}, Device::CUDA);
-            Tensor vs1 = Tensor::zeros({kN, 3}, Device::CUDA), vc1 = Tensor::zeros({kN, kCdim}, Device::CUDA);
+            Tensor vs1 = Tensor::zeros({kN, 3}, Device::CUDA), vc1 = Tensor::zeros({kN, kCstride}, Device::CUDA);
             Tensor vo1 = Tensor::zeros({kN}, Device::CUDA);
             Tensor d_vmt = Tensor::zeros({kN, 9}, Device::CUDA);
             Tensor d_vgro = Tensor::zeros({kN, 3}, Device::CUDA);
@@ -4113,18 +4118,19 @@ namespace {
             const uint32_t nnz = static_cast<uint32_t>(d_nnz.cpu().to_vector_int()[0]);
             ASSERT_GT(nnz, 16u) << tc.name;
 
-            std::vector<float> h_colors(static_cast<size_t>(nnz) * tc.cdim, 0.0f);
+            const uint32_t cstride = gsplat_lfs::splat_color_stride_for_channels(tc.cdim);
+            std::vector<float> h_colors(static_cast<size_t>(nnz) * cstride, 0.0f);
             for (uint32_t v = 0; v < nnz; ++v) {
-                h_colors[v * tc.cdim + 0] = u_col(rng);
-                h_colors[v * tc.cdim + 1] = u_col(rng);
-                h_colors[v * tc.cdim + 2] = u_col(rng);
+                h_colors[v * cstride + 0] = u_col(rng);
+                h_colors[v * cstride + 1] = u_col(rng);
+                h_colors[v * cstride + 2] = u_col(rng);
                 if (tc.cdim == 8u) {
-                    h_colors[v * tc.cdim + 4] = 0.0f;
-                    h_colors[v * tc.cdim + 5] = 0.0f;
-                    h_colors[v * tc.cdim + 6] = -1.0f;
+                    h_colors[v * cstride + 3] = 0.0f;
+                    h_colors[v * cstride + 4] = 0.0f;
+                    h_colors[v * cstride + 5] = -1.0f;
                 }
             }
-            const Tensor d_colors = Tensor::from_vector(h_colors, {nnz, tc.cdim}, Device::CUDA);
+            const Tensor d_colors = Tensor::from_vector(h_colors, {nnz, cstride}, Device::CUDA);
             Tensor d_tpg = Tensor::zeros({nnz}, Device::CUDA, DataType::Int32);
             Tensor d_offsets = Tensor::zeros({kTileW * kTileH + 1u}, Device::CUDA, DataType::Int32);
             const auto isect = gsplat_lfs::intersect_tile(
@@ -4193,9 +4199,9 @@ namespace {
                 out.vq = Tensor::zeros({kN, 4}, Device::CUDA);
                 out.vs = Tensor::zeros({kN, 3}, Device::CUDA);
                 out.vc = tc.overwrite_vc
-                             ? (use_aos ? Tensor::full({nnz, tc.cdim}, std::numeric_limits<float>::quiet_NaN(), Device::CUDA)
-                                        : Tensor::zeros({nnz, tc.cdim}, Device::CUDA))
-                             : Tensor::full({nnz, tc.cdim}, 0.375f, Device::CUDA);
+                             ? (use_aos ? Tensor::full({nnz, cstride}, std::numeric_limits<float>::quiet_NaN(), Device::CUDA)
+                                        : Tensor::zeros({nnz, cstride}, Device::CUDA))
+                             : Tensor::full({nnz, cstride}, 0.375f, Device::CUDA);
                 out.vo = Tensor::zeros({kN}, Device::CUDA);
                 out.dw = Tensor::zeros({kN}, Device::CUDA);
                 out.de = Tensor::zeros({kN}, Device::CUDA);
@@ -4287,7 +4293,7 @@ namespace {
             check_field(ref.vm, micro.vm, "v_means", 3u, 0.0f, true);
             check_field(ref.vq, micro.vq, "v_quats", 4u, 0.75f, true);
             check_field(ref.vs, micro.vs, "v_scales", 3u, 0.5f, true);
-            check_field(ref.vc, micro.vc, "v_colors", tc.cdim, 0.0f, true);
+            check_field(ref.vc, micro.vc, "v_colors", cstride, 0.0f, true);
             check_field(ref.vo, micro.vo, "v_opacities", 1u, 0.0f, true);
             check_field(ref.dw, micro.dw, "dens_w", 1u, 0.0f, true);
             check_field(ref.de, micro.de, "dens_e", 1u, 0.0f, true);
@@ -4357,20 +4363,21 @@ namespace {
             {4, 4}, Device::CUDA);
 
         for (const uint32_t ch : {3u, 4u, 8u}) {
+            const uint32_t cstride = gsplat_lfs::splat_color_stride_for_channels(ch);
             for (const bool use_sb : {false, true}) {
                 Tensor dirs_ref = Tensor::zeros({kNnz, 3}, Device::CUDA);
-                Tensor col_ref = Tensor::zeros({kNnz, ch}, Device::CUDA);
+                Tensor col_ref = Tensor::zeros({kNnz, cstride}, Device::CUDA);
                 if (use_sb) {
                     gsplat_lfs::compute_view_dirs(d_means.ptr<float>(), d_vm.ptr<float>(), 1u, kNnz,
                                                   dirs_ref.ptr<float>(), nullptr, d_vis.ptr<int32_t>());
                 }
                 gsplat_lfs::spherical_harmonics_streamed_fwd(
                     0u, use_sb ? dirs_ref.ptr<float>() : nullptr, d_sh0.ptr<float>(), {},
-                    1u, kNnz, col_ref.ptr<float>(), ch, nullptr, d_radii.ptr<int32_t>(), d_vis.ptr<int32_t>());
+                    1u, kNnz, col_ref.ptr<float>(), cstride, nullptr, d_radii.ptr<int32_t>(), d_vis.ptr<int32_t>());
                 if (use_sb) {
                     gsplat_lfs::launch_spherical_beta_add_fwd_kernel(
                         dirs_ref.ptr<float>(), d_sb.ptr<__half>(), d_radii.ptr<int32_t>(),
-                        kSbLobes, 1u, kNnz, ch, col_ref.ptr<float>(), nullptr, d_vis.ptr<int32_t>());
+                        kSbLobes, 1u, kNnz, cstride, col_ref.ptr<float>(), nullptr, d_vis.ptr<int32_t>());
                 }
                 if (ch >= 4u) {
                     gsplat_lfs::geometry_features_fwd(
@@ -4380,7 +4387,7 @@ namespace {
                 }
 
                 Tensor dirs_fused = Tensor::zeros({kNnz, 3}, Device::CUDA);
-                Tensor col_fused = Tensor::full({kNnz, ch}, -99.0f, Device::CUDA);
+                Tensor col_fused = Tensor::full({kNnz, cstride}, -99.0f, Device::CUDA);
                 gsplat_lfs::eval_visible_splat_features_fwd(
                     d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(),
                     d_sh0.ptr<float>(), use_sb ? d_sb.ptr<__half>() : nullptr, use_sb ? kSbLobes : 0u,
@@ -4393,8 +4400,8 @@ namespace {
                 for (uint32_t v = 0; v < kNnz; ++v) {
                     if (h_radii[v * 2] <= 0 || h_radii[v * 2 + 1] <= 0)
                         continue;
-                    for (uint32_t k = 0; k < ch; ++k) {
-                        const size_t idx = static_cast<size_t>(v) * ch + k;
+                    for (uint32_t k = 0; k < cstride; ++k) {
+                        const size_t idx = static_cast<size_t>(v) * cstride + k;
                         EXPECT_NEAR(c1[idx], c0[idx], 1e-5f * std::max(1.0f, std::fabs(c0[idx])))
                             << "ch=" << ch << " sb=" << use_sb << " v=" << v << " k=" << k;
                     }

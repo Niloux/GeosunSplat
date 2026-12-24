@@ -8,7 +8,10 @@
 namespace gsplat_lfs {
     // Geometry channels use camera Z for pinhole cameras and radial distance for
     // fisheye/panoramic cameras. Normals are camera-space, facing the camera.
-    // Colour channels 0..2 belong to spherical harmonics and are left untouched.
+    // Per-splat feature buffers use compact stride `splat_color_stride_for_channels(channels)`:
+    //   - channels == 8: stride 6 [R, G, B, Nx, Ny, Nz] (normals at offsets 3..5; RGB 0..2 untouched here)
+    //   - channels == 4: stride 3 [R, G, B]
+    //   - channels == 3: stride 3 [R, G, B]
     void geometry_features_fwd(const float* means, const float* quats, const float* scales,
                                const float* viewmats, float* features,
                                uint32_t N, uint32_t C, uint32_t channels,

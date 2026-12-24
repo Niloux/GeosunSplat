@@ -1067,7 +1067,8 @@ namespace geosun::splat::training {
             const size_t tiles_per_gauss_size = align(static_cast<size_t>(C) * buf_n * sizeof(int32_t));
             const size_t tile_offsets_size =
                 align((C * num_tiles_y * num_tiles_x + 1u) * sizeof(int32_t));
-            const size_t colors_size = align(static_cast<size_t>(C) * buf_n * channels * sizeof(float));
+            const uint32_t color_stride = gsplat_lfs::splat_color_stride_for_channels(channels);
+            const size_t colors_size = align(static_cast<size_t>(C) * buf_n * color_stride * sizeof(float));
             const size_t last_ids_size = align(C * H * W * sizeof(int32_t));
 
             const size_t total_size = radii_size + means2d_size + depths_size + dirs_size +
@@ -1695,17 +1696,13 @@ namespace geosun::splat::training {
 
             size_t total_bwd_size = v_render_colors_size + v_render_alphas_size + v_means_size;
 
-            // The trainer can reuse the loss phase's memory for the temporary RGB/geometry gradients.
-            const uint32_t bwd_color_n = ctx.vis_gids_ptr ? std::max<uint32_t>(ctx.nnz, 1u) : N;
-            const size_t color_grad_bytes = ctx.phase_arena ? static_cast<size_t>(bwd_color_n) * channels * sizeof(float) : 0;
-            const size_t bwd_bytes = total_bwd_size + color_grad_bytes;
-            char* bwd_blob = bwd_bytes > 0 ? arena_allocator(bwd_bytes) : nullptr;
-            if (bwd_bytes > 0 && bwd_blob == nullptr) {
+            char* bwd_blob = total_bwd_size > 0 ? arena_allocator(total_bwd_size) : nullptr;
+            if (total_bwd_size > 0 && bwd_blob == nullptr) {
                 throw geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
                     .code = geosun::splat::ErrorCode::ResourceExhausted,
                     .domain = geosun::splat::ErrorDomain::CUDA,
                     .user_message = "Ran out of GPU memory during training backward.",
-                    .detail = std::format("gsplat backward arena allocation failed ({} bytes)", bwd_bytes),
+                    .detail = std::format("gsplat backward arena allocation failed ({} bytes)", total_bwd_size),
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 }));
             }
@@ -2164,6 +2161,31 @@ namespace geosun::splat::training {
                 }
             }
 
+            // Allocate temporary per-splat color gradients from the backward phase arena
+            // using the exact compact stride (3 floats when AoS fuses geometry_features_bwd
+            // and SH0/SB backward are fused; otherwise splat_color_stride_for_channels(channels)).
+            const uint32_t color_stride = gsplat_lfs::splat_color_stride_for_channels(channels);
+            const bool will_use_v_colors_rgb_only =
+                (channels == 8u) && have_fused_color_cb &&
+                dst_sh0 == nullptr && dst_sb_params == nullptr && ctx.n_sort > 0 &&
+                gsplat_backward_will_use_fused_aos(
+                    ctx, has_extra_depth_bwd, value_only_geometry_grad, stage_means);
+            const uint32_t bwd_color_stride = will_use_v_colors_rgb_only ? 3u : color_stride;
+            const uint32_t bwd_color_n = ctx.vis_gids_ptr ? std::max<uint32_t>(ctx.nnz, 1u) : N;
+            const size_t color_grad_bytes =
+                ctx.phase_arena ? static_cast<size_t>(bwd_color_n) * bwd_color_stride * sizeof(float) : 0;
+            float* const color_grad_workspace_ptr =
+                color_grad_bytes > 0 ? reinterpret_cast<float*>(arena_allocator(color_grad_bytes)) : nullptr;
+            if (color_grad_bytes > 0 && color_grad_workspace_ptr == nullptr) {
+                throw geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::ResourceExhausted,
+                    .domain = geosun::splat::ErrorDomain::CUDA,
+                    .user_message = "Ran out of GPU memory during training backward.",
+                    .detail = std::format("gsplat backward color grad arena allocation failed ({} bytes)", color_grad_bytes),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            }
+
             std::optional<gsplat_lfs::IntersectArenaHooks> bwd_arena_hooks;
             if (ctx.phase_arena &&
                 (!ctx.batches.empty() ||
@@ -2312,7 +2334,7 @@ namespace geosun::splat::training {
                     : nullptr,
                 gsplat_color_variance,
                 blend_peak_out.is_valid() ? blend_peak_out.ptr<float>() : nullptr,
-                color_grad_bytes > 0 ? reinterpret_cast<float*>(bwd_blob + total_bwd_size) : nullptr,
+                color_grad_workspace_ptr,
                 ctx.unit_rays_ptr,
                 grad_planes,
                 on_sh_colors_ready,

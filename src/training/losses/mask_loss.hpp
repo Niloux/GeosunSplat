@@ -43,6 +43,17 @@ namespace geosun::splat::training::losses {
         bool segment_and_ignore,
         bool require_float = false);
 
+    /// Fuse mask band remap + optional ROI + thin-structure weight boost into a single kernel pass.
+    /// Populates `struct_out` ([H,W] Float32) and returns the base photometric weight (`ws.photometric_weight`).
+    [[nodiscard]] geosun::splat::core::Tensor fuse_photometric_mask_and_structure_weight(
+        MaskPreprocessWorkspace& ws,
+        const geosun::splat::core::Tensor& user_mask,
+        const geosun::splat::core::Tensor& roi_weight,
+        const geosun::splat::core::Tensor& structure_map,
+        geosun::splat::core::Tensor& struct_out,
+        bool segment_and_ignore,
+        float structure_gain);
+
     /// Fuse Segment / SegmentAndIgnore opacity-penalty band + pow + mean/grad.
     [[nodiscard]] MaskOpacityPenalty fuse_mask_opacity_penalty(
         MaskPreprocessWorkspace& ws,

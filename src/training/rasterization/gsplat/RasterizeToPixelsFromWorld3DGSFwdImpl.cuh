@@ -32,7 +32,7 @@ namespace gsplat_lfs {
         const vec3* __restrict__ means,           // [N, 3]
         const vec4* __restrict__ quats,           // [N, 4]
         const vec3* __restrict__ scales,          // [N, 3]
-        const scalar_t* __restrict__ colors,      // [C, N, CDIM] or [nnz, CDIM]
+        const scalar_t* __restrict__ colors,      // [C, N, color_stride] or [nnz, color_stride]
         const scalar_t* __restrict__ opacities,   // [C, N] or [nnz]
         const scalar_t* __restrict__ backgrounds, // [C, CDIM] - solid color (mutually exclusive with bg_images)
         const scalar_t* __restrict__ bg_images,   // [C, CDIM, H, W] - per-pixel background (mutually exclusive with backgrounds)
@@ -161,12 +161,15 @@ namespace gsplat_lfs {
         uint32_t num_batches =
             (range_end - range_start + stage_n - 1) / stage_n;
 
+        constexpr uint32_t kSplatColors = (CDIM == 1) ? 0u : ((CDIM == 4) ? 3u : ((CDIM == 8) ? 6u : CDIM));
+        constexpr uint32_t kSmemColors = kSplatColors > 0u ? kSplatColors : 1u;
+        constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
         extern __shared__ int s[];
         vec4* xyz_opacity_batch = reinterpret_cast<vec4*>(s); // [stage_n]
         mat3* iscl_rot_batch =
             reinterpret_cast<mat3*>(&xyz_opacity_batch[stage_n]); // [stage_n]
         float* rgbs_batch =
-            reinterpret_cast<float*>(&iscl_rot_batch[stage_n]); // [stage_n * CDIM]
+            reinterpret_cast<float*>(&iscl_rot_batch[stage_n]); // [stage_n * kSmemColors]
 
         // current visibility left to render
         // transmittance is gonna be used in the backward pass which requires a high
@@ -213,21 +216,16 @@ namespace gsplat_lfs {
                 iscl_rot_batch[tr] = inverse_scale_matrix(scale) * glm::transpose(R);
                 if constexpr (kMipFilter)
                     iscl_rot_batch[tr] = inverse_scale_matrix(dilated_scale(scale, dilations[vid])) * glm::transpose(R);
-                if constexpr (CDIM == 3) {
-                    const float3 c = load_float3(colors + vid * 3);
+                if constexpr (CDIM == 3 || CDIM == 4) {
+                    const float3 c = load_float3(colors + static_cast<size_t>(vid) * 3u);
                     rgbs_batch[tr * 3u + 0] = c.x;
                     rgbs_batch[tr * 3u + 1] = c.y;
                     rgbs_batch[tr * 3u + 2] = c.z;
-                } else if constexpr (CDIM == 4) {
-                    const float4 c = load_float4(colors + vid * 4);
-                    rgbs_batch[tr * 4u + 0] = c.x;
-                    rgbs_batch[tr * 4u + 1] = c.y;
-                    rgbs_batch[tr * 4u + 2] = c.z;
-                    rgbs_batch[tr * 4u + 3] = c.w;
-                } else {
+                } else if constexpr (kSplatColors > 0u) {
+                    const float* const c_src = colors + static_cast<size_t>(vid) * kColorStride;
 #pragma unroll
-                    for (uint32_t k = 0; k < CDIM; ++k) {
-                        rgbs_batch[tr * CDIM + k] = colors[vid * CDIM + k];
+                    for (uint32_t s = 0; s < kSplatColors; ++s) {
+                        rgbs_batch[tr * kSmemColors + s] = c_src[s];
                     }
                 }
             }
@@ -302,19 +300,22 @@ namespace gsplat_lfs {
                     pix_out[1] += c.y * vis;
                     pix_out[2] += c.z * vis;
                 } else if constexpr (CDIM == 4) {
-                    const float4 c = load_float4(&rgbs_batch[t * 4u]);
+                    const float3 c = load_float3(&rgbs_batch[t * 3u]);
                     pix_out[0] += c.x * vis;
                     pix_out[1] += c.y * vis;
                     pix_out[2] += c.z * vis;
                     pix_out[3] += depth * vis;
+                } else if constexpr (CDIM == 1) {
+                    pix_out[0] += depth * vis;
                 } else {
 #pragma unroll
                     for (uint32_t k = 0; k < CDIM; ++k) {
+                        const uint32_t slot_k = (CDIM == 8 && k >= 4u) ? (k - 1u) : k;
                         const float c_val = (kHasRayDepth && k == kDepthChannel)
                                                 ? depth
                                                 : ((kHasDepthSq && k == kDepthSqChannel)
                                                        ? depth * depth
-                                                       : rgbs_batch[t * CDIM + k]);
+                                                       : rgbs_batch[t * kSmemColors + slot_k]);
                         pix_out[k] += c_val * vis;
                     }
                 }
@@ -383,13 +384,6 @@ namespace gsplat_lfs {
         if constexpr (CDIM == 8)
             return 6u;
         return CDIM;
-    }
-
-    template <uint32_t CDIM>
-    __device__ __forceinline__ constexpr uint32_t fwd_splat_channel(const uint32_t s) {
-        if constexpr (CDIM == 8)
-            return s < 3u ? s : s + 1u;
-        return s;
     }
 
     template <uint32_t CDIM>
@@ -595,9 +589,11 @@ namespace gsplat_lfs {
                         s_xyz_opacity[slot] = {xyz_f.x, xyz_f.y, xyz_f.z, opacity};
                     }
                 }
+                constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                const float* const c_ptr = colors + static_cast<size_t>(vid) * kColorStride;
 #pragma unroll
                 for (uint32_t s = 0; s < kSplatColors; ++s) {
-                    s_rgbs[slot * kSmemColors + s] = colors[vid * CDIM + fwd_splat_channel<CDIM>(s)];
+                    s_rgbs[slot * kSmemColors + s] = __ldg(c_ptr + s);
                 }
             }
             count += s_warp_count[0] + s_warp_count[1];
@@ -836,10 +832,11 @@ namespace gsplat_lfs {
                         s_vs_f1[slot] = __ldg(vs_ptr + 1);
                         s_vs_f2[slot] = __ldg(vs_ptr + 2);
                         s_vs_f3[slot] = __ldg(vs_ptr + 3);
-                        const float* const c_ptr = colors + static_cast<size_t>(g) * CDIM;
+                        constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                        const float* const c_ptr = colors + static_cast<size_t>(g) * kColorStride;
 #pragma unroll
                         for (uint32_t s = 0; s < kSplatColors; ++s) {
-                            s_rgbs[slot * kSmemColors + s] = __ldg(c_ptr + fwd_splat_channel<CDIM>(s));
+                            s_rgbs[slot * kSmemColors + s] = __ldg(c_ptr + s);
                         }
                     }
                     count += s_warp_count[0] + s_warp_count[1];
@@ -1233,7 +1230,7 @@ namespace gsplat_lfs {
         const float sub_y0 = static_cast<float>(sub_y * kMicroSub);
         [[maybe_unused]] uint32_t* const prune32 = footprint.prune_tile_keys32;
         [[maybe_unused]] const uint32_t exact_shift = 24u + 2u * sub_bit;
-        [[maybe_unused]] const bool colors_aligned16 = ((reinterpret_cast<uintptr_t>(colors) & 15u) == 0u);
+        [[maybe_unused]] const bool colors_aligned8 = ((reinterpret_cast<uintptr_t>(colors) & 7u) == 0u);
 
         float T = 1.0f;
         uint32_t cur_idx = 0u;
@@ -1313,25 +1310,26 @@ namespace gsplat_lfs {
                         }
                     }
                     if constexpr (CDIM == 8) {
-                        const float* const c_ptr = colors + static_cast<size_t>(g) * 8u;
-                        if (colors_aligned16) {
-                            const float4* const c4 = reinterpret_cast<const float4*>(c_ptr);
-                            const float4 c03 = __ldg(c4 + 0);
-                            const float4 c47 = __ldg(c4 + 1);
-                            s_u.st.col0[tr] = make_float4(c03.x, c03.y, c03.z, c47.x);
-                            s_u.st.col1[tr] = make_float2(c47.y, c47.z);
+                        const float* const c_ptr = colors + static_cast<size_t>(g) * 6u;
+                        if (colors_aligned8) {
+                            const float2* const c2 = reinterpret_cast<const float2*>(c_ptr);
+                            const float2 c01 = __ldg(c2 + 0);
+                            const float2 c23 = __ldg(c2 + 1);
+                            const float2 c45 = __ldg(c2 + 2);
+                            s_u.st.col0[tr] = make_float4(c01.x, c01.y, c23.x, c23.y);
+                            s_u.st.col1[tr] = c45;
                         } else {
-                            s_u.st.col0[tr] = make_float4(__ldg(c_ptr + 0), __ldg(c_ptr + 1), __ldg(c_ptr + 2), __ldg(c_ptr + 4));
-                            s_u.st.col1[tr] = make_float2(__ldg(c_ptr + 5), __ldg(c_ptr + 6));
+                            s_u.st.col0[tr] = make_float4(__ldg(c_ptr + 0), __ldg(c_ptr + 1), __ldg(c_ptr + 2), __ldg(c_ptr + 3));
+                            s_u.st.col1[tr] = make_float2(__ldg(c_ptr + 4), __ldg(c_ptr + 5));
                         }
                     } else if constexpr (CDIM == 3 || CDIM == 4) {
-                        const float* const c_ptr = colors + static_cast<size_t>(g) * CDIM;
+                        const float* const c_ptr = colors + static_cast<size_t>(g) * 3u;
                         s_u.st.col0[tr] = make_float4(__ldg(c_ptr + 0), __ldg(c_ptr + 1), __ldg(c_ptr + 2), 0.f);
                     } else if constexpr (kHasGenericRgbs) {
-                        const float* const c_ptr = colors + static_cast<size_t>(g) * CDIM;
+                        const float* const c_ptr = colors + static_cast<size_t>(g) * splat_color_stride_for_channels(CDIM);
 #pragma unroll
                         for (uint32_t s = 0; s < kSplatColors; ++s) {
-                            s_u.st.rgbs[tr * kSmemColors + s] = __ldg(c_ptr + fwd_splat_channel<CDIM>(s));
+                            s_u.st.rgbs[tr * kSmemColors + s] = __ldg(c_ptr + s);
                         }
                     }
                 }
@@ -2217,11 +2215,13 @@ namespace gsplat_lfs {
         const bool perfect_pinhole = is_perfect_pinhole_launch(
             camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs);
 
+        constexpr uint32_t kSplatColors = fwd_splat_color_count<CDIM>();
+        constexpr uint32_t kSmemColors = kSplatColors > 0u ? kSplatColors : 1u;
         const uint32_t n_stage =
             (CDIM == 3 && tile_size == 16) ? 128u : (tile_size * tile_size);
         int64_t shmem_size =
             n_stage *
-            (sizeof(vec4) + sizeof(mat3) + sizeof(float) * CDIM);
+            (sizeof(vec4) + sizeof(mat3) + sizeof(float) * kSmemColors);
 
         if (n_isects == 0 && tiles.end == UINT32_MAX &&
             backgrounds == nullptr && bg_images == nullptr) {

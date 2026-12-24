@@ -2195,7 +2195,8 @@ TEST(Phase1PhotometricTest, UnifiedNormalPriorBackwardParityAcrossMicroSplatPixe
         Tensor v_means = Tensor::zeros({kN, 3}, Device::CUDA);
         Tensor v_quats = Tensor::zeros({kN, 4}, Device::CUDA);
         Tensor v_scales = Tensor::zeros({kN, 3}, Device::CUDA);
-        Tensor v_colors = Tensor::zeros({active_n, ctx.channels}, Device::CUDA);
+        Tensor v_colors = Tensor::zeros(
+            {active_n, gsplat_lfs::splat_color_stride_for_channels(ctx.channels)}, Device::CUDA);
         Tensor v_opac = Tensor::zeros({kN}, Device::CUDA);
         Tensor splat_np = Tensor::zeros({active_n, 4}, Device::CUDA);
 
@@ -2947,7 +2948,8 @@ TEST(Phase1PhotometricTest, QuotientRuleNormalAlphaZeroSingleLayerBiasAndMultiLa
             Tensor v_means = Tensor::zeros({n_splats, 3}, Device::CUDA);
             Tensor v_quats = Tensor::zeros({n_splats, 4}, Device::CUDA);
             Tensor v_scales = Tensor::zeros({n_splats, 3}, Device::CUDA);
-            Tensor v_colors = Tensor::zeros({n_splats, ctx.channels}, Device::CUDA);
+            Tensor v_colors = Tensor::zeros(
+                {n_splats, gsplat_lfs::splat_color_stride_for_channels(ctx.channels)}, Device::CUDA);
             Tensor v_opac = Tensor::zeros({n_splats}, Device::CUDA);
             gsplat_lfs::RenderGradPlanes gp{
                 zero_img.ptr<float>(), zero_depth.ptr<float>(),
@@ -3141,7 +3143,8 @@ TEST(Phase1PhotometricTest, UniformFreeSpaceHasNoWideBoostAndZeroOnNegativeLimit
             Tensor v_means = Tensor::zeros({1, 3}, Device::CUDA);
             Tensor v_quats = Tensor::zeros({1, 4}, Device::CUDA);
             Tensor v_scales = Tensor::zeros({1, 3}, Device::CUDA);
-            Tensor v_colors = Tensor::zeros({1, ctx.channels}, Device::CUDA);
+            Tensor v_colors = Tensor::zeros(
+                {1, gsplat_lfs::splat_color_stride_for_channels(ctx.channels)}, Device::CUDA);
             Tensor v_opac = Tensor::zeros({1}, Device::CUDA);
             gsplat_lfs::RenderGradPlanes gp{
                 zero_img.ptr<float>(), zero_depth.ptr<float>(),

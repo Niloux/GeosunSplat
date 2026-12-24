@@ -114,6 +114,81 @@ namespace geosun::splat::training::losses {
         return ws.photometric_weight;
     }
 
+    geosun::splat::core::Tensor fuse_photometric_mask_and_structure_weight(
+        MaskPreprocessWorkspace& ws,
+        const geosun::splat::core::Tensor& user_mask,
+        const geosun::splat::core::Tensor& roi_weight,
+        const geosun::splat::core::Tensor& structure_map,
+        geosun::splat::core::Tensor& struct_out,
+        const bool segment_and_ignore,
+        const float structure_gain) {
+        LFS_ASSERT_MSG(user_mask.is_valid() && user_mask.ndim() == 2 &&
+                           user_mask.device() == geosun::splat::core::Device::CUDA,
+                       "fused mask+structure requires valid 2D CUDA user_mask");
+        LFS_ASSERT_MSG(structure_map.is_valid() && structure_map.ndim() == 2 &&
+                           structure_map.device() == geosun::splat::core::Device::CUDA &&
+                           structure_map.shape() == user_mask.shape(),
+                       "fused mask+structure requires matching 2D CUDA structure_map");
+        LFS_ASSERT_MSG(structure_map.dtype() == geosun::splat::core::DataType::UInt8 ||
+                           structure_map.dtype() == geosun::splat::core::DataType::Float32,
+                       "fused mask+structure structure_map must be UInt8 or Float32");
+        LFS_ASSERT_MSG(std::isfinite(structure_gain) && structure_gain >= 0.0f && structure_gain <= 4.0f,
+                       "fused mask+structure structure_gain must be finite and in [0, 4]");
+
+        const auto [H, W] = hw2(user_mask);
+        if (roi_weight.is_valid()) {
+            LFS_ASSERT_MSG(roi_weight.device() == geosun::splat::core::Device::CUDA &&
+                               roi_weight.ndim() == 2 && roi_weight.shape()[0] == H && roi_weight.shape()[1] == W &&
+                               roi_weight.dtype() == geosun::splat::core::DataType::Float32,
+                           "ROI weight device/shape/dtype mismatch");
+        }
+
+        ws.ensure_size(H, W);
+        const geosun::splat::core::TensorShape out_shape{H, W};
+        if (!struct_out.is_valid() || struct_out.device() != geosun::splat::core::Device::CUDA ||
+            struct_out.dtype() != geosun::splat::core::DataType::Float32 ||
+            struct_out.shape() != out_shape || !struct_out.is_contiguous()) {
+            struct_out = geosun::splat::core::Tensor::empty(
+                out_shape, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        }
+
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+        const auto mask_c = user_mask.is_contiguous() ? user_mask : user_mask.contiguous();
+        const auto struct_c = structure_map.is_contiguous() ? structure_map : structure_map.contiguous();
+        const auto roi_c = (roi_weight.is_valid() && !roi_weight.is_contiguous()) ? roi_weight.contiguous() : roi_weight;
+        mask_c.sync_to_stream(stream);
+        struct_c.sync_to_stream(stream);
+        if (roi_c.is_valid()) {
+            roi_c.sync_to_stream(stream);
+        }
+        const float* roi = roi_ptr_or_null(roi_c);
+        const auto mode = segment_and_ignore
+                              ? geosun::splat::training::kernels::MaskPhotoMode::SegmentAndIgnore
+                              : geosun::splat::training::kernels::MaskPhotoMode::BinaryGt0;
+        const bool struct_is_u8 = (struct_c.dtype() == geosun::splat::core::DataType::UInt8);
+        const void* const struct_ptr =
+            struct_is_u8 ? static_cast<const void*>(struct_c.ptr<uint8_t>())
+                         : static_cast<const void*>(struct_c.ptr<float>());
+
+        if (mask_c.dtype() == geosun::splat::core::DataType::Float32) {
+            geosun::splat::training::kernels::launch_fuse_photometric_mask_and_structure_weight_f32(
+                mask_c.ptr<float>(), roi, struct_ptr, struct_is_u8,
+                ws.photometric_weight.ptr<float>(), struct_out.ptr<float>(),
+                static_cast<int>(H), static_cast<int>(W), mode, structure_gain, stream);
+        } else {
+            LFS_ASSERT_MSG(mask_c.dtype() == geosun::splat::core::DataType::UInt8 ||
+                               mask_c.dtype() == geosun::splat::core::DataType::Bool,
+                           "photometric mask dtype must be Float32, UInt8, or Bool");
+            geosun::splat::training::kernels::launch_fuse_photometric_mask_and_structure_weight_u8(
+                mask_c.ptr<uint8_t>(), roi, struct_ptr, struct_is_u8,
+                ws.photometric_weight.ptr<float>(), struct_out.ptr<float>(),
+                static_cast<int>(H), static_cast<int>(W), mode, structure_gain, stream);
+        }
+        ws.photometric_weight.set_stream(stream);
+        struct_out.set_stream(stream);
+        return ws.photometric_weight;
+    }
+
     MaskOpacityPenalty fuse_mask_opacity_penalty(
         MaskPreprocessWorkspace& ws,
         const geosun::splat::core::Tensor& alpha,

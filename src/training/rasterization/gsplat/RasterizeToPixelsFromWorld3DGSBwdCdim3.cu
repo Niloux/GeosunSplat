@@ -178,6 +178,9 @@ namespace gsplat_lfs {
             const uint32_t active_mask =
                 do_clear ? __ballot_sync(0xffffffffu, is_touched) : 0u;
 
+            const uint32_t v_color_stride =
+                (v_colors_rgb_only && channels >= 3u) ? 3u : splat_color_stride_for_channels(channels);
+
             auto handle_untouched = [&]() {
                 if (fused.edge_score_compact != nullptr) {
                     fused.edge_score_compact[vid] = 0.f;
@@ -196,27 +199,22 @@ namespace gsplat_lfs {
                     fused.shares_out[g_sh] = fmaxf(fused.shares_out[g_sh], share);
                 }
                 if (v_colors != nullptr && overwrite_v_colors && !skip_untouched_v_colors) {
-                    float* const vc = v_colors + static_cast<size_t>(vid) * channels;
-                    if (v_colors_rgb_only && channels >= 3u) {
+                    float* const vc = v_colors + static_cast<size_t>(vid) * v_color_stride;
+                    if (v_color_stride == 6u) {
+                        if ((reinterpret_cast<uintptr_t>(vc) & 7u) == 0u) {
+                            float2* const vc2 = reinterpret_cast<float2*>(vc);
+                            vc2[0] = make_float2(0.f, 0.f);
+                            vc2[1] = make_float2(0.f, 0.f);
+                            vc2[2] = make_float2(0.f, 0.f);
+                        } else {
+                            for (uint32_t c = 0; c < 6u; ++c) vc[c] = 0.f;
+                        }
+                    } else if (v_color_stride == 3u) {
                         vc[0] = 0.f;
                         vc[1] = 0.f;
                         vc[2] = 0.f;
-                    } else if (channels == 8u) {
-                        if ((reinterpret_cast<uintptr_t>(vc) & 15u) == 0u) {
-                            float4* const vc4 = reinterpret_cast<float4*>(vc);
-                            vc4[0] = make_float4(0.f, 0.f, 0.f, 0.f);
-                            vc4[1] = make_float4(0.f, 0.f, 0.f, 0.f);
-                        } else {
-                            for (uint32_t c = 0; c < 8u; ++c) vc[c] = 0.f;
-                        }
-                    } else if (channels == 4u) {
-                        if ((reinterpret_cast<uintptr_t>(vc) & 15u) == 0u) {
-                            *reinterpret_cast<float4*>(vc) = make_float4(0.f, 0.f, 0.f, 0.f);
-                        } else {
-                            for (uint32_t c = 0; c < 4u; ++c) vc[c] = 0.f;
-                        }
                     } else {
-                        for (uint32_t c = 0; c < channels; ++c) vc[c] = 0.f;
+                        for (uint32_t c = 0; c < v_color_stride; ++c) vc[c] = 0.f;
                     }
                 }
             };
@@ -245,54 +243,40 @@ namespace gsplat_lfs {
             const float4 v7 = (channels == 8u) ? line4[7] : make_float4(0.f, 0.f, 0.f, 0.f); // normal_prior: Tx, Ty, Tz, W
 
             if (v_colors != nullptr) {
-                float* const vc = v_colors + static_cast<size_t>(vid) * channels;
+                float* const vc = v_colors + static_cast<size_t>(vid) * v_color_stride;
                 if (overwrite_v_colors) {
-                    if (v_colors_rgb_only && channels >= 3u) {
-                        vc[0] = v4.x;
-                        vc[1] = v4.y;
-                        vc[2] = v4.z;
-                    } else if (channels == 8u) {
-                        if ((reinterpret_cast<uintptr_t>(vc) & 15u) == 0u) {
-                            float4* const vc4 = reinterpret_cast<float4*>(vc);
-                            vc4[0] = make_float4(v4.x, v4.y, v4.z, 0.f);
-                            vc4[1] = make_float4(v6.x, v6.y, v6.z, 0.f);
+                    if (v_color_stride == 6u) {
+                        if ((reinterpret_cast<uintptr_t>(vc) & 7u) == 0u) {
+                            float2* const vc2 = reinterpret_cast<float2*>(vc);
+                            vc2[0] = make_float2(v4.x, v4.y);
+                            vc2[1] = make_float2(v4.z, v6.x);
+                            vc2[2] = make_float2(v6.y, v6.z);
                         } else {
                             vc[0] = v4.x;
                             vc[1] = v4.y;
                             vc[2] = v4.z;
-                            vc[3] = 0.f;
-                            vc[4] = v6.x;
-                            vc[5] = v6.y;
-                            vc[6] = v6.z;
-                            vc[7] = 0.f;
+                            vc[3] = v6.x;
+                            vc[4] = v6.y;
+                            vc[5] = v6.z;
                         }
-                    } else if (channels == 4u) {
-                        if ((reinterpret_cast<uintptr_t>(vc) & 15u) == 0u) {
-                            *reinterpret_cast<float4*>(vc) = make_float4(v4.x, v4.y, v4.z, 0.f);
-                        } else {
-                            vc[0] = v4.x;
-                            vc[1] = v4.y;
-                            vc[2] = v4.z;
-                            vc[3] = 0.f;
-                        }
-                    } else if (channels == 3u) {
+                    } else if (v_color_stride == 3u) {
                         vc[0] = v4.x;
                         vc[1] = v4.y;
                         vc[2] = v4.z;
                     } else {
-                        for (uint32_t c = 0; c < channels; ++c) {
+                        for (uint32_t c = 0; c < v_color_stride; ++c) {
                             vc[c] = 0.f;
                         }
                     }
                 } else {
-                    if (channels == 8u) {
+                    if (v_color_stride == 6u) {
                         if (v4.x != 0.f) vc[0] += v4.x;
                         if (v4.y != 0.f) vc[1] += v4.y;
                         if (v4.z != 0.f) vc[2] += v4.z;
-                        if (v6.x != 0.f) vc[4] += v6.x;
-                        if (v6.y != 0.f) vc[5] += v6.y;
-                        if (v6.z != 0.f) vc[6] += v6.z;
-                    } else if (channels == 4u || channels == 3u) {
+                        if (v6.x != 0.f) vc[3] += v6.x;
+                        if (v6.y != 0.f) vc[4] += v6.y;
+                        if (v6.z != 0.f) vc[5] += v6.z;
+                    } else if (v_color_stride == 3u) {
                         if (v4.x != 0.f) vc[0] += v4.x;
                         if (v4.y != 0.f) vc[1] += v4.y;
                         if (v4.z != 0.f) vc[2] += v4.z;

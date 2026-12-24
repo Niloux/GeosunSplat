@@ -152,29 +152,58 @@ namespace geosun::splat::training::kernels {
             const float anchor_scale,
             const float anchor_shift,
             const DepthRayGrid ray_grid,
-            const bool prior_is_ray_distance) {
+            const bool prior_is_ray_distance,
+            const bool overwrite_s1,
+            const bool overwrite_alpha,
+            const bool overwrite_median) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels) {
                 return;
             }
-            grad_s2[idx] = 0.0f;
+            float ds1 = 0.0f;
+            float ds2 = 0.0f;
+            float da = 0.0f;
+            float dmed = 0.0f;
+            const auto write_outputs = [&]() {
+                grad_s2[idx] = ds2;
+                if (overwrite_s1) {
+                    grad_s1[idx] = ds1;
+                } else if (ds1 != 0.0f) {
+                    grad_s1[idx] += ds1;
+                }
+                if (overwrite_alpha) {
+                    grad_alpha[idx] = da;
+                } else if (da != 0.0f) {
+                    grad_alpha[idx] += da;
+                }
+                if (grad_median_depth) {
+                    if (overwrite_median) {
+                        grad_median_depth[idx] = dmed;
+                    } else if (dmed != 0.0f) {
+                        grad_median_depth[idx] += dmed;
+                    }
+                }
+            };
             const float a = alpha_buf[idx];
             const float s1 = s1_buf[idx];
             const float s2 = s2_buf[idx];
             const float w = pixel_weight ? pixel_weight[idx] : 1.0f;
             if (!(a > kDepthDistortionMinAlpha) || !(w > 0.0f) || !(s1 > 0.0f) ||
                 !isfinite(s1) || !isfinite(s2) || !isfinite(a)) {
+                write_outputs();
                 return;
             }
             const float e = s1 / a;
             if (!(e > kDepthDistortionMinExpectedDepth)) {
+                write_outputs();
                 return;
             }
             const int x = static_cast<int>(idx % width);
             const int y = static_cast<int>(idx / width);
             if (rendered_depth_is_edge(s1_buf, alpha_buf, median_depth, x, y, width, height) ||
                 sparse_target_depth_is_edge(target_depth, x, y, width, height, anchor_scale, anchor_shift)) {
+                write_outputs();
                 return;
             }
             if (target_depth != nullptr && anchor_scale > 0.0f) {
@@ -210,6 +239,7 @@ namespace geosun::splat::training::kernels {
                             }
                             const float front_tol = fmaxf(0.06f, 0.015f * d_las);
                             if (dm_cmp < d_las - front_tol) {
+                                write_outputs();
                                 return;
                             }
                         }
@@ -225,6 +255,7 @@ namespace geosun::splat::training::kernels {
                     const float rnz = rendered_normal[2 * num_pixels + idx] * inv_a;
                     const float cos_nt = rnx * t_c.x + rny * t_c.y + rnz * t_c.z;
                     if (!isfinite(cos_nt) || cos_nt < kDepthDistortionMinNormalCos) {
+                        write_outputs();
                         return;
                     }
                     constexpr int kDx[4] = {-1, 1, 0, 0};
@@ -240,6 +271,7 @@ namespace geosun::splat::training::kernels {
                         float3 t_n = make_float3(0.0f, 0.0f, 0.0f);
                         if (load_distortion_unit_normal_chw(target_normal, nidx, num_pixels, t_n) &&
                             (t_n.x * t_c.x + t_n.y * t_c.y + t_n.z * t_c.z) < kDepthDistortionNormalEdgeCos) {
+                            write_outputs();
                             return;
                         }
                     }
@@ -259,9 +291,9 @@ namespace geosun::splat::training::kernels {
                     const float dr2_ds2 = inv_a * inv_denom_sq;
                     const float dr2_ds1 = -2.0f * e * inv_a * inv_denom_sq;
                     const float dr2_da = (2.0f * e * e - s2 * inv_a) * inv_a * inv_denom_sq;
-                    grad_s1[idx] += g * dr2_ds1;
-                    grad_s2[idx] = g * dr2_ds2;
-                    grad_alpha[idx] += g * dr2_da;
+                    ds1 += g * dr2_ds1;
+                    ds2 = g * dr2_ds2;
+                    da += g * dr2_da;
                 }
             }
 
@@ -272,11 +304,12 @@ namespace geosun::splat::training::kernels {
                     const float denom = sqrtf(
                         u * u + kDepthDistortionMeanMedianEpsilon * kDepthDistortionMeanMedianEpsilon);
                     const float g_mm = (mm_weight * inv_pixels) * w * (u / denom);
-                    grad_s1[idx] += g_mm / s1;
-                    grad_alpha[idx] += -g_mm / a;
-                    grad_median_depth[idx] += -g_mm / d_med;
+                    ds1 += g_mm / s1;
+                    da += -g_mm / a;
+                    dmed += -g_mm / d_med;
                 }
             }
+            write_outputs();
         }
     } // namespace
 
@@ -301,7 +334,10 @@ namespace geosun::splat::training::kernels {
         const float* rendered_normal,
         const float* target_normal,
         const DepthRayGrid* ray_grid,
-        const bool prior_is_ray_distance) {
+        const bool prior_is_ray_distance,
+        const bool overwrite_s1,
+        const bool overwrite_alpha,
+        const bool overwrite_median) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -331,7 +367,10 @@ namespace geosun::splat::training::kernels {
                 anchor_scale,
                 anchor_shift,
                 grid,
-                prior_is_ray_distance);
+                prior_is_ray_distance,
+                overwrite_s1,
+                overwrite_alpha,
+                overwrite_median);
         } else {
             depth_distortion_kernel<false><<<blocks, kThreadsPerBlock, 0, stream>>>(
                 rendered_depth_accum,
@@ -354,7 +393,10 @@ namespace geosun::splat::training::kernels {
                 anchor_scale,
                 anchor_shift,
                 grid,
-                prior_is_ray_distance);
+                prior_is_ray_distance,
+                overwrite_s1,
+                overwrite_alpha,
+                overwrite_median);
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.depth_distortion");
     }

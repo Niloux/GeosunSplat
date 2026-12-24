@@ -360,7 +360,9 @@ namespace geosun::splat::training::kernels {
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 if (!valid) {
                     grad_depth[idx] = 0.0f;
-                    grad_alpha[idx] = 0.0f;
+                    if (grad_alpha) {
+                        grad_alpha[idx] = 0.0f;
+                    }
                     continue;
                 }
                 const int x = static_cast<int>(idx % width);
@@ -445,10 +447,14 @@ namespace geosun::splat::training::kernels {
                     if constexpr (std::is_same_v<Depth, RayDistanceDepth>)
                         dz = rendered_depth_accum.scale_for_ray(dz, idx);
                     grad_depth[idx] = dz;
-                    grad_alpha[idx] = -g * c.e / c.alpha;
+                    if (grad_alpha) {
+                        grad_alpha[idx] = -g * c.e / c.alpha;
+                    }
                 } else {
                     grad_depth[idx] = 0.0f;
-                    grad_alpha[idx] = 0.0f;
+                    if (grad_alpha) {
+                        grad_alpha[idx] = 0.0f;
+                    }
                 }
             }
             reduce_and_store(sums, block_partials, num_blocks);
@@ -1198,7 +1204,9 @@ namespace geosun::splat::training::kernels {
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 if (!valid) {
                     grad_depth[idx] = 0.0f;
-                    grad_alpha[idx] = 0.0f;
+                    if (grad_alpha) {
+                        grad_alpha[idx] = 0.0f;
+                    }
                     if (grad_median_depth) {
                         grad_median_depth[idx] = 0.0f;
                     }
@@ -1291,10 +1299,14 @@ namespace geosun::splat::training::kernels {
                     if constexpr (std::is_same_v<Depth, RayDistanceDepth>)
                         dz = rendered_depth_accum.scale_for_ray(dz, idx);
                     grad_depth[idx] = dz;
-                    grad_alpha[idx] = -g_e * c.e / c.alpha;
+                    if (grad_alpha) {
+                        grad_alpha[idx] = -g_e * c.e / c.alpha;
+                    }
                 } else {
                     grad_depth[idx] = 0.0f;
-                    grad_alpha[idx] = 0.0f;
+                    if (grad_alpha) {
+                        grad_alpha[idx] = 0.0f;
+                    }
                 }
                 if (grad_median_depth) {
                     grad_median_depth[idx] = g_med;
