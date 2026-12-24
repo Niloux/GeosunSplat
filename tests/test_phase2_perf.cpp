@@ -20,6 +20,7 @@
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/optimizer/cuda/include/adam_api.h"
 #include "training/rasterization/gsplat/Common.h"
+#include "training/rasterization/gsplat/Intersect.h"
 #include "training/rasterization/gsplat/Ops.h"
 
 #include <cuda_runtime.h>
@@ -2417,6 +2418,325 @@ namespace {
             EXPECT_GE(box[b * 8 + 6], after[i * 3 + 2] - 1e-6f);
         }
         EXPECT_GT(moved, 100);
+    }
+
+    TEST(Phase2PerfTest, CompactProjectionTileSubMaskCullsDeadTilesWithoutDroppingLiveSplats) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        constexpr uint32_t kW = 128u;
+        constexpr uint32_t kH = 128u;
+        constexpr uint32_t kTileSize = 16u;
+        constexpr uint32_t kTilesX = kW / kTileSize;
+        constexpr uint32_t kTilesY = kH / kTileSize;
+        constexpr uint32_t kN = 256u;
+
+        // Place splats on a regular 16x16 grid in camera space at z = 4.0f spanning x,y in [-1.6, 1.6].
+        // With fx=fy=120, cx=cy=64, x_img = 64 + 120 * (x / 4) = 64 + 30 * x in [16, 112].
+        std::vector<float> means_h(kN * 3u, 0.0f);
+        std::vector<float> quats_h(kN * 4u, 0.0f);
+        std::vector<float> scales_h(kN * 3u, std::log(0.03f));
+        std::vector<float> opac_h(kN, 2.0f);
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t gx = i % 16u;
+            const uint32_t gy = i / 16u;
+            means_h[i * 3u + 0u] = -1.5f + 0.2f * static_cast<float>(gx);
+            means_h[i * 3u + 1u] = -1.5f + 0.2f * static_cast<float>(gy);
+            means_h[i * 3u + 2u] = 4.0f;
+            quats_h[i * 4u + 0u] = 1.0f;
+        }
+        const std::vector<float> vm0_h = {
+            1.f, 0.f, 0.f, 0.f,
+            0.f, 1.f, 0.f, 0.f,
+            0.f, 0.f, 1.f, 0.f,
+            0.f, 0.f, 0.f, 1.f,
+        };
+        const std::vector<float> K_h = {
+            120.f, 0.f, 64.f,
+            0.f, 120.f, 64.f,
+            0.f, 0.f, 1.f,
+        };
+        // Mask out the entire left half of tiles (tx < 4); keep the right half active (tx >= 4).
+        std::vector<uint32_t> masks_h(kTilesX * kTilesY, 0u);
+        for (uint32_t ty = 0; ty < kTilesY; ++ty) {
+            for (uint32_t tx = 4u; tx < kTilesX; ++tx) {
+                masks_h[ty * kTilesX + tx] = 0xffffu;
+            }
+        }
+
+        const Tensor d_means = Tensor::from_vector(means_h, {kN, 3}, Device::CUDA);
+        const Tensor d_quats = Tensor::from_vector(quats_h, {kN, 4}, Device::CUDA);
+        const Tensor d_scales = Tensor::from_vector(scales_h, {kN, 3}, Device::CUDA);
+        const Tensor d_opac = Tensor::from_vector(opac_h, {kN}, Device::CUDA);
+        const Tensor d_vm0 = Tensor::from_vector(vm0_h, {1, 4, 4}, Device::CUDA);
+        const Tensor d_K = Tensor::from_vector(K_h, {1, 3, 3}, Device::CUDA);
+        Tensor d_masks = Tensor::empty({kTilesX * kTilesY}, Device::CUDA, DataType::Int32);
+        ASSERT_EQ(cudaMemcpy(d_masks.data_ptr(), masks_h.data(), masks_h.size() * sizeof(uint32_t),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+
+        auto run_compact = [&](const uint32_t* tile_masks) {
+            Tensor gids = Tensor::empty({kN}, Device::CUDA, DataType::Int32);
+            Tensor radii = Tensor::empty({kN, 2}, Device::CUDA, DataType::Int32);
+            Tensor m2 = Tensor::empty({kN, 2}, Device::CUDA);
+            Tensor dep = Tensor::empty({kN}, Device::CUDA);
+            Tensor con = Tensor::empty({kN, 3}, Device::CUDA);
+            Tensor nnz_dev = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            UnscentedTransformParameters ut{};
+            gsplat_lfs::projection_ut_3dgs_compact(
+                d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opac.ptr<float>(),
+                d_vm0.ptr<float>(), nullptr, d_K.ptr<float>(),
+                kN, kW, kH, 0.3f, 0.1f, 100.f, 0.0f, false,
+                ::CameraModelType::PINHOLE, ut, ::ShutterType::GLOBAL,
+                nullptr, nullptr, nullptr,
+                kN, gids.ptr<int32_t>(), radii.ptr<int32_t>(), m2.ptr<float>(),
+                dep.ptr<float>(), con.ptr<float>(), nullptr, nullptr, nullptr,
+                reinterpret_cast<uint32_t*>(nnz_dev.data_ptr()), nullptr,
+                nullptr, nullptr, -1.0f,
+                tile_masks, tile_masks ? kTileSize : 0u,
+                tile_masks ? kTilesX : 0u, tile_masks ? kTilesY : 0u);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const uint32_t nnz = static_cast<uint32_t>(nnz_dev.cpu().to_vector_int()[0]);
+            struct Out {
+                uint32_t nnz;
+                std::vector<int32_t> gids;
+                std::vector<float> m2;
+                std::vector<float> dep;
+                std::vector<float> con;
+            };
+            Out o{};
+            o.nnz = nnz;
+            o.gids.resize(nnz);
+            o.m2.resize(nnz * 2u);
+            o.dep.resize(nnz);
+            o.con.resize(nnz * 3u);
+            if (nnz > 0u) {
+                EXPECT_EQ(cudaMemcpy(o.gids.data(), gids.ptr<int32_t>(), nnz * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+                EXPECT_EQ(cudaMemcpy(o.m2.data(), m2.ptr<float>(), nnz * 2u * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+                EXPECT_EQ(cudaMemcpy(o.dep.data(), dep.ptr<float>(), nnz * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+                EXPECT_EQ(cudaMemcpy(o.con.data(), con.ptr<float>(), nnz * 3u * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            }
+            return o;
+        };
+
+        const auto full = run_compact(nullptr);
+        const auto masked = run_compact(reinterpret_cast<const uint32_t*>(d_masks.data_ptr()));
+
+        ASSERT_EQ(full.nnz, kN);
+        ASSERT_GT(masked.nnz, 0u);
+        ASSERT_LT(masked.nnz, full.nnz);
+
+        std::vector<int32_t> masked_slot(kN, -1);
+        for (uint32_t i = 0; i < masked.nnz; ++i) {
+            ASSERT_GE(masked.gids[i], 0);
+            ASSERT_LT(static_cast<uint32_t>(masked.gids[i]), kN);
+            masked_slot[static_cast<size_t>(masked.gids[i])] = static_cast<int32_t>(i);
+        }
+
+        uint32_t culled_count = 0u;
+        for (uint32_t i = 0; i < full.nnz; ++i) {
+            const uint32_t gid = static_cast<uint32_t>(full.gids[i]);
+            const float mx = full.m2[i * 2u + 0u];
+            const float my = full.m2[i * 2u + 1u];
+            const float rx = std::sqrt(full.con[i * 3u + 0u]);
+            const int32_t px_min = std::max(0, static_cast<int32_t>(std::ceil(mx - rx - 0.5f)));
+            const int32_t px_max = std::min(static_cast<int32_t>(kW) - 1,
+                                            static_cast<int32_t>(std::floor(mx + rx - 0.5f)));
+            const uint32_t tx0 = static_cast<uint32_t>(px_min) / kTileSize;
+            const uint32_t tx1 = std::min(kTilesX - 1u, static_cast<uint32_t>(px_max) / kTileSize);
+            const bool strictly_dead = (tx1 < 4u);
+            if (strictly_dead) {
+                EXPECT_EQ(masked_slot[gid], -1) << "dead-tile splat gid=" << gid << " was not culled";
+                ++culled_count;
+            } else {
+                const int32_t ms = masked_slot[gid];
+                ASSERT_GE(ms, 0) << "live splat gid=" << gid << " (tx0=" << tx0 << ", tx1=" << tx1 << ") was dropped";
+                EXPECT_FLOAT_EQ(masked.m2[static_cast<size_t>(ms) * 2u + 0u], mx);
+                EXPECT_FLOAT_EQ(masked.m2[static_cast<size_t>(ms) * 2u + 1u], my);
+                EXPECT_FLOAT_EQ(masked.dep[static_cast<size_t>(ms)], full.dep[i]);
+                EXPECT_FLOAT_EQ(masked.con[static_cast<size_t>(ms) * 3u + 0u], full.con[i * 3u + 0u]);
+                EXPECT_FLOAT_EQ(masked.con[static_cast<size_t>(ms) * 3u + 1u], full.con[i * 3u + 1u]);
+                EXPECT_FLOAT_EQ(masked.con[static_cast<size_t>(ms) * 3u + 2u], full.con[i * 3u + 2u]);
+            }
+        }
+        EXPECT_GT(culled_count, 100u);
+    }
+
+    TEST(Phase2PerfTest, SplatDataChunkAabbSnapshotSurvivesConcurrentReallocation) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        constexpr size_t kN = 512;
+        SplatData splats(
+            0,
+            Tensor::zeros({kN, 3}, Device::CUDA),
+            Tensor::zeros({kN, 1, 3}, Device::CUDA),
+            Tensor::empty({kN, 0, 3}, Device::CUDA),
+            Tensor::full({kN, 3}, -3.0f, Device::CUDA),
+            Tensor::full({kN, 4}, 1.0f, Device::CUDA),
+            Tensor::zeros({kN, 1}, Device::CUDA),
+            1.0f);
+
+        EXPECT_FALSE(splats.snapshot_valid_chunk_aabb(kN).is_valid());
+        EXPECT_EQ(splats.chunk_aabb_bytes(), 0u);
+
+        float* const aabb_ptr = splats.ensure_chunk_aabb(kN, nullptr);
+        ASSERT_NE(aabb_ptr, nullptr);
+        gsplat_lfs::launch_build_chunk_aabb(splats.means().ptr<float>(), static_cast<uint32_t>(kN), aabb_ptr, nullptr);
+        splats.mark_chunk_aabb_valid(kN, nullptr);
+
+        const Tensor snap = splats.snapshot_valid_chunk_aabb(kN);
+        ASSERT_TRUE(snap.is_valid());
+        const void* const snap_ptr = snap.data_ptr();
+        EXPECT_GE(splats.chunk_aabb_bytes(), 2u * 8u * sizeof(float));
+
+        // Simulate concurrent invalidation and larger reallocation on training thread:
+        // the by-value snapshot must keep its original GPU buffer valid and readable.
+        splats.invalidate_chunk_aabb();
+        EXPECT_FALSE(splats.snapshot_valid_chunk_aabb(kN).is_valid());
+        float* const grown_ptr = splats.ensure_chunk_aabb(kN * 8u, nullptr);
+        ASSERT_NE(grown_ptr, nullptr);
+        EXPECT_NE(static_cast<const void*>(grown_ptr), snap_ptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto h_snap = snap.cpu().to_vector();
+        ASSERT_GE(h_snap.size(), 16u);
+        EXPECT_FLOAT_EQ(h_snap[0], 0.0f);
+    }
+
+    TEST(Phase2PerfTest, MrnfNoiseInjectionTailAndAllNanChunkSafety) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training::mrnf_strategy;
+
+        // N = 515 covers non-multiple-of-4 and non-multiple-of-256 tail, plus chunk 0 = all-NaN,
+        // chunk 1 = finite mixed active/inactive, chunk 2 = 3-splat tail.
+        constexpr size_t kN = 515;
+        std::vector<float> means_h(kN * 3u, 0.0f);
+        std::vector<float> op_h(kN, -3.0f);
+        std::vector<float> vis_h(kN, 2.0f);
+        for (size_t i = 0; i < 256u; ++i) {
+            means_h[i * 3u + 0u] = std::numeric_limits<float>::quiet_NaN();
+            means_h[i * 3u + 1u] = std::numeric_limits<float>::quiet_NaN();
+            means_h[i * 3u + 2u] = std::numeric_limits<float>::quiet_NaN();
+        }
+        for (size_t i = 256u; i < kN; ++i) {
+            means_h[i * 3u + 0u] = 0.01f * static_cast<float>(i - 256u);
+            means_h[i * 3u + 1u] = -0.02f * static_cast<float>(i % 13u);
+            means_h[i * 3u + 2u] = 1.0f;
+            if (i % 3u == 1u) {
+                vis_h[i] = 0.0f;
+            }
+        }
+        Tensor means_a = Tensor::from_vector(means_h, {kN, 3}, Device::CUDA);
+        Tensor means_b = Tensor::from_vector(means_h, {kN, 3}, Device::CUDA);
+        const Tensor ops = Tensor::from_vector(op_h, {kN}, Device::CUDA);
+        const Tensor vis = Tensor::from_vector(vis_h, {kN}, Device::CUDA);
+        Tensor aabb = Tensor::empty({3, 8}, Device::CUDA, DataType::Float32);
+        gsplat_lfs::launch_build_chunk_aabb(means_a.ptr<float>(), static_cast<uint32_t>(kN), aabb.ptr<float>(), nullptr);
+
+        launch_mrnf_noise_injection(
+            means_a.ptr<float>(), ops.ptr<float>(), vis.ptr<float>(),
+            1e-3f, 5e3f, 0.5f, kN, 98765ULL, nullptr, aabb.ptr<float>());
+        launch_mrnf_noise_injection(
+            means_b.ptr<float>(), ops.ptr<float>(), vis.ptr<float>(),
+            1e-3f, 5e3f, 0.5f, kN, 98765ULL, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto h_a = means_a.cpu().to_vector();
+        const auto h_b = means_b.cpu().to_vector();
+        const auto box = aabb.cpu().to_vector();
+        for (size_t i = 256u; i < kN; ++i) {
+            for (size_t d = 0; d < 3u; ++d) {
+                EXPECT_TRUE(std::isfinite(h_a[i * 3u + d]));
+                EXPECT_FLOAT_EQ(h_a[i * 3u + d], h_b[i * 3u + d]) << "chunk_aabb parity mismatch at " << i;
+            }
+            const size_t b = i >> 8;
+            EXPECT_LE(box[b * 8u + 0u], h_a[i * 3u + 0u] + 1e-6f);
+            EXPECT_LE(box[b * 8u + 1u], h_a[i * 3u + 1u] + 1e-6f);
+            EXPECT_LE(box[b * 8u + 2u], h_a[i * 3u + 2u] + 1e-6f);
+            EXPECT_GE(box[b * 8u + 4u], h_a[i * 3u + 0u] - 1e-6f);
+            EXPECT_GE(box[b * 8u + 5u], h_a[i * 3u + 1u] - 1e-6f);
+            EXPECT_GE(box[b * 8u + 6u], h_a[i * 3u + 2u] - 1e-6f);
+        }
+        // All-NaN chunk 0 must stay empty (min > max) and never poison finite chunks.
+        EXPECT_GT(box[0], box[4]);
+    }
+
+    TEST(Phase2PerfTest, SortByDepthMonotonicAndBoundaryHandling) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        const float kInf = std::numeric_limits<float>::infinity();
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const std::vector<float> depths_h = {
+            10.001f, // 0: closely spaced vs index 3 (must remain strictly ordered in 32-bit FP32)
+            kNan,    // 1: NaN -> tail
+            0.05f,   // 2: near
+            10.0f,   // 3: normal
+            500.0f,  // 4: far
+            1.0f,    // 5: culled -> tail
+            1e-6f,   // 6: very near positive
+            kInf,    // 7: +Inf -> tail
+            2.5f,    // 8: mid
+            50.001f, // 9: closely spaced vs index 11 (within 16-bit bin, exact in 32-bit)
+            1e7f,    // 10: very far finite (before culled/NaN/Inf)
+            50.0f,   // 11: mid-far
+            0.0f,    // 12: +0 -> front
+        };
+        const uint32_t n = static_cast<uint32_t>(depths_h.size());
+        std::vector<int32_t> radii_h(n * 2u, 4);
+        radii_h[5u * 2u + 0u] = 0; // index 5 culled
+        radii_h[5u * 2u + 1u] = 0;
+
+        const Tensor d_depths = Tensor::from_vector(depths_h, {n}, Device::CUDA);
+        const Tensor d_radii = Tensor::from_vector(radii_h, {n, 2}, Device::CUDA);
+        Tensor d_k0 = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+        Tensor d_k1 = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+        Tensor d_v0 = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+        Tensor d_v1 = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+        const size_t ws_bytes = gsplat_lfs::query_depth_sort_workspace_bytes(n, nullptr);
+        Tensor d_ws = Tensor::empty({std::max<size_t>(ws_bytes, 1u)}, Device::CUDA, DataType::UInt8);
+
+        const int32_t* const sorted_ptr = gsplat_lfs::sort_by_depth(
+            d_depths.ptr<float>(), n,
+            reinterpret_cast<uint32_t*>(d_k0.data_ptr()),
+            reinterpret_cast<uint32_t*>(d_k1.data_ptr()),
+            d_v0.ptr<int32_t>(), d_v1.ptr<int32_t>(),
+            nullptr, d_radii.ptr<int32_t>(), d_ws.data_ptr(), ws_bytes);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<int32_t> ord(n);
+        ASSERT_EQ(cudaMemcpy(ord.data(), sorted_ptr, n * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+
+        auto pos_of = [&](const int32_t idx) -> size_t {
+            const auto it = std::find(ord.begin(), ord.end(), idx);
+            EXPECT_NE(it, ord.end());
+            return static_cast<size_t>(it - ord.begin());
+        };
+
+        // Exact FP32 monotonic ordering, including closely spaced pairs (10.0 vs 10.001, 50.0 vs 50.001).
+        EXPECT_LT(pos_of(12), pos_of(6)); // 0.0 < 1e-6
+        EXPECT_LT(pos_of(6), pos_of(2));  // 1e-6 < 0.05
+        EXPECT_LT(pos_of(2), pos_of(8));  // 0.05 < 2.5
+        EXPECT_LT(pos_of(8), pos_of(3));  // 2.5 < 10.0
+        EXPECT_LT(pos_of(3), pos_of(0));  // 10.0 < 10.001
+        EXPECT_LT(pos_of(0), pos_of(11)); // 10.001 < 50.0
+        EXPECT_LT(pos_of(11), pos_of(9)); // 50.0 < 50.001
+        EXPECT_LT(pos_of(9), pos_of(4));  // 50.001 < 500.0
+        EXPECT_LT(pos_of(4), pos_of(10)); // 500.0 < 1e7
+
+        // Culled (5), NaN (1), and +Inf (7) must cluster in the last 3 slots.
+        EXPECT_GE(pos_of(5), n - 3u);
+        EXPECT_GE(pos_of(1), n - 3u);
+        EXPECT_GE(pos_of(7), n - 3u);
     }
 
 } // namespace

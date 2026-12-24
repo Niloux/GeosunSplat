@@ -613,7 +613,7 @@ namespace geosun::splat::training {
                                           ? GsplatRenderMode::RGB_D
                                           : GsplatRenderMode::RGB,
                                     true, bg_tile, cull_weights, nullptr, cull_margin, sb_active_this_iter,
-                                    0.0f, true, 0, /*use_chunk_culling=*/true);
+                                    0.0f, true, 0, ChunkCullMode::BuildIfMissing);
                                 if (!rasterize_result) {
                                     auto typed = geosun::splat::from_legacy_expected<
                                         std::pair<RenderOutput, GsplatRasterizeContext>>(

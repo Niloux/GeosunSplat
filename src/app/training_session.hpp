@@ -228,22 +228,76 @@ namespace geosun::splat::app {
         std::deque<std::pair<double, int>> speed_samples_;
     };
 
-    // Seekable in-memory ostream buffer backed by std::vector<char> for single-copy
-    // checkpoint staging (supports header/block length seekp backpatching and flags OOM).
-    class VectorOstreamBuf final : public std::streambuf {
+    // Fixed-chunk seekable checkpoint payload: eliminates std::vector geometric 2x
+    // reallocation spikes during multi-gigabyte async staging and allows progressive
+    // chunk release as the background writer flushes each chunk to disk.
+    struct ChunkedCheckpointPayload {
+        static constexpr std::size_t kDefaultChunkBytes = 64ULL << 20;
+
+        std::vector<std::vector<char>> chunks;
+        std::size_t total_size = 0;
+        std::size_t chunk_bytes = kDefaultChunkBytes;
+
+        [[nodiscard]] bool empty() const noexcept { return total_size == 0; }
+        [[nodiscard]] std::size_t size() const noexcept { return total_size; }
+        void clear() noexcept {
+            std::vector<std::vector<char>>{}.swap(chunks);
+            total_size = 0;
+        }
+        [[nodiscard]] static ChunkedCheckpointPayload from_bytes(
+            std::vector<char> data,
+            const std::size_t chunk_size = kDefaultChunkBytes) {
+            ChunkedCheckpointPayload out;
+            out.chunk_bytes = std::max<std::size_t>(chunk_size, 1u);
+            out.total_size = data.size();
+            if (data.empty()) {
+                return out;
+            }
+            if (data.size() <= out.chunk_bytes) {
+                out.chunks.push_back(std::move(data));
+                return out;
+            }
+            std::size_t off = 0;
+            while (off < data.size()) {
+                const std::size_t n = std::min(out.chunk_bytes, data.size() - off);
+                out.chunks.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(off),
+                                        data.begin() + static_cast<std::ptrdiff_t>(off + n));
+                off += n;
+            }
+            return out;
+        }
+    };
+
+    // Seekable in-memory ostream buffer backed by fixed-size chunks for 1x-RAM
+    // checkpoint staging (supports header/block length seekp backpatching without
+    // contiguous doubling, and flags OOM cleanly).
+    class ChunkedOstreamBuf final : public std::streambuf {
     public:
-        VectorOstreamBuf() = default;
-        explicit VectorOstreamBuf(const std::size_t initial_capacity) {
-            data_.reserve(initial_capacity);
+        static constexpr std::size_t kDefaultChunkBytes = ChunkedCheckpointPayload::kDefaultChunkBytes;
+
+        explicit ChunkedOstreamBuf(
+            const std::size_t chunk_bytes = kDefaultChunkBytes,
+            const std::size_t estimated_total_bytes = 0)
+            : chunk_bytes_(std::max<std::size_t>(chunk_bytes, 1u)),
+              estimated_total_bytes_(estimated_total_bytes) {
+            if (estimated_total_bytes_ > 0) {
+                const std::size_t est_chunks =
+                    1u + (estimated_total_bytes_ - 1u) / chunk_bytes_;
+                chunks_.reserve(est_chunks);
+            }
         }
 
-        [[nodiscard]] const std::vector<char>& buffer() const noexcept { return data_; }
-        [[nodiscard]] std::vector<char> take_buffer() noexcept {
+        [[nodiscard]] ChunkedCheckpointPayload take_payload() noexcept {
+            ChunkedCheckpointPayload out;
+            out.chunks = std::move(chunks_);
+            out.total_size = total_size_;
+            out.chunk_bytes = chunk_bytes_;
             pos_ = 0;
-            return std::move(data_);
+            total_size_ = 0;
+            return out;
         }
         [[nodiscard]] bool oom() const noexcept { return oom_; }
-        [[nodiscard]] std::size_t size() const noexcept { return data_.size(); }
+        [[nodiscard]] std::size_t size() const noexcept { return total_size_; }
 
     protected:
         int_type overflow(const int_type ch) override {
@@ -288,7 +342,7 @@ namespace geosun::splat::app {
             } else if (dir == std::ios_base::cur) {
                 base = pos_;
             } else if (dir == std::ios_base::end) {
-                base = data_.size();
+                base = total_size_;
             } else {
                 return pos_type(off_type(-1));
             }
@@ -314,23 +368,63 @@ namespace geosun::splat::app {
         }
 
     private:
+        void ensure_chunk_extent(const std::size_t target_end) {
+            if (target_end <= total_size_) {
+                return;
+            }
+            const std::size_t last_chunk_idx = (target_end - 1u) / chunk_bytes_;
+            const std::size_t est_full_chunks = estimated_total_bytes_ / chunk_bytes_;
+            const std::size_t est_tail_bytes = estimated_total_bytes_ % chunk_bytes_;
+            while (chunks_.size() <= last_chunk_idx) {
+                if (!chunks_.empty() && chunks_.back().size() < chunk_bytes_) {
+                    chunks_.back().resize(chunk_bytes_, 0);
+                }
+                std::vector<char> chunk;
+                const std::size_t idx = chunks_.size();
+                if (idx < last_chunk_idx || idx < est_full_chunks) {
+                    chunk.reserve(chunk_bytes_);
+                } else if (estimated_total_bytes_ > 0 && idx == est_full_chunks && est_tail_bytes > 0) {
+                    chunk.reserve(est_tail_bytes);
+                } else if (idx > 0) {
+                    // Past estimated size (or unestimated multi-chunk stream): reserve a full
+                    // chunk up front to prevent MSVC std::vector 1.5x overshoot (~86.5 MiB/64 MiB).
+                    chunk.reserve(chunk_bytes_);
+                }
+                chunks_.push_back(std::move(chunk));
+            }
+            for (std::size_t i = 0; i < last_chunk_idx; ++i) {
+                if (chunks_[i].size() < chunk_bytes_) {
+                    chunks_[i].resize(chunk_bytes_, 0);
+                }
+            }
+            const std::size_t tail_need = target_end - last_chunk_idx * chunk_bytes_;
+            if (chunks_[last_chunk_idx].size() < tail_need) {
+                chunks_[last_chunk_idx].resize(tail_need, 0);
+            }
+            total_size_ = target_end;
+        }
+
         bool write_bytes(const char* const src, const std::size_t n) noexcept {
             try {
                 if (n > std::numeric_limits<std::size_t>::max() - pos_) {
                     oom_ = true;
                     return false;
                 }
-                if (pos_ > data_.size()) {
-                    data_.resize(pos_);
+                const std::size_t end_pos = pos_ + n;
+                ensure_chunk_extent(end_pos);
+                std::size_t remaining = n;
+                std::size_t src_off = 0;
+                std::size_t cur = pos_;
+                while (remaining > 0) {
+                    const std::size_t cidx = cur / chunk_bytes_;
+                    const std::size_t coff = cur % chunk_bytes_;
+                    const std::size_t take = std::min(remaining, chunk_bytes_ - coff);
+                    std::memcpy(chunks_[cidx].data() + coff, src + src_off, take);
+                    cur += take;
+                    src_off += take;
+                    remaining -= take;
                 }
-                const std::size_t overwrite = std::min(n, data_.size() - pos_);
-                if (overwrite > 0) {
-                    std::memcpy(data_.data() + pos_, src, overwrite);
-                }
-                if (n > overwrite) {
-                    data_.insert(data_.end(), src + overwrite, src + n);
-                }
-                pos_ += n;
+                pos_ = end_pos;
                 return true;
             } catch (const std::bad_alloc&) {
                 oom_ = true;
@@ -341,8 +435,11 @@ namespace geosun::splat::app {
             }
         }
 
-        std::vector<char> data_;
+        std::vector<std::vector<char>> chunks_;
+        std::size_t chunk_bytes_ = kDefaultChunkBytes;
+        std::size_t estimated_total_bytes_ = 0;
         std::size_t pos_ = 0;
+        std::size_t total_size_ = 0;
         bool oom_ = false;
     };
 
@@ -431,15 +528,19 @@ namespace geosun::splat::app {
         bool startExportPly(const std::filesystem::path& path, std::string& error_out);
         bool startExportSog(const std::filesystem::path& path, std::string& error_out);
         bool saveCheckpoint(const std::filesystem::path& path, std::string& error_out);
-        static constexpr size_t kAsyncCkptMinFreeRamBytes = 2ULL << 30;
+        static constexpr size_t kAsyncCkptMinFreeRamBytes = 1ULL << 30;
+        static constexpr size_t kAsyncCkptChunkSlackBytes = 128ULL << 20;
+        [[nodiscard]] static size_t async_checkpoint_required_ram_bytes(
+            size_t estimated_payload_bytes = 0) noexcept;
         [[nodiscard]] static bool should_use_async_checkpoint_write(
             size_t available_ram_bytes,
             size_t estimated_payload_bytes = 0) noexcept;
         static bool writeSerializedCheckpointAtomic(const std::filesystem::path& dst_path,
-                                                    const std::vector<char>& payload,
-                                                    std::string& error_out);
+                                                    ChunkedCheckpointPayload& payload,
+                                                    std::string& error_out,
+                                                    bool release_chunks_as_written = false);
         bool enqueueAsyncCheckpointWrite(const std::filesystem::path& dst_path,
-                                         std::vector<char>&& payload,
+                                         ChunkedCheckpointPayload&& payload,
                                          std::string& error_out);
         bool saveCheckpointAsyncPeriodic(const std::filesystem::path& dst_path, std::string& error_out);
         void waitPendingCheckpointWriter();
@@ -567,7 +668,7 @@ namespace geosun::splat::app {
 
         std::mutex ckpt_writer_join_mutex_;
         std::thread ckpt_writer_thread_;
-        std::vector<char> ckpt_writer_payload_;
+        ChunkedCheckpointPayload ckpt_writer_payload_;
 
         mutable std::mutex state_mutex_;
         SessionState state_ = SessionState::Idle;

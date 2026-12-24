@@ -1181,18 +1181,13 @@ namespace geosun::splat::training {
                         gut_sky_nullspace_eligible.zero_();
                     }
                 }
-                geosun::splat::core::Tensor edge_score_scratch;
                 geosun::splat::core::Tensor edge_weight_map;
                 bool need_edge_weight_map = false;
                 geosun::splat::core::Tensor fused_scale_reg_loss_gpu;
                 geosun::splat::core::Tensor fused_erank_reg_loss_gpu;
                 geosun::splat::core::Tensor fused_dc_reg_loss_gpu;
                 if (run_gut_gaussian_backward) {
-                    auto& model = strategy_->get_model();
-                    edge_score_scratch = strategy_->edge_score_scratch(iter);
-                    if (edge_score_scratch.is_valid() &&
-                        edge_score_scratch.dtype() == geosun::splat::core::DataType::Float32 &&
-                        edge_score_scratch.numel() == static_cast<size_t>(model.size())) {
+                    if (strategy_->prepare_edge_score_tracking(iter)) {
                         need_edge_weight_map = true;
                         edge_weight_scoring_active_ = true;
                     } else if (edge_weight_scoring_active_) {
@@ -1233,7 +1228,6 @@ namespace geosun::splat::training {
         ctx.blend_peak_rows = std::move(blend_peak_rows);
         ctx.sparse_reset_active_mask = sparse_reset_active_mask;
         ctx.sparse_reset_ptrs = sparse_reset_ptrs;
-        ctx.edge_score_scratch = std::move(edge_score_scratch);
         ctx.edge_weight_map = std::move(edge_weight_map);
         ctx.need_edge_weight_map = need_edge_weight_map;
         ctx.fused_scale_reg_loss_gpu = std::move(fused_scale_reg_loss_gpu);
@@ -1348,7 +1342,6 @@ namespace geosun::splat::training {
         const bool fuse_gut_shN = ctx.fuse_gut_shN;
         const auto& corrected_structure = ctx.corrected_structure;
         auto& edge_weight_map = ctx.edge_weight_map;
-        const auto& edge_score_scratch = ctx.edge_score_scratch;
         const auto& blend_peak_rows = ctx.blend_peak_rows;
         auto& gut_view_compensation = ctx.gut_view_compensation;
         auto& gut_sky_nullspace_eligible = ctx.gut_sky_nullspace_eligible;
@@ -3596,12 +3589,24 @@ namespace geosun::splat::training {
                                     prev_vis_gids_.set_stream(gsplat_ctx->stream);
                                 }
                                 const uint32_t captured_nnz = gsplat_ctx->nnz;
+                                const bool has_extra_depth_bwd =
+                                    (gsplat_ctx->channels == 1u || gsplat_ctx->channels == 4u || gsplat_ctx->channels == 8u) &&
+                                    ((tile_grad_depth_value_only.is_valid() && tile_grad_depth_value_only.numel() > 0) ||
+                                     (gsplat_ctx->median_ids_ptr != nullptr && tile_grad_median_depth.is_valid() && tile_grad_median_depth.numel() > 0) ||
+                                     (tile_free_space_limit.is_valid() && tile_free_space_limit.numel() > 0 &&
+                                      tile_free_space_weight.is_valid() && tile_free_space_weight.numel() > 0));
+                                const bool has_pixel_error_map =
+                                    use_pixel_error_densification && tile_error_map.is_valid() && tile_error_map.numel() > 0;
+                                const bool will_stage_means =
+                                    !has_pixel_error_map &&
+                                    strategy_->get_model().densification_rows(gsplat_ctx->N).weight != nullptr;
+                                const bool backward_uses_fused_aos =
+                                    gsplat_backward_will_use_fused_aos(
+                                        *gsplat_ctx, has_extra_depth_bwd, value_only_geom, will_stage_means);
                                 gsplat_lfs::FusedScatterPostBwd mrnf_fused{};
                                 bool mrnf_fused_prepared = false;
                                 if (update_gaussians_this_iter && use_pixel_error_densification &&
-                                    tiles_processed == 1 &&
-                                    gsplat_ctx->batches.empty() && gsplat_ctx->vis_gids_ptr != nullptr &&
-                                    gsplat_ctx->visible_splats_ptr != nullptr && gsplat_ctx->nnz > 0) {
+                                    tiles_processed == 1 && backward_uses_fused_aos) {
                                     mrnf_fused_prepared = strategy_->prepare_fused_post_backward(
                                         iter, ctx.refining_this_step,
                                         static_cast<size_t>(strategy_->get_model().size()),
@@ -3630,12 +3635,24 @@ namespace geosun::splat::training {
                                     }
                                     edge_weight_map = get_edge_weight_map(cam->uid(), ctx.source_gt, photo_mask_e);
                                 }
+                                geosun::splat::core::Tensor active_edge_score_scratch;
+                                if (ctx.need_edge_weight_map &&
+                                    (!mrnf_fused_prepared || mrnf_fused.edge_score_compact == nullptr)) {
+                                    auto& model = strategy_->get_model();
+                                    active_edge_score_scratch = strategy_->edge_score_scratch(iter);
+                                    if (!active_edge_score_scratch.is_valid() ||
+                                        active_edge_score_scratch.dtype() != geosun::splat::core::DataType::Float32 ||
+                                        active_edge_score_scratch.numel() != static_cast<size_t>(model.size())) {
+                                        active_edge_score_scratch = {};
+                                        edge_weight_scoring_active_ = false;
+                                    }
+                                }
                                 bool mrnf_fused_applied = false;
                                 gsplat_rasterize_backward(*gsplat_ctx, raster_grad, grad_alpha,
                                                           strategy_->get_model(), gaussian_optimizer,
                                                           use_pixel_error_densification ? tile_error_map : geosun::splat::core::Tensor{},
                                                           edge_weight_scoring_active_ ? edge_weight_map : geosun::splat::core::Tensor{},
-                                                          edge_weight_scoring_active_ ? edge_score_scratch : geosun::splat::core::Tensor{},
+                                                          edge_weight_scoring_active_ ? active_edge_score_scratch : geosun::splat::core::Tensor{},
                                                           tile_grad_depth, tile_grad_normal,
                                                           0.f,
                                                           GsplatColorVarianceLoss{

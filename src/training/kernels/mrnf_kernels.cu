@@ -273,7 +273,57 @@ namespace geosun::splat::training::mrnf_strategy {
         apply_mrnf_noise_one(means, raw_opac, vis_count[idx], lr_mean * noise_weight, median_scale, idx, seed, chunk_aabb);
     }
 
-    __global__ void __launch_bounds__(256, 6) mrnf_noise_injection_vec4_kernel(
+    __device__ __forceinline__ bool apply_mrnf_noise_one_tracked(
+        float* __restrict__ means,
+        const float raw_opac,
+        const float vis_val,
+        const float scale_lr_noise,
+        const float median_scale,
+        const size_t idx,
+        const uint64_t seed,
+        const float bmin_x, const float bmin_y, const float bmin_z,
+        const float bmax_x, const float bmax_y, const float bmax_z,
+        float& tmin_x, float& tmin_y, float& tmin_z,
+        float& tmax_x, float& tmax_y, float& tmax_z) {
+        if (vis_val <= 0.0f)
+            return false;
+
+        const float inv_opac = 1.0f / (1.0f + expf(raw_opac));
+        const float weight = fast_pow150(fmaxf(inv_opac, 0.0f)) * scale_lr_noise;
+
+        if (weight < 1e-12f)
+            return false;
+
+        curandStatePhilox4_32_10_t rng;
+        curand_init(seed, idx, 0, &rng);
+        const float4 n = curand_normal4(&rng);
+
+        const float vx = means[idx * 3 + 0] + fminf(fmaxf(n.x * weight, -median_scale), median_scale);
+        const float vy = means[idx * 3 + 1] + fminf(fmaxf(n.y * weight, -median_scale), median_scale);
+        const float vz = means[idx * 3 + 2] + fminf(fmaxf(n.z * weight, -median_scale), median_scale);
+        means[idx * 3 + 0] = vx;
+        means[idx * 3 + 1] = vy;
+        means[idx * 3 + 2] = vz;
+
+        if (isfinite(vx) && isfinite(vy) && isfinite(vz)) {
+            const bool out = (vx < bmin_x || vy < bmin_y || vz < bmin_z ||
+                              vx > bmax_x || vy > bmax_y || vz > bmax_z);
+            if (out) {
+                tmin_x = fminf(tmin_x, vx);
+                tmin_y = fminf(tmin_y, vy);
+                tmin_z = fminf(tmin_z, vz);
+                tmax_x = fmaxf(tmax_x, vx);
+                tmax_y = fmaxf(tmax_y, vy);
+                tmax_z = fmaxf(tmax_z, vz);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 64 threads x 4 splats/thread = 256 splats/block, matching chunk_aabb's 256-splat
+    // chunk 1:1 so per-chunk AABB expansion needs zero per-splat global __ldcg/atomicCAS.
+    __global__ void __launch_bounds__(64, 16) mrnf_noise_injection_vec4_kernel(
         float* __restrict__ means,
         const float* __restrict__ raw_opacities,
         const float* __restrict__ vis_count,
@@ -284,27 +334,110 @@ namespace geosun::splat::training::mrnf_strategy {
         uint64_t seed,
         float* __restrict__ chunk_aabb) {
 
-        const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-        const size_t base = tid * 4;
-        if (base + 3 < N) {
-            const float4 op4 = reinterpret_cast<const float4*>(raw_opacities)[tid];
-            if (op4.x > max_logit && op4.y > max_logit && op4.z > max_logit && op4.w > max_logit)
-                return;
-            const float4 vis4 = reinterpret_cast<const float4*>(vis_count)[tid];
-            if (op4.x <= max_logit && vis4.x > 0.0f)
-                apply_mrnf_noise_one(means, op4.x, vis4.x, scale_lr_noise, median_scale, base + 0, seed, chunk_aabb);
-            if (op4.y <= max_logit && vis4.y > 0.0f)
-                apply_mrnf_noise_one(means, op4.y, vis4.y, scale_lr_noise, median_scale, base + 1, seed, chunk_aabb);
-            if (op4.z <= max_logit && vis4.z > 0.0f)
-                apply_mrnf_noise_one(means, op4.z, vis4.z, scale_lr_noise, median_scale, base + 2, seed, chunk_aabb);
-            if (op4.w <= max_logit && vis4.w > 0.0f)
-                apply_mrnf_noise_one(means, op4.w, vis4.w, scale_lr_noise, median_scale, base + 3, seed, chunk_aabb);
-            return;
+        __shared__ float s_bmin[3];
+        __shared__ float s_bmax[3];
+        __shared__ float s_wmin[2][3];
+        __shared__ float s_wmax[2][3];
+
+        const bool track_aabb = (chunk_aabb != nullptr);
+        if (track_aabb && threadIdx.x == 0) {
+            const float4* const aabb4 = reinterpret_cast<const float4*>(chunk_aabb);
+            const float4 a0 = aabb4[static_cast<size_t>(blockIdx.x) * 2u + 0u];
+            const float4 a1 = aabb4[static_cast<size_t>(blockIdx.x) * 2u + 1u];
+            s_bmin[0] = a0.x;
+            s_bmin[1] = a0.y;
+            s_bmin[2] = a0.z;
+            s_bmax[0] = a1.x;
+            s_bmax[1] = a1.y;
+            s_bmax[2] = a1.z;
         }
-        for (size_t i = base; i < N; ++i) {
-            const float raw_opac = raw_opacities[i];
-            if (raw_opac <= max_logit)
-                apply_mrnf_noise_one(means, raw_opac, vis_count[i], scale_lr_noise, median_scale, i, seed, chunk_aabb);
+        if (track_aabb) {
+            __syncthreads();
+        }
+
+        const float bmin_x = track_aabb ? s_bmin[0] : -INFINITY;
+        const float bmin_y = track_aabb ? s_bmin[1] : -INFINITY;
+        const float bmin_z = track_aabb ? s_bmin[2] : -INFINITY;
+        const float bmax_x = track_aabb ? s_bmax[0] : INFINITY;
+        const float bmax_y = track_aabb ? s_bmax[1] : INFINITY;
+        const float bmax_z = track_aabb ? s_bmax[2] : INFINITY;
+
+        float tmin_x = INFINITY, tmin_y = INFINITY, tmin_z = INFINITY;
+        float tmax_x = -INFINITY, tmax_y = -INFINITY, tmax_z = -INFINITY;
+        bool exceeded = false;
+
+        const size_t tid = threadIdx.x + static_cast<size_t>(blockIdx.x) * 64u;
+        const size_t base = tid * 4u;
+        if (base + 3u < N) {
+            const float4 op4 = reinterpret_cast<const float4*>(raw_opacities)[tid];
+            if (op4.x <= max_logit || op4.y <= max_logit || op4.z <= max_logit || op4.w <= max_logit) {
+                const float4 vis4 = reinterpret_cast<const float4*>(vis_count)[tid];
+                if (op4.x <= max_logit && vis4.x > 0.0f)
+                    exceeded |= apply_mrnf_noise_one_tracked(
+                        means, op4.x, vis4.x, scale_lr_noise, median_scale, base + 0u, seed,
+                        bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z,
+                        tmin_x, tmin_y, tmin_z, tmax_x, tmax_y, tmax_z);
+                if (op4.y <= max_logit && vis4.y > 0.0f)
+                    exceeded |= apply_mrnf_noise_one_tracked(
+                        means, op4.y, vis4.y, scale_lr_noise, median_scale, base + 1u, seed,
+                        bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z,
+                        tmin_x, tmin_y, tmin_z, tmax_x, tmax_y, tmax_z);
+                if (op4.z <= max_logit && vis4.z > 0.0f)
+                    exceeded |= apply_mrnf_noise_one_tracked(
+                        means, op4.z, vis4.z, scale_lr_noise, median_scale, base + 2u, seed,
+                        bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z,
+                        tmin_x, tmin_y, tmin_z, tmax_x, tmax_y, tmax_z);
+                if (op4.w <= max_logit && vis4.w > 0.0f)
+                    exceeded |= apply_mrnf_noise_one_tracked(
+                        means, op4.w, vis4.w, scale_lr_noise, median_scale, base + 3u, seed,
+                        bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z,
+                        tmin_x, tmin_y, tmin_z, tmax_x, tmax_y, tmax_z);
+            }
+        } else if (base < N) {
+            const size_t end = (base + 4u < N) ? (base + 4u) : N;
+            for (size_t i = base; i < end; ++i) {
+                const float raw_opac = raw_opacities[i];
+                if (raw_opac <= max_logit) {
+                    exceeded |= apply_mrnf_noise_one_tracked(
+                        means, raw_opac, vis_count[i], scale_lr_noise, median_scale, i, seed,
+                        bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z,
+                        tmin_x, tmin_y, tmin_z, tmax_x, tmax_y, tmax_z);
+                }
+            }
+        }
+
+        if (track_aabb && __syncthreads_or(exceeded)) {
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                tmin_x = fminf(tmin_x, __shfl_down_sync(0xffffffffu, tmin_x, offset));
+                tmin_y = fminf(tmin_y, __shfl_down_sync(0xffffffffu, tmin_y, offset));
+                tmin_z = fminf(tmin_z, __shfl_down_sync(0xffffffffu, tmin_z, offset));
+                tmax_x = fmaxf(tmax_x, __shfl_down_sync(0xffffffffu, tmax_x, offset));
+                tmax_y = fmaxf(tmax_y, __shfl_down_sync(0xffffffffu, tmax_y, offset));
+                tmax_z = fmaxf(tmax_z, __shfl_down_sync(0xffffffffu, tmax_z, offset));
+            }
+            const int warp_id = static_cast<int>(threadIdx.x >> 5);
+            const int lane_id = static_cast<int>(threadIdx.x & 31u);
+            if (lane_id == 0) {
+                s_wmin[warp_id][0] = tmin_x;
+                s_wmin[warp_id][1] = tmin_y;
+                s_wmin[warp_id][2] = tmin_z;
+                s_wmax[warp_id][0] = tmax_x;
+                s_wmax[warp_id][1] = tmax_y;
+                s_wmax[warp_id][2] = tmax_z;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                const float nx0 = fminf(bmin_x, fminf(s_wmin[0][0], s_wmin[1][0]));
+                const float ny0 = fminf(bmin_y, fminf(s_wmin[0][1], s_wmin[1][1]));
+                const float nz0 = fminf(bmin_z, fminf(s_wmin[0][2], s_wmin[1][2]));
+                const float nx1 = fmaxf(bmax_x, fmaxf(s_wmax[0][0], s_wmax[1][0]));
+                const float ny1 = fmaxf(bmax_y, fmaxf(s_wmax[0][1], s_wmax[1][1]));
+                const float nz1 = fmaxf(bmax_z, fmaxf(s_wmax[0][2], s_wmax[1][2]));
+                float4* const aabb4 = reinterpret_cast<float4*>(chunk_aabb);
+                aabb4[static_cast<size_t>(blockIdx.x) * 2u + 0u] = make_float4(nx0, ny0, nz0, 0.0f);
+                aabb4[static_cast<size_t>(blockIdx.x) * 2u + 1u] = make_float4(nx1, ny1, nz1, 0.0f);
+            }
         }
     }
 
@@ -337,17 +470,18 @@ namespace geosun::splat::training::mrnf_strategy {
             }
         }
 
-        constexpr int threads = 256;
         cudaStream_t s = resolve_stream(stream);
         const bool aligned16 =
             ((reinterpret_cast<uintptr_t>(raw_opacities) | reinterpret_cast<uintptr_t>(vis_count)) & 15u) == 0u;
         if (aligned16 && N >= 4) {
+            constexpr int vec_threads = 64; // 64 * 4 = 256 splats == 1 chunk_aabb block
             const size_t n4 = (N + 3) / 4;
-            const int blocks = static_cast<int>((n4 + threads - 1) / threads);
-            mrnf_noise_injection_vec4_kernel<<<blocks, threads, 0, s>>>(
+            const int blocks = static_cast<int>((n4 + vec_threads - 1) / vec_threads);
+            mrnf_noise_injection_vec4_kernel<<<blocks, vec_threads, 0, s>>>(
                 means, raw_opacities, vis_count,
                 lr_mean * noise_weight, median_scale, max_logit, N, seed, chunk_aabb);
         } else {
+            constexpr int threads = 256;
             const int blocks = static_cast<int>((N + threads - 1) / threads);
             mrnf_noise_injection_kernel<<<blocks, threads, 0, s>>>(
                 means, raw_opacities, vis_count,

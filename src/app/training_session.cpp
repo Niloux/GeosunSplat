@@ -2428,6 +2428,20 @@ namespace geosun::splat::app {
         return true;
     }
 
+    size_t TrainingSession::async_checkpoint_required_ram_bytes(
+        const size_t estimated_payload_bytes) noexcept {
+        if (estimated_payload_bytes == 0) {
+            return kAsyncCkptMinFreeRamBytes;
+        }
+        // Fixed 64 MiB chunked staging eliminates geometric 2x doubling: peak RAM
+        // is strictly 1.0x payload + <=1 chunk slack + kAsyncCkptMinFreeRamBytes headroom.
+        constexpr size_t kFixedOverhead = kAsyncCkptMinFreeRamBytes + kAsyncCkptChunkSlackBytes;
+        if (estimated_payload_bytes > std::numeric_limits<size_t>::max() - kFixedOverhead) {
+            return std::numeric_limits<size_t>::max();
+        }
+        return kFixedOverhead + estimated_payload_bytes;
+    }
+
     bool TrainingSession::should_use_async_checkpoint_write(
         const size_t available_ram_bytes,
         const size_t estimated_payload_bytes) noexcept {
@@ -2437,21 +2451,18 @@ namespace geosun::splat::app {
         if (estimated_payload_bytes == 0) {
             return true;
         }
-        // std::vector<char> staging peaks near 2x the serialized payload during
-        // geometric growth; keep kAsyncCkptMinFreeRamBytes free on top so async
-        // staging never exhausts Windows commit charge or starves image workers.
-        if (estimated_payload_bytes >
-            (std::numeric_limits<size_t>::max() - kAsyncCkptMinFreeRamBytes) / 2u) {
+        const size_t required = async_checkpoint_required_ram_bytes(estimated_payload_bytes);
+        if (required == std::numeric_limits<size_t>::max()) {
             return false;
         }
-        const size_t required = kAsyncCkptMinFreeRamBytes + estimated_payload_bytes * 2u;
         return available_ram_bytes >= required;
     }
 
     bool TrainingSession::writeSerializedCheckpointAtomic(
         const std::filesystem::path& dst_path,
-        const std::vector<char>& payload,
-        std::string& error_out) {
+        ChunkedCheckpointPayload& payload,
+        std::string& error_out,
+        const bool release_chunks_as_written) {
         if (dst_path.empty()) {
             error_out = "Checkpoint 路径为空";
             return false;
@@ -2478,15 +2489,18 @@ namespace geosun::splat::app {
                     return false;
                 }
                 tmp_opened = true;
-                constexpr std::size_t kWriteChunkBytes = 64ULL << 20;
-                std::size_t written = 0;
-                while (written < payload.size()) {
-                    const std::size_t chunk = std::min(kWriteChunkBytes, payload.size() - written);
-                    ofs.write(payload.data() + written, static_cast<std::streamsize>(chunk));
-                    if (!ofs) {
-                        break;
+                for (auto& chunk : payload.chunks) {
+                    const std::size_t chunk_sz = chunk.size();
+                    if (chunk_sz > 0) {
+                        ofs.write(chunk.data(), static_cast<std::streamsize>(chunk_sz));
+                        if (!ofs) {
+                            break;
+                        }
                     }
-                    written += chunk;
+                    if (release_chunks_as_written) {
+                        payload.total_size = (payload.total_size >= chunk_sz) ? (payload.total_size - chunk_sz) : 0u;
+                        std::vector<char>{}.swap(chunk);
+                    }
                 }
                 ofs.flush();
                 ofs.close();
@@ -2535,7 +2549,7 @@ namespace geosun::splat::app {
 
     bool TrainingSession::enqueueAsyncCheckpointWrite(
         const std::filesystem::path& dst_path,
-        std::vector<char>&& payload,
+        ChunkedCheckpointPayload&& payload,
         std::string& error_out) {
         if (dst_path.empty()) {
             error_out = "Checkpoint 路径为空";
@@ -2547,16 +2561,17 @@ namespace geosun::splat::app {
         if (ckpt_writer_thread_.joinable()) {
             ckpt_writer_thread_.join();
         }
-        std::vector<char>{}.swap(ckpt_writer_payload_);
+        ckpt_writer_payload_.clear();
         ckpt_writer_payload_ = std::move(payload);
         try {
             ckpt_writer_thread_ = std::thread([this, dst_path]() {
                 try {
                     const std::size_t payload_bytes = ckpt_writer_payload_.size();
                     std::string write_err;
-                    const bool ok = writeSerializedCheckpointAtomic(dst_path, ckpt_writer_payload_, write_err);
-                    // Release serialized snapshot RAM immediately after disk commit or failure.
-                    std::vector<char>{}.swap(ckpt_writer_payload_);
+                    const bool ok = writeSerializedCheckpointAtomic(
+                        dst_path, ckpt_writer_payload_, write_err, /*release_chunks_as_written=*/true);
+                    // Release any remaining staged chunks immediately after disk commit or failure.
+                    ckpt_writer_payload_.clear();
                     if (ok) {
                         {
                             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -2576,13 +2591,13 @@ namespace geosun::splat::app {
                     }
                 } catch (const std::exception& ex) {
                     // Always release staged RAM before attempting to log.
-                    std::vector<char>{}.swap(ckpt_writer_payload_);
+                    ckpt_writer_payload_.clear();
                     try {
                         LOG_WARN("Async periodic checkpoint writer failed with exception: {}", ex.what());
                     } catch (...) {
                     }
                 } catch (...) {
-                    std::vector<char>{}.swap(ckpt_writer_payload_);
+                    ckpt_writer_payload_.clear();
                     try {
                         LOG_WARN("Async periodic checkpoint writer failed with unknown exception");
                     } catch (...) {
@@ -2592,8 +2607,9 @@ namespace geosun::splat::app {
             return true;
         } catch (const std::exception& ex) {
             LOG_WARN("Failed to spawn async checkpoint writer ({}); falling back to sync write", ex.what());
-            const bool ok = writeSerializedCheckpointAtomic(dst_path, ckpt_writer_payload_, error_out);
-            std::vector<char>{}.swap(ckpt_writer_payload_);
+            const bool ok = writeSerializedCheckpointAtomic(
+                dst_path, ckpt_writer_payload_, error_out, /*release_chunks_as_written=*/true);
+            ckpt_writer_payload_.clear();
             if (ok) {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 last_checkpoint_path_ = dst_path;
@@ -2624,30 +2640,45 @@ namespace geosun::splat::app {
             const auto& model = trainer_->get_strategy().get_model();
             const int64_t splat_count = model.size();
             if (splat_count > 0) {
-                // Base attributes (means/sh0/scaling/rotation/opacity) + Adam/MRNF state (~192 B/splat),
-                // plus ~6 B/float (float32 param + quantized Adam moments) for SH-rest and SB lobes.
+                // Base attributes (means/sh0/scaling/rotation/opacity/deleted/densification_info)
+                // + Adam/MRNF/LFSG state (~152 B/splat), plus ~6 B/float (fp32 param + quantized Adam)
+                // for SH-rest and SB lobes.
                 const size_t sh_rest_floats = model.max_sh_coeffs_rest() * 3u;
                 const size_t sb_floats =
                     model.has_spherical_beta()
                         ? static_cast<size_t>(model.get_sb_lobes()) *
                               static_cast<size_t>(geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE)
                         : 0u;
-                const size_t bytes_per_splat = 192u + (sh_rest_floats + sb_floats) * 6u;
+                const size_t bytes_per_splat = 152u + (sh_rest_floats + sb_floats) * 6u;
                 const auto n = static_cast<size_t>(splat_count);
                 estimated_payload_bytes =
                     n <= std::numeric_limits<size_t>::max() / bytes_per_splat
                         ? n * bytes_per_splat
                         : std::numeric_limits<size_t>::max();
             }
+            if (const auto* bg = trainer_->getBilateralGrid();
+                bg != nullptr && estimated_payload_bytes != std::numeric_limits<size_t>::max()) {
+                // grids + exp_avg + exp_avg_sq (3 fp32 tensors).
+                const size_t slice_elems =
+                    static_cast<size_t>(std::max(0, bg->num_images())) *
+                    static_cast<size_t>(std::max(0, bg->channels())) *
+                    static_cast<size_t>(std::max(0, bg->grid_guidance())) *
+                    static_cast<size_t>(std::max(0, bg->grid_height())) *
+                    static_cast<size_t>(std::max(0, bg->grid_width()));
+                const size_t bg_bytes =
+                    slice_elems <= std::numeric_limits<size_t>::max() / (3u * sizeof(float))
+                        ? slice_elems * 3u * sizeof(float)
+                        : std::numeric_limits<size_t>::max();
+                estimated_payload_bytes =
+                    bg_bytes <= std::numeric_limits<size_t>::max() - estimated_payload_bytes
+                        ? estimated_payload_bytes + bg_bytes
+                        : std::numeric_limits<size_t>::max();
+            }
         }
 
         const size_t available_ram = geosun::splat::io::get_available_physical_memory();
         if (!should_use_async_checkpoint_write(available_ram, estimated_payload_bytes)) {
-            const size_t required_ram =
-                estimated_payload_bytes <=
-                        (std::numeric_limits<size_t>::max() - kAsyncCkptMinFreeRamBytes) / 2u
-                    ? kAsyncCkptMinFreeRamBytes + estimated_payload_bytes * 2u
-                    : std::numeric_limits<size_t>::max();
+            const size_t required_ram = async_checkpoint_required_ram_bytes(estimated_payload_bytes);
             LOG_INFO("Low available RAM/commit ({} MiB < {} MiB for ~{} MiB checkpoint); "
                      "falling back to sync checkpoint write for '{}'",
                      available_ram >> 20,
@@ -2662,7 +2693,7 @@ namespace geosun::splat::app {
             return true;
         }
 
-        std::vector<char> payload;
+        ChunkedCheckpointPayload payload;
         bool need_sync_fallback = false;
         std::string serialize_err;
         int saved_iter = 0;
@@ -2675,7 +2706,7 @@ namespace geosun::splat::app {
             cudaStreamSynchronize(trainer_->trainingStream());
 
             try {
-                VectorOstreamBuf buf;
+                ChunkedOstreamBuf buf(ChunkedOstreamBuf::kDefaultChunkBytes, estimated_payload_bytes);
                 std::ostream os(&buf);
                 const auto snap_params = trainer_->getParams();
                 saved_iter = trainer_->get_progress_iteration();
@@ -2698,7 +2729,7 @@ namespace geosun::splat::app {
                 } else if (!os) {
                     serialize_err = "内存序列化 Checkpoint 失败";
                 } else {
-                    payload = buf.take_buffer();
+                    payload = buf.take_payload();
                 }
             } catch (const std::bad_alloc&) {
                 need_sync_fallback = true;
@@ -2707,7 +2738,7 @@ namespace geosun::splat::app {
         }
 
         if (need_sync_fallback) {
-            std::vector<char>{}.swap(payload);
+            payload.clear();
             LOG_WARN("Out of memory staging async checkpoint at iter {}; falling back to sync write", saved_iter);
             if (!saveCheckpointAtomicLocked(dst_path, error_out)) {
                 return false;
@@ -2721,8 +2752,11 @@ namespace geosun::splat::app {
             return false;
         }
 
-        LOG_INFO("Queued async periodic checkpoint '{}' (iter={}, {} bytes)",
-                 geosun::splat::core::path_to_utf8(dst_path), saved_iter, payload.size());
+        LOG_INFO("Queued async periodic checkpoint '{}' (iter={}, {} bytes, {} chunks)",
+                 geosun::splat::core::path_to_utf8(dst_path),
+                 saved_iter,
+                 payload.size(),
+                 payload.chunks.size());
         return enqueueAsyncCheckpointWrite(dst_path, std::move(payload), error_out);
     }
 

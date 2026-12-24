@@ -68,7 +68,7 @@ namespace gsplat_lfs {
         return 0;
     }
 
-    static bool use_splat_backward_env() {
+    bool use_splat_backward_env() noexcept {
         static const bool enabled = [] {
             const char* value = std::getenv("GSPLAT_GUT_SPLAT_BWD");
             return value == nullptr || value[0] != '0';

@@ -1389,7 +1389,9 @@ namespace gsplat_lfs {
         if constexpr (kEdgeScoring) {
             edge_weight_map = offset_edge_weight_map(
                 edge_weight_map, static_cast<size_t>(cid) * pixels, edge_weight_fp16);
-            edge_score_out += cid * N;
+            if (edge_score_out != nullptr) {
+                edge_score_out += cid * N;
+            }
         }
         const bool have_bg = bg_images != nullptr || backgrounds != nullptr;
         const bool do_dens = densification_error != nullptr && densification_error_map != nullptr;
@@ -2460,7 +2462,9 @@ namespace gsplat_lfs {
                 safe_visible_splats, safe_compact_vjp);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd_splat");
         };
-        const bool edges = edge_weight_map != nullptr && edge_score_out != nullptr;
+        const bool edges =
+            edge_weight_map != nullptr &&
+            (edge_score_out != nullptr || safe_compact_vjp.aos_enabled());
         const bool cached_rays = !perfect_pinhole && footprint.unit_rays != nullptr &&
                                  camera_model != CameraModelType::PINHOLE;
         static const bool prefer_micro_bwd = [] {

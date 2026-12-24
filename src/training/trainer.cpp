@@ -3379,7 +3379,18 @@ namespace geosun::splat::training {
             const auto& model = strategy_->get_model();
             const auto& opt = strategy_->get_optimizer();
             const auto state_bytes = compute_training_state_bytes(model, &opt);
-            model_bytes = static_cast<uint64_t>(state_bytes.params_bytes + state_bytes.aux_bytes);
+            const auto gpu_bytes = [](const geosun::splat::core::Tensor& t) noexcept -> uint64_t {
+                return (t.is_valid() && t.device() == geosun::splat::core::Device::CUDA)
+                           ? static_cast<uint64_t>(t.bytes())
+                           : 0u;
+            };
+            const uint64_t extra_training_aux_bytes =
+                static_cast<uint64_t>(strategy_->strategy_aux_gpu_bytes()) +
+                gpu_bytes(gut_view_compensation_) +
+                gpu_bytes(gut_sky_nullspace_eligible_) +
+                gpu_bytes(prev_vis_gids_);
+            model_bytes = static_cast<uint64_t>(state_bytes.params_bytes + state_bytes.aux_bytes) +
+                          extra_training_aux_bytes;
             optimizer_bytes = static_cast<uint64_t>(state_bytes.optimizer_bytes);
             splat_count = static_cast<int64_t>(state_bytes.live_splats);
         }

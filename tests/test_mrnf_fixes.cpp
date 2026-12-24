@@ -2190,3 +2190,106 @@ TEST(MRNFStrategyTest, CoverageWeightedEdgeScoresResistFarViewDilutionAcrossDens
     EXPECT_GT(dense_scores[1], dense_scores[2]);
     EXPECT_GT(dense_scores[0], 5.0f * dense_scores[2]);
 }
+
+TEST(MRNFStrategyTest, FusedEdgeTrackingSkipsDenseScratchAndReportsAuxBytes) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 64;
+    auto splats = make_test_splats(N);
+    MRNF mrnf(splats);
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 256;
+    opt.refine_every = 20;
+    opt.start_refine = 0;
+    opt.stop_refine = 100;
+    opt.grow_until_iter = 80;
+    opt.growth_exchange = true;
+    opt.use_edge_map = true;
+    opt.means_noise_weight = 0.0f;
+    mrnf.initialize(opt);
+
+    const size_t bytes_before = mrnf.strategy_aux_gpu_bytes();
+    // Fused compact AoS path prepares edge accumulators without allocating dense _edge_view_scores.
+    ASSERT_TRUE(mrnf.prepare_edge_score_tracking(1));
+    const size_t bytes_after_prepare = mrnf.strategy_aux_gpu_bytes();
+    EXPECT_EQ(bytes_after_prepare - bytes_before, N * (2u * sizeof(float)));
+
+    // Fused scatter populates _edge_score_sum and _edge_view_counts while keeping _edge_view_scores unallocated.
+    std::vector<int32_t> gids(N);
+    for (size_t i = 0; i < N; ++i)
+        gids[i] = static_cast<int32_t>(i);
+    const Tensor vis_gids_t = Tensor::from_vector(gids, {N}, Device::CUDA);
+    Tensor vm = Tensor::zeros({N, 3}, Device::CUDA);
+    Tensor vq = Tensor::zeros({N, 4}, Device::CUDA);
+    Tensor vs = Tensor::zeros({N, 3}, Device::CUDA);
+    Tensor vc = Tensor::zeros({N, 3}, Device::CUDA);
+    Tensor vo = Tensor::zeros({N}, Device::CUDA);
+    Tensor viewmat = Tensor::eye(4, Device::CUDA);
+    std::vector<gsplat_lfs::VisibleSplat> vs_host(N);
+    std::memset(vs_host.data(), 0, sizeof(gsplat_lfs::VisibleSplat) * N);
+    Tensor vs_dev = Tensor::empty({N * sizeof(gsplat_lfs::VisibleSplat)}, Device::CUDA, DataType::UInt8);
+    ASSERT_EQ(cudaMemcpy(vs_dev.data_ptr(), vs_host.data(),
+                         N * sizeof(gsplat_lfs::VisibleSplat), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    std::vector<gsplat_lfs::CompactVjpLine> lines(N);
+    std::memset(lines.data(), 0, sizeof(gsplat_lfs::CompactVjpLine) * N);
+    for (size_t i = 0; i < N; ++i) {
+        lines[i].f[19] = 0.8f;
+        lines[i].f[20] = 4.0f;
+        lines[i].f[22] = 2.0f;
+    }
+    Tensor aos_dev = Tensor::empty({N * sizeof(gsplat_lfs::CompactVjpLine)}, Device::CUDA, DataType::UInt8);
+    ASSERT_EQ(cudaMemcpy(aos_dev.data_ptr(), lines.data(),
+                         N * sizeof(gsplat_lfs::CompactVjpLine), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    gsplat_lfs::CompactVjpGradBuf cvjp{};
+    cvjp.nnz = static_cast<uint32_t>(N);
+    cvjp.aos = reinterpret_cast<gsplat_lfs::CompactVjpLine*>(aos_dev.data_ptr());
+
+    gsplat_lfs::FusedScatterPostBwd fused{};
+    ASSERT_TRUE(mrnf.prepare_fused_post_backward(
+        1, false, N, N, vis_gids_t.ptr<int32_t>(), nullptr, fused));
+    EXPECT_NE(fused.edge_score_compact, nullptr);
+    EXPECT_NE(fused.edge_view_counts, nullptr);
+    gsplat_lfs::launch_visible_splat_aos_vjp_scatter_kernel(
+        reinterpret_cast<const gsplat_lfs::VisibleSplat*>(vs_dev.data_ptr()),
+        splats.means().ptr<float>(), splats.rotation_raw().ptr<float>(),
+        splats.scaling_raw().ptr<float>(), splats.opacity_raw().ptr<float>(),
+        nullptr, nullptr, vis_gids_t.ptr<int32_t>(),
+        viewmat.ptr<float>(), true, 3u, cvjp,
+        vm.ptr<float>(), vq.ptr<float>(), vs.ptr<float>(), vc.ptr<float>(), vo.ptr<float>(),
+        nullptr, nullptr, nullptr, nullptr,
+        true, nullptr, nullptr, false, true, fused);
+    mrnf.mark_fused_post_backward_applied(1, nullptr);
+    mrnf.on_edge_score_accumulated(1);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<float> cnt_h(N, 0.0f);
+    ASSERT_EQ(cudaMemcpy(cnt_h.data(), fused.edge_view_counts, N * sizeof(float), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_GT(cnt_h[0], 0.0f);
+
+    // _edge_view_scores must remain unallocated until the dense fallback edge_score_scratch() is requested.
+    const size_t bytes_after_fused = mrnf.strategy_aux_gpu_bytes();
+    Tensor scratch = mrnf.edge_score_scratch(1);
+    EXPECT_TRUE(scratch.is_valid());
+    EXPECT_EQ(mrnf.strategy_aux_gpu_bytes(), bytes_after_fused + N * sizeof(float));
+
+    // Dirty the dense fallback scratch (as a refining/non-AoS step would), then verify that
+    // the next fused step releases it instead of retaining 91.6 MiB or marking stale data clean.
+    scratch.fill_(7.5f);
+    scratch = Tensor();
+    ASSERT_TRUE(mrnf.prepare_fused_post_backward(
+        2, false, N, N, vis_gids_t.ptr<int32_t>(), nullptr, fused));
+    mrnf.mark_fused_post_backward_applied(2, nullptr);
+    EXPECT_EQ(mrnf.strategy_aux_gpu_bytes(), bytes_after_fused);
+
+    // Subsequent fallback request must return freshly zeroed storage (never stale 7.5f).
+    const Tensor scratch2 = mrnf.edge_score_scratch(3);
+    ASSERT_TRUE(scratch2.is_valid());
+    const auto h_scratch2 = scratch2.cpu().to_vector();
+    for (float v : h_scratch2) {
+        EXPECT_FLOAT_EQ(v, 0.0f);
+    }
+}

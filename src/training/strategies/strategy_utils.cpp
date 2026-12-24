@@ -322,9 +322,9 @@ namespace geosun::splat::training {
     }
 
     namespace {
-        // Per-Gaussian strategy buffers the ledger does not count (refine
-        // weights, screen share, edge scores, densify scratch).
-        constexpr size_t kStrategyBytesPerGaussian = 32;
+        // Per-Gaussian strategy buffers the ledger does not count (MRNF
+        // refine/exchange/retire/edge rows and trainer per-splat masks: ~64 B/splat).
+        constexpr size_t kStrategyBytesPerGaussian = 64;
         // The arena's per-Gaussian bytes vary with the view.
         constexpr double kArenaViewVariance = 1.05;
 
@@ -343,7 +343,10 @@ namespace geosun::splat::training {
         out.params_bytes += tensor_logical_bytes(splat.opacity_raw());
         out.params_bytes += tensor_logical_bytes(splat.sb_params_raw());
         out.aux_bytes = tensor_logical_bytes(splat._densification_info) +
-                        tensor_logical_bytes(splat.deleted());
+                        tensor_logical_bytes(splat.deleted()) +
+                        tensor_logical_bytes(splat._max_screen_share) +
+                        splat.chunk_aabb_bytes() +
+                        tensor_logical_bytes(splat.chunk_max_log_scale_tensor());
         if (optimizer != nullptr) {
             for (const auto type : AdamOptimizer::all_param_types()) {
                 const auto* state = optimizer->get_state(type);

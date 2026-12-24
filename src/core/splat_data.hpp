@@ -18,6 +18,7 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -440,32 +441,53 @@ namespace geosun::splat::core {
         }
         // Per-256-splat world AABB cache ([n_blocks, 8] float32 = float4[2] min/max per block)
         // for conservative hierarchical culling in compact UT projection.
+        // Guarded by _chunk_aabb_mutex so shared-lock readers (GUI viewport / metrics) can
+        // safely snapshot a valid Tensor without racing training's lock-free forward rebuild.
         static constexpr std::size_t kChunkAabbBlockSize = 256u;
         [[nodiscard]] bool has_valid_chunk_aabb(std::size_t n) const noexcept {
-            if (!_chunk_aabb_valid || _chunk_aabb_n != n || n == 0 ||
-                !_chunk_aabb.is_valid() || _chunk_aabb.device() != Device::CUDA ||
-                _chunk_aabb.dtype() != DataType::Float32 || !_chunk_aabb.is_contiguous()) {
-                return false;
-            }
-            const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
-            return _chunk_aabb.numel() >= need_blocks * 8u;
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return has_valid_chunk_aabb_unlocked(n);
+        }
+        [[nodiscard]] Tensor snapshot_valid_chunk_aabb(std::size_t n) const noexcept {
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return has_valid_chunk_aabb_unlocked(n) ? _chunk_aabb : Tensor{};
+        }
+        [[nodiscard]] std::size_t chunk_aabb_bytes() const noexcept {
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return (_chunk_aabb.is_valid() && _chunk_aabb.device() == Device::CUDA)
+                       ? _chunk_aabb.bytes()
+                       : 0u;
         }
         [[nodiscard]] float* chunk_aabb_ptr_if_valid(std::size_t n) noexcept {
-            return has_valid_chunk_aabb(n) ? _chunk_aabb.ptr<float>() : nullptr;
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return has_valid_chunk_aabb_unlocked(n) ? _chunk_aabb.ptr<float>() : nullptr;
         }
         [[nodiscard]] const float* chunk_aabb_ptr_if_valid(std::size_t n) const noexcept {
-            return has_valid_chunk_aabb(n) ? _chunk_aabb.ptr<float>() : nullptr;
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return has_valid_chunk_aabb_unlocked(n) ? _chunk_aabb.ptr<float>() : nullptr;
         }
         [[nodiscard]] Tensor& chunk_aabb_tensor() noexcept { return _chunk_aabb; }
         [[nodiscard]] const Tensor& chunk_aabb_tensor() const noexcept { return _chunk_aabb; }
         float* ensure_chunk_aabb(std::size_t n, cudaStream_t stream);
-        void mark_chunk_aabb_valid(std::size_t n) noexcept {
-            _chunk_aabb_n = n;
-            _chunk_aabb_valid = (n > 0 && _chunk_aabb.is_valid());
+        void mark_chunk_aabb_valid(std::size_t n, cudaStream_t stream = nullptr) noexcept {
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            if (n > 0 && _chunk_aabb.is_valid()) {
+                if (stream != nullptr) {
+                    _chunk_aabb.set_stream(stream);
+                }
+                _chunk_aabb_n = n;
+                _chunk_aabb_valid = true;
+            } else {
+                _chunk_aabb_n = 0;
+                _chunk_aabb_valid = false;
+            }
         }
         void invalidate_chunk_aabb() noexcept {
-            _chunk_aabb_valid = false;
-            _chunk_aabb_n = 0;
+            {
+                std::scoped_lock lock(_chunk_aabb_mutex);
+                _chunk_aabb_valid = false;
+                _chunk_aabb_n = 0;
+            }
             invalidate_chunk_max_log_scale();
         }
         // Per-256-splat max log-scale cache ([n_blocks] float32) paired with _chunk_aabb
@@ -569,7 +591,18 @@ namespace geosun::splat::core {
         // Monotonic; advanced when layout changes rewrite param tensors.
         std::uint64_t _param_layout_generation = 0;
 
+        [[nodiscard]] bool has_valid_chunk_aabb_unlocked(std::size_t n) const noexcept {
+            if (!_chunk_aabb_valid || _chunk_aabb_n != n || n == 0 ||
+                !_chunk_aabb.is_valid() || _chunk_aabb.device() != Device::CUDA ||
+                _chunk_aabb.dtype() != DataType::Float32 || !_chunk_aabb.is_contiguous()) {
+                return false;
+            }
+            const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
+            return _chunk_aabb.numel() >= need_blocks * 8u;
+        }
+
         // Per-256-splat world AABB cache ([cap_blocks, 8] float32 = float4 min/max pairs).
+        mutable std::mutex _chunk_aabb_mutex;
         Tensor _chunk_aabb;
         std::size_t _chunk_aabb_n = 0;
         bool _chunk_aabb_valid = false;

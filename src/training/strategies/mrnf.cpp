@@ -551,13 +551,12 @@ namespace geosun::splat::training {
         }
     }
 
-    geosun::splat::core::Tensor MRNF::edge_score_scratch(const int iter) {
-        using namespace geosun::splat::core;
+    bool MRNF::prepare_edge_score_tracking(const int iter) {
         if (_topology_frozen || !_params || !_params->use_edge_map ||
             iter <= static_cast<int>(_params->start_refine) ||
             iter >= static_cast<int>(_params->stop_refine) ||
             !_splat_data || _splat_data->size() == 0) {
-            return {};
+            return false;
         }
 
         const size_t n = static_cast<size_t>(_splat_data->size());
@@ -569,6 +568,48 @@ namespace geosun::splat::training {
             _edge_view_counts = zero_splat_vector(n, _splat_data->means().device());
             _edge_sample_count = 0;
         }
+        return true;
+    }
+
+    size_t MRNF::strategy_aux_gpu_bytes() const noexcept {
+        const auto gpu_bytes = [](const geosun::splat::core::Tensor& t) noexcept -> size_t {
+            return (t.is_valid() && t.device() == geosun::splat::core::Device::CUDA) ? t.bytes() : 0u;
+        };
+        return gpu_bytes(_rendered_count) +
+               gpu_bytes(_refine_weight_max) +
+               gpu_bytes(_precomputed_edge_scores) +
+               gpu_bytes(_edge_score_sum) +
+               gpu_bytes(_edge_view_counts) +
+               gpu_bytes(_edge_view_scores) +
+               gpu_bytes(_far_field_mask) +
+               gpu_bytes(_camera_free_space_capsules) +
+               gpu_bytes(_ray_depth_state) +
+               gpu_bytes(_free_mask) +
+               gpu_bytes(_exchange_importance_sum) +
+               gpu_bytes(_exchange_birth) +
+               gpu_bytes(_exchange_view_count) +
+               gpu_bytes(_exchange_window_views) +
+               gpu_bytes(_exchange_peak_sum) +
+               gpu_bytes(_exchange_window_peak_sum) +
+               gpu_bytes(_exchange_cov_sq_sum) +
+               gpu_bytes(_exchange_window_cov_sq) +
+               gpu_bytes(_exchange_free_before_growth) +
+               gpu_bytes(_blend_peak) +
+               gpu_bytes(_step_blend_peak) +
+               gpu_bytes(_renders) +
+               gpu_bytes(_edge_compact_scores) +
+               gpu_bytes(_edge_compact_weights) +
+               gpu_bytes(_step_vis_gids) +
+               gpu_bytes(_refine_counts_dev) +
+               _densify_n_scratch.resident_bytes();
+    }
+
+    geosun::splat::core::Tensor MRNF::edge_score_scratch(const int iter) {
+        if (!prepare_edge_score_tracking(iter)) {
+            return {};
+        }
+
+        const size_t n = static_cast<size_t>(_splat_data->size());
         if (!_edge_view_scores.is_valid() || _edge_view_scores.ndim() != 1 ||
             _edge_view_scores.numel() != n) {
             _edge_view_scores = zero_splat_vector(n, _splat_data->means().device());
@@ -857,6 +898,8 @@ namespace geosun::splat::training {
             reset_edge_accumulator();
             _refine_weight_max = Tensor();
             _densify_n_scratch.release();
+        _edge_view_scores = geosun::splat::core::Tensor();
+        _edge_view_scores_clean = false;
             reset_exchange_state();
             _blend_peak = Tensor();
             _step_blend_peak = Tensor();
@@ -1182,8 +1225,10 @@ namespace geosun::splat::training {
                 _edge_compact_weights.set_stream(cur_stream);
             if (_edge_view_counts.is_valid())
                 _edge_view_counts.set_stream(cur_stream);
-            // _edge_view_scores was not written during fused scatter, so it remains zeroed.
-            _edge_view_scores_clean = true;
+            // Release any dense fallback scratch allocated on an earlier refining/non-AoS step
+            // so fused training never retains 91.6 MiB or mistakes stale values for zeroed data.
+            _edge_view_scores = geosun::splat::core::Tensor();
+            _edge_view_scores_clean = false;
         }
     }
 
@@ -1478,6 +1523,8 @@ namespace geosun::splat::training {
         _splat_data->_densification_info.zero_();
 
         _densify_n_scratch.release();
+        _edge_view_scores = geosun::splat::core::Tensor();
+        _edge_view_scores_clean = false;
 
         // MRNF trim_memory_pool parity with MCMC/IGS+ after refine.
         // Epoch-pinned release: trim runs under the same render_mutex_ exclusive
@@ -2698,11 +2745,11 @@ namespace geosun::splat::training {
         }
         _splat_data->means().sync_to_stream(noise_stream);
         _splat_data->opacity_raw().sync_to_stream(noise_stream);
+        geosun::splat::core::Tensor chunk_aabb_hold = _splat_data->snapshot_valid_chunk_aabb(n);
         float* chunk_aabb_ptr = nullptr;
-        if (_splat_data->has_valid_chunk_aabb(n)) {
-            _splat_data->chunk_aabb_tensor().sync_to_stream(noise_stream);
-            chunk_aabb_ptr = _splat_data->chunk_aabb_ptr_if_valid(n);
-            _splat_data->chunk_aabb_tensor().set_stream(noise_stream);
+        if (chunk_aabb_hold.is_valid()) {
+            chunk_aabb_hold.sync_to_stream(noise_stream);
+            chunk_aabb_ptr = chunk_aabb_hold.ptr<float>();
         }
 
         {

@@ -339,6 +339,9 @@ namespace gsplat_lfs {
         return global_shutter && (perfect_pinhole || cached_rays);
     }
 
+    // Matches GSPLAT_GUT_SPLAT_BWD environment override used by Rasterization.cpp.
+    bool use_splat_backward_env() noexcept;
+
     void launch_visible_splat_vjp_scatter_kernel(
         const VisibleSplat* visible_splats,
         const float* means, const float* quats, const float* scales, const float* opacities,
@@ -434,7 +437,11 @@ namespace gsplat_lfs {
         cudaStream_t stream = nullptr,
         const float* chunk_aabb = nullptr,
         uint32_t* d_culled_blocks_out = nullptr,
-        float precomputed_fisheye_max_angle = -1.0f);
+        float precomputed_fisheye_max_angle = -1.0f,
+        const uint32_t* tile_sub_masks = nullptr,
+        uint32_t tile_size = 0u,
+        uint32_t num_tiles_x = 0u,
+        uint32_t num_tiles_y = 0u);
 
     struct PersistentGidToVis {
         int32_t* buffer = nullptr;

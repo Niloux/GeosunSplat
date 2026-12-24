@@ -616,6 +616,13 @@ namespace geosun::splat::gui {
             const float ring_width =
                 (settings.display_mode == DisplayMode::Rings) ? std::max(settings.ring_width, 1e-4f) : 0.0f;
 
+            // Reuse training's valid chunk AABB snapshot read-only under shared model lock;
+            // standalone viewer exclusively owns the model and builds chunk AABB once.
+            const auto chunk_cull_mode =
+                (trainer == nullptr)
+                    ? geosun::splat::training::ChunkCullMode::BuildIfMissing
+                    : geosun::splat::training::ChunkCullMode::ReadOnly;
+
             geosun::splat::training::RenderOutput out = geosun::splat::training::gsplat_rasterize(
                 cam,
                 model,
@@ -625,7 +632,8 @@ namespace geosun::splat::gui {
                 use_gut,
                 use_sb,
                 sky_bg,
-                ring_width);
+                ring_width,
+                chunk_cull_mode);
 
             uchar4* dst = target.deviceStagingPtr();
             if (!dst) {

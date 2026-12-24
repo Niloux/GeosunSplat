@@ -349,13 +349,18 @@ namespace geosun::splat::core {
           _deleted_mask_version(other._deleted_mask_version.load(std::memory_order_relaxed)),
           _capacity_ensure(std::move(other._capacity_ensure)),
           _param_layout_generation(other._param_layout_generation),
-          _chunk_aabb(std::move(other._chunk_aabb)),
-          _chunk_aabb_n(other._chunk_aabb_n),
-          _chunk_aabb_valid(other._chunk_aabb_valid),
           _chunk_max_log_scale(std::move(other._chunk_max_log_scale)),
           _chunk_max_log_scale_n(other._chunk_max_log_scale_n),
           _chunk_max_log_scale_valid(other._chunk_max_log_scale_valid),
           lod_tree(std::move(other.lod_tree)) {
+        {
+            std::scoped_lock lock(other._chunk_aabb_mutex);
+            _chunk_aabb = std::move(other._chunk_aabb);
+            _chunk_aabb_n = other._chunk_aabb_n;
+            _chunk_aabb_valid = other._chunk_aabb_valid;
+            other._chunk_aabb_n = 0;
+            other._chunk_aabb_valid = false;
+        }
         // Reset the moved-from object
         other._active_sh_degree = 0;
         other._max_sh_degree = 0;
@@ -364,8 +369,6 @@ namespace geosun::splat::core {
         other._deleted_count.store(0, std::memory_order_relaxed);
         other._deleted_mask_version.store(0, std::memory_order_relaxed);
         other._param_layout_generation = 0;
-        other._chunk_aabb_n = 0;
-        other._chunk_aabb_valid = false;
         other._chunk_max_log_scale_n = 0;
         other._chunk_max_log_scale_valid = false;
     }
@@ -399,17 +402,20 @@ namespace geosun::splat::core {
                                         std::memory_order_relaxed);
             _capacity_ensure = std::move(other._capacity_ensure);
             _param_layout_generation = other._param_layout_generation;
-            _chunk_aabb = std::move(other._chunk_aabb);
-            _chunk_aabb_n = other._chunk_aabb_n;
-            _chunk_aabb_valid = other._chunk_aabb_valid;
+            {
+                std::scoped_lock lock(_chunk_aabb_mutex, other._chunk_aabb_mutex);
+                _chunk_aabb = std::move(other._chunk_aabb);
+                _chunk_aabb_n = other._chunk_aabb_n;
+                _chunk_aabb_valid = other._chunk_aabb_valid;
+                other._chunk_aabb_n = 0;
+                other._chunk_aabb_valid = false;
+            }
             _chunk_max_log_scale = std::move(other._chunk_max_log_scale);
             _chunk_max_log_scale_n = other._chunk_max_log_scale_n;
             _chunk_max_log_scale_valid = other._chunk_max_log_scale_valid;
             other._deleted_count.store(0, std::memory_order_relaxed);
             other._deleted_mask_version.store(0, std::memory_order_relaxed);
             other._param_layout_generation = 0;
-            other._chunk_aabb_n = 0;
-            other._chunk_aabb_valid = false;
             other._chunk_max_log_scale_n = 0;
             other._chunk_max_log_scale_valid = false;
         }
@@ -464,6 +470,7 @@ namespace geosun::splat::core {
             return nullptr;
         }
         const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
+        std::scoped_lock lock(_chunk_aabb_mutex);
         _chunk_aabb_valid = false;
         _chunk_aabb_n = 0;
         if (!_chunk_aabb.is_valid() || _chunk_aabb.device() != Device::CUDA ||
@@ -501,6 +508,7 @@ namespace geosun::splat::core {
     }
 
     void SplatData::detach_from_streams() {
+        std::scoped_lock chunk_lock(_chunk_aabb_mutex);
         Tensor* const tensors[] = {
             &_means,
             &_sh0,

@@ -92,8 +92,12 @@ namespace geosun::splat::training {
 
         virtual void set_image_loader(geosun::splat::io::PipelinedImageLoader*) {}
 
+        virtual bool prepare_edge_score_tracking(int iter) {
+            return edge_score_scratch(iter).is_valid();
+        }
         virtual geosun::splat::core::Tensor edge_score_scratch(int /*iter*/) { return {}; }
         virtual void on_edge_score_accumulated(int /*iter*/) {}
+        [[nodiscard]] virtual size_t strategy_aux_gpu_bytes() const noexcept { return 0; }
 
         // Optional [N] row the backward raises to each splat's largest blend weight (alpha x T)
         // over the pixels of the view. Empty when not in use.

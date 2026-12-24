@@ -131,8 +131,10 @@ namespace geosun::splat::training {
         void restart_mean_lr() override;
         void set_training_dataset(std::shared_ptr<CameraDataset> views) override;
         std::shared_ptr<CameraDataset> get_training_dataset() const override { return _views; }
+        bool prepare_edge_score_tracking(int iter) override;
         geosun::splat::core::Tensor edge_score_scratch(int iter) override;
         void on_edge_score_accumulated(int iter) override;
+        [[nodiscard]] size_t strategy_aux_gpu_bytes() const noexcept override;
         geosun::splat::core::Tensor blend_peak_scratch(int iter) override;
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }

@@ -266,7 +266,8 @@ namespace gsplat_lfs {
     }
 
     template <typename scalar_t, UtCameraTag kCamTag, bool kRollingShutter, bool kCullOnly,
-              bool kCompact = false, bool kCalcMip = false, bool kRequireAllSigma = true>
+              bool kCompact = false, bool kCalcMip = false, bool kRequireAllSigma = true,
+              bool kUseTileMask = false>
     __global__ void __launch_bounds__(256, 3) projection_ut_3dgs_fused_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -305,7 +306,11 @@ namespace gsplat_lfs {
         uint32_t* __restrict__ d_nnz_out = nullptr,
         const float4* __restrict__ chunk_aabb = nullptr,
         uint32_t* __restrict__ d_culled_blocks_out = nullptr,
-        const float precomputed_fisheye_max_angle = -1.0f
+        const float precomputed_fisheye_max_angle = -1.0f,
+        const uint32_t* __restrict__ tile_sub_masks = nullptr,
+        const uint32_t tile_size = 0u,
+        const uint32_t num_tiles_x = 0u,
+        const uint32_t num_tiles_y = 0u
     ) {
         using CameraModelT = typename UtCameraModelSelector<kCamTag>::Type;
 
@@ -712,6 +717,28 @@ namespace gsplat_lfs {
             if (radius_x <= radius_clip && radius_y <= radius_clip) {
                 return false;
             }
+            if constexpr (kCompact && kUseTileMask) {
+                const uint32_t tx0 = min(num_tiles_x - 1u, static_cast<uint32_t>(px_min) / tile_size);
+                const uint32_t tx1 = min(num_tiles_x - 1u, static_cast<uint32_t>(px_max) / tile_size);
+                const uint32_t ty0 = min(num_tiles_y - 1u, static_cast<uint32_t>(py_min) / tile_size);
+                const uint32_t ty1 = min(num_tiles_y - 1u, static_cast<uint32_t>(py_max) / tile_size);
+                if (tx0 == tx1 && ty0 == ty1) {
+                    if (__ldg(&tile_sub_masks[ty0 * num_tiles_x + tx0]) == 0u) {
+                        return false;
+                    }
+                } else if ((tx1 - tx0) <= 1u && (ty1 - ty0) <= 1u) {
+                    const uint32_t row0 = ty0 * num_tiles_x;
+                    const uint32_t row1 = ty1 * num_tiles_x;
+                    const uint32_t any_mask =
+                        __ldg(&tile_sub_masks[row0 + tx0]) |
+                        __ldg(&tile_sub_masks[row0 + tx1]) |
+                        __ldg(&tile_sub_masks[row1 + tx0]) |
+                        __ldg(&tile_sub_masks[row1 + tx1]);
+                    if (any_mask == 0u) {
+                        return false;
+                    }
+                }
+            }
             return true;
         };
 
@@ -760,6 +787,9 @@ namespace gsplat_lfs {
                                                   fmaxf(scale_eff_raw.y, 0.f),
                                                   fmaxf(scale_eff_raw.z, 0.f))
                                            : scale_eff_raw;
+                // Fresh load hits L1 and prevents --use_fast_math from CSE-merging
+                // quat_to_rotmat() with load_scale_and_quat() (keeps VisibleSplat::Mt
+                // bit-identical to bwd_splat_kernel and avoids 4 live regs across UT).
                 const vec4 raw_quat(quats[gid * 4 + 0], quats[gid * 4 + 1],
                                     quats[gid * 4 + 2], quats[gid * 4 + 3]);
                 const mat3 Mt = inverse_scale_matrix(scale_eff) * glm::transpose(quat_to_rotmat(raw_quat));
@@ -842,7 +872,11 @@ namespace gsplat_lfs {
             uint32_t* d_nnz_out = nullptr,
             const float* chunk_aabb = nullptr,
             uint32_t* d_culled_blocks_out = nullptr,
-            float precomputed_fisheye_max_angle = -1.0f) {
+            float precomputed_fisheye_max_angle = -1.0f,
+            const uint32_t* tile_sub_masks = nullptr,
+            uint32_t tile_size = 0u,
+            uint32_t num_tiles_x = 0u,
+            uint32_t num_tiles_y = 0u) {
             if (count == 0 || C == 0) {
                 return;
             }
@@ -853,9 +887,12 @@ namespace gsplat_lfs {
             dim3 grid((count + threads.x - 1) / threads.x, C);
             const bool rolling = (rs_type != ShutterType::GLOBAL && viewmats1 != nullptr);
             const bool req_all = ut_params.require_all_sigma_points_valid;
+            const bool use_tile_mask =
+                kCompact && tile_sub_masks != nullptr && tile_size > 0u && num_tiles_x > 0u && num_tiles_y > 0u;
             auto launch_cam = [&]<UtCameraTag kCamTag, bool kRolling>() {
-                auto run = [&]<bool kMip, bool kReqAll>() {
-                    projection_ut_3dgs_fused_kernel<float, kCamTag, kRolling, kCullOnly, kCompact, kMip, kReqAll>
+                auto launch_kernel = [&]<bool kMip, bool kReqAll, bool kTileMask>() {
+                    projection_ut_3dgs_fused_kernel<
+                        float, kCamTag, kRolling, kCullOnly, kCompact, kMip, kReqAll, kTileMask>
                         <<<grid, threads, 0, stream>>>(
                             C, N, count, vis_gids,
                             means, quats, scales, opacities,
@@ -868,7 +905,22 @@ namespace gsplat_lfs {
                             max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out,
                             reinterpret_cast<const float4*>(chunk_aabb),
                             d_culled_blocks_out,
-                            precomputed_fisheye_max_angle);
+                            precomputed_fisheye_max_angle,
+                            tile_sub_masks,
+                            tile_size,
+                            num_tiles_x,
+                            num_tiles_y);
+                };
+                auto run = [&]<bool kMip, bool kReqAll>() {
+                    if constexpr (kCompact) {
+                        if (use_tile_mask) {
+                            launch_kernel.template operator()<kMip, kReqAll, true>();
+                        } else {
+                            launch_kernel.template operator()<kMip, kReqAll, false>();
+                        }
+                    } else {
+                        launch_kernel.template operator()<kMip, kReqAll, false>();
+                    }
                 };
                 if (!calc_mip && req_all) {
                     run.template operator()<false, true>();
@@ -1111,7 +1163,11 @@ namespace gsplat_lfs {
         cudaStream_t stream,
         const float* chunk_aabb,
         uint32_t* d_culled_blocks_out,
-        float precomputed_fisheye_max_angle) {
+        float precomputed_fisheye_max_angle,
+        const uint32_t* tile_sub_masks,
+        uint32_t tile_size,
+        uint32_t num_tiles_x,
+        uint32_t num_tiles_y) {
         if (d_culled_blocks_out == d_nnz_out + 1) {
             LFS_CUDA_CHECK_MSG(
                 cudaMemsetAsync(d_nnz_out, 0, 2u * sizeof(uint32_t), stream),
@@ -1140,7 +1196,8 @@ namespace gsplat_lfs {
             nullptr, radii_out, means2d_out, depths_out, conics_out,
             compensations_out, dilations_out, stream,
             max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out,
-            chunk_aabb, d_culled_blocks_out, precomputed_fisheye_max_angle);
+            chunk_aabb, d_culled_blocks_out, precomputed_fisheye_max_angle,
+            tile_sub_masks, tile_size, num_tiles_x, num_tiles_y);
     }
 
     void launch_scatter_gid_to_vis(

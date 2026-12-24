@@ -11,6 +11,7 @@
 #include "io/loader.hpp"
 #include "training/kernels/ssim.cuh"
 #include "training/optimizer/adam_optimizer.hpp"
+#include "training/rasterization/gsplat/Ops.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 
 #include <cuda_runtime.h>
@@ -402,6 +403,51 @@ namespace {
             EXPECT_FLOAT_EQ(opac[1], 0.0f);
             EXPECT_GT(std::fabs(means[2]) + std::fabs(means[5]), 1e-4f);
         }
+    }
+
+    TEST(QuickWinsTest, BackwardFusedAosEligibilityHandlesDistortedPinholeAndFallback) {
+        using namespace geosun::splat::training;
+
+        int32_t dummy_vis = 0;
+        gsplat_lfs::VisibleSplat dummy_vs{};
+        float dummy_f = 0.0f;
+        int32_t dummy_i = 0;
+
+        GsplatRasterizeContext ctx{};
+        ctx.vis_gids_ptr = &dummy_vis;
+        ctx.visible_splats_ptr = &dummy_vs;
+        ctx.means2d_ptr = &dummy_f;
+        ctx.conics_ptr = &dummy_f;
+        ctx.radii_ptr = &dummy_i;
+        ctx.nnz = 64u;
+        ctx.n_isects = 256;
+        ctx.channels = 8u;
+        ctx.tile_size = 16u;
+        ctx.shutter_type = ::ShutterType::GLOBAL;
+        ctx.camera_model = ::CameraModelType::PINHOLE;
+
+        const bool splat_bwd_on = gsplat_lfs::use_splat_backward_env();
+        EXPECT_EQ(gsplat_backward_will_use_fused_aos(ctx, false, true, false), splat_bwd_on);
+
+        // Global-shutter distorted pinhole (OPENCV) is NOT eligible (must fall back to dense scratch).
+        ctx.radial_ptr = &dummy_f;
+        EXPECT_FALSE(gsplat_backward_will_use_fused_aos(ctx, false, true, false));
+        ctx.radial_ptr = nullptr;
+
+        // Rolling-shutter fisheye IS eligible.
+        ctx.camera_model = ::CameraModelType::FISHEYE;
+        ctx.shutter_type = ::ShutterType::ROLLING_LEFT_TO_RIGHT;
+        ctx.shutter_viewmats_ptr = &dummy_f;
+        EXPECT_EQ(gsplat_backward_will_use_fused_aos(ctx, true, true, false), splat_bwd_on);
+
+        // Non-value-only extra depth at CDIM=8, stage_means=true, ORTHO, and n_isects==0 must reject.
+        EXPECT_FALSE(gsplat_backward_will_use_fused_aos(ctx, true, false, false));
+        EXPECT_FALSE(gsplat_backward_will_use_fused_aos(ctx, false, true, true));
+        ctx.camera_model = ::CameraModelType::ORTHO;
+        EXPECT_FALSE(gsplat_backward_will_use_fused_aos(ctx, false, true, false));
+        ctx.camera_model = ::CameraModelType::FISHEYE;
+        ctx.n_isects = 0;
+        EXPECT_FALSE(gsplat_backward_will_use_fused_aos(ctx, false, true, false));
     }
 
 } // namespace

@@ -160,6 +160,14 @@ namespace geosun::splat::training {
     // The caller zeros these bytes once; each call adds a view without clearing them.
     geosun::splat::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, geosun::splat::core::Tensor& scores);
 
+    // Controls hierarchical per-256-splat chunk AABB culling during compact UT projection.
+    // ReadOnly snapshots an already-valid cache without mutating SplatData (safe under shared locks).
+    enum class ChunkCullMode : uint8_t {
+        Off = 0,
+        ReadOnly = 1,
+        BuildIfMissing = 2,
+    };
+
     // Forward pass with optional tiling (tile_width/height=0 = full image)
     // bg_image is optional - if provided, uses per-pixel background blending instead of solid color
     std::expected<std::pair<RenderOutput, GsplatRasterizeContext>, std::string> gsplat_rasterize_forward(
@@ -183,7 +191,15 @@ namespace geosun::splat::training {
         float ring_width = 0.0f,
         bool allow_speculative = true,
         int64_t spec_cap_override = 0,
-        bool use_chunk_culling = false);
+        ChunkCullMode chunk_cull_mode = ChunkCullMode::Off);
+
+    // Single source of truth for whether gsplat_rasterize_backward will execute the fused
+    // compact AoS scatter path (matching Rasterization.cpp:use_compact_vjp + stage_means).
+    [[nodiscard]] bool gsplat_backward_will_use_fused_aos(
+        const GsplatRasterizeContext& ctx,
+        bool has_extra_depth,
+        bool value_only_geometry_grad,
+        bool stage_means) noexcept;
 
     struct GsplatColorVarianceLoss {
         geosun::splat::core::Tensor loss;
@@ -225,7 +241,8 @@ namespace geosun::splat::training {
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;
 
-    // Convenience wrapper for inference (no backward needed)
+    // Convenience wrapper for inference (no backward needed).
+    // Defaults to ChunkCullMode::ReadOnly so shared-lock / const callers never mutate SplatData.
     inline RenderOutput gsplat_rasterize(
         geosun::splat::core::Camera& viewpoint_camera,
         geosun::splat::core::SplatData& gaussian_model,
@@ -235,11 +252,13 @@ namespace geosun::splat::training {
         bool use_gut = false,
         bool enable_sb = true,
         const geosun::splat::core::Tensor& bg_image = {},
-        float ring_width = 0.0f) {
+        float ring_width = 0.0f,
+        ChunkCullMode chunk_cull_mode = ChunkCullMode::ReadOnly) {
         auto result = gsplat_rasterize_forward(
             viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0,
             scaling_modifier, render_mode, use_gut,
-            bg_image, {}, nullptr, 8, enable_sb, ring_width);
+            bg_image, {}, nullptr, 8, enable_sb, ring_width,
+            /*allow_speculative=*/true, /*spec_cap_override=*/0, chunk_cull_mode);
         if (!result) {
             throw std::runtime_error(result.error());
         }
@@ -264,7 +283,8 @@ namespace geosun::splat::training {
         bool use_gut = false,
         bool enable_sb = true,
         const geosun::splat::core::Tensor& bg_image = {},
-        float ring_width = 0.0f) {
+        float ring_width = 0.0f,
+        ChunkCullMode chunk_cull_mode = ChunkCullMode::ReadOnly) {
         return gsplat_rasterize(
             const_cast<geosun::splat::core::Camera&>(viewpoint_camera),
             gaussian_model,
@@ -274,7 +294,8 @@ namespace geosun::splat::training {
             use_gut,
             enable_sb,
             bg_image,
-            ring_width);
+            ring_width,
+            chunk_cull_mode);
     }
 
 } // namespace geosun::splat::training

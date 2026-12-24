@@ -84,6 +84,9 @@ namespace gsplat_lfs {
         float* chunk_aabb,
         cudaStream_t stream);
 
+    // Single-pass compact UT projection. Optional tile_sub_masks culls splats whose
+    // pixel-center footprint [px_min, px_max] x [py_min, py_max] lies strictly inside
+    // <= 2x2 zero-mask tiles (matches 3DGUT ray evaluation at pixel centers (j+0.5, i+0.5)).
     void projection_ut_3dgs_compact(
         const float* means,
         const float* quats,
@@ -119,7 +122,11 @@ namespace gsplat_lfs {
         cudaStream_t stream,
         const float* chunk_aabb,
         uint32_t* d_culled_blocks_out,
-        float precomputed_fisheye_max_angle);
+        float precomputed_fisheye_max_angle,
+        const uint32_t* tile_sub_masks,
+        uint32_t tile_size,
+        uint32_t num_tiles_x,
+        uint32_t num_tiles_y);
 
     void launch_scatter_gid_to_vis(
         const int32_t* vis_gids,

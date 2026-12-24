@@ -288,21 +288,25 @@ TEST(RunArtifactsTest, StepTimingProfilerIsReadOnlyAndNonNegative) {
 }
 
 TEST(RunArtifactsTest, AsyncCheckpointJoinOrderAndLowRamSyncFallback) {
+    using geosun::splat::app::ChunkedCheckpointPayload;
+    using geosun::splat::app::ChunkedOstreamBuf;
     using geosun::splat::app::TrainingSession;
-    using geosun::splat::app::VectorOstreamBuf;
     using namespace geosun::splat::core;
     using namespace geosun::splat::training;
 
+    constexpr size_t kMiB = size_t{1} << 20;
     constexpr size_t kGiB = size_t{1} << 30;
-    EXPECT_EQ(TrainingSession::kAsyncCkptMinFreeRamBytes, 2ULL * kGiB);
-    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(kGiB));
-    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(2ULL * kGiB - 1));
-    EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(2ULL * kGiB));
+    EXPECT_EQ(TrainingSession::kAsyncCkptMinFreeRamBytes, 1ULL * kGiB);
+    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(512ULL * kMiB));
+    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(1ULL * kGiB - 1));
+    EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(1ULL * kGiB));
     EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(4ULL * kGiB));
-    // Size-aware guard: staging a 5 GiB payload needs 2x payload + 2 GiB safety headroom.
-    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(8ULL * kGiB, 5ULL * kGiB));
-    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(12ULL * kGiB - 1, 5ULL * kGiB));
-    EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(12ULL * kGiB, 5ULL * kGiB));
+    // Size-aware guard: fixed-chunk staging needs 1x payload + 128 MiB slack + 1 GiB headroom (no 2x doubling).
+    constexpr size_t kReq5GiB = 6ULL * kGiB + TrainingSession::kAsyncCkptChunkSlackBytes;
+    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(kReq5GiB - 1, 5ULL * kGiB));
+    EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(kReq5GiB, 5ULL * kGiB));
+    // Real 24M park scene (~6 GiB checkpoint) fits in ~7.2 GiB free RAM on a 32 GiB host.
+    EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(7264ULL * kMiB, 5990ULL * kMiB));
     EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(
         std::numeric_limits<size_t>::max(), std::numeric_limits<size_t>::max()));
 
@@ -328,8 +332,12 @@ TEST(RunArtifactsTest, AsyncCheckpointJoinOrderAndLowRamSyncFallback) {
 
     std::string err_a;
     std::string err_b;
-    ASSERT_TRUE(session.enqueueAsyncCheckpointWrite(ckpt_path, std::vector<char>(payload_a), err_a)) << err_a;
-    ASSERT_TRUE(session.enqueueAsyncCheckpointWrite(ckpt_path, std::vector<char>(payload_b), err_b)) << err_b;
+    ASSERT_TRUE(session.enqueueAsyncCheckpointWrite(
+        ckpt_path, ChunkedCheckpointPayload::from_bytes(std::vector<char>(payload_a), 2ULL << 20), err_a))
+        << err_a;
+    ASSERT_TRUE(session.enqueueAsyncCheckpointWrite(
+        ckpt_path, ChunkedCheckpointPayload::from_bytes(std::vector<char>(payload_b), 256ULL << 10), err_b))
+        << err_b;
     session.waitPendingCheckpointWriter();
 
     EXPECT_FALSE(std::filesystem::exists(tmp_path));
@@ -337,7 +345,7 @@ TEST(RunArtifactsTest, AsyncCheckpointJoinOrderAndLowRamSyncFallback) {
     EXPECT_EQ(read_all(ckpt_path), payload_b);
     EXPECT_EQ(session.last_checkpoint_path(), ckpt_path);
 
-    // 2. Real micro-checkpoint serialized via VectorOstreamBuf + writeSerializedCheckpointAtomic
+    // 2. Real micro-checkpoint serialized via ChunkedOstreamBuf + writeSerializedCheckpointAtomic
     // must be byte-for-byte identical to direct std::ofstream and pass load_checkpoint round-trip.
     auto make_splats = []() {
         return SplatData(
@@ -375,16 +383,24 @@ TEST(RunArtifactsTest, AsyncCheckpointJoinOrderAndLowRamSyncFallback) {
         ASSERT_TRUE(ofs.good());
     }
 
-    VectorOstreamBuf vec_buf;
-    std::ostream vec_os(&vec_buf);
+    // Use a small 4 KiB chunk size to exercise cross-chunk writes and seekp backpatching.
+    ChunkedOstreamBuf chunk_buf(4096u);
+    std::ostream vec_os(&chunk_buf);
     const auto ser_vec = serialize_checkpoint(vec_os, kSavedIter, mrnf_src, params, nullptr, nullptr);
     ASSERT_TRUE(ser_vec.has_value()) << ser_vec.error().detail();
     vec_os.flush();
     ASSERT_TRUE(vec_os.good());
-    ASSERT_FALSE(vec_buf.oom());
+    ASSERT_FALSE(chunk_buf.oom());
+    auto chunk_payload = chunk_buf.take_payload();
+    EXPECT_GT(chunk_payload.chunks.size(), 1u);
 
     std::string write_err;
-    ASSERT_TRUE(TrainingSession::writeSerializedCheckpointAtomic(vec_path, vec_buf.buffer(), write_err)) << write_err;
+    ASSERT_TRUE(TrainingSession::writeSerializedCheckpointAtomic(
+        vec_path, chunk_payload, write_err, /*release_chunks_as_written=*/true))
+        << write_err;
+    for (const auto& c : chunk_payload.chunks) {
+        EXPECT_TRUE(c.empty());
+    }
     auto vec_tmp_path = vec_path;
     vec_tmp_path += ".tmp";
     EXPECT_FALSE(std::filesystem::exists(vec_tmp_path));
@@ -485,4 +501,90 @@ TEST(RunArtifactsTest, LargeCudaTensorChunkedSerializationRoundTrip) {
     dev_stream_expr = Tensor();
     CudaMemoryPool::instance().release_stream(async_stream);
     ASSERT_EQ(cudaStreamDestroy(async_stream), cudaSuccess);
+}
+
+TEST(RunArtifactsTest, ChunkedOstreamBufSeekOverwriteCapacityAndProgressiveRelease) {
+    using namespace geosun::splat::app;
+
+    const TempDirGuard temp("chunked_buf_edge");
+    const auto& root = temp.path;
+
+    constexpr std::size_t kChunk = 16;
+
+    // 1. Seek past EOF (zero-fill gap), cross-chunk overwrite, exact-boundary write, invalid seek.
+    {
+        ChunkedOstreamBuf buf(kChunk, /*estimated_total_bytes=*/0);
+        std::ostream os(&buf);
+
+        const std::string head = "ABCD";
+        os.write(head.data(), static_cast<std::streamsize>(head.size()));
+        ASSERT_TRUE(os.good());
+        EXPECT_EQ(buf.size(), 4u);
+
+        // Seek past current end across a chunk boundary -> gap [4, 20) must be zero-filled.
+        os.seekp(20, std::ios::beg);
+        ASSERT_TRUE(os.good());
+        const std::string tail = "0123456789XY"; // [20, 32) -> exact 2-chunk boundary (32)
+        os.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+        ASSERT_TRUE(os.good());
+        EXPECT_EQ(buf.size(), 32u);
+
+        // Overwrite spanning chunk 0 -> chunk 1 boundary [14, 22) without growing total_size_.
+        os.seekp(14, std::ios::beg);
+        ASSERT_TRUE(os.good());
+        const std::string patch = "PPQQRRSS";
+        os.write(patch.data(), static_cast<std::streamsize>(patch.size()));
+        ASSERT_TRUE(os.good());
+        EXPECT_EQ(buf.size(), 32u);
+
+        // Negative seek from beginning must fail without corrupting payload.
+        EXPECT_EQ(buf.pubseekoff(-1, std::ios::beg, std::ios::out), std::streambuf::pos_type(-1));
+        EXPECT_EQ(buf.pubseekoff(-100, std::ios::cur, std::ios::out), std::streambuf::pos_type(-1));
+
+        ChunkedCheckpointPayload payload = buf.take_payload();
+        EXPECT_EQ(payload.size(), 32u);
+        ASSERT_EQ(payload.chunks.size(), 2u);
+        // Chunk idx > 0 reserves exact kChunk up front (no MSVC 1.5x overshoot).
+        EXPECT_EQ(payload.chunks[1].capacity(), kChunk);
+
+        std::string expected(32, '\0');
+        expected.replace(0, head.size(), head);
+        expected.replace(20, tail.size(), tail);
+        expected.replace(14, patch.size(), patch);
+
+        const auto dst = root / "chunked.bin";
+        std::string err;
+        ASSERT_TRUE(TrainingSession::writeSerializedCheckpointAtomic(
+            dst, payload, err, /*release_chunks_as_written=*/true))
+            << err;
+        // Progressive release must zero out total_size and free every chunk.
+        EXPECT_EQ(payload.size(), 0u);
+        for (const auto& ch : payload.chunks) {
+            EXPECT_TRUE(ch.empty());
+        }
+
+        std::ifstream ifs(dst, std::ios::binary);
+        ASSERT_TRUE(ifs.is_open());
+        const std::string actual((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+        EXPECT_EQ(actual, expected);
+    }
+
+    // 2. Underestimated multi-chunk stream must still reserve exact kChunk for chunks beyond estimate.
+    {
+        ChunkedOstreamBuf buf(kChunk, /*estimated_total_bytes=*/10);
+        std::ostream os(&buf);
+        const std::string data(kChunk * 3u + 5u, 'Z');
+        for (std::size_t off = 0; off < data.size(); off += 3u) {
+            const std::size_t step = std::min<std::size_t>(3u, data.size() - off);
+            os.write(data.data() + off, static_cast<std::streamsize>(step));
+        }
+        ASSERT_TRUE(os.good());
+        const auto payload = buf.take_payload();
+        ASSERT_EQ(payload.chunks.size(), 4u);
+        EXPECT_EQ(payload.size(), data.size());
+        EXPECT_EQ(payload.chunks[1].capacity(), kChunk);
+        EXPECT_EQ(payload.chunks[2].capacity(), kChunk);
+        EXPECT_EQ(payload.chunks[3].capacity(), kChunk);
+    }
 }
