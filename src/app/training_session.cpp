@@ -2428,8 +2428,24 @@ namespace geosun::splat::app {
         return true;
     }
 
-    bool TrainingSession::should_use_async_checkpoint_write(const size_t available_ram_bytes) noexcept {
-        return available_ram_bytes >= kAsyncCkptMinFreeRamBytes;
+    bool TrainingSession::should_use_async_checkpoint_write(
+        const size_t available_ram_bytes,
+        const size_t estimated_payload_bytes) noexcept {
+        if (available_ram_bytes < kAsyncCkptMinFreeRamBytes) {
+            return false;
+        }
+        if (estimated_payload_bytes == 0) {
+            return true;
+        }
+        // std::vector<char> staging peaks near 2x the serialized payload during
+        // geometric growth; keep kAsyncCkptMinFreeRamBytes free on top so async
+        // staging never exhausts Windows commit charge or starves image workers.
+        if (estimated_payload_bytes >
+            (std::numeric_limits<size_t>::max() - kAsyncCkptMinFreeRamBytes) / 2u) {
+            return false;
+        }
+        const size_t required = kAsyncCkptMinFreeRamBytes + estimated_payload_bytes * 2u;
+        return available_ram_bytes >= required;
     }
 
     bool TrainingSession::writeSerializedCheckpointAtomic(
@@ -2602,11 +2618,41 @@ namespace geosun::splat::app {
         // Ensures any prior async snapshot frees its RAM and completes its .tmp commit first.
         waitPendingCheckpointWriter();
 
+        size_t estimated_payload_bytes = 0;
+        {
+            std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
+            const auto& model = trainer_->get_strategy().get_model();
+            const int64_t splat_count = model.size();
+            if (splat_count > 0) {
+                // Base attributes (means/sh0/scaling/rotation/opacity) + Adam/MRNF state (~192 B/splat),
+                // plus ~6 B/float (float32 param + quantized Adam moments) for SH-rest and SB lobes.
+                const size_t sh_rest_floats = model.max_sh_coeffs_rest() * 3u;
+                const size_t sb_floats =
+                    model.has_spherical_beta()
+                        ? static_cast<size_t>(model.get_sb_lobes()) *
+                              static_cast<size_t>(geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE)
+                        : 0u;
+                const size_t bytes_per_splat = 192u + (sh_rest_floats + sb_floats) * 6u;
+                const auto n = static_cast<size_t>(splat_count);
+                estimated_payload_bytes =
+                    n <= std::numeric_limits<size_t>::max() / bytes_per_splat
+                        ? n * bytes_per_splat
+                        : std::numeric_limits<size_t>::max();
+            }
+        }
+
         const size_t available_ram = geosun::splat::io::get_available_physical_memory();
-        if (!should_use_async_checkpoint_write(available_ram)) {
-            LOG_INFO("Low available RAM ({} MiB < {} MiB); falling back to sync checkpoint write for '{}'",
+        if (!should_use_async_checkpoint_write(available_ram, estimated_payload_bytes)) {
+            const size_t required_ram =
+                estimated_payload_bytes <=
+                        (std::numeric_limits<size_t>::max() - kAsyncCkptMinFreeRamBytes) / 2u
+                    ? kAsyncCkptMinFreeRamBytes + estimated_payload_bytes * 2u
+                    : std::numeric_limits<size_t>::max();
+            LOG_INFO("Low available RAM/commit ({} MiB < {} MiB for ~{} MiB checkpoint); "
+                     "falling back to sync checkpoint write for '{}'",
                      available_ram >> 20,
-                     kAsyncCkptMinFreeRamBytes >> 20,
+                     required_ram >> 20,
+                     estimated_payload_bytes >> 20,
                      geosun::splat::core::path_to_utf8(dst_path));
             if (!saveCheckpointAtomicLocked(dst_path, error_out)) {
                 return false;

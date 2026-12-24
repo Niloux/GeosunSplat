@@ -82,7 +82,13 @@ namespace geosun::splat::io {
         MEMORYSTATUSEX mem_info;
         mem_info.dwLength = sizeof(MEMORYSTATUSEX);
         if (GlobalMemoryStatusEx(&mem_info)) {
-            return mem_info.ullAvailPhys;
+            // On Windows WDDM, GPU allocations consume system commit charge
+            // (ullAvailPageFile) without consuming physical RAM (ullAvailPhys).
+            // Guarding on the minimum prevents caches and async checkpoints from
+            // exhausting the commit limit while physical RAM still looks ample.
+            return select_available_host_memory(
+                static_cast<std::size_t>(mem_info.ullAvailPhys),
+                static_cast<std::size_t>(mem_info.ullAvailPageFile));
         }
 #endif
         return DEFAULT_FALLBACK_AVAILABLE_GB * BYTES_PER_GB;

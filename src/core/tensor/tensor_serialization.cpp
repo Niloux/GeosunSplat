@@ -7,8 +7,11 @@
 #include "core/contiguous_streambuf.hpp"
 #include "core/cuda_error.hpp"
 #include "core/path_utils.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/stream_lifetime.hpp"
 #include "core/tensor_serialization_sink.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -147,6 +150,48 @@ namespace geosun::splat::core {
             auxiliary_source) {
             throw std::runtime_error(
                 "Alternate tensor encoding requires a serialization sink");
+        }
+        constexpr std::size_t kStreamWriteChunkBytes = std::size_t{32} << 20;
+        if (tensor.device() == Device::CUDA && tensor.bytes() > kStreamWriteChunkBytes) {
+            // contiguous() materializes deferred expressions and zero-stride/strided views,
+            // and returns a shallow copy when already dense contiguous.
+            const Tensor src_dev = tensor.contiguous();
+            if (src_dev.dtype() != descriptor.dtype ||
+                src_dev.shape() != descriptor.serialized_shape) {
+                throw std::runtime_error(
+                    "Serialized tensor descriptor does not match source");
+            }
+            const auto* const dev_bytes =
+                static_cast<const std::uint8_t*>(src_dev.data_ptr());
+            const cudaStream_t raw_transfer_stream = prepare_inputs_for_stream({&src_dev});
+            const cudaStream_t transfer_stream =
+                is_stream_retired(raw_transfer_stream) ? nullptr : raw_transfer_stream;
+            const std::size_t total_bytes = src_dev.bytes();
+            std::vector<char> chunk(kStreamWriteChunkBytes);
+            std::size_t offset = 0;
+            while (offset < total_bytes) {
+                const std::size_t n = std::min(kStreamWriteChunkBytes, total_bytes - offset);
+                LFS_CUDA_CHECK_MSG_STREAM_ARGS(
+                    cudaMemcpyAsync(
+                        chunk.data(), dev_bytes + offset, n,
+                        cudaMemcpyDeviceToHost, transfer_stream),
+                    transfer_stream,
+                    reinterpret_cast<uintptr_t>(chunk.data()),
+                    reinterpret_cast<uintptr_t>(dev_bytes + offset),
+                    n,
+                    "while streaming serialized CUDA tensor chunk shape={} dtype={}",
+                    src_dev.shape().str(), dtype_name(src_dev.dtype()));
+                LFS_CUDA_CHECK_MSG_STREAM(
+                    cudaStreamSynchronize(transfer_stream),
+                    transfer_stream,
+                    "while synchronizing serialized CUDA tensor chunk");
+                os.write(chunk.data(), static_cast<std::streamsize>(n));
+                if (!os) {
+                    throw std::runtime_error("Failed to write tensor");
+                }
+                offset += n;
+            }
+            return;
         }
         const Tensor host = tensor.device() == Device::CUDA ? tensor.to_pageable_host() : tensor;
         const Tensor src = host.is_contiguous() ? host : host.contiguous();

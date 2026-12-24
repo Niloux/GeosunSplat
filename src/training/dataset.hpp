@@ -6,6 +6,7 @@
 
 #include "core/camera.hpp"
 #include "core/logger.hpp"
+#include "core/memory_pressure.hpp"
 #include "core/normal_prior_rotation.hpp"
 #include "core/path_utils.hpp"
 #include "core/tensor.hpp"
@@ -18,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <queue>
 #include <random>
@@ -451,17 +453,41 @@ namespace geosun::splat::training {
             current_iteration_hint_ = iter;
         }
 
-        std::optional<CameraExample> next() {
-            if (shutdown_)
-                return std::nullopt;
-            prefetch_next_batch();
-
+        [[nodiscard]] geosun::splat::Result<CameraExample> next_result() {
+            if (shutdown_) {
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::Cancelled,
+                    .domain = geosun::splat::ErrorDomain::IO,
+                    .severity = geosun::splat::Severity::Warning,
+                    .user_message = "Training data loader was shut down.",
+                    .detail = "PipelinedDataLoader::next_result() called after shutdown",
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            }
             try {
-                auto ready = loader_->get();
+                prefetch_next_batch();
+
+                auto completion = loader_->get_completion();
+                if (!completion) {
+                    return std::move(completion).error();
+                }
+                if (!completion->outcome) {
+                    sequence_to_camera_.erase(completion->sequence);
+                    return std::move(completion->outcome).error();
+                }
+                auto ready = std::move(*completion->outcome);
                 const auto it = sequence_to_camera_.find(ready.sequence_id);
                 if (it == sequence_to_camera_.end()) {
-                    LOG_ERROR("[PipelinedDataLoader] Unknown sequence_id: {}", ready.sequence_id);
-                    return std::nullopt;
+                    const std::string detail = std::format(
+                        "[PipelinedDataLoader] Unknown sequence_id: {}", ready.sequence_id);
+                    LOG_ERROR("{}", detail);
+                    return geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::Internal,
+                        .domain = geosun::splat::ErrorDomain::IO,
+                        .user_message = "Training data loader received an unknown image sequence.",
+                        .detail = detail,
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    });
                 }
                 const size_t camera_idx = it->second;
                 sequence_to_camera_.erase(it);
@@ -519,10 +545,43 @@ namespace geosun::splat::training {
                 }
 
                 return example;
+            } catch (const geosun::splat::core::MemoryAllocationError& e) {
+                LOG_ERROR("[PipelinedDataLoader] Memory allocation error: {}", e.what());
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::ResourceExhausted,
+                    .domain = geosun::splat::ErrorDomain::IO,
+                    .user_message = "Out of memory while preparing the next training image.",
+                    .detail = e.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            } catch (const std::bad_alloc& e) {
+                LOG_ERROR("[PipelinedDataLoader] Host OOM: {}", e.what());
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::ResourceExhausted,
+                    .domain = geosun::splat::ErrorDomain::IO,
+                    .user_message = "Out of host memory while preparing the next training image.",
+                    .detail = e.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
             } catch (const std::exception& e) {
                 LOG_ERROR("[PipelinedDataLoader] Error: {}", e.what());
+                return geosun::splat::make_error(geosun::splat::ErrorInit{
+                    .code = geosun::splat::ErrorCode::Internal,
+                    .domain = geosun::splat::ErrorDomain::IO,
+                    .user_message = "Training data loader failed to prepare the next image.",
+                    .detail = e.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            }
+        }
+
+        std::optional<CameraExample> next() {
+            auto result = next_result();
+            if (!result) {
+                LOG_ERROR("[PipelinedDataLoader] Error: {}", result.error().detail());
                 return std::nullopt;
             }
+            return std::move(*result);
         }
 
         void reset() {

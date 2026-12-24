@@ -105,13 +105,50 @@ namespace geosun::splat::training {
                 std::move(typed).error().with_suppressed(cause));
         }
 
+        size_t free_vram_before = 0;
+        size_t total_vram_before = 0;
+        const bool have_vram_before =
+            cudaMemGetInfo(&free_vram_before, &total_vram_before) == cudaSuccess;
+        if (!have_vram_before) {
+            (void)cudaGetLastError();
+        }
+        const size_t total_host = geosun::splat::io::get_total_physical_memory();
+        const size_t avail_host_before = geosun::splat::io::get_available_physical_memory();
+
         release_step_scratch();
         clearEdgeWeightCache();
         clear_thin_structure_cache();
         host_camera_map_cache_.release_all();
         geosun::splat::core::GlobalArenaManager::instance().get_arena().full_reset();
-        if (auto loader = getActiveImageLoader())
+        if (auto loader = getActiveImageLoader()) {
             loader->reclaim_idle_decoded_frames();
+            const size_t cached_host_bytes = loader->get_stats().jpeg_cache_bytes;
+            if (cached_host_bytes > 0) {
+                bool host_commit_pressure =
+                    total_host > 0 && avail_host_before < total_host / 4u;
+#ifdef _WIN32
+                // Under WDDM, CUDA allocations consume Windows system commit alongside
+                // host RAM; an OOM while >=1 GiB VRAM was still free before recovery
+                // points to host commit exhaustion rather than device VRAM exhaustion.
+                host_commit_pressure =
+                    host_commit_pressure ||
+                    (have_vram_before && free_vram_before >= (size_t{1} << 30));
+#endif
+                const size_t drop_target =
+                    host_commit_pressure
+                        ? std::numeric_limits<size_t>::max()
+                        : std::max<size_t>(cached_host_bytes / 2u, size_t{1});
+                const size_t dropped = loader->release_host_cache(drop_target, /*allow_spill=*/false);
+                if (dropped > 0 && host_commit_pressure) {
+                    LOG_WARN(
+                        "OOM recovery dropped {:.1f} MiB of image host cache "
+                        "(pre-recovery host/commit {:.1f} GiB, pre-recovery free VRAM {:.1f} GiB)",
+                        static_cast<double>(dropped) / (1024.0 * 1024.0),
+                        static_cast<double>(avail_host_before) / double(1ULL << 30),
+                        static_cast<double>(have_vram_before ? free_vram_before : 0u) / double(1ULL << 30));
+                }
+            }
+        }
         geosun::splat::core::Tensor::trim_memory_pool();
         geosun::splat::core::release_lazy_direct_storage_ahead();
 

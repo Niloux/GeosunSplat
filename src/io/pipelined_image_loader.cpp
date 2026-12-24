@@ -9,6 +9,7 @@
 #include "core/error_reporter.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
+#include "core/memory_pressure.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/stb_file.hpp"
@@ -36,6 +37,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <semaphore>
 #include <sstream>
 #include <tuple>
@@ -635,10 +637,9 @@ namespace geosun::splat::io {
             return get_temp_folder() / "GeosunSplat" / "pipeline_runs";
         }
 
-        void remove_stale_run_spill_directories() {
-            const auto base = run_spill_base();
+        void remove_stale_run_spill_directories(const std::filesystem::path& base) {
             std::error_code ec;
-            if (!geosun::splat::core::native_fs::is_directory(base, ec) || ec)
+            if (base.empty() || !geosun::splat::core::native_fs::is_directory(base, ec) || ec)
                 return;
 
             constexpr std::string_view prefix = "ppl_run_";
@@ -828,6 +829,48 @@ namespace geosun::splat::io {
             }
         }
 
+        [[nodiscard]] bool is_host_oom_exception(std::exception_ptr ex) noexcept {
+            if (!ex) {
+                return false;
+            }
+            try {
+                std::rethrow_exception(ex);
+            } catch (const std::bad_alloc&) {
+                return true;
+            } catch (const geosun::splat::core::MemoryAllocationError& e) {
+                const auto domain = e.failure().domain;
+                return domain == geosun::splat::core::MemoryDomain::PageableHost ||
+                       domain == geosun::splat::core::MemoryDomain::PinnedHost;
+            } catch (const std::exception& e) {
+                const std::string_view msg = e.what();
+                return msg.find("of CPU memory") != std::string_view::npos ||
+                       msg.find("of pinned memory") != std::string_view::npos ||
+                       msg.find("bad allocation") != std::string_view::npos;
+            } catch (...) {
+                return false;
+            }
+        }
+
+        [[nodiscard]] bool is_any_oom_exception(std::exception_ptr ex) noexcept {
+            if (is_host_oom_exception(ex)) {
+                return true;
+            }
+            if (!ex) {
+                return false;
+            }
+            try {
+                std::rethrow_exception(ex);
+            } catch (const geosun::splat::core::MemoryAllocationError&) {
+                return true;
+            } catch (const std::exception& e) {
+                const std::string_view msg = e.what();
+                return msg.find("out of memory") != std::string_view::npos ||
+                       msg.find("Out of memory") != std::string_view::npos;
+            } catch (...) {
+                return false;
+            }
+        }
+
         [[nodiscard]] geosun::splat::core::Tensor decode_cached_rgb_tensor(
             const std::shared_ptr<NvJpegDecoder>& decoder,
             const std::shared_ptr<std::vector<uint8_t>>& jpeg_data,
@@ -900,7 +943,11 @@ namespace geosun::splat::io {
         const bool gpu_jpeg_available = use_gpu_jpeg_decoder();
 
         {
-            const auto base = run_spill_base();
+            const auto base = config_.spill_base_dir.empty() ? run_spill_base() : config_.spill_base_dir;
+            if (!config_.spill_base_dir.empty()) {
+                remove_stale_run_spill_directories(base);
+                spill_base_folder_ = config_.spill_base_dir;
+            }
             std::error_code ec;
             geosun::splat::core::native_fs::create_directories(base, ec);
             if (!ec) {
@@ -1707,7 +1754,10 @@ namespace geosun::splat::io {
                         tensor.ptr<float>(), pixels.ptr<uint8_t>(), tensor.shape()[1], tensor.shape()[2],
                         tensor.shape()[0], stream);
                 }
-                put_in_jpeg_cache(cache_key, std::make_shared<std::vector<uint8_t>>(encode_raw_pixel_cache(pixels, stream)));
+                put_in_jpeg_cache(
+                    cache_key,
+                    std::make_shared<std::vector<uint8_t>>(encode_raw_pixel_cache(pixels, stream)),
+                    raw_bytes);
             } catch (...) {
                 subtract_clamped(raw_cache_bytes_, raw_bytes);
                 LOG_DEBUG("[PipelinedImageLoader] Raw cache write skipped for key {}: {}", cache_key,
@@ -1772,7 +1822,8 @@ namespace geosun::splat::io {
                                         ? ((tensor + 1.0f) * 127.5f + 0.5f).clamp(0.0f, 255.0f).to(geosun::splat::core::DataType::UInt8)
                                         : tensor;
                 put_in_jpeg_cache(item.cache_key,
-                                  std::make_shared<std::vector<uint8_t>>(encode_raw_pixel_cache(stored, stream)));
+                                  std::make_shared<std::vector<uint8_t>>(encode_raw_pixel_cache(stored, stream)),
+                                  resized_raw_bytes);
             } catch (...) {
                 subtract_clamped(raw_cache_bytes_, resized_raw_bytes);
                 LOG_DEBUG("[PipelinedImageLoader] Raw sidecar cache write skipped for {}: {}",
@@ -1840,7 +1891,9 @@ namespace geosun::splat::io {
                     static_cast<cudaStream_t>(cuda_stream));
                 bytes = encode_rgb_to_lossless_sidecar(hwc, RgbLayout::HWC, cuda_stream);
             }
-            put_in_jpeg_cache(item.cache_key, std::make_shared<std::vector<uint8_t>>(std::move(bytes)));
+            put_in_jpeg_cache(item.cache_key,
+                              std::make_shared<std::vector<uint8_t>>(std::move(bytes)),
+                              reserved_sample_bytes);
         } catch (...) {
             if (reserved_sample_bytes > 0) {
                 subtract_clamped(raw_cache_bytes_, reserved_sample_bytes);
@@ -2224,7 +2277,11 @@ namespace geosun::splat::io {
                         try {
                             jpeg_cache_.emplace(
                                 cache_key,
-                                JpegCacheEntry{data, jpeg_lru_list_.begin(), data->size()});
+                                JpegCacheEntry{
+                                    data,
+                                    jpeg_lru_list_.begin(),
+                                    data->size(),
+                                    spill_it->second.raw_reserved_bytes});
                         } catch (...) {
                             jpeg_lru_list_.pop_front();
                             release_spill_reader_locked();
@@ -2250,6 +2307,9 @@ namespace geosun::splat::io {
             if (const auto spill_it = spill_cache_.find(cache_key);
                 spill_it != spill_cache_.end() && spill_it->second.spill_id == read_spill_id) {
                 spill_cache_bytes_ -= spill_it->second.size_bytes;
+                if (spill_it->second.raw_reserved_bytes > 0) {
+                    subtract_clamped(raw_cache_bytes_, spill_it->second.raw_reserved_bytes);
+                }
                 schedule_spill_file_remove_locked(
                     read_spill_id, spill_it->second.path, files_to_remove);
                 spill_cache_.erase(spill_it);
@@ -2260,9 +2320,16 @@ namespace geosun::splat::io {
         return nullptr;
     }
 
-    void PipelinedImageLoader::put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data) {
-        if (!data)
+    void PipelinedImageLoader::put_in_jpeg_cache(
+        const std::string& cache_key,
+        std::shared_ptr<std::vector<uint8_t>> data,
+        const size_t raw_reserved_bytes) {
+        if (!data) {
+            if (raw_reserved_bytes > 0) {
+                subtract_clamped(raw_cache_bytes_, raw_reserved_bytes);
+            }
             return;
+        }
         const size_t size = data->size();
 
         if (size > config_.max_cache_bytes) {
@@ -2273,20 +2340,29 @@ namespace geosun::splat::io {
                 std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
                 if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
                     jpeg_cache_bytes_ -= it->second.size_bytes;
+                    if (it->second.raw_reserved_bytes > 0) {
+                        subtract_clamped(raw_cache_bytes_, it->second.raw_reserved_bytes);
+                    }
                     jpeg_lru_list_.erase(it->second.lru_it);
                     jpeg_cache_.erase(it);
                 }
                 if (const auto it = in_flight_spills_.find(cache_key); it != in_flight_spills_.end()) {
                     in_flight_spill_bytes_ -= it->second.size_bytes;
+                    if (it->second.raw_reserved_bytes > 0) {
+                        subtract_clamped(raw_cache_bytes_, it->second.raw_reserved_bytes);
+                    }
                     in_flight_spills_.erase(it);
                 }
                 if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                     spill_cache_bytes_ -= it->second.size_bytes;
+                    if (it->second.raw_reserved_bytes > 0) {
+                        subtract_clamped(raw_cache_bytes_, it->second.raw_reserved_bytes);
+                    }
                     schedule_spill_file_remove_locked(
                         it->second.spill_id, it->second.path, files_to_remove);
                     spill_cache_.erase(it);
                 }
-                enqueue_spill_locked(cache_key, std::move(data), pending_spills);
+                enqueue_spill_locked(cache_key, std::move(data), pending_spills, raw_reserved_bytes);
                 begin_spill_batch_locked(pending_spills, spill_folder);
             }
             remove_files_unlocked(files_to_remove);
@@ -2333,15 +2409,24 @@ namespace geosun::splat::io {
 
             if (existing_jpeg != jpeg_cache_.end()) {
                 jpeg_cache_bytes_ -= existing_jpeg->second.size_bytes;
+                if (existing_jpeg->second.raw_reserved_bytes > 0) {
+                    subtract_clamped(raw_cache_bytes_, existing_jpeg->second.raw_reserved_bytes);
+                }
                 jpeg_lru_list_.erase(existing_jpeg->second.lru_it);
                 jpeg_cache_.erase(existing_jpeg);
             }
             if (const auto it = in_flight_spills_.find(cache_key); it != in_flight_spills_.end()) {
                 in_flight_spill_bytes_ -= it->second.size_bytes;
+                if (it->second.raw_reserved_bytes > 0) {
+                    subtract_clamped(raw_cache_bytes_, it->second.raw_reserved_bytes);
+                }
                 in_flight_spills_.erase(it);
             }
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
+                if (it->second.raw_reserved_bytes > 0) {
+                    subtract_clamped(raw_cache_bytes_, it->second.raw_reserved_bytes);
+                }
                 schedule_spill_file_remove_locked(
                     it->second.spill_id, it->second.path, files_to_remove);
                 spill_cache_.erase(it);
@@ -2352,19 +2437,25 @@ namespace geosun::splat::io {
                 jpeg_lru_list_.push_front(cache_key);
                 try {
                     jpeg_cache_.emplace(
-                        cache_key, JpegCacheEntry{std::move(data), jpeg_lru_list_.begin(), size});
+                        cache_key,
+                        JpegCacheEntry{std::move(data), jpeg_lru_list_.begin(), size, raw_reserved_bytes});
                 } catch (...) {
                     jpeg_lru_list_.pop_front();
                     throw;
                 }
                 jpeg_cache_bytes_ += size;
+            } else if (raw_reserved_bytes > 0) {
+                subtract_clamped(raw_cache_bytes_, raw_reserved_bytes);
             }
         }
         remove_files_unlocked(files_to_remove);
     }
 
-    void PipelinedImageLoader::put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data) {
-        put_in_jpeg_cache(cache_key, std::make_shared<std::vector<uint8_t>>(std::move(data)));
+    void PipelinedImageLoader::put_in_jpeg_cache(
+        const std::string& cache_key,
+        std::vector<uint8_t>&& data,
+        const size_t raw_reserved_bytes) {
+        put_in_jpeg_cache(cache_key, std::make_shared<std::vector<uint8_t>>(std::move(data)), raw_reserved_bytes);
     }
 
     void PipelinedImageLoader::invalidate_cache_entry(const std::string& cache_key) {
@@ -2373,15 +2464,24 @@ namespace geosun::splat::io {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
                 jpeg_cache_bytes_ -= it->second.size_bytes;
+                if (it->second.raw_reserved_bytes > 0) {
+                    subtract_clamped(raw_cache_bytes_, it->second.raw_reserved_bytes);
+                }
                 jpeg_lru_list_.erase(it->second.lru_it);
                 jpeg_cache_.erase(it);
             }
             if (const auto it = in_flight_spills_.find(cache_key); it != in_flight_spills_.end()) {
                 in_flight_spill_bytes_ -= it->second.size_bytes;
+                if (it->second.raw_reserved_bytes > 0) {
+                    subtract_clamped(raw_cache_bytes_, it->second.raw_reserved_bytes);
+                }
                 in_flight_spills_.erase(it);
             }
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
+                if (it->second.raw_reserved_bytes > 0) {
+                    subtract_clamped(raw_cache_bytes_, it->second.raw_reserved_bytes);
+                }
                 schedule_spill_file_remove_locked(
                     it->second.spill_id, it->second.path, files_to_remove);
                 spill_cache_.erase(it);
@@ -2429,11 +2529,12 @@ namespace geosun::splat::io {
             }
             auto data = std::move(it->second.data);
             const size_t entry_bytes = it->second.size_bytes;
+            const size_t entry_raw_bytes = it->second.raw_reserved_bytes;
             jpeg_cache_bytes_ -= entry_bytes;
             released += entry_bytes;
             jpeg_cache_.erase(it);
             jpeg_lru_list_.pop_back();
-            enqueue_spill_locked(key, std::move(data), pending_spills);
+            enqueue_spill_locked(key, std::move(data), pending_spills, entry_raw_bytes);
         }
         return released;
     }
@@ -2441,9 +2542,14 @@ namespace geosun::splat::io {
     void PipelinedImageLoader::enqueue_spill_locked(
         const std::string& cache_key,
         std::shared_ptr<std::vector<uint8_t>> data,
-        std::vector<PendingSpillItem>& pending_spills) {
-        if (!data || run_spill_folder_.empty())
+        std::vector<PendingSpillItem>& pending_spills,
+        const size_t raw_reserved_bytes) {
+        if (!data || run_spill_folder_.empty()) {
+            if (raw_reserved_bytes > 0) {
+                subtract_clamped(raw_cache_bytes_, raw_reserved_bytes);
+            }
             return;
+        }
         const size_t data_size = data->size();
         pending_spills.reserve(pending_spills.size() + 1);
         const std::uint64_t spill_id = ++spill_sequence_;
@@ -2452,13 +2558,16 @@ namespace geosun::splat::io {
         if (const auto existing = in_flight_spills_.find(cache_key);
             existing != in_flight_spills_.end()) {
             in_flight_spill_bytes_ -= existing->second.size_bytes;
-            existing->second = InFlightSpill{data, token, data_size};
+            if (existing->second.raw_reserved_bytes > 0) {
+                subtract_clamped(raw_cache_bytes_, existing->second.raw_reserved_bytes);
+            }
+            existing->second = InFlightSpill{data, token, data_size, raw_reserved_bytes};
         } else {
-            in_flight_spills_.emplace(cache_key, InFlightSpill{data, token, data_size});
+            in_flight_spills_.emplace(cache_key, InFlightSpill{data, token, data_size, raw_reserved_bytes});
         }
         in_flight_spill_bytes_ += data_size;
         pending_spills.push_back(
-            PendingSpillItem{cache_key, std::move(data), path, spill_id, token});
+            PendingSpillItem{cache_key, std::move(data), path, spill_id, token, raw_reserved_bytes});
     }
 
     void PipelinedImageLoader::begin_spill_batch_locked(
@@ -2489,8 +2598,79 @@ namespace geosun::splat::io {
         }
     }
 
-    size_t PipelinedImageLoader::release_host_cache(const size_t bytes) {
+    size_t PipelinedImageLoader::drop_least_recent_batch_locked(
+        const size_t cached_bytes_target,
+        std::shared_ptr<std::vector<uint8_t>>* dropped_out,
+        const size_t max_dropped,
+        size_t& dropped_count) noexcept {
         size_t released = 0;
+        dropped_count = 0;
+        while (dropped_count < max_dropped &&
+               jpeg_cache_bytes_.load(std::memory_order_relaxed) > cached_bytes_target &&
+               !jpeg_lru_list_.empty()) {
+            const std::string& key = jpeg_lru_list_.back();
+            const auto it = jpeg_cache_.find(key);
+            if (it == jpeg_cache_.end()) {
+                jpeg_lru_list_.pop_back();
+                continue;
+            }
+            auto data = std::move(it->second.data);
+            const size_t entry_bytes = it->second.size_bytes;
+            const size_t entry_raw_bytes = it->second.raw_reserved_bytes;
+            jpeg_cache_bytes_ -= entry_bytes;
+            if (entry_raw_bytes > 0) {
+                subtract_clamped(raw_cache_bytes_, entry_raw_bytes);
+            }
+            released += entry_bytes;
+            jpeg_cache_.erase(it);
+            jpeg_lru_list_.pop_back();
+            if (data) {
+                dropped_out[dropped_count++] = std::move(data);
+            }
+        }
+        return released;
+    }
+
+    size_t PipelinedImageLoader::release_host_cache(const size_t bytes, const bool allow_spill) {
+        size_t released = 0;
+        if (!allow_spill) {
+            size_t target_bytes = 0;
+            {
+                std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+                const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
+                target_bytes = cached > bytes ? cached - bytes : 0;
+            }
+            // Release in fixed-size stack batches so emergency OOM drops perform
+            // zero heap allocations and free payloads incrementally without lock hold.
+            std::array<std::shared_ptr<std::vector<uint8_t>>, 64> batch{};
+            while (true) {
+                size_t batch_count = 0;
+                size_t batch_released = 0;
+                {
+                    std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+                    batch_released = drop_least_recent_batch_locked(
+                        target_bytes, batch.data(), batch.size(), batch_count);
+                }
+                for (size_t i = 0; i < batch_count; ++i) {
+                    batch[i].reset();
+                }
+                released += batch_released;
+                if (batch_released == 0 && batch_count == 0) {
+                    break;
+                }
+            }
+            if (released > 0) {
+                host_cache_drop_epoch_.fetch_add(1, std::memory_order_release);
+                return_freed_heap_to_os();
+                try {
+                    LOG_INFO("[PipelinedImageLoader] Dropped {:.1f} MiB of cached images from RAM "
+                             "to relieve host memory pressure",
+                             static_cast<double>(released) / (1024.0 * 1024.0));
+                } catch (...) {
+                }
+            }
+            return released;
+        }
         std::vector<PendingSpillItem> pending_spills;
         std::filesystem::path spill_folder;
         {
@@ -2631,12 +2811,16 @@ namespace geosun::splat::io {
                     it != in_flight_spills_.end() &&
                     it->second.token == item.token;
                 if (still_current) {
+                    const size_t entry_raw_bytes = it->second.raw_reserved_bytes;
                     in_flight_spill_bytes_ -= it->second.size_bytes;
                     in_flight_spills_.erase(it);
                     if (write_ok) {
                         if (const auto old_spill = spill_cache_.find(item.key);
                             old_spill != spill_cache_.end()) {
                             spill_cache_bytes_ -= old_spill->second.size_bytes;
+                            if (old_spill->second.raw_reserved_bytes > 0) {
+                                subtract_clamped(raw_cache_bytes_, old_spill->second.raw_reserved_bytes);
+                            }
                             schedule_spill_file_remove_locked(
                                 old_spill->second.spill_id, old_spill->second.path, files_to_remove);
                             spill_cache_.erase(old_spill);
@@ -2644,10 +2828,19 @@ namespace geosun::splat::io {
                         spill_cache_.emplace(
                             item.key,
                             SpillCacheEntry{
-                                item.path, std::chrono::steady_clock::now(), data_size, item.spill_id});
+                                item.path,
+                                std::chrono::steady_clock::now(),
+                                data_size,
+                                item.spill_id,
+                                entry_raw_bytes});
                         spill_cache_bytes_ += data_size;
-                    } else if (attempted_file) {
-                        files_to_remove.push_back(item.path);
+                    } else {
+                        if (entry_raw_bytes > 0) {
+                            subtract_clamped(raw_cache_bytes_, entry_raw_bytes);
+                        }
+                        if (attempted_file) {
+                            files_to_remove.push_back(item.path);
+                        }
                     }
                 } else if (attempted_file) {
                     files_to_remove.push_back(item.path);
@@ -2660,10 +2853,23 @@ namespace geosun::splat::io {
 
     void PipelinedImageLoader::cleanup_run_spill_directory() {
         std::filesystem::path folder_to_remove;
+        std::filesystem::path custom_base_to_prune;
         {
             std::unique_lock<std::mutex> lock(jpeg_cache_mutex_);
             folder_to_remove = std::move(run_spill_folder_);
+            custom_base_to_prune = std::move(spill_base_folder_);
             run_spill_folder_.clear();
+            spill_base_folder_.clear();
+            size_t cleared_raw_bytes = 0;
+            for (const auto& [_, entry] : in_flight_spills_) {
+                cleared_raw_bytes += entry.raw_reserved_bytes;
+            }
+            for (const auto& [_, entry] : spill_cache_) {
+                cleared_raw_bytes += entry.raw_reserved_bytes;
+            }
+            if (cleared_raw_bytes > 0) {
+                subtract_clamped(raw_cache_bytes_, cleared_raw_bytes);
+            }
             in_flight_spills_.clear();
             in_flight_spill_bytes_ = 0;
             spill_cache_.clear();
@@ -2672,18 +2878,23 @@ namespace geosun::splat::io {
                 return active_spill_writers_ == 0 && spill_file_refs_.empty();
             });
         }
-        if (folder_to_remove.empty())
-            return;
-        std::error_code ec;
-        geosun::splat::core::native_fs::remove_all(folder_to_remove, ec);
-        if (ec) {
-            LOG_WARN("[PipelinedImageLoader] Failed to remove run spill {}: {}",
-                     geosun::splat::core::path_to_utf8(folder_to_remove), ec.message());
+        if (!folder_to_remove.empty()) {
+            std::error_code ec;
+            geosun::splat::core::native_fs::remove_all(folder_to_remove, ec);
+            if (ec) {
+                LOG_WARN("[PipelinedImageLoader] Failed to remove run spill {}: {}",
+                         geosun::splat::core::path_to_utf8(folder_to_remove), ec.message());
+            }
+        }
+        if (!custom_base_to_prune.empty()) {
+            std::error_code prune_ec;
+            // Non-recursive remove succeeds only if empty, keeping sibling runs intact.
+            (void)geosun::splat::core::native_fs::remove(custom_base_to_prune, prune_ec);
         }
     }
 
     void PipelinedImageLoader::cleanup_stale_run_spill_directories() {
-        remove_stale_run_spill_directories();
+        remove_stale_run_spill_directories(run_spill_base());
     }
 
     void PipelinedImageLoader::add_output_ready_bytes(const ReadyImage& ready) {
@@ -2717,7 +2928,8 @@ namespace geosun::splat::io {
         const std::uint64_t loader_generation,
         const std::filesystem::path& path,
         std::string message,
-        SidecarTally tally) {
+        SidecarTally tally,
+        const geosun::splat::ErrorCode error_code) {
         bool accepted = false;
         {
             std::lock_guard<std::mutex> lock(pending_pairs_mutex_);
@@ -2735,7 +2947,7 @@ namespace geosun::splat::io {
         std::string full_message = "Failed to load training image '" +
                                    geosun::splat::core::path_to_utf8(path) + "': " + std::move(message);
         geosun::splat::Error error = geosun::splat::make_error(geosun::splat::ErrorInit{
-            .code = geosun::splat::ErrorCode::DataLoss,
+            .code = error_code,
             .domain = geosun::splat::ErrorDomain::IO,
             .user_message = full_message,
             .detail = full_message,
@@ -2754,7 +2966,8 @@ namespace geosun::splat::io {
         const SidecarKind kind,
         const std::filesystem::path& path,
         std::string message,
-        std::unique_lock<std::mutex>& lock) {
+        std::unique_lock<std::mutex>& lock,
+        const geosun::splat::ErrorCode error_code) {
         auto it = pending_pairs_.find(sequence_id);
         if (it == pending_pairs_.end() || it->second.loader_generation != loader_generation) {
             return;
@@ -2783,7 +2996,8 @@ namespace geosun::splat::io {
                 sequence_id, loader_generation, primary_path,
                 "required sidecar '" + geosun::splat::core::path_to_utf8(path) + "' failed: " +
                     std::move(message),
-                tally);
+                tally,
+                error_code);
             return;
         }
 
@@ -3107,9 +3321,10 @@ namespace geosun::splat::io {
                 break;
             }
 
-            auto fail_image_request = [&](std::string message) {
+            auto fail_image_request = [&](std::string message,
+                                          const geosun::splat::ErrorCode code = geosun::splat::ErrorCode::DataLoss) {
                 publish_image_failure(request.sequence_id, request.loader_generation,
-                                      request.path, std::move(message));
+                                      request.path, std::move(message), {}, code);
             };
 
             auto enqueue_depth_request = [&] {
@@ -3266,66 +3481,44 @@ namespace geosun::splat::io {
                 continue;
             }
 
-            PrefetchedImage result;
-            result.sequence_id = request.sequence_id;
-            result.loader_generation = request.loader_generation;
-            result.path = request.path;
-            result.params = request.params;
-            result.cache_key = rgb_key;
-            result.fill_masked_rgb = request.fill_masked_rgb;
-            result.mask_keep_high_band = request.mask_keep_high_band;
-            result.mask_keep_segment_band = request.mask_keep_segment_band;
-            result.rgb_mask_path = request.mask_path && is_regular_file_no_throw(*request.mask_path)
-                                       ? request.mask_path
-                                       : std::nullopt;
-            result.rgb_mask = request.rgb_mask;
-            result.mask_params = request.mask_params;
-            result.is_mask = false;
-
+            const auto rgb_mask_path =
+                request.mask_path && is_regular_file_no_throw(*request.mask_path)
+                    ? request.mask_path
+                    : std::nullopt;
             std::optional<PrefetchedImage> cold_rgb;
             const bool gpu_decode = use_gpu_jpeg_decoder();
-            try {
-                const bool needs_requested_processing = load_params_need_processing(request.params);
-                // Only the GPU decode thread drains the hot queue; without it every image decodes on the CPU.
+            const std::uint64_t drop_epoch_before =
+                host_cache_drop_epoch_.load(std::memory_order_acquire);
+            bool prefetch_succeeded = false;
+            for (int attempt = 0; attempt < 2 && !prefetch_succeeded; ++attempt) {
+                cold_rgb.reset();
+                try {
+                    PrefetchedImage result;
+                    result.sequence_id = request.sequence_id;
+                    result.loader_generation = request.loader_generation;
+                    result.path = request.path;
+                    result.params = request.params;
+                    result.cache_key = rgb_key;
+                    result.fill_masked_rgb = request.fill_masked_rgb;
+                    result.mask_keep_high_band = request.mask_keep_high_band;
+                    result.mask_keep_segment_band = request.mask_keep_segment_band;
+                    result.rgb_mask_path = rgb_mask_path;
+                    result.rgb_mask = request.rgb_mask;
+                    result.mask_params = request.mask_params;
+                    result.is_mask = false;
 
-                if (auto cached = gpu_decode ? load_cached_jpeg_blob(result.cache_key) : nullptr) {
-                    result.jpeg_data = std::move(cached);
-                    result.is_cache_hit = true;
-                    result.needs_processing = false;
-                    hot_queue_.push(std::move(result));
-                    std::lock_guard<std::mutex> lock(stats_mutex_);
-                    ++stats_.hot_path_hits;
-                } else if (!gpu_decode) {
-                    result.is_cache_hit = false;
-                    result.needs_processing = true;
-                    if (result.fill_masked_rgb && result.rgb_mask_path && !result.rgb_mask)
-                        cold_rgb = std::move(result);
-                    else
-                        cold_queue_.push(std::move(result));
-                    std::lock_guard<std::mutex> lock(stats_mutex_);
-                    ++stats_.cold_path_misses;
-                } else {
-                    result.raw_bytes = read_file(request.path);
-                    result.is_original_jpeg = is_jpeg_data(result.raw_bytes);
-                    result.is_cache_hit = false;
+                    const bool needs_requested_processing = load_params_need_processing(request.params);
+                    // Only the GPU decode thread drains the hot queue; without it every image decodes on the CPU.
 
-                    {
-                        std::lock_guard<std::mutex> lock(stats_mutex_);
-                        stats_.total_bytes_read += result.raw_bytes.size();
-                    }
-
-                    if (result.is_original_jpeg && !needs_requested_processing) {
-                        // An unchanged JPEG is already a usable encoded cache
-                        // entry. Avoid a decode/re-encode and its quality loss.
-                        auto data = std::make_shared<std::vector<uint8_t>>(std::move(result.raw_bytes));
-                        put_in_jpeg_cache(result.cache_key, data);
-                        result.jpeg_data = std::move(data);
-                        result.needs_processing = false;
+                    if (auto cached = gpu_decode ? load_cached_jpeg_blob(result.cache_key) : nullptr) {
+                        result.jpeg_data = std::move(cached);
                         result.is_cache_hit = true;
+                        result.needs_processing = false;
                         hot_queue_.push(std::move(result));
                         std::lock_guard<std::mutex> lock(stats_mutex_);
                         ++stats_.hot_path_hits;
-                    } else {
+                    } else if (!gpu_decode) {
+                        result.is_cache_hit = false;
                         result.needs_processing = true;
                         if (result.fill_masked_rgb && result.rgb_mask_path && !result.rgb_mask)
                             cold_rgb = std::move(result);
@@ -3333,11 +3526,74 @@ namespace geosun::splat::io {
                             cold_queue_.push(std::move(result));
                         std::lock_guard<std::mutex> lock(stats_mutex_);
                         ++stats_.cold_path_misses;
+                    } else {
+                        result.raw_bytes = read_file(request.path);
+                        result.is_original_jpeg = is_jpeg_data(result.raw_bytes);
+                        result.is_cache_hit = false;
+                        const size_t bytes_read = result.raw_bytes.size();
+
+                        if (result.is_original_jpeg && !needs_requested_processing) {
+                            // An unchanged JPEG is already a usable encoded cache
+                            // entry. Avoid a decode/re-encode and its quality loss.
+                            auto data = std::make_shared<std::vector<uint8_t>>(std::move(result.raw_bytes));
+                            put_in_jpeg_cache(result.cache_key, data);
+                            result.jpeg_data = std::move(data);
+                            result.needs_processing = false;
+                            result.is_cache_hit = true;
+                            hot_queue_.push(std::move(result));
+                            std::lock_guard<std::mutex> lock(stats_mutex_);
+                            stats_.total_bytes_read += bytes_read;
+                            ++stats_.hot_path_hits;
+                        } else {
+                            result.needs_processing = true;
+                            if (result.fill_masked_rgb && result.rgb_mask_path && !result.rgb_mask)
+                                cold_rgb = std::move(result);
+                            else
+                                cold_queue_.push(std::move(result));
+                            std::lock_guard<std::mutex> lock(stats_mutex_);
+                            stats_.total_bytes_read += bytes_read;
+                            ++stats_.cold_path_misses;
+                        }
                     }
+                    prefetch_succeeded = true;
+                } catch (const std::exception& e) {
+                    const auto ex = std::current_exception();
+                    cold_rgb.reset();
+                    if (attempt == 0 && is_host_oom_exception(ex)) {
+                        const size_t dropped = release_host_cache(
+                            std::numeric_limits<size_t>::max(), /*allow_spill=*/false);
+                        const bool peer_dropped =
+                            host_cache_drop_epoch_.load(std::memory_order_acquire) != drop_epoch_before;
+                        if (dropped > 0 || peer_dropped) {
+                            if (dropped == 0) {
+                                std::this_thread::yield();
+                            }
+                            try {
+                                LOG_WARN("[PipelinedImageLoader] Host OOM prefetching {}; dropped {:.1f} MiB "
+                                         "host cache and retrying once",
+                                         geosun::splat::core::path_to_utf8(request.path),
+                                         static_cast<double>(dropped) / (1024.0 * 1024.0));
+                            } catch (...) {
+                            }
+                            continue;
+                        }
+                    }
+                    const auto error_code = is_any_oom_exception(ex)
+                                                ? geosun::splat::ErrorCode::ResourceExhausted
+                                                : geosun::splat::ErrorCode::DataLoss;
+                    try {
+                        LOG_ERROR("[PipelinedImageLoader] Prefetch error {}: {}",
+                                  geosun::splat::core::path_to_utf8(request.path), e.what());
+                    } catch (...) {
+                    }
+                    try {
+                        fail_image_request(e.what(), error_code);
+                    } catch (...) {
+                    }
+                    break;
                 }
-            } catch (const std::exception& e) {
-                LOG_ERROR("[PipelinedImageLoader] Prefetch error {}: {}", geosun::splat::core::path_to_utf8(request.path), e.what());
-                fail_image_request(e.what());
+            }
+            if (!prefetch_succeeded) {
                 continue; // Skip auxiliary image processing if image failed
             }
 
@@ -3677,8 +3933,12 @@ namespace geosun::splat::io {
                             try {
                                 item.raw_bytes = read_file(item.path);
                             } catch (...) {
+                                const auto ex = std::current_exception();
                                 const auto failure_message = describe_current_exception(
                                     "failed to read sidecar for decoder fallback");
+                                const auto error_code = is_any_oom_exception(ex)
+                                                            ? geosun::splat::ErrorCode::ResourceExhausted
+                                                            : geosun::splat::ErrorCode::DataLoss;
                                 std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                                 if (item.is_mask || item.is_depth || item.is_normal) {
                                     const auto kind = item.is_mask    ? SidecarKind::Mask
@@ -3686,14 +3946,16 @@ namespace geosun::splat::io {
                                                                       : SidecarKind::Normal;
                                     fail_sidecar_locked(item.sequence_id, item.loader_generation,
                                                         kind, item.path,
-                                                        failure_message, lock);
+                                                        failure_message, lock, error_code);
                                 } else {
                                     lock.unlock();
                                     publish_image_failure(
                                         item.sequence_id,
                                         item.loader_generation,
                                         item.path,
-                                        failure_message);
+                                        failure_message,
+                                        {},
+                                        error_code);
                                 }
                                 continue;
                             }
@@ -3721,8 +3983,12 @@ namespace geosun::splat::io {
                         try {
                             item.raw_bytes = read_file(item.path);
                         } catch (...) {
+                            const auto ex = std::current_exception();
                             const auto failure_message = describe_current_exception(
                                 "failed to read sidecar for decoder fallback");
+                            const auto error_code = is_any_oom_exception(ex)
+                                                        ? geosun::splat::ErrorCode::ResourceExhausted
+                                                        : geosun::splat::ErrorCode::DataLoss;
                             std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                             if (item.is_mask || item.is_depth || item.is_normal) {
                                 const auto kind = item.is_mask    ? SidecarKind::Mask
@@ -3730,14 +3996,16 @@ namespace geosun::splat::io {
                                                                   : SidecarKind::Normal;
                                 fail_sidecar_locked(item.sequence_id, item.loader_generation,
                                                     kind, item.path,
-                                                    failure_message, lock);
+                                                    failure_message, lock, error_code);
                             } else {
                                 lock.unlock();
                                 publish_image_failure(
                                     item.sequence_id,
                                     item.loader_generation,
                                     item.path,
-                                    failure_message);
+                                    failure_message,
+                                    {},
+                                    error_code);
                             }
                             continue;
                         }
@@ -3761,6 +4029,8 @@ namespace geosun::splat::io {
             } catch (const std::runtime_error&) {
                 break;
             }
+            const std::uint64_t drop_epoch_before =
+                host_cache_drop_epoch_.load(std::memory_order_acquire);
 
             try {
                 const geosun::splat::core::CUDAStreamGuard worker_stream_guard(sidecar_stream);
@@ -3946,7 +4216,8 @@ namespace geosun::splat::io {
                                                 encode_u16_depth_cache_from_cpu(
                                                     gray16.get(),
                                                     static_cast<uint32_t>(src_h),
-                                                    static_cast<uint32_t>(src_w))));
+                                                    static_cast<uint32_t>(src_w))),
+                                            reserved_depth_raw);
                                     } else {
                                         auto cpu_u16 = geosun::splat::core::Tensor::from_blob(
                                             gray16.get(), shape,
@@ -4045,8 +4316,11 @@ namespace geosun::splat::io {
                         item.mask_source_promise->set_value(mask_bytes);
                     if (cache_raw_mask) {
                         try {
-                            put_in_jpeg_cache(item.cache_key, std::make_shared<std::vector<uint8_t>>(
-                                                                  encode_raw_pixel_cache(mask_bytes, aux_stream)));
+                            put_in_jpeg_cache(
+                                item.cache_key,
+                                std::make_shared<std::vector<uint8_t>>(
+                                    encode_raw_pixel_cache(mask_bytes, aux_stream)),
+                                raw_mask_bytes);
                         } catch (...) {
                             subtract_clamped(raw_cache_bytes_, raw_mask_bytes);
                             LOG_DEBUG("[PipelinedImageLoader] Raw mask cache write skipped for {}: {}",
@@ -4175,7 +4449,8 @@ namespace geosun::splat::io {
                                             encode_u8_normal_cache_from_cpu(
                                                 rgb8.get(),
                                                 static_cast<uint32_t>(src_h),
-                                                static_cast<uint32_t>(src_w))));
+                                                static_cast<uint32_t>(src_w))),
+                                        reserved_normal_raw);
                                 } else {
                                     auto cpu_u8 = geosun::splat::core::Tensor::from_blob(
                                         rgb8.get(), shape,
@@ -4299,6 +4574,10 @@ namespace geosun::splat::io {
                         fill.emplace(MaskedImageFill{.mask = std::move(mask), .invert = item.mask_params.invert, .threshold = item.mask_params.threshold, .keep_high_band = item.mask_keep_high_band, .keep_segment_band = item.mask_keep_segment_band, .resize_factor = item.params.resize_factor, .max_width = item.params.max_width});
                         item.params.masked_fill = &*fill;
                     }
+                    struct MaskedFillResetGuard {
+                        const MaskedImageFill*& ptr;
+                        ~MaskedFillResetGuard() noexcept { ptr = nullptr; }
+                    } masked_fill_guard{item.params.masked_fill};
                     geosun::splat::core::Tensor decoded;
                     bool used_gpu = false;
 
@@ -4339,17 +4618,67 @@ namespace geosun::splat::io {
                 }
 
             } catch (...) {
+                item.params.masked_fill = nullptr;
+                const auto ex = std::current_exception();
+                const bool host_oom = is_host_oom_exception(ex);
+                const auto error_code = is_any_oom_exception(ex)
+                                            ? geosun::splat::ErrorCode::ResourceExhausted
+                                            : geosun::splat::ErrorCode::DataLoss;
                 if (item.mask_source_promise) {
                     try {
-                        item.mask_source_promise->set_exception(std::current_exception());
+                        item.mask_source_promise->set_exception(ex);
                     } catch (const std::future_error&) {
                         // A later processing error cannot retract a source already shared with RGB.
                     }
                 }
-                const auto message = describe_current_exception("non-standard image loader exception");
+                std::string message;
+                try {
+                    message = describe_current_exception("non-standard image loader exception");
+                } catch (...) {
+                    message = "out of host memory";
+                }
+                if (host_oom && !item.host_oom_retried &&
+                    !item.is_mask && !item.is_depth && !item.is_normal) {
+                    const size_t dropped = release_host_cache(
+                        std::numeric_limits<size_t>::max(), /*allow_spill=*/false);
+                    const bool peer_dropped =
+                        host_cache_drop_epoch_.load(std::memory_order_acquire) != drop_epoch_before;
+                    if ((dropped > 0 || peer_dropped) && running_.load(std::memory_order_acquire)) {
+                        if (dropped == 0) {
+                            std::this_thread::yield();
+                        }
+                        try {
+                            LOG_WARN("[PipelinedImageLoader] Host OOM decoding {}; dropped {:.1f} MiB "
+                                     "host cache and retrying once",
+                                     geosun::splat::core::path_to_utf8(item.path),
+                                     static_cast<double>(dropped) / (1024.0 * 1024.0));
+                        } catch (...) {
+                        }
+                        const size_t failed_seq = item.sequence_id;
+                        const std::uint64_t failed_gen = item.loader_generation;
+                        const std::filesystem::path failed_path = item.path;
+                        item.host_oom_retried = true;
+                        item.raw_bytes.clear();
+                        item.raw_bytes.shrink_to_fit();
+                        item.rgb_mask_source = {};
+                        try {
+                            (void)cold_queue_.push(std::move(item));
+                            continue;
+                        } catch (...) {
+                            try {
+                                publish_image_failure(failed_seq, failed_gen, failed_path, message, {}, error_code);
+                            } catch (...) {
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if (item.alpha_as_mask) {
-                    LOG_WARN("[PipelinedImageLoader] Alpha-as-mask failed {}: {} - loading as RGB",
-                             geosun::splat::core::path_to_utf8(item.path), message);
+                    try {
+                        LOG_WARN("[PipelinedImageLoader] Alpha-as-mask failed {}: {} - loading as RGB",
+                                 geosun::splat::core::path_to_utf8(item.path), message);
+                    } catch (...) {
+                    }
                     try {
                         auto decoded = decode_file_on_cpu(item.path, item.params);
                         {
@@ -4364,29 +4693,64 @@ namespace geosun::splat::io {
                         try_complete_pair(item.sequence_id, item.loader_generation,
                                           std::move(decoded), std::nullopt, nullptr);
                     } catch (...) {
-                        const auto fallback_message =
-                            describe_current_exception("non-standard RGB fallback exception");
-                        LOG_ERROR("[PipelinedImageLoader] RGB fallback also failed {}: {}",
-                                  geosun::splat::core::path_to_utf8(item.path),
-                                  fallback_message);
-                        publish_image_failure(item.sequence_id, item.loader_generation,
-                                              item.path, fallback_message);
+                        const auto fallback_ex = std::current_exception();
+                        std::string fallback_message;
+                        try {
+                            fallback_message =
+                                describe_current_exception("non-standard RGB fallback exception");
+                        } catch (...) {
+                            fallback_message = "out of host memory";
+                        }
+                        try {
+                            LOG_ERROR("[PipelinedImageLoader] RGB fallback also failed {}: {}",
+                                      geosun::splat::core::path_to_utf8(item.path),
+                                      fallback_message);
+                        } catch (...) {
+                        }
+                        try {
+                            publish_image_failure(
+                                item.sequence_id, item.loader_generation,
+                                item.path, fallback_message, {},
+                                is_any_oom_exception(fallback_ex)
+                                    ? geosun::splat::ErrorCode::ResourceExhausted
+                                    : geosun::splat::ErrorCode::DataLoss);
+                        } catch (...) {
+                        }
                     }
                 } else if (item.is_mask || item.is_depth || item.is_normal) {
-                    LOG_WARN("[PipelinedImageLoader] Cold process {} error {}: {} - continuing without it",
-                             item.is_mask ? "mask" : (item.is_depth ? "depth" : "normal"),
-                             geosun::splat::core::path_to_utf8(item.path), message);
-                    std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
-                    const auto kind = item.is_mask    ? SidecarKind::Mask
-                                      : item.is_depth ? SidecarKind::Depth
-                                                      : SidecarKind::Normal;
-                    fail_sidecar_locked(item.sequence_id, item.loader_generation,
-                                        kind, item.path, message, lock);
+                    if (host_oom) {
+                        const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
+                        if (cached > 0) {
+                            (void)release_host_cache(std::max<size_t>(cached / 2, size_t{1}),
+                                                     /*allow_spill=*/false);
+                        }
+                    }
+                    try {
+                        LOG_WARN("[PipelinedImageLoader] Cold process {} error {}: {} - continuing without it",
+                                 item.is_mask ? "mask" : (item.is_depth ? "depth" : "normal"),
+                                 geosun::splat::core::path_to_utf8(item.path), message);
+                    } catch (...) {
+                    }
+                    try {
+                        std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
+                        const auto kind = item.is_mask    ? SidecarKind::Mask
+                                          : item.is_depth ? SidecarKind::Depth
+                                                          : SidecarKind::Normal;
+                        fail_sidecar_locked(item.sequence_id, item.loader_generation,
+                                            kind, item.path, message, lock, error_code);
+                    } catch (...) {
+                    }
                 } else {
-                    LOG_ERROR("[PipelinedImageLoader] Cold process error {}: {}",
-                              geosun::splat::core::path_to_utf8(item.path), message);
-                    publish_image_failure(item.sequence_id, item.loader_generation,
-                                          item.path, message);
+                    try {
+                        LOG_ERROR("[PipelinedImageLoader] Cold process error {}: {}",
+                                  geosun::splat::core::path_to_utf8(item.path), message);
+                    } catch (...) {
+                    }
+                    try {
+                        publish_image_failure(item.sequence_id, item.loader_generation,
+                                              item.path, message, {}, error_code);
+                    } catch (...) {
+                    }
                 }
             }
         }

@@ -432,7 +432,9 @@ namespace geosun::splat::app {
         bool startExportSog(const std::filesystem::path& path, std::string& error_out);
         bool saveCheckpoint(const std::filesystem::path& path, std::string& error_out);
         static constexpr size_t kAsyncCkptMinFreeRamBytes = 2ULL << 30;
-        [[nodiscard]] static bool should_use_async_checkpoint_write(size_t available_ram_bytes) noexcept;
+        [[nodiscard]] static bool should_use_async_checkpoint_write(
+            size_t available_ram_bytes,
+            size_t estimated_payload_bytes = 0) noexcept;
         static bool writeSerializedCheckpointAtomic(const std::filesystem::path& dst_path,
                                                     const std::vector<char>& payload,
                                                     std::string& error_out);

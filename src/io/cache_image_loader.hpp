@@ -23,9 +23,16 @@ namespace geosun::splat::io {
     struct MaskedImageFill;
 
     // Memory info
-    std::size_t get_total_physical_memory();
-    std::size_t get_available_physical_memory();
-    double get_memory_usage_ratio();
+    LFS_IO_API std::size_t get_total_physical_memory();
+    LFS_IO_API std::size_t get_available_physical_memory();
+    [[nodiscard]] constexpr std::size_t select_available_host_memory(
+        const std::size_t available_physical_bytes,
+        const std::size_t available_commit_bytes) noexcept {
+        return available_physical_bytes < available_commit_bytes
+                   ? available_physical_bytes
+                   : available_commit_bytes;
+    }
+    LFS_IO_API double get_memory_usage_ratio();
 
     // Constants
     inline constexpr std::size_t BYTES_PER_GB = 1024ULL * 1024 * 1024;

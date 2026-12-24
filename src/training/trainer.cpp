@@ -556,21 +556,103 @@ namespace geosun::splat::training {
             return estimate;
         }
 
+        [[nodiscard]] std::filesystem::path selectTrainingSpillBaseDir(
+            const std::filesystem::path& output_path) {
+            if (output_path.empty()) {
+                return {};
+            }
+            std::error_code ec;
+            const std::filesystem::path abs_output =
+                geosun::splat::core::native_fs::absolute(output_path, ec);
+            if (ec || abs_output.empty()) {
+                return {};
+            }
+            std::filesystem::path probe = abs_output;
+            while (!probe.empty() && !geosun::splat::core::native_fs::exists(probe, ec)) {
+                ec.clear();
+                const auto parent = probe.parent_path();
+                if (parent == probe) {
+                    break;
+                }
+                probe = parent;
+            }
+            if (probe.empty() || !geosun::splat::core::native_fs::exists(probe, ec)) {
+                return {};
+            }
+            const auto output_space = geosun::splat::core::native_fs::space(probe, ec);
+            if (ec) {
+                return {};
+            }
+            std::error_code temp_ec;
+            const auto temp_dir = std::filesystem::temp_directory_path(temp_ec);
+            if (!temp_ec && !temp_dir.empty()) {
+                const auto temp_space = geosun::splat::core::native_fs::space(temp_dir, temp_ec);
+                // Require at least 1 GiB more free space than %TEMP% before placing spill
+                // under output_path; this avoids jitter when both share the same volume.
+                constexpr std::uintmax_t kMinAdvantageBytes = std::uintmax_t{1} << 30;
+                const std::uintmax_t threshold =
+                    temp_space.available <= std::numeric_limits<std::uintmax_t>::max() - kMinAdvantageBytes
+                        ? temp_space.available + kMinAdvantageBytes
+                        : std::numeric_limits<std::uintmax_t>::max();
+                if (!temp_ec && output_space.available <= threshold) {
+                    return {};
+                }
+            }
+            return abs_output / ".pipeline_spill";
+        }
+
         [[nodiscard]] geosun::splat::io::PipelinedLoaderConfig tunePipelinedLoaderConfig(
             geosun::splat::io::PipelinedLoaderConfig config,
             const std::shared_ptr<CameraDataset>& dataset,
             const PipelinedAuxiliaryImageConfig& aux_config,
             const bool uses_sidecars,
-            const size_t estimated_remaining_model_bytes = 0) {
+            const size_t estimated_remaining_model_bytes = 0,
+            const size_t peer_host_cache_bytes = 0,
+            const std::filesystem::path& output_path = {}) {
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            const cudaError_t vram_status = cudaMemGetInfo(&free_bytes, &total_bytes);
+            if (vram_status != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            const bool have_vram_info =
+                vram_status == cudaSuccess && free_bytes > 0 && total_bytes > 0;
+
+            if (config.max_cache_bytes == 0) {
+                const size_t total_host = geosun::splat::io::get_total_physical_memory();
+                const size_t avail_host = geosun::splat::io::get_available_physical_memory();
+                const size_t default_cap = static_cast<size_t>(static_cast<double>(total_host) * 0.55);
+                const size_t host_budget = geosun::splat::io::compute_training_host_cache_budget({
+                    .total_physical_bytes = total_host,
+                    .available_host_bytes = avail_host,
+                    .free_vram_bytes = have_vram_info ? free_bytes : 0u,
+                    .estimated_remaining_model_bytes = estimated_remaining_model_bytes,
+                    .peer_host_cache_bytes = peer_host_cache_bytes,
+                });
+                if (host_budget > 0) {
+                    config.max_cache_bytes = host_budget;
+                    if (host_budget < default_cap) {
+                        LOG_INFO(
+                            "Capping image host cache budget {:.1f} GiB -> {:.1f} GiB "
+                            "(available host/commit {:.1f} GiB, free VRAM {:.1f} GiB)",
+                            static_cast<double>(default_cap) / double(1ULL << 30),
+                            static_cast<double>(host_budget) / double(1ULL << 30),
+                            static_cast<double>(avail_host) / double(1ULL << 30),
+                            static_cast<double>(have_vram_info ? free_bytes : 0u) / double(1ULL << 30));
+                    }
+                }
+            }
+            if (config.spill_base_dir.empty()) {
+                config.spill_base_dir = selectTrainingSpillBaseDir(output_path);
+            }
+
             const auto estimate = estimatePipelineMemory(dataset, config, aux_config);
             if (estimate.max_slot_bytes == 0) {
                 config.decoder_pool_size = std::min(config.decoder_pool_size, config.jpeg_batch_size);
                 return config;
             }
 
-            size_t free_bytes = 0;
-            size_t total_bytes = 0;
-            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes == 0 || total_bytes == 0) {
+            if (!have_vram_info) {
                 config.decoder_pool_size = std::min(config.decoder_pool_size, config.jpeg_batch_size);
                 return config;
             }
@@ -3654,6 +3736,7 @@ namespace geosun::splat::training {
         deferred_evaluation_error_.reset();
         const std::uint64_t train_start_epoch = mutation_epoch_;
         StepPhase train_phase = StepPhase::AcquireData;
+        std::optional<StepPhase> terminal_error_phase;
         const auto phase_name = [](const StepPhase phase) constexpr -> std::string_view {
             switch (phase) {
             case StepPhase::AcquireData: return "AcquireData";
@@ -3667,12 +3750,12 @@ namespace geosun::splat::training {
             }
             return "Unknown";
         };
-        const auto attach_train_stamp = [this, &train_phase, &phase_name,
+        const auto attach_train_stamp = [this, &train_phase, &terminal_error_phase, &phase_name,
                                          train_start_epoch](geosun::splat::Error error) -> geosun::splat::Error {
             geosun::splat::SmallFields fields;
             fields.add("iteration", static_cast<std::int64_t>(current_iteration_.load()))
                 .add("mutation_epoch", static_cast<std::int64_t>(mutation_epoch_))
-                .add("step_phase", phase_name(train_phase))
+                .add("step_phase", phase_name(terminal_error_phase.value_or(train_phase)))
                 .add("persistent_commit", mutation_epoch_ != train_start_epoch);
             return std::move(error).with_context(
                 "train", LFS_SOURCE_SITE_CURRENT(), std::move(fields));
@@ -3743,10 +3826,12 @@ namespace geosun::splat::training {
         apply_pending_params_at_safe_point();
         auto& cache_loader = geosun::splat::io::CacheLoader::getInstance();
         std::optional<geosun::splat::Error> terminal_error;
-        const auto append_terminal_error = [&terminal_error](geosun::splat::Error error) {
+        const auto append_terminal_error = [&terminal_error, &terminal_error_phase,
+                                            &train_phase](geosun::splat::Error error) {
             if (terminal_error) {
                 terminal_error = std::move(*terminal_error).with_suppressed(std::move(error));
             } else {
+                terminal_error_phase = train_phase;
                 terminal_error = std::move(error);
             }
         };
@@ -4020,7 +4105,9 @@ namespace geosun::splat::training {
 
             pipelined_config = tunePipelinedLoaderConfig(
                 pipelined_config, train_dataset_, aux_pipeline_config,
-                uses_sidecars, estimated_remaining_model_bytes);
+                uses_sidecars, estimated_remaining_model_bytes,
+                host_camera_map_cache_.budget_bytes(),
+                params_.dataset.output_path);
             // Decoders warmed for another pool size (or unused on CPU-decode runs) would only hold VRAM.
             if (!pipelined_config.use_gpu_jpeg_decode ||
                 pipelined_config.decoder_pool_size != JPEG_HOT_DECODER_POOL_SIZE)
@@ -4076,29 +4163,47 @@ namespace geosun::splat::training {
                 const auto dl_wait_t0 = std::chrono::steady_clock::now();
                 nvtxRangePushA("dataloader_wait");
                 train_dataloader->set_current_iteration(static_cast<size_t>(next_iter));
-                auto example_opt = train_dataloader->next();
+                auto example_res = train_dataloader->next_result();
                 nvtxRangePop();
                 const auto dl_wait_t1 = std::chrono::steady_clock::now();
                 const double dl_wait_ms =
                     std::chrono::duration<double, std::milli>(dl_wait_t1 - dl_wait_t0).count();
-                if (!example_opt) {
-                    const std::string detail = std::format(
-                        "DataLoader ended unexpectedly at iteration {}",
-                        current_iteration_.load());
-                    LOG_ERROR("{}", detail);
-                    append_terminal_error(geosun::splat::make_error(geosun::splat::ErrorInit{
-                        .code = geosun::splat::ErrorCode::Unavailable,
-                        .domain = geosun::splat::ErrorDomain::Training,
-                        .user_message = "Training data loader ended unexpectedly.",
-                        .detail = detail,
-                        .detection = LFS_SOURCE_SITE_CURRENT(),
-                    }));
+                if (!example_res) {
+                    auto dl_error = std::move(example_res).error().with_context(
+                        "dataloader_next", LFS_SOURCE_SITE_CURRENT(),
+                        geosun::splat::SmallFields{}.add(
+                            "iteration", static_cast<std::int64_t>(current_iteration_.load())));
+                    constexpr unsigned kMaxConsecutiveDataLoaderOomRetries = 4u;
+                    if (dl_error.code() == geosun::splat::ErrorCode::ResourceExhausted &&
+                        oom_steps_in_a_row < kMaxConsecutiveDataLoaderOomRetries &&
+                        !stop_token.stop_requested() && !stop_requested_.load()) {
+                        if (auto recovered = recover_from_oom(dl_error); !recovered) {
+                            append_terminal_error(std::move(recovered).error());
+                            break;
+                        }
+                        ++oom_steps_in_a_row;
+                        LOG_WARN("Iteration {} dataloader hit memory exhaustion ({}/{}); "
+                                 "released host/GPU caches and retrying on another view",
+                                 iter, oom_steps_in_a_row, kMaxConsecutiveDataLoaderOomRetries);
+                        const auto backoff = std::chrono::milliseconds(
+                            std::min(kMaxStepOomBackoffMs, 50 << std::min(oom_steps_in_a_row - 1, 6u)));
+                        const auto resume_at = std::chrono::steady_clock::now() + backoff;
+                        while (std::chrono::steady_clock::now() < resume_at &&
+                               !stop_token.stop_requested() && !stop_requested_.load()) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        }
+                        continue;
+                    }
+                    LOG_ERROR("DataLoader failed at iteration {}: {}",
+                              current_iteration_.load(),
+                              geosun::splat::format_for_developer(dl_error));
+                    append_terminal_error(std::move(dl_error));
                     break;
                 }
-                auto& example = *example_opt;
+                auto& example = *example_res;
                 cam = example.data.camera;
-                // Declared after `example_opt` so `gt_image` is always destroyed before
-                // `example_opt`'s DecodedFrameLease handles release the ring slot.
+                // Declared after `example_res` so `gt_image` is always destroyed before
+                // `example_res`'s DecodedFrameLease handles release the ring slot.
                 geosun::splat::core::Tensor gt_image = std::move(example.data.image);
 
                 // Keep the decoder lease alive and order its async upload before re-homing onto training_stream_.
@@ -4182,11 +4287,13 @@ namespace geosun::splat::training {
                 if (!step_result) {
                     const auto recovery = classify_step_oom(step_result.error(), failed_step_);
                     if (recovery == StepOomRecovery::Fail) {
-                        terminal_error = std::move(step_result).error();
+                        train_phase = failed_step_.phase;
+                        append_terminal_error(std::move(step_result).error());
                         break;
                     }
                     if (auto recovered = recover_from_oom(step_result.error()); !recovered) {
-                        terminal_error = std::move(recovered).error();
+                        train_phase = failed_step_.phase;
+                        append_terminal_error(std::move(recovered).error());
                         break;
                     }
                     // Memory another client holds for a moment frees by itself; back
@@ -4272,6 +4379,7 @@ namespace geosun::splat::training {
 
             // A resume at the terminal iteration starts at max+1, so there is no
             // training step in which to service an evaluation scheduled at max.
+            train_phase = StepPhase::Publish;
             const bool terminal_eval_due = next_iter > get_total_iterations() &&
                                            evaluator_->should_evaluate(current_iteration_.load(), get_total_iterations());
             if (!terminal_error && !stop_token.stop_requested() && !stop_requested_.load() &&
@@ -4279,6 +4387,7 @@ namespace geosun::splat::training {
                 evaluate_at(current_iteration_.load(), stop_token);
             }
 
+            train_phase = StepPhase::TerminalCleanup;
             clearActiveImageLoader();
             active_image_loader_guard.release();
 

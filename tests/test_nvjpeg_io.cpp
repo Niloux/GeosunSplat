@@ -476,6 +476,19 @@ namespace geosun::splat::io {
                         std::shared_ptr<std::vector<uint8_t>> data) {
             loader.put_in_jpeg_cache(key, std::move(data));
         }
+        static bool put_raw(PipelinedImageLoader& loader,
+                            const std::string& key,
+                            std::shared_ptr<std::vector<uint8_t>> data,
+                            const size_t raw_bytes) {
+            if (!loader.reserve_raw_cache(raw_bytes)) {
+                return false;
+            }
+            loader.put_in_jpeg_cache(key, std::move(data), raw_bytes);
+            return true;
+        }
+        static size_t raw_cache_bytes(const PipelinedImageLoader& loader) {
+            return loader.raw_cache_bytes_.load(std::memory_order_relaxed);
+        }
         static std::shared_ptr<std::vector<uint8_t>> get(PipelinedImageLoader& loader,
                                                          const std::string& key) {
             return loader.get_from_jpeg_cache(key);
@@ -1654,4 +1667,202 @@ TEST(NvJpegIo, AsyncNonBlockingDecodeSurvivesImmediateInputOverwriteAndProgressi
 
     CudaMemoryPool::instance().release_stream(stream);
     EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(NvJpegIoTest, WddmHostCacheBudgetDropWithoutSpillAndCustomSpillDir) {
+    using geosun::splat::io::PipelinedImageLoader;
+    using geosun::splat::io::PipelinedImageLoaderCacheTestAccess;
+    using geosun::splat::io::PipelinedLoaderConfig;
+    using geosun::splat::io::TrainingHostCacheBudgetInput;
+    using geosun::splat::io::compute_training_host_cache_budget;
+    using geosun::splat::io::select_available_host_memory;
+
+    constexpr size_t kGiB = size_t{1} << 30;
+    constexpr size_t kMiB = size_t{1} << 20;
+
+    // 1. Windows host availability must clamp to commit headroom when commit < physical RAM.
+    EXPECT_EQ(select_available_host_memory(18u * kGiB, 16u * kGiB), 16u * kGiB);
+    EXPECT_EQ(select_available_host_memory(6u * kGiB, 14u * kGiB), 6u * kGiB);
+
+    // 2. WDDM-aware training host cache budget caps large 24M-splat scenes on 32 GiB hosts
+    //    while preserving large caches for small scenes or 64 GiB workstations.
+    const size_t large_32g_budget = compute_training_host_cache_budget(TrainingHostCacheBudgetInput{
+        .total_physical_bytes = 30u * kGiB,
+        .available_host_bytes = 22u * kGiB,
+        .free_vram_bytes = 21u * kGiB,
+        .estimated_remaining_model_bytes = 16u * kGiB,
+        .peer_host_cache_bytes = 3600u * kMiB,
+        .wddm_shared_commit = true,
+    });
+    EXPECT_GE(large_32g_budget, 256u * kMiB);
+    EXPECT_LE(large_32g_budget, 4u * kGiB);
+
+    const size_t tight_commit_budget = compute_training_host_cache_budget(TrainingHostCacheBudgetInput{
+        .total_physical_bytes = 30u * kGiB,
+        .available_host_bytes = 14u * kGiB,
+        .free_vram_bytes = 21u * kGiB,
+        .estimated_remaining_model_bytes = 16u * kGiB,
+        .peer_host_cache_bytes = 3600u * kMiB,
+        .wddm_shared_commit = true,
+    });
+    EXPECT_EQ(tight_commit_budget, 256u * kMiB);
+
+    const size_t small_32g_budget = compute_training_host_cache_budget(TrainingHostCacheBudgetInput{
+        .total_physical_bytes = 30u * kGiB,
+        .available_host_bytes = 22u * kGiB,
+        .free_vram_bytes = 21u * kGiB,
+        .estimated_remaining_model_bytes = 1500u * kMiB,
+        .peer_host_cache_bytes = 3600u * kMiB,
+        .wddm_shared_commit = true,
+    });
+    EXPECT_GT(small_32g_budget, large_32g_budget + 4u * kGiB);
+
+    const size_t large_64g_budget = compute_training_host_cache_budget(TrainingHostCacheBudgetInput{
+        .total_physical_bytes = 64u * kGiB,
+        .available_host_bytes = 52u * kGiB,
+        .free_vram_bytes = 21u * kGiB,
+        .estimated_remaining_model_bytes = 16u * kGiB,
+        .peer_host_cache_bytes = 4u * kGiB,
+        .wddm_shared_commit = true,
+    });
+    EXPECT_GT(large_64g_budget, 24u * kGiB);
+
+    // 3. Emergency drop (allow_spill=false) frees RAM immediately with zero disk spill,
+    //    preserves LRU order on partial drop, handles >64-entry multi-batch drops + raw
+    //    accounting, and custom spill_base_dir is created and cleanly pruned on shutdown.
+    struct TempPathGuard {
+        std::filesystem::path path;
+        ~TempPathGuard() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(path, cleanup_ec);
+        }
+    };
+    TempPathGuard custom_spill_guard{
+        std::filesystem::temp_directory_path() /
+        ("geosunsplat_custom_spill_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    const auto& custom_spill_base = custom_spill_guard.path;
+    std::error_code ec;
+    std::filesystem::remove_all(custom_spill_base, ec);
+
+    {
+        PipelinedLoaderConfig cfg;
+        cfg.use_gpu_jpeg_decode = false;
+        cfg.io_threads = 0;
+        cfg.cold_process_threads = 0;
+        cfg.max_cache_bytes = 512u * 1024u;
+        cfg.raw_cache_memory_ratio = 0.25f;
+        cfg.spill_base_dir = custom_spill_base;
+        cfg.min_spill_free_bytes = 0;
+        PipelinedImageLoader loader(cfg);
+
+        const auto run_dir = loader.run_spill_directory();
+        ASSERT_FALSE(run_dir.empty());
+        EXPECT_EQ(run_dir.parent_path(), custom_spill_base);
+        EXPECT_TRUE(std::filesystem::exists(run_dir, ec));
+
+        for (uint32_t k = 0; k < 8u; ++k) {
+            PipelinedImageLoaderCacheTestAccess::put(
+                loader, "drop_" + std::to_string(k), make_tagged_payload(k, 1u, 32u * 1024u));
+        }
+        ASSERT_EQ(loader.get_stats().jpeg_cache_bytes, 256u * 1024u);
+
+        // Partial drop: evicts the 4 oldest (LRU) entries while keeping the 4 MRU entries.
+        const size_t partial_dropped = loader.release_host_cache(128u * 1024u, /*allow_spill=*/false);
+        EXPECT_EQ(partial_dropped, 128u * 1024u);
+        const auto mid = loader.get_stats();
+        EXPECT_EQ(mid.jpeg_cache_entries, 4u);
+        EXPECT_EQ(mid.jpeg_cache_bytes, 128u * 1024u);
+        EXPECT_EQ(mid.spill_cache_entries, 0u);
+        EXPECT_EQ(mid.spill_cache_bytes, 0u);
+        EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+        EXPECT_EQ(PipelinedImageLoaderCacheTestAccess::get(loader, "drop_0"), nullptr);
+        auto kept_mru = PipelinedImageLoaderCacheTestAccess::get(loader, "drop_7");
+        ASSERT_NE(kept_mru, nullptr);
+        EXPECT_TRUE(verify_tagged_payload(*kept_mru, 7u, 32u * 1024u));
+
+        // Multi-batch drop (>64 entries) + raw cache byte accounting.
+        for (uint32_t k = 0; k < 80u; ++k) {
+            ASSERT_TRUE(PipelinedImageLoaderCacheTestAccess::put_raw(
+                loader, "batch_raw_" + std::to_string(k), make_tagged_payload(100u + k, 1u, 4u * 1024u), 4u * 1024u));
+        }
+        ASSERT_EQ(PipelinedImageLoaderCacheTestAccess::raw_cache_bytes(loader), 80u * 4u * 1024u);
+
+        const size_t full_dropped =
+            loader.release_host_cache(std::numeric_limits<size_t>::max(), /*allow_spill=*/false);
+        EXPECT_EQ(full_dropped, 128u * 1024u + 80u * 4u * 1024u);
+        const auto after = loader.get_stats();
+        EXPECT_EQ(after.jpeg_cache_entries, 0u);
+        EXPECT_EQ(after.jpeg_cache_bytes, 0u);
+        EXPECT_EQ(after.spill_cache_entries, 0u);
+        EXPECT_EQ(after.spill_cache_bytes, 0u);
+        EXPECT_EQ(PipelinedImageLoaderCacheTestAccess::raw_cache_bytes(loader), 0u);
+        EXPECT_TRUE(PipelinedImageLoaderCacheTestAccess::verify_lru_invariants(loader));
+
+        loader.shutdown();
+        EXPECT_FALSE(std::filesystem::exists(run_dir, ec));
+    }
+    EXPECT_FALSE(std::filesystem::exists(custom_spill_base, ec));
+}
+
+TEST(NvJpegIoTest, PipelinedDataLoaderNextResultPreservesTypedError) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::io;
+    using namespace geosun::splat::training;
+
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove(path, cleanup_ec);
+        }
+    };
+    TempFileGuard missing_file_guard{
+        std::filesystem::temp_directory_path() / "geosunsplat_definitely_missing_frame_999999.jpg"};
+    const auto& missing_path = missing_file_guard.path;
+    std::error_code ec;
+    std::filesystem::remove(missing_path, ec);
+
+    // Create and probe a valid image first (matching dataset startup), then remove it
+    // before DataLoader prefetch so the failure happens inside PipelinedImageLoader.
+    {
+        const auto rgb = make_test_rgb_image(64, 64);
+        const auto jpg = compress_jpeg_turbo(rgb, 64, 64, 90);
+        std::ofstream ofs(missing_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.is_open());
+        ofs.write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+        ASSERT_TRUE(ofs.good());
+    }
+
+    auto cam = std::make_shared<Camera>(
+        Tensor::eye(3, Device::CPU),
+        Tensor::zeros({3}, Device::CPU),
+        500.0f, 500.0f, 32.0f, 32.0f,
+        Tensor(), Tensor(),
+        CameraModelType::PINHOLE,
+        "missing.jpg",
+        missing_path,
+        std::filesystem::path{},
+        64, 64, 0);
+    cam->load_image_size(1, 0);
+    ASSERT_TRUE(std::filesystem::remove(missing_path, ec));
+
+    auto dataset = std::make_shared<CameraDataset>(
+        std::vector<std::shared_ptr<Camera>>{cam},
+        DatasetConfig{});
+
+    PipelinedLoaderConfig cfg;
+    cfg.use_gpu_jpeg_decode = false;
+    cfg.io_threads = 1;
+    cfg.cold_process_threads = 1;
+    cfg.prefetch_count = 2;
+    cfg.output_queue_size = 2;
+
+    auto dataloader = create_infinite_pipelined_dataloader(dataset, cfg);
+    auto res = dataloader->next_result();
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().domain(), geosun::splat::ErrorDomain::IO);
+    EXPECT_EQ(res.error().code(), geosun::splat::ErrorCode::DataLoss);
+    EXPECT_NE(res.error().detail().find("geosunsplat_definitely_missing_frame_999999.jpg"),
+              std::string_view::npos)
+        << res.error().detail();
 }

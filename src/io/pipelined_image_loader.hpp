@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <future>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -70,6 +71,62 @@ namespace geosun::splat::io {
         SidecarCount normal;
     };
 
+    struct TrainingHostCacheBudgetInput {
+        std::size_t total_physical_bytes = 0;
+        std::size_t available_host_bytes = 0;
+        std::size_t free_vram_bytes = 0;
+        std::size_t estimated_remaining_model_bytes = 0;
+        std::size_t peer_host_cache_bytes = 0;
+        bool wddm_shared_commit =
+#ifdef _WIN32
+            true;
+#else
+            false;
+#endif
+    };
+
+    [[nodiscard]] constexpr std::size_t compute_training_host_cache_budget(
+        const TrainingHostCacheBudgetInput& input) noexcept {
+        if (input.total_physical_bytes == 0) {
+            return 0;
+        }
+        constexpr std::size_t kMinBudgetBytes = std::size_t{256} << 20;
+        constexpr std::size_t kMinSafetyReserveBytes = std::size_t{3} << 30;
+        constexpr std::size_t kTransientGpuReserveBytes = std::size_t{4} << 30;
+
+        const std::size_t max_budget =
+            static_cast<std::size_t>(static_cast<double>(input.total_physical_bytes) * 0.45);
+        const std::size_t min_budget =
+            std::min(kMinBudgetBytes, input.total_physical_bytes / 16u);
+
+        const std::size_t os_reserve =
+            std::max(kMinSafetyReserveBytes, input.total_physical_bytes / 8u);
+        std::size_t total_reserve =
+            os_reserve <= std::numeric_limits<std::size_t>::max() - input.peer_host_cache_bytes
+                ? os_reserve + input.peer_host_cache_bytes
+                : std::numeric_limits<std::size_t>::max();
+
+        if (input.wddm_shared_commit && input.free_vram_bytes > 0) {
+            const std::size_t gpu_growth_need =
+                input.estimated_remaining_model_bytes <=
+                        std::numeric_limits<std::size_t>::max() - kTransientGpuReserveBytes
+                    ? input.estimated_remaining_model_bytes + kTransientGpuReserveBytes
+                    : std::numeric_limits<std::size_t>::max();
+            const std::size_t vram_growth_cap = (input.free_vram_bytes / 10u) * 6u;
+            const std::size_t wddm_reserve = std::min(vram_growth_cap, gpu_growth_need);
+            total_reserve =
+                total_reserve <= std::numeric_limits<std::size_t>::max() - wddm_reserve
+                    ? total_reserve + wddm_reserve
+                    : std::numeric_limits<std::size_t>::max();
+        }
+
+        const std::size_t available_after_reserve =
+            input.available_host_bytes > total_reserve
+                ? input.available_host_bytes - total_reserve
+                : 0u;
+        return std::clamp(available_after_reserve, min_budget, std::max(min_budget, max_budget));
+    }
+
     constexpr size_t DECODE_FRAME_RING_CAPACITY = 14;
 
     struct PipelinedLoaderConfig {
@@ -85,6 +142,8 @@ namespace geosun::splat::io {
         size_t cold_process_threads = config::DEFAULT_COLD_THREADS;
         size_t max_cache_bytes = config::DEFAULT_MAX_CACHE_BYTES;
         int cache_jpeg_quality = config::DEFAULT_JPEG_QUALITY;
+        // Optional base directory for run spill files. Empty uses %TEMP%/GeosunSplat/pipeline_runs.
+        std::filesystem::path spill_base_dir;
         // A run spill never takes its volume below this much free space; an image it cannot spill is decoded again.
         std::uintmax_t min_spill_free_bytes = config::DEFAULT_MIN_SPILL_FREE_BYTES;
         std::chrono::milliseconds batch_collect_timeout{config::DEFAULT_BATCH_TIMEOUT_MS};
@@ -300,9 +359,11 @@ namespace geosun::splat::io {
         [[nodiscard]] size_t adaptive_prefetch_target() const;
         void clear();
         void reclaim_idle_decoded_frames();
-        // Moves least recently used cached images from RAM to the run spill until at
-        // least `bytes` are released or none remain; returns the bytes released.
-        size_t release_host_cache(size_t bytes);
+        // Evicts least recently used cached images from RAM until at least `bytes`
+        // are released or none remain; returns the bytes released. When `allow_spill`
+        // is false, entries are dropped immediately without disk I/O (for emergency
+        // OOM recovery) and re-decoded if needed later.
+        size_t release_host_cache(size_t bytes, bool allow_spill = true);
         void shutdown();
         bool is_running() const { return running_.load(); }
         CacheStats get_stats() const;
@@ -341,6 +402,7 @@ namespace geosun::splat::io {
             bool fill_masked_rgb = true;
             bool mask_keep_high_band = false;
             bool mask_keep_segment_band = false;
+            bool host_oom_retried = false;
             std::optional<std::filesystem::path> rgb_mask_path;
             std::optional<geosun::splat::core::Tensor> rgb_mask;
             // Cold RGB and its sidecar share the decoded source mask. The sidecar
@@ -551,19 +613,30 @@ namespace geosun::splat::io {
             std::filesystem::path path;
             std::uint64_t spill_id = 0;
             std::uint64_t token = 0;
+            size_t raw_reserved_bytes = 0;
         };
 
         std::shared_ptr<std::vector<uint8_t>> get_from_jpeg_cache(const std::string& cache_key);
-        void put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data);
-        void put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data);
+        void put_in_jpeg_cache(const std::string& cache_key,
+                               std::shared_ptr<std::vector<uint8_t>> data,
+                               size_t raw_reserved_bytes = 0);
+        void put_in_jpeg_cache(const std::string& cache_key,
+                               std::vector<uint8_t>&& data,
+                               size_t raw_reserved_bytes = 0);
         void invalidate_cache_entry(const std::string& cache_key);
         void evict_jpeg_cache_if_needed_locked(size_t required_bytes,
                                                std::vector<PendingSpillItem>& pending_spills);
         size_t extract_least_recent_until_locked(size_t cached_bytes_target,
                                                  std::vector<PendingSpillItem>& pending_spills);
+        size_t drop_least_recent_batch_locked(
+            size_t cached_bytes_target,
+            std::shared_ptr<std::vector<uint8_t>>* dropped_out,
+            size_t max_dropped,
+            size_t& dropped_count) noexcept;
         void enqueue_spill_locked(const std::string& cache_key,
                                   std::shared_ptr<std::vector<uint8_t>> data,
-                                  std::vector<PendingSpillItem>& pending_spills);
+                                  std::vector<PendingSpillItem>& pending_spills,
+                                  size_t raw_reserved_bytes = 0);
         void begin_spill_batch_locked(const std::vector<PendingSpillItem>& pending_spills,
                                       std::filesystem::path& spill_folder);
         void write_spilled_items_unlocked(std::vector<PendingSpillItem> items,
@@ -602,13 +675,15 @@ namespace geosun::splat::io {
                                    std::uint64_t loader_generation,
                                    const std::filesystem::path& path,
                                    std::string message,
-                                   SidecarTally tally = {});
+                                   SidecarTally tally = {},
+                                   geosun::splat::ErrorCode error_code = geosun::splat::ErrorCode::DataLoss);
         void fail_sidecar_locked(size_t sequence_id,
                                  std::uint64_t loader_generation,
                                  SidecarKind kind,
                                  const std::filesystem::path& path,
                                  std::string message,
-                                 std::unique_lock<std::mutex>& lock);
+                                 std::unique_lock<std::mutex>& lock,
+                                 geosun::splat::ErrorCode error_code = geosun::splat::ErrorCode::DataLoss);
         void settle_completion(std::uint64_t sequence_id,
                                std::uint64_t loader_generation,
                                geosun::splat::Result<ReadyImage> outcome,
@@ -648,11 +723,13 @@ namespace geosun::splat::io {
             std::shared_ptr<std::vector<uint8_t>> data;
             std::list<std::string>::iterator lru_it;
             size_t size_bytes = 0;
+            size_t raw_reserved_bytes = 0;
         };
         struct InFlightSpill {
             std::shared_ptr<std::vector<uint8_t>> data;
             std::uint64_t token = 0;
             size_t size_bytes = 0;
+            size_t raw_reserved_bytes = 0;
         };
         struct SpillFileRef {
             size_t readers = 0;
@@ -667,6 +744,7 @@ namespace geosun::splat::io {
         std::condition_variable spill_io_cv_;
         size_t active_spill_writers_ = 0;
         std::atomic<size_t> jpeg_cache_bytes_{0};
+        std::atomic<std::uint64_t> host_cache_drop_epoch_{0};
         std::atomic<std::int64_t> next_host_memory_check_ns_{0};
         std::atomic<std::int64_t> last_host_relief_ns_{0};
 
@@ -675,8 +753,10 @@ namespace geosun::splat::io {
             std::chrono::steady_clock::time_point last_access;
             size_t size_bytes = 0;
             std::uint64_t spill_id = 0;
+            size_t raw_reserved_bytes = 0;
         };
         std::unordered_map<std::string, SpillCacheEntry> spill_cache_;
+        std::filesystem::path spill_base_folder_;
         std::filesystem::path run_spill_folder_;
         size_t spill_cache_bytes_ = 0;
         std::uint64_t spill_sequence_ = 0;

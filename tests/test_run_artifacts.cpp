@@ -9,19 +9,25 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
+#include "core/tensor/internal/tensor_serialization.hpp"
 #include "training/checkpoint.hpp"
 #include "training/metrics/metrics.hpp"
 #include "training/strategies/mrnf.hpp"
 #include "training/trainer.hpp"
 
+#include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -293,6 +299,12 @@ TEST(RunArtifactsTest, AsyncCheckpointJoinOrderAndLowRamSyncFallback) {
     EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(2ULL * kGiB - 1));
     EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(2ULL * kGiB));
     EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(4ULL * kGiB));
+    // Size-aware guard: staging a 5 GiB payload needs 2x payload + 2 GiB safety headroom.
+    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(8ULL * kGiB, 5ULL * kGiB));
+    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(12ULL * kGiB - 1, 5ULL * kGiB));
+    EXPECT_TRUE(TrainingSession::should_use_async_checkpoint_write(12ULL * kGiB, 5ULL * kGiB));
+    EXPECT_FALSE(TrainingSession::should_use_async_checkpoint_write(
+        std::numeric_limits<size_t>::max(), std::numeric_limits<size_t>::max()));
 
     TempDirGuard tmp("async_ckpt");
     const auto read_all = [](const std::filesystem::path& p) {
@@ -387,4 +399,90 @@ TEST(RunArtifactsTest, AsyncCheckpointJoinOrderAndLowRamSyncFallback) {
     EXPECT_EQ(*loaded, kSavedIter);
     EXPECT_EQ(mrnf_dst.get_model().size(), 4);
     EXPECT_EQ(mrnf_dst.get_model().get_max_sh_degree(), 0);
+}
+
+TEST(RunArtifactsTest, LargeCudaTensorChunkedSerializationRoundTrip) {
+    using namespace geosun::splat::core;
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+
+    // 40 MiB (> 32 MiB streaming threshold) exercises multi-chunk D2H serialization across
+    // contiguous, strided view, zero-stride expand, and non-default CUDA stream tensors.
+    constexpr size_t kRows = 2048;
+    constexpr size_t kCols = 5120; // 2048 * 5120 * 4 B = 40 MiB
+    constexpr size_t kElems = kRows * kCols;
+    Tensor host_src = Tensor::empty({kRows, kCols}, Device::CPU, DataType::Float32);
+    auto* ptr = host_src.ptr<float>();
+    for (size_t i = 0; i < kElems; ++i) {
+        ptr[i] = static_cast<float>((i * 2654435761u) & 0xFFFFu) * 0.25f;
+    }
+
+    TempDirGuard tmp("chunked_tensor_ser");
+    const auto verify_roundtrip = [&](const Tensor& dev_tensor,
+                                      const Tensor& expected_host,
+                                      const char* name) {
+        const auto file_path = tmp.path / name;
+        {
+            std::ofstream ofs(file_path, std::ios::out | std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(ofs.is_open());
+            ofs << dev_tensor;
+            ofs.flush();
+            ASSERT_TRUE(ofs.good());
+        }
+        Tensor restored;
+        {
+            std::ifstream ifs(file_path, std::ios::in | std::ios::binary);
+            ASSERT_TRUE(ifs.is_open());
+            ifs >> restored;
+            ASSERT_TRUE(ifs.good() || ifs.eof());
+        }
+        ASSERT_TRUE(restored.is_valid()) << name;
+        EXPECT_EQ(restored.shape(), expected_host.shape()) << name;
+        EXPECT_EQ(restored.dtype(), expected_host.dtype()) << name;
+        const Tensor host_dst = restored.cpu().contiguous();
+        ASSERT_EQ(host_dst.bytes(), expected_host.bytes()) << name;
+        EXPECT_EQ(std::memcmp(host_dst.data_ptr(), expected_host.data_ptr(), expected_host.bytes()), 0) << name;
+    };
+
+    // 1. Dense contiguous CUDA tensor (> 32 MiB).
+    const Tensor dev_src = host_src.to(Device::CUDA);
+    verify_roundtrip(dev_src, host_src, "dense_contiguous.bin");
+
+    // 2. Non-contiguous strided CUDA view (transpose > 32 MiB).
+    const Tensor dev_transposed = dev_src.transpose(0, 1);
+    ASSERT_FALSE(dev_transposed.is_contiguous());
+    const Tensor host_transposed = host_src.transpose(0, 1).contiguous();
+    verify_roundtrip(dev_transposed, host_transposed, "strided_transpose.bin");
+
+    // 3. Zero-stride expanded CUDA view (> 32 MiB).
+    Tensor host_row = Tensor::empty({1, kCols}, Device::CPU, DataType::Float32);
+    auto* row_ptr = host_row.ptr<float>();
+    for (size_t c = 0; c < kCols; ++c) {
+        row_ptr[c] = static_cast<float>(c) * 0.5f + 1.0f;
+    }
+    const Tensor dev_expanded = host_row.to(Device::CUDA).expand(TensorShape({kRows, kCols}));
+    ASSERT_TRUE(dev_expanded.has_zero_stride());
+    const Tensor host_expanded = host_row.expand(TensorShape({kRows, kCols})).contiguous();
+    verify_roundtrip(dev_expanded, host_expanded, "zero_stride_expand.bin");
+
+    // 4. Async/deferred tensor produced on a non-default CUDA stream without explicit pre-sync.
+    cudaStream_t async_stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&async_stream, cudaStreamNonBlocking), cudaSuccess);
+    Tensor dev_stream_expr;
+    {
+        const CUDAStreamGuard stream_guard(async_stream);
+        dev_stream_expr = dev_src.mul(2.0f);
+    }
+    Tensor host_doubled = Tensor::empty({kRows, kCols}, Device::CPU, DataType::Float32);
+    auto* doubled_ptr = host_doubled.ptr<float>();
+    for (size_t i = 0; i < kElems; ++i) {
+        doubled_ptr[i] = ptr[i] * 2.0f;
+    }
+    verify_roundtrip(dev_stream_expr, host_doubled, "non_default_stream_expr.bin");
+    dev_stream_expr = Tensor();
+    CudaMemoryPool::instance().release_stream(async_stream);
+    ASSERT_EQ(cudaStreamDestroy(async_stream), cudaSuccess);
 }
