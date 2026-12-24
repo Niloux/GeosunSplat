@@ -73,6 +73,7 @@ class MRNFStrategyTest_CoverageWeightedRefineErrorResistsFarViewDilutionAndFloor
 class MRNFStrategyTest_GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDetail_Test;
 class MRNFStrategyTest_CoverageWeightedEdgeScoresResistFarViewDilutionAcrossDenseAndFusedPaths_Test;
 class MRNFStrategyTest_Fp16ResidentStatsCompactionSaturationOverflowGuardAndLegacyCheckpointCompat_Test;
+class MRNFStrategyTest_NoiseStride4FlushesAndScalesAmplitude_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -206,6 +207,7 @@ namespace geosun::splat::training {
         friend class ::MRNFStrategyTest_GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDetail_Test;
         friend class ::MRNFStrategyTest_CoverageWeightedEdgeScoresResistFarViewDilutionAcrossDenseAndFusedPaths_Test;
         friend class ::MRNFStrategyTest_Fp16ResidentStatsCompactionSaturationOverflowGuardAndLegacyCheckpointCompat_Test;
+        friend class ::MRNFStrategyTest_NoiseStride4FlushesAndScalesAmplitude_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -280,7 +282,8 @@ namespace geosun::splat::training {
         [[nodiscard]] bool screen_share_shrink_active(int iter) const;
         [[nodiscard]] geosun::splat::core::Tensor compute_refine_candidates() const;
         void apply_decay(int iter);
-        void inject_noise(int iter);
+        void inject_noise(int iter, float amplitude_scale = 1.0f);
+        void maybe_inject_noise(int iter, size_t n, bool refining_this_iter);
         void compact_splats(const geosun::splat::core::Tensor& keep_mask);
         void compute_bounds();
         void sync_mean_learning_rate();
@@ -398,6 +401,7 @@ namespace geosun::splat::training {
 
         mrnf_strategy::MRNFBounds _bounds = {};
         bool _bounds_valid = false;
+        int _pending_noise_steps = 0;
         int _refine_windows_since_bounds = 0;
         float _median_splat_extent = 0.0f;
         bool _median_splat_extent_valid = false;

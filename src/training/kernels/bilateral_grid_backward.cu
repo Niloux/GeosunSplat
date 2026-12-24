@@ -4,10 +4,13 @@
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "training/core/memory_ops.cuh"
+#include "training/joint_adam_codec.cuh"
 #include "training/kernels/bilateral_grid.cuh"
 #include "ppisp_math_bwd.cuh"
 #include <algorithm>
 #include <cassert>
+#include <cfloat>
+#include <cstdint>
 #include <cuda_runtime.h>
 
 #include "kernel_stream.hpp"
@@ -1518,80 +1521,134 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw_pair");
     }
 
-    __global__ void bilateral_grid_adam_update_kernel(
+    __global__ void bilateral_grid_adam_joint8_update_kernel(
         float* __restrict__ grid,
-        float* __restrict__ exp_avg,
-        float* __restrict__ exp_avg_sq,
-        const float* __restrict__ grad_grid,
+        uint8_t* __restrict__ packed_moments,
+        float* __restrict__ moment_bounds,
+        float* __restrict__ grad_grid,
         const int num_elements,
-        const float lr, const float beta1, const float beta2,
-        const float bias_corr1_rcp, const float bias_corr2_sqrt_rcp, const float eps,
-        float* __restrict__ grad_grid_zero) {
+        const float lr,
+        const float beta1,
+        const float beta2,
+        const float bias_corr1_rcp,
+        const float bias_corr2_sqrt_rcp,
+        const float eps,
+        const float prev_m_scale,
+        const float prev_v_scale,
+        const uint32_t sr_seed,
+        const bool zero_grad_after) {
+        using Codec8 = joint_adam::DeviceCodec<8>;
+        constexpr int kWarp = joint_adam::kBlockSizeDevice;
+        static_assert(kWarp == 32 && BLOCK_SIZE % kWarp == 0,
+                      "bilateral_grid_adam_joint8_update_kernel assumes 32-lane warp blocks");
 
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= num_elements)
+        const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+        const int block_idx = tid >> 5;
+        const int lane = tid & 31;
+        const int n_blocks = (num_elements - 1) / kWarp + 1;
+        if (block_idx >= n_blocks) {
             return;
-
-        const float g = grad_grid[idx];
-        if (grad_grid_zero != nullptr && g != 0.0f) {
-            grad_grid_zero[idx] = 0.0f;
         }
-        float m = exp_avg[idx];
-        float v = exp_avg_sq[idx];
 
-        m = beta1 * m + (1.0f - beta1) * g;
-        v = beta2 * v + (1.0f - beta2) * g * g;
+        const int idx = block_idx * kWarp + lane;
+        const bool active = (idx < num_elements);
+        const float4 mm = reinterpret_cast<const float4*>(moment_bounds)[block_idx];
+        const auto ds = Codec8::make_decode_scale(mm);
 
-        exp_avg[idx] = m;
-        exp_avg_sq[idx] = v;
+        float u_new = 0.0f;
+        float ls_new = 0.0f;
+        if (active) {
+            const float g = grad_grid[idx];
+            if (zero_grad_after && g != 0.0f) {
+                grad_grid[idx] = 0.0f;
+            }
+            const float2 mv = Codec8::decode_g1g2_scaled(packed_moments, static_cast<int64_t>(idx), ds);
+            float m = mv.x * prev_m_scale;
+            float v = mv.y * prev_v_scale;
+            m = beta1 * m + (1.0f - beta1) * g;
+            v = beta2 * v + (1.0f - beta2) * g * g;
 
-        const float m_hat = m * bias_corr1_rcp;
-        const float v_hat = v * bias_corr2_sqrt_rcp * bias_corr2_sqrt_rcp;
+            const float sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
+            const float m_hat = m * bias_corr1_rcp;
+            const float v_hat_sqrt = sqrt_v * bias_corr2_sqrt_rcp;
+            grid[idx] -= lr * m_hat / (v_hat_sqrt + eps);
 
-        grid[idx] -= lr * m_hat / (sqrtf(v_hat) + eps);
+            const float2 us = Codec8::g1g2_to_us_with_sqrt(m, sqrt_v);
+            u_new = us.x;
+            ls_new = us.y;
+        }
+
+        // Exclude non-finite lanes from warp bounds so a single overflow cannot poison healthy
+        // neighbors on subsequent decode via 0.0f * Inf = NaN or inverted [FLT_MAX, -FLT_MAX].
+        const bool valid_u = active && isfinite(u_new);
+        const bool valid_s = active && isfinite(ls_new);
+        float umin = valid_u ? u_new : FLT_MAX;
+        float umax = valid_u ? u_new : -FLT_MAX;
+        float smin = valid_s ? ls_new : FLT_MAX;
+        float smax = valid_s ? ls_new : -FLT_MAX;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            umin = fminf(umin, __shfl_xor_sync(0xffffffffu, umin, off));
+            umax = fmaxf(umax, __shfl_xor_sync(0xffffffffu, umax, off));
+            smin = fminf(smin, __shfl_xor_sync(0xffffffffu, smin, off));
+            smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, off));
+        }
+
+        if (!(umin <= umax) || !isfinite(umin) || !isfinite(umax) || !isfinite(umax - umin)) {
+            umin = 0.0f;
+            umax = 0.0f;
+        }
+        if (!(smin <= smax) || !isfinite(smin) || !isfinite(smax) || !isfinite(smax - smin)) {
+            smin = 0.0f;
+            smax = 0.0f;
+        }
+
+        if (lane == 0) {
+            reinterpret_cast<float4*>(moment_bounds)[block_idx] = make_float4(umin, umax, smin, smax);
+        }
+        if (active) {
+            const float u_safe = valid_u ? u_new : umin;
+            const float ls_safe = valid_s ? ls_new : smin;
+            const float q_inv_u = Codec8::kQMax / fmaxf(umax - umin, joint_adam::kEpsDevice);
+            const float q_inv_s = Codec8::kQMax / fmaxf(smax - smin, joint_adam::kEpsDevice);
+            Codec8::encode_us_sr_scaled(
+                packed_moments, static_cast<int64_t>(idx),
+                u_safe, ls_safe, umin, smin, q_inv_u, q_inv_s, sr_seed);
+        }
     }
 
-    void launch_bilateral_grid_adam_update(
-        float* grid, float* exp_avg, float* exp_avg_sq, const float* grad_grid,
-        int num_elements, float lr, float beta1, float beta2,
-        float bias_corr1_rcp, float bias_corr2_sqrt_rcp, float eps,
+    void launch_bilateral_grid_adam_joint8_update(
+        float* grid,
+        uint8_t* packed_moments,
+        float* moment_bounds,
+        float* grad_grid,
+        int num_elements,
+        float lr,
+        float beta1,
+        float beta2,
+        float bias_corr1_rcp,
+        float bias_corr2_sqrt_rcp,
+        float eps,
+        float prev_m_scale,
+        float prev_v_scale,
+        uint32_t sr_seed,
         cudaStream_t stream,
-        float* grad_grid_zero) {
-        stream = resolve_stream(stream);
-
-        const int blocks = (num_elements + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_adam_update_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, exp_avg, exp_avg_sq, grad_grid, num_elements,
-            lr, beta1, beta2, bias_corr1_rcp, bias_corr2_sqrt_rcp, eps, grad_grid_zero);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.adam_update");
-    }
-
-    __global__ void bilateral_grid_scale_moments_kernel(
-        float* __restrict__ exp_avg,
-        float* __restrict__ exp_avg_sq,
-        const int num_elements,
-        const float scale_avg,
-        const float scale_avg_sq) {
-
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= num_elements)
+        bool zero_grad_after) {
+        if (num_elements <= 0) {
             return;
-        exp_avg[idx] *= scale_avg;
-        exp_avg_sq[idx] *= scale_avg_sq;
-    }
-
-    void launch_bilateral_grid_scale_moments(
-        float* exp_avg, float* exp_avg_sq, int num_elements,
-        float scale_avg, float scale_avg_sq,
-        cudaStream_t stream) {
-        if (num_elements <= 0)
-            return;
+        }
         stream = resolve_stream(stream);
-
-        const int blocks = (num_elements + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_scale_moments_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            exp_avg, exp_avg_sq, num_elements, scale_avg, scale_avg_sq);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.scale_moments");
+        constexpr int kWarp = joint_adam::kBlockSizeDevice;
+        static_assert(kWarp == 32 && BLOCK_SIZE % kWarp == 0,
+                      "launch_bilateral_grid_adam_joint8_update assumes 32-lane warp blocks");
+        constexpr int kWarpsPerBlock = BLOCK_SIZE / kWarp;
+        const int n_blocks = (num_elements - 1) / kWarp + 1;
+        const int grid_blocks = (n_blocks - 1) / kWarpsPerBlock + 1;
+        bilateral_grid_adam_joint8_update_kernel<<<grid_blocks, BLOCK_SIZE, 0, stream>>>(
+            grid, packed_moments, moment_bounds, grad_grid, num_elements,
+            lr, beta1, beta2, bias_corr1_rcp, bias_corr2_sqrt_rcp, eps,
+            prev_m_scale, prev_v_scale, sr_seed, zero_grad_after);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.adam_joint8_update");
     }
 
     // Gradient accumulation kernel

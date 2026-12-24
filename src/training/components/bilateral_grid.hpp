@@ -248,10 +248,14 @@ namespace geosun::splat::training {
         void rebuild_projection_state();
         void set_projection_state(const geosun::splat::core::Tensor& mean);
         [[nodiscard]] size_t slice_elements() const;
+        [[nodiscard]] size_t slice_packed_bytes() const;
+        [[nodiscard]] size_t slice_bounds_blocks() const;
         void allocate_resident_slots(bool zero_init_all = false);
-        // Device slot holding image_idx, uploading its grid and Adam moments on a miss.
+        // Device slot holding image_idx, uploading its grid and quantized Adam moments on a miss.
         [[nodiscard]] int resident_slot(int image_idx);
         [[nodiscard]] float* device_slice(geosun::splat::core::Tensor& resident, int slot) const;
+        [[nodiscard]] uint8_t* device_packed_slice(int slot);
+        [[nodiscard]] float* device_bounds_slice(int slot);
         void write_back(int slot) const;
         // Makes the host tensors current (waits for pending write-backs).
         void flush_resident() const;
@@ -260,9 +264,10 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor channel_mean_of_image(int image_idx);
         void project_image_with_old_mean(int image_idx, const geosun::splat::core::Tensor& mean_old);
 
-        // Per-image grids and Adam moments [N, C, L, H, W] live in pinned host
-        // memory; a VRAM-budgeted LRU pool caches slices on the device so
-        // moderate image counts stay resident without per-step D2H/H2D thrashing.
+        // Per-image grids [N, C, L, H, W] (float32) and 8-bit joint-quantized Adam moments
+        // (packed_moments_: [N, slice_elems * 2] uint8, moment_bounds_: [N, ceil(slice_elems/32), 4] float32)
+        // live in host memory; a VRAM-budgeted LRU pool caches slices on the device so
+        // image counts stay resident without per-step D2H/H2D thrashing.
         static constexpr size_t kMinResidentBytes = 128ull * 1024ull * 1024ull;
         static constexpr size_t kMaxResidentBytes = 1024ull * 1024ull * 1024ull;
         struct ResidentSlot {
@@ -271,11 +276,11 @@ namespace geosun::splat::training {
             uint64_t last_use = 0;
         };
         geosun::splat::core::Tensor grids_;
-        geosun::splat::core::Tensor exp_avg_;
-        geosun::splat::core::Tensor exp_avg_sq_;
-        geosun::splat::core::Tensor resident_grids_; // [resident_slot_count_, C, L, H, W]
-        geosun::splat::core::Tensor resident_exp_avg_;
-        geosun::splat::core::Tensor resident_exp_avg_sq_;
+        geosun::splat::core::Tensor packed_moments_;
+        geosun::splat::core::Tensor moment_bounds_;
+        geosun::splat::core::Tensor resident_grids_;          // [resident_slot_count_, C, L, H, W] float32
+        geosun::splat::core::Tensor resident_packed_moments_; // [resident_slot_count_, slice_elems * 2] uint8
+        geosun::splat::core::Tensor resident_moment_bounds_;  // [resident_slot_count_, bounds_blocks, 4] float32
         int resident_slot_count_ = 0;
         mutable std::vector<ResidentSlot> slots_;
         mutable std::vector<int> image_to_slot_;

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cooperative_groups.h>
 #include <cstdio>
+#include <cstring>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
 #include <thrust/iterator/transform_iterator.h>
@@ -1013,6 +1014,52 @@ namespace gsplat_lfs {
         return ws;
     }
 
+    size_t query_depth_sort_workspace_bytes_u24(uint32_t n, cudaStream_t stream) {
+        if (n == 0) {
+            return 0;
+        }
+        cub::DoubleBuffer<uint32_t> d_keys(nullptr, nullptr);
+        cub::DoubleBuffer<int32_t> d_values(nullptr, nullptr);
+        size_t ws = 0;
+        LFS_CUDA_CHECK_MSG(
+            cub::DeviceRadixSort::SortPairs(
+                nullptr, ws, d_keys, d_values, n, 0, 24, stream),
+            "cub::DeviceRadixSort::SortPairs (depth order u24) workspace query");
+        return ws;
+    }
+
+    bool compute_depth_u24_key_params(
+        const float near_plane,
+        const float far_plane,
+        uint32_t& min_bits_out,
+        uint32_t& max_bits_out,
+        uint32_t& shift_out) noexcept {
+        if (!(near_plane > 0.0f && far_plane > near_plane &&
+              std::isfinite(near_plane) && std::isfinite(far_plane))) {
+            return false;
+        }
+        uint32_t min_bits = 0u;
+        uint32_t max_bits = 0u;
+        std::memcpy(&min_bits, &near_plane, sizeof(uint32_t));
+        std::memcpy(&max_bits, &far_plane, sizeof(uint32_t));
+        if (max_bits <= min_bits) {
+            return false;
+        }
+        const uint32_t span = max_bits - min_bits;
+        uint32_t shift = 0u;
+        while (shift < 32u && (span >> shift) > 0x00fffffeu) {
+            ++shift;
+        }
+        // Require >= 18 bits of mantissa precision (<= 0.00038% relative depth resolution).
+        if (shift > 5u) {
+            return false;
+        }
+        min_bits_out = min_bits;
+        max_bits_out = max_bits;
+        shift_out = shift;
+        return true;
+    }
+
     size_t query_tile_order_workspace_bytes(uint32_t n_tiles, cudaStream_t stream) {
         if (n_tiles == 0) {
             return 0;
@@ -1203,6 +1250,68 @@ namespace gsplat_lfs {
             [&](void* workspace, size_t& workspace_bytes) {
                 return cub::DeviceRadixSort::SortPairs(
                     workspace, workspace_bytes, d_keys, d_values, n, 0, 32, stream);
+            });
+        return d_values.Current();
+    }
+
+    __global__ void depth_order_keys_u24_kernel(
+        const float* __restrict__ depths,
+        const int32_t* __restrict__ radii,
+        const uint32_t n,
+        const uint32_t min_bits,
+        const uint32_t max_bits,
+        const uint32_t shift,
+        uint32_t* __restrict__ keys,
+        int32_t* __restrict__ values) {
+        const uint32_t i = cg::this_grid().thread_rank();
+        if (i >= n) {
+            return;
+        }
+        const bool culled = radii != nullptr && (radii[i * 2] <= 0 || radii[i * 2 + 1] <= 0);
+        uint32_t key = 0x00ffffffu;
+        if (!culled) {
+            const float d = depths[i];
+            if (isfinite(d) && d > 0.0f) {
+                const uint32_t bits = __float_as_uint(d);
+                const uint32_t clamped =
+                    (bits <= min_bits) ? 0u : ((bits >= max_bits) ? (max_bits - min_bits) : (bits - min_bits));
+                key = min(0x00fffffeu, clamped >> shift);
+            }
+        }
+        keys[i] = key;
+        values[i] = static_cast<int32_t>(i);
+    }
+
+    const int32_t* sort_by_depth_u24(
+        const float* depths,
+        const uint32_t n,
+        uint32_t* keys,
+        uint32_t* keys_alt,
+        int32_t* values,
+        int32_t* values_alt,
+        const uint32_t min_bits,
+        const uint32_t max_bits,
+        const uint32_t shift,
+        cudaStream_t stream,
+        const int32_t* radii,
+        void* explicit_cub_ws,
+        size_t explicit_cub_ws_bytes) {
+        if (n == 0) {
+            return values;
+        }
+        // Start values in values_alt so the 3-pass (odd) 8-bit Onesweep sort lands directly
+        // in values without a trailing D2D copy.
+        depth_order_keys_u24_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+            depths, radii, n, min_bits, max_bits, shift, keys, values_alt);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.depth_order_keys_u24");
+        cub::DoubleBuffer<uint32_t> d_keys(keys, keys_alt);
+        cub::DoubleBuffer<int32_t> d_values(values_alt, values);
+        run_cub_with_optional_ws(
+            "cub::DeviceRadixSort::SortPairs (depth order u24)", stream,
+            explicit_cub_ws, explicit_cub_ws_bytes,
+            [&](void* workspace, size_t& workspace_bytes) {
+                return cub::DeviceRadixSort::SortPairs(
+                    workspace, workspace_bytes, d_keys, d_values, n, 0, 24, stream);
             });
         return d_values.Current();
     }

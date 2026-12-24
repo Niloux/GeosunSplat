@@ -2658,7 +2658,7 @@ namespace geosun::splat::app {
             }
             if (const auto* bg = trainer_->getBilateralGrid();
                 bg != nullptr && estimated_payload_bytes != std::numeric_limits<size_t>::max()) {
-                // grids + exp_avg + exp_avg_sq (3 fp32 tensors).
+                // grids (fp32, 4 B) + Codec8 packed moments (2 B) + warp bounds (0.5 B/elem -> <= 7 B/elem).
                 const size_t slice_elems =
                     static_cast<size_t>(std::max(0, bg->num_images())) *
                     static_cast<size_t>(std::max(0, bg->channels())) *
@@ -2666,8 +2666,8 @@ namespace geosun::splat::app {
                     static_cast<size_t>(std::max(0, bg->grid_height())) *
                     static_cast<size_t>(std::max(0, bg->grid_width()));
                 const size_t bg_bytes =
-                    slice_elems <= std::numeric_limits<size_t>::max() / (3u * sizeof(float))
-                        ? slice_elems * 3u * sizeof(float)
+                    slice_elems <= std::numeric_limits<size_t>::max() / size_t{7}
+                        ? slice_elems * size_t{7}
                         : std::numeric_limits<size_t>::max();
                 estimated_payload_bytes =
                     bg_bytes <= std::numeric_limits<size_t>::max() - estimated_payload_bytes

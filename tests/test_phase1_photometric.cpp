@@ -3876,7 +3876,7 @@ TEST(Phase1PhotometricTest, CameraLightFrameGateCheckpointV5RoundTrip) {
         EXPECT_FLOAT_EQ(gates_after[i], gates_before[i]);
     }
 
-    // Verify load_checkpoint_appearance skips v5 BilateralGrid (both mod_frames==0 and >0) and restores PPISP!
+    // Verify load_checkpoint_appearance skips v6 BilateralGrid (both mod_frames==0 and >0) and restores PPISP!
     for (const int mod_n : {0, 4}) {
         SplatData splats(
             0,
@@ -3914,27 +3914,46 @@ TEST(Phase1PhotometricTest, CameraLightFrameGateCheckpointV5RoundTrip) {
     // Verify legacy v3 checkpoint deserialize infers image_step_count from last_step (>0 -> 1, 0 -> 0)
     // so resuming a pre-v4 checkpoint does not re-trigger visit-1 cold-start exposure init.
     {
-        BilateralGrid v5_nomod(2, 4, 4, 4, 100, cfg, BilateralGridParameterization::ExposureChroma);
-        Tensor grad_step = Tensor::full({3, 8, 8}, 0.02f, Device::CUDA, DataType::Float32);
-        v5_nomod.scheduler_step(); // step_ = 1 so last_step_[0] becomes 1 > 0
-        v5_nomod.zero_grad();
-        v5_nomod.backward_in_place(rgb, grad_step, 0, guide);
-        v5_nomod.step_image(0, 1.0f);
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::stringstream v3_ss(std::ios::in | std::ios::out | std::ios::binary);
+        auto write_v3 = [&](const auto& val) {
+            v3_ss.write(reinterpret_cast<const char*>(&val), sizeof(val));
+        };
+        const uint32_t magic = 0x4C464247u;
+        const uint32_t v3 = 3u;
+        write_v3(magic);
+        write_v3(v3);
+        write_v3(int32_t{2}); // num_images
+        write_v3(int32_t{4}); // grid_W
+        write_v3(int32_t{4}); // grid_H
+        write_v3(int32_t{4}); // grid_L
+        // Config schema v4 (72 bytes)
+        write_v3(uint32_t{4});
+        write_v3(uint32_t{72});
+        write_v3(double{cfg.lr});
+        write_v3(double{cfg.beta1});
+        write_v3(double{cfg.beta2});
+        write_v3(double{cfg.eps});
+        write_v3(int32_t{cfg.warmup_steps});
+        write_v3(double{cfg.warmup_start_factor});
+        write_v3(double{cfg.final_lr_factor});
+        write_v3(int32_t{1}); // ExposureChroma
+        write_v3(int32_t{0}); // reserved
+        write_v3(int32_t{cfg.per_image_adam ? 1 : 0});
+        write_v3(int32_t{cfg.charbonnier_tv ? 1 : 0});
+        write_v3(float{cfg.zero_prior_weight});
+        // Optimizer metadata
+        write_v3(int64_t{2});
+        write_v3(double{cfg.lr});
+        write_v3(double{cfg.lr});
+        write_v3(int32_t{100});
+        const Tensor zeros_grid = Tensor::zeros({2, 9, 4, 4, 4}, Device::CPU, DataType::Float32);
+        v3_ss << zeros_grid << zeros_grid << zeros_grid;
+        const std::array<int64_t, 2> legacy_last_step = {1, 0};
+        v3_ss.write(reinterpret_cast<const char*>(legacy_last_step.data()), sizeof(legacy_last_step));
 
-        std::stringstream v5_ss(std::ios::in | std::ios::out | std::ios::binary);
-        v5_nomod.serialize(v5_ss);
-        std::string payload = v5_ss.str();
-        // v5 appends image_steps (2 * 8B) + mod_frames (4B) right after v3's last_step.
-        const size_t suffix_bytes = 2 * sizeof(int64_t) + sizeof(int32_t);
-        ASSERT_GT(payload.size(), suffix_bytes + 8);
-        payload.resize(payload.size() - suffix_bytes);
-        const uint32_t v3 = 3;
-        std::memcpy(payload.data() + sizeof(uint32_t), &v3, sizeof(v3));
-
-        std::istringstream v3_is(payload, std::ios::binary);
+        v3_ss.seekg(0);
         BilateralGrid v3_loaded(1, 1, 1, 1, 1);
-        v3_loaded.deserialize(v3_is);
+        v3_loaded.deserialize(v3_ss);
         EXPECT_EQ(v3_loaded.image_step_count(0), 1);
         EXPECT_EQ(v3_loaded.image_step_count(1), 0);
     }

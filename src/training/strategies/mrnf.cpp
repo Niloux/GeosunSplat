@@ -473,6 +473,7 @@ namespace geosun::splat::training {
         using namespace geosun::splat::core;
 
         _topology_frozen = false;
+        _pending_noise_steps = 0;
         reset_exchange_state();
         auto resolved_params = optimParams;
         resolved_params.resolve_mrnf_capacity_defaults();
@@ -959,7 +960,7 @@ namespace geosun::splat::training {
                 _pending_fused_peak_active = false;
             }
             if (_bounds_valid) {
-                inject_noise(iter);
+                maybe_inject_noise(iter, n, /*refining_this_iter=*/false);
             }
             return;
         }
@@ -1060,7 +1061,7 @@ namespace geosun::splat::training {
             }
 
             if (_bounds_valid) {
-                inject_noise(iter);
+                maybe_inject_noise(iter, n, refining_this_iter);
             }
             if (peak_rows_on() && !do_peak) {
                 fold_blend_peak(/*clear_step_peak=*/refining_this_iter);
@@ -1073,7 +1074,7 @@ namespace geosun::splat::training {
             }
 
             if (_bounds_valid) {
-                inject_noise(iter);
+                maybe_inject_noise(iter, n, refining_this_iter);
             }
             if (peak_rows_on()) {
                 // Keep _step_blend_peak intact through AdamOptimizer::step() on non-refining
@@ -2744,7 +2745,29 @@ namespace geosun::splat::training {
         sync_ray_depth();
     }
 
-    void MRNF::inject_noise(int iter) {
+    void MRNF::maybe_inject_noise(const int iter, const size_t n, const bool refining_this_iter) {
+        if (_params != nullptr && _params->means_noise_weight <= 0.0f) {
+            _pending_noise_steps = 0;
+            return;
+        }
+        ++_pending_noise_steps;
+        // On large models (>= 262k splats), run SDE-equivalent stride-4 noise injection
+        // (scaling Gaussian std by sqrt(m) preserves exact Brownian variance m * sigma^2
+        // while cutting full-N noise scan bandwidth 4x). Always flush on refine or stop_refine.
+        constexpr size_t kNoiseStrideMinSplats = 262144u;
+        constexpr int kNoiseStride = 4;
+        const int stride = (n >= kNoiseStrideMinSplats) ? kNoiseStride : 1;
+        const bool at_stop = (_params != nullptr && (iter + 1) >= static_cast<int>(_params->stop_refine));
+        if (_pending_noise_steps >= stride || refining_this_iter || at_stop) {
+            const float amp = (_pending_noise_steps > 1)
+                                  ? std::sqrt(static_cast<float>(_pending_noise_steps))
+                                  : 1.0f;
+            inject_noise(iter, amp);
+            _pending_noise_steps = 0;
+        }
+    }
+
+    void MRNF::inject_noise(int iter, const float amplitude_scale) {
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (n == 0)
             return;
@@ -2774,7 +2797,7 @@ namespace geosun::splat::training {
                 _splat_data->opacity_raw().ptr<float>(),
                 vis.ptr<float>(),
                 lr_mean,
-                _params->means_noise_weight,
+                _params->means_noise_weight * amplitude_scale,
                 _bounds.median_size,
                 n, seed, noise_stream, chunk_aabb_ptr);
         }
@@ -3607,6 +3630,7 @@ namespace geosun::splat::training {
         _renders = geosun::splat::core::Tensor();
         _blend_peak_scale = 1.0;
         _retire_first_iter = -1;
+        _pending_noise_steps = 0;
         _edge_view_scores_clean = false;
         // Growth exchange importance is transient: after a resume it warms up again.
         reset_exchange_state();
@@ -3770,6 +3794,7 @@ namespace geosun::splat::training {
         std::swap(_camera_hull_valid, source._camera_hull_valid);
         std::swap(_bounds, source._bounds);
         std::swap(_bounds_valid, source._bounds_valid);
+        _pending_noise_steps = 0;
         std::swap(_refine_windows_since_bounds, source._refine_windows_since_bounds);
         std::swap(_median_splat_extent, source._median_splat_extent);
         std::swap(_median_splat_extent_valid, source._median_splat_extent_valid);

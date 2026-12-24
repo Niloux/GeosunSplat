@@ -3586,4 +3586,391 @@ namespace {
         }
     }
 
+    TEST(Phase2PerfTest, BilateralGridCodec8LegacyV5UpgradeAndTailDimensions) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        // 1) Non-multiple-of-32 slice (1x1x1x9 = 9 elements) + per_image_adam=false lazy decay (K > 1).
+        BilateralGrid::Config lazy_cfg;
+        lazy_cfg.lr = 0.05;
+        lazy_cfg.beta1 = 0.9;
+        lazy_cfg.beta2 = 0.99;
+        lazy_cfg.eps = 1e-8;
+        lazy_cfg.warmup_steps = 0;
+        lazy_cfg.per_image_adam = false;
+        lazy_cfg.charbonnier_tv = true;
+
+        BilateralGrid tail_grid(3, 1, 1, 1, 100, lazy_cfg);
+        const Tensor rgb = Tensor::full({3, 8, 8}, 0.5f, Device::CUDA);
+        const Tensor grad_out = Tensor::full({3, 8, 8}, 0.04f, Device::CUDA);
+        // Visit image 0, advance global step with images 1 and 2, then revisit image 0 (K = 5 > 1).
+        for (int img : {0, 1, 2, 1, 2, 0}) {
+            tail_grid.zero_grad();
+            (void)tail_grid.apply(rgb, img);
+            (void)tail_grid.backward(rgb, grad_out, img);
+            tail_grid.step_image(img, 0.01f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto tail_vals = tail_grid.grids().cpu().to_vector();
+        ASSERT_EQ(tail_vals.size(), 27u);
+        for (float v : tail_vals) {
+            EXPECT_TRUE(std::isfinite(v));
+        }
+        // Image 0 ch0 EV moved negative under positive dL/dRGB.
+        EXPECT_LT(tail_vals[0], -1e-3f);
+
+        // Round-trip v6 checkpoint on the tail-dimension grid and verify zero-grad momentum parity.
+        std::stringstream v6_ss(std::ios::in | std::ios::out | std::ios::binary);
+        tail_grid.serialize(v6_ss);
+        v6_ss.seekg(0);
+        BilateralGrid tail_loaded(1, 1, 1, 1, 10, lazy_cfg);
+        ASSERT_NO_THROW(tail_loaded.deserialize(v6_ss));
+        EXPECT_EQ(tail_loaded.grids().cpu().to_vector(), tail_vals);
+
+        tail_grid.zero_grad();
+        tail_grid.step_image(0, 0.0f);
+        tail_loaded.zero_grad();
+        tail_loaded.step_image(0, 0.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto after_orig_zero = tail_grid.grids().cpu().to_vector();
+        const auto after_v6_zero = tail_loaded.grids().cpu().to_vector();
+        EXPECT_EQ(after_v6_zero, after_orig_zero);
+        EXPECT_LT(after_v6_zero[0], tail_vals[0] - 1e-4f);
+
+        // Corrupt v6 checkpoint with inverted moment_bounds must fail loudly.
+        {
+            std::stringstream bad_v6(std::ios::in | std::ios::out | std::ios::binary);
+            auto write_u = [&](const auto& val) {
+                bad_v6.write(reinterpret_cast<const char*>(&val), sizeof(val));
+            };
+            write_u(uint32_t{0x4C464247u});
+            write_u(uint32_t{6u});
+            write_u(int32_t{1});
+            write_u(int32_t{1});
+            write_u(int32_t{1});
+            write_u(int32_t{1});
+            write_u(uint32_t{4});
+            write_u(uint32_t{72});
+            write_u(double{0.05});
+            write_u(double{0.9});
+            write_u(double{0.99});
+            write_u(double{1e-8});
+            write_u(int32_t{0});
+            write_u(double{0.01});
+            write_u(double{0.01});
+            write_u(int32_t{1});
+            write_u(int32_t{0});
+            write_u(int32_t{1});
+            write_u(int32_t{1});
+            write_u(float{0.0f});
+            write_u(int64_t{1});
+            write_u(double{0.05});
+            write_u(double{0.05});
+            write_u(int32_t{100});
+            const Tensor z_g = Tensor::zeros({1, 9, 1, 1, 1}, Device::CPU, DataType::Float32);
+            const Tensor z_p = Tensor::zeros({1, 18}, Device::CPU, DataType::UInt8);
+            const Tensor bad_b = Tensor::from_vector({1.0f, -1.0f, 0.0f, 0.0f}, {1, 1, 4}, Device::CPU);
+            bad_v6 << z_g << z_p << bad_b;
+            const int64_t z64 = 0;
+            write_u(z64);
+            write_u(z64);
+            write_u(int32_t{0});
+            bad_v6.seekg(0);
+            BilateralGrid bad_loader(1, 1, 1, 1, 10, lazy_cfg);
+            EXPECT_THROW(bad_loader.deserialize(bad_v6), std::runtime_error);
+        }
+
+        // 2) Authentic legacy v5 FP32 checkpoint deserializes cleanly into Codec8 moments.
+        constexpr int kN = 2;
+        constexpr int kW = 2;
+        constexpr int kH = 2;
+        constexpr int kL = 2;
+        constexpr int kC = 9;
+        const size_t slice_elems = static_cast<size_t>(kC * kL * kH * kW);
+        std::vector<float> h_grids(static_cast<size_t>(kN) * slice_elems, 0.0f);
+        std::vector<float> h_avg(static_cast<size_t>(kN) * slice_elems, 0.0f);
+        std::vector<float> h_avg_sq(static_cast<size_t>(kN) * slice_elems, 0.0f);
+        for (size_t i = 0; i < h_grids.size(); ++i) {
+            h_grids[i] = 0.02f * std::sin(static_cast<float>(i) * 0.37f);
+            h_avg[i] = (i % 2u == 0u ? 1.0f : -1.0f) * (1e-3f + 2e-4f * static_cast<float>(i % 7u));
+            h_avg_sq[i] = 1e-5f * static_cast<float>(1u + (i % 11u));
+        }
+        const TensorShape grid_shape{static_cast<size_t>(kN), static_cast<size_t>(kC),
+                                     static_cast<size_t>(kL), static_cast<size_t>(kH), static_cast<size_t>(kW)};
+        const Tensor t_grids = Tensor::from_vector(h_grids, grid_shape, Device::CPU);
+        const Tensor t_avg = Tensor::from_vector(h_avg, grid_shape, Device::CPU);
+        const Tensor t_avg_sq = Tensor::from_vector(h_avg_sq, grid_shape, Device::CPU);
+
+        std::stringstream v5_ss(std::ios::in | std::ios::out | std::ios::binary);
+        auto write_le = [&](const auto& val) {
+            v5_ss.write(reinterpret_cast<const char*>(&val), sizeof(val));
+        };
+        const uint32_t magic = 0x4C464247u;
+        const uint32_t v5_ver = 5u;
+        write_le(magic);
+        write_le(v5_ver);
+        write_le(static_cast<int32_t>(kN));
+        write_le(static_cast<int32_t>(kW));
+        write_le(static_cast<int32_t>(kH));
+        write_le(static_cast<int32_t>(kL));
+        // Config schema v4 (72 bytes)
+        write_le(uint32_t{4});
+        write_le(uint32_t{72});
+        write_le(double{0.05});   // lr
+        write_le(double{0.8});    // beta1
+        write_le(double{0.95});   // beta2
+        write_le(double{1e-8});   // eps
+        write_le(int32_t{0});     // warmup_steps
+        write_le(double{0.01});   // warmup_start_factor
+        write_le(double{0.05});   // final_lr_factor
+        write_le(int32_t{1});     // ExposureChroma
+        write_le(int32_t{0});     // reserved
+        write_le(int32_t{1});     // per_image_adam
+        write_le(int32_t{1});     // charbonnier_tv
+        write_le(float{0.002f});  // zero_prior_weight
+        // Optimizer metadata
+        write_le(int64_t{42});    // step
+        write_le(double{0.04});   // current_lr
+        write_le(double{0.05});   // initial_lr
+        write_le(int32_t{1000});  // total_iterations
+        v5_ss << t_grids << t_avg << t_avg_sq;
+        const std::array<int64_t, 2> last_steps = {40, 41};
+        const std::array<int64_t, 2> img_steps = {10, 12};
+        v5_ss.write(reinterpret_cast<const char*>(last_steps.data()), sizeof(last_steps));
+        v5_ss.write(reinterpret_cast<const char*>(img_steps.data()), sizeof(img_steps));
+        write_le(int32_t{0});     // num_mod_frames
+
+        v5_ss.seekg(0);
+        BilateralGrid upgraded(1, 1, 1, 1, 10, lazy_cfg);
+        ASSERT_NO_THROW(upgraded.deserialize(v5_ss));
+        EXPECT_EQ(upgraded.grids().cpu().to_vector(), h_grids);
+
+        // Step upgraded v5 grid with ZERO gradient & ZERO TV to prove Codec8 transcoded moments
+        // drive the analytic Adam momentum update within 8-bit quantization accuracy.
+        upgraded.zero_grad();
+        upgraded.step_image(0, 0.0f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto after_step = upgraded.grids().cpu().to_vector();
+        const double bc1_rcp = 1.0 / (1.0 - std::pow(0.8, 11.0));
+        const double bc2_sqrt_rcp = 1.0 / std::sqrt(1.0 - std::pow(0.95, 11.0));
+        for (size_t i = 0; i < slice_elems; ++i) {
+            ASSERT_TRUE(std::isfinite(after_step[i]));
+            const double m_new = 0.8 * static_cast<double>(h_avg[i]);
+            const double v_new = 0.95 * static_cast<double>(h_avg_sq[i]);
+            const double expected_delta =
+                -0.04 * (m_new * bc1_rcp) / (std::sqrt(v_new) * bc2_sqrt_rcp + 1e-8);
+            const double actual_delta = static_cast<double>(after_step[i]) - static_cast<double>(h_grids[i]);
+            EXPECT_NEAR(actual_delta, expected_delta, 1.5e-3) << "v5 zero-grad momentum cell " << i;
+        }
+
+        // Legacy v5 checkpoint with NaN moment must fail loudly instead of UB.
+        {
+            std::vector<float> bad_avg = h_avg;
+            bad_avg[3] = std::numeric_limits<float>::quiet_NaN();
+            const Tensor t_bad_avg = Tensor::from_vector(bad_avg, grid_shape, Device::CPU);
+            std::stringstream bad_v5(std::ios::in | std::ios::out | std::ios::binary);
+            auto write_b = [&](const auto& val) {
+                bad_v5.write(reinterpret_cast<const char*>(&val), sizeof(val));
+            };
+            write_b(magic);
+            write_b(v5_ver);
+            write_b(static_cast<int32_t>(kN));
+            write_b(static_cast<int32_t>(kW));
+            write_b(static_cast<int32_t>(kH));
+            write_b(static_cast<int32_t>(kL));
+            write_b(uint32_t{4});
+            write_b(uint32_t{72});
+            write_b(double{0.05});
+            write_b(double{0.8});
+            write_b(double{0.95});
+            write_b(double{1e-8});
+            write_b(int32_t{0});
+            write_b(double{0.01});
+            write_b(double{0.05});
+            write_b(int32_t{1});
+            write_b(int32_t{0});
+            write_b(int32_t{1});
+            write_b(int32_t{1});
+            write_b(float{0.002f});
+            write_b(int64_t{42});
+            write_b(double{0.04});
+            write_b(double{0.05});
+            write_b(int32_t{1000});
+            bad_v5 << t_grids << t_bad_avg << t_avg_sq;
+            bad_v5.write(reinterpret_cast<const char*>(last_steps.data()), sizeof(last_steps));
+            bad_v5.write(reinterpret_cast<const char*>(img_steps.data()), sizeof(img_steps));
+            write_b(int32_t{0});
+            bad_v5.seekg(0);
+            BilateralGrid bad_v5_loader(1, 1, 1, 1, 10, lazy_cfg);
+            EXPECT_THROW(bad_v5_loader.deserialize(bad_v5), std::runtime_error);
+        }
+    }
+
+    TEST(Phase2PerfTest, SortByDepthU24MonotonicPrecisionAndFallback) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        // 1) Parameter derivation & fallback checks.
+        uint32_t min_b = 0, max_b = 0, shift = 0;
+        ASSERT_TRUE(gsplat_lfs::compute_depth_u24_key_params(0.05f, 1000.0f, min_b, max_b, shift));
+        EXPECT_EQ(shift, 3u); // 20 mantissa bits (~0.000095% relative precision)
+        ASSERT_TRUE(gsplat_lfs::compute_depth_u24_key_params(0.01f, 10000.0f, min_b, max_b, shift));
+        EXPECT_EQ(shift, 4u); // 19 mantissa bits (~0.00019% relative precision)
+        EXPECT_FALSE(gsplat_lfs::compute_depth_u24_key_params(0.0f, 100.0f, min_b, max_b, shift));
+        EXPECT_FALSE(gsplat_lfs::compute_depth_u24_key_params(-0.1f, 100.0f, min_b, max_b, shift));
+        EXPECT_FALSE(gsplat_lfs::compute_depth_u24_key_params(10.0f, 5.0f, min_b, max_b, shift));
+        EXPECT_FALSE(gsplat_lfs::compute_depth_u24_key_params(1e-12f, 1e12f, min_b, max_b, shift));
+        EXPECT_FALSE(gsplat_lfs::compute_depth_u24_key_params(
+            0.05f, std::numeric_limits<float>::infinity(), min_b, max_b, shift));
+
+        // 2) End-to-end GPU u24 sort on [0.05, 1000] with sub-millimeter separation & edge cases.
+        ASSERT_TRUE(gsplat_lfs::compute_depth_u24_key_params(0.05f, 1000.0f, min_b, max_b, shift));
+        const float kInf = std::numeric_limits<float>::infinity();
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const std::vector<float> depths_h = {
+            10.0001f, // 0 (100 um separation vs 10.0 at 10m -> resolved cleanly by 20 mantissa bits)
+            kNan,     // 1 -> tail (0x00ffffff)
+            0.05f,    // 2
+            10.0f,    // 3
+            500.0f,   // 4
+            1.0f,     // 5 culled -> tail
+            0.01f,    // 6 below near -> clamped to 0
+            kInf,     // 7 -> tail
+            2.5f,     // 8
+            1500.0f,  // 9 above far -> clamped to <= 0x00fffffe (strictly before tail)
+            -1.0f,    // 10 negative -> tail
+            1.00001f, // 11 (10 um separation vs 1.00002)
+            1.00002f, // 12
+        };
+        const uint32_t n = static_cast<uint32_t>(depths_h.size());
+        std::vector<int32_t> radii_h(n * 2u, 4);
+        radii_h[5u * 2u + 0u] = 0;
+        radii_h[5u * 2u + 1u] = 0;
+
+        const Tensor d_depths = Tensor::from_vector(depths_h, {n}, Device::CUDA);
+        const Tensor d_radii = Tensor::from_vector(radii_h, {n, 2}, Device::CUDA);
+        Tensor d_k0 = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+        Tensor d_k1 = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+        Tensor d_v0 = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+        Tensor d_v1 = Tensor::empty({n}, Device::CUDA, DataType::Int32);
+        const size_t ws_bytes = gsplat_lfs::query_depth_sort_workspace_bytes_u24(n, nullptr);
+        Tensor d_ws = Tensor::empty({std::max<size_t>(ws_bytes, 1u)}, Device::CUDA, DataType::UInt8);
+
+        const int32_t* const sorted_ptr = gsplat_lfs::sort_by_depth_u24(
+            d_depths.ptr<float>(), n,
+            reinterpret_cast<uint32_t*>(d_k0.data_ptr()),
+            reinterpret_cast<uint32_t*>(d_k1.data_ptr()),
+            d_v0.ptr<int32_t>(), d_v1.ptr<int32_t>(),
+            min_b, max_b, shift, nullptr, d_radii.ptr<int32_t>(),
+            d_ws.data_ptr(), ws_bytes);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<int32_t> ord(n);
+        ASSERT_EQ(cudaMemcpy(ord.data(), sorted_ptr, n * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+
+        auto pos_of = [&](const int32_t idx) -> size_t {
+            const auto it = std::find(ord.begin(), ord.end(), idx);
+            EXPECT_NE(it, ord.end());
+            return static_cast<size_t>(it - ord.begin());
+        };
+
+        EXPECT_LT(pos_of(2), pos_of(11));  // 0.05 < 1.00001
+        EXPECT_LT(pos_of(6), pos_of(11));  // 0.01 (clamped to near) < 1.00001
+        EXPECT_LT(pos_of(11), pos_of(12)); // 1.00001 < 1.00002 (10 um at 1m)
+        EXPECT_LT(pos_of(12), pos_of(8));  // 1.00002 < 2.5
+        EXPECT_LT(pos_of(8), pos_of(3));   // 2.5 < 10.0
+        EXPECT_LT(pos_of(3), pos_of(0));   // 10.0 < 10.0001 (100 um at 10m)
+        EXPECT_LT(pos_of(0), pos_of(4));   // 10.0001 < 500.0
+        EXPECT_LT(pos_of(4), pos_of(9));   // 500.0 < 1500.0 (clamped to far)
+        // Culled (5), NaN (1), +Inf (7), and negative (10) must sit in the last 4 slots.
+        EXPECT_GE(pos_of(1), n - 4u);
+        EXPECT_GE(pos_of(5), n - 4u);
+        EXPECT_GE(pos_of(7), n - 4u);
+        EXPECT_GE(pos_of(10), n - 4u);
+        EXPECT_LT(pos_of(9), n - 4u);
+
+        // 3) Multi-block 3-pass Onesweep path (n = 65536): verify monotonic order, tail placement,
+        //    and zero-copy direct landing into d_v0 (values).
+        uint32_t mb_min = 0, mb_max = 0, mb_shift = 0;
+        ASSERT_TRUE(gsplat_lfs::compute_depth_u24_key_params(0.01f, 10000.0f, mb_min, mb_max, mb_shift));
+        constexpr uint32_t kBigN = 65536u;
+        std::vector<float> big_depths(kBigN);
+        std::vector<int32_t> big_radii(kBigN * 2u, 4);
+        uint32_t expected_tail = 0u;
+        for (uint32_t i = 0; i < kBigN; ++i) {
+            if (i % 1024u == 0u) {
+                big_depths[i] = kNan;
+                ++expected_tail;
+            } else if (i % 1024u == 1u) {
+                big_depths[i] = kInf;
+                ++expected_tail;
+            } else if (i % 1024u == 2u) {
+                big_depths[i] = -2.0f;
+                ++expected_tail;
+            } else if (i % 1024u == 3u) {
+                big_depths[i] = 5.0f;
+                big_radii[i * 2u + 0u] = 0;
+                big_radii[i * 2u + 1u] = 0;
+                ++expected_tail;
+            } else {
+                const uint32_t h = (i * 2654435761u) ^ (i >> 7);
+                const float frac = static_cast<float>(h & 0xffffffu) / static_cast<float>(0x1000000u);
+                big_depths[i] = 0.005f * std::pow(4.0e6f, frac); // spans below near to above far
+            }
+        }
+        const Tensor db_d = Tensor::from_vector(big_depths, {kBigN}, Device::CUDA);
+        const Tensor db_r = Tensor::from_vector(big_radii, {kBigN, 2}, Device::CUDA);
+        Tensor db_k0 = Tensor::empty({kBigN}, Device::CUDA, DataType::Int32);
+        Tensor db_k1 = Tensor::empty({kBigN}, Device::CUDA, DataType::Int32);
+        Tensor db_v0 = Tensor::empty({kBigN}, Device::CUDA, DataType::Int32);
+        Tensor db_v1 = Tensor::empty({kBigN}, Device::CUDA, DataType::Int32);
+        const size_t big_ws = gsplat_lfs::query_depth_sort_workspace_bytes_u24(kBigN, nullptr);
+        Tensor db_ws = Tensor::empty({std::max<size_t>(big_ws, 1u)}, Device::CUDA, DataType::UInt8);
+
+        const int32_t* const big_sorted_ptr = gsplat_lfs::sort_by_depth_u24(
+            db_d.ptr<float>(), kBigN,
+            reinterpret_cast<uint32_t*>(db_k0.data_ptr()),
+            reinterpret_cast<uint32_t*>(db_k1.data_ptr()),
+            db_v0.ptr<int32_t>(), db_v1.ptr<int32_t>(),
+            mb_min, mb_max, mb_shift, nullptr, db_r.ptr<int32_t>(),
+            db_ws.data_ptr(), big_ws);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        // 3-pass Onesweep flips 3 times from values_alt -> values, landing directly in db_v0.
+        EXPECT_EQ(big_sorted_ptr, db_v0.ptr<int32_t>());
+
+        std::vector<int32_t> big_ord(kBigN);
+        ASSERT_EQ(cudaMemcpy(big_ord.data(), big_sorted_ptr, kBigN * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        auto make_u24_key = [&](const int32_t idx) -> uint32_t {
+            if (big_radii[static_cast<size_t>(idx) * 2u] <= 0) {
+                return 0x00ffffffu;
+            }
+            const float d = big_depths[static_cast<size_t>(idx)];
+            if (!std::isfinite(d) || d <= 0.0f) {
+                return 0x00ffffffu;
+            }
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &d, sizeof(uint32_t));
+            const uint32_t clamped =
+                (bits <= mb_min) ? 0u : ((bits >= mb_max) ? (mb_max - mb_min) : (bits - mb_min));
+            return std::min<uint32_t>(0x00fffffeu, clamped >> mb_shift);
+        };
+        uint32_t prev_key = 0u;
+        for (uint32_t i = 0; i < kBigN; ++i) {
+            const uint32_t key = make_u24_key(big_ord[i]);
+            EXPECT_GE(key, prev_key) << "non-monotonic key at position " << i;
+            if (i < kBigN - expected_tail) {
+                EXPECT_LT(key, 0x00ffffffu) << "tail sentinel leaked before end at " << i;
+            } else {
+                EXPECT_EQ(key, 0x00ffffffu) << "valid element pushed into tail at " << i;
+            }
+            prev_key = key;
+        }
+    }
+
 } // namespace

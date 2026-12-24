@@ -2449,3 +2449,98 @@ TEST(MRNFStrategyTest, Fp16ResidentStatsCompactionSaturationOverflowGuardAndLega
     EXPECT_EQ(mrnf._renders.cpu().to_vector(), loaded_rnd);
     EXPECT_EQ(mrnf._rendered_count.cpu().to_vector(), loaded_rc);
 }
+
+TEST(MRNFStrategyTest, NoiseStride4FlushesAndScalesAmplitude) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 16;
+    auto splats = make_test_splats(N);
+    // Low opacity so MRNF noise injection produces observable position jitter.
+    splats.opacity_raw().fill_(-4.0f);
+    MRNF mrnf(splats);
+
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 100;
+    opt.iterations = 1000;
+    opt.stop_refine = 100;
+    opt.means_noise_weight = 10.0f;
+    opt.means_lr = 1e-3f;
+    opt.seed = 424242ULL;
+    mrnf.initialize(opt);
+    ASSERT_TRUE(mrnf._bounds_valid);
+    mrnf._splat_data->_densification_info.slice(0, 2, 3).fill_(1.0f);
+
+    // 1) Small model (n < 262144): stride=1 flushes immediately every call.
+    const auto before_small = splats.means().cpu().to_vector();
+    mrnf.maybe_inject_noise(/*iter=*/10, N, /*refining_this_iter=*/false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(mrnf._pending_noise_steps, 0);
+    const auto after_small = splats.means().cpu().to_vector();
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < before_small.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(after_small[i] - before_small[i]));
+    }
+    EXPECT_GT(max_diff, 1e-6f);
+
+    // 2) Simulated large model (n >= 262144 passed to maybe_inject_noise): accumulates 3 silent
+    //    steps and flushes on the 4th step with exact sqrt(4) = 2x amplitude scaling, or early on
+    //    refining_this_iter / stop_refine.
+    // Initialize an identical clean pair so both share identical _bounds.median_size and unclipped noise.
+    auto ref_splats = make_test_splats(N);
+    ref_splats.opacity_raw().fill_(-4.0f);
+    MRNF ref_mrnf(ref_splats);
+    ref_mrnf.initialize(opt);
+    ref_mrnf._splat_data->_densification_info.slice(0, 2, 3).fill_(1.0f);
+    splats.means().copy_from(ref_splats.means());
+    const auto before_stride = splats.means().cpu().to_vector();
+    ref_mrnf.inject_noise(/*iter=*/14, 1.0f);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto after_ref1 = ref_splats.means().cpu().to_vector();
+
+    mrnf.maybe_inject_noise(/*iter=*/11, 300000u, /*refining_this_iter=*/false);
+    mrnf.maybe_inject_noise(/*iter=*/12, 300000u, /*refining_this_iter=*/false);
+    mrnf.maybe_inject_noise(/*iter=*/13, 300000u, /*refining_this_iter=*/false);
+    EXPECT_EQ(mrnf._pending_noise_steps, 3);
+    EXPECT_EQ(splats.means().cpu().to_vector(), before_stride);
+
+    // 4th step triggers sqrt(4)=2x flush and resets pending steps to 0.
+    mrnf.maybe_inject_noise(/*iter=*/14, 300000u, /*refining_this_iter=*/false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(mrnf._pending_noise_steps, 0);
+    const auto after_stride4 = splats.means().cpu().to_vector();
+    float max_delta1 = 0.0f;
+    for (size_t i = 0; i < before_stride.size(); ++i) {
+        const float d1 = after_ref1[i] - before_stride[i];
+        const float d4 = after_stride4[i] - before_stride[i];
+        max_delta1 = std::max(max_delta1, std::fabs(d1));
+        EXPECT_NEAR(d4, 2.0f * d1, 1e-4f * std::max(1.0f, std::fabs(d1))) << "coord " << i;
+    }
+    EXPECT_GT(max_delta1, 1e-6f);
+
+    // Early flush on refining_this_iter mutates means and resets counter.
+    const auto before_ref_flush = splats.means().cpu().to_vector();
+    mrnf.maybe_inject_noise(/*iter=*/15, 300000u, /*refining_this_iter=*/false);
+    EXPECT_EQ(mrnf._pending_noise_steps, 1);
+    EXPECT_EQ(splats.means().cpu().to_vector(), before_ref_flush);
+    mrnf.maybe_inject_noise(/*iter=*/16, 300000u, /*refining_this_iter=*/true);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(mrnf._pending_noise_steps, 0);
+    EXPECT_NE(splats.means().cpu().to_vector(), before_ref_flush);
+
+    // Early flush on iter + 1 == stop_refine mutates means and resets counter.
+    const auto before_stop_flush = splats.means().cpu().to_vector();
+    mrnf.maybe_inject_noise(/*iter=*/99, 300000u, /*refining_this_iter=*/false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(mrnf._pending_noise_steps, 0);
+    EXPECT_NE(splats.means().cpu().to_vector(), before_stop_flush);
+
+    // Zero noise weight resets pending steps without mutating means.
+    opt.means_noise_weight = 0.0f;
+    mrnf.set_optimization_params(opt);
+    const auto before_zero = splats.means().cpu().to_vector();
+    mrnf._pending_noise_steps = 2;
+    mrnf.maybe_inject_noise(/*iter=*/20, 300000u, /*refining_this_iter=*/false);
+    EXPECT_EQ(mrnf._pending_noise_steps, 0);
+    EXPECT_EQ(splats.means().cpu().to_vector(), before_zero);
+}

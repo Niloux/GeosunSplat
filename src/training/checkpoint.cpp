@@ -338,7 +338,7 @@ namespace geosun::splat::training {
             if (appearance_read<uint32_t>(source) != 0x4C464247)
                 throw std::runtime_error("Invalid appearance checkpoint grid");
             const auto version = appearance_read<uint32_t>(source);
-            if (version < 1 || version > 5)
+            if (version < 1 || version > 6)
                 throw std::runtime_error("Unsupported appearance checkpoint grid version");
             const auto images = appearance_read<int>(source);
             if (images <= 0)

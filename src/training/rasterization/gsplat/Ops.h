@@ -119,7 +119,9 @@ namespace gsplat_lfs {
         const IntersectQueuedFn& before_count_wait = {},
         const IntersectArenaHooks* arena_hooks = nullptr,
         bool allow_speculative = false,
-        int64_t spec_cap_override = 0);
+        int64_t spec_cap_override = 0,
+        float near_plane = 0.0f,
+        float far_plane = 0.0f);
 
     void launch_gather_band_counts_kernel(
         const int32_t* tiles_per_gauss,

@@ -11,6 +11,7 @@
 #include "core/logger.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
+#include "training/joint_adam_codec.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -33,7 +34,75 @@ namespace geosun::splat::training {
     namespace {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C464247; // "LFBG"
         constexpr uint32_t CHECKPOINT_MIN_VERSION = 1;
-        constexpr uint32_t CHECKPOINT_VERSION = 5;
+        constexpr uint32_t CHECKPOINT_VERSION = 6;
+
+        void encode_legacy_fp32_moments_to_joint8(
+            const float* exp_avg,
+            const float* exp_avg_sq,
+            const size_t num_images,
+            const size_t slice_elems,
+            const size_t bounds_blocks,
+            uint8_t* packed_out,
+            float* bounds_out) {
+            using Codec8 = joint_adam::Codec<8>;
+            constexpr size_t kBlock = static_cast<size_t>(joint_adam::kBlockSize);
+            std::array<float, kBlock> u_buf{};
+            std::array<float, kBlock> s_buf{};
+            for (size_t img = 0; img < num_images; ++img) {
+                const float* const m_slice = exp_avg + img * slice_elems;
+                const float* const v_slice = exp_avg_sq + img * slice_elems;
+                uint8_t* const p_slice = packed_out + img * slice_elems * 2u;
+                float* const b_slice = bounds_out + img * bounds_blocks * 4u;
+                for (size_t blk = 0; blk < bounds_blocks; ++blk) {
+                    const size_t base = blk * kBlock;
+                    const size_t count = std::min(kBlock, slice_elems - base);
+                    float umin = std::numeric_limits<float>::max();
+                    float umax = std::numeric_limits<float>::lowest();
+                    float smin = std::numeric_limits<float>::max();
+                    float smax = std::numeric_limits<float>::lowest();
+                    for (size_t j = 0; j < count; ++j) {
+                        const float m = m_slice[base + j];
+                        const float v = v_slice[base + j];
+                        if (!std::isfinite(m) || !std::isfinite(v)) {
+                            throw std::runtime_error(
+                                "Invalid BilateralGrid checkpoint: non-finite legacy optimizer moments");
+                        }
+                        float u = 0.0f;
+                        float ls = 0.0f;
+                        Codec8::g1g2_to_us(m, v, u, ls);
+                        if (!std::isfinite(u)) {
+                            u = 0.0f;
+                        }
+                        if (!std::isfinite(ls)) {
+                            ls = 0.0f;
+                        }
+                        u_buf[j] = u;
+                        s_buf[j] = ls;
+                        umin = std::min(umin, u);
+                        umax = std::max(umax, u);
+                        smin = std::min(smin, ls);
+                        smax = std::max(smax, ls);
+                    }
+                    if (!(umin <= umax) || !std::isfinite(umin) || !std::isfinite(umax) ||
+                        !std::isfinite(umax - umin)) {
+                        umin = 0.0f;
+                        umax = 0.0f;
+                    }
+                    if (!(smin <= smax) || !std::isfinite(smin) || !std::isfinite(smax) ||
+                        !std::isfinite(smax - smin)) {
+                        smin = 0.0f;
+                        smax = 0.0f;
+                    }
+                    b_slice[blk * 4u + 0u] = umin;
+                    b_slice[blk * 4u + 1u] = umax;
+                    b_slice[blk * 4u + 2u] = smin;
+                    b_slice[blk * 4u + 3u] = smax;
+                    for (size_t j = 0; j < count; ++j) {
+                        Codec8::encode_us(p_slice, base + j, u_buf[j], s_buf[j], umin, umax, smin, smax);
+                    }
+                }
+            }
+        }
         constexpr uint32_t CONFIG_SCHEMA_VERSION = 4;
         constexpr uint32_t CONFIG_SCHEMA_V1_BYTES = 52;
         constexpr uint32_t CONFIG_SCHEMA_V2_BYTES = 56;
@@ -293,8 +362,10 @@ namespace geosun::splat::training {
         const size_t height = static_cast<size_t>(grid_H);
         const size_t width = static_cast<size_t>(grid_W);
         grids_ = geosun::splat::core::Tensor::zeros({n, c, guidance, height, width}, geosun::splat::core::Device::CPU);
-        exp_avg_ = geosun::splat::core::Tensor::zeros(grids_.shape(), geosun::splat::core::Device::CPU);
-        exp_avg_sq_ = geosun::splat::core::Tensor::zeros(grids_.shape(), geosun::splat::core::Device::CPU);
+        packed_moments_ = geosun::splat::core::Tensor::zeros(
+            {n, slice_packed_bytes()}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::UInt8);
+        moment_bounds_ = geosun::splat::core::Tensor::zeros(
+            {n, slice_bounds_blocks(), size_t{4}}, geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
         allocate_resident_slots(/*zero_init_all=*/true);
         slice_grad_ = geosun::splat::core::Tensor::zeros(
             {c, guidance, height, width}, geosun::splat::core::Device::CUDA);
@@ -1164,10 +1235,15 @@ namespace geosun::splat::training {
         const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         const int slot = resident_slot(image_idx);
         slots_[static_cast<size_t>(slot)].dirty = true;
-        float* const exp_avg_sq = device_slice(resident_exp_avg_sq_, slot);
-        float* const exp_avg = device_slice(resident_exp_avg_, slot);
+        uint8_t* const packed = device_packed_slice(slot);
+        float* const bounds = device_bounds_slice(slot);
         float* const grad_ptr = slice_grad_.ptr<float>();
-        float* const grad_zero_ptr = zero_grad_after ? grad_ptr : nullptr;
+        const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
+                                     ? (static_cast<uint32_t>(
+                                            static_cast<uint64_t>(step_ + 1) ^
+                                            (static_cast<uint64_t>(image_idx) * 2654435761ull)) |
+                                        1u)
+                                     : 0u;
         if (config_.per_image_adam) {
             if (image_steps_.size() != static_cast<size_t>(num_images_)) {
                 image_steps_.assign(static_cast<size_t>(num_images_), 0);
@@ -1175,13 +1251,13 @@ namespace geosun::splat::training {
             const int64_t t = ++image_steps_[static_cast<size_t>(image_idx)];
             const float bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, static_cast<double>(t))));
             const float bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(config_.beta2, static_cast<double>(t))));
-            kernels::launch_bilateral_grid_adam_update(
-                device_slice(resident_grids_, slot), exp_avg,
-                exp_avg_sq, grad_ptr,
+            kernels::launch_bilateral_grid_adam_joint8_update(
+                device_slice(resident_grids_, slot), packed, bounds, grad_ptr,
                 static_cast<int>(slice_elements()),
                 static_cast<float>(current_lr_),
                 static_cast<float>(config_.beta1), static_cast<float>(config_.beta2),
-                bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps), stream, grad_zero_ptr);
+                bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps),
+                1.0f, 1.0f, sr_seed, stream, zero_grad_after);
             if (zero_grad_after) {
                 slice_grad_zeroed_ = true;
             }
@@ -1189,23 +1265,22 @@ namespace geosun::splat::training {
             return;
         }
         const int64_t K = step_ - last_step_[static_cast<size_t>(image_idx)];
+        float prev_m_scale = 1.0f;
+        float prev_v_scale = 1.0f;
         if (K > 1) {
             const double skipped = static_cast<double>(K - 1);
-            const float scale_avg = static_cast<float>(std::pow(config_.beta1, skipped));
-            const float scale_avg_sq = static_cast<float>(std::pow(config_.beta2, skipped));
-            kernels::launch_bilateral_grid_scale_moments(
-                exp_avg, exp_avg_sq,
-                static_cast<int>(slice_elements()), scale_avg, scale_avg_sq, stream);
+            prev_m_scale = static_cast<float>(std::pow(config_.beta1, skipped));
+            prev_v_scale = static_cast<float>(std::pow(config_.beta2, skipped));
         }
         float bc1_rcp, bc2_sqrt_rcp;
         compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
-        kernels::launch_bilateral_grid_adam_update(
-            device_slice(resident_grids_, slot), exp_avg,
-            exp_avg_sq, grad_ptr,
+        kernels::launch_bilateral_grid_adam_joint8_update(
+            device_slice(resident_grids_, slot), packed, bounds, grad_ptr,
             static_cast<int>(slice_elements()),
             static_cast<float>(current_lr_),
             static_cast<float>(config_.beta1), static_cast<float>(config_.beta2),
-            bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps), stream, grad_zero_ptr);
+            bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps),
+            prev_m_scale, prev_v_scale, sr_seed, stream, zero_grad_after);
         if (zero_grad_after) {
             slice_grad_zeroed_ = true;
         }
@@ -1296,8 +1371,19 @@ namespace geosun::splat::training {
                static_cast<size_t>(grid_width_);
     }
 
+    size_t BilateralGrid::slice_packed_bytes() const {
+        return joint_adam::packed_bytes(slice_elements(), 8);
+    }
+
+    size_t BilateralGrid::slice_bounds_blocks() const {
+        return joint_adam::n_bounds_for_prims(slice_elements());
+    }
+
     void BilateralGrid::allocate_resident_slots(const bool zero_init_all) {
-        const size_t per_image_bytes = 3u * slice_elements() * sizeof(float);
+        const size_t grid_bytes_per_img = slice_elements() * sizeof(float);
+        const size_t packed_bytes_per_img = slice_packed_bytes();
+        const size_t bounds_bytes_per_img = slice_bounds_blocks() * size_t{4} * sizeof(float);
+        const size_t per_image_bytes = grid_bytes_per_img + packed_bytes_per_img + bounds_bytes_per_img;
         size_t resident_budget = kMinResidentBytes;
         size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
@@ -1307,23 +1393,27 @@ namespace geosun::splat::training {
             std::max<size_t>(2u, resident_budget / std::max<size_t>(per_image_bytes, 1u));
         resident_slot_count_ =
             static_cast<int>(std::min<size_t>(static_cast<size_t>(num_images_), budget_slots));
+        const size_t slots_u = static_cast<size_t>(resident_slot_count_);
         const geosun::splat::core::TensorShape shape{
-            static_cast<size_t>(resident_slot_count_), static_cast<size_t>(channels_),
+            slots_u, static_cast<size_t>(channels_),
             static_cast<size_t>(grid_guidance_), static_cast<size_t>(grid_height_),
             static_cast<size_t>(grid_width_)};
         resident_grids_ = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA);
-        resident_exp_avg_ = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA);
-        resident_exp_avg_sq_ = geosun::splat::core::Tensor::empty(shape, geosun::splat::core::Device::CUDA);
-        slots_.assign(static_cast<size_t>(resident_slot_count_), ResidentSlot{});
+        resident_packed_moments_ = geosun::splat::core::Tensor::empty(
+            {slots_u, packed_bytes_per_img}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
+        resident_moment_bounds_ = geosun::splat::core::Tensor::empty(
+            {slots_u, slice_bounds_blocks(), size_t{4}}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        slots_.assign(slots_u, ResidentSlot{});
         image_to_slot_.assign(static_cast<size_t>(num_images_), -1);
         next_free_slot_ = 0;
         slot_clock_ = 0;
         if (zero_init_all && resident_slot_count_ == num_images_ && num_images_ > 0) {
             const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-            const size_t bytes = resident_grids_.bytes();
-            LFS_CUDA_CHECK(cudaMemsetAsync(resident_grids_.data_ptr(), 0, bytes, stream));
-            LFS_CUDA_CHECK(cudaMemsetAsync(resident_exp_avg_.data_ptr(), 0, bytes, stream));
-            LFS_CUDA_CHECK(cudaMemsetAsync(resident_exp_avg_sq_.data_ptr(), 0, bytes, stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(resident_grids_.data_ptr(), 0, resident_grids_.bytes(), stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(
+                resident_packed_moments_.data_ptr(), 0, resident_packed_moments_.bytes(), stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(
+                resident_moment_bounds_.data_ptr(), 0, resident_moment_bounds_.bytes(), stream));
             LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
             copy_stream_.reset();
             for (int i = 0; i < num_images_; ++i) {
@@ -1334,13 +1424,20 @@ namespace geosun::splat::training {
         }
         LOG_DEBUG("BilateralGrid resident cache: {}/{} slices on GPU ({:.1f} MiB, budget {:.1f} MiB)",
                   resident_slot_count_, num_images_,
-                  static_cast<double>(static_cast<size_t>(resident_slot_count_) * per_image_bytes) /
-                      (1024.0 * 1024.0),
+                  static_cast<double>(slots_u * per_image_bytes) / (1024.0 * 1024.0),
                   static_cast<double>(resident_budget) / (1024.0 * 1024.0));
     }
 
     float* BilateralGrid::device_slice(geosun::splat::core::Tensor& resident, const int slot) const {
         return resident.ptr<float>() + static_cast<size_t>(slot) * slice_elements();
+    }
+
+    uint8_t* BilateralGrid::device_packed_slice(const int slot) {
+        return resident_packed_moments_.ptr<uint8_t>() + static_cast<size_t>(slot) * slice_packed_bytes();
+    }
+
+    float* BilateralGrid::device_bounds_slice(const int slot) {
+        return resident_moment_bounds_.ptr<float>() + static_cast<size_t>(slot) * slice_bounds_blocks() * size_t{4};
     }
 
     int BilateralGrid::resident_slot(const int image_idx) {
@@ -1375,20 +1472,25 @@ namespace geosun::splat::training {
         }
         copy_stream_ = stream;
         const size_t elements = slice_elements();
-        const size_t host_offset = static_cast<size_t>(image_idx) * elements;
-        const std::array<std::pair<geosun::splat::core::Tensor*, geosun::splat::core::Tensor*>, 3> tensors{{
-            {&grids_, &resident_grids_},
-            {&exp_avg_, &resident_exp_avg_},
-            {&exp_avg_sq_, &resident_exp_avg_sq_},
-        }};
-        for (const auto& [host, device] : tensors) {
-            LFS_CUDA_CHECK(cudaMemcpyAsync(device_slice(*device, static_cast<int>(victim)),
-                                           host->ptr<float>() + host_offset, elements * sizeof(float),
-                                           cudaMemcpyHostToDevice, stream));
-        }
+        const size_t packed_bytes = slice_packed_bytes();
+        const size_t bounds_floats = slice_bounds_blocks() * size_t{4};
+        const size_t img_u = static_cast<size_t>(image_idx);
+        const int victim_i = static_cast<int>(victim);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            device_slice(resident_grids_, victim_i),
+            grids_.ptr<float>() + img_u * elements,
+            elements * sizeof(float), cudaMemcpyHostToDevice, stream));
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            device_packed_slice(victim_i),
+            packed_moments_.ptr<uint8_t>() + img_u * packed_bytes,
+            packed_bytes, cudaMemcpyHostToDevice, stream));
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            device_bounds_slice(victim_i),
+            moment_bounds_.ptr<float>() + img_u * bounds_floats,
+            bounds_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
         slots_[victim] = {.image = image_idx, .dirty = false, .last_use = ++slot_clock_};
-        image_to_slot_[static_cast<size_t>(image_idx)] = static_cast<int>(victim);
-        return static_cast<int>(victim);
+        image_to_slot_[static_cast<size_t>(image_idx)] = victim_i;
+        return victim_i;
     }
 
     void BilateralGrid::write_back(const int slot) const {
@@ -1403,17 +1505,21 @@ namespace geosun::splat::training {
         copy_stream_ = stream;
         auto& self = const_cast<BilateralGrid&>(*this);
         const size_t elements = slice_elements();
-        const size_t host_offset = static_cast<size_t>(state.image) * elements;
-        const std::array<std::pair<geosun::splat::core::Tensor*, geosun::splat::core::Tensor*>, 3> tensors{{
-            {&self.grids_, &self.resident_grids_},
-            {&self.exp_avg_, &self.resident_exp_avg_},
-            {&self.exp_avg_sq_, &self.resident_exp_avg_sq_},
-        }};
-        for (const auto& [host, device] : tensors) {
-            LFS_CUDA_CHECK(cudaMemcpyAsync(host->ptr<float>() + host_offset,
-                                           device_slice(*device, slot), elements * sizeof(float),
-                                           cudaMemcpyDeviceToHost, stream));
-        }
+        const size_t packed_bytes = slice_packed_bytes();
+        const size_t bounds_floats = slice_bounds_blocks() * size_t{4};
+        const size_t img_u = static_cast<size_t>(state.image);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            self.grids_.ptr<float>() + img_u * elements,
+            device_slice(self.resident_grids_, slot),
+            elements * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            self.packed_moments_.ptr<uint8_t>() + img_u * packed_bytes,
+            self.device_packed_slice(slot),
+            packed_bytes, cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            self.moment_bounds_.ptr<float>() + img_u * bounds_floats,
+            self.device_bounds_slice(slot),
+            bounds_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
         state.dirty = false;
     }
 
@@ -1602,7 +1708,7 @@ namespace geosun::splat::training {
         os.write(reinterpret_cast<const char*>(&total_iterations_), sizeof(total_iterations_));
 
         flush_resident();
-        os << grids_ << exp_avg_ << exp_avg_sq_;
+        os << grids_ << packed_moments_ << moment_bounds_;
         assert(last_step_.size() == static_cast<size_t>(num_images_));
         const size_t last_step_bytes = last_step_.size() * sizeof(int64_t);
         os.write(reinterpret_cast<const char*>(last_step_.data()),
@@ -1690,8 +1796,8 @@ namespace geosun::splat::training {
             throw std::runtime_error("Invalid BilateralGrid checkpoint: grid exceeds CUDA kernel index budget");
         }
 
-        geosun::splat::core::Tensor grids, exp_avg, exp_avg_sq;
-        is >> grids >> exp_avg >> exp_avg_sq;
+        geosun::splat::core::Tensor grids, moments_a, moments_b;
+        is >> grids >> moments_a >> moments_b;
 
         std::vector<int64_t> last_step(static_cast<size_t>(num_images), 0);
         if (version >= 3) {
@@ -1754,15 +1860,59 @@ namespace geosun::splat::training {
         const geosun::splat::core::TensorShape expected_shape{
             static_cast<size_t>(num_images), static_cast<size_t>(channels),
             static_cast<size_t>(grid_guidance), static_cast<size_t>(grid_height), static_cast<size_t>(grid_width)};
-        if (grids.dtype() != geosun::splat::core::DataType::Float32 || grids.shape() != expected_shape ||
-            exp_avg.dtype() != geosun::splat::core::DataType::Float32 || exp_avg.shape() != expected_shape ||
-            exp_avg_sq.dtype() != geosun::splat::core::DataType::Float32 || exp_avg_sq.shape() != expected_shape) {
-            throw std::runtime_error("Invalid BilateralGrid checkpoint tensor schema");
+        const size_t loaded_slice_elems =
+            static_cast<size_t>(channels) * static_cast<size_t>(grid_guidance) *
+            static_cast<size_t>(grid_height) * static_cast<size_t>(grid_width);
+        const size_t loaded_packed_bytes = joint_adam::packed_bytes(loaded_slice_elems, 8);
+        const size_t loaded_bounds_blocks = joint_adam::n_bounds_for_prims(loaded_slice_elems);
+        if (grids.dtype() != geosun::splat::core::DataType::Float32 || grids.shape() != expected_shape) {
+            throw std::runtime_error("Invalid BilateralGrid checkpoint grids tensor schema");
         }
-
         grids = grids.cpu().contiguous();
-        exp_avg = exp_avg.cpu().contiguous();
-        exp_avg_sq = exp_avg_sq.cpu().contiguous();
+
+        geosun::splat::core::Tensor packed_moments;
+        geosun::splat::core::Tensor moment_bounds;
+        if (version >= 6) {
+            const geosun::splat::core::TensorShape expected_packed{
+                static_cast<size_t>(num_images), loaded_packed_bytes};
+            const geosun::splat::core::TensorShape expected_bounds{
+                static_cast<size_t>(num_images), loaded_bounds_blocks, size_t{4}};
+            if (moments_a.dtype() != geosun::splat::core::DataType::UInt8 || moments_a.shape() != expected_packed ||
+                moments_b.dtype() != geosun::splat::core::DataType::Float32 || moments_b.shape() != expected_bounds) {
+                throw std::runtime_error("Invalid BilateralGrid v6 quantized moment tensor schema");
+            }
+            packed_moments = moments_a.cpu().contiguous();
+            moment_bounds = moments_b.cpu().contiguous();
+            const float* const bp = moment_bounds.ptr<float>();
+            const size_t total_blocks = static_cast<size_t>(num_images) * loaded_bounds_blocks;
+            for (size_t blk = 0; blk < total_blocks; ++blk) {
+                const float umin = bp[blk * 4u + 0u];
+                const float umax = bp[blk * 4u + 1u];
+                const float smin = bp[blk * 4u + 2u];
+                const float smax = bp[blk * 4u + 3u];
+                if (!std::isfinite(umin) || !std::isfinite(umax) || !(umin <= umax) || !std::isfinite(umax - umin) ||
+                    !std::isfinite(smin) || !std::isfinite(smax) || !(smin <= smax) || !std::isfinite(smax - smin)) {
+                    throw std::runtime_error("Invalid BilateralGrid v6 checkpoint: corrupt moment_bounds");
+                }
+            }
+        } else {
+            if (moments_a.dtype() != geosun::splat::core::DataType::Float32 || moments_a.shape() != expected_shape ||
+                moments_b.dtype() != geosun::splat::core::DataType::Float32 || moments_b.shape() != expected_shape) {
+                throw std::runtime_error("Invalid BilateralGrid checkpoint tensor schema");
+            }
+            const auto legacy_avg = moments_a.cpu().contiguous();
+            const auto legacy_avg_sq = moments_b.cpu().contiguous();
+            packed_moments = geosun::splat::core::Tensor::empty(
+                {static_cast<size_t>(num_images), loaded_packed_bytes},
+                geosun::splat::core::Device::CPU, geosun::splat::core::DataType::UInt8);
+            moment_bounds = geosun::splat::core::Tensor::empty(
+                {static_cast<size_t>(num_images), loaded_bounds_blocks, size_t{4}},
+                geosun::splat::core::Device::CPU, geosun::splat::core::DataType::Float32);
+            encode_legacy_fp32_moments_to_joint8(
+                legacy_avg.ptr<float>(), legacy_avg_sq.ptr<float>(),
+                static_cast<size_t>(num_images), loaded_slice_elems, loaded_bounds_blocks,
+                packed_moments.ptr<uint8_t>(), moment_bounds.ptr<float>());
+        }
 
         const size_t spatial = static_cast<size_t>(grid_guidance) * static_cast<size_t>(grid_height) *
                                static_cast<size_t>(grid_width);
@@ -1786,8 +1936,8 @@ namespace geosun::splat::training {
         initial_lr_ = initial_lr;
         total_iterations_ = total_iterations;
         grids_ = std::move(grids);
-        exp_avg_ = std::move(exp_avg);
-        exp_avg_sq_ = std::move(exp_avg_sq);
+        packed_moments_ = std::move(packed_moments);
+        moment_bounds_ = std::move(moment_bounds);
         slice_grad_ = std::move(slice_grad);
         slice_grad_zeroed_ = false;
         tv_temp_buffer_ = std::move(tv_temp_buffer);
@@ -1814,13 +1964,15 @@ namespace geosun::splat::training {
         allocate_resident_slots();
         if (resident_slot_count_ == num_images_ && num_images_ > 0) {
             const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-            const size_t bytes = resident_grids_.bytes();
             LFS_CUDA_CHECK(cudaMemcpyAsync(
-                resident_grids_.data_ptr(), grids_.data_ptr(), bytes, cudaMemcpyHostToDevice, stream));
+                resident_grids_.data_ptr(), grids_.data_ptr(), resident_grids_.bytes(),
+                cudaMemcpyHostToDevice, stream));
             LFS_CUDA_CHECK(cudaMemcpyAsync(
-                resident_exp_avg_.data_ptr(), exp_avg_.data_ptr(), bytes, cudaMemcpyHostToDevice, stream));
+                resident_packed_moments_.data_ptr(), packed_moments_.data_ptr(),
+                resident_packed_moments_.bytes(), cudaMemcpyHostToDevice, stream));
             LFS_CUDA_CHECK(cudaMemcpyAsync(
-                resident_exp_avg_sq_.data_ptr(), exp_avg_sq_.data_ptr(), bytes, cudaMemcpyHostToDevice, stream));
+                resident_moment_bounds_.data_ptr(), moment_bounds_.data_ptr(),
+                resident_moment_bounds_.bytes(), cudaMemcpyHostToDevice, stream));
             LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
             copy_stream_.reset();
             for (int i = 0; i < num_images_; ++i) {
@@ -1846,11 +1998,11 @@ namespace geosun::splat::training {
                 bilateral_grid_parameterization_name(parameterization_));
         }
         std::swap(grids_, loaded.grids_);
-        std::swap(exp_avg_, loaded.exp_avg_);
-        std::swap(exp_avg_sq_, loaded.exp_avg_sq_);
+        std::swap(packed_moments_, loaded.packed_moments_);
+        std::swap(moment_bounds_, loaded.moment_bounds_);
         std::swap(resident_grids_, loaded.resident_grids_);
-        std::swap(resident_exp_avg_, loaded.resident_exp_avg_);
-        std::swap(resident_exp_avg_sq_, loaded.resident_exp_avg_sq_);
+        std::swap(resident_packed_moments_, loaded.resident_packed_moments_);
+        std::swap(resident_moment_bounds_, loaded.resident_moment_bounds_);
         std::swap(resident_slot_count_, loaded.resident_slot_count_);
         std::swap(slots_, loaded.slots_);
         std::swap(image_to_slot_, loaded.image_to_slot_);

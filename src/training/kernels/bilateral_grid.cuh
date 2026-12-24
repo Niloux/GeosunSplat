@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace geosun::splat::training::kernels {
@@ -271,16 +272,22 @@ namespace geosun::splat::training::kernels {
         float* dst, const float* src, int num_elements,
         cudaStream_t stream = nullptr);
 
-    void launch_bilateral_grid_adam_update(
-        float* grid, float* exp_avg, float* exp_avg_sq, const float* grad_grid,
-        int num_elements, float lr, float beta1, float beta2,
-        float bias_corr1_rcp, float bias_corr2_sqrt_rcp, float eps,
+    void launch_bilateral_grid_adam_joint8_update(
+        float* grid,
+        uint8_t* packed_moments,
+        float* moment_bounds,
+        float* grad_grid,
+        int num_elements,
+        float lr,
+        float beta1,
+        float beta2,
+        float bias_corr1_rcp,
+        float bias_corr2_sqrt_rcp,
+        float eps,
+        float prev_m_scale = 1.0f,
+        float prev_v_scale = 1.0f,
+        uint32_t sr_seed = 0u,
         cudaStream_t stream = nullptr,
-        float* grad_grid_zero = nullptr);
-
-    void launch_bilateral_grid_scale_moments(
-        float* exp_avg, float* exp_avg_sq, int num_elements,
-        float scale_avg, float scale_avg_sq,
-        cudaStream_t stream = nullptr);
+        bool zero_grad_after = false);
 
 } // namespace geosun::splat::training::kernels

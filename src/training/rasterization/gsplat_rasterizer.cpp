@@ -862,7 +862,7 @@ namespace geosun::splat::training {
                 uint32_t spec_vis_cap = std::min<uint32_t>(
                     N, std::max<uint32_t>(65536u, static_cast<uint32_t>(align256(N / 4u))));
                 if (peak_tracker.has_samples()) {
-                    const size_t grown = (peak_tracker.peak() * 5u + 3u) / 4u;
+                    const size_t grown = (peak_tracker.peak() * 9u + 7u) / 8u;
                     spec_vis_cap = static_cast<uint32_t>(
                         std::min<size_t>(N, std::max<size_t>(65536u, align256(grown))));
                 }

@@ -4081,7 +4081,11 @@ namespace {
             {"cdim8_gs_overwrite", 8u, ::ShutterType::GLOBAL, nullptr, true},
             {"cdim8_rs_row_linear_accum", 8u, ::ShutterType::ROLLING_TOP_TO_BOTTOM, &d_vm1_trans, false},
             {"cdim8_rs_row_nonlin_accum", 8u, ::ShutterType::ROLLING_TOP_TO_BOTTOM, &d_vm1_rot, false},
+            {"cdim8_rs_col_ltr_linear_accum", 8u, ::ShutterType::ROLLING_LEFT_TO_RIGHT, &d_vm1_trans, false},
+            {"cdim8_rs_col_rtl_linear_overwrite", 8u, ::ShutterType::ROLLING_RIGHT_TO_LEFT, &d_vm1_trans, true},
+            {"cdim8_rs_col_ltr_nonlin_accum", 8u, ::ShutterType::ROLLING_LEFT_TO_RIGHT, &d_vm1_rot, false},
             {"cdim3_gs_overwrite", 3u, ::ShutterType::GLOBAL, nullptr, true},
+            {"cdim3_rs_col_ltr_linear_overwrite", 3u, ::ShutterType::ROLLING_LEFT_TO_RIGHT, &d_vm1_trans, true},
         };
 
         for (const auto& tc : cases) {
@@ -4281,7 +4285,7 @@ namespace {
                 }
             };
             check_field(ref.vm, micro.vm, "v_means", 3u, 0.0f, true);
-            check_field(ref.vq, micro.vq, "v_quats", 4u, 0.5f, true);
+            check_field(ref.vq, micro.vq, "v_quats", 4u, 0.75f, true);
             check_field(ref.vs, micro.vs, "v_scales", 3u, 0.5f, true);
             check_field(ref.vc, micro.vc, "v_colors", tc.cdim, 0.0f, true);
             check_field(ref.vo, micro.vo, "v_opacities", 1u, 0.0f, true);

@@ -151,6 +151,17 @@ namespace gsplat_lfs {
         uint32_t n,
         cudaStream_t stream = nullptr);
 
+    [[nodiscard]] size_t query_depth_sort_workspace_bytes_u24(
+        uint32_t n,
+        cudaStream_t stream = nullptr);
+
+    [[nodiscard]] bool compute_depth_u24_key_params(
+        float near_plane,
+        float far_plane,
+        uint32_t& min_bits_out,
+        uint32_t& max_bits_out,
+        uint32_t& shift_out) noexcept;
+
     [[nodiscard]] size_t query_tile_order_workspace_bytes(
         uint32_t n_tiles,
         cudaStream_t stream = nullptr);
@@ -204,6 +215,22 @@ namespace gsplat_lfs {
         uint32_t* keys_alt,
         int32_t* values,
         int32_t* values_alt,
+        cudaStream_t stream,
+        const int32_t* radii = nullptr,
+        void* explicit_cub_ws = nullptr,
+        size_t explicit_cub_ws_bytes = 0);
+
+    // 24-bit range-compressed monotonic depth pre-sort (3 CUB radix passes, >= 18 mantissa bits).
+    const int32_t* sort_by_depth_u24(
+        const float* depths,
+        uint32_t n,
+        uint32_t* keys,
+        uint32_t* keys_alt,
+        int32_t* values,
+        int32_t* values_alt,
+        uint32_t min_bits,
+        uint32_t max_bits,
+        uint32_t shift,
         cudaStream_t stream,
         const int32_t* radii = nullptr,
         void* explicit_cub_ws = nullptr,
