@@ -215,21 +215,34 @@ namespace geosun::splat::io {
                 throw std::runtime_error("Lossless sidecar payload exceeds zlib uLong limit");
             }
             uLongf bound = compressBound(static_cast<uLong>(raw_size));
-            std::vector<uint8_t> out(kSidecarHeaderBytes + static_cast<size_t>(bound), 0);
+            const size_t scratch_needed = kSidecarHeaderBytes + static_cast<size_t>(bound);
+            thread_local std::vector<uint8_t> scratch;
+            struct ScratchCapGuard {
+                std::vector<uint8_t>& buf;
+                ~ScratchCapGuard() {
+                    if (buf.capacity() > size_t{16} * 1024u * 1024u) {
+                        std::vector<uint8_t>().swap(buf);
+                    }
+                }
+            } cap_guard{scratch};
+            if (scratch.size() < scratch_needed) {
+                scratch.resize(scratch_needed);
+            }
 
-            std::memcpy(out.data(), kSidecarMagic.data(), kSidecarMagic.size());
-            out[8] = static_cast<uint8_t>(sample_type);
-            out[9] = static_cast<uint8_t>(dims.size());
-            out[10] = layout;
-            out[11] = 0;
-            for (size_t d = 0; d < dims.size(); ++d) {
-                std::memcpy(out.data() + 12 + 4 * d, &dims[d], sizeof(uint32_t));
+            std::memcpy(scratch.data(), kSidecarMagic.data(), kSidecarMagic.size());
+            scratch[8] = static_cast<uint8_t>(sample_type);
+            scratch[9] = static_cast<uint8_t>(dims.size());
+            scratch[10] = layout;
+            scratch[11] = 0;
+            for (size_t d = 0; d < 3; ++d) {
+                const uint32_t dim_val = d < dims.size() ? dims[d] : 0u;
+                std::memcpy(scratch.data() + 12 + 4 * d, &dim_val, sizeof(uint32_t));
             }
             const uint64_t raw_size_u64 = static_cast<uint64_t>(raw_size);
-            std::memcpy(out.data() + 24, &raw_size_u64, sizeof(raw_size_u64));
+            std::memcpy(scratch.data() + 24, &raw_size_u64, sizeof(raw_size_u64));
 
             const int zrc = compress2(
-                out.data() + kSidecarHeaderBytes,
+                scratch.data() + kSidecarHeaderBytes,
                 &bound,
                 raw_data,
                 static_cast<uLong>(raw_size),
@@ -237,8 +250,10 @@ namespace geosun::splat::io {
             if (zrc != Z_OK) {
                 throw std::runtime_error("zlib compress2 failed with code " + std::to_string(zrc));
             }
-            out.resize(kSidecarHeaderBytes + static_cast<size_t>(bound));
-            return out;
+            const size_t final_size = kSidecarHeaderBytes + static_cast<size_t>(bound);
+            // Copy exact compressed length so cached vectors do not pin oversized compressBound() capacity in RAM.
+            return std::vector<uint8_t>(
+                scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(final_size));
         }
 
     } // namespace
@@ -503,9 +518,21 @@ namespace geosun::splat::io {
         }
         const Tensor cpu_u8 = copy_tensor_to_cpu_on_stream(hwc_u8, stream);
 
-        tjhandle tj = tjInitCompress();
+        thread_local struct TjCompressHolder {
+            tjhandle handle = tjInitCompress();
+            ~TjCompressHolder() {
+                if (handle) {
+                    tjDestroy(handle);
+                }
+            }
+        } holder;
+        tjhandle tj = holder.handle;
         if (!tj) {
-            throw std::runtime_error("tjInitCompress failed");
+            holder.handle = tjInitCompress();
+            tj = holder.handle;
+            if (!tj) {
+                throw std::runtime_error("tjInitCompress failed");
+            }
         }
         unsigned char* jpeg_buf = nullptr;
         unsigned long jpeg_size = 0;
@@ -527,12 +554,10 @@ namespace geosun::splat::io {
             if (jpeg_buf) {
                 tjFree(jpeg_buf);
             }
-            tjDestroy(tj);
             throw std::runtime_error("libjpeg-turbo tjCompress2 failed: " + err);
         }
         std::vector<uint8_t> out(jpeg_buf, jpeg_buf + jpeg_size);
         tjFree(jpeg_buf);
-        tjDestroy(tj);
         return out;
     }
 
@@ -707,7 +732,19 @@ namespace geosun::splat::io {
         const CUDAStreamGuard guard(stream);
         const DataType raw_dtype = sidecar_raw_dtype(sample_type);
         if (upload_fn) {
-            std::vector<uint8_t> raw_buf(static_cast<size_t>(raw_size));
+            thread_local std::vector<uint8_t> raw_buf;
+            struct RawBufCapGuard {
+                std::vector<uint8_t>& buf;
+                ~RawBufCapGuard() {
+                    if (buf.capacity() > size_t{16} * 1024u * 1024u) {
+                        std::vector<uint8_t>().swap(buf);
+                    }
+                }
+            } cap_guard{raw_buf};
+            const size_t raw_bytes = static_cast<size_t>(raw_size);
+            if (raw_buf.size() < raw_bytes) {
+                raw_buf.resize(raw_bytes);
+            }
             uLongf dest_len = static_cast<uLongf>(raw_size);
             const int zrc = uncompress(
                 raw_buf.data(),
@@ -718,7 +755,7 @@ namespace geosun::splat::io {
                 throw std::runtime_error("zlib uncompress failed with code " + std::to_string(zrc));
             }
             auto gpu = upload_fn(
-                upload_user, raw_buf.data(), raw_buf.size(),
+                upload_user, raw_buf.data(), raw_bytes,
                 TensorShape(dims), raw_dtype, stream);
             gpu.set_stream(stream);
             return gpu;

@@ -4,6 +4,7 @@
 
 #include "core/tensor.hpp"
 
+#include <cuda_runtime.h>
 #include <optional>
 
 namespace geosun::splat::training {
@@ -24,10 +25,51 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor bottom; // Int32 [width] CUDA
     };
 
+    // Reusable async probe state for finding corner wedges off the main training stream
+    // without draining the rasterizer forward pass.
+    struct CornerWedgesProbe {
+        int camera_uid = -1;
+        int height = 0;
+        int width = 0;
+        size_t packed_len = 0;
+        geosun::splat::core::Tensor packed_gpu;
+        int* pinned_runs = nullptr;
+        size_t pinned_capacity = 0; // ints
+        cudaEvent_t done_event = nullptr;
+        cudaEvent_t upload_done_event = nullptr;
+        bool in_flight = false;
+        bool upload_in_flight = false;
+        bool upload_event_recorded = false;
+
+        CornerWedgesProbe() = default;
+        ~CornerWedgesProbe() { release(); }
+        CornerWedgesProbe(const CornerWedgesProbe&) = delete;
+        CornerWedgesProbe& operator=(const CornerWedgesProbe&) = delete;
+
+        void sync_and_discard() noexcept;
+        void release() noexcept;
+    };
+
     // Training and evaluation read photos resampled to their size by a Lanczos kernel of size 2,
     // so the pixels along a wedge's edge mix its black with the scene. The kernel reaches 2 pixels, but its outer
     // lobe carries little: one pixel of growth takes nearly all of the wedge's black out while masking little scene.
     inline constexpr int kResampledPhotoReach = 1;
+
+    // Enqueues edge-black-run detection and async pinned D2H on `probe_stream` (ordered after
+    // `image.stream()`). Call `finalize_corner_wedges_probe` later to consume without draining
+    // `training_stream`.
+    void launch_corner_wedges_probe_async(
+        const geosun::splat::core::Tensor& image,
+        int camera_uid,
+        cudaStream_t probe_stream,
+        CornerWedgesProbe& probe);
+
+    // Synchronizes only `probe.done_event` (on `probe_stream`), filters corner spans on host,
+    // and uploads non-empty wedges asynchronously onto `upload_stream`.
+    [[nodiscard]] std::optional<CornerWedges> finalize_corner_wedges_probe(
+        CornerWedgesProbe& probe,
+        int reach,
+        cudaStream_t upload_stream);
 
     // image: [channels, height, width] CUDA, floats in [0, 1] or bytes. Each corner span's runs grow by `reach`
     // pixels once the share is judged. Empty when the photo has too little corner black or too much. Reads back to

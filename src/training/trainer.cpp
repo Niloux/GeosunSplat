@@ -527,9 +527,9 @@ namespace geosun::splat::training {
                     continue;
                 }
 
-                // One in-flight cold request can hold the decoded uint8 RGB output
-                // beside its upload staging (3 B/px each).
-                size_t bytes_per_pixel = size_t{6};
+                // Resident queued RGB frames use uint8 [3, H, W] (3 B/px); decode_hwc_workspace_
+                // is shared across the batch rather than retained per queued slot.
+                size_t bytes_per_pixel = size_t{3};
                 const bool loads_mask =
                     (aux_config.load_masks && cam->has_mask()) ||
                     (aux_config.use_alpha_as_mask && cam->has_alpha());
@@ -544,10 +544,11 @@ namespace geosun::splat::training {
                                                                    sizeof(float)));
                 }
                 if (aux_config.load_normals && cam->has_normal()) {
-                    // Cached normal decode retains float HWC input beside float CHW output.
+                    // Resident normal prior is float32 [3, H, W] (12 B/px); HWC staging is freed
+                    // right after the conversion kernel before queuing into ReadyImage.
                     slot_bytes = geosun::splat::core::saturating_add(
                         slot_bytes, geosun::splat::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->normal_prior_size()),
-                                                                   size_t{6} * sizeof(float)));
+                                                                   size_t{3} * sizeof(float)));
                 }
 
                 estimate.max_slot_bytes = std::max(estimate.max_slot_bytes, slot_bytes);
@@ -763,6 +764,8 @@ namespace geosun::splat::training {
         cropbox_score_reject_ = {};
         cropbox_roi_rows_ = {};
         cropbox_camera_centres_ = {};
+        cropbox_centres_dataset_ = nullptr;
+        cropbox_centres_valid_ = false;
         roi_camera_rays_ = {};
         depth_loss_scalar_ = {};
         depth_loss_grad_ = {};
@@ -957,15 +960,28 @@ namespace geosun::splat::training {
             LFS_CUDA_TRY(
                 cudaStreamCreateWithFlags(&metrics_stream_, cudaStreamNonBlocking),
                 nullptr, "Trainer metrics stream creation");
+            {
+                int least_prio = 0, greatest_prio = 0;
+                const cudaError_t err =
+                    (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess)
+                        ? cudaStreamCreateWithPriority(&corner_wedge_stream_, cudaStreamNonBlocking, greatest_prio)
+                        : cudaStreamCreateWithFlags(&corner_wedge_stream_, cudaStreamNonBlocking);
+                LFS_CUDA_TRY(err, nullptr, "Trainer corner-wedge stream creation");
+            }
 
             nvtxNameCudaStreamA(training_stream_, "lfs.train");
             nvtxNameCudaStreamA(callback_stream_, "lfs.train.callback");
             nvtxNameCudaStreamA(metrics_stream_, "lfs.metrics");
+            nvtxNameCudaStreamA(corner_wedge_stream_, "lfs.corner_wedge");
             createSyncPrimitives();
         } catch (...) {
             // A C++ destructor is not invoked when its constructor throws.
             // Roll back every member handle published by this transaction.
             destroySyncPrimitives();
+            if (corner_wedge_stream_) {
+                LFS_CUDA_LOG_STREAM_DESTROY(corner_wedge_stream_, "rollback: destroy corner-wedge stream");
+                corner_wedge_stream_ = nullptr;
+            }
             if (metrics_stream_) {
                 LFS_CUDA_LOG_STREAM_DESTROY(metrics_stream_, "rollback: destroy metrics stream");
                 metrics_stream_ = nullptr;
@@ -1031,6 +1047,8 @@ namespace geosun::splat::training {
                 cudaEventCreate(&slot.bwd_end),
                 cudaEventCreate(&slot.densify_start),
                 cudaEventCreate(&slot.densify_end),
+                cudaEventCreate(&slot.morton_start),
+                cudaEventCreate(&slot.morton_end),
                 cudaEventCreate(&slot.end),
             };
             for (const cudaError_t err : errs) {
@@ -1048,7 +1066,8 @@ namespace geosun::splat::training {
         if (!timing_events_ready_) {
             for (auto& slot : timing_slots_) {
                 for (cudaEvent_t* ev : {&slot.start, &slot.fwd_end, &slot.bwd_start, &slot.bwd_end,
-                                        &slot.densify_start, &slot.densify_end, &slot.end}) {
+                                        &slot.densify_start, &slot.densify_end,
+                                        &slot.morton_start, &slot.morton_end, &slot.end}) {
                     if (*ev) {
                         (void)cudaEventDestroy(*ev);
                         *ev = nullptr;
@@ -1090,6 +1109,13 @@ namespace geosun::splat::training {
         }
         host_camera_map_cache_.sync_pending_upload(edge_upload_pending_);
         host_camera_map_cache_.sync_pending_upload(thin_upload_pending_);
+        for (auto& pending : edge_read_pending_) {
+            host_camera_map_cache_.sync_pending_upload(pending);
+        }
+        for (auto& pending : thin_read_pending_) {
+            host_camera_map_cache_.sync_pending_upload(pending);
+        }
+        corner_wedge_probe_.release();
         for (size_t i = 0; i < 2; ++i) {
             if (edge_buf_free_events_[i]) {
                 LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(edge_buf_free_events_[i]), nullptr,
@@ -1117,7 +1143,8 @@ namespace geosun::splat::training {
         active_timing_slot_ = -1;
         for (auto& slot : timing_slots_) {
             for (cudaEvent_t* ev : {&slot.start, &slot.fwd_end, &slot.bwd_start, &slot.bwd_end,
-                                    &slot.densify_start, &slot.densify_end, &slot.end}) {
+                                    &slot.densify_start, &slot.densify_end,
+                                    &slot.morton_start, &slot.morton_end, &slot.end}) {
                 if (*ev) {
                     LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(*ev), nullptr,
                                           "destroy step-timing event");
@@ -2844,6 +2871,11 @@ namespace geosun::splat::training {
                                   "shutdown: sync metrics stream");
         }
 
+        if (corner_wedge_stream_) {
+            LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(corner_wedge_stream_), corner_wedge_stream_,
+                                  "shutdown: sync corner-wedge stream");
+        }
+
         LFS_CUDA_LOG_TEARDOWN(cudaDeviceSynchronize(), nullptr, "shutdown: device sync");
 
         const bool exiting_headless = params_.optimization.headless;
@@ -2853,6 +2885,11 @@ namespace geosun::splat::training {
 
         if (metrics_stream_) {
             geosun::splat::core::CudaMemoryPool::instance().release_stream(metrics_stream_);
+        }
+
+        if (corner_wedge_stream_) {
+            corner_wedge_probe_.release();
+            geosun::splat::core::CudaMemoryPool::instance().release_stream(corner_wedge_stream_);
         }
 
         if (training_stream_) {
@@ -2935,6 +2972,11 @@ namespace geosun::splat::training {
         if (metrics_stream_) {
             LFS_CUDA_LOG_STREAM_DESTROY(metrics_stream_, "shutdown: destroy metrics stream");
             metrics_stream_ = nullptr;
+        }
+
+        if (corner_wedge_stream_) {
+            LFS_CUDA_LOG_STREAM_DESTROY(corner_wedge_stream_, "shutdown: destroy corner-wedge stream");
+            corner_wedge_stream_ = nullptr;
         }
 
         if (training_stream_) {
@@ -3149,15 +3191,26 @@ namespace geosun::splat::training {
     void Trainer::reset_perf_state() noexcept {
         active_timing_slot_ = -1;
         timing_slot_head_ = 0;
-        densify_total_ms_ = 0.0;
+        densify_wall_total_ms_ = 0.0;
+        steady_wall_ms_ema_ = 0.0;
+        steady_wall_samples_ = 0;
+        steady_gpu_samples_ = 0;
+        timing_run_steps_ = 0;
+        last_perf_mem_update_ns_ = 0;
+        last_step_paused_ = false;
+        last_step_evaluated_ = false;
+        last_step_did_densify_ = false;
+        last_step_skipped_ = false;
         for (auto& slot : timing_slots_) {
             slot.iter = 0;
             slot.in_flight = false;
             slot.has_bwd = false;
             slot.has_densify = false;
+            slot.has_morton = false;
         }
         wall_step_ms_ema_.store(0.0, std::memory_order_relaxed);
         prefetch_wait_ms_ema_.store(0.0, std::memory_order_relaxed);
+        densify_amortized_ms_.store(0.0f, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(perf_mutex_);
         perf_cache_ = PerfSnapshot{};
         pending_loss_samples_.clear();
@@ -3203,6 +3256,21 @@ namespace geosun::splat::training {
         }
     }
 
+    void Trainer::record_timing_morton_start() noexcept {
+        if (active_timing_slot_ >= 0 && timing_events_ready_) {
+            auto& slot = timing_slots_[static_cast<size_t>(active_timing_slot_)];
+            record_timing_event(slot.morton_start);
+        }
+    }
+
+    void Trainer::record_timing_morton_end(const bool applied) noexcept {
+        if (applied && active_timing_slot_ >= 0 && timing_events_ready_) {
+            auto& slot = timing_slots_[static_cast<size_t>(active_timing_slot_)];
+            record_timing_event(slot.morton_end);
+            slot.has_morton = true;
+        }
+    }
+
     void Trainer::poll_step_timing_ring() {
         if (!timing_events_ready_) {
             return;
@@ -3235,46 +3303,53 @@ namespace geosun::splat::training {
                                       ? safe_elapsed(slot.fwd_end, slot.bwd_start)
                                       : safe_elapsed(slot.fwd_end, slot.end);
             const float bwd_ms = slot.has_bwd ? safe_elapsed(slot.bwd_start, slot.bwd_end) : 0.0f;
-            const float densify_ms = slot.has_densify ? safe_elapsed(slot.densify_start, slot.densify_end) : 0.0f;
+            const float refine_ms = slot.has_densify ? safe_elapsed(slot.densify_start, slot.densify_end) : 0.0f;
+            const float morton_ms = slot.has_morton ? safe_elapsed(slot.morton_start, slot.morton_end) : 0.0f;
+            const float maintenance_ms = refine_ms + morton_ms;
             const float post_bwd_ms = slot.has_bwd ? safe_elapsed(slot.bwd_end, slot.end) : 0.0f;
-            const float optim_ms = std::max(0.0f, post_bwd_ms - densify_ms);
+            const float optim_ms = std::max(0.0f, post_bwd_ms - maintenance_ms);
             const float total_ms = safe_elapsed(slot.start, slot.end);
             const int sample_iter = slot.iter;
-            const bool sampled_densify = slot.has_densify;
+            const bool sampled_maintenance = slot.has_densify || slot.has_morton;
             slot.in_flight = false;
 
             std::lock_guard<std::mutex> lock(perf_mutex_);
-            constexpr float kEmaAlpha = 0.2f;
-            if (!perf_cache_.timing_valid || perf_cache_.sample_count == 0) {
-                perf_cache_.raster_fwd_ms = fwd_ms;
-                perf_cache_.loss_ms = loss_ms;
-                perf_cache_.raster_bwd_ms = bwd_ms;
-                perf_cache_.optim_ms = optim_ms;
-                perf_cache_.densify_ms = densify_ms;
-                perf_cache_.total_ms = total_ms;
-            } else {
-                auto ema = [](float prev, float cur) noexcept {
-                    return prev + kEmaAlpha * (cur - prev);
-                };
-                perf_cache_.raster_fwd_ms = ema(perf_cache_.raster_fwd_ms, fwd_ms);
-                perf_cache_.loss_ms = ema(perf_cache_.loss_ms, loss_ms);
-                perf_cache_.raster_bwd_ms = ema(perf_cache_.raster_bwd_ms, bwd_ms);
-                perf_cache_.optim_ms = ema(perf_cache_.optim_ms, optim_ms);
-                if (sampled_densify) {
-                    perf_cache_.densify_ms = perf_cache_.densify_count > 0
-                                                 ? ema(perf_cache_.densify_ms, densify_ms)
-                                                 : densify_ms;
-                }
-                perf_cache_.total_ms = ema(perf_cache_.total_ms, total_ms);
-            }
-            if (sampled_densify) {
-                perf_cache_.last_densify_ms = densify_ms;
+            if (sampled_maintenance) {
+                // Keep refine/Morton spikes in maintenance metrics so steady GPU stage EMAs
+                // track the exact same non-maintenance step population as steady_wall_ms_ema_.
+                perf_cache_.densify_ms = perf_cache_.densify_count > 0
+                                             ? (perf_cache_.densify_ms + 0.2f * (maintenance_ms - perf_cache_.densify_ms))
+                                             : maintenance_ms;
+                perf_cache_.last_densify_ms = maintenance_ms;
                 ++perf_cache_.densify_count;
-                densify_total_ms_ += static_cast<double>(densify_ms);
-            }
-            if (sample_iter > 0) {
-                perf_cache_.densify_amortized_ms =
-                    static_cast<float>(densify_total_ms_ / static_cast<double>(sample_iter));
+                if (!perf_cache_.timing_valid) {
+                    const float steady_part = std::max(0.0f, total_ms - maintenance_ms);
+                    perf_cache_.raster_fwd_ms = fwd_ms;
+                    perf_cache_.loss_ms = loss_ms;
+                    perf_cache_.raster_bwd_ms = bwd_ms;
+                    perf_cache_.optim_ms = optim_ms;
+                    perf_cache_.total_ms = steady_part;
+                }
+            } else {
+                ++steady_gpu_samples_;
+                // 20-step EMA matching steady_wall_ms_ema_ and prefetch_wait_ms_ema_.
+                const float alpha = std::max(0.05f, 1.0f / static_cast<float>(steady_gpu_samples_));
+                if (steady_gpu_samples_ == 1) {
+                    perf_cache_.raster_fwd_ms = fwd_ms;
+                    perf_cache_.loss_ms = loss_ms;
+                    perf_cache_.raster_bwd_ms = bwd_ms;
+                    perf_cache_.optim_ms = optim_ms;
+                    perf_cache_.total_ms = total_ms;
+                } else {
+                    auto ema = [alpha](float prev, float cur) noexcept {
+                        return prev + alpha * (cur - prev);
+                    };
+                    perf_cache_.raster_fwd_ms = ema(perf_cache_.raster_fwd_ms, fwd_ms);
+                    perf_cache_.loss_ms = ema(perf_cache_.loss_ms, loss_ms);
+                    perf_cache_.raster_bwd_ms = ema(perf_cache_.raster_bwd_ms, bwd_ms);
+                    perf_cache_.optim_ms = ema(perf_cache_.optim_ms, optim_ms);
+                    perf_cache_.total_ms = ema(perf_cache_.total_ms, total_ms);
+                }
             }
             perf_cache_.timing_valid = true;
             perf_cache_.sample_iter = sample_iter;
@@ -3282,7 +3357,16 @@ namespace geosun::splat::training {
         }
     }
 
-    void Trainer::update_perf_memory_cache() {
+    void Trainer::update_perf_memory_cache(const bool force) {
+        constexpr std::int64_t kMemUpdateIntervalNs = 250'000'000LL; // 250 ms
+        const std::int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count();
+        if (!force && last_perf_mem_update_ns_ > 0 && now_ns - last_perf_mem_update_ns_ < kMemUpdateIntervalNs) {
+            return;
+        }
+        last_perf_mem_update_ns_ = now_ns;
+
         uint64_t model_bytes = 0;
         uint64_t optimizer_bytes = 0;
         uint64_t arena_bytes = 0;
@@ -3308,9 +3392,11 @@ namespace geosun::splat::training {
             const auto gpu_st = loader->get_gpu_memory_stats();
             prefetch_gpu_bytes = static_cast<uint64_t>(
                 gpu_st.output_image_bytes + gpu_st.output_mask_bytes +
-                gpu_st.pending_image_bytes + gpu_st.pending_mask_bytes);
-            const auto st = loader->get_stats();
-            prefetch_ram_bytes = static_cast<uint64_t>(st.jpeg_cache_bytes);
+                gpu_st.output_depth_bytes + gpu_st.output_normal_bytes +
+                gpu_st.pending_image_bytes + gpu_st.pending_mask_bytes +
+                gpu_st.pending_depth_bytes + gpu_st.pending_normal_bytes);
+            // Lock-free atomic read; never contend with loader jpeg_cache_mutex_ on the training thread.
+            prefetch_ram_bytes = static_cast<uint64_t>(loader->cached_ram_bytes());
         }
 
         std::lock_guard<std::mutex> lock(perf_mutex_);
@@ -3333,6 +3419,7 @@ namespace geosun::splat::training {
         }
         snap.wall_step_ms = wall_step_ms_ema_.load(std::memory_order_relaxed);
         snap.prefetch_wait_ms = prefetch_wait_ms_ema_.load(std::memory_order_relaxed);
+        snap.densify_amortized_ms = densify_amortized_ms_.load(std::memory_order_relaxed);
         snap.is_roi_cropped = roi_cropped_.load(std::memory_order_acquire);
         size_t free_bytes = 0;
         size_t total_bytes = 0;
@@ -3400,6 +3487,10 @@ namespace geosun::splat::training {
                 }
 
                 current_iteration_ = iter;
+                last_step_paused_ = false;
+                last_step_evaluated_ = false;
+                last_step_did_densify_ = false;
+                last_step_skipped_ = false;
 
                 handle_control_requests(iter, stop_token);
 
@@ -3438,6 +3529,7 @@ namespace geosun::splat::training {
                 }
 
                 while (is_paused_.load() && !stop_requested_.load() && !stop_token.stop_requested()) {
+                    last_step_paused_ = true;
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     handle_control_requests(iter, stop_token);
                 }
@@ -3459,15 +3551,15 @@ namespace geosun::splat::training {
                 ctx.step_params_ptr = &params_.optimization;
                 ctx.gaussian_optimizer = &strategy_->get_optimizer();
 
-                // Read-only, non-blocking CUDA Event step timing observer.
+                // Read-only, non-blocking CUDA Event step timing observer: sample every non-eval
+                // step (8-slot ring) so GPU stage EMAs see the exact same view distribution as wall time.
                 poll_step_timing_ring();
                 active_timing_slot_ = -1;
                 const bool eval_due_this_step =
                     evaluator_ && evaluator_->is_enabled() &&
                     evaluator_->should_evaluate(iter, get_total_iterations());
                 const bool should_sample_timing =
-                    timing_events_ready_ && !eval_due_this_step &&
-                    (iter == 1 || (iter % 5 == 0) || (strategy_ && strategy_->is_refining(iter)));
+                    timing_events_ready_ && !eval_due_this_step && !last_step_paused_;
                 if (should_sample_timing) {
                     const size_t candidate = timing_slot_head_ % TIMING_RING;
                     if (!timing_slots_[candidate].in_flight) {
@@ -3475,12 +3567,18 @@ namespace geosun::splat::training {
                         slot.iter = iter;
                         slot.has_bwd = false;
                         slot.has_densify = false;
+                        slot.has_morton = false;
                         active_timing_slot_ = static_cast<int>(candidate);
                         timing_slot_head_ = (candidate + 1) % TIMING_RING;
                     }
                 }
                 auto timing_slot_guard = makeScopeGuard([this] { active_timing_slot_ = -1; });
 
+                // Record step start BEFORE skybox rendering and regularization prep so all
+                // per-step GPU work is accounted inside gpu_total_ms instead of sched/contention.
+                if (active_timing_slot_ >= 0) {
+                    record_timing_event(timing_slots_[static_cast<size_t>(active_timing_slot_)].start);
+                }
                 if (auto bg_res = execute_step_prepare_background(ctx); !bg_res) {
                     return std::move(bg_res).error();
                 }
@@ -3489,9 +3587,6 @@ namespace geosun::splat::training {
                 {
                     nvtxRangePush("rasterize");
                     auto rasterize_nvtx_guard = makeScopeGuard([] { nvtxRangePop(); });
-                    if (active_timing_slot_ >= 0) {
-                        record_timing_event(timing_slots_[static_cast<size_t>(active_timing_slot_)].start);
-                    }
                     if (auto fwd_res = execute_step_render_tile(ctx); !fwd_res) {
                         return std::move(fwd_res).error();
                     }
@@ -3526,6 +3621,7 @@ namespace geosun::splat::training {
                                                       ctx.step_params().calibration_correction_start_iteration()))
                     calibration_correction_->report(iter);
                 if (ctx.tiles_processed == 0) {
+                    last_step_skipped_ = true;
                     if (auto degenerate = check_invisible_iteration(iter))
                         return std::move(*degenerate);
                     LOG_DEBUG("Skipping iteration {} - no visible primitives", iter);
@@ -3549,7 +3645,7 @@ namespace geosun::splat::training {
                     record_timing_event(slot.end);
                     slot.in_flight = true;
                     active_timing_slot_ = -1;
-                    update_perf_memory_cache();
+                    update_perf_memory_cache(/*force=*/last_perf_mem_update_ns_ == 0);
                 }
 
                 if (iter < get_total_iterations() && !stop_requested_.load() && !stop_token.stop_requested()) {
@@ -4096,6 +4192,11 @@ namespace geosun::splat::training {
             const bool uses_sidecars =
                 aux_pipeline_config.load_masks || aux_pipeline_config.use_alpha_as_mask ||
                 aux_pipeline_config.load_depths || aux_pipeline_config.load_normals;
+            if (uses_sidecars) {
+                const size_t hw_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
+                pipelined_config.io_threads =
+                    std::max(pipelined_config.io_threads, std::min<size_t>(4, std::max<size_t>(2, hw_threads / 4)));
+            }
             pipelined_config.use_gpu_jpeg_decode = dataset_wants_gpu_jpeg_decode(
                 train_dataset_->get_cameras(), uses_sidecars);
             if (!pipelined_config.use_gpu_jpeg_decode && non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
@@ -4113,7 +4214,28 @@ namespace geosun::splat::training {
                 params_.optimization.max_cap > 0 ? static_cast<size_t>(params_.optimization.max_cap) : 0;
             const size_t remaining_splats =
                 (max_cap_splats > current_model_splats) ? (max_cap_splats - current_model_splats) : 0;
-            const size_t estimated_remaining_model_bytes = remaining_splats * size_t{768};
+            size_t estimated_bytes_per_splat = size_t{256};
+            if (strategy_) {
+                const auto& model = strategy_->get_model();
+                const auto& opt = strategy_->get_optimizer();
+                const auto state_bytes = compute_training_state_bytes(model, &opt);
+                const size_t sh_rest_bytes =
+                    static_cast<size_t>(model.max_sh_coeffs_rest()) * size_t{3} * sizeof(float);
+                const size_t sb_bytes =
+                    static_cast<size_t>(std::max(0, model.get_sb_lobes())) *
+                    geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE * sizeof(float);
+                // Core params (means/sh0/scale/rot/opacity ~56 B) + SH-rest + SB,
+                // multiplied by ~2.5x for quantized Adam moments + live grad + strategy aux.
+                const size_t param_bytes = size_t{56} + sh_rest_bytes + sb_bytes;
+                const size_t analytical_bytes = param_bytes * size_t{2} + param_bytes / size_t{2} + size_t{64};
+                const size_t measured_bytes =
+                    (state_bytes.live_splats > 0 && state_bytes.total_bytes > 0)
+                        ? (state_bytes.total_bytes / state_bytes.live_splats)
+                        : size_t{0};
+                estimated_bytes_per_splat = std::max(analytical_bytes, measured_bytes);
+            }
+            const size_t estimated_remaining_model_bytes =
+                geosun::splat::core::saturating_multiply(remaining_splats, estimated_bytes_per_splat);
 
             pipelined_config = tunePipelinedLoaderConfig(
                 pipelined_config, train_dataset_, aux_pipeline_config,
@@ -4217,9 +4339,19 @@ namespace geosun::splat::training {
                 // Declared after `example_res` so `gt_image` is always destroyed before
                 // `example_res`'s DecodedFrameLease handles release the ring slot.
                 geosun::splat::core::Tensor gt_image = std::move(example.data.image);
+                // Ensure any in-flight corner-wedge probe on corner_wedge_stream_ finishes
+                // before `gt_image` and `example_res`'s DecodedFrameLease are destroyed.
+                auto corner_wedge_probe_guard = makeScopeGuard([this] {
+                    if (corner_wedge_probe_.in_flight) {
+                        corner_wedge_probe_.sync_and_discard();
+                    }
+                });
 
-                // Keep the decoder lease alive and order its async upload before re-homing onto training_stream_.
+                // Launch async corner-wedge probe on its dedicated stream BEFORE switching
+                // gt_image onto training_stream_ so the 20us probe does not wait behind the
+                // prior step's backward/optimizer or drain gsplat_rasterize_forward.
                 if (gt_image.is_valid()) {
+                    prefetch_corner_wedges_async(*cam, gt_image);
                     gt_image.sync_to_stream(training_stream_);
                 }
 
@@ -4290,10 +4422,15 @@ namespace geosun::splat::training {
                 const auto training_step_begin =
                     std::chrono::steady_clock::now();
                 auto step_result = train_step(iter, cam, gt_image, stop_token);
+                const auto training_step_end = std::chrono::steady_clock::now();
                 const double training_step_ms =
                     std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() -
+                        training_step_end -
                         training_step_begin)
+                        .count();
+                const double full_step_wall_ms =
+                    std::chrono::duration<double, std::milli>(
+                        training_step_end - dl_wait_t0)
                         .count();
                 bool repeat_iteration = false;
                 if (!step_result) {
@@ -4346,14 +4483,40 @@ namespace geosun::splat::training {
                                       : StepDisposition::Stop;
                 } else {
                     oom_steps_in_a_row = 0;
-                    const double prev_step_ms = wall_step_ms_ema_.load(std::memory_order_relaxed);
-                    wall_step_ms_ema_.store(
-                        prev_step_ms <= 0.0 ? training_step_ms : (0.85 * prev_step_ms + 0.15 * training_step_ms),
-                        std::memory_order_relaxed);
-                    const double prev_wait_ms = prefetch_wait_ms_ema_.load(std::memory_order_relaxed);
-                    prefetch_wait_ms_ema_.store(
-                        prev_wait_ms <= 0.0 ? dl_wait_ms : (0.85 * prev_wait_ms + 0.15 * dl_wait_ms),
-                        std::memory_order_relaxed);
+                    ++timing_run_steps_;
+                    if (!last_step_paused_ && !last_step_evaluated_ && !last_step_skipped_) {
+                        if (last_step_did_densify_) {
+                            // Attribute refine/Morton excess wall time to densify_amortized_ms
+                            // instead of polluting steady-step wall EMA.
+                            const double excess_ms =
+                                steady_wall_samples_ > 0
+                                    ? std::max(0.0, full_step_wall_ms - steady_wall_ms_ema_)
+                                    : full_step_wall_ms;
+                            densify_wall_total_ms_ += excess_ms;
+                        } else {
+                            ++steady_wall_samples_;
+                            // 20-step EMA matching steady GPU timing in poll_step_timing_ring().
+                            const double alpha = std::max(0.05, 1.0 / static_cast<double>(steady_wall_samples_));
+                            steady_wall_ms_ema_ =
+                                (steady_wall_samples_ == 1)
+                                    ? full_step_wall_ms
+                                    : (steady_wall_ms_ema_ + alpha * (full_step_wall_ms - steady_wall_ms_ema_));
+                            const double prev_wait_ms = prefetch_wait_ms_ema_.load(std::memory_order_relaxed);
+                            prefetch_wait_ms_ema_.store(
+                                (steady_wall_samples_ == 1)
+                                    ? dl_wait_ms
+                                    : (prev_wait_ms + alpha * (dl_wait_ms - prev_wait_ms)),
+                                std::memory_order_relaxed);
+                        }
+                        const double densify_amort_ms =
+                            timing_run_steps_ > 0
+                                ? (densify_wall_total_ms_ / static_cast<double>(timing_run_steps_))
+                                : 0.0;
+                        densify_amortized_ms_.store(
+                            static_cast<float>(densify_amort_ms), std::memory_order_relaxed);
+                        wall_step_ms_ema_.store(
+                            steady_wall_ms_ema_ + densify_amort_ms, std::memory_order_relaxed);
+                    }
                     train_dataloader->observe_training_iteration(
                         training_step_ms, dl_wait_ms, iter);
                 }

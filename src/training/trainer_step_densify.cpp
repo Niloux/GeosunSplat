@@ -50,10 +50,13 @@ namespace geosun::splat::training {
             return;
         }
         const auto t0 = std::chrono::steady_clock::now();
+        record_timing_morton_start();
         const auto res = morton::apply_morton_reorder(
             model, &strategy_->get_optimizer(), nullptr,
             [this](const morton::RowVisitor& visit) { strategy_->for_each_gaussian_row(visit); });
+        record_timing_morton_end(res.applied);
         if (res.applied) {
+            last_step_did_densify_ = true;
             sparse_row_reset_.invalidate();
             last_morton_size_ = n;
             last_morton_iter_ = iter;
@@ -110,14 +113,56 @@ namespace geosun::splat::training {
         }
     } // namespace
 
+    void Trainer::prefetch_corner_wedges_async(const geosun::splat::core::Camera& camera,
+                                               const geosun::splat::core::Tensor& photo) {
+        if (!corner_wedge_stream_ || camera.has_alpha() || !photo.is_valid() ||
+            photo.device() != geosun::splat::core::Device::CUDA || photo.ndim() != 3) {
+            return;
+        }
+        const int height = static_cast<int>(photo.shape()[1]);
+        const int width = static_cast<int>(photo.shape()[2]);
+        const auto it = corner_wedges_.find(camera.uid());
+        if (it != corner_wedges_.end() && it->second.height == height && it->second.width == width) {
+            return;
+        }
+        try {
+            launch_corner_wedges_probe_async(photo, camera.uid(), corner_wedge_stream_, corner_wedge_probe_);
+        } catch (const geosun::splat::Exception& e) {
+            corner_wedge_probe_.sync_and_discard();
+            const auto code = e.error().code();
+            if (code == geosun::splat::ErrorCode::DeviceLost || code == geosun::splat::ErrorCode::Unavailable) {
+                throw;
+            }
+            LOG_DEBUG("Async corner-wedge prefetch skipped for camera {}: {}", camera.uid(), e.what());
+        } catch (const std::exception& e) {
+            // Defer transient OOM / allocation failure to find_corner_wedges() inside train_step()'s
+            // OOM recovery path instead of aborting the training loop here.
+            corner_wedge_probe_.sync_and_discard();
+            LOG_DEBUG("Async corner-wedge prefetch skipped for camera {}: {}", camera.uid(), e.what());
+        }
+    }
+
     const CornerWedges* Trainer::corner_wedges_of(const geosun::splat::core::Camera& camera, const geosun::splat::core::Tensor& photo) {
         if (camera.has_alpha())
             return nullptr;
         const int height = static_cast<int>(photo.shape()[1]);
         const int width = static_cast<int>(photo.shape()[2]);
         auto& cached = corner_wedges_[camera.uid()];
-        if (cached.height != height || cached.width != width)
-            cached = {.height = height, .width = width, .wedges = find_corner_wedges(photo, kResampledPhotoReach)};
+        if (cached.height != height || cached.width != width) {
+            if (corner_wedge_probe_.in_flight &&
+                corner_wedge_probe_.camera_uid == camera.uid() &&
+                corner_wedge_probe_.height == height &&
+                corner_wedge_probe_.width == width) {
+                cached = {
+                    .height = height,
+                    .width = width,
+                    .wedges = finalize_corner_wedges_probe(
+                        corner_wedge_probe_, kResampledPhotoReach, training_stream_),
+                };
+            } else {
+                cached = {.height = height, .width = width, .wedges = find_corner_wedges(photo, kResampledPhotoReach)};
+            }
+        }
         return cached.wedges ? &*cached.wedges : nullptr;
     }
 
@@ -138,11 +183,24 @@ namespace geosun::splat::training {
             const auto& T = camera.T();
             if (R.is_valid() && T.is_valid() && R.device() == geosun::splat::core::Device::CPU &&
                 T.device() == geosun::splat::core::Device::CPU && R.numel() >= 9 && T.numel() >= 3) {
-                const auto r = R.contiguous().to_vector();
-                const auto t = T.contiguous().to_vector();
-                const glm::vec3 centre(-(r[0] * t[0] + r[3] * t[1] + r[6] * t[2]),
-                                       -(r[1] * t[0] + r[4] * t[1] + r[7] * t[2]),
-                                       -(r[2] * t[0] + r[5] * t[1] + r[8] * t[2]));
+                const auto r_contig = R.is_contiguous() ? R : R.contiguous();
+                const auto t_contig = T.is_contiguous() ? T : T.contiguous();
+                const float* const r = r_contig.dtype() == geosun::splat::core::DataType::Float32 ? r_contig.ptr<float>() : nullptr;
+                const float* const t = t_contig.dtype() == geosun::splat::core::DataType::Float32 ? t_contig.ptr<float>() : nullptr;
+                std::vector<float> r_fb, t_fb;
+                const float* rp = r;
+                const float* tp = t;
+                if (!rp) {
+                    r_fb = r_contig.to_vector();
+                    rp = r_fb.data();
+                }
+                if (!tp) {
+                    t_fb = t_contig.to_vector();
+                    tp = t_fb.data();
+                }
+                const glm::vec3 centre(-(rp[0] * tp[0] + rp[3] * tp[1] + rp[6] * tp[2]),
+                                       -(rp[1] * tp[0] + rp[4] * tp[1] + rp[7] * tp[2]),
+                                       -(rp[2] * tp[0] + rp[5] * tp[1] + rp[8] * tp[2]));
                 const glm::vec3 cam_box = glm::vec3(cropbox_->world_to_cropbox * glm::vec4(centre, 1.0f));
                 if (std::isfinite(cam_box.x) && std::isfinite(cam_box.y) && std::isfinite(cam_box.z) &&
                     cam_box.x >= cropbox_->min.x + 1e-4f && cam_box.x <= cropbox_->max.x - 1e-4f &&
@@ -213,12 +271,23 @@ namespace geosun::splat::training {
         if (!R.is_valid() || !T.is_valid() || R.device() != geosun::splat::core::Device::CPU ||
             T.device() != geosun::splat::core::Device::CPU || R.numel() < 9 || T.numel() < 3)
             return false;
-        const auto r = R.contiguous().to_vector();
-        const auto t = T.contiguous().to_vector();
+        const auto r_contig = R.is_contiguous() ? R : R.contiguous();
+        const auto t_contig = T.is_contiguous() ? T : T.contiguous();
+        std::vector<float> r_fb, t_fb;
+        const float* rp = r_contig.dtype() == geosun::splat::core::DataType::Float32 ? r_contig.ptr<float>() : nullptr;
+        const float* tp = t_contig.dtype() == geosun::splat::core::DataType::Float32 ? t_contig.ptr<float>() : nullptr;
+        if (!rp) {
+            r_fb = r_contig.to_vector();
+            rp = r_fb.data();
+        }
+        if (!tp) {
+            t_fb = t_contig.to_vector();
+            tp = t_fb.data();
+        }
         // World-to-camera [R | t]: the camera sits at -R^T t.
-        const glm::vec3 centre(-(r[0] * t[0] + r[3] * t[1] + r[6] * t[2]),
-                               -(r[1] * t[0] + r[4] * t[1] + r[7] * t[2]),
-                               -(r[2] * t[0] + r[5] * t[1] + r[8] * t[2]));
+        const glm::vec3 centre(-(rp[0] * tp[0] + rp[3] * tp[1] + rp[6] * tp[2]),
+                               -(rp[1] * tp[0] + rp[4] * tp[1] + rp[7] * tp[2]),
+                               -(rp[2] * tp[0] + rp[5] * tp[1] + rp[8] * tp[2]));
         return training_crop_region_contains(*cropbox_, glm::vec3(cropbox_->world_to_cropbox * glm::vec4(centre, 1.0f)));
     }
 
@@ -234,27 +303,45 @@ namespace geosun::splat::training {
             optimizer.set_crop_roi_rows({}, growth_inside);
             return;
         }
-        // Up to 256 evenly spaced training cameras bound the per-splat test.
-        constexpr size_t kMaxCameras = 256;
         const auto& cameras = train_dataset_->get_cameras();
-        const size_t stride = std::max<size_t>(1, (cameras.size() + kMaxCameras - 1) / kMaxCameras);
-        std::vector<geosun::splat::core::Tensor> centres;
-        centres.reserve(std::min(cameras.size(), kMaxCameras));
-        for (size_t i = 0; i < cameras.size(); i += stride)
-            centres.push_back(cameras[i]->cam_position().reshape({1, 3}));
-        if (centres.empty()) {
+        if (cameras.empty()) {
             optimizer.set_crop_score_mask({});
             optimizer.set_crop_roi_rows({}, growth_inside);
             return;
         }
         const glm::mat4& w2b = cropbox_->world_to_cropbox;
-        const auto rotation_t = geosun::splat::core::Tensor::from_vector(
-            {w2b[0][0], w2b[0][1], w2b[0][2], w2b[1][0], w2b[1][1], w2b[1][2], w2b[2][0], w2b[2][1], w2b[2][2]},
-            {3, 3}, geosun::splat::core::Device::CUDA);
-        const auto translation = geosun::splat::core::Tensor::from_vector(
-            {w2b[3][0], w2b[3][1], w2b[3][2]}, {1, 3}, geosun::splat::core::Device::CUDA);
-        cropbox_camera_centres_ =
-            (geosun::splat::core::Tensor::cat(centres, 0).matmul(rotation_t) + translation).contiguous();
+        if (!cropbox_centres_valid_ ||
+            !cropbox_camera_centres_.is_valid() ||
+            cropbox_centres_dataset_ != train_dataset_.get() ||
+            cropbox_centres_cam_count_ != cameras.size() ||
+            cropbox_centres_w2b_ != w2b) {
+            // Up to 256 evenly spaced training cameras bound the per-splat test;
+            // rebuild only when the camera set or cropbox transform changes.
+            constexpr size_t kMaxCameras = 256;
+            const size_t stride = std::max<size_t>(1, (cameras.size() + kMaxCameras - 1) / kMaxCameras);
+            std::vector<geosun::splat::core::Tensor> centres;
+            centres.reserve(std::min(cameras.size(), kMaxCameras));
+            for (size_t i = 0; i < cameras.size(); i += stride)
+                centres.push_back(cameras[i]->cam_position().reshape({1, 3}));
+            if (centres.empty()) {
+                optimizer.set_crop_score_mask({});
+                optimizer.set_crop_roi_rows({}, growth_inside);
+                return;
+            }
+            const auto rotation_t = geosun::splat::core::Tensor::from_vector(
+                {w2b[0][0], w2b[0][1], w2b[0][2], w2b[1][0], w2b[1][1], w2b[1][2], w2b[2][0], w2b[2][1], w2b[2][2]},
+                {3, 3}, geosun::splat::core::Device::CUDA);
+            const auto translation = geosun::splat::core::Tensor::from_vector(
+                {w2b[3][0], w2b[3][1], w2b[3][2]}, {1, 3}, geosun::splat::core::Device::CUDA);
+            cropbox_camera_centres_ =
+                (geosun::splat::core::Tensor::cat(centres, 0).matmul(rotation_t) + translation).contiguous();
+            cropbox_centres_dataset_ = train_dataset_.get();
+            cropbox_centres_cam_count_ = cameras.size();
+            cropbox_centres_w2b_ = w2b;
+            cropbox_centres_valid_ = true;
+        }
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+        cropbox_camera_centres_.sync_to_stream(stream);
         const auto means = model.get_means().contiguous();
         const auto scales = model.scaling_raw().contiguous();
         auto rejected = bool_rows(cropbox_score_reject_, n);
@@ -263,7 +350,7 @@ namespace geosun::splat::training {
             means.ptr<float>(), scales.ptr<float>(), n, cropbox_->model_to_cropbox, cropbox_camera_centres_.ptr<float>(),
             static_cast<int>(cropbox_camera_centres_.size(0)), cropbox_->min, cropbox_->max,
             cropbox_->inverse, deleted_rows(model), rejected.ptr<bool>(), in_roi.ptr<bool>(),
-            geosun::splat::core::getCurrentCUDAStream());
+            stream);
         optimizer.set_crop_score_mask(scale == 1.0f ? geosun::splat::core::Tensor{} : rejected);
         optimizer.set_crop_roi_rows(growth_inside > 0.0f ? in_roi : geosun::splat::core::Tensor{}, growth_inside);
     }
@@ -956,6 +1043,7 @@ namespace geosun::splat::training {
                             ++mutation_epoch_;
                             persistent_commit = true;
                             if (refining) {
+                                last_step_did_densify_ = true;
                                 sparse_row_reset_.invalidate();
                                 record_timing_densify_start();
                             }
@@ -1074,6 +1162,7 @@ namespace geosun::splat::training {
 
                     // Clean evaluation - let the evaluator handle everything
                     if (evaluator_->is_enabled() && evaluator_->should_evaluate(iter, get_total_iterations())) {
+                        last_step_evaluated_ = true;
                         evaluator_->print_evaluation_header(iter);
                         eval_ppisp_applied_.store(0);
                         eval_ppisp_nearest_.store(0);

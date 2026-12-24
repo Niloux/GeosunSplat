@@ -1061,6 +1061,7 @@ namespace geosun::splat::training {
                         : 0.0f;
                 geosun::splat::core::Tensor gut_view_compensation;
                 geosun::splat::core::Tensor gut_sky_nullspace_eligible;
+                bool sky_eligible_fresh = false;
                 if (gut_sky_nullspace_weight > 0.0f) {
                     const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
                     if (n_splats > 0) {
@@ -1069,8 +1070,8 @@ namespace geosun::splat::training {
                             gut_sky_nullspace_eligible_.dtype() != geosun::splat::core::DataType::UInt8) {
                             gut_sky_nullspace_eligible_ = geosun::splat::core::Tensor::empty(
                                 {n_splats}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
+                            sky_eligible_fresh = true;
                         }
-                        gut_sky_nullspace_eligible_.zero_();
                         gut_sky_nullspace_eligible = gut_sky_nullspace_eligible_;
                     }
                 }
@@ -1089,26 +1090,36 @@ namespace geosun::splat::training {
                 if (run_gut_gaussian_backward) {
                     const size_t reset_model_size = static_cast<size_t>(strategy_->get_model().size());
                     blend_peak_rows = strategy_->blend_peak_scratch(iter);
+                    if (sky_eligible_fresh) {
+                        sparse_row_reset_.invalidate();
+                    }
 
-                    auto is_sparse_row_eligible = [reset_model_size](const geosun::splat::core::Tensor& t) {
+                    auto is_sparse_row_eligible = [reset_model_size](const geosun::splat::core::Tensor& t,
+                                                                     const geosun::splat::core::DataType expected_dtype) {
                         return t.is_valid() &&
                                t.device() == geosun::splat::core::Device::CUDA &&
-                               t.dtype() == geosun::splat::core::DataType::Float32 &&
+                               t.dtype() == expected_dtype &&
                                t.is_contiguous() &&
                                t.numel() == reset_model_size;
                     };
                     std::array<geosun::splat::core::Tensor*, 4> reset_bufs = {
                         &blend_peak_rows,
+                        &gut_sky_nullspace_eligible,
                         nullptr,
                         nullptr,
-                        nullptr,
+                    };
+                    constexpr std::array<geosun::splat::core::DataType, 4> reset_dtypes = {
+                        geosun::splat::core::DataType::Float32,
+                        geosun::splat::core::DataType::UInt8,
+                        geosun::splat::core::DataType::Float32,
+                        geosun::splat::core::DataType::Float32,
                     };
                     bool any_ineligible = false;
                     for (size_t bi = 0; bi < 4; ++bi) {
                         if (reset_bufs[bi] == nullptr || !reset_bufs[bi]->is_valid()) {
                             continue;
                         }
-                        if (is_sparse_row_eligible(*reset_bufs[bi])) {
+                        if (is_sparse_row_eligible(*reset_bufs[bi], reset_dtypes[bi])) {
                             sparse_reset_active_mask |= (1u << bi);
                             sparse_reset_ptrs[bi] = reset_bufs[bi]->data_ptr();
                         } else {
@@ -1139,18 +1150,22 @@ namespace geosun::splat::training {
                         if (prev_vis_count > 0u) {
                             const cudaStream_t z_stream = geosun::splat::core::getCurrentCUDAStream();
                             prev_vis_gids_.sync_to_stream(z_stream);
-                            std::array<float*, 4> z_ptrs{};
-                            for (size_t bi = 0; bi < 4; ++bi) {
-                                if ((reset_plan.sparse_mask & (1u << bi)) != 0u) {
-                                    reset_bufs[bi]->sync_to_stream(z_stream);
-                                    reset_bufs[bi]->set_stream(z_stream);
-                                    z_ptrs[bi] = reset_bufs[bi]->ptr<float>();
-                                }
+                            float* f32_ptr0 = nullptr;
+                            uint8_t* u8_ptr = nullptr;
+                            if ((reset_plan.sparse_mask & 1u) != 0u) {
+                                reset_bufs[0]->sync_to_stream(z_stream);
+                                reset_bufs[0]->set_stream(z_stream);
+                                f32_ptr0 = reset_bufs[0]->ptr<float>();
+                            }
+                            if ((reset_plan.sparse_mask & 2u) != 0u) {
+                                reset_bufs[1]->sync_to_stream(z_stream);
+                                reset_bufs[1]->set_stream(z_stream);
+                                u8_ptr = reset_bufs[1]->ptr<uint8_t>();
                             }
                             kernels::launch_zero_rows_at_indices(
                                 prev_vis_gids_.ptr<int32_t>(), prev_vis_count,
-                                z_ptrs[0], z_ptrs[1], z_ptrs[2], z_ptrs[3],
-                                nullptr, 0, z_stream);
+                                f32_ptr0, nullptr, nullptr, nullptr,
+                                nullptr, 0, z_stream, u8_ptr);
                             prev_vis_gids_.set_stream(z_stream);
                         }
                     } else {
@@ -1162,6 +1177,9 @@ namespace geosun::splat::training {
                     }
                 } else {
                     sparse_row_reset_.invalidate();
+                    if (gut_sky_nullspace_eligible.is_valid()) {
+                        gut_sky_nullspace_eligible.zero_();
+                    }
                 }
                 geosun::splat::core::Tensor edge_score_scratch;
                 geosun::splat::core::Tensor edge_weight_map;

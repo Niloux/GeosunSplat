@@ -22,6 +22,9 @@ namespace geosun::splat::training {
 
     void Trainer::clear_thin_structure_cache() {
         host_camera_map_cache_.sync_pending_upload(thin_upload_pending_);
+        for (auto& pending : thin_read_pending_) {
+            host_camera_map_cache_.sync_pending_upload(pending);
+        }
         thin_structure_last_key_ = {};
         thin_structure_workspace_ = {};
         thin_structure_map_buffers_[0] = {};
@@ -75,9 +78,15 @@ namespace geosun::splat::training {
             LFS_CUDA_CHECK(host_camera_map_cache_.wait_pending_upload(thin_upload_pending_, stream));
         }
 
+        // Ping-pong away from any previous slot whose async D2H insert may still be reading.
+        const uint32_t target_slot = thin_buf_idx_ ^ 1u;
+        if (thin_read_pending_[target_slot]) {
+            LFS_CUDA_CHECK(host_camera_map_cache_.wait_pending_upload(thin_read_pending_[target_slot], stream));
+        }
+        auto& dst_buf = thin_structure_map_buffers_[target_slot];
         ensure_reusable_map_slot(
-            thin_structure_map_backing_[thin_buf_idx_],
-            active_buf,
+            thin_structure_map_backing_[target_slot],
+            dst_buf,
             TensorShape{height, width},
             DataType::UInt8,
             stream);
@@ -85,7 +94,7 @@ namespace geosun::splat::training {
         const bool use_skybox = params_.optimization.bg_mode == core::param::BackgroundMode::Skybox;
         const bool allow_host_cache =
             can_cache_thin_structure_across_steps(composite_target_alpha_, /*random_bg=*/false, use_skybox) &&
-            active_buf.bytes() > 0;
+            dst_buf.bytes() > 0;
         const ThinStructureCacheKey cache_key{camera_uid,
                                               height,
                                               width,
@@ -97,27 +106,35 @@ namespace geosun::splat::training {
                                               invert_masks};
         if (allow_host_cache &&
             host_camera_map_cache_.try_copy_thin_to_device(
-                cache_key, active_buf.data_ptr(), active_buf.bytes(), stream)) {
+                cache_key, dst_buf.data_ptr(), dst_buf.bytes(), stream)) {
+            thin_buf_idx_ = target_slot;
             thin_structure_last_key_ = key;
-            return active_buf;
+            return dst_buf;
         }
 
         if (masked)
-            kernels::ridge_structure_map(image, active_buf, thin_structure_workspace_, photometric_mask, mask_mode);
+            kernels::ridge_structure_map(image, dst_buf, thin_structure_workspace_, photometric_mask, mask_mode);
         else
-            kernels::ridge_structure_map(image, active_buf, thin_structure_workspace_);
+            kernels::ridge_structure_map(image, dst_buf, thin_structure_workspace_);
 
         if (allow_host_cache) {
-            static_cast<void>(host_camera_map_cache_.try_insert_thin_from_device(
-                cache_key, active_buf.data_ptr(), active_buf.bytes(), stream));
+            static_cast<void>(host_camera_map_cache_.try_insert_thin_from_device_async(
+                cache_key, dst_buf, stream, &thin_read_pending_[target_slot]));
         }
+        thin_buf_idx_ = target_slot;
         thin_structure_last_key_ = key;
-        return active_buf;
+        return dst_buf;
     }
 
     void Trainer::clearEdgeWeightCache() {
         host_camera_map_cache_.sync_pending_upload(edge_upload_pending_);
         host_camera_map_cache_.sync_pending_upload(thin_upload_pending_);
+        for (auto& pending : edge_read_pending_) {
+            host_camera_map_cache_.sync_pending_upload(pending);
+        }
+        for (auto& pending : thin_read_pending_) {
+            host_camera_map_cache_.sync_pending_upload(pending);
+        }
         edge_weight_last_key_ = {};
         ++edge_weight_preprocessing_generation_;
         edge_weight_scoring_active_ = false;
@@ -176,9 +193,14 @@ namespace geosun::splat::training {
             LFS_CUDA_CHECK(host_camera_map_cache_.wait_pending_upload(edge_upload_pending_, stream));
         }
 
+        const uint32_t target_slot = edge_buf_idx_ ^ 1u;
+        if (edge_read_pending_[target_slot]) {
+            LFS_CUDA_CHECK(host_camera_map_cache_.wait_pending_upload(edge_read_pending_[target_slot], stream));
+        }
+        auto& dst_buf = edge_map_buffers_[target_slot];
         ensure_reusable_map_slot(
-            edge_map_backing_[edge_buf_idx_],
-            active_buf,
+            edge_map_backing_[target_slot],
+            dst_buf,
             map_shape,
             geosun::splat::core::DataType::Float16,
             stream);
@@ -186,23 +208,25 @@ namespace geosun::splat::training {
         const EdgeMapCacheKey cache_key{
             camera_uid, height, width, edge_weight_preprocessing_generation_,
             masked, mask_mode, mask_threshold, invert_masks};
-        if (active_buf.bytes() > 0 &&
+        if (dst_buf.bytes() > 0 &&
             host_camera_map_cache_.try_copy_edge_to_device(
-                cache_key, active_buf.data_ptr(), active_buf.bytes(), stream)) {
+                cache_key, dst_buf.data_ptr(), dst_buf.bytes(), stream)) {
+            edge_buf_idx_ = target_slot;
             edge_weight_last_key_ = key;
-            return active_buf;
+            return dst_buf;
         }
 
         kernels::compute_edge_weight_map(
             gt_image, photometric_mask, mask_mode,
-            active_buf, stream, &edge_map_f32_scratch_);
+            dst_buf, stream, &edge_map_f32_scratch_);
 
-        if (active_buf.bytes() > 0) {
-            static_cast<void>(host_camera_map_cache_.try_insert_edge_from_device(
-                cache_key, active_buf.data_ptr(), active_buf.bytes(), stream));
+        if (dst_buf.bytes() > 0) {
+            static_cast<void>(host_camera_map_cache_.try_insert_edge_from_device_async(
+                cache_key, dst_buf, stream, &edge_read_pending_[target_slot]));
         }
+        edge_buf_idx_ = target_slot;
         edge_weight_last_key_ = key;
-        return active_buf;
+        return dst_buf;
     }
 
     void Trainer::prefetch_camera_maps_async(const TrainStepContext& ctx) {
@@ -236,6 +260,9 @@ namespace geosun::splat::training {
             (masked && params_.optimization.mask_threshold != 0.0f) ? params_.optimization.mask_threshold : 0.0f;
         const bool invert_masks = masked && params_.optimization.invert_masks;
 
+        // Harvest any completed async D2H inserts before checking cache residency.
+        host_camera_map_cache_.harvest_pending_inserts();
+
         // 1) Async prefetch edge weight map (if needed this step and cached on host)
         if (ctx.need_edge_weight_map) {
             const uint32_t next_slot = edge_buf_idx_ ^ 1u;
@@ -246,6 +273,9 @@ namespace geosun::splat::training {
             const size_t needed_bytes =
                 map_shape.elements() * core::dtype_size(core::DataType::Float16);
             if (needed_bytes > 0 && host_camera_map_cache_.has_edge(cache_key, needed_bytes)) {
+                if (edge_read_pending_[next_slot]) {
+                    (void)host_camera_map_cache_.wait_pending_upload(edge_read_pending_[next_slot], training_stream_);
+                }
                 auto& dst_buf = edge_map_buffers_[next_slot];
                 ensure_reusable_map_slot(
                     edge_map_backing_[next_slot],
@@ -284,6 +314,9 @@ namespace geosun::splat::training {
             const size_t needed_bytes =
                 map_shape.elements() * core::dtype_size(core::DataType::UInt8);
             if (needed_bytes > 0 && host_camera_map_cache_.has_thin(cache_key, needed_bytes)) {
+                if (thin_read_pending_[next_slot]) {
+                    (void)host_camera_map_cache_.wait_pending_upload(thin_read_pending_[next_slot], training_stream_);
+                }
                 auto& dst_buf = thin_structure_map_buffers_[next_slot];
                 ensure_reusable_map_slot(
                     thin_structure_map_backing_[next_slot],
@@ -412,6 +445,7 @@ namespace geosun::splat::training {
         const auto& step_params = ctx.step_params();
         auto& gt_image = ctx.gt_image;
 
+        host_camera_map_cache_.harvest_pending_inserts();
         if (edge_upload_pending_) {
             (void)host_camera_map_cache_.wait_pending_upload(edge_upload_pending_, training_stream_);
         }

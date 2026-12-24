@@ -1327,7 +1327,8 @@ namespace geosun::splat::training::kernels {
             float* __restrict__ p2,
             float* __restrict__ p3,
             int32_t* __restrict__ gid_to_vis,
-            const int32_t gid_fill_val) {
+            const int32_t gid_fill_val,
+            uint8_t* __restrict__ u8_buf) {
             const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= count)
                 return;
@@ -1344,6 +1345,8 @@ namespace geosun::splat::training::kernels {
                 p3[idx] = 0.0f;
             if (gid_to_vis)
                 gid_to_vis[idx] = gid_fill_val;
+            if (u8_buf)
+                u8_buf[idx] = 0u;
         }
     } // namespace
 
@@ -1386,16 +1389,17 @@ namespace geosun::splat::training::kernels {
         float* p3,
         int32_t* gid_to_vis,
         const int32_t gid_fill_val,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        uint8_t* u8_buf) {
         if (count == 0u || indices == nullptr)
             return;
-        if (!p0 && !p1 && !p2 && !p3 && !gid_to_vis)
+        if (!p0 && !p1 && !p2 && !p3 && !gid_to_vis && !u8_buf)
             return;
         stream = geosun::splat::resolve_stream(stream);
         constexpr uint32_t kBlock = 256u;
         const uint32_t blocks = (count + kBlock - 1u) / kBlock;
         zero_rows_at_indices_kernel<<<blocks, kBlock, 0, stream>>>(
-            indices, count, p0, p1, p2, p3, gid_to_vis, gid_fill_val);
+            indices, count, p0, p1, p2, p3, gid_to_vis, gid_fill_val, u8_buf);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.zero_rows_at_indices");
     }
 

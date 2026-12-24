@@ -368,6 +368,9 @@ namespace geosun::splat::io {
         bool is_running() const { return running_.load(); }
         CacheStats get_stats() const;
         GpuMemoryStats get_gpu_memory_stats() const;
+        [[nodiscard]] size_t cached_ram_bytes() const noexcept {
+            return jpeg_cache_bytes_.load(std::memory_order_relaxed);
+        }
         [[nodiscard]] std::filesystem::path run_spill_directory() const;
 
     private:
@@ -397,6 +400,7 @@ namespace geosun::splat::io {
             bool prior_own_size = false; // depth or normal travels at its file's size
             MaskParams mask_params;      // Invert/threshold params (only used if is_mask)
             bool alpha_as_mask = false;
+            bool is_alpha_mask = false;
             bool alpha_is_transparency = false;
             MaskParams alpha_mask_params;
             bool fill_masked_rgb = true;
@@ -747,6 +751,16 @@ namespace geosun::splat::io {
         std::atomic<std::uint64_t> host_cache_drop_epoch_{0};
         std::atomic<std::int64_t> next_host_memory_check_ns_{0};
         std::atomic<std::int64_t> last_host_relief_ns_{0};
+        mutable std::mutex avail_phys_mutex_;
+        mutable std::atomic<std::int64_t> avail_phys_cache_ns_{0};
+        mutable std::atomic<size_t> avail_phys_cache_bytes_{0};
+        std::mutex spill_space_mutex_;
+        std::int64_t spill_space_check_ns_{0};
+        std::uintmax_t spill_space_cached_avail_{0};
+        std::uintmax_t spill_space_written_since_check_{0};
+        [[nodiscard]] size_t cached_available_physical_memory() const noexcept;
+        [[nodiscard]] bool check_spill_disk_headroom(const std::filesystem::path& spill_folder,
+                                                     size_t item_bytes);
 
         struct SpillCacheEntry {
             std::filesystem::path path;
@@ -819,7 +833,7 @@ namespace geosun::splat::io {
             size_t capacity = 0;
             cudaEvent_t done = nullptr;
         };
-        static constexpr size_t kPinnedUploadSlots = 16;
+        static constexpr size_t kPinnedUploadSlots = 32;
         mutable std::mutex pinned_upload_mutex_;
         mutable std::deque<PinnedUploadSlot> pinned_upload_slots_;
         mutable size_t pinned_upload_allocated_ = 0;

@@ -1866,3 +1866,142 @@ TEST(NvJpegIoTest, PipelinedDataLoaderNextResultPreservesTypedError) {
               std::string_view::npos)
         << res.error().detail();
 }
+
+TEST(NvJpegIo, ParallelCachedSidecarDecodeAndLockFreeRamStat) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::io;
+
+    const auto unique_tag = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto temp_dir =
+        std::filesystem::temp_directory_path() / ("geosunsplat_parallel_cached_sidecars_" + unique_tag);
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(temp_dir, ec));
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(dir, rm_ec);
+        }
+    } cleanup{temp_dir};
+
+    constexpr int kW = 128;
+    constexpr int kH = 96;
+    const auto rgb = make_test_rgb_image(kW, kH);
+    const auto jpeg = compress_jpeg_turbo(rgb, kW, kH, 95);
+    const auto img_path = temp_dir / "frame_000.jpg";
+    {
+        std::ofstream ofs(img_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+        ASSERT_TRUE(ofs.good());
+    }
+
+    // Create 8-bit PNG mask, 16-bit PNG depth, and 8-bit PNG normal sidecars.
+    const auto mask_path = temp_dir / "frame_000_mask.png";
+    const auto depth_path = temp_dir / "frame_000_depth.png";
+    const auto normal_path = temp_dir / "frame_000_normal.png";
+    std::vector<uint8_t> mask_u8(static_cast<size_t>(kW) * kH);
+    std::vector<uint16_t> depth_u16(static_cast<size_t>(kW) * kH);
+    std::vector<uint8_t> normal_u8(static_cast<size_t>(kW) * kH * 3);
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const size_t i = static_cast<size_t>(y) * kW + x;
+            mask_u8[i] = (y < kH / 4) ? 128u : 255u;
+            depth_u16[i] = static_cast<uint16_t>((i * 37u) & 0xFFFFu);
+            normal_u8[i * 3 + 0] = static_cast<uint8_t>((x * 2) & 0xFF);
+            normal_u8[i * 3 + 1] = static_cast<uint8_t>((y * 2) & 0xFF);
+            normal_u8[i * 3 + 2] = 240u;
+        }
+    }
+    std::string png_err;
+    ASSERT_TRUE(image_codecs::write_png(mask_path, mask_u8.data(), kW, kH, 1, 8, 1, std::nullopt, png_err)) << png_err;
+    ASSERT_TRUE(image_codecs::write_png(depth_path, depth_u16.data(), kW, kH, 1, 16, 1, std::nullopt, png_err)) << png_err;
+    ASSERT_TRUE(image_codecs::write_png(normal_path, normal_u8.data(), kW, kH, 3, 8, 1, std::nullopt, png_err)) << png_err;
+
+    PipelinedLoaderConfig cfg;
+    cfg.use_gpu_jpeg_decode = true;
+    cfg.io_threads = 2;
+    cfg.cold_process_threads = 4;
+    cfg.prefetch_count = 6;
+    cfg.output_queue_size = 4;
+    cfg.jpeg_batch_size = 4;
+    cfg.raw_cache_memory_ratio = 0.0f; // force lossless zlib LFZSIDE cache path
+
+    PipelinedImageLoader loader(cfg);
+    auto make_req = [&](const size_t seq) {
+        ImageRequest req;
+        req.sequence_id = seq;
+        req.path = img_path;
+        req.mask_path = mask_path;
+        req.depth_path = depth_path;
+        req.normal_path = normal_path;
+        req.params.resize_factor = 1;
+        req.params.max_width = 0;
+        req.params.output_uint8 = true;
+        req.aux_target_width = kW;
+        req.aux_target_height = kH;
+        req.depth_own_size = true;
+        req.normal_own_size = true;
+        req.fill_masked_rgb = false;
+        return req;
+    };
+
+    // Epoch 1: cold decode populates compressed LFZSIDE caches for mask, depth, and normal.
+    loader.prefetch({make_req(0)});
+    auto first = loader.get();
+    ASSERT_TRUE(first.error.empty()) << first.error;
+    ASSERT_TRUE(first.mask.has_value() && first.mask->is_valid());
+    ASSERT_TRUE(first.depth.has_value() && first.depth->is_valid());
+    ASSERT_TRUE(first.normal.has_value() && first.normal->is_valid());
+    if (first.depth_ready_event) {
+        ASSERT_EQ(cudaEventSynchronize(first.depth_ready_event), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(first.depth_ready_event), cudaSuccess);
+    }
+    if (first.normal_ready_event) {
+        ASSERT_EQ(cudaEventSynchronize(first.normal_ready_event), cudaSuccess);
+        ASSERT_EQ(cudaEventDestroy(first.normal_ready_event), cudaSuccess);
+    }
+    const auto mask_ref = first.mask->cpu().contiguous().to_vector();
+    const auto depth_ref = first.depth->cpu().contiguous().to_vector();
+    const auto normal_ref = first.normal->cpu().contiguous().to_vector();
+
+    const auto stats_after_cold = loader.get_stats();
+    EXPECT_EQ(loader.cached_ram_bytes(), stats_after_cold.jpeg_cache_bytes);
+    if (NvJpegDecoder::is_available()) {
+        EXPECT_GT(loader.cached_ram_bytes(), 0u);
+    }
+
+    // Epoch 2+: parallel cached sidecar decode on cold workers must match Epoch-1 bit-for-bit.
+    std::vector<ImageRequest> warm_reqs;
+    for (size_t s = 1; s <= 4; ++s) {
+        warm_reqs.push_back(make_req(s));
+    }
+    loader.prefetch(warm_reqs);
+    for (size_t i = 0; i < 4; ++i) {
+        auto warm = loader.get();
+        ASSERT_TRUE(warm.error.empty()) << warm.error;
+        ASSERT_TRUE(warm.mask.has_value() && warm.mask->is_valid());
+        ASSERT_TRUE(warm.depth.has_value() && warm.depth->is_valid());
+        ASSERT_TRUE(warm.normal.has_value() && warm.normal->is_valid());
+        if (warm.depth_ready_event) {
+            ASSERT_EQ(cudaEventSynchronize(warm.depth_ready_event), cudaSuccess);
+            ASSERT_EQ(cudaEventDestroy(warm.depth_ready_event), cudaSuccess);
+        }
+        if (warm.normal_ready_event) {
+            ASSERT_EQ(cudaEventSynchronize(warm.normal_ready_event), cudaSuccess);
+            ASSERT_EQ(cudaEventDestroy(warm.normal_ready_event), cudaSuccess);
+        }
+        EXPECT_EQ(warm.mask->cpu().contiguous().to_vector(), mask_ref);
+        EXPECT_EQ(warm.depth->cpu().contiguous().to_vector(), depth_ref);
+        EXPECT_EQ(warm.normal->cpu().contiguous().to_vector(), normal_ref);
+    }
+
+    const auto stats_after_warm = loader.get_stats();
+    EXPECT_EQ(loader.cached_ram_bytes(), stats_after_warm.jpeg_cache_bytes);
+    if (NvJpegDecoder::is_available()) {
+        EXPECT_GE(stats_after_warm.mask_cache_hits, 4u);
+        EXPECT_GE(stats_after_warm.hot_path_hits, 8u);
+    }
+    loader.shutdown();
+}

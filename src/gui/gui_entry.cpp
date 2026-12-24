@@ -359,16 +359,25 @@ namespace geosun::splat::gui {
             ctx.prev_export_active = ctx.export_status.active;
 
             if (now_sec - ctx.last_vram_poll_sec >= 0.5) {
+                const auto dxgi_vram = host.queryProcessVram();
+                ctx.perf_snapshot = session.perf_snapshot();
+
                 size_t free_b = 0, total_b = 0;
-                const bool cuda_ok = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0);
+                bool cuda_ok = false;
+                if (session.hasTrainer() && ctx.perf_snapshot.cuda_total_bytes > 0) {
+                    // Reuse Trainer::perf_snapshot()'s cudaMemGetInfo instead of stalling
+                    // the CUDA driver twice every 0.5 s during active training.
+                    free_b = static_cast<size_t>(ctx.perf_snapshot.cuda_free_bytes);
+                    total_b = static_cast<size_t>(ctx.perf_snapshot.cuda_total_bytes);
+                    cuda_ok = true;
+                } else {
+                    cuda_ok = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0);
+                }
                 if (cuda_ok) {
                     constexpr double kInvGiB = 1.0 / (1024.0 * 1024.0 * 1024.0);
                     ctx.vram_total_gb = static_cast<double>(total_b) * kInvGiB;
                     ctx.vram_used_gb = static_cast<double>(total_b - free_b) * kInvGiB;
                 }
-
-                const auto dxgi_vram = host.queryProcessVram();
-                ctx.perf_snapshot = session.perf_snapshot();
 
                 const ViewerGpuMemory vmem = renderer.gpuMemoryBreakdown();
                 const size_t compare_bytes = compare_panel.gpuMemoryBytes();

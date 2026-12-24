@@ -253,9 +253,9 @@ namespace geosun::splat::training::kernels {
         size_t n,
         cudaStream_t stream = nullptr);
 
-    /// Sparsely clear up to 4 float row buffers (to 0.0f) and an optional int32 gid_to_vis
-    /// table (to gid_fill_val) at the given indices. Any subset of pointers may be null;
-    /// count == 0 is a no-op; negative indices are ignored.
+    /// Sparsely clear up to 4 float row buffers (to 0.0f), an optional int32 gid_to_vis
+    /// table (to gid_fill_val), and an optional uint8 flag buffer (to 0) at the given indices.
+    /// Any subset of pointers may be null; count == 0 is a no-op; negative indices are ignored.
     void launch_zero_rows_at_indices(
         const int32_t* indices,
         uint32_t count,
@@ -265,6 +265,7 @@ namespace geosun::splat::training::kernels {
         float* p3,
         int32_t* gid_to_vis,
         int32_t gid_fill_val,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        uint8_t* u8_buf = nullptr);
 
 } // namespace geosun::splat::training::kernels

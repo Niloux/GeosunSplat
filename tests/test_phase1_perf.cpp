@@ -1876,6 +1876,110 @@ namespace {
         ASSERT_EQ(cudaStreamDestroy(train_stream), cudaSuccess);
     }
 
+    TEST(Phase1PerfTest, HostCameraMapCacheAsyncInsertAndHarvest) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        constexpr size_t kH = 64u;
+        constexpr size_t kW = 64u;
+        constexpr size_t kElems = kH * kW;
+        constexpr size_t kEdgeBytes = kElems * sizeof(uint16_t);
+        constexpr size_t kThinBytes = kElems;
+
+        cudaStream_t train_stream = nullptr;
+        ASSERT_EQ(cudaStreamCreate(&train_stream), cudaSuccess);
+
+        std::vector<uint16_t> edge_host(kElems);
+        std::vector<uint8_t> thin_host(kElems);
+        for (size_t i = 0; i < kElems; ++i) {
+            edge_host[i] = static_cast<uint16_t>(0x3C00u + (i % 64u));
+            thin_host[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+        }
+
+        HostCameraMapCache cache(kEdgeBytes + kThinBytes);
+        const EdgeMapCacheKey edge_key{7, kH, kW, 0u, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+        const ThinStructureCacheKey thin_key{7, kH, kW, 0u, false, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+
+        {
+            const CUDAStreamGuard guard(train_stream);
+            Tensor edge_src = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float16);
+            Tensor thin_src = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
+            ASSERT_EQ(cudaMemcpyAsync(edge_src.data_ptr(), edge_host.data(), kEdgeBytes, cudaMemcpyHostToDevice, train_stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(thin_src.data_ptr(), thin_host.data(), kThinBytes, cudaMemcpyHostToDevice, train_stream),
+                      cudaSuccess);
+
+            HostCameraMapCache::PendingUpload edge_done{};
+            HostCameraMapCache::PendingUpload thin_done{};
+            ASSERT_TRUE(cache.try_insert_edge_from_device_async(edge_key, edge_src, train_stream, &edge_done));
+            ASSERT_TRUE(cache.try_insert_thin_from_device_async(thin_key, thin_src, train_stream, &thin_done));
+            ASSERT_TRUE(static_cast<bool>(edge_done));
+            ASSERT_TRUE(static_cast<bool>(thin_done));
+
+            // Synchronizing only the returned read-done events and harvesting must populate both maps.
+            cache.sync_pending_upload(edge_done);
+            cache.sync_pending_upload(thin_done);
+            cache.harvest_pending_inserts();
+        }
+
+        EXPECT_TRUE(cache.has_edge(edge_key, kEdgeBytes));
+        EXPECT_TRUE(cache.has_thin(thin_key, kThinBytes));
+        EXPECT_EQ(cache.used_bytes(), kEdgeBytes + kThinBytes);
+
+        Tensor edge_dst = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float16);
+        Tensor thin_dst = Tensor::zeros({kH, kW}, Device::CUDA, DataType::UInt8);
+        ASSERT_TRUE(cache.try_copy_edge_to_device(edge_key, edge_dst.data_ptr(), kEdgeBytes, train_stream));
+        ASSERT_TRUE(cache.try_copy_thin_to_device(thin_key, thin_dst.data_ptr(), kThinBytes, train_stream));
+        ASSERT_EQ(cudaStreamSynchronize(train_stream), cudaSuccess);
+
+        std::vector<uint16_t> edge_got(kElems, 0u);
+        std::vector<uint8_t> thin_got(kElems, 0u);
+        ASSERT_EQ(cudaMemcpy(edge_got.data(), edge_dst.data_ptr(), kEdgeBytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(thin_got.data(), thin_dst.data_ptr(), kThinBytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(edge_got, edge_host);
+        EXPECT_EQ(thin_got, thin_host);
+
+        // Verify in-flight async inserts survive clear_edge_maps() cancellation AND
+        // recycled-slot PendingUpload handles become safe no-ops after harvest/reuse.
+        {
+            const CUDAStreamGuard guard(train_stream);
+            const EdgeMapCacheKey edge_key2{8, kH, kW, 0u, false, kernels::MaskPhotoMode::BinaryGt0, 0.0f, false};
+            Tensor edge_src2 = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float16);
+
+            // 1) In-flight cancellation via clear_edge_maps() must drop the pending entry cleanly.
+            cache.clear_edge_maps();
+            HostCameraMapCache::PendingUpload cancelled{};
+            ASSERT_TRUE(cache.try_insert_edge_from_device_async(edge_key, edge_src2, train_stream, &cancelled));
+            cache.clear_edge_maps();
+            EXPECT_FALSE(cache.has_edge(edge_key, kEdgeBytes));
+            EXPECT_EQ(cache.wait_pending_upload(cancelled, train_stream), cudaSuccess);
+
+            // 2) Harvested PendingUpload handle must not alias a reused AsyncInsertSlot.
+            HostCameraMapCache::PendingUpload first_done{};
+            ASSERT_TRUE(cache.try_insert_edge_from_device_async(edge_key, edge_src2, train_stream, &first_done));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            cache.harvest_pending_inserts();
+            EXPECT_TRUE(cache.has_edge(edge_key, kEdgeBytes));
+            // Start a second insert that may reuse a slot; waiting on the already-harvested handle
+            // must be a generation-checked no-op.
+            HostCameraMapCache::PendingUpload second_done{};
+            (void)cache.try_insert_edge_from_device_async(edge_key2, edge_src2, train_stream, &second_done);
+            EXPECT_EQ(cache.wait_pending_upload(first_done, train_stream), cudaSuccess);
+
+            cache.release_all();
+            EXPECT_EQ(cache.used_bytes(), 0u);
+            EXPECT_EQ(cache.wait_pending_upload(second_done, train_stream), cudaSuccess);
+        }
+
+        edge_dst = {};
+        thin_dst = {};
+        CudaMemoryPool::instance().release_stream(train_stream);
+        ASSERT_EQ(cudaStreamDestroy(train_stream), cudaSuccess);
+    }
+
     TEST(Phase1PerfTest, SinglePassUtCompactAndCapacityOverflowRerun) {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";

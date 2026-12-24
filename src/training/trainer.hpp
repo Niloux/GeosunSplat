@@ -667,6 +667,8 @@ namespace geosun::splat::training {
             const geosun::splat::core::Camera& camera);
         // The photo's corner wedges at its training size, found on its first step at that size; null when it has none
         // or has alpha, which tells the scene itself.
+        void prefetch_corner_wedges_async(const geosun::splat::core::Camera& camera,
+                                          const geosun::splat::core::Tensor& photo);
         const CornerWedges* corner_wedges_of(const geosun::splat::core::Camera& camera, const geosun::splat::core::Tensor& photo);
         // Refine, sampling and keep scores of splats that no training camera sees inside, in
         // front of or behind the crop box are scaled by cropbox_lr_scale, and new splats are
@@ -843,6 +845,10 @@ namespace geosun::splat::training {
         core::Tensor cropbox_score_reject_;
         core::Tensor cropbox_roi_rows_;
         core::Tensor cropbox_camera_centres_;
+        const CameraDataset* cropbox_centres_dataset_ = nullptr;
+        size_t cropbox_centres_cam_count_ = 0;
+        glm::mat4 cropbox_centres_w2b_{0.0f};
+        bool cropbox_centres_valid_ = false;
         core::Tensor roi_camera_rays_;
         core::Tensor depth_loss_scalar_;
         core::Tensor depth_loss_grad_;
@@ -884,6 +890,7 @@ namespace geosun::splat::training {
             std::optional<CornerWedges> wedges;
         };
         std::unordered_map<int, PhotoCornerWedges> corner_wedges_;
+        CornerWedgesProbe corner_wedge_probe_;
         // The reported loss measures the image inside the crop box: its weight map (outside 0)
         // and the forward-only L1/D-SSIM over it, on loss readback iterations.
         core::Tensor roi_report_weight_map_;
@@ -937,6 +944,7 @@ namespace geosun::splat::training {
         uint32_t edge_buf_idx_ = 0;
         std::array<cudaEvent_t, 2> edge_buf_free_events_{};
         HostCameraMapCache::PendingUpload edge_upload_pending_{};
+        std::array<HostCameraMapCache::PendingUpload, 2> edge_read_pending_{};
         core::Tensor edge_map_f32_scratch_;
         HostCameraMapCache host_camera_map_cache_;
         struct EdgeWeightMapKey {
@@ -975,6 +983,7 @@ namespace geosun::splat::training {
         uint32_t thin_buf_idx_ = 0;
         std::array<cudaEvent_t, 2> thin_buf_free_events_{};
         HostCameraMapCache::PendingUpload thin_upload_pending_{};
+        std::array<HostCameraMapCache::PendingUpload, 2> thin_read_pending_{};
         core::Tensor thin_structure_weight_buffer_;
 
         // Metrics evaluator - handles all evaluation logic
@@ -1013,6 +1022,7 @@ namespace geosun::splat::training {
         std::atomic<float> current_loss_{0.0f};
         std::atomic<double> wall_step_ms_ema_{0.0};
         std::atomic<double> prefetch_wait_ms_ema_{0.0};
+        std::atomic<float> densify_amortized_ms_{0.0f};
 
         // Monotonic, never rolls back. Incremented at the frozen persistent
         // commit boundaries and embedded in terminal MutationStamp context.
@@ -1034,6 +1044,8 @@ namespace geosun::splat::training {
         // tensor work overlap training and keeps the metric render's arena
         // frame off a device-sync fallback.
         cudaStream_t metrics_stream_ = nullptr;
+        // High-priority non-blocking stream for async corner-wedge probes on first-visit photos.
+        cudaStream_t corner_wedge_stream_ = nullptr;
 
         // Trainer↔viewer GPU handshake. Forward edge: params_ready_event_ marks
         // a consistent end-of-step parameter state; readers wait on it before
@@ -1130,7 +1142,7 @@ namespace geosun::splat::training {
         size_t loss_slot_head_ = 0;
 
         // Read-only, non-blocking CUDA Event timing ring (never calls cudaEventSynchronize on hot path).
-        static constexpr size_t TIMING_RING = 4;
+        static constexpr size_t TIMING_RING = 8;
         struct StepTimingSlot {
             cudaEvent_t start = nullptr;
             cudaEvent_t fwd_end = nullptr;
@@ -1138,17 +1150,29 @@ namespace geosun::splat::training {
             cudaEvent_t bwd_end = nullptr;
             cudaEvent_t densify_start = nullptr;
             cudaEvent_t densify_end = nullptr;
+            cudaEvent_t morton_start = nullptr;
+            cudaEvent_t morton_end = nullptr;
             cudaEvent_t end = nullptr;
             int iter = 0;
             bool in_flight = false;
             bool has_bwd = false;
             bool has_densify = false;
+            bool has_morton = false;
         };
         std::array<StepTimingSlot, TIMING_RING> timing_slots_{};
         size_t timing_slot_head_ = 0;
         int active_timing_slot_ = -1;
         bool timing_events_ready_ = false;
-        double densify_total_ms_ = 0.0;
+        double densify_wall_total_ms_ = 0.0;
+        double steady_wall_ms_ema_ = 0.0;
+        uint64_t steady_wall_samples_ = 0;
+        uint64_t steady_gpu_samples_ = 0;
+        uint64_t timing_run_steps_ = 0;
+        std::int64_t last_perf_mem_update_ns_ = 0;
+        bool last_step_paused_ = false;
+        bool last_step_evaluated_ = false;
+        bool last_step_did_densify_ = false;
+        bool last_step_skipped_ = false;
         mutable std::mutex perf_mutex_;
         PerfSnapshot perf_cache_{};
         static constexpr size_t kMaxPendingLossSamples = 2048;
@@ -1160,7 +1184,9 @@ namespace geosun::splat::training {
         void record_timing_bwd_end() noexcept;
         void record_timing_densify_start() noexcept;
         void record_timing_densify_end() noexcept;
-        void update_perf_memory_cache();
+        void record_timing_morton_start() noexcept;
+        void record_timing_morton_end(bool applied) noexcept;
+        void update_perf_memory_cache(bool force = false);
         void reset_perf_state() noexcept;
 
         // Always-compiled fault-injection seam used only by the OOM

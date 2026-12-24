@@ -68,6 +68,7 @@ namespace geosun::splat::training {
         static constexpr size_t kBudgetPercent = 12u;
         static constexpr size_t kLowRamPercent = 10u;
         static constexpr size_t kMaxStagingBytesPerKind = size_t{4} * 1024u * 1024u;
+        static constexpr size_t kMaxAsyncInsertBytes = size_t{8} * 1024u * 1024u;
 
         HostCameraMapCache();
         explicit HostCameraMapCache(size_t budget_bytes);
@@ -78,9 +79,18 @@ namespace geosun::splat::training {
         HostCameraMapCache(HostCameraMapCache&&) = delete;
         HostCameraMapCache& operator=(HostCameraMapCache&&) = delete;
 
+        enum class PendingKind : uint8_t {
+            Upload = 0,
+            EdgeInsert = 1,
+            ThinInsert = 2,
+        };
+
         struct PendingUpload {
             cudaEvent_t event = nullptr;
             uint64_t generation = 0;
+            PendingKind kind = PendingKind::Upload;
+            uint8_t slot_index = 0;
+            uint64_t slot_generation = 0;
 
             explicit operator bool() const noexcept { return event != nullptr; }
         };
@@ -104,6 +114,13 @@ namespace geosun::splat::training {
             const void* src_device,
             size_t bytes,
             cudaStream_t stream);
+        // Non-blocking async D2H insert onto upload_stream_; harvests completed entries
+        // lazily without ever calling cudaEventSynchronize on `stream`.
+        [[nodiscard]] bool try_insert_edge_from_device_async(
+            const EdgeMapCacheKey& key,
+            const core::Tensor& src_tensor,
+            cudaStream_t stream,
+            PendingUpload* out_read_done = nullptr);
 
         [[nodiscard]] bool has_thin(const ThinStructureCacheKey& key, size_t bytes) const noexcept;
         [[nodiscard]] bool try_copy_thin_to_device(
@@ -122,6 +139,14 @@ namespace geosun::splat::training {
             const void* src_device,
             size_t bytes,
             cudaStream_t stream);
+        [[nodiscard]] bool try_insert_thin_from_device_async(
+            const ThinStructureCacheKey& key,
+            const core::Tensor& src_tensor,
+            cudaStream_t stream,
+            PendingUpload* out_read_done = nullptr);
+
+        // Non-blocking harvest of completed async D2H inserts into pageable host maps.
+        void harvest_pending_inserts() noexcept;
 
         // Orders `stream` after `pending` and clears `pending`. Safe if `release_all()`
         // invalidated the event in the meantime (release_all already synced upload_stream_).
@@ -150,6 +175,19 @@ namespace geosun::splat::training {
             StagingSlot slots[2]{};
             uint32_t next_idx = 0;
         };
+        struct AsyncInsertSlot {
+            void* ptr = nullptr;
+            size_t capacity = 0;
+            cudaEvent_t src_ready_event = nullptr;
+            cudaEvent_t done_event = nullptr;
+            size_t bytes = 0;
+            uint64_t generation = 0;
+            bool in_flight = false;
+            EdgeMapCacheKey edge_key{};
+            ThinStructureCacheKey thin_key{};
+        };
+
+        [[nodiscard]] bool is_pending_still_live(const PendingUpload& pending) const noexcept;
 
         [[nodiscard]] static bool is_low_host_memory() noexcept;
         [[nodiscard]] bool is_low_host_memory_throttled() noexcept;
@@ -158,6 +196,8 @@ namespace geosun::splat::training {
         [[nodiscard]] bool sync_staging(StagingSlot& slot) noexcept;
         void release_staging(StagingSlot& slot) noexcept;
         void release_ring(StagingRing& ring) noexcept;
+        [[nodiscard]] bool ensure_async_insert_slot(AsyncInsertSlot& slot, size_t bytes) noexcept;
+        void cancel_async_inserts(AsyncInsertSlot* slots, size_t count, size_t& pending_bytes, bool release_mem) noexcept;
 
         [[nodiscard]] bool copy_to_device(
             StagingRing& ring,
@@ -177,11 +217,17 @@ namespace geosun::splat::training {
         size_t used_bytes_ = 0;
         uint64_t release_generation_ = 0;
         size_t edge_bytes_ = 0;
+        size_t pending_edge_bytes_ = 0;
+        size_t pending_thin_bytes_ = 0;
         uint32_t low_mem_check_counter_ = 0;
         cudaStream_t upload_stream_ = nullptr;
 
         StagingRing edge_staging_{};
         StagingRing thin_staging_{};
+        AsyncInsertSlot edge_inserts_[2]{};
+        AsyncInsertSlot thin_inserts_[2]{};
+        uint32_t edge_insert_next_idx_ = 0;
+        uint32_t thin_insert_next_idx_ = 0;
 
         std::unordered_map<EdgeMapCacheKey, std::vector<uint8_t>, EdgeMapCacheKeyHash> edge_entries_;
         std::unordered_map<ThinStructureCacheKey, std::vector<uint8_t>, ThinStructureCacheKeyHash> thin_entries_;

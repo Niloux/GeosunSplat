@@ -6,6 +6,7 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "training/components/bilateral_grid.hpp"
 #include "training/components/corner_wedges.hpp"
 #include "training/components/ppisp.hpp"
@@ -2117,6 +2118,85 @@ namespace {
             }
         }
         EXPECT_FALSE(find_corner_wedges(make_u8_tensor(huge_h), kResampledPhotoReach).has_value());
+    }
+
+    TEST(Phase2PerfTest, AsyncCornerWedgesProbeMatchesSync) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        constexpr int kH = 64;
+        constexpr int kW = 80;
+        std::vector<uint8_t> wedge_h(3 * kH * kW, 180u);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                if (x + y < 12) {
+                    for (int c = 0; c < 3; ++c) {
+                        wedge_h[static_cast<size_t>(c * kH * kW + y * kW + x)] = 0u;
+                    }
+                }
+            }
+        }
+        std::vector<uint8_t> plain_h(3 * kH * kW, 180u);
+
+        cudaStream_t probe_stream = nullptr;
+        cudaStream_t train_stream = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&probe_stream, cudaStreamNonBlocking), cudaSuccess);
+        ASSERT_EQ(cudaStreamCreate(&train_stream), cudaSuccess);
+
+        auto make_u8_cuda = [](const std::vector<uint8_t>& host) {
+            Tensor cpu = Tensor::empty({3, static_cast<size_t>(kH), static_cast<size_t>(kW)},
+                                       Device::CPU, DataType::UInt8);
+            std::memcpy(cpu.data_ptr(), host.data(), host.size());
+            return cpu.to(Device::CUDA);
+        };
+
+        const Tensor wedge_img = make_u8_cuda(wedge_h);
+        const Tensor plain_img = make_u8_cuda(plain_h);
+        const auto sync_wedges = find_corner_wedges(wedge_img, kResampledPhotoReach);
+        ASSERT_TRUE(sync_wedges.has_value());
+
+        CornerWedgesProbe probe;
+        launch_corner_wedges_probe_async(wedge_img, 101, probe_stream, probe);
+        EXPECT_TRUE(probe.in_flight);
+        EXPECT_EQ(probe.camera_uid, 101);
+        const auto async_wedges = finalize_corner_wedges_probe(probe, kResampledPhotoReach, train_stream);
+        ASSERT_TRUE(async_wedges.has_value());
+        EXPECT_FALSE(probe.in_flight);
+
+        ASSERT_EQ(cudaStreamSynchronize(train_stream), cudaSuccess);
+        EXPECT_EQ(async_wedges->left.to_vector_int(), sync_wedges->left.to_vector_int());
+        EXPECT_EQ(async_wedges->right.to_vector_int(), sync_wedges->right.to_vector_int());
+        EXPECT_EQ(async_wedges->top.to_vector_int(), sync_wedges->top.to_vector_int());
+        EXPECT_EQ(async_wedges->bottom.to_vector_int(), sync_wedges->bottom.to_vector_int());
+
+        // Plain image -> nullopt, and multi-resolution growth > 8192 ints while upload_in_flight == true.
+        launch_corner_wedges_probe_async(plain_img, 102, probe_stream, probe);
+        const auto plain_res = finalize_corner_wedges_probe(probe, kResampledPhotoReach, train_stream);
+        EXPECT_FALSE(plain_res.has_value());
+
+        // Trigger upload_in_flight = true, then grow pinned_runs / packed_gpu above 8192 ints (2*(3000+2000)=10000).
+        launch_corner_wedges_probe_async(wedge_img, 103, probe_stream, probe);
+        const auto small_again = finalize_corner_wedges_probe(probe, kResampledPhotoReach, train_stream);
+        ASSERT_TRUE(small_again.has_value());
+        EXPECT_TRUE(probe.upload_in_flight);
+
+        constexpr int kBigH = 3000;
+        constexpr int kBigW = 2000;
+        Tensor big_img = Tensor::full({3, static_cast<size_t>(kBigH), static_cast<size_t>(kBigW)},
+                                      180.0f / 255.0f, Device::CUDA, DataType::Float32);
+        launch_corner_wedges_probe_async(big_img, 104, probe_stream, probe);
+        EXPECT_GE(probe.pinned_capacity, static_cast<size_t>(2 * kBigH + 2 * kBigW));
+        probe.sync_and_discard();
+        EXPECT_FALSE(probe.in_flight);
+        probe.release();
+
+        CudaMemoryPool::instance().release_stream(probe_stream);
+        CudaMemoryPool::instance().release_stream(train_stream);
+        ASSERT_EQ(cudaStreamDestroy(probe_stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamDestroy(train_stream), cudaSuccess);
     }
 
     TEST(Phase2PerfTest, FusedSaturationAndStructureWeightMatchesReference) {

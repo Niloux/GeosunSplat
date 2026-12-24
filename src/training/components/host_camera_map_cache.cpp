@@ -210,6 +210,205 @@ namespace geosun::splat::training {
         ring.next_idx = 0;
     }
 
+    bool HostCameraMapCache::ensure_async_insert_slot(AsyncInsertSlot& slot, const size_t bytes) noexcept {
+        if (bytes == 0 || bytes > kMaxAsyncInsertBytes) {
+            return false;
+        }
+        if (slot.src_ready_event == nullptr) {
+            if (const cudaError_t err = cudaEventCreateWithFlags(&slot.src_ready_event, cudaEventDisableTiming);
+                err != cudaSuccess) {
+                clear_soft_cuda_error(err);
+                slot.src_ready_event = nullptr;
+                return false;
+            }
+        }
+        if (slot.done_event == nullptr) {
+            if (const cudaError_t err = cudaEventCreateWithFlags(&slot.done_event, cudaEventDisableTiming);
+                err != cudaSuccess) {
+                clear_soft_cuda_error(err);
+                slot.done_event = nullptr;
+                return false;
+            }
+        }
+        if (slot.ptr != nullptr && slot.capacity >= bytes) {
+            return true;
+        }
+        if (slot.ptr != nullptr) {
+            static_cast<void>(cudaFreeHost(slot.ptr));
+            slot.ptr = nullptr;
+            slot.capacity = 0;
+        }
+        const size_t alloc_bytes = std::min(
+            kMaxAsyncInsertBytes,
+            std::max(bytes, (bytes + 65535u) & ~size_t{65535u}));
+        void* new_ptr = nullptr;
+        if (const cudaError_t err = cudaHostAlloc(&new_ptr, alloc_bytes, cudaHostAllocDefault);
+            err != cudaSuccess || new_ptr == nullptr) {
+            clear_soft_cuda_error(err);
+            return false;
+        }
+        slot.ptr = new_ptr;
+        slot.capacity = alloc_bytes;
+        return true;
+    }
+
+    void HostCameraMapCache::cancel_async_inserts(
+        AsyncInsertSlot* const slots,
+        const size_t count,
+        size_t& pending_bytes,
+        const bool release_mem) noexcept {
+        for (size_t i = 0; i < count; ++i) {
+            auto& slot = slots[i];
+            if (slot.in_flight && slot.done_event != nullptr) {
+                static_cast<void>(cudaEventSynchronize(slot.done_event));
+            }
+            ++slot.generation;
+            slot.in_flight = false;
+            slot.bytes = 0;
+            if (release_mem) {
+                if (slot.src_ready_event != nullptr) {
+                    static_cast<void>(cudaEventDestroy(slot.src_ready_event));
+                    slot.src_ready_event = nullptr;
+                }
+                if (slot.done_event != nullptr) {
+                    static_cast<void>(cudaEventDestroy(slot.done_event));
+                    slot.done_event = nullptr;
+                }
+                if (slot.ptr != nullptr) {
+                    static_cast<void>(cudaFreeHost(slot.ptr));
+                    slot.ptr = nullptr;
+                }
+                slot.capacity = 0;
+            }
+        }
+        pending_bytes = 0;
+    }
+
+    bool HostCameraMapCache::is_pending_still_live(const PendingUpload& pending) const noexcept {
+        if (pending.event == nullptr || pending.generation != release_generation_) {
+            return false;
+        }
+        if (pending.kind == PendingKind::EdgeInsert) {
+            if (pending.slot_index >= 2u) {
+                return false;
+            }
+            const auto& slot = edge_inserts_[pending.slot_index];
+            return slot.in_flight && slot.generation == pending.slot_generation;
+        }
+        if (pending.kind == PendingKind::ThinInsert) {
+            if (pending.slot_index >= 2u) {
+                return false;
+            }
+            const auto& slot = thin_inserts_[pending.slot_index];
+            return slot.in_flight && slot.generation == pending.slot_generation;
+        }
+        return true;
+    }
+
+    void HostCameraMapCache::harvest_pending_inserts() noexcept {
+        auto harvest_edge = [&](AsyncInsertSlot& slot) noexcept {
+            if (!slot.in_flight) {
+                return;
+            }
+            if (slot.done_event == nullptr) {
+                pending_edge_bytes_ = pending_edge_bytes_ > slot.bytes ? (pending_edge_bytes_ - slot.bytes) : 0;
+                ++slot.generation;
+                slot.in_flight = false;
+                slot.bytes = 0;
+                return;
+            }
+            const cudaError_t q = cudaEventQuery(slot.done_event);
+            if (q == cudaErrorNotReady) {
+                return;
+            }
+            const size_t bytes = slot.bytes;
+            pending_edge_bytes_ = pending_edge_bytes_ > bytes ? (pending_edge_bytes_ - bytes) : 0;
+            ++slot.generation;
+            slot.in_flight = false;
+            slot.bytes = 0;
+            if (q != cudaSuccess) {
+                clear_soft_cuda_error(q);
+                return;
+            }
+            if (bytes == 0 || slot.ptr == nullptr) {
+                return;
+            }
+            if (edge_entries_.find(slot.edge_key) != edge_entries_.end()) {
+                return;
+            }
+            if (bytes > budget_bytes_ || used_bytes_ > budget_bytes_ - bytes) {
+                return;
+            }
+            try {
+                std::vector<uint8_t> data(bytes);
+                std::memcpy(data.data(), slot.ptr, bytes);
+                edge_entries_.emplace(slot.edge_key, std::move(data));
+                edge_bytes_ += bytes;
+                used_bytes_ += bytes;
+            } catch (const std::bad_alloc&) {
+                release_all();
+            }
+        };
+
+        auto harvest_thin = [&](AsyncInsertSlot& slot) noexcept {
+            if (!slot.in_flight) {
+                return;
+            }
+            if (slot.done_event == nullptr) {
+                pending_thin_bytes_ = pending_thin_bytes_ > slot.bytes ? (pending_thin_bytes_ - slot.bytes) : 0;
+                ++slot.generation;
+                slot.in_flight = false;
+                slot.bytes = 0;
+                return;
+            }
+            const cudaError_t q = cudaEventQuery(slot.done_event);
+            if (q == cudaErrorNotReady) {
+                return;
+            }
+            const size_t bytes = slot.bytes;
+            pending_thin_bytes_ = pending_thin_bytes_ > bytes ? (pending_thin_bytes_ - bytes) : 0;
+            ++slot.generation;
+            slot.in_flight = false;
+            slot.bytes = 0;
+            if (q != cudaSuccess) {
+                clear_soft_cuda_error(q);
+                return;
+            }
+            if (bytes == 0 || slot.ptr == nullptr) {
+                return;
+            }
+            if (thin_entries_.find(slot.thin_key) != thin_entries_.end()) {
+                return;
+            }
+            const size_t thin_bytes = used_bytes_ - edge_bytes_;
+            if (bytes > budget_bytes_ || thin_bytes > budget_bytes_ - bytes) {
+                return;
+            }
+            while (used_bytes_ > budget_bytes_ - bytes && !edge_entries_.empty()) {
+                const auto victim = edge_entries_.begin();
+                const size_t victim_bytes = victim->second.size();
+                edge_entries_.erase(victim);
+                edge_bytes_ -= victim_bytes;
+                used_bytes_ -= victim_bytes;
+            }
+            try {
+                std::vector<uint8_t> data(bytes);
+                std::memcpy(data.data(), slot.ptr, bytes);
+                thin_entries_.emplace(slot.thin_key, std::move(data));
+                used_bytes_ += bytes;
+            } catch (const std::bad_alloc&) {
+                release_all();
+            }
+        };
+
+        for (auto& slot : edge_inserts_) {
+            harvest_edge(slot);
+        }
+        for (auto& slot : thin_inserts_) {
+            harvest_thin(slot);
+        }
+    }
+
     bool HostCameraMapCache::copy_to_device(
         StagingRing& ring,
         const std::vector<uint8_t>& host,
@@ -325,6 +524,7 @@ namespace geosun::splat::training {
         void* const dst_device,
         const size_t bytes,
         const cudaStream_t stream) {
+        harvest_pending_inserts();
         if (is_low_host_memory_throttled()) {
             release_all();
             return false;
@@ -345,6 +545,7 @@ namespace geosun::splat::training {
         if (out_upload_done != nullptr) {
             *out_upload_done = {};
         }
+        harvest_pending_inserts();
         if (is_low_host_memory_throttled()) {
             release_all();
             return false;
@@ -378,6 +579,7 @@ namespace geosun::splat::training {
         const void* const src_device,
         const size_t bytes,
         const cudaStream_t stream) {
+        harvest_pending_inserts();
         if (is_low_host_memory()) {
             release_all();
             return false;
@@ -407,6 +609,96 @@ namespace geosun::splat::training {
         return true;
     }
 
+    bool HostCameraMapCache::try_insert_edge_from_device_async(
+        const EdgeMapCacheKey& key,
+        const core::Tensor& src_tensor,
+        const cudaStream_t stream,
+        PendingUpload* const out_read_done) {
+        if (out_read_done != nullptr) {
+            *out_read_done = {};
+        }
+        harvest_pending_inserts();
+        if (is_low_host_memory_throttled()) {
+            release_all();
+            return false;
+        }
+        if (!src_tensor.is_valid() || src_tensor.device() != core::Device::CUDA) {
+            return false;
+        }
+        const size_t bytes = src_tensor.bytes();
+        if (bytes == 0 || bytes > kMaxAsyncInsertBytes) {
+            return false;
+        }
+        if (const auto it = edge_entries_.find(key); it != edge_entries_.end()) {
+            return it->second.size() == bytes;
+        }
+        AsyncInsertSlot* free_slot = nullptr;
+        uint8_t free_idx = 0;
+        for (uint32_t step = 0; step < 2u; ++step) {
+            const uint32_t idx = (edge_insert_next_idx_ + step) & 1u;
+            auto& slot = edge_inserts_[idx];
+            if (slot.in_flight) {
+                if (slot.edge_key == key && slot.bytes == bytes) {
+                    return true;
+                }
+            } else if (free_slot == nullptr) {
+                free_slot = &slot;
+                free_idx = static_cast<uint8_t>(idx);
+            }
+        }
+        if (free_slot == nullptr) {
+            // Never stall the training stream waiting for a busy D2H slot; retry on the next visit.
+            return false;
+        }
+        const size_t committed = used_bytes_ + pending_edge_bytes_ + pending_thin_bytes_;
+        if (bytes > budget_bytes_ || committed > budget_bytes_ - bytes) {
+            return false;
+        }
+        if (!ensure_upload_stream() || !ensure_async_insert_slot(*free_slot, bytes)) {
+            return false;
+        }
+        if (const cudaError_t err = cudaEventRecord(free_slot->src_ready_event, stream);
+            err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            return false;
+        }
+        if (const cudaError_t err = cudaStreamWaitEvent(upload_stream_, free_slot->src_ready_event, 0);
+            err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            return false;
+        }
+        src_tensor.record_stream(upload_stream_);
+        if (const cudaError_t err = cudaMemcpyAsync(
+                free_slot->ptr, src_tensor.data_ptr(), bytes, cudaMemcpyDeviceToHost, upload_stream_);
+            err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            return false;
+        }
+        if (const cudaError_t err = cudaEventRecord(free_slot->done_event, upload_stream_);
+            err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            if (const cudaError_t sync_err = cudaStreamSynchronize(upload_stream_); sync_err != cudaSuccess) {
+                clear_soft_cuda_error(sync_err);
+            }
+            return false;
+        }
+        edge_insert_next_idx_ = (static_cast<uint32_t>(free_idx) + 1u) & 1u;
+        ++free_slot->generation;
+        free_slot->in_flight = true;
+        free_slot->bytes = bytes;
+        free_slot->edge_key = key;
+        pending_edge_bytes_ += bytes;
+        if (out_read_done != nullptr) {
+            *out_read_done = PendingUpload{
+                free_slot->done_event,
+                release_generation_,
+                PendingKind::EdgeInsert,
+                free_idx,
+                free_slot->generation};
+        }
+        return true;
+    }
+
     bool HostCameraMapCache::has_thin(
         const ThinStructureCacheKey& key,
         const size_t bytes) const noexcept {
@@ -422,6 +714,7 @@ namespace geosun::splat::training {
         void* const dst_device,
         const size_t bytes,
         const cudaStream_t stream) {
+        harvest_pending_inserts();
         if (is_low_host_memory_throttled()) {
             release_all();
             return false;
@@ -442,6 +735,7 @@ namespace geosun::splat::training {
         if (out_upload_done != nullptr) {
             *out_upload_done = {};
         }
+        harvest_pending_inserts();
         if (is_low_host_memory_throttled()) {
             release_all();
             return false;
@@ -473,30 +767,23 @@ namespace geosun::splat::training {
     cudaError_t HostCameraMapCache::wait_pending_upload(
         PendingUpload& pending,
         const cudaStream_t stream) const noexcept {
-        if (pending.event == nullptr) {
-            return cudaSuccess;
-        }
-        const cudaEvent_t ev = pending.event;
-        const uint64_t gen = pending.generation;
+        const PendingUpload snapshot = pending;
         pending = {};
-        if (gen != release_generation_) {
-            // release_all() already synchronized upload_stream_ and destroyed staging events.
+        if (!is_pending_still_live(snapshot)) {
+            // Already harvested, cancelled, or released — waiting on a recycled slot event
+            // would falsely stall `stream` behind a newer unrelated async transfer.
             return cudaSuccess;
         }
-        return cudaStreamWaitEvent(stream, ev, 0);
+        return cudaStreamWaitEvent(stream, snapshot.event, 0);
     }
 
     void HostCameraMapCache::sync_pending_upload(PendingUpload& pending) const noexcept {
-        if (pending.event == nullptr) {
-            return;
-        }
-        const cudaEvent_t ev = pending.event;
-        const uint64_t gen = pending.generation;
+        const PendingUpload snapshot = pending;
         pending = {};
-        if (gen != release_generation_) {
+        if (!is_pending_still_live(snapshot)) {
             return;
         }
-        if (const cudaError_t err = cudaEventSynchronize(ev); err != cudaSuccess) {
+        if (const cudaError_t err = cudaEventSynchronize(snapshot.event); err != cudaSuccess) {
             clear_soft_cuda_error(err);
         }
     }
@@ -506,6 +793,7 @@ namespace geosun::splat::training {
         const void* const src_device,
         const size_t bytes,
         const cudaStream_t stream) {
+        harvest_pending_inserts();
         if (is_low_host_memory()) {
             release_all();
             return false;
@@ -545,19 +833,112 @@ namespace geosun::splat::training {
         return true;
     }
 
+    bool HostCameraMapCache::try_insert_thin_from_device_async(
+        const ThinStructureCacheKey& key,
+        const core::Tensor& src_tensor,
+        const cudaStream_t stream,
+        PendingUpload* const out_read_done) {
+        if (out_read_done != nullptr) {
+            *out_read_done = {};
+        }
+        harvest_pending_inserts();
+        if (is_low_host_memory_throttled()) {
+            release_all();
+            return false;
+        }
+        if (!src_tensor.is_valid() || src_tensor.device() != core::Device::CUDA) {
+            return false;
+        }
+        const size_t bytes = src_tensor.bytes();
+        if (bytes == 0 || bytes > kMaxAsyncInsertBytes) {
+            return false;
+        }
+        if (const auto it = thin_entries_.find(key); it != thin_entries_.end()) {
+            return it->second.size() == bytes;
+        }
+        AsyncInsertSlot* free_slot = nullptr;
+        uint8_t free_idx = 0;
+        for (uint32_t step = 0; step < 2u; ++step) {
+            const uint32_t idx = (thin_insert_next_idx_ + step) & 1u;
+            auto& slot = thin_inserts_[idx];
+            if (slot.in_flight) {
+                if (slot.thin_key == key && slot.bytes == bytes) {
+                    return true;
+                }
+            } else if (free_slot == nullptr) {
+                free_slot = &slot;
+                free_idx = static_cast<uint8_t>(idx);
+            }
+        }
+        if (free_slot == nullptr) {
+            return false;
+        }
+        const size_t thin_committed = (used_bytes_ - edge_bytes_) + pending_thin_bytes_;
+        if (bytes > budget_bytes_ || thin_committed > budget_bytes_ - bytes) {
+            return false;
+        }
+        if (!ensure_upload_stream() || !ensure_async_insert_slot(*free_slot, bytes)) {
+            return false;
+        }
+        if (const cudaError_t err = cudaEventRecord(free_slot->src_ready_event, stream);
+            err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            return false;
+        }
+        if (const cudaError_t err = cudaStreamWaitEvent(upload_stream_, free_slot->src_ready_event, 0);
+            err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            return false;
+        }
+        src_tensor.record_stream(upload_stream_);
+        if (const cudaError_t err = cudaMemcpyAsync(
+                free_slot->ptr, src_tensor.data_ptr(), bytes, cudaMemcpyDeviceToHost, upload_stream_);
+            err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            return false;
+        }
+        if (const cudaError_t err = cudaEventRecord(free_slot->done_event, upload_stream_);
+            err != cudaSuccess) {
+            clear_soft_cuda_error(err);
+            if (const cudaError_t sync_err = cudaStreamSynchronize(upload_stream_); sync_err != cudaSuccess) {
+                clear_soft_cuda_error(sync_err);
+            }
+            return false;
+        }
+        thin_insert_next_idx_ = (static_cast<uint32_t>(free_idx) + 1u) & 1u;
+        ++free_slot->generation;
+        free_slot->in_flight = true;
+        free_slot->bytes = bytes;
+        free_slot->thin_key = key;
+        pending_thin_bytes_ += bytes;
+        if (out_read_done != nullptr) {
+            *out_read_done = PendingUpload{
+                free_slot->done_event,
+                release_generation_,
+                PendingKind::ThinInsert,
+                free_idx,
+                free_slot->generation};
+        }
+        return true;
+    }
+
     void HostCameraMapCache::clear_edge_maps() noexcept {
+        cancel_async_inserts(edge_inserts_, 2u, pending_edge_bytes_, /*release_mem=*/false);
         edge_entries_.clear();
         used_bytes_ -= edge_bytes_;
         edge_bytes_ = 0;
     }
 
     void HostCameraMapCache::clear_thin_structure_maps() noexcept {
+        cancel_async_inserts(thin_inserts_, 2u, pending_thin_bytes_, /*release_mem=*/false);
         thin_entries_.clear();
         used_bytes_ = edge_bytes_;
     }
 
     void HostCameraMapCache::release_all() noexcept {
         ++release_generation_;
+        cancel_async_inserts(edge_inserts_, 2u, pending_edge_bytes_, /*release_mem=*/true);
+        cancel_async_inserts(thin_inserts_, 2u, pending_thin_bytes_, /*release_mem=*/true);
         edge_entries_.clear();
         thin_entries_.clear();
         used_bytes_ = 0;
