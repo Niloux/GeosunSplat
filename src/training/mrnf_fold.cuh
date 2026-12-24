@@ -6,11 +6,17 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cuda_fp16.h>
 
 namespace geosun::splat::training {
 
     // Clamp per-view pixel coverage before squaring so cov^2 stays well within FP32 range.
     inline constexpr float kMrnfMaxExchangeCovForSq = 1.0e6f;
+    // Finite IEEE-754 FP16 ceiling (prevents overflow to +Inf on extreme giant splats).
+    inline constexpr float kMrnfFp16Max = 65504.0f;
+    // Saturation cap for FP16 integer step/view counters (every integer in [0, 2048] is exact in FP16,
+    // far above MRNF_RETIRE_GRACE=30 and refine_every~100).
+    inline constexpr float kMrnfCountSatFp16 = 2048.0f;
 
     // Single source of truth for folding one view's per-splat coverage W and weighted error sum E
     // into MRNF window accumulators across dense, sparse, post-backward, and fused AoS scatter paths.
@@ -24,16 +30,18 @@ namespace geosun::splat::training {
         float* __restrict__ refine_weight,
         float* __restrict__ dens_cov_sum,
         float* __restrict__ dens_err_weight,
-        float* __restrict__ coverage_views,
-        float* __restrict__ coverage_peak_sum,
+        __half* __restrict__ coverage_views,
+        __half* __restrict__ coverage_peak_sum,
         float* __restrict__ coverage_sq_sum) {
         const bool cov_valid = (coverage > 0.0f && isfinite(coverage));
         if (cov_valid) {
             if (coverage_views != nullptr) {
-                coverage_views[idx] += 1.0f;
+                const float next_v = fminf(__half2float(coverage_views[idx]) + 1.0f, kMrnfCountSatFp16);
+                coverage_views[idx] = __float2half_rn(next_v);
             }
             if (coverage_peak_sum != nullptr && step_peak > 0.0f && isfinite(step_peak)) {
-                coverage_peak_sum[idx] += coverage * step_peak;
+                const float next_p = fminf(__half2float(coverage_peak_sum[idx]) + coverage * step_peak, kMrnfFp16Max);
+                coverage_peak_sum[idx] = __float2half_rn(next_p);
             }
             if (coverage_sq_sum != nullptr) {
                 const float c = fminf(coverage, kMrnfMaxExchangeCovForSq);

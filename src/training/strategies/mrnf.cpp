@@ -154,17 +154,19 @@ namespace geosun::splat::training {
             geosun::splat::core::Tensor& tensor,
             const size_t size,
             const geosun::splat::core::Device device,
-            const size_t reserve_capacity = 0) {
+            const size_t reserve_capacity = 0,
+            const geosun::splat::core::DataType dtype = geosun::splat::core::DataType::Float32) {
             const size_t desired_capacity = reserve_capacity > 0 ? std::max(reserve_capacity, size) : size;
             const bool needs_new_tensor = !tensor.is_valid() ||
                                           tensor.ndim() != 1 ||
                                           tensor.device() != device ||
-                                          tensor.dtype() != geosun::splat::core::DataType::Float32;
+                                          tensor.dtype() != dtype;
             const auto make_fresh = [&]() {
                 if (desired_capacity > size) {
-                    tensor = geosun::splat::core::Tensor::zeros_direct(geosun::splat::core::TensorShape({size}), desired_capacity, device);
+                    tensor = geosun::splat::core::Tensor::zeros_direct(
+                        geosun::splat::core::TensorShape({size}), desired_capacity, device, dtype);
                 } else {
-                    tensor = zero_splat_vector(size, device);
+                    tensor = zero_splat_vector(size, device, dtype);
                 }
             };
 
@@ -489,9 +491,11 @@ namespace geosun::splat::training {
             auto ensure_capacity_direct = [capacity](Tensor& param) {
                 if (param.capacity() >= capacity)
                     return;
-                auto new_param = Tensor::zeros_direct(param.shape(), capacity);
-                cudaMemcpy(new_param.ptr<float>(), param.ptr<float>(),
-                           param.numel() * sizeof(float), cudaMemcpyDeviceToDevice);
+                auto new_param = Tensor::zeros_direct(param.shape(), capacity, param.device(), param.dtype());
+                if (param.bytes() > 0) {
+                    LFS_CUDA_CHECK(cudaMemcpy(new_param.data_ptr(), param.data_ptr(),
+                                              param.bytes(), cudaMemcpyDeviceToDevice));
+                }
                 param = std::move(new_param);
             };
 
@@ -532,7 +536,7 @@ namespace geosun::splat::training {
         const size_t tracking_capacity = splat_reserved_capacity(*_splat_data);
         reset_vector_buffer(_refine_weight_max, n, _splat_data->means().device(), tracking_capacity);
         if (_params->opacity_decay_rendered_only)
-            reset_vector_buffer(_rendered_count, n, _splat_data->means().device(), tracking_capacity);
+            reset_vector_buffer(_rendered_count, n, _splat_data->means().device(), tracking_capacity, DataType::Float16);
         else
             _rendered_count = geosun::splat::core::Tensor();
 
@@ -971,12 +975,14 @@ namespace geosun::splat::training {
             args.refine_weight = _refine_weight_max.ptr<float>();
             args.densification_info = _splat_data->_densification_info.ptr<float>();
             if (growth_exchange_active(iter)) {
-                if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
-                    _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
-                if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n)
-                    _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device());
-                args.coverage_views = _exchange_window_views.ptr<float>();
-                args.coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
+                if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n ||
+                    _exchange_window_views.dtype() != DataType::Float16)
+                    _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float16);
+                if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n ||
+                    _exchange_window_peak_sum.dtype() != DataType::Float16)
+                    _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float16);
+                args.coverage_views = _exchange_window_views.ptr<__half>();
+                args.coverage_peak_sum = _exchange_window_peak_sum.ptr<__half>();
                 if (_params->use_error_map) {
                     if (!_exchange_window_cov_sq.is_valid() || _exchange_window_cov_sq.numel() != n)
                         _exchange_window_cov_sq = Tensor::zeros({n}, _splat_data->means().device());
@@ -988,6 +994,7 @@ namespace geosun::splat::training {
             const bool do_peak =
                 peak_rows_on() && n > 0 &&
                 _blend_peak.numel() == n && _step_blend_peak.numel() == n && _renders.numel() == n &&
+                _blend_peak.dtype() == DataType::Float16 && _renders.dtype() == DataType::Float16 &&
                 _blend_peak.device() == Device::CUDA;
             if (do_peak) {
                 const double decay_d = std::pow(0.5, 1.0 / peak_half_life_steps());
@@ -996,12 +1003,13 @@ namespace geosun::splat::training {
                 }
                 _blend_peak_scale *= decay_d;
                 args.step_blend_peak = _step_blend_peak.ptr<float>();
-                args.blend_peak = _blend_peak.ptr<float>();
-                args.renders = _renders.ptr<float>();
+                args.blend_peak = _blend_peak.ptr<__half>();
+                args.renders = _renders.ptr<__half>();
                 args.blend_peak_inv_scale = static_cast<float>(1.0 / _blend_peak_scale);
                 if (_params->opacity_decay_rendered_only &&
-                    _rendered_count.is_valid() && _rendered_count.numel() == n) {
-                    args.rendered_count = _rendered_count.ptr<float>();
+                    _rendered_count.is_valid() && _rendered_count.numel() == n &&
+                    _rendered_count.dtype() == DataType::Float16) {
+                    args.rendered_count = _rendered_count.ptr<__half>();
                 }
             } else if (args.coverage_peak_sum != nullptr &&
                        _step_blend_peak.is_valid() && _step_blend_peak.numel() == n &&
@@ -1115,14 +1123,18 @@ namespace geosun::splat::training {
         out.dens_cov_sum = info.ptr<float>() + 2 * n;
         out.dens_err_cnt = info.ptr<float>() + 3 * n;
         if (growth_exchange_active(iter)) {
-            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
-                _exchange_window_views = geosun::splat::core::Tensor::zeros({n}, _splat_data->means().device());
-            if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n)
-                _exchange_window_peak_sum = geosun::splat::core::Tensor::zeros({n}, _splat_data->means().device());
+            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n ||
+                _exchange_window_views.dtype() != geosun::splat::core::DataType::Float16)
+                _exchange_window_views = geosun::splat::core::Tensor::zeros(
+                    {n}, _splat_data->means().device(), geosun::splat::core::DataType::Float16);
+            if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n ||
+                _exchange_window_peak_sum.dtype() != geosun::splat::core::DataType::Float16)
+                _exchange_window_peak_sum = geosun::splat::core::Tensor::zeros(
+                    {n}, _splat_data->means().device(), geosun::splat::core::DataType::Float16);
             _exchange_window_views.sync_to_stream(cur_stream);
             _exchange_window_peak_sum.sync_to_stream(cur_stream);
-            out.coverage_views = _exchange_window_views.ptr<float>();
-            out.coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
+            out.coverage_views = _exchange_window_views.ptr<__half>();
+            out.coverage_peak_sum = _exchange_window_peak_sum.ptr<__half>();
             if (_params->use_error_map) {
                 if (!_exchange_window_cov_sq.is_valid() || _exchange_window_cov_sq.numel() != n)
                     _exchange_window_cov_sq = geosun::splat::core::Tensor::zeros({n}, _splat_data->means().device());
@@ -1135,8 +1147,10 @@ namespace geosun::splat::training {
         const bool do_peak =
             peak_rows_on() &&
             _blend_peak.is_valid() && _blend_peak.numel() == n &&
+            _blend_peak.dtype() == geosun::splat::core::DataType::Float16 &&
             _step_blend_peak.is_valid() && _step_blend_peak.numel() == n &&
             _renders.is_valid() && _renders.numel() == n &&
+            _renders.dtype() == geosun::splat::core::DataType::Float16 &&
             _blend_peak.device() == geosun::splat::core::Device::CUDA;
         if (do_peak) {
             const double decay_d = std::pow(0.5, 1.0 / peak_half_life_steps());
@@ -1147,13 +1161,14 @@ namespace geosun::splat::training {
             _pending_fused_peak_active = true;
             _blend_peak.sync_to_stream(cur_stream);
             _renders.sync_to_stream(cur_stream);
-            out.blend_peak = _blend_peak.ptr<float>();
-            out.renders = _renders.ptr<float>();
+            out.blend_peak = _blend_peak.ptr<__half>();
+            out.renders = _renders.ptr<__half>();
             out.blend_peak_inv_scale = static_cast<float>(1.0 / _pending_fused_peak_scale);
             if (_params->opacity_decay_rendered_only &&
-                _rendered_count.is_valid() && _rendered_count.numel() == n) {
+                _rendered_count.is_valid() && _rendered_count.numel() == n &&
+                _rendered_count.dtype() == geosun::splat::core::DataType::Float16) {
                 _rendered_count.sync_to_stream(cur_stream);
-                out.rendered_count = _rendered_count.ptr<float>();
+                out.rendered_count = _rendered_count.ptr<__half>();
             }
         }
 
@@ -1518,7 +1533,7 @@ namespace geosun::splat::training {
         const size_t tracking_capacity = splat_reserved_capacity(*_splat_data);
         reset_vector_buffer(_refine_weight_max, new_n, _splat_data->means().device(), tracking_capacity);
         if (_params->opacity_decay_rendered_only)
-            reset_vector_buffer(_rendered_count, new_n, _splat_data->means().device(), tracking_capacity);
+            reset_vector_buffer(_rendered_count, new_n, _splat_data->means().device(), tracking_capacity, DataType::Float16);
         ensure_densification_info_shape();
         _splat_data->_densification_info.zero_();
 
@@ -2768,7 +2783,10 @@ namespace geosun::splat::training {
 
     void MRNF::clear_rendered_support(const geosun::splat::core::Tensor& indices) {
         if (_rendered_count.is_valid() && indices.numel() > 0)
-            _rendered_count.index_put_(indices, geosun::splat::core::Tensor::zeros({indices.numel()}, _splat_data->means().device()));
+            _rendered_count.index_put_(
+                indices,
+                geosun::splat::core::Tensor::zeros(
+                    {indices.numel()}, _splat_data->means().device(), _rendered_count.dtype()));
     }
 
     void MRNF::apply_decay(int iter) {
@@ -2786,7 +2804,7 @@ namespace geosun::splat::training {
             _params->scale_decay,
             train_t,
             n, nullptr,
-            _params->opacity_decay_rendered_only ? _rendered_count.ptr<float>() : nullptr);
+            _params->opacity_decay_rendered_only ? _rendered_count.ptr<__half>() : nullptr);
         _splat_data->invalidate_chunk_max_log_scale();
     }
 
@@ -2946,9 +2964,18 @@ namespace geosun::splat::training {
         // Zero residual grads so the post-densify Adam step does not use
         // previous-occupant / pre-split gradients on rewritten rows.
         zero_adam_grads_at_indices(*_optimizer, target_indices, layout_rest);
-        if (_splat_data->has_spherical_beta() && sb_params != nullptr &&
-            sb_params->is_valid() && sb_params->numel() > 0) {
-            auto sb_slice = sb_params->slice(0, 0, slots_to_fill).contiguous();
+        if (_splat_data->has_spherical_beta()) {
+            Tensor sb_slice =
+                (sb_params != nullptr && sb_params->is_valid() && sb_params->numel() > 0)
+                    ? sb_params->slice(0, 0, slots_to_fill).contiguous()
+                    : SplatData::make_spherical_beta_rows(
+                          slots_to_fill, _splat_data->get_sb_lobes(),
+                          static_cast<uint32_t>(current_size), _params->sb_min_beta)
+                          .to(_splat_data->sb_params().device())
+                          .to(_splat_data->sb_params().dtype());
+            if (sb_slice.dtype() != _splat_data->sb_params().dtype()) {
+                sb_slice = sb_slice.to(_splat_data->sb_params().dtype());
+            }
             _splat_data->sb_params().index_put_(target_indices, sb_slice);
             _optimizer->reset_state_at_indices(ParamType::SbParams, target_indices);
         }
@@ -3039,7 +3066,11 @@ namespace geosun::splat::training {
                     : SplatData::make_spherical_beta_rows(
                           n_append, _splat_data->get_sb_lobes(),
                           static_cast<uint32_t>(old_size), _params->sb_min_beta)
-                          .to(_splat_data->sb_params().device());
+                          .to(_splat_data->sb_params().device())
+                          .to(_splat_data->sb_params().dtype());
+            if (append_sb.dtype() != _splat_data->sb_params().dtype()) {
+                append_sb = append_sb.to(_splat_data->sb_params().dtype());
+            }
             _optimizer->add_new_params(ParamType::SbParams, append_sb, true);
         }
         // Append live (false) deleted rows now that size() has advanced.
@@ -3075,7 +3106,7 @@ namespace geosun::splat::training {
         };
 
         if (_params->opacity_decay_rendered_only)
-            ensure(_rendered_count, DataType::Float32);
+            ensure(_rendered_count, DataType::Float16);
         ensure(_free_mask, DataType::Bool);
         ensure(_refine_weight_max, DataType::Float32);
         if (_ray_depth_state.is_valid())
@@ -3455,9 +3486,13 @@ namespace geosun::splat::training {
             is >> blend_peak;
             is >> renders;
             const size_t model_size = static_cast<size_t>(_splat_data->size());
-            if (!blend_peak.is_valid() || blend_peak.dtype() != geosun::splat::core::DataType::Float32 ||
+            const auto valid_peak_dtype = [](const geosun::splat::core::DataType dt) {
+                return dt == geosun::splat::core::DataType::Float16 ||
+                       dt == geosun::splat::core::DataType::Float32;
+            };
+            if (!blend_peak.is_valid() || !valid_peak_dtype(blend_peak.dtype()) ||
                 blend_peak.ndim() != 1 || blend_peak.numel() != model_size ||
-                !renders.is_valid() || renders.dtype() != geosun::splat::core::DataType::Float32 ||
+                !renders.is_valid() || !valid_peak_dtype(renders.dtype()) ||
                 renders.ndim() != 1 || renders.numel() != model_size) {
                 throw std::runtime_error("Invalid MRNF checkpoint: peak rows have incompatible schema");
             }
@@ -3469,8 +3504,16 @@ namespace geosun::splat::training {
             auto step_blend_peak = zero_splat_vector(blend_peak.numel(), dev);
             if (blend_peak.device() != dev)
                 blend_peak = blend_peak.to(dev);
+            if (blend_peak.dtype() != geosun::splat::core::DataType::Float16)
+                blend_peak = blend_peak.clamp(0.0f, 65504.0f).to(geosun::splat::core::DataType::Float16);
+            if (!blend_peak.is_contiguous())
+                blend_peak = blend_peak.contiguous();
             if (renders.device() != dev)
                 renders = renders.to(dev);
+            if (renders.dtype() != geosun::splat::core::DataType::Float16)
+                renders = renders.clamp(0.0f, 2048.0f).to(geosun::splat::core::DataType::Float16);
+            if (!renders.is_contiguous())
+                renders = renders.contiguous();
             _blend_peak = std::move(blend_peak);
             _renders = std::move(renders);
             _step_blend_peak = std::move(step_blend_peak);
@@ -3483,7 +3526,8 @@ namespace geosun::splat::training {
         const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
         const auto write_vector = [&](const geosun::splat::core::Tensor& tensor) {
             const uint8_t present = (model_size > 0 && tensor.is_valid() &&
-                                     tensor.dtype() == geosun::splat::core::DataType::Float32 &&
+                                     (tensor.dtype() == geosun::splat::core::DataType::Float32 ||
+                                      tensor.dtype() == geosun::splat::core::DataType::Float16) &&
                                      tensor.ndim() == 1 && tensor.numel() == model_size)
                                         ? 1
                                         : 0;
@@ -3507,7 +3551,7 @@ namespace geosun::splat::training {
 
     void MRNF::read_cycle_stats_state(std::istream& is) {
         const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
-        const auto read_vector = [&](const char* label) -> geosun::splat::core::Tensor {
+        const auto read_vector = [&](const char* label, const bool allow_fp16) -> geosun::splat::core::Tensor {
             uint8_t present = 0;
             geosun::splat::core::serialization_detail::read_exact(is, &present, sizeof(present), label);
             if (present > 1)
@@ -3515,17 +3559,19 @@ namespace geosun::splat::training {
             geosun::splat::core::Tensor tensor;
             if (present) {
                 is >> tensor;
-                if (!tensor.is_valid() || tensor.dtype() != geosun::splat::core::DataType::Float32 ||
-                    tensor.ndim() != 1 || tensor.numel() != model_size) {
+                const bool dtype_ok = tensor.is_valid() &&
+                                      (tensor.dtype() == geosun::splat::core::DataType::Float32 ||
+                                       (allow_fp16 && tensor.dtype() == geosun::splat::core::DataType::Float16));
+                if (!dtype_ok || tensor.ndim() != 1 || tensor.numel() != model_size) {
                     throw std::runtime_error(std::string("Invalid MRNF checkpoint: ") + label + " has incompatible schema");
                 }
             }
             return tensor;
         };
 
-        auto refine_weight = read_vector("refine_weight_max");
-        auto rendered_count = read_vector("rendered_count");
-        auto error_views = read_vector("error_view_count");
+        auto refine_weight = read_vector("refine_weight_max", false);
+        auto rendered_count = read_vector("rendered_count", true);
+        auto error_views = read_vector("error_view_count", false);
 
         if (!_splat_data || model_size == 0)
             return;
@@ -3541,7 +3587,9 @@ namespace geosun::splat::training {
         if (rendered_count.is_valid() && _params && _params->opacity_decay_rendered_only) {
             if (rendered_count.device() != dev)
                 rendered_count = rendered_count.to(dev);
-            reset_vector_buffer(_rendered_count, model_size, dev, capacity);
+            if (rendered_count.dtype() != geosun::splat::core::DataType::Float16)
+                rendered_count = rendered_count.clamp(0.0f, 2048.0f).to(geosun::splat::core::DataType::Float16);
+            reset_vector_buffer(_rendered_count, model_size, dev, capacity, geosun::splat::core::DataType::Float16);
             _rendered_count.copy_(rendered_count);
         }
         if (error_views.is_valid()) {
@@ -3648,7 +3696,8 @@ namespace geosun::splat::training {
         const size_t tracking_capacity = capacity;
         reset_vector_buffer(_refine_weight_max, n, _splat_data->means().device(), tracking_capacity);
         if (_params->opacity_decay_rendered_only) {
-            reset_vector_buffer(_rendered_count, n, _splat_data->means().device(), tracking_capacity);
+            reset_vector_buffer(_rendered_count, n, _splat_data->means().device(), tracking_capacity,
+                                geosun::splat::core::DataType::Float16);
             _rendered_count.fill_(1.0f);
         } else
             _rendered_count = geosun::splat::core::Tensor();
@@ -3747,7 +3796,8 @@ namespace geosun::splat::training {
         _params = std::make_unique<const geosun::splat::core::param::OptimizationParameters>(resolved_params);
         if (_splat_data && support_changed) {
             if (params.opacity_decay_rendered_only)
-                reset_vector_buffer(_rendered_count, _splat_data->size(), _splat_data->means().device(), splat_reserved_capacity(*_splat_data));
+                reset_vector_buffer(_rendered_count, _splat_data->size(), _splat_data->means().device(),
+                                    splat_reserved_capacity(*_splat_data), geosun::splat::core::DataType::Float16);
             else
                 _rendered_count = geosun::splat::core::Tensor();
         }

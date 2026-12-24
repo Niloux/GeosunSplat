@@ -72,6 +72,7 @@ class MRNFStrategyTest_DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeW
 class MRNFStrategyTest_CoverageWeightedRefineErrorResistsFarViewDilutionAndFloorInflation_Test;
 class MRNFStrategyTest_GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDetail_Test;
 class MRNFStrategyTest_CoverageWeightedEdgeScoresResistFarViewDilutionAcrossDenseAndFusedPaths_Test;
+class MRNFStrategyTest_Fp16ResidentStatsCompactionSaturationOverflowGuardAndLegacyCheckpointCompat_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
 class Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -204,6 +205,7 @@ namespace geosun::splat::training {
         friend class ::MRNFStrategyTest_CoverageWeightedRefineErrorResistsFarViewDilutionAndFloorInflation_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDetail_Test;
         friend class ::MRNFStrategyTest_CoverageWeightedEdgeScoresResistFarViewDilutionAcrossDenseAndFusedPaths_Test;
+        friend class ::MRNFStrategyTest_Fp16ResidentStatsCompactionSaturationOverflowGuardAndLegacyCheckpointCompat_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
 
@@ -360,21 +362,21 @@ namespace geosun::splat::training {
         bool _topology_frozen = false;
 
         // Growth exchange state; transient (rebuilt after a resume).
-        geosun::splat::core::Tensor _exchange_importance_sum;     // [N] faded summed blend weight over about one pass
-        geosun::splat::core::Tensor _exchange_birth;              // [N] window in which the row was last filled
-        geosun::splat::core::Tensor _exchange_view_count;         // [N] faded count of covering views
-        geosun::splat::core::Tensor _exchange_window_views;       // [N] window count of covering views
-        geosun::splat::core::Tensor _exchange_peak_sum;           // [N] faded summed (coverage * step_peak) over about one pass
-        geosun::splat::core::Tensor _exchange_window_peak_sum;    // [N] window sum of (coverage * step_peak)
-        geosun::splat::core::Tensor _exchange_cov_sq_sum;         // [N] faded summed coverage^2 for contraharmonic effective area
-        geosun::splat::core::Tensor _exchange_window_cov_sq;      // [N] window sum of coverage^2
+        geosun::splat::core::Tensor _exchange_importance_sum;     // [N] Float16 faded summed blend weight over about one pass
+        geosun::splat::core::Tensor _exchange_birth;              // [N] Float16 window in which the row was last filled
+        geosun::splat::core::Tensor _exchange_view_count;         // [N] Float16 faded count of covering views
+        geosun::splat::core::Tensor _exchange_window_views;       // [N] Float16 window count of covering views (sat 2048)
+        geosun::splat::core::Tensor _exchange_peak_sum;           // [N] Float16 faded summed (coverage * step_peak) over about one pass
+        geosun::splat::core::Tensor _exchange_window_peak_sum;    // [N] Float16 window sum of (coverage * step_peak)
+        geosun::splat::core::Tensor _exchange_cov_sq_sum;         // [N] Float32 faded summed coverage^2 for contraharmonic effective area
+        geosun::splat::core::Tensor _exchange_window_cov_sq;      // [N] Float32 window sum of coverage^2
         geosun::splat::core::Tensor _exchange_free_before_growth; // free slots right before growth
         int _exchange_windows = 0;                      // windows in the current importance memory
 
         // Peak rows of the retire quota; transient (fresh after a resume).
-        geosun::splat::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
-        geosun::splat::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
-        geosun::splat::core::Tensor _renders;                                             // [N] steps rendered since birth
+        geosun::splat::core::Tensor _blend_peak;                                          // [N] Float16 running peak blend weight (scaled by _blend_peak_scale)
+        geosun::splat::core::Tensor _step_blend_peak;                                     // [N] Float32 largest blend weight of this step (backward)
+        geosun::splat::core::Tensor _renders;                                             // [N] Float16 steps rendered since birth (sat 2048)
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
         int _fused_post_bwd_iter = -1;
         bool _pending_fused_peak_active = false;

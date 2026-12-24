@@ -75,7 +75,8 @@ namespace geosun::splat::training {
             }};
             for (const auto& [name, tensor] : parameters) {
                 if (tensor->is_valid() && tensor->numel() > 0 &&
-                    tensor->dtype() == geosun::splat::core::DataType::Float32 &&
+                    (tensor->dtype() == geosun::splat::core::DataType::Float32 ||
+                     tensor->dtype() == geosun::splat::core::DataType::Float16) &&
                     (tensor->has_nan() || tensor->has_inf())) {
                     return name;
                 }
@@ -4234,7 +4235,7 @@ namespace geosun::splat::training {
                     static_cast<size_t>(model.max_sh_coeffs_rest()) * size_t{3} * sizeof(float);
                 const size_t sb_bytes =
                     static_cast<size_t>(std::max(0, model.get_sb_lobes())) *
-                    geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE * sizeof(float);
+                    geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE * sizeof(uint16_t);
                 // Core params (means/sh0/scale/rot/opacity ~56 B) + SH-rest + SB,
                 // multiplied by ~2.5x for quantized Adam moments + live grad + strategy aux.
                 const size_t param_bytes = size_t{56} + sh_rest_bytes + sb_bytes;

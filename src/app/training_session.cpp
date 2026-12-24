@@ -2642,14 +2642,14 @@ namespace geosun::splat::app {
             if (splat_count > 0) {
                 // Base attributes (means/sh0/scaling/rotation/opacity/deleted/densification_info)
                 // + Adam/MRNF/LFSG state (~152 B/splat), plus ~6 B/float (fp32 param + quantized Adam)
-                // for SH-rest and SB lobes.
+                // for SH-rest and ~4 B/elem (fp16 param + quantized Adam) for SB lobes.
                 const size_t sh_rest_floats = model.max_sh_coeffs_rest() * 3u;
                 const size_t sb_floats =
                     model.has_spherical_beta()
                         ? static_cast<size_t>(model.get_sb_lobes()) *
                               static_cast<size_t>(geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE)
                         : 0u;
-                const size_t bytes_per_splat = 152u + (sh_rest_floats + sb_floats) * 6u;
+                const size_t bytes_per_splat = 152u + sh_rest_floats * 6u + sb_floats * 4u;
                 const auto n = static_cast<size_t>(splat_count);
                 estimated_payload_bytes =
                     n <= std::numeric_limits<size_t>::max() / bytes_per_splat

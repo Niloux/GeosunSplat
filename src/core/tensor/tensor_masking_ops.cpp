@@ -458,14 +458,6 @@ namespace geosun::splat::core {
         LFS_ASSERT_MSG(out.shape() == TensorShape(expected_shape),
                        "index_select_into output shape does not match the requested gather");
 
-        if (dtype_ == DataType::Float16) {
-            Tensor selected = to(DataType::Float32)
-                                  .index_select(dim, indices, mode)
-                                  .to(DataType::Float16);
-            out.copy_from(selected);
-            return;
-        }
-
         Tensor input_snapshot;
         Tensor index_snapshot;
         const Tensor* input_source = this;
@@ -546,6 +538,11 @@ namespace geosun::splat::core {
                                                 out.ptr<float>(), shape_.dims().data(),
                                                 shape_.rank(), dim, indices.numel(),
                                                 static_cast<int>(mode), execution_stream);
+            } else if (dtype_ == DataType::Float16) {
+                tensor_ops::launch_index_select(ptr<__half>(), idx_ptr,
+                                                out.ptr<__half>(), shape_.dims().data(),
+                                                shape_.rank(), dim, indices.numel(),
+                                                static_cast<int>(mode), execution_stream);
             } else if (dtype_ == DataType::Int64) {
                 tensor_ops::launch_index_select(ptr<int64_t>(), idx_ptr,
                                                 out.ptr<int64_t>(), shape_.dims().data(),
@@ -619,6 +616,8 @@ namespace geosun::splat::core {
 
             if (dtype_ == DataType::Float32) {
                 copy_selected(ptr<float>(), out.ptr<float>());
+            } else if (dtype_ == DataType::Float16) {
+                copy_selected(ptr<__half>(), out.ptr<__half>());
             } else if (dtype_ == DataType::Int64) {
                 copy_selected(ptr<int64_t>(), out.ptr<int64_t>());
             } else if (dtype_ == DataType::Int32) {
@@ -1487,8 +1486,9 @@ namespace geosun::splat::core {
                        "index_put_ tensors must be on the same device");
         LFS_ASSERT_MSG(vals.dtype() == dtype_,
                        "index_put_ value dtype must match the destination");
-        LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Bool ||
-                           dtype_ == DataType::Int32 || dtype_ == DataType::Int64,
+        LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Float16 ||
+                           dtype_ == DataType::Bool || dtype_ == DataType::Int32 ||
+                           dtype_ == DataType::Int64,
                        "index_put_ encountered an unsupported destination dtype");
         LFS_ASSERT_MSG(is_integer_index_dtype(idx.dtype()),
                        "index_put_ indices must be Int32 or Int64");
@@ -1620,6 +1620,8 @@ namespace geosun::splat::core {
         if (idx_same_device.dtype() == DataType::Int32) {
             if (dtype_ == DataType::Float32) {
                 index_put_impl.template operator()<float, int>();
+            } else if (dtype_ == DataType::Float16) {
+                index_put_impl.template operator()<__half, int>();
             } else if (dtype_ == DataType::Bool) {
                 index_put_impl.template operator()<unsigned char, int>();
             } else if (dtype_ == DataType::Int32) {
@@ -1633,6 +1635,8 @@ namespace geosun::splat::core {
         } else if (idx_same_device.dtype() == DataType::Int64) {
             if (dtype_ == DataType::Float32) {
                 index_put_impl.template operator()<float, int64_t>();
+            } else if (dtype_ == DataType::Float16) {
+                index_put_impl.template operator()<__half, int64_t>();
             } else if (dtype_ == DataType::Bool) {
                 index_put_impl.template operator()<unsigned char, int64_t>();
             } else if (dtype_ == DataType::Int32) {
@@ -2461,6 +2465,13 @@ namespace geosun::splat::core {
             if (dtype_ == DataType::Float32) {
                 float* output_ptr = ptr<float>() + write_offset_elements;
                 tensor_ops::launch_index_select(ptr<float>(), idx_ptr,
+                                                output_ptr, input_shape,
+                                                shape_.rank(), 0, n_gather,
+                                                0 /*BoundaryMode::Assert*/, execution_stream);
+                LFS_CUDA_CHECK(cudaStreamSynchronize(stream()));
+            } else if (dtype_ == DataType::Float16) {
+                __half* output_ptr = ptr<__half>() + write_offset_elements;
+                tensor_ops::launch_index_select(ptr<__half>(), idx_ptr,
                                                 output_ptr, input_shape,
                                                 shape_.rank(), 0, n_gather,
                                                 0 /*BoundaryMode::Assert*/, execution_stream);

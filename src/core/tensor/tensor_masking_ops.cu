@@ -845,6 +845,39 @@ namespace geosun::splat::core::tensor_ops {
         finish_index_select_device_fault(fault, stream, "tensor.masking.index_select_f32");
     }
 
+    // Float16 overload
+    void launch_index_select(const __half* in, const int* idx, __half* out,
+                             const size_t* shape, size_t rank, int dim,
+                             size_t idx_size, int boundary, cudaStream_t stream) {
+        size_t outer = 0, inner = 0, total = 0;
+        if (!index_select_compute_geometry(shape, rank, dim, idx_size, &outer, &inner, &total)) {
+            return;
+        }
+
+        DeviceFaultRecord* fault = nullptr;
+        std::uint32_t op_id = 0;
+        bool trap_after_record = false;
+        prepare_index_select_device_fault(boundary, stream, "tensor.masking.index_select_f16",
+                                          &fault, &op_id, &trap_after_record);
+
+        size_t num_blocks = (total + 255) / 256;
+        const size_t max_blocks_x = 65535;
+        if (num_blocks <= max_blocks_x) {
+            index_select_kernel<__half><<<num_blocks, 256, 0, stream>>>(
+                in, idx, out, outer, shape[dim], inner, idx_size, boundary,
+                fault, op_id, trap_after_record);
+            LFS_CUDA_LAUNCH_CHECK(stream, "tensor.masking.index_select_f16");
+        } else {
+            dim3 grid(std::min(num_blocks, max_blocks_x),
+                      (num_blocks + max_blocks_x - 1) / max_blocks_x);
+            index_select_kernel<__half><<<grid, 256, 0, stream>>>(
+                in, idx, out, outer, shape[dim], inner, idx_size, boundary,
+                fault, op_id, trap_after_record);
+            LFS_CUDA_LAUNCH_CHECK(stream, "tensor.masking.index_select_f16");
+        }
+        finish_index_select_device_fault(fault, stream, "tensor.masking.index_select_f16");
+    }
+
     // Int64 overload
     void launch_index_select(const int64_t* in, const int* idx, int64_t* out,
                              const size_t* shape, size_t rank, int dim,
@@ -1360,6 +1393,8 @@ namespace geosun::splat::core::tensor_ops {
     template LFS_CORE_API void launch_index_put_rows<T, I>(T*, const I*, const T*, size_t, size_t, size_t, cudaStream_t);
     LFS_INDEX_PUT_ROWS(float, int)
     LFS_INDEX_PUT_ROWS(float, int64_t)
+    LFS_INDEX_PUT_ROWS(__half, int)
+    LFS_INDEX_PUT_ROWS(__half, int64_t)
     LFS_INDEX_PUT_ROWS(unsigned char, int)
     LFS_INDEX_PUT_ROWS(unsigned char, int64_t)
     LFS_INDEX_PUT_ROWS(int, int)

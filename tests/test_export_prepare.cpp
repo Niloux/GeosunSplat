@@ -201,13 +201,13 @@ namespace {
             EXPECT_TRUE(merged.splat.has_spherical_beta());
             EXPECT_EQ(merged.exported_sb_lobes, 2);
 
-            const auto sb_cpu = merged.splat.sb_params_raw().cpu().contiguous();
+            const auto sb_cpu = merged.splat.sb_params_raw().to(geosun::splat::core::DataType::Float32).cpu().contiguous();
             const float* sb_ptr = sb_cpu.ptr<float>();
             const size_t sb_cols = 2 * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE;
 
-            // Foreground row 0 retains positive color values
-            EXPECT_NEAR(sb_ptr[0], 0.3f, 1e-5f);
-            EXPECT_NEAR(sb_ptr[5], 0.9f, 1e-5f);
+            // Foreground row 0 retains positive color values (stored in Float16)
+            EXPECT_NEAR(sb_ptr[0], 0.3f, 1e-3f);
+            EXPECT_NEAR(sb_ptr[5], 0.9f, 1e-3f);
 
             // Every background row has -10.0f in RGB channels [0..2] and 0.0f in [3..5] for every lobe
             for (size_t row = merged.foreground_count; row < merged.splat.size(); ++row) {

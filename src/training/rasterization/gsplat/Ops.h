@@ -8,6 +8,7 @@
 #include "TileBatch.h"
 #include <cmath>
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <functional>
 #include <tuple>
@@ -367,12 +368,12 @@ namespace gsplat_lfs {
         float* refine_weight = nullptr;
         float* dens_cov_sum = nullptr; // densification_info + 2 * N
         float* dens_err_cnt = nullptr; // densification_info + 3 * N
-        float* coverage_views = nullptr;
-        float* coverage_peak_sum = nullptr;
+        __half* coverage_views = nullptr;
+        __half* coverage_peak_sum = nullptr;
         float* coverage_sq_sum = nullptr;
-        float* blend_peak = nullptr;
-        float* renders = nullptr;
-        float* rendered_count = nullptr;
+        __half* blend_peak = nullptr;
+        __half* renders = nullptr;
+        __half* rendered_count = nullptr;
         float blend_peak_inv_scale = 1.0f;
         // Compact per-vis-splat normalized edge score [nnz], optional weight [nnz], + weight/count accumulator [N].
         float* edge_score_compact = nullptr;
@@ -456,7 +457,9 @@ namespace gsplat_lfs {
         const uint32_t* tile_sub_masks = nullptr,
         uint32_t tile_size = 0u,
         uint32_t num_tiles_x = 0u,
-        uint32_t num_tiles_y = 0u);
+        uint32_t num_tiles_y = 0u,
+        const float* chunk_max_log_scale = nullptr,
+        const uint32_t* d_active_max_r_px_bits = nullptr);
 
     struct PersistentGidToVis {
         int32_t* buffer = nullptr;
@@ -752,7 +755,7 @@ namespace gsplat_lfs {
         const uint32_t* tile_sub_masks = nullptr,
         const float* cached_unit_rays = nullptr,
         int32_t* median_ids = nullptr,
-        const float* sb_params = nullptr, // [N, sb_lobes * 6] optional
+        const __half* sb_params = nullptr, // [N, sb_lobes * 6] optional float16
         uint32_t sb_lobes = 0,
         float* median_deltas = nullptr,
         const IntersectArenaHooks* arena_hooks = nullptr,
@@ -840,9 +843,9 @@ namespace gsplat_lfs {
         bool edge_weight_fp16 = false,
         const int32_t* tile_order = nullptr,
         const ExtraDepthBwd& extra_depth = {},
-        const float* sb_params = nullptr, // [N, sb_lobes * 6] optional
+        const __half* sb_params = nullptr, // [N, sb_lobes * 6] optional float16
         uint32_t sb_lobes = 0,
-        float* v_sb_params = nullptr,     // [N, sb_lobes * 6], accumulated
+        float* v_sb_params = nullptr,      // [N, sb_lobes * 6], accumulated
         const IntersectArenaHooks* arena_hooks = nullptr,
         const int32_t* vis_gids = nullptr,
         uint32_t nnz = 0,

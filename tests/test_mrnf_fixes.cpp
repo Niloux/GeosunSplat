@@ -15,6 +15,7 @@
 #include "training/screen_share.cuh"
 #include "training/strategies/mrnf.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -22,6 +23,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 namespace {
@@ -87,10 +89,10 @@ TEST(MRNFStrategyTest, GrowthExchangeAndEdgeNormalization) {
     //   2: redundant floor blob    (area = 30 px, peak = 0.25, low NEED = 0.2) -> second victim
     //   3: actively underfit detail (area = 0.25 px, peak = 0.05, high NEED = 4.0) -> protected by NEED > 1
     mrnf._exchange_windows = 10;
-    mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
-    mrnf._exchange_importance_sum = Tensor::from_vector({8.0f, 600.0f, 600.0f, 1.0f}, {N}, Device::CUDA);
-    mrnf._exchange_view_count = Tensor::from_vector({4.0f, 20.0f, 20.0f, 4.0f}, {N}, Device::CUDA);
-    mrnf._blend_peak = Tensor::from_vector({0.85f, 0.08f, 0.25f, 0.05f}, {N}, Device::CUDA);
+    mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA, DataType::Float16);
+    mrnf._exchange_importance_sum = Tensor::from_vector({8.0f, 600.0f, 600.0f, 1.0f}, {N}, Device::CUDA).to(DataType::Float16);
+    mrnf._exchange_view_count = Tensor::from_vector({4.0f, 20.0f, 20.0f, 4.0f}, {N}, Device::CUDA).to(DataType::Float16);
+    mrnf._blend_peak = Tensor::from_vector({0.85f, 0.08f, 0.25f, 0.05f}, {N}, Device::CUDA).to(DataType::Float16);
     mrnf._blend_peak_scale = 1.0;
     mrnf._refine_weight_max = Tensor::from_vector({0.5f, 0.2f, 0.2f, 4.0f}, {N}, Device::CUDA);
 
@@ -243,10 +245,10 @@ TEST(MRNFStrategyTest, BuildPruneMaskOnlyPrunesInvalidAndCapsuleSplats) {
     mrnf.initialize(opt);
 
     mrnf._exchange_windows = 10;
-    mrnf._exchange_birth = Tensor::full({N}, 0.0f, Device::CUDA);
-    mrnf._blend_peak = Tensor::full({N}, 0.002f, Device::CUDA);
+    mrnf._exchange_birth = Tensor::full({N}, 0.0f, Device::CUDA, DataType::Float16);
+    mrnf._blend_peak = Tensor::full({N}, 0.002f, Device::CUDA, DataType::Float16);
     mrnf._blend_peak_scale = 1.0;
-    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA);
+    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA, DataType::Float16);
     mrnf._camera_free_space_capsules = Tensor::from_vector(
         std::vector<float>{0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {1, 8}, Device::CUDA);
 
@@ -298,7 +300,7 @@ TEST(MRNFStrategyTest, RetireAndDecayDoNotExemptLargeCoveredSplats) {
     bp[0] = 0.15f;
     mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
     mrnf._blend_peak_scale = 1.0;
-    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA);
+    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA, DataType::Float16);
 
     // 1) retire_lowest_reach must retire row 0 (lowest reach) rather than exempting it via keep_covered.
     Tensor prune_mask = Tensor::zeros_bool({N}, Device::CUDA);
@@ -1184,7 +1186,7 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     // Restore 600-view dataset to prove selection is invariant even on 600-view captures.
     mrnf.set_training_dataset(make_dummy_mrnf_views(600));
     mrnf._exchange_windows = 100;
-    mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
+    mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA, DataType::Float16);
     mrnf._refine_weight_max = Tensor::full({N}, 0.2f, Device::CUDA);
     // Global _blend_peak (MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR = 0.20):
     //   0: decayed 0.25 (still >= 0.20 * 0.50 -> full eff_reach=1.0)
@@ -1193,7 +1195,8 @@ TEST(MRNFStrategyTest, GrowthExchangeViewFrequencyInvarianceAndOpacityReach) {
     //   7: decayed 0.18 (active 1-view ~1.7x epoch shuffled gap, views=0.58, imp=1.16 -> eff_reach=1.0, score=1.08!)
     mrnf._blend_peak = Tensor::from_vector(
         {0.25f, 0.85f, 0.20f, 0.08f, 0.03f, std::numeric_limits<float>::quiet_NaN(), 0.03f, 0.18f},
-        {N}, Device::CUDA);
+        {N}, Device::CUDA)
+                           .to(DataType::Float16);
     mrnf._blend_peak_scale = 1.0;
 
     auto imp_h = mrnf._exchange_importance_sum.cpu().to_vector();
@@ -1350,14 +1353,14 @@ TEST(MRNFStrategyTest, GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFo
         ASSERT_TRUE(mrnf._exchange_peak_sum.is_valid());
         const auto peak_sum_h = mrnf._exchange_peak_sum.cpu().to_vector();
         ASSERT_EQ(peak_sum_h.size(), N);
-        EXPECT_NEAR(peak_sum_h[0], 2.0f * 5.0f * 0.85f + 8.0f * 0.02f * 0.01f, 1e-4f);
-        EXPECT_NEAR(peak_sum_h[1], 10.0f * 1.0f * 0.30f, 1e-4f);
-        EXPECT_NEAR(peak_sum_h[2], 10.0f * 2.0f * 0.85f, 1e-4f);
+        EXPECT_NEAR(peak_sum_h[0], 2.0f * 5.0f * 0.85f + 8.0f * 0.02f * 0.01f, 5e-3f);
+        EXPECT_NEAR(peak_sum_h[1], 10.0f * 1.0f * 0.30f, 5e-3f);
+        EXPECT_NEAR(peak_sum_h[2], 10.0f * 2.0f * 0.85f, 0.02f);
         mrnf._exchange_windows = 100;
-        mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
+        mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA, DataType::Float16);
         mrnf._refine_weight_max = Tensor::full({N}, 0.2f, Device::CUDA);
         // Decay global _blend_peak[0] below Splat 1 (0.20 < 0.30) to verify coverage-weighted peak dominates!
-        mrnf._blend_peak = Tensor::from_vector({0.20f, 0.30f, 0.85f}, {N}, Device::CUDA);
+        mrnf._blend_peak = Tensor::from_vector({0.20f, 0.30f, 0.85f}, {N}, Device::CUDA).to(DataType::Float16);
         mrnf._blend_peak_scale = 1.0;
 
         const auto v1 = mrnf.select_exchange_victims(1).cpu().to_vector_int64();
@@ -1369,12 +1372,12 @@ TEST(MRNFStrategyTest, GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFo
         ASSERT_EQ(splats.size(), 2);
         ASSERT_EQ(mrnf._exchange_peak_sum.numel(), 2u);
         const auto compacted_pk = mrnf._exchange_peak_sum.cpu().to_vector();
-        EXPECT_NEAR(compacted_pk[0], 2.0f * 5.0f * 0.85f + 8.0f * 0.02f * 0.01f, 1e-4f);
-        EXPECT_NEAR(compacted_pk[1], 10.0f * 2.0f * 0.85f, 1e-4f);
+        EXPECT_NEAR(compacted_pk[0], 2.0f * 5.0f * 0.85f + 8.0f * 0.02f * 0.01f, 5e-3f);
+        EXPECT_NEAR(compacted_pk[1], 10.0f * 2.0f * 0.85f, 0.02f);
         // After compaction: row 0 is former corner splat 0, row 1 is former solid splat 2.
         // Force row 1's _exchange_importance_sum lower than row 0 only slightly, or set row 1 global peak higher
         // while keeping row 0's global peak decayed at 0.20; row 0 must still have high eff_reach via compacted peak_sum.
-        mrnf._blend_peak = Tensor::from_vector({0.20f, 0.85f}, {2}, Device::CUDA);
+        mrnf._blend_peak = Tensor::from_vector({0.20f, 0.85f}, {2}, Device::CUDA).to(DataType::Float16);
         mrnf._blend_peak_scale = 1.0;
         // Now test record_exchange_births resets split parent row 0 and appended newborn row 2 to zero.
         mrnf._exchange_free_before_growth = Tensor::zeros_bool({2}, Device::CUDA);
@@ -1393,7 +1396,7 @@ TEST(MRNFStrategyTest, GrowthExchangeCoverageWeightedPeakSparesCornerSplatsAndFo
         EXPECT_GT(birth_imp[1], 10.0f);
         EXPECT_FLOAT_EQ(birth_imp[2], 0.0f);
         EXPECT_FLOAT_EQ(birth_pk[0], 0.0f);
-        EXPECT_NEAR(birth_pk[1], 10.0f * 2.0f * 0.85f, 1e-4f);
+        EXPECT_NEAR(birth_pk[1], 10.0f * 2.0f * 0.85f, 0.02f);
         EXPECT_FLOAT_EQ(birth_pk[2], 0.0f);
     };
 
@@ -1471,7 +1474,7 @@ TEST(MRNFStrategyTest, RetireKeyProtectsActiveFewViewSolidSurfaceWithoutSlowingO
     mrnf.update_exchange_importance();
 
     mrnf._exchange_windows = mrnf.exchange_warmup_windows() + 5;
-    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA);
+    mrnf._renders = Tensor::full({N}, 100.0f, Device::CUDA, DataType::Float16);
     mrnf._blend_peak_scale = 1.0;
 
     std::vector<float> bp(N, 0.85f);
@@ -1578,7 +1581,7 @@ TEST(MRNFStrategyTest, DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeW
         bp[0] = 0.004f; // dead -> must be soft-deleted at stop_refine
         bp[1] = 0.15f;  // lowest live reach -> must NOT be deleted by stop_refine dead_only sweep
         mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
-        mrnf._renders = Tensor::full({N}, 50.0f, Device::CUDA);
+        mrnf._renders = Tensor::full({N}, 50.0f, Device::CUDA, DataType::Float16);
         mrnf._blend_peak_scale = 1.0;
 
         mrnf.prune_at_step(500, /*retire_dead=*/true);
@@ -1656,7 +1659,7 @@ TEST(MRNFStrategyTest, DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeW
         bp[0] = 0.25f;
         bp[1] = 0.18f;
         mrnf._blend_peak.copy_from(Tensor::from_vector(bp, {N}, Device::CUDA));
-        mrnf._renders = Tensor::full({N}, 50.0f, Device::CUDA);
+        mrnf._renders = Tensor::full({N}, 50.0f, Device::CUDA, DataType::Float16);
         mrnf._blend_peak_scale = 1.0;
         mrnf._refine_weight_max = Tensor::zeros({N}, Device::CUDA);
 
@@ -1670,7 +1673,7 @@ TEST(MRNFStrategyTest, DeadSplatsRetireBelowCapAndAtStopRefineWithFreshExchangeW
         EXPECT_FLOAT_EQ(bp_after[0], 0.0f);
         EXPECT_FLOAT_EQ(renders_after[1], 50.0f)
             << "refine() must spare row 1 using fresh current-window w_peak=0.85";
-        EXPECT_NEAR(bp_after[1], 0.18f, 1e-6f);
+        EXPECT_NEAR(bp_after[1], 0.18f, 1e-3f);
     }
 }
 
@@ -1994,9 +1997,9 @@ TEST(MRNFStrategyTest, GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDe
         EXPECT_NEAR(cov_sq_h[2], 52.0f * 0.0025f, 1e-4f);
 
         mrnf._exchange_windows = 100;
-        mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA);
+        mrnf._exchange_birth = Tensor::zeros({N}, Device::CUDA, DataType::Float16);
         mrnf._refine_weight_max = Tensor::full({N}, 0.2f, Device::CUDA);
-        mrnf._blend_peak = Tensor::from_vector({0.85f, 0.65f, 0.85f}, {N}, Device::CUDA);
+        mrnf._blend_peak = Tensor::from_vector({0.85f, 0.65f, 0.85f}, {N}, Device::CUDA).to(DataType::Float16);
         mrnf._blend_peak_scale = 1.0;
 
         const auto victims = mrnf.select_exchange_victims(2).cpu().to_vector_int64();
@@ -2047,12 +2050,12 @@ TEST(MRNFStrategyTest, GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDe
 
     // Contraharmonic effective area must honor non-unit view_floor consistently with the fallback branch.
     {
-        const Tensor imp = Tensor::from_vector({2.0f}, {1}, Device::CUDA);
+        const Tensor imp = Tensor::from_vector({2.0f}, {1}, Device::CUDA).to(DataType::Float16);
         const Tensor c2 = Tensor::from_vector({16.0f}, {1}, Device::CUDA);
         Tensor scores = Tensor::zeros({1}, Device::CUDA);
         Tensor eligible = Tensor::ones_bool({1}, Device::CUDA);
         mrnf_strategy::launch_exchange_victim_scores(
-            imp.ptr<float>(), nullptr, nullptr, nullptr,
+            imp.ptr<__half>(), nullptr, nullptr, nullptr,
             /*view_floor=*/2.0f, /*area_cap=*/10.0f, /*need_protect_threshold=*/1.0f,
             1, scores.ptr<float>(), eligible.ptr<bool>(), nullptr,
             nullptr, nullptr, c2.ptr<float>());
@@ -2292,4 +2295,157 @@ TEST(MRNFStrategyTest, FusedEdgeTrackingSkipsDenseScratchAndReportsAuxBytes) {
     for (float v : h_scratch2) {
         EXPECT_FLOAT_EQ(v, 0.0f);
     }
+}
+
+TEST(MRNFStrategyTest, Fp16ResidentStatsCompactionSaturationOverflowGuardAndLegacyCheckpointCompat) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t N = 7; // Non-multiple-of-4 exercises both half4 body and scalar tail
+    auto splats = make_test_splats(N);
+    MRNF mrnf(splats);
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 16;
+    opt.refine_every = 10;
+    opt.start_refine = 0;
+    opt.stop_refine = 1000;
+    opt.grow_until_iter = 800;
+    opt.growth_exchange = true;
+    opt.opacity_decay_rendered_only = true;
+    opt.use_edge_map = false;
+    mrnf.initialize(opt);
+    mrnf.ensure_densification_info_shape();
+    mrnf.ensure_peak_rows();
+    mrnf.set_training_dataset(make_dummy_mrnf_views(100));
+
+    // 1) All 9 safe MRNF resident buffers must be Float16 while high-dynamic-range buffers stay Float32.
+    EXPECT_EQ(mrnf._rendered_count.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._blend_peak.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._renders.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._step_blend_peak.dtype(), DataType::Float32);
+    EXPECT_EQ(mrnf._refine_weight_max.dtype(), DataType::Float32);
+
+    // 2) Counter saturation at 2048 (exact integer in FP16, no drift or overflow to Inf),
+    //    exercising both vectorized half4 lanes [0..3] and scalar tail lanes [4..6].
+    mrnf._renders.copy_from(Tensor::from_vector({2047.0f, 2048.0f, 0.0f, 29.0f, 2047.0f, 10.0f, 0.0f}, {N}, Device::CUDA));
+    mrnf._rendered_count.copy_from(Tensor::from_vector({2047.0f, 2048.0f, 0.0f, 5.0f, 2048.0f, 12.0f, 0.0f}, {N}, Device::CUDA));
+    mrnf._step_blend_peak.copy_from(Tensor::from_vector({0.5f, 0.5f, 0.0f, 0.5f, 0.75f, 0.25f, 0.0f}, {N}, Device::CUDA));
+    mrnf._has_step_vis_gids = false;
+    mrnf.fold_blend_peak(/*clear_step_peak=*/false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto rnd_sat = mrnf._renders.cpu().to_vector();
+    const auto rc_sat = mrnf._rendered_count.cpu().to_vector();
+    const auto bp_sat = mrnf._blend_peak.cpu().to_vector();
+    EXPECT_FLOAT_EQ(rnd_sat[0], 2048.0f);
+    EXPECT_FLOAT_EQ(rnd_sat[1], 2048.0f);
+    EXPECT_FLOAT_EQ(rnd_sat[2], 0.0f);
+    EXPECT_FLOAT_EQ(rnd_sat[3], 30.0f);
+    EXPECT_FLOAT_EQ(rnd_sat[4], 2048.0f);
+    EXPECT_FLOAT_EQ(rnd_sat[5], 11.0f);
+    EXPECT_FLOAT_EQ(rnd_sat[6], 0.0f);
+    EXPECT_FLOAT_EQ(rc_sat[0], 2048.0f);
+    EXPECT_FLOAT_EQ(rc_sat[1], 2048.0f);
+    EXPECT_FLOAT_EQ(rc_sat[2], 0.0f);
+    EXPECT_FLOAT_EQ(rc_sat[3], 6.0f);
+    EXPECT_FLOAT_EQ(rc_sat[4], 2048.0f);
+    EXPECT_FLOAT_EQ(rc_sat[5], 13.0f);
+    EXPECT_FLOAT_EQ(rc_sat[6], 0.0f);
+    EXPECT_NEAR(bp_sat[4], 0.75f, 1e-3f);
+    EXPECT_NEAR(bp_sat[5], 0.25f, 1e-3f);
+
+    // 3) Scale-invariant overflow guard in update_exchange_importance() AND single-window
+    //    window_peak_sum saturation at 65504:
+    //    - Row 0: imp = 100000 (> FP16 max 65504), w_peak = 0.25 (peak_sum = 25000) -> rescale to imp=65504, ps/imp=0.25.
+    //    - Row 2: single-window peak_sum = 80000 * 1.0 (> 65504) -> clamped safely to 65504 with zero Inf and valid w_peak.
+    std::vector<float> info(4 * N, 0.0f);
+    info[0] = 50000.0f; // view 1 coverage
+    info[1] = 10.0f;
+    info[2] = 80000.0f; // single-window peak_sum = 80000 > 65504
+    splats._densification_info.copy_from(Tensor::from_vector(info, {4, N}, Device::CUDA));
+    mrnf._step_blend_peak.copy_from(Tensor::from_vector({0.25f, 0.80f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f}, {N}, Device::CUDA));
+    mrnf.fold_step_error(1);
+    EXPECT_EQ(mrnf._exchange_window_views.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._exchange_window_peak_sum.dtype(), DataType::Float16);
+    const auto wps_h = mrnf._exchange_window_peak_sum.cpu().to_vector();
+    EXPECT_TRUE(std::isfinite(wps_h[2]));
+    EXPECT_FLOAT_EQ(wps_h[2], 65504.0f);
+    // Add a second view with another 50000 coverage and peak 0.25 -> total window coverage = 100000, peak_sum = 25000.
+    auto info2 = splats._densification_info.cpu().to_vector();
+    info2[0] = 50000.0f;
+    info2[2] = 0.0f;
+    splats._densification_info.copy_from(Tensor::from_vector(info2, {4, N}, Device::CUDA));
+    mrnf.fold_step_error(2);
+    mrnf.update_exchange_importance();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(mrnf._exchange_importance_sum.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._exchange_view_count.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._exchange_peak_sum.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._exchange_birth.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._exchange_cov_sq_sum.dtype(), DataType::Float32);
+
+    const auto imp_h = mrnf._exchange_importance_sum.cpu().to_vector();
+    const auto ps_h = mrnf._exchange_peak_sum.cpu().to_vector();
+    EXPECT_TRUE(std::isfinite(imp_h[0]));
+    EXPECT_TRUE(std::isfinite(ps_h[0]));
+    EXPECT_FLOAT_EQ(imp_h[0], 65504.0f);
+    EXPECT_NEAR(ps_h[0] / imp_h[0], 0.25f, 2e-3f);
+    EXPECT_NEAR(ps_h[1] / imp_h[1], 0.80f, 2e-3f);
+    EXPECT_TRUE(std::isfinite(imp_h[2]));
+    EXPECT_TRUE(std::isfinite(ps_h[2]));
+    EXPECT_LE(ps_h[2] / imp_h[2], 1.001f);
+    EXPECT_GE(ps_h[2] / imp_h[2], 0.99f);
+
+    // 4) Legacy Float32 trailing-state checkpoint (including renders = 90000 > FP16 max) loads cleanly into Float16,
+    //    and new Float16 trailing-state checkpoint round-trips losslessly.
+    std::stringstream legacy_ss(std::ios::in | std::ios::out | std::ios::binary);
+    const uint32_t trailing_ver = 2;
+    const int32_t retire_iter = 500;
+    const uint8_t present = 1;
+    legacy_ss.write(reinterpret_cast<const char*>(&trailing_ver), sizeof(trailing_ver));
+    legacy_ss.write(reinterpret_cast<const char*>(&retire_iter), sizeof(retire_iter));
+    legacy_ss.write(reinterpret_cast<const char*>(&present), sizeof(present));
+    const Tensor legacy_bp = Tensor::from_vector({0.75f, 0.005f, 0.50f, 0.25f, 0.10f, 0.20f, 0.30f}, {N}, Device::CPU);
+    const Tensor legacy_rnd = Tensor::from_vector({90000.0f, 45.0f, 0.0f, 30.0f, 2050.0f, 1.0f, 0.0f}, {N}, Device::CPU);
+    legacy_ss << legacy_bp << legacy_rnd;
+    // cycle stats: refine_weight_max (f32), rendered_count (legacy f32), error_views (f32)
+    const Tensor legacy_rw = Tensor::from_vector({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f}, {N}, Device::CPU);
+    const Tensor legacy_rc = Tensor::from_vector({50000.0f, 3.0f, 0.0f, 1.0f, 4096.0f, 2.0f, 0.0f}, {N}, Device::CPU);
+    const Tensor legacy_ev = Tensor::from_vector({2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f}, {N}, Device::CPU);
+    legacy_ss.write(reinterpret_cast<const char*>(&present), sizeof(present));
+    legacy_ss << legacy_rw;
+    legacy_ss.write(reinterpret_cast<const char*>(&present), sizeof(present));
+    legacy_ss << legacy_rc;
+    legacy_ss.write(reinterpret_cast<const char*>(&present), sizeof(present));
+    legacy_ss << legacy_ev;
+
+    legacy_ss.seekg(0);
+    mrnf.deserialize_trailing_state(legacy_ss);
+    EXPECT_EQ(mrnf._retire_first_iter, 500);
+    EXPECT_EQ(mrnf._blend_peak.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._renders.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._rendered_count.dtype(), DataType::Float16);
+    const auto loaded_bp = mrnf._blend_peak.cpu().to_vector();
+    const auto loaded_rnd = mrnf._renders.cpu().to_vector();
+    const auto loaded_rc = mrnf._rendered_count.cpu().to_vector();
+    EXPECT_NEAR(loaded_bp[0], 0.75f, 1e-3f);
+    EXPECT_NEAR(loaded_bp[1], 0.005f, 1e-4f);
+    EXPECT_FLOAT_EQ(loaded_rnd[0], 2048.0f); // clamped from 90000 without Inf
+    EXPECT_FLOAT_EQ(loaded_rnd[1], 45.0f);
+    EXPECT_FLOAT_EQ(loaded_rc[0], 2048.0f); // clamped from 50000 without Inf
+    EXPECT_FLOAT_EQ(loaded_rc[1], 3.0f);
+
+    // Round-trip new Float16 trailing state.
+    std::stringstream fp16_ss(std::ios::in | std::ios::out | std::ios::binary);
+    mrnf.serialize_trailing_state(fp16_ss);
+    mrnf._blend_peak.zero_();
+    mrnf._renders.zero_();
+    mrnf._rendered_count.zero_();
+    fp16_ss.seekg(0);
+    mrnf.deserialize_trailing_state(fp16_ss);
+    EXPECT_EQ(mrnf._blend_peak.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._renders.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._rendered_count.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._blend_peak.cpu().to_vector(), loaded_bp);
+    EXPECT_EQ(mrnf._renders.cpu().to_vector(), loaded_rnd);
+    EXPECT_EQ(mrnf._rendered_count.cpu().to_vector(), loaded_rc);
 }

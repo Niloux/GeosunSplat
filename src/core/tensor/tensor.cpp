@@ -2207,8 +2207,9 @@ namespace geosun::splat::core {
         materialize_if_deferred();
         LFS_ASSERT_MSG(is_valid(),
                        "fill_ requires a valid tensor");
-        LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Int32 || dtype_ == DataType::Bool,
-                       "fill_ currently supports only Float32, Int32, and Bool");
+        LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Float16 ||
+                           dtype_ == DataType::Int32 || dtype_ == DataType::Bool,
+                       "fill_ currently supports only Float32, Float16, Int32, and Bool");
         detail::require_scalar_representable(dtype_, value, "fill_");
         reject_inplace_on_zero_stride("fill_");
         if (numel() == 0) {
@@ -2244,6 +2245,8 @@ namespace geosun::splat::core {
 
                 if (dtype_ == DataType::Float32) {
                     static_cast<float*>(data_)[offset] = value;
+                } else if (dtype_ == DataType::Float16) {
+                    static_cast<__half*>(data_)[offset] = __float2half(value);
                 } else if (dtype_ == DataType::Int32) {
                     static_cast<int*>(data_)[offset] = static_cast<int>(value);
                 } else if (dtype_ == DataType::Bool) {
@@ -2273,6 +2276,14 @@ namespace geosun::splat::core {
             return *this;
         }
 
+        // Handle Float16 dtype
+        if (dtype_ == DataType::Float16) {
+            const __half half_val = __float2half(value);
+            __half* data = static_cast<__half*>(dest);
+            std::fill(data, data + numel(), half_val);
+            return *this;
+        }
+
         // Handle Float32 dtype (original code)
         float* data = static_cast<float*>(dest);
         std::fill(data, data + numel(), value);
@@ -2284,8 +2295,9 @@ namespace geosun::splat::core {
         materialize_if_deferred();
         LFS_ASSERT_MSG(is_valid(),
                        "stream-aware fill_ requires a valid tensor");
-        LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Int32 || dtype_ == DataType::Bool,
-                       "stream-aware fill_ currently supports only Float32, Int32, and Bool");
+        LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Float16 ||
+                           dtype_ == DataType::Int32 || dtype_ == DataType::Bool,
+                       "stream-aware fill_ currently supports only Float32, Float16, Int32, and Bool");
         detail::require_scalar_representable(dtype_, value, "stream-aware fill_");
         if (numel() == 0) {
             return *this;
@@ -2304,6 +2316,9 @@ namespace geosun::splat::core {
             if (dtype_ == DataType::Float32) {
                 tensor_ops::launch_fill_strided<float>(
                     static_cast<float*>(data_), value, shape_.dims(), strides_, storage_offset_, n, stream);
+            } else if (dtype_ == DataType::Float16) {
+                tensor_ops::launch_fill_strided<__half>(
+                    static_cast<__half*>(data_), __float2half(value), shape_.dims(), strides_, storage_offset_, n, stream);
             } else if (dtype_ == DataType::Int32) {
                 int int_val = static_cast<int>(value);
                 tensor_ops::launch_fill_strided<int>(
@@ -2319,7 +2334,8 @@ namespace geosun::splat::core {
         // Contiguous tensors: use cudaMemsetAsync for zeros, or strided kernel for non-zero
         void* dest = static_cast<char*>(data_) + storage_offset_ * dtype_size(dtype_);
 
-        if (value == 0.0f && (dtype_ != DataType::Float32 || !std::signbit(value))) {
+        if (value == 0.0f &&
+            ((dtype_ != DataType::Float32 && dtype_ != DataType::Float16) || !std::signbit(value))) {
             // Fast path: use cudaMemsetAsync for zeros
             LFS_CUDA_CHECK(cudaMemsetAsync(dest, 0, bytes(), stream));
         } else {
@@ -2329,6 +2345,9 @@ namespace geosun::splat::core {
             if (dtype_ == DataType::Float32) {
                 tensor_ops::launch_fill_strided<float>(
                     static_cast<float*>(dest), value, shape_1d, strides_1d, 0, n, stream);
+            } else if (dtype_ == DataType::Float16) {
+                tensor_ops::launch_fill_strided<__half>(
+                    static_cast<__half*>(dest), __float2half(value), shape_1d, strides_1d, 0, n, stream);
             } else if (dtype_ == DataType::Int32) {
                 tensor_ops::launch_fill_strided<int>(
                     static_cast<int*>(dest), static_cast<int>(value), shape_1d, strides_1d, 0, n, stream);
@@ -3052,6 +3071,11 @@ namespace geosun::splat::core {
             return float_tensor.to_vector();
         }
 
+        if (dtype_ == DataType::Float16) {
+            auto float_tensor = to(DataType::Float32);
+            return float_tensor.to_vector();
+        }
+
         LFS_ASSERT_MSG(dtype_ == DataType::Float32,
                        "to_vector encountered an unsupported dtype");
 
@@ -3334,6 +3358,9 @@ namespace geosun::splat::core {
         if (device_ == Device::CUDA && dtype_ == DataType::Float32) {
             return tensor_ops::has_nan_gpu(ptr<float>(), numel(), stream());
         }
+        if (device_ == Device::CUDA && dtype_ == DataType::Float16) {
+            return tensor_ops::has_nan_gpu(ptr<__half>(), numel(), stream());
+        }
 
         // CPU fallback
         auto values = to_vector();
@@ -3357,6 +3384,9 @@ namespace geosun::splat::core {
         // Use fast GPU check for CUDA tensors (only transfers 1 int back)
         if (device_ == Device::CUDA && dtype_ == DataType::Float32) {
             return tensor_ops::has_inf_gpu(ptr<float>(), numel(), stream());
+        }
+        if (device_ == Device::CUDA && dtype_ == DataType::Float16) {
+            return tensor_ops::has_inf_gpu(ptr<__half>(), numel(), stream());
         }
 
         // CPU fallback

@@ -4,11 +4,13 @@
 
 #include "adam_api.h"
 #include "training/core/warp_reduce.cuh"
+#include "training/fp16_sr.cuh"
 #include "training/joint_adam_codec.cuh"
 #include "utils.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <stdexcept>
 
 namespace fast_lfs::optimizer {
@@ -19,6 +21,17 @@ namespace fast_lfs::optimizer {
         constexpr float kSbSoftplusBeta = 6.931471805599453f; // 10 * ln(2)
         constexpr float kSbMinRawRgb = -0.75f;
         constexpr float kSbMaxRawRgb = 1.25f;
+
+        __device__ __forceinline__ float sb_wrap_angle_pi(const float x) {
+            return geosun::splat::training::fp16_sr::wrap_angle_pi_f32(x);
+        }
+
+        __device__ __forceinline__ __half sb_float_to_half_sr(
+            const float x,
+            const std::uint32_t seed,
+            const std::int64_t cell_id) {
+            return geosun::splat::training::fp16_sr::float_to_half_sr_f32(x, seed, cell_id);
+        }
 
         __device__ __forceinline__ float sb_softplus_deriv(const float x) {
             const float z = x * kSbSoftplusBeta;
@@ -45,7 +58,7 @@ namespace fast_lfs::optimizer {
 
         template <int BITS, int MAX_LOBES>
         __global__ void __launch_bounds__(256, 2) adam_step_sb_joint_from_color_cu(
-            float* __restrict__ sb_params,
+            __half* __restrict__ sb_params,
             std::uint8_t* __restrict__ packed,
             float* __restrict__ bounds,
             std::int32_t* __restrict__ lazy_step,
@@ -199,7 +212,7 @@ namespace fast_lfs::optimizer {
                         const float vy = dy * inv_len;
                         const float vz = dz * inv_len;
 
-                        const float* const row = sb_params + static_cast<int64_t>(prim) * n_attr;
+                        const __half* const row = sb_params + static_cast<int64_t>(prim) * n_attr;
                         float g_vx = 0.0f;
                         float g_vy = 0.0f;
                         float g_vz = 0.0f;
@@ -256,26 +269,39 @@ namespace fast_lfs::optimizer {
                         };
 
                         if constexpr (MAX_LOBES == 2) {
-                            if (sb_lobes == 2 && ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0u)) {
-                                const float4* const row4 = reinterpret_cast<const float4*>(row);
-                                const float4 q0 = row4[0];
-                                const float4 q1 = row4[1];
-                                const float4 q2 = row4[2];
-                                eval_lobe_vals(0, q0.x, q0.y, q0.z, q0.w, q1.x, q1.y);
-                                eval_lobe_vals(kSbParamsPerLobe, q1.z, q1.w, q2.x, q2.y, q2.z, q2.w);
+                            if (sb_lobes == 2 && ((reinterpret_cast<std::uintptr_t>(row) & 7u) == 0u)) {
+                                const uint2* const row2 = reinterpret_cast<const uint2*>(row);
+                                const uint2 p0 = row2[0];
+                                const uint2 p1 = row2[1];
+                                const uint2 p2 = row2[2];
+                                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0.x));
+                                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&p0.y));
+                                const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&p1.x));
+                                const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&p1.y));
+                                const float2 f4 = __half22float2(*reinterpret_cast<const __half2*>(&p2.x));
+                                const float2 f5 = __half22float2(*reinterpret_cast<const __half2*>(&p2.y));
+                                eval_lobe_vals(0, f0.x, f0.y, f1.x, f1.y, f2.x, f2.y);
+                                eval_lobe_vals(kSbParamsPerLobe, f3.x, f3.y, f4.x, f4.y, f5.x, f5.y);
                             } else if (sb_lobes == 2) {
-                                eval_lobe_vals(0, row[0], row[1], row[2], row[3], row[4], row[5]);
-                                eval_lobe_vals(kSbParamsPerLobe, row[6], row[7], row[8], row[9], row[10], row[11]);
+                                eval_lobe_vals(0, __half2float(row[0]), __half2float(row[1]),
+                                               __half2float(row[2]), __half2float(row[3]),
+                                               __half2float(row[4]), __half2float(row[5]));
+                                eval_lobe_vals(kSbParamsPerLobe, __half2float(row[6]), __half2float(row[7]),
+                                               __half2float(row[8]), __half2float(row[9]),
+                                               __half2float(row[10]), __half2float(row[11]));
                             } else {
-                                eval_lobe_vals(0, row[0], row[1], row[2], row[3], row[4], row[5]);
+                                eval_lobe_vals(0, __half2float(row[0]), __half2float(row[1]),
+                                               __half2float(row[2]), __half2float(row[3]),
+                                               __half2float(row[4]), __half2float(row[5]));
                             }
                         } else {
 #pragma unroll
                             for (int l = 0; l < MAX_LOBES; ++l) {
                                 if (l < sb_lobes) {
                                     const int off = l * kSbParamsPerLobe;
-                                    eval_lobe_vals(off, row[off + 0], row[off + 1], row[off + 2],
-                                                   row[off + 3], row[off + 4], row[off + 5]);
+                                    eval_lobe_vals(off, __half2float(row[off + 0]), __half2float(row[off + 1]),
+                                                   __half2float(row[off + 2]), __half2float(row[off + 3]),
+                                                   __half2float(row[off + 4]), __half2float(row[off + 5]));
                                 }
                             }
                         }
@@ -386,17 +412,22 @@ namespace fast_lfs::optimizer {
                                             cd2 != 0.0f || sd2 != 0.0f);
                     const bool beta_moved = (cd5 != 0.0f || sd5 != 0.0f);
 
+                    __half orig_beta_h = __float2half_rn(0.0f);
                     float orig_beta = 0.0f;
                     bool beta_loaded = false;
                     if (do_decay || beta_moved || !skip_noop_clamps) {
-                        orig_beta = sb_params[base_cell + off + 5];
+                        orig_beta_h = sb_params[base_cell + off + 5];
+                        orig_beta = __half2float(orig_beta_h);
                         beta_loaded = true;
                     }
 
                     if (do_decay || rgb_moved || !skip_noop_clamps) {
-                        const float orig_r = sb_params[base_cell + off + 0];
-                        const float orig_g = sb_params[base_cell + off + 1];
-                        const float orig_b = sb_params[base_cell + off + 2];
+                        const __half orig_r_h = sb_params[base_cell + off + 0];
+                        const __half orig_g_h = sb_params[base_cell + off + 1];
+                        const __half orig_b_h = sb_params[base_cell + off + 2];
+                        const float orig_r = __half2float(orig_r_h);
+                        const float orig_g = __half2float(orig_g_h);
+                        const float orig_b = __half2float(orig_b_h);
                         float rgb_r = orig_r - cd0 - sd0;
                         float rgb_g = orig_g - cd1 - sd1;
                         float rgb_b = orig_b - cd2 - sd2;
@@ -424,28 +455,42 @@ namespace fast_lfs::optimizer {
                             rgb_g -= (eff_color_decay + eff_chroma_decay * dev_g) * dg_sp;
                             rgb_b -= (eff_color_decay + eff_chroma_decay * dev_b) * db_sp;
                         }
-                        const float clamped_r = fminf(fmaxf(rgb_r, kSbMinRawRgb), kSbMaxRawRgb);
-                        const float clamped_g = fminf(fmaxf(rgb_g, kSbMinRawRgb), kSbMaxRawRgb);
-                        const float clamped_b = fminf(fmaxf(rgb_b, kSbMinRawRgb), kSbMaxRawRgb);
-                        if (clamped_r != orig_r)
-                            sb_params[base_cell + off + 0] = clamped_r;
-                        if (clamped_g != orig_g)
-                            sb_params[base_cell + off + 1] = clamped_g;
-                        if (clamped_b != orig_b)
-                            sb_params[base_cell + off + 2] = clamped_b;
+                        const __half new_r_h = sb_float_to_half_sr(
+                            fminf(fmaxf(rgb_r, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 0);
+                        const __half new_g_h = sb_float_to_half_sr(
+                            fminf(fmaxf(rgb_g, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 1);
+                        const __half new_b_h = sb_float_to_half_sr(
+                            fminf(fmaxf(rgb_b, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 2);
+                        if (__half_as_ushort(new_r_h) != __half_as_ushort(orig_r_h))
+                            sb_params[base_cell + off + 0] = new_r_h;
+                        if (__half_as_ushort(new_g_h) != __half_as_ushort(orig_g_h))
+                            sb_params[base_cell + off + 1] = new_g_h;
+                        if (__half_as_ushort(new_b_h) != __half_as_ushort(orig_b_h))
+                            sb_params[base_cell + off + 2] = new_b_h;
                     }
 
                     const float td3 = cd3 + sd3;
                     const float td4 = cd4 + sd4;
-                    if (td3 != 0.0f)
-                        sb_params[base_cell + off + 3] -= td3;
-                    if (td4 != 0.0f)
-                        sb_params[base_cell + off + 4] -= td4;
+                    if (td3 != 0.0f) {
+                        const __half orig_3_h = sb_params[base_cell + off + 3];
+                        const float wrapped_3 = sb_wrap_angle_pi(__half2float(orig_3_h) - td3);
+                        const __half new_3_h = sb_float_to_half_sr(wrapped_3, sr_seed, base_cell + off + 3);
+                        if (__half_as_ushort(new_3_h) != __half_as_ushort(orig_3_h))
+                            sb_params[base_cell + off + 3] = new_3_h;
+                    }
+                    if (td4 != 0.0f) {
+                        const __half orig_4_h = sb_params[base_cell + off + 4];
+                        const float wrapped_4 = sb_wrap_angle_pi(__half2float(orig_4_h) - td4);
+                        const __half new_4_h = sb_float_to_half_sr(wrapped_4, sr_seed, base_cell + off + 4);
+                        if (__half_as_ushort(new_4_h) != __half_as_ushort(orig_4_h))
+                            sb_params[base_cell + off + 4] = new_4_h;
+                    }
 
                     if (beta_loaded) {
                         const float clamped_beta = fminf(fmaxf(orig_beta - cd5 - sd5, min_beta), max_beta);
-                        if (clamped_beta != orig_beta)
-                            sb_params[base_cell + off + 5] = clamped_beta;
+                        const __half new_beta_h = sb_float_to_half_sr(clamped_beta, sr_seed, base_cell + off + 5);
+                        if (__half_as_ushort(new_beta_h) != __half_as_ushort(orig_beta_h))
+                            sb_params[base_cell + off + 5] = new_beta_h;
                     }
                 };
 
@@ -610,7 +655,7 @@ namespace fast_lfs::optimizer {
     } // namespace
 
     void adam_step_sb_joint_from_color(
-        float* sb_params,
+        __half* sb_params,
         std::uint8_t* packed,
         float* bounds,
         std::int32_t* lazy_step,

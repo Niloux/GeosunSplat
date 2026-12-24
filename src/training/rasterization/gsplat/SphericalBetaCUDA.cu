@@ -35,7 +35,7 @@ namespace gsplat_lfs {
 
         __global__ void __launch_bounds__(kSbThreads) spherical_beta_add_fwd_kernel(
             const float* __restrict__ dirs,
-            const float* __restrict__ sb_params,
+            const __half* __restrict__ sb_params,
             const int32_t* __restrict__ radii,
             const uint32_t sb_lobes,
             const uint32_t C,
@@ -67,15 +67,15 @@ namespace gsplat_lfs {
             const float vy = dy * inv_len;
             const float vz = dz * inv_len;
 
-            const float* const row = sb_params + static_cast<size_t>(p) * sb_lobes * kSbParamsPerLobe;
+            const __half* const row = sb_params + static_cast<size_t>(p) * sb_lobes * kSbParamsPerLobe;
             float add_r = 0.0f;
             float add_g = 0.0f;
             float add_b = 0.0f;
 
             for (uint32_t l = 0; l < sb_lobes; ++l) {
-                const float* const lobe = row + l * kSbParamsPerLobe;
-                const float theta = lobe[3];
-                const float phi = lobe[4];
+                const __half* const lobe = row + l * kSbParamsPerLobe;
+                const float theta = __half2float(lobe[3]);
+                const float phi = __half2float(lobe[4]);
                 float sin_t = 0.0f, cos_t = 0.0f, sin_p = 0.0f, cos_p = 0.0f;
                 sincosf(theta, &sin_t, &cos_t);
                 sincosf(phi, &sin_p, &cos_p);
@@ -88,13 +88,13 @@ namespace gsplat_lfs {
                     continue;
                 }
 
-                const float beta_clamped = fminf(fmaxf(lobe[5], -4.0f), 4.0f);
+                const float beta_clamped = fminf(fmaxf(__half2float(lobe[5]), -4.0f), 4.0f);
                 const float exponent = 4.0f * expf(beta_clamped);
                 const float w = powf(cos_sim, exponent);
 
-                add_r += sb_softplus(lobe[0]) * w;
-                add_g += sb_softplus(lobe[1]) * w;
-                add_b += sb_softplus(lobe[2]) * w;
+                add_r += sb_softplus(__half2float(lobe[0])) * w;
+                add_g += sb_softplus(__half2float(lobe[1])) * w;
+                add_b += sb_softplus(__half2float(lobe[2])) * w;
             }
 
             out[0] = fmaxf(out[0], 0.0f) + add_r;
@@ -104,7 +104,7 @@ namespace gsplat_lfs {
 
         __global__ void __launch_bounds__(kSbThreads) spherical_beta_bwd_kernel(
             const float* __restrict__ dirs,
-            const float* __restrict__ sb_params,
+            const __half* __restrict__ sb_params,
             const float* __restrict__ v_colors,
             const uint32_t sb_lobes,
             const uint32_t C,
@@ -120,7 +120,7 @@ namespace gsplat_lfs {
             const uint32_t p = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[vid]) : vid;
 
             const size_t lobe_stride = static_cast<size_t>(sb_lobes) * kSbParamsPerLobe;
-            const float* const row = sb_params + static_cast<size_t>(p) * lobe_stride;
+            const __half* const row = sb_params + static_cast<size_t>(p) * lobe_stride;
             float* const grad_row = v_sb_params + static_cast<size_t>(p) * lobe_stride;
 
             float g_sb[kSbMaxLobes * kSbParamsPerLobe];
@@ -162,12 +162,12 @@ namespace gsplat_lfs {
 
                 for (uint32_t l = 0; l < sb_lobes; ++l) {
                     const uint32_t off = l * kSbParamsPerLobe;
-                    const float r_raw = row[off + 0];
-                    const float g_raw = row[off + 1];
-                    const float b_raw = row[off + 2];
-                    const float theta = row[off + 3];
-                    const float phi = row[off + 4];
-                    const float beta_raw = row[off + 5];
+                    const float r_raw = __half2float(row[off + 0]);
+                    const float g_raw = __half2float(row[off + 1]);
+                    const float b_raw = __half2float(row[off + 2]);
+                    const float theta = __half2float(row[off + 3]);
+                    const float phi = __half2float(row[off + 4]);
+                    const float beta_raw = __half2float(row[off + 5]);
 
                     float sin_t = 0.0f, cos_t = 0.0f, sin_p = 0.0f, cos_p = 0.0f;
                     sincosf(theta, &sin_t, &cos_t);
@@ -239,7 +239,7 @@ namespace gsplat_lfs {
 
     void launch_spherical_beta_add_fwd_kernel(
         const float* dirs,
-        const float* sb_params,
+        const __half* sb_params,
         const int32_t* radii,
         const uint32_t sb_lobes,
         const uint32_t C,
@@ -263,7 +263,7 @@ namespace gsplat_lfs {
 
     void launch_spherical_beta_bwd_kernel(
         const float* dirs,
-        const float* sb_params,
+        const __half* sb_params,
         const float* v_colors,
         const uint32_t sb_lobes,
         const uint32_t C,

@@ -330,7 +330,10 @@ namespace geosun::splat::core {
                 return;
             }
             const auto orig_device = sb.device();
-            Tensor sb_cpu = (orig_device == Device::CPU ? sb.clone() : sb.cpu()).contiguous();
+            const auto orig_dtype = sb.dtype();
+            Tensor sb_cpu = (orig_device == Device::CPU ? sb.clone() : sb.cpu())
+                                .to(DataType::Float32)
+                                .contiguous();
             float* data = sb_cpu.ptr<float>();
             const size_t n = static_cast<size_t>(sb_cpu.size(0));
             const size_t stride = static_cast<size_t>(lobes * SplatData::SB_PARAMS_PER_LOBE);
@@ -358,6 +361,9 @@ namespace geosun::splat::core {
 
             if (orig_device != Device::CPU) {
                 sb_cpu = sb_cpu.to(orig_device);
+            }
+            if (orig_dtype != DataType::Float32) {
+                sb_cpu = sb_cpu.to(orig_dtype);
             }
             sb.copy_from(sb_cpu);
         }

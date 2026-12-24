@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <limits>
 
@@ -139,6 +140,30 @@ namespace fast_lfs::optimizer {
         bool sb_comp_lr = false,
         int grad_n_prims = -1);
 
+    // Float16 parameter storage variant (used for non-fused Spherical Beta updates)
+    // with unbiased stochastic rounding when sr_seed != 0 and [-pi, pi] angle wrapping.
+    void adam_step_joint_contiguous_fp16_raw(
+        __half* param,
+        std::uint8_t* packed,
+        float* bounds,
+        const float* param_grad,
+        const bool* crop_damping_mask,
+        int crop_damping_mask_size,
+        float cropbox_lr_scale,
+        int n_prims,
+        int n_attr,
+        int bits,
+        float lr,
+        float beta1,
+        float beta2,
+        float eps,
+        float bias_correction1_rcp,
+        float bias_correction2_sqrt_rcp,
+        cudaStream_t stream = nullptr,
+        std::uint32_t sr_seed = 0,
+        bool sb_comp_lr = false,
+        int grad_n_prims = -1);
+
     // One launch over a fixed-size value batch of contiguous joint params
     // (means/sh0/scale/rot/opa).
     void adam_step_joint_contiguous_batched(
@@ -168,7 +193,7 @@ namespace fast_lfs::optimizer {
     // contribution, updates joint (u,log_s) moments + sb_params, and applies post-step
     // color decay and clamping inline.
     void adam_step_sb_joint_from_color(
-        float* sb_params,
+        __half* sb_params,
         std::uint8_t* packed,
         float* bounds,
         std::int32_t* lazy_step,

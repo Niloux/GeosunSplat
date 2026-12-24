@@ -498,7 +498,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float scale_decay,
         float train_t,
         size_t N,
-        const float* __restrict__ rendered_count) {
+        const __half* __restrict__ rendered_count) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -508,7 +508,7 @@ namespace geosun::splat::training::mrnf_strategy {
         const float opacity_delta = opacity_decay * t_scale;
         // A sigmoid/logit round trip loses finite saturated logits even when
         // decay is disabled. Still repair infinities from older checkpoints.
-        if ((!RenderedOnly || rendered_count[idx] > 0.0f) &&
+        if ((!RenderedOnly || __half2float(rendered_count[idx]) > 0.0f) &&
             (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
             raw_opacities[idx] = d_logit(d_sigmoid(raw_opacities[idx]) - opacity_delta);
         }
@@ -542,7 +542,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float train_t,
         size_t N,
         void* stream,
-        const float* rendered_count) {
+        const __half* rendered_count) {
 
         if (N == 0)
             return;

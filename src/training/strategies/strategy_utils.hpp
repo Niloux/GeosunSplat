@@ -289,8 +289,11 @@ namespace geosun::splat::training {
         geosun::splat::core::Device device,
         size_t reserve_capacity = 0);
 
-    // [n] Float32 zeros; on CUDA an exact allocation without spare capacity.
-    [[nodiscard]] geosun::splat::core::Tensor zero_splat_vector(size_t n, geosun::splat::core::Device device);
+    // [n] zeros of the requested dtype; on CUDA an exact allocation without spare capacity.
+    [[nodiscard]] geosun::splat::core::Tensor zero_splat_vector(
+        size_t n,
+        geosun::splat::core::Device device,
+        geosun::splat::core::DataType dtype = geosun::splat::core::DataType::Float32);
 
     // Grow a 1D splat-tracking vector to `new_n` zero-filled rows, appending in place
     // when reserved capacity suffices and preserving the prefix via zeros_direct otherwise.

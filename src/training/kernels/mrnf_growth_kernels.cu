@@ -37,9 +37,9 @@ namespace geosun::splat::training::mrnf_strategy {
         float* __restrict__ refine_weight,
         float* __restrict__ densification_info,
         size_t N,
-        float* __restrict__ coverage_views,
+        __half* __restrict__ coverage_views,
         const float* __restrict__ step_blend_peak,
-        float* __restrict__ coverage_peak_sum,
+        __half* __restrict__ coverage_peak_sum,
         float* __restrict__ coverage_sq_sum) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
@@ -66,10 +66,10 @@ namespace geosun::splat::training::mrnf_strategy {
         float* refine_weight,
         float* densification_info,
         size_t N,
-        float* coverage_views,
+        __half* coverage_views,
         void* stream,
         const float* step_blend_peak,
-        float* coverage_peak_sum,
+        __half* coverage_peak_sum,
         float* coverage_sq_sum) {
         if (N == 0)
             return;
@@ -88,9 +88,9 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         const int32_t* __restrict__ vis_gids,
         size_t vis_count,
-        float* __restrict__ coverage_views,
+        __half* __restrict__ coverage_views,
         const float* __restrict__ step_blend_peak,
-        float* __restrict__ coverage_peak_sum,
+        __half* __restrict__ coverage_peak_sum,
         float* __restrict__ coverage_sq_sum) {
 
         const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
@@ -122,10 +122,10 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         const int32_t* vis_gids,
         size_t vis_count,
-        float* coverage_views,
+        __half* coverage_views,
         void* stream,
         const float* step_blend_peak,
-        float* coverage_peak_sum,
+        __half* coverage_peak_sum,
         float* coverage_sq_sum) {
         if (N == 0 || vis_count == 0 || vis_gids == nullptr)
             return;
@@ -202,10 +202,91 @@ namespace geosun::splat::training::mrnf_strategy {
             "training.mrnf.sort_int64");
     }
 
+    __global__ void mrnf_exchange_ema_update_fp16_kernel(
+        __half* __restrict__ importance_sum,
+        const float* __restrict__ window_coverage,
+        __half* __restrict__ view_count,
+        const __half* __restrict__ window_views,
+        __half* __restrict__ peak_sum,
+        const __half* __restrict__ window_peak_sum,
+        const float keep_imp,
+        const float keep_views,
+        const float keep_peak,
+        const size_t N) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= N)
+            return;
+
+        const float prev_imp = (keep_imp > 0.0f && importance_sum != nullptr)
+                                   ? __half2float(importance_sum[i]) * keep_imp
+                                   : 0.0f;
+        float wc = (window_coverage != nullptr) ? window_coverage[i] : 0.0f;
+        const float wp = (window_peak_sum != nullptr) ? __half2float(window_peak_sum[i]) : 0.0f;
+        if (isfinite(wp) && wp >= kMrnfFp16Max && isfinite(wc) && wc > kMrnfFp16Max) {
+            wc = kMrnfFp16Max;
+        }
+        float new_imp = prev_imp + wc;
+
+        const float prev_ps = (keep_peak > 0.0f && peak_sum != nullptr)
+                                  ? __half2float(peak_sum[i]) * keep_peak
+                                  : 0.0f;
+        float new_ps = prev_ps + wp;
+
+        if (isfinite(new_imp) && new_imp > kMrnfFp16Max) {
+            const float s = kMrnfFp16Max / new_imp;
+            new_imp = kMrnfFp16Max;
+            if (isfinite(new_ps)) {
+                new_ps *= s;
+            }
+        }
+        if (isfinite(new_ps)) {
+            new_ps = fminf(new_ps, kMrnfFp16Max);
+        }
+
+        if (importance_sum != nullptr) {
+            importance_sum[i] = __float2half_rn(new_imp);
+        }
+        if (peak_sum != nullptr) {
+            peak_sum[i] = __float2half_rn(new_ps);
+        }
+        if (view_count != nullptr) {
+            const float prev_v = (keep_views > 0.0f) ? __half2float(view_count[i]) * keep_views : 0.0f;
+            const float wv = (window_views != nullptr) ? __half2float(window_views[i]) : 0.0f;
+            float new_v = prev_v + wv;
+            if (isfinite(new_v)) {
+                new_v = fminf(new_v, kMrnfFp16Max);
+            }
+            view_count[i] = __float2half_rn(new_v);
+        }
+    }
+
+    void launch_mrnf_exchange_ema_update_fp16(
+        __half* importance_sum,
+        const float* window_coverage,
+        __half* view_count,
+        const __half* window_views,
+        __half* peak_sum,
+        const __half* window_peak_sum,
+        const float keep_imp,
+        const float keep_views,
+        const float keep_peak,
+        const size_t N,
+        void* stream) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        mrnf_exchange_ema_update_fp16_kernel<<<blocks, threads, 0, s>>>(
+            importance_sum, window_coverage, view_count, window_views, peak_sum, window_peak_sum,
+            keep_imp, keep_views, keep_peak, N);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.exchange_ema_update_fp16");
+    }
+
     __global__ void exchange_victim_scores_kernel(
-        const float* __restrict__ importance_sum,
-        const float* __restrict__ views,
-        const float* __restrict__ blend_peak,
+        const __half* __restrict__ importance_sum,
+        const __half* __restrict__ views,
+        const __half* __restrict__ blend_peak,
         const float* __restrict__ refine_need,
         const float view_floor,
         const float area_cap,
@@ -213,7 +294,7 @@ namespace geosun::splat::training::mrnf_strategy {
         const size_t N,
         float* __restrict__ out_scores,
         bool* __restrict__ eligible_inout,
-        const float* __restrict__ peak_cov_sum,
+        const __half* __restrict__ peak_cov_sum,
         const float* __restrict__ raw_opacities,
         const float* __restrict__ cov_sq_sum) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -227,14 +308,16 @@ namespace geosun::splat::training::mrnf_strategy {
         }
 
         const bool has_views = (views != nullptr);
-        if (has_views && !isfinite(views[i])) {
+        const float views_i = has_views ? __half2float(views[i]) : 0.0f;
+        if (has_views && !isfinite(views_i)) {
             out_scores[i] = 0.0f;
             return;
         }
         const float v_floor = fmaxf(view_floor, 1e-6f);
-        const float raw_v = has_views ? fmaxf(views[i], 0.0f) : v_floor;
+        const float raw_v = has_views ? fmaxf(views_i, 0.0f) : v_floor;
         const float v = has_views ? fmaxf(raw_v, v_floor) : v_floor;
-        const float imp = isfinite(importance_sum[i]) ? fmaxf(importance_sum[i], 0.0f) : 0.0f;
+        const float imp_raw = __half2float(importance_sum[i]);
+        const float imp = isfinite(imp_raw) ? fmaxf(imp_raw, 0.0f) : 0.0f;
         float eff_area = imp / v;
         if (cov_sq_sum != nullptr) {
             const float c2 = cov_sq_sum[i];
@@ -247,33 +330,32 @@ namespace geosun::splat::training::mrnf_strategy {
             }
         }
         if (blend_peak != nullptr || peak_cov_sum != nullptr) {
-            if (peak_cov_sum != nullptr && !isfinite(peak_cov_sum[i])) {
+            const float ps_raw = (peak_cov_sum != nullptr) ? __half2float(peak_cov_sum[i]) : 0.0f;
+            if (peak_cov_sum != nullptr && !isfinite(ps_raw)) {
                 out_scores[i] = 0.0f;
                 return;
             }
+            const float bp_raw = (blend_peak != nullptr) ? __half2float(blend_peak[i]) : 0.0f;
             float eff_peak = 0.0f;
             if (peak_cov_sum != nullptr && imp > 0.0f) {
-                const float ps = peak_cov_sum[i];
-                if (ps > 0.0f) {
-                    const float w_peak = fminf(ps / imp, 1.0f);
+                if (ps_raw > 0.0f) {
+                    const float w_peak = fminf(ps_raw / imp, 1.0f);
                     if (blend_peak != nullptr) {
                         // Intentionally capped at w_peak (unlike mrnf_retire_key_kernel's max(p, ex_p))
                         // so a single-pixel pinhole spike cannot shield a mostly-occluded splat from exchange.
-                        const float bp = isfinite(blend_peak[i]) ? fmaxf(blend_peak[i], 0.0f) : 0.0f;
+                        const float bp = isfinite(bp_raw) ? fmaxf(bp_raw, 0.0f) : 0.0f;
                         eff_peak = fminf(bp / MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR, w_peak);
                     } else {
                         eff_peak = w_peak * (has_views ? fminf(raw_v, 1.0f) : 1.0f);
                     }
                 } else if (blend_peak != nullptr) {
                     // Degenerate case (imp > 0 with unpopulated step_blend_peak): fall back to blend_peak.
-                    const float bp = blend_peak[i];
-                    if (isfinite(bp) && bp > 0.0f)
-                        eff_peak = bp;
+                    if (isfinite(bp_raw) && bp_raw > 0.0f)
+                        eff_peak = bp_raw;
                 }
             } else if (peak_cov_sum == nullptr && blend_peak != nullptr) {
-                const float bp = blend_peak[i];
-                if (isfinite(bp) && bp > 0.0f)
-                    eff_peak = bp;
+                if (isfinite(bp_raw) && bp_raw > 0.0f)
+                    eff_peak = bp_raw;
             }
             float eff_reach = eff_peak;
             if (raw_opacities != nullptr) {
@@ -292,9 +374,9 @@ namespace geosun::splat::training::mrnf_strategy {
     }
 
     void launch_exchange_victim_scores(
-        const float* importance_sum,
-        const float* views,
-        const float* blend_peak,
+        const __half* importance_sum,
+        const __half* views,
+        const __half* blend_peak,
         const float* refine_need,
         const float view_floor,
         const float area_cap,
@@ -303,7 +385,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float* out_scores,
         bool* eligible_inout,
         void* stream,
-        const float* peak_cov_sum,
+        const __half* peak_cov_sum,
         const float* raw_opacities,
         const float* cov_sq_sum) {
         if (N == 0)

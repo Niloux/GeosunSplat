@@ -70,7 +70,7 @@ namespace gsplat_lfs {
             const float* __restrict__ quats,
             const float* __restrict__ scales,
             const float* __restrict__ sh0,
-            const float* __restrict__ sb_params,
+            const __half* __restrict__ sb_params,
             const uint32_t sb_lobes,
             const float* __restrict__ viewmat,
             const int32_t* __restrict__ radii,
@@ -137,7 +137,7 @@ namespace gsplat_lfs {
                     const float vx = dx * inv_len;
                     const float vy = dy * inv_len;
                     const float vz = dz * inv_len;
-                    const float* const row =
+                    const __half* const row =
                         sb_params + static_cast<size_t>(g) * sb_lobes * kSbParamsPerLobe;
                     auto eval_sb_lobe = [&](const float r_raw, const float g_raw, const float b_raw,
                                             const float theta, const float phi, const float beta_raw) {
@@ -158,17 +158,25 @@ namespace gsplat_lfs {
                         cg += fused_sb_softplus(g_raw) * w;
                         cb += fused_sb_softplus(b_raw) * w;
                     };
-                    if (sb_lobes == 2u && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u)) {
-                        const float4* const row4 = reinterpret_cast<const float4*>(row);
-                        const float4 q0 = __ldg(row4 + 0);
-                        const float4 q1 = __ldg(row4 + 1);
-                        const float4 q2 = __ldg(row4 + 2);
-                        eval_sb_lobe(q0.x, q0.y, q0.z, q0.w, q1.x, q1.y);
-                        eval_sb_lobe(q1.z, q1.w, q2.x, q2.y, q2.z, q2.w);
+                    if (sb_lobes == 2u && ((reinterpret_cast<uintptr_t>(row) & 7u) == 0u)) {
+                        const uint2* const row2 = reinterpret_cast<const uint2*>(row);
+                        const uint2 p0 = __ldg(row2 + 0);
+                        const uint2 p1 = __ldg(row2 + 1);
+                        const uint2 p2 = __ldg(row2 + 2);
+                        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0.x));
+                        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&p0.y));
+                        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&p1.x));
+                        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&p1.y));
+                        const float2 f4 = __half22float2(*reinterpret_cast<const __half2*>(&p2.x));
+                        const float2 f5 = __half22float2(*reinterpret_cast<const __half2*>(&p2.y));
+                        eval_sb_lobe(f0.x, f0.y, f1.x, f1.y, f2.x, f2.y);
+                        eval_sb_lobe(f3.x, f3.y, f4.x, f4.y, f5.x, f5.y);
                     } else {
                         for (uint32_t l = 0; l < sb_lobes; ++l) {
-                            const float* const lobe = row + l * kSbParamsPerLobe;
-                            eval_sb_lobe(lobe[0], lobe[1], lobe[2], lobe[3], lobe[4], lobe[5]);
+                            const __half* const lobe = row + l * kSbParamsPerLobe;
+                            eval_sb_lobe(__half2float(__ldg(lobe + 0)), __half2float(__ldg(lobe + 1)),
+                                         __half2float(__ldg(lobe + 2)), __half2float(__ldg(lobe + 3)),
+                                         __half2float(__ldg(lobe + 4)), __half2float(__ldg(lobe + 5)));
                         }
                     }
                 }
@@ -382,7 +390,7 @@ namespace gsplat_lfs {
         const float* quats,
         const float* scales,
         const float* sh0,
-        const float* sb_params,
+        const __half* sb_params,
         const uint32_t sb_lobes,
         const float* viewmat,
         const int32_t* radii,

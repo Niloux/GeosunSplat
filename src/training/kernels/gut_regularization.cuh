@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -107,9 +108,10 @@ namespace geosun::splat::training::kernels {
     // Post-step Spherical Beta constraint kernel: applies visible-only beta-attenuated decoupled color
     // and chroma decay (p_rgb -= (color_decay*exp(-beta_+) + chroma_decay*exp(-0.75*beta_+)*(a_c - mean_a))
     // * d_softplus(p_rgb)), floors raw RGB at -0.75 to prevent permanent float32 gradient death, and
-    // clamps sharpness beta into [min_beta, max_beta].
+    // clamps sharpness beta into [min_beta, max_beta]. When sr_seed != 0, applies unbiased FP16
+    // stochastic rounding so sub-ULP regularization decay does not stall.
     void launch_gut_sb_post_step(
-        float* sb_params, // [N, sb_lobes * 6]
+        __half* sb_params, // [N, sb_lobes * 6] float16
         size_t n,
         int sb_lobes,
         float min_beta,
@@ -120,6 +122,7 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream = nullptr,
         const bool* crop_damping_mask = nullptr,
         int crop_damping_mask_size = 0,
-        float cropbox_lr_scale = 1.0f);
+        float cropbox_lr_scale = 1.0f,
+        uint32_t sr_seed = 0u);
 
 } // namespace geosun::splat::training::kernels

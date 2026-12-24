@@ -349,9 +349,6 @@ namespace geosun::splat::core {
           _deleted_mask_version(other._deleted_mask_version.load(std::memory_order_relaxed)),
           _capacity_ensure(std::move(other._capacity_ensure)),
           _param_layout_generation(other._param_layout_generation),
-          _chunk_max_log_scale(std::move(other._chunk_max_log_scale)),
-          _chunk_max_log_scale_n(other._chunk_max_log_scale_n),
-          _chunk_max_log_scale_valid(other._chunk_max_log_scale_valid),
           lod_tree(std::move(other.lod_tree)) {
         {
             std::scoped_lock lock(other._chunk_aabb_mutex);
@@ -360,6 +357,11 @@ namespace geosun::splat::core {
             _chunk_aabb_valid = other._chunk_aabb_valid;
             other._chunk_aabb_n = 0;
             other._chunk_aabb_valid = false;
+            _chunk_max_log_scale = std::move(other._chunk_max_log_scale);
+            _chunk_max_log_scale_n = other._chunk_max_log_scale_n;
+            _chunk_max_log_scale_valid = other._chunk_max_log_scale_valid;
+            other._chunk_max_log_scale_n = 0;
+            other._chunk_max_log_scale_valid = false;
         }
         // Reset the moved-from object
         other._active_sh_degree = 0;
@@ -369,8 +371,6 @@ namespace geosun::splat::core {
         other._deleted_count.store(0, std::memory_order_relaxed);
         other._deleted_mask_version.store(0, std::memory_order_relaxed);
         other._param_layout_generation = 0;
-        other._chunk_max_log_scale_n = 0;
-        other._chunk_max_log_scale_valid = false;
     }
 
     SplatData& SplatData::operator=(SplatData&& other) noexcept {
@@ -409,15 +409,15 @@ namespace geosun::splat::core {
                 _chunk_aabb_valid = other._chunk_aabb_valid;
                 other._chunk_aabb_n = 0;
                 other._chunk_aabb_valid = false;
+                _chunk_max_log_scale = std::move(other._chunk_max_log_scale);
+                _chunk_max_log_scale_n = other._chunk_max_log_scale_n;
+                _chunk_max_log_scale_valid = other._chunk_max_log_scale_valid;
+                other._chunk_max_log_scale_n = 0;
+                other._chunk_max_log_scale_valid = false;
             }
-            _chunk_max_log_scale = std::move(other._chunk_max_log_scale);
-            _chunk_max_log_scale_n = other._chunk_max_log_scale_n;
-            _chunk_max_log_scale_valid = other._chunk_max_log_scale_valid;
             other._deleted_count.store(0, std::memory_order_relaxed);
             other._deleted_mask_version.store(0, std::memory_order_relaxed);
             other._param_layout_generation = 0;
-            other._chunk_max_log_scale_n = 0;
-            other._chunk_max_log_scale_valid = false;
         }
         return *this;
     }
@@ -492,6 +492,7 @@ namespace geosun::splat::core {
             return nullptr;
         }
         const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
+        std::scoped_lock lock(_chunk_aabb_mutex);
         _chunk_max_log_scale_valid = false;
         _chunk_max_log_scale_n = 0;
         if (!_chunk_max_log_scale.is_valid() || _chunk_max_log_scale.device() != Device::CUDA ||
@@ -782,19 +783,25 @@ namespace geosun::splat::core {
         }
         if (sb_lobes > MAX_SB_LOBES || sb_params.ndim() != 2 ||
             sb_params.shape()[1] != static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE ||
-            sb_params.dtype() != DataType::Float32) {
+            (sb_params.dtype() != DataType::Float16 && sb_params.dtype() != DataType::Float32)) {
             throw std::invalid_argument(std::format(
-                "Spherical Beta parameters must be float32 [N, {}], got {}",
-                static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE, sb_params.shape().str()));
+                "Spherical Beta parameters must be float16/float32 [N, {}], got {} {}",
+                static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE,
+                dtype_name(sb_params.dtype()), sb_params.shape().str()));
         }
         if (_means.is_valid() && sb_params.shape()[0] != size()) {
             throw std::invalid_argument(std::format(
                 "Spherical Beta row count ({}) does not match splat count ({})",
                 sb_params.shape()[0], size()));
         }
-        _sb_params = sb_params.device() == Device::CUDA ? std::move(sb_params) : sb_params.cuda();
-        if (!_sb_params.is_contiguous())
-            _sb_params = _sb_params.contiguous();
+        Tensor cuda_sb = sb_params.device() == Device::CUDA ? std::move(sb_params) : sb_params.cuda();
+        if (cuda_sb.dtype() != DataType::Float16) {
+            cuda_sb = cuda_sb.to(DataType::Float16);
+        }
+        if (!cuda_sb.is_contiguous()) {
+            cuda_sb = cuda_sb.contiguous();
+        }
+        _sb_params = std::move(cuda_sb);
         _sb_params.set_name("splat.sb_params");
         _sb_lobes = sb_lobes;
     }
@@ -831,9 +838,14 @@ namespace geosun::splat::core {
         const size_t n = _means.is_valid() ? static_cast<size_t>(_means.shape()[0]) : 0;
         const size_t cols = static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE;
         const size_t capacity = _means.is_valid() ? std::max<size_t>(_means.capacity(), n) : n;
-        Tensor device = Tensor::zeros_direct({n, cols}, std::max<size_t>(capacity, 1), Device::CUDA);
-        if (n > 0)
-            device.copy_from(make_spherical_beta_rows(n, sb_lobes, 0xB17AB17Au, min_beta));
+        Tensor device = Tensor::zeros_direct(
+            {n, cols}, std::max<size_t>(capacity, 1), Device::CUDA, DataType::Float16);
+        if (n > 0) {
+            Tensor init_fp16 = make_spherical_beta_rows(n, sb_lobes, 0xB17AB17Au, min_beta)
+                                   .cuda()
+                                   .to(DataType::Float16);
+            device.copy_from(init_fp16);
+        }
         device.set_name("splat.sb_params");
         _sb_params = std::move(device);
         _sb_lobes = sb_lobes;
@@ -1421,11 +1433,15 @@ namespace geosun::splat::core {
                 throw std::runtime_error("Invalid SplatData: densification state has incompatible schema");
         }
         if (sb_lobes > 0) {
-            require_shape(
-                sb_params,
-                DataType::Float32,
-                {n, static_cast<size_t>(sb_lobes * SB_PARAMS_PER_LOBE)},
-                "sb_params");
+            const std::vector<size_t> expected_sb_shape = {
+                n, static_cast<size_t>(sb_lobes * SB_PARAMS_PER_LOBE)};
+            if (!sb_params.is_valid() ||
+                (sb_params.dtype() != DataType::Float16 && sb_params.dtype() != DataType::Float32) ||
+                sb_params.shape().dims() != expected_sb_shape) {
+                throw std::runtime_error(std::format(
+                    "Invalid SplatData: sb_params must have dtype float16 or float32 and shape {}",
+                    TensorShape(expected_sb_shape).str()));
+            }
         }
         const auto gpu_upload_started =
             std::chrono::steady_clock::now();
@@ -1502,6 +1518,16 @@ namespace geosun::splat::core {
             cudaStreamSynchronize(upload_stream),
             upload_stream,
             "while completing SplatData GPU upload");
+
+        // Convert legacy Float32 Spherical Beta checkpoints to Float16 after the async
+        // upload stream completes so there is no cross-stream read hazard.
+        if (sb_lobes > 0 && loaded_sb_params.is_valid() && loaded_sb_params.dtype() != DataType::Float16) {
+            loaded_sb_params = loaded_sb_params.to(DataType::Float16);
+            if (!loaded_sb_params.is_contiguous()) {
+                loaded_sb_params = loaded_sb_params.contiguous();
+            }
+            loaded_sb_params.set_name("SplatData.sb_params");
+        }
 
         const auto gpu_upload_finished =
             std::chrono::steady_clock::now();

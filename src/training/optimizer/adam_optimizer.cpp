@@ -808,7 +808,7 @@ namespace geosun::splat::training {
                 }
                 const float sb_lr = static_cast<float>(get_param_lr(ParamType::SbParams));
                 kernels::launch_gut_sb_post_step(
-                    sb.ptr<float>(),
+                    sb.ptr<__half>(),
                     static_cast<size_t>(sb.size(0)),
                     splat_data_.get_sb_lobes(),
                     sb_min_beta_,
@@ -819,7 +819,8 @@ namespace geosun::splat::training {
                     sb.stream(),
                     crop_damping_mask_ptr(),
                     crop_damping_mask_size(),
-                    cropbox_lr_scale_);
+                    cropbox_lr_scale_,
+                    static_cast<uint32_t>(std::max(1, iteration)));
             }
         }
         last_step_stream_ = batch_stream;
@@ -1073,7 +1074,7 @@ namespace geosun::splat::training {
                                                  ? static_cast<uint32_t>(sb_state.step_count)
                                                  : 0u;
                     fast_lfs::optimizer::adam_step_sb_joint_from_color(
-                        sb_live.ptr<float>(),
+                        sb_live.ptr<__half>(),
                         sb_state.exp_avg.ptr<uint8_t>(),
                         sb_state.joint_bounds.ptr<float>(),
                         sb_state.lazy_step.ptr<int32_t>(),
@@ -1444,31 +1445,55 @@ namespace geosun::splat::training {
             const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
                                          ? static_cast<uint32_t>(state.step_count)
                                          : 0u;
-            fast_lfs::optimizer::adam_step_joint_contiguous_raw(
-                param_live.ptr<float>(),
-                state.exp_avg.ptr<uint8_t>(),
-                state.joint_bounds.ptr<float>(),
-                state.grad.ptr<float>(),
-                crop_damping_mask_ptr(),
-                crop_damping_mask_size(),
-                cropbox_lr_scale_,
-                static_cast<int>(state.size),
-                static_cast<int>(feature_dim),
-                state.joint_bits,
-                param_lr,
-                static_cast<float>(config_.beta1),
-                static_cast<float>(config_.beta2),
-                static_cast<float>(config_.eps),
-                static_cast<float>(bias_correction1_rcp),
-                static_cast<float>(bias_correction2_sqrt_rcp),
-                execution_stream,
-                share_max,
-                share_n,
-                share_limit,
-                share_penalty,
-                sr_seed,
-                type == ParamType::SbParams,
-                static_cast<int>(state.grad.shape()[0]));
+            if (param_live.dtype() == geosun::splat::core::DataType::Float16) {
+                fast_lfs::optimizer::adam_step_joint_contiguous_fp16_raw(
+                    param_live.ptr<__half>(),
+                    state.exp_avg.ptr<uint8_t>(),
+                    state.joint_bounds.ptr<float>(),
+                    state.grad.ptr<float>(),
+                    crop_damping_mask_ptr(),
+                    crop_damping_mask_size(),
+                    cropbox_lr_scale_,
+                    static_cast<int>(state.size),
+                    static_cast<int>(feature_dim),
+                    state.joint_bits,
+                    param_lr,
+                    static_cast<float>(config_.beta1),
+                    static_cast<float>(config_.beta2),
+                    static_cast<float>(config_.eps),
+                    static_cast<float>(bias_correction1_rcp),
+                    static_cast<float>(bias_correction2_sqrt_rcp),
+                    execution_stream,
+                    sr_seed,
+                    type == ParamType::SbParams,
+                    static_cast<int>(state.grad.shape()[0]));
+            } else {
+                fast_lfs::optimizer::adam_step_joint_contiguous_raw(
+                    param_live.ptr<float>(),
+                    state.exp_avg.ptr<uint8_t>(),
+                    state.joint_bounds.ptr<float>(),
+                    state.grad.ptr<float>(),
+                    crop_damping_mask_ptr(),
+                    crop_damping_mask_size(),
+                    cropbox_lr_scale_,
+                    static_cast<int>(state.size),
+                    static_cast<int>(feature_dim),
+                    state.joint_bits,
+                    param_lr,
+                    static_cast<float>(config_.beta1),
+                    static_cast<float>(config_.beta2),
+                    static_cast<float>(config_.eps),
+                    static_cast<float>(bias_correction1_rcp),
+                    static_cast<float>(bias_correction2_sqrt_rcp),
+                    execution_stream,
+                    share_max,
+                    share_n,
+                    share_limit,
+                    share_penalty,
+                    sr_seed,
+                    type == ParamType::SbParams,
+                    static_cast<int>(state.grad.shape()[0]));
+            }
             param_live.set_stream(execution_stream);
             state.exp_avg.set_stream(execution_stream);
             state.joint_bounds.set_stream(execution_stream);
@@ -1682,7 +1707,7 @@ namespace geosun::splat::training {
 
         const uint8_t* active_bp = active_block_bp_for(blend_peak, param_size, execution_stream);
         fast_lfs::optimizer::adam_step_sb_joint_from_color(
-            param_live.ptr<float>(),
+            param_live.ptr<__half>(),
             state.exp_avg.ptr<uint8_t>(),
             state.joint_bounds.ptr<float>(),
             state.lazy_step.is_valid() ? state.lazy_step.ptr<int32_t>() : nullptr,
@@ -2123,6 +2148,9 @@ namespace geosun::splat::training {
             }
             if (new_values.device() != param.device()) {
                 throw std::runtime_error("add_new_params: device mismatch");
+            }
+            if (new_values.dtype() != param.dtype()) {
+                throw std::runtime_error("add_new_params: dtype mismatch");
             }
         }
 

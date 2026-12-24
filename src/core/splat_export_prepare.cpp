@@ -90,7 +90,7 @@ namespace geosun::splat::core {
         if (keep_sb) {
             exported_sb_lobes = fg.get_sb_lobes();
             const size_t sb_cols = static_cast<size_t>(exported_sb_lobes) * SplatData::SB_PARAMS_PER_LOBE;
-            Tensor merged_sb = Tensor::zeros({total_n, sb_cols}, device);
+            Tensor merged_sb = Tensor::zeros({total_n, sb_cols}, device, fg.sb_params_raw().dtype());
             auto bg_sb = merged_sb.slice(0, fg_n, total_n);
             for (int l = 0; l < exported_sb_lobes; ++l) {
                 const size_t base = static_cast<size_t>(l * SplatData::SB_PARAMS_PER_LOBE);

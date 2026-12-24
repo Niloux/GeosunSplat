@@ -25,6 +25,7 @@
 #include "training/rasterization/gsplat/Intersect.h"
 #include "training/rasterization/gsplat/Ops.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -378,8 +379,8 @@ namespace {
         const Tensor vc = Tensor::from_vector(vc_host, {kVis, 3}, Device::CUDA);
         const Tensor dirs = Tensor::from_vector(dirs_host, {kVis, 3}, Device::CUDA);
 
-        Tensor sb_ref = Tensor::from_vector(sb_init, {kN, kAttr}, Device::CUDA);
-        Tensor sb_fast = Tensor::from_vector(sb_init, {kN, kAttr}, Device::CUDA);
+        Tensor sb_ref = Tensor::from_vector(sb_init, {kN, kAttr}, Device::CUDA).to(DataType::Float16);
+        Tensor sb_fast = Tensor::from_vector(sb_init, {kN, kAttr}, Device::CUDA).to(DataType::Float16);
         Tensor packed_ref = Tensor::zeros({kN, kAttr * 4}, Device::CUDA, DataType::UInt8);
         Tensor packed_fast = Tensor::zeros({kN, kAttr * 4}, Device::CUDA, DataType::UInt8);
         const size_t kJointBlocks = geosun::splat::training::joint_adam::n_bounds_for_prims(kN);
@@ -400,14 +401,14 @@ namespace {
             // matching real training (step_count > 100).
             const bool allow_lazy_fast = (step > 101);
             fast_lfs::optimizer::adam_step_sb_joint_from_color(
-                sb_ref.ptr<float>(), packed_ref.ptr<uint8_t>(), bounds_ref.ptr<float>(), lazy_ref.ptr<int32_t>(),
+                sb_ref.ptr<__half>(), packed_ref.ptr<uint8_t>(), bounds_ref.ptr<float>(), lazy_ref.ptr<int32_t>(),
                 vc.ptr<float>(), dirs.ptr<float>(), vm_ref.ptr<float>(), 3,
                 nullptr, 0, 1.0f,
                 kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f, bc1, bc2,
                 0.0f, 4.0f, 0.005f, 0.002f, bp.ptr<float>(),
                 step, false, false, nullptr, 0u, gid_to_vis.ptr<int32_t>(), false);
             fast_lfs::optimizer::adam_step_sb_joint_from_color(
-                sb_fast.ptr<float>(), packed_fast.ptr<uint8_t>(), bounds_fast.ptr<float>(), lazy_fast.ptr<int32_t>(),
+                sb_fast.ptr<__half>(), packed_fast.ptr<uint8_t>(), bounds_fast.ptr<float>(), lazy_fast.ptr<int32_t>(),
                 vc.ptr<float>(), dirs.ptr<float>(), vm_fast.ptr<float>(), 3,
                 nullptr, 0, 1.0f,
                 kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f, bc1, bc2,
@@ -416,7 +417,7 @@ namespace {
         }
         // Flush both at step 115
         fast_lfs::optimizer::adam_step_sb_joint_from_color(
-            sb_fast.ptr<float>(), packed_fast.ptr<uint8_t>(), bounds_fast.ptr<float>(), lazy_fast.ptr<int32_t>(),
+            sb_fast.ptr<__half>(), packed_fast.ptr<uint8_t>(), bounds_fast.ptr<float>(), lazy_fast.ptr<int32_t>(),
             nullptr, nullptr, nullptr, 3,
             nullptr, 0, 1.0f,
             kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f,
@@ -451,19 +452,19 @@ namespace {
 
         Tensor sp_dense = Tensor::zeros({kN}, Device::CUDA);
         Tensor sp_sparse = Tensor::zeros({kN}, Device::CUDA);
-        Tensor pk_dense = Tensor::zeros({kN}, Device::CUDA);
-        Tensor pk_sparse = Tensor::zeros({kN}, Device::CUDA);
-        Tensor rnd_dense = Tensor::zeros({kN}, Device::CUDA);
-        Tensor rnd_sparse = Tensor::zeros({kN}, Device::CUDA);
-        Tensor rc_dense = Tensor::zeros({kN}, Device::CUDA);
-        Tensor rc_sparse = Tensor::zeros({kN}, Device::CUDA);
+        Tensor pk_dense = Tensor::zeros({kN}, Device::CUDA, DataType::Float16);
+        Tensor pk_sparse = Tensor::zeros({kN}, Device::CUDA, DataType::Float16);
+        Tensor rnd_dense = Tensor::zeros({kN}, Device::CUDA, DataType::Float16);
+        Tensor rnd_sparse = Tensor::zeros({kN}, Device::CUDA, DataType::Float16);
+        Tensor rc_dense = Tensor::zeros({kN}, Device::CUDA, DataType::Float16);
+        Tensor rc_sparse = Tensor::zeros({kN}, Device::CUDA, DataType::Float16);
 
         Tensor rw_dense = Tensor::zeros({kN}, Device::CUDA);
         Tensor rw_sparse = Tensor::zeros({kN}, Device::CUDA);
         Tensor di_dense = Tensor::zeros({4, kN}, Device::CUDA);
         Tensor di_sparse = Tensor::zeros({4, kN}, Device::CUDA);
-        Tensor cv_dense = Tensor::zeros({kN}, Device::CUDA);
-        Tensor cv_sparse = Tensor::zeros({kN}, Device::CUDA);
+        Tensor cv_dense = Tensor::zeros({kN}, Device::CUDA, DataType::Float16);
+        Tensor cv_sparse = Tensor::zeros({kN}, Device::CUDA, DataType::Float16);
 
         constexpr float kDecay = 0.999f;
         double scale = 1.0;
@@ -492,27 +493,27 @@ namespace {
             di_sparse.slice(0, 1, 2).squeeze(0).copy_from(t_err);
 
             launch_fold_densification_error_view_sum_and_zero(
-                rw_dense.ptr<float>(), di_dense.ptr<float>(), kN, cv_dense.ptr<float>());
+                rw_dense.ptr<float>(), di_dense.ptr<float>(), kN, cv_dense.ptr<__half>());
             launch_fold_densification_error_view_sum_and_zero_sparse(
                 rw_sparse.ptr<float>(), di_sparse.ptr<float>(), kN,
-                vis.ptr<int32_t>(), vis.numel(), cv_sparse.ptr<float>());
+                vis.ptr<int32_t>(), vis.numel(), cv_sparse.ptr<__half>());
 
             // Non-refining step behavior: keep step_peak through Adam, then sparse-zero
             launch_blend_peak_update(
-                sp_dense.ptr<float>(), pk_dense.ptr<float>(), rnd_dense.ptr<float>(),
-                kDecay, kN, nullptr, rc_dense.ptr<float>(), false);
+                sp_dense.ptr<float>(), pk_dense.ptr<__half>(), rnd_dense.ptr<__half>(),
+                kDecay, kN, nullptr, rc_dense.ptr<__half>(), false);
             sp_dense.zero_();
 
             scale *= static_cast<double>(kDecay);
             const float inv_scale = static_cast<float>(1.0 / scale);
             launch_blend_peak_update_sparse(
-                sp_sparse.ptr<float>(), pk_sparse.ptr<float>(), rnd_sparse.ptr<float>(),
-                inv_scale, kN, vis.ptr<int32_t>(), vis.numel(), nullptr, rc_sparse.ptr<float>(), false);
+                sp_sparse.ptr<float>(), pk_sparse.ptr<__half>(), rnd_sparse.ptr<__half>(),
+                inv_scale, kN, vis.ptr<int32_t>(), vis.numel(), nullptr, rc_sparse.ptr<__half>(), false);
             launch_zero_float_at_indices(
                 sp_sparse.ptr<float>(), vis.ptr<int32_t>(), vis.numel(), kN, nullptr);
         }
 
-        pk_sparse.mul_(static_cast<float>(scale));
+        launch_scale_fp16_inplace(pk_sparse.ptr<__half>(), static_cast<float>(scale), kN, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         const auto expect_vec_near = [](const Tensor& a, const Tensor& b, const float tol) {
@@ -524,7 +525,7 @@ namespace {
             }
         };
         expect_vec_near(sp_sparse, Tensor::zeros({kN}, Device::CUDA), 0.0f);
-        expect_vec_near(pk_sparse, pk_dense, 1e-5f);
+        expect_vec_near(pk_sparse, pk_dense, 2e-3f);
         expect_vec_near(rnd_sparse, rnd_dense, 0.0f);
         expect_vec_near(rc_sparse, rc_dense, 0.0f);
         expect_vec_near(rw_sparse, rw_dense, 1e-5f);
@@ -2566,6 +2567,487 @@ namespace {
             }
         }
         EXPECT_GT(culled_count, 100u);
+    }
+
+    TEST(Phase2PerfTest, FisheyeFastRsAndActiveMaskConeConservativeParity) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        constexpr uint32_t kBlocks = 8u;
+        constexpr uint32_t kN = kBlocks * 256u;
+        constexpr uint32_t kW = 1280u;
+        constexpr uint32_t kH = 1280u;
+        constexpr uint32_t kTileSize = 16u;
+        constexpr uint32_t kTilesX = kW / kTileSize;
+        constexpr uint32_t kTilesY = kH / kTileSize;
+        constexpr float kFx = 485.7f;
+        constexpr float kFy = 485.8f;
+        constexpr float kCx = 640.0f;
+        constexpr float kCy = 640.0f;
+        constexpr float kNear = 0.05f;
+        constexpr float kFar = 1000.0f;
+
+        std::vector<float> means_h(kN * 3u, 0.0f);
+        std::vector<float> quats_h(kN * 4u, 0.0f);
+        std::vector<float> scales_h(kN * 3u, std::log(0.04f));
+        std::vector<float> opacs_h(kN, 2.0f);
+        for (uint32_t i = 0; i < kN; ++i) {
+            quats_h[i * 4u + 0u] = 1.0f;
+            const uint32_t b = i / 256u;
+            const uint32_t l = i % 256u;
+            const float phi = 6.2831853f * (static_cast<float>(l) / 256.0f);
+            if (b < 3u) {
+                // Inside active circle (theta in [15 deg, 65 deg]).
+                const float theta = 0.26f + 0.25f * static_cast<float>(b) + 0.001f * static_cast<float>(l % 32u);
+                const float dist = 6.0f + 0.05f * static_cast<float>(l % 16u);
+                means_h[i * 3u + 0u] = dist * std::sin(theta) * std::cos(phi);
+                means_h[i * 3u + 1u] = dist * std::sin(theta) * std::sin(phi);
+                means_h[i * 3u + 2u] = dist * std::cos(theta);
+            } else if (b < 5u) {
+                // Dead fisheye rim (theta ~ 98 deg, inside max_angle=110.3 deg, outside 600 px mask).
+                // Cluster tightly in +X/-Z so chunk AABB stays strictly in the dead rim.
+                const float theta = 1.71f + 0.0005f * static_cast<float>(l % 16u);
+                const float sub_phi = (b == 3u ? 0.0f : 1.57f) + 0.002f * static_cast<float>(l / 16u);
+                const float dist = 12.0f + 0.02f * static_cast<float>(l % 8u);
+                means_h[i * 3u + 0u] = dist * std::sin(theta) * std::cos(sub_phi);
+                means_h[i * 3u + 1u] = dist * std::sin(theta) * std::sin(sub_phi);
+                means_h[i * 3u + 2u] = dist * std::cos(theta);
+            } else if (b == 5u) {
+                // Dead rim block containing one giant splat whose 2D footprint reaches inside the 600 px circle.
+                const float theta = 1.48f; // ~84.8 deg (r_px ~ 658 px)
+                const float dist = 5.0f;
+                means_h[i * 3u + 0u] = dist * std::sin(theta);
+                means_h[i * 3u + 1u] = 0.002f * static_cast<float>(l);
+                means_h[i * 3u + 2u] = dist * std::cos(theta);
+                if (l == 7u) {
+                    scales_h[i * 3u + 0u] = std::log(0.6f);
+                    scales_h[i * 3u + 1u] = std::log(0.6f);
+                    scales_h[i * 3u + 2u] = std::log(0.6f);
+                }
+            } else {
+                // Behind camera (theta > 130 deg): hits fast RS early reject.
+                const float dist = 8.0f + 0.1f * static_cast<float>(l % 16u);
+                means_h[i * 3u + 0u] = 0.2f * std::cos(phi);
+                means_h[i * 3u + 1u] = 0.2f * std::sin(phi);
+                means_h[i * 3u + 2u] = -dist;
+            }
+        }
+
+        // Camera intrinsics & distortion matching real dual-fisheye rig.
+        const Tensor d_K = Tensor::from_vector(
+            {kFx, 0.0f, kCx,
+             0.0f, kFy, kCy,
+             0.0f, 0.0f, 1.0f},
+            {1, 3, 3}, Device::CUDA);
+        const std::vector<float> rad_h = {-0.0304197f, -0.0039649f, 0.0011998f, -0.0004835f};
+        const Tensor d_rad = Tensor::from_vector(rad_h, {1, 4}, Device::CUDA);
+        const float max_r_dist = std::hypot(kCx, kCy) / kFx;
+        const float precomp_ang = geosun::splat::core::fisheye::compute_fisheye_max_angle<float>(
+            rad_h[0], rad_h[1], rad_h[2], rad_h[3], max_r_dist);
+
+        // Rolling-shutter pose pair: ~0.012 rad yaw + 0.02 m translation across full frame.
+        const Tensor d_vm0 = Tensor::eye(4, Device::CUDA).unsqueeze(0);
+        const float a = 0.012f;
+        const float ca = std::cos(a);
+        const float sa = std::sin(a);
+        const Tensor d_vm1 = Tensor::from_vector(
+            {ca, 0.0f, sa, 0.02f,
+             0.0f, 1.0f, 0.0f, -0.01f,
+             -sa, 0.0f, ca, 0.005f,
+             0.0f, 0.0f, 0.0f, 1.0f},
+            {1, 4, 4}, Device::CUDA);
+
+        // Circular active mask of radius 600 px.
+        std::vector<float> weights_h(static_cast<size_t>(kH) * kW, 0.0f);
+        for (uint32_t y = 0; y < kH; ++y) {
+            const float dy = static_cast<float>(y) + 0.5f - kCy;
+            for (uint32_t x = 0; x < kW; ++x) {
+                const float dx = static_cast<float>(x) + 0.5f - kCx;
+                if (dx * dx + dy * dy <= 600.0f * 600.0f) {
+                    weights_h[static_cast<size_t>(y) * kW + x] = 1.0f;
+                }
+            }
+        }
+        const Tensor d_weights = Tensor::from_vector(weights_h, {kH, kW}, Device::CUDA);
+        Tensor d_tile_masks = Tensor::empty({kTilesY, kTilesX}, Device::CUDA, DataType::Int32);
+        Tensor d_active_r_bits = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        gsplat_lfs::launch_tile_sub_masks_from_pixels(
+            d_weights.ptr<float>(), kW, kH, kTileSize, kTilesX, kTilesY,
+            reinterpret_cast<uint32_t*>(d_tile_masks.ptr<int32_t>()), nullptr, 8u,
+            kCx, kCy, reinterpret_cast<uint32_t*>(d_active_r_bits.ptr<int32_t>()));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const uint32_t active_r_bits = static_cast<uint32_t>(d_active_r_bits.cpu().to_vector_int()[0]);
+        float active_r_px = 0.0f;
+        std::memcpy(&active_r_px, &active_r_bits, sizeof(float));
+        EXPECT_GE(active_r_px, 600.0f);
+        EXPECT_LT(active_r_px, 635.0f);
+
+        const Tensor d_means = Tensor::from_vector(means_h, {kN, 3}, Device::CUDA);
+        const Tensor d_quats = Tensor::from_vector(quats_h, {kN, 4}, Device::CUDA);
+        const Tensor d_scales = Tensor::from_vector(scales_h, {kN, 3}, Device::CUDA);
+        const Tensor d_opacs = Tensor::from_vector(opacs_h, {kN}, Device::CUDA);
+        Tensor d_chunk_aabb = Tensor::empty({kBlocks, 8}, Device::CUDA, DataType::Float32);
+        Tensor d_chunk_max_ls = Tensor::empty({kBlocks}, Device::CUDA, DataType::Float32);
+        gsplat_lfs::launch_build_chunk_aabb(d_means.ptr<float>(), kN, d_chunk_aabb.ptr<float>(), nullptr);
+        geosun::splat::training::kernels::launch_build_chunk_max_log_scale(
+            d_scales.ptr<float>(), kN, d_chunk_max_ls.ptr<float>(), nullptr);
+
+        struct RunRes {
+            uint32_t nnz = 0;
+            uint32_t culled = 0;
+            std::vector<int32_t> gids;
+            std::vector<float> m2;
+            std::vector<float> con;
+        };
+        auto run_proj = [&](const float* aabb_p, const uint32_t* tmask_p,
+                            const float* max_ls_p, const uint32_t* active_r_p) -> RunRes {
+            Tensor gids = Tensor::empty({kN}, Device::CUDA, DataType::Int32);
+            Tensor radii = Tensor::empty({kN, 2}, Device::CUDA, DataType::Int32);
+            Tensor m2 = Tensor::empty({kN, 2}, Device::CUDA, DataType::Float32);
+            Tensor dep = Tensor::empty({kN}, Device::CUDA, DataType::Float32);
+            Tensor con = Tensor::empty({kN, 3}, Device::CUDA, DataType::Float32);
+            Tensor ctr = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+            UnscentedTransformParameters ut{};
+            gsplat_lfs::projection_ut_3dgs_compact(
+                d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(), d_opacs.ptr<float>(),
+                d_vm0.ptr<float>(), d_vm1.ptr<float>(), d_K.ptr<float>(),
+                kN, kW, kH, 0.3f, kNear, kFar, 0.0f, false,
+                ::CameraModelType::FISHEYE, ut, ::ShutterType::ROLLING_LEFT_TO_RIGHT,
+                d_rad.ptr<float>(), nullptr, nullptr,
+                kN, gids.ptr<int32_t>(), radii.ptr<int32_t>(),
+                m2.ptr<float>(), dep.ptr<float>(), con.ptr<float>(),
+                nullptr, nullptr, nullptr,
+                reinterpret_cast<uint32_t*>(ctr.ptr<int32_t>()), nullptr,
+                aabb_p,
+                aabb_p ? (reinterpret_cast<uint32_t*>(ctr.ptr<int32_t>()) + 1) : nullptr,
+                precomp_ang,
+                tmask_p, tmask_p ? kTileSize : 0u, tmask_p ? kTilesX : 0u, tmask_p ? kTilesY : 0u,
+                max_ls_p, active_r_p);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto c = ctr.cpu().to_vector_int();
+            RunRes r;
+            r.nnz = static_cast<uint32_t>(c[0]);
+            r.culled = static_cast<uint32_t>(c[1]);
+            r.gids = gids.slice(0, 0, r.nnz).cpu().to_vector_int();
+            r.m2 = m2.slice(0, 0, r.nnz).cpu().to_vector();
+            r.con = con.slice(0, 0, r.nnz).cpu().to_vector();
+            return r;
+        };
+
+        const auto* const tmask_ptr = reinterpret_cast<const uint32_t*>(d_tile_masks.ptr<int32_t>());
+        const auto* const active_r_ptr = reinterpret_cast<const uint32_t*>(d_active_r_bits.ptr<int32_t>());
+
+        const auto base_aabb = run_proj(d_chunk_aabb.ptr<float>(), tmask_ptr, nullptr, nullptr);
+        const auto tight = run_proj(d_chunk_aabb.ptr<float>(), tmask_ptr, d_chunk_max_ls.ptr<float>(), active_r_ptr);
+
+        // Tight active-mask cone must cull the dead-rim blocks (blocks 3 and 4) in addition to behind-camera blocks (6, 7).
+        EXPECT_GT(tight.culled, base_aabb.culled);
+        EXPECT_GE(tight.culled, 4u);
+
+        // Giant rim splat (block 5, local 7) reaches inside the 600 px circle and must NOT be falsely culled.
+        std::vector<int32_t> tight_gids_sorted = tight.gids;
+        std::sort(tight_gids_sorted.begin(), tight_gids_sorted.end());
+        const int32_t giant_gid = static_cast<int32_t>(5u * 256u + 7u);
+        EXPECT_TRUE(std::binary_search(tight_gids_sorted.begin(), tight_gids_sorted.end(), giant_gid));
+
+        // Every splat surviving base_aabb (which uses the exact same active tile mask) must survive tight
+        // with identical projected means and conics (zero false culls, exact RS projection parity).
+        ASSERT_EQ(tight.nnz, base_aabb.nnz);
+        std::unordered_map<int32_t, size_t> tight_pos;
+        tight_pos.reserve(tight.nnz);
+        for (uint32_t i = 0; i < tight.nnz; ++i) {
+            tight_pos.emplace(tight.gids[i], static_cast<size_t>(i));
+        }
+        for (uint32_t i = 0; i < base_aabb.nnz; ++i) {
+            const auto it = tight_pos.find(base_aabb.gids[i]);
+            ASSERT_NE(it, tight_pos.end()) << "active splat gid=" << base_aabb.gids[i] << " falsely culled";
+            const size_t j = it->second;
+            EXPECT_NEAR(tight.m2[j * 2u + 0u], base_aabb.m2[i * 2u + 0u], 1e-5f);
+            EXPECT_NEAR(tight.m2[j * 2u + 1u], base_aabb.m2[i * 2u + 1u], 1e-5f);
+            EXPECT_NEAR(tight.con[j * 3u + 0u], base_aabb.con[i * 3u + 0u], 1e-5f);
+            EXPECT_NEAR(tight.con[j * 3u + 1u], base_aabb.con[i * 3u + 1u], 1e-5f);
+            EXPECT_NEAR(tight.con[j * 3u + 2u], base_aabb.con[i * 3u + 2u], 1e-5f);
+        }
+
+        // Adversarial stress suite: near-camera large splats (d_lo ~ 2.1 * sigma_r), strong rolling-shutter
+        // rotation + translation, off-center principal point, margin-band extrapolation (margin=0.1),
+        // GLOBAL shutter, ROLLING_TOP_TO_BOTTOM, empty active mask, and calc_mip=true.
+        constexpr float kOffCx = 560.0f;
+        constexpr float kOffCy = 710.0f;
+        const Tensor d_K_off = Tensor::from_vector(
+            {kFx, 0.0f, kOffCx,
+             0.0f, kFy, kOffCy,
+             0.0f, 0.0f, 1.0f},
+            {1, 3, 3}, Device::CUDA);
+        const float max_diag_off = std::hypot(
+            std::max(static_cast<float>(kW) - kOffCx, kOffCx),
+            std::max(static_cast<float>(kH) - kOffCy, kOffCy));
+        const float precomp_ang_off = geosun::splat::core::fisheye::compute_fisheye_max_angle<float>(
+            rad_h[0], rad_h[1], rad_h[2], rad_h[3], max_diag_off / kFx);
+
+        // Strong RS pose pair: 0.12 rad yaw+pitch + 0.14 m translation.
+        const float strong_a = 0.12f;
+        const float sca = std::cos(strong_a);
+        const float ssa = std::sin(strong_a);
+        const Tensor d_vm1_strong = Tensor::from_vector(
+            {sca, 0.0f, ssa, 0.11f,
+             0.0f, 1.0f, 0.0f, -0.07f,
+             -ssa, 0.0f, sca, 0.05f,
+             0.0f, 0.0f, 0.0f, 1.0f},
+            {1, 4, 4}, Device::CUDA);
+
+        // Build near-camera stress splats around the mask rim (radius 520 px around off-center principal point).
+        constexpr uint32_t kAdvBlocks = 4u;
+        constexpr uint32_t kAdvN = kAdvBlocks * 256u;
+        std::vector<float> adv_means_h(kAdvN * 3u, 0.0f);
+        std::vector<float> adv_quats_h(kAdvN * 4u, 0.0f);
+        std::vector<float> adv_scales_h(kAdvN * 3u, std::log(0.05f));
+        std::vector<float> adv_opacs_h(kAdvN, 2.0f);
+        for (uint32_t i = 0; i < kAdvN; ++i) {
+            adv_quats_h[i * 4u + 0u] = 1.0f;
+            const uint32_t b = i / 256u;
+            const uint32_t l = i % 256u;
+            const float phi = 6.2831853f * (static_cast<float>(l) / 256.0f);
+            if (b == 0u) {
+                // Near-camera large splats right at the active rim + margin band:
+                // scale = 0.42 -> sigma_r = sqrt(3)*0.42 ~= 0.727; dist ~= 1.65 -> d_lo ~= 2.15 * sigma_r.
+                const float theta = 1.05f + 0.45f * (static_cast<float>(l % 16u) / 15.0f);
+                const float dist = 1.65f + 0.08f * static_cast<float>(l % 8u);
+                adv_means_h[i * 3u + 0u] = dist * std::sin(theta) * std::cos(phi);
+                adv_means_h[i * 3u + 1u] = dist * std::sin(theta) * std::sin(phi);
+                adv_means_h[i * 3u + 2u] = dist * std::cos(theta);
+                adv_scales_h[i * 3u + 0u] = std::log(0.42f);
+                adv_scales_h[i * 3u + 1u] = std::log(0.38f);
+                adv_scales_h[i * 3u + 2u] = std::log(0.40f);
+            } else if (b == 1u) {
+                // Rim-straddling block with medium splats near active border.
+                const float theta = 1.10f + 0.02f * static_cast<float>(l % 16u);
+                const float dist = 3.2f + 0.05f * static_cast<float>(l % 8u);
+                adv_means_h[i * 3u + 0u] = dist * std::sin(theta) * std::cos(phi);
+                adv_means_h[i * 3u + 1u] = dist * std::sin(theta) * std::sin(phi);
+                adv_means_h[i * 3u + 2u] = dist * std::cos(theta);
+                adv_scales_h[i * 3u + 0u] = std::log(0.28f);
+                adv_scales_h[i * 3u + 1u] = std::log(0.28f);
+                adv_scales_h[i * 3u + 2u] = std::log(0.28f);
+            } else if (b == 2u) {
+                // Tightly clustered dead-rim block well outside 520 px mask.
+                const float theta = 1.68f + 0.001f * static_cast<float>(l % 8u);
+                const float sub_phi = 0.2f + 0.002f * static_cast<float>(l / 16u);
+                const float dist = 10.0f;
+                adv_means_h[i * 3u + 0u] = dist * std::sin(theta) * std::cos(sub_phi);
+                adv_means_h[i * 3u + 1u] = dist * std::sin(theta) * std::sin(sub_phi);
+                adv_means_h[i * 3u + 2u] = dist * std::cos(theta);
+            } else {
+                // Interior active splats.
+                const float theta = 0.25f + 0.55f * (static_cast<float>(l % 16u) / 15.0f);
+                const float dist = 4.0f + 0.1f * static_cast<float>(l % 8u);
+                adv_means_h[i * 3u + 0u] = dist * std::sin(theta) * std::cos(phi);
+                adv_means_h[i * 3u + 1u] = dist * std::sin(theta) * std::sin(phi);
+                adv_means_h[i * 3u + 2u] = dist * std::cos(theta);
+            }
+        }
+        const Tensor d_adv_means = Tensor::from_vector(adv_means_h, {kAdvN, 3}, Device::CUDA);
+        const Tensor d_adv_quats = Tensor::from_vector(adv_quats_h, {kAdvN, 4}, Device::CUDA);
+        const Tensor d_adv_scales = Tensor::from_vector(adv_scales_h, {kAdvN, 3}, Device::CUDA);
+        const Tensor d_adv_opacs = Tensor::from_vector(adv_opacs_h, {kAdvN}, Device::CUDA);
+        Tensor d_adv_aabb = Tensor::empty({kAdvBlocks, 8}, Device::CUDA, DataType::Float32);
+        Tensor d_adv_max_ls = Tensor::empty({kAdvBlocks}, Device::CUDA, DataType::Float32);
+        gsplat_lfs::launch_build_chunk_aabb(d_adv_means.ptr<float>(), kAdvN, d_adv_aabb.ptr<float>(), nullptr);
+        geosun::splat::training::kernels::launch_build_chunk_max_log_scale(
+            d_adv_scales.ptr<float>(), kAdvN, d_adv_max_ls.ptr<float>(), nullptr);
+
+        // Off-center active mask (radius 520 px around (kOffCx, kOffCy)) and empty mask (all zeros).
+        std::vector<float> off_weights_h(static_cast<size_t>(kH) * kW, 0.0f);
+        for (uint32_t y = 0; y < kH; ++y) {
+            const float dy = static_cast<float>(y) + 0.5f - kOffCy;
+            for (uint32_t x = 0; x < kW; ++x) {
+                const float dx = static_cast<float>(x) + 0.5f - kOffCx;
+                if (dx * dx + dy * dy <= 520.0f * 520.0f) {
+                    off_weights_h[static_cast<size_t>(y) * kW + x] = 1.0f;
+                }
+            }
+        }
+        const Tensor d_off_weights = Tensor::from_vector(off_weights_h, {kH, kW}, Device::CUDA);
+        Tensor d_off_tile_masks = Tensor::empty({kTilesY, kTilesX}, Device::CUDA, DataType::Int32);
+        Tensor d_off_active_r = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        gsplat_lfs::launch_tile_sub_masks_from_pixels(
+            d_off_weights.ptr<float>(), kW, kH, kTileSize, kTilesX, kTilesY,
+            reinterpret_cast<uint32_t*>(d_off_tile_masks.ptr<int32_t>()), nullptr, 8u,
+            kOffCx, kOffCy, reinterpret_cast<uint32_t*>(d_off_active_r.ptr<int32_t>()));
+
+        const Tensor d_empty_weights = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float32);
+        Tensor d_empty_tile_masks = Tensor::empty({kTilesY, kTilesX}, Device::CUDA, DataType::Int32);
+        Tensor d_empty_active_r = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        gsplat_lfs::launch_tile_sub_masks_from_pixels(
+            d_empty_weights.ptr<float>(), kW, kH, kTileSize, kTilesX, kTilesY,
+            reinterpret_cast<uint32_t*>(d_empty_tile_masks.ptr<int32_t>()), nullptr, 8u,
+            kOffCx, kOffCy, reinterpret_cast<uint32_t*>(d_empty_active_r.ptr<int32_t>()));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(d_empty_active_r.cpu().to_vector_int()[0], 0);
+
+        auto run_adv = [&](const ::ShutterType shutter, const bool calc_mip,
+                           const uint32_t* tmask_p, const float* max_ls_p, const uint32_t* active_r_p) -> RunRes {
+            Tensor gids = Tensor::empty({kAdvN}, Device::CUDA, DataType::Int32);
+            Tensor radii = Tensor::empty({kAdvN, 2}, Device::CUDA, DataType::Int32);
+            Tensor m2 = Tensor::empty({kAdvN, 2}, Device::CUDA, DataType::Float32);
+            Tensor dep = Tensor::empty({kAdvN}, Device::CUDA, DataType::Float32);
+            Tensor con = Tensor::empty({kAdvN, 3}, Device::CUDA, DataType::Float32);
+            Tensor comp = calc_mip ? Tensor::empty({kAdvN}, Device::CUDA, DataType::Float32) : Tensor();
+            Tensor ctr = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+            UnscentedTransformParameters ut{};
+            ut.in_image_margin_factor = 0.1f;
+            gsplat_lfs::projection_ut_3dgs_compact(
+                d_adv_means.ptr<float>(), d_adv_quats.ptr<float>(), d_adv_scales.ptr<float>(), d_adv_opacs.ptr<float>(),
+                d_vm0.ptr<float>(),
+                (shutter == ::ShutterType::GLOBAL) ? nullptr : d_vm1_strong.ptr<float>(),
+                d_K_off.ptr<float>(),
+                kAdvN, kW, kH, 0.3f, kNear, kFar, 0.0f, calc_mip,
+                ::CameraModelType::FISHEYE, ut, shutter,
+                d_rad.ptr<float>(), nullptr, nullptr,
+                kAdvN, gids.ptr<int32_t>(), radii.ptr<int32_t>(),
+                m2.ptr<float>(), dep.ptr<float>(), con.ptr<float>(),
+                calc_mip ? comp.ptr<float>() : nullptr, nullptr, nullptr,
+                reinterpret_cast<uint32_t*>(ctr.ptr<int32_t>()), nullptr,
+                d_adv_aabb.ptr<float>(),
+                reinterpret_cast<uint32_t*>(ctr.ptr<int32_t>()) + 1,
+                precomp_ang_off,
+                tmask_p, kTileSize, kTilesX, kTilesY,
+                max_ls_p, active_r_p);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto c = ctr.cpu().to_vector_int();
+            RunRes r;
+            r.nnz = static_cast<uint32_t>(c[0]);
+            r.culled = static_cast<uint32_t>(c[1]);
+            r.gids = gids.slice(0, 0, r.nnz).cpu().to_vector_int();
+            r.m2 = m2.slice(0, 0, r.nnz).cpu().to_vector();
+            r.con = con.slice(0, 0, r.nnz).cpu().to_vector();
+            // Stash integer radii in extra helper vector via host copy below when needed.
+            return r;
+        };
+
+        const auto off_tmask_h = d_off_tile_masks.cpu().to_vector_int();
+        const auto* const off_tmask_p = reinterpret_cast<const uint32_t*>(d_off_tile_masks.ptr<int32_t>());
+        const auto* const off_r_p = reinterpret_cast<const uint32_t*>(d_off_active_r.ptr<int32_t>());
+        const auto* const empty_tmask_p = reinterpret_cast<const uint32_t*>(d_empty_tile_masks.ptr<int32_t>());
+        const auto* const empty_r_p = reinterpret_cast<const uint32_t*>(d_empty_active_r.ptr<int32_t>());
+
+        auto run_adv_with_radii = [&](const ::ShutterType shutter, const bool calc_mip,
+                                      const uint32_t* tmask_p, const float* max_ls_p, const uint32_t* active_r_p,
+                                      std::vector<int32_t>& out_radii) -> RunRes {
+            Tensor gids = Tensor::empty({kAdvN}, Device::CUDA, DataType::Int32);
+            Tensor radii = Tensor::empty({kAdvN, 2}, Device::CUDA, DataType::Int32);
+            Tensor m2 = Tensor::empty({kAdvN, 2}, Device::CUDA, DataType::Float32);
+            Tensor dep = Tensor::empty({kAdvN}, Device::CUDA, DataType::Float32);
+            Tensor con = Tensor::empty({kAdvN, 3}, Device::CUDA, DataType::Float32);
+            Tensor comp = calc_mip ? Tensor::empty({kAdvN}, Device::CUDA, DataType::Float32) : Tensor();
+            Tensor ctr = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+            UnscentedTransformParameters ut{};
+            ut.in_image_margin_factor = 0.1f;
+            gsplat_lfs::projection_ut_3dgs_compact(
+                d_adv_means.ptr<float>(), d_adv_quats.ptr<float>(), d_adv_scales.ptr<float>(), d_adv_opacs.ptr<float>(),
+                d_vm0.ptr<float>(),
+                (shutter == ::ShutterType::GLOBAL) ? nullptr : d_vm1_strong.ptr<float>(),
+                d_K_off.ptr<float>(),
+                kAdvN, kW, kH, 0.3f, kNear, kFar, 0.0f, calc_mip,
+                ::CameraModelType::FISHEYE, ut, shutter,
+                d_rad.ptr<float>(), nullptr, nullptr,
+                kAdvN, gids.ptr<int32_t>(), radii.ptr<int32_t>(),
+                m2.ptr<float>(), dep.ptr<float>(), con.ptr<float>(),
+                calc_mip ? comp.ptr<float>() : nullptr, nullptr, nullptr,
+                reinterpret_cast<uint32_t*>(ctr.ptr<int32_t>()), nullptr,
+                d_adv_aabb.ptr<float>(),
+                reinterpret_cast<uint32_t*>(ctr.ptr<int32_t>()) + 1,
+                precomp_ang_off,
+                tmask_p, kTileSize, kTilesX, kTilesY,
+                max_ls_p, active_r_p);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto c = ctr.cpu().to_vector_int();
+            RunRes r;
+            r.nnz = static_cast<uint32_t>(c[0]);
+            r.culled = static_cast<uint32_t>(c[1]);
+            r.gids = gids.slice(0, 0, r.nnz).cpu().to_vector_int();
+            r.m2 = m2.slice(0, 0, r.nnz).cpu().to_vector();
+            r.con = con.slice(0, 0, r.nnz).cpu().to_vector();
+            out_radii = radii.slice(0, 0, r.nnz).cpu().to_vector_int();
+            return r;
+        };
+
+        auto bbox_hits_active_tile = [&](const float mx, const float my, const int32_t rx_i, const int32_t ry_i) -> bool {
+            const int32_t px_min = std::max(0, static_cast<int32_t>(std::ceil(mx - static_cast<float>(rx_i) - 0.5f)));
+            const int32_t px_max = std::min(static_cast<int32_t>(kW) - 1,
+                                            static_cast<int32_t>(std::floor(mx + static_cast<float>(rx_i) - 0.5f)));
+            const int32_t py_min = std::max(0, static_cast<int32_t>(std::ceil(my - static_cast<float>(ry_i) - 0.5f)));
+            const int32_t py_max = std::min(static_cast<int32_t>(kH) - 1,
+                                            static_cast<int32_t>(std::floor(my + static_cast<float>(ry_i) - 0.5f)));
+            if (px_min > px_max || py_min > py_max) {
+                return false;
+            }
+            const uint32_t tx0 = std::min(kTilesX - 1u, static_cast<uint32_t>(px_min) / kTileSize);
+            const uint32_t tx1 = std::min(kTilesX - 1u, static_cast<uint32_t>(px_max) / kTileSize);
+            const uint32_t ty0 = std::min(kTilesY - 1u, static_cast<uint32_t>(py_min) / kTileSize);
+            const uint32_t ty1 = std::min(kTilesY - 1u, static_cast<uint32_t>(py_max) / kTileSize);
+            for (uint32_t ty = ty0; ty <= ty1; ++ty) {
+                for (uint32_t tx = tx0; tx <= tx1; ++tx) {
+                    if (off_tmask_h[static_cast<size_t>(ty) * kTilesX + tx] != 0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        for (const auto shutter : {::ShutterType::GLOBAL,
+                                   ::ShutterType::ROLLING_LEFT_TO_RIGHT,
+                                   ::ShutterType::ROLLING_TOP_TO_BOTTOM}) {
+            for (const bool calc_mip : {false, true}) {
+                std::vector<int32_t> ref_radii;
+                std::vector<int32_t> tight_radii;
+                const auto ref_r = run_adv_with_radii(shutter, calc_mip, off_tmask_p, nullptr, nullptr, ref_radii);
+                const auto tight_r = run_adv_with_radii(
+                    shutter, calc_mip, off_tmask_p, d_adv_max_ls.ptr<float>(), off_r_p, tight_radii);
+
+                std::unordered_map<int32_t, size_t> tight_map;
+                tight_map.reserve(tight_r.nnz);
+                for (uint32_t i = 0; i < tight_r.nnz; ++i) {
+                    tight_map.emplace(tight_r.gids[i], static_cast<size_t>(i));
+                }
+                // Note: projection_ut_3dgs_compact only checks tile_sub_masks for <=2x2-tile splats, so ref_r
+                // may emit >2x2-tile dead-rim splats that intersect_tile discards. Tight cone culling must NEVER
+                // drop any splat whose 2D bbox intersects an active tile, and must match m2/con identically.
+                for (uint32_t i = 0; i < ref_r.nnz; ++i) {
+                    const float mx = ref_r.m2[i * 2u + 0u];
+                    const float my = ref_r.m2[i * 2u + 1u];
+                    const int32_t rx_i = ref_radii[i * 2u + 0u];
+                    const int32_t ry_i = ref_radii[i * 2u + 1u];
+                    const auto it = tight_map.find(ref_r.gids[i]);
+                    if (bbox_hits_active_tile(mx, my, rx_i, ry_i)) {
+                        ASSERT_NE(it, tight_map.end())
+                            << "active splat gid=" << ref_r.gids[i]
+                            << " (m2=" << mx << "," << my << " r=" << rx_i << "," << ry_i << ")"
+                            << " falsely culled under shutter=" << static_cast<int>(shutter)
+                            << " calc_mip=" << calc_mip;
+                        const size_t j = it->second;
+                        EXPECT_NEAR(tight_r.m2[j * 2u + 0u], mx, 1e-5f);
+                        EXPECT_NEAR(tight_r.m2[j * 2u + 1u], my, 1e-5f);
+                    }
+                }
+                if (calc_mip) {
+                    EXPECT_EQ(tight_r.nnz, ref_r.nnz);
+                } else {
+                    EXPECT_GE(tight_r.culled, 1u)
+                        << "dead-rim block should be culled under shutter=" << static_cast<int>(shutter);
+                }
+            }
+        }
+        // Empty active mask (active_r_px == 0) must safely fall back to max_ang with identical output to ref.
+        const auto empty_ref = run_adv(::ShutterType::ROLLING_LEFT_TO_RIGHT, false, empty_tmask_p, nullptr, nullptr);
+        const auto empty_tight = run_adv(
+            ::ShutterType::ROLLING_LEFT_TO_RIGHT, false, empty_tmask_p, d_adv_max_ls.ptr<float>(), empty_r_p);
+        EXPECT_EQ(empty_tight.nnz, empty_ref.nnz);
+        EXPECT_EQ(empty_tight.culled, empty_ref.culled);
     }
 
     TEST(Phase2PerfTest, SplatDataChunkAabbSnapshotSurvivesConcurrentReallocation) {

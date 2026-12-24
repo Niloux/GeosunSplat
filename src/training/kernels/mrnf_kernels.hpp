@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <utility>
 
 namespace geosun::splat::training::mrnf_strategy {
@@ -106,7 +107,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float train_t,
         size_t N,
         void* stream = nullptr,
-        const float* rendered_count = nullptr);
+        const __half* rendered_count = nullptr);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -208,10 +209,10 @@ namespace geosun::splat::training::mrnf_strategy {
         float* refine_weight,
         float* densification_info,
         size_t N,
-        float* coverage_views = nullptr,
+        __half* coverage_views = nullptr,
         void* stream = nullptr,
         const float* step_blend_peak = nullptr,
-        float* coverage_peak_sum = nullptr,
+        __half* coverage_peak_sum = nullptr,
         float* coverage_sq_sum = nullptr);
 
     void launch_fold_densification_error_view_sum_and_zero_sparse(
@@ -220,10 +221,10 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         const int32_t* vis_gids,
         size_t vis_count,
-        float* coverage_views = nullptr,
+        __half* coverage_views = nullptr,
         void* stream = nullptr,
         const float* step_blend_peak = nullptr,
-        float* coverage_peak_sum = nullptr,
+        __half* coverage_peak_sum = nullptr,
         float* coverage_sq_sum = nullptr);
 
     // Fused per-step sparse MRNF post-backward over a single vis_gids pass:
@@ -237,15 +238,15 @@ namespace geosun::splat::training::mrnf_strategy {
         // Group 1: step densification error fold + zero
         float* refine_weight = nullptr;
         float* densification_info = nullptr;
-        float* coverage_views = nullptr;
-        float* coverage_peak_sum = nullptr;
+        __half* coverage_views = nullptr;
+        __half* coverage_peak_sum = nullptr;
         float* coverage_sq_sum = nullptr;
 
         // Group 2: blend peak update
         float* step_blend_peak = nullptr;
-        float* blend_peak = nullptr;
-        float* renders = nullptr;
-        float* rendered_count = nullptr;
+        __half* blend_peak = nullptr;
+        __half* renders = nullptr;
+        __half* rendered_count = nullptr;
         float blend_peak_inv_scale = 1.0f;
         bool clear_step_peak = false;
         // When true and step_blend_peak != nullptr, step_blend_peak[g] == 0 guarantees
@@ -292,10 +293,26 @@ namespace geosun::splat::training::mrnf_strategy {
     // caps single-pixel pinhole spikes by coverage-weighted peak, then normalizes by solid opacity
     // max(sigmoid(raw_opacities), MRNF_RETIRE_REACH_OPACITY_FLOOR). Also clears eligible_inout[i] when
     // refine_need[i] > need_protect_threshold.
+    // Fused FP16 EMA update for exchange importance, view count, and coverage-weighted peak sum.
+    // Rescales (importance_sum, peak_sum) jointly when new_imp > 65504 so w_peak = peak_sum / importance_sum
+    // stays scale-invariant with zero FP16 overflow and zero transient FP32 allocations.
+    void launch_mrnf_exchange_ema_update_fp16(
+        __half* importance_sum,
+        const float* window_coverage,
+        __half* view_count,
+        const __half* window_views,
+        __half* peak_sum,
+        const __half* window_peak_sum,
+        float keep_imp,
+        float keep_views,
+        float keep_peak,
+        size_t N,
+        void* stream = nullptr);
+
     void launch_exchange_victim_scores(
-        const float* importance_sum,
-        const float* views,
-        const float* blend_peak,
+        const __half* importance_sum,
+        const __half* views,
+        const __half* blend_peak,
         const float* refine_need,
         float view_floor,
         float area_cap,
@@ -304,7 +321,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float* out_scores,
         bool* eligible_inout,
         void* stream = nullptr,
-        const float* peak_cov_sum = nullptr,
+        const __half* peak_cov_sum = nullptr,
         const float* raw_opacities = nullptr,
         const float* cov_sq_sum = nullptr);
 
@@ -341,25 +358,45 @@ namespace geosun::splat::training::mrnf_strategy {
     // GUT also records the renders in the current refinement window when requested.
     void launch_blend_peak_update(
         float* step_peak,
-        float* peak,
-        float* renders,
+        __half* peak,
+        __half* renders,
         float peak_decay,
         size_t N,
         void* stream = nullptr,
-        float* rendered_count = nullptr,
+        __half* rendered_count = nullptr,
         bool clear_step_peak = true);
 
     void launch_blend_peak_update_sparse(
         float* step_peak,
-        float* peak,
-        float* renders,
+        __half* peak,
+        __half* renders,
         float inv_scale,
         size_t N,
         const int32_t* vis_gids,
         size_t vis_count,
         void* stream = nullptr,
-        float* rendered_count = nullptr,
+        __half* rendered_count = nullptr,
         bool clear_step_peak = true);
+
+    void launch_scale_fp16_inplace(
+        __half* data,
+        float scale,
+        size_t N,
+        void* stream = nullptr);
+
+    void launch_fp16_ge_mask(
+        const __half* data,
+        float threshold,
+        bool* out,
+        size_t N,
+        void* stream = nullptr);
+
+    void launch_fp16_lt_mask(
+        const __half* data,
+        float threshold,
+        bool* out,
+        size_t N,
+        void* stream = nullptr);
 
     void launch_zero_float_at_indices(
         float* data,
@@ -375,15 +412,15 @@ namespace geosun::splat::training::mrnf_strategy {
     // so few-view active solid surfaces do not lose reach to global step-based half-life decay while
     // newly-occluded splats still decay promptly without multi-epoch freezing.
     void launch_mrnf_retire_key(
-        const float* peak,
+        const __half* peak,
         const float* raw_opacities,
         float dead_peak,
         size_t N,
         float* key,
         void* stream = nullptr,
-        const float* exchange_peak_sum = nullptr,
-        const float* exchange_importance_sum = nullptr,
-        const float* exchange_view_count = nullptr);
+        const __half* exchange_peak_sum = nullptr,
+        const __half* exchange_importance_sum = nullptr,
+        const __half* exchange_view_count = nullptr);
 
     // Camera-trajectory free-space envelope kernels.
     void launch_camera_kth_nearest_dist(

@@ -1321,7 +1321,10 @@ namespace gsplat_lfs {
         const uint32_t tile_width,
         const uint32_t tile_height,
         const int32_t margin,
-        uint32_t* __restrict__ tile_sub_masks) {
+        uint32_t* __restrict__ tile_sub_masks,
+        const float cx,
+        const float cy,
+        uint32_t* __restrict__ d_active_max_r_px_bits) {
         const uint32_t tile = blockIdx.x;
         if (tile >= tile_width * tile_height) {
             return;
@@ -1403,7 +1406,39 @@ namespace gsplat_lfs {
         }
         __syncthreads();
         if (tid == 0u) {
-            tile_sub_masks[tile] = s_warp_masks[0] | s_warp_masks[1] | s_warp_masks[2] | s_warp_masks[3];
+            const uint32_t mask = s_warp_masks[0] | s_warp_masks[1] | s_warp_masks[2] | s_warp_masks[3];
+            tile_sub_masks[tile] = mask;
+            if (mask != 0u && d_active_max_r_px_bits != nullptr) {
+                float r_max2 = 0.0f;
+                for (uint32_t sy = 0u; sy < subs; ++sy) {
+                    const int32_t py0 = y0 + static_cast<int32_t>(sy * kCullSubTile);
+                    const int32_t py1_excl = min(py0 + static_cast<int32_t>(kCullSubTile), static_cast<int32_t>(height));
+                    if (py0 >= py1_excl) {
+                        continue;
+                    }
+                    const float ay0 = static_cast<float>(py0) + 0.5f;
+                    const float ay1 = static_cast<float>(py1_excl - 1) + 0.5f;
+                    const float dy = fmaxf(fabsf(ay0 - cy), fabsf(ay1 - cy));
+                    for (uint32_t sx = 0u; sx < subs; ++sx) {
+                        if ((mask & (1u << (sy * subs + sx))) == 0u) {
+                            continue;
+                        }
+                        const int32_t px0 = x0 + static_cast<int32_t>(sx * kCullSubTile);
+                        const int32_t px1_excl = min(px0 + static_cast<int32_t>(kCullSubTile), static_cast<int32_t>(width));
+                        if (px0 >= px1_excl) {
+                            continue;
+                        }
+                        const float ax0 = static_cast<float>(px0) + 0.5f;
+                        const float ax1 = static_cast<float>(px1_excl - 1) + 0.5f;
+                        const float dx = fmaxf(fabsf(ax0 - cx), fabsf(ax1 - cx));
+                        r_max2 = fmaxf(r_max2, dx * dx + dy * dy);
+                    }
+                }
+                const float r_max = sqrtf(r_max2);
+                if (r_max > 0.0f && isfinite(r_max)) {
+                    atomicMax(d_active_max_r_px_bits, __float_as_uint(r_max));
+                }
+            }
         }
     }
 
@@ -1416,7 +1451,15 @@ namespace gsplat_lfs {
         const uint32_t tile_height,
         uint32_t* tile_sub_masks,
         cudaStream_t stream,
-        const uint32_t margin) {
+        const uint32_t margin,
+        const float cx,
+        const float cy,
+        uint32_t* d_active_max_r_px_bits) {
+        if (d_active_max_r_px_bits != nullptr) {
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(d_active_max_r_px_bits, 0, sizeof(uint32_t), stream),
+                "gsplat.tile_sub_masks_from_pixels zero active_max_r_px");
+        }
         const uint32_t n_tiles = tile_width * tile_height;
         if (n_tiles == 0) {
             return;
@@ -1424,7 +1467,7 @@ namespace gsplat_lfs {
         constexpr uint32_t threads = 128;
         tile_sub_masks_from_pixels_kernel<<<n_tiles, threads, 0, stream>>>(
             pixel_weights, width, height, tile_size, tile_width, tile_height,
-            static_cast<int32_t>(margin), tile_sub_masks);
+            static_cast<int32_t>(margin), tile_sub_masks, cx, cy, d_active_max_r_px_bits);
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.tile_sub_masks_from_pixels");
     }
 

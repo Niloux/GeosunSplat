@@ -7,6 +7,7 @@
 #include "core/skybox_sh_snapshot.hpp"
 #include "kernel_stream.hpp"
 #include "training/core/warp_reduce.cuh"
+#include "training/fp16_sr.cuh"
 #include "training/kernels/gut_regularization.cuh"
 #include "training/effective_rank.cuh"
 #include "training/opacity_regularization.cuh"
@@ -408,7 +409,7 @@ namespace geosun::splat::training::kernels {
         }
 
         __global__ void gut_sb_post_step_kernel(
-            float* __restrict__ sb_params,
+            __half* __restrict__ sb_params,
             const size_t n,
             const int sb_lobes,
             const float min_beta,
@@ -418,7 +419,8 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ blend_peak,
             const bool* __restrict__ crop_damping_mask,
             const int crop_damping_mask_size,
-            const float cropbox_lr_scale) {
+            const float cropbox_lr_scale,
+            const uint32_t sr_seed) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n) {
                 return;
@@ -433,11 +435,18 @@ namespace geosun::splat::training::kernels {
             }
             const bool visible = (blend_peak == nullptr || blend_peak[i] > 0.0f);
             const size_t stride = static_cast<size_t>(sb_lobes) * 6u;
-            float* const p = sb_params + i * stride;
+            const size_t row_base = i * stride;
+            __half* const p = sb_params + row_base;
+            // Decorrelate post-step SR hash from the preceding Adam step on the same iteration.
+            const uint32_t post_seed = (sr_seed != 0u) ? ((sr_seed ^ 0x6b2f1d93u) | 1u) : 0u;
             for (int l = 0; l < sb_lobes; ++l) {
                 const int off = l * 6;
-                float rgb[3] = {p[off + 0], p[off + 1], p[off + 2]};
-                const float lobe_beta = fminf(fmaxf(p[off + 5], min_beta), max_beta);
+                const __half h0 = p[off + 0];
+                const __half h1 = p[off + 1];
+                const __half h2 = p[off + 2];
+                const __half h5 = p[off + 5];
+                float rgb[3] = {__half2float(h0), __half2float(h1), __half2float(h2)};
+                const float lobe_beta = fminf(fmaxf(__half2float(h5), min_beta), max_beta);
                 if (visible && (color_decay > 0.0f || chroma_decay > 0.0f)) {
                     float dev[3] = {0.0f, 0.0f, 0.0f};
                     if (chroma_decay > 0.0f) {
@@ -455,16 +464,26 @@ namespace geosun::splat::training::kernels {
                         rgb[c] -= (eff_color_decay + eff_chroma_decay * dev[c]) * sb_softplus_deriv(rgb[c]);
                     }
                 }
+                const __half orig_rgb[3] = {h0, h1, h2};
                 for (int c = 0; c < 3; ++c) {
-                    p[off + c] = fminf(fmaxf(rgb[c], kSbMinRawRgb), kSbMaxRawRgb);
+                    const float clamped = fminf(fmaxf(rgb[c], kSbMinRawRgb), kSbMaxRawRgb);
+                    const __half nh = fp16_sr::float_to_half_sr_f32(
+                        clamped, post_seed, static_cast<int64_t>(row_base + static_cast<size_t>(off + c)));
+                    if (__half_as_ushort(nh) != __half_as_ushort(orig_rgb[c])) {
+                        p[off + c] = nh;
+                    }
                 }
-                p[off + 5] = lobe_beta;
+                const __half nb = fp16_sr::float_to_half_sr_f32(
+                    lobe_beta, post_seed, static_cast<int64_t>(row_base + static_cast<size_t>(off + 5)));
+                if (__half_as_ushort(nb) != __half_as_ushort(h5)) {
+                    p[off + 5] = nb;
+                }
             }
         }
     } // namespace
 
     void launch_gut_sb_post_step(
-        float* sb_params,
+        __half* sb_params,
         const size_t n,
         const int sb_lobes,
         const float min_beta,
@@ -475,7 +494,8 @@ namespace geosun::splat::training::kernels {
         cudaStream_t stream,
         const bool* crop_damping_mask,
         const int crop_damping_mask_size,
-        const float cropbox_lr_scale) {
+        const float cropbox_lr_scale,
+        const uint32_t sr_seed) {
         stream = resolve_stream(stream);
         if (n == 0 || sb_lobes <= 0 || sb_params == nullptr) {
             return;
@@ -483,7 +503,7 @@ namespace geosun::splat::training::kernels {
         constexpr size_t kBlock = 256;
         gut_sb_post_step_kernel<<<static_cast<unsigned int>((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
             sb_params, n, sb_lobes, min_beta, max_beta, color_decay, chroma_decay, blend_peak,
-            crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale);
+            crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale, sr_seed);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.gut_sb_post_step");
     }
 

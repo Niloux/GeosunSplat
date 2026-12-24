@@ -488,13 +488,17 @@ namespace gsplat_lfs {
                     }
                 }
                 if (fused.mrnf_fold && fused.blend_peak != nullptr && fused.renders != nullptr && v4.w > 0.f) {
-                    fused.renders[g] += 1.0f;
+                    fused.renders[g] = __float2half_rn(
+                        fminf(__half2float(fused.renders[g]) + 1.0f, geosun::splat::training::kMrnfCountSatFp16));
                     if (fused.rendered_count != nullptr) {
-                        fused.rendered_count[g] += 1.0f;
+                        fused.rendered_count[g] = __float2half_rn(
+                            fminf(__half2float(fused.rendered_count[g]) + 1.0f,
+                                  geosun::splat::training::kMrnfCountSatFp16));
                     }
-                    const float scaled = v4.w * fused.blend_peak_inv_scale;
-                    if (scaled > fused.blend_peak[g]) {
-                        fused.blend_peak[g] = scaled;
+                    const float scaled =
+                        fminf(v4.w * fused.blend_peak_inv_scale, geosun::splat::training::kMrnfFp16Max);
+                    if (scaled > __half2float(fused.blend_peak[g])) {
+                        fused.blend_peak[g] = __float2half_rn(scaled);
                     }
                 }
             } else {

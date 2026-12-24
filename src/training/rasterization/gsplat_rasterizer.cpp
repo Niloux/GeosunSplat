@@ -219,6 +219,7 @@ namespace geosun::splat::training {
             core::Tensor camera_rays;
             core::Tensor geometry_bg;
             core::Tensor tile_sub_masks;
+            core::Tensor active_max_r_px_bits;
             core::Tensor vis_gids;
             uint64_t vis_gids_generation = 0;
             core::Tensor gid_to_vis_buf;
@@ -647,6 +648,7 @@ namespace geosun::splat::training {
             // splats are rejected before VisibleSplat compaction, SH/SB eval, and depth sort.
             // Keep feature_bg deferred until after nnz D2H copy to overlap CPU wakeup latency.
             core::Tensor tile_sub_masks;
+            uint32_t* d_active_max_r_px_ptr = nullptr;
             const bool need_tile_sub_masks =
                 pixel_weights.is_valid() && tile_width == 0 && tile_height == 0 &&
                 pixel_weights.dtype() == core::DataType::Float32 && pixel_weights.is_contiguous() &&
@@ -663,9 +665,21 @@ namespace geosun::splat::training {
                 }
                 tile_sub_masks = cached;
                 tile_sub_masks.set_stream(fwd_stream);
+                if (camera_model == CameraModelType::FISHEYE && !calc_compensations &&
+                    k00 > 0.0f && k11 > 0.0f) {
+                    auto& r_cached = gsplat_thread_caches.active_max_r_px_bits;
+                    if (!r_cached.is_valid() || r_cached.numel() != 1u) {
+                        r_cached = core::Tensor::empty({1u}, core::Device::CUDA, core::DataType::Int32);
+                    } else {
+                        r_cached.sync_to_stream(fwd_stream);
+                    }
+                    r_cached.set_stream(fwd_stream);
+                    d_active_max_r_px_ptr = reinterpret_cast<uint32_t*>(r_cached.ptr<int32_t>());
+                }
                 gsplat_lfs::launch_tile_sub_masks_from_pixels(
                     pixel_weights.ptr<float>(), W, H, tile_size, num_tiles_x, num_tiles_y,
-                    reinterpret_cast<uint32_t*>(tile_sub_masks.ptr<int32_t>()), fwd_stream, cull_margin);
+                    reinterpret_cast<uint32_t*>(tile_sub_masks.ptr<int32_t>()), fwd_stream, cull_margin,
+                    k02, k12, d_active_max_r_px_ptr);
             }
             const auto* const tile_sub_masks_ptr =
                 tile_sub_masks.is_valid() ? reinterpret_cast<const uint32_t*>(tile_sub_masks.ptr<int32_t>()) : nullptr;
@@ -813,6 +827,8 @@ namespace geosun::splat::training {
 
                 core::Tensor chunk_aabb_hold;
                 const float* chunk_aabb_ptr = nullptr;
+                core::Tensor chunk_max_ls_hold;
+                const float* chunk_max_ls_ptr = nullptr;
                 if (chunk_cull_mode != ChunkCullMode::Off && N >= 4096u) {
                     chunk_aabb_hold = gaussian_model.snapshot_valid_chunk_aabb(N);
                     if (chunk_aabb_hold.is_valid()) {
@@ -825,6 +841,20 @@ namespace geosun::splat::training {
                         gaussian_model.mark_chunk_aabb_valid(N, fwd_stream);
                         chunk_aabb_hold = gaussian_model.snapshot_valid_chunk_aabb(N);
                         chunk_aabb_ptr = chunk_aabb_hold.is_valid() ? chunk_aabb_hold.ptr<float>() : built_aabb;
+                    }
+                    if (chunk_aabb_ptr != nullptr && d_active_max_r_px_ptr != nullptr) {
+                        chunk_max_ls_hold = gaussian_model.snapshot_valid_chunk_max_log_scale(N);
+                        if (chunk_max_ls_hold.is_valid()) {
+                            chunk_max_ls_hold.sync_to_stream(fwd_stream);
+                            chunk_max_ls_ptr = chunk_max_ls_hold.ptr<float>();
+                        } else if (chunk_cull_mode == ChunkCullMode::BuildIfMissing) {
+                            scales.sync_to_stream(fwd_stream);
+                            float* const built_max_s = gaussian_model.ensure_chunk_max_log_scale(N, fwd_stream);
+                            kernels::launch_build_chunk_max_log_scale(scales_ptr, N, built_max_s, fwd_stream);
+                            gaussian_model.mark_chunk_max_log_scale_valid(N, fwd_stream);
+                            chunk_max_ls_hold = gaussian_model.snapshot_valid_chunk_max_log_scale(N);
+                            chunk_max_ls_ptr = chunk_max_ls_hold.is_valid() ? chunk_max_ls_hold.ptr<float>() : built_max_s;
+                        }
                     }
                 }
 
@@ -919,7 +949,8 @@ namespace geosun::splat::training {
                             conics_ptr_out, compensations_ptr_out, dilations_ptr_out,
                             visible_splats_ptr_out, d_nnz_ptr, fwd_stream,
                             chunk_aabb_ptr, d_culled_ptr, precomp_fisheye_max_angle,
-                            tile_sub_masks_ptr, tile_size, num_tiles_x, num_tiles_y);
+                            tile_sub_masks_ptr, tile_size, num_tiles_x, num_tiles_y,
+                            chunk_max_ls_ptr, d_active_max_r_px_ptr);
                     }
 
                     gsplat_thread_caches.h_nnz_pinned[0] = std::numeric_limits<uint32_t>::max();
@@ -1201,7 +1232,7 @@ namespace geosun::splat::training {
                 tile_sub_masks_ptr,
                 cached_unit_rays_ptr,
                 median_ids_ptr,
-                sb_active ? sb_params.ptr<float>() : nullptr,
+                sb_active ? sb_params.ptr<__half>() : nullptr,
                 sb_lobes,
                 median_deltas_ptr,
                 &arena_hooks,
@@ -1293,7 +1324,7 @@ namespace geosun::splat::training {
                         tile_sub_masks_ptr,
                         cached_unit_rays_ptr,
                         median_ids_ptr,
-                        sb_active ? sb_params.ptr<float>() : nullptr,
+                        sb_active ? sb_params.ptr<__half>() : nullptr,
                         sb_lobes,
                         median_deltas_ptr,
                         &arena_hooks,
@@ -1858,13 +1889,13 @@ namespace geosun::splat::training {
                                         ctx.sb_params.is_valid() && ctx.sb_params.numel() > 0;
             const bool fuse_sb = sb_eval_active && fuse_shN_iteration >= 0 &&
                                  optimizer.can_fuse_gut_sb(fuse_shN_iteration);
-            const float* sb_params_ptr = nullptr;
+            const __half* sb_params_ptr = nullptr;
             float* dst_sb_params = nullptr;
             if (sb_eval_active && !fuse_sb) {
                 auto& sb_grad = optimizer.get_grad(ParamType::SbParams);
                 if (sb_grad.is_valid() && sb_grad.numel() > 0) {
                     sb_grad.set_stream(stream);
-                    sb_params_ptr = ctx.sb_params.ptr<float>();
+                    sb_params_ptr = ctx.sb_params.ptr<__half>();
                     dst_sb_params = sb_grad.ptr<float>();
                 }
             }
@@ -2051,6 +2082,7 @@ namespace geosun::splat::training {
                         uint8_t* ss_active_block =
                             optimizer.prepare_ss_active_block(N, shares.ptr<float>(), ss_limit, exec_stream);
                         core::Tensor ss_chunk_aabb_hold;
+                        core::Tensor ss_chunk_max_ls_hold;
                         const float* ss_chunk_aabb = nullptr;
                         const float* ss_chunk_max_log_scale = nullptr;
                         if (can_chunk_cull_ss) {
@@ -2059,16 +2091,18 @@ namespace geosun::splat::training {
                                 ss_chunk_aabb_hold.sync_to_stream(exec_stream);
                                 ss_chunk_aabb = ss_chunk_aabb_hold.ptr<float>();
                             }
-                            if (!gaussian_model.has_valid_chunk_max_log_scale(N)) {
+                            ss_chunk_max_ls_hold = gaussian_model.snapshot_valid_chunk_max_log_scale(N);
+                            if (!ss_chunk_max_ls_hold.is_valid()) {
                                 ctx.scales.sync_to_stream(exec_stream);
                                 float* const built_max_s = gaussian_model.ensure_chunk_max_log_scale(N, exec_stream);
                                 kernels::launch_build_chunk_max_log_scale(
                                     ctx.scales.ptr<float>(), N, built_max_s, exec_stream);
-                                gaussian_model.mark_chunk_max_log_scale_valid(N);
-                                ss_chunk_max_log_scale = built_max_s;
+                                gaussian_model.mark_chunk_max_log_scale_valid(N, exec_stream);
+                                ss_chunk_max_ls_hold = gaussian_model.snapshot_valid_chunk_max_log_scale(N);
+                                ss_chunk_max_log_scale = ss_chunk_max_ls_hold.is_valid() ? ss_chunk_max_ls_hold.ptr<float>() : built_max_s;
                             } else {
-                                gaussian_model.chunk_max_log_scale_tensor().sync_to_stream(exec_stream);
-                                ss_chunk_max_log_scale = gaussian_model.chunk_max_log_scale_ptr_if_valid(N);
+                                ss_chunk_max_ls_hold.sync_to_stream(exec_stream);
+                                ss_chunk_max_log_scale = ss_chunk_max_ls_hold.ptr<float>();
                             }
                         }
                         const bool clear_in_scan =
@@ -2417,6 +2451,7 @@ namespace geosun::splat::training {
                         ctx.camera_model != ::CameraModelType::PINHOLE &&
                         ctx.camera_model != ::CameraModelType::ORTHO;
                     core::Tensor ss_chunk_aabb_hold;
+                    core::Tensor ss_chunk_max_ls_hold;
                     const float* ss_chunk_aabb = nullptr;
                     const float* ss_chunk_max_log_scale = nullptr;
                     if (can_chunk_cull_ss) {
@@ -2425,16 +2460,18 @@ namespace geosun::splat::training {
                             ss_chunk_aabb_hold.sync_to_stream(stream);
                             ss_chunk_aabb = ss_chunk_aabb_hold.ptr<float>();
                         }
-                        if (!gaussian_model.has_valid_chunk_max_log_scale(N)) {
+                        ss_chunk_max_ls_hold = gaussian_model.snapshot_valid_chunk_max_log_scale(N);
+                        if (!ss_chunk_max_ls_hold.is_valid()) {
                             ctx.scales.sync_to_stream(stream);
                             float* const built_max_s = gaussian_model.ensure_chunk_max_log_scale(N, stream);
                             kernels::launch_build_chunk_max_log_scale(
                                 ctx.scales.ptr<float>(), N, built_max_s, stream);
-                            gaussian_model.mark_chunk_max_log_scale_valid(N);
-                            ss_chunk_max_log_scale = built_max_s;
+                            gaussian_model.mark_chunk_max_log_scale_valid(N, stream);
+                            ss_chunk_max_ls_hold = gaussian_model.snapshot_valid_chunk_max_log_scale(N);
+                            ss_chunk_max_log_scale = ss_chunk_max_ls_hold.is_valid() ? ss_chunk_max_ls_hold.ptr<float>() : built_max_s;
                         } else {
-                            gaussian_model.chunk_max_log_scale_tensor().sync_to_stream(stream);
-                            ss_chunk_max_log_scale = gaussian_model.chunk_max_log_scale_ptr_if_valid(N);
+                            ss_chunk_max_ls_hold.sync_to_stream(stream);
+                            ss_chunk_max_log_scale = ss_chunk_max_ls_hold.ptr<float>();
                         }
                     }
                     kernels::launch_accumulate_culled_front_screen_share(

@@ -58,10 +58,22 @@ namespace geosun::splat::training {
             return;
         }
         if (_blend_peak.is_valid() && _blend_peak.numel() > 0) {
-            const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
-            _blend_peak.sync_to_stream(cur_stream);
-            _blend_peak.mul_(static_cast<float>(_blend_peak_scale));
-            _blend_peak.set_stream(cur_stream);
+            const float scale = static_cast<float>(_blend_peak_scale);
+            if (_blend_peak.device() == geosun::splat::core::Device::CUDA) {
+                const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
+                _blend_peak.sync_to_stream(cur_stream);
+                mrnf_strategy::launch_scale_fp16_inplace(
+                    _blend_peak.ptr<__half>(), scale, _blend_peak.numel(), cur_stream);
+                _blend_peak.set_stream(cur_stream);
+            } else {
+                auto* p = _blend_peak.ptr<__half>();
+                for (size_t i = 0; i < _blend_peak.numel(); ++i) {
+                    const float v = __half2float(p[i]);
+                    if (std::isfinite(v)) {
+                        p[i] = __float2half(std::clamp(v * scale, -65504.0f, 65504.0f));
+                    }
+                }
+            }
         }
         _blend_peak_scale = 1.0;
     }
@@ -79,12 +91,15 @@ namespace geosun::splat::training {
         const size_t capacity = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
         for (auto* row : {&_blend_peak, &_step_blend_peak, &_renders}) {
             // GUT still needs the current view's visibility for shape regularization after refinement.
-            const bool track_step = row == &_step_blend_peak && _params != nullptr;
+            const bool is_step = (row == &_step_blend_peak);
+            const bool track_step = is_step && _params != nullptr;
+            const DataType expected_dtype = is_step ? DataType::Float32 : DataType::Float16;
             if (!track_history && !track_step) {
                 *row = Tensor();
-            } else if (!row->is_valid() || row->ndim() != 1 || row->numel() > n) {
-                *row = device == Device::CUDA ? Tensor::zeros_direct({n}, capacity, device)
-                                              : zero_splat_vector(n, device);
+            } else if (!row->is_valid() || row->ndim() != 1 || row->numel() > n ||
+                       row->dtype() != expected_dtype) {
+                *row = device == Device::CUDA ? Tensor::zeros_direct({n}, capacity, device, expected_dtype)
+                                              : zero_splat_vector(n, device, expected_dtype);
             } else if (row->numel() < n) {
                 extend_splat_vector_with_zeros(*row, n, capacity);
             }
@@ -119,17 +134,18 @@ namespace geosun::splat::training {
                 _step_blend_peak.sync_to_stream(cur_stream);
                 _blend_peak.sync_to_stream(cur_stream);
                 _renders.sync_to_stream(cur_stream);
-                float* rendered_count_ptr = nullptr;
+                __half* rendered_count_ptr = nullptr;
                 if (_params->opacity_decay_rendered_only &&
-                    _rendered_count.is_valid() && _rendered_count.numel() == n) {
+                    _rendered_count.is_valid() && _rendered_count.numel() == n &&
+                    _rendered_count.dtype() == geosun::splat::core::DataType::Float16) {
                     _rendered_count.sync_to_stream(cur_stream);
-                    rendered_count_ptr = _rendered_count.ptr<float>();
+                    rendered_count_ptr = _rendered_count.ptr<__half>();
                 }
                 const float inv_scale = static_cast<float>(1.0 / _blend_peak_scale);
                 mrnf_strategy::launch_blend_peak_update_sparse(
                     _step_blend_peak.ptr<float>(),
-                    _blend_peak.ptr<float>(),
-                    _renders.ptr<float>(),
+                    _blend_peak.ptr<__half>(),
+                    _renders.ptr<__half>(),
                     inv_scale,
                     n,
                     _step_vis_gids.ptr<int32_t>(),
@@ -148,11 +164,11 @@ namespace geosun::splat::training {
         }
         flush_blend_peak_scale();
         const float decay = static_cast<float>(decay_d);
-        mrnf_strategy::launch_blend_peak_update(_step_blend_peak.ptr<float>(), _blend_peak.ptr<float>(),
-                                                _renders.ptr<float>(),
+        mrnf_strategy::launch_blend_peak_update(_step_blend_peak.ptr<float>(), _blend_peak.ptr<__half>(),
+                                                _renders.ptr<__half>(),
                                                 decay, n, nullptr,
                                                 _params->opacity_decay_rendered_only
-                                                    ? _rendered_count.ptr<float>()
+                                                    ? _rendered_count.ptr<__half>()
                                                     : nullptr,
                                                 clear_step_peak);
     }
@@ -199,7 +215,13 @@ namespace geosun::splat::training {
             return 0;
         }
         // Rows that can retire: rendered past the grace, not pruned or free.
-        Tensor eligible = (_renders >= MRNF_RETIRE_GRACE).logical_and(prune_mask.logical_not());
+        const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
+        _renders.sync_to_stream(cur_stream);
+        Tensor renders_ok = Tensor::empty({n}, Device::CUDA, DataType::Bool);
+        renders_ok.set_stream(cur_stream);
+        mrnf_strategy::launch_fp16_ge_mask(
+            _renders.ptr<__half>(), MRNF_RETIRE_GRACE, renders_ok.ptr<bool>(), n, cur_stream);
+        Tensor eligible = renders_ok.logical_and(prune_mask.logical_not());
         if (_free_mask.is_valid()) {
             eligible = eligible.logical_and(_free_mask.slice(0, 0, n).logical_not());
         }
@@ -209,8 +231,12 @@ namespace geosun::splat::training {
         // rank strictly below every live row in [0, 1] and are swept even below cap or after
         // grow_until_iter (when live-reach quota is 0 and opacity_decay_rendered_only skips occluded rows).
         if (sweep_dead) {
-            const Tensor dead =
-                eligible.logical_and((_blend_peak >= MRNF_RETIRE_DEAD_PEAK).logical_not()).contiguous();
+            _blend_peak.sync_to_stream(cur_stream);
+            Tensor peak_alive = Tensor::empty({n}, Device::CUDA, DataType::Bool);
+            peak_alive.set_stream(cur_stream);
+            mrnf_strategy::launch_fp16_ge_mask(
+                _blend_peak.ptr<__half>(), MRNF_RETIRE_DEAD_PEAK, peak_alive.ptr<bool>(), n, cur_stream);
+            const Tensor dead = eligible.logical_and(peak_alive.logical_not()).contiguous();
             const size_t dead_count = static_cast<size_t>(dead.count_nonzero());
             if (dead_count >= count) {
                 if (dead_count == 0) {
@@ -231,12 +257,14 @@ namespace geosun::splat::training {
         const bool use_exchange_peak =
             _exchange_windows > exchange_warmup_windows() &&
             _exchange_peak_sum.is_valid() && _exchange_peak_sum.numel() == n &&
+            _exchange_peak_sum.dtype() == DataType::Float16 &&
             _exchange_importance_sum.is_valid() && _exchange_importance_sum.numel() == n &&
+            _exchange_importance_sum.dtype() == DataType::Float16 &&
             _exchange_view_count.is_valid() && _exchange_view_count.numel() == n &&
+            _exchange_view_count.dtype() == DataType::Float16 &&
             _exchange_peak_sum.device() == Device::CUDA &&
             _exchange_importance_sum.device() == Device::CUDA &&
             _exchange_view_count.device() == Device::CUDA;
-        const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();
         _blend_peak.sync_to_stream(cur_stream);
         _splat_data->opacity_raw().sync_to_stream(cur_stream);
         if (use_exchange_peak) {
@@ -247,11 +275,11 @@ namespace geosun::splat::training {
         Tensor key = Tensor::empty({n}, Device::CUDA, DataType::Float32);
         key.set_stream(cur_stream);
         mrnf_strategy::launch_mrnf_retire_key(
-            _blend_peak.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
+            _blend_peak.ptr<__half>(), _splat_data->opacity_raw().ptr<float>(),
             MRNF_RETIRE_DEAD_PEAK, n, key.ptr<float>(), cur_stream,
-            use_exchange_peak ? _exchange_peak_sum.ptr<float>() : nullptr,
-            use_exchange_peak ? _exchange_importance_sum.ptr<float>() : nullptr,
-            use_exchange_peak ? _exchange_view_count.ptr<float>() : nullptr);
+            use_exchange_peak ? _exchange_peak_sum.ptr<__half>() : nullptr,
+            use_exchange_peak ? _exchange_importance_sum.ptr<__half>() : nullptr,
+            use_exchange_peak ? _exchange_view_count.ptr<__half>() : nullptr);
         Tensor rows = Tensor::empty({marked}, Device::CUDA, DataType::Int64);
         rows.set_stream(cur_stream);
         eligible.sync_to_stream(cur_stream);

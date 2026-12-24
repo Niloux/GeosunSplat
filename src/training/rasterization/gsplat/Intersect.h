@@ -58,7 +58,9 @@ namespace gsplat_lfs {
 
     // Per tile, one bit per kCullSubTile sub-tile (row-major) that has a pixel of
     // weight > 0 within one sub-tile of it. The margin keeps windowed losses such as
-    // SSIM exact at the mask border.
+    // SSIM exact at the mask border. Optional (cx, cy, d_active_max_r_px_bits) also
+    // records the exact max active sub-tile pixel-center distance from (cx, cy) as
+    // IEEE-754 non-negative float bits via device atomicMax (zero CPU sync).
     void launch_tile_sub_masks_from_pixels(
         const float* pixel_weights, // [H, W]
         uint32_t width,
@@ -68,7 +70,10 @@ namespace gsplat_lfs {
         uint32_t tile_height,
         uint32_t* tile_sub_masks, // [tile_height, tile_width]
         cudaStream_t stream,
-        uint32_t margin = kCullSubTile);
+        uint32_t margin = kCullSubTile,
+        float cx = 0.0f,
+        float cy = 0.0f,
+        uint32_t* d_active_max_r_px_bits = nullptr);
 
     void launch_gather_band_counts_kernel(
         const int32_t* tiles_per_gauss,

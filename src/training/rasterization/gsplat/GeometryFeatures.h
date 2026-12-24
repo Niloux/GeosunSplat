@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Common.h"
+#include <cuda_fp16.h>
 
 namespace gsplat_lfs {
     // Geometry channels use camera Z for pinhole cameras and radial distance for
@@ -37,7 +38,7 @@ namespace gsplat_lfs {
         const float* quats,
         const float* scales,
         const float* sh0,
-        const float* sb_params,
+        const __half* sb_params,
         uint32_t sb_lobes,
         const float* viewmat,
         const int32_t* radii,

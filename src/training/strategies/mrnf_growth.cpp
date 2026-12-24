@@ -50,17 +50,19 @@ namespace geosun::splat::training {
     void MRNF::fold_step_error(const int iter) {
         using namespace geosun::splat::core;
         const size_t n = static_cast<size_t>(_splat_data->size());
-        float* coverage_views = nullptr;
-        float* coverage_peak_sum = nullptr;
+        __half* coverage_views = nullptr;
+        __half* coverage_peak_sum = nullptr;
         float* coverage_sq_sum = nullptr;
         const float* step_blend_peak = nullptr;
         if (growth_exchange_active(iter)) {
-            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
-                _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
-            if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n)
-                _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device());
-            coverage_views = _exchange_window_views.ptr<float>();
-            coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
+            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n ||
+                _exchange_window_views.dtype() != DataType::Float16)
+                _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float16);
+            if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n ||
+                _exchange_window_peak_sum.dtype() != DataType::Float16)
+                _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float16);
+            coverage_views = _exchange_window_views.ptr<__half>();
+            coverage_peak_sum = _exchange_window_peak_sum.ptr<__half>();
             if (_params->use_error_map) {
                 if (!_exchange_window_cov_sq.is_valid() || _exchange_window_cov_sq.numel() != n)
                     _exchange_window_cov_sq = Tensor::zeros({n}, _splat_data->means().device());
@@ -211,12 +213,16 @@ namespace geosun::splat::training {
         const auto dev = _splat_data->means().device();
         // This window's covering view counts, coverage-weighted peak sums, and coverage^2 sums;
         // read before window reset.
-        const Tensor window_views = _exchange_window_views.is_valid() && _exchange_window_views.numel() == n
-                                        ? _exchange_window_views
-                                        : Tensor::zeros({n}, dev);
-        const Tensor window_peak_sum = _exchange_window_peak_sum.is_valid() && _exchange_window_peak_sum.numel() == n
-                                           ? _exchange_window_peak_sum
-                                           : Tensor::zeros({n}, dev);
+        const Tensor window_views =
+            (_exchange_window_views.is_valid() && _exchange_window_views.numel() == n &&
+             _exchange_window_views.dtype() == DataType::Float16)
+                ? _exchange_window_views
+                : Tensor();
+        const Tensor window_peak_sum =
+            (_exchange_window_peak_sum.is_valid() && _exchange_window_peak_sum.numel() == n &&
+             _exchange_window_peak_sum.dtype() == DataType::Float16)
+                ? _exchange_window_peak_sum
+                : Tensor();
         const bool track_cov_sq = _params && _params->use_error_map;
         const Tensor window_cov_sq =
             track_cov_sq
@@ -226,49 +232,125 @@ namespace geosun::splat::training {
                 : Tensor();
         reset_exchange_window_outputs();
         const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
-        const auto make_direct_copy = [&](const Tensor& src) {
-            Tensor dst = dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev) : Tensor::zeros({n}, dev);
+        const auto make_direct_zero = [&](const DataType dtype) {
+            return dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev, dtype)
+                                       : Tensor::zeros({n}, dev, dtype);
+        };
+        const auto make_direct_copy_f32 = [&](const Tensor& src) {
+            Tensor dst = make_direct_zero(DataType::Float32);
             if (n > 0) {
                 dst.copy_from(src);
             }
             return dst;
         };
-        if (!_exchange_importance_sum.is_valid()) {
-            _exchange_importance_sum = make_direct_copy(window_coverage);
-            _exchange_view_count = make_direct_copy(window_views);
-            _exchange_peak_sum = make_direct_copy(window_peak_sum);
-            _exchange_cov_sq_sum = track_cov_sq ? make_direct_copy(window_cov_sq) : Tensor();
-            _exchange_birth = dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev) : Tensor::zeros({n}, dev);
-            _exchange_windows = 1;
-            return;
+
+        const bool first_window = !_exchange_importance_sum.is_valid();
+        float keep = 0.0f;
+        if (!first_window) {
+            LFS_ASSERT_MSG(_exchange_importance_sum.numel() == n && _exchange_birth.numel() == n,
+                           "MRNF growth exchange: importance does not match the splat count");
+            const size_t views = _views ? _views->size() : 0;
+            keep = views == 0 ? 0.0f
+                              : std::max(0.0f, 1.0f - static_cast<float>(_params->refine_every) /
+                                                          static_cast<float>(views));
         }
-        LFS_ASSERT_MSG(_exchange_importance_sum.numel() == n && _exchange_birth.numel() == n,
-                       "MRNF growth exchange: importance does not match the splat count");
-        const size_t views = _views ? _views->size() : 0;
-        const float keep = views == 0 ? 0.0f
-                                      : std::max(0.0f, 1.0f - static_cast<float>(_params->refine_every) /
-                                                                  static_cast<float>(views));
-        _exchange_importance_sum.mul_(keep).add_(window_coverage);
-        if (_exchange_view_count.is_valid() && _exchange_view_count.numel() == n) {
-            _exchange_view_count.mul_(keep).add_(window_views);
-        } else {
-            _exchange_view_count = make_direct_copy(window_views);
+
+        float keep_imp = first_window ? 0.0f : keep;
+        float keep_views = first_window ? 0.0f : keep;
+        float keep_peak = first_window ? 0.0f : keep;
+
+        if (first_window || _exchange_importance_sum.dtype() != DataType::Float16) {
+            _exchange_importance_sum = make_direct_zero(DataType::Float16);
+            keep_imp = 0.0f;
         }
-        if (_exchange_peak_sum.is_valid() && _exchange_peak_sum.numel() == n) {
-            _exchange_peak_sum.mul_(keep).add_(window_peak_sum);
-        } else {
-            _exchange_peak_sum = make_direct_copy(window_peak_sum);
+        if (first_window || !_exchange_view_count.is_valid() || _exchange_view_count.numel() != n ||
+            _exchange_view_count.dtype() != DataType::Float16) {
+            _exchange_view_count = make_direct_zero(DataType::Float16);
+            keep_views = 0.0f;
         }
+        if (first_window || !_exchange_peak_sum.is_valid() || _exchange_peak_sum.numel() != n ||
+            _exchange_peak_sum.dtype() != DataType::Float16) {
+            _exchange_peak_sum = make_direct_zero(DataType::Float16);
+            keep_peak = 0.0f;
+        }
+        if (first_window || !_exchange_birth.is_valid() || _exchange_birth.numel() != n ||
+            _exchange_birth.dtype() != DataType::Float16) {
+            _exchange_birth = make_direct_zero(DataType::Float16);
+        }
+
+        if (n > 0) {
+            if (dev == Device::CUDA) {
+                const cudaStream_t cur_stream = getCurrentCUDAStream();
+                window_coverage.sync_to_stream(cur_stream);
+                if (window_views.is_valid())
+                    window_views.sync_to_stream(cur_stream);
+                if (window_peak_sum.is_valid())
+                    window_peak_sum.sync_to_stream(cur_stream);
+                _exchange_importance_sum.sync_to_stream(cur_stream);
+                _exchange_view_count.sync_to_stream(cur_stream);
+                _exchange_peak_sum.sync_to_stream(cur_stream);
+                mrnf_strategy::launch_mrnf_exchange_ema_update_fp16(
+                    _exchange_importance_sum.ptr<__half>(),
+                    window_coverage.ptr<float>(),
+                    _exchange_view_count.ptr<__half>(),
+                    window_views.is_valid() ? window_views.ptr<__half>() : nullptr,
+                    _exchange_peak_sum.ptr<__half>(),
+                    window_peak_sum.is_valid() ? window_peak_sum.ptr<__half>() : nullptr,
+                    keep_imp,
+                    keep_views,
+                    keep_peak,
+                    n,
+                    cur_stream);
+                _exchange_importance_sum.set_stream(cur_stream);
+                _exchange_view_count.set_stream(cur_stream);
+                _exchange_peak_sum.set_stream(cur_stream);
+            } else {
+                auto* imp_p = _exchange_importance_sum.ptr<__half>();
+                auto* view_p = _exchange_view_count.ptr<__half>();
+                auto* peak_p = _exchange_peak_sum.ptr<__half>();
+                const float* wc_p = window_coverage.ptr<float>();
+                const __half* wv_p = window_views.is_valid() ? window_views.ptr<__half>() : nullptr;
+                const __half* wp_p = window_peak_sum.is_valid() ? window_peak_sum.ptr<__half>() : nullptr;
+                for (size_t i = 0; i < n; ++i) {
+                    float wc = wc_p[i];
+                    const float wp = wp_p ? __half2float(wp_p[i]) : 0.0f;
+                    if (std::isfinite(wp) && wp >= 65504.0f && std::isfinite(wc) && wc > 65504.0f) {
+                        wc = 65504.0f;
+                    }
+                    float new_imp = (keep_imp > 0.0f ? __half2float(imp_p[i]) * keep_imp : 0.0f) + wc;
+                    float new_ps = (keep_peak > 0.0f ? __half2float(peak_p[i]) * keep_peak : 0.0f) + wp;
+                    if (std::isfinite(new_imp) && new_imp > 65504.0f) {
+                        const float s = 65504.0f / new_imp;
+                        new_imp = 65504.0f;
+                        if (std::isfinite(new_ps)) {
+                            new_ps *= s;
+                        }
+                    }
+                    if (std::isfinite(new_ps)) {
+                        new_ps = std::min(new_ps, 65504.0f);
+                    }
+                    imp_p[i] = __float2half(new_imp);
+                    peak_p[i] = __float2half(new_ps);
+                    float new_v = (keep_views > 0.0f ? __half2float(view_p[i]) * keep_views : 0.0f) +
+                                  (wv_p ? __half2float(wv_p[i]) : 0.0f);
+                    if (std::isfinite(new_v)) {
+                        new_v = std::min(new_v, 65504.0f);
+                    }
+                    view_p[i] = __float2half(new_v);
+                }
+            }
+        }
+
         if (track_cov_sq) {
-            if (_exchange_cov_sq_sum.is_valid() && _exchange_cov_sq_sum.numel() == n) {
+            if (!first_window && _exchange_cov_sq_sum.is_valid() && _exchange_cov_sq_sum.numel() == n) {
                 _exchange_cov_sq_sum.mul_(keep).add_(window_cov_sq);
             } else {
-                _exchange_cov_sq_sum = make_direct_copy(window_cov_sq);
+                _exchange_cov_sq_sum = make_direct_copy_f32(window_cov_sq);
             }
         } else {
             _exchange_cov_sq_sum = Tensor();
         }
-        ++_exchange_windows;
+        _exchange_windows = first_window ? 1 : (_exchange_windows + 1);
     }
 
     float MRNF::exchange_view_floor() const {
@@ -299,16 +381,28 @@ namespace geosun::splat::training {
             eligible = eligible.logical_and(excluded.logical_not());
         }
         // A splat is ranked only after a full pass over the training views since its birth.
-        eligible = eligible.logical_and(
-            _exchange_birth < static_cast<float>(_exchange_windows - exchange_warmup_windows()));
+        const cudaStream_t cur_stream = getCurrentCUDAStream();
+        Tensor matured = Tensor::empty({n}, Device::CUDA, DataType::Bool);
+        matured.set_stream(cur_stream);
+        _exchange_birth.sync_to_stream(cur_stream);
+        mrnf_strategy::launch_fp16_lt_mask(
+            _exchange_birth.ptr<__half>(),
+            static_cast<float>(_exchange_windows - exchange_warmup_windows()),
+            matured.ptr<bool>(),
+            n,
+            cur_stream);
+        eligible = eligible.logical_and(matured);
 
         flush_blend_peak_scale();
         const bool has_views = _exchange_view_count.is_valid() && _exchange_view_count.numel() == n &&
+                               _exchange_view_count.dtype() == DataType::Float16 &&
                                _exchange_view_count.device() == Device::CUDA;
         const bool use_peak = peak_rows_on() && _blend_peak.is_valid() &&
-                              _blend_peak.numel() == n && _blend_peak.device() == Device::CUDA;
+                              _blend_peak.numel() == n && _blend_peak.dtype() == DataType::Float16 &&
+                              _blend_peak.device() == Device::CUDA;
         const bool use_exchange_peak = _exchange_peak_sum.is_valid() &&
                                        _exchange_peak_sum.numel() == n &&
+                                       _exchange_peak_sum.dtype() == DataType::Float16 &&
                                        _exchange_peak_sum.device() == Device::CUDA;
         const bool use_exchange_cov_sq = _params->use_error_map &&
                                          _exchange_cov_sq_sum.is_valid() &&
@@ -320,7 +414,6 @@ namespace geosun::splat::training {
         const bool use_need = _refine_weight_max.is_valid() &&
                               _refine_weight_max.numel() == n && _refine_weight_max.device() == Device::CUDA;
 
-        const cudaStream_t cur_stream = getCurrentCUDAStream();
         _exchange_importance_sum.sync_to_stream(cur_stream);
         eligible.sync_to_stream(cur_stream);
         if (has_views) {
@@ -345,9 +438,9 @@ namespace geosun::splat::training {
         Tensor ranked = Tensor::empty({n}, Device::CUDA, DataType::Float32);
         ranked.set_stream(cur_stream);
         mrnf_strategy::launch_exchange_victim_scores(
-            _exchange_importance_sum.ptr<float>(),
-            has_views ? _exchange_view_count.ptr<float>() : nullptr,
-            use_peak ? _blend_peak.ptr<float>() : nullptr,
+            _exchange_importance_sum.ptr<__half>(),
+            has_views ? _exchange_view_count.ptr<__half>() : nullptr,
+            use_peak ? _blend_peak.ptr<__half>() : nullptr,
             use_need ? _refine_weight_max.ptr<float>() : nullptr,
             exchange_view_floor(),
             MRNF_EXCHANGE_AREA_CAP,
@@ -356,7 +449,7 @@ namespace geosun::splat::training {
             ranked.ptr<float>(),
             eligible.ptr<bool>(),
             cur_stream,
-            use_exchange_peak ? _exchange_peak_sum.ptr<float>() : nullptr,
+            use_exchange_peak ? _exchange_peak_sum.ptr<__half>() : nullptr,
             has_opac ? _splat_data->opacity_raw().ptr<float>() : nullptr,
             use_exchange_cov_sq ? _exchange_cov_sq_sum.ptr<float>() : nullptr);
         eligible.set_stream(cur_stream);
@@ -419,7 +512,7 @@ namespace geosun::splat::training {
         if (_exchange_cov_sq_sum.is_valid()) {
             _exchange_cov_sq_sum.masked_fill_(born, 0.0f);
         }
-        _exchange_birth.masked_fill_(born, static_cast<float>(_exchange_windows));
+        _exchange_birth.masked_fill_(born, std::min(static_cast<float>(_exchange_windows), 65504.0f));
         _exchange_free_before_growth = Tensor();
     }
 

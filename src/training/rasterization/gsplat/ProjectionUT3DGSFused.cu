@@ -121,7 +121,143 @@ namespace gsplat_lfs {
         using Type = ThinPrismFisheyeCameraModel<>;
     };
 
-    template <UtCameraTag kCamTag, bool kRollingShutter, bool kRequireAllSigma>
+    // Compute conservative tight fisheye cone angle (radians) from the active tile mask radius
+    // and this chunk's maximum Gaussian scale. Kept __noinline__ so its polynomial arrays and
+    // trig calls never inflate projection_ut_3dgs_fused_kernel's register/stack footprint.
+    template <bool kRollingShutter>
+    __device__ __noinline__ float compute_fisheye_active_cone_angle(
+        const float active_r_px,
+        const float chunk_max_log_scale,
+        const float d_min,
+        const float max_ang,
+        const vec2 focal_length,
+        const float k1,
+        const float k2,
+        const float k3,
+        const float k4,
+        const float ut_alpha,
+        const float ut_beta,
+        const float ut_kappa,
+        const float half_rot,
+        const float trans_total,
+        const float trans_err,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const ShutterType rs_type) {
+        if (!(active_r_px > 0.0f && isfinite(active_r_px) &&
+              isfinite(chunk_max_log_scale) && chunk_max_log_scale < 40.0f &&
+              max_ang > 0.0f && max_ang < 3.0f)) {
+            return max_ang;
+        }
+        const float chunk_max_scale = expf(chunk_max_log_scale);
+        const float min_focal = fminf(focal_length.x, focal_length.y);
+        const float max_focal = fmaxf(focal_length.x, focal_length.y);
+        const float ut_sf_sq = ut_alpha * ut_alpha * (3.0f + ut_kappa);
+        if (!(isfinite(chunk_max_scale) && chunk_max_scale >= 0.0f &&
+              min_focal > 0.0f && isfinite(max_focal) && ut_sf_sq > 1e-8f)) {
+            return max_ang;
+        }
+
+        const float ut_sf = sqrtf(ut_sf_sq);
+        const float d_lo = d_min - (kRollingShutter ? trans_err : 0.0f);
+        const float sigma_r = ut_sf * chunk_max_scale;
+        const float d_sigma_min = d_lo - sigma_r;
+        if (!(d_lo > 2.0f * sigma_r + 1e-4f) ||
+            (kRollingShutter && !(trans_total < 0.2f * d_sigma_min))) {
+            return max_ang;
+        }
+
+        const std::array<float, 5> f_poly = {1.f, k1, k2, k3, k4};
+        const std::array<float, 5> df_poly = {1.f, 3.f * k1, 5.f * k2, 7.f * k3, 9.f * k4};
+        const float max_u = max_ang * max_ang;
+        const float max_df =
+            1.0f + max_u * (fmaxf(0.f, 3.f * k1) +
+                            max_u * (fmaxf(0.f, 5.f * k2) +
+                                     max_u * (fmaxf(0.f, 7.f * k3) +
+                                              max_u * fmaxf(0.f, 9.f * k4))));
+        const float max_norm_dist = eval_poly_odd_horner(f_poly, max_ang);
+        const float sin_max = sinf(max_ang);
+        if (!(isfinite(max_df) && max_df > 0.f &&
+              isfinite(max_norm_dist) && max_norm_dist > 0.f && sin_max > 1e-3f)) {
+            return max_ang;
+        }
+
+        const float l_sphere =
+            (max_ang <= 1.5707963f)
+                ? (1.5707964f * max_df)
+                : fmaxf(1.5707964f * max_df, max_norm_dist / sin_max);
+        const float max_d2f =
+            max_ang * (6.f * fabsf(k1) +
+                       max_u * (20.f * fabsf(k2) +
+                                max_u * (42.f * fabsf(k3) +
+                                         max_u * 72.f * fabsf(k4))));
+        const float l2_sphere = max_d2f + 2.0f * l_sphere / fminf(1.0f, sin_max);
+        const float max_focal_l = max_focal * l_sphere;
+        const float max_focal_l2 = max_focal * (3.0f * l_sphere + l2_sphere);
+        if (!(isfinite(max_focal_l) && max_focal_l > 0.f &&
+              isfinite(max_focal_l2) && max_focal_l2 > 0.f)) {
+            return max_ang;
+        }
+
+        const float ut_sum_w = 3.0f / ut_sf_sq;
+        const float ut_sqrt_sum_w = sqrtf(ut_sum_w);
+        const float ut_w_delta = fmaxf(0.f, ut_beta - ut_alpha * ut_alpha);
+
+        const float sigma_ang = asinf(fminf(1.0f, sigma_r / d_lo));
+        float d_px = max_focal_l * sigma_ang;
+        const float r_ratio = chunk_max_scale / (d_lo - sigma_r);
+        float mean_term = 1.5f * max_focal_l2 * r_ratio * r_ratio;
+
+        if constexpr (kRollingShutter) {
+            const bool along_x =
+                (rs_type == ShutterType::ROLLING_LEFT_TO_RIGHT ||
+                 rs_type == ShutterType::ROLLING_RIGHT_TO_LEFT);
+            const uint32_t shutter_res = along_x ? image_width : image_height;
+            if (shutter_res <= 1u) {
+                return max_ang;
+            }
+            const float inv_shutter_res = 1.0f / static_cast<float>(shutter_res - 1u);
+            // Every UT sigma point X_i^\pm lies at distance >= d_lo - sigma_r from C(t);
+            // half_rot already includes rs_half_span >= 0.5, so 2 * half_rot >= frame rotation rate.
+            const float ang_rate = 2.0f * half_rot + 1.01f * trans_total / d_sigma_min;
+            const float L_t = max_focal_l * ang_rate * inv_shutter_res;
+            if (!(L_t < 0.5f)) {
+                return max_ang;
+            }
+            const float inv_1mL = 1.0f / (1.0f - L_t);
+            d_px = (d_px + L_t) * inv_1mL;
+            // Implicit differentiation of smooth fixed point p(X) = pi(X, t_smooth(p(X))):
+            //   (I - J_t) p'' = pi_XX + 2 pi_Xt t' + pi_tt (t')^2
+            // Both cross and pure-time 2nd derivatives are O(sigma_r^2) so ut_sf^2 cancels with 3w,
+            // giving total smooth mean shift <= mean_term_static / (1 - L_t)^3, plus the discrete
+            // floor()/ceil() scanline jump <= ut_sum_w * L_t / (1 - L_t).
+            mean_term = mean_term * inv_1mL * inv_1mL * inv_1mL + ut_sum_w * L_t * inv_1mL;
+        }
+
+        const float cov_term = ut_sqrt_sum_w * d_px;
+        constexpr float kMaxExtendRel = 3.33f * 1.0198039f; // 3.33 * sqrt(1.04)
+        const float pad_px =
+            mean_term +
+            kMaxExtendRel * sqrtf(cov_term * cov_term + ut_w_delta * mean_term * mean_term) +
+            1.5f;
+        const float r_cull_norm = (active_r_px + pad_px) / min_focal;
+        if (!(r_cull_norm > 0.0f && r_cull_norm < max_norm_dist)) {
+            return max_ang;
+        }
+        bool conv = false;
+        const float theta_cull =
+            geosun::splat::core::fisheye::eval_fisheye_inverse_bounded<8>(
+                f_poly,
+                df_poly,
+                max_ang / max_norm_dist,
+                max_ang,
+                max_norm_dist,
+                r_cull_norm,
+                conv);
+        return (conv && theta_cull > 0.0f && theta_cull < max_ang) ? theta_cull : max_ang;
+    }
+
+    template <UtCameraTag kCamTag, bool kRollingShutter, bool kRequireAllSigma, bool kCalcMip = false>
     __device__ __noinline__ bool chunk_aabb_is_culled(
         const float4 a0,
         const float4 a1,
@@ -136,8 +272,21 @@ namespace gsplat_lfs {
         const float in_image_margin_factor,
         const float max_ang,
         const float half_rot,
+        const float trans_total,
         const float trans_err,
-        const float fisheye_min_cos_global) {
+        const float fisheye_min_cos_global,
+        const float active_r_px,
+        const float chunk_max_log_scale,
+        const float k1,
+        const float k2,
+        const float k3,
+        const float k4,
+        const float ut_alpha,
+        const float ut_beta,
+        const float ut_kappa,
+        const ShutterType rs_type,
+        float* out_block_min_cos,
+        float* out_block_min_d) {
         // Empty / all-non-finite block: every splat fails finite depth check.
         if (a0.x > a1.x || a0.y > a1.y || a0.z > a1.z) {
             return true;
@@ -231,14 +380,36 @@ namespace gsplat_lfs {
             }
 
             if constexpr (kRequireAllSigma && kIsFisheye) {
+                float eff_max_ang = max_ang;
+                if constexpr (kCamTag == UtCameraTag::FISHEYE && !kCalcMip) {
+                    if (active_r_px > 0.0f) {
+                        eff_max_ang = compute_fisheye_active_cone_angle<kRollingShutter>(
+                            active_r_px, chunk_max_log_scale, d_min, max_ang,
+                            focal_length, k1, k2, k3, k4,
+                            ut_alpha, ut_beta, ut_kappa,
+                            half_rot, trans_total, trans_err,
+                            image_width, image_height, rs_type);
+                    }
+                }
                 float min_cos = fisheye_min_cos_global;
                 if constexpr (kRollingShutter) {
                     if (!(d_min > trans_err)) {
                         return false;
                     }
                     const float disp_ang = asinf(fminf(1.0f, trans_err / d_min));
-                    const float guard_ang = fminf(max_ang + half_rot + disp_ang + 5e-3f, static_cast<float>(PI));
+                    const float guard_ang = fminf(eff_max_ang + half_rot + disp_ang + 5e-3f, static_cast<float>(PI));
                     min_cos = (guard_ang >= static_cast<float>(PI) - 1e-6f) ? -2.0f : cosf(guard_ang);
+                } else if (eff_max_ang < max_ang) {
+                    const float guard_ang = fminf(eff_max_ang + 1e-3f, static_cast<float>(PI));
+                    min_cos = (guard_ang >= static_cast<float>(PI) - 1e-6f) ? -2.0f : cosf(guard_ang);
+                }
+                if (out_block_min_cos != nullptr && min_cos > fisheye_min_cos_global) {
+                    // Since every splat in this chunk has depth >= d_min and scale <= chunk_max_scale,
+                    // min_cos is strictly conservative for every splat in the chunk!
+                    *out_block_min_cos = min_cos;
+                    if (out_block_min_d != nullptr) {
+                        *out_block_min_d = 0.0f;
+                    }
                 }
                 if (min_cos > -1.0f) {
                     if (z_hi < 0.0f) {
@@ -310,7 +481,9 @@ namespace gsplat_lfs {
         const uint32_t* __restrict__ tile_sub_masks = nullptr,
         const uint32_t tile_size = 0u,
         const uint32_t num_tiles_x = 0u,
-        const uint32_t num_tiles_y = 0u
+        const uint32_t num_tiles_y = 0u,
+        const float* __restrict__ chunk_max_log_scale = nullptr,
+        const uint32_t* __restrict__ d_active_max_r_px_bits = nullptr
     ) {
         using CameraModelT = typename UtCameraModelSelector<kCamTag>::Type;
 
@@ -353,19 +526,20 @@ namespace gsplat_lfs {
 
             float max_ang = 0.0f;
             float half_rot = 0.0f;
+            float trans_total = 0.0f;
             float trans_err = 0.0f;
+            float k1 = 0.0f, k2 = 0.0f, k3 = 0.0f, k4 = 0.0f;
             s_rs_cull_min_d = 0.0f;
             if constexpr (kCamTag == UtCameraTag::FISHEYE || kCamTag == UtCameraTag::THIN_PRISM_FISHEYE) {
+                if (radial_coeffs != nullptr) {
+                    k1 = radial_coeffs[cid * 4 + 0];
+                    k2 = radial_coeffs[cid * 4 + 1];
+                    k3 = radial_coeffs[cid * 4 + 2];
+                    k4 = radial_coeffs[cid * 4 + 3];
+                }
                 if (precomputed_fisheye_max_angle > 0.0f) {
                     max_ang = precomputed_fisheye_max_angle;
                 } else {
-                    float k1 = 0.0f, k2 = 0.0f, k3 = 0.0f, k4 = 0.0f;
-                    if (radial_coeffs != nullptr) {
-                        k1 = radial_coeffs[cid * 4 + 0];
-                        k2 = radial_coeffs[cid * 4 + 1];
-                        k3 = radial_coeffs[cid * 4 + 2];
-                        k4 = radial_coeffs[cid * 4 + 3];
-                    }
                     const float max_diag_x = fmaxf(static_cast<float>(image_width) - principal_point.x, principal_point.x);
                     const float max_diag_y = fmaxf(static_cast<float>(image_height) - principal_point.y, principal_point.y);
                     const float max_r_px = sqrtf(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
@@ -376,11 +550,24 @@ namespace gsplat_lfs {
                     const float guard_ang = fminf(max_ang + 1e-3f, static_cast<float>(PI));
                     s_fisheye_min_cos = (guard_ang >= static_cast<float>(PI) - 1e-6f) ? -2.0f : cosf(guard_ang);
                 } else {
-                    // Conservative angular bound from mid_pose to any shutter time t in [0, 1].
-                    // World camera center C(t) is interpolated linearly, so |C(t) - C(0.5)| <= 0.5 |c_end - c_start|.
+                    // Conservative angular bound from mid_pose to any valid shutter time t.
+                    // shutter_relative_frame_time does not clamp to [0, 1], so points accepted inside the
+                    // in_image_margin_factor band can reach |t - 0.5| <= 0.5 + margin * res / (res - 1).
+                    const bool along_x =
+                        (rs_type == ShutterType::ROLLING_LEFT_TO_RIGHT ||
+                         rs_type == ShutterType::ROLLING_RIGHT_TO_LEFT);
+                    const uint32_t shutter_res = along_x ? image_width : image_height;
+                    const float margin_pos = fmaxf(0.0f, ut_params.in_image_margin_factor);
+                    const float margin_t =
+                        (shutter_res > 1u && margin_pos > 0.0f)
+                            ? (margin_pos * static_cast<float>(shutter_res) /
+                               static_cast<float>(shutter_res - 1u))
+                            : margin_pos;
+                    const float rs_half_span = 0.5f + margin_t;
                     const float cos_half = fminf(1.0f, fabsf(glm::dot(rs_ptr->q_start, rs_ptr->q_end)));
-                    half_rot = acosf(cos_half);
-                    trans_err = 0.5f * glm::length(rs_ptr->c_end - rs_ptr->c_start) + 1e-3f;
+                    half_rot = 2.0f * rs_half_span * acosf(cos_half);
+                    trans_total = glm::length(rs_ptr->c_end - rs_ptr->c_start);
+                    trans_err = rs_half_span * trans_total + 1e-3f;
                     const float min_d = fmaxf(near_plane, 8.0f * trans_err);
                     s_rs_cull_min_d = min_d;
                     const float disp_ang = asinf(fminf(1.0f, trans_err / fmaxf(min_d, 1e-6f)));
@@ -396,13 +583,31 @@ namespace gsplat_lfs {
                 if (chunk_aabb != nullptr) {
                     const float4 a0 = chunk_aabb[static_cast<size_t>(blockIdx.x) * 2u + 0u];
                     const float4 a1 = chunk_aabb[static_cast<size_t>(blockIdx.x) * 2u + 1u];
-                    block_culled = chunk_aabb_is_culled<kCamTag, kRollingShutter, kRequireAllSigma>(
+                    float active_r = 0.0f;
+                    float chunk_max_ls = 100.0f;
+                    if constexpr (kUseTileMask && !kCalcMip && kRequireAllSigma &&
+                                  kCamTag == UtCameraTag::FISHEYE) {
+                        if (d_active_max_r_px_bits != nullptr && chunk_max_log_scale != nullptr) {
+                            active_r = __uint_as_float(__ldg(d_active_max_r_px_bits));
+                            chunk_max_ls = chunk_max_log_scale[blockIdx.x];
+                        }
+                    }
+                    float block_min_cos = s_fisheye_min_cos;
+                    float block_min_d = s_rs_cull_min_d;
+                    block_culled = chunk_aabb_is_culled<kCamTag, kRollingShutter, kRequireAllSigma, kCalcMip>(
                         a0, a1, R_mid_local, mid_pose.c,
                         near_plane, far_plane,
                         focal_length, principal_point,
                         image_width, image_height,
                         ut_params.in_image_margin_factor,
-                        max_ang, half_rot, trans_err, s_fisheye_min_cos);
+                        max_ang, half_rot, trans_total, trans_err, s_fisheye_min_cos,
+                        active_r, chunk_max_ls, k1, k2, k3, k4,
+                        ut_params.alpha, ut_params.beta, ut_params.kappa, rs_type,
+                        &block_min_cos, &block_min_d);
+                    if (!block_culled) {
+                        s_fisheye_min_cos = block_min_cos;
+                        s_rs_cull_min_d = block_min_d;
+                    }
                     if (block_culled && d_culled_blocks_out != nullptr) {
                         atomicAdd(d_culled_blocks_out, 1u);
                     }
@@ -876,7 +1081,9 @@ namespace gsplat_lfs {
             const uint32_t* tile_sub_masks = nullptr,
             uint32_t tile_size = 0u,
             uint32_t num_tiles_x = 0u,
-            uint32_t num_tiles_y = 0u) {
+            uint32_t num_tiles_y = 0u,
+            const float* chunk_max_log_scale = nullptr,
+            const uint32_t* d_active_max_r_px_bits = nullptr) {
             if (count == 0 || C == 0) {
                 return;
             }
@@ -909,7 +1116,9 @@ namespace gsplat_lfs {
                             tile_sub_masks,
                             tile_size,
                             num_tiles_x,
-                            num_tiles_y);
+                            num_tiles_y,
+                            chunk_max_log_scale,
+                            d_active_max_r_px_bits);
                 };
                 auto run = [&]<bool kMip, bool kReqAll>() {
                     if constexpr (kCompact) {
@@ -1167,7 +1376,9 @@ namespace gsplat_lfs {
         const uint32_t* tile_sub_masks,
         uint32_t tile_size,
         uint32_t num_tiles_x,
-        uint32_t num_tiles_y) {
+        uint32_t num_tiles_y,
+        const float* chunk_max_log_scale,
+        const uint32_t* d_active_max_r_px_bits) {
         if (d_culled_blocks_out == d_nnz_out + 1) {
             LFS_CUDA_CHECK_MSG(
                 cudaMemsetAsync(d_nnz_out, 0, 2u * sizeof(uint32_t), stream),
@@ -1197,7 +1408,8 @@ namespace gsplat_lfs {
             compensations_out, dilations_out, stream,
             max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out,
             chunk_aabb, d_culled_blocks_out, precomputed_fisheye_max_angle,
-            tile_sub_masks, tile_size, num_tiles_x, num_tiles_y);
+            tile_sub_masks, tile_size, num_tiles_x, num_tiles_y,
+            chunk_max_log_scale, d_active_max_r_px_bits);
     }
 
     void launch_scatter_gid_to_vis(

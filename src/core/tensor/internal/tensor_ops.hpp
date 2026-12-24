@@ -425,6 +425,10 @@ namespace geosun::splat::core::tensor_ops {
                                           const size_t* shape, size_t rank, int dim,
                                           size_t index_size, int boundary_mode, cudaStream_t stream);
 
+    LFS_CORE_API void launch_index_select(const __half* input, const int* indices, __half* output,
+                                          const size_t* shape, size_t rank, int dim,
+                                          size_t index_size, int boundary_mode, cudaStream_t stream);
+
     LFS_CORE_API void launch_index_select(const int64_t* input, const int* indices, int64_t* output,
                                           const size_t* shape, size_t rank, int dim,
                                           size_t index_size, int boundary_mode, cudaStream_t stream);
@@ -523,6 +527,8 @@ namespace geosun::splat::core::tensor_ops {
     extern template void launch_index_put_rows<T, I>(T*, const I*, const T*, size_t, size_t, size_t, cudaStream_t);
     LFS_INDEX_PUT_ROWS(float, int)
     LFS_INDEX_PUT_ROWS(float, int64_t)
+    LFS_INDEX_PUT_ROWS(__half, int)
+    LFS_INDEX_PUT_ROWS(__half, int64_t)
     LFS_INDEX_PUT_ROWS(unsigned char, int)
     LFS_INDEX_PUT_ROWS(unsigned char, int64_t)
     LFS_INDEX_PUT_ROWS(int, int)
@@ -615,6 +621,8 @@ namespace geosun::splat::core::tensor_ops {
 
     LFS_CORE_API bool has_nan_gpu(const float* data, size_t n, cudaStream_t stream = nullptr);
     LFS_CORE_API bool has_inf_gpu(const float* data, size_t n, cudaStream_t stream = nullptr);
+    LFS_CORE_API bool has_nan_gpu(const __half* data, size_t n, cudaStream_t stream = nullptr);
+    LFS_CORE_API bool has_inf_gpu(const __half* data, size_t n, cudaStream_t stream = nullptr);
     LFS_CORE_API bool release_nan_check_thread_buffers() noexcept;
     LFS_CORE_API void set_nan_check_host_allocation_failure_for_testing(bool fail);
 

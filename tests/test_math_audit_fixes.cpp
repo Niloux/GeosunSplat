@@ -554,7 +554,8 @@ TEST(MathAuditFixes, PostprocessCompactionPreservesSphericalBeta) {
     const std::array<size_t, 3> kept = {1, 4, 6};
     for (size_t r = 0; r < 3; ++r) {
         for (size_t c = 0; c < 12; ++c) {
-            EXPECT_FLOAT_EQ(got_sb[r * 12 + c], sb_vals[kept[r] * 12 + c]);
+            const float expected = sb_vals[kept[r] * 12 + c];
+            EXPECT_NEAR(got_sb[r * 12 + c], expected, std::max(1e-3f, 1e-3f * std::fabs(expected)));
         }
     }
 }

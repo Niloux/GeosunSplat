@@ -3931,7 +3931,10 @@ namespace geosun::splat::io {
                 }
                 if (has_sb && sb_params.is_valid() && sb_params.numel() > 0) {
                     const int rows = static_cast<int>(sb_params.size(0));
-                    Tensor sb_channel_major = sb_params
+                    Tensor sb_f32 = sb_params.dtype() == DataType::Float32
+                                        ? sb_params
+                                        : sb_params.to(DataType::Float32);
+                    Tensor sb_channel_major = sb_f32
                                                   .reshape({rows, sb_lobes, SplatData::SB_PARAMS_PER_LOBE})
                                                   .permute({0, 2, 1})
                                                   .contiguous()

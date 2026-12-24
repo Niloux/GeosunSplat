@@ -483,38 +483,48 @@ namespace geosun::splat::core {
             }
         }
         void invalidate_chunk_aabb() noexcept {
-            {
-                std::scoped_lock lock(_chunk_aabb_mutex);
-                _chunk_aabb_valid = false;
-                _chunk_aabb_n = 0;
-            }
-            invalidate_chunk_max_log_scale();
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            _chunk_aabb_valid = false;
+            _chunk_aabb_n = 0;
+            _chunk_max_log_scale_valid = false;
+            _chunk_max_log_scale_n = 0;
         }
         // Per-256-splat max log-scale cache ([n_blocks] float32) paired with _chunk_aabb
-        // for conservative hierarchical culling in culled front screen-share scans.
+        // for conservative hierarchical culling in proj_ut and culled front screen-share scans.
         [[nodiscard]] bool has_valid_chunk_max_log_scale(std::size_t n) const noexcept {
-            if (!_chunk_max_log_scale_valid || _chunk_max_log_scale_n != n || n == 0 ||
-                !_chunk_max_log_scale.is_valid() || _chunk_max_log_scale.device() != Device::CUDA ||
-                _chunk_max_log_scale.dtype() != DataType::Float32 || !_chunk_max_log_scale.is_contiguous()) {
-                return false;
-            }
-            const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
-            return _chunk_max_log_scale.numel() >= need_blocks;
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return has_valid_chunk_max_log_scale_unlocked(n);
+        }
+        [[nodiscard]] Tensor snapshot_valid_chunk_max_log_scale(std::size_t n) const noexcept {
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return has_valid_chunk_max_log_scale_unlocked(n) ? _chunk_max_log_scale : Tensor{};
         }
         [[nodiscard]] float* chunk_max_log_scale_ptr_if_valid(std::size_t n) noexcept {
-            return has_valid_chunk_max_log_scale(n) ? _chunk_max_log_scale.ptr<float>() : nullptr;
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return has_valid_chunk_max_log_scale_unlocked(n) ? _chunk_max_log_scale.ptr<float>() : nullptr;
         }
         [[nodiscard]] const float* chunk_max_log_scale_ptr_if_valid(std::size_t n) const noexcept {
-            return has_valid_chunk_max_log_scale(n) ? _chunk_max_log_scale.ptr<float>() : nullptr;
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            return has_valid_chunk_max_log_scale_unlocked(n) ? _chunk_max_log_scale.ptr<float>() : nullptr;
         }
         [[nodiscard]] Tensor& chunk_max_log_scale_tensor() noexcept { return _chunk_max_log_scale; }
         [[nodiscard]] const Tensor& chunk_max_log_scale_tensor() const noexcept { return _chunk_max_log_scale; }
         float* ensure_chunk_max_log_scale(std::size_t n, cudaStream_t stream);
-        void mark_chunk_max_log_scale_valid(std::size_t n) noexcept {
-            _chunk_max_log_scale_n = n;
-            _chunk_max_log_scale_valid = (n > 0 && _chunk_max_log_scale.is_valid());
+        void mark_chunk_max_log_scale_valid(std::size_t n, cudaStream_t stream = nullptr) noexcept {
+            std::scoped_lock lock(_chunk_aabb_mutex);
+            if (n > 0 && _chunk_max_log_scale.is_valid()) {
+                if (stream != nullptr) {
+                    _chunk_max_log_scale.set_stream(stream);
+                }
+                _chunk_max_log_scale_n = n;
+                _chunk_max_log_scale_valid = true;
+            } else {
+                _chunk_max_log_scale_n = 0;
+                _chunk_max_log_scale_valid = false;
+            }
         }
         void invalidate_chunk_max_log_scale() noexcept {
+            std::scoped_lock lock(_chunk_aabb_mutex);
             _chunk_max_log_scale_valid = false;
             _chunk_max_log_scale_n = 0;
         }
@@ -574,7 +584,7 @@ namespace geosun::splat::core {
         Tensor _scaling;
         Tensor _rotation;
         Tensor _opacity;
-        // Spherical Beta lobes, dense [N, _sb_lobes * 6]; empty when disabled.
+        // Spherical Beta lobes, dense Float16 [N, _sb_lobes * 6]; empty when disabled.
         Tensor _sb_params;
         int _sb_lobes = 0;
 
@@ -599,6 +609,15 @@ namespace geosun::splat::core {
             }
             const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
             return _chunk_aabb.numel() >= need_blocks * 8u;
+        }
+        [[nodiscard]] bool has_valid_chunk_max_log_scale_unlocked(std::size_t n) const noexcept {
+            if (!_chunk_max_log_scale_valid || _chunk_max_log_scale_n != n || n == 0 ||
+                !_chunk_max_log_scale.is_valid() || _chunk_max_log_scale.device() != Device::CUDA ||
+                _chunk_max_log_scale.dtype() != DataType::Float32 || !_chunk_max_log_scale.is_contiguous()) {
+                return false;
+            }
+            const std::size_t need_blocks = (n + kChunkAabbBlockSize - 1u) / kChunkAabbBlockSize;
+            return _chunk_max_log_scale.numel() >= need_blocks;
         }
 
         // Per-256-splat world AABB cache ([cap_blocks, 8] float32 = float4 min/max pairs).

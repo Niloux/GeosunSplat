@@ -7,15 +7,21 @@
 #include "adam_api.h"
 #include "training/core/warp_reduce.cuh"
 #include "training/effective_rank.cuh"
+#include "training/fp16_sr.cuh"
 #include "training/joint_adam_codec.cuh"
 #include "training/mean_step_scale.cuh"
 #include "training/ray_depth_step.cuh"
 #include "training/screen_share.cuh"
 
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <limits>
+#include <type_traits>
 
 namespace fast_lfs::optimizer::kernels::adam {
+
+    using geosun::splat::training::fp16_sr::float_to_half_sr_f32;
+    using geosun::splat::training::fp16_sr::wrap_angle_pi_f32;
 
     inline constexpr int kMaxContiguousBatch = 6;
 
@@ -92,9 +98,9 @@ namespace fast_lfs::optimizer::kernels::adam {
     // one joint-bounds row with zero shared memory and zero __syncthreads().
     // Crop-damped rows with zero lr skip the Adam update but still
     // re-encode under the new warp bounds.
-    template <int BITS, int MAX_ATTR = 16>
+    template <typename ParamT, int BITS, int MAX_ATTR = 16>
     __global__ void adam_step_joint_contiguous_cu(
-        float* param,
+        ParamT* param,
         uint8_t* packed,
         float* bounds, // float4 per 32-splat warp
         const float* param_grad,
@@ -153,15 +159,17 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float beta2_comp = 1.0f - beta2;
 
         if (in_range) {
-            const bool has_ss = (screen_share_max != nullptr && prim < screen_share_n);
+            const bool has_ss = (std::is_same_v<ParamT, float> && screen_share_max != nullptr && prim < screen_share_n);
             const float ss_val = has_ss ? screen_share_max[prim] : 0.0f;
             float ss_scale[3] = {0.0f, 0.0f, 0.0f};
             float ss_smax = 0.0f;
-            if (has_ss && row == 3) {
-                ss_scale[0] = param[static_cast<int64_t>(prim) * 3 + 0];
-                ss_scale[1] = param[static_cast<int64_t>(prim) * 3 + 1];
-                ss_scale[2] = param[static_cast<int64_t>(prim) * 3 + 2];
-                ss_smax = fmaxf(ss_scale[0], fmaxf(ss_scale[1], ss_scale[2]));
+            if constexpr (std::is_same_v<ParamT, float>) {
+                if (has_ss && row == 3) {
+                    ss_scale[0] = param[static_cast<int64_t>(prim) * 3 + 0];
+                    ss_scale[1] = param[static_cast<int64_t>(prim) * 3 + 1];
+                    ss_scale[2] = param[static_cast<int64_t>(prim) * 3 + 2];
+                    ss_smax = fmaxf(ss_scale[0], fmaxf(ss_scale[1], ss_scale[2]));
+                }
             }
 #pragma unroll
             for (int i = 0; i < kMaxAttr; ++i) {
@@ -190,7 +198,22 @@ namespace fast_lfs::optimizer::kernels::adam {
                     const float denom = sqrt_v * bias_correction2_sqrt_rcp + eps;
                     const float comp_mult =
                         sb_comp_lr ? (((i % 6) < 3) ? 1.0f : (((i % 6) < 5) ? 5.0f : 2.0f)) : 1.0f;
-                    param[static_cast<int64_t>(prim) * n_attr + i] -= (step_size * comp_mult) * m / denom;
+                    const float step_delta = (step_size * comp_mult) * m / denom;
+                    if constexpr (std::is_same_v<ParamT, __half>) {
+                        if (step_delta != 0.0f) {
+                            const __half orig_h = param[cell];
+                            float updated = __half2float(orig_h) - step_delta;
+                            if (sb_comp_lr && ((i % 6) == 3 || (i % 6) == 4)) {
+                                updated = wrap_angle_pi_f32(updated);
+                            }
+                            const __half new_h = float_to_half_sr_f32(updated, sr_seed, cell);
+                            if (__half_as_ushort(new_h) != __half_as_ushort(orig_h)) {
+                                param[cell] = new_h;
+                            }
+                        }
+                    } else {
+                        param[cell] -= step_delta;
+                    }
                     const float2 prim_us = C::g1g2_to_us_with_sqrt(m, sqrt_v);
                     us_u[i] = prim_us.x;
                     us_s[i] = prim_us.y;
@@ -208,14 +231,16 @@ namespace fast_lfs::optimizer::kernels::adam {
                     local_s_max = fmaxf(local_s_max, prim_us.y);
                 }
             }
-            if (has_ss && row == 3 && apply_step && ss_val > 0.0f) {
-                const int64_t base_cell = static_cast<int64_t>(prim) * 3;
-                const float new_smax = fmaxf(
-                    param[base_cell + 0], fmaxf(param[base_cell + 1], param[base_cell + 2]));
-                const float synced_ss = geosun::splat::training::screen_share_after_log_scale_change(
-                    ss_val, ss_smax, new_smax);
-                if (synced_ss != ss_val) {
-                    screen_share_max[prim] = synced_ss;
+            if constexpr (std::is_same_v<ParamT, float>) {
+                if (has_ss && row == 3 && apply_step && ss_val > 0.0f) {
+                    const int64_t base_cell = static_cast<int64_t>(prim) * 3;
+                    const float new_smax = fmaxf(
+                        param[base_cell + 0], fmaxf(param[base_cell + 1], param[base_cell + 2]));
+                    const float synced_ss = geosun::splat::training::screen_share_after_log_scale_change(
+                        ss_val, ss_smax, new_smax);
+                    if (synced_ss != ss_val) {
+                        screen_share_max[prim] = synced_ss;
+                    }
                 }
             }
         }

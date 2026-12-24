@@ -800,11 +800,14 @@ namespace geosun::splat::training {
         info.set_name("splat.densification_info");
     }
 
-    geosun::splat::core::Tensor zero_splat_vector(const size_t n, const geosun::splat::core::Device device) {
+    geosun::splat::core::Tensor zero_splat_vector(
+        const size_t n,
+        const geosun::splat::core::Device device,
+        const geosun::splat::core::DataType dtype) {
         if (device != geosun::splat::core::Device::CUDA) {
-            return geosun::splat::core::Tensor::zeros({n}, device);
+            return geosun::splat::core::Tensor::zeros({n}, device, dtype);
         }
-        auto tensor = geosun::splat::core::Tensor::empty_exact({n}, geosun::splat::core::DataType::Float32);
+        auto tensor = geosun::splat::core::Tensor::empty_exact({n}, dtype);
         tensor.zero_();
         return tensor;
     }
@@ -819,7 +822,7 @@ namespace geosun::splat::training {
             return;
         }
         if (tensor.device() != Device::CUDA) {
-            tensor = Tensor::cat(std::vector<Tensor>{tensor, zero_splat_vector(new_n - rows, tensor.device())}, 0);
+            tensor = Tensor::cat(std::vector<Tensor>{tensor, zero_splat_vector(new_n - rows, tensor.device(), tensor.dtype())}, 0);
             return;
         }
         if (tensor.capacity() >= new_n) {

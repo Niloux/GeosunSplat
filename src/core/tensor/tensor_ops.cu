@@ -2991,6 +2991,8 @@ namespace geosun::splat::core::tensor_ops {
     // Explicit instantiations
     template void launch_fill_strided<float>(
         float*, float, const std::vector<size_t>&, const std::vector<size_t>&, size_t, size_t, cudaStream_t);
+    template void launch_fill_strided<__half>(
+        __half*, __half, const std::vector<size_t>&, const std::vector<size_t>&, size_t, size_t, cudaStream_t);
     template void launch_fill_strided<int>(
         int*, int, const std::vector<size_t>&, const std::vector<size_t>&, size_t, size_t, cudaStream_t);
     template void launch_fill_strided<unsigned char>(
@@ -3060,6 +3062,64 @@ namespace geosun::splat::core::tensor_ops {
                 return;
             const float val = data[remainder_start + thread_id];
             if (matches_special_value(val, check_nan)) {
+                atomicExch(result, 1);
+            }
+        }
+    }
+
+    __device__ __forceinline__ bool matches_special_value_half_bits(uint16_t bits, bool check_nan) {
+        if ((bits & 0x7c00u) != 0x7c00u) {
+            return false;
+        }
+        const uint16_t mantissa = bits & 0x03ffu;
+        return check_nan ? (mantissa != 0u) : (mantissa == 0u);
+    }
+
+    __global__ void check_special_value_half_kernel(
+        const __half* __restrict__ data,
+        size_t n,
+        int* __restrict__ result,
+        bool check_nan) {
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             idx < n;
+             idx += stride) {
+            if (*result != 0)
+                return;
+            if (matches_special_value_half_bits(__half_as_ushort(data[idx]), check_nan)) {
+                atomicExch(result, 1);
+                return;
+            }
+        }
+    }
+
+    __global__ void check_special_value_half_kernel_vec4(
+        const __half* __restrict__ data,
+        size_t n,
+        int* __restrict__ result,
+        bool check_nan) {
+        const size_t n_vec4 = n / 4;
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        for (size_t vec_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             vec_idx < n_vec4;
+             vec_idx += stride) {
+            if (*result != 0)
+                return;
+            const uint2 packed = reinterpret_cast<const uint2*>(data)[vec_idx];
+            if (matches_special_value_half_bits(static_cast<uint16_t>(packed.x & 0xffffu), check_nan) ||
+                matches_special_value_half_bits(static_cast<uint16_t>(packed.x >> 16), check_nan) ||
+                matches_special_value_half_bits(static_cast<uint16_t>(packed.y & 0xffffu), check_nan) ||
+                matches_special_value_half_bits(static_cast<uint16_t>(packed.y >> 16), check_nan)) {
+                atomicExch(result, 1);
+                return;
+            }
+        }
+        const size_t remainder_start = n_vec4 * 4;
+        const size_t thread_id = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (thread_id < (n - remainder_start) && remainder_start + thread_id < n) {
+            if (*result != 0)
+                return;
+            if (matches_special_value_half_bits(__half_as_ushort(data[remainder_start + thread_id]), check_nan)) {
                 atomicExch(result, 1);
             }
         }
@@ -3188,6 +3248,34 @@ namespace geosun::splat::core::tensor_ops {
 
             return *h_result != 0;
         }
+        bool has_special_value_half_gpu(const __half* data, size_t n, cudaStream_t stream, bool check_nan) {
+            if (n == 0)
+                return false;
+
+            g_nan_check_buffers.init();
+            int* d_result = g_nan_check_buffers.d_result;
+            int* h_result = g_nan_check_buffers.h_result_pinned;
+
+            *h_result = 0;
+            LFS_CUDA_CHECK(cudaMemcpyAsync(d_result, h_result, sizeof(int), cudaMemcpyHostToDevice, stream));
+
+            constexpr int BLOCK_SIZE = 256;
+            constexpr int MAX_BLOCKS = 1024;
+            if (n >= 1024 && (reinterpret_cast<uintptr_t>(data) % 8) == 0) {
+                const size_t n_vec4 = (n + 3) / 4;
+                const int num_blocks = std::min(static_cast<int>((n_vec4 + BLOCK_SIZE - 1) / BLOCK_SIZE), MAX_BLOCKS);
+                check_special_value_half_kernel_vec4<<<num_blocks, BLOCK_SIZE, 0, stream>>>(data, n, d_result, check_nan);
+                LFS_CUDA_LAUNCH_CHECK(stream, "tensor.ops.check_special_value_half_vec4");
+            } else {
+                const int num_blocks = std::min(static_cast<int>((n + BLOCK_SIZE - 1) / BLOCK_SIZE), MAX_BLOCKS);
+                check_special_value_half_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(data, n, d_result, check_nan);
+                LFS_CUDA_LAUNCH_CHECK(stream, "tensor.ops.check_special_value_half_scalar");
+            }
+
+            LFS_CUDA_CHECK(cudaMemcpyAsync(h_result, d_result, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+            return *h_result != 0;
+        }
     } // namespace
 
     bool has_nan_gpu(const float* data, size_t n, cudaStream_t stream) {
@@ -3196,6 +3284,14 @@ namespace geosun::splat::core::tensor_ops {
 
     bool has_inf_gpu(const float* data, size_t n, cudaStream_t stream) {
         return has_special_value_gpu(data, n, stream, false);
+    }
+
+    bool has_nan_gpu(const __half* data, size_t n, cudaStream_t stream) {
+        return has_special_value_half_gpu(data, n, stream, true);
+    }
+
+    bool has_inf_gpu(const __half* data, size_t n, cudaStream_t stream) {
+        return has_special_value_half_gpu(data, n, stream, false);
     }
 
 } // namespace geosun::splat::core::tensor_ops

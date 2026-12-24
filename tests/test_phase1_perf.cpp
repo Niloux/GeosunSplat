@@ -466,7 +466,10 @@ namespace {
         opt.add_new_params(ParamType::Scaling, Tensor::full({kAdd, 3}, -2.0f, Device::CUDA), true);
         opt.add_new_params(ParamType::Rotation, Tensor::zeros({kAdd, 4}, Device::CUDA), true);
         opt.add_new_params(ParamType::Opacity, Tensor::zeros({kAdd, 1}, Device::CUDA), true);
-        opt.add_new_params(ParamType::SbParams, SplatData::make_spherical_beta_rows(kAdd, 2, 7u, 0.1f).cuda(), true);
+        opt.add_new_params(
+            ParamType::SbParams,
+            SplatData::make_spherical_beta_rows(kAdd, 2, 7u, 0.1f).cuda().to(DataType::Float16),
+            true);
 
         // Neither Sh0 nor SbParams grad should have been reallocated to kNewN during growth
         const auto* sh0_state = opt.get_state(ParamType::Sh0);
@@ -4339,7 +4342,7 @@ namespace {
         const Tensor d_quats = Tensor::from_vector(h_quats, {kN, 4}, Device::CUDA);
         const Tensor d_scales = Tensor::from_vector(h_scales, {kN, 3}, Device::CUDA);
         const Tensor d_sh0 = Tensor::from_vector(h_sh0, {kN, 3}, Device::CUDA);
-        const Tensor d_sb = Tensor::from_vector(h_sb, {kN, kSbLobes * 6}, Device::CUDA);
+        const Tensor d_sb = Tensor::from_vector(h_sb, {kN, kSbLobes * 6}, Device::CUDA).to(DataType::Float16);
         const Tensor d_vis = Tensor::from_vector(h_vis, {kNnz}, Device::CUDA);
         const Tensor d_radii = Tensor::from_vector(h_radii, {kNnz, 2}, Device::CUDA);
         const Tensor d_vm = Tensor::from_vector(
@@ -4362,7 +4365,7 @@ namespace {
                     1u, kNnz, col_ref.ptr<float>(), ch, nullptr, d_radii.ptr<int32_t>(), d_vis.ptr<int32_t>());
                 if (use_sb) {
                     gsplat_lfs::launch_spherical_beta_add_fwd_kernel(
-                        dirs_ref.ptr<float>(), d_sb.ptr<float>(), d_radii.ptr<int32_t>(),
+                        dirs_ref.ptr<float>(), d_sb.ptr<__half>(), d_radii.ptr<int32_t>(),
                         kSbLobes, 1u, kNnz, ch, col_ref.ptr<float>(), nullptr, d_vis.ptr<int32_t>());
                 }
                 if (ch >= 4u) {
@@ -4376,7 +4379,7 @@ namespace {
                 Tensor col_fused = Tensor::full({kNnz, ch}, -99.0f, Device::CUDA);
                 gsplat_lfs::eval_visible_splat_features_fwd(
                     d_means.ptr<float>(), d_quats.ptr<float>(), d_scales.ptr<float>(),
-                    d_sh0.ptr<float>(), use_sb ? d_sb.ptr<float>() : nullptr, use_sb ? kSbLobes : 0u,
+                    d_sh0.ptr<float>(), use_sb ? d_sb.ptr<__half>() : nullptr, use_sb ? kSbLobes : 0u,
                     d_vm.ptr<float>(), d_radii.ptr<int32_t>(), d_vis.ptr<int32_t>(),
                     kNnz, ch, use_sb ? dirs_fused.ptr<float>() : nullptr, col_fused.ptr<float>(), nullptr);
                 ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -4569,20 +4572,23 @@ namespace {
                 h_rc[i] = static_cast<float>(i % 7);
             }
             auto mk = [&](const std::vector<float>& v, TensorShape sh) { return Tensor::from_vector(v, sh, Device::CUDA); };
+            auto mk16 = [&](const std::vector<float>& v, TensorShape sh) {
+                return Tensor::from_vector(v, sh, Device::CUDA).to(DataType::Float16);
+            };
             Tensor rw0 = mk(h_rw, {kN}), rw1 = mk(h_rw, {kN});
             Tensor di0 = mk(h_di, {4, kN}), di1 = mk(h_di, {4, kN});
-            Tensor cv0 = mk(h_cv, {kN}), cv1 = mk(h_cv, {kN});
+            Tensor cv0 = mk16(h_cv, {kN}), cv1 = mk16(h_cv, {kN});
             Tensor sp0 = mk(h_sp, {kN}), sp1 = mk(h_sp, {kN});
-            Tensor pk0 = mk(h_pk, {kN}), pk1 = mk(h_pk, {kN});
-            Tensor rnd0 = mk(h_rnd, {kN}), rnd1 = mk(h_rnd, {kN});
-            Tensor rc0 = mk(h_rc, {kN}), rc1 = mk(h_rc, {kN});
+            Tensor pk0 = mk16(h_pk, {kN}), pk1 = mk16(h_pk, {kN});
+            Tensor rnd0 = mk16(h_rnd, {kN}), rnd1 = mk16(h_rnd, {kN});
+            Tensor rc0 = mk16(h_rc, {kN}), rc1 = mk16(h_rc, {kN});
 
             constexpr float kInvScale = 1.25f;
             launch_fold_densification_error_view_sum_and_zero_sparse(
-                rw0.ptr<float>(), di0.ptr<float>(), kN, vis.ptr<int32_t>(), vis.numel(), cv0.ptr<float>());
+                rw0.ptr<float>(), di0.ptr<float>(), kN, vis.ptr<int32_t>(), vis.numel(), cv0.ptr<__half>());
             launch_blend_peak_update_sparse(
-                sp0.ptr<float>(), pk0.ptr<float>(), rnd0.ptr<float>(), kInvScale, kN,
-                vis.ptr<int32_t>(), vis.numel(), nullptr, rc0.ptr<float>(), clear_peak);
+                sp0.ptr<float>(), pk0.ptr<__half>(), rnd0.ptr<__half>(), kInvScale, kN,
+                vis.ptr<int32_t>(), vis.numel(), nullptr, rc0.ptr<__half>(), clear_peak);
 
             MrnfPostBackwardSparseArgs args{};
             args.N = kN;
@@ -4590,11 +4596,11 @@ namespace {
             args.vis_count = vis.numel();
             args.refine_weight = rw1.ptr<float>();
             args.densification_info = di1.ptr<float>();
-            args.coverage_views = cv1.ptr<float>();
+            args.coverage_views = cv1.ptr<__half>();
             args.step_blend_peak = sp1.ptr<float>();
-            args.blend_peak = pk1.ptr<float>();
-            args.renders = rnd1.ptr<float>();
-            args.rendered_count = rc1.ptr<float>();
+            args.blend_peak = pk1.ptr<__half>();
+            args.renders = rnd1.ptr<__half>();
+            args.rendered_count = rc1.ptr<__half>();
             args.blend_peak_inv_scale = kInvScale;
             args.clear_step_peak = clear_peak;
             launch_mrnf_post_backward_sparse(args, nullptr);
