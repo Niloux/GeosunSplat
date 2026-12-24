@@ -176,15 +176,20 @@ namespace geosun::splat::app {
     };
 
     struct TelemetrySnapshot {
-        std::vector<float> loss_iters;
-        std::vector<float> loss_values;
-        std::vector<float> loss_ema_values;
-        std::vector<float> reg_iters;
-        std::vector<float> reg_scale_values;
-        std::vector<float> reg_opacity_values;
-        std::vector<float> reg_tv_values;
-        std::vector<float> reg_ppisp_values;
+        std::vector<float> iters;
+        std::vector<float> loss_total;
+        std::vector<float> loss_photo;
+        std::vector<float> loss_grad;
+        std::vector<float> loss_depth;
+        std::vector<float> loss_mask;
+        std::vector<float> loss_normal;
+        std::vector<float> loss_tv;
+        std::vector<float> loss_color_var;
+        std::vector<float> loss_other_reg;
+        std::vector<float> splats_millions;
         std::vector<EvalHistoryRecord> eval_history;
+        int resume_marker_iter = 0;
+        uint64_t revision = 0;
         double elapsed_seconds = 0.0;
         double recent_iters_per_sec = 0.0;
         double avg_iters_per_sec = 0.0;
@@ -452,12 +457,12 @@ namespace geosun::splat::app {
 
         TrainingStats stats() const;
         [[nodiscard]] geosun::splat::training::PerfSnapshot perf_snapshot() const;
+        [[nodiscard]] uint64_t telemetry_revision() const noexcept {
+            return telemetry_revision_.load(std::memory_order_acquire);
+        }
         [[nodiscard]] TelemetrySnapshot telemetry_snapshot() const;
         ModelSummary modelSummary() const;
         void clearError();
-        const std::vector<float>& lossIters() const noexcept { return loss_iters_; }
-        const std::vector<float>& lossValues() const noexcept { return loss_values_; }
-        const std::vector<float>& lossEmaValues() const noexcept { return loss_ema_values_; }
         const std::deque<LogLine>& logs() const noexcept { return log_lines_; }
         void clearLogs() { log_lines_.clear(); }
         bool consumeTrainingRenderDirty() noexcept { return training_render_dirty_.exchange(false); }
@@ -577,16 +582,22 @@ namespace geosun::splat::app {
         TrainingClockTracker clock_tracker_;
 
         mutable std::mutex telemetry_mutex_;
+        std::atomic<uint64_t> telemetry_revision_{0};
+        int last_render_dirty_iter_ = -1;
         int last_recorded_iter_ = -1;
-        int last_recorded_reg_iter_ = -1;
-        std::vector<float> loss_iters_;
-        std::vector<float> loss_values_;
-        std::vector<float> loss_ema_values_;
-        std::vector<float> reg_iters_;
-        std::vector<float> reg_scale_values_;
-        std::vector<float> reg_opacity_values_;
-        std::vector<float> reg_tv_values_;
-        std::vector<float> reg_ppisp_values_;
+        int resume_marker_iter_ = 0;
+        std::vector<float> tel_iters_;
+        std::vector<float> tel_loss_total_;
+        std::vector<float> tel_loss_photo_;
+        std::vector<float> tel_loss_grad_;
+        std::vector<float> tel_loss_depth_;
+        std::vector<float> tel_loss_mask_;
+        std::vector<float> tel_loss_normal_;
+        std::vector<float> tel_loss_tv_;
+        std::vector<float> tel_loss_color_var_;
+        std::vector<float> tel_loss_other_reg_;
+        std::vector<float> tel_splats_millions_;
+        std::vector<geosun::splat::training::LossTelemetrySample> drain_scratch_;
         static constexpr size_t kMaxTelemetrySamples = 4096;
 
         std::atomic<bool> training_render_dirty_{false};

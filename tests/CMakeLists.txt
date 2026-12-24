@@ -21,6 +21,7 @@ add_executable(geosunsplat_tests
     test_run_artifacts.cpp
     test_skybox_boundary.cpp
     test_spherical_beta.cpp
+    test_telemetry_curves.cpp
 )
 
 add_dependencies(geosunsplat_tests gsplat_git_version)

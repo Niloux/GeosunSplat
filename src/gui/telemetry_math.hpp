@@ -16,10 +16,39 @@
 
 namespace geosun::splat::gui::telemetry {
 
+    enum class LossChannel : size_t {
+        Total = 0,
+        Photo = 1,
+        Grad = 2,
+        Depth = 3,
+        Mask = 4,
+        Normal = 5,
+        Tv = 6,
+        Count = 7,
+    };
+
+    inline constexpr size_t kLossChannelCount = static_cast<size_t>(LossChannel::Count);
+
+    enum class EvalPlotMetric : int {
+        Psnr = 0,
+        Ssim = 1,
+        DepthAbsRel = 2,
+        NormalDeg = 3,
+        Flip = 4,
+        Lpips = 5,
+        Count = 6,
+    };
+
     struct AxisRange {
         double min_val = 0.0;
         double max_val = 1.0;
         bool valid = false;
+    };
+
+    struct PlotXViewState {
+        bool auto_follow = true;
+        double x_min = 0.0;
+        double x_max = 1.0;
     };
 
     inline int formatIterTick(double value, char* buff, int size, void* /*user_data*/) {
@@ -46,6 +75,71 @@ namespace geosun::splat::gui::telemetry {
         return std::snprintf(buff, static_cast<size_t>(size), "%.0f", value);
     }
 
+    inline int formatCompactValueTick(double value, char* buff, int size, void* /*user_data*/) {
+        if (!buff || size <= 0)
+            return 0;
+        if (!std::isfinite(value))
+            return std::snprintf(buff, static_cast<size_t>(size), "0");
+        const double av = std::abs(value);
+        if (av == 0.0)
+            return std::snprintf(buff, static_cast<size_t>(size), "0");
+        if (av >= 100.0)
+            return std::snprintf(buff, static_cast<size_t>(size), "%.0f", value);
+        if (av >= 10.0)
+            return std::snprintf(buff, static_cast<size_t>(size), "%.1f", value);
+        if (av >= 1.0)
+            return std::snprintf(buff, static_cast<size_t>(size), "%.2f", value);
+        if (av >= 0.01)
+            return std::snprintf(buff, static_cast<size_t>(size), "%.3f", value);
+        if (av >= 0.001)
+            return std::snprintf(buff, static_cast<size_t>(size), "%.4f", value);
+        return std::snprintf(buff, static_cast<size_t>(size), "%.0e", value);
+    }
+
+    inline bool hasMeaningfulData(std::span<const float> ys, float eps = 1e-6f) noexcept {
+        for (const float v : ys) {
+            if (std::isfinite(v) && std::abs(v) > eps) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline void downsampleChannelMean(
+        std::span<const float> src,
+        size_t max_pts,
+        std::vector<float>& out) {
+        const size_t n = src.size();
+        if (n == 0) {
+            out.clear();
+            return;
+        }
+        if (max_pts < 3 || n <= max_pts) {
+            out.assign(src.begin(), src.end());
+            return;
+        }
+        out.resize(max_pts);
+        out[0] = src[0];
+        out[max_pts - 1] = src[n - 1];
+        const size_t inner_bins = max_pts - 2;
+        const size_t inner_n = n - 2;
+        for (size_t b = 0; b < inner_bins; ++b) {
+            const size_t s = 1 + (b * inner_n) / inner_bins;
+            const size_t e = std::max(s + 1, 1 + ((b + 1) * inner_n) / inner_bins);
+            double sum = 0.0;
+            size_t cnt = 0;
+            for (size_t i = s; i < e; ++i) {
+                if (std::isfinite(src[i])) {
+                    sum += static_cast<double>(src[i]);
+                    ++cnt;
+                }
+            }
+            out[b + 1] = (cnt > 0)
+                             ? static_cast<float>(sum / static_cast<double>(cnt))
+                             : std::numeric_limits<float>::quiet_NaN();
+        }
+    }
+
     inline void computeSeriesEma(std::span<const float> src, float alpha, std::vector<float>& out) {
         out.resize(src.size());
         if (src.empty())
@@ -61,15 +155,6 @@ namespace geosun::splat::gui::telemetry {
             }
             out[i] = initialized ? cur : std::numeric_limits<float>::quiet_NaN();
         }
-    }
-
-    inline bool hasNegativeFinite(std::span<const float> ys) noexcept {
-        for (const float v : ys) {
-            if (std::isfinite(v) && v < -1e-7f) {
-                return true;
-            }
-        }
-        return false;
     }
 
     inline AxisRange computePaddedRange(
@@ -116,6 +201,106 @@ namespace geosun::splat::gui::telemetry {
         out.min_val = lo;
         out.max_val = hi;
         return out;
+    }
+
+    inline std::pair<size_t, size_t> visibleIndexWindow(
+        std::span<const float> xs,
+        double x_min,
+        double x_max) noexcept {
+        const size_t n = xs.size();
+        if (n == 0)
+            return {0, 0};
+        if (!(std::isfinite(x_min) && std::isfinite(x_max)) || x_max <= x_min)
+            return {0, n};
+
+        const auto it_lo = std::lower_bound(xs.begin(), xs.end(), static_cast<float>(x_min));
+        const auto it_hi = std::upper_bound(xs.begin(), xs.end(), static_cast<float>(x_max));
+        size_t s = static_cast<size_t>(std::distance(xs.begin(), it_lo));
+        size_t e = static_cast<size_t>(std::distance(xs.begin(), it_hi));
+
+        // Include immediate bracketing points when the zoomed window spans fewer than 2 samples,
+        // so segments crossing the viewport keep accurate vertical bounds.
+        if (e <= s || (e - s) < 2) {
+            if (s > 0)
+                --s;
+            if (e < n)
+                ++e;
+        }
+        if (s >= e)
+            return {0, n};
+        return {s, std::min(e, n)};
+    }
+
+    inline AxisRange computeVisiblePaddedRange(
+        std::span<const float> xs,
+        std::span<const float> ys,
+        double x_min,
+        double x_max,
+        double pad_frac,
+        double min_half_span,
+        std::optional<double> clamp_min = std::nullopt) noexcept {
+        const size_t n = std::min(xs.size(), ys.size());
+        if (n == 0)
+            return {};
+        const auto [s, e] = visibleIndexWindow(xs.subspan(0, n), x_min, x_max);
+        auto r = computePaddedRange(ys.subspan(s, e - s), pad_frac, min_half_span, clamp_min);
+        if (!r.valid)
+            r = computePaddedRange(ys.subspan(0, n), pad_frac, min_half_span, clamp_min);
+        return r;
+    }
+
+    inline AxisRange computeVisibleLogRange(
+        std::span<const float> xs,
+        std::span<const float> ys,
+        double x_min,
+        double x_max,
+        double floor_val = 1e-6,
+        double pad_decades = 0.14) noexcept {
+        const size_t n = std::min(xs.size(), ys.size());
+        if (n == 0)
+            return {};
+        const double safe_floor = std::max(1e-7, floor_val);
+        const auto scan = [&](size_t s, size_t e) noexcept -> AxisRange {
+            AxisRange out{};
+            double lo = 0.0;
+            double hi = 0.0;
+            for (size_t i = s; i < e; ++i) {
+                const float v = ys[i];
+                if (!std::isfinite(v) || static_cast<double>(v) < safe_floor)
+                    continue;
+                const double d = static_cast<double>(v);
+                if (!out.valid) {
+                    lo = d;
+                    hi = d;
+                    out.valid = true;
+                } else {
+                    lo = std::min(lo, d);
+                    hi = std::max(hi, d);
+                }
+            }
+            if (!out.valid)
+                return out;
+            double log_lo = std::log10(lo);
+            double log_hi = std::log10(hi);
+            const double span = log_hi - log_lo;
+            if (span < 0.35) {
+                const double mid = 0.5 * (log_lo + log_hi);
+                log_lo = mid - 0.25;
+                log_hi = mid + 0.25;
+            } else {
+                const double pad = std::max(span * std::max(0.0, pad_decades), 0.08);
+                log_lo -= pad;
+                log_hi += pad;
+            }
+            out.min_val = std::max(safe_floor * 0.5, std::pow(10.0, log_lo));
+            out.max_val = std::max(out.min_val * 2.0, std::pow(10.0, log_hi));
+            return out;
+        };
+        const auto [s, e] = visibleIndexWindow(xs.subspan(0, n), x_min, x_max);
+        auto r = scan(s, e);
+        if (!r.valid)
+            r = scan(0, n);
+        return r;
     }
 
     inline AxisRange mergeRanges(const AxisRange& a, const AxisRange& b) noexcept {
@@ -171,6 +356,86 @@ namespace geosun::splat::gui::telemetry {
         }
         out.min_val = lo;
         out.max_val = hi;
+        return out;
+    }
+
+    inline AxisRange computeVisibleMrnfRange(
+        std::span<const float> xs,
+        std::span<const float> splats_m,
+        double x_min,
+        double x_max,
+        double cap_m,
+        bool& out_show_cap_line) noexcept {
+        const size_t n = std::min(xs.size(), splats_m.size());
+        if (n == 0) {
+            out_show_cap_line = false;
+            return {};
+        }
+        const auto [s, e] = visibleIndexWindow(xs.subspan(0, n), x_min, x_max);
+        auto r = computeMrnfRange(splats_m.subspan(s, e - s), cap_m, out_show_cap_line);
+        if (!r.valid)
+            r = computeMrnfRange(splats_m.subspan(0, n), cap_m, out_show_cap_line);
+        return r;
+    }
+
+    inline std::array<float, 3> computeCurveCardWidths(
+        float avail_w,
+        float gap,
+        bool show_eval,
+        int expanded_card) noexcept {
+        const float w = std::max(120.0f, avail_w);
+        const int exp = (expanded_card == 1 && !show_eval) ? -1 : expanded_card;
+        if (exp >= 0 && exp <= 2) {
+            std::array<float, 3> out{0.0f, 0.0f, 0.0f};
+            out[static_cast<size_t>(exp)] = w;
+            return out;
+        }
+        if (show_eval) {
+            const float inner = std::max(120.0f, w - gap * 2.0f);
+            const float w0 = std::floor(inner * 0.48f);
+            const float w1 = std::floor(inner * 0.26f);
+            const float w2 = std::max(80.0f, inner - w0 - w1);
+            return {w0, w1, w2};
+        }
+        const float inner = std::max(120.0f, w - gap);
+        const float w0 = std::floor(inner * 0.65f);
+        const float w2 = std::max(80.0f, inner - w0);
+        return {w0, 0.0f, w2};
+    }
+
+    inline std::vector<EvalPlotMetric> collectAvailableEvalMetrics(
+        std::span<const app::EvalHistoryRecord> history,
+        const std::optional<app::EvalSummary>& last_eval) {
+        bool has_depth = last_eval.has_value() && last_eval->depth_absrel.has_value() &&
+                         std::isfinite(*last_eval->depth_absrel);
+        bool has_normal = last_eval.has_value() && last_eval->normal_angle_deg.has_value() &&
+                          std::isfinite(*last_eval->normal_angle_deg);
+        bool has_flip = last_eval.has_value() && last_eval->flip.has_value() &&
+                        std::isfinite(*last_eval->flip);
+        bool has_lpips = last_eval.has_value() && last_eval->lpips.has_value() &&
+                         std::isfinite(*last_eval->lpips);
+        for (const auto& pt : history) {
+            if (pt.depth_absrel.has_value() && std::isfinite(*pt.depth_absrel))
+                has_depth = true;
+            if (pt.normal_angle_deg.has_value() && std::isfinite(*pt.normal_angle_deg))
+                has_normal = true;
+            if (pt.flip.has_value() && std::isfinite(*pt.flip))
+                has_flip = true;
+            if (pt.lpips.has_value() && std::isfinite(*pt.lpips))
+                has_lpips = true;
+        }
+        std::vector<EvalPlotMetric> out;
+        out.reserve(6);
+        out.push_back(EvalPlotMetric::Psnr);
+        out.push_back(EvalPlotMetric::Ssim);
+        if (has_depth)
+            out.push_back(EvalPlotMetric::DepthAbsRel);
+        if (has_normal)
+            out.push_back(EvalPlotMetric::NormalDeg);
+        if (has_flip)
+            out.push_back(EvalPlotMetric::Flip);
+        if (has_lpips)
+            out.push_back(EvalPlotMetric::Lpips);
         return out;
     }
 

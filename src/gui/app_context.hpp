@@ -74,7 +74,7 @@ namespace geosun::splat::gui {
         float left_outliner_width = 252.0f;
         float studio_inspector_width = 332.0f;
         float lab_inspector_width = 380.0f;
-        float bottom_dock_height = 220.0f;
+        float bottom_dock_height = 250.0f;
 
         float left_anim = 0.0f;
         float right_anim = 0.0f;
@@ -88,12 +88,16 @@ namespace geosun::splat::gui {
         bool outliner_only_val = false;
         char outliner_cam_search[128]{};
 
-        // Multi-curve sub-series toggles (default off for clean Total view)
-        bool plot_reg_scale = false;
-        bool plot_reg_opacity = false;
-        bool plot_reg_tv = false;
-        bool plot_reg_ppisp = false;
-        int plot_eval_metric = 0; // 0 = PSNR, 1 = SSIM, 2 = FLIP, 3 = LPIPS
+        // Loss & telemetry curve view controls
+        std::array<bool, telemetry::kLossChannelCount> plot_loss_visible = {
+            true, false, false, false, false, false, false};
+        bool plot_loss_log_scale = false;
+        int plot_eval_metric = static_cast<int>(telemetry::EvalPlotMetric::Psnr);
+        int plot_expanded_card = -1; // -1 = multi-card, 0 = Loss, 1 = Eval, 2 = MRNF
+        std::array<telemetry::PlotXViewState, 3> plot_x_view{};
+        bool plot_hover_sync_active = false;
+        double plot_hover_sync_iter = 0.0;
+        int plot_hover_source_card = -1;
 
         // Log tab state (merged in bottom telemetry dock)
         int log_filter_level = 0; // 0 = All, 1 = Warn, 2 = Error
@@ -177,20 +181,17 @@ namespace geosun::splat::gui {
         double last_viewport_err_sec = -10.0;
         app::SessionState prev_session_state = app::SessionState::Idle;
 
-        // Cached telemetry snapshot & downsampled plot buffers
+        // Cached telemetry snapshot & synchronized downsampled plot buffers
         app::TelemetrySnapshot telemetry{};
-        double telemetry_last_refresh_sec = -10.0;
+        uint64_t telemetry_cached_revision = 0;
+        bool telemetry_cache_valid = false;
         std::vector<float> plot_iters;
-        std::vector<float> plot_loss_raw;
-        std::vector<float> plot_loss_ema;
-        std::vector<float> plot_reg_iters;
-        std::vector<float> plot_reg_scale_ema;
-        std::vector<float> plot_reg_opacity_ema;
-        std::vector<float> plot_reg_tv_ema;
-        std::vector<float> plot_reg_ppisp_ema;
-        std::vector<float> splat_hist_iters;
-        std::vector<float> splat_hist_millions;
-        int last_splat_hist_iter = -1;
+        std::array<std::vector<float>, telemetry::kLossChannelCount> plot_loss_raw;
+        std::array<std::vector<float>, telemetry::kLossChannelCount> plot_loss_ema;
+        std::array<bool, telemetry::kLossChannelCount> plot_loss_has_data{};
+        std::vector<float> plot_color_var_raw;
+        std::vector<float> plot_other_reg_raw;
+        std::vector<float> plot_splats_millions;
 
         double vram_used_gb = 0.0;
         double vram_total_gb = 0.0;

@@ -590,7 +590,7 @@ namespace geosun::splat::gui {
             const float max_right_w = std::max(200.0f * dpi, std::min(560.0f * dpi, vp->Size.x * 0.44f));
             const float min_right_w = std::min(290.0f * dpi, max_right_w);
             const float target_right_w = std::clamp(right_base_w * dpi, min_right_w, max_right_w);
-            const float max_dock_h = std::max(160.0f * dpi, (vp->Size.y - top_bar_h - status_bar_h) * 0.45f);
+            const float max_dock_h = std::max(160.0f * dpi, (vp->Size.y - top_bar_h - status_bar_h) * 0.55f);
             const float target_bottom_h = std::clamp(ctx.bottom_dock_height * dpi, 160.0f * dpi, max_dock_h);
 
             const float cur_left_w = target_left_w * ctx.left_anim;

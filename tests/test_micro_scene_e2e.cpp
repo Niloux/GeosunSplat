@@ -457,6 +457,11 @@ namespace {
         ASSERT_TRUE(status.has_value()) << status.error().detail();
         EXPECT_EQ(trainer.get_current_iteration(), 10);
         EXPECT_TRUE(std::isfinite(trainer.get_current_loss()));
+        std::vector<geosun::splat::training::LossTelemetrySample> drained_samples;
+        trainer.drain_loss_telemetry(drained_samples);
+        ASSERT_FALSE(drained_samples.empty());
+        EXPECT_EQ(drained_samples.back().iter, 10);
+        EXPECT_GT(drained_samples.back().active_splats, 0);
         trainer.shutdown();
 
         std::ifstream diag_in(out_dir / "train_diagnostics.jsonl");
@@ -470,6 +475,14 @@ namespace {
         const auto row = nlohmann::json::parse(last_line);
         ASSERT_TRUE(row.contains("mask_reg"));
         EXPECT_GT(row["mask_reg"].get<double>(), 1e-4);
+        EXPECT_FALSE(row.contains("normal_cons"));
+        // Pure photo must not double-count mask_reg: sum of all breakdown terms matches total loss.
+        const double breakdown_sum =
+            row["photo"].get<double>() + row["mask_reg"].get<double>() + row["grad_res"].get<double>() +
+            row["depth"].get<double>() + row["normal"].get<double>() + row["color_var"].get<double>() +
+            row["scale_reg"].get<double>() + row["erank_reg"].get<double>() + row["dc_reg"].get<double>() +
+            row["opacity_reg"].get<double>() + row["tv_reg"].get<double>() + row["ppisp_reg"].get<double>();
+        EXPECT_NEAR(breakdown_sum, row["loss"].get<double>(), 1e-4);
     }
 
     TEST(MicroSceneE2E, StandardAndDeliveryPolicyAndStepParity) {

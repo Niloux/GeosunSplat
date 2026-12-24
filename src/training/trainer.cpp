@@ -3071,7 +3071,7 @@ namespace geosun::splat::training {
         prefetch_wait_ms_ema_.store(0.0, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(perf_mutex_);
         perf_cache_ = PerfSnapshot{};
-        latest_loss_terms_ = LossTermsSnapshot{};
+        pending_loss_samples_.clear();
     }
 
     void Trainer::record_timing_event(cudaEvent_t ev) const noexcept {
@@ -3262,9 +3262,17 @@ namespace geosun::splat::training {
         return snap;
     }
 
-    LossTermsSnapshot Trainer::latest_loss_terms() const noexcept {
+    void Trainer::drain_loss_telemetry(std::vector<LossTelemetrySample>& out) {
+        out.clear();
         std::lock_guard<std::mutex> lock(perf_mutex_);
-        return latest_loss_terms_;
+        if (pending_loss_samples_.empty()) {
+            return;
+        }
+        out.reserve(pending_loss_samples_.size());
+        for (const auto& s : pending_loss_samples_) {
+            out.push_back(s);
+        }
+        pending_loss_samples_.clear();
     }
 
     geosun::splat::Result<Trainer::StepDisposition> Trainer::train_step(

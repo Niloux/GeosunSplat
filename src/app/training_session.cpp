@@ -134,62 +134,22 @@ namespace geosun::splat::app {
             return true;
         }
 
-        void downsample_in_place(std::vector<float>& xs, std::vector<float>& ys) {
-            if (xs.size() != ys.size() || xs.size() < 4) {
+        void downsample_paired_avg(std::vector<float>& v) {
+            const size_t n = v.size();
+            if (n < 4) {
                 return;
             }
-            const size_t n = xs.size();
-            std::vector<float> nx;
-            std::vector<float> ny;
-            nx.reserve((n + 1) / 2 + 1);
-            ny.reserve((n + 1) / 2 + 1);
-            for (size_t i = 0; i < n; i += 2) {
-                nx.push_back(xs[i]);
-                ny.push_back(ys[i]);
+            std::vector<float> out;
+            out.reserve((n + 1) / 2 + 1);
+            out.push_back(v.front());
+            for (size_t i = 1; i + 1 < n - 1; i += 2) {
+                out.push_back(0.5f * (v[i] + v[i + 1]));
             }
-            if ((n - 1) % 2 != 0) {
-                nx.push_back(xs.back());
-                ny.push_back(ys.back());
+            if ((n - 2) % 2 == 1) {
+                out.push_back(v[n - 2]);
             }
-            xs = std::move(nx);
-            ys = std::move(ny);
-        }
-
-        void downsample_loss_buffers(std::vector<float>& iters,
-                                   std::vector<float>& vals,
-                                   std::vector<float>& ema) {
-            if (iters.size() != vals.size() || iters.size() < 4) {
-                return;
-            }
-            const size_t n = iters.size();
-            const bool has_ema = (ema.size() == n);
-            std::vector<float> ni;
-            std::vector<float> nv;
-            std::vector<float> ne;
-            ni.reserve((n + 1) / 2 + 1);
-            nv.reserve((n + 1) / 2 + 1);
-            if (has_ema) {
-                ne.reserve((n + 1) / 2 + 1);
-            }
-            for (size_t i = 0; i < n; i += 2) {
-                ni.push_back(iters[i]);
-                nv.push_back(vals[i]);
-                if (has_ema) {
-                    ne.push_back(ema[i]);
-                }
-            }
-            if ((n - 1) % 2 != 0) {
-                ni.push_back(iters.back());
-                nv.push_back(vals.back());
-                if (has_ema) {
-                    ne.push_back(ema.back());
-                }
-            }
-            iters = std::move(ni);
-            vals = std::move(nv);
-            if (has_ema) {
-                ema = std::move(ne);
-            }
+            out.push_back(v.back());
+            v = std::move(out);
         }
     } // namespace
 
@@ -398,16 +358,21 @@ namespace geosun::splat::app {
 
     void TrainingSession::resetTelemetryBuffers() {
         std::lock_guard<std::mutex> lk(telemetry_mutex_);
+        last_render_dirty_iter_ = -1;
         last_recorded_iter_ = -1;
-        last_recorded_reg_iter_ = -1;
-        loss_iters_.clear();
-        loss_values_.clear();
-        loss_ema_values_.clear();
-        reg_iters_.clear();
-        reg_scale_values_.clear();
-        reg_opacity_values_.clear();
-        reg_tv_values_.clear();
-        reg_ppisp_values_.clear();
+        resume_marker_iter_ = 0;
+        tel_iters_.clear();
+        tel_loss_total_.clear();
+        tel_loss_photo_.clear();
+        tel_loss_grad_.clear();
+        tel_loss_depth_.clear();
+        tel_loss_mask_.clear();
+        tel_loss_normal_.clear();
+        tel_loss_tv_.clear();
+        tel_loss_color_var_.clear();
+        tel_loss_other_reg_.clear();
+        tel_splats_millions_.clear();
+        telemetry_revision_.fetch_add(1, std::memory_order_release);
     }
 
     void TrainingSession::clearLoadedScene() {
@@ -437,6 +402,7 @@ namespace geosun::splat::app {
             active_output_dir_.clear();
             last_checkpoint_path_.clear();
         }
+        telemetry_revision_.fetch_add(1, std::memory_order_release);
         if (!scene_) {
             scene_ = std::make_unique<geosun::splat::core::Scene>();
         } else {
@@ -1384,15 +1350,56 @@ namespace geosun::splat::app {
         resetTelemetryBuffers();
 
         std::vector<EvalHistoryRecord> restored_history;
+        std::vector<LossHistoryRecord> restored_loss_history;
         std::vector<std::string> startup_warnings;
+        const int resume_cutoff_iter = is_resume ? std::max(start_iter, resume_iter) : 0;
         if (is_resume && !opts.output_dir.empty()) {
             std::string hist_warn;
             restored_history = RunArtifacts::load_eval_history(
-                opts.output_dir, std::max(start_iter, resume_iter), &hist_warn);
+                opts.output_dir, resume_cutoff_iter, &hist_warn);
             if (!hist_warn.empty()) {
                 LOG_WARN("{}", hist_warn);
                 startup_warnings.push_back(hist_warn);
             }
+            std::string loss_warn;
+            restored_loss_history = RunArtifacts::load_loss_history(
+                opts.output_dir, resume_cutoff_iter, &loss_warn);
+            if (!loss_warn.empty()) {
+                LOG_WARN("{}", loss_warn);
+                startup_warnings.push_back(loss_warn);
+            }
+        }
+        if (is_resume) {
+            std::lock_guard<std::mutex> tlk(telemetry_mutex_);
+            resume_marker_iter_ = resume_cutoff_iter;
+            for (const auto& rec : restored_loss_history) {
+                if (tel_iters_.size() >= kMaxTelemetrySamples) {
+                    downsample_paired_avg(tel_iters_);
+                    downsample_paired_avg(tel_loss_total_);
+                    downsample_paired_avg(tel_loss_photo_);
+                    downsample_paired_avg(tel_loss_grad_);
+                    downsample_paired_avg(tel_loss_depth_);
+                    downsample_paired_avg(tel_loss_mask_);
+                    downsample_paired_avg(tel_loss_normal_);
+                    downsample_paired_avg(tel_loss_tv_);
+                    downsample_paired_avg(tel_loss_color_var_);
+                    downsample_paired_avg(tel_loss_other_reg_);
+                    downsample_paired_avg(tel_splats_millions_);
+                }
+                tel_iters_.push_back(static_cast<float>(rec.iter));
+                tel_loss_total_.push_back(rec.total);
+                tel_loss_photo_.push_back(rec.photo);
+                tel_loss_grad_.push_back(rec.grad_res);
+                tel_loss_depth_.push_back(rec.depth);
+                tel_loss_mask_.push_back(rec.mask_reg);
+                tel_loss_normal_.push_back(rec.normal);
+                tel_loss_tv_.push_back(rec.tv_reg);
+                tel_loss_color_var_.push_back(rec.color_var);
+                tel_loss_other_reg_.push_back(rec.other_reg);
+                tel_splats_millions_.push_back(static_cast<float>(rec.active_splats) * 1.0e-6f);
+                last_recorded_iter_ = std::max(last_recorded_iter_, rec.iter);
+            }
+            telemetry_revision_.fetch_add(1, std::memory_order_release);
         }
 
         {
@@ -1413,6 +1420,7 @@ namespace geosun::splat::app {
             state_ = SessionState::Training;
             last_error_.clear();
         }
+        telemetry_revision_.fetch_add(1, std::memory_order_release);
         training_render_dirty_.store(true);
 
         const auto out_dir_snap = opts.output_dir;
@@ -1434,6 +1442,7 @@ namespace geosun::splat::app {
                     last_eval_ = summary;
                     elapsed = clock_tracker_.elapsedSeconds(steady_now_sec());
                 }
+                telemetry_revision_.fetch_add(1, std::memory_order_release);
                 if (opts.save_eval_summary && !out_dir_snap.empty()) {
                     const float loss_now = trainer_ ? trainer_->get_current_loss() : 0.0f;
                     if (const auto st = RunArtifacts::save_eval_summary(
@@ -1651,6 +1660,7 @@ namespace geosun::splat::app {
             pending_eval_completion_.reset();
             finalizing_stage_.clear();
         }
+        telemetry_revision_.fetch_add(1, std::memory_order_release);
 
         if (!params_.dataset.data_path.empty()) {
             return loadDataset(params_.dataset.data_path, error_out);
@@ -1770,6 +1780,7 @@ namespace geosun::splat::app {
                         records_snap = eval_records_;
                         last_eval_ = summary;
                     }
+                    telemetry_revision_.fetch_add(1, std::memory_order_release);
                     if (save_summary_json && !out_dir.empty()) {
                         if (const auto ev_st = RunArtifacts::save_eval_summary(
                                 out_dir, *metrics_opt, &records_snap, status_str, eval_elapsed, eval_loss);
@@ -1853,41 +1864,48 @@ namespace geosun::splat::app {
             }
         }
 
-        if (actively_stepping) {
-            const float loss = trainer_->get_current_loss();
-            const auto terms = trainer_->latest_loss_terms();
+        if (actively_stepping && iter > last_render_dirty_iter_) {
+            last_render_dirty_iter_ = iter;
+            training_render_dirty_.store(true);
+        }
+
+        trainer_->drain_loss_telemetry(drain_scratch_);
+        if (!drain_scratch_.empty()) {
             std::lock_guard<std::mutex> tlk(telemetry_mutex_);
-            if (iter > last_recorded_iter_) {
-                last_recorded_iter_ = iter;
-                training_render_dirty_.store(true);
-                if (iter > 0 && std::isfinite(loss)) {
-                    if (loss_iters_.size() >= kMaxTelemetrySamples) {
-                        downsample_loss_buffers(loss_iters_, loss_values_, loss_ema_values_);
-                    }
-                    loss_iters_.push_back(static_cast<float>(iter));
-                    loss_values_.push_back(loss);
-                    const float ema = loss_ema_values_.empty()
-                                          ? loss
-                                          : (0.92f * loss_ema_values_.back() + 0.08f * loss);
-                    loss_ema_values_.push_back(ema);
+            bool appended = false;
+            for (const auto& s : drain_scratch_) {
+                if (s.iter <= 0 || s.iter <= last_recorded_iter_ || !std::isfinite(s.total)) {
+                    continue;
                 }
+                last_recorded_iter_ = s.iter;
+                if (tel_iters_.size() >= kMaxTelemetrySamples) {
+                    downsample_paired_avg(tel_iters_);
+                    downsample_paired_avg(tel_loss_total_);
+                    downsample_paired_avg(tel_loss_photo_);
+                    downsample_paired_avg(tel_loss_grad_);
+                    downsample_paired_avg(tel_loss_depth_);
+                    downsample_paired_avg(tel_loss_mask_);
+                    downsample_paired_avg(tel_loss_normal_);
+                    downsample_paired_avg(tel_loss_tv_);
+                    downsample_paired_avg(tel_loss_color_var_);
+                    downsample_paired_avg(tel_loss_other_reg_);
+                    downsample_paired_avg(tel_splats_millions_);
+                }
+                tel_iters_.push_back(static_cast<float>(s.iter));
+                tel_loss_total_.push_back(s.total);
+                tel_loss_photo_.push_back(s.photo);
+                tel_loss_grad_.push_back(s.grad_res);
+                tel_loss_depth_.push_back(s.depth);
+                tel_loss_mask_.push_back(s.mask_reg);
+                tel_loss_normal_.push_back(s.normal);
+                tel_loss_tv_.push_back(s.tv_reg);
+                tel_loss_color_var_.push_back(s.color_var);
+                tel_loss_other_reg_.push_back(s.other_reg);
+                tel_splats_millions_.push_back(static_cast<float>(s.active_splats) * 1.0e-6f);
+                appended = true;
             }
-            if (terms.valid && terms.iter > last_recorded_reg_iter_) {
-                last_recorded_reg_iter_ = terms.iter;
-                if (reg_iters_.size() >= kMaxTelemetrySamples) {
-                    auto copy_iters = reg_iters_;
-                    downsample_in_place(copy_iters, reg_scale_values_);
-                    copy_iters = reg_iters_;
-                    downsample_in_place(copy_iters, reg_opacity_values_);
-                    copy_iters = reg_iters_;
-                    downsample_in_place(copy_iters, reg_tv_values_);
-                    downsample_in_place(reg_iters_, reg_ppisp_values_);
-                }
-                reg_iters_.push_back(static_cast<float>(terms.iter));
-                reg_scale_values_.push_back(terms.scale_reg);
-                reg_opacity_values_.push_back(terms.opacity_reg);
-                reg_tv_values_.push_back(terms.tv_reg);
-                reg_ppisp_values_.push_back(terms.ppisp_reg);
+            if (appended) {
+                telemetry_revision_.fetch_add(1, std::memory_order_release);
             }
         }
     }
@@ -1977,6 +1995,9 @@ namespace geosun::splat::app {
 
     TelemetrySnapshot TrainingSession::telemetry_snapshot() const {
         TelemetrySnapshot out{};
+        // Load revision before acquiring data locks so out.revision is never ahead of either
+        // eval_history or loss arrays; any concurrent publish will force a re-snapshot next frame.
+        out.revision = telemetry_revision_.load(std::memory_order_acquire);
         const TrainingStats st = stats();
         const auto timing = computeTrainingTiming(st);
         out.elapsed_seconds = st.elapsed_seconds;
@@ -1992,14 +2013,18 @@ namespace geosun::splat::app {
         }
         {
             std::lock_guard<std::mutex> tlk(telemetry_mutex_);
-            out.loss_iters = loss_iters_;
-            out.loss_values = loss_values_;
-            out.loss_ema_values = loss_ema_values_;
-            out.reg_iters = reg_iters_;
-            out.reg_scale_values = reg_scale_values_;
-            out.reg_opacity_values = reg_opacity_values_;
-            out.reg_tv_values = reg_tv_values_;
-            out.reg_ppisp_values = reg_ppisp_values_;
+            out.iters = tel_iters_;
+            out.loss_total = tel_loss_total_;
+            out.loss_photo = tel_loss_photo_;
+            out.loss_grad = tel_loss_grad_;
+            out.loss_depth = tel_loss_depth_;
+            out.loss_mask = tel_loss_mask_;
+            out.loss_normal = tel_loss_normal_;
+            out.loss_tv = tel_loss_tv_;
+            out.loss_color_var = tel_loss_color_var_;
+            out.loss_other_reg = tel_loss_other_reg_;
+            out.splats_millions = tel_splats_millions_;
+            out.resume_marker_iter = resume_marker_iter_;
         }
         return out;
     }

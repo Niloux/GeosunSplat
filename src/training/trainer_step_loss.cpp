@@ -13,7 +13,7 @@ namespace geosun::splat::training {
         const core::Tensor& raw, const core::Tensor& pixel_weight,
         const core::param::OptimizationParameters& params, const int iteration,
         core::Tensor& loss, core::Tensor& grad_corrected, std::optional<RawGradientResidual>& raw_residual,
-        const float frame_weight) {
+        const float frame_weight, core::Tensor* grad_residual_loss) {
         const float effective_weight = params.gradient_loss_weight * frame_weight;
         if (!(effective_weight > 0.0f) || iteration < kernels::GRADIENT_LOSS_START_STEP)
             return;
@@ -28,6 +28,8 @@ namespace geosun::splat::training {
             corrected, target, pixel_weight, grad_corrected, effective_weight,
             gradient_residual_workspace_);
         loss = loss + term;
+        if (grad_residual_loss)
+            *grad_residual_loss = term;
     }
 
     // The training image terms over the crop box region only, for the reported loss. The pixel
@@ -37,7 +39,8 @@ namespace geosun::splat::training {
         const core::Tensor& corrected, const core::Tensor& raw, const core::Tensor& target,
         const core::Tensor& mask, const core::Tensor& region, const core::Tensor& structure_map,
         const core::param::OptimizationParameters& params, const int iteration,
-        const core::Tensor& mask_regularization_loss) {
+        const core::Tensor& mask_regularization_loss,
+        core::Tensor* out_pure_photo, core::Tensor* out_grad_res) {
         using core::param::MaskMode;
         const auto mode = params.mask_mode;
         const bool user_masks_photometric =
@@ -64,12 +67,19 @@ namespace geosun::splat::training {
         kernels::masked_fused_l1_ssim_value(corrected, decoupled ? raw : core::Tensor{}, target, weight,
                                             params.lambda_dssim, roi_report_loss_, denominator,
                                             denominator_weight);
-        auto loss = roi_report_loss_.loss;
+        const auto pure_photo = roi_report_loss_.loss;
+        auto loss = pure_photo;
+        core::Tensor grad_res;
         if (params.gradient_loss_weight > 0.0f && iteration >= kernels::GRADIENT_LOSS_START_STEP) {
             const auto& image = raw.is_valid() && raw.numel() > 0 ? raw : corrected;
-            loss = loss + kernels::gradient_residual_loss(image, target, base_weight, params.gradient_loss_weight,
-                                                          roi_report_residual_);
+            grad_res = kernels::gradient_residual_loss(image, target, base_weight, params.gradient_loss_weight,
+                                                       roi_report_residual_);
+            loss = loss + grad_res;
         }
+        if (out_pure_photo)
+            *out_pure_photo = pure_photo;
+        if (out_grad_res)
+            *out_grad_res = grad_res;
         // Mask penalties keep their training weights, like the other regularizers. They were
         // included in the image loss being replaced, but are not part of the forward-only RGB loss.
         return mask_regularization_loss.is_valid() ? loss + mask_regularization_loss : loss;
@@ -120,14 +130,18 @@ namespace geosun::splat::training {
                 opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena());
             auto grad_corrected = corrected.ndim() == 3 ? result.grad_corrected.squeeze(0) : result.grad_corrected;
             scale_photometric_outputs(result.loss, grad_corrected, &result.raw, frame_weight);
+            const core::Tensor pure_photo_loss = result.loss;
+            core::Tensor grad_residual_loss;
             std::optional<RawGradientResidual> raw_residual;
             if (fit)
                 fit->accumulate(corrected, grad_corrected, {}, photometric_value_count(), photometric_valid_padding,
                                 result.raw ? &*result.raw : nullptr, nullptr, loss_step_scratch_);
             add_gradient_residual(corrected, gt_image, raw_rendered, {}, opt_params, iteration, result.loss,
-                                  grad_corrected, raw_residual, frame_weight);
+                                  grad_corrected, raw_residual, frame_weight, &grad_residual_loss);
             return PhotometricLossResult{
                 .loss = result.loss,
+                .pure_photo_loss = pure_photo_loss,
+                .grad_residual_loss = grad_residual_loss,
                 .grad_corrected = grad_corrected,
                 .raw_gradient = result.raw,
                 .raw_residual = raw_residual};
@@ -148,6 +162,8 @@ namespace geosun::splat::training {
             std::optional<geosun::splat::training::kernels::DecoupledRawGradient> raw_gradient =
                 geosun::splat::training::kernels::decoupled_raw_gradient(ctx);
             scale_photometric_outputs(loss_tensor, grads.grad_corrected, &raw_gradient, frame_weight);
+            const core::Tensor pure_photo_loss = loss_tensor;
+            core::Tensor grad_residual_loss;
             if (fit) {
                 if (!raw_gradient->precomputed.is_valid() && loss_step_scratch_ && grads.grad_corrected.is_valid()) {
                     const size_t bytes = grads.grad_corrected.numel() * sizeof(float);
@@ -165,9 +181,11 @@ namespace geosun::splat::training {
                                 photometric_valid_padding, &*raw_gradient, nullptr, loss_step_scratch_);
             }
             add_gradient_residual(corrected, gt_image, raw_rendered, {}, opt_params, iteration,
-                                  loss_tensor, grads.grad_corrected, raw_residual, frame_weight);
+                                  loss_tensor, grads.grad_corrected, raw_residual, frame_weight, &grad_residual_loss);
             return PhotometricLossResult{
                 .loss = loss_tensor,
+                .pure_photo_loss = pure_photo_loss,
+                .grad_residual_loss = grad_residual_loss,
                 .grad_corrected = grads.grad_corrected,
                 .raw_gradient = raw_gradient,
                 .raw_residual = raw_residual};
@@ -180,13 +198,17 @@ namespace geosun::splat::training {
         }
         auto [loss_tensor, ctx] = *result;
         scale_photometric_outputs(loss_tensor, ctx.grad_image, nullptr, frame_weight);
+        const core::Tensor pure_photo_loss = loss_tensor;
+        core::Tensor grad_residual_loss;
         std::optional<RawGradientResidual> raw_residual;
         if (fit)
             fit->accumulate(corrected, ctx.grad_image, {}, photometric_value_count(), photometric_valid_padding);
         add_gradient_residual(corrected, gt_image, raw_rendered, {}, opt_params, iteration,
-                              loss_tensor, ctx.grad_image, raw_residual, frame_weight);
+                              loss_tensor, ctx.grad_image, raw_residual, frame_weight, &grad_residual_loss);
         return PhotometricLossResult{
             .loss = loss_tensor,
+            .pure_photo_loss = pure_photo_loss,
+            .grad_residual_loss = grad_residual_loss,
             .grad_corrected = ctx.grad_image,
             .raw_residual = raw_residual};
     }
@@ -401,7 +423,7 @@ namespace geosun::splat::training {
                     static_cast<int>(gt_image.shape()[2]), opt_params.lambda_dssim > 0.0f);
         }
 
-        Tensor loss, grad_corrected, grad_alpha, mask_regularization_loss;
+        Tensor loss, pure_photo_loss, grad_residual_loss, grad_corrected, grad_alpha, mask_regularization_loss;
         std::optional<geosun::splat::training::kernels::DecoupledRawGradient> raw_gradient;
         std::optional<RawGradientResidual> raw_residual;
         const bool use_decoupled_appearance_loss =
@@ -458,6 +480,7 @@ namespace geosun::splat::training {
             }
 
             scale_photometric_outputs(loss, grad_corrected, &raw_gradient, frame_weight);
+            pure_photo_loss = loss;
 
             if (fit) {
                 if (raw_gradient && !raw_gradient->precomputed.is_valid() && loss_step_scratch_ &&
@@ -521,6 +544,8 @@ namespace geosun::splat::training {
             }
             return MaskLossResult{
                 .loss = fallback->loss,
+                .pure_photo_loss = fallback->pure_photo_loss,
+                .grad_residual_loss = fallback->grad_residual_loss,
                 .grad_corrected = fallback->grad_corrected,
                 .raw_gradient = fallback->raw_gradient,
                 .raw_residual = fallback->raw_residual,
@@ -529,10 +554,13 @@ namespace geosun::splat::training {
 
         if (photometric_weight.is_valid())
             add_gradient_residual(corrected, gt_image, raw_rendered, effective_base_weight,
-                                  opt_params, iteration, loss, grad_corrected, raw_residual, frame_weight);
+                                  opt_params, iteration, loss, grad_corrected, raw_residual, frame_weight,
+                                  &grad_residual_loss);
 
         return MaskLossResult{
             .loss = loss,
+            .pure_photo_loss = pure_photo_loss,
+            .grad_residual_loss = grad_residual_loss,
             .grad_corrected = grad_corrected,
             .raw_gradient = raw_gradient,
             .raw_residual = raw_residual,
@@ -647,7 +675,6 @@ namespace geosun::splat::training {
         bind_scalar(kLossGradRes, breakdown.grad_res);
         bind_scalar(kLossDepth, breakdown.depth);
         bind_scalar(kLossNormal, breakdown.normal);
-        bind_scalar(kLossNormalCons, breakdown.normal_cons);
         bind_scalar(kLossColorVar, breakdown.color_var);
         bind_scalar(kLossScaleReg, breakdown.scale_reg);
         bind_scalar(kLossErankReg, breakdown.erank_reg);
@@ -664,6 +691,7 @@ namespace geosun::splat::training {
         }
         if (cudaEventRecord(slot.done, training_stream_) == cudaSuccess) {
             slot.iter = iter;
+            slot.active_splats = strategy_ ? static_cast<int64_t>(reported_gaussian_count(strategy_->get_model())) : 0;
             slot.in_flight = true;
             loss_slot_head_ = (loss_slot_head_ + 1) % LOSS_RING;
         }
@@ -708,7 +736,6 @@ namespace geosun::splat::training {
         append_term("grad", kLossGradRes);
         append_term("depth", kLossDepth);
         append_term("norm", kLossNormal);
-        append_term("n_cons", kLossNormalCons);
         append_term("cvar", kLossColorVar);
         append_term("mask", kLossMaskReg);
         append_term("scale", kLossScaleReg);
@@ -741,7 +768,6 @@ namespace geosun::splat::training {
                     {"grad_res", avg(kLossGradRes)},
                     {"depth", avg(kLossDepth)},
                     {"normal", avg(kLossNormal)},
-                    {"normal_cons", avg(kLossNormalCons)},
                     {"color_var", avg(kLossColorVar)},
                     {"scale_reg", avg(kLossScaleReg)},
                     {"erank_reg", avg(kLossErankReg)},
@@ -826,19 +852,34 @@ namespace geosun::splat::training {
                 auto finite_or_zero = [](float v) noexcept {
                     return std::isfinite(v) ? v : 0.0f;
                 };
-                std::lock_guard<std::mutex> lock(perf_mutex_);
-                latest_loss_terms_ = LossTermsSnapshot{
-                    .valid = true,
+                const float other_reg =
+                    finite_or_zero(slot.pinned[kLossScaleReg]) +
+                    finite_or_zero(slot.pinned[kLossErankReg]) +
+                    finite_or_zero(slot.pinned[kLossDcReg]) +
+                    finite_or_zero(slot.pinned[kLossOpacityReg]) +
+                    finite_or_zero(slot.pinned[kLossPpispReg]);
+                const int64_t splat_cnt =
+                    slot.active_splats > 0
+                        ? slot.active_splats
+                        : (strategy_ ? static_cast<int64_t>(reported_gaussian_count(strategy_->get_model())) : 0);
+                LossTelemetrySample sample{
                     .iter = slot.iter,
                     .total = finite_or_zero(loss_value),
                     .photo = finite_or_zero(slot.pinned[kLossPhoto]),
+                    .grad_res = finite_or_zero(slot.pinned[kLossGradRes]),
                     .depth = finite_or_zero(slot.pinned[kLossDepth]),
+                    .mask_reg = finite_or_zero(slot.pinned[kLossMaskReg]),
                     .normal = finite_or_zero(slot.pinned[kLossNormal]),
-                    .scale_reg = finite_or_zero(slot.pinned[kLossScaleReg]),
-                    .opacity_reg = finite_or_zero(slot.pinned[kLossOpacityReg]),
                     .tv_reg = finite_or_zero(slot.pinned[kLossTvReg]),
-                    .ppisp_reg = finite_or_zero(slot.pinned[kLossPpispReg]),
+                    .color_var = finite_or_zero(slot.pinned[kLossColorVar]),
+                    .other_reg = other_reg,
+                    .active_splats = splat_cnt,
                 };
+                std::lock_guard<std::mutex> lock(perf_mutex_);
+                if (pending_loss_samples_.size() >= kMaxPendingLossSamples) {
+                    pending_loss_samples_.pop_front();
+                }
+                pending_loss_samples_.push_back(sample);
             }
             if (progress_) {
                 progress_->update(
@@ -1788,6 +1829,8 @@ namespace geosun::splat::training {
                                step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore))) &&
                             step_params.lambda_dssim > 0.0f;
                         {
+                            geosun::splat::core::Tensor tile_pure_photo_loss;
+                            geosun::splat::core::Tensor tile_grad_residual_loss;
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
                             if (use_mask || roi_weight.is_valid() || structure_map.is_valid() ||
                                 step_params.loss_saturation_threshold > 0.0f) {
@@ -1809,14 +1852,14 @@ namespace geosun::splat::training {
                                         .error());
                                 }
                                 tile_loss = result->loss;
+                                tile_pure_photo_loss = result->pure_photo_loss;
+                                tile_grad_residual_loss = result->grad_residual_loss;
                                 tile_grad = result->grad_corrected;
                                 tile_raw_gradient = result->raw_gradient;
                                 tile_raw_residual = result->raw_residual;
                                 tile_grad_alpha = result->grad_alpha;
                                 tile_mask_regularization_loss = result->mask_regularization_loss;
                                 normal_terms_weight = result->normal_pixel_weight;
-                                accum_term(loss_breakdown.photo, tile_loss);
-                                accum_term(loss_breakdown.mask_reg, tile_mask_regularization_loss);
                             } else {
                                 auto result = compute_photometric_loss_with_gradient(
                                     corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit,
@@ -1834,17 +1877,27 @@ namespace geosun::splat::training {
                                         .error());
                                 }
                                 tile_loss = result->loss;
+                                tile_pure_photo_loss = result->pure_photo_loss;
+                                tile_grad_residual_loss = result->grad_residual_loss;
                                 tile_grad = result->grad_corrected;
                                 tile_raw_gradient = result->raw_gradient;
                                 tile_raw_residual = result->raw_residual;
-                                accum_term(loss_breakdown.photo, tile_loss);
                             }
                             if (roi_report_weight.is_valid()) {
+                                geosun::splat::core::Tensor roi_pure_photo;
+                                geosun::splat::core::Tensor roi_grad_res;
                                 region_image_loss = report_region_image_loss(
                                     corrected_image, raw_loss_input, gt_tile, mask_tile, roi_report_weight,
-                                    structure_map, step_params, iter, tile_mask_regularization_loss);
+                                    structure_map, step_params, iter, tile_mask_regularization_loss,
+                                    &roi_pure_photo, &roi_grad_res);
                                 reported_image_loss = tile_loss;
+                                accum_term(loss_breakdown.photo, roi_pure_photo);
+                                accum_term(loss_breakdown.grad_res, roi_grad_res);
+                            } else {
+                                accum_term(loss_breakdown.photo, tile_pure_photo_loss);
+                                accum_term(loss_breakdown.grad_res, tile_grad_residual_loss);
                             }
+                            accum_term(loss_breakdown.mask_reg, tile_mask_regularization_loss);
                         }
 
                         // Metric-aligned LAS datasets may include individual depth-free / all-zero frames;
@@ -2879,9 +2932,11 @@ namespace geosun::splat::training {
                                         tile_raw_residual->weight,
                                         gradient_residual_workspace_);
                                     loss_tensor_gpu = loss_tensor_gpu + residual_loss;
-                                    accum_term(loss_breakdown.grad_res, residual_loss);
-                                    if (reported_image_loss.is_valid())
+                                    if (reported_image_loss.is_valid()) {
                                         reported_image_loss = reported_image_loss + residual_loss;
+                                    } else {
+                                        accum_term(loss_breakdown.grad_res, residual_loss);
+                                    }
                                     tile_raw_residual.reset();
                                 }
                                 bool fuse_mask_raw_in_ppisp = false;
@@ -3101,9 +3156,11 @@ namespace geosun::splat::training {
                                 tile_raw_residual->weight,
                                 gradient_residual_workspace_);
                             loss_tensor_gpu = loss_tensor_gpu + residual_loss;
-                            accum_term(loss_breakdown.grad_res, residual_loss);
-                            if (reported_image_loss.is_valid())
+                            if (reported_image_loss.is_valid()) {
                                 reported_image_loss = reported_image_loss + residual_loss;
+                            } else {
+                                accum_term(loss_breakdown.grad_res, residual_loss);
+                            }
                             cleared_raw_outside = false;
                         }
                         if (fit && had_raw_terms && !cleared_raw_outside) {

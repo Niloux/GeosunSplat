@@ -71,7 +71,7 @@ namespace geosun::splat::gui {
             if (j.contains("lab_inspector_width") && j["lab_inspector_width"].is_number())
                 state.lab_inspector_width = std::clamp(j["lab_inspector_width"].get<float>(), 330.0f, 560.0f);
             if (j.contains("bottom_dock_height") && j["bottom_dock_height"].is_number())
-                state.bottom_dock_height = std::clamp(j["bottom_dock_height"].get<float>(), 160.0f, 460.0f);
+                state.bottom_dock_height = std::clamp(j["bottom_dock_height"].get<float>(), 160.0f, 560.0f);
             if (j.contains("bottom_dock_tab") && j["bottom_dock_tab"].is_number_integer())
                 state.bottom_dock_tab = std::clamp(j["bottom_dock_tab"].get<int>(), 0, 2);
             if (j.contains("bottom_dock_open") && j["bottom_dock_open"].is_boolean())

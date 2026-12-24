@@ -35,7 +35,7 @@ namespace geosun::splat::gui {
         float left_outliner_width = 252.0f;
         float studio_inspector_width = 332.0f;
         float lab_inspector_width = 380.0f;
-        float bottom_dock_height = 220.0f;
+        float bottom_dock_height = 250.0f;
         int bottom_dock_tab = 0; // 0 = Curves, 1 = Perf, 2 = Logs
         bool bottom_dock_open = false;
         bool lab_mode = false;

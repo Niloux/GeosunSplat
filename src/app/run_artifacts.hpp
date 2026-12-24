@@ -19,6 +19,20 @@
 
 namespace geosun::splat::app {
 
+    struct LossHistoryRecord {
+        int iter = 0;
+        float total = 0.0f;
+        float photo = 0.0f;
+        float grad_res = 0.0f;
+        float depth = 0.0f;
+        float mask_reg = 0.0f;
+        float normal = 0.0f;
+        float tv_reg = 0.0f;
+        float color_var = 0.0f;
+        float other_reg = 0.0f;
+        int64_t active_splats = 0;
+    };
+
     struct EvalHistoryRecord {
         int iter = 0;
         float psnr = 0.0f;
@@ -72,6 +86,7 @@ namespace geosun::splat::app {
         static constexpr const char* kEvalSummaryFileName = "eval_summary.json";
         static constexpr const char* kMetricsCsvFileName = "metrics.csv";
         static constexpr const char* kRunLogFileName = "train.log";
+        static constexpr const char* kTrainDiagnosticsFileName = "train_diagnostics.jsonl";
         static constexpr const char* kDefaultCheckpointName = "checkpoint.resume";
 
         [[nodiscard]] static std::string sanitize_output_stem(std::string stem);
@@ -102,6 +117,10 @@ namespace geosun::splat::app {
             float last_loss = 0.0f);
         [[nodiscard]] static std::vector<EvalHistoryRecord> load_eval_history(
             const std::filesystem::path& output_dir_or_json_path,
+            int max_iter_inclusive = std::numeric_limits<int>::max(),
+            std::string* warning_out = nullptr);
+        [[nodiscard]] static std::vector<LossHistoryRecord> load_loss_history(
+            const std::filesystem::path& output_dir_or_jsonl_path,
             int max_iter_inclusive = std::numeric_limits<int>::max(),
             std::string* warning_out = nullptr);
 

@@ -523,6 +523,109 @@ namespace geosun::splat::app {
         return out;
     }
 
+    std::vector<LossHistoryRecord> RunArtifacts::load_loss_history(
+        const std::filesystem::path& output_dir_or_jsonl_path,
+        const int max_iter_inclusive,
+        std::string* warning_out) {
+        std::vector<LossHistoryRecord> out;
+        if (output_dir_or_jsonl_path.empty()) {
+            return out;
+        }
+        std::error_code ec;
+        const auto target = fs::is_directory(output_dir_or_jsonl_path, ec)
+                                ? (output_dir_or_jsonl_path / kTrainDiagnosticsFileName)
+                                : output_dir_or_jsonl_path;
+        if (!fs::is_regular_file(target, ec)) {
+            return out;
+        }
+        try {
+            std::ifstream ifs;
+            if (!geosun::splat::core::open_file_for_read(target, std::ios::in | std::ios::binary, ifs)) {
+                if (warning_out) {
+                    *warning_out = "Unable to open train_diagnostics.jsonl";
+                }
+                return out;
+            }
+            size_t bad_lines = 0;
+            std::string line;
+            while (std::getline(ifs, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+                    line.pop_back();
+                }
+                if (line.empty()) {
+                    continue;
+                }
+                const auto j = nlohmann::json::parse(line, nullptr, false);
+                if (j.is_discarded() || !j.is_object()) {
+                    ++bad_lines;
+                    continue;
+                }
+                if (!j.contains("iter") || !j["iter"].is_number_integer()) {
+                    continue;
+                }
+                const int iter_val = j["iter"].get<int>();
+                if (iter_val <= 0 || iter_val > max_iter_inclusive) {
+                    continue;
+                }
+                if (j.contains("samples") && j["samples"].is_number_integer() && j["samples"].get<int>() <= 0) {
+                    continue;
+                }
+                const auto total_opt = read_optional_float(j, "loss");
+                if (!total_opt.has_value()) {
+                    continue;
+                }
+                const float other_reg =
+                    read_optional_float(j, "scale_reg").value_or(0.0f) +
+                    read_optional_float(j, "erank_reg").value_or(0.0f) +
+                    read_optional_float(j, "dc_reg").value_or(0.0f) +
+                    read_optional_float(j, "opacity_reg").value_or(0.0f) +
+                    read_optional_float(j, "ppisp_reg").value_or(0.0f);
+                int64_t splats = 0;
+                if (j.contains("active_splats") && j["active_splats"].is_number_integer()) {
+                    splats = std::max<int64_t>(0, j["active_splats"].get<int64_t>());
+                }
+                LossHistoryRecord rec{
+                    .iter = iter_val,
+                    .total = *total_opt,
+                    .photo = read_optional_float(j, "photo").value_or(0.0f),
+                    .grad_res = read_optional_float(j, "grad_res").value_or(0.0f),
+                    .depth = read_optional_float(j, "depth").value_or(0.0f),
+                    .mask_reg = read_optional_float(j, "mask_reg").value_or(0.0f),
+                    .normal = read_optional_float(j, "normal").value_or(0.0f),
+                    .tv_reg = read_optional_float(j, "tv_reg").value_or(0.0f),
+                    .color_var = read_optional_float(j, "color_var").value_or(0.0f),
+                    .other_reg = other_reg,
+                    .active_splats = splats,
+                };
+                out.push_back(rec);
+            }
+            if (bad_lines > 0 && warning_out) {
+                *warning_out = std::format("Skipped {} malformed line(s) in train_diagnostics.jsonl", bad_lines);
+            }
+            // Keep the latest entry for any duplicate iteration (e.g., restarted run appending to same log)
+            // while sorting ascending by iteration.
+            std::stable_sort(out.begin(), out.end(), [](const LossHistoryRecord& a, const LossHistoryRecord& b) {
+                return a.iter < b.iter;
+            });
+            std::vector<LossHistoryRecord> dedup;
+            dedup.reserve(out.size());
+            for (const auto& rec : out) {
+                if (!dedup.empty() && dedup.back().iter == rec.iter) {
+                    dedup.back() = rec;
+                } else {
+                    dedup.push_back(rec);
+                }
+            }
+            out = std::move(dedup);
+        } catch (const std::exception& ex) {
+            out.clear();
+            if (warning_out) {
+                *warning_out = std::string("Failed reading train_diagnostics.jsonl: ") + ex.what();
+            }
+        }
+        return out;
+    }
+
     std::expected<void, std::string> RunArtifacts::append_metrics_csv(
         const std::filesystem::path& output_dir,
         const geosun::splat::training::EvalMetrics& metrics,
@@ -681,6 +784,7 @@ namespace geosun::splat::app {
         const std::string clean_stem = sanitize_output_stem(std::string(stem));
         const std::vector<std::filesystem::path> fixed_files = {
             dir / kRunLogFileName,
+            dir / kTrainDiagnosticsFileName,
             dir / kConfigFileName,
             dir / kEvalSummaryFileName,
             dir / kMetricsCsvFileName,

@@ -59,18 +59,22 @@ namespace geosun::splat::gui {
 
     void GuiAppContext::invalidatePlotCache() {
         telemetry = {};
-        telemetry_last_refresh_sec = -10.0;
+        telemetry_cached_revision = 0;
+        telemetry_cache_valid = false;
         plot_iters.clear();
-        plot_loss_raw.clear();
-        plot_loss_ema.clear();
-        plot_reg_iters.clear();
-        plot_reg_scale_ema.clear();
-        plot_reg_opacity_ema.clear();
-        plot_reg_tv_ema.clear();
-        plot_reg_ppisp_ema.clear();
-        splat_hist_iters.clear();
-        splat_hist_millions.clear();
-        last_splat_hist_iter = -1;
+        for (auto& v : plot_loss_raw)
+            v.clear();
+        for (auto& v : plot_loss_ema)
+            v.clear();
+        plot_loss_has_data.fill(false);
+        plot_color_var_raw.clear();
+        plot_other_reg_raw.clear();
+        plot_splats_millions.clear();
+        for (auto& view : plot_x_view) {
+            view = telemetry::PlotXViewState{};
+        }
+        plot_hover_sync_active = false;
+        plot_hover_source_card = -1;
     }
 
     void GuiAppContext::clearViewportStateOnSceneReset() {
@@ -88,6 +92,8 @@ namespace geosun::splat::gui {
         interact_render_ema_ms = 0.0;
         last_viewport_err_sec = -10.0;
         invalidatePlotCache();
+        plot_loss_visible = {true, false, false, false, false, false, false};
+        plot_expanded_card = -1;
         nav_render_pending = false;
         training_render_pending = false;
         main_tab = 0;

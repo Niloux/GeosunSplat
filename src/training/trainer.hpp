@@ -35,6 +35,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -63,17 +64,18 @@ namespace geosun::splat::training {
     struct TrainerRetryTestAccess;
     struct TrainerCropboxMaskTestAccess;
 
-    struct LossTermsSnapshot {
-        bool valid = false;
+    struct LossTelemetrySample {
         int iter = 0;
         float total = 0.0f;
         float photo = 0.0f;
+        float grad_res = 0.0f;
         float depth = 0.0f;
+        float mask_reg = 0.0f;
         float normal = 0.0f;
-        float scale_reg = 0.0f;
-        float opacity_reg = 0.0f;
         float tv_reg = 0.0f;
-        float ppisp_reg = 0.0f;
+        float color_var = 0.0f;
+        float other_reg = 0.0f;
+        int64_t active_splats = 0;
     };
 
     // Read-only VRAM breakdown + non-blocking CUDA Event step timing snapshot.
@@ -307,7 +309,7 @@ namespace geosun::splat::training {
             return evaluator_ && evaluator_->is_enabled() && val_dataset_ && val_dataset_->size() > 0;
         }
         [[nodiscard]] PerfSnapshot perf_snapshot() const noexcept;
-        [[nodiscard]] LossTermsSnapshot latest_loss_terms() const noexcept;
+        void drain_loss_telemetry(std::vector<LossTelemetrySample>& out);
         [[nodiscard]] double last_wall_step_ms() const noexcept { return wall_step_ms_ema_.load(std::memory_order_relaxed); }
         [[nodiscard]] double last_prefetch_wait_ms() const noexcept { return prefetch_wait_ms_ema_.load(std::memory_order_relaxed); }
 
@@ -580,6 +582,8 @@ namespace geosun::splat::training {
 
         struct PhotometricLossResult {
             geosun::splat::core::Tensor loss;
+            geosun::splat::core::Tensor pure_photo_loss;
+            geosun::splat::core::Tensor grad_residual_loss;
             geosun::splat::core::Tensor grad_corrected;
             std::optional<geosun::splat::training::kernels::DecoupledRawGradient> raw_gradient;
             std::optional<RawGradientResidual> raw_residual;
@@ -605,10 +609,12 @@ namespace geosun::splat::training {
             const core::Tensor& raw, const core::Tensor& pixel_weight,
             const core::param::OptimizationParameters& params, int iteration,
             core::Tensor& loss, core::Tensor& grad_corrected, std::optional<RawGradientResidual>& raw_residual,
-            float frame_weight = 1.0f);
+            float frame_weight = 1.0f, core::Tensor* grad_residual_loss = nullptr);
 
         struct MaskLossResult {
             geosun::splat::core::Tensor loss;
+            geosun::splat::core::Tensor pure_photo_loss;
+            geosun::splat::core::Tensor grad_residual_loss;
             geosun::splat::core::Tensor grad_corrected;
             std::optional<geosun::splat::training::kernels::DecoupledRawGradient> raw_gradient;
             std::optional<RawGradientResidual> raw_residual;
@@ -1069,15 +1075,14 @@ namespace geosun::splat::training {
             kLossGradRes = 4,
             kLossDepth = 5,
             kLossNormal = 6,
-            kLossNormalCons = 7,
-            kLossColorVar = 8,
-            kLossScaleReg = 9,
-            kLossErankReg = 10,
-            kLossDcReg = 11,
-            kLossOpacityReg = 12,
-            kLossTvReg = 13,
-            kLossPpispReg = 14,
-            kLossSlotFloats = 15
+            kLossColorVar = 7,
+            kLossScaleReg = 8,
+            kLossErankReg = 9,
+            kLossDcReg = 10,
+            kLossOpacityReg = 11,
+            kLossTvReg = 12,
+            kLossPpispReg = 13,
+            kLossSlotFloats = 14
         };
         struct LossBreakdownTensors {
             geosun::splat::core::Tensor photo;
@@ -1085,7 +1090,6 @@ namespace geosun::splat::training {
             geosun::splat::core::Tensor grad_res;
             geosun::splat::core::Tensor depth;
             geosun::splat::core::Tensor normal;
-            geosun::splat::core::Tensor normal_cons;
             geosun::splat::core::Tensor color_var;
             geosun::splat::core::Tensor scale_reg;
             geosun::splat::core::Tensor erank_reg;
@@ -1114,6 +1118,7 @@ namespace geosun::splat::training {
             float* pinned = nullptr; // [kLossSlotFloats]
             cudaEvent_t done = nullptr;
             int iter = 0;
+            int64_t active_splats = 0;
             bool in_flight = false;
         };
         std::array<LossReadbackSlot, LOSS_RING> loss_slots_{};
@@ -1142,7 +1147,8 @@ namespace geosun::splat::training {
         double densify_total_ms_ = 0.0;
         mutable std::mutex perf_mutex_;
         PerfSnapshot perf_cache_{};
-        LossTermsSnapshot latest_loss_terms_{};
+        static constexpr size_t kMaxPendingLossSamples = 2048;
+        std::deque<LossTelemetrySample> pending_loss_samples_;
 
         void poll_step_timing_ring();
         void record_timing_event(cudaEvent_t ev) const noexcept;
@@ -1164,7 +1170,9 @@ namespace geosun::splat::training {
                                               const core::Tensor& target, const core::Tensor& mask,
                                               const core::Tensor& region, const core::Tensor& structure_map,
                                               const core::param::OptimizationParameters& params, int iteration,
-                                              const core::Tensor& mask_regularization_loss = {});
+                                              const core::Tensor& mask_regularization_loss = {},
+                                              core::Tensor* out_pure_photo = nullptr,
+                                              core::Tensor* out_grad_res = nullptr);
         void submitLossReadback(const geosun::splat::core::Tensor& total_loss, int iter,
                                 const geosun::splat::core::Tensor& region_weight = {},
                                 const LossBreakdownTensors& breakdown = {});
