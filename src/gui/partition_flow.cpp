@@ -298,7 +298,8 @@ namespace lfs::gui {
         const bool running = active();
         ImGui::TextWrapped("把当前 COLMAP 数据集按相机分区，逐块训练后合并。所有块保持同一世界坐标，"
                            "相机模型、mask 与深度/法线 sidecar 不变。");
-        ImGui::TextWrapped("相机数超过 %d 时，点击“开始训练”会自动进入这里。",
+        ImGui::TextWrapped("相机数超过 %d 时，命令行训练会自动改走分块；GUI 不会自动切换，"
+                           "需要分块时从这里手动开始。",
                            lfs::app::kAutoPartitionCameraThreshold);
         ImGui::Separator();
 

@@ -16,7 +16,8 @@
 
 namespace lfs::app {
 
-    // 相机数超过这个阈值时，训练会自动改走分块流程（GUI 与 headless 一致）。
+    // 相机数超过这个阈值时，headless 训练会自动改走分块流程；GUI 不自动切换，
+    // 需要时从侧栏手动进入分块训练（便于在界面里调试单次训练）。
     inline constexpr int kAutoPartitionCameraThreshold = 1500;
     // 设置该环境变量（任意值）即可强制单次训练；分块派生的子进程也靠它避免递归分块。
     inline constexpr const char* kNoAutoPartitionEnv = "GSPLAT_NO_AUTO_PARTITION";
