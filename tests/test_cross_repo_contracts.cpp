@@ -501,7 +501,7 @@ namespace {
 
         // 4. Adaptive near-fine PLY (init_point_count > coarse 5cm geom_point_count, e.g. indoor hall):
         //    cap_geom uses max(3.0 * geom_point_count, 2.0 * init_point_count) so dense near-field seeds
-        //    are never truncated at 0.75 * max_cap while balancing runtime speed and output size.
+        //    are not truncated at 0.75 * max_cap under normal view budgets while balancing runtime speed and output size.
         {
             TrainingParameters params;
             params.optimization = OptimizationParameters::mrnf_defaults();

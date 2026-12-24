@@ -231,10 +231,11 @@ namespace geosun::splat::training::mrnf_strategy {
             out_scores[i] = 0.0f;
             return;
         }
-        const float raw_v = has_views ? fmaxf(views[i], 0.0f) : view_floor;
-        const float v = has_views ? fmaxf(raw_v, view_floor) : view_floor;
+        const float v_floor = fmaxf(view_floor, 1e-6f);
+        const float raw_v = has_views ? fmaxf(views[i], 0.0f) : v_floor;
+        const float v = has_views ? fmaxf(raw_v, v_floor) : v_floor;
         const float imp = isfinite(importance_sum[i]) ? fmaxf(importance_sum[i], 0.0f) : 0.0f;
-        float eff_area = imp / fmaxf(v, 1e-6f);
+        float eff_area = imp / v;
         if (cov_sq_sum != nullptr) {
             const float c2 = cov_sq_sum[i];
             if (!isfinite(c2)) {
@@ -242,7 +243,7 @@ namespace geosun::splat::training::mrnf_strategy {
                 return;
             }
             if (imp > 0.0f && c2 > 0.0f) {
-                eff_area = fminf(c2 / imp, imp);
+                eff_area = fminf(c2 / imp, imp / v_floor);
             }
         }
         if (blend_peak != nullptr || peak_cov_sum != nullptr) {

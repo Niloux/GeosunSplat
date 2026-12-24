@@ -1836,6 +1836,45 @@ TEST(MRNFStrategyTest, CoverageWeightedRefineErrorResistsFarViewDilutionAndFloor
     //    while converged floor drops well below 0.5 so it can donate slots.
     EXPECT_GT(n_dense[0], 1.0f);
     EXPECT_LT(n_dense[1], 0.5f);
+
+    // 7. Non-finite and negative coverage inputs must not poison row-2 coverage sum or exchange accumulators.
+    {
+        auto splats = make_test_splats(3);
+        MRNF mrnf(splats);
+        auto opt = param::OptimizationParameters::mrnf_defaults();
+        opt.max_cap = 100;
+        opt.refine_every = 50;
+        opt.start_refine = 0;
+        opt.stop_refine = 1000;
+        opt.grow_until_iter = 800;
+        opt.growth_exchange = true;
+        opt.use_edge_map = false;
+        mrnf.initialize(opt);
+        mrnf.ensure_densification_info_shape();
+        mrnf.ensure_peak_rows();
+
+        std::vector<float> info(4 * 3, 0.0f);
+        info[0] = std::numeric_limits<float>::quiet_NaN();
+        info[1] = std::numeric_limits<float>::infinity();
+        info[2] = -2.5f;
+        splats._densification_info.copy_from(Tensor::from_vector(info, {4, 3}, Device::CUDA));
+        mrnf._step_blend_peak.copy_from(Tensor::from_vector({0.8f, 0.8f, 0.8f}, {3}, Device::CUDA));
+        mrnf._has_step_vis_gids = false;
+        mrnf.fold_step_error(1);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto after_info = splats._densification_info.cpu().to_vector();
+        const auto after_views = mrnf._exchange_window_views.cpu().to_vector();
+        const auto after_peak = mrnf._exchange_window_peak_sum.cpu().to_vector();
+        const auto after_c2 = mrnf._exchange_window_cov_sq.cpu().to_vector();
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_FLOAT_EQ(after_info[i], 0.0f);
+            EXPECT_FLOAT_EQ(after_info[2 * 3 + i], 0.0f);
+            EXPECT_FLOAT_EQ(after_views[i], 0.0f);
+            EXPECT_FLOAT_EQ(after_peak[i], 0.0f);
+            EXPECT_FLOAT_EQ(after_c2[i], 0.0f);
+        }
+    }
 }
 
 TEST(MRNFStrategyTest, GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDetail) {
@@ -1986,11 +2025,41 @@ TEST(MRNFStrategyTest, GrowthExchangeContraharmonicAreaSparesMultiScaleCloseUpDe
         EXPECT_FLOAT_EQ(birth_c2[0], 0.0f);
         EXPECT_NEAR(birth_c2[1], 52.0f * 0.0025f, 1e-4f);
         EXPECT_FLOAT_EQ(birth_c2[2], 0.0f);
+
+        // Verify for_each_gaussian_row visits both cov_sq tensors (Morton reorder / OOM snapshot)
+        // and reset_exchange_state clears both.
+        bool saw_cov_sq_sum = false;
+        bool saw_window_cov_sq = false;
+        mrnf.for_each_gaussian_row([&](Tensor& t) {
+            if (&t == &mrnf._exchange_cov_sq_sum) saw_cov_sq_sum = true;
+            if (&t == &mrnf._exchange_window_cov_sq) saw_window_cov_sq = true;
+        });
+        EXPECT_TRUE(saw_cov_sq_sum);
+        EXPECT_TRUE(saw_window_cov_sq);
+        mrnf.reset_exchange_state();
+        EXPECT_FALSE(mrnf._exchange_cov_sq_sum.is_valid());
+        EXPECT_FALSE(mrnf._exchange_window_cov_sq.is_valid());
     };
 
     run_path(FoldPath::UnfusedDense);
     run_path(FoldPath::FusedSparse);
     run_path(FoldPath::FusedAoSScatter);
+
+    // Contraharmonic effective area must honor non-unit view_floor consistently with the fallback branch.
+    {
+        const Tensor imp = Tensor::from_vector({2.0f}, {1}, Device::CUDA);
+        const Tensor c2 = Tensor::from_vector({16.0f}, {1}, Device::CUDA);
+        Tensor scores = Tensor::zeros({1}, Device::CUDA);
+        Tensor eligible = Tensor::ones_bool({1}, Device::CUDA);
+        mrnf_strategy::launch_exchange_victim_scores(
+            imp.ptr<float>(), nullptr, nullptr, nullptr,
+            /*view_floor=*/2.0f, /*area_cap=*/10.0f, /*need_protect_threshold=*/1.0f,
+            1, scores.ptr<float>(), eligible.ptr<bool>(), nullptr,
+            nullptr, nullptr, c2.ptr<float>());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        // min(c2 / imp = 8.0, imp / view_floor = 1.0) = 1.0.
+        EXPECT_NEAR(scores.cpu().to_vector()[0], 1.0f, 1e-5f);
+    }
 
     // When use_error_map is disabled, row 0 holds 3D mean gradient norms rather than pixel coverage;
     // _exchange_window_cov_sq must stay unallocated rather than squaring gradient norms.

@@ -284,7 +284,7 @@ namespace geosun::splat::training::mrnf_strategy {
         void* stream = nullptr);
 
     // Growth exchange victim score: eff_reach * sqrt(min(eff_area, area_cap)), where
-    // eff_area = min(cov_sq_sum / importance_sum, importance_sum) when cov_sq_sum is provided
+    // eff_area = min(cov_sq_sum / importance_sum, importance_sum / view_floor) when cov_sq_sum is provided
     // (contraharmonic mean: view-frequency invariant and immune to far-view dilution, while still
     // attenuating unseen splats as EMA importance_sum decays), falling back to importance_sum / v.
     // eff_peak = min(blend_peak / MRNF_EXCHANGE_ACTIVE_DECAY_FLOOR, w_peak) (w_peak = min(peak_cov_sum / importance_sum, 1))
