@@ -51,10 +51,11 @@ namespace fast_lfs::optimizer {
         if (n_attr > 48) {
             throw std::runtime_error("adam_step_joint_contiguous: n_attr exceeds max supported 48");
         }
-        constexpr int kBS = 256;
-        const int n_blocks = (n_prims + kBS - 1) / kBS;
+        constexpr int kCtaThreads = 256;
+        static_assert(kCtaThreads == 8 * geosun::splat::training::joint_adam::kBlockSizeDevice);
+        const int n_blocks = (n_prims + kCtaThreads - 1) / kCtaThreads;
         auto launch_contiguous = [&]<int BITS, int MAX_ATTR>() {
-            kernels::adam::adam_step_joint_contiguous_cu<BITS, MAX_ATTR><<<n_blocks, kBS, 0, stream>>>(
+            kernels::adam::adam_step_joint_contiguous_cu<BITS, MAX_ATTR><<<n_blocks, kCtaThreads, 0, stream>>>(
                 param, packed, bounds, param_grad,
                 crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
                 n_prims, n_attr, lr, beta1, beta2, eps,
@@ -121,6 +122,12 @@ namespace fast_lfs::optimizer {
             if (host_entries[i].sh0_oob_block != nullptr) {
                 LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].sh0_oob_block, "sh0_oob_block");
             }
+            if (host_entries[i].grad_index_map != nullptr) {
+                LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].grad_index_map, "grad_index_map");
+            }
+            if (host_entries[i].ss_active_block != nullptr) {
+                LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].ss_active_block, "ss_active_block");
+            }
             if (host_entries[i].chunk_aabb != nullptr) {
                 LFS_VALIDATE_CUDA_DEVICE_POINTER(host_entries[i].chunk_aabb, "chunk_aabb");
                 if ((reinterpret_cast<uintptr_t>(host_entries[i].chunk_aabb) & 15u) != 0u) {
@@ -148,6 +155,9 @@ namespace fast_lfs::optimizer {
         if (gut_reg.blend_peak != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.blend_peak, "gut_reg.blend_peak");
         }
+        if (gut_reg.active_block_bp != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.active_block_bp, "gut_reg.active_block_bp");
+        }
         if (gut_reg.scale_loss_out != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.scale_loss_out, "gut_reg.scale_loss_out");
         }
@@ -162,12 +172,15 @@ namespace fast_lfs::optimizer {
         }
         kernels::adam::JointContiguousBatch batch{};
         std::copy_n(host_entries, n_entries, batch.entries);
-        constexpr int kBS = 256;
-        const int n_blocks = (max_prims + kBS - 1) / kBS;
+        // 4 warps (128 splats) per CTA: maximizes SM occupancy for 72-reg batched Adam
+        // (28 warps/SM on SM 8.9 vs 24 at 32/256) while avoiding 3M-CTA launch overhead.
+        constexpr int kCtaThreads = 128;
+        static_assert(kCtaThreads == 4 * geosun::splat::training::joint_adam::kBlockSizeDevice);
+        const int n_blocks = (max_prims + kCtaThreads - 1) / kCtaThreads;
         const dim3 grid(n_blocks, n_entries);
         auto launch = [&]<bool MEAN_STEP_ENABLED>() {
             kernels::adam::adam_step_joint_contiguous_batched_cu<16, MEAN_STEP_ENABLED>
-                <<<grid, kBS, 0, stream>>>(
+                <<<grid, kCtaThreads, 0, stream>>>(
                     batch,
                     crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
                     beta1, beta2, eps,
@@ -193,9 +206,12 @@ namespace fast_lfs::optimizer {
         if (args.active_block_bp != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(args.active_block_bp, "ray_depth_active_block_bp");
         }
-        constexpr int kBS = 256;
-        static_assert(kBS == geosun::splat::training::joint_adam::kBlockSizeDevice);
-        kernels::adam::ray_depth_propose_cu<<<(args.n + kBS - 1) / kBS, kBS, 0, stream>>>(args);
+        if (args.means_grad_index_map != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(args.means_grad_index_map, "ray_depth_means_grad_index_map");
+        }
+        constexpr int kCtaThreads = 256;
+        static_assert(kCtaThreads == 8 * geosun::splat::training::joint_adam::kBlockSizeDevice);
+        kernels::adam::ray_depth_propose_cu<<<(args.n + kCtaThreads - 1) / kCtaThreads, kCtaThreads, 0, stream>>>(args);
         LFS_CUDA_LAUNCH_CHECK(stream, "ray_depth_propose");
     }
 
@@ -214,9 +230,9 @@ namespace fast_lfs::optimizer {
         if (args.chunk_max_log_scale != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(args.chunk_max_log_scale, "ray_depth_chunk_max_log_scale");
         }
-        constexpr int kBS = 256;
-        static_assert(kBS == geosun::splat::training::joint_adam::kBlockSizeDevice);
-        kernels::adam::ray_depth_commit_cu<<<(args.n + kBS - 1) / kBS, kBS, 0, stream>>>(args);
+        constexpr int kCtaThreads = 256;
+        static_assert(kCtaThreads == 8 * geosun::splat::training::joint_adam::kBlockSizeDevice);
+        kernels::adam::ray_depth_commit_cu<<<(args.n + kCtaThreads - 1) / kCtaThreads, kCtaThreads, 0, stream>>>(args);
         LFS_CUDA_LAUNCH_CHECK(stream, "ray_depth_commit");
     }
 
@@ -242,9 +258,12 @@ namespace fast_lfs::optimizer {
             throw std::runtime_error("joint_encode_zero_rows: bits must be 8 or 16");
 
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
-        const int n_blocks = (n_prims + kBS - 1) / kBS;
+        constexpr int kCtaThreads = 256;
+        static_assert(kCtaThreads == 8 * kBS);
+        const int n_warps = (n_prims + kBS - 1) / kBS;
+        const int n_ctas = (n_prims + kCtaThreads - 1) / kCtaThreads;
         const std::size_t touched_bytes =
-            (static_cast<std::size_t>(n_blocks) + 3u) & ~static_cast<std::size_t>(3u);
+            (static_cast<std::size_t>(n_warps) + 3u) & ~static_cast<std::size_t>(3u);
         std::uint8_t* flags = nullptr;
         std::uint8_t* block_touched = nullptr;
         LFS_CUDA_CHECK(cudaMallocAsync(&flags, static_cast<std::size_t>(n_prims), stream));
@@ -259,10 +278,10 @@ namespace fast_lfs::optimizer {
         LFS_CUDA_LAUNCH_CHECK(stream, "joint_encode_zero_mark");
 
         if (bits == 16) {
-            kernels::adam::joint_encode_zero_rows_cu<16><<<n_blocks, kBS, 0, stream>>>(
+            kernels::adam::joint_encode_zero_rows_cu<16><<<n_ctas, kCtaThreads, 0, stream>>>(
                 packed, bounds, flags, block_touched, n_attr, n_prims);
         } else {
-            kernels::adam::joint_encode_zero_rows_cu<8><<<n_blocks, kBS, 0, stream>>>(
+            kernels::adam::joint_encode_zero_rows_cu<8><<<n_ctas, kCtaThreads, 0, stream>>>(
                 packed, bounds, flags, block_touched, n_attr, n_prims);
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "joint_encode_zero_rows_at_indices");
@@ -290,17 +309,20 @@ namespace fast_lfs::optimizer {
         if (bits != 8 && bits != 16)
             throw std::runtime_error("joint_encode_zero_rows_range: bits must be 8 or 16");
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+        constexpr int kCtaThreads = 256;
+        static_assert(kCtaThreads == 8 * kBS);
         const int b_start = start_prim / kBS;
         const int b_end = (end_prim + kBS - 1) / kBS;
         const int n_blocks = b_end - b_start;
         if (n_blocks <= 0)
             return;
+        const int n_ctas = (n_blocks + 7) / 8;
         if (bits == 16) {
-            kernels::adam::joint_encode_zero_rows_range_cu<16><<<n_blocks, kBS, 0, stream>>>(
-                packed, bounds, start_prim, end_prim, n_attr, n_prims);
+            kernels::adam::joint_encode_zero_rows_range_cu<16><<<n_ctas, kCtaThreads, 0, stream>>>(
+                packed, bounds, start_prim, end_prim, n_attr, n_prims, b_start, n_blocks);
         } else {
-            kernels::adam::joint_encode_zero_rows_range_cu<8><<<n_blocks, kBS, 0, stream>>>(
-                packed, bounds, start_prim, end_prim, n_attr, n_prims);
+            kernels::adam::joint_encode_zero_rows_range_cu<8><<<n_ctas, kCtaThreads, 0, stream>>>(
+                packed, bounds, start_prim, end_prim, n_attr, n_prims, b_start, n_blocks);
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "joint_encode_zero_rows_range");
     }
@@ -385,21 +407,23 @@ namespace fast_lfs::optimizer {
             throw std::runtime_error("joint_transcode_gathered_rows: bits must be 8 or 16");
 
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+        constexpr int kCtaThreads = 256;
+        static_assert(kCtaThreads == 8 * kBS);
         const int first_bidx = old_N / kBS;
         const int last_bidx = (old_N + n_new - 1) / kBS;
         const bool has_partial_tail = (old_N % kBS) != 0;
-        const dim3 block(kBS);
+        const dim3 block(kCtaThreads);
 
         auto launch_range = [&](const int start_bidx, const int num_blocks) {
             if (num_blocks <= 0)
                 return;
-            const dim3 grid(static_cast<unsigned int>(num_blocks));
+            const dim3 grid(static_cast<unsigned int>((num_blocks + 7) / 8));
             if (bits == 16) {
                 kernels::adam::joint_transcode_gathered_rows_cu<16><<<grid, block, 0, stream>>>(
-                    packed, bounds, indices_device, n_new, old_N, n_attr, start_bidx);
+                    packed, bounds, indices_device, n_new, old_N, n_attr, start_bidx, num_blocks);
             } else {
                 kernels::adam::joint_transcode_gathered_rows_cu<8><<<grid, block, 0, stream>>>(
-                    packed, bounds, indices_device, n_new, old_N, n_attr, start_bidx);
+                    packed, bounds, indices_device, n_new, old_N, n_attr, start_bidx, num_blocks);
             }
             LFS_CUDA_LAUNCH_CHECK(stream, "joint_transcode_gathered_rows_at_indices");
         };

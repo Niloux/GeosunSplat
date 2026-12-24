@@ -127,7 +127,8 @@ namespace geosun::splat::training::kernels {
             const float* opacity_raw, const float* coverage, const float* mip_compensation,
             float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
             const GutSkyNullspaceRegularization sky_nullspace,
-            const int32_t* __restrict__ vis_gids, const size_t work_n) {
+            const int32_t* __restrict__ vis_gids, const size_t work_n,
+            const int opacity_grad_stride) {
             __shared__ float s_sky_coeffs[3 * geosun::splat::core::kSkyboxShMaxCoeffs];
             const bool sky_null_active =
                 sky_nullspace.weight > 0.0f && sky_nullspace.sky_sh_coeffs != nullptr &&
@@ -227,7 +228,10 @@ namespace geosun::splat::training::kernels {
             }
 
             if (op_grad != 0.0f) {
-                opacity_grad[i] += op_grad;
+                const size_t dst = (opacity_grad_stride != 1 && vis_gids != nullptr)
+                                       ? (tid * static_cast<size_t>(opacity_grad_stride))
+                                       : i;
+                opacity_grad[dst] += op_grad;
             }
         }
 
@@ -345,7 +349,7 @@ namespace geosun::splat::training::kernels {
         const float* opacity_raw, const float* coverage, const float* mip_compensation,
         float* opacity_grad, const size_t n, const float weight, const float inverse_image_area,
         cudaStream_t stream, const GutSkyNullspaceRegularization& sky_nullspace,
-        const int32_t* vis_gids, const size_t vis_count) {
+        const int32_t* vis_gids, const size_t vis_count, const int opacity_grad_stride) {
         stream = resolve_stream(stream);
         const size_t work_n = (vis_gids != nullptr) ? vis_count : n;
         if (n == 0 || work_n == 0 || (weight <= 0.0f && sky_nullspace.weight <= 0.0f) || inverse_image_area <= 0.0f ||
@@ -354,7 +358,7 @@ namespace geosun::splat::training::kernels {
         constexpr int kBlock = 256;
         gut_visible_opacity_regularization_kernel<<<(work_n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
             opacity_raw, coverage, mip_compensation, opacity_grad, n, weight, inverse_image_area, sky_nullspace,
-            vis_gids, work_n);
+            vis_gids, work_n, opacity_grad_stride);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_visible_opacity");
     }
 

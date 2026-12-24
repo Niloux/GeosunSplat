@@ -2,11 +2,14 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/camera.hpp"
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "training/joint_adam_codec.hpp"
 #include "training/kernels/gut_regularization.cuh"
+#include "training/optimizer/adam_optimizer.hpp"
+#include "training/rasterization/gsplat_rasterizer.hpp"
 #include "optimizer/cuda/include/adam_api.h"
 #include "rasterization/gsplat/SphericalBeta.h"
 
@@ -264,7 +267,7 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
     constexpr float kEps = 1e-15f;
     constexpr float kColorDecay = 0.02f;
     constexpr float kChromaDecay = 0.05f;
-    constexpr int kBlockSize = 256;
+    constexpr int kBlockSize = geosun::splat::training::joint_adam::kBlockSize;
 
     auto softplus = [](const float x) -> float {
         const float z = x * kSoftplusBeta;
@@ -453,11 +456,14 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
             const float catchup_bc2_sqrt_rcp = 1.0f / std::sqrt(std::fmax(1.0f - std::pow(kBeta2, k_eff), 1e-12f));
             const float step_size = kLr * bc1_rcp;
             const float catchup_step_size = kLr * catchup_bc1_rcp;
-            const std::array<float, 4> mm = {h_bounds_pre[0], h_bounds_pre[1], h_bounds_pre[2], h_bounds_pre[3]};
             (void)g1g2_to_us;
 
             std::vector<float> h_sb_exp = h_sb_pre;
             for (int p = 0; p < n_prims; ++p) {
+                const size_t b4 = static_cast<size_t>(p / kBlockSize) * 4u;
+                const std::array<float, 4> mm = {
+                    h_bounds_pre[b4 + 0], h_bounds_pre[b4 + 1],
+                    h_bounds_pre[b4 + 2], h_bounds_pre[b4 + 3]};
                 const bool visible = (h_bp[static_cast<size_t>(p)] > 0.0f);
                 for (int l = 0; l < sb_lobes; ++l) {
                     const int base = p * n_attr + l * 6;
@@ -522,4 +528,235 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
         }
     }
 }
+
+TEST(SphericalBetaTest, CompactAoSGeometryGradMatchesDenseAndAllocatesZeroDenseGrads) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr int kW = 64;
+    constexpr int kH = 64;
+    constexpr size_t kN = 128;
+    constexpr int kSbLobes = 2;
+
+    const Tensor R = Tensor::eye(3, Device::CPU);
+    const Tensor T = Tensor::zeros({3}, Device::CPU);
+    Camera cam(
+        R, T, 64.0f, 64.0f, 32.0f, 32.0f,
+        Tensor(), Tensor(), geosun::splat::core::CameraModelType::PINHOLE,
+        "cam0", "", "", kW, kH, 0);
+
+    auto make_splats = [&]() {
+        std::vector<float> means_h(kN * 3);
+        std::vector<float> sh0_h(kN * 3);
+        std::vector<float> scale_h(kN * 3);
+        std::vector<float> rot_h(kN * 4);
+        std::vector<float> opac_h(kN);
+        std::vector<float> sb_h(kN * kSbLobes * 6);
+        for (size_t i = 0; i < kN; ++i) {
+            const float fi = static_cast<float>(i);
+            means_h[i * 3 + 0] = -0.8f + 1.6f * (static_cast<float>(i % 16) / 15.0f);
+            means_h[i * 3 + 1] = -0.8f + 1.6f * (static_cast<float>(i / 16) / 7.0f);
+            means_h[i * 3 + 2] = 2.5f + 0.05f * static_cast<float>(i % 7);
+            sh0_h[i * 3 + 0] = 0.2f * std::sin(fi * 0.3f);
+            sh0_h[i * 3 + 1] = 0.2f * std::cos(fi * 0.2f);
+            sh0_h[i * 3 + 2] = 0.1f * std::sin(fi * 0.5f);
+            scale_h[i * 3 + 0] = -2.2f;
+            scale_h[i * 3 + 1] = -2.3f;
+            scale_h[i * 3 + 2] = -2.5f;
+            rot_h[i * 4 + 0] = 1.0f;
+            rot_h[i * 4 + 1] = 0.0f;
+            rot_h[i * 4 + 2] = 0.0f;
+            rot_h[i * 4 + 3] = 0.0f;
+            opac_h[i] = 0.6f;
+            for (int l = 0; l < kSbLobes; ++l) {
+                const size_t base = (i * kSbLobes + static_cast<size_t>(l)) * 6u;
+                sb_h[base + 0] = 0.15f;
+                sb_h[base + 1] = 0.10f;
+                sb_h[base + 2] = 0.05f;
+                sb_h[base + 3] = 0.5f + 0.3f * static_cast<float>(l);
+                sb_h[base + 4] = 0.4f - 0.2f * static_cast<float>(l);
+                sb_h[base + 5] = 0.5f;
+            }
+        }
+        SplatData s(
+            0,
+            Tensor::from_vector(means_h, {kN, 3}, Device::CUDA),
+            Tensor::from_vector(sh0_h, {kN, 1, 3}, Device::CUDA),
+            Tensor::empty({kN, 0, 3}, Device::CUDA),
+            Tensor::from_vector(scale_h, {kN, 3}, Device::CUDA),
+            Tensor::from_vector(rot_h, {kN, 4}, Device::CUDA),
+            Tensor::from_vector(opac_h, {kN, 1}, Device::CUDA),
+            1.0f);
+        s.init_spherical_beta(kSbLobes);
+        s.sb_params().copy_from(Tensor::from_vector(sb_h, {kN, static_cast<size_t>(kSbLobes * 6)}, Device::CUDA));
+        s._densification_info = Tensor::zeros({4, kN}, Device::CUDA);
+        return s;
+    };
+
+    SplatData splat_compact = make_splats();
+    SplatData splat_dense = make_splats();
+
+    AdamConfig cfg;
+    cfg.lr = 0.005f;
+    AdamOptimizer opt_compact(splat_compact, cfg);
+    AdamOptimizer opt_dense(splat_dense, cfg);
+    opt_compact.allocate_gradients();
+    opt_dense.allocate_gradients();
+    opt_compact.set_sb_constraints(1, 0.0f, 0.0f, 0.0f);
+    opt_dense.set_sb_constraints(1, 0.0f, 0.0f, 0.0f);
+
+    Tensor bg = Tensor::zeros({3}, Device::CUDA);
+    Tensor grad_img = Tensor::full({3, kH, kW}, 0.01f, Device::CUDA);
+    Tensor grad_alpha = Tensor::zeros({1, kH, kW}, Device::CUDA);
+    Tensor pixel_err = Tensor::full({kH, kW}, 0.1f, Device::CUDA);
+
+    for (int iter = 1; iter <= 3; ++iter) {
+        Tensor bp_compact = Tensor::zeros({kN}, Device::CUDA);
+        Tensor bp_dense = Tensor::zeros({kN}, Device::CUDA);
+        splat_compact._densification_info.zero_();
+        splat_dense._densification_info.zero_();
+
+        // Compact AoS geometry gradient path (zero persistent dense geometry grads)
+        opt_compact.set_gut_sh0_fusion(true);
+        auto fwd_c = gsplat_rasterize_forward(
+            cam, splat_compact, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N,
+            /*use_gut=*/true, {}, {}, nullptr, 8u, /*enable_sb=*/true);
+        ASSERT_TRUE(fwd_c.has_value()) << fwd_c.error();
+        auto& [out_c, ctx_c] = *fwd_c;
+        (void)out_c;
+        gsplat_rasterize_backward(
+            ctx_c, grad_img, grad_alpha, splat_compact, opt_compact,
+            pixel_err, {}, {}, {}, {}, 0.0f, {}, bp_compact, {},
+            /*fuse_shN_iteration=*/iter, {}, {}, {}, {}, true);
+        ASSERT_TRUE(opt_compact.has_compact_geom_grads(kN));
+        for (const auto ptype : AdamOptimizer::all_param_types()) {
+            const auto* st = opt_compact.get_state(ptype);
+            ASSERT_NE(st, nullptr);
+            EXPECT_FALSE(st->grad.is_valid()) << "compact path unexpectedly allocated dense grad";
+        }
+        {
+            const auto& cg = opt_compact.compact_geom_grads();
+            kernels::launch_gut_visible_opacity_regularization(
+                splat_compact.opacity_raw().ptr<float>(),
+                splat_compact.densification_rows(kN).weight,
+                nullptr,
+                cg.aos_base + CompactGeomGradBinding::kOpacityOffset,
+                kN, 0.02f, 1.0f / static_cast<float>(kW * kH), cg.stream,
+                {}, cg.vis_gids, cg.nnz, CompactGeomGradBinding::kStrideFloats);
+        }
+        opt_compact.set_gut_regularization({.blend_peak = bp_compact.ptr<float>(), .trust_blend_peak_for_active = true});
+        opt_compact.step(iter);
+        opt_compact.zero_grad(iter);
+        EXPECT_FALSE(opt_compact.has_compact_geom_grads(kN));
+        for (const auto ptype : AdamOptimizer::all_param_types()) {
+            const auto* st = opt_compact.get_state(ptype);
+            ASSERT_NE(st, nullptr);
+            EXPECT_FALSE(st->grad.is_valid()) << "dense grad must remain unallocated after compact step";
+        }
+
+        // Dense reference path
+        opt_dense.set_gut_sh0_fusion(false);
+        auto fwd_d = gsplat_rasterize_forward(
+            cam, splat_dense, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N,
+            /*use_gut=*/true, {}, {}, nullptr, 8u, /*enable_sb=*/true);
+        ASSERT_TRUE(fwd_d.has_value()) << fwd_d.error();
+        auto& [out_d, ctx_d] = *fwd_d;
+        (void)out_d;
+        gsplat_rasterize_backward(
+            ctx_d, grad_img, grad_alpha, splat_dense, opt_dense,
+            pixel_err, {}, {}, {}, {}, 0.0f, {}, bp_dense, {},
+            /*fuse_shN_iteration=*/-1, {}, {}, {}, {}, true);
+        kernels::launch_gut_visible_opacity_regularization(
+            splat_dense.opacity_raw().ptr<float>(),
+            splat_dense.densification_rows(kN).weight,
+            nullptr,
+            opt_dense.get_grad(ParamType::Opacity).ptr<float>(),
+            kN, 0.02f, 1.0f / static_cast<float>(kW * kH), getCurrentCUDAStream());
+        opt_dense.set_gut_regularization({.blend_peak = bp_dense.ptr<float>(), .trust_blend_peak_for_active = true});
+        opt_dense.step(iter);
+        opt_dense.zero_grad(iter);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        auto check_close = [&](const Tensor& a, const Tensor& b, const char* label) {
+            const auto av = a.cpu().to_vector();
+            const auto bv = b.cpu().to_vector();
+            ASSERT_EQ(av.size(), bv.size());
+            for (size_t i = 0; i < av.size(); ++i) {
+                EXPECT_NEAR(av[i], bv[i], 2e-4f) << label << " iter=" << iter << " idx=" << i;
+            }
+        };
+        check_close(splat_compact.means(), splat_dense.means(), "means");
+        check_close(splat_compact.rotation_raw(), splat_dense.rotation_raw(), "rotation");
+        check_close(splat_compact.scaling_raw(), splat_dense.scaling_raw(), "scaling");
+        check_close(splat_compact.opacity_raw(), splat_dense.opacity_raw(), "opacity");
+        check_close(splat_compact.sh0(), splat_dense.sh0(), "sh0");
+        check_close(splat_compact.sb_params(), splat_dense.sb_params(), "sb_params");
+    }
+
+    // Verify ray-depth coordinate step matches dense when compact AoS geometry grads are active.
+    opt_compact.set_ray_depth(Tensor::zeros({kN, 6}, Device::CUDA), 0.01f);
+    opt_dense.set_ray_depth(Tensor::zeros({kN, 6}, Device::CUDA), 0.01f);
+    {
+        Tensor bp_c = Tensor::zeros({kN}, Device::CUDA);
+        Tensor bp_d = Tensor::zeros({kN}, Device::CUDA);
+        opt_compact.set_gut_sh0_fusion(true);
+        auto fwd_c = gsplat_rasterize_forward(
+            cam, splat_compact, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N,
+            /*use_gut=*/true, {}, {}, nullptr, 8u, /*enable_sb=*/true);
+        ASSERT_TRUE(fwd_c.has_value()) << fwd_c.error();
+        gsplat_rasterize_backward(
+            fwd_c->second, grad_img, grad_alpha, splat_compact, opt_compact,
+            pixel_err, {}, {}, {}, {}, 0.0f, {}, bp_c, {},
+            /*fuse_shN_iteration=*/4, {}, {}, {}, {}, true);
+        ASSERT_TRUE(opt_compact.has_compact_geom_grads(kN));
+        opt_compact.set_gut_regularization({.blend_peak = bp_c.ptr<float>(), .trust_blend_peak_for_active = true});
+        opt_compact.step(4);
+        opt_compact.zero_grad(4);
+
+        opt_dense.set_gut_sh0_fusion(false);
+        auto fwd_d = gsplat_rasterize_forward(
+            cam, splat_dense, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N,
+            /*use_gut=*/true, {}, {}, nullptr, 8u, /*enable_sb=*/true);
+        ASSERT_TRUE(fwd_d.has_value()) << fwd_d.error();
+        gsplat_rasterize_backward(
+            fwd_d->second, grad_img, grad_alpha, splat_dense, opt_dense,
+            pixel_err, {}, {}, {}, {}, 0.0f, {}, bp_d, {},
+            /*fuse_shN_iteration=*/-1, {}, {}, {}, {}, true);
+        opt_dense.set_gut_regularization({.blend_peak = bp_d.ptr<float>(), .trust_blend_peak_for_active = true});
+        opt_dense.step(4);
+        opt_dense.zero_grad(4);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto mc = splat_compact.means().cpu().to_vector();
+        const auto md = splat_dense.means().cpu().to_vector();
+        ASSERT_EQ(mc.size(), md.size());
+        for (size_t i = 0; i < mc.size(); ++i) {
+            EXPECT_NEAR(mc[i], md[i], 2e-4f) << "ray_depth means idx=" << i;
+        }
+    }
+
+    // Fail loudly if a dense geometry grad is allocated while compact AoS geometry grads are bound.
+    {
+        Tensor bp_c = Tensor::zeros({kN}, Device::CUDA);
+        opt_compact.set_gut_sh0_fusion(true);
+        auto fwd_c = gsplat_rasterize_forward(
+            cam, splat_compact, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::RGB_D_N,
+            /*use_gut=*/true, {}, {}, nullptr, 8u, /*enable_sb=*/true);
+        ASSERT_TRUE(fwd_c.has_value()) << fwd_c.error();
+        gsplat_rasterize_backward(
+            fwd_c->second, grad_img, grad_alpha, splat_compact, opt_compact,
+            pixel_err, {}, {}, {}, {}, 0.0f, {}, bp_c, {},
+            /*fuse_shN_iteration=*/5, {}, {}, {}, {}, true);
+        ASSERT_TRUE(opt_compact.has_compact_geom_grads(kN));
+        (void)opt_compact.get_grad(ParamType::Opacity);
+        EXPECT_THROW(opt_compact.step(5), std::logic_error);
+        opt_compact.clear_compact_geom_grads();
+        opt_compact.release_grad(ParamType::Opacity);
+    }
+}
+
 

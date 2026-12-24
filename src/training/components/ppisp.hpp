@@ -134,8 +134,12 @@ namespace geosun::splat::training {
         /// Takes a photo [C,H,W] (Float32 or UInt8) back to what the model renders for that frame. Inverts apply() except
         /// where it clipped; the falloff of vignetting is limited near the rim.
         geosun::splat::core::Tensor invert(const geosun::splat::core::Tensor& photo, int camera_id, int uid, cudaStream_t stream = nullptr) const;
+        /// In-place inversion into a caller-owned [3,H,W] Float32 CUDA buffer. When a non-empty CUDA sky_mask
+        /// ([H,W] or [1,H,W], UInt8 or Float32) is supplied, only sky-band pixels are inverted and written;
+        /// non-sky pixels in `output` are intentionally left untouched (uninitialized or prior values).
         void invert_to(const geosun::splat::core::Tensor& photo, geosun::splat::core::Tensor& output,
-                       int camera_id, int uid, cudaStream_t stream = nullptr) const;
+                       int camera_id, int uid, cudaStream_t stream = nullptr,
+                       const geosun::splat::core::Tensor& sky_mask = {}) const;
 
         geosun::splat::core::Tensor apply_interpolated_frames(const geosun::splat::core::Tensor& rgb, int camera_id,
                                                     int left_uid, int right_uid, float fraction);

@@ -1296,31 +1296,37 @@ namespace {
         const Tensor v_colors = Tensor::zeros({kN, 3}, Device::CUDA);
         const Tensor bp = Tensor::zeros({kN}, Device::CUDA);
 
-        // Step 101 (dirty initial state): Block 0 clears to 0 and does not advance lazy_step[0]; Block 1 pulls back.
+        const size_t kNumBlocks = joint_adam::n_bounds_for_prims(kN);
+        const size_t kOobBlock = 300u / joint_adam::kBlockSize;
+        std::vector<uint8_t> expected_oob(kNumBlocks, 0u);
+        expected_oob[kOobBlock] = 1u;
+        const std::vector<uint8_t> expected_all_zero(kNumBlocks, 0u);
+
+        // Step 101 (dirty initial state): clean warps clear to 0 and keep lazy_step=100; row-300 warp pulls back.
         opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
         ASSERT_TRUE(opt.step_gut_fused_sh0(101, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
         run_full_scan_fused_step(ref_splats, ref_opt, v_colors, bp, 1.0f);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         ASSERT_TRUE(sh0_st->sh0_oob_block.is_valid());
-        EXPECT_EQ(read_u8(sh0_st->sh0_oob_block), (std::vector<uint8_t>{0u, 1u}));
+        EXPECT_EQ(read_u8(sh0_st->sh0_oob_block), expected_oob);
         const auto ls_after_101 = read_i32(sh0_st->lazy_step);
         EXPECT_EQ(ls_after_101[0], 100);
-        EXPECT_EQ(ls_after_101[1], 101);
+        EXPECT_EQ(ls_after_101[kOobBlock], 101);
         expect_bitwise_eq(splats.sh0(), ref_splats.sh0(), "fused step 101");
 
-        // Step 102: Block 0 skips (sh0_oob_block[0] == 0, lazy_step[0] stays 100); Block 1 keeps pulling.
+        // Step 102: clean warps skip (sh0_oob_block[b] == 0, lazy_step stays 100); row-300 warp keeps pulling.
         opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
         ASSERT_TRUE(opt.step_gut_fused_sh0(102, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
         run_full_scan_fused_step(ref_splats, ref_opt, v_colors, bp, 1.0f);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto ls_after_102 = read_i32(sh0_st->lazy_step);
         EXPECT_EQ(ls_after_102[0], 100);
-        EXPECT_EQ(ls_after_102[1], 102);
+        EXPECT_EQ(ls_after_102[kOobBlock], 102);
         expect_bitwise_eq(splats.sh0(), ref_splats.sh0(), "fused step 102");
 
-        // Step Block 1 until row 300 is pulled back inside [lo_limit, hi_1], then verify sh0_oob_block[1] clears to 0.
+        // Step row-300 warp until row 300 is pulled back inside [lo_limit, hi_1], then verify sh0_oob_block clears to 0.
         int iter = 103;
-        bool cleared_block1 = false;
+        bool cleared_oob_block = false;
         for (; iter < 160; ++iter) {
             opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
             ASSERT_TRUE(opt.step_gut_fused_sh0(iter, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
@@ -1329,13 +1335,13 @@ namespace {
             expect_bitwise_eq(splats.sh0(), ref_splats.sh0(), "fused convergence");
             const auto oob = read_u8(sh0_st->sh0_oob_block);
             EXPECT_EQ(oob[0], 0u);
-            if (oob[1] == 0u) {
-                cleared_block1 = true;
+            if (oob[kOobBlock] == 0u) {
+                cleared_oob_block = true;
                 EXPECT_LE(splats.sh0().cpu().to_vector()[300 * 3], hi_1);
                 break;
             }
         }
-        ASSERT_TRUE(cleared_block1) << "Block 1 did not converge back in bounds and clear sh0_oob_block[1]";
+        ASSERT_TRUE(cleared_oob_block) << "Row-300 warp did not converge back in bounds and clear sh0_oob_block";
 
         // --- Part 2: Invalidation on add_new_params(Sh0) ---
         const Tensor add_oob = Tensor::full({1, 1, 3}, 2.4f, Device::CUDA);
@@ -1405,7 +1411,7 @@ namespace {
         ASSERT_TRUE(t_opt.step_gut_fused_sh0(101, v_colors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
         run_full_scan_fused_step(t_ref, t_ref_opt, v_colors, bp, 1.5f);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        EXPECT_EQ(read_u8(t_st->sh0_oob_block), (std::vector<uint8_t>{0u, 0u}));
+        EXPECT_EQ(read_u8(t_st->sh0_oob_block), expected_all_zero);
 
         // Tighten dc_max_rgb to 1.0f without manual mark_sh0_oob_dirty(); auto re-dirty MUST catch row 10.
         t_opt.set_gut_sh0_fusion(true, kDcWeight, 1.0f);
@@ -1439,7 +1445,7 @@ namespace {
         run_full_scan_fused_step(s_ref, s_ref_opt, v_colors, bp, 1.5f);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         ASSERT_TRUE(s_st->sh0_oob_block.is_valid());
-        EXPECT_EQ(read_u8(s_st->sh0_oob_block), (std::vector<uint8_t>{0u, 0u}));
+        EXPECT_EQ(read_u8(s_st->sh0_oob_block), expected_all_zero);
 
         s_opt.get_grad(ParamType::Sh0).zero_();
         s_opt.set_gut_regularization({bp.ptr<float>(), 0.0f, 0.0f, 0.0f, kDcWeight, 1.5f, 0.0f, true});

@@ -75,23 +75,29 @@ namespace fast_lfs::optimizer {
             const std::uint32_t sr_seed,
             const std::int32_t* __restrict__ gid_to_vis,
             const bool trust_blend_peak,
-            const std::uint8_t* __restrict__ active_block_bp) {
+            const std::uint8_t* __restrict__ active_block_bp,
+            const int v_means_stride) {
             using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+            static_assert(kBS == 32);
             constexpr int kMaxAttr = MAX_LOBES * kSbParamsPerLobe;
             constexpr float kInf = 1e30f;
             constexpr float kLn2 = 0.6931471805599453f;
             constexpr float kLog2_1e_3 = -9.965784284662087f;
 
-            const int bidx = static_cast<int>(blockIdx.x);
+            const int bidx = (static_cast<int>(blockIdx.x) << 2) + (static_cast<int>(threadIdx.x) >> 5);
+            const int chunk256 = bidx >> 3;
+            const int warp_in_chunk = bidx & 7;
+            const int lane = static_cast<int>(threadIdx.x) & 31;
             if (bidx * kBS >= n_prims || sb_lobes <= 0 || sb_lobes > MAX_LOBES) {
                 return;
             }
             if (!flush_only && allow_lazy && lazy_step != nullptr && trust_blend_peak &&
-                blend_peak != nullptr && active_block_bp != nullptr && active_block_bp[bidx] == 0u) {
+                blend_peak != nullptr && active_block_bp != nullptr &&
+                ((active_block_bp[chunk256] & static_cast<std::uint8_t>(1u << warp_in_chunk)) == 0u)) {
                 return;
             }
-            const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
+            const int prim = bidx * kBS + lane;
             const bool in_range = prim < n_prims;
             const int n_attr = (MAX_LOBES == 2 && sb_lobes == 2)
                                    ? (2 * kSbParamsPerLobe)
@@ -127,7 +133,7 @@ namespace fast_lfs::optimizer {
                         }
                     }
                 }
-                if (!__syncthreads_or(prim_active)) {
+                if (!__any_sync(0xffffffffu, prim_active)) {
                     return;
                 }
             }
@@ -276,9 +282,12 @@ namespace fast_lfs::optimizer {
 
                         if (v_means != nullptr) {
                             const float dot_vv = g_vx * vx + g_vy * vy + g_vz * vz;
-                            v_means[static_cast<int64_t>(prim) * 3 + 0] += (g_vx - dot_vv * vx) * inv_len;
-                            v_means[static_cast<int64_t>(prim) * 3 + 1] += (g_vy - dot_vv * vy) * inv_len;
-                            v_means[static_cast<int64_t>(prim) * 3 + 2] += (g_vz - dot_vv * vz) * inv_len;
+                            const int64_t vm_base = (v_means_stride == 3)
+                                                        ? (static_cast<int64_t>(prim) * 3)
+                                                        : (static_cast<int64_t>(vid) * v_means_stride);
+                            v_means[vm_base + 0] += (g_vx - dot_vv * vx) * inv_len;
+                            v_means[vm_base + 1] += (g_vy - dot_vv * vy) * inv_len;
+                            v_means[vm_base + 2] += (g_vz - dot_vv * vz) * inv_len;
                         }
                     }
                 }
@@ -516,31 +525,24 @@ namespace fast_lfs::optimizer {
                 }
             }
 
-            const float4 red = geosun::splat::core::warp_ops::block_reduce_min4(
+            const float4 red = geosun::splat::core::warp_ops::warp_reduce_min4(
                 make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
             const float u_min = red.x;
             const float u_max = -red.y;
             const float s_min = red.z;
             const float s_max = -red.w;
 
-            __shared__ float4 sm_bounds;
-            if (threadIdx.x == 0) {
-                float4 nb;
-                if (u_min > u_max) {
-                    nb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                } else {
-                    nb = make_float4(u_min, u_max, s_min, s_max);
-                }
-                sm_bounds = nb;
+            const float4 new_mm = (u_min > u_max)
+                                      ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                                      : make_float4(u_min, u_max, s_min, s_max);
+            if (lane == 0) {
                 if (bounds != nullptr) {
-                    *reinterpret_cast<float4*>(bounds + 4 * bidx) = nb;
+                    *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
                 }
                 if (lazy_step != nullptr) {
                     lazy_step[bidx] = step_count;
                 }
             }
-            __syncthreads();
-            const float4 new_mm = sm_bounds;
             const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
             const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
@@ -640,7 +642,8 @@ namespace fast_lfs::optimizer {
         const std::uint32_t sr_seed,
         const std::int32_t* gid_to_vis,
         const bool trust_blend_peak,
-        const std::uint8_t* active_block_bp) {
+        const std::uint8_t* active_block_bp,
+        const int v_means_stride) {
         if (n_prims <= 0 || sb_lobes <= 0) {
             return;
         }
@@ -665,6 +668,12 @@ namespace fast_lfs::optimizer {
         }
         if (v_means != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(v_means, "v_means");
+            if (v_means_stride < 3) {
+                throw std::runtime_error("adam_step_sb_joint_from_color: v_means_stride must be at least 3");
+            }
+        }
+        if (active_block_bp != nullptr) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(active_block_bp, "active_block_bp");
         }
         if (blend_peak != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(blend_peak, "blend_peak");
@@ -676,18 +685,22 @@ namespace fast_lfs::optimizer {
             throw std::runtime_error("adam_step_sb_joint_from_color: bits must be 8 or 16");
         }
 
-        constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
-        const int n_blocks = (n_prims + kBS - 1) / kBS;
+        // 4 warps (128 splats) per CTA: raises SM occupancy for 94-reg SB kernels (16 -> 20 warps/SM)
+        // with 4x fewer CTAs than 1-warp launch and 2x finer early-exit granularity than 8-warp launch.
+        constexpr int kCtaThreads = 128;
+        static_assert(kCtaThreads == 4 * geosun::splat::training::joint_adam::kBlockSizeDevice);
+        const int n_blocks = (n_prims + kCtaThreads - 1) / kCtaThreads;
 
         auto launch = [&]<int BITS, int MAX_LOBES>() {
-            adam_step_sb_joint_from_color_cu<BITS, MAX_LOBES><<<n_blocks, kBS, 0, stream>>>(
+            adam_step_sb_joint_from_color_cu<BITS, MAX_LOBES><<<n_blocks, kCtaThreads, 0, stream>>>(
                 sb_params, packed, bounds, lazy_step,
                 v_colors, dirs, v_means, color_stride,
                 crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
                 n_prims, sb_lobes, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,
                 min_beta, max_beta, color_decay, chroma_decay, blend_peak,
-                step_count, allow_lazy, flush_only, sr_seed, gid_to_vis, trust_blend_peak, active_block_bp);
+                step_count, allow_lazy, flush_only, sr_seed, gid_to_vis, trust_blend_peak,
+                active_block_bp, v_means_stride);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_sb_joint_from_color");
         };
 

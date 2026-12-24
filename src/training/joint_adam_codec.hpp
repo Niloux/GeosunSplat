@@ -10,7 +10,7 @@
  * Per cell stores two linearly-quantized primitives:
  *   u     = m / (sqrt(v) + eps)
  *   log_s = log1p(sqrt(v) / eps)
- * Bounds are float4 (u_min, u_max, log_s_min, log_s_max) per 256-splat block.
+ * Bounds are float4 (u_min, u_max, log_s_min, log_s_max) per 32-splat warp block.
  * Endpoint-exact; all-zero packed+bounds decode to (m,v)=(0,0).
  *
  * Bit depths: 16-bit non-SH (4 B/cell), 8-bit SH (2 B/cell).
@@ -25,7 +25,8 @@
 
 namespace geosun::splat::training::joint_adam {
 
-    inline constexpr int kBlockSize = 256;
+    inline constexpr int kBlockSize = 32;
+    inline constexpr int kLegacyBlockSizeV3 = 256;
     inline constexpr float kEps = 1e-15f;
 
     [[nodiscard]] inline bool stochastic_rounding_enabled() noexcept {

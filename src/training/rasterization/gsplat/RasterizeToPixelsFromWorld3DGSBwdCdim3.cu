@@ -174,7 +174,7 @@ namespace gsplat_lfs {
             // no pixel hit this splat and all slots are guaranteed zero — skip reading
             // the remaining 96 bytes of CompactVjpLine (and skip clearing it).
             const float4 v4 = in_range ? line4[4] : make_float4(0.f, 0.f, 0.f, 0.f);
-            const bool is_touched = in_range && ((blend_peak_out == nullptr) || (v4.w != 0.0f));
+            const bool is_touched = in_range && ((blend_peak_out == nullptr) || (v4.w > 0.0f));
             const uint32_t active_mask =
                 do_clear ? __ballot_sync(0xffffffffu, is_touched) : 0u;
 
@@ -220,6 +220,12 @@ namespace gsplat_lfs {
                     }
                 }
             };
+
+            const bool compact_geom = compact_vjp.compact_geom_out;
+            vec3 out_mean{0.f};
+            vec4 out_quat{0.f};
+            vec3 out_scale{0.f};
+            float out_opac = 0.f;
 
             auto process_lane = [&]() {
             if (!in_range) {
@@ -347,9 +353,13 @@ namespace gsplat_lfs {
                     quat_scale_to_preci_half_vjp(quat, scale_act, R, glm::transpose(v_Mt_sum), v_quat, v_scale);
                     const vec3 scale_chain = (dilations == nullptr) ? scale_act : (s0 * s0 / scale_act);
                     v_log_scale = v_scale * scale_chain;
-                    if (v_mean.x != 0.f) v_means[3 * g + 0] += v_mean.x;
-                    if (v_mean.y != 0.f) v_means[3 * g + 1] += v_mean.y;
-                    if (v_mean.z != 0.f) v_means[3 * g + 2] += v_mean.z;
+                    if (compact_geom) {
+                        out_mean = v_mean;
+                    } else {
+                        if (v_mean.x != 0.f) v_means[3 * g + 0] += v_mean.x;
+                        if (v_mean.y != 0.f) v_means[3 * g + 1] += v_mean.y;
+                        if (v_mean.z != 0.f) v_means[3 * g + 2] += v_mean.z;
+                    }
                 }
                 if (has_norm_bwd || has_norm_flat) {
                     // Unified geometry_features_bwd + normal covariance flatness VJP:
@@ -385,14 +395,19 @@ namespace gsplat_lfs {
                         quat_to_rotmat_vjp(quat, gR, v_quat);
                     }
                 }
-                if (v_log_scale.x != 0.f) v_scales[3 * g + 0] += v_log_scale.x;
-                if (v_log_scale.y != 0.f) v_scales[3 * g + 1] += v_log_scale.y;
-                if (v_log_scale.z != 0.f) v_scales[3 * g + 2] += v_log_scale.z;
-                if (v_quat.x != 0.f || v_quat.y != 0.f || v_quat.z != 0.f || v_quat.w != 0.f) {
-                    float4* const vq4 = reinterpret_cast<float4*>(v_quats);
-                    const float4 cur_q = vq4[g];
-                    vq4[g] = make_float4(cur_q.x + v_quat.x, cur_q.y + v_quat.y,
-                                         cur_q.z + v_quat.z, cur_q.w + v_quat.w);
+                if (compact_geom) {
+                    out_scale = v_log_scale;
+                    out_quat = v_quat;
+                } else {
+                    if (v_log_scale.x != 0.f) v_scales[3 * g + 0] += v_log_scale.x;
+                    if (v_log_scale.y != 0.f) v_scales[3 * g + 1] += v_log_scale.y;
+                    if (v_log_scale.z != 0.f) v_scales[3 * g + 2] += v_log_scale.z;
+                    if (v_quat.x != 0.f || v_quat.y != 0.f || v_quat.z != 0.f || v_quat.w != 0.f) {
+                        float4* const vq4 = reinterpret_cast<float4*>(v_quats);
+                        const float4 cur_q = vq4[g];
+                        vq4[g] = make_float4(cur_q.x + v_quat.x, cur_q.y + v_quat.y,
+                                             cur_q.z + v_quat.z, cur_q.w + v_quat.w);
+                    }
                 }
             }
             float cached_opac_raw = 0.f;
@@ -406,7 +421,9 @@ namespace gsplat_lfs {
                 have_opac = true;
                 const float v_raw_opac =
                     v_opac_eff * geosun::splat::core::sigmoid_derivative_from_logit(cached_opac_raw);
-                if (v_raw_opac != 0.f) {
+                if (compact_geom) {
+                    out_opac = v_raw_opac;
+                } else if (v_raw_opac != 0.f) {
                     v_opacities[g] += v_raw_opac;
                 }
             }
@@ -462,7 +479,13 @@ namespace gsplat_lfs {
                     blend_peak_out[g] = fused.mrnf_fold ? v4.w : fmaxf(blend_peak_out[g], v4.w);
                 }
                 if (fused.active_block_bp != nullptr && v4.w > 0.f) {
-                    fused.active_block_bp[static_cast<uint32_t>(g) >> 8] = 1u;
+                    const uint32_t warp_idx = static_cast<uint32_t>(g) >> 5;
+                    uint32_t* const word_ptr =
+                        reinterpret_cast<uint32_t*>(fused.active_block_bp) + (warp_idx >> 5);
+                    const uint32_t bit = 1u << (warp_idx & 31u);
+                    if ((__ldcg(word_ptr) & bit) == 0u) {
+                        atomicOr(word_ptr, bit);
+                    }
                 }
                 if (fused.mrnf_fold && fused.blend_peak != nullptr && fused.renders != nullptr && v4.w > 0.f) {
                     fused.renders[g] += 1.0f;
@@ -485,16 +508,63 @@ namespace gsplat_lfs {
             }; // process_lane
             process_lane();
 
+            // Reconverge all warp lanes before any lane clears f[12..31] or overwrites f[0..11]
+            // (required under Volta+ Independent Thread Scheduling so untouched lanes cannot
+            // zero aos[base_vid + k].f[lane] while touched lane k is still reading it).
+            if (do_clear || compact_geom) {
+                __syncwarp();
+            }
+
             // Warp-coalesced 128B full-line zero clear of touched CompactVjpLine entries,
             // maintaining the all-zero invariant for persistent AoS reuse without a full memset.
+            // In compact_geom_out mode, f[12..31] are cleared here and f[0..11] are overwritten
+            // in-place with compact geometry gradients (v_mean, v_quat, v_scale, v_opac).
             if (do_clear && active_mask != 0u) {
-                uint32_t m = active_mask;
-                const uint32_t base_vid = vid - lane;
-                while (m != 0u) {
-                    const uint32_t k = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
-                    m &= m - 1u;
-                    compact_vjp.aos[base_vid + k].f[lane] = 0.0f;
+                if (!compact_geom || lane >= 12u) {
+                    uint32_t m = active_mask;
+                    const uint32_t base_vid = vid - lane;
+                    while (m != 0u) {
+                        const uint32_t k = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+                        m &= m - 1u;
+                        compact_vjp.aos[base_vid + k].f[lane] = 0.0f;
+                    }
                 }
+            }
+            if (compact_geom && is_touched) {
+                float4* const out4 = reinterpret_cast<float4*>(compact_vjp.aos + vid);
+                out4[0] = make_float4(out_mean.x, out_mean.y, out_mean.z, 0.0f);
+                out4[1] = make_float4(out_quat.x, out_quat.y, out_quat.z, out_quat.w);
+                out4[2] = make_float4(out_scale.x, out_scale.y, out_scale.z, out_opac);
+            }
+        }
+
+        // Coalesced clear of aos[0..nnz-1].f[0..11]: 4 threads per CompactVjpLine (lanes 0..2
+        // write the 3 contiguous float4s = 48B; 64 lines per 256-thread block) so every
+        // store group hits consecutive sectors instead of striding 128B per thread.
+        __global__ void clear_compact_geom_aos_kernel(
+            CompactVjpLine* __restrict__ aos,
+            const uint32_t nnz) {
+            const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+            const uint32_t vid = tid >> 2;
+            const uint32_t vec = tid & 3u;
+            if (vid >= nnz || vec >= 3u) {
+                return;
+            }
+            reinterpret_cast<float4*>(aos + vid)[vec] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+
+        __global__ void clear_gid_to_vis_sparse_kernel(
+            const int32_t* __restrict__ vis_gids,
+            const uint32_t nnz,
+            int32_t* __restrict__ gid_to_vis,
+            const uint32_t model_n) {
+            const uint32_t vid = blockIdx.x * blockDim.x + threadIdx.x;
+            if (vid >= nnz) {
+                return;
+            }
+            const int32_t g = vis_gids[vid];
+            if (g >= 0 && static_cast<uint32_t>(g) < model_n) {
+                gid_to_vis[g] = -1;
             }
         }
     } // namespace
@@ -548,6 +618,33 @@ namespace gsplat_lfs {
             overwrite_v_colors,
             ref_viewmat, v_colors_rgb_only, skip_untouched_v_colors, fused_post_bwd);
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.visible_splat_aos_vjp_scatter");
+    }
+
+    void launch_clear_compact_geom_and_gid_to_vis(
+        CompactVjpLine* aos,
+        const int32_t* vis_gids,
+        const uint32_t nnz,
+        int32_t* gid_to_vis,
+        const uint32_t model_n,
+        cudaStream_t stream) {
+        if (aos != nullptr && nnz > 0u) {
+            const uint32_t blocks = (nnz + 63u) / 64u;
+            clear_compact_geom_aos_kernel<<<blocks, 256u, 0, stream>>>(aos, nnz);
+            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.clear_compact_geom_aos");
+        }
+        if (gid_to_vis != nullptr && model_n > 0u) {
+            // When nnz is a substantial fraction of model_n, a sequential memset of gid_to_vis
+            // (~0.09 ms for 96 MB on RTX 4090) avoids scattered random writes across L2.
+            if (static_cast<uint64_t>(nnz) * 16u >= static_cast<uint64_t>(model_n)) {
+                LFS_CUDA_CHECK(cudaMemsetAsync(
+                    gid_to_vis, 0xff, static_cast<size_t>(model_n) * sizeof(int32_t), stream));
+            } else if (vis_gids != nullptr && nnz > 0u) {
+                const uint32_t blocks = (nnz + 255u) / 256u;
+                clear_gid_to_vis_sparse_kernel<<<blocks, 256u, 0, stream>>>(
+                    vis_gids, nnz, gid_to_vis, model_n);
+                LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.clear_gid_to_vis_sparse");
+            }
+        }
     }
 
 } // namespace gsplat_lfs

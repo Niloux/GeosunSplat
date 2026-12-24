@@ -271,8 +271,15 @@ namespace geosun::splat::training {
             if (appearance_read<uint32_t>(source) != 0x4C464144)
                 throw std::runtime_error("Invalid appearance checkpoint optimizer");
             const auto version = appearance_read<uint32_t>(source);
-            if (version < 1 || version > 3)
+            if (version < 1 || version > 4)
                 throw std::runtime_error("Unsupported appearance checkpoint optimizer version");
+            if (version >= 4) {
+                const auto joint_block_size = appearance_read<uint32_t>(source);
+                if (joint_block_size != 32u && joint_block_size != 64u &&
+                    joint_block_size != 128u && joint_block_size != 256u) {
+                    throw std::runtime_error("Invalid appearance checkpoint optimizer block size");
+                }
+            }
             appearance_skip(source, sizeof(float) * 2 + sizeof(double) * 3 + sizeof(size_t));
             const auto lr_count = appearance_read<uint32_t>(source);
             if (lr_count > AdamOptimizer::all_param_types().size())
@@ -1037,6 +1044,14 @@ namespace geosun::splat::training {
                     LOG_INFO("CameraVeilingGlare reset to zero (not present in checkpoint)");
                 }
             }
+            // Drop replaced pre-resume model / BilateralGrid GPU allocations and return pool headroom immediately.
+            loaded_model = {};
+            loaded_strategy.reset();
+            loaded_bilateral_grid.reset();
+            loaded_ppisp.reset();
+            loaded_camera_light_grid.reset();
+            loaded_camera_veiling_glare.reset();
+            geosun::splat::core::Tensor::trim_memory_pool();
 
             LOG_INFO("Checkpoint loaded: {} ({} Gaussians, iter {})",
                      source_name, header.num_gaussians, header.iteration);

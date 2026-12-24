@@ -6,6 +6,7 @@
  */
 
 #include "core/cuda_error.hpp"
+#include "mask_preprocess.hpp"
 #include "training/kernels/ppisp.cuh"
 #include "ppisp_math.cuh"
 #include "ppisp_math_bwd.cuh"
@@ -171,7 +172,9 @@ namespace geosun::splat::training::kernels {
                                              const VignettingChannelParams* __restrict__ vignetting_params,
                                              const ColorPPISPParams* __restrict__ color_params,
                                              const InputT* __restrict__ rgb_in, float* __restrict__ rgb_out,
-                                             int camera_idx, int frame_idx) {
+                                             int camera_idx, int frame_idx,
+                                             const uint8_t* __restrict__ sky_mask_u8,
+                                             const float* __restrict__ sky_mask_f32) {
         __shared__ float3 s_r0, s_r1, s_r2;
         __shared__ float s_sign;
         __shared__ float s_exp_inv;
@@ -203,6 +206,15 @@ namespace geosun::splat::training::kernels {
         const int num_pixels = height * width;
         if (idx >= num_pixels)
             return;
+        if (sky_mask_u8 != nullptr) {
+            const uint8_t mv = sky_mask_u8[idx];
+            if (mv < kMaskSegmentByteMin || mv > kMaskKeepByteMin)
+                return;
+        } else if (sky_mask_f32 != nullptr) {
+            const float mv = sky_mask_f32[idx];
+            if (!(mv >= kMaskSegmentMin && mv <= kMaskKeepMin))
+                return;
+        }
         float3 raw_rgb;
         if constexpr (std::is_same_v<InputT, uint8_t>) {
             constexpr float kInv255 = 1.0f / 255.0f;
@@ -909,27 +921,29 @@ namespace geosun::splat::training::kernels {
 
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                   const float* rgb_in, float* rgb_out, int height, int width,
-                                  int camera_idx, int frame_idx, cudaStream_t stream) {
+                                  int camera_idx, int frame_idx, cudaStream_t stream,
+                                  const uint8_t* sky_mask_u8, const float* sky_mask_f32) {
         if (height <= 0 || width <= 0)
             return;
         stream = resolve_stream(stream);
         ppisp_inverse_chw_kernel<float><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
             height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
             reinterpret_cast<const ColorPPISPParams*>(color_params),
-            rgb_in, rgb_out, camera_idx, frame_idx);
+            rgb_in, rgb_out, camera_idx, frame_idx, sky_mask_u8, sky_mask_f32);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP inverse kernel launch failed");
     }
 
     void launch_ppisp_inverse_chw_u8(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                      const uint8_t* rgb_in, float* rgb_out, int height, int width,
-                                     int camera_idx, int frame_idx, cudaStream_t stream) {
+                                     int camera_idx, int frame_idx, cudaStream_t stream,
+                                     const uint8_t* sky_mask_u8, const float* sky_mask_f32) {
         if (height <= 0 || width <= 0)
             return;
         stream = resolve_stream(stream);
         ppisp_inverse_chw_kernel<uint8_t><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
             height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
             reinterpret_cast<const ColorPPISPParams*>(color_params),
-            rgb_in, rgb_out, camera_idx, frame_idx);
+            rgb_in, rgb_out, camera_idx, frame_idx, sky_mask_u8, sky_mask_f32);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP inverse u8 kernel launch failed");
     }
 

@@ -268,6 +268,29 @@ namespace geosun::splat::training {
         : config_(config),
           splat_data_(splat_data) {}
 
+    AdamOptimizer::~AdamOptimizer() {
+        // Never enqueue GPU work in the destructor: the bound stream may already be retired or
+        // destroyed during shutdown. Leaving TLS persistent_aos_dirty / gid_to_vis_dirty true
+        // guarantees any subsequent rasterizer backward on that thread full-clears both buffers.
+        compact_geom_grads_ = {};
+    }
+
+    void AdamOptimizer::bind_compact_geom_grads(CompactGeomGradBinding binding) {
+        clear_compact_geom_grads(binding.stream);
+        compact_geom_grads_ = std::move(binding);
+    }
+
+    void AdamOptimizer::clear_compact_geom_grads(const cudaStream_t stream) {
+        CompactGeomGradBinding binding = std::exchange(compact_geom_grads_, {});
+        if (binding.clear_and_release) {
+            const cudaStream_t eff_stream = stream ? stream : binding.stream;
+            if (eff_stream != nullptr && binding.stream != nullptr && eff_stream != binding.stream) {
+                geosun::splat::core::waitForCUDAStream(eff_stream, binding.stream);
+            }
+            binding.clear_and_release(eff_stream);
+        }
+    }
+
     void AdamOptimizer::set_crop_damping_mask(geosun::splat::core::Tensor mask) {
         if (!mask.is_valid() && !crop_damping_mask_.is_valid()) {
             return;
@@ -457,6 +480,16 @@ namespace geosun::splat::training {
         const ParamType contiguous[] = {
             ParamType::Means, ParamType::Sh0, ParamType::Scaling,
             ParamType::Rotation, ParamType::Opacity};
+        const bool use_compact_geom = has_compact_geom_grads(static_cast<size_t>(splat_data_.size()));
+        const auto compact_geom_offset = [](const ParamType type) -> int {
+            switch (type) {
+            case ParamType::Means: return CompactGeomGradBinding::kMeansOffset;
+            case ParamType::Rotation: return CompactGeomGradBinding::kRotationOffset;
+            case ParamType::Scaling: return CompactGeomGradBinding::kScalingOffset;
+            case ParamType::Opacity: return CompactGeomGradBinding::kOpacityOffset;
+            default: return -1;
+            }
+        };
 
         auto prepare_contiguous = [&](ParamType type) {
             if (type == ParamType::Sh0 && fused_sh0_iteration_ == iteration) {
@@ -472,7 +505,9 @@ namespace geosun::splat::training {
                 init_state(type, false);
             }
             auto& state = states_[name];
-            if (!state.grad.is_valid() || state.grad.numel() == 0 ||
+            const int compact_off = use_compact_geom ? compact_geom_offset(type) : -1;
+            const bool param_uses_compact = (compact_off >= 0);
+            if ((!param_uses_compact && (!state.grad.is_valid() || state.grad.numel() == 0)) ||
                 !state.exp_avg.is_valid() || state.exp_avg.numel() == 0 ||
                 !state.is_joint() || !state.joint_bounds.is_valid()) {
                 return;
@@ -490,7 +525,9 @@ namespace geosun::splat::training {
             const double bias_correction2_sqrt_rcp =
                 1.0 / std::sqrt(1.0 - std::pow(config_.beta2, state.step_count));
             const float param_lr = static_cast<float>(get_param_lr(type));
-            cudaStream_t execution_stream = state.grad.stream();
+            cudaStream_t execution_stream = param_uses_compact
+                                                ? compact_geom_grads_.stream
+                                                : state.grad.stream();
             if (execution_stream == nullptr) {
                 execution_stream = param_live.stream();
             }
@@ -503,7 +540,11 @@ namespace geosun::splat::training {
             geosun::splat::core::waitForCUDAStream(batch_stream, param_live.stream());
             geosun::splat::core::waitForCUDAStream(batch_stream, state.exp_avg.stream());
             geosun::splat::core::waitForCUDAStream(batch_stream, state.joint_bounds.stream());
-            geosun::splat::core::waitForCUDAStream(batch_stream, state.grad.stream());
+            if (param_uses_compact) {
+                geosun::splat::core::waitForCUDAStream(batch_stream, compact_geom_grads_.stream);
+            } else {
+                geosun::splat::core::waitForCUDAStream(batch_stream, state.grad.stream());
+            }
             geosun::splat::core::waitForCUDAStream(batch_stream, state.lazy_step.stream());
             const size_t feature_dim = param_live.numel() / param_size;
             entry_types[n_entries] = type;
@@ -511,16 +552,27 @@ namespace geosun::splat::training {
             e.param = param_live.ptr<float>();
             e.packed = state.exp_avg.ptr<uint8_t>();
             e.bounds = state.joint_bounds.ptr<float>();
-            e.grad = state.grad.ptr<float>();
+            if (param_uses_compact) {
+                e.grad = compact_geom_grads_.aos_base + compact_off;
+                e.grad_stride = CompactGeomGradBinding::kStrideFloats;
+                e.grad_index_map = compact_geom_grads_.gid_to_vis;
+                e.grad_n_prims = static_cast<int>(compact_geom_grads_.nnz);
+                // Keep AoS read-only during all 4 Adam passes to avoid 4x scattered L2 writeback
+                // over the 640 MB working set; clear once coalesced in clear_compact_geom_grads.
+                e.zero_grad = 0;
+            } else {
+                e.grad = state.grad.ptr<float>();
+                e.grad_n_prims = static_cast<int>(state.grad.shape()[0]);
+                e.zero_grad = 1;
+            }
             e.n_prims = static_cast<int>(state.size);
             e.n_attr = static_cast<int>(feature_dim);
-            e.grad_n_prims = static_cast<int>(state.grad.shape()[0]);
             e.lr = param_lr;
             e.bias_correction1_rcp = static_cast<float>(bias_correction1_rcp);
             e.bias_correction2_sqrt_rcp = static_cast<float>(bias_correction2_sqrt_rcp);
             if (type == ParamType::Means) {
-                static_assert(geosun::splat::core::SplatData::kChunkAabbBlockSize == 256,
-                              "Adam block size (256) must match SplatData::kChunkAabbBlockSize");
+                static_assert(geosun::splat::core::SplatData::kChunkAabbBlockSize % joint_adam::kBlockSize == 0,
+                              "SplatData::kChunkAabbBlockSize must be a multiple of joint_adam::kBlockSize");
                 if (splat_data_.has_valid_chunk_aabb(param_size)) {
                     splat_data_.chunk_aabb_tensor().sync_to_stream(batch_stream);
                     e.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(param_size);
@@ -560,7 +612,6 @@ namespace geosun::splat::training {
             if (type == ParamType::Opacity) {
                 e.apply_gut_opacity_reg = 1;
             }
-            e.zero_grad = 1;
             e.sr_seed = joint_adam::stochastic_rounding_enabled()
                             ? static_cast<uint32_t>(state.step_count)
                             : 0u;
@@ -570,7 +621,15 @@ namespace geosun::splat::training {
             param_live.set_stream(batch_stream);
             state.exp_avg.set_stream(batch_stream);
             state.joint_bounds.set_stream(batch_stream);
-            state.grad.set_stream(batch_stream);
+            if (param_uses_compact) {
+                if (state.grad.is_valid()) {
+                    throw std::logic_error(
+                        "AdamOptimizer::step: dense gradient buffer is allocated for " + name +
+                        " while compact AoS geometry gradients are bound (would silently drop dense grad)");
+                }
+            } else {
+                state.grad.set_stream(batch_stream);
+            }
             state.lazy_step.set_stream(batch_stream);
         };
 
@@ -604,8 +663,10 @@ namespace geosun::splat::training {
             bool ray_depth_proposed = false;
             bool ray_depth_sparse = false;
             const auto* means_state = get_state(ParamType::Means);
-            if (ray_depth_camera != nullptr && !ray_depth_skipped && ray_depth_bound() && means_state != nullptr &&
-                means_state->grad.is_valid() && means_state->grad.numel() > 0) {
+            const bool have_means_grad =
+                use_compact_geom ||
+                (means_state != nullptr && means_state->grad.is_valid() && means_state->grad.numel() > 0);
+            if (ray_depth_camera != nullptr && !ray_depth_skipped && ray_depth_bound() && have_means_grad) {
                 auto& rotations = splat_data_.rotation_raw();
                 const auto n = ray_depth_state_.shape()[0];
                 // One float per row between the two halves: the proposed dt.
@@ -621,7 +682,15 @@ namespace geosun::splat::training {
                 ray_depth.means = splat_data_.means().ptr<float>();
                 ray_depth.log_scales = splat_data_.scaling_raw().ptr<float>();
                 ray_depth.rotations = rotations.ptr<float>();
-                ray_depth.means_grad = means_state->grad.ptr<float>();
+                if (use_compact_geom) {
+                    ray_depth.means_grad = compact_geom_grads_.aos_base + CompactGeomGradBinding::kMeansOffset;
+                    ray_depth.means_grad_stride = CompactGeomGradBinding::kStrideFloats;
+                    ray_depth.means_grad_index_map = compact_geom_grads_.gid_to_vis;
+                } else {
+                    ray_depth.means_grad = means_state->grad.ptr<float>();
+                    ray_depth.means_grad_stride = 3;
+                    ray_depth.means_grad_index_map = nullptr;
+                }
                 ray_depth.camera = ray_depth_camera;
                 ray_depth.far_limit = ray_depth_far_limit_;
                 ray_depth.proposals = ray_depth_scratch_.ptr<float>();
@@ -698,7 +767,9 @@ namespace geosun::splat::training {
                 .opacity_loss_out = gut_cfg.opacity_loss_out};
             if (active_bp != nullptr) {
                 gsplat_lfs::GutSubstageProfiler::instance().sample_active_blocks(
-                    active_bp, static_cast<uint32_t>((splat_data_.size() + 255u) / 256u), batch_stream);
+                    active_bp,
+                    static_cast<uint32_t>(joint_adam::n_bounds_for_prims(static_cast<size_t>(splat_data_.size()))),
+                    batch_stream);
             }
             {
                 gsplat_lfs::GutProfScope prof_adam(gsplat_lfs::GutProfStage::OptAdamBatch, batch_stream);
@@ -722,6 +793,7 @@ namespace geosun::splat::training {
                 fast_lfs::optimizer::ray_depth_commit(ray_depth, batch_stream);
             }
         }
+        clear_compact_geom_grads(batch_stream);
         if (fused_sb_iteration_ == iteration) {
             zeroed_in_step_mask_ |= static_cast<uint8_t>(1u << static_cast<int>(ParamType::SbParams));
         } else if (splat_data_.has_spherical_beta() && iteration >= sb_start_iter_) {
@@ -764,18 +836,21 @@ namespace geosun::splat::training {
         if (n_prims == 0 || blend_peak_ptr == nullptr) {
             return nullptr;
         }
-        const size_t n_blocks = (n_prims + 255u) / 256u;
+        // 1 bit per 32-splat warp (1 byte per 256-splat chunk), padded to a 4-byte multiple
+        // so scatter can set bits lock-free with 32-bit atomicOr.
+        const size_t n_chunks = (n_prims + 255u) / 256u;
+        const size_t n_bytes = (n_chunks + 3u) & ~size_t(3u);
         if (!active_block_bp_buf_.is_valid() ||
             active_block_bp_buf_.device() != geosun::splat::core::Device::CUDA ||
             active_block_bp_buf_.dtype() != geosun::splat::core::DataType::UInt8 ||
-            active_block_bp_buf_.numel() < n_blocks) {
-            const size_t cap = std::max(n_blocks, active_block_bp_buf_.is_valid() ? active_block_bp_buf_.numel() : size_t(0));
+            active_block_bp_buf_.numel() < n_bytes) {
+            const size_t cap = std::max(n_bytes, active_block_bp_buf_.is_valid() ? active_block_bp_buf_.numel() : size_t(0));
             active_block_bp_buf_ = geosun::splat::core::Tensor::empty(
                 {cap}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::UInt8);
         }
         active_block_bp_buf_.sync_to_stream(stream);
         LFS_CUDA_CHECK_MSG(
-            cudaMemsetAsync(active_block_bp_buf_.ptr<uint8_t>(), 0, n_blocks * sizeof(uint8_t), stream),
+            cudaMemsetAsync(active_block_bp_buf_.ptr<uint8_t>(), 0, n_bytes * sizeof(uint8_t), stream),
             "AdamOptimizer::prepare_active_block_bp memset");
         active_block_bp_buf_.set_stream(stream);
         active_block_bp_for_blend_peak_ = blend_peak_ptr;
@@ -789,7 +864,7 @@ namespace geosun::splat::training {
         if (n_prims == 0 || shares_ptr == nullptr || !(limit > 0.0f && limit < 1.0f)) {
             return nullptr;
         }
-        const size_t n_blocks = (n_prims + 255u) / 256u;
+        const size_t n_blocks = joint_adam::n_bounds_for_prims(n_prims);
         const bool need_alloc =
             !ss_active_block_buf_.is_valid() ||
             ss_active_block_buf_.device() != geosun::splat::core::Device::CUDA ||
@@ -831,6 +906,7 @@ namespace geosun::splat::training {
     }
 
     void AdamOptimizer::flush_lazy_steps() {
+        clear_compact_geom_grads();
         if (!has_lazy_pending_) {
             return;
         }
@@ -894,8 +970,8 @@ namespace geosun::splat::training {
             e.bias_correction1_rcp = static_cast<float>(bias_correction1_rcp);
             e.bias_correction2_sqrt_rcp = static_cast<float>(bias_correction2_sqrt_rcp);
             if (type == ParamType::Means) {
-                static_assert(geosun::splat::core::SplatData::kChunkAabbBlockSize == 256,
-                              "Adam block size (256) must match SplatData::kChunkAabbBlockSize");
+                static_assert(geosun::splat::core::SplatData::kChunkAabbBlockSize % joint_adam::kBlockSize == 0,
+                              "SplatData::kChunkAabbBlockSize must be a multiple of joint_adam::kBlockSize");
                 if (splat_data_.has_valid_chunk_aabb(param_size)) {
                     splat_data_.chunk_aabb_tensor().sync_to_stream(batch_stream);
                     e.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(param_size);
@@ -1075,6 +1151,7 @@ namespace geosun::splat::training {
     }
 
     void AdamOptimizer::zero_grad(int /*iteration*/) {
+        clear_compact_geom_grads();
         const uint8_t already_zeroed = std::exchange(zeroed_in_step_mask_, 0);
         for (const auto type : all_param_types()) {
             if ((already_zeroed & (1u << static_cast<int>(type))) != 0) {
@@ -1559,7 +1636,8 @@ namespace geosun::splat::training {
         const float* blend_peak,
         const cudaStream_t execution_stream,
         const int32_t* gid_to_vis,
-        const bool trust_blend_peak) {
+        const bool trust_blend_peak,
+        const int v_means_stride) {
         if (!can_fuse_gut_sb(iteration) || v_colors == nullptr || dirs == nullptr || color_stride < 3) {
             return false;
         }
@@ -1636,7 +1714,8 @@ namespace geosun::splat::training {
             sr_seed,
             gid_to_vis,
             trust_blend_peak,
-            active_bp);
+            active_bp,
+            v_means_stride);
 
         param_live.set_stream(execution_stream);
         state.exp_avg.set_stream(execution_stream);
@@ -2169,8 +2248,9 @@ namespace geosun::splat::training {
         constexpr uint32_t ADAM_STATE_MAGIC = 0x4C464144; // "LFAD"
         // v1: fp32 moments (no scales).
         // v2: uint8 quantised moments + per-primitive fp32 scales (legacy codec only).
-        // v3: per-state joint_bits marker; joint packs (exp_avg + joint_bounds), legacy keeps v2 tensors.
-        constexpr uint32_t ADAM_STATE_VERSION = 3;
+        // v3: per-state joint_bits marker; joint packs (exp_avg + joint_bounds at 256-splat blocks).
+        // v4: explicit joint_block_size header field (32-splat warp blocks).
+        constexpr uint32_t ADAM_STATE_VERSION = 4;
     } // namespace
 
     namespace {
@@ -2214,6 +2294,8 @@ namespace geosun::splat::training {
     void AdamOptimizer::serialize(std::ostream& os) const {
         os.write(reinterpret_cast<const char*>(&ADAM_STATE_MAGIC), sizeof(ADAM_STATE_MAGIC));
         os.write(reinterpret_cast<const char*>(&ADAM_STATE_VERSION), sizeof(ADAM_STATE_VERSION));
+        const uint32_t joint_block_size = static_cast<uint32_t>(joint_adam::kBlockSize);
+        os.write(reinterpret_cast<const char*>(&joint_block_size), sizeof(joint_block_size));
 
         os.write(reinterpret_cast<const char*>(&config_.lr), sizeof(config_.lr));
         os.write(reinterpret_cast<const char*>(&config_.beta1), sizeof(config_.beta1));
@@ -2271,6 +2353,21 @@ namespace geosun::splat::training {
         }
         if (version < 1 || version > ADAM_STATE_VERSION) {
             throw std::runtime_error("Unsupported checkpoint version");
+        }
+        uint32_t ckpt_joint_block_size = static_cast<uint32_t>(joint_adam::kLegacyBlockSizeV3);
+        if (version >= 4) {
+            geosun::splat::core::serialization_detail::read_exact(
+                is, &ckpt_joint_block_size, sizeof(ckpt_joint_block_size), "Adam joint block size");
+            const bool supported_bs =
+                (ckpt_joint_block_size == 32u || ckpt_joint_block_size == 64u ||
+                 ckpt_joint_block_size == 128u || ckpt_joint_block_size == 256u);
+            if (!supported_bs ||
+                ckpt_joint_block_size < static_cast<uint32_t>(joint_adam::kBlockSize) ||
+                (ckpt_joint_block_size % static_cast<uint32_t>(joint_adam::kBlockSize)) != 0u) {
+                throw std::runtime_error(std::format(
+                    "Unsupported AdamOptimizer checkpoint joint block size {} (runtime uses {})",
+                    ckpt_joint_block_size, joint_adam::kBlockSize));
+            }
         }
 
         AdamConfig loaded_config;
@@ -2387,10 +2484,38 @@ namespace geosun::splat::training {
                 }
                 // Accept grow-only bounds tables (shape >= live blocks). Compaction
                 // can leave extra zero blocks; never require strict equality.
-                const size_t expected_bounds = joint_adam::n_bounds_for_prims(primitive_rows);
+                const size_t expected_ckpt_bounds =
+                    (primitive_rows == 0)
+                        ? 0u
+                        : ((primitive_rows + static_cast<size_t>(ckpt_joint_block_size) - 1u) /
+                           static_cast<size_t>(ckpt_joint_block_size));
                 if (!state.joint_bounds.is_valid() ||
-                    state.joint_bounds.shape()[0] < expected_bounds) {
+                    state.joint_bounds.shape()[0] < expected_ckpt_bounds) {
                     throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint bounds size mismatch");
+                }
+                if (ckpt_joint_block_size != static_cast<uint32_t>(joint_adam::kBlockSize) &&
+                    primitive_rows > 0) {
+                    // Splitting a coarser block's (u_min, u_max, s_min, s_max) into N sub-blocks
+                    // preserves every packed cell's decoded (u, log_s) bit-for-bit identically.
+                    const size_t ratio =
+                        static_cast<size_t>(ckpt_joint_block_size) /
+                        static_cast<size_t>(joint_adam::kBlockSize);
+                    const size_t dst_bounds = joint_adam::n_bounds_for_prims(primitive_rows);
+                    auto src_cpu = (state.joint_bounds.device() == geosun::splat::core::Device::CPU)
+                                       ? state.joint_bounds.contiguous()
+                                       : state.joint_bounds.cpu().contiguous();
+                    auto dst_cpu = geosun::splat::core::Tensor::empty(
+                        {dst_bounds, size_t{4}}, geosun::splat::core::Device::CPU,
+                        geosun::splat::core::DataType::Float32);
+                    const float* const src_p = src_cpu.ptr<float>();
+                    float* const dst_p = dst_cpu.ptr<float>();
+                    for (size_t b = 0; b < dst_bounds; ++b) {
+                        const size_t src_b = b / ratio;
+                        std::memcpy(dst_p + b * 4u, src_p + src_b * 4u, 4u * sizeof(float));
+                    }
+                    state.joint_bounds = std::move(dst_cpu);
+                    LOG_DEBUG("AdamOptimizer: expanded v{} joint_bounds ({} -> {} splat blocks) losslessly for '{}'",
+                              version, ckpt_joint_block_size, joint_adam::kBlockSize, name);
                 }
                 // Contiguous [N, C*bpc]; geometry/DC use 16-bit cells, SbParams supports 8-bit (current) or 16-bit (legacy checkpoints).
                 size_t row_elems = 1;
@@ -2440,6 +2565,9 @@ namespace geosun::splat::training {
         }
         const auto gpu_upload_finished = std::chrono::steady_clock::now();
 
+        clear_compact_geom_grads();
+        clear_active_block_bp();
+        mark_ss_active_block_dirty();
         config_ = std::move(loaded_config);
         states_ = std::move(loaded_states);
         has_lazy_pending_ = false;
@@ -2461,6 +2589,10 @@ namespace geosun::splat::training {
     void AdamOptimizer::adopt_checkpoint_state(AdamOptimizer& loaded) noexcept {
         static_assert(std::is_nothrow_move_assignable_v<AdamConfig>);
         static_assert(std::is_nothrow_move_assignable_v<decltype(states_)>);
+        // Drop any pre-adopt binding without throwing/launching GPU work (TLS dirty flags stay true).
+        compact_geom_grads_ = {};
+        clear_active_block_bp();
+        mark_ss_active_block_dirty();
         config_ = std::move(loaded.config_);
         states_ = std::move(loaded.states_);
         has_lazy_pending_ = loaded.has_lazy_pending_;

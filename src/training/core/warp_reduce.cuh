@@ -78,6 +78,27 @@ namespace geosun::splat::core {
             return val;
         }
 
+        /**
+         * @brief Fused warp-level min of float4 via __shfl_xor butterfly.
+         *
+         * Result is valid across all 32 lanes with zero shared memory and zero barriers.
+         */
+        __device__ inline float4 warp_reduce_min4(float4 val) {
+#pragma unroll
+            for (int offset = 16; offset > 0; offset /= 2) {
+                const float4 o = make_float4(
+                    __shfl_xor_sync(0xffffffffu, val.x, offset),
+                    __shfl_xor_sync(0xffffffffu, val.y, offset),
+                    __shfl_xor_sync(0xffffffffu, val.z, offset),
+                    __shfl_xor_sync(0xffffffffu, val.w, offset));
+                val.x = fminf(val.x, o.x);
+                val.y = fminf(val.y, o.y);
+                val.z = fminf(val.z, o.z);
+                val.w = fminf(val.w, o.w);
+            }
+            return val;
+        }
+
         // ============= BLOCK-LEVEL REDUCTIONS (USES WARP REDUCTION) =============
 
         /**

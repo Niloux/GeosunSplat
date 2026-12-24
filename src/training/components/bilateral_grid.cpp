@@ -295,7 +295,7 @@ namespace geosun::splat::training {
         grids_ = geosun::splat::core::Tensor::zeros({n, c, guidance, height, width}, geosun::splat::core::Device::CPU);
         exp_avg_ = geosun::splat::core::Tensor::zeros(grids_.shape(), geosun::splat::core::Device::CPU);
         exp_avg_sq_ = geosun::splat::core::Tensor::zeros(grids_.shape(), geosun::splat::core::Device::CPU);
-        allocate_resident_slots();
+        allocate_resident_slots(/*zero_init_all=*/true);
         slice_grad_ = geosun::splat::core::Tensor::zeros(
             {c, guidance, height, width}, geosun::splat::core::Device::CUDA);
 
@@ -1296,12 +1296,12 @@ namespace geosun::splat::training {
                static_cast<size_t>(grid_width_);
     }
 
-    void BilateralGrid::allocate_resident_slots() {
+    void BilateralGrid::allocate_resident_slots(const bool zero_init_all) {
         const size_t per_image_bytes = 3u * slice_elements() * sizeof(float);
         size_t resident_budget = kMinResidentBytes;
         size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
-            resident_budget = std::clamp(free_bytes / size_t{16}, kMinResidentBytes, kMaxResidentBytes);
+            resident_budget = std::clamp(free_bytes / size_t{12}, kMinResidentBytes, kMaxResidentBytes);
         }
         const size_t budget_slots =
             std::max<size_t>(2u, resident_budget / std::max<size_t>(per_image_bytes, 1u));
@@ -1318,6 +1318,25 @@ namespace geosun::splat::training {
         image_to_slot_.assign(static_cast<size_t>(num_images_), -1);
         next_free_slot_ = 0;
         slot_clock_ = 0;
+        if (zero_init_all && resident_slot_count_ == num_images_ && num_images_ > 0) {
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+            const size_t bytes = resident_grids_.bytes();
+            LFS_CUDA_CHECK(cudaMemsetAsync(resident_grids_.data_ptr(), 0, bytes, stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(resident_exp_avg_.data_ptr(), 0, bytes, stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(resident_exp_avg_sq_.data_ptr(), 0, bytes, stream));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+            copy_stream_.reset();
+            for (int i = 0; i < num_images_; ++i) {
+                slots_[static_cast<size_t>(i)] = {.image = i, .dirty = false, .last_use = 0};
+                image_to_slot_[static_cast<size_t>(i)] = i;
+            }
+            next_free_slot_ = num_images_;
+        }
+        LOG_DEBUG("BilateralGrid resident cache: {}/{} slices on GPU ({:.1f} MiB, budget {:.1f} MiB)",
+                  resident_slot_count_, num_images_,
+                  static_cast<double>(static_cast<size_t>(resident_slot_count_) * per_image_bytes) /
+                      (1024.0 * 1024.0),
+                  static_cast<double>(resident_budget) / (1024.0 * 1024.0));
     }
 
     float* BilateralGrid::device_slice(geosun::splat::core::Tensor& resident, const int slot) const {
@@ -1326,8 +1345,13 @@ namespace geosun::splat::training {
 
     int BilateralGrid::resident_slot(const int image_idx) {
         assert(image_idx >= 0 && image_idx < num_images_);
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         const int existing = image_to_slot_[static_cast<size_t>(image_idx)];
         if (existing >= 0) {
+            if (copy_stream_ && *copy_stream_ != stream) {
+                geosun::splat::core::waitForCUDAStream(stream, *copy_stream_);
+            }
+            copy_stream_ = stream;
             slots_[static_cast<size_t>(existing)].last_use = ++slot_clock_;
             return existing;
         }
@@ -1346,7 +1370,6 @@ namespace geosun::splat::training {
             write_back(static_cast<int>(victim));
         }
 
-        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         if (copy_stream_ && *copy_stream_ != stream) {
             LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
         }
@@ -1737,9 +1760,9 @@ namespace geosun::splat::training {
             throw std::runtime_error("Invalid BilateralGrid checkpoint tensor schema");
         }
 
-        grids = grids.cpu();
-        exp_avg = exp_avg.cpu();
-        exp_avg_sq = exp_avg_sq.cpu();
+        grids = grids.cpu().contiguous();
+        exp_avg = exp_avg.cpu().contiguous();
+        exp_avg_sq = exp_avg_sq.cpu().contiguous();
 
         const size_t spatial = static_cast<size_t>(grid_guidance) * static_cast<size_t>(grid_height) *
                                static_cast<size_t>(grid_width);
@@ -1789,6 +1812,23 @@ namespace geosun::splat::training {
             gate_steps_.clear();
         }
         allocate_resident_slots();
+        if (resident_slot_count_ == num_images_ && num_images_ > 0) {
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+            const size_t bytes = resident_grids_.bytes();
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                resident_grids_.data_ptr(), grids_.data_ptr(), bytes, cudaMemcpyHostToDevice, stream));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                resident_exp_avg_.data_ptr(), exp_avg_.data_ptr(), bytes, cudaMemcpyHostToDevice, stream));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                resident_exp_avg_sq_.data_ptr(), exp_avg_sq_.data_ptr(), bytes, cudaMemcpyHostToDevice, stream));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+            copy_stream_.reset();
+            for (int i = 0; i < num_images_; ++i) {
+                slots_[static_cast<size_t>(i)] = {.image = i, .dirty = false, .last_use = 0};
+                image_to_slot_[static_cast<size_t>(i)] = i;
+            }
+            next_free_slot_ = num_images_;
+        }
         rebuild_identity_mean();
         if (config_.charbonnier_tv) {
             set_projection_state(identity_mean_);

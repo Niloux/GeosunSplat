@@ -3366,7 +3366,8 @@ namespace geosun::splat::training {
                                 if (ppisp_on && ppisp_->is_known_frame(cam->uid()) &&
                                     ppisp_->is_known_camera(cam->camera_id())) {
                                     const cudaStream_t sky_stream = geosun::splat::core::getCurrentCUDAStream();
-                                    ppisp_->invert_to(gt_tile, sky_target_buf_, cam->camera_id(), cam->uid(), sky_stream);
+                                    ppisp_->invert_to(gt_tile, sky_target_buf_, cam->camera_id(), cam->uid(),
+                                                      sky_stream, mask_tile);
                                     sky_target = sky_target_buf_;
                                 }
                                 const bool is_seg_ignore =

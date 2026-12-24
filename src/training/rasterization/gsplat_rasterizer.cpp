@@ -220,6 +220,7 @@ namespace geosun::splat::training {
             core::Tensor geometry_bg;
             core::Tensor tile_sub_masks;
             core::Tensor vis_gids;
+            uint64_t vis_gids_generation = 0;
             core::Tensor gid_to_vis_buf;
             bool gid_to_vis_dirty = true;
             core::Tensor persistent_aos_buf;
@@ -873,6 +874,7 @@ namespace geosun::splat::training {
                         }
                         cached_vis.sync_to_stream(fwd_stream);
                         cached_vis.set_stream(fwd_stream);
+                        ++gsplat_thread_caches.vis_gids_generation;
                         vis_gids_ptr_out = cached_vis.ptr<int32_t>();
                         vis_gids_direct_in_cache = true;
                     } else {
@@ -1324,6 +1326,7 @@ namespace geosun::splat::training {
                                         static_cast<size_t>(nnz) * sizeof(int32_t),
                                         cudaMemcpyDeviceToDevice, fwd_stream),
                         "gsplat forward copy vis_gids");
+                    ++gsplat_thread_caches.vis_gids_generation;
                 }
                 step_vis_gids = cached_vis.slice(0, 0, nnz);
                 step_vis_gids.set_stream(fwd_stream);
@@ -1692,17 +1695,14 @@ namespace geosun::splat::training {
             } else {
                 v_render_alphas_ptr = const_cast<float*>(grad_alpha.ptr<float>());
             }
-            auto& means_grad = optimizer.get_grad(ParamType::Means);
-            auto& rotation_grad = optimizer.get_grad(ParamType::Rotation);
-            auto& scaling_grad = optimizer.get_grad(ParamType::Scaling);
-            auto& opacity_grad = optimizer.get_grad(ParamType::Opacity);
-            for (auto* grad : {&means_grad, &rotation_grad, &scaling_grad, &opacity_grad}) {
-                grad->set_stream(stream);
-            }
-            float* const v_means_ptr = stage_means ? reinterpret_cast<float*>(bwd_ptr) : means_grad.ptr<float>();
-            float* const v_quats_ptr = rotation_grad.ptr<float>();
-            float* const v_scales_ptr = scaling_grad.ptr<float>();
-            float* const v_opacities_ptr = opacity_grad.ptr<float>(); // [N, 1] is [N] in memory
+            // Save staged-means arena pointer now; dense geometry grad buffers are only
+            // materialized below when the zero-persistent compact AoS path is ineligible.
+            float* const staged_means_ptr = stage_means ? reinterpret_cast<float*>(bwd_ptr) : nullptr;
+            core::Tensor* means_grad_ref = nullptr;
+            float* v_means_ptr = staged_means_ptr;
+            float* v_quats_ptr = nullptr;
+            float* v_scales_ptr = nullptr;
+            float* v_opacities_ptr = nullptr;
 
             if (total_bwd_size > 0) {
                 LFS_CUDA_CHECK_MSG(
@@ -1886,14 +1886,16 @@ namespace geosun::splat::training {
                 ctx.scales.is_valid() && ctx.quats.is_valid() && ctx.opacities.is_valid();
             const float ss_limit = want_screen_share ? optimizer.screen_share_limit() : 0.0f;
             bool coalesced_screen_share_ran = false;
-            const bool coalesce_share_in_clear =
-                want_screen_share && ss_limit > 0.0f && ss_limit < 1.0f &&
-                ctx.viewmat_ptr != nullptr && ctx.quats.is_valid() &&
-                ctx.vis_gids_ptr != nullptr && ctx.nnz > 0 && (fuse_sh0 || fuse_sb) &&
+            const bool has_rgb_render_mode =
                 (ctx.render_mode == GsplatRenderMode::RGB ||
                  ctx.render_mode == GsplatRenderMode::RGB_D ||
                  ctx.render_mode == GsplatRenderMode::RGB_ED ||
                  ctx.render_mode == GsplatRenderMode::RGB_D_N);
+            const bool coalesce_share_in_clear =
+                want_screen_share && ss_limit > 0.0f && ss_limit < 1.0f &&
+                ctx.viewmat_ptr != nullptr && ctx.quats.is_valid() &&
+                ctx.vis_gids_ptr != nullptr && ctx.nnz > 0 && (fuse_sh0 || fuse_sb) &&
+                has_rgb_render_mode;
 
             const bool can_chunk_cull_ss =
                 ctx.chunk_culling_enabled &&
@@ -1903,15 +1905,120 @@ namespace geosun::splat::training {
                 ctx.scales.ptr<float>() == gaussian_model.scaling_raw().ptr<float>() &&
                 gaussian_model.has_valid_chunk_aabb(N);
 
+            optimizer.clear_compact_geom_grads(stream);
             bool scatter_fused_ran = false;
             int32_t* persistent_gid_to_vis_ptr = nullptr;
+            bool use_compact_geom_grad = false;
+            gsplat_lfs::PersistentGidToVis persistent_gid_to_vis{};
+            gsplat_lfs::PersistentCompactAos persistent_aos{};
+            const bool have_fused_color_cb = (fuse_sh0 || fuse_sb);
+            if (have_fused_color_cb && ctx.vis_gids_ptr != nullptr && N > 0) {
+                auto& gid_buf = gsplat_thread_caches.gid_to_vis_buf;
+                if (!gid_buf.is_valid() || gid_buf.numel() != static_cast<size_t>(N) ||
+                    gid_buf.dtype() != core::DataType::Int32 || gid_buf.device() != core::Device::CUDA ||
+                    !gid_buf.is_contiguous()) {
+                    gid_buf = core::Tensor::empty({static_cast<size_t>(N)}, core::Device::CUDA, core::DataType::Int32);
+                    gsplat_thread_caches.gid_to_vis_dirty = true;
+                }
+                gid_buf.sync_to_stream(stream);
+                if (gsplat_thread_caches.gid_to_vis_dirty) {
+                    LFS_CUDA_CHECK_MSG(
+                        cudaMemsetAsync(gid_buf.ptr<int32_t>(), 0xff,
+                                        static_cast<size_t>(N) * sizeof(int32_t), stream),
+                        "gsplat persistent gid_to_vis fill -1");
+                    gsplat_thread_caches.gid_to_vis_dirty = false;
+                }
+                gid_buf.set_stream(stream);
+                persistent_gid_to_vis_ptr = gid_buf.ptr<int32_t>();
+                persistent_gid_to_vis = gsplat_lfs::PersistentGidToVis{
+                    .buffer = persistent_gid_to_vis_ptr,
+                    .size = N,
+                    .dirty = &gsplat_thread_caches.gid_to_vis_dirty,
+                    .clear_fn = (coalesce_share_in_clear && !can_chunk_cull_ss)
+                                    ? +[](const int32_t*, uint32_t, int32_t*, cudaStream_t) {}
+                                    : +[](const int32_t* vis_gids, uint32_t nnz, int32_t* gid_to_vis, cudaStream_t s) {
+                                          kernels::launch_zero_rows_at_indices(
+                                              vis_gids, nnz, nullptr, nullptr, nullptr, nullptr, gid_to_vis, -1, s);
+                                      },
+                };
+            }
+
+            if (ctx.batches.empty() && ctx.vis_gids_ptr != nullptr &&
+                ctx.visible_splats_ptr != nullptr && ctx.nnz > 0) {
+                auto& aos_buf = gsplat_thread_caches.persistent_aos_buf;
+                const bool need_alloc =
+                    !aos_buf.is_valid() || gsplat_thread_caches.persistent_aos_cap < ctx.nnz;
+                bool ok = !need_alloc;
+                if (need_alloc) {
+                    const uint32_t grown = std::max<uint32_t>(
+                        ctx.nnz, gsplat_thread_caches.persistent_aos_cap + gsplat_thread_caches.persistent_aos_cap / 4u);
+                    const uint32_t new_cap = (N >= ctx.nnz) ? std::min<uint32_t>(grown, N) : ctx.nnz;
+                    const size_t aos_bytes = static_cast<size_t>(new_cap) * sizeof(gsplat_lfs::CompactVjpLine) + 128u;
+                    size_t free_bytes = 0, total_bytes = 0;
+                    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess &&
+                        free_bytes > aos_bytes + (512ULL << 20)) {
+                        aos_buf = core::Tensor::empty({aos_bytes}, core::Device::CUDA, core::DataType::UInt8);
+                        gsplat_thread_caches.persistent_aos_cap = new_cap;
+                        gsplat_thread_caches.persistent_aos_dirty = true;
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    aos_buf.sync_to_stream(stream);
+                    aos_buf.set_stream(stream);
+                    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(aos_buf.data_ptr());
+                    const uintptr_t aligned_addr = (raw_addr + 127u) & ~static_cast<uintptr_t>(127u);
+                    persistent_aos = gsplat_lfs::PersistentCompactAos{
+                        .aos = reinterpret_cast<gsplat_lfs::CompactVjpLine*>(aligned_addr),
+                        .capacity = gsplat_thread_caches.persistent_aos_cap,
+                        .dirty = &gsplat_thread_caches.persistent_aos_dirty,
+                    };
+                }
+            }
+
+            use_compact_geom_grad =
+                fuse_shN_iteration >= 0 &&
+                have_fused_color_cb &&
+                has_rgb_render_mode &&
+                flatten_weight == 0.0f &&
+                ctx.vis_gids.is_valid() &&
+                ctx.vis_gids.numel() >= ctx.nnz &&
+                persistent_aos.aos != nullptr &&
+                persistent_gid_to_vis.buffer != nullptr &&
+                gsplat_backward_will_use_fused_aos(
+                    ctx, has_extra_depth_bwd, value_only_geometry_grad, stage_means);
+            if (use_compact_geom_grad) {
+                persistent_aos.compact_geom_out = true;
+                persistent_gid_to_vis.keep_alive_after_callback = true;
+            } else {
+                auto& means_grad = optimizer.get_grad(ParamType::Means);
+                auto& rotation_grad = optimizer.get_grad(ParamType::Rotation);
+                auto& scaling_grad = optimizer.get_grad(ParamType::Scaling);
+                auto& opacity_grad = optimizer.get_grad(ParamType::Opacity);
+                for (auto* grad : {&means_grad, &rotation_grad, &scaling_grad, &opacity_grad}) {
+                    grad->set_stream(stream);
+                }
+                means_grad_ref = &means_grad;
+                v_means_ptr = stage_means ? staged_means_ptr : means_grad.ptr<float>();
+                v_quats_ptr = rotation_grad.ptr<float>();
+                v_scales_ptr = scaling_grad.ptr<float>();
+                v_opacities_ptr = opacity_grad.ptr<float>(); // [N, 1] is [N] in memory
+            }
+
+            bool on_sh_colors_ran = false;
             std::function<void(const float*, const float*, uint32_t, const int32_t*, cudaStream_t)> on_sh_colors_ready;
-            if (fuse_sh0 || fuse_sb) {
+            if (have_fused_color_cb) {
+                float* const sb_v_means_ptr =
+                    use_compact_geom_grad ? reinterpret_cast<float*>(persistent_aos.aos) : v_means_ptr;
+                const int sb_v_means_stride =
+                    use_compact_geom_grad ? CompactGeomGradBinding::kStrideFloats : 3;
                 on_sh_colors_ready = [&, fuse_sh0, fuse_sb, blend_peak_ptr, clamp_sh0_nonneg,
-                                      coalesce_share_in_clear, can_chunk_cull_ss, ss_limit](
+                                      coalesce_share_in_clear, can_chunk_cull_ss, ss_limit,
+                                      use_compact_geom_grad, sb_v_means_ptr, sb_v_means_stride](
                                          const float* v_colors_ptr, const float* dirs_ptr,
                                          const uint32_t color_stride, const int32_t* gid_to_vis,
                                          const cudaStream_t exec_stream) {
+                    on_sh_colors_ran = true;
                     if (!scatter_fused_ran) {
                         optimizer.clear_active_block_bp();
                     }
@@ -1927,9 +2034,10 @@ namespace geosun::splat::training {
                     if (fuse_sb) {
                         gsplat_lfs::GutProfScope prof_sb(gsplat_lfs::GutProfStage::BwdFusedSb, exec_stream);
                         if (!optimizer.step_gut_fused_sb(
-                                fuse_shN_iteration, v_colors_ptr, dirs_ptr, v_means_ptr,
+                                fuse_shN_iteration, v_colors_ptr, dirs_ptr, sb_v_means_ptr,
                                 static_cast<int>(color_stride), blend_peak_ptr, exec_stream, gid_to_vis,
-                                /*trust_blend_peak=*/blend_peak_ptr != nullptr)) {
+                                /*trust_blend_peak=*/blend_peak_ptr != nullptr,
+                                sb_v_means_stride)) {
                             throw std::runtime_error("gsplat_rasterize_backward: fused sb step failed after can_fuse_gut_sb succeeded");
                         }
                     }
@@ -1963,7 +2071,9 @@ namespace geosun::splat::training {
                                 ss_chunk_max_log_scale = gaussian_model.chunk_max_log_scale_ptr_if_valid(N);
                             }
                         }
-                        const bool clear_in_scan = !(ss_chunk_aabb != nullptr && ss_chunk_max_log_scale != nullptr);
+                        const bool clear_in_scan =
+                            !use_compact_geom_grad &&
+                            !(ss_chunk_aabb != nullptr && ss_chunk_max_log_scale != nullptr);
                         kernels::launch_accumulate_culled_front_screen_share(
                             ctx.means.ptr<float>(), ctx.scales.ptr<float>(),
                             ctx.opacities.ptr<float>(), ctx.quats.ptr<float>(),
@@ -2080,74 +2190,8 @@ namespace geosun::splat::training {
                 (fuse_sh0 || fuse_sb) &&
                 (!fuse_sh0 || optimizer.get_step_count(ParamType::Sh0) > 100);
 
-            gsplat_lfs::PersistentGidToVis persistent_gid_to_vis{};
-            if (on_sh_colors_ready && ctx.vis_gids_ptr != nullptr && N > 0) {
-                auto& gid_buf = gsplat_thread_caches.gid_to_vis_buf;
-                if (!gid_buf.is_valid() || gid_buf.numel() != static_cast<size_t>(N) ||
-                    gid_buf.dtype() != core::DataType::Int32 || gid_buf.device() != core::Device::CUDA ||
-                    !gid_buf.is_contiguous()) {
-                    gid_buf = core::Tensor::empty({static_cast<size_t>(N)}, core::Device::CUDA, core::DataType::Int32);
-                    gsplat_thread_caches.gid_to_vis_dirty = true;
-                }
-                gid_buf.sync_to_stream(stream);
-                if (gsplat_thread_caches.gid_to_vis_dirty) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaMemsetAsync(gid_buf.ptr<int32_t>(), 0xff,
-                                        static_cast<size_t>(N) * sizeof(int32_t), stream),
-                        "gsplat persistent gid_to_vis fill -1");
-                    gsplat_thread_caches.gid_to_vis_dirty = false;
-                }
-                gid_buf.set_stream(stream);
-                persistent_gid_to_vis_ptr = gid_buf.ptr<int32_t>();
-                persistent_gid_to_vis = gsplat_lfs::PersistentGidToVis{
-                    .buffer = persistent_gid_to_vis_ptr,
-                    .size = N,
-                    .dirty = &gsplat_thread_caches.gid_to_vis_dirty,
-                    .clear_fn = (coalesce_share_in_clear && !can_chunk_cull_ss)
-                                    ? +[](const int32_t*, uint32_t, int32_t*, cudaStream_t) {}
-                                    : +[](const int32_t* vis_gids, uint32_t nnz, int32_t* gid_to_vis, cudaStream_t s) {
-                                          kernels::launch_zero_rows_at_indices(
-                                              vis_gids, nnz, nullptr, nullptr, nullptr, nullptr, gid_to_vis, -1, s);
-                                      },
-                };
-            }
-
             const bool will_coalesce_share_in_clear =
                 coalesce_share_in_clear && persistent_gid_to_vis.buffer != nullptr;
-
-            gsplat_lfs::PersistentCompactAos persistent_aos{};
-            if (ctx.batches.empty() && ctx.vis_gids_ptr != nullptr &&
-                ctx.visible_splats_ptr != nullptr && ctx.nnz > 0) {
-                auto& aos_buf = gsplat_thread_caches.persistent_aos_buf;
-                const bool need_alloc =
-                    !aos_buf.is_valid() || gsplat_thread_caches.persistent_aos_cap < ctx.nnz;
-                bool ok = !need_alloc;
-                if (need_alloc) {
-                    const uint32_t grown = std::max<uint32_t>(
-                        ctx.nnz, gsplat_thread_caches.persistent_aos_cap + gsplat_thread_caches.persistent_aos_cap / 4u);
-                    const uint32_t new_cap = (N >= ctx.nnz) ? std::min<uint32_t>(grown, N) : ctx.nnz;
-                    const size_t aos_bytes = static_cast<size_t>(new_cap) * sizeof(gsplat_lfs::CompactVjpLine) + 128u;
-                    size_t free_bytes = 0, total_bytes = 0;
-                    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess &&
-                        free_bytes > aos_bytes + (512ULL << 20)) {
-                        aos_buf = core::Tensor::empty({aos_bytes}, core::Device::CUDA, core::DataType::UInt8);
-                        gsplat_thread_caches.persistent_aos_cap = new_cap;
-                        gsplat_thread_caches.persistent_aos_dirty = true;
-                        ok = true;
-                    }
-                }
-                if (ok) {
-                    aos_buf.sync_to_stream(stream);
-                    aos_buf.set_stream(stream);
-                    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(aos_buf.data_ptr());
-                    const uintptr_t aligned_addr = (raw_addr + 127u) & ~static_cast<uintptr_t>(127u);
-                    persistent_aos = gsplat_lfs::PersistentCompactAos{
-                        .aos = reinterpret_cast<gsplat_lfs::CompactVjpLine*>(aligned_addr),
-                        .capacity = gsplat_thread_caches.persistent_aos_cap,
-                        .dirty = &gsplat_thread_caches.persistent_aos_dirty,
-                    };
-                }
-            }
 
             optimizer.clear_active_block_bp();
             gsplat_lfs::FusedScatterPostBwd local_fused{};
@@ -2267,7 +2311,75 @@ namespace geosun::splat::training {
                 *out_mrnf_fused_applied = (scatter_fused_ran && local_fused.mrnf_fold);
             }
 
-            gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
+            if (use_compact_geom_grad) {
+                LFS_ASSERT_MSG(
+                    scatter_fused_ran && on_sh_colors_ran,
+                    "gsplat_rasterize_backward: compact_geom_grad active but fused AoS scatter or gid_to_vis setup did not run");
+                auto aos_hold = gsplat_thread_caches.persistent_aos_buf;
+                auto gid_hold = gsplat_thread_caches.gid_to_vis_buf;
+                auto vis_hold = ctx.vis_gids;
+                gsplat_lfs::CompactVjpLine* const aos_ptr = persistent_aos.aos;
+                int32_t* const gid_ptr = persistent_gid_to_vis_ptr;
+                const int32_t* const vis_ptr = vis_hold.ptr<int32_t>();
+                const uint32_t bound_nnz = ctx.nnz;
+                const uint32_t bound_n = N;
+                const std::thread::id owner_tid = std::this_thread::get_id();
+                const uint64_t bound_vis_gen = gsplat_thread_caches.vis_gids_generation;
+                optimizer.bind_compact_geom_grads(CompactGeomGradBinding{
+                    .aos_base = reinterpret_cast<float*>(aos_ptr),
+                    .gid_to_vis = gid_ptr,
+                    .vis_gids = vis_ptr,
+                    .nnz = bound_nnz,
+                    .model_n = bound_n,
+                    .stream = stream,
+                    .clear_and_release = [aos_hold, gid_hold, vis_hold, aos_ptr, gid_ptr, vis_ptr,
+                                          bound_nnz, bound_n, owner_tid, bound_vis_gen](const cudaStream_t clear_stream) mutable {
+                        const cudaStream_t eff_stream =
+                            clear_stream ? clear_stream : core::getCurrentCUDAStream();
+                        aos_hold.sync_to_stream(eff_stream);
+                        gid_hold.sync_to_stream(eff_stream);
+                        const bool same_owner = (std::this_thread::get_id() == owner_tid);
+                        const bool vis_still_valid =
+                            same_owner &&
+                            (gsplat_thread_caches.vis_gids_generation == bound_vis_gen) &&
+                            gsplat_thread_caches.vis_gids.is_valid() &&
+                            (gsplat_thread_caches.vis_gids.data_ptr() == vis_hold.data_ptr());
+                        if (vis_still_valid) {
+                            vis_hold.sync_to_stream(eff_stream);
+                            gsplat_lfs::launch_clear_compact_geom_and_gid_to_vis(
+                                aos_ptr, vis_ptr, bound_nnz, gid_ptr, bound_n, eff_stream);
+                            vis_hold.set_stream(eff_stream);
+                        } else {
+                            // A newer forward on this thread overwrote TLS vis_gids (or teardown ran
+                            // on another thread): clear aos by bound_nnz and full-memset gid_to_vis
+                            // so no stale non-(-1) mappings can survive.
+                            gsplat_lfs::launch_clear_compact_geom_and_gid_to_vis(
+                                aos_ptr, nullptr, bound_nnz, nullptr, 0u, eff_stream);
+                            LFS_CUDA_CHECK_MSG(
+                                cudaMemsetAsync(gid_ptr, 0xff,
+                                                static_cast<size_t>(bound_n) * sizeof(int32_t),
+                                                eff_stream),
+                                "gsplat compact fallback gid_to_vis fill -1");
+                        }
+                        aos_hold.set_stream(eff_stream);
+                        gid_hold.set_stream(eff_stream);
+                        if (same_owner) {
+                            if (gsplat_thread_caches.persistent_aos_buf.is_valid() &&
+                                gsplat_thread_caches.persistent_aos_buf.data_ptr() == aos_hold.data_ptr()) {
+                                gsplat_thread_caches.persistent_aos_dirty = false;
+                            }
+                            if (gsplat_thread_caches.gid_to_vis_buf.is_valid() &&
+                                gsplat_thread_caches.gid_to_vis_buf.data_ptr() == gid_hold.data_ptr()) {
+                                gsplat_thread_caches.gid_to_vis_dirty = false;
+                            }
+                        }
+                    },
+                });
+            }
+
+            if (!use_compact_geom_grad) {
+                gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
+            }
 
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
@@ -2275,7 +2387,8 @@ namespace geosun::splat::training {
                 gaussian_model._densification_info.set_stream(stream);
             }
             if (stage_means) {
-                kernels::launch_grad_accumulate(means_grad.ptr<float>(), v_means_ptr, N * 3, stream);
+                LFS_ASSERT(means_grad_ref != nullptr);
+                kernels::launch_grad_accumulate(means_grad_ref->ptr<float>(), v_means_ptr, N * 3, stream);
                 kernels::launch_grad_norm_accumulate(
                     densification_rows.weight,
                     v_means_ptr,

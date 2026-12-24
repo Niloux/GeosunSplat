@@ -47,11 +47,10 @@ namespace fast_lfs::optimizer::kernels::adam {
         }
     }
 
-    __device__ __forceinline__ void block_reduce_aabb_256(
+    __device__ __forceinline__ void warp_expand_aabb(
         float mx, float my, float mz,
         float Mx, float My, float Mz,
-        float4* __restrict__ out_pair) {
-        static_assert(geosun::splat::training::joint_adam::kBlockSizeDevice == 256);
+        float* __restrict__ chunk_aabb_box) {
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             mx = fminf(mx, __shfl_xor_sync(0xffffffffu, mx, offset));
@@ -61,73 +60,26 @@ namespace fast_lfs::optimizer::kernels::adam {
             My = fmaxf(My, __shfl_xor_sync(0xffffffffu, My, offset));
             Mz = fmaxf(Mz, __shfl_xor_sync(0xffffffffu, Mz, offset));
         }
-        __shared__ float sm_aabb[8][6];
-        const int lane = static_cast<int>(threadIdx.x) & 31;
-        const int warp_id = static_cast<int>(threadIdx.x) >> 5;
-        if (lane == 0) {
-            sm_aabb[warp_id][0] = mx;
-            sm_aabb[warp_id][1] = my;
-            sm_aabb[warp_id][2] = mz;
-            sm_aabb[warp_id][3] = Mx;
-            sm_aabb[warp_id][4] = My;
-            sm_aabb[warp_id][5] = Mz;
-        }
-        __syncthreads();
-        if (warp_id == 0) {
-            constexpr float kAabbMax = 3.402823466e+38f;
-            const bool valid_warp = lane < 8;
-            mx = valid_warp ? sm_aabb[lane][0] : kAabbMax;
-            my = valid_warp ? sm_aabb[lane][1] : kAabbMax;
-            mz = valid_warp ? sm_aabb[lane][2] : kAabbMax;
-            Mx = valid_warp ? sm_aabb[lane][3] : -kAabbMax;
-            My = valid_warp ? sm_aabb[lane][4] : -kAabbMax;
-            Mz = valid_warp ? sm_aabb[lane][5] : -kAabbMax;
-#pragma unroll
-            for (int offset = 4; offset > 0; offset >>= 1) {
-                mx = fminf(mx, __shfl_xor_sync(0xffffffffu, mx, offset));
-                my = fminf(my, __shfl_xor_sync(0xffffffffu, my, offset));
-                mz = fminf(mz, __shfl_xor_sync(0xffffffffu, mz, offset));
-                Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, offset));
-                My = fmaxf(My, __shfl_xor_sync(0xffffffffu, My, offset));
-                Mz = fmaxf(Mz, __shfl_xor_sync(0xffffffffu, Mz, offset));
-            }
-            if (lane == 0) {
-                if (mx > Mx || my > My || mz > Mz) {
-                    out_pair[0] = make_float4(kAabbMax, kAabbMax, kAabbMax, 0.0f);
-                    out_pair[1] = make_float4(-kAabbMax, -kAabbMax, -kAabbMax, 0.0f);
-                } else {
-                    out_pair[0] = make_float4(mx, my, mz, 0.0f);
-                    out_pair[1] = make_float4(Mx, My, Mz, 0.0f);
-                }
-            }
+        if ((static_cast<int>(threadIdx.x) & 31) == 0 && mx <= Mx && my <= My && mz <= Mz) {
+            atomic_min_float_guarded(chunk_aabb_box + 0, mx);
+            atomic_min_float_guarded(chunk_aabb_box + 1, my);
+            atomic_min_float_guarded(chunk_aabb_box + 2, mz);
+            atomic_max_float_guarded(chunk_aabb_box + 4, Mx);
+            atomic_max_float_guarded(chunk_aabb_box + 5, My);
+            atomic_max_float_guarded(chunk_aabb_box + 6, Mz);
         }
     }
 
-    __device__ __forceinline__ void block_reduce_max_256(
+    __device__ __forceinline__ void warp_expand_max(
         float val,
         float* __restrict__ out_val) {
-        static_assert(geosun::splat::training::joint_adam::kBlockSizeDevice == 256);
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
         }
-        __shared__ float sm_max[8];
-        const int lane = static_cast<int>(threadIdx.x) & 31;
-        const int warp_id = static_cast<int>(threadIdx.x) >> 5;
-        if (lane == 0) {
-            sm_max[warp_id] = val;
-        }
-        __syncthreads();
-        if (warp_id == 0) {
-            constexpr float kNegMax = -3.402823466e+38f;
-            val = (lane < 8) ? sm_max[lane] : kNegMax;
-#pragma unroll
-            for (int offset = 4; offset > 0; offset >>= 1) {
-                val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
-            }
-            if (lane == 0) {
-                *out_val = val;
-            }
+        constexpr float kNegMax = -3.402823466e+38f;
+        if ((static_cast<int>(threadIdx.x) & 31) == 0 && val > kNegMax) {
+            atomic_max_float_guarded(out_val, val);
         }
     }
 
@@ -136,15 +88,15 @@ namespace fast_lfs::optimizer::kernels::adam {
     };
 
     // Non-fused joint Adam step for contiguous [n_prims, n_attr] params.
-    // Grid = ceil(n_prims/256), block = 256 so blockIdx.x == bounds block index
-    // (matches fused preprocess_backward / joint_adam::kBlockSizeDevice).
+    // Launched with 256 threads/CTA (8 independent 32-splat warps); each warp owns
+    // one joint-bounds row with zero shared memory and zero __syncthreads().
     // Crop-damped rows with zero lr skip the Adam update but still
-    // re-encode under the new block bounds (same as fused adam_step_row_joint).
+    // re-encode under the new warp bounds.
     template <int BITS, int MAX_ATTR = 16>
     __global__ void adam_step_joint_contiguous_cu(
         float* param,
         uint8_t* packed,
-        float* bounds, // float4 per 256-splat block
+        float* bounds, // float4 per 32-splat warp
         const float* param_grad,
         const bool* crop_damping_mask,
         const int crop_damping_mask_size,
@@ -167,9 +119,15 @@ namespace fast_lfs::optimizer::kernels::adam {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+        static_assert(kBS == 32);
 
-        const int prim = static_cast<int>(blockIdx.x) * kBS + static_cast<int>(threadIdx.x);
-        const bool in_range = prim < n_prims && n_attr > 0;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int bidx = (static_cast<int>(blockIdx.x) << 3) + (static_cast<int>(threadIdx.x) >> 5);
+        if (bidx * kBS >= n_prims || n_attr <= 0) {
+            return;
+        }
+        const int prim = bidx * kBS + lane;
+        const bool in_range = prim < n_prims;
 
         float row_lr = lr;
         bool apply_step = in_range;
@@ -180,7 +138,6 @@ namespace fast_lfs::optimizer::kernels::adam {
             else
                 row_lr *= cropbox_lr_scale;
         }
-        const int bidx = static_cast<int>(blockIdx.x);
         const float4 old_mm = (bounds != nullptr)
                                   ? *reinterpret_cast<const float4*>(bounds + 4 * bidx)
                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -263,28 +220,19 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
         }
 
-        const float4 red = geosun::splat::core::warp_ops::block_reduce_min4(
+        const float4 red = geosun::splat::core::warp_ops::warp_reduce_min4(
             make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
         const float u_min = red.x;
         const float u_max = -red.y;
         const float s_min = red.z;
         const float s_max = -red.w;
 
-        __shared__ float4 sm_bounds;
-        if (threadIdx.x == 0) {
-            float4 nb;
-            if (u_min > u_max) {
-                nb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            } else {
-                nb = make_float4(u_min, u_max, s_min, s_max);
-            }
-            sm_bounds = nb;
-            if (bounds != nullptr) {
-                *reinterpret_cast<float4*>(bounds + 4 * bidx) = nb;
-            }
+        const float4 new_mm = (u_min > u_max)
+                                  ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                                  : make_float4(u_min, u_max, s_min, s_max);
+        if (lane == 0 && bounds != nullptr) {
+            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
         }
-        __syncthreads();
-        const float4 new_mm = sm_bounds;
         const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
         const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
@@ -342,6 +290,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+        static_assert(kBS == 32);
         constexpr int kMaxAttr = 4;
 
         const int e = static_cast<int>(blockIdx.y);
@@ -357,12 +306,16 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float bias_correction2_sqrt_rcp = ent.bias_correction2_sqrt_rcp;
         const uint32_t sr_seed = ent.sr_seed;
 
-        const int bidx = static_cast<int>(blockIdx.x);
+        const int bidx = (static_cast<int>(blockIdx.x) << 2) + (static_cast<int>(threadIdx.x) >> 5);
+        const int chunk256 = bidx >> 3;
+        const int warp_in_chunk = bidx & 7;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
         if (bidx * kBS >= n_prims || n_attr <= 0) {
             return;
         }
         const bool block_has_bp =
-            (gut_reg.active_block_bp == nullptr || gut_reg.active_block_bp[bidx] != 0u);
+            (gut_reg.active_block_bp == nullptr ||
+             ((gut_reg.active_block_bp[chunk256] & static_cast<uint8_t>(1u << warp_in_chunk)) != 0u));
         if (!flush_only && ent.allow_lazy && ent.lazy_step != nullptr && !block_has_bp &&
             !ent.check_grad_for_active &&
             (!ent.apply_screen_share || screen_share_penalty <= 0.0f || screen_share_max == nullptr ||
@@ -371,7 +324,7 @@ namespace fast_lfs::optimizer::kernels::adam {
              (ent.sh0_oob_block != nullptr && ent.sh0_oob_block[bidx] == 0u))) {
             return;
         }
-        const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
+        const int prim = bidx * kBS + lane;
         const bool in_range = prim < n_prims;
 
         const int grad_stride = ent.grad_stride > 0 ? ent.grad_stride : n_attr;
@@ -410,8 +363,8 @@ namespace fast_lfs::optimizer::kernels::adam {
                     }
                 }
             }
-            if (!__syncthreads_or(prim_active)) {
-                if (threadIdx.x == 0 && ent.apply_screen_share && screen_share_penalty > 0.0f &&
+            if (!__any_sync(0xffffffffu, prim_active)) {
+                if (lane == 0 && ent.apply_screen_share && screen_share_penalty > 0.0f &&
                     screen_share_max != nullptr && ent.ss_active_block != nullptr &&
                     ent.ss_active_block[bidx] != 0u) {
                     ent.ss_active_block[bidx] = 0u;
@@ -432,8 +385,8 @@ namespace fast_lfs::optimizer::kernels::adam {
                                      v1 > hi_limit || v1 < lo_limit ||
                                      v2 > hi_limit || v2 < lo_limit);
                     }
-                    if (!__syncthreads_or(dc_active)) {
-                        if (threadIdx.x == 0 && ent.sh0_oob_block != nullptr) {
+                    if (!__any_sync(0xffffffffu, dc_active)) {
+                        if (lane == 0 && ent.sh0_oob_block != nullptr) {
                             ent.sh0_oob_block[bidx] = 0u;
                         }
                         return;
@@ -810,30 +763,30 @@ namespace fast_lfs::optimizer::kernels::adam {
         if (!flush_only) {
             if (ent.apply_gut_scale_reg && n_attr == 3) {
                 if (gut_reg.scale_loss_out != nullptr && gut_reg.log_scale_weight > 0.0f) {
-                    const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_scale_loss);
-                    if (threadIdx.x == 0 && block_sum != 0.0f) {
-                        atomicAdd(gut_reg.scale_loss_out, block_sum);
+                    const float warp_sum = geosun::splat::core::warp_ops::warp_reduce_sum(local_scale_loss);
+                    if (lane == 0 && warp_sum != 0.0f) {
+                        atomicAdd(gut_reg.scale_loss_out, warp_sum);
                     }
                 }
                 if (gut_reg.erank_loss_out != nullptr && gut_reg.erank_weight > 0.0f) {
-                    const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_erank_loss);
-                    if (threadIdx.x == 0 && block_sum != 0.0f) {
-                        atomicAdd(gut_reg.erank_loss_out, block_sum);
+                    const float warp_sum = geosun::splat::core::warp_ops::warp_reduce_sum(local_erank_loss);
+                    if (lane == 0 && warp_sum != 0.0f) {
+                        atomicAdd(gut_reg.erank_loss_out, warp_sum);
                     }
                 }
             }
             if (ent.apply_gut_dc_reg && n_attr == 3 &&
                 gut_reg.dc_loss_out != nullptr && gut_reg.dc_weight > 0.0f) {
-                const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_dc_loss);
-                if (threadIdx.x == 0 && block_sum != 0.0f) {
-                    atomicAdd(gut_reg.dc_loss_out, block_sum);
+                const float warp_sum = geosun::splat::core::warp_ops::warp_reduce_sum(local_dc_loss);
+                if (lane == 0 && warp_sum != 0.0f) {
+                    atomicAdd(gut_reg.dc_loss_out, warp_sum);
                 }
             }
             if (ent.apply_gut_opacity_reg && n_attr == 1 &&
                 gut_reg.opacity_loss_out != nullptr && gut_reg.opacity_reg_weight > 0.0f) {
-                const float block_sum = geosun::splat::core::warp_ops::block_reduce_sum(local_opacity_loss);
-                if (threadIdx.x == 0 && block_sum != 0.0f) {
-                    atomicAdd(gut_reg.opacity_loss_out, block_sum);
+                const float warp_sum = geosun::splat::core::warp_ops::warp_reduce_sum(local_opacity_loss);
+                if (lane == 0 && warp_sum != 0.0f) {
+                    atomicAdd(gut_reg.opacity_loss_out, warp_sum);
                 }
             }
         }
@@ -851,18 +804,18 @@ namespace fast_lfs::optimizer::kernels::adam {
                              v1 > hi_limit || v1 < lo_limit ||
                              v2 > hi_limit || v2 < lo_limit);
             }
-            const bool any_oob = (__syncthreads_or(still_oob) != 0);
-            if (threadIdx.x == 0) {
+            const bool any_oob = (__any_sync(0xffffffffu, still_oob) != 0);
+            if (lane == 0) {
                 ent.sh0_oob_block[bidx] = any_oob ? 1u : 0u;
             }
         }
 
         if (ent.chunk_aabb != nullptr && n_attr == 3) {
-            if (__syncthreads_or(scale_updated)) {
+            if (__any_sync(0xffffffffu, scale_updated)) {
                 constexpr float kAabbMax = 3.402823466e+38f;
                 float mx = kAabbMax, my = kAabbMax, mz = kAabbMax;
                 float Mx = -kAabbMax, My = -kAabbMax, Mz = -kAabbMax;
-                if (in_range) {
+                if (in_range && scale_updated) {
                     const float px = param[static_cast<int64_t>(prim) * 3 + 0];
                     const float py = param[static_cast<int64_t>(prim) * 3 + 1];
                     const float pz = param[static_cast<int64_t>(prim) * 3 + 2];
@@ -872,16 +825,16 @@ namespace fast_lfs::optimizer::kernels::adam {
                         mz = Mz = pz;
                     }
                 }
-                block_reduce_aabb_256(mx, my, mz, Mx, My, Mz,
-                                      reinterpret_cast<float4*>(ent.chunk_aabb) + 2 * bidx);
+                warp_expand_aabb(mx, my, mz, Mx, My, Mz,
+                                 ent.chunk_aabb + static_cast<size_t>(chunk256) * 8u);
             }
         }
 
         if (ent.chunk_max_log_scale != nullptr && n_attr == 3) {
-            if (__syncthreads_or(scale_updated)) {
+            if (__any_sync(0xffffffffu, scale_updated)) {
                 constexpr float kNegMax = -3.402823466e+38f;
                 float smax = kNegMax;
-                if (in_range) {
+                if (in_range && scale_updated) {
                     const float s0 = param[static_cast<int64_t>(prim) * 3 + 0];
                     const float s1 = param[static_cast<int64_t>(prim) * 3 + 1];
                     const float s2 = param[static_cast<int64_t>(prim) * 3 + 2];
@@ -889,35 +842,28 @@ namespace fast_lfs::optimizer::kernels::adam {
                     if (!isnan(s1)) smax = fmaxf(smax, s1);
                     if (!isnan(s2)) smax = fmaxf(smax, s2);
                 }
-                block_reduce_max_256(smax, ent.chunk_max_log_scale + bidx);
+                warp_expand_max(smax, ent.chunk_max_log_scale + chunk256);
             }
         }
 
-        const float4 red = geosun::splat::core::warp_ops::block_reduce_min4(
+        const float4 red = geosun::splat::core::warp_ops::warp_reduce_min4(
             make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
         const float u_min = red.x;
         const float u_max = -red.y;
         const float s_min = red.z;
         const float s_max = -red.w;
 
-        __shared__ float4 sm_bounds;
-        if (threadIdx.x == 0) {
-            float4 nb;
-            if (u_min > u_max) {
-                nb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            } else {
-                nb = make_float4(u_min, u_max, s_min, s_max);
-            }
-            sm_bounds = nb;
+        const float4 new_mm = (u_min > u_max)
+                                  ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                                  : make_float4(u_min, u_max, s_min, s_max);
+        if (lane == 0) {
             if (bounds != nullptr) {
-                *reinterpret_cast<float4*>(bounds + 4 * bidx) = nb;
+                *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
             }
             if (ent.lazy_step != nullptr) {
                 ent.lazy_step[bidx] = ent.step_count;
             }
         }
-        __syncthreads();
-        const float4 new_mm = sm_bounds;
         const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
         const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
@@ -954,11 +900,23 @@ namespace fast_lfs::optimizer::kernels::adam {
 
     __global__ void ray_depth_propose_cu(const RayDepthStepArgs args) {
         namespace rd = geosun::splat::training::ray_depth;
-        if (args.active_block_bp != nullptr && args.active_block_bp[blockIdx.x] == 0u)
+        if (args.active_block_bp != nullptr &&
+            ((args.active_block_bp[blockIdx.x] & static_cast<uint8_t>(1u << (threadIdx.x >> 5))) == 0u))
             return;
         const int prim = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (prim >= args.n)
             return;
+        const float* grad_ptr = nullptr;
+        if (args.means_grad_index_map != nullptr) {
+            const int32_t vid = args.means_grad_index_map[prim];
+            if (vid < 0) {
+                args.proposals[prim] = rd::kNotObserved;
+                return;
+            }
+            grad_ptr = args.means_grad + static_cast<int64_t>(vid) * args.means_grad_stride;
+        } else {
+            grad_ptr = args.means_grad + static_cast<int64_t>(prim) * args.means_grad_stride;
+        }
         const int64_t b3 = static_cast<int64_t>(prim) * 3;
         const float lr_scale = rd::row_lr_scale(
             static_cast<unsigned>(prim),
@@ -973,14 +931,15 @@ namespace fast_lfs::optimizer::kernels::adam {
         const auto p = rd::propose(args.state + static_cast<int64_t>(prim) * rd::kStateStride,
                                    args.means + b3, args.log_scales + b3,
                                    args.rotations + static_cast<int64_t>(prim) * 4, args.camera,
-                                   args.means_grad + b3, args.lr * lr_scale,
+                                   grad_ptr, args.lr * lr_scale,
                                    rd::kSidewaysSteps * row_mean_lr);
         args.proposals[prim] = p.bperp2 >= 0.0f ? p.dt : rd::kNotObserved;
     }
 
     __global__ void ray_depth_commit_cu(const RayDepthStepArgs args) {
         namespace rd = geosun::splat::training::ray_depth;
-        if (args.active_block_bp != nullptr && args.active_block_bp[blockIdx.x] == 0u)
+        if (args.active_block_bp != nullptr &&
+            ((args.active_block_bp[blockIdx.x] & static_cast<uint8_t>(1u << (threadIdx.x >> 5))) == 0u))
             return;
         const int prim = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (prim >= args.n)
@@ -1050,8 +1009,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         atomicOr(reinterpret_cast<unsigned int*>(block_touched) + word, 1u << shift);
     }
 
-    // Each thread owns primitive p = blockIdx.x * 256 + threadIdx.x and only
-    // that primitive's cells; no cross-thread overlap on packed data.
+    // Each warp owns one 32-splat bounds block; each lane owns primitive p = bidx * 32 + lane.
     template <int BITS>
     __global__ void joint_encode_zero_rows_cu(
         uint8_t* packed,
@@ -1062,48 +1020,41 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int n_prims) {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
-        const int bidx = static_cast<int>(blockIdx.x);
-        if (!block_touched[bidx])
+        static_assert(kBS == 32);
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int bidx = (static_cast<int>(blockIdx.x) << 3) + (static_cast<int>(threadIdx.x) >> 5);
+        if (bidx * kBS >= n_prims || !block_touched[bidx])
             return;
 
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
+        const int p = bidx * kBS + lane;
         const bool valid = p < n_prims;
 
-        __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
-        __syncthreads();
+        const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
+        const float4 new_mm = joint_expand_bounds_include_zero(old_mm);
 
-        const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
-        if (!joint_bounds_equal(old_mm, new_mm) && valid) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                const float2 us = C::decode_us(packed, cell, old_mm);
-                C::encode_us(packed, cell, us.x, us.y, new_mm);
+        if (valid) {
+            if (flags[p] != 0) {
+                for (int a = 0; a < n_attr; ++a) {
+                    const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
+                    C::encode_us(packed, cell, 0.0f, 0.0f, new_mm);
+                }
+            } else if (!joint_bounds_equal(old_mm, new_mm)) {
+                for (int a = 0; a < n_attr; ++a) {
+                    const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
+                    const float2 us = C::decode_us(packed, cell, old_mm);
+                    C::encode_us(packed, cell, us.x, us.y, new_mm);
+                }
             }
         }
-        __syncthreads();
-
-        if (valid && flags[p] != 0) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                C::encode_us(packed, cell, 0.0f, 0.0f, new_mm);
-            }
-        }
-        if (t == 0) {
+        __syncwarp();
+        if (lane == 0) {
             *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
         }
     }
 
-    // After raw gather of packed codes across blocks, compute exact block bounds covering
+    // After raw gather of packed codes across blocks, compute exact 32-splat warp bounds covering
     // all rows (existing tail rows + newly gathered rows) and re-encode each row under its
-    // destination block bounds.
+    // destination warp bounds.
     template <int BITS>
     __global__ void joint_transcode_gathered_rows_cu(
         uint8_t* packed,
@@ -1112,14 +1063,19 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int n_new,
         const int old_N,
         const int n_attr,
-        const int start_bidx) {
+        const int start_bidx,
+        const int num_blocks) {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+        static_assert(kBS == 32);
         constexpr float kInf = 3.402823466e+38f;
-        const int bidx = start_bidx + static_cast<int>(blockIdx.x);
-        const int t = static_cast<int>(threadIdx.x);
+        const int local_w = (static_cast<int>(blockIdx.x) << 3) + (static_cast<int>(threadIdx.x) >> 5);
+        if (local_w >= num_blocks)
+            return;
+        const int bidx = start_bidx + local_w;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
         const int new_N = old_N + n_new;
-        const int p = bidx * kBS + t;
+        const int p = bidx * kBS + lane;
         const bool in_range = (p < new_N);
 
         float4 row_mm = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1150,21 +1106,16 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
         }
 
-        const float4 red = geosun::splat::core::warp_ops::block_reduce_min4(
+        const float4 red = geosun::splat::core::warp_ops::warp_reduce_min4(
             make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
         const float u_min = red.x;
         const float u_max = -red.y;
         const float s_min = red.z;
         const float s_max = -red.w;
 
-        __shared__ float4 sm_new_mm;
-        if (t == 0) {
-            sm_new_mm = (u_min > u_max)
-                            ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
-                            : make_float4(u_min, u_max, s_min, s_max);
-        }
-        __syncthreads();
-        const float4 new_mm = sm_new_mm;
+        const float4 new_mm = (u_min > u_max)
+                                  ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                                  : make_float4(u_min, u_max, s_min, s_max);
 
         if (valid_row && !joint_bounds_equal(row_mm, new_mm)) {
             const int64_t base_cell = static_cast<int64_t>(p) * n_attr;
@@ -1173,8 +1124,8 @@ namespace fast_lfs::optimizer::kernels::adam {
                 C::encode_us(packed, base_cell + a, us.x, us.y, new_mm);
             }
         }
-        __syncthreads();
-        if (t == 0) {
+        __syncwarp();
+        if (lane == 0) {
             *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
         }
     }
@@ -1186,46 +1137,44 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int start_prim,
         const int end_prim,
         const int n_attr,
-        const int n_prims) {
+        const int n_prims,
+        const int b_start,
+        const int num_blocks) {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
-        const int bidx = (start_prim / kBS) + static_cast<int>(blockIdx.x);
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
+        static_assert(kBS == 32);
+        const int local_w = (static_cast<int>(blockIdx.x) << 3) + (static_cast<int>(threadIdx.x) >> 5);
+        if (local_w >= num_blocks)
+            return;
+        const int bidx = b_start + local_w;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int p = bidx * kBS + lane;
         if (bidx * kBS >= end_prim)
             return;
 
-        __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
-        __syncthreads();
-
-        const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
+        const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
+        const float4 new_mm = joint_expand_bounds_include_zero(old_mm);
         if (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f &&
             joint_bounds_equal(old_mm, new_mm)) {
             return;
         }
         const bool valid = p < n_prims;
         const bool is_new = (p >= start_prim && p < end_prim);
-        if (valid && !is_new && !joint_bounds_equal(old_mm, new_mm)) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                const float2 us = C::decode_us(packed, cell, old_mm);
-                C::encode_us(packed, cell, us.x, us.y, new_mm);
+        if (valid) {
+            if (is_new) {
+                for (int a = 0; a < n_attr; ++a) {
+                    C::encode_us(packed, static_cast<int64_t>(p) * n_attr + a, 0.0f, 0.0f, new_mm);
+                }
+            } else if (!joint_bounds_equal(old_mm, new_mm)) {
+                for (int a = 0; a < n_attr; ++a) {
+                    const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
+                    const float2 us = C::decode_us(packed, cell, old_mm);
+                    C::encode_us(packed, cell, us.x, us.y, new_mm);
+                }
             }
         }
-        __syncthreads();
-        if (valid && is_new) {
-            for (int a = 0; a < n_attr; ++a) {
-                C::encode_us(packed, static_cast<int64_t>(p) * n_attr + a, 0.0f, 0.0f, new_mm);
-            }
-        }
-        if (t == 0) {
+        __syncwarp();
+        if (lane == 0) {
             *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
         }
     }

@@ -248,7 +248,7 @@ namespace geosun::splat::training {
         void rebuild_projection_state();
         void set_projection_state(const geosun::splat::core::Tensor& mean);
         [[nodiscard]] size_t slice_elements() const;
-        void allocate_resident_slots();
+        void allocate_resident_slots(bool zero_init_all = false);
         // Device slot holding image_idx, uploading its grid and Adam moments on a miss.
         [[nodiscard]] int resident_slot(int image_idx);
         [[nodiscard]] float* device_slice(geosun::splat::core::Tensor& resident, int slot) const;
@@ -264,7 +264,7 @@ namespace geosun::splat::training {
         // memory; a VRAM-budgeted LRU pool caches slices on the device so
         // moderate image counts stay resident without per-step D2H/H2D thrashing.
         static constexpr size_t kMinResidentBytes = 128ull * 1024ull * 1024ull;
-        static constexpr size_t kMaxResidentBytes = 512ull * 1024ull * 1024ull;
+        static constexpr size_t kMaxResidentBytes = 1024ull * 1024ull * 1024ull;
         struct ResidentSlot {
             int image = -1;
             bool dirty = false;

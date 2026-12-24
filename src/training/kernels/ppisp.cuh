@@ -25,13 +25,16 @@ namespace geosun::splat::training::kernels {
                                          bool clamp_without_crf = true);
 
     // Takes a photo back to what the forward pass was given.
+    // Optional sky_mask (SegmentAndIgnore UInt8 or Float32 [H, W]) skips inverting non-sky pixels.
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                   const float* rgb_in, float* rgb_out, int height, int width,
-                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                  const uint8_t* sky_mask_u8 = nullptr, const float* sky_mask_f32 = nullptr);
 
     void launch_ppisp_inverse_chw_u8(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                      const uint8_t* rgb_in, float* rgb_out, int height, int width,
-                                     int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+                                     int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                     const uint8_t* sky_mask_u8 = nullptr, const float* sky_mask_f32 = nullptr);
 
     // Backward pass (CHW layout). Parameter gradient pointers may all be null for RGB-only backward.
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,

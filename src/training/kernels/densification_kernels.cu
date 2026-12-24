@@ -1155,7 +1155,7 @@ namespace geosun::splat::training::kernels {
             if (share > limit) {
                 shares[dst] = fmaxf(shares[dst], share);
                 if (ss_active_block != nullptr) {
-                    ss_active_block[dst >> 8] = 1u;
+                    ss_active_block[dst >> 5] = 1u;
                 }
             }
         }

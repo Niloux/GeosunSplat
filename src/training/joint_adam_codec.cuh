@@ -14,7 +14,7 @@
 
 namespace geosun::splat::training::joint_adam {
 
-    constexpr int kBlockSizeDevice = 256;
+    constexpr int kBlockSizeDevice = 32;
     constexpr float kEpsDevice = 1e-15f;
 
     // Stateless 64-bit SplitMix64-based hash returning uniform float in [0, 1).

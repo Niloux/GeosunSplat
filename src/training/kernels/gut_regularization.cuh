@@ -95,11 +95,14 @@ namespace geosun::splat::training::kernels {
         uint8_t* eligible_out, size_t count, cudaStream_t stream, const int32_t* vis_gids = nullptr);
 
     // One update per camera after all tiles have contributed to the MRNF coverage row.
+    // When opacity_grad_stride != 1 (e.g. 32 for compact AoS geometry grads), opacity_grad is
+    // indexed by vis index `tid * opacity_grad_stride` instead of global splat index `vis_gids[tid]`.
     void launch_gut_visible_opacity_regularization(
         const float* opacity_raw, const float* coverage, const float* mip_compensation,
         float* opacity_grad, size_t n, float weight, float inverse_image_area, cudaStream_t stream,
         const GutSkyNullspaceRegularization& sky_nullspace = {},
-        const int32_t* vis_gids = nullptr, size_t vis_count = 0);
+        const int32_t* vis_gids = nullptr, size_t vis_count = 0,
+        int opacity_grad_stride = 1);
 
     // Post-step Spherical Beta constraint kernel: applies visible-only beta-attenuated decoupled color
     // and chroma decay (p_rgb -= (color_decay*exp(-beta_+) + chroma_decay*exp(-0.75*beta_+)*(a_c - mean_a))

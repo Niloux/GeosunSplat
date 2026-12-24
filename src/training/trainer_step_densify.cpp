@@ -374,9 +374,13 @@ namespace geosun::splat::training {
                     geosun::splat::core::Tensor roi_weight;
                     geosun::splat::core::Tensor opacity_roi_weight;
                     geosun::splat::core::Tensor roi_report_weight;
+                    const bool dense_reg_needs_dense_grad =
+                        strategy_ && !strategy_->regularize_rendered_only() &&
+                        (step_params.scale_reg_at(iter) > 0.0f || step_params.opacity_reg > 0.0f);
                     const bool fuse_gut_shN = update_gaussians_this_iter && strategy_ &&
                                               iter < static_cast<int>(step_params.iterations) &&
-                                              !refining_this_step && !morton_due;
+                                              !refining_this_step && !morton_due &&
+                                              !dense_reg_needs_dense_grad;
                     if (strategy_ && fuse_gut_shN)
                         install_cropbox_view_damping(strategy_->get_model(), gaussian_optimizer, *cam);
                     const bool roi_loss_weighting = cropbox_ && step_params.cropbox_loss_weight < 1.0f;
@@ -687,12 +691,10 @@ namespace geosun::splat::training {
                                     LOG_INFO("GUT sky-nullspace regularization active (target weight {:.3g})",
                                              step_params.sky_nullspace_reg);
                                 const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-                                auto& opacity_grad = gaussian_optimizer.get_grad(ParamType::Opacity);
                                 model.opacity_raw().sync_to_stream(stream);
                                 model._densification_info.sync_to_stream(stream);
                                 if (gut_view_compensation.is_valid())
                                     gut_view_compensation.sync_to_stream(stream);
-                                opacity_grad.sync_to_stream(stream);
                                 kernels::GutSkyNullspaceRegularization sky_reg;
                                 if (gut_sky_nullspace_weight > 0.0f && model.means().is_valid() &&
                                     model.sh0().is_valid() && cam->cam_position().is_valid()) {
@@ -768,14 +770,43 @@ namespace geosun::splat::training {
                                     }
                                 }
                                 if (!skip_empty_vis) {
+                                    const bool has_compact_geom =
+                                        gaussian_optimizer.has_compact_geom_grads(static_cast<size_t>(n));
+                                    const bool use_compact_opac =
+                                        has_compact_geom &&
+                                        vis_gids_ptr != nullptr &&
+                                        vis_gids_ptr == gaussian_optimizer.compact_geom_grads().vis_gids &&
+                                        vis_gids_count == gaussian_optimizer.compact_geom_grads().nnz;
+                                    if (has_compact_geom && !use_compact_opac) {
+                                        throw std::logic_error(
+                                            "Trainer: visible opacity regularization vis_gids mismatch while compact AoS geometry grads are bound");
+                                    }
+                                    float* opacity_grad_ptr = nullptr;
+                                    int opacity_grad_stride = 1;
+                                    geosun::splat::core::Tensor* dense_opac_grad = nullptr;
+                                    if (use_compact_opac) {
+                                        const auto& cg = gaussian_optimizer.compact_geom_grads();
+                                        geosun::splat::core::waitForCUDAStream(stream, cg.stream);
+                                        opacity_grad_ptr = cg.aos_base + CompactGeomGradBinding::kOpacityOffset;
+                                        opacity_grad_stride = CompactGeomGradBinding::kStrideFloats;
+                                    } else {
+                                        dense_opac_grad = &gaussian_optimizer.get_grad(ParamType::Opacity);
+                                        dense_opac_grad->sync_to_stream(stream);
+                                        opacity_grad_ptr = dense_opac_grad->ptr<float>();
+                                    }
                                     gsplat_lfs::GutProfScope prof_vis_reg(
                                         gsplat_lfs::GutProfStage::OptVisReg, stream);
                                     kernels::launch_gut_visible_opacity_regularization(
                                         model.opacity_raw().ptr<float>(), coverage,
                                         gut_view_compensation.is_valid() ? gut_view_compensation.ptr<float>() : nullptr,
-                                        opacity_grad.ptr<float>(), n, gut_visible_opacity_weight,
-                                        inv_image_area, stream, sky_reg, vis_gids_ptr, vis_gids_count);
-                                    opacity_grad.set_stream(stream);
+                                        opacity_grad_ptr, n, gut_visible_opacity_weight,
+                                        inv_image_area, stream, sky_reg, vis_gids_ptr, vis_gids_count,
+                                        opacity_grad_stride);
+                                    if (use_compact_opac) {
+                                        gaussian_optimizer.note_compact_geom_grad_stream(stream);
+                                    } else {
+                                        dense_opac_grad->set_stream(stream);
+                                    }
                                 }
                             }
                         }
@@ -1071,6 +1102,10 @@ namespace geosun::splat::training {
                             ++mutation_epoch_;
                             persistent_commit = true;
                             strategy_->step(iter);
+                            gaussian_optimizer.release_grad(ParamType::Means);
+                            gaussian_optimizer.release_grad(ParamType::Scaling);
+                            gaussian_optimizer.release_grad(ParamType::Rotation);
+                            gaussian_optimizer.release_grad(ParamType::Opacity);
                             gaussian_optimizer.release_grad(ParamType::Sh0);
                             gaussian_optimizer.release_grad(ParamType::SbParams);
                             if (skybox_grad_accumulated && skybox_) {

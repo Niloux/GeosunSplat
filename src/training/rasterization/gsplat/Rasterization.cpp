@@ -818,10 +818,11 @@ namespace gsplat_lfs {
                                             stream),
                             "gsplat backward persistent compact_vjp aos init zero");
                     }
-                    // Leave dirty=true until scatter clears all touched lines back to zero.
+                    // Leave dirty=true until scatter (or compact-geom Adam cleanup) clears all touched lines.
                     *persistent_aos->dirty = true;
                     compact_vjp.aos = persistent_aos->aos;
                     compact_vjp.clear_after_scatter = true;
+                    compact_vjp.compact_geom_out = persistent_aos->compact_geom_out;
                     compact_vjp.nnz = nnz;
                     used_persistent_aos = true;
                 } else {
@@ -945,6 +946,10 @@ namespace gsplat_lfs {
                 v_sh0 == nullptr && v_shN == nullptr && v_sb_params == nullptr;
             const bool skip_untouched_v_colors =
                 v_colors_rgb_only && blend_peak_out != nullptr && fused_colors_trust_blend_peak;
+            LFS_ASSERT_MSG(
+                !(persistent_aos != nullptr && persistent_aos->compact_geom_out &&
+                  (!compact_vjp.aos_enabled() || !used_persistent_aos)),
+                "rasterize_from_world_with_sh_bwd: compact_geom_out requires persistent AoS scatter path");
             if (compact_vjp.aos_enabled()) {
                 launch_visible_splat_aos_vjp_scatter_kernel(
                     active_visible_splats,
@@ -963,7 +968,7 @@ namespace gsplat_lfs {
                     v_colors_rgb_only,
                     skip_untouched_v_colors,
                     fused_post_bwd ? *fused_post_bwd : FusedScatterPostBwd{});
-                if (used_persistent_aos) {
+                if (used_persistent_aos && !compact_vjp.compact_geom_out) {
                     *persistent_aos->dirty = false;
                 }
                 if (out_fused_applied != nullptr) {
@@ -1026,8 +1031,10 @@ namespace gsplat_lfs {
                                 launch_scatter_gid_to_vis(
                                     active_vis_gids, nnz, N, gid_to_vis, stream, /*skip_fill=*/true);
                                 on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
-                                persistent_gid_to_vis->clear_fn(active_vis_gids, nnz, gid_to_vis, stream);
-                                *persistent_gid_to_vis->dirty = false;
+                                if (!persistent_gid_to_vis->keep_alive_after_callback) {
+                                    persistent_gid_to_vis->clear_fn(active_vis_gids, nnz, gid_to_vis, stream);
+                                    *persistent_gid_to_vis->dirty = false;
+                                }
                             } else {
                                 on_sh_colors_ready(v_colors, dirs, channels, gid_to_vis, stream);
                             }

@@ -6,6 +6,7 @@
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "kernel_stream.hpp"
+#include "training/core/warp_reduce.cuh"
 #include "training/joint_adam_codec.cuh"
 #include "training/joint_adam_codec.hpp"
 
@@ -104,31 +105,18 @@ namespace geosun::splat::training::kernels {
             return bytes;
         }
 
-        __device__ __forceinline__ float4 reduce_us_block(
+        __device__ __forceinline__ float4 reduce_us_warp(
             float u_min, float u_max, float s_min, float s_max) {
-            __shared__ float s_lo[kThreads];
-            __shared__ float s_hi[kThreads];
-            __shared__ float t_lo[kThreads];
-            __shared__ float t_hi[kThreads];
-            const int lane = static_cast<int>(threadIdx.x);
-            s_lo[lane] = u_min;
-            s_hi[lane] = u_max;
-            t_lo[lane] = s_min;
-            t_hi[lane] = s_max;
-            __syncthreads();
-            for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
-                if (lane < stride) {
-                    s_lo[lane] = fminf(s_lo[lane], s_lo[lane + stride]);
-                    s_hi[lane] = fmaxf(s_hi[lane], s_hi[lane + stride]);
-                    t_lo[lane] = fminf(t_lo[lane], t_lo[lane + stride]);
-                    t_hi[lane] = fmaxf(t_hi[lane], t_hi[lane + stride]);
-                }
-                __syncthreads();
-            }
-            if (s_lo[0] > s_hi[0]) {
+            const float4 red = geosun::splat::core::warp_ops::warp_reduce_min4(
+                make_float4(u_min, -u_max, s_min, -s_max));
+            const float lo_u = red.x;
+            const float hi_u = -red.y;
+            const float lo_s = red.z;
+            const float hi_s = -red.w;
+            if (lo_u > hi_u) {
                 return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
-            return make_float4(s_lo[0], s_hi[0], t_lo[0], t_hi[0]);
+            return make_float4(lo_u, hi_u, lo_s, hi_s);
         }
 
         template <int BITS>
@@ -140,14 +128,21 @@ namespace geosun::splat::training::kernels {
             int n_prims,
             int n_attr) {
             using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
-            const int prim = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
+            constexpr int kJointBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+            static_assert(kJointBS == 32 && kThreads == 8 * kJointBS);
+            const int widx = (static_cast<int>(blockIdx.x) << 3) + (static_cast<int>(threadIdx.x) >> 5);
+            const int lane = static_cast<int>(threadIdx.x) & 31;
+            if (widx * kJointBS >= n_prims) {
+                return;
+            }
+            const int prim = widx * kJointBS + lane;
             const bool in_range = prim < n_prims && n_attr > 0;
             float u_min = kInf, u_max = -kInf, s_min = kInf, s_max = -kInf;
             if (in_range) {
                 const std::int64_t src = perm[prim];
                 if (src >= 0 && src < n_prims) {
                     const float4 src_mm =
-                        *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kThreads));
+                        *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kJointBS));
                     for (int a = 0; a < n_attr; ++a) {
                         const float2 us = C::decode_us(
                             src_packed, src * static_cast<std::int64_t>(n_attr) + a, src_mm);
@@ -158,9 +153,9 @@ namespace geosun::splat::training::kernels {
                     }
                 }
             }
-            const float4 mm = reduce_us_block(u_min, u_max, s_min, s_max);
-            if (threadIdx.x == 0) {
-                *reinterpret_cast<float4*>(dst_bounds + 4 * static_cast<int>(blockIdx.x)) = mm;
+            const float4 mm = reduce_us_warp(u_min, u_max, s_min, s_max);
+            if (lane == 0) {
+                *reinterpret_cast<float4*>(dst_bounds + 4 * widx) = mm;
             }
         }
 
@@ -174,6 +169,7 @@ namespace geosun::splat::training::kernels {
             int n_prims,
             int n_attr) {
             using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
+            constexpr int kJointBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
             const int prim = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
             if (prim >= n_prims || n_attr <= 0) {
                 return;
@@ -183,9 +179,9 @@ namespace geosun::splat::training::kernels {
                 return;
             }
             const float4 src_mm =
-                *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kThreads));
+                *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kJointBS));
             const float4 dst_mm =
-                *reinterpret_cast<const float4*>(dst_bounds + 4 * static_cast<int>(prim / kThreads));
+                *reinterpret_cast<const float4*>(dst_bounds + 4 * static_cast<int>(prim / kJointBS));
             for (int a = 0; a < n_attr; ++a) {
                 const float2 us = C::decode_us(
                     src_packed, src * static_cast<std::int64_t>(n_attr) + a, src_mm);
@@ -210,14 +206,21 @@ namespace geosun::splat::training::kernels {
             int n_prims,
             int slots_per_primitive) {
             using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
-            const int prim = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
+            constexpr int kJointBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
+            static_assert(kJointBS == 32 && kThreads == 8 * kJointBS);
+            const int widx = (static_cast<int>(blockIdx.x) << 3) + (static_cast<int>(threadIdx.x) >> 5);
+            const int lane = static_cast<int>(threadIdx.x) & 31;
+            if (widx * kJointBS >= n_prims) {
+                return;
+            }
+            const int prim = widx * kJointBS + lane;
             const bool in_range = prim < n_prims && slots_per_primitive > 0;
             float u_min = kInf, u_max = -kInf, s_min = kInf, s_max = -kInf;
             if (in_range) {
                 const std::int64_t src = perm[prim];
                 if (src >= 0 && src < n_prims) {
                     const float4 src_mm =
-                        *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kThreads));
+                        *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kJointBS));
                     const auto slots = static_cast<std::uint32_t>(slots_per_primitive);
                     for (std::uint32_t k = 0; k < slots; ++k) {
                         for (int c = 0; c < 4; ++c) {
@@ -233,9 +236,9 @@ namespace geosun::splat::training::kernels {
                     }
                 }
             }
-            const float4 mm = reduce_us_block(u_min, u_max, s_min, s_max);
-            if (threadIdx.x == 0) {
-                *reinterpret_cast<float4*>(dst_bounds + 4 * static_cast<int>(blockIdx.x)) = mm;
+            const float4 mm = reduce_us_warp(u_min, u_max, s_min, s_max);
+            if (lane == 0) {
+                *reinterpret_cast<float4*>(dst_bounds + 4 * widx) = mm;
             }
         }
 
@@ -251,6 +254,7 @@ namespace geosun::splat::training::kernels {
             int slot_begin,
             int slot_end) {
             using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
+            constexpr int kJointBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
             const int prim = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
             if (prim >= n_prims || slots_per_primitive <= 0) {
                 return;
@@ -260,9 +264,9 @@ namespace geosun::splat::training::kernels {
                 return;
             }
             const float4 src_mm =
-                *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kThreads));
+                *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kJointBS));
             const float4 dst_mm =
-                *reinterpret_cast<const float4*>(dst_bounds + 4 * static_cast<int>(prim / kThreads));
+                *reinterpret_cast<const float4*>(dst_bounds + 4 * static_cast<int>(prim / kJointBS));
             const auto slots = static_cast<std::uint32_t>(slots_per_primitive);
             const auto first = static_cast<std::uint32_t>(slot_begin);
             const auto group_slots = static_cast<std::uint32_t>(slot_end - slot_begin);

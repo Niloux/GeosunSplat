@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cuda_runtime_api.h>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -48,11 +49,11 @@ namespace geosun::splat::training {
     struct AdamParamState {
         geosun::splat::core::Tensor grad; // Gradient (transient, fp32)
         // Joint codec: exp_avg holds packed (u,log_s) bytes;
-        //   joint_bounds holds float4 per 256-splat block.
+        //   joint_bounds holds float4 per 32-splat warp block.
         geosun::splat::core::Tensor exp_avg;
         geosun::splat::core::Tensor joint_bounds; // [n_bounds, 4] fp32; joint codec only
-        geosun::splat::core::Tensor lazy_step;    // [n_bounds] int32; last materialized step per 256-splat block
-        geosun::splat::core::Tensor sh0_oob_block; // [n_bounds] uint8; Sh0 dc_reg dirty/OOB block bitset
+        geosun::splat::core::Tensor lazy_step;    // [n_bounds] int32; last materialized step per 32-splat warp
+        geosun::splat::core::Tensor sh0_oob_block; // [n_bounds] uint8; Sh0 dc_reg dirty/OOB warp flag
         int joint_bits = 0;             // 0=legacy, 8=SH, 16=non-SH
         int64_t step_count = 0;
         size_t capacity = 0; // Primitive rows, or float-layout cells for SH-rest (never packed bytes)
@@ -101,9 +102,30 @@ namespace geosun::splat::training {
         float* opacity_loss_out = nullptr;
     };
 
+    // Compact AoS geometry gradient binding reusing the rasterizer's persistent_aos_buf
+    // (128B / 32-float stride per visible splat: f[0..2]=means, f[4..7]=rotation,
+    // f[8..10]=scaling, f[11]=opacity) so steady-state steps allocate zero [N] FP32
+    // geometry gradient buffers.
+    struct CompactGeomGradBinding {
+        static constexpr int kStrideFloats = 32;
+        static constexpr int kMeansOffset = 0;
+        static constexpr int kRotationOffset = 4;
+        static constexpr int kScalingOffset = 8;
+        static constexpr int kOpacityOffset = 11;
+
+        float* aos_base = nullptr;
+        const int32_t* gid_to_vis = nullptr;
+        const int32_t* vis_gids = nullptr;
+        uint32_t nnz = 0;
+        uint32_t model_n = 0;
+        cudaStream_t stream = nullptr;
+        std::function<void(cudaStream_t)> clear_and_release;
+    };
+
     class AdamOptimizer {
     public:
         explicit AdamOptimizer(geosun::splat::core::SplatData& splat_data, const AdamConfig& config);
+        ~AdamOptimizer();
 
         // Extra headroom learned from memory pressure over this optimizer's lifetime.
         void raise_vram_growth_reserve(size_t bytes);
@@ -135,7 +157,24 @@ namespace geosun::splat::training {
                                float* v_means, int color_stride,
                                const float* blend_peak, cudaStream_t stream,
                                const int32_t* gid_to_vis = nullptr,
-                               bool trust_blend_peak = false);
+                               bool trust_blend_peak = false,
+                               int v_means_stride = 3);
+        void bind_compact_geom_grads(CompactGeomGradBinding binding);
+        void clear_compact_geom_grads(cudaStream_t stream = nullptr);
+        void note_compact_geom_grad_stream(cudaStream_t stream) noexcept {
+            if (stream != nullptr && compact_geom_grads_.aos_base != nullptr) {
+                compact_geom_grads_.stream = stream;
+            }
+        }
+        [[nodiscard]] bool has_compact_geom_grads(size_t model_n) const noexcept {
+            return compact_geom_grads_.aos_base != nullptr &&
+                   compact_geom_grads_.gid_to_vis != nullptr &&
+                   compact_geom_grads_.nnz > 0u &&
+                   static_cast<size_t>(compact_geom_grads_.model_n) == model_n;
+        }
+        [[nodiscard]] const CompactGeomGradBinding& compact_geom_grads() const noexcept {
+            return compact_geom_grads_;
+        }
         void set_gut_regularization(const GutRegularizationConfig& cfg) { gut_reg_ = cfg; }
         void set_min_scale_axis_log_ratio(const float log_ratio) noexcept {
             min_scale_axis_log_ratio_ = (log_ratio < 0.0f) ? log_ratio : 0.0f;
@@ -331,6 +370,7 @@ namespace geosun::splat::training {
         float sb_min_beta_ = 0.0f;
         float sb_color_reg_ = 0.0f;
         float sb_chroma_reg_ = 0.0f;
+        CompactGeomGradBinding compact_geom_grads_{};
 
         geosun::splat::core::Tensor& get_param(ParamType type);
         std::string param_name(ParamType type) const;

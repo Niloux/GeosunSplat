@@ -206,25 +206,39 @@ namespace gsplat_lfs {
             sum_vis_nnz_ += static_cast<double>(nnz);
         }
 
-        void sample_active_blocks(const uint8_t* active_block_bp, const uint32_t n_blocks,
+        void sample_active_blocks(const uint8_t* active_block_bp, const uint32_t n_warps,
                                   cudaStream_t stream) {
-            if (!gut_profile_enabled() || active_block_bp == nullptr || n_blocks == 0u)
+            if (!gut_profile_enabled() || active_block_bp == nullptr || n_warps == 0u)
                 return;
             std::lock_guard lock(mu_);
             if (fwd_calls_ <= kWarmupCalls || (fwd_calls_ % 100 != 0))
                 return;
-            std::vector<uint8_t> host(n_blocks);
-            if (cudaMemcpyAsync(host.data(), active_block_bp, n_blocks, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+            const uint32_t n_bytes = (n_warps + 7u) / 8u;
+            std::vector<uint8_t> host(n_bytes);
+            if (cudaMemcpyAsync(host.data(), active_block_bp, n_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
                 return;
             if (cudaStreamSynchronize(stream) != cudaSuccess)
                 return;
             uint32_t active = 0u;
-            for (uint8_t v : host) {
-                active += (v != 0u) ? 1u : 0u;
+            const uint32_t full_bytes = n_warps / 8u;
+            for (uint32_t i = 0; i < full_bytes; ++i) {
+                uint8_t v = host[i];
+                while (v != 0u) {
+                    v &= static_cast<uint8_t>(v - 1u);
+                    ++active;
+                }
+            }
+            const uint32_t rem = n_warps & 7u;
+            if (rem != 0u) {
+                uint8_t v = static_cast<uint8_t>(host[full_bytes] & ((1u << rem) - 1u));
+                while (v != 0u) {
+                    v &= static_cast<uint8_t>(v - 1u);
+                    ++active;
+                }
             }
             ++active_block_samples_;
             sum_active_blocks_ += static_cast<double>(active);
-            sum_active_total_blocks_ += static_cast<double>(n_blocks);
+            sum_active_total_blocks_ += static_cast<double>(n_warps);
         }
 
         void sample_tiles(const int32_t* tile_offsets, uint32_t n_tiles, int64_t n_isects,

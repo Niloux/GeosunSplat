@@ -394,7 +394,8 @@ namespace geosun::splat::training {
     }
 
     void PPISP::invert_to(const geosun::splat::core::Tensor& photo, geosun::splat::core::Tensor& output,
-                          const int camera_id, const int uid, const cudaStream_t stream) const {
+                          const int camera_id, const int uid, const cudaStream_t stream,
+                          const geosun::splat::core::Tensor& sky_mask) const {
         if (!finalized_) {
             throw std::logic_error("PPISP::invert_to: must call finalize() first");
         }
@@ -426,18 +427,41 @@ namespace geosun::splat::training {
         if (eff_stream != cur_stream) {
             geosun::splat::core::waitForCUDAStream(eff_stream, cur_stream);
         }
+        geosun::splat::core::Tensor mask_contig;
+        const uint8_t* sky_mask_u8 = nullptr;
+        const float* sky_mask_f32 = nullptr;
+        if (sky_mask.is_valid() && sky_mask.numel() > 0) {
+            if (sky_mask.device() != geosun::splat::core::Device::CUDA) {
+                throw std::invalid_argument("PPISP::invert_to: sky_mask must be a CUDA tensor");
+            }
+            auto m2d = (sky_mask.ndim() == 3 && sky_mask.shape()[0] == 1) ? sky_mask.squeeze(0) : sky_mask;
+            if (m2d.ndim() != 2 || m2d.shape()[0] != shape[1] || m2d.shape()[1] != shape[2]) {
+                throw std::invalid_argument("PPISP::invert_to: sky_mask shape must be [H, W] or [1, H, W] matching photo");
+            }
+            mask_contig = m2d.is_contiguous() ? m2d : m2d.contiguous();
+            mask_contig.sync_to_stream(eff_stream);
+            if (mask_contig.dtype() == geosun::splat::core::DataType::UInt8) {
+                sky_mask_u8 = mask_contig.ptr<uint8_t>();
+            } else if (mask_contig.dtype() == geosun::splat::core::DataType::Float32) {
+                sky_mask_f32 = mask_contig.ptr<float>();
+            } else {
+                throw std::invalid_argument("PPISP::invert_to: sky_mask dtype must be UInt8 or Float32");
+            }
+        }
         photo_contig.sync_to_stream(eff_stream);
         output.sync_to_stream(eff_stream);
         if (photo_contig.dtype() == geosun::splat::core::DataType::UInt8) {
             kernels::launch_ppisp_inverse_chw_u8(
                 exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
                 photo_contig.ptr<uint8_t>(), output.ptr<float>(), static_cast<int>(shape[1]),
-                static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), eff_stream);
+                static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), eff_stream,
+                sky_mask_u8, sky_mask_f32);
         } else {
             kernels::launch_ppisp_inverse_chw(
                 exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
                 photo_contig.ptr<float>(), output.ptr<float>(), static_cast<int>(shape[1]),
-                static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), eff_stream);
+                static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), eff_stream,
+                sky_mask_u8, sky_mask_f32);
         }
         output.set_stream(eff_stream);
     }

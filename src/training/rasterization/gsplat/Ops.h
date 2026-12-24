@@ -282,6 +282,10 @@ namespace gsplat_lfs {
         uint32_t nnz = 0;
         CompactVjpLine* aos = nullptr; // [nnz] 128B-aligned unified AoS line (used by bwd_micro_kernel)
         bool clear_after_scatter = false; // warp-coalesced clear of touched AoS lines in scatter for persistent reuse
+        // When true, visible_splat_aos_vjp_scatter_kernel writes compact geometry gradients
+        // (f[0..2]=v_means, f[4..7]=v_quats, f[8..10]=v_scales, f[11]=v_opacities) back into
+        // aos[vid] and clears f[12..31], instead of scattering into dense [N] gradient buffers.
+        bool compact_geom_out = false;
         [[nodiscard]] __host__ __device__ bool enabled() const noexcept {
             return nnz > 0 && v_mt != nullptr && v_gro != nullptr && v_opac != nullptr;
         }
@@ -294,6 +298,7 @@ namespace gsplat_lfs {
         CompactVjpLine* aos = nullptr; // [capacity] 128B-aligned, zero-invariant between steps
         uint32_t capacity = 0;
         bool* dirty = nullptr;         // true when full zeroing is required before reuse
+        bool compact_geom_out = false; // keep f[0..11] live as compact geometry gradients for optimizer.step()
     };
     // Scale-aware camera-origin residual threshold (meters) for linearizing rolling-shutter
     // camera origins across a sub-tile:
@@ -396,6 +401,16 @@ namespace gsplat_lfs {
         bool skip_untouched_v_colors = false,
         const FusedScatterPostBwd& fused_post_bwd = {});
 
+    // Clear compact geometry gradient slots f[0..11] in aos[0..nnz) and reset gid_to_vis[vis_gids[vid]] = -1
+    // in one coalesced pass after AdamOptimizer::step() consumes the compact geometry gradients.
+    void launch_clear_compact_geom_and_gid_to_vis(
+        CompactVjpLine* aos,
+        const int32_t* vis_gids,
+        uint32_t nnz,
+        int32_t* gid_to_vis,
+        uint32_t model_n,
+        cudaStream_t stream);
+
     void launch_build_chunk_aabb(
         const float* means,
         uint32_t N,
@@ -448,6 +463,7 @@ namespace gsplat_lfs {
         uint32_t size = 0;
         bool* dirty = nullptr;
         void (*clear_fn)(const int32_t* vis_gids, uint32_t nnz, int32_t* gid_to_vis, cudaStream_t stream) = nullptr;
+        bool keep_alive_after_callback = false; // caller (compact geom Adam) clears buffer and dirty flag
     };
 
     void launch_scatter_gid_to_vis(

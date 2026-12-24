@@ -37,19 +37,19 @@ namespace fast_lfs::optimizer {
         int grad_n_prims = -1; // optional bound when pooled grad stays at pre-growth row count
         // stochastic rounding seed (0 = round-to-nearest)
         std::uint32_t sr_seed = 0;
-        // Per-256-splat-block lazy update tracking
+        // Per-32-splat-warp lazy update tracking
         std::int32_t* lazy_step = nullptr;
         int step_count = 0;
         int allow_lazy = 0;
         int check_grad_for_active = 0;
         int clamp_sh0_nonneg = 0;
-        // Per-256-splat-block dirty/OOB bitset for Sh0 dc_reg (1 = may contain OOB row or dirty)
+        // Per-32-splat-warp dirty/OOB flag for Sh0 dc_reg (1 = may contain OOB row or dirty)
         std::uint8_t* sh0_oob_block = nullptr;
-        // Per-256-splat-block active screen-share (> limit) bitset for Scaling lazy early exit
+        // Per-32-splat-warp active screen-share (> limit) flag for Scaling lazy early exit
         std::uint8_t* ss_active_block = nullptr;
-        // Optional per-256-splat-block world AABB [n_blocks * 8] (float4 min/max pairs, Means only).
+        // Optional per-256-splat-chunk world AABB [n_chunks * 8] (float4 min/max pairs, Means only).
         float* chunk_aabb = nullptr;
-        // Optional per-256-splat-block max log-scale [n_blocks] (Scaling only).
+        // Optional per-256-splat-chunk max log-scale [n_chunks] (Scaling only).
         float* chunk_max_log_scale = nullptr;
     };
 
@@ -64,7 +64,8 @@ namespace fast_lfs::optimizer {
         float* dc_loss_out = nullptr;
         float dc_max_rgb = 1.0f;
         float opacity_reg_weight = 0.0f;
-        // Optional per-256-splat-block active blend_peak flag [ceil(n_prims/256)] for fast lazy-Adam early exit.
+        // Optional per-32-splat-warp active blend_peak bitmask [ceil(n_prims/256)] (1 bit per warp)
+        // for fast lazy-Adam early exit.
         const std::uint8_t* active_block_bp = nullptr;
         // Optional per-splat minimum log-scale ratio relative to max axis (negative enables clamp, e.g. log(0.025) = 40:1).
         float min_scale_axis_log_ratio = 0.0f;
@@ -78,6 +79,8 @@ namespace fast_lfs::optimizer {
         float* log_scales = nullptr;      // [n, 3]
         const float* rotations = nullptr; // [n, 4]
         const float* means_grad = nullptr;
+        int means_grad_stride = 3; // 3 for contiguous [n, 3], or 32 for compact AoS lines
+        const std::int32_t* means_grad_index_map = nullptr; // optional global -> compact row map (-1 = culled)
         const float* camera = nullptr; // [3], world
         float far_limit = 0.0f;        // the rasterizer's far plane, world units
         float* proposals = nullptr;    // [n]: dt, or kNotObserved
@@ -91,7 +94,8 @@ namespace fast_lfs::optimizer {
         const bool* mean_step_far_mask = nullptr;
         int mean_step_far_mask_n = 0;
         float mean_step_median_extent = 0.0f;
-        // Optional per-256-splat-block active blend_peak flag [ceil(n/256)] to skip zero-gradient blocks.
+        // Optional per-32-splat-warp active blend_peak bitmask [ceil(n/256)] (1 bit per warp)
+        // to skip zero-gradient warps.
         const std::uint8_t* active_block_bp = nullptr;
         // Optional per-256-splat-block world AABB [n_blocks * 8] expanded when commit moves means.
         float* chunk_aabb = nullptr;
@@ -196,7 +200,8 @@ namespace fast_lfs::optimizer {
         std::uint32_t sr_seed = 0,
         const std::int32_t* gid_to_vis = nullptr,
         bool trust_blend_peak = false,
-        const std::uint8_t* active_block_bp = nullptr);
+        const std::uint8_t* active_block_bp = nullptr,
+        int v_means_stride = 3);
 
     // Joint (u,log_s) densify reset: encode true (m,v)=(0,0). Widens block
     // bounds to include 0 when needed and re-encodes the block.

@@ -7,9 +7,11 @@
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "core/tensor/internal/tensor_serialization.hpp"
 #include "training/components/bilateral_grid.hpp"
 #include "training/components/corner_wedges.hpp"
 #include "training/components/ppisp.hpp"
+#include "training/joint_adam_codec.hpp"
 #include "training/kernels/camera_veiling_glare.cuh"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/grad_alpha.hpp"
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <sstream>
 #include <vector>
 
 namespace {
@@ -379,10 +382,11 @@ namespace {
         Tensor sb_fast = Tensor::from_vector(sb_init, {kN, kAttr}, Device::CUDA);
         Tensor packed_ref = Tensor::zeros({kN, kAttr * 4}, Device::CUDA, DataType::UInt8);
         Tensor packed_fast = Tensor::zeros({kN, kAttr * 4}, Device::CUDA, DataType::UInt8);
-        Tensor bounds_ref = Tensor::zeros({2, 4}, Device::CUDA);
-        Tensor bounds_fast = Tensor::zeros({2, 4}, Device::CUDA);
-        Tensor lazy_ref = Tensor::full({2}, 100.0f, Device::CUDA).to(DataType::Int32);
-        Tensor lazy_fast = Tensor::full({2}, 100.0f, Device::CUDA).to(DataType::Int32);
+        const size_t kJointBlocks = geosun::splat::training::joint_adam::n_bounds_for_prims(kN);
+        Tensor bounds_ref = Tensor::zeros({kJointBlocks, 4}, Device::CUDA);
+        Tensor bounds_fast = Tensor::zeros({kJointBlocks, 4}, Device::CUDA);
+        Tensor lazy_ref = Tensor::full({kJointBlocks}, 100.0f, Device::CUDA).to(DataType::Int32);
+        Tensor lazy_fast = Tensor::full({kJointBlocks}, 100.0f, Device::CUDA).to(DataType::Int32);
         Tensor vm_ref = Tensor::zeros({kN, 3}, Device::CUDA);
         Tensor vm_fast = Tensor::zeros({kN, 3}, Device::CUDA);
 
@@ -789,8 +793,8 @@ namespace {
         auto mark_block_active = [&](AdamOptimizer& opt, const Tensor& bp, const size_t active_block) {
             uint8_t* abp = opt.prepare_active_block_bp(kN, bp.ptr<float>(), nullptr);
             ASSERT_NE(abp, nullptr);
-            const uint8_t one = 1u;
-            ASSERT_EQ(cudaMemcpy(abp + active_block, &one, 1, cudaMemcpyHostToDevice), cudaSuccess);
+            const uint8_t all_warps = 0xffu;
+            ASSERT_EQ(cudaMemcpy(abp + active_block, &all_warps, 1, cudaMemcpyHostToDevice), cudaSuccess);
         };
 
         // Steps 1..110: only block 0 active (past step 100, block 1 stays lazy on opt_fast).
@@ -1308,7 +1312,7 @@ namespace {
             opt.get_grad(ParamType::Means).copy_from(grad);
             opt.set_ray_depth_view(cam.ptr<float>(), 100.0f);
             uint8_t* abp = opt.prepare_active_block_bp(kN, bp.ptr<float>(), nullptr);
-            const uint8_t flags[3] = {1u, 0u, 1u};
+            const uint8_t flags[3] = {0xffu, 0u, 0xffu};
             ASSERT_EQ(cudaMemcpy(abp, flags, 3, cudaMemcpyHostToDevice), cudaSuccess);
             opt.set_gut_regularization({
                 .blend_peak = bp.ptr<float>(),
@@ -1407,7 +1411,7 @@ namespace {
         for (int s = 1; s <= 102; ++s) {
             opt.set_gut_sh0_fusion(true, 0.05f, 1.5f, nullptr);
             uint8_t* abp = opt.prepare_active_block_bp(kN, bp.ptr<float>(), nullptr);
-            const uint8_t flags[4] = {1u, 0u, 0u, 1u};
+            const uint8_t flags[4] = {0xffu, 0u, 0u, 0xffu};
             ASSERT_EQ(cudaMemcpy(abp, flags, 4, cudaMemcpyHostToDevice), cudaSuccess);
             ASSERT_TRUE(opt.step_gut_fused_sh0(s, zero_vcolors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
             opt.set_gut_regularization({
@@ -1474,7 +1478,7 @@ namespace {
         Tensor got_dc_loss = Tensor::zeros({1}, Device::CUDA);
         Tensor got_op_loss = Tensor::zeros({1}, Device::CUDA);
         uint8_t* abp = opt.prepare_active_block_bp(kN, bp.ptr<float>(), nullptr);
-        const uint8_t flags[4] = {1u, 0u, 0u, 1u};
+        const uint8_t flags[4] = {0xffu, 0u, 0u, 0xffu};
         ASSERT_EQ(cudaMemcpy(abp, flags, 4, cudaMemcpyHostToDevice), cudaSuccess);
         opt.set_gut_sh0_fusion(true, kDcW, kDcMaxRgb, got_dc_loss.ptr<float>());
         ASSERT_TRUE(opt.step_gut_fused_sh0(103, zero_vcolors.ptr<float>(), 3, bp.ptr<float>(), nullptr));
@@ -1537,8 +1541,7 @@ namespace {
         using namespace geosun::splat::core;
         using namespace geosun::splat::training;
 
-        constexpr size_t kN = 2048; // 8 blocks of 256
-        constexpr size_t kBlocks = kN / 256u;
+        constexpr size_t kN = 2048; // 8 chunks of 256 (64 warps of 32)
         constexpr float kLimit = 0.08f;
 
         std::vector<float> means_h(kN * 3, 0.0f);
@@ -1662,8 +1665,9 @@ namespace {
             shares_init[1792 + 3] = 1.0f; // already saturated
             Tensor shares_ref = Tensor::from_vector(shares_init, {kN}, Device::CUDA);
             Tensor shares_opt = Tensor::from_vector(shares_init, {kN}, Device::CUDA);
-            Tensor ss_blk_ref = Tensor::zeros({kBlocks}, Device::CUDA, DataType::UInt8);
-            Tensor ss_blk_opt = Tensor::zeros({kBlocks}, Device::CUDA, DataType::UInt8);
+            const size_t kSsBlocks = geosun::splat::training::joint_adam::n_bounds_for_prims(kN);
+            Tensor ss_blk_ref = Tensor::zeros({kSsBlocks}, Device::CUDA, DataType::UInt8);
+            Tensor ss_blk_opt = Tensor::zeros({kSsBlocks}, Device::CUDA, DataType::UInt8);
             Tensor g2v_ref = Tensor::from_vector(gid_to_vis_init, {kN}, Device::CUDA);
             Tensor g2v_opt = Tensor::from_vector(gid_to_vis_init, {kN}, Device::CUDA);
 
@@ -2737,6 +2741,367 @@ namespace {
         EXPECT_GE(pos_of(5), n - 3u);
         EXPECT_GE(pos_of(1), n - 3u);
         EXPECT_GE(pos_of(7), n - 3u);
+    }
+
+    TEST(Phase2PerfTest, WarpGranularityLazySkipAndV3CheckpointUpgrade) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        // Part A: Inside a single 256-splat chunk, activating only warp 0 (splats 0..31) and
+        // warp 9 (splats 288..319) must keep warps 1..7 and 8, 10..15 strictly lazy, yet match
+        // an unskipped reference after flush_lazy_steps().
+        constexpr size_t kN = 512;
+        auto make_splats = [&]() {
+            std::vector<float> means_h(kN * 3, 0.0f);
+            std::vector<float> sh0_h(kN * 3, 0.1f);
+            std::vector<float> scale_h(kN * 3, -2.5f);
+            std::vector<float> rot_h(kN * 4, 0.0f);
+            std::vector<float> opac_h(kN, 0.5f);
+            for (size_t i = 0; i < kN; ++i) {
+                means_h[i * 3 + 0] = 0.01f * static_cast<float>(i);
+                means_h[i * 3 + 1] = -0.02f * static_cast<float>(i % 19);
+                means_h[i * 3 + 2] = 2.0f;
+                rot_h[i * 4 + 0] = 1.0f;
+            }
+            return SplatData(
+                0,
+                Tensor::from_vector(means_h, {kN, 3}, Device::CUDA),
+                Tensor::from_vector(sh0_h, {kN, 1, 3}, Device::CUDA),
+                Tensor::empty({kN, 0, 3}, Device::CUDA),
+                Tensor::from_vector(scale_h, {kN, 3}, Device::CUDA),
+                Tensor::from_vector(rot_h, {kN, 4}, Device::CUDA),
+                Tensor::from_vector(opac_h, {kN, 1}, Device::CUDA),
+                1.0f);
+        };
+
+        SplatData splat_fast = make_splats();
+        SplatData splat_ref = make_splats();
+        AdamConfig cfg;
+        cfg.lr = 0.01f;
+        AdamOptimizer opt_fast(splat_fast, cfg);
+        AdamOptimizer opt_ref(splat_ref, cfg);
+        opt_fast.allocate_gradients();
+        opt_ref.allocate_gradients();
+
+        std::vector<float> bp_h(kN, 0.0f);
+        std::vector<float> grad_seed(kN * 3, 0.05f);
+        std::vector<float> grad_sparse(kN * 3, 0.0f);
+        for (size_t i = 0; i < 32; ++i) {
+            bp_h[i] = 0.6f;
+            grad_sparse[i * 3 + 0] = 0.12f;
+        }
+        for (size_t i = 288; i < 320; ++i) {
+            bp_h[i] = 0.4f;
+            grad_sparse[i * 3 + 1] = -0.08f;
+        }
+        const Tensor bp = Tensor::from_vector(bp_h, {kN}, Device::CUDA);
+        const Tensor t_seed = Tensor::from_vector(grad_seed, {kN, 3}, Device::CUDA);
+        const Tensor t_sparse = Tensor::from_vector(grad_sparse, {kN, 3}, Device::CUDA);
+
+        // Steps 1..100: seed moments on all warps.
+        for (int s = 1; s <= 100; ++s) {
+            opt_fast.get_grad(ParamType::Means).copy_from(t_seed);
+            opt_ref.get_grad(ParamType::Means).copy_from(t_seed);
+            opt_fast.step(s);
+            opt_ref.step(s);
+        }
+        // Steps 101..106: only warp 0 (bit 0 of chunk 0) and warp 9 (bit 1 of chunk 1) active.
+        const uint8_t warp_bits[2] = {0x01u, 0x02u};
+        for (int s = 101; s <= 106; ++s) {
+            opt_fast.get_grad(ParamType::Means).copy_from(t_sparse);
+            uint8_t* abp = opt_fast.prepare_active_block_bp(kN, bp.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaMemcpy(abp, warp_bits, 2, cudaMemcpyHostToDevice), cudaSuccess);
+            opt_fast.set_gut_regularization({
+                .blend_peak = bp.ptr<float>(),
+                .trust_blend_peak_for_active = true,
+            });
+            opt_fast.step(s);
+
+            opt_ref.get_grad(ParamType::Means).copy_from(t_sparse);
+            opt_ref.step(s);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto* st_fast = opt_fast.get_state(ParamType::Means);
+        ASSERT_NE(st_fast, nullptr);
+        ASSERT_EQ(st_fast->lazy_step.numel(), 16u);
+        const auto ls_h = st_fast->lazy_step.cpu().to_vector_int();
+        for (size_t w = 0; w < 16u; ++w) {
+            if (w == 0u || w == 9u) {
+                EXPECT_EQ(ls_h[w], 106) << "active warp " << w;
+            } else {
+                EXPECT_EQ(ls_h[w], 100) << "inactive warp " << w << " should stay skipped inside same 256 chunk";
+            }
+        }
+
+        opt_fast.flush_lazy_steps();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto m_fast = splat_fast.means().cpu().to_vector();
+        const auto m_ref = splat_ref.means().cpu().to_vector();
+        for (size_t i = 0; i < m_ref.size(); ++i) {
+            EXPECT_NEAR(m_fast[i], m_ref[i], 2e-3f) << "flushed warp-lazy mismatch at " << i;
+        }
+
+        // Part B: Backward-compatible v3 (256-splat bounds) -> v4 (32-splat bounds) lossless upgrade.
+        SplatData splat_v3 = make_splats();
+        AdamOptimizer opt_v3_src(splat_v3, cfg);
+        opt_v3_src.allocate_gradients();
+        opt_v3_src.get_grad(ParamType::Means).copy_from(t_seed);
+        opt_v3_src.step(1);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // Craft a v3 binary AdamOptimizer stream where each 256-splat chunk has 1 bounds row
+        // and packed bytes encode exact values under those coarse chunk bounds.
+        std::vector<float> coarse_bounds_h = {
+            -1.0f, 1.0f, 0.0f, 20.0f,
+            -0.5f, 0.8f, 0.0f, 15.0f,
+        };
+        Tensor coarse_bounds_cpu = Tensor::from_vector(coarse_bounds_h, {2, 4}, Device::CPU);
+        std::vector<uint8_t> packed_bytes_h(kN * 3u * 4u, 0u);
+        for (size_t p = 0; p < kN; ++p) {
+            const size_t cb = p / 256u;
+            const float* mm = coarse_bounds_h.data() + cb * 4u;
+            for (size_t c = 0; c < 3u; ++c) {
+                const float u = (cb == 0u ? 0.25f : -0.15f) + 0.01f * static_cast<float>(c);
+                const float ls = 8.0f + 0.5f * static_cast<float>(c);
+                joint_adam::Codec16::encode_us(
+                    packed_bytes_h.data(), p * 3u + c, u, ls, mm[0], mm[1], mm[2], mm[3]);
+            }
+        }
+        Tensor packed_cpu = Tensor::empty({kN, 12}, Device::CPU, DataType::UInt8);
+        std::memcpy(packed_cpu.data_ptr(), packed_bytes_h.data(), packed_bytes_h.size());
+
+        std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+        const uint32_t magic = 0x4C464144u;
+        const uint32_t v3_ver = 3u;
+        ss.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+        ss.write(reinterpret_cast<const char*>(&v3_ver), sizeof(v3_ver));
+        ss.write(reinterpret_cast<const char*>(&cfg.lr), sizeof(cfg.lr));
+        ss.write(reinterpret_cast<const char*>(&cfg.beta1), sizeof(cfg.beta1));
+        ss.write(reinterpret_cast<const char*>(&cfg.beta2), sizeof(cfg.beta2));
+        ss.write(reinterpret_cast<const char*>(&cfg.eps), sizeof(cfg.eps));
+        ss.write(reinterpret_cast<const char*>(&cfg.growth_factor), sizeof(cfg.growth_factor));
+        ss.write(reinterpret_cast<const char*>(&cfg.initial_capacity), sizeof(cfg.initial_capacity));
+        const uint32_t num_lrs = 0u;
+        ss.write(reinterpret_cast<const char*>(&num_lrs), sizeof(num_lrs));
+        const uint32_t num_states = 1u;
+        ss.write(reinterpret_cast<const char*>(&num_states), sizeof(num_states));
+        const std::string sname = "means";
+        const uint32_t name_len = static_cast<uint32_t>(sname.size());
+        const int64_t step_cnt = 1;
+        const size_t cap = kN;
+        const size_t sz = kN;
+        const int32_t jbits = 16;
+        ss.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
+        ss.write(sname.data(), name_len);
+        ss.write(reinterpret_cast<const char*>(&step_cnt), sizeof(step_cnt));
+        ss.write(reinterpret_cast<const char*>(&cap), sizeof(cap));
+        ss.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
+        ss.write(reinterpret_cast<const char*>(&jbits), sizeof(jbits));
+        ss << packed_cpu << coarse_bounds_cpu;
+
+        SplatData splat_loaded = make_splats();
+        AdamOptimizer opt_loaded(splat_loaded, cfg);
+        ss.seekg(0);
+        ASSERT_NO_THROW(opt_loaded.deserialize(ss));
+
+        const auto* st_loaded = opt_loaded.get_state(ParamType::Means);
+        ASSERT_NE(st_loaded, nullptr);
+        ASSERT_EQ(st_loaded->joint_bounds.shape()[0], 16u);
+        const auto exp_bounds = st_loaded->joint_bounds.cpu().to_vector();
+        for (size_t w = 0; w < 16u; ++w) {
+            const size_t cb = w / 8u;
+            for (size_t d = 0; d < 4u; ++d) {
+                EXPECT_FLOAT_EQ(exp_bounds[w * 4u + d], coarse_bounds_h[cb * 4u + d]);
+            }
+        }
+
+        // Also test non-multiple-of-32/256 N = 257 (v3 has 2 coarse blocks -> v4 expands to 9 warp blocks).
+        constexpr size_t kOddN = 257;
+        SplatData odd_splats(
+            0,
+            Tensor::zeros({kOddN, 3}, Device::CUDA),
+            Tensor::zeros({kOddN, 1, 3}, Device::CUDA),
+            Tensor::empty({kOddN, 0, 3}, Device::CUDA),
+            Tensor::full({kOddN, 3}, -2.0f, Device::CUDA),
+            Tensor::zeros({kOddN, 4}, Device::CUDA),
+            Tensor::zeros({kOddN, 1}, Device::CUDA),
+            1.0f);
+        Tensor odd_packed = Tensor::zeros({kOddN, 12}, Device::CPU, DataType::UInt8);
+        std::vector<float> odd_coarse = {-0.75f, 0.75f, -5.0f, 1.5f, -0.25f, 0.5f, -4.0f, 2.5f};
+        Tensor odd_bounds = Tensor::from_vector(odd_coarse, {2, 4}, Device::CPU);
+        std::stringstream ss_odd;
+        ss_odd.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+        ss_odd.write(reinterpret_cast<const char*>(&v3_ver), sizeof(v3_ver));
+        ss_odd.write(reinterpret_cast<const char*>(&cfg.lr), sizeof(cfg.lr));
+        ss_odd.write(reinterpret_cast<const char*>(&cfg.beta1), sizeof(cfg.beta1));
+        ss_odd.write(reinterpret_cast<const char*>(&cfg.beta2), sizeof(cfg.beta2));
+        ss_odd.write(reinterpret_cast<const char*>(&cfg.eps), sizeof(cfg.eps));
+        ss_odd.write(reinterpret_cast<const char*>(&cfg.growth_factor), sizeof(cfg.growth_factor));
+        ss_odd.write(reinterpret_cast<const char*>(&cfg.initial_capacity), sizeof(cfg.initial_capacity));
+        ss_odd.write(reinterpret_cast<const char*>(&num_lrs), sizeof(num_lrs));
+        ss_odd.write(reinterpret_cast<const char*>(&num_states), sizeof(num_states));
+        const size_t odd_sz = kOddN;
+        ss_odd.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
+        ss_odd.write(sname.data(), name_len);
+        ss_odd.write(reinterpret_cast<const char*>(&step_cnt), sizeof(step_cnt));
+        ss_odd.write(reinterpret_cast<const char*>(&odd_sz), sizeof(odd_sz));
+        ss_odd.write(reinterpret_cast<const char*>(&odd_sz), sizeof(odd_sz));
+        ss_odd.write(reinterpret_cast<const char*>(&jbits), sizeof(jbits));
+        ss_odd << odd_packed << odd_bounds;
+
+        AdamOptimizer opt_odd(odd_splats, cfg);
+        ss_odd.seekg(0);
+        ASSERT_NO_THROW(opt_odd.deserialize(ss_odd));
+        const auto* st_odd = opt_odd.get_state(ParamType::Means);
+        ASSERT_NE(st_odd, nullptr);
+        ASSERT_EQ(st_odd->joint_bounds.shape()[0], 9u);
+        const auto odd_exp = st_odd->joint_bounds.cpu().to_vector();
+        for (size_t w = 0; w < 9u; ++w) {
+            const size_t cb = w / 8u;
+            for (size_t d = 0; d < 4u; ++d) {
+                EXPECT_FLOAT_EQ(odd_exp[w * 4u + d], odd_coarse[cb * 4u + d]);
+            }
+        }
+    }
+
+    TEST(Phase2PerfTest, PpispInvertToSkyMaskMatchesFullInvertOnSkyPixels) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        constexpr int kH = 32;
+        constexpr int kW = 32;
+        PPISPConfig cfg;
+        PPISP ppisp(1000, cfg);
+        ppisp.register_frame(0, 0);
+        ppisp.finalize();
+
+        std::vector<uint8_t> img_u8_h(3u * kH * kW);
+        std::vector<uint8_t> mask_u8_h(kH * kW);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t p = static_cast<size_t>(y * kW + x);
+                img_u8_h[0 * kH * kW + p] = static_cast<uint8_t>((x * 7 + y * 3) & 255);
+                img_u8_h[1 * kH * kW + p] = static_cast<uint8_t>((x * 5 + y * 11 + 40) & 255);
+                img_u8_h[2 * kH * kW + p] = static_cast<uint8_t>((x * 9 + y * 2 + 80) & 255);
+                mask_u8_h[p] = (y < 8) ? 128u : ((y < 16) ? 192u : ((y < 24) ? 255u : 0u));
+            }
+        }
+        Tensor img_u8 = Tensor::empty({3, kH, kW}, Device::CUDA, DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(img_u8.data_ptr(), img_u8_h.data(), img_u8_h.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        Tensor mask_u8 = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(mask_u8.data_ptr(), mask_u8_h.data(), mask_u8_h.size(), cudaMemcpyHostToDevice), cudaSuccess);
+
+        Tensor out_full = Tensor::full({3, kH, kW}, -9.0f, Device::CUDA);
+        Tensor out_masked = Tensor::full({3, kH, kW}, -9.0f, Device::CUDA);
+        ppisp.invert_to(img_u8, out_full, 0, 0, nullptr);
+        ppisp.invert_to(img_u8, out_masked, 0, 0, nullptr, mask_u8);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto full_v = out_full.cpu().to_vector();
+        const auto masked_v = out_masked.cpu().to_vector();
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t p = static_cast<size_t>(y * kW + x);
+                for (size_t c = 0; c < 3u; ++c) {
+                    const size_t idx = c * kH * kW + p;
+                    if (mask_u8_h[p] == 128u) {
+                        EXPECT_FLOAT_EQ(masked_v[idx], full_v[idx]) << "sky pixel mismatch at (" << x << "," << y << ")";
+                    } else {
+                        EXPECT_FLOAT_EQ(masked_v[idx], -9.0f) << "non-sky pixel should be skipped at (" << x << "," << y << ")";
+                    }
+                }
+            }
+        }
+
+        // Also test Float32 sky_mask and invalid sky_mask validation.
+        std::vector<float> mask_f32_h(kH * kW);
+        for (size_t p = 0; p < mask_u8_h.size(); ++p) {
+            mask_f32_h[p] = static_cast<float>(mask_u8_h[p]) / 255.0f;
+        }
+        Tensor mask_f32 = Tensor::from_vector(mask_f32_h, {1, kH, kW}, Device::CUDA);
+        Tensor out_f32 = Tensor::full({3, kH, kW}, -7.0f, Device::CUDA);
+        ppisp.invert_to(img_u8, out_f32, 0, 0, nullptr, mask_f32);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto f32_v = out_f32.cpu().to_vector();
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t p = static_cast<size_t>(y * kW + x);
+                for (size_t c = 0; c < 3u; ++c) {
+                    const size_t idx = c * kH * kW + p;
+                    if (mask_u8_h[p] == 128u) {
+                        EXPECT_FLOAT_EQ(f32_v[idx], full_v[idx]);
+                    } else {
+                        EXPECT_FLOAT_EQ(f32_v[idx], -7.0f);
+                    }
+                }
+            }
+        }
+        const Tensor bad_dtype = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Bool);
+        EXPECT_THROW(ppisp.invert_to(img_u8, out_f32, 0, 0, nullptr, bad_dtype), std::invalid_argument);
+        const Tensor bad_shape = Tensor::zeros({kH, kW, 1}, Device::CUDA, DataType::Float32);
+        EXPECT_THROW(ppisp.invert_to(img_u8, out_f32, 0, 0, nullptr, bad_shape), std::invalid_argument);
+    }
+
+    TEST(Phase2PerfTest, BilateralGridFullResidencyDeserializeRoundTrip) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        BilateralGrid::Config cfg;
+        cfg.lr = 0.05;
+        cfg.per_image_adam = true;
+        BilateralGrid grid(6, 4, 4, 2, 100, cfg);
+
+        const Tensor rgb = Tensor::full({3, 16, 16}, 0.45f, Device::CUDA);
+        const Tensor grad_out = Tensor::full({3, 16, 16}, 0.02f, Device::CUDA);
+        for (int img = 0; img < 6; ++img) {
+            grid.zero_grad();
+            (void)grid.apply(rgb, img);
+            (void)grid.backward(rgb, grad_out, img);
+            grid.step_image(img, 0.1f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::stringstream ss;
+        grid.serialize(ss);
+
+        BilateralGrid loaded(1, 1, 1, 1, 100, cfg);
+        ss.seekg(0);
+        ASSERT_NO_THROW(loaded.deserialize(ss));
+
+        // Verify bulk-uploaded full-resident slices match pre-serialize forward outputs bit-for-bit,
+        // then mutate and re-serialize to verify dirty write-back works on pre-bound slots.
+        for (int img = 0; img < 6; ++img) {
+            const auto before = grid.apply(rgb, img).cpu().to_vector();
+            const auto after = loaded.apply(rgb, img).cpu().to_vector();
+            ASSERT_EQ(before.size(), after.size());
+            for (size_t i = 0; i < before.size(); ++i) {
+                EXPECT_NEAR(before[i], after[i], 1e-6f) << "img=" << img << " i=" << i;
+            }
+        }
+        loaded.zero_grad();
+        (void)loaded.backward(rgb, grad_out, 3);
+        loaded.step_image(3, 0.1f);
+        std::stringstream ss2;
+        loaded.serialize(ss2);
+        BilateralGrid reloaded(1, 1, 1, 1, 100, cfg);
+        ss2.seekg(0);
+        ASSERT_NO_THROW(reloaded.deserialize(ss2));
+        const auto mut_before = loaded.apply(rgb, 3).cpu().to_vector();
+        const auto mut_after = reloaded.apply(rgb, 3).cpu().to_vector();
+        ASSERT_EQ(mut_before.size(), mut_after.size());
+        for (size_t i = 0; i < mut_before.size(); ++i) {
+            EXPECT_NEAR(mut_before[i], mut_after[i], 1e-6f);
+        }
     }
 
 } // namespace
