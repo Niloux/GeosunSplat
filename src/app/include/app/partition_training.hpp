@@ -26,9 +26,9 @@ namespace lfs::app {
         int parts = 0;                 // 0 = derive part count from max_images
         // Hard ceiling on a part's core cameras; bigger parts are bisected
         // again. Ring cameras come on top, so the per-part image folder can
-        // hold more images than this. Kept at the auto-partition threshold so
-        // a dataset just above it still splits into more than one part.
-        int max_images = 500;
+        // hold more images than this. Kept at the partition library default so
+        // the app-level split matches tools/partition when nothing overrides it.
+        int max_images = 600;
         // Partitions whose core camera count is below this are absorbed into
         // the nearest part instead of being trained separately.
         int min_images = 300;
