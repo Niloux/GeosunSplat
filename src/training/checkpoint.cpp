@@ -271,7 +271,7 @@ namespace geosun::splat::training {
             if (appearance_read<uint32_t>(source) != 0x4C464144)
                 throw std::runtime_error("Invalid appearance checkpoint optimizer");
             const auto version = appearance_read<uint32_t>(source);
-            if (version < 1 || version > 4)
+            if (version < 1 || version > 5)
                 throw std::runtime_error("Unsupported appearance checkpoint optimizer version");
             if (version >= 4) {
                 const auto joint_block_size = appearance_read<uint32_t>(source);
@@ -295,9 +295,13 @@ namespace geosun::splat::training {
                 appearance_skip_name(source);
                 appearance_skip(source, sizeof(int64_t) + sizeof(size_t) * 2);
                 const auto bits = version >= 3 ? appearance_read<int32_t>(source) : 0;
-                if (bits != 0 && bits != 8 && bits != 16)
+                if (bits != 0 && bits != AdamParamState::kJointBitsSbShrank && bits != 8 && bits != 16)
                     throw std::runtime_error("Invalid appearance checkpoint moment codec");
-                const int tensors = version == 1 || bits != 0 ? 2 : 4;
+                if (bits == AdamParamState::kJointBitsSbShrank && version < 5)
+                    throw std::runtime_error("Invalid appearance checkpoint SB SHrank version");
+                const int tensors = (bits == AdamParamState::kJointBitsSbShrank)
+                                        ? 1
+                                        : ((version == 1 || bits != 0) ? 2 : 4);
                 for (int j = 0; j < tensors; ++j)
                     geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
             }

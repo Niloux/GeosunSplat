@@ -216,3 +216,73 @@ namespace geosun::splat::training::joint_adam {
     inline constexpr std::size_t kOptimBpsLegacySh3 = 172;
 
 } // namespace geosun::splat::training::joint_adam
+
+namespace geosun::splat::training::sb_shrank {
+
+    // Spherical Beta SHrank codec (4 B/lobe = 8 B/splat for 2 lobes, zero per-block bounds):
+    // Drops first moment (m=0) and stores 2 grouped scalar second moments per lobe:
+    //   group 0: v_rgb  (mean g^2 over RGB 3ch)
+    //   group 1: v_geom (mean g^2 over theta/phi/beta 3ch)
+    // Each scalar is stored as a uint16 linear quantization of log2(v) in [-110, +20]
+    // (0 = exact v=0; [1..65535] gives ~0.07% relative sqrt(v) precision over 39 orders of magnitude,
+    // with sqrt(v_min) ~= 2.77e-17 << eps=1e-15 so small off-axis SB gradients never stall in a deadband).
+    // Because m=0 increases stochastic step variance relative to Adam (beta1=0.9), AdamOptimizer
+    // scales the SHrank step LR by kStepLrScale while retaining full color/chroma decay strength.
+    inline constexpr int kCodecBits = 2;
+    inline constexpr int kGroupsPerLobe = 2;
+    inline constexpr int kBytesPerLobe = kGroupsPerLobe * static_cast<int>(sizeof(std::uint16_t));
+    inline constexpr float kLog2Min = -110.0f;
+    inline constexpr float kLog2Max = 20.0f;
+    inline constexpr float kLog2Span = kLog2Max - kLog2Min;
+    inline constexpr float kQMax = 65534.0f;
+    inline constexpr float kStep = kLog2Span / kQMax;
+    inline constexpr float kInvStep = kQMax / kLog2Span;
+    inline constexpr float kMaxStepUnit = 2.5f;
+    inline constexpr float kStepLrScale = 0.75f;
+
+    [[nodiscard]] inline float decode_log2(const std::uint16_t code) noexcept {
+        if (code == 0u) {
+            return -std::numeric_limits<float>::infinity();
+        }
+        return kLog2Min + static_cast<float>(code - 1u) * kStep;
+    }
+
+    [[nodiscard]] inline float decode_v(const std::uint16_t code) noexcept {
+        if (code == 0u) {
+            return 0.0f;
+        }
+        return std::exp2(decode_log2(code));
+    }
+
+    [[nodiscard]] inline std::uint16_t encode_log2(
+        const float log2_v,
+        const std::uint32_t sr_seed = 0u,
+        const std::uint64_t cell_id = 0ull) noexcept {
+        if (std::isnan(log2_v) || log2_v < kLog2Min) {
+            return 0u;
+        }
+        if (log2_v >= kLog2Max) {
+            return static_cast<std::uint16_t>(65535u);
+        }
+        const float qf = (log2_v - kLog2Min) * kInvStep;
+        const float r = (sr_seed != 0u)
+                            ? geosun::splat::training::joint_adam::host_sr_uniform01(cell_id, sr_seed)
+                            : 0.5f;
+        const auto q = static_cast<std::uint32_t>(std::min(std::max(std::floor(qf + r), 0.0f), kQMax));
+        return static_cast<std::uint16_t>(1u + q);
+    }
+
+    [[nodiscard]] inline std::uint16_t encode_v(
+        const float v,
+        const std::uint32_t sr_seed = 0u,
+        const std::uint64_t cell_id = 0ull) noexcept {
+        if (std::isnan(v) || !(v > 0.0f)) {
+            return 0u;
+        }
+        if (std::isinf(v)) {
+            return static_cast<std::uint16_t>(65535u);
+        }
+        return encode_log2(std::log2(v), sr_seed, cell_id);
+    }
+
+} // namespace geosun::splat::training::sb_shrank

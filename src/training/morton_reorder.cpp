@@ -133,6 +133,13 @@ namespace geosun::splat::training::morton {
                     state->grad.ndim() > 0 && state->grad.size(0) == n) {
                     permute_rows_in_place(state->grad, perm32, borrow, stream);
                 }
+                if (state->is_sb_shrank()) {
+                    if (state->exp_avg.is_valid() && state->exp_avg.ndim() == 2 &&
+                        state->exp_avg.size(0) == n) {
+                        permute_rows_in_place(state->exp_avg, perm32, borrow, stream);
+                    }
+                    continue;
+                }
                 if (!state->is_joint() || !state->exp_avg.is_valid() ||
                     !state->joint_bounds.is_valid()) {
                     continue;
@@ -214,7 +221,7 @@ namespace geosun::splat::training::morton {
                     continue;
                 }
                 visit(state->grad, false);
-                if (state->is_joint()) {
+                if (state->has_moments()) {
                     visit(state->exp_avg, true);
                 }
             }

@@ -137,31 +137,24 @@ namespace fast_lfs::optimizer {
         float screen_share_limit = 0.0f,
         float screen_share_penalty = 0.0f,
         std::uint32_t sr_seed = 0,
-        bool sb_comp_lr = false,
         int grad_n_prims = -1);
 
-    // Float16 parameter storage variant (used for non-fused Spherical Beta updates)
-    // with unbiased stochastic rounding when sr_seed != 0 and [-pi, pi] angle wrapping.
-    void adam_step_joint_contiguous_fp16_raw(
+    // Contiguous FP16 Spherical Beta SHrank step (2 grouped uint16 log2(v) per lobe = 4 B/lobe).
+    void adam_step_sb_shrank_contiguous_fp16_raw(
         __half* param,
-        std::uint8_t* packed,
-        float* bounds,
+        std::uint16_t* v_state,
         const float* param_grad,
         const bool* crop_damping_mask,
         int crop_damping_mask_size,
         float cropbox_lr_scale,
         int n_prims,
-        int n_attr,
-        int bits,
+        int sb_lobes,
         float lr,
-        float beta1,
         float beta2,
         float eps,
-        float bias_correction1_rcp,
         float bias_correction2_sqrt_rcp,
         cudaStream_t stream = nullptr,
         std::uint32_t sr_seed = 0,
-        bool sb_comp_lr = false,
         int grad_n_prims = -1);
 
     // One launch over a fixed-size value batch of contiguous joint params
@@ -188,14 +181,13 @@ namespace fast_lfs::optimizer {
         const GutRegularizationArgs& gut_reg = {},
         bool flush_only = false);
 
-    // Zero-materialization GUT Spherical Beta Adam: derives v_sb_params directly
-    // from v_colors [n_prims, color_stride] and dirs [n_prims, 3], adds v_means
-    // contribution, updates joint (u,log_s) moments + sb_params, and applies post-step
-    // color decay and clamping inline.
-    void adam_step_sb_joint_from_color(
+    // Zero-materialization GUT Spherical Beta SHrank (4 B/lobe = 8 B/splat for 2 lobes):
+    // derives v_sb_params directly from v_colors [n_prims, color_stride] and dirs [n_prims, 3],
+    // adds v_means contribution, updates per-lobe grouped uint16 log2(v) state [n_prims, sb_lobes * 2]
+    // and FP16 sb_params, and applies post-step color/chroma decay and clamping inline.
+    void adam_step_sb_shrank_from_color(
         __half* sb_params,
-        std::uint8_t* packed,
-        float* bounds,
+        std::uint16_t* v_state,
         std::int32_t* lazy_step,
         const float* v_colors,
         const float* dirs,
@@ -206,12 +198,9 @@ namespace fast_lfs::optimizer {
         float cropbox_lr_scale,
         int n_prims,
         int sb_lobes,
-        int bits,
         float lr,
-        float beta1,
         float beta2,
         float eps,
-        float bias_correction1_rcp,
         float bias_correction2_sqrt_rcp,
         float min_beta,
         float max_beta,
@@ -227,6 +216,15 @@ namespace fast_lfs::optimizer {
         bool trust_blend_peak = false,
         const std::uint8_t* active_block_bp = nullptr,
         int v_means_stride = 3);
+
+    // Zero selected rows of SHrank uint16 v_state [n_prims, n_groups] on device (0 = exact v=0).
+    void sb_shrank_zero_rows_at_indices(
+        std::uint16_t* v_state,
+        const int64_t* indices_device,
+        int n_indices,
+        int n_groups,
+        int n_prims,
+        cudaStream_t stream = nullptr);
 
     // Joint (u,log_s) densify reset: encode true (m,v)=(0,0). Widens block
     // bounds to include 0 when needed and re-encodes the block.

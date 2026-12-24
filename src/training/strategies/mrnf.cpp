@@ -233,9 +233,9 @@ namespace geosun::splat::training {
                 return;
             }
 
-            // Joint codec: zero packed moment rows via optimizer GPU path (uint8
+            // Joint / SHrank codec: zero packed moment rows via optimizer GPU path (uint8
             // index_put_ is not supported). Grad zero still runs below.
-            if (state->is_joint()) {
+            if (state->has_moments()) {
                 optimizer.reset_state_at_indices(param_type, indices);
                 // continue to grad zero for non-SH
             }
@@ -2507,6 +2507,12 @@ namespace geosun::splat::training {
         LOG_TIMER("MRNF::compact_splats");
         using namespace geosun::splat::core;
 
+        // Materialize pending lazy optimizer updates before reordering/compacting rows
+        // and resetting lazy_step to step_count.
+        if (_optimizer != nullptr) {
+            _optimizer->flush_lazy_steps();
+        }
+
         const size_t old_size = static_cast<size_t>(_splat_data->size());
         const bool has_sb = _splat_data->has_spherical_beta();
         Tensor valid_indices = keep_mask.nonzero().squeeze(-1);
@@ -2564,6 +2570,16 @@ namespace geosun::splat::training {
                     ensure_lazy_step_capacity(state->lazy_step, new_size, cap, Device::CUDA,
                                               static_cast<int32_t>(state->step_count), /*reset_all=*/true);
                 }
+            } else if (state->is_sb_shrank()) {
+                // Per-splat SHrank v_state has no block bounds, so compacting rows preserves exact v.
+                compact(state->exp_avg);
+                state->size = new_size;
+                state->capacity = cap > 0 ? cap : new_size;
+                state->joint_bounds = {};
+                if (state->lazy_step.is_valid()) {
+                    ensure_lazy_step_capacity(state->lazy_step, new_size, cap, Device::CUDA,
+                                              static_cast<int32_t>(state->step_count), /*reset_all=*/true);
+                }
             } else {
                 compact(state->exp_avg);
                 state->size = new_size;
@@ -2607,7 +2623,7 @@ namespace geosun::splat::training {
                     } else {
                         state->grad = Tensor::zeros(param_t->shape(), param_t->device());
                     }
-                } else if (!state->is_joint()) {
+                } else if (!state->has_moments()) {
                     // Legacy fallback: moments share param shape
                     if (cap > 0) {
                         state->grad = Tensor::zeros_direct(

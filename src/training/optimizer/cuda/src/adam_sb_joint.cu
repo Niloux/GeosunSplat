@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "adam_api.h"
-#include "training/core/warp_reduce.cuh"
 #include "training/fp16_sr.cuh"
 #include "training/joint_adam_codec.cuh"
 #include "utils.h"
@@ -16,8 +15,11 @@
 namespace fast_lfs::optimizer {
 
     namespace {
+        using Shrank = geosun::splat::training::sb_shrank::DeviceShrank;
+
         constexpr int kSbMaxLobes = 8;
         constexpr int kSbParamsPerLobe = 6;
+        constexpr int kSbGroupsPerLobe = 2; // v_rgb (3ch) + v_geom (theta, phi, beta 3ch)
         constexpr float kSbSoftplusBeta = 6.931471805599453f; // 10 * ln(2)
         constexpr float kSbMinRawRgb = -0.75f;
         constexpr float kSbMaxRawRgb = 1.25f;
@@ -56,11 +58,73 @@ namespace fast_lfs::optimizer {
             deriv = (z < -20.0f) ? ez : (ez / (1.0f + ez));
         }
 
-        template <int BITS, int MAX_LOBES>
-        __global__ void __launch_bounds__(256, 2) adam_step_sb_joint_from_color_cu(
+        __device__ __forceinline__ std::uint16_t decay_shrank_code(
+            const std::uint16_t code,
+            const float delta_log2,
+            const std::uint32_t sr_seed,
+            const std::uint64_t cell_id) {
+            if (code == 0u) {
+                return 0u;
+            }
+            return Shrank::encode_log2_sr(Shrank::decode_log2(code) + delta_log2, sr_seed, cell_id);
+        }
+
+        __device__ __forceinline__ void step_shrank_group3(
+            std::uint16_t& code,
+            const float g0,
+            const float g1,
+            const float g2,
+            const bool apply_step,
+            const int gap,
+            const float beta2,
+            const float beta2_comp,
+            const float log2_beta2,
+            const float bc2_sqrt_rcp,
+            const float eps,
+            const float lr0,
+            const float lr1,
+            const float lr2,
+            const std::uint32_t sr_seed,
+            const std::uint64_t v_cell_id,
+            float& sd0,
+            float& sd1,
+            float& sd2) {
+            sd0 = 0.0f;
+            sd1 = 0.0f;
+            sd2 = 0.0f;
+            if (!apply_step) {
+                return;
+            }
+            const float f0 = isfinite(g0) ? g0 : 0.0f;
+            const float f1 = isfinite(g1) ? g1 : 0.0f;
+            const float f2 = isfinite(g2) ? g2 : 0.0f;
+            const float g2_mean = (f0 * f0 + f1 * f1 + f2 * f2) * (1.0f / 3.0f);
+            if (g2_mean > 0.0f) {
+                float v_prev = 0.0f;
+                if (code != 0u) {
+                    const float l2_decayed = Shrank::decode_log2(code) + static_cast<float>(gap) * log2_beta2;
+                    if (l2_decayed >= Shrank::kLog2Min) {
+                        v_prev = exp2f(l2_decayed);
+                    }
+                }
+                const float v_new = fmaf(beta2, v_prev, beta2_comp * g2_mean);
+                const float sqrt_v = (v_new > 0.0f) ? sqrtf(v_new) : 0.0f;
+                const float inv_denom = 1.0f / (sqrt_v * bc2_sqrt_rcp + eps);
+                sd0 = lr0 * fminf(fmaxf(f0 * inv_denom, -Shrank::kMaxStepUnit), Shrank::kMaxStepUnit);
+                sd1 = lr1 * fminf(fmaxf(f1 * inv_denom, -Shrank::kMaxStepUnit), Shrank::kMaxStepUnit);
+                sd2 = lr2 * fminf(fmaxf(f2 * inv_denom, -Shrank::kMaxStepUnit), Shrank::kMaxStepUnit);
+                const float l2_new = (v_new > 0.0f) ? log2f(v_new) : (Shrank::kLog2Min - 1.0f);
+                code = Shrank::encode_log2_sr(l2_new, sr_seed, v_cell_id);
+            } else if (code != 0u) {
+                const float delta_l2 = static_cast<float>(gap + 1) * log2_beta2;
+                code = Shrank::encode_log2_sr(Shrank::decode_log2(code) + delta_l2, sr_seed, v_cell_id);
+            }
+        }
+
+        template <int MAX_LOBES>
+        __global__ void __launch_bounds__(128, 4) adam_step_sb_shrank_from_color_cu(
             __half* __restrict__ sb_params,
-            std::uint8_t* __restrict__ packed,
-            float* __restrict__ bounds,
+            std::uint16_t* __restrict__ v_state,
             std::int32_t* __restrict__ lazy_step,
             const float* __restrict__ v_colors,
             const float* __restrict__ dirs,
@@ -72,10 +136,9 @@ namespace fast_lfs::optimizer {
             const int n_prims,
             const int sb_lobes,
             const float lr,
-            const float beta1,
             const float beta2,
+            const float log2_beta2,
             const float eps,
-            const float bias_correction1_rcp,
             const float bias_correction2_sqrt_rcp,
             const float min_beta,
             const float max_beta,
@@ -90,11 +153,8 @@ namespace fast_lfs::optimizer {
             const bool trust_blend_peak,
             const std::uint8_t* __restrict__ active_block_bp,
             const int v_means_stride) {
-            using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             constexpr int kBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
             static_assert(kBS == 32);
-            constexpr int kMaxAttr = MAX_LOBES * kSbParamsPerLobe;
-            constexpr float kInf = 1e30f;
             constexpr float kLn2 = 0.6931471805599453f;
             constexpr float kLog2_1e_3 = -9.965784284662087f;
 
@@ -110,24 +170,96 @@ namespace fast_lfs::optimizer {
                 ((active_block_bp[chunk256] & static_cast<std::uint8_t>(1u << warp_in_chunk)) == 0u)) {
                 return;
             }
+
+            // Single-lane read + warp broadcast eliminates cross-lane global WAR race on lazy_step[bidx]
+            // under SM 70+ Independent Thread Scheduling.
+            int last_step = step_count - 1;
+            if (lazy_step != nullptr) {
+                if (lane == 0) {
+                    last_step = lazy_step[bidx];
+                }
+                last_step = __shfl_sync(0xffffffffu, last_step, 0);
+            }
             const int prim = bidx * kBS + lane;
             const bool in_range = prim < n_prims;
-            const int n_attr = (MAX_LOBES == 2 && sb_lobes == 2)
-                                   ? (2 * kSbParamsPerLobe)
-                                   : (sb_lobes * kSbParamsPerLobe);
-            const bool has_bp = (in_range && blend_peak != nullptr && blend_peak[prim] > 0.0f);
-            auto resolve_vid = [&]() -> std::int32_t {
-                if (!in_range)
-                    return -1;
-                return (gid_to_vis != nullptr) ? gid_to_vis[prim] : prim;
-            };
+            const int n_groups = (MAX_LOBES == 2 && sb_lobes == 2)
+                                     ? (2 * kSbGroupsPerLobe)
+                                     : (sb_lobes * kSbGroupsPerLobe);
 
-            const int last_step = (lazy_step != nullptr) ? lazy_step[bidx] : (step_count - 1);
             if (flush_only) {
                 if (lazy_step == nullptr || last_step >= step_count) {
                     return;
                 }
-            } else if (allow_lazy && lazy_step != nullptr) {
+                const int gap = step_count - last_step;
+                const float delta_l2 = static_cast<float>(gap) * log2_beta2;
+                const bool frozen = in_range && crop_damping_mask != nullptr &&
+                                    prim < crop_damping_mask_size && crop_damping_mask[prim] &&
+                                    cropbox_lr_scale == 0.0f;
+                if (in_range && !frozen) {
+                    const std::int64_t v_base = static_cast<std::int64_t>(prim) * n_groups;
+                    std::uint16_t* const v_row = v_state + v_base;
+                    if constexpr (MAX_LOBES == 2) {
+                        if (sb_lobes == 2 && ((reinterpret_cast<std::uintptr_t>(v_row) & 7u) == 0u)) {
+                            uint2* const v64 = reinterpret_cast<uint2*>(v_row);
+                            const uint2 old_v = *v64;
+                            if ((old_v.x | old_v.y) != 0u) {
+                                const auto decay_pair = [&](const std::uint32_t old_w, const std::uint64_t id0) -> std::uint32_t {
+                                    if (old_w == 0u)
+                                        return 0u;
+                                    const std::uint16_t lo = decay_shrank_code(
+                                        static_cast<std::uint16_t>(old_w & 0xffffu), delta_l2, sr_seed, id0);
+                                    const std::uint16_t hi = decay_shrank_code(
+                                        static_cast<std::uint16_t>(old_w >> 16), delta_l2, sr_seed, id0 + 1ull);
+                                    return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
+                                };
+                                const uint2 new_v = make_uint2(
+                                    decay_pair(old_v.x, static_cast<std::uint64_t>(v_base + 0)),
+                                    decay_pair(old_v.y, static_cast<std::uint64_t>(v_base + 2)));
+                                if (new_v.x != old_v.x || new_v.y != old_v.y) {
+                                    *v64 = new_v;
+                                }
+                            }
+                        } else {
+                            for (int g = 0; g < n_groups; ++g) {
+                                const std::uint16_t old_c = v_row[g];
+                                if (old_c != 0u) {
+                                    const std::uint16_t new_c = decay_shrank_code(
+                                        old_c, delta_l2, sr_seed, static_cast<std::uint64_t>(v_base + g));
+                                    if (new_c != old_c) {
+                                        v_row[g] = new_c;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (int g = 0; g < n_groups; ++g) {
+                            const std::uint16_t old_c = v_row[g];
+                            if (old_c != 0u) {
+                                const std::uint16_t new_c = decay_shrank_code(
+                                    old_c, delta_l2, sr_seed, static_cast<std::uint64_t>(v_base + g));
+                                if (new_c != old_c) {
+                                    v_row[g] = new_c;
+                                }
+                            }
+                        }
+                    }
+                }
+                __syncwarp();
+                if (lane == 0) {
+                    lazy_step[bidx] = step_count;
+                }
+                return;
+            }
+
+            const bool has_bp = (in_range && blend_peak != nullptr && blend_peak[prim] > 0.0f);
+            auto resolve_vid = [&]() -> std::int32_t {
+                if (!in_range) {
+                    return -1;
+                }
+                return (gid_to_vis != nullptr) ? gid_to_vis[prim] : prim;
+            };
+
+            if (allow_lazy && lazy_step != nullptr) {
                 bool prim_active = false;
                 if (in_range) {
                     if (trust_blend_peak && blend_peak != nullptr) {
@@ -140,7 +272,7 @@ namespace fast_lfs::optimizer {
                         if (!prim_active && v_colors != nullptr) {
                             const std::int32_t vid_check = resolve_vid();
                             if (vid_check >= 0) {
-                                const float* const vc = v_colors + static_cast<int64_t>(vid_check) * color_stride;
+                                const float* const vc = v_colors + static_cast<std::int64_t>(vid_check) * color_stride;
                                 prim_active = (vc[0] != 0.0f || vc[1] != 0.0f || vc[2] != 0.0f);
                             }
                         }
@@ -151,75 +283,134 @@ namespace fast_lfs::optimizer {
                 }
             }
 
-            const int32_t vid = (!flush_only && !(trust_blend_peak && blend_peak != nullptr && !has_bp))
-                                    ? resolve_vid()
-                                    : -1;
+            const int gap = (lazy_step != nullptr) ? max(0, (step_count - 1) - last_step) : 0;
+            const int n_attr = (MAX_LOBES == 2 && sb_lobes == 2)
+                                   ? (2 * kSbParamsPerLobe)
+                                   : (sb_lobes * kSbParamsPerLobe);
 
-            // Block-uniform catchup coefficients: compute once per warp in lane 0 and broadcast.
-            const int gap = (lazy_step != nullptr)
-                                ? max(0, flush_only ? (step_count - last_step) : ((step_count - 1) - last_step))
-                                : 0;
-            float catchup_b1 = 1.0f;
-            float catchup_b2 = 1.0f;
-            float catchup_geom = 0.0f;
-            float catchup_bc1_rcp = bias_correction1_rcp;
-            float catchup_bc2_sqrt_rcp = bias_correction2_sqrt_rcp;
-            if (gap > 0) {
-                if ((threadIdx.x & 31) == 0) {
-                    const float gf = static_cast<float>(gap);
-                    catchup_b1 = powf(beta1, gf);
-                    catchup_b2 = powf(beta2, gf);
-                    const float rho = beta1 * rsqrtf(beta2);
-                    const float one_minus_rho = 1.0f - rho;
-                    catchup_geom = (fabsf(one_minus_rho) > 1e-6f)
-                                       ? (rho * (1.0f - powf(rho, gf)) / one_minus_rho)
-                                       : gf;
-                    const float j_bar = (gap == 1)
-                                            ? 1.0f
-                                            : fminf(0.5f * static_cast<float>(gap + 1),
-                                                    1.0f / fmaxf(one_minus_rho, 1e-6f));
-                    const float k_eff = fmaxf(1.0f, static_cast<float>(last_step) + j_bar);
-                    catchup_bc2_sqrt_rcp = rsqrtf(fmaxf(1.0f - powf(beta2, k_eff), 1e-12f));
-                    catchup_bc1_rcp = 1.0f / fmaxf(1.0f - powf(beta1, k_eff), 1e-12f);
+            if (in_range) {
+                const bool visible = (blend_peak == nullptr || has_bp);
+                const std::int32_t vid =
+                    !(trust_blend_peak && blend_peak != nullptr && !has_bp) ? resolve_vid() : -1;
+
+                float vr = 0.0f, vg = 0.0f, vb = 0.0f;
+                float vx = 0.0f, vy = 0.0f, vz = 0.0f, inv_len = 0.0f;
+                bool has_grad_dir = false;
+                if (vid >= 0 && v_colors != nullptr && dirs != nullptr) {
+                    const float* const vc = v_colors + static_cast<std::int64_t>(vid) * color_stride;
+                    vr = isfinite(vc[0]) ? vc[0] : 0.0f;
+                    vg = isfinite(vc[1]) ? vc[1] : 0.0f;
+                    vb = isfinite(vc[2]) ? vc[2] : 0.0f;
+                    if (vr != 0.0f || vg != 0.0f || vb != 0.0f) {
+                        const float dx = dirs[static_cast<std::int64_t>(vid) * 3 + 0];
+                        const float dy = dirs[static_cast<std::int64_t>(vid) * 3 + 1];
+                        const float dz = dirs[static_cast<std::int64_t>(vid) * 3 + 2];
+                        const float dir_sq = dx * dx + dy * dy + dz * dz;
+                        if (dir_sq > 1e-12f) {
+                            inv_len = rsqrtf(dir_sq);
+                            vx = dx * inv_len;
+                            vy = dy * inv_len;
+                            vz = dz * inv_len;
+                            has_grad_dir = true;
+                        }
+                    }
                 }
-                catchup_b1 = __shfl_sync(0xffffffffu, catchup_b1, 0);
-                catchup_b2 = __shfl_sync(0xffffffffu, catchup_b2, 0);
-                catchup_geom = __shfl_sync(0xffffffffu, catchup_geom, 0);
-                catchup_bc1_rcp = __shfl_sync(0xffffffffu, catchup_bc1_rcp, 0);
-                catchup_bc2_sqrt_rcp = __shfl_sync(0xffffffffu, catchup_bc2_sqrt_rcp, 0);
-            }
 
-            float g_sb[kMaxAttr];
-            float us_s[kMaxAttr];
-#pragma unroll
-            for (int k = 0; k < kMaxAttr; ++k) {
-                g_sb[k] = 0.0f;
-            }
+                float row_lr = lr;
+                float decay_scale = 1.0f;
+                bool apply_step = true;
+                if (crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
+                    crop_damping_mask[prim]) {
+                    if (cropbox_lr_scale == 0.0f) {
+                        apply_step = false;
+                    } else {
+                        row_lr *= cropbox_lr_scale;
+                        decay_scale = cropbox_lr_scale;
+                    }
+                }
 
-            if (in_range && !flush_only && vid >= 0 && v_colors != nullptr && dirs != nullptr) {
-                const float* const vc = v_colors + static_cast<int64_t>(vid) * color_stride;
-                const float vr = vc[0];
-                const float vg = vc[1];
-                const float vb = vc[2];
-                if (vr != 0.0f || vg != 0.0f || vb != 0.0f) {
-                    const float dx = dirs[static_cast<int64_t>(vid) * 3 + 0];
-                    const float dy = dirs[static_cast<int64_t>(vid) * 3 + 1];
-                    const float dz = dirs[static_cast<int64_t>(vid) * 3 + 2];
-                    const float dir_sq = dx * dx + dy * dy + dz * dz;
-                    if (dir_sq > 1e-12f) {
-                        const float inv_len = rsqrtf(dir_sq);
-                        const float vx = dx * inv_len;
-                        const float vy = dy * inv_len;
-                        const float vz = dz * inv_len;
+                const bool skip_noop_clamps = allow_lazy && trust_blend_peak && (blend_peak != nullptr);
+                const bool do_decay = apply_step && visible && (color_decay > 0.0f || chroma_decay > 0.0f);
+                const bool touch_sb = has_grad_dir || do_decay || (apply_step && !skip_noop_clamps);
 
-                        const __half* const row = sb_params + static_cast<int64_t>(prim) * n_attr;
-                        float g_vx = 0.0f;
-                        float g_vy = 0.0f;
-                        float g_vz = 0.0f;
+                const std::int64_t v_base = static_cast<std::int64_t>(prim) * n_groups;
+                std::uint16_t* const v_row = v_state + v_base;
 
-                        const auto eval_lobe_vals = [&](const int off,
-                                                        const float r_raw, const float g_raw, const float b_raw,
-                                                        const float theta, const float phi, const float beta_raw) {
+                if (!touch_sb) {
+                    if (apply_step) {
+                        const float delta_l2 = static_cast<float>(gap + 1) * log2_beta2;
+                        if constexpr (MAX_LOBES == 2) {
+                            if (sb_lobes == 2 && ((reinterpret_cast<std::uintptr_t>(v_row) & 7u) == 0u)) {
+                                uint2* const v64 = reinterpret_cast<uint2*>(v_row);
+                                const uint2 old_v = *v64;
+                                if ((old_v.x | old_v.y) != 0u) {
+                                    const auto decay_pair = [&](const std::uint32_t old_w, const std::uint64_t id0) -> std::uint32_t {
+                                        if (old_w == 0u)
+                                            return 0u;
+                                        const std::uint16_t lo = decay_shrank_code(
+                                            static_cast<std::uint16_t>(old_w & 0xffffu), delta_l2, sr_seed, id0);
+                                        const std::uint16_t hi = decay_shrank_code(
+                                            static_cast<std::uint16_t>(old_w >> 16), delta_l2, sr_seed, id0 + 1ull);
+                                        return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
+                                    };
+                                    const uint2 new_v = make_uint2(
+                                        decay_pair(old_v.x, static_cast<std::uint64_t>(v_base + 0)),
+                                        decay_pair(old_v.y, static_cast<std::uint64_t>(v_base + 2)));
+                                    if (new_v.x != old_v.x || new_v.y != old_v.y) {
+                                        *v64 = new_v;
+                                    }
+                                }
+                            } else {
+                                for (int g = 0; g < n_groups; ++g) {
+                                    const std::uint16_t old_c = v_row[g];
+                                    if (old_c != 0u) {
+                                        const std::uint16_t new_c = decay_shrank_code(
+                                            old_c, delta_l2, sr_seed, static_cast<std::uint64_t>(v_base + g));
+                                        if (new_c != old_c) {
+                                            v_row[g] = new_c;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int g = 0; g < n_groups; ++g) {
+                                const std::uint16_t old_c = v_row[g];
+                                if (old_c != 0u) {
+                                    const std::uint16_t new_c = decay_shrank_code(
+                                        old_c, delta_l2, sr_seed, static_cast<std::uint64_t>(v_base + g));
+                                    if (new_c != old_c) {
+                                        v_row[g] = new_c;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const float beta2_comp = 1.0f - beta2;
+                    const std::int64_t base_cell = static_cast<std::int64_t>(prim) * n_attr;
+                    __half* const sb_row = sb_params + base_cell;
+
+                    float g_vx = 0.0f;
+                    float g_vy = 0.0f;
+                    float g_vz = 0.0f;
+
+                    const auto process_lobe = [&](const int l,
+                                                  const __half orig_r_h, const __half orig_g_h,
+                                                  const __half orig_b_h, const __half orig_t_h,
+                                                  const __half orig_p_h, const __half orig_beta_h,
+                                                  std::uint16_t& v_rgb_code,
+                                                  std::uint16_t& v_geom_code) {
+                        const int off = l * kSbParamsPerLobe;
+                        const float r_raw = __half2float(orig_r_h);
+                        const float g_raw = __half2float(orig_g_h);
+                        const float b_raw = __half2float(orig_b_h);
+                        const float theta = __half2float(orig_t_h);
+                        const float phi = __half2float(orig_p_h);
+                        const float beta_raw = __half2float(orig_beta_h);
+
+                        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f;
+                        float g3 = 0.0f, g4 = 0.0f, g5 = 0.0f;
+                        if (has_grad_dir) {
                             float sin_t = 0.0f, cos_t = 0.0f, sin_p = 0.0f, cos_p = 0.0f;
                             sincosf(theta, &sin_t, &cos_t);
                             sincosf(phi, &sin_p, &cos_p);
@@ -228,436 +419,318 @@ namespace fast_lfs::optimizer {
                             const float ay = sin_t * sin_p;
                             const float az = cos_t;
                             const float cos_sim = vx * ax + vy * ay + vz * az;
-                            if (cos_sim <= 1e-7f) {
-                                return;
+                            if (cos_sim > 1e-7f) {
+                                const float beta_clamped = fminf(fmaxf(beta_raw, -4.0f), 4.0f);
+                                const float exponent = 4.0f * expf(beta_clamped);
+                                const float log2_cos = log2f(cos_sim);
+                                const float w = exp2f(exponent * log2_cos);
+
+                                float ar, dar, ag, dag, ab, dab;
+                                sb_softplus_val_and_deriv(r_raw, ar, dar);
+                                sb_softplus_val_and_deriv(g_raw, ag, dag);
+                                sb_softplus_val_and_deriv(b_raw, ab, dab);
+
+                                g0 = vr * w * dar;
+                                g1 = vg * w * dag;
+                                g2 = vb * w * dab;
+
+                                const float dot_c = vr * ar + vg * ag + vb * ab;
+                                const float cos_pow_m1 = (exponent < 1.0f)
+                                                             ? exp2f((exponent - 1.0f) *
+                                                                     ((cos_sim >= 1e-3f) ? log2_cos : kLog2_1e_3))
+                                                             : (w / cos_sim);
+                                const float v_cos = dot_c * exponent * cos_pow_m1;
+
+                                if (beta_raw >= -4.0f && beta_raw <= 4.0f) {
+                                    g5 = dot_c * w * exponent * (log2_cos * kLn2);
+                                }
+
+                                const float d_theta = vx * (cos_t * cos_p) + vy * (cos_t * sin_p) - vz * sin_t;
+                                const float d_phi = vx * (-sin_t * sin_p) + vy * (sin_t * cos_p);
+
+                                g3 = v_cos * d_theta;
+                                g4 = v_cos * d_phi;
+
+                                g_vx += v_cos * ax;
+                                g_vy += v_cos * ay;
+                                g_vz += v_cos * az;
                             }
+                        }
 
-                            const float beta_clamped = fminf(fmaxf(beta_raw, -4.0f), 4.0f);
-                            const float exponent = 4.0f * expf(beta_clamped);
-                            const float log2_cos = log2f(cos_sim);
-                            const float w = exp2f(exponent * log2_cos);
+                        float sd0, sd1, sd2, sd3, sd4, sd5;
+                        const std::uint64_t v_cell_base =
+                            static_cast<std::uint64_t>(v_base + static_cast<std::int64_t>(l) * kSbGroupsPerLobe);
+                        step_shrank_group3(
+                            v_rgb_code, g0, g1, g2,
+                            apply_step, gap, beta2, beta2_comp, log2_beta2,
+                            bias_correction2_sqrt_rcp, eps,
+                            row_lr, row_lr, row_lr,
+                            sr_seed, v_cell_base + 0ull,
+                            sd0, sd1, sd2);
+                        step_shrank_group3(
+                            v_geom_code, g3, g4, g5,
+                            apply_step, gap, beta2, beta2_comp, log2_beta2,
+                            bias_correction2_sqrt_rcp, eps,
+                            row_lr * 5.0f, row_lr * 5.0f, row_lr * 2.0f,
+                            sr_seed, v_cell_base + 1ull,
+                            sd3, sd4, sd5);
 
-                            float ar, dar, ag, dag, ab, dab;
-                            sb_softplus_val_and_deriv(r_raw, ar, dar);
-                            sb_softplus_val_and_deriv(g_raw, ag, dag);
-                            sb_softplus_val_and_deriv(b_raw, ab, dab);
+                        if (!apply_step) {
+                            return;
+                        }
 
-                            g_sb[off + 0] += vr * w * dar;
-                            g_sb[off + 1] += vg * w * dag;
-                            g_sb[off + 2] += vb * w * dab;
-
-                            const float dot_c = vr * ar + vg * ag + vb * ab;
-                            const float cos_pow_m1 = (exponent < 1.0f)
-                                                         ? exp2f((exponent - 1.0f) *
-                                                                 ((cos_sim >= 1e-3f) ? log2_cos : kLog2_1e_3))
-                                                         : (w / cos_sim);
-                            const float v_cos = dot_c * exponent * cos_pow_m1;
-
-                            if (beta_raw >= -4.0f && beta_raw <= 4.0f) {
-                                g_sb[off + 5] += dot_c * w * exponent * (log2_cos * kLn2);
+                        const bool rgb_moved = (sd0 != 0.0f || sd1 != 0.0f || sd2 != 0.0f);
+                        if (do_decay || rgb_moved || !skip_noop_clamps) {
+                            float rgb_r = r_raw - sd0;
+                            float rgb_g = g_raw - sd1;
+                            float rgb_b = b_raw - sd2;
+                            if (do_decay) {
+                                float dev_r = 0.0f, dev_g = 0.0f, dev_b = 0.0f;
+                                float dr_sp, dg_sp, db_sp;
+                                if (chroma_decay > 0.0f) {
+                                    float a0, a1, a2;
+                                    sb_softplus_val_and_deriv(rgb_r, a0, dr_sp);
+                                    sb_softplus_val_and_deriv(rgb_g, a1, dg_sp);
+                                    sb_softplus_val_and_deriv(rgb_b, a2, db_sp);
+                                    dev_r = (2.0f * a0 - a1 - a2) * (1.0f / 3.0f);
+                                    dev_g = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
+                                    dev_b = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
+                                } else {
+                                    dr_sp = sb_softplus_deriv(rgb_r);
+                                    dg_sp = sb_softplus_deriv(rgb_g);
+                                    db_sp = sb_softplus_deriv(rgb_b);
+                                }
+                                const float lobe_beta = fminf(fmaxf(beta_raw - sd5, min_beta), max_beta);
+                                const float pos_beta = fmaxf(lobe_beta, 0.0f);
+                                const float eff_color_decay = (color_decay * decay_scale) * expf(-pos_beta);
+                                const float eff_chroma_decay = chroma_decay * decay_scale;
+                                rgb_r -= (eff_color_decay + eff_chroma_decay * dev_r) * dr_sp;
+                                rgb_g -= (eff_color_decay + eff_chroma_decay * dev_g) * dg_sp;
+                                rgb_b -= (eff_color_decay + eff_chroma_decay * dev_b) * db_sp;
                             }
+                            const __half new_r_h = sb_float_to_half_sr(
+                                fminf(fmaxf(rgb_r, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 0);
+                            const __half new_g_h = sb_float_to_half_sr(
+                                fminf(fmaxf(rgb_g, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 1);
+                            const __half new_b_h = sb_float_to_half_sr(
+                                fminf(fmaxf(rgb_b, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 2);
+                            if (__half_as_ushort(new_r_h) != __half_as_ushort(orig_r_h))
+                                sb_row[off + 0] = new_r_h;
+                            if (__half_as_ushort(new_g_h) != __half_as_ushort(orig_g_h))
+                                sb_row[off + 1] = new_g_h;
+                            if (__half_as_ushort(new_b_h) != __half_as_ushort(orig_b_h))
+                                sb_row[off + 2] = new_b_h;
+                        }
 
-                            const float d_theta = vx * (cos_t * cos_p) + vy * (cos_t * sin_p) - vz * sin_t;
-                            const float d_phi = vx * (-sin_t * sin_p) + vy * (sin_t * cos_p);
+                        if (sd3 != 0.0f) {
+                            const float wrapped_3 = sb_wrap_angle_pi(theta - sd3);
+                            const __half new_3_h = sb_float_to_half_sr(wrapped_3, sr_seed, base_cell + off + 3);
+                            if (__half_as_ushort(new_3_h) != __half_as_ushort(orig_t_h))
+                                sb_row[off + 3] = new_3_h;
+                        }
+                        if (sd4 != 0.0f) {
+                            const float wrapped_4 = sb_wrap_angle_pi(phi - sd4);
+                            const __half new_4_h = sb_float_to_half_sr(wrapped_4, sr_seed, base_cell + off + 4);
+                            if (__half_as_ushort(new_4_h) != __half_as_ushort(orig_p_h))
+                                sb_row[off + 4] = new_4_h;
+                        }
+                        if (do_decay || sd5 != 0.0f || !skip_noop_clamps) {
+                            const float clamped_beta = fminf(fmaxf(beta_raw - sd5, min_beta), max_beta);
+                            const __half new_beta_h = sb_float_to_half_sr(clamped_beta, sr_seed, base_cell + off + 5);
+                            if (__half_as_ushort(new_beta_h) != __half_as_ushort(orig_beta_h))
+                                sb_row[off + 5] = new_beta_h;
+                        }
+                    };
 
-                            g_sb[off + 3] += v_cos * d_theta;
-                            g_sb[off + 4] += v_cos * d_phi;
-
-                            g_vx += v_cos * ax;
-                            g_vy += v_cos * ay;
-                            g_vz += v_cos * az;
-                        };
-
-                        if constexpr (MAX_LOBES == 2) {
-                            if (sb_lobes == 2 && ((reinterpret_cast<std::uintptr_t>(row) & 7u) == 0u)) {
-                                const uint2* const row2 = reinterpret_cast<const uint2*>(row);
-                                const uint2 p0 = row2[0];
-                                const uint2 p1 = row2[1];
-                                const uint2 p2 = row2[2];
-                                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0.x));
-                                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&p0.y));
-                                const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&p1.x));
-                                const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&p1.y));
-                                const float2 f4 = __half22float2(*reinterpret_cast<const __half2*>(&p2.x));
-                                const float2 f5 = __half22float2(*reinterpret_cast<const __half2*>(&p2.y));
-                                eval_lobe_vals(0, f0.x, f0.y, f1.x, f1.y, f2.x, f2.y);
-                                eval_lobe_vals(kSbParamsPerLobe, f3.x, f3.y, f4.x, f4.y, f5.x, f5.y);
-                            } else if (sb_lobes == 2) {
-                                eval_lobe_vals(0, __half2float(row[0]), __half2float(row[1]),
-                                               __half2float(row[2]), __half2float(row[3]),
-                                               __half2float(row[4]), __half2float(row[5]));
-                                eval_lobe_vals(kSbParamsPerLobe, __half2float(row[6]), __half2float(row[7]),
-                                               __half2float(row[8]), __half2float(row[9]),
-                                               __half2float(row[10]), __half2float(row[11]));
-                            } else {
-                                eval_lobe_vals(0, __half2float(row[0]), __half2float(row[1]),
-                                               __half2float(row[2]), __half2float(row[3]),
-                                               __half2float(row[4]), __half2float(row[5]));
+                    if constexpr (MAX_LOBES == 2) {
+                        if (sb_lobes == 2 &&
+                            ((reinterpret_cast<std::uintptr_t>(sb_row) & 7u) == 0u) &&
+                            ((reinterpret_cast<std::uintptr_t>(v_row) & 7u) == 0u)) {
+                            const uint2* const s2 = reinterpret_cast<const uint2*>(sb_row);
+                            const uint2 p0 = s2[0];
+                            const uint2 p1 = s2[1];
+                            const uint2 p2 = s2[2];
+                            const __half* const h0 = reinterpret_cast<const __half*>(&p0);
+                            const __half* const h1 = reinterpret_cast<const __half*>(&p1);
+                            const __half* const h2 = reinterpret_cast<const __half*>(&p2);
+                            uint2* const v64 = reinterpret_cast<uint2*>(v_row);
+                            const uint2 old_v = *v64;
+                            std::uint16_t c0 = static_cast<std::uint16_t>(old_v.x & 0xffffu);
+                            std::uint16_t c1 = static_cast<std::uint16_t>(old_v.x >> 16);
+                            std::uint16_t c2 = static_cast<std::uint16_t>(old_v.y & 0xffffu);
+                            std::uint16_t c3 = static_cast<std::uint16_t>(old_v.y >> 16);
+                            process_lobe(0, h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], c0, c1);
+                            process_lobe(1, h1[2], h1[3], h2[0], h2[1], h2[2], h2[3], c2, c3);
+                            const uint2 new_v = make_uint2(
+                                static_cast<std::uint32_t>(c0) | (static_cast<std::uint32_t>(c1) << 16),
+                                static_cast<std::uint32_t>(c2) | (static_cast<std::uint32_t>(c3) << 16));
+                            if (new_v.x != old_v.x || new_v.y != old_v.y) {
+                                *v64 = new_v;
                             }
                         } else {
-#pragma unroll
-                            for (int l = 0; l < MAX_LOBES; ++l) {
-                                if (l < sb_lobes) {
-                                    const int off = l * kSbParamsPerLobe;
-                                    eval_lobe_vals(off, __half2float(row[off + 0]), __half2float(row[off + 1]),
-                                                   __half2float(row[off + 2]), __half2float(row[off + 3]),
-                                                   __half2float(row[off + 4]), __half2float(row[off + 5]));
-                                }
+                            for (int l = 0; l < sb_lobes; ++l) {
+                                const int off = l * kSbParamsPerLobe;
+                                const int voff = l * kSbGroupsPerLobe;
+                                std::uint16_t c0 = v_row[voff + 0];
+                                std::uint16_t c1 = v_row[voff + 1];
+                                const std::uint16_t old_c0 = c0;
+                                const std::uint16_t old_c1 = c1;
+                                process_lobe(l,
+                                             sb_row[off + 0], sb_row[off + 1], sb_row[off + 2],
+                                             sb_row[off + 3], sb_row[off + 4], sb_row[off + 5],
+                                             c0, c1);
+                                if (c0 != old_c0) v_row[voff + 0] = c0;
+                                if (c1 != old_c1) v_row[voff + 1] = c1;
                             }
                         }
-
-                        if (v_means != nullptr) {
-                            const float dot_vv = g_vx * vx + g_vy * vy + g_vz * vz;
-                            const int64_t vm_base = (v_means_stride == 3)
-                                                        ? (static_cast<int64_t>(prim) * 3)
-                                                        : (static_cast<int64_t>(vid) * v_means_stride);
-                            v_means[vm_base + 0] += (g_vx - dot_vv * vx) * inv_len;
-                            v_means[vm_base + 1] += (g_vy - dot_vv * vy) * inv_len;
-                            v_means[vm_base + 2] += (g_vz - dot_vv * vz) * inv_len;
+                    } else {
+                        for (int l = 0; l < sb_lobes; ++l) {
+                            const int off = l * kSbParamsPerLobe;
+                            const int voff = l * kSbGroupsPerLobe;
+                            std::uint16_t c0 = v_row[voff + 0];
+                            std::uint16_t c1 = v_row[voff + 1];
+                            const std::uint16_t old_c0 = c0;
+                            const std::uint16_t old_c1 = c1;
+                            process_lobe(l,
+                                         sb_row[off + 0], sb_row[off + 1], sb_row[off + 2],
+                                         sb_row[off + 3], sb_row[off + 4], sb_row[off + 5],
+                                         c0, c1);
+                            if (c0 != old_c0) v_row[voff + 0] = c0;
+                            if (c1 != old_c1) v_row[voff + 1] = c1;
                         }
                     }
+
+                    if (has_grad_dir && v_means != nullptr &&
+                        isfinite(g_vx) && isfinite(g_vy) && isfinite(g_vz) &&
+                        (g_vx != 0.0f || g_vy != 0.0f || g_vz != 0.0f)) {
+                        const float dot_vv = g_vx * vx + g_vy * vy + g_vz * vz;
+                        const std::int64_t vm_base = (v_means_stride == 3)
+                                                         ? (static_cast<std::int64_t>(prim) * 3)
+                                                         : (static_cast<std::int64_t>(vid) * v_means_stride);
+                        v_means[vm_base + 0] += (g_vx - dot_vv * vx) * inv_len;
+                        v_means[vm_base + 1] += (g_vy - dot_vv * vy) * inv_len;
+                        v_means[vm_base + 2] += (g_vz - dot_vv * vz) * inv_len;
+                    }
                 }
+            }
+
+            __syncwarp();
+            if (lane == 0 && lazy_step != nullptr) {
+                lazy_step[bidx] = step_count;
+            }
+        }
+
+        __global__ void adam_step_sb_shrank_contiguous_fp16_cu(
+            __half* __restrict__ param,
+            std::uint16_t* __restrict__ v_state,
+            const float* __restrict__ param_grad,
+            const bool* __restrict__ crop_damping_mask,
+            const int crop_damping_mask_size,
+            const float cropbox_lr_scale,
+            const int n_prims,
+            const int sb_lobes,
+            const float lr,
+            const float beta2,
+            const float log2_beta2,
+            const float eps,
+            const float bias_correction2_sqrt_rcp,
+            const std::uint32_t sr_seed,
+            const int grad_n_prims) {
+            const int prim = blockIdx.x * blockDim.x + threadIdx.x;
+            if (prim >= n_prims || sb_lobes <= 0) {
+                return;
             }
 
             float row_lr = lr;
-            float decay_scale = 1.0f;
-            bool apply_step = in_range;
-            if (in_range && crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
+            if (crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
                 crop_damping_mask[prim]) {
                 if (cropbox_lr_scale == 0.0f) {
-                    apply_step = false;
-                } else {
-                    row_lr *= cropbox_lr_scale;
-                    decay_scale = cropbox_lr_scale;
+                    return;
                 }
+                row_lr *= cropbox_lr_scale;
             }
 
-            const float4 old_mm = (bounds != nullptr)
-                                      ? *reinterpret_cast<const float4*>(bounds + 4 * bidx)
-                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const typename C::DecodeScale ds = C::make_decode_scale(old_mm);
-
-            float local_u_min = kInf, local_u_max = -kInf;
-            float local_s_min = kInf, local_s_max = -kInf;
-            const float step_size = row_lr * bias_correction1_rcp;
-            const float catchup_step_size = row_lr * catchup_bc1_rcp;
-            const float beta1_comp = 1.0f - beta1;
+            const int n_attr = sb_lobes * kSbParamsPerLobe;
+            const int n_groups = sb_lobes * kSbGroupsPerLobe;
+            const std::int64_t base_cell = static_cast<std::int64_t>(prim) * n_attr;
+            const std::int64_t v_base = static_cast<std::int64_t>(prim) * n_groups;
+            const bool grad_in_range = (grad_n_prims < 0 || prim < grad_n_prims);
             const float beta2_comp = 1.0f - beta2;
-            const bool skip_noop_clamps = allow_lazy && trust_blend_peak && (blend_peak != nullptr);
 
-            if (in_range) {
-                const bool visible = (blend_peak == nullptr || has_bp);
-                const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
-
-                const bool do_step = (!flush_only && apply_step);
-
-                const auto step_comp_word = [&](const int idx, const typename C::CellWord word,
-                                                const float lr_mult,
-                                                float& out_catchup, float& out_step) {
-                    const float2 us_in = C::decode_us_word(word, ds);
-                    const float comp_step_size = step_size * lr_mult;
-                    float m, v, sqrt_v;
-                    C::decode_g1g2_from_us(us_in.x, us_in.y, m, v, sqrt_v);
-
-                    float catchup_delta = 0.0f;
-                    if (gap > 0 && apply_step) {
-                        if (m != 0.0f) {
-                            const float denom_c = sqrt_v * catchup_bc2_sqrt_rcp + eps;
-                            catchup_delta = (catchup_step_size * lr_mult * catchup_geom) * m / denom_c;
-                        }
-                        m *= catchup_b1;
-                        v *= catchup_b2;
-                        sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
-                    }
-
-                    float step_delta = 0.0f;
-                    if (do_step) {
-                        const float grad = g_sb[idx];
-                        if (grad != 0.0f || m != 0.0f || v != 0.0f) {
-                            m = beta1 * m + beta1_comp * grad;
-                            v = beta2 * v + beta2_comp * grad * grad;
-                            sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
-                            if (m != 0.0f) {
-                                const float denom = sqrt_v * bias_correction2_sqrt_rcp + eps;
-                                step_delta = comp_step_size * m / denom;
-                            }
-                        }
-                    }
-
-                    const float2 prim_us = C::g1g2_to_us_with_sqrt(m, sqrt_v);
-                    g_sb[idx] = prim_us.x; // reuse g_sb buffer for encoded u values
-                    us_s[idx] = prim_us.y;
-                    local_u_min = fminf(local_u_min, prim_us.x);
-                    local_u_max = fmaxf(local_u_max, prim_us.x);
-                    local_s_min = fminf(local_s_min, prim_us.y);
-                    local_s_max = fmaxf(local_s_max, prim_us.y);
-
-                    out_catchup = catchup_delta;
-                    out_step = step_delta;
-                };
-
-                const auto apply_lobe_updates = [&](const int off,
-                                                    const float cd0, const float sd0,
-                                                    const float cd1, const float sd1,
-                                                    const float cd2, const float sd2,
-                                                    const float cd3, const float sd3,
-                                                    const float cd4, const float sd4,
-                                                    const float cd5, const float sd5) {
-                    if (!apply_step) {
-                        return;
-                    }
-                    const bool do_decay = !flush_only && visible && (color_decay > 0.0f || chroma_decay > 0.0f);
-                    const bool rgb_moved = (cd0 != 0.0f || sd0 != 0.0f ||
-                                            cd1 != 0.0f || sd1 != 0.0f ||
-                                            cd2 != 0.0f || sd2 != 0.0f);
-                    const bool beta_moved = (cd5 != 0.0f || sd5 != 0.0f);
-
-                    __half orig_beta_h = __float2half_rn(0.0f);
-                    float orig_beta = 0.0f;
-                    bool beta_loaded = false;
-                    if (do_decay || beta_moved || !skip_noop_clamps) {
-                        orig_beta_h = sb_params[base_cell + off + 5];
-                        orig_beta = __half2float(orig_beta_h);
-                        beta_loaded = true;
-                    }
-
-                    if (do_decay || rgb_moved || !skip_noop_clamps) {
-                        const __half orig_r_h = sb_params[base_cell + off + 0];
-                        const __half orig_g_h = sb_params[base_cell + off + 1];
-                        const __half orig_b_h = sb_params[base_cell + off + 2];
-                        const float orig_r = __half2float(orig_r_h);
-                        const float orig_g = __half2float(orig_g_h);
-                        const float orig_b = __half2float(orig_b_h);
-                        float rgb_r = orig_r - cd0 - sd0;
-                        float rgb_g = orig_g - cd1 - sd1;
-                        float rgb_b = orig_b - cd2 - sd2;
-                        if (do_decay) {
-                            float dev_r = 0.0f, dev_g = 0.0f, dev_b = 0.0f;
-                            float dr_sp, dg_sp, db_sp;
-                            if (chroma_decay > 0.0f) {
-                                float a0, a1, a2;
-                                sb_softplus_val_and_deriv(rgb_r, a0, dr_sp);
-                                sb_softplus_val_and_deriv(rgb_g, a1, dg_sp);
-                                sb_softplus_val_and_deriv(rgb_b, a2, db_sp);
-                                dev_r = (2.0f * a0 - a1 - a2) * (1.0f / 3.0f);
-                                dev_g = (2.0f * a1 - a0 - a2) * (1.0f / 3.0f);
-                                dev_b = (2.0f * a2 - a0 - a1) * (1.0f / 3.0f);
-                            } else {
-                                dr_sp = sb_softplus_deriv(rgb_r);
-                                dg_sp = sb_softplus_deriv(rgb_g);
-                                db_sp = sb_softplus_deriv(rgb_b);
-                            }
-                            const float lobe_beta = fminf(fmaxf(orig_beta - cd5 - sd5, min_beta), max_beta);
-                            const float pos_beta = fmaxf(lobe_beta, 0.0f);
-                            const float eff_color_decay = (color_decay * decay_scale) * expf(-pos_beta);
-                            const float eff_chroma_decay = chroma_decay * decay_scale;
-                            rgb_r -= (eff_color_decay + eff_chroma_decay * dev_r) * dr_sp;
-                            rgb_g -= (eff_color_decay + eff_chroma_decay * dev_g) * dg_sp;
-                            rgb_b -= (eff_color_decay + eff_chroma_decay * dev_b) * db_sp;
-                        }
-                        const __half new_r_h = sb_float_to_half_sr(
-                            fminf(fmaxf(rgb_r, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 0);
-                        const __half new_g_h = sb_float_to_half_sr(
-                            fminf(fmaxf(rgb_g, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 1);
-                        const __half new_b_h = sb_float_to_half_sr(
-                            fminf(fmaxf(rgb_b, kSbMinRawRgb), kSbMaxRawRgb), sr_seed, base_cell + off + 2);
-                        if (__half_as_ushort(new_r_h) != __half_as_ushort(orig_r_h))
-                            sb_params[base_cell + off + 0] = new_r_h;
-                        if (__half_as_ushort(new_g_h) != __half_as_ushort(orig_g_h))
-                            sb_params[base_cell + off + 1] = new_g_h;
-                        if (__half_as_ushort(new_b_h) != __half_as_ushort(orig_b_h))
-                            sb_params[base_cell + off + 2] = new_b_h;
-                    }
-
-                    const float td3 = cd3 + sd3;
-                    const float td4 = cd4 + sd4;
-                    if (td3 != 0.0f) {
-                        const __half orig_3_h = sb_params[base_cell + off + 3];
-                        const float wrapped_3 = sb_wrap_angle_pi(__half2float(orig_3_h) - td3);
-                        const __half new_3_h = sb_float_to_half_sr(wrapped_3, sr_seed, base_cell + off + 3);
-                        if (__half_as_ushort(new_3_h) != __half_as_ushort(orig_3_h))
-                            sb_params[base_cell + off + 3] = new_3_h;
-                    }
-                    if (td4 != 0.0f) {
-                        const __half orig_4_h = sb_params[base_cell + off + 4];
-                        const float wrapped_4 = sb_wrap_angle_pi(__half2float(orig_4_h) - td4);
-                        const __half new_4_h = sb_float_to_half_sr(wrapped_4, sr_seed, base_cell + off + 4);
-                        if (__half_as_ushort(new_4_h) != __half_as_ushort(orig_4_h))
-                            sb_params[base_cell + off + 4] = new_4_h;
-                    }
-
-                    if (beta_loaded) {
-                        const float clamped_beta = fminf(fmaxf(orig_beta - cd5 - sd5, min_beta), max_beta);
-                        const __half new_beta_h = sb_float_to_half_sr(clamped_beta, sr_seed, base_cell + off + 5);
-                        if (__half_as_ushort(new_beta_h) != __half_as_ushort(orig_beta_h))
-                            sb_params[base_cell + off + 5] = new_beta_h;
-                    }
-                };
-
-                const auto step_lobe_words = [&](const int off,
-                                                 const typename C::CellWord w0, const typename C::CellWord w1,
-                                                 const typename C::CellWord w2, const typename C::CellWord w3,
-                                                 const typename C::CellWord w4, const typename C::CellWord w5) {
-                    float cd0 = 0.0f, sd0 = 0.0f, cd1 = 0.0f, sd1 = 0.0f, cd2 = 0.0f, sd2 = 0.0f;
-                    float cd3 = 0.0f, sd3 = 0.0f, cd4 = 0.0f, sd4 = 0.0f, cd5 = 0.0f, sd5 = 0.0f;
-                    step_comp_word(off + 0, w0, 1.0f, cd0, sd0);
-                    step_comp_word(off + 1, w1, 1.0f, cd1, sd1);
-                    step_comp_word(off + 2, w2, 1.0f, cd2, sd2);
-                    step_comp_word(off + 3, w3, 5.0f, cd3, sd3);
-                    step_comp_word(off + 4, w4, 5.0f, cd4, sd4);
-                    step_comp_word(off + 5, w5, 2.0f, cd5, sd5);
-                    apply_lobe_updates(off, cd0, sd0, cd1, sd1, cd2, sd2, cd3, sd3, cd4, sd4, cd5, sd5);
-                };
-
-                const auto step_lobe_scalar = [&](const int off) {
-                    const auto* const cw = reinterpret_cast<const typename C::CellWord*>(packed) + base_cell + off;
-                    step_lobe_words(off, cw[0], cw[1], cw[2], cw[3], cw[4], cw[5]);
-                };
-
-                if constexpr (MAX_LOBES == 2) {
-                    if (sb_lobes == 2) {
-                        if constexpr (BITS == 8) {
-                            const std::uint8_t* const row_p = packed + base_cell * 2;
-                            if ((reinterpret_cast<std::uintptr_t>(row_p) & 7u) == 0u) {
-                                const uint2* const p2 = reinterpret_cast<const uint2*>(row_p);
-                                const uint2 v0 = p2[0];
-                                const uint2 v1 = p2[1];
-                                const uint2 v2 = p2[2];
-                                step_lobe_words(
-                                    0,
-                                    static_cast<std::uint16_t>(v0.x & 0xffffu),
-                                    static_cast<std::uint16_t>(v0.x >> 16),
-                                    static_cast<std::uint16_t>(v0.y & 0xffffu),
-                                    static_cast<std::uint16_t>(v0.y >> 16),
-                                    static_cast<std::uint16_t>(v1.x & 0xffffu),
-                                    static_cast<std::uint16_t>(v1.x >> 16));
-                                step_lobe_words(
-                                    kSbParamsPerLobe,
-                                    static_cast<std::uint16_t>(v1.y & 0xffffu),
-                                    static_cast<std::uint16_t>(v1.y >> 16),
-                                    static_cast<std::uint16_t>(v2.x & 0xffffu),
-                                    static_cast<std::uint16_t>(v2.x >> 16),
-                                    static_cast<std::uint16_t>(v2.y & 0xffffu),
-                                    static_cast<std::uint16_t>(v2.y >> 16));
-                            } else {
-                                step_lobe_scalar(0);
-                                step_lobe_scalar(kSbParamsPerLobe);
-                            }
-                        } else {
-                            const std::uint8_t* const row_p = packed + base_cell * 4;
-                            if ((reinterpret_cast<std::uintptr_t>(row_p) & 15u) == 0u) {
-                                const uint4 a0 = *reinterpret_cast<const uint4*>(row_p);
-                                const uint2 a1 = *reinterpret_cast<const uint2*>(row_p + 16);
-                                step_lobe_words(0, a0.x, a0.y, a0.z, a0.w, a1.x, a1.y);
-                                const uint2 b0 = *reinterpret_cast<const uint2*>(row_p + 24);
-                                const uint4 b1 = *reinterpret_cast<const uint4*>(row_p + 32);
-                                step_lobe_words(kSbParamsPerLobe, b0.x, b0.y, b1.x, b1.y, b1.z, b1.w);
-                            } else {
-                                step_lobe_scalar(0);
-                                step_lobe_scalar(kSbParamsPerLobe);
-                            }
-                        }
-                    } else {
-                        step_lobe_scalar(0);
-                    }
-                } else {
-#pragma unroll
-                    for (int l = 0; l < MAX_LOBES; ++l) {
-                        if (l < sb_lobes) {
-                            step_lobe_scalar(l * kSbParamsPerLobe);
-                        }
-                    }
+            for (int l = 0; l < sb_lobes; ++l) {
+                const int off = l * kSbParamsPerLobe;
+                const int voff = l * kSbGroupsPerLobe;
+                float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f;
+                if (grad_in_range) {
+                    const float* const gp = param_grad + base_cell + off;
+                    g0 = gp[0];
+                    g1 = gp[1];
+                    g2 = gp[2];
+                    g3 = gp[3];
+                    g4 = gp[4];
+                    g5 = gp[5];
                 }
-            }
+                std::uint16_t c0 = v_state[v_base + voff + 0];
+                std::uint16_t c1 = v_state[v_base + voff + 1];
+                const std::uint16_t old_c0 = c0;
+                const std::uint16_t old_c1 = c1;
+                float sd0, sd1, sd2, sd3, sd4, sd5;
+                step_shrank_group3(
+                    c0, g0, g1, g2, /*apply_step=*/true, /*gap=*/0, beta2, beta2_comp, log2_beta2,
+                    bias_correction2_sqrt_rcp, eps, row_lr, row_lr, row_lr,
+                    sr_seed, static_cast<std::uint64_t>(v_base + voff + 0),
+                    sd0, sd1, sd2);
+                step_shrank_group3(
+                    c1, g3, g4, g5, /*apply_step=*/true, /*gap=*/0, beta2, beta2_comp, log2_beta2,
+                    bias_correction2_sqrt_rcp, eps, row_lr * 5.0f, row_lr * 5.0f, row_lr * 2.0f,
+                    sr_seed, static_cast<std::uint64_t>(v_base + voff + 1),
+                    sd3, sd4, sd5);
+                if (c0 != old_c0) v_state[v_base + voff + 0] = c0;
+                if (c1 != old_c1) v_state[v_base + voff + 1] = c1;
 
-            const float4 red = geosun::splat::core::warp_ops::warp_reduce_min4(
-                make_float4(local_u_min, -local_u_max, local_s_min, -local_s_max));
-            const float u_min = red.x;
-            const float u_max = -red.y;
-            const float s_min = red.z;
-            const float s_max = -red.w;
-
-            const float4 new_mm = (u_min > u_max)
-                                      ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
-                                      : make_float4(u_min, u_max, s_min, s_max);
-            if (lane == 0) {
-                if (bounds != nullptr) {
-                    *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
-                }
-                if (lazy_step != nullptr) {
-                    lazy_step[bidx] = step_count;
-                }
-            }
-            const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
-            const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
-
-            if (in_range) {
-                const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
-                auto enc_word = [&](const int i) -> typename C::CellWord {
-                    return C::encode_us_sr_word_scaled(
-                        base_cell + i, g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
-                };
-                if constexpr (MAX_LOBES == 2) {
-                    if (sb_lobes == 2) {
-                        if constexpr (BITS == 8) {
-                            std::uint8_t* const row_p = packed + base_cell * 2;
-                            if ((reinterpret_cast<std::uintptr_t>(row_p) & 7u) == 0u) {
-                                uint2* const p2 = reinterpret_cast<uint2*>(row_p);
-                                auto pack_u32 = [](const std::uint16_t lo, const std::uint16_t hi) -> std::uint32_t {
-                                    return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
-                                };
-                                p2[0] = make_uint2(pack_u32(enc_word(0), enc_word(1)),
-                                                   pack_u32(enc_word(2), enc_word(3)));
-                                p2[1] = make_uint2(pack_u32(enc_word(4), enc_word(5)),
-                                                   pack_u32(enc_word(6), enc_word(7)));
-                                p2[2] = make_uint2(pack_u32(enc_word(8), enc_word(9)),
-                                                   pack_u32(enc_word(10), enc_word(11)));
-                            } else {
+                const float deltas[6] = {sd0, sd1, sd2, sd3, sd4, sd5};
 #pragma unroll
-                                for (int i = 0; i < 2 * kSbParamsPerLobe; ++i) {
-                                    C::encode_us_sr_scaled(packed, base_cell + i,
-                                                           g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
-                                }
-                            }
-                        } else {
-                            std::uint8_t* const row_p = packed + base_cell * 4;
-                            if ((reinterpret_cast<std::uintptr_t>(row_p) & 15u) == 0u) {
-                                *reinterpret_cast<uint4*>(row_p) = make_uint4(enc_word(0), enc_word(1), enc_word(2), enc_word(3));
-                                *reinterpret_cast<uint2*>(row_p + 16) = make_uint2(enc_word(4), enc_word(5));
-                                *reinterpret_cast<uint2*>(row_p + 24) = make_uint2(enc_word(6), enc_word(7));
-                                *reinterpret_cast<uint4*>(row_p + 32) = make_uint4(enc_word(8), enc_word(9), enc_word(10), enc_word(11));
-                            } else {
-#pragma unroll
-                                for (int i = 0; i < 2 * kSbParamsPerLobe; ++i) {
-                                    C::encode_us_sr_scaled(packed, base_cell + i,
-                                                           g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
-                                }
-                            }
+                for (int c = 0; c < 6; ++c) {
+                    if (deltas[c] != 0.0f) {
+                        const std::int64_t cell = base_cell + off + c;
+                        const __half orig_h = param[cell];
+                        float updated = __half2float(orig_h) - deltas[c];
+                        if (c == 3 || c == 4) {
+                            updated = sb_wrap_angle_pi(updated);
                         }
-                    } else {
-#pragma unroll
-                        for (int i = 0; i < kSbParamsPerLobe; ++i) {
-                            C::encode_us_sr_scaled(packed, base_cell + i,
-                                                   g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
-                        }
-                    }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < kMaxAttr; ++i) {
-                        if (i < n_attr) {
-                            C::encode_us_sr_scaled(packed, base_cell + i,
-                                                   g_sb[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                        const __half new_h = sb_float_to_half_sr(updated, sr_seed, cell);
+                        if (__half_as_ushort(new_h) != __half_as_ushort(orig_h)) {
+                            param[cell] = new_h;
                         }
                     }
                 }
             }
         }
+
+        __global__ void sb_shrank_zero_rows_at_indices_cu(
+            std::uint16_t* __restrict__ v_state,
+            const int64_t* __restrict__ indices,
+            const int n_indices,
+            const int n_groups,
+            const int n_prims) {
+            const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+            if (tid >= n_indices) {
+                return;
+            }
+            const int64_t row = indices[tid];
+            if (row < 0 || row >= static_cast<int64_t>(n_prims)) {
+                return;
+            }
+            std::uint16_t* const dst = v_state + row * static_cast<int64_t>(n_groups);
+            for (int g = 0; g < n_groups; ++g) {
+                dst[g] = 0u;
+            }
+        }
     } // namespace
 
-    void adam_step_sb_joint_from_color(
+    void adam_step_sb_shrank_from_color(
         __half* sb_params,
-        std::uint8_t* packed,
-        float* bounds,
+        std::uint16_t* v_state,
         std::int32_t* lazy_step,
         const float* v_colors,
         const float* dirs,
@@ -668,12 +741,9 @@ namespace fast_lfs::optimizer {
         const float cropbox_lr_scale,
         const int n_prims,
         const int sb_lobes,
-        const int bits,
         const float lr,
-        const float beta1,
         const float beta2,
         const float eps,
-        const float bias_correction1_rcp,
         const float bias_correction2_sqrt_rcp,
         const float min_beta,
         const float max_beta,
@@ -692,9 +762,10 @@ namespace fast_lfs::optimizer {
         if (n_prims <= 0 || sb_lobes <= 0) {
             return;
         }
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(sb_params, "sb_params");
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "joint_packed");
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(bounds, "joint_bounds");
+        if (!flush_only) {
+            LFS_VALIDATE_CUDA_DEVICE_POINTER(sb_params, "sb_params");
+        }
+        LFS_VALIDATE_CUDA_DEVICE_POINTER(v_state, "sb_shrank_v_state");
         if (lazy_step != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(lazy_step, "lazy_step");
         }
@@ -702,19 +773,19 @@ namespace fast_lfs::optimizer {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(gid_to_vis, "gid_to_vis");
         }
         if (flush_only && lazy_step == nullptr) {
-            throw std::runtime_error("adam_step_sb_joint_from_color: flush_only requires lazy_step");
+            throw std::runtime_error("adam_step_sb_shrank_from_color: flush_only requires lazy_step");
         }
         if (!flush_only) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(v_colors, "v_colors");
             LFS_VALIDATE_CUDA_DEVICE_POINTER(dirs, "dirs");
             if (color_stride < 3) {
-                throw std::runtime_error("adam_step_sb_joint_from_color: color_stride must be at least 3");
+                throw std::runtime_error("adam_step_sb_shrank_from_color: color_stride must be at least 3");
             }
         }
         if (v_means != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(v_means, "v_means");
             if (v_means_stride < 3) {
-                throw std::runtime_error("adam_step_sb_joint_from_color: v_means_stride must be at least 3");
+                throw std::runtime_error("adam_step_sb_shrank_from_color: v_means_stride must be at least 3");
             }
         }
         if (active_block_bp != nullptr) {
@@ -724,44 +795,94 @@ namespace fast_lfs::optimizer {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(blend_peak, "blend_peak");
         }
         if (sb_lobes > kSbMaxLobes) {
-            throw std::runtime_error("adam_step_sb_joint_from_color: sb_lobes exceeds maximum");
+            throw std::runtime_error("adam_step_sb_shrank_from_color: sb_lobes exceeds maximum");
         }
-        if (bits != 8 && bits != 16) {
-            throw std::runtime_error("adam_step_sb_joint_from_color: bits must be 8 or 16");
+        if (!(beta2 > 0.0f && beta2 < 1.0f)) {
+            throw std::runtime_error("adam_step_sb_shrank_from_color: beta2 must be in (0, 1)");
         }
+        const float log2_beta2 = std::log2(beta2);
 
-        // 4 warps (128 splats) per CTA: raises SM occupancy for 94-reg SB kernels (16 -> 20 warps/SM)
-        // with 4x fewer CTAs than 1-warp launch and 2x finer early-exit granularity than 8-warp launch.
         constexpr int kCtaThreads = 128;
         static_assert(kCtaThreads == 4 * geosun::splat::training::joint_adam::kBlockSizeDevice);
         const int n_blocks = (n_prims + kCtaThreads - 1) / kCtaThreads;
 
-        auto launch = [&]<int BITS, int MAX_LOBES>() {
-            adam_step_sb_joint_from_color_cu<BITS, MAX_LOBES><<<n_blocks, kCtaThreads, 0, stream>>>(
-                sb_params, packed, bounds, lazy_step,
+        auto launch = [&]<int MAX_LOBES>() {
+            adam_step_sb_shrank_from_color_cu<MAX_LOBES><<<n_blocks, kCtaThreads, 0, stream>>>(
+                sb_params, v_state, lazy_step,
                 v_colors, dirs, v_means, color_stride,
                 crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-                n_prims, sb_lobes, lr, beta1, beta2, eps,
-                bias_correction1_rcp, bias_correction2_sqrt_rcp,
+                n_prims, sb_lobes, lr, beta2, log2_beta2, eps,
+                bias_correction2_sqrt_rcp,
                 min_beta, max_beta, color_decay, chroma_decay, blend_peak,
                 step_count, allow_lazy, flush_only, sr_seed, gid_to_vis, trust_blend_peak,
                 active_block_bp, v_means_stride);
-            LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_sb_joint_from_color");
+            LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_sb_shrank_from_color");
         };
 
-        auto dispatch_lobes = [&]<int BITS>() {
-            if (sb_lobes <= 2)
-                launch.template operator()<BITS, 2>();
-            else if (sb_lobes <= 4)
-                launch.template operator()<BITS, 4>();
-            else
-                launch.template operator()<BITS, 8>();
-        };
-
-        if (bits == 8)
-            dispatch_lobes.template operator()<8>();
+        if (sb_lobes <= 2)
+            launch.template operator()<2>();
+        else if (sb_lobes <= 4)
+            launch.template operator()<4>();
         else
-            dispatch_lobes.template operator()<16>();
+            launch.template operator()<8>();
+    }
+
+    void adam_step_sb_shrank_contiguous_fp16_raw(
+        __half* param,
+        std::uint16_t* v_state,
+        const float* param_grad,
+        const bool* crop_damping_mask,
+        const int crop_damping_mask_size,
+        const float cropbox_lr_scale,
+        const int n_prims,
+        const int sb_lobes,
+        const float lr,
+        const float beta2,
+        const float eps,
+        const float bias_correction2_sqrt_rcp,
+        cudaStream_t stream,
+        const std::uint32_t sr_seed,
+        const int grad_n_prims) {
+        if (n_prims <= 0 || sb_lobes <= 0) {
+            return;
+        }
+        LFS_VALIDATE_CUDA_DEVICE_POINTER(param, "param");
+        LFS_VALIDATE_CUDA_DEVICE_POINTER(v_state, "sb_shrank_v_state");
+        LFS_VALIDATE_CUDA_DEVICE_POINTER(param_grad, "param_grad");
+        if (sb_lobes > kSbMaxLobes) {
+            throw std::runtime_error("adam_step_sb_shrank_contiguous_fp16_raw: sb_lobes exceeds maximum");
+        }
+        if (!(beta2 > 0.0f && beta2 < 1.0f)) {
+            throw std::runtime_error("adam_step_sb_shrank_contiguous_fp16_raw: beta2 must be in (0, 1)");
+        }
+        const float log2_beta2 = std::log2(beta2);
+        constexpr int kThreads = 256;
+        const int n_blocks = (n_prims + kThreads - 1) / kThreads;
+        adam_step_sb_shrank_contiguous_fp16_cu<<<n_blocks, kThreads, 0, stream>>>(
+            param, v_state, param_grad,
+            crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
+            n_prims, sb_lobes, lr, beta2, log2_beta2, eps,
+            bias_correction2_sqrt_rcp, sr_seed, grad_n_prims);
+        LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_sb_shrank_contiguous_fp16_raw");
+    }
+
+    void sb_shrank_zero_rows_at_indices(
+        std::uint16_t* v_state,
+        const int64_t* indices_device,
+        const int n_indices,
+        const int n_groups,
+        const int n_prims,
+        cudaStream_t stream) {
+        if (n_indices <= 0 || n_groups <= 0 || n_prims <= 0) {
+            return;
+        }
+        LFS_VALIDATE_CUDA_DEVICE_POINTER(v_state, "sb_shrank_v_state");
+        LFS_VALIDATE_CUDA_DEVICE_POINTER(indices_device, "indices_device");
+        constexpr int kThreads = 256;
+        const int n_blocks = (n_indices + kThreads - 1) / kThreads;
+        sb_shrank_zero_rows_at_indices_cu<<<n_blocks, kThreads, 0, stream>>>(
+            v_state, indices_device, n_indices, n_groups, n_prims);
+        LFS_CUDA_LAUNCH_CHECK(stream, "sb_shrank_zero_rows_at_indices");
     }
 
 } // namespace fast_lfs::optimizer

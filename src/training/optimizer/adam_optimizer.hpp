@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/splat_data.hpp"
+#include "training/joint_adam_codec.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -54,11 +55,14 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor joint_bounds; // [n_bounds, 4] fp32; joint codec only
         geosun::splat::core::Tensor lazy_step;    // [n_bounds] int32; last materialized step per 32-splat warp
         geosun::splat::core::Tensor sh0_oob_block; // [n_bounds] uint8; Sh0 dc_reg dirty/OOB warp flag
-        int joint_bits = 0;             // 0=legacy, 8=SH, 16=non-SH
+        int joint_bits = 0; // 0=legacy, 2=SB SHrank (uint16 log2-v), 8=SH, 16=non-SH
         int64_t step_count = 0;
         size_t capacity = 0; // Primitive rows, or float-layout cells for SH-rest (never packed bytes)
         size_t size = 0;     // Used size in the same units as capacity
-        [[nodiscard]] bool is_joint() const noexcept { return joint_bits != 0; }
+        static constexpr int kJointBitsSbShrank = sb_shrank::kCodecBits;
+        [[nodiscard]] bool is_sb_shrank() const noexcept { return joint_bits == kJointBitsSbShrank; }
+        [[nodiscard]] bool is_joint() const noexcept { return joint_bits == 8 || joint_bits == 16; }
+        [[nodiscard]] bool has_moments() const noexcept { return is_joint() || is_sb_shrank(); }
     };
 
     /// grow-only joint (u,log_s) bounds table. Reuses capacity via append_zeros

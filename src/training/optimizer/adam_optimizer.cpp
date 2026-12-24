@@ -1054,29 +1054,25 @@ namespace geosun::splat::training {
                 auto& sb_live = get_param(ParamType::SbParams);
                 const int sb_lobes = splat_data_.get_sb_lobes();
                 if (sb_live.is_valid() && sb_live.numel() > 0 && sb_lobes > 0 &&
-                    sb_state.is_joint() && sb_state.exp_avg.is_valid() &&
-                    sb_state.joint_bounds.is_valid() && sb_state.lazy_step.is_valid() &&
+                    sb_state.is_sb_shrank() && sb_state.exp_avg.is_valid() &&
+                    sb_state.lazy_step.is_valid() &&
                     sb_state.step_count > 0 && sb_live.shape()[0] == sb_state.size) {
                     cudaStream_t sb_stream = sb_state.exp_avg.stream();
                     if (sb_stream == nullptr)
                         sb_stream = sb_live.stream();
-                    geosun::splat::core::waitForCUDAStream(sb_stream, sb_live.stream());
                     geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.exp_avg.stream());
-                    geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.joint_bounds.stream());
                     geosun::splat::core::waitForCUDAStream(sb_stream, sb_state.lazy_step.stream());
-                    if (crop_damping_mask_.is_valid())
+                    if (crop_damping_mask_.is_valid()) {
                         crop_damping_mask_.sync_to_stream(sb_stream);
-                    const double bias_correction1_rcp =
-                        1.0 / (1.0 - std::pow(config_.beta1, sb_state.step_count));
+                    }
                     const double bias_correction2_sqrt_rcp =
                         1.0 / std::sqrt(1.0 - std::pow(config_.beta2, sb_state.step_count));
                     const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
                                                  ? static_cast<uint32_t>(sb_state.step_count)
                                                  : 0u;
-                    fast_lfs::optimizer::adam_step_sb_joint_from_color(
+                    fast_lfs::optimizer::adam_step_sb_shrank_from_color(
                         sb_live.ptr<__half>(),
-                        sb_state.exp_avg.ptr<uint8_t>(),
-                        sb_state.joint_bounds.ptr<float>(),
+                        reinterpret_cast<uint16_t*>(sb_state.exp_avg.ptr<uint8_t>()),
                         sb_state.lazy_step.ptr<int32_t>(),
                         nullptr,
                         nullptr,
@@ -1087,12 +1083,9 @@ namespace geosun::splat::training {
                         cropbox_lr_scale_,
                         static_cast<int>(sb_state.size),
                         sb_lobes,
-                        sb_state.joint_bits,
-                        static_cast<float>(get_param_lr(ParamType::SbParams)),
-                        static_cast<float>(config_.beta1),
+                        static_cast<float>(get_param_lr(ParamType::SbParams)) * sb_shrank::kStepLrScale,
                         static_cast<float>(config_.beta2),
                         static_cast<float>(config_.eps),
-                        static_cast<float>(bias_correction1_rcp),
                         static_cast<float>(bias_correction2_sqrt_rcp),
                         sb_min_beta_,
                         4.0f,
@@ -1104,9 +1097,7 @@ namespace geosun::splat::training {
                         /*flush_only=*/true,
                         sb_stream,
                         sr_seed);
-                    sb_live.set_stream(sb_stream);
                     sb_state.exp_avg.set_stream(sb_stream);
-                    sb_state.joint_bounds.set_stream(sb_stream);
                     sb_state.lazy_step.set_stream(sb_stream);
                 }
             }
@@ -1250,10 +1241,31 @@ namespace geosun::splat::training {
         const size_t moment_rows = shape[0];
         moment_capacity = std::max(moment_capacity, moment_rows);
 
-        // Joint (u, log_s) is the only Adam codec.
+        if (type == ParamType::SbParams) {
+            // Spherical Beta SHrank: 2 grouped uint16 log2(v) states per lobe (4 B/lobe:
+            // v_rgb, v_geom), stored as [N, sb_lobes * 4] uint8 with zero per-block bounds.
+            const int sb_lobes = splat_data_.get_sb_lobes();
+            if (sb_lobes <= 0) {
+                throw std::runtime_error("alloc_quantized_state: sb_params requires positive sb_lobes");
+            }
+            state.joint_bits = AdamParamState::kJointBitsSbShrank;
+            const geosun::splat::core::TensorShape packed_shape(
+                {shape[0], static_cast<size_t>(sb_lobes * sb_shrank::kBytesPerLobe)});
+            const size_t packed_cap_rows = moment_capacity;
+            const bool moment_direct = packed_cap_rows > packed_shape[0];
+            if (moment_direct && packed_cap_rows > 0) {
+                state.exp_avg = geosun::splat::core::Tensor::zeros_direct(
+                    packed_shape, packed_cap_rows, param.device(), geosun::splat::core::DataType::UInt8);
+            } else {
+                state.exp_avg = geosun::splat::core::Tensor::zeros(
+                    packed_shape, param.device(), geosun::splat::core::DataType::UInt8);
+            }
+            state.joint_bounds = {};
+            return;
+        }
+
         // Geometry/DC: 16-bit (4 B/cell), shape [N, n_attr * 4] uint8.
-        // SphericalBeta: 8-bit (2 B/cell).
-        const int bits = (type == ParamType::SbParams) ? 8 : 16;
+        const int bits = 16;
         const int bpc = bytes_per_cell(bits);
         state.joint_bits = bits;
 
@@ -1416,6 +1428,45 @@ namespace geosun::splat::training {
             crop_damping_mask_.sync_to_stream(execution_stream);
         }
 
+        if (state.is_sb_shrank()) {
+            const size_t param_size = param_live.shape()[0];
+            if (param_size != state.size) {
+                throw std::runtime_error("Optimizer state desync: " + name);
+            }
+            const int sb_lobes = splat_data_.get_sb_lobes();
+            if (sb_lobes <= 0 || param_live.dtype() != geosun::splat::core::DataType::Float16) {
+                throw std::runtime_error("AdamOptimizer::step_param: invalid sb_params state");
+            }
+            const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
+                                         ? static_cast<uint32_t>(state.step_count)
+                                         : 0u;
+            fast_lfs::optimizer::adam_step_sb_shrank_contiguous_fp16_raw(
+                param_live.ptr<__half>(),
+                reinterpret_cast<uint16_t*>(state.exp_avg.ptr<uint8_t>()),
+                state.grad.ptr<float>(),
+                crop_damping_mask_ptr(),
+                crop_damping_mask_size(),
+                cropbox_lr_scale_,
+                static_cast<int>(state.size),
+                sb_lobes,
+                param_lr * sb_shrank::kStepLrScale,
+                static_cast<float>(config_.beta2),
+                static_cast<float>(config_.eps),
+                static_cast<float>(bias_correction2_sqrt_rcp),
+                execution_stream,
+                sr_seed,
+                static_cast<int>(state.grad.shape()[0]));
+            param_live.set_stream(execution_stream);
+            state.exp_avg.set_stream(execution_stream);
+            state.grad.set_stream(execution_stream);
+            if (state.lazy_step.is_valid()) {
+                state.lazy_step.sync_to_stream(execution_stream);
+                state.lazy_step.fill_(static_cast<float>(state.step_count), execution_stream);
+                state.lazy_step.set_stream(execution_stream);
+            }
+            return;
+        }
+
         // Contiguous params use adam_step_joint_contiguous_raw.
         if (state.is_joint()) {
             if (!state.joint_bounds.is_valid()) {
@@ -1445,55 +1496,30 @@ namespace geosun::splat::training {
             const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
                                          ? static_cast<uint32_t>(state.step_count)
                                          : 0u;
-            if (param_live.dtype() == geosun::splat::core::DataType::Float16) {
-                fast_lfs::optimizer::adam_step_joint_contiguous_fp16_raw(
-                    param_live.ptr<__half>(),
-                    state.exp_avg.ptr<uint8_t>(),
-                    state.joint_bounds.ptr<float>(),
-                    state.grad.ptr<float>(),
-                    crop_damping_mask_ptr(),
-                    crop_damping_mask_size(),
-                    cropbox_lr_scale_,
-                    static_cast<int>(state.size),
-                    static_cast<int>(feature_dim),
-                    state.joint_bits,
-                    param_lr,
-                    static_cast<float>(config_.beta1),
-                    static_cast<float>(config_.beta2),
-                    static_cast<float>(config_.eps),
-                    static_cast<float>(bias_correction1_rcp),
-                    static_cast<float>(bias_correction2_sqrt_rcp),
-                    execution_stream,
-                    sr_seed,
-                    type == ParamType::SbParams,
-                    static_cast<int>(state.grad.shape()[0]));
-            } else {
-                fast_lfs::optimizer::adam_step_joint_contiguous_raw(
-                    param_live.ptr<float>(),
-                    state.exp_avg.ptr<uint8_t>(),
-                    state.joint_bounds.ptr<float>(),
-                    state.grad.ptr<float>(),
-                    crop_damping_mask_ptr(),
-                    crop_damping_mask_size(),
-                    cropbox_lr_scale_,
-                    static_cast<int>(state.size),
-                    static_cast<int>(feature_dim),
-                    state.joint_bits,
-                    param_lr,
-                    static_cast<float>(config_.beta1),
-                    static_cast<float>(config_.beta2),
-                    static_cast<float>(config_.eps),
-                    static_cast<float>(bias_correction1_rcp),
-                    static_cast<float>(bias_correction2_sqrt_rcp),
-                    execution_stream,
-                    share_max,
-                    share_n,
-                    share_limit,
-                    share_penalty,
-                    sr_seed,
-                    type == ParamType::SbParams,
-                    static_cast<int>(state.grad.shape()[0]));
-            }
+            fast_lfs::optimizer::adam_step_joint_contiguous_raw(
+                param_live.ptr<float>(),
+                state.exp_avg.ptr<uint8_t>(),
+                state.joint_bounds.ptr<float>(),
+                state.grad.ptr<float>(),
+                crop_damping_mask_ptr(),
+                crop_damping_mask_size(),
+                cropbox_lr_scale_,
+                static_cast<int>(state.size),
+                static_cast<int>(feature_dim),
+                state.joint_bits,
+                param_lr,
+                static_cast<float>(config_.beta1),
+                static_cast<float>(config_.beta2),
+                static_cast<float>(config_.eps),
+                static_cast<float>(bias_correction1_rcp),
+                static_cast<float>(bias_correction2_sqrt_rcp),
+                execution_stream,
+                share_max,
+                share_n,
+                share_limit,
+                share_penalty,
+                sr_seed,
+                static_cast<int>(state.grad.shape()[0]));
             param_live.set_stream(execution_stream);
             state.exp_avg.set_stream(execution_stream);
             state.joint_bounds.set_stream(execution_stream);
@@ -1673,7 +1699,7 @@ namespace geosun::splat::training {
         }
         auto& state = states_[name];
         if (!state.exp_avg.is_valid() || state.exp_avg.numel() == 0 ||
-            !state.is_joint() || !state.joint_bounds.is_valid()) {
+            !state.is_sb_shrank()) {
             return false;
         }
         auto& param_live = get_param(type);
@@ -1685,7 +1711,6 @@ namespace geosun::splat::training {
                                   static_cast<int32_t>(state.step_count), /*reset_all=*/false);
 
         state.step_count++;
-        const double bias_correction1_rcp = 1.0 / (1.0 - std::pow(config_.beta1, state.step_count));
         const double bias_correction2_sqrt_rcp = 1.0 / std::sqrt(1.0 - std::pow(config_.beta2, state.step_count));
         const float sb_lr = static_cast<float>(get_param_lr(type));
         const uint32_t sr_seed = joint_adam::stochastic_rounding_enabled()
@@ -1694,7 +1719,6 @@ namespace geosun::splat::training {
 
         geosun::splat::core::waitForCUDAStream(execution_stream, param_live.stream());
         geosun::splat::core::waitForCUDAStream(execution_stream, state.exp_avg.stream());
-        geosun::splat::core::waitForCUDAStream(execution_stream, state.joint_bounds.stream());
         geosun::splat::core::waitForCUDAStream(execution_stream, state.lazy_step.stream());
         if (crop_damping_mask_.is_valid()) {
             crop_damping_mask_.sync_to_stream(execution_stream);
@@ -1706,10 +1730,9 @@ namespace geosun::splat::training {
         }
 
         const uint8_t* active_bp = active_block_bp_for(blend_peak, param_size, execution_stream);
-        fast_lfs::optimizer::adam_step_sb_joint_from_color(
+        fast_lfs::optimizer::adam_step_sb_shrank_from_color(
             param_live.ptr<__half>(),
-            state.exp_avg.ptr<uint8_t>(),
-            state.joint_bounds.ptr<float>(),
+            reinterpret_cast<uint16_t*>(state.exp_avg.ptr<uint8_t>()),
             state.lazy_step.is_valid() ? state.lazy_step.ptr<int32_t>() : nullptr,
             v_colors,
             dirs,
@@ -1720,12 +1743,9 @@ namespace geosun::splat::training {
             cropbox_lr_scale_,
             static_cast<int>(state.size),
             splat_data_.get_sb_lobes(),
-            state.joint_bits,
-            sb_lr,
-            static_cast<float>(config_.beta1),
+            sb_lr * sb_shrank::kStepLrScale,
             static_cast<float>(config_.beta2),
             static_cast<float>(config_.eps),
-            static_cast<float>(bias_correction1_rcp),
             static_cast<float>(bias_correction2_sqrt_rcp),
             sb_min_beta_,
             4.0f,
@@ -1744,7 +1764,6 @@ namespace geosun::splat::training {
 
         param_live.set_stream(execution_stream);
         state.exp_avg.set_stream(execution_stream);
-        state.joint_bounds.set_stream(execution_stream);
         state.lazy_step.set_stream(execution_stream);
         if (state.grad.is_valid()) {
             state.grad = {};
@@ -1763,6 +1782,32 @@ namespace geosun::splat::training {
             return;
 
         auto& state = states_[name];
+
+        if (state.is_sb_shrank()) {
+            if (!state.exp_avg.is_valid()) {
+                LOG_WARN("reset_state_at_indices: {} shrank state invalid", name);
+                return;
+            }
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+            const size_t idx_bytes = indices.size() * sizeof(int64_t);
+            int64_t* d_indices = nullptr;
+            LFS_CUDA_CHECK(cudaMallocAsync(&d_indices, idx_bytes, stream));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(d_indices, indices.data(), idx_bytes, cudaMemcpyHostToDevice, stream));
+            geosun::splat::core::waitForCUDAStream(stream, state.exp_avg.stream());
+            const int n_groups = static_cast<int>(tensor_row_size(state.exp_avg) / sizeof(uint16_t));
+            if (n_groups > 0) {
+                fast_lfs::optimizer::sb_shrank_zero_rows_at_indices(
+                    reinterpret_cast<uint16_t*>(state.exp_avg.ptr<uint8_t>()),
+                    d_indices,
+                    static_cast<int>(indices.size()),
+                    n_groups,
+                    static_cast<int>(splat_data_.size()),
+                    stream);
+            }
+            state.exp_avg.set_stream(stream);
+            LFS_CUDA_CHECK(cudaFreeAsync(d_indices, stream));
+            return;
+        }
 
         if (!state.is_joint() || !state.exp_avg.is_valid() || !state.joint_bounds.is_valid()) {
             LOG_WARN("reset_state_at_indices: {} joint packed/bounds invalid", name);
@@ -1863,9 +1908,31 @@ namespace geosun::splat::training {
             return;
         }
 
+        if (state.is_sb_shrank()) {
+            const bool fits = state.exp_avg.capacity() > 0 && new_size <= state.exp_avg.capacity();
+            if (fits) {
+                state.exp_avg.append_gather(indices);
+            } else {
+                note_slow_path_grow("extend_state_by_gather(sb_shrank)", name);
+                state.exp_avg = geosun::splat::core::Tensor::cat(
+                    {state.exp_avg, state.exp_avg.index_select(0, indices)}, 0);
+                const size_t target_cap = compute_new_capacity(new_size, new_size);
+                state.exp_avg.reserve(target_cap);
+            }
+            state.capacity = std::max(state.exp_avg.capacity(), state.exp_avg.shape()[0]);
+            const size_t prim_cap = std::max(new_size, state.capacity);
+            if (state.lazy_step.is_valid()) {
+                ensure_lazy_step_capacity(state.lazy_step, new_size, prim_cap,
+                                          param.device(), static_cast<int32_t>(state.step_count),
+                                          /*reset_all=*/false);
+            }
+            state.size = new_size;
+            return;
+        }
+
         if (state.is_joint()) {
             const bool pooled_grad = is_pooled_grad_param(type);
-            const bool defer_pooled_grad = (type == ParamType::SbParams || type == ParamType::Sh0);
+            const bool defer_pooled_grad = (type == ParamType::Sh0);
             // Joint packed [N, C*bpc]: gather rows; grow bounds table for new N.
             const bool grad_has_capacity =
                 pooled_grad || !state.grad.is_valid() || state.grad.capacity() > 0;
@@ -1977,9 +2044,50 @@ namespace geosun::splat::training {
             throw std::runtime_error("extend_state: " + name + " state invalid");
         }
 
+        if (state.is_sb_shrank()) {
+            const bool fits = state.exp_avg.capacity() > 0 && new_size <= state.exp_avg.capacity();
+            if (fits) {
+                state.exp_avg.append_zeros(growth);
+            } else {
+                note_slow_path_grow("extend_state_for_new_params(sb_shrank)", name);
+                auto old_packed = std::move(state.exp_avg);
+                const size_t prim_cap = compute_new_capacity(
+                    static_cast<size_t>(splat_data_.size()),
+                    static_cast<size_t>(splat_data_.size()));
+                alloc_quantized_state(type, state, param, prim_cap, prim_cap);
+                if (state.exp_avg.is_valid() && state.exp_avg.capacity() < prim_cap) {
+                    state.exp_avg.reserve(prim_cap);
+                }
+                if (old_packed.is_valid() && old_packed.numel() > 0 &&
+                    state.exp_avg.is_valid() && state.exp_avg.numel() > 0) {
+                    const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+                    geosun::splat::core::waitForCUDAStream(stream, old_packed.stream());
+                    geosun::splat::core::waitForCUDAStream(stream, state.exp_avg.stream());
+                    const size_t copy_bytes = std::min(old_packed.bytes(), state.exp_avg.bytes());
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(
+                        state.exp_avg.data_ptr(), old_packed.data_ptr(),
+                        copy_bytes, cudaMemcpyDeviceToDevice, stream));
+                    LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+            }
+            const size_t prim_n = static_cast<size_t>(splat_data_.size());
+            const size_t packed_cap = std::max(state.exp_avg.capacity(), state.exp_avg.shape()[0]);
+            state.capacity = packed_cap;
+            const size_t prim_cap = std::max(prim_n, state.capacity);
+            if (state.lazy_step.is_valid()) {
+                ensure_lazy_step_capacity(state.lazy_step, prim_n, prim_cap,
+                                          param.device(), static_cast<int32_t>(state.step_count),
+                                          /*reset_all=*/false);
+            }
+            state.size = new_size;
+            LFS_DEBUG_ASSERT_MSG(state.capacity >= state.size,
+                                 "extend_state_for_new_params(sb_shrank): capacity < size");
+            return;
+        }
+
         if (state.is_joint()) {
             const bool pooled_grad = is_pooled_grad_param(type);
-            const bool defer_pooled_grad = (type == ParamType::SbParams || type == ParamType::Sh0);
+            const bool defer_pooled_grad = (type == ParamType::Sh0);
             const bool fits = state.exp_avg.capacity() > 0 &&
                               new_size <= state.exp_avg.capacity() &&
                               (!state.grad.is_valid() || pooled_grad || new_size <= state.grad.capacity());
@@ -2232,6 +2340,27 @@ namespace geosun::splat::training {
 
         auto& state = states_[name];
 
+        if (state.is_sb_shrank()) {
+            if (!state.exp_avg.is_valid()) {
+                LOG_WARN("relocate_params_at_indices_gpu: {} shrank state invalid", name);
+                return;
+            }
+            const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+            geosun::splat::core::waitForCUDAStream(stream, state.exp_avg.stream());
+            const int n_groups = static_cast<int>(tensor_row_size(state.exp_avg) / sizeof(uint16_t));
+            if (n_groups > 0) {
+                fast_lfs::optimizer::sb_shrank_zero_rows_at_indices(
+                    reinterpret_cast<uint16_t*>(state.exp_avg.ptr<uint8_t>()),
+                    indices_device,
+                    static_cast<int>(n_indices),
+                    n_groups,
+                    static_cast<int>(splat_data_.size()),
+                    stream);
+            }
+            state.exp_avg.set_stream(stream);
+            return;
+        }
+
         if (state.is_joint()) {
             if (!state.exp_avg.is_valid()) {
                 LOG_WARN("relocate_params_at_indices_gpu: {} joint packed invalid", name);
@@ -2278,7 +2407,8 @@ namespace geosun::splat::training {
         // v2: uint8 quantised moments + per-primitive fp32 scales (legacy codec only).
         // v3: per-state joint_bits marker; joint packs (exp_avg + joint_bounds at 256-splat blocks).
         // v4: explicit joint_block_size header field (32-splat warp blocks).
-        constexpr uint32_t ADAM_STATE_VERSION = 4;
+        // v5: SB SHrank codec (joint_bits=2, single uint16-in-uint8 [N, sb_lobes*4] tensor, no joint_bounds).
+        constexpr uint32_t ADAM_STATE_VERSION = 5;
     } // namespace
 
     namespace {
@@ -2342,6 +2472,9 @@ namespace geosun::splat::training {
         }
 
         const auto state_complete = [](const AdamParamState& s) {
+            if (s.is_sb_shrank()) {
+                return s.exp_avg.is_valid();
+            }
             return s.is_joint() && s.exp_avg.is_valid() && s.joint_bounds.is_valid();
         };
 
@@ -2362,10 +2495,14 @@ namespace geosun::splat::training {
             os.write(reinterpret_cast<const char*>(&state.step_count), sizeof(state.step_count));
             os.write(reinterpret_cast<const char*>(&state.capacity), sizeof(state.capacity));
             os.write(reinterpret_cast<const char*>(&state.size), sizeof(state.size));
-            // v3: joint_bits discriminates packed joint moments from legacy u8+scales.
+            // v3+: joint_bits discriminates packed joint moments (8/16) and SB SHrank (2).
             const int32_t joint_bits = state.joint_bits;
             os.write(reinterpret_cast<const char*>(&joint_bits), sizeof(joint_bits));
-            os << state.exp_avg << state.joint_bounds;
+            if (state.is_sb_shrank()) {
+                os << state.exp_avg;
+            } else {
+                os << state.exp_avg << state.joint_bounds;
+            }
         }
         LOG_DEBUG("Serialized AdamOptimizer: {} states", num_states);
     }
@@ -2477,12 +2614,13 @@ namespace geosun::splat::training {
             if (state.step_count < 0 || state.size > state.capacity)
                 throw std::runtime_error("Invalid AdamOptimizer checkpoint: inconsistent state bounds");
 
-            // v3 introduces per-state joint_bits; v1/v2 are always legacy (joint_bits=0).
+            // v3 introduces per-state joint_bits; v5 adds SB SHrank (joint_bits=2).
             int32_t joint_bits = 0;
             if (version >= 3) {
                 geosun::splat::core::serialization_detail::read_exact(
                     is, &joint_bits, sizeof(joint_bits), "Adam joint_bits");
-                if (joint_bits != 0 && joint_bits != 8 && joint_bits != 16)
+                if (joint_bits != 0 && joint_bits != AdamParamState::kJointBitsSbShrank &&
+                    joint_bits != 8 && joint_bits != 16)
                     throw std::runtime_error("Invalid AdamOptimizer checkpoint: unsupported joint_bits");
             }
             state.joint_bits = joint_bits;
@@ -2493,13 +2631,31 @@ namespace geosun::splat::training {
             if (!parameter.is_valid() || state.size != expected_state_size)
                 throw std::runtime_error("Invalid AdamOptimizer checkpoint: state size does not match model");
 
-            if (version == 1 || !state.is_joint()) {
+            if (version == 1 || !state.has_moments()) {
                 throw std::runtime_error(
                     "AdamOptimizer checkpoint uses removed legacy moment codec; "
                     "retrain or convert to joint (u,log_s) checkpoints");
             }
-            if (state.is_joint()) {
-                // v3 joint: packed (u,log_s) bytes + float4 bounds per 256-splat block.
+            if (state.is_sb_shrank()) {
+                if (version < 5 || ptype != ParamType::SbParams) {
+                    throw std::runtime_error(
+                        "Invalid AdamOptimizer checkpoint: SB SHrank codec is only valid for v5+ sb_params");
+                }
+                is >> state.exp_avg;
+                const int sb_lobes = splat_data_.get_sb_lobes();
+                const size_t expected_cols =
+                    sb_lobes > 0 ? static_cast<size_t>(sb_lobes * sb_shrank::kBytesPerLobe) : 0u;
+                if (sb_lobes <= 0 ||
+                    !state.exp_avg.is_valid() ||
+                    state.exp_avg.dtype() != geosun::splat::core::DataType::UInt8 ||
+                    state.exp_avg.ndim() != 2 ||
+                    state.exp_avg.shape()[0] != parameter.shape()[0] ||
+                    state.exp_avg.shape()[1] != expected_cols) {
+                    throw std::runtime_error("Invalid AdamOptimizer checkpoint: SB SHrank schema mismatch");
+                }
+                state.joint_bounds = {};
+            } else if (state.is_joint()) {
+                // v3/v4 joint: packed (u,log_s) bytes + float4 bounds per block.
                 is >> state.exp_avg >> state.joint_bounds;
                 const size_t primitive_rows = static_cast<size_t>(splat_data_.size());
                 const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
@@ -2521,8 +2677,99 @@ namespace geosun::splat::training {
                     state.joint_bounds.shape()[0] < expected_ckpt_bounds) {
                     throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint bounds size mismatch");
                 }
-                if (ckpt_joint_block_size != static_cast<uint32_t>(joint_adam::kBlockSize) &&
-                    primitive_rows > 0) {
+                // Contiguous [N, C*bpc]; geometry/DC use 16-bit cells, legacy SbParams supports 8-bit or 16-bit.
+                size_t row_elems = 1;
+                for (size_t d = 1; d < parameter.shape().rank(); ++d)
+                    row_elems *= parameter.shape()[d];
+                const bool bits_ok = (ptype == ParamType::SbParams)
+                                         ? (state.joint_bits == 8 || state.joint_bits == 16)
+                                         : (state.joint_bits == 16);
+                if (!bits_ok ||
+                    state.exp_avg.ndim() != 2 ||
+                    state.exp_avg.shape()[0] != parameter.shape()[0] ||
+                    state.exp_avg.shape()[1] != row_elems * static_cast<size_t>(bpc)) {
+                    throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint packed shape mismatch");
+                }
+
+                if (ptype == ParamType::SbParams) {
+                    // Upgrade legacy v3/v4 joint-Adam SB moments into SHrank uint16 log2(v) state.
+                    const int sb_lobes = splat_data_.get_sb_lobes();
+                    if (sb_lobes <= 0 ||
+                        row_elems != static_cast<size_t>(sb_lobes * geosun::splat::core::SplatData::SB_PARAMS_PER_LOBE)) {
+                        throw std::runtime_error("Invalid AdamOptimizer checkpoint: legacy sb_params lobe mismatch");
+                    }
+                    auto src_packed = (state.exp_avg.device() == geosun::splat::core::Device::CPU)
+                                          ? state.exp_avg.contiguous()
+                                          : state.exp_avg.cpu().contiguous();
+                    auto src_bounds = (state.joint_bounds.device() == geosun::splat::core::Device::CPU)
+                                          ? state.joint_bounds.contiguous()
+                                          : state.joint_bounds.cpu().contiguous();
+                    const float* const bp = src_bounds.ptr<float>();
+                    for (size_t b = 0; b < expected_ckpt_bounds; ++b) {
+                        const float umin = bp[b * 4u + 0u];
+                        const float umax = bp[b * 4u + 1u];
+                        const float smin = bp[b * 4u + 2u];
+                        const float smax = bp[b * 4u + 3u];
+                        if (!std::isfinite(umin) || !std::isfinite(umax) ||
+                            !std::isfinite(smin) || !std::isfinite(smax) ||
+                            umin > umax || smin < 0.0f || smin > smax || smax > 80.0f) {
+                            throw std::runtime_error(
+                                "Invalid AdamOptimizer checkpoint: corrupt legacy sb_params joint bounds");
+                        }
+                    }
+                    auto shrank_cpu = geosun::splat::core::Tensor::zeros(
+                        {primitive_rows, static_cast<size_t>(sb_lobes * sb_shrank::kBytesPerLobe)},
+                        geosun::splat::core::Device::CPU,
+                        geosun::splat::core::DataType::UInt8);
+                    const uint8_t* const pp = src_packed.ptr<uint8_t>();
+                    auto* const dst_v = reinterpret_cast<uint16_t*>(shrank_cpu.ptr<uint8_t>());
+                    const size_t n_attr = row_elems;
+                    const size_t n_groups = static_cast<size_t>(sb_lobes * sb_shrank::kGroupsPerLobe);
+                    const int legacy_bits = state.joint_bits;
+                    for (size_t p = 0; p < primitive_rows; ++p) {
+                        const size_t b = p / static_cast<size_t>(ckpt_joint_block_size);
+                        const float umin = bp[b * 4u + 0u];
+                        const float umax = bp[b * 4u + 1u];
+                        const float smin = bp[b * 4u + 2u];
+                        const float smax = bp[b * 4u + 3u];
+                        const size_t base_cell = p * n_attr;
+                        const size_t dst_base = p * n_groups;
+                        for (int l = 0; l < sb_lobes; ++l) {
+                            const size_t loff = base_cell + static_cast<size_t>(l * 6);
+                            double v_rgb_sum = 0.0;
+                            double v_geom_sum = 0.0;
+                            for (int c = 0; c < 6; ++c) {
+                                float g1 = 0.0f, g2 = 0.0f;
+                                if (legacy_bits == 8) {
+                                    joint_adam::Codec8::decode_g1g2(pp, loff + static_cast<size_t>(c), umin, umax, smin, smax, g1, g2);
+                                } else {
+                                    joint_adam::Codec16::decode_g1g2(pp, loff + static_cast<size_t>(c), umin, umax, smin, smax, g1, g2);
+                                }
+                                if (!std::isfinite(g2)) {
+                                    throw std::runtime_error(
+                                        "Invalid AdamOptimizer checkpoint: non-finite legacy sb_params moment");
+                                }
+                                if (g2 > 0.0f) {
+                                    if (c < 3) {
+                                        v_rgb_sum += static_cast<double>(g2);
+                                    } else {
+                                        v_geom_sum += static_cast<double>(g2);
+                                    }
+                                }
+                            }
+                            dst_v[dst_base + static_cast<size_t>(l * 2 + 0)] =
+                                sb_shrank::encode_v(static_cast<float>(v_rgb_sum / 3.0));
+                            dst_v[dst_base + static_cast<size_t>(l * 2 + 1)] =
+                                sb_shrank::encode_v(static_cast<float>(v_geom_sum / 3.0));
+                        }
+                    }
+                    state.exp_avg = std::move(shrank_cpu);
+                    state.joint_bounds = {};
+                    state.joint_bits = AdamParamState::kJointBitsSbShrank;
+                    LOG_INFO("AdamOptimizer: transcoded legacy v{} {}-bit sb_params moments to SHrank ({} splats)",
+                             version, legacy_bits, primitive_rows);
+                } else if (ckpt_joint_block_size != static_cast<uint32_t>(joint_adam::kBlockSize) &&
+                           primitive_rows > 0) {
                     // Splitting a coarser block's (u_min, u_max, s_min, s_max) into N sub-blocks
                     // preserves every packed cell's decoded (u, log_s) bit-for-bit identically.
                     const size_t ratio =
@@ -2544,19 +2791,6 @@ namespace geosun::splat::training {
                     state.joint_bounds = std::move(dst_cpu);
                     LOG_DEBUG("AdamOptimizer: expanded v{} joint_bounds ({} -> {} splat blocks) losslessly for '{}'",
                               version, ckpt_joint_block_size, joint_adam::kBlockSize, name);
-                }
-                // Contiguous [N, C*bpc]; geometry/DC use 16-bit cells, SbParams supports 8-bit (current) or 16-bit (legacy checkpoints).
-                size_t row_elems = 1;
-                for (size_t d = 1; d < parameter.shape().rank(); ++d)
-                    row_elems *= parameter.shape()[d];
-                const bool bits_ok = (ptype == ParamType::SbParams)
-                                         ? (state.joint_bits == 8 || state.joint_bits == 16)
-                                         : (state.joint_bits == 16);
-                if (!bits_ok ||
-                    state.exp_avg.ndim() != 2 ||
-                    state.exp_avg.shape()[0] != parameter.shape()[0] ||
-                    state.exp_avg.shape()[1] != row_elems * static_cast<size_t>(bpc)) {
-                    throw std::runtime_error("Invalid AdamOptimizer checkpoint: joint packed shape mismatch");
                 }
             }
 
@@ -2669,6 +2903,10 @@ namespace geosun::splat::training {
                 if (bounds_cap > state.joint_bounds.capacity())
                     reserve_tensor_rows(state.joint_bounds, bounds_cap);
                 if (state.lazy_step.is_valid() && bounds_cap > state.lazy_step.capacity())
+                    reserve_tensor_rows(state.lazy_step, bounds_cap);
+            } else if (state.is_sb_shrank() && state.lazy_step.is_valid()) {
+                const size_t bounds_cap = n_bounds_for_prims(capacity);
+                if (bounds_cap > state.lazy_step.capacity())
                     reserve_tensor_rows(state.lazy_step, bounds_cap);
             }
         }

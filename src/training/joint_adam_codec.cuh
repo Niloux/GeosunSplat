@@ -248,3 +248,40 @@ namespace geosun::splat::training::joint_adam {
     };
 
 } // namespace geosun::splat::training::joint_adam
+
+namespace geosun::splat::training::sb_shrank {
+
+    struct DeviceShrank {
+        static constexpr float kLog2Min = -110.0f;
+        static constexpr float kLog2Max = 20.0f;
+        static constexpr float kLog2Span = kLog2Max - kLog2Min;
+        static constexpr float kQMax = 65534.0f;
+        static constexpr float kStep = kLog2Span / kQMax;
+        static constexpr float kInvStep = kQMax / kLog2Span;
+        static constexpr float kMaxStepUnit = 2.5f;
+
+        // Precondition: code >= 1 (callers check code != 0u before decoding).
+        __device__ static __forceinline__ float decode_log2(const uint16_t code) {
+            return __fmaf_rn(static_cast<float>(code - 1u), kStep, kLog2Min);
+        }
+
+        __device__ static __forceinline__ uint16_t encode_log2_sr(
+            const float log2_v,
+            const uint32_t sr_seed,
+            const uint64_t cell_id) {
+            if (isnan(log2_v) || log2_v < kLog2Min) {
+                return 0u;
+            }
+            if (log2_v >= kLog2Max) {
+                return static_cast<uint16_t>(65535u);
+            }
+            const float qf = (log2_v - kLog2Min) * kInvStep;
+            const float r = (sr_seed != 0u)
+                                ? geosun::splat::training::joint_adam::sr_uniform01(cell_id, sr_seed)
+                                : 0.5f;
+            const uint32_t q = min(static_cast<uint32_t>(fmaxf(floorf(qf + r), 0.0f)), 65534u);
+            return static_cast<uint16_t>(1u + q);
+        }
+    };
+
+} // namespace geosun::splat::training::sb_shrank

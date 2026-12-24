@@ -543,7 +543,7 @@ TEST(MRNFStrategyTest, ScreenShareClipHingeAndOversizeSplitControlNearWallGiants
         0.01f, 0.9f, 0.999f, 1e-15f,
         1.0f / (1.0f - 0.9f), 1.0f / std::sqrt(1.0f - 0.999f),
         nullptr, shares.ptr<float>(), static_cast<int>(N), kLimit, 1.0f,
-        0u, false, static_cast<int>(N));
+        0u, static_cast<int>(N));
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const auto after_raw = raw_param.cpu().to_vector();
     EXPECT_NEAR(after_raw[0 * 3 + 0], after_adam[0 * 3 + 0], 1.0e-5f);
@@ -833,7 +833,7 @@ TEST(MRNFStrategyTest, ScreenShareLiveSyncPreventsWindowOvershootAndDoubleClip) 
         static_cast<float>(1.0 / (1.0 - kBeta1)),
         static_cast<float>(1.0 / std::sqrt(1.0 - kBeta2)),
         nullptr, nullptr, 0, 0.0f, 0.0f,
-        0u, false, static_cast<int>(N));
+        0u, static_cast<int>(N));
     raw_grad.zero_();
     raw_param.copy_from(Tensor::from_vector(init_scales, {N, 3}, Device::CUDA));
     raw_shares.copy_from(Tensor::from_vector(init_shares, {N}, Device::CUDA));
@@ -846,7 +846,7 @@ TEST(MRNFStrategyTest, ScreenShareLiveSyncPreventsWindowOvershootAndDoubleClip) 
             static_cast<int>(N), 3, 16,
             kLr, kBeta1, kBeta2, kEps, bc1, bc2,
             nullptr, raw_shares.ptr<float>(), static_cast<int>(N), kLimit, kPenalty,
-            0u, false, static_cast<int>(N));
+            0u, static_cast<int>(N));
     }
     launch_clip_log_scale_by_screen_share(
         raw_param.ptr<float>(), raw_shares.ptr<float>(), kLimit, N);

@@ -148,7 +148,7 @@ TEST(SphericalBetaTest, PostStepClampsRgbAndAppliesWidthWeightedDecay) {
     EXPECT_NEAR(sharp_decay / broad_decay, std::exp(-3.0f), 1e-2f);
 }
 
-TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
+TEST(SphericalBetaTest, FusedSbShrankWidthDecayCapAndComponentLrMultipliers) {
     using namespace geosun::splat::core;
 
     // Part A: Width-weighted decay & [-0.75, 1.25] cap with zero gradients
@@ -159,18 +159,17 @@ TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
                          0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 3.0f},
                         {3, 6}, Device::CUDA)
                         .to(DataType::Float16);
-        Tensor packed = Tensor::zeros({3, 12}, Device::CUDA, DataType::UInt8);
-        Tensor bounds = Tensor::zeros({1, 4}, Device::CUDA);
+        Tensor v_state = Tensor::zeros({3, 4}, Device::CUDA, DataType::UInt8);
         Tensor v_colors = Tensor::zeros({3, 3}, Device::CUDA);
         Tensor dirs = Tensor::from_vector(
             {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}, {3, 3}, Device::CUDA);
 
-        fast_lfs::optimizer::adam_step_sb_joint_from_color(
-            sb.ptr<__half>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr,
+        fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+            sb.ptr<__half>(), reinterpret_cast<uint16_t*>(v_state.ptr<uint8_t>()), nullptr,
             v_colors.ptr<float>(), dirs.ptr<float>(), nullptr, 3,
             nullptr, 0, 1.0f,
-            3, 1, 8, 0.0025f, 0.9f, 0.999f, 1e-15f,
-            1.0f / (1.0f - 0.9f), 1.0f / std::sqrt(1.0f - 0.999f),
+            3, 1, 0.0025f, 0.999f, 1e-15f,
+            1.0f / std::sqrt(1.0f - 0.999f),
             0.0f, 4.0f, 0.1f, 0.0f, nullptr, 1, false, false, nullptr, 0u, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
@@ -183,34 +182,40 @@ TEST(SphericalBetaTest, FusedSbJointWidthDecayCapAndComponentLrMultipliers) {
         EXPECT_NEAR(sharp_decay / broad_decay, std::exp(-3.0f), 1e-2f);
     }
 
-    // Part B: Per-component Adam step multipliers (rgb 1x, theta/phi 5x, beta 2x)
+    // Part B: Per-component grouped RMSProp step multipliers (rgb 1x, theta/phi 5x, beta 2x)
     {
         const std::vector<float> init = {0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.5f};
         Tensor sb = Tensor::from_vector(init, {1, 6}, Device::CUDA).to(DataType::Float16);
-        Tensor packed = Tensor::zeros({1, 12}, Device::CUDA, DataType::UInt8);
-        Tensor bounds = Tensor::zeros({1, 4}, Device::CUDA);
+        Tensor v_state = Tensor::zeros({1, 4}, Device::CUDA, DataType::UInt8);
         Tensor v_colors = Tensor::from_vector({1.0f, 1.0f, 1.0f}, {1, 3}, Device::CUDA);
         Tensor dirs = Tensor::from_vector({1.0f, 0.0f, 0.0f}, {1, 3}, Device::CUDA);
 
+        Tensor v_sb_ref = Tensor::zeros({1, 6}, Device::CUDA);
+        gsplat_lfs::launch_spherical_beta_bwd_kernel(
+            dirs.ptr<float>(), sb.ptr<__half>(), v_colors.ptr<float>(),
+            1u, 1u, 1u, 3u, v_sb_ref.ptr<float>(), nullptr, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto g = v_sb_ref.cpu().to_vector();
+
         constexpr float kLr = 0.0025f;
-        constexpr float kBeta1 = 0.9f;
         constexpr float kBeta2 = 0.999f;
-        fast_lfs::optimizer::adam_step_sb_joint_from_color(
-            sb.ptr<__half>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr,
+        fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+            sb.ptr<__half>(), reinterpret_cast<uint16_t*>(v_state.ptr<uint8_t>()), nullptr,
             v_colors.ptr<float>(), dirs.ptr<float>(), nullptr, 3,
             nullptr, 0, 1.0f,
-            1, 1, 8, kLr, kBeta1, kBeta2, 1e-15f,
-            1.0f / (1.0f - kBeta1), 1.0f / std::sqrt(1.0f - kBeta2),
+            1, 1, kLr, kBeta2, 1e-15f,
+            1.0f / std::sqrt(1.0f - kBeta2),
             -4.0f, 4.0f, 0.0f, 0.0f, nullptr, 1, false, false, nullptr, 0u, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         const std::vector<float> p = sb.cpu().to_vector();
+        const float rms_geom = std::sqrt((g[3] * g[3] + g[4] * g[4] + g[5] * g[5]) / 3.0f);
         EXPECT_NEAR(std::abs(p[0] - init[0]), 1.0f * kLr, 1e-4f);
         EXPECT_NEAR(std::abs(p[1] - init[1]), 1.0f * kLr, 1e-4f);
         EXPECT_NEAR(std::abs(p[2] - init[2]), 1.0f * kLr, 1e-4f);
-        EXPECT_NEAR(std::abs(p[3] - init[3]), 5.0f * kLr, 1e-3f);
-        EXPECT_NEAR(std::abs(p[4] - init[4]), 5.0f * kLr, 1e-3f);
-        EXPECT_NEAR(std::abs(p[5] - init[5]), 2.0f * kLr, 1e-3f);
+        EXPECT_NEAR(std::abs(p[3] - init[3]), 5.0f * kLr * std::abs(g[3]) / rms_geom, 1e-3f);
+        EXPECT_NEAR(std::abs(p[4] - init[4]), 5.0f * kLr * std::abs(g[4]) / rms_geom, 1e-3f);
+        EXPECT_NEAR(std::abs(p[5] - init[5]), 2.0f * kLr * std::abs(g[5]) / rms_geom, 1e-3f);
     }
 }
 
@@ -224,8 +229,7 @@ TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
         0.9f, -0.2f, -0.2f, 0.5f, 0.5f, 2.50f};
     Tensor sb_post = Tensor::from_vector(init, {2, 6}, Device::CUDA).to(DataType::Float16);
     Tensor sb_fused = Tensor::from_vector(init, {2, 6}, Device::CUDA).to(DataType::Float16);
-    Tensor packed = Tensor::zeros({2, 12}, Device::CUDA, DataType::UInt8);
-    Tensor bounds = Tensor::zeros({1, 4}, Device::CUDA);
+    Tensor v_state = Tensor::zeros({2, 4}, Device::CUDA, DataType::UInt8);
     Tensor v_colors = Tensor::zeros({2, 3}, Device::CUDA);
     Tensor dirs = Tensor::from_vector({1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}, {2, 3}, Device::CUDA);
 
@@ -233,12 +237,12 @@ TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
     constexpr float kChromaDecay = 0.12f;
     geosun::splat::training::kernels::launch_gut_sb_post_step(
         sb_post.ptr<__half>(), 2u, 1, 0.0f, 4.0f, kColorDecay, kChromaDecay, nullptr, nullptr);
-    fast_lfs::optimizer::adam_step_sb_joint_from_color(
-        sb_fused.ptr<__half>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr,
+    fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+        sb_fused.ptr<__half>(), reinterpret_cast<uint16_t*>(v_state.ptr<uint8_t>()), nullptr,
         v_colors.ptr<float>(), dirs.ptr<float>(), nullptr, 3,
         nullptr, 0, 1.0f,
-        2, 1, 8, 0.0025f, 0.9f, 0.999f, 1e-15f,
-        1.0f / (1.0f - 0.9f), 1.0f / std::sqrt(1.0f - 0.999f),
+        2, 1, 0.0025f, 0.999f, 1e-15f,
+        1.0f / std::sqrt(1.0f - 0.999f),
         0.0f, 4.0f, kColorDecay, kChromaDecay, nullptr, 1, false, false, nullptr, 0u, nullptr);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
@@ -254,8 +258,9 @@ TEST(SphericalBetaTest, BetaAwareChromaDecayAndFusedParity) {
     EXPECT_NEAR(sharp_drop / broad_drop, 1.0f, 1e-2f);
 }
 
-TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
+TEST(SphericalBetaTest, AdamSbShrankMultiLobeAndPowfIdentityParity) {
     using namespace geosun::splat::core;
+    namespace sb_shrank = geosun::splat::training::sb_shrank;
 
     constexpr float kSoftplusBeta = 6.931471805599453f;
     constexpr float kMinRawRgb = -0.75f;
@@ -263,7 +268,6 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
     constexpr float kMinBeta = -4.0f;
     constexpr float kMaxBeta = 4.0f;
     constexpr float kLr = 0.0025f;
-    constexpr float kBeta1 = 0.9f;
     constexpr float kBeta2 = 0.999f;
     constexpr float kEps = 1e-15f;
     constexpr float kColorDecay = 0.02f;
@@ -287,34 +291,6 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
         }
         return 1.0f / (1.0f + std::exp(-z));
     };
-    auto comp_lr_mult = [](const int comp) -> float {
-        if (comp < 3) {
-            return 1.0f;
-        }
-        if (comp < 5) {
-            return 5.0f;
-        }
-        return 2.0f;
-    };
-    auto g1g2_to_us = [](const float m, const float v) -> std::pair<float, float> {
-        const float s = std::sqrt(std::fmax(v, 0.0f));
-        const float log_s = 0.5f * std::log(std::fmax(v, 0.0f) + 1e-24f);
-        const float u = m / (s + 1e-12f);
-        return {u, log_s};
-    };
-    auto decode_packed = [](const std::vector<uint8_t>& packed, const int cell,
-                            const int bits, const std::array<float, 4>& mm) -> std::pair<float, float> {
-        float g1 = 0.0f;
-        float g2 = 0.0f;
-        if (bits == 8) {
-            geosun::splat::training::joint_adam::Codec<8>::decode_g1g2(
-                packed.data(), static_cast<size_t>(cell), mm[0], mm[1], mm[2], mm[3], g1, g2);
-        } else {
-            geosun::splat::training::joint_adam::Codec<16>::decode_g1g2(
-                packed.data(), static_cast<size_t>(cell), mm[0], mm[1], mm[2], mm[3], g1, g2);
-        }
-        return {g1, g2};
-    };
     auto unit_from_angles = [](const float theta, const float phi) -> std::array<float, 3> {
         const float st = std::sin(theta);
         return {st * std::cos(phi), st * std::sin(phi), std::cos(theta)};
@@ -322,7 +298,6 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
     auto make_dir_with_cos = [&](const float theta, const float phi, const float target_cos,
                                  const float scale) -> std::array<float, 3> {
         const auto a = unit_from_angles(theta, phi);
-        // Orthogonal unit tangent in phi direction
         std::array<float, 3> t = {-std::sin(phi), std::cos(phi), 0.0f};
         const float tn = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
         if (tn < 1e-5f) {
@@ -342,198 +317,184 @@ TEST(SphericalBetaTest, AdamSbJointMultiLobeAndPowfIdentityParity) {
     const std::array<float, 7> cos_cases = {
         -0.25f, 5e-8f, 2e-7f, 5e-4f, 1e-3f, 0.5f, 1.0f};
 
-    for (const int bits : {8, 16}) {
-        for (const int sb_lobes : {1, 2, 3, 4, 8}) {
-            const int n_prims = static_cast<int>(beta_cases.size() * cos_cases.size());
-            const int n_attr = sb_lobes * 6;
-            const int n_blocks = (n_prims + kBlockSize - 1) / kBlockSize;
-            const int bpc = (bits == 8) ? 2 : 4;
+    for (const int sb_lobes : {1, 2, 3, 4, 8}) {
+        const int n_prims = static_cast<int>(beta_cases.size() * cos_cases.size());
+        const int n_attr = sb_lobes * 6;
+        const int n_groups = sb_lobes * sb_shrank::kGroupsPerLobe;
+        const int n_blocks = (n_prims + kBlockSize - 1) / kBlockSize;
 
-            std::vector<float> h_sb(static_cast<size_t>(n_prims) * n_attr);
-            std::vector<float> h_vc(static_cast<size_t>(n_prims) * 4, 0.0f);
-            std::vector<float> h_dirs(static_cast<size_t>(n_prims) * 3, 0.0f);
-            std::vector<float> h_bp(static_cast<size_t>(n_prims), 0.0f);
+        std::vector<float> h_sb(static_cast<size_t>(n_prims) * n_attr);
+        std::vector<float> h_vc(static_cast<size_t>(n_prims) * 4, 0.0f);
+        std::vector<float> h_dirs(static_cast<size_t>(n_prims) * 3, 0.0f);
+        std::vector<float> h_bp(static_cast<size_t>(n_prims), 0.0f);
 
-            for (int p = 0; p < n_prims; ++p) {
-                const float beta_val = beta_cases[static_cast<size_t>(p / static_cast<int>(cos_cases.size()))];
-                const float target_cos = cos_cases[static_cast<size_t>(p % static_cast<int>(cos_cases.size()))];
-                const float base_theta = 0.7f + 0.05f * static_cast<float>(p % 7);
-                const float base_phi = -0.9f + 0.13f * static_cast<float>(p % 11);
-                for (int l = 0; l < sb_lobes; ++l) {
-                    const int off = (p * sb_lobes + l) * 6;
-                    const float fl = static_cast<float>(l);
-                    h_sb[static_cast<size_t>(off + 0)] = -0.35f + 0.18f * std::sin(static_cast<float>(p) * 0.3f + fl);
-                    h_sb[static_cast<size_t>(off + 1)] = 0.15f + 0.25f * std::cos(static_cast<float>(p) * 0.2f + fl);
-                    h_sb[static_cast<size_t>(off + 2)] = 0.45f - 0.12f * std::sin(static_cast<float>(p) * 0.4f - fl);
-                    h_sb[static_cast<size_t>(off + 3)] = base_theta + 0.35f * fl;
-                    h_sb[static_cast<size_t>(off + 4)] = base_phi - 0.45f * fl;
-                    h_sb[static_cast<size_t>(off + 5)] = (l == 0) ? beta_val : beta_cases[static_cast<size_t>((p + l) % beta_cases.size())];
+        for (int p = 0; p < n_prims; ++p) {
+            const float beta_val = beta_cases[static_cast<size_t>(p / static_cast<int>(cos_cases.size()))];
+            const float target_cos = cos_cases[static_cast<size_t>(p % static_cast<int>(cos_cases.size()))];
+            const float base_theta = 0.7f + 0.05f * static_cast<float>(p % 7);
+            const float base_phi = -0.9f + 0.13f * static_cast<float>(p % 11);
+            for (int l = 0; l < sb_lobes; ++l) {
+                const int off = (p * sb_lobes + l) * 6;
+                const float fl = static_cast<float>(l);
+                h_sb[static_cast<size_t>(off + 0)] = -0.35f + 0.18f * std::sin(static_cast<float>(p) * 0.3f + fl);
+                h_sb[static_cast<size_t>(off + 1)] = 0.15f + 0.25f * std::cos(static_cast<float>(p) * 0.2f + fl);
+                h_sb[static_cast<size_t>(off + 2)] = 0.45f - 0.12f * std::sin(static_cast<float>(p) * 0.4f - fl);
+                h_sb[static_cast<size_t>(off + 3)] = base_theta + 0.35f * fl;
+                h_sb[static_cast<size_t>(off + 4)] = base_phi - 0.45f * fl;
+                h_sb[static_cast<size_t>(off + 5)] = (l == 0) ? beta_val : beta_cases[static_cast<size_t>((p + l) % beta_cases.size())];
+            }
+            const auto d = make_dir_with_cos(base_theta, base_phi, target_cos, 1.5f + 0.1f * static_cast<float>(p % 5));
+            h_dirs[static_cast<size_t>(p * 3 + 0)] = d[0];
+            h_dirs[static_cast<size_t>(p * 3 + 1)] = d[1];
+            h_dirs[static_cast<size_t>(p * 3 + 2)] = d[2];
+
+            h_vc[static_cast<size_t>(p * 4 + 0)] = 0.6f * std::sin(static_cast<float>(p) * 0.7f + 0.2f);
+            h_vc[static_cast<size_t>(p * 4 + 1)] = -0.4f * std::cos(static_cast<float>(p) * 0.5f + 0.1f);
+            h_vc[static_cast<size_t>(p * 4 + 2)] = 0.5f * std::sin(static_cast<float>(p) * 0.3f - 0.4f);
+            h_bp[static_cast<size_t>(p)] = (p % 5 == 0) ? 0.0f : 0.75f;
+        }
+
+        Tensor sb_fused = Tensor::from_vector(h_sb, {static_cast<size_t>(n_prims), static_cast<size_t>(n_attr)}, Device::CUDA)
+                              .to(DataType::Float16);
+        Tensor v_state = Tensor::zeros({static_cast<size_t>(n_prims), static_cast<size_t>(sb_lobes * sb_shrank::kBytesPerLobe)}, Device::CUDA, DataType::UInt8);
+        Tensor lazy_step = Tensor::zeros({static_cast<size_t>(n_blocks)}, Device::CUDA, DataType::Int32);
+        Tensor v_colors = Tensor::from_vector(h_vc, {static_cast<size_t>(n_prims), 4}, Device::CUDA);
+        Tensor dirs = Tensor::from_vector(h_dirs, {static_cast<size_t>(n_prims), 3}, Device::CUDA);
+        Tensor blend_peak = Tensor::from_vector(h_bp, {static_cast<size_t>(n_prims)}, Device::CUDA);
+        Tensor v_means_fused = Tensor::zeros({static_cast<size_t>(n_prims), 3}, Device::CUDA);
+
+        // Warmup step 1 (no decay, gap=0) so SHrank v_state codes are non-zero before lazy gap test.
+        fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+            sb_fused.ptr<__half>(), reinterpret_cast<uint16_t*>(v_state.ptr<uint8_t>()), lazy_step.ptr<int32_t>(),
+            v_colors.ptr<float>(), dirs.ptr<float>(), v_means_fused.ptr<float>(), 4,
+            nullptr, 0, 1.0f, n_prims, sb_lobes, kLr, kBeta2, kEps,
+            1.0f / std::sqrt(1.0f - kBeta2),
+            kMinBeta, kMaxBeta, 0.0f, 0.0f, blend_peak.ptr<float>(),
+            1, false, false, nullptr, 0u, nullptr, false);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const std::vector<float> h_sb_pre = sb_fused.cpu().to_vector();
+        const auto v_cpu_t = v_state.cpu().contiguous();
+        const auto* h_v_pre = reinterpret_cast<const uint16_t*>(v_cpu_t.ptr<uint8_t>());
+
+        Tensor v_sb_ref = Tensor::zeros({static_cast<size_t>(n_prims), static_cast<size_t>(n_attr)}, Device::CUDA);
+        Tensor v_means_ref = Tensor::zeros({static_cast<size_t>(n_prims), 3}, Device::CUDA);
+        gsplat_lfs::launch_spherical_beta_bwd_kernel(
+            dirs.ptr<float>(), sb_fused.ptr<__half>(), v_colors.ptr<float>(),
+            static_cast<uint32_t>(sb_lobes), 1u, static_cast<uint32_t>(n_prims), 4u,
+            v_sb_ref.ptr<float>(), v_means_ref.ptr<float>(), nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const std::vector<float> h_vsb_ref = v_sb_ref.cpu().to_vector();
+        const std::vector<float> h_vm_ref = v_means_ref.cpu().to_vector();
+
+        // Run step 5 with lazy gap = 5 - 1 - 1 = 3, color_decay > 0, chroma_decay > 0.
+        constexpr int kStepCount = 5;
+        constexpr int kGap = kStepCount - 1 - 1;
+        const float bc2_sqrt_rcp = 1.0f / std::sqrt(1.0f - std::pow(kBeta2, static_cast<float>(kStepCount)));
+        const float log2_b2 = std::log2(kBeta2);
+        v_means_fused.zero_();
+        fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+            sb_fused.ptr<__half>(), reinterpret_cast<uint16_t*>(v_state.ptr<uint8_t>()), lazy_step.ptr<int32_t>(),
+            v_colors.ptr<float>(), dirs.ptr<float>(), v_means_fused.ptr<float>(), 4,
+            nullptr, 0, 1.0f, n_prims, sb_lobes, kLr, kBeta2, kEps,
+            bc2_sqrt_rcp,
+            kMinBeta, kMaxBeta, kColorDecay, kChromaDecay, blend_peak.ptr<float>(),
+            kStepCount, true, false, nullptr, 0u, nullptr, false);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const std::vector<float> h_sb_got = sb_fused.cpu().to_vector();
+        const std::vector<float> h_vm_got = v_means_fused.cpu().to_vector();
+
+        // 1) Exact v_means parity against unfused launch_spherical_beta_bwd_kernel
+        for (size_t i = 0; i < h_vm_ref.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(h_vm_got[i])) << "lobes=" << sb_lobes << " i=" << i;
+            EXPECT_NEAR(h_vm_got[i], h_vm_ref[i], 1e-5f * std::max(1.0f, std::fabs(h_vm_ref[i])))
+                << "v_means mismatch lobes=" << sb_lobes << " i=" << i;
+        }
+
+        // 2) Exact sb_params parity against unfused bwd grad + SHrank + lazy decay + decay reference
+        std::vector<float> h_sb_exp = h_sb_pre;
+        for (int p = 0; p < n_prims; ++p) {
+            const bool visible = (h_bp[static_cast<size_t>(p)] > 0.0f);
+            for (int l = 0; l < sb_lobes; ++l) {
+                const int base = p * n_attr + l * 6;
+                const int vbase = p * n_groups + l * 2;
+                auto eval_group3 = [&](const uint16_t code, const float g0, const float g1, const float g2,
+                                       const float lr0, const float lr1, const float lr2) -> std::array<float, 3> {
+                    const float g2_mean = (g0 * g0 + g1 * g1 + g2 * g2) / 3.0f;
+                    if (!(g2_mean > 0.0f)) {
+                        return {0.0f, 0.0f, 0.0f};
+                    }
+                    float v_prev = 0.0f;
+                    if (code != 0u) {
+                        const float l2 = sb_shrank::decode_log2(code) + static_cast<float>(kGap) * log2_b2;
+                        if (l2 >= sb_shrank::kLog2Min) {
+                            v_prev = std::exp2(l2);
+                        }
+                    }
+                    const float v_new = kBeta2 * v_prev + (1.0f - kBeta2) * g2_mean;
+                    const float denom = std::sqrt(v_new) * bc2_sqrt_rcp + kEps;
+                    auto cl = [&](const float g, const float lrc) {
+                        return lrc * std::clamp(g / denom, -sb_shrank::kMaxStepUnit, sb_shrank::kMaxStepUnit);
+                    };
+                    return {cl(g0, lr0), cl(g1, lr1), cl(g2, lr2)};
+                };
+                const auto s_rgb = eval_group3(
+                    h_v_pre[vbase + 0],
+                    h_vsb_ref[static_cast<size_t>(base + 0)],
+                    h_vsb_ref[static_cast<size_t>(base + 1)],
+                    h_vsb_ref[static_cast<size_t>(base + 2)],
+                    kLr, kLr, kLr);
+                const auto s_geom = eval_group3(
+                    h_v_pre[vbase + 1],
+                    h_vsb_ref[static_cast<size_t>(base + 3)],
+                    h_vsb_ref[static_cast<size_t>(base + 4)],
+                    h_vsb_ref[static_cast<size_t>(base + 5)],
+                    kLr * 5.0f, kLr * 5.0f, kLr * 2.0f);
+
+                std::array<float, 3> lobe_rgb = {
+                    h_sb_pre[static_cast<size_t>(base + 0)] - s_rgb[0],
+                    h_sb_pre[static_cast<size_t>(base + 1)] - s_rgb[1],
+                    h_sb_pre[static_cast<size_t>(base + 2)] - s_rgb[2]};
+                constexpr float kTwoPi = 6.28318530717958647692f;
+                for (int c = 0; c < 2; ++c) {
+                    const float sd = s_geom[static_cast<size_t>(c)];
+                    float ang = h_sb_pre[static_cast<size_t>(base + 3 + c)] - sd;
+                    if (sd != 0.0f) {
+                        ang -= kTwoPi * std::nearbyint(ang / kTwoPi);
+                    }
+                    h_sb_exp[static_cast<size_t>(base + 3 + c)] = ang;
                 }
-                const auto d = make_dir_with_cos(base_theta, base_phi, target_cos, 1.5f + 0.1f * static_cast<float>(p % 5));
-                h_dirs[static_cast<size_t>(p * 3 + 0)] = d[0];
-                h_dirs[static_cast<size_t>(p * 3 + 1)] = d[1];
-                h_dirs[static_cast<size_t>(p * 3 + 2)] = d[2];
-
-                h_vc[static_cast<size_t>(p * 4 + 0)] = 0.6f * std::sin(static_cast<float>(p) * 0.7f + 0.2f);
-                h_vc[static_cast<size_t>(p * 4 + 1)] = -0.4f * std::cos(static_cast<float>(p) * 0.5f + 0.1f);
-                h_vc[static_cast<size_t>(p * 4 + 2)] = 0.5f * std::sin(static_cast<float>(p) * 0.3f - 0.4f);
-                h_bp[static_cast<size_t>(p)] = (p % 5 == 0) ? 0.0f : 0.75f;
-            }
-
-            Tensor sb_fused = Tensor::from_vector(h_sb, {static_cast<size_t>(n_prims), static_cast<size_t>(n_attr)}, Device::CUDA)
-                                  .to(DataType::Float16);
-            Tensor packed = Tensor::zeros({static_cast<size_t>(n_prims), static_cast<size_t>(n_attr * bpc)}, Device::CUDA, DataType::UInt8);
-            Tensor bounds = Tensor::zeros({static_cast<size_t>(n_blocks), 4}, Device::CUDA);
-            Tensor lazy_step = Tensor::zeros({static_cast<size_t>(n_blocks)}, Device::CUDA, DataType::Int32);
-            Tensor v_colors = Tensor::from_vector(h_vc, {static_cast<size_t>(n_prims), 4}, Device::CUDA);
-            Tensor dirs = Tensor::from_vector(h_dirs, {static_cast<size_t>(n_prims), 3}, Device::CUDA);
-            Tensor blend_peak = Tensor::from_vector(h_bp, {static_cast<size_t>(n_prims)}, Device::CUDA);
-            Tensor v_means_fused = Tensor::zeros({static_cast<size_t>(n_prims), 3}, Device::CUDA);
-
-            // Warmup step 1 (no decay, gap=0) so packed moments (m, v) and bounds are non-zero before the lazy gap test.
-            fast_lfs::optimizer::adam_step_sb_joint_from_color(
-                sb_fused.ptr<__half>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), lazy_step.ptr<int32_t>(),
-                v_colors.ptr<float>(), dirs.ptr<float>(), v_means_fused.ptr<float>(), 4,
-                nullptr, 0, 1.0f, n_prims, sb_lobes, bits, kLr, kBeta1, kBeta2, kEps,
-                1.0f / (1.0f - kBeta1), 1.0f / std::sqrt(1.0f - kBeta2),
-                kMinBeta, kMaxBeta, 0.0f, 0.0f, blend_peak.ptr<float>(),
-                1, false, false, nullptr, 0u, nullptr, false);
-            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-            // Snapshot post-warmup state for unfused reference (launch_spherical_beta_bwd_kernel + CPU Adam reference).
-            const std::vector<float> h_sb_pre = sb_fused.cpu().to_vector();
-            const std::vector<float> h_bounds_pre = bounds.cpu().to_vector();
-            const auto packed_cpu_t = packed.cpu().contiguous();
-            const std::vector<uint8_t> h_packed_pre(
-                packed_cpu_t.ptr<uint8_t>(),
-                packed_cpu_t.ptr<uint8_t>() + static_cast<size_t>(n_prims) * n_attr * bpc);
-
-            Tensor v_sb_ref = Tensor::zeros({static_cast<size_t>(n_prims), static_cast<size_t>(n_attr)}, Device::CUDA);
-            Tensor v_means_ref = Tensor::zeros({static_cast<size_t>(n_prims), 3}, Device::CUDA);
-            gsplat_lfs::launch_spherical_beta_bwd_kernel(
-                dirs.ptr<float>(), sb_fused.ptr<__half>(), v_colors.ptr<float>(),
-                static_cast<uint32_t>(sb_lobes), 1u, static_cast<uint32_t>(n_prims), 4u,
-                v_sb_ref.ptr<float>(), v_means_ref.ptr<float>(), nullptr, nullptr);
-            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-            const std::vector<float> h_vsb_ref = v_sb_ref.cpu().to_vector();
-            const std::vector<float> h_vm_ref = v_means_ref.cpu().to_vector();
-
-            // Run step 5 with lazy gap = 5 - 1 - 1 = 3, color_decay > 0, chroma_decay > 0.
-            constexpr int kStepCount = 5;
-            constexpr int kGap = kStepCount - 1 - 1;
-            const float bc1_rcp = 1.0f / (1.0f - std::pow(kBeta1, static_cast<float>(kStepCount)));
-            const float bc2_sqrt_rcp = 1.0f / std::sqrt(1.0f - std::pow(kBeta2, static_cast<float>(kStepCount)));
-            v_means_fused.zero_();
-            fast_lfs::optimizer::adam_step_sb_joint_from_color(
-                sb_fused.ptr<__half>(), packed.ptr<uint8_t>(), bounds.ptr<float>(), lazy_step.ptr<int32_t>(),
-                v_colors.ptr<float>(), dirs.ptr<float>(), v_means_fused.ptr<float>(), 4,
-                nullptr, 0, 1.0f, n_prims, sb_lobes, bits, kLr, kBeta1, kBeta2, kEps,
-                bc1_rcp, bc2_sqrt_rcp,
-                kMinBeta, kMaxBeta, kColorDecay, kChromaDecay, blend_peak.ptr<float>(),
-                kStepCount, true, false, nullptr, 0u, nullptr, false);
-            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-            const std::vector<float> h_sb_got = sb_fused.cpu().to_vector();
-            const std::vector<float> h_vm_got = v_means_fused.cpu().to_vector();
-
-            // 1) Exact v_means parity against unfused launch_spherical_beta_bwd_kernel
-            for (size_t i = 0; i < h_vm_ref.size(); ++i) {
-                ASSERT_TRUE(std::isfinite(h_vm_got[i])) << "bits=" << bits << " lobes=" << sb_lobes << " i=" << i;
-                EXPECT_NEAR(h_vm_got[i], h_vm_ref[i], 1e-5f * std::max(1.0f, std::fabs(h_vm_ref[i])))
-                    << "v_means mismatch bits=" << bits << " lobes=" << sb_lobes << " i=" << i;
-            }
-
-            // 2) Exact sb_params parity against unfused bwd grad + Adam + lazy catchup + decay reference
-            const float gf = static_cast<float>(kGap);
-            const float catchup_b1 = std::pow(kBeta1, gf);
-            const float catchup_b2 = std::pow(kBeta2, gf);
-            const float rho = kBeta1 / std::sqrt(kBeta2);
-            const float catchup_geom = rho * (1.0f - std::pow(rho, gf)) / (1.0f - rho);
-            const float j_bar = (kGap == 1)
-                                    ? 1.0f
-                                    : std::fmin(0.5f * static_cast<float>(kGap + 1),
-                                                1.0f / std::fmax(1.0f - rho, 1e-6f));
-            const float k_eff = std::fmax(1.0f, 1.0f + j_bar);
-            const float catchup_bc1_rcp = 1.0f / std::fmax(1.0f - std::pow(kBeta1, k_eff), 1e-12f);
-            const float catchup_bc2_sqrt_rcp = 1.0f / std::sqrt(std::fmax(1.0f - std::pow(kBeta2, k_eff), 1e-12f));
-            const float step_size = kLr * bc1_rcp;
-            const float catchup_step_size = kLr * catchup_bc1_rcp;
-            (void)g1g2_to_us;
-
-            std::vector<float> h_sb_exp = h_sb_pre;
-            for (int p = 0; p < n_prims; ++p) {
-                const size_t b4 = static_cast<size_t>(p / kBlockSize) * 4u;
-                const std::array<float, 4> mm = {
-                    h_bounds_pre[b4 + 0], h_bounds_pre[b4 + 1],
-                    h_bounds_pre[b4 + 2], h_bounds_pre[b4 + 3]};
-                const bool visible = (h_bp[static_cast<size_t>(p)] > 0.0f);
-                for (int l = 0; l < sb_lobes; ++l) {
-                    const int base = p * n_attr + l * 6;
-                    std::array<float, 3> lobe_rgb{};
-                    for (int comp = 0; comp < 6; ++comp) {
-                        const int cell = base + comp;
-                        const float comp_step = step_size * comp_lr_mult(comp);
-                        const float comp_catchup_step = catchup_step_size * comp_lr_mult(comp);
-                        const auto mv = decode_packed(h_packed_pre, cell, bits, mm);
-                        float catchup_delta = 0.0f;
-                        if (mv.first != 0.0f) {
-                            const float denom_c = std::sqrt(mv.second) * catchup_bc2_sqrt_rcp + kEps;
-                            catchup_delta = (comp_catchup_step * catchup_geom) * mv.first / denom_c;
-                        }
-                        float m = mv.first * catchup_b1;
-                        float v = mv.second * catchup_b2;
-                        const float g = h_vsb_ref[static_cast<size_t>(cell)];
-                        m = kBeta1 * m + (1.0f - kBeta1) * g;
-                        v = kBeta2 * v + (1.0f - kBeta2) * g * g;
-                        float step_delta = 0.0f;
-                        if (m != 0.0f) {
-                            const float denom = std::sqrt(v) * bc2_sqrt_rcp + kEps;
-                            step_delta = comp_step * m / denom;
-                        }
-                        if (comp < 3) {
-                            lobe_rgb[static_cast<size_t>(comp)] = h_sb_pre[static_cast<size_t>(cell)] - catchup_delta - step_delta;
-                        } else if (comp < 5) {
-                            const float td = catchup_delta + step_delta;
-                            float ang = h_sb_pre[static_cast<size_t>(cell)] - td;
-                            if (td != 0.0f) {
-                                constexpr float kTwoPi = 6.28318530717958647692f;
-                                ang -= kTwoPi * std::nearbyint(ang / kTwoPi);
-                            }
-                            h_sb_exp[static_cast<size_t>(cell)] = ang;
-                        } else {
-                            h_sb_exp[static_cast<size_t>(cell)] =
-                                std::fmin(std::fmax(h_sb_pre[static_cast<size_t>(cell)] - catchup_delta - step_delta, kMinBeta), kMaxBeta);
-                        }
-                    }
-                    if (visible) {
-                        const float a0 = softplus(lobe_rgb[0]);
-                        const float a1 = softplus(lobe_rgb[1]);
-                        const float a2 = softplus(lobe_rgb[2]);
-                        const std::array<float, 3> dev = {
-                            (2.0f * a0 - a1 - a2) / 3.0f,
-                            (2.0f * a1 - a0 - a2) / 3.0f,
-                            (2.0f * a2 - a0 - a1) / 3.0f};
-                        const float lobe_beta = h_sb_exp[static_cast<size_t>(base + 5)];
-                        const float eff_color_decay = kColorDecay * std::exp(-std::fmax(lobe_beta, 0.0f));
-                        for (int c = 0; c < 3; ++c) {
-                            lobe_rgb[static_cast<size_t>(c)] -=
-                                (eff_color_decay + kChromaDecay * dev[static_cast<size_t>(c)]) *
-                                softplus_deriv(lobe_rgb[static_cast<size_t>(c)]);
-                        }
-                    }
+                h_sb_exp[static_cast<size_t>(base + 5)] =
+                    std::clamp(h_sb_pre[static_cast<size_t>(base + 5)] - s_geom[2], kMinBeta, kMaxBeta);
+                if (visible) {
+                    const float a0 = softplus(lobe_rgb[0]);
+                    const float a1 = softplus(lobe_rgb[1]);
+                    const float a2 = softplus(lobe_rgb[2]);
+                    const std::array<float, 3> dev = {
+                        (2.0f * a0 - a1 - a2) / 3.0f,
+                        (2.0f * a1 - a0 - a2) / 3.0f,
+                        (2.0f * a2 - a0 - a1) / 3.0f};
+                    const float lobe_beta = h_sb_exp[static_cast<size_t>(base + 5)];
+                    const float eff_color_decay = kColorDecay * std::exp(-std::fmax(lobe_beta, 0.0f));
                     for (int c = 0; c < 3; ++c) {
-                        h_sb_exp[static_cast<size_t>(base + c)] =
-                            std::fmin(std::fmax(lobe_rgb[static_cast<size_t>(c)], kMinRawRgb), kMaxRawRgb);
+                        lobe_rgb[static_cast<size_t>(c)] -=
+                            (eff_color_decay + kChromaDecay * dev[static_cast<size_t>(c)]) *
+                            softplus_deriv(lobe_rgb[static_cast<size_t>(c)]);
                     }
                 }
+                for (int c = 0; c < 3; ++c) {
+                    h_sb_exp[static_cast<size_t>(base + c)] =
+                        std::clamp(lobe_rgb[static_cast<size_t>(c)], kMinRawRgb, kMaxRawRgb);
+                }
             }
+        }
 
-            for (size_t i = 0; i < h_sb_exp.size(); ++i) {
-                ASSERT_TRUE(std::isfinite(h_sb_got[i])) << "bits=" << bits << " lobes=" << sb_lobes << " i=" << i;
-                const float tol = std::max(5e-4f, 1.5e-3f * std::fabs(h_sb_exp[i]));
-                EXPECT_NEAR(h_sb_got[i], h_sb_exp[i], tol)
-                    << "sb_params mismatch bits=" << bits << " lobes=" << sb_lobes << " i=" << i;
-            }
+        for (size_t i = 0; i < h_sb_exp.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(h_sb_got[i])) << "lobes=" << sb_lobes << " i=" << i;
+            const float tol = std::max(5e-4f, 1.5e-3f * std::fabs(h_sb_exp[i]));
+            EXPECT_NEAR(h_sb_got[i], h_sb_exp[i], tol)
+                << "sb_params mismatch lobes=" << sb_lobes << " i=" << i;
         }
     }
 }
@@ -799,29 +760,27 @@ TEST(SphericalBetaTest, Fp16StochasticRoundingSubUlpAccumulationAngleWrapAndChec
     }
     Tensor sb_sr = Tensor::from_vector(init_h, {kN, 6}, Device::CUDA).to(DataType::Float16);
     Tensor sb_rn = Tensor::from_vector(init_h, {kN, 6}, Device::CUDA).to(DataType::Float16);
-    Tensor packed_sr = Tensor::zeros({kN, 12}, Device::CUDA, DataType::UInt8);
-    Tensor packed_rn = Tensor::zeros({kN, 12}, Device::CUDA, DataType::UInt8);
-    Tensor bounds_sr = Tensor::zeros({(kN + 31) / 32, 4}, Device::CUDA);
-    Tensor bounds_rn = Tensor::zeros({(kN + 31) / 32, 4}, Device::CUDA);
+    Tensor v_sr = Tensor::zeros({kN, 4}, Device::CUDA, DataType::UInt8);
+    Tensor v_rn = Tensor::zeros({kN, 4}, Device::CUDA, DataType::UInt8);
     Tensor grad = Tensor::zeros({kN, 6}, Device::CUDA);
-    // Negative gradient on r_raw (+step) and theta (+5x step across +pi wrap boundary).
-    grad.slice(1, 0, 1).fill_(-1.0f);
+    // Equal RGB gradients so grouped RMS equals |g| -> exact 1x sub-ULP step on r_raw;
+    // negative theta and positive phi gradients wrap across +-pi.
+    grad.slice(1, 0, 3).fill_(-1.0f);
     grad.slice(1, 3, 4).fill_(-1.0f);
     grad.slice(1, 4, 5).fill_(1.0f);
 
     for (int step = 1; step <= kSteps; ++step) {
-        const float bc1_rcp = 1.0f / (1.0f - std::pow(0.9f, static_cast<float>(step)));
         const float bc2_sqrt_rcp = 1.0f / std::sqrt(1.0f - std::pow(0.999f, static_cast<float>(step)));
-        fast_lfs::optimizer::adam_step_joint_contiguous_fp16_raw(
-            sb_sr.ptr<__half>(), packed_sr.ptr<uint8_t>(), bounds_sr.ptr<float>(),
-            grad.ptr<float>(), nullptr, 0, 1.0f, kN, 6, 8,
-            kSubUlpLr, 0.9f, 0.999f, 1e-15f, bc1_rcp, bc2_sqrt_rcp,
-            nullptr, static_cast<uint32_t>(step), true);
-        fast_lfs::optimizer::adam_step_joint_contiguous_fp16_raw(
-            sb_rn.ptr<__half>(), packed_rn.ptr<uint8_t>(), bounds_rn.ptr<float>(),
-            grad.ptr<float>(), nullptr, 0, 1.0f, kN, 6, 8,
-            kSubUlpLr, 0.9f, 0.999f, 1e-15f, bc1_rcp, bc2_sqrt_rcp,
-            nullptr, 0u, true);
+        fast_lfs::optimizer::adam_step_sb_shrank_contiguous_fp16_raw(
+            sb_sr.ptr<__half>(), reinterpret_cast<uint16_t*>(v_sr.ptr<uint8_t>()),
+            grad.ptr<float>(), nullptr, 0, 1.0f, kN, 1,
+            kSubUlpLr, 0.999f, 1e-15f, bc2_sqrt_rcp,
+            nullptr, static_cast<uint32_t>(step));
+        fast_lfs::optimizer::adam_step_sb_shrank_contiguous_fp16_raw(
+            sb_rn.ptr<__half>(), reinterpret_cast<uint16_t*>(v_rn.ptr<uint8_t>()),
+            grad.ptr<float>(), nullptr, 0, 1.0f, kN, 1,
+            kSubUlpLr, 0.999f, 1e-15f, bc2_sqrt_rcp,
+            nullptr, 0u);
     }
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
@@ -1001,6 +960,351 @@ TEST(SphericalBetaTest, Fp16StochasticRoundingSubUlpAccumulationAngleWrapAndChec
         Tensor t_inf = Tensor::from_vector(vals_inf, {len}, Device::CUDA).to(DataType::Float16);
         EXPECT_FALSE(t_inf.has_nan());
         EXPECT_TRUE(t_inf.has_inf());
+    }
+}
+
+TEST(SphericalBetaTest, SbShrankCheckpointV5RoundTripLegacyV4TranscodeAndNanGuard) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t kN = 40;
+    constexpr int kLobes = 2;
+    auto make_model = [&]() {
+        SplatData s(
+            0,
+            Tensor::zeros({kN, 3}, Device::CUDA),
+            Tensor::zeros({kN, 1, 3}, Device::CUDA),
+            Tensor::empty({kN, 0, 3}, Device::CUDA),
+            Tensor::full({kN, 3}, -2.0f, Device::CUDA),
+            Tensor::full({kN, 4}, 1.0f, Device::CUDA),
+            Tensor::zeros({kN, 1}, Device::CUDA),
+            1.0f);
+        s.init_spherical_beta(kLobes, 1.0f);
+        return s;
+    };
+
+    // 1) SHrank runtime allocation is 8 B/splat (2 lobes * 4 B) with zero joint_bounds,
+    //    and non-finite gradients never poison v_state or sb_params.
+    {
+        auto s = make_model();
+        AdamOptimizer opt(s, AdamConfig{});
+        opt.allocate_gradients();
+        const auto* sb_state = opt.get_state(ParamType::SbParams);
+        ASSERT_NE(sb_state, nullptr);
+        EXPECT_TRUE(sb_state->is_sb_shrank());
+        EXPECT_FALSE(sb_state->is_joint());
+        EXPECT_FALSE(sb_state->joint_bounds.is_valid());
+        EXPECT_EQ(sb_state->exp_avg.bytes(), kN * 8u);
+
+        std::vector<float> bad_grad(kN * 12u, 0.2f);
+        bad_grad[0] = std::numeric_limits<float>::quiet_NaN();
+        bad_grad[4] = std::numeric_limits<float>::infinity();
+        opt.get_grad(ParamType::SbParams).copy_from(
+            Tensor::from_vector(bad_grad, {kN, 12}, Device::CUDA));
+        opt.step(1);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_FALSE(s.sb_params().has_nan());
+        EXPECT_FALSE(s.sb_params().has_inf());
+
+        // 2) v5 serialize -> deserialize round-trip preserves exact uint16 SHrank state.
+        std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+        opt.serialize(ss);
+        ss.seekg(0);
+        auto s2 = make_model();
+        s2.sb_params().copy_from(s.sb_params());
+        AdamOptimizer loaded(s2, AdamConfig{});
+        ASSERT_NO_THROW(loaded.deserialize(ss));
+        const auto* lstate = loaded.get_state(ParamType::SbParams);
+        ASSERT_NE(lstate, nullptr);
+        EXPECT_TRUE(lstate->is_sb_shrank());
+        EXPECT_FALSE(lstate->joint_bounds.is_valid());
+        EXPECT_EQ(lstate->exp_avg.cpu().to_vector(), sb_state->exp_avg.cpu().to_vector());
+    }
+
+    // 3) Authentic legacy v4 8-bit SB joint checkpoint transcodes cleanly to SHrank;
+    //    corrupt inverted legacy bounds fail loudly.
+    {
+        auto s = make_model();
+        auto write_legacy_v4 = [&](std::ostream& os, const bool corrupt_bounds) {
+            const uint32_t magic = 0x4C464144u;
+            const uint32_t version = 4u;
+            const uint32_t bs = 32u;
+            const float lr = 1e-3f;
+            const double b1 = 0.9, b2 = 0.999, eps = 1e-15;
+            const float gf = 1.5f;
+            const size_t init_cap = 0;
+            const uint32_t num_lrs = 0;
+            const uint32_t num_states = 1;
+            os.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            os.write(reinterpret_cast<const char*>(&version), sizeof(version));
+            os.write(reinterpret_cast<const char*>(&bs), sizeof(bs));
+            os.write(reinterpret_cast<const char*>(&lr), sizeof(lr));
+            os.write(reinterpret_cast<const char*>(&b1), sizeof(b1));
+            os.write(reinterpret_cast<const char*>(&b2), sizeof(b2));
+            os.write(reinterpret_cast<const char*>(&eps), sizeof(eps));
+            os.write(reinterpret_cast<const char*>(&gf), sizeof(gf));
+            os.write(reinterpret_cast<const char*>(&init_cap), sizeof(init_cap));
+            os.write(reinterpret_cast<const char*>(&num_lrs), sizeof(num_lrs));
+            os.write(reinterpret_cast<const char*>(&num_states), sizeof(num_states));
+
+            const std::string name = "sb_params";
+            const uint32_t name_len = static_cast<uint32_t>(name.size());
+            const int64_t step_count = 1000;
+            const size_t cap = kN;
+            const size_t sz = kN;
+            const int32_t jbits = 8;
+            os.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
+            os.write(name.data(), name_len);
+            os.write(reinterpret_cast<const char*>(&step_count), sizeof(step_count));
+            os.write(reinterpret_cast<const char*>(&cap), sizeof(cap));
+            os.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
+            os.write(reinterpret_cast<const char*>(&jbits), sizeof(jbits));
+
+            const size_t nb = (kN + bs - 1) / bs;
+            Tensor bounds = Tensor::zeros({nb, 4}, Device::CPU, DataType::Float32);
+            float* bp = bounds.ptr<float>();
+            for (size_t b = 0; b < nb; ++b) {
+                bp[b * 4 + 0] = corrupt_bounds ? 1.0f : -1.0f;
+                bp[b * 4 + 1] = corrupt_bounds ? -1.0f : 1.0f;
+                bp[b * 4 + 2] = 0.0f;
+                bp[b * 4 + 3] = 30.0f;
+            }
+            Tensor packed = Tensor::zeros({kN, 24}, Device::CPU, DataType::UInt8);
+            uint8_t* pp = packed.ptr<uint8_t>();
+            for (size_t i = 0; i < kN * 12u; ++i) {
+                joint_adam::Codec8::encode_g1g2(pp, i, 1e-4f, 1e-6f, -1.0f, 1.0f, 0.0f, 30.0f);
+            }
+            os << packed << bounds;
+        };
+
+        std::stringstream good_ss(std::ios::in | std::ios::out | std::ios::binary);
+        write_legacy_v4(good_ss, false);
+        good_ss.seekg(0);
+        AdamOptimizer loaded(s, AdamConfig{});
+        ASSERT_NO_THROW(loaded.deserialize(good_ss));
+        const auto* st = loaded.get_state(ParamType::SbParams);
+        ASSERT_NE(st, nullptr);
+        EXPECT_TRUE(st->is_sb_shrank());
+        EXPECT_FALSE(st->joint_bounds.is_valid());
+        const auto v_cpu = st->exp_avg.cpu().contiguous();
+        const auto* v_u16 = reinterpret_cast<const uint16_t*>(v_cpu.ptr<uint8_t>());
+        EXPECT_NEAR(sb_shrank::decode_v(v_u16[0]), 1e-6f, 2e-7f);
+        EXPECT_NEAR(sb_shrank::decode_v(v_u16[1]), 1e-6f, 2e-7f);
+
+        std::stringstream bad_ss(std::ios::in | std::ios::out | std::ios::binary);
+        write_legacy_v4(bad_ss, true);
+        bad_ss.seekg(0);
+        AdamOptimizer bad_loaded(s, AdamConfig{});
+        EXPECT_THROW(bad_loaded.deserialize(bad_ss), std::runtime_error);
+
+        // Negative smin, overflow smax (>80), and joint_bits=2 on version < 5 must all fail loudly.
+        auto write_custom_v4 = [&](std::ostream& os, const float smin_val, const float smax_val, const int32_t jbits_val) {
+            const uint32_t magic = 0x4C464144u;
+            const uint32_t version = 4u;
+            const uint32_t bs = 32u;
+            const float lr = 1e-3f;
+            const double b1 = 0.9, b2 = 0.999, eps = 1e-15;
+            const float gf = 1.5f;
+            const size_t init_cap = 0;
+            const uint32_t num_lrs = 0;
+            const uint32_t num_states = 1;
+            os.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            os.write(reinterpret_cast<const char*>(&version), sizeof(version));
+            os.write(reinterpret_cast<const char*>(&bs), sizeof(bs));
+            os.write(reinterpret_cast<const char*>(&lr), sizeof(lr));
+            os.write(reinterpret_cast<const char*>(&b1), sizeof(b1));
+            os.write(reinterpret_cast<const char*>(&b2), sizeof(b2));
+            os.write(reinterpret_cast<const char*>(&eps), sizeof(eps));
+            os.write(reinterpret_cast<const char*>(&gf), sizeof(gf));
+            os.write(reinterpret_cast<const char*>(&init_cap), sizeof(init_cap));
+            os.write(reinterpret_cast<const char*>(&num_lrs), sizeof(num_lrs));
+            os.write(reinterpret_cast<const char*>(&num_states), sizeof(num_states));
+
+            const std::string name = "sb_params";
+            const uint32_t name_len = static_cast<uint32_t>(name.size());
+            const int64_t step_count = 1000;
+            const size_t cap = kN;
+            const size_t sz = kN;
+            os.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
+            os.write(name.data(), name_len);
+            os.write(reinterpret_cast<const char*>(&step_count), sizeof(step_count));
+            os.write(reinterpret_cast<const char*>(&cap), sizeof(cap));
+            os.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
+            os.write(reinterpret_cast<const char*>(&jbits_val), sizeof(jbits_val));
+
+            const size_t nb = (kN + bs - 1) / bs;
+            Tensor bounds = Tensor::zeros({nb, 4}, Device::CPU, DataType::Float32);
+            float* bp = bounds.ptr<float>();
+            for (size_t b = 0; b < nb; ++b) {
+                bp[b * 4 + 0] = -1.0f;
+                bp[b * 4 + 1] = 1.0f;
+                bp[b * 4 + 2] = smin_val;
+                bp[b * 4 + 3] = smax_val;
+            }
+            Tensor packed = Tensor::zeros({kN, 24}, Device::CPU, DataType::UInt8);
+            os << packed << bounds;
+        };
+        {
+            std::stringstream ss_neg(std::ios::in | std::ios::out | std::ios::binary);
+            write_custom_v4(ss_neg, -1.0f, 30.0f, 8);
+            ss_neg.seekg(0);
+            AdamOptimizer o(s, AdamConfig{});
+            EXPECT_THROW(o.deserialize(ss_neg), std::runtime_error);
+        }
+        {
+            std::stringstream ss_ovf(std::ios::in | std::ios::out | std::ios::binary);
+            write_custom_v4(ss_ovf, 0.0f, 200.0f, 8);
+            ss_ovf.seekg(0);
+            AdamOptimizer o(s, AdamConfig{});
+            EXPECT_THROW(o.deserialize(ss_ovf), std::runtime_error);
+        }
+        {
+            std::stringstream ss_v4_shrank(std::ios::in | std::ios::out | std::ios::binary);
+            write_custom_v4(ss_v4_shrank, 0.0f, 30.0f, sb_shrank::kCodecBits);
+            ss_v4_shrank.seekg(0);
+            AdamOptimizer o(s, AdamConfig{});
+            EXPECT_THROW(o.deserialize(ss_v4_shrank), std::runtime_error);
+        }
+    }
+
+    // 4) Codec dynamic range (-110..+20) eliminates tiny-gradient deadband and saturates +Inf to 65535.
+    {
+        const uint16_t tiny_code = sb_shrank::encode_v(1.0e-27f); // g ~ 1e-12 -> v_new ~ 1e-27
+        EXPECT_GT(tiny_code, 0u);
+        EXPECT_NEAR(sb_shrank::decode_v(tiny_code), 1.0e-27f, 2.0e-29f);
+        EXPECT_EQ(sb_shrank::encode_v(std::numeric_limits<float>::infinity()), 65535u);
+        EXPECT_EQ(sb_shrank::encode_log2(std::numeric_limits<float>::infinity()), 65535u);
+        EXPECT_EQ(sb_shrank::encode_v(std::numeric_limits<float>::quiet_NaN()), 0u);
+        EXPECT_EQ(sb_shrank::encode_log2(-std::numeric_limits<float>::infinity()), 0u);
+        EXPECT_TRUE(std::isinf(sb_shrank::decode_log2(0u)) && sb_shrank::decode_log2(0u) < 0.0f);
+    }
+
+    // 5) Frozen CropBox splats (cropbox_lr_scale == 0.0f) keep BOTH sb_params AND SHrank v_state
+    //    bitwise unchanged across contiguous step, fused color step, and flush_lazy_steps;
+    //    non-finite v_colors never poisons v_means.
+    {
+        auto s = make_model();
+        AdamOptimizer opt(s, AdamConfig{});
+        opt.allocate_gradients();
+
+        // Warm up v_state to non-zero on all splats.
+        opt.get_grad(ParamType::SbParams).fill_(0.1f);
+        opt.step(1);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // Freeze even-indexed splats (0, 2, 4, ...).
+        std::vector<uint8_t> freeze_h(kN, 0u);
+        for (size_t i = 0; i < kN; i += 2) {
+            freeze_h[i] = 1u;
+        }
+        Tensor freeze_mask = Tensor::empty({kN}, Device::CUDA, DataType::Bool);
+        ASSERT_EQ(cudaMemcpy(freeze_mask.ptr<bool>(), freeze_h.data(), kN, cudaMemcpyHostToDevice), cudaSuccess);
+        opt.set_cropbox_lr_scale(0.0f);
+        opt.set_crop_damping_mask(freeze_mask);
+
+        const auto sb_before = s.sb_params().cpu().to_vector();
+        const auto v_before = opt.get_state(ParamType::SbParams)->exp_avg.cpu().contiguous();
+        const auto* vb_u16 = reinterpret_cast<const uint16_t*>(v_before.ptr<uint8_t>());
+        ASSERT_GT(vb_u16[0], 0u);
+
+        // 5a) Contiguous step with large gradient must not modify frozen rows' sb_params or v_state.
+        opt.get_grad(ParamType::SbParams).fill_(0.5f);
+        opt.step(2);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // 5b) Fused color step + flush_lazy_steps + NaN v_colors guard on v_means.
+        std::vector<float> vc_h(kN * 3u, 0.2f);
+        vc_h[0] = std::numeric_limits<float>::quiet_NaN();
+        vc_h[4] = std::numeric_limits<float>::infinity();
+        const Tensor vc = Tensor::from_vector(vc_h, {kN, 3}, Device::CUDA);
+        const Tensor dirs = Tensor::full({kN, 3}, 0.57735f, Device::CUDA);
+        Tensor vm = Tensor::zeros({kN, 3}, Device::CUDA);
+        const Tensor bp = Tensor::full({kN}, 0.5f, Device::CUDA);
+        auto* sb_st = opt.get_state_mutable(ParamType::SbParams);
+        ASSERT_NE(sb_st, nullptr);
+        ensure_lazy_step_capacity(sb_st->lazy_step, kN, kN, Device::CUDA, 100, /*reset_all=*/true);
+        fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+            s.sb_params().ptr<__half>(),
+            reinterpret_cast<uint16_t*>(sb_st->exp_avg.ptr<uint8_t>()),
+            sb_st->lazy_step.ptr<int32_t>(),
+            vc.ptr<float>(), dirs.ptr<float>(), vm.ptr<float>(), 3,
+            freeze_mask.ptr<bool>(), static_cast<int>(kN), 0.0f,
+            static_cast<int>(kN), kLobes, 0.002f, 0.999f, 1e-15f, 1.0f,
+            0.0f, 4.0f, 0.01f, 0.01f, bp.ptr<float>(),
+            105, true, false, nullptr, 0u, nullptr, false);
+        // Also flush with large step gap via AdamOptimizer::flush_lazy_steps — frozen splats must keep exact v_state.
+        sb_st->step_count = 500;
+        opt.flush_lazy_steps();
+        fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+            s.sb_params().ptr<__half>(),
+            reinterpret_cast<uint16_t*>(sb_st->exp_avg.ptr<uint8_t>()),
+            sb_st->lazy_step.ptr<int32_t>(),
+            nullptr, nullptr, nullptr, 3,
+            freeze_mask.ptr<bool>(), static_cast<int>(kN), 0.0f,
+            static_cast<int>(kN), kLobes, 0.002f, 0.999f, 1e-15f, 1.0f,
+            0.0f, 4.0f, 0.0f, 0.0f, nullptr,
+            900, true, true, nullptr, 0u, nullptr, false);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        EXPECT_FALSE(vm.has_nan());
+        EXPECT_FALSE(vm.has_inf());
+        EXPECT_FALSE(s.sb_params().has_nan());
+        EXPECT_FALSE(s.sb_params().has_inf());
+
+        const auto sb_after = s.sb_params().cpu().to_vector();
+        const auto v_after = opt.get_state(ParamType::SbParams)->exp_avg.cpu().contiguous();
+        const auto* va_u16 = reinterpret_cast<const uint16_t*>(v_after.ptr<uint8_t>());
+        for (size_t i = 0; i < kN; i += 2) {
+            for (int c = 0; c < kLobes * 6; ++c) {
+                EXPECT_FLOAT_EQ(sb_after[i * 12u + c], sb_before[i * 12u + c]) << "frozen sb moved row=" << i;
+            }
+            for (int g = 0; g < kLobes * 2; ++g) {
+                EXPECT_EQ(va_u16[i * 4u + g], vb_u16[i * 4u + g]) << "frozen v_state changed row=" << i;
+            }
+        }
+    }
+
+    // 6) Lifecycle operations (reset_state_at_indices, extend_state_for_new_params, extend_state_by_gather).
+    {
+        auto s = make_model();
+        AdamOptimizer opt(s, AdamConfig{});
+        opt.allocate_gradients();
+        opt.get_grad(ParamType::SbParams).fill_(0.2f);
+        opt.step(1);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // Reset row 0 -> must zero row 0 v_state while keeping row 1 non-zero.
+        const Tensor reset_idx = Tensor::from_vector({0}, {1}, Device::CUDA).to(DataType::Int64);
+        opt.reset_state_at_indices(ParamType::SbParams, reset_idx);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        {
+            const auto vc = opt.get_state(ParamType::SbParams)->exp_avg.cpu().contiguous();
+            const auto* u16 = reinterpret_cast<const uint16_t*>(vc.ptr<uint8_t>());
+            for (int g = 0; g < 4; ++g) {
+                EXPECT_EQ(u16[0 * 4 + g], 0u);
+                EXPECT_GT(u16[1 * 4 + g], 0u);
+            }
+        }
+
+        // Extend by gather from row 1 -> appended row must inherit row 1's non-zero v_state.
+        const Tensor gather_idx = Tensor::from_vector({1}, {1}, Device::CUDA).to(DataType::Int64);
+        s.sb_params() = Tensor::cat({s.sb_params(), s.sb_params().index_select(0, gather_idx)}, 0);
+        opt.extend_state_by_gather(ParamType::SbParams, gather_idx);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        {
+            const auto* st = opt.get_state(ParamType::SbParams);
+            EXPECT_EQ(st->size, kN + 1u);
+            EXPECT_GE(st->capacity, st->size);
+            const auto vc = st->exp_avg.cpu().contiguous();
+            const auto* u16 = reinterpret_cast<const uint16_t*>(vc.ptr<uint8_t>());
+            for (int g = 0; g < 4; ++g) {
+                EXPECT_EQ(u16[kN * 4u + g], u16[1 * 4u + g]);
+            }
+        }
     }
 }
 

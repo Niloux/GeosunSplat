@@ -120,7 +120,6 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float screen_share_limit,
         const float screen_share_penalty,
         const uint32_t sr_seed = 0u,
-        const bool sb_comp_lr = false,
         const int grad_n_prims = -1) {
         using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
@@ -196,24 +195,8 @@ namespace fast_lfs::optimizer::kernels::adam {
                     v = beta2 * mv.y + beta2_comp * grad * grad;
                     const float sqrt_v = (v > 0.0f) ? sqrtf(v) : 0.0f;
                     const float denom = sqrt_v * bias_correction2_sqrt_rcp + eps;
-                    const float comp_mult =
-                        sb_comp_lr ? (((i % 6) < 3) ? 1.0f : (((i % 6) < 5) ? 5.0f : 2.0f)) : 1.0f;
-                    const float step_delta = (step_size * comp_mult) * m / denom;
-                    if constexpr (std::is_same_v<ParamT, __half>) {
-                        if (step_delta != 0.0f) {
-                            const __half orig_h = param[cell];
-                            float updated = __half2float(orig_h) - step_delta;
-                            if (sb_comp_lr && ((i % 6) == 3 || (i % 6) == 4)) {
-                                updated = wrap_angle_pi_f32(updated);
-                            }
-                            const __half new_h = float_to_half_sr_f32(updated, sr_seed, cell);
-                            if (__half_as_ushort(new_h) != __half_as_ushort(orig_h)) {
-                                param[cell] = new_h;
-                            }
-                        }
-                    } else {
-                        param[cell] -= step_delta;
-                    }
+                    const float step_delta = step_size * m / denom;
+                    param[cell] -= step_delta;
                     const float2 prim_us = C::g1g2_to_us_with_sqrt(m, sqrt_v);
                     us_u[i] = prim_us.x;
                     us_s[i] = prim_us.y;

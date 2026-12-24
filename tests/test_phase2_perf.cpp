@@ -381,47 +381,54 @@ namespace {
 
         Tensor sb_ref = Tensor::from_vector(sb_init, {kN, kAttr}, Device::CUDA).to(DataType::Float16);
         Tensor sb_fast = Tensor::from_vector(sb_init, {kN, kAttr}, Device::CUDA).to(DataType::Float16);
-        Tensor packed_ref = Tensor::zeros({kN, kAttr * 4}, Device::CUDA, DataType::UInt8);
-        Tensor packed_fast = Tensor::zeros({kN, kAttr * 4}, Device::CUDA, DataType::UInt8);
+        // Seed non-zero v on inactive splats (e.g. warp block 1) so flush_only decay is genuinely exercised.
+        const size_t kVBytes = static_cast<size_t>(kN) * static_cast<size_t>(kLobes * geosun::splat::training::sb_shrank::kBytesPerLobe);
+        std::vector<uint8_t> v_seed_bytes(kVBytes, 0u);
+        auto* const v_seed_u16 = reinterpret_cast<uint16_t*>(v_seed_bytes.data());
+        const uint16_t init_code = geosun::splat::training::sb_shrank::encode_v(1.0e-4f);
+        for (int i = 256; i < kN; ++i) {
+            for (int g = 0; g < kLobes * geosun::splat::training::sb_shrank::kGroupsPerLobe; ++g) {
+                v_seed_u16[static_cast<size_t>(i) * (kLobes * geosun::splat::training::sb_shrank::kGroupsPerLobe) + g] = init_code;
+            }
+        }
+        Tensor v_ref = Tensor::empty({kN, static_cast<size_t>(kLobes * geosun::splat::training::sb_shrank::kBytesPerLobe)}, Device::CUDA, DataType::UInt8);
+        Tensor v_fast = Tensor::empty({kN, static_cast<size_t>(kLobes * geosun::splat::training::sb_shrank::kBytesPerLobe)}, Device::CUDA, DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(v_ref.ptr<uint8_t>(), v_seed_bytes.data(), kVBytes, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(v_fast.ptr<uint8_t>(), v_seed_bytes.data(), kVBytes, cudaMemcpyHostToDevice), cudaSuccess);
         const size_t kJointBlocks = geosun::splat::training::joint_adam::n_bounds_for_prims(kN);
-        Tensor bounds_ref = Tensor::zeros({kJointBlocks, 4}, Device::CUDA);
-        Tensor bounds_fast = Tensor::zeros({kJointBlocks, 4}, Device::CUDA);
         Tensor lazy_ref = Tensor::full({kJointBlocks}, 100.0f, Device::CUDA).to(DataType::Int32);
         Tensor lazy_fast = Tensor::full({kJointBlocks}, 100.0f, Device::CUDA).to(DataType::Int32);
         Tensor vm_ref = Tensor::zeros({kN, 3}, Device::CUDA);
         Tensor vm_fast = Tensor::zeros({kN, 3}, Device::CUDA);
 
         constexpr float kLr = 0.002f;
-        constexpr float kBeta1 = 0.9f;
         constexpr float kBeta2 = 0.999f;
         for (int step = 101; step <= 115; ++step) {
-            const float bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(kBeta1), step)));
             const float bc2 = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(static_cast<double>(kBeta2), step)));
             // On step 101, run both dense so splat 300 gets its initial out-of-range beta clamped,
             // matching real training (step_count > 100).
             const bool allow_lazy_fast = (step > 101);
-            fast_lfs::optimizer::adam_step_sb_joint_from_color(
-                sb_ref.ptr<__half>(), packed_ref.ptr<uint8_t>(), bounds_ref.ptr<float>(), lazy_ref.ptr<int32_t>(),
+            fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+                sb_ref.ptr<__half>(), reinterpret_cast<uint16_t*>(v_ref.ptr<uint8_t>()), lazy_ref.ptr<int32_t>(),
                 vc.ptr<float>(), dirs.ptr<float>(), vm_ref.ptr<float>(), 3,
                 nullptr, 0, 1.0f,
-                kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f, bc1, bc2,
+                kN, kLobes, kLr, kBeta2, 1e-15f, bc2,
                 0.0f, 4.0f, 0.005f, 0.002f, bp.ptr<float>(),
                 step, false, false, nullptr, 0u, gid_to_vis.ptr<int32_t>(), false);
-            fast_lfs::optimizer::adam_step_sb_joint_from_color(
-                sb_fast.ptr<__half>(), packed_fast.ptr<uint8_t>(), bounds_fast.ptr<float>(), lazy_fast.ptr<int32_t>(),
+            fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+                sb_fast.ptr<__half>(), reinterpret_cast<uint16_t*>(v_fast.ptr<uint8_t>()), lazy_fast.ptr<int32_t>(),
                 vc.ptr<float>(), dirs.ptr<float>(), vm_fast.ptr<float>(), 3,
                 nullptr, 0, 1.0f,
-                kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f, bc1, bc2,
+                kN, kLobes, kLr, kBeta2, 1e-15f, bc2,
                 0.0f, 4.0f, 0.005f, 0.002f, bp.ptr<float>(),
                 step, allow_lazy_fast, false, nullptr, 0u, gid_to_vis.ptr<int32_t>(), allow_lazy_fast);
         }
         // Flush both at step 115
-        fast_lfs::optimizer::adam_step_sb_joint_from_color(
-            sb_fast.ptr<__half>(), packed_fast.ptr<uint8_t>(), bounds_fast.ptr<float>(), lazy_fast.ptr<int32_t>(),
+        fast_lfs::optimizer::adam_step_sb_shrank_from_color(
+            sb_fast.ptr<__half>(), reinterpret_cast<uint16_t*>(v_fast.ptr<uint8_t>()), lazy_fast.ptr<int32_t>(),
             nullptr, nullptr, nullptr, 3,
             nullptr, 0, 1.0f,
-            kN, kLobes, 16, kLr, kBeta1, kBeta2, 1e-15f,
-            static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(kBeta1), 115))),
+            kN, kLobes, kLr, kBeta2, 1e-15f,
             static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(static_cast<double>(kBeta2), 115))),
             0.0f, 4.0f, 0.005f, 0.002f, nullptr,
             115, true, true, nullptr, 0u, nullptr, false);
@@ -437,6 +444,20 @@ namespace {
         for (size_t i = 0; i < ref_vm_v.size(); ++i) {
             EXPECT_NEAR(fast_vm_v[i], ref_vm_v[i], 1e-5f) << "v_means mismatch at " << i;
         }
+        // Verify non-zero inactive v_state flushed accurately to exact analytical beta2^15 decay
+        // (lazy single-shot decay avoids 14x deterministic round-to-nearest drift when sr_seed==0).
+        const auto v_fast_cpu = v_fast.cpu().contiguous();
+        const auto* const vf_u16 = reinterpret_cast<const uint16_t*>(v_fast_cpu.ptr<uint8_t>());
+        const uint16_t expected_inactive_code =
+            geosun::splat::training::sb_shrank::encode_v(1.0e-4f * static_cast<float>(std::pow(static_cast<double>(kBeta2), 15)));
+        const size_t groups_per_splat = static_cast<size_t>(kLobes * geosun::splat::training::sb_shrank::kGroupsPerLobe);
+        for (size_t i = 256u * groups_per_splat; i < static_cast<size_t>(kN) * groups_per_splat; ++i) {
+            const int diff = std::abs(static_cast<int>(vf_u16[i]) - static_cast<int>(expected_inactive_code));
+            EXPECT_LE(diff, 1) << "v_state flush mismatch vs exact beta2^15 at group " << i;
+        }
+        const size_t g300 = 300u * groups_per_splat;
+        EXPECT_LT(vf_u16[g300], init_code);
+        EXPECT_GT(vf_u16[g300], 0u);
     }
 
     TEST(Phase2PerfTest, SparseFoldBlendPeakAndStepErrorMatchDense) {

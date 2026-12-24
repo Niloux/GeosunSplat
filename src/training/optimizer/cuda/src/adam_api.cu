@@ -36,7 +36,6 @@ namespace fast_lfs::optimizer {
         const float screen_share_limit,
         const float screen_share_penalty,
         const std::uint32_t sr_seed,
-        const bool sb_comp_lr,
         const int grad_n_prims) {
         LFS_VALIDATE_CUDA_DEVICE_POINTER(param, "param");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "joint_packed");
@@ -61,7 +60,7 @@ namespace fast_lfs::optimizer {
                 n_prims, n_attr, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,
                 screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty,
-                sr_seed, sb_comp_lr, grad_n_prims);
+                sr_seed, grad_n_prims);
         };
         if (bits == 16) {
             if (n_attr <= 16)
@@ -77,65 +76,6 @@ namespace fast_lfs::optimizer {
             throw std::runtime_error("adam_step_joint_contiguous: bits must be 8 or 16");
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_joint_contiguous_raw");
-    }
-
-    void adam_step_joint_contiguous_fp16_raw(
-        __half* param,
-        std::uint8_t* packed,
-        float* bounds,
-        const float* param_grad,
-        const bool* crop_damping_mask,
-        const int crop_damping_mask_size,
-        const float cropbox_lr_scale,
-        const int n_prims,
-        const int n_attr,
-        const int bits,
-        const float lr,
-        const float beta1,
-        const float beta2,
-        const float eps,
-        const float bias_correction1_rcp,
-        const float bias_correction2_sqrt_rcp,
-        cudaStream_t stream,
-        const std::uint32_t sr_seed,
-        const bool sb_comp_lr,
-        const int grad_n_prims) {
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(param, "param");
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "joint_packed");
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(bounds, "joint_bounds");
-        LFS_VALIDATE_CUDA_DEVICE_POINTER(param_grad, "param_grad");
-        if (n_prims <= 0 || n_attr <= 0) {
-            throw std::runtime_error("adam_step_joint_contiguous_fp16: n_prims and n_attr must be positive");
-        }
-        if (n_attr > 48) {
-            throw std::runtime_error("adam_step_joint_contiguous_fp16: n_attr exceeds max supported 48");
-        }
-        constexpr int kCtaThreads = 256;
-        static_assert(kCtaThreads == 8 * geosun::splat::training::joint_adam::kBlockSizeDevice);
-        const int n_blocks = (n_prims + kCtaThreads - 1) / kCtaThreads;
-        auto launch_contiguous = [&]<int BITS, int MAX_ATTR>() {
-            kernels::adam::adam_step_joint_contiguous_cu<__half, BITS, MAX_ATTR><<<n_blocks, kCtaThreads, 0, stream>>>(
-                param, packed, bounds, param_grad,
-                crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-                n_prims, n_attr, lr, beta1, beta2, eps,
-                bias_correction1_rcp, bias_correction2_sqrt_rcp,
-                nullptr, 0, 0.0f, 0.0f,
-                sr_seed, sb_comp_lr, grad_n_prims);
-        };
-        if (bits == 16) {
-            if (n_attr <= 16)
-                launch_contiguous.template operator()<16, 16>();
-            else
-                launch_contiguous.template operator()<16, 48>();
-        } else if (bits == 8) {
-            if (n_attr <= 16)
-                launch_contiguous.template operator()<8, 16>();
-            else
-                launch_contiguous.template operator()<8, 48>();
-        } else {
-            throw std::runtime_error("adam_step_joint_contiguous_fp16: bits must be 8 or 16");
-        }
-        LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_joint_contiguous_fp16_raw");
     }
 
     void adam_step_joint_contiguous_batched(
