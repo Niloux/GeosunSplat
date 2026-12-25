@@ -44,6 +44,8 @@ add_library(gsplat_mesh STATIC
     geometry/mesh_cleanup.cpp
     geometry/mesh_hole_fill.cpp
     geometry/mesh_simplify.cpp
+    lod/mesh_clipper.cpp
+    lod/quadtree_hlod.cpp
     texture/page_store.cpp
     texture/texture_bake.cpp
     texture/uv_unwrap.cpp
