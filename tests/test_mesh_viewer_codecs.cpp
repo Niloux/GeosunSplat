@@ -1640,4 +1640,39 @@ namespace {
         EXPECT_FALSE(mesh::read_osgb_tile(budget_path).has_value());
     }
 
+    TEST(OsgbReaderTest, RejectsNestedUniqueIdSelfCollisionWithoutThrowing) {
+        ScopedTempDir temp("osgb_self_collision");
+
+        // Geometry id=2 embeds a StateSet reusing the SAME UniqueID=2.
+        // ParsingInProgress must reject the collision cleanly with std::unexpected (no std::bad_variant_access).
+        SyntheticOsgWriter w(false);
+        w.str("osg::Geode");
+        w.pod(1u);
+        w.object_fields();
+        w.node_fields();
+        w.boolean(true);
+        w.pod(std::uint32_t{1});
+        w.str("osg::Geometry");
+        w.pod(2u);
+        w.object_fields();
+        w.write_drawable_fields_with_stateset(
+            2u, 4u, 5u, 91u, "collide.dxt5", 4, 4, 0x83F3, 0x83F3, std::vector<std::uint8_t>(16u, 0u), {}, 1);
+        w.pod(std::uint32_t{0}); // PrimitiveSetList
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false); // FastPathHint
+
+        const fs::path collide_path = temp.path / "self_collision.osgb";
+        write_synthetic_osgb(collide_path, 91u, 0u, w.data());
+
+        std::expected<mesh::OsgbParsedTile, std::string> res;
+        EXPECT_NO_THROW(res = mesh::read_osgb_tile(collide_path));
+        EXPECT_FALSE(res.has_value());
+    }
+
 } // namespace
