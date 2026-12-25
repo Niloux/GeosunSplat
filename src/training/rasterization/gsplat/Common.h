@@ -225,6 +225,13 @@ namespace gsplat_lfs {
     //   - channels == 3 (RGB):     3 floats [R, G, B]
     //   - channels == 1 (D/ED):    1 float  (unused placeholder)
     //
+    // NOTE: Render mode `kRenderModeBand` (GsplatRenderMode::BAND = 6) outputs 3 channels
+    // `(m0, c0, c1)` (NOT 6 channels) and uses ZERO per-splat colors (`colors == nullptr`,
+    // `splat_color_stride == 0`). Callers must check `render_mode == kRenderModeBand` instead
+    // of passing its 3 output channels to `splat_color_stride_for_channels`.
+    //
+    inline constexpr int kRenderModeBand = 6;
+
 #ifdef __CUDACC__
     __host__ __device__
 #endif

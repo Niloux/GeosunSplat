@@ -43,6 +43,12 @@ set(GSPLAT_SOURCES
         SphericalHarmonicsCUDA.cu
 )
 
+if(GSPLAT_ENABLE_MESH)
+    list(APPEND GSPLAT_SOURCES
+            RasterizeBand3DGSFwd.cu
+    )
+endif()
+
 add_library(gsplat_raster_backend STATIC ${GSPLAT_SOURCES})
 
 set_target_properties(gsplat_raster_backend PROPERTIES
@@ -86,6 +92,12 @@ target_compile_options(gsplat_raster_backend PRIVATE
 target_compile_definitions(gsplat_raster_backend PRIVATE
     GLM_FORCE_CUDA
 )
+
+if(GSPLAT_ENABLE_MESH)
+    target_compile_definitions(gsplat_raster_backend PRIVATE
+        GSPLAT_ENABLE_MESH=1
+    )
+endif()
 
 target_compile_definitions(gsplat_raster_backend PUBLIC
     LFS_CUDA_FAILURE_INJECTION_ENABLED=$<BOOL:${GSPLAT_ENABLE_CUDA_FAILURE_INJECTION}>)

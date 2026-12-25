@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <stdexcept>
 #include <utility>
 
 namespace gsplat_lfs {
@@ -322,14 +323,22 @@ namespace gsplat_lfs {
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
         gsplat_lfs::debug_validate_cuda_pointer(opacities, "opacities");
-        gsplat_lfs::debug_validate_cuda_pointer(sh0, "sh0");
+        const bool is_band = (render_mode == kRenderModeBand);
+        if (!is_band) {
+            gsplat_lfs::debug_validate_cuda_pointer(sh0, "sh0");
+        }
+#ifndef GSPLAT_ENABLE_MESH
+        if (is_band) {
+            throw std::runtime_error("gsplat BAND render mode requires GSPLAT_ENABLE_MESH=ON");
+        }
+#endif
 
         const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
 
         // Determine output channels based on render mode
-        // render_mode: 0=RGB, 1=D, 2=ED, 3=RGB_D, 4=RGB_ED
-        uint32_t channels = 3; // Default RGB
+        // render_mode: 0=RGB, 1=D, 2=ED, 3=RGB_D, 4=RGB_ED, 5=RGB_D_N, 6=BAND (3-ch: m0, c0, c1)
+        uint32_t channels = 3; // Default RGB (also BAND outputs [3, H, W])
         if (render_mode == 1 || render_mode == 2) {
             channels = 1; // Depth only
         } else if (render_mode == 3 || render_mode == 4) {
@@ -341,8 +350,8 @@ namespace gsplat_lfs {
         // Use scales directly (scaling_modifier should be applied by caller if needed)
         const float* scaled_scales = scales;
         const float* const reference = reference_viewmats ? reference_viewmats : viewmats0;
-        const float* render_backgrounds = (render_mode == 1 || render_mode == 2) ? nullptr : backgrounds;
-        const float* render_bg_images = (render_mode == 1 || render_mode == 2) ? nullptr : bg_images;
+        const float* render_backgrounds = (render_mode == 1 || render_mode == 2 || is_band) ? nullptr : backgrounds;
+        const float* render_bg_images = (render_mode == 1 || render_mode == 2 || is_band) ? nullptr : bg_images;
         const bool compact = (vis_gids != nullptr && C == 1);
         const uint32_t active_n = compact ? nnz : N;
         const int32_t* const active_vis_gids = compact ? vis_gids : nullptr;
@@ -365,6 +374,27 @@ namespace gsplat_lfs {
             result.sub_tile_masks = false;
             result.tile_order = nullptr;
             result.batches.clear();
+#ifdef GSPLAT_ENABLE_MESH
+            if (is_band) {
+                launch_rasterize_band_from_world_3dgs_fwd_kernel(
+                    means, quats, scaled_scales, opacities,
+                    masks, result.compensations, result.dilations,
+                    C, N, 0u,
+                    image_width, image_height, tile_size,
+                    viewmats0, viewmats1, Ks, camera_model,
+                    ut_params, rs_type,
+                    radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                    result.tile_offsets, result.flatten_ids,
+                    result.render_colors, result.render_alphas, result.last_ids,
+                    stream, {},
+                    ScreenFootprint{.means2d = result.means2d, .conics = result.conics, .radii = result.radii,
+                                    .tile_sub_masks = tile_sub_masks,
+                                    .unit_rays = cached_unit_rays},
+                    active_vis_gids,
+                    result.visible_splats);
+                return;
+            }
+#endif
             rasterize_to_pixels_from_world_3dgs_fwd(
                 means, quats, scaled_scales, result.colors, opacities,
                 render_backgrounds, render_bg_images, masks, result.compensations, result.dilations,
@@ -401,7 +431,8 @@ namespace gsplat_lfs {
 
         // Step 2: Compute viewing directions and evaluate SH. Nothing here needs the tile
         // pairs, so it is queued before the intersection waits on the host for their count.
-        {
+        // BAND mode reads zero per-splat colors and skips SH/SB/geometry evaluation completely.
+        if (!is_band) {
             GutProfScope prof_sh(GutProfStage::ShGeomFwd, stream);
             const uint32_t color_stride = splat_color_stride_for_channels(channels);
             const bool use_sb = (sb_lobes > 0 && sb_params != nullptr);
@@ -439,7 +470,7 @@ namespace gsplat_lfs {
         auto render = [&](const IntersectTileResult& batch, TileRange tiles) {
             GutProfScope prof_rfwd(GutProfStage::RasterFwd, stream);
             const bool use_keys32 = batch.isect_keys32 != nullptr;
-            const bool prune = batch.sub_tile_masks && tiles.end == UINT32_MAX && use_contributor_pruning();
+            const bool prune = !is_band && batch.sub_tile_masks && tiles.end == UINT32_MAX && use_contributor_pruning();
             const bool micro_ok = tiles.end == UINT32_MAX && C == 1 &&
                                   tile_size % kCullSubTile == 0 && channels <= 8 &&
                                   use_micro_forward_enabled();
@@ -451,6 +482,30 @@ namespace gsplat_lfs {
             result.tile_keys32_exact_4x8 = false;
             result.tile_order = batch.tile_order;
             const uint32_t raster_n_isects = static_cast<uint32_t>(batch.n_sort);
+#ifdef GSPLAT_ENABLE_MESH
+            if (is_band) {
+                launch_rasterize_band_from_world_3dgs_fwd_kernel(
+                    means, quats, scaled_scales, opacities,
+                    masks, result.compensations, result.dilations,
+                    C, N, raster_n_isects,
+                    image_width, image_height, tile_size,
+                    viewmats0, viewmats1, Ks, camera_model,
+                    ut_params, rs_type,
+                    radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                    result.tile_offsets, result.flatten_ids,
+                    result.render_colors, result.render_alphas, result.last_ids,
+                    stream, tiles,
+                    ScreenFootprint{.means2d = result.means2d, .conics = result.conics, .radii = result.radii,
+                                    .tile_keys = (!use_keys32 && batch.sub_tile_masks) ? batch.isect_ids : nullptr,
+                                    .tile_keys32 = (use_keys32 && batch.sub_tile_masks) ? batch.isect_keys32 : nullptr,
+                                    .tile_sub_masks = tile_sub_masks,
+                                    .unit_rays = cached_unit_rays,
+                                    .tile_order = micro_ok ? batch.tile_order : nullptr},
+                    active_vis_gids,
+                    result.visible_splats);
+                return;
+            }
+#endif
             void* splitk_scratch = nullptr;
             size_t splitk_scratch_bytes = 0;
             if (micro_ok && arena_hooks != nullptr && tile_size == 16u &&
@@ -684,6 +739,9 @@ namespace gsplat_lfs {
         const PersistentCompactAos* persistent_aos) {
         if (out_fused_applied != nullptr) {
             *out_fused_applied = false;
+        }
+        if (render_mode == kRenderModeBand) {
+            throw std::invalid_argument("rasterize_from_world_with_sh_bwd: BAND render mode is forward-only");
         }
         // Determine output channels
         uint32_t channels = 3;

@@ -63,6 +63,46 @@ namespace gsplat_lfs {
         float ring_width = 0.0f,
         const VisibleSplat* visible_splats = nullptr);
 
+#ifdef GSPLAT_ENABLE_MESH
+    /////////////////////////////////////////////////
+    // rasterize_band_from_world_3dgs - Forward Only (3-ch: m0, c0, c1)
+    /////////////////////////////////////////////////
+
+    void launch_rasterize_band_from_world_3dgs_fwd_kernel(
+        const float* means,     // [N, 3]
+        const float* quats,     // [N, 4]
+        const float* scales,    // [N, 3]
+        const float* opacities, // [C, N]
+        const bool* masks,      // [C, tile_height, tile_width] optional
+        const float* compensations,
+        const float* dilations,
+        uint32_t C,
+        uint32_t N,
+        uint32_t n_isects,
+        uint32_t image_width,
+        uint32_t image_height,
+        uint32_t tile_size,
+        const float* viewmats0, // [C, 4, 4]
+        const float* viewmats1, // [C, 4, 4] optional
+        const float* Ks,        // [C, 3, 3]
+        CameraModelType camera_model,
+        const UnscentedTransformParameters& ut_params,
+        ShutterType rs_type,
+        const float* radial_coeffs,     // optional
+        const float* tangential_coeffs, // optional
+        const float* thin_prism_coeffs, // optional
+        const int32_t* tile_offsets,    // [C, tile_height, tile_width]
+        const int32_t* flatten_ids,     // [n_isects]
+        float* renders,                 // [C, 3, image_height, image_width] = (m0, c0, c1)
+        float* alphas,                  // [C, image_height, image_width] = m0
+        int32_t* last_ids,              // [C, image_height, image_width]
+        cudaStream_t stream = nullptr,
+        TileRange tiles = {},
+        const ScreenFootprint& footprint = {},
+        const int32_t* vis_gids = nullptr,
+        const VisibleSplat* visible_splats = nullptr);
+#endif
+
     /////////////////////////////////////////////////
     // rasterize_to_pixels_from_world_3dgs - Backward
     /////////////////////////////////////////////////

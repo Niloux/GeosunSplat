@@ -274,6 +274,13 @@ namespace geosun::splat::training {
         auto& arena = core::GlobalArenaManager::instance().get_arena();
         uint64_t frame_id = arena.begin_frame(core::getCurrentCUDAStream());
         try {
+            const bool is_band = (render_mode == GsplatRenderMode::BAND);
+#ifndef GSPLAT_ENABLE_MESH
+            if (is_band) {
+                throw std::runtime_error(
+                    "gsplat_rasterize_forward: GsplatRenderMode::BAND requires GSPLAT_ENABLE_MESH=ON");
+            }
+#endif
 
             // Full image dimensions
             const uint32_t full_image_height = static_cast<uint32_t>(viewpoint_camera.image_height());
@@ -325,10 +332,12 @@ namespace geosun::splat::training {
                 scales = scales.add(std::log(scaling_modifier));
             }
             auto quats = ensure_contiguous(gaussian_model.rotation_raw());
-            auto sh0 = ensure_contiguous(gaussian_model.sh0());
-            auto shN = gaussian_model.shN().is_valid() ? ensure_contiguous(gaussian_model.shN()) : core::Tensor{};
-            const uint32_t sh_degree = static_cast<uint32_t>(gaussian_model.get_active_sh_degree());
-            const bool sb_active = enable_sb && gaussian_model.has_spherical_beta();
+            auto sh0 = is_band ? core::Tensor{} : ensure_contiguous(gaussian_model.sh0());
+            auto shN = (!is_band && gaussian_model.shN().is_valid())
+                           ? ensure_contiguous(gaussian_model.shN())
+                           : core::Tensor{};
+            const uint32_t sh_degree = is_band ? 0u : static_cast<uint32_t>(gaussian_model.get_active_sh_degree());
+            const bool sb_active = !is_band && enable_sb && gaussian_model.has_spherical_beta();
             const uint32_t sb_lobes =
                 sb_active ? static_cast<uint32_t>(gaussian_model.get_sb_lobes()) : 0u;
             core::Tensor sb_params =
@@ -366,7 +375,7 @@ namespace geosun::splat::training {
             const float* opacities_ptr = opacities.ptr<float>();
             const float* scales_ptr = scales.ptr<float>();
             const float* quats_ptr = quats.ptr<float>();
-            const float* sh0_ptr = sh0.ptr<float>();
+            const float* sh0_ptr = sh0.is_valid() ? sh0.ptr<float>() : nullptr;
             // Read canonical contiguous Float32 [N, K_rest, 3] SH-rest storage directly for SH1-3 forward viewing/eval.
             gsplat_lfs::ShRestSource shN_source;
             if (sh_degree > 0 && shN.is_valid() && shN.numel() > 0) {
@@ -385,7 +394,7 @@ namespace geosun::splat::training {
 
             // Background color and image pointers
             // bg_color and bg_image are mutually exclusive - use one or the other
-            const bool use_bg_image = bg_image.is_valid() && !bg_image.is_empty();
+            const bool use_bg_image = !is_band && bg_image.is_valid() && !bg_image.is_empty();
             // The kernels read the background with the strides of the rendered region.
             if (use_bg_image &&
                 (bg_image.ndim() != 3 || bg_image.shape()[0] != 3 || bg_image.shape()[1] != image_height ||
@@ -401,7 +410,7 @@ namespace geosun::splat::training {
                 // Use per-pixel background image - passed directly to gsplat kernel
                 core::pin_operands({&bg_image});
                 bg_image_ptr = bg_image.ptr<float>();
-            } else if (bg_color.is_valid() && bg_color.numel() > 0) {
+            } else if (!is_band && bg_color.is_valid() && bg_color.numel() > 0) {
                 bg_color.sync_to_stream(fwd_stream);
                 core::pin_operands({&bg_color});
                 bg_color_ptr = bg_color.ptr<float>();
@@ -821,6 +830,8 @@ namespace geosun::splat::training {
                         max_distorted_radius);
             }
 
+            const ChunkCullMode effective_chunk_cull_mode =
+                is_band ? ChunkCullMode::ReadOnly : chunk_cull_mode;
             if (use_compact_proj) {
                 gsplat_lfs::GutSubstageProfiler::instance().begin_fwd(N, fwd_stream);
                 profile_fwd_started = true;
@@ -829,12 +840,12 @@ namespace geosun::splat::training {
                 const float* chunk_aabb_ptr = nullptr;
                 core::Tensor chunk_max_ls_hold;
                 const float* chunk_max_ls_ptr = nullptr;
-                if (chunk_cull_mode != ChunkCullMode::Off && N >= 4096u) {
+                if (effective_chunk_cull_mode != ChunkCullMode::Off && N >= 4096u) {
                     chunk_aabb_hold = gaussian_model.snapshot_valid_chunk_aabb(N);
                     if (chunk_aabb_hold.is_valid()) {
                         chunk_aabb_hold.sync_to_stream(fwd_stream);
                         chunk_aabb_ptr = chunk_aabb_hold.ptr<float>();
-                    } else if (chunk_cull_mode == ChunkCullMode::BuildIfMissing) {
+                    } else if (effective_chunk_cull_mode == ChunkCullMode::BuildIfMissing) {
                         means.sync_to_stream(fwd_stream);
                         float* const built_aabb = gaussian_model.ensure_chunk_aabb(N, fwd_stream);
                         gsplat_lfs::launch_build_chunk_aabb(means_ptr, N, built_aabb, fwd_stream);
@@ -847,7 +858,7 @@ namespace geosun::splat::training {
                         if (chunk_max_ls_hold.is_valid()) {
                             chunk_max_ls_hold.sync_to_stream(fwd_stream);
                             chunk_max_ls_ptr = chunk_max_ls_hold.ptr<float>();
-                        } else if (chunk_cull_mode == ChunkCullMode::BuildIfMissing) {
+                        } else if (effective_chunk_cull_mode == ChunkCullMode::BuildIfMissing) {
                             scales.sync_to_stream(fwd_stream);
                             float* const built_max_s = gaussian_model.ensure_chunk_max_log_scale(N, fwd_stream);
                             kernels::launch_build_chunk_max_log_scale(scales_ptr, N, built_max_s, fwd_stream);
@@ -1058,7 +1069,7 @@ namespace geosun::splat::training {
             const size_t radii_size = skip_projection ? 0 : align(static_cast<size_t>(C) * buf_n * 2 * sizeof(int32_t));
             const size_t means2d_size = skip_projection ? 0 : align(static_cast<size_t>(C) * buf_n * 2 * sizeof(float));
             const size_t depths_size = skip_projection ? 0 : align(static_cast<size_t>(C) * buf_n * sizeof(float));
-            const bool need_dirs = (sh_degree > 0 || sb_active);
+            const bool need_dirs = !is_band && (sh_degree > 0 || sb_active);
             const size_t dirs_size = need_dirs ? align(static_cast<size_t>(C) * buf_n * 3 * sizeof(float)) : 0;
             const size_t conics_size = skip_projection ? 0 : align(static_cast<size_t>(C) * buf_n * 3 * sizeof(float));
             // The mip filter writes the compensations and, after them, the dilations.
@@ -1067,8 +1078,10 @@ namespace geosun::splat::training {
             const size_t tiles_per_gauss_size = align(static_cast<size_t>(C) * buf_n * sizeof(int32_t));
             const size_t tile_offsets_size =
                 align((C * num_tiles_y * num_tiles_x + 1u) * sizeof(int32_t));
-            const uint32_t color_stride = gsplat_lfs::splat_color_stride_for_channels(channels);
-            const size_t colors_size = align(static_cast<size_t>(C) * buf_n * color_stride * sizeof(float));
+            const uint32_t color_stride =
+                is_band ? 0u : gsplat_lfs::splat_color_stride_for_channels(channels);
+            const size_t colors_size =
+                is_band ? 0u : align(static_cast<size_t>(C) * buf_n * color_stride * sizeof(float));
             const size_t last_ids_size = align(C * H * W * sizeof(int32_t));
 
             const size_t total_size = radii_size + means2d_size + depths_size + dirs_size +
@@ -1103,7 +1116,7 @@ namespace geosun::splat::training {
             ptr += tiles_per_gauss_size;
             auto* tile_offsets_ptr_out = reinterpret_cast<int32_t*>(ptr);
             ptr += tile_offsets_size;
-            auto* colors_ptr_out = reinterpret_cast<float*>(ptr);
+            auto* colors_ptr_out = is_band ? nullptr : reinterpret_cast<float*>(ptr);
             ptr += colors_size;
             auto* last_ids_ptr_out = reinterpret_cast<int32_t*>(ptr);
 
@@ -1114,11 +1127,21 @@ namespace geosun::splat::training {
             auto& cached_depth_chw = gsplat_thread_caches.depth_chw;
             const core::TensorShape image_shape = {
                 static_cast<size_t>(channels), static_cast<size_t>(H), static_cast<size_t>(W)};
-            if (!cached_image_chw.is_valid() || cached_image_chw.shape() != image_shape) {
-                cached_image_chw = core::Tensor::empty(image_shape, core::Device::CUDA, core::DataType::Float32);
-            }
-            if (cached_image_chw.stream() != fwd_stream) {
-                cached_image_chw.set_stream(fwd_stream);
+            // BAND returns a dedicated [3, H, W] allocation so consecutive views never alias TLS memory.
+            core::Tensor band_image_chw;
+            float* render_colors_ptr_out = nullptr;
+            if (is_band) {
+                band_image_chw = core::Tensor::empty(image_shape, core::Device::CUDA, core::DataType::Float32);
+                band_image_chw.set_stream(fwd_stream);
+                render_colors_ptr_out = band_image_chw.ptr<float>();
+            } else {
+                if (!cached_image_chw.is_valid() || cached_image_chw.shape() != image_shape) {
+                    cached_image_chw = core::Tensor::empty(image_shape, core::Device::CUDA, core::DataType::Float32);
+                }
+                if (cached_image_chw.stream() != fwd_stream) {
+                    cached_image_chw.set_stream(fwd_stream);
+                }
+                render_colors_ptr_out = cached_image_chw.ptr<float>();
             }
             const core::TensorShape alpha_shape = {1UL, static_cast<size_t>(H), static_cast<size_t>(W)};
             if (!cached_alpha_chw.is_valid() || cached_alpha_chw.shape() != alpha_shape) {
@@ -1127,7 +1150,6 @@ namespace geosun::splat::training {
             if (cached_alpha_chw.stream() != fwd_stream) {
                 cached_alpha_chw.set_stream(fwd_stream);
             }
-            float* const render_colors_ptr_out = cached_image_chw.ptr<float>();
             float* const render_alphas_ptr_out = cached_alpha_chw.ptr<float>();
 
             // Setup result struct
@@ -1377,6 +1399,9 @@ namespace geosun::splat::training {
             case GsplatRenderMode::RGB:
                 render_output.image = cached_image_chw;
                 break;
+            case GsplatRenderMode::BAND:
+                render_output.image = std::move(band_image_chw);
+                break;
             case GsplatRenderMode::D:
                 render_output.depth = cached_image_chw;
                 break;
@@ -1489,7 +1514,7 @@ namespace geosun::splat::training {
             if (vis_gids_direct_in_cache && gsplat_thread_caches.vis_gids.is_valid()) {
                 ctx.vis_gids = gsplat_thread_caches.vis_gids;
             }
-            ctx.chunk_culling_enabled = (chunk_cull_mode != ChunkCullMode::Off);
+            ctx.chunk_culling_enabled = (effective_chunk_cull_mode != ChunkCullMode::Off);
 
             // Save settings
             ctx.N = N;
@@ -1619,6 +1644,9 @@ namespace geosun::splat::training {
         const bool couple_normal_alpha) {
         if (out_mrnf_fused_applied != nullptr) {
             *out_mrnf_fused_applied = false;
+        }
+        if (ctx.render_mode == GsplatRenderMode::BAND) {
+            throw std::invalid_argument("gsplat_rasterize_backward: BAND render mode is forward-only");
         }
 
         // Get arena for temporary allocations

@@ -34,12 +34,13 @@ namespace geosun::splat::training {
 
     // Render modes for gsplat rasterizer
     enum class GsplatRenderMode {
-        RGB = 0,    // RGB only
-        D = 1,      // Depth only
-        ED = 2,     // Expected depth
-        RGB_D = 3,  // RGB + depth
-        RGB_ED = 4, // RGB + expected depth
-        RGB_D_N = 5 // RGB + accumulated depth + camera-space normals + accumulated squared depth
+        RGB = 0,     // RGB only
+        D = 1,       // Depth only
+        ED = 2,      // Expected depth
+        RGB_D = 3,   // RGB + depth
+        RGB_ED = 4,  // RGB + expected depth
+        RGB_D_N = 5, // RGB + accumulated depth + camera-space normals + accumulated squared depth
+        BAND = 6     // Forward-only 3-channel occupancy line (m0, c0, c1) for mesh extraction
     };
 
     // Forward pass context - holds raw pointers needed for backward (arena allocated)
