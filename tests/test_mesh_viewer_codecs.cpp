@@ -3,11 +3,15 @@
 
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "mesh/export/osgb_writer.hpp"
 #include "mesh/export/ply_writer.hpp"
+#include "mesh/reader/osgb_reader.hpp"
 #include "mesh/reader/ply_mesh_reader.hpp"
+#include "mesh/texture/page_store.hpp"
 
 #include <glm/glm.hpp>
 #include <gtest/gtest.h>
+#include <zlib.h>
 
 #include <chrono>
 #include <cmath>
@@ -499,6 +503,792 @@ namespace {
             "3 0 1 2\n");
         const auto uv_res = mesh::load_ply_mesh(big_uv_path);
         EXPECT_FALSE(uv_res.has_value());
+    }
+
+    // -------------------------------------------------------------------------
+    // OsgbReaderTest helpers & cases
+    // -------------------------------------------------------------------------
+
+    class SyntheticOsgWriter {
+    public:
+        explicit SyntheticOsgWriter(const bool use_brackets) : use_brackets_(use_brackets) {}
+
+        [[nodiscard]] const std::vector<std::uint8_t>& data() const noexcept { return buf_; }
+
+        template <typename T>
+        void pod(const T& v) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+            buf_.insert(buf_.end(), p, p + sizeof(T));
+        }
+
+        void bytes(const void* src, const std::size_t n) {
+            if (n > 0u) {
+                const auto* p = static_cast<const std::uint8_t*>(src);
+                buf_.insert(buf_.end(), p, p + n);
+            }
+        }
+
+        void boolean(const bool v) {
+            buf_.push_back(v ? std::uint8_t{1u} : std::uint8_t{0u});
+        }
+
+        void str(const std::string_view s) {
+            pod(static_cast<std::int32_t>(s.size()));
+            if (!s.empty()) {
+                bytes(s.data(), s.size());
+            }
+        }
+
+        void begin_bracket() {
+            if (!use_brackets_) {
+                return;
+            }
+            brackets_.push_back(buf_.size());
+            pod(std::int32_t{0});
+        }
+
+        void end_bracket() {
+            if (!use_brackets_) {
+                return;
+            }
+            const std::size_t start = brackets_.back();
+            brackets_.pop_back();
+            const auto size = static_cast<std::int32_t>(buf_.size() - start);
+            std::memcpy(buf_.data() + start, &size, sizeof(size));
+        }
+
+        void object_fields() {
+            str({});               // Name
+            pod(std::int32_t{1});  // DataVariance = STATIC
+            boolean(false);        // UserDataContainer
+        }
+
+        void node_fields() {
+            boolean(false); // InitialBound
+            boolean(false); // ComputeBoundingSphereCallback
+            boolean(false); // UpdateCallback
+            boolean(false); // EventCallback
+            boolean(false); // CullCallback
+            boolean(true);  // CullingActive
+            pod(std::uint32_t{0xFFFFFFFFu});
+            boolean(false); // StateSet
+        }
+
+        void write_image_inline_data(
+            const std::uint32_t id,
+            const std::uint32_t version,
+            const std::string_view file_name,
+            const std::int32_t s,
+            const std::int32_t t,
+            const std::int32_t internal_format,
+            const std::int32_t pixel_format,
+            const std::vector<std::uint8_t>& payload,
+            const std::vector<std::uint32_t>& mip_offsets) {
+            if (version >= 95u) {
+                str("osg::Image");
+            }
+            pod(id);
+            str(file_name);
+            pod(std::int32_t{1}); // STORE_INLINE
+            pod(std::int32_t{0}); // IMAGE_INLINE_DATA
+            pod(std::int32_t{0}); // origin = BOTTOM_LEFT
+            pod(s);
+            pod(t);
+            pod(std::int32_t{1}); // r = 1
+            pod(internal_format);
+            pod(pixel_format);
+            pod(std::int32_t{0x1401}); // GL_UNSIGNED_BYTE
+            pod(std::int32_t{1});      // packing
+            pod(std::int32_t{0});      // allocation mode
+            pod(static_cast<std::uint32_t>(payload.size()));
+            bytes(payload.data(), payload.size());
+            pod(static_cast<std::uint32_t>(mip_offsets.size()));
+            for (const std::uint32_t off : mip_offsets) {
+                pod(off);
+            }
+            begin_bracket();
+            object_fields();
+            end_bracket();
+        }
+
+        void write_texture2d_with_image(
+            const std::uint32_t tex_id,
+            const std::uint32_t img_id,
+            const std::uint32_t version,
+            const std::string_view file_name,
+            const std::int32_t s,
+            const std::int32_t t,
+            const std::int32_t internal_format,
+            const std::int32_t pixel_format,
+            const std::vector<std::uint8_t>& payload,
+            const std::vector<std::uint32_t>& mip_offsets) {
+            str("osg::Texture2D");
+            pod(tex_id);
+            begin_bracket();
+            object_fields();
+            boolean(false); // StateAttribute UpdateCallback
+            boolean(false); // StateAttribute EventCallback
+            boolean(true);
+            pod(std::uint32_t{0x812Fu}); // WRAP_S
+            boolean(true);
+            pod(std::uint32_t{0x812Fu}); // WRAP_T
+            boolean(true);
+            pod(std::uint32_t{0x812Fu}); // WRAP_R
+            boolean(true);
+            pod(std::uint32_t{0x2703u}); // MIN_FILTER
+            boolean(true);
+            pod(std::uint32_t{0x2601u}); // MAG_FILTER
+            pod(4.0f);                   // MaxAnisotropy
+            boolean(true);               // UseHardwareMipMapGeneration
+            boolean(false);              // UnRefImageDataAfterApply
+            boolean(false);              // ClientStorageHint
+            boolean(true);               // ResizeNonPowerOfTwoHint
+            const double border[4] = {0.0, 0.0, 0.0, 0.0};
+            bytes(border, sizeof(border));
+            pod(std::int32_t{0});        // BorderWidth
+            pod(std::int32_t{0});        // InternalFormatMode
+            boolean(false);              // InternalFormat
+            boolean(false);              // SourceFormat
+            boolean(false);              // SourceType
+            boolean(false);              // ShadowComparison
+            pod(std::int32_t{0x0203});   // GL_LEQUAL
+            pod(std::int32_t{0x1909});   // GL_LUMINANCE
+            pod(0.0f);                   // ShadowAmbient
+            if (version >= 95u) {
+                boolean(false);          // ImageAttachment
+            }
+            if (version >= 108u) {
+                const std::int32_t swizzle[4] = {0x1903, 0x1904, 0x1905, 0x1906};
+                bytes(swizzle, sizeof(swizzle));
+            }
+            boolean(true); // has Image
+            write_image_inline_data(img_id, version, file_name, s, t, internal_format, pixel_format, payload, mip_offsets);
+            pod(std::int32_t{0}); // TextureWidth
+            pod(std::int32_t{0}); // TextureHeight
+            end_bracket();
+        }
+
+        void write_stateset_with_tex(
+            const std::uint32_t ss_id,
+            const std::uint32_t tex_id,
+            const std::uint32_t img_id,
+            const std::uint32_t version,
+            const std::string_view file_name,
+            const std::int32_t s,
+            const std::int32_t t,
+            const std::int32_t internal_format,
+            const std::int32_t pixel_format,
+            const std::vector<std::uint8_t>& payload,
+            const std::vector<std::uint32_t>& mip_offsets) {
+            str("osg::StateSet");
+            pod(ss_id);
+            begin_bracket();
+            object_fields();
+            boolean(false); // ModeList
+            boolean(false); // AttributeList
+            boolean(false); // TextureModeList
+            boolean(true);  // TextureAttributeList
+            pod(std::uint32_t{1});
+            begin_bracket();
+            pod(std::uint32_t{1});
+            begin_bracket();
+            write_texture2d_with_image(
+                tex_id, img_id, version, file_name, s, t, internal_format, pixel_format, payload, mip_offsets);
+            pod(std::int32_t{1}); // ON
+            end_bracket();
+            end_bracket();
+            boolean(false);       // UniformList
+            pod(std::int32_t{0}); // RenderingHint
+            pod(std::int32_t{0}); // RenderBinMode
+            pod(std::int32_t{0}); // BinNumber
+            str({});              // BinName
+            boolean(true);        // NestRenderBins
+            boolean(false);       // UpdateCallback
+            boolean(false);       // EventCallback
+            end_bracket();
+        }
+
+        void write_vec3_array_object(const std::uint32_t id, const std::vector<glm::vec3>& vals) {
+            str("osg::Vec3Array");
+            pod(id);
+            begin_bracket();
+            object_fields();
+            pod(std::int32_t{4}); // BIND_PER_VERTEX
+            boolean(false);       // Normalize
+            boolean(false);       // PreserveDataType
+            pod(static_cast<std::uint32_t>(vals.size()));
+            begin_bracket();
+            bytes(vals.data(), vals.size() * sizeof(glm::vec3));
+            end_bracket();
+            end_bracket();
+        }
+
+        void write_vec2_array_object(const std::uint32_t id, const std::vector<glm::vec2>& vals) {
+            str("osg::Vec2Array");
+            pod(id);
+            begin_bracket();
+            object_fields();
+            pod(std::int32_t{4}); // BIND_PER_VERTEX
+            boolean(false);       // Normalize
+            boolean(false);       // PreserveDataType
+            pod(static_cast<std::uint32_t>(vals.size()));
+            begin_bracket();
+            bytes(vals.data(), vals.size() * sizeof(glm::vec2));
+            end_bracket();
+            end_bracket();
+        }
+
+        void write_drawable_fields_with_stateset(
+            const std::uint32_t ss_id,
+            const std::uint32_t tex_id,
+            const std::uint32_t img_id,
+            const std::uint32_t version,
+            const std::string_view file_name,
+            const std::int32_t s,
+            const std::int32_t t,
+            const std::int32_t internal_format,
+            const std::int32_t pixel_format,
+            const std::vector<std::uint8_t>& payload,
+            const std::vector<std::uint32_t>& mip_offsets) {
+            boolean(true); // StateSet
+            write_stateset_with_tex(
+                ss_id, tex_id, img_id, version, file_name, s, t, internal_format, pixel_format, payload, mip_offsets);
+            boolean(false); // InitialBound
+            boolean(false); // ComputeBoundingBoxCallback
+            boolean(false); // Shape
+            boolean(true);  // SupportsDisplayList
+            boolean(false); // UseDisplayList
+            boolean(true);  // UseVertexBufferObjects
+            boolean(false); // UpdateCallback
+            boolean(false); // EventCallback
+            boolean(false); // CullCallback
+            boolean(false); // DrawCallback
+        }
+
+    private:
+        bool use_brackets_ = false;
+        std::vector<std::uint8_t> buf_;
+        std::vector<std::size_t> brackets_;
+    };
+
+    void write_synthetic_osgb(
+        const fs::path& path,
+        const std::uint32_t version,
+        const std::uint32_t attributes,
+        const std::vector<std::uint8_t>& payload,
+        const bool compress_zlib = true) {
+        std::string file;
+        append_le<std::uint32_t>(file, 0x6C910EA1u);
+        append_le<std::uint32_t>(file, 0x1AFB4545u);
+        append_le<std::uint32_t>(file, 1u); // WRITE_SCENE
+        append_le<std::uint32_t>(file, version);
+        append_le<std::uint32_t>(file, attributes);
+        if (compress_zlib) {
+            append_le<std::uint32_t>(file, 4u);
+            file.append("zlib", 4);
+            z_stream strm{};
+            ASSERT_EQ(deflateInit2(&strm, 6, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY), Z_OK);
+            strm.next_in = const_cast<Bytef*>(payload.data());
+            strm.avail_in = static_cast<uInt>(payload.size());
+            std::uint8_t chunk[16384];
+            int ret = Z_OK;
+            do {
+                strm.next_out = chunk;
+                strm.avail_out = sizeof(chunk);
+                ret = deflate(&strm, Z_FINISH);
+                ASSERT_NE(ret, Z_STREAM_ERROR);
+                const std::size_t have = sizeof(chunk) - strm.avail_out;
+                file.append(reinterpret_cast<const char*>(chunk), have);
+            } while (strm.avail_out == 0u);
+            deflateEnd(&strm);
+            ASSERT_EQ(ret, Z_STREAM_END);
+        } else {
+            append_le<std::uint32_t>(file, 1u);
+            file.push_back('0');
+            file.append(reinterpret_cast<const char*>(payload.data()), payload.size());
+        }
+        write_bytes_file(path, file);
+    }
+
+    TEST(OsgbReaderTest, RoundTripsWriterV91TreeAndMetadata) {
+        ScopedTempDir temp("osgb_roundtrip");
+        const fs::path osgb_dir = temp.path / geosun::splat::core::utf8_to_path("倾斜测试");
+
+        // Create a 2-level HLOD tree with 1 macro-root and 2 children.
+        const glm::dvec3 root_origin(1500.5, -2400.25, 30.75);
+        mesh::HlodTree tree;
+        tree.leaf_size_m = 20.0f;
+        tree.macro_tile_size_m = 40.0f;
+        tree.max_depth = 1;
+
+        auto make_quad = [](const glm::dvec3& origin, const std::int32_t page) {
+            mesh::TriangleMesh m;
+            m.vertices = {
+                {static_cast<float>(origin.x - 1.0), static_cast<float>(origin.y - 1.0), static_cast<float>(origin.z)},
+                {static_cast<float>(origin.x + 1.0), static_cast<float>(origin.y - 1.0), static_cast<float>(origin.z)},
+                {static_cast<float>(origin.x + 1.0), static_cast<float>(origin.y + 1.0), static_cast<float>(origin.z)},
+                {static_cast<float>(origin.x - 1.0), static_cast<float>(origin.y + 1.0), static_cast<float>(origin.z)},
+            };
+            m.normals = {{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}};
+            m.uvs = {{0.1f, 0.2f}, {0.9f, 0.2f}, {0.9f, 0.8f}, {0.1f, 0.8f}};
+            m.faces = {{0u, 1u, 2u}, {0u, 2u, 3u}};
+            m.face_page = {page, page};
+            return m;
+        };
+
+        mesh::HlodNode root;
+        root.id = "Tile_+000_+000";
+        root.level = 0;
+        root.local_origin = root_origin;
+        root.sphere_center = root_origin;
+        root.sphere_radius = 15.0;
+        root.switch_px = 640.0f;
+        root.mesh = make_quad(root_origin, 0);
+        root.children = {1, 2};
+
+        mesh::HlodNode child0;
+        child0.id = "Tile_+000_+000_L1_0";
+        child0.level = 1;
+        child0.local_origin = root_origin + glm::dvec3(-5.0, 0.0, 0.0);
+        child0.sphere_center = child0.local_origin;
+        child0.sphere_radius = 8.0;
+        child0.mesh = make_quad(child0.local_origin, 0);
+
+        mesh::HlodNode child1;
+        child1.id = "Tile_+000_+000_L1_1";
+        child1.level = 1;
+        child1.local_origin = root_origin + glm::dvec3(5.0, 0.0, 0.0);
+        child1.sphere_center = child1.local_origin;
+        child1.sphere_radius = 8.0;
+        child1.mesh = make_quad(child1.local_origin, 0);
+
+        tree.nodes = {std::move(root), std::move(child0), std::move(child1)};
+        tree.macro_roots = {0};
+
+        auto store_res = mesh::PageStore::create(temp.path, 3u, 64u * 1024u);
+        ASSERT_TRUE(store_res.has_value()) << store_res.error();
+        auto store = std::move(*store_res);
+        std::vector<std::uint8_t> rgb(32u * 32u * 3u, 180u);
+        for (std::size_t p = 0; p < 3u; ++p) {
+            ASSERT_TRUE(store->write_rgb_encode_jpeg(p, rgb.data(), 32, 32, 90).has_value());
+        }
+
+        mesh::OsgbWriteOptions opts;
+        opts.srs = "ENU:30.5,114.3";
+        opts.srs_origin = glm::dvec3(100.5, 200.25, 15.0);
+        opts.write_metadata = true;
+        ASSERT_TRUE(mesh::write_osgb_hlod_atomic(osgb_dir, tree, *store, opts).has_value());
+
+        EXPECT_TRUE(mesh::is_osgb_directory(osgb_dir));
+
+        const auto manifest_res = mesh::open_osgb_root(osgb_dir);
+        ASSERT_TRUE(manifest_res.has_value()) << manifest_res.error();
+        ASSERT_TRUE(manifest_res->metadata.has_value());
+        EXPECT_EQ(manifest_res->metadata->srs, "ENU:30.5,114.3");
+        ASSERT_TRUE(manifest_res->metadata->srs_origin.has_value());
+        EXPECT_DOUBLE_EQ(manifest_res->metadata->srs_origin->x, 100.5);
+        EXPECT_DOUBLE_EQ(manifest_res->metadata->srs_origin->y, 200.25);
+        EXPECT_DOUBLE_EQ(manifest_res->metadata->srs_origin->z, 15.0);
+        ASSERT_EQ(manifest_res->roots.size(), 1u);
+
+        const auto tile_res = mesh::read_osgb_tile(manifest_res->roots[0].file_path);
+        ASSERT_TRUE(tile_res.has_value()) << tile_res.error();
+        EXPECT_EQ(tile_res->osg_version, 91u);
+        ASSERT_EQ(tile_res->textures.size(), 1u);
+        EXPECT_EQ(tile_res->textures[0].format, mesh::OsgbTextureFormat::Rgba8);
+        EXPECT_EQ(tile_res->textures[0].width, 32u);
+        EXPECT_EQ(tile_res->textures[0].height, 32u);
+        ASSERT_EQ(tile_res->textures[0].mips.size(), 1u);
+        EXPECT_EQ(tile_res->textures[0].bytes.size(), 32u * 32u * 4u);
+
+        ASSERT_EQ(tile_res->batches.size(), 1u);
+        const auto& batch = tile_res->batches[0];
+        EXPECT_EQ(batch.texture_index, 0);
+        EXPECT_DOUBLE_EQ(batch.local_origin.x, root_origin.x);
+        EXPECT_DOUBLE_EQ(batch.local_origin.y, root_origin.y);
+        EXPECT_DOUBLE_EQ(batch.local_origin.z, root_origin.z);
+        ASSERT_EQ(batch.uvs.size(), 4u);
+        EXPECT_NEAR(batch.uvs[0].x, 0.1f, 1e-5f);
+        EXPECT_NEAR(batch.uvs[0].y, 0.2f, 1e-5f); // double V-flip restores original top-down UV
+        EXPECT_NEAR(batch.uvs[2].x, 0.9f, 1e-5f);
+        EXPECT_NEAR(batch.uvs[2].y, 0.8f, 1e-5f);
+        EXPECT_TRUE(tile_res->has_bounds);
+        EXPECT_NEAR(tile_res->world_aabb_min.x, root_origin.x - 1.0, 1e-4);
+        EXPECT_NEAR(tile_res->world_aabb_max.x, root_origin.x + 1.0, 1e-4);
+
+        ASSERT_EQ(tile_res->paged_lods.size(), 1u);
+        const auto& plod = tile_res->paged_lods[0];
+        EXPECT_EQ(plod.range_mode, mesh::OsgbRangeMode::PixelSizeOnScreen);
+        EXPECT_TRUE(plod.has_inline_range);
+        EXPECT_FLOAT_EQ(plod.inline_range_min, 0.0f);
+        EXPECT_FLOAT_EQ(plod.inline_range_max, 640.0f);
+        ASSERT_EQ(plod.external_children.size(), 2u);
+        EXPECT_FLOAT_EQ(plod.external_children[0].range_min, 640.0f);
+        for (const auto& child : plod.external_children) {
+            const auto child_tile = mesh::read_osgb_tile(child.file_path);
+            ASSERT_TRUE(child_tile.has_value()) << child_tile.error();
+            EXPECT_EQ(child_tile->osg_version, 91u);
+            EXPECT_EQ(child_tile->batches.size(), 1u);
+            EXPECT_TRUE(child_tile->paged_lods.empty());
+        }
+
+        // Verify shared object_id texture deduplication across two drawables in one Geode.
+        SyntheticOsgWriter w(false);
+        std::vector<std::uint8_t> dxt_img(64u, 0xAAu); // 8x8 DXT5 (64 bytes)
+        w.str("osg::Geode");
+        w.pod(1u);
+        w.object_fields();
+        w.node_fields();
+        w.boolean(true);
+        w.pod(std::uint32_t{2}); // 2 Geometries sharing tex_id=10
+        for (std::uint32_t gi = 0; gi < 2u; ++gi) {
+            w.str("osg::Geometry");
+            w.pod(2u + gi * 10u);
+            w.object_fields();
+            w.boolean(true); // StateSet
+            w.str("osg::StateSet");
+            w.pod(3u + gi * 10u);
+            w.object_fields();
+            w.boolean(false); // ModeList
+            w.boolean(false); // AttributeList
+            w.boolean(false); // TextureModeList
+            w.boolean(true);  // TextureAttributeList
+            w.pod(std::uint32_t{1});
+            w.pod(std::uint32_t{1});
+            if (gi == 0u) {
+                w.write_texture2d_with_image(
+                    10u, 11u, 91u, "shared.dxt5", 8, 8, 0x83F3, 0x83F3, dxt_img, {});
+            } else {
+                w.str("osg::Texture2D");
+                w.pod(10u); // reuse existing Texture2D object ID
+            }
+            w.pod(std::int32_t{1}); // ON
+            w.boolean(false);       // UniformList
+            w.pod(std::int32_t{0});
+            w.pod(std::int32_t{0});
+            w.pod(std::int32_t{0});
+            w.str({});
+            w.boolean(true);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false); // Drawable InitialBound
+            w.boolean(false); // ComputeBoundingBoxCallback
+            w.boolean(false); // Shape
+            w.boolean(true);
+            w.boolean(false);
+            w.boolean(true);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            // PrimitiveSetList (v91)
+            w.pod(std::uint32_t{1});
+            w.pod(std::int32_t{54}); // ID_DRAWELEMENTS_UINT
+            w.pod(std::int32_t{4});  // GL_TRIANGLES
+            w.pod(std::int32_t{3});
+            const std::uint32_t idx[3] = {0u, 1u, 2u};
+            w.bytes(idx, sizeof(idx));
+            // VertexData
+            w.boolean(true);
+            w.boolean(true);
+            w.pod(100u + gi);
+            w.pod(std::int32_t{16}); // ID_VEC3_ARRAY
+            w.pod(std::int32_t{3});
+            const glm::vec3 verts[3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+            w.bytes(verts, sizeof(verts));
+            w.boolean(false);
+            w.pod(std::int32_t{4});
+            w.pod(std::int32_t{0});
+            w.boolean(false); // NormalData
+            w.boolean(false); // ColorData
+            w.boolean(false); // SecondaryColorData
+            w.boolean(false); // FogCoordData
+            w.boolean(false); // TexCoordData
+            w.boolean(false); // VertexAttribData
+            w.boolean(false); // FastPathHint
+        }
+        const fs::path dedup_path = temp.path / "dedup_shared_tex.osgb";
+        write_synthetic_osgb(dedup_path, 91u, 0u, w.data());
+        const auto dedup_res = mesh::read_osgb_tile(dedup_path);
+        ASSERT_TRUE(dedup_res.has_value()) << dedup_res.error();
+        EXPECT_EQ(dedup_res->textures.size(), 1u);
+        ASSERT_EQ(dedup_res->batches.size(), 2u);
+        EXPECT_EQ(dedup_res->batches[0].texture_index, 0);
+        EXPECT_EQ(dedup_res->batches[1].texture_index, 0);
+    }
+
+    TEST(OsgbReaderTest, ParsesV112ObjectArraysBinaryBracketsAndDxt1Dxt5Mips) {
+        ScopedTempDir temp("osgb_v112");
+        const fs::path tile_path = temp.path / "v112_dxt.osgb";
+
+        std::vector<std::uint8_t> dxt1_bytes(160u, 0x33u); // 16x16 (128 B) + 8x8 (32 B)
+        std::vector<std::uint8_t> dxt5_bytes(64u, 0x77u);  // 8x8 (64 B)
+
+        SyntheticOsgWriter w(true); // attributes = 0x04 binary block brackets
+        w.str("osg::Geode");
+        w.pod(1u);
+        w.begin_bracket();
+        w.object_fields();
+        w.node_fields();
+        w.boolean(true);
+        w.pod(std::uint32_t{2});
+        w.begin_bracket();
+
+        const std::vector<glm::vec3> verts = {{0.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}};
+        const std::vector<glm::vec2> uvs = {{0.0f, 0.25f}, {1.0f, 0.25f}, {0.0f, 0.75f}};
+        const std::uint32_t indices[3] = {0u, 1u, 2u};
+
+        // Geometry 0: DXT1 16x16 with 2 mips (128 B + 32 B)
+        w.str("osg::Geometry");
+        w.pod(2u);
+        w.begin_bracket();
+        w.object_fields();
+        w.write_drawable_fields_with_stateset(
+            3u, 4u, 5u, 112u, "mip_dxt1.dds", 16, 16, 0x83F0, 0x83F0, dxt1_bytes, {128u});
+        // PrimitiveSetList (v112: numInstances included!)
+        w.pod(std::uint32_t{1});
+        w.begin_bracket();
+        w.pod(std::int32_t{54}); // ID_DRAWELEMENTS_UINT
+        w.pod(std::int32_t{4});  // GL_TRIANGLES
+        w.pod(std::uint32_t{1}); // numInstances
+        w.pod(std::int32_t{3});
+        w.bytes(indices, sizeof(indices));
+        w.end_bracket();
+        // v112 object-serialized VertexArray
+        w.boolean(true);
+        w.write_vec3_array_object(6u, verts);
+        w.boolean(false); // NormalArray
+        w.boolean(false); // ColorArray
+        w.boolean(false); // SecondaryColorArray
+        w.boolean(false); // FogCoordArray
+        w.boolean(true);  // TexCoordArrayList
+        w.pod(std::uint32_t{1});
+        w.begin_bracket();
+        w.write_vec2_array_object(7u, uvs);
+        w.end_bracket();
+        w.boolean(false); // VertexAttribArrayList
+        w.end_bracket();  // Geometry 0
+
+        // Geometry 1: DXT5 8x8 with 1 mip (64 B)
+        w.str("osg::Geometry");
+        w.pod(12u);
+        w.begin_bracket();
+        w.object_fields();
+        w.write_drawable_fields_with_stateset(
+            13u, 14u, 15u, 112u, "single_dxt5.dds", 8, 8, 0x83F3, 0x83F3, dxt5_bytes, {});
+        w.pod(std::uint32_t{1});
+        w.begin_bracket();
+        w.pod(std::int32_t{54});
+        w.pod(std::int32_t{4});
+        w.pod(std::uint32_t{2}); // numInstances
+        w.pod(std::int32_t{3});
+        w.bytes(indices, sizeof(indices));
+        w.end_bracket();
+        w.boolean(true);
+        w.write_vec3_array_object(16u, verts);
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false);
+        w.boolean(false); // TexCoordArrayList
+        w.boolean(false); // VertexAttribArrayList
+        w.end_bracket();  // Geometry 1
+
+        w.end_bracket(); // Drawables
+        w.end_bracket(); // Geode
+
+        write_synthetic_osgb(tile_path, 112u, 0x04u, w.data());
+
+        const auto parsed = mesh::read_osgb_tile(tile_path);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_EQ(parsed->osg_version, 112u);
+        ASSERT_EQ(parsed->textures.size(), 2u);
+
+        const auto& tex0 = parsed->textures[0];
+        EXPECT_EQ(tex0.format, mesh::OsgbTextureFormat::Bc1);
+        EXPECT_EQ(tex0.width, 16u);
+        EXPECT_EQ(tex0.height, 16u);
+        ASSERT_EQ(tex0.mips.size(), 2u);
+        EXPECT_EQ(tex0.mips[0].width, 16u);
+        EXPECT_EQ(tex0.mips[0].height, 16u);
+        EXPECT_EQ(tex0.mips[0].row_pitch, 32u); // 4 blocks * 8 B
+        EXPECT_EQ(tex0.mips[0].byte_offset, 0u);
+        EXPECT_EQ(tex0.mips[0].byte_size, 128u);
+        EXPECT_EQ(tex0.mips[1].width, 8u);
+        EXPECT_EQ(tex0.mips[1].height, 8u);
+        EXPECT_EQ(tex0.mips[1].row_pitch, 16u); // 2 blocks * 8 B
+        EXPECT_EQ(tex0.mips[1].byte_offset, 128u);
+        EXPECT_EQ(tex0.mips[1].byte_size, 32u);
+
+        const auto& tex1 = parsed->textures[1];
+        EXPECT_EQ(tex1.format, mesh::OsgbTextureFormat::Bc3);
+        EXPECT_EQ(tex1.width, 8u);
+        EXPECT_EQ(tex1.height, 8u);
+        ASSERT_EQ(tex1.mips.size(), 1u);
+        EXPECT_EQ(tex1.mips[0].row_pitch, 32u); // 2 blocks * 16 B
+        EXPECT_EQ(tex1.mips[0].byte_size, 64u);
+
+        ASSERT_EQ(parsed->batches.size(), 2u);
+        EXPECT_EQ(parsed->batches[0].indices, (std::vector<std::uint32_t>{0u, 1u, 2u}));
+        ASSERT_EQ(parsed->batches[0].uvs.size(), 3u);
+        EXPECT_NEAR(parsed->batches[0].uvs[0].y, 0.75f, 1e-5f); // V-flipped 0.25 -> 0.75
+        EXPECT_EQ(parsed->batches[0].texture_index, 0);
+        EXPECT_EQ(parsed->batches[1].texture_index, 1);
+    }
+
+    TEST(OsgbReaderTest, SynthesizesVirtualRootForDataDirectoryWithoutModelOsgb) {
+        ScopedTempDir temp("osgb_virtual_root");
+        const fs::path osgb_dir = temp.path / "no_model_osgb";
+
+        mesh::HlodTree tree;
+        mesh::HlodNode root;
+        root.id = "Tile_+000_+000";
+        root.local_origin = {0.0, 0.0, 0.0};
+        root.sphere_center = {0.0, 0.0, 0.0};
+        root.sphere_radius = 5.0;
+        root.mesh.vertices = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        root.mesh.normals = {{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}};
+        root.mesh.faces = {{0u, 1u, 2u}};
+        tree.nodes = {std::move(root)};
+        tree.macro_roots = {0};
+
+        auto store_res = mesh::PageStore::create(temp.path, 1u, 4096u);
+        ASSERT_TRUE(store_res.has_value()) << store_res.error();
+        mesh::OsgbWriteOptions opts;
+        opts.write_metadata = false;
+        ASSERT_TRUE(mesh::write_osgb_hlod_atomic(osgb_dir, tree, **store_res, opts).has_value());
+
+        std::error_code ec;
+        nfs::remove(osgb_dir / "Model.osgb", ec);
+        ASSERT_FALSE(ec);
+        ASSERT_FALSE(nfs::exists(osgb_dir / "Model.osgb"));
+
+        EXPECT_TRUE(mesh::is_osgb_directory(osgb_dir));
+        const auto manifest = mesh::open_osgb_root(osgb_dir);
+        ASSERT_TRUE(manifest.has_value()) << manifest.error();
+        ASSERT_EQ(manifest->roots.size(), 1u);
+        EXPECT_EQ(manifest->roots[0].file_path.filename(), "Tile_+000_+000.osgb");
+
+        // A SceneBundle / COLMAP directory containing scene.dat must return false.
+        const fs::path colmap_dir = temp.path / "scene_bundle";
+        write_bytes_file(colmap_dir / "scene.dat", "GSB1");
+        write_bytes_file(colmap_dir / "Model.osgb", "dummy");
+        EXPECT_FALSE(mesh::is_osgb_directory(colmap_dir));
+    }
+
+    TEST(OsgbReaderTest, RejectsPathTraversalUnsupportedVersionAndTruncatedDxt) {
+        ScopedTempDir temp("osgb_reject");
+
+        auto make_pagedlod_payload = [](const std::string_view child_name) {
+            SyntheticOsgWriter w(false);
+            w.str("osg::PagedLOD");
+            w.pod(1u);
+            w.object_fields();
+            w.node_fields();
+            w.pod(std::int32_t{1}); // USER_DEFINED_CENTER
+            w.boolean(true);
+            w.pod(0.0);
+            w.pod(0.0);
+            w.pod(0.0);
+            w.pod(10.0);
+            w.pod(std::int32_t{1}); // PIXEL_SIZE_ON_SCREEN
+            w.boolean(true);
+            w.pod(std::uint32_t{1});
+            w.pod(0.0f);
+            w.pod(100.0f);
+            w.boolean(true);  // DatabasePath
+            w.boolean(false); // empty
+            w.pod(std::uint32_t{0});
+            w.boolean(false);
+            w.boolean(true);
+            w.pod(std::uint32_t{1});
+            w.str(child_name);
+            w.pod(std::uint32_t{1});
+            w.pod(0.0f);
+            w.pod(1.0f);
+            w.boolean(false); // no inline children
+            return w.data();
+        };
+
+        // 1. Path traversal in PagedLOD child filename.
+        const fs::path trav1 = temp.path / "trav_dotdot.osgb";
+        write_synthetic_osgb(trav1, 91u, 0u, make_pagedlod_payload("../evil.osgb"));
+        EXPECT_FALSE(mesh::read_osgb_tile(trav1).has_value());
+
+        const fs::path trav2 = temp.path / "trav_abs.osgb";
+        write_synthetic_osgb(trav2, 91u, 0u, make_pagedlod_payload("C:/evil.osgb"));
+        EXPECT_FALSE(mesh::read_osgb_tile(trav2).has_value());
+
+        // 2. Unsupported OSG versions (142 and 70).
+        const fs::path ver142 = temp.path / "ver142.osgb";
+        write_synthetic_osgb(ver142, 142u, 0u, make_pagedlod_payload("ok.osgb"));
+        EXPECT_FALSE(mesh::read_osgb_tile(ver142).has_value());
+
+        const fs::path ver70 = temp.path / "ver70.osgb";
+        write_synthetic_osgb(ver70, 70u, 0u, make_pagedlod_payload("ok.osgb"));
+        EXPECT_FALSE(mesh::read_osgb_tile(ver70).has_value());
+
+        // 3. Corrupt zlib bytes.
+        const fs::path bad_zlib = temp.path / "bad_zlib.osgb";
+        std::string corrupt;
+        append_le<std::uint32_t>(corrupt, 0x6C910EA1u);
+        append_le<std::uint32_t>(corrupt, 0x1AFB4545u);
+        append_le<std::uint32_t>(corrupt, 1u);
+        append_le<std::uint32_t>(corrupt, 91u);
+        append_le<std::uint32_t>(corrupt, 0u);
+        append_le<std::uint32_t>(corrupt, 4u);
+        corrupt.append("zlib", 4);
+        corrupt.append("\x1F\x8B\xDE\xAD\xBE\xEF\x00\x00", 8);
+        write_bytes_file(bad_zlib, corrupt);
+        EXPECT_FALSE(mesh::read_osgb_tile(bad_zlib).has_value());
+
+        // Helper for single-image Texture2D tile inside Geode.
+        auto make_single_img_tile = [](
+                                        const std::int32_t s,
+                                        const std::int32_t t,
+                                        const std::int32_t fmt,
+                                        const std::vector<std::uint8_t>& img_bytes,
+                                        const std::vector<std::uint32_t>& mips) {
+            SyntheticOsgWriter w(false);
+            w.str("osg::Geode");
+            w.pod(1u);
+            w.object_fields();
+            w.node_fields();
+            w.boolean(true);
+            w.pod(std::uint32_t{1});
+            w.str("osg::Geometry");
+            w.pod(2u);
+            w.object_fields();
+            w.write_drawable_fields_with_stateset(3u, 4u, 5u, 91u, "bad.dds", s, t, fmt, fmt, img_bytes, mips);
+            w.pod(std::uint32_t{0}); // PrimitiveSetList
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false); // FastPathHint
+            return w.data();
+        };
+
+        // 4. Truncated DXT1 buffer (8x8 expects 32 B, provide 16 B).
+        const fs::path trunc_dxt = temp.path / "trunc_dxt1.osgb";
+        write_synthetic_osgb(
+            trunc_dxt, 91u, 0u, make_single_img_tile(8, 8, 0x83F0, std::vector<std::uint8_t>(16u, 0u), {}));
+        EXPECT_FALSE(mesh::read_osgb_tile(trunc_dxt).has_value());
+
+        // 5. Non-4-aligned top-level DXT1 width (width = 6).
+        const fs::path unaligned_dxt = temp.path / "unaligned_dxt1.osgb";
+        write_synthetic_osgb(
+            unaligned_dxt, 91u, 0u, make_single_img_tile(6, 4, 0x83F0, std::vector<std::uint8_t>(16u, 0u), {}));
+        EXPECT_FALSE(mesh::read_osgb_tile(unaligned_dxt).has_value());
+
+        // 6. Unknown GL compressed format (0x8E8C BC7).
+        const fs::path bc7 = temp.path / "unknown_bc7.osgb";
+        write_synthetic_osgb(
+            bc7, 91u, 0u, make_single_img_tile(4, 4, 0x8E8C, std::vector<std::uint8_t>(16u, 0u), {}));
+        EXPECT_FALSE(mesh::read_osgb_tile(bc7).has_value());
     }
 
 } // namespace
