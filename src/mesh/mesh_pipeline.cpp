@@ -663,7 +663,7 @@ namespace geosun::splat::mesh {
                     : ((settings.preset == MeshQualityPreset::High) ? 0.6f : 0.9f);
             const float max_world_err =
                 (settings.simplify_error > 0.0f) ? settings.simplify_error : (auto_err_factor * resolved_voxel);
-            const std::size_t raw_faces_before_simp = mesh.faces.size();
+            [[maybe_unused]] const std::size_t raw_faces_before_simp = mesh.faces.size();
             const std::size_t min_target =
                 (settings.target_faces > 0u) ? std::min(settings.target_faces, mesh.faces.size()) : 4u;
             if (max_world_err > 0.0f && mesh.faces.size() > min_target) {

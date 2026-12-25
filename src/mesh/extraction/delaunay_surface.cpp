@@ -708,12 +708,11 @@ namespace geosun::splat::mesh {
             const double block_margin =
                 static_cast<double>(options.edge_ceiling_factor) * static_cast<double>(options.spacing_floor);
             const std::vector<KdBox> boxes = build_balanced_kd_boxes(kd_target);
-            const std::size_t open_count = points.size() - sample_count;
             LOG_INFO("Mesh: KD-blocked Delaunay using {} blocks (~{:.2f}M pts/block, {:.3f} m halo, {} camera anchors)",
                      boxes.size(),
                      static_cast<double>(sample_count) / (1e6 * static_cast<double>(std::max<std::size_t>(boxes.size(), 1u))),
                      block_margin,
-                     open_count);
+                     points.size() - sample_count);
 
             std::vector<std::uint32_t> local_to_global;
             std::vector<double> flat_local;
