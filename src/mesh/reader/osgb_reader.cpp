@@ -22,8 +22,8 @@
 #include <limits>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace geosun::splat::mesh {
@@ -48,6 +48,7 @@ namespace geosun::splat::mesh {
         constexpr std::uint32_t kMaxDomains = 1024u;
         constexpr std::uint32_t kMaxMipLevels = 32u;
         constexpr std::uint32_t kMaxContainerEntries = 1048576u;
+        constexpr std::uint64_t kMaxTotalTileIndices = 64000000u;
         constexpr int kMaxRecursionDepth = 128;
 
         constexpr std::int32_t kImageInlineData = 0;
@@ -501,6 +502,92 @@ namespace geosun::splat::mesh {
             return payload;
         }
 
+        void flip_dxt_block_vertical(
+            std::uint8_t* block,
+            const OsgbTextureFormat format,
+            const std::uint32_t active_h) noexcept {
+            if (active_h <= 1u) {
+                return;
+            }
+            auto flip_color_indices = [active_h](std::uint8_t* idx) noexcept {
+                if (active_h >= 4u) {
+                    std::swap(idx[0], idx[3]);
+                    std::swap(idx[1], idx[2]);
+                } else if (active_h == 3u) {
+                    std::swap(idx[0], idx[2]);
+                } else if (active_h == 2u) {
+                    std::swap(idx[0], idx[1]);
+                }
+            };
+            if (format == OsgbTextureFormat::Bc1) {
+                // DXT1 block: [0..1] color0, [2..3] color1, [4..7] 4 rows x 4x2-bit color indices.
+                flip_color_indices(block + 4u);
+                return;
+            }
+            // DXT5 block: [0..1] alpha0/1, [2..7] 4 rows x 4x3-bit (12-bit) alpha indices,
+            // [8..11] color0/1, [12..15] 4 rows x 4x2-bit color indices.
+            std::uint64_t alpha_bits = 0u;
+            for (int i = 0; i < 6; ++i) {
+                alpha_bits |= static_cast<std::uint64_t>(block[2u + static_cast<std::size_t>(i)])
+                              << (static_cast<unsigned>(i) * 8u);
+            }
+            std::array<std::uint16_t, 4> rows = {
+                static_cast<std::uint16_t>((alpha_bits >> 0u) & 0x0FFFu),
+                static_cast<std::uint16_t>((alpha_bits >> 12u) & 0x0FFFu),
+                static_cast<std::uint16_t>((alpha_bits >> 24u) & 0x0FFFu),
+                static_cast<std::uint16_t>((alpha_bits >> 36u) & 0x0FFFu),
+            };
+            if (active_h >= 4u) {
+                std::swap(rows[0], rows[3]);
+                std::swap(rows[1], rows[2]);
+            } else if (active_h == 3u) {
+                std::swap(rows[0], rows[2]);
+            } else if (active_h == 2u) {
+                std::swap(rows[0], rows[1]);
+            }
+            const std::uint64_t flipped_bits =
+                static_cast<std::uint64_t>(rows[0]) |
+                (static_cast<std::uint64_t>(rows[1]) << 12u) |
+                (static_cast<std::uint64_t>(rows[2]) << 24u) |
+                (static_cast<std::uint64_t>(rows[3]) << 36u);
+            for (int i = 0; i < 6; ++i) {
+                block[2u + static_cast<std::size_t>(i)] =
+                    static_cast<std::uint8_t>((flipped_bits >> (static_cast<unsigned>(i) * 8u)) & 0xFFu);
+            }
+            flip_color_indices(block + 12u);
+        }
+
+        void flip_dxt_mip_vertical(
+            std::uint8_t* mip_data,
+            const OsgbTextureFormat format,
+            const std::uint32_t mip_w,
+            const std::uint32_t mip_h,
+            const std::uint32_t row_pitch,
+            const std::uint32_t block_bytes) {
+            const std::uint32_t blocks_x = (mip_w + 3u) / 4u;
+            const std::uint32_t blocks_y = (mip_h + 3u) / 4u;
+            std::vector<std::uint8_t> row_tmp;
+            if (blocks_y > 1u) {
+                row_tmp.resize(row_pitch);
+                for (std::uint32_t by = 0u; by < blocks_y / 2u; ++by) {
+                    const std::uint32_t opp_by = blocks_y - 1u - by;
+                    std::uint8_t* top = mip_data + static_cast<std::size_t>(by) * row_pitch;
+                    std::uint8_t* bot = mip_data + static_cast<std::size_t>(opp_by) * row_pitch;
+                    std::memcpy(row_tmp.data(), top, row_pitch);
+                    std::memcpy(top, bot, row_pitch);
+                    std::memcpy(bot, row_tmp.data(), row_pitch);
+                }
+            }
+            for (std::uint32_t by = 0u; by < blocks_y; ++by) {
+                const std::uint32_t orig_by = (blocks_y > 1u) ? (blocks_y - 1u - by) : by;
+                const std::uint32_t active_h = std::min(4u, mip_h - orig_by * 4u);
+                std::uint8_t* row = mip_data + static_cast<std::size_t>(by) * row_pitch;
+                for (std::uint32_t bx = 0u; bx < blocks_x; ++bx) {
+                    flip_dxt_block_vertical(row + static_cast<std::size_t>(bx) * block_bytes, format, active_h);
+                }
+            }
+        }
+
         [[nodiscard]] std::expected<OsgbTexturePayload, std::string> parse_inline_raw_image(
             const std::int32_t origin,
             const std::int32_t s,
@@ -592,6 +679,17 @@ namespace geosun::splat::mesh {
                     expected_total += expected_sz;
                 }
                 payload.bytes = raw;
+                if (origin == 0) { // OpenGL BOTTOM_LEFT -> D3D11 TOP_LEFT
+                    for (const OsgbMipLevel& mip : payload.mips) {
+                        flip_dxt_mip_vertical(
+                            payload.bytes.data() + mip.byte_offset,
+                            bc_fmt,
+                            mip.width,
+                            mip.height,
+                            mip.row_pitch,
+                            block_bytes);
+                    }
+                }
                 return payload;
             }
 
@@ -718,6 +816,18 @@ namespace geosun::splat::mesh {
             bool has_indices = false;
         };
 
+        struct CachedImage {
+            int texture_index = -1;
+        };
+
+        struct CachedTexture {
+            int texture_index = -1;
+        };
+
+        struct CachedStateSet {
+            int texture_index = -1;
+        };
+
         struct CachedGeometry {
             std::vector<glm::vec3> positions;
             std::vector<glm::vec3> normals;
@@ -727,6 +837,24 @@ namespace geosun::splat::mesh {
             int texture_index = -1;
             bool has_vertex_colors = false;
         };
+
+        struct CachedNodeSubtree {
+            std::vector<OsgbDrawBatch> batches;
+            std::vector<bool> batch_is_absolute;
+            std::vector<OsgbPagedLodInfo> paged_lods;
+            std::vector<bool> plod_is_absolute;
+        };
+
+        struct CachedGenericSkipped {};
+
+        using CachedObject = std::variant<
+            CachedImage,
+            CachedTexture,
+            CachedStateSet,
+            CachedGeometry,
+            CachedNodeSubtree,
+            CachedGenericSkipped,
+            ParsedArray>;
 
         struct BracketFrame {
             std::size_t start_pos = 0u;
@@ -933,10 +1061,13 @@ namespace geosun::splat::mesh {
                 if (!read_pod(id)) {
                     return std::unexpected("Truncated object UniqueID");
                 }
-                if (id == 0u || seen_generic_ids_.contains(id)) {
+                if (id == 0u) {
                     return {};
                 }
-                seen_generic_ids_.insert(id);
+                if (object_cache_.contains(id)) {
+                    return {};
+                }
+                object_cache_.emplace(id, CachedGenericSkipped{});
                 if (auto b = read_begin_bracket(); !b) {
                     return b;
                 }
@@ -1012,8 +1143,13 @@ namespace geosun::splat::mesh {
                 if (id == 0u) {
                     return -1;
                 }
-                if (const auto it = image_cache_.find(id); it != image_cache_.end()) {
-                    return it->second;
+                if (const auto it = object_cache_.find(id); it != object_cache_.end()) {
+                    const auto* cached = std::get_if<CachedImage>(&it->second);
+                    if (cached == nullptr) {
+                        return std::unexpected(std::format(
+                            "OSGB UniqueID {} already bound to incompatible object type (expected Image)", id));
+                    }
+                    return cached->texture_index;
                 }
 
                 auto file_name = read_string();
@@ -1116,7 +1252,7 @@ namespace geosun::splat::mesh {
 
                 const int tex_idx = static_cast<int>(tile_.textures.size());
                 tile_.textures.push_back(std::move(tex_payload));
-                image_cache_.emplace(id, tex_idx);
+                object_cache_.emplace(id, CachedImage{.texture_index = tex_idx});
                 return tex_idx;
             }
 
@@ -1138,8 +1274,13 @@ namespace geosun::splat::mesh {
                 if (id == 0u) {
                     return -1;
                 }
-                if (const auto it = texture_cache_.find(id); it != texture_cache_.end()) {
-                    return it->second;
+                if (const auto it = object_cache_.find(id); it != object_cache_.end()) {
+                    const auto* cached = std::get_if<CachedTexture>(&it->second);
+                    if (cached == nullptr) {
+                        return std::unexpected(std::format(
+                            "OSGB UniqueID {} already bound to incompatible object type (expected Texture)", id));
+                    }
+                    return cached->texture_index;
                 }
 
                 if (auto b = read_begin_bracket(); !b) {
@@ -1151,7 +1292,7 @@ namespace geosun::splat::mesh {
                         return std::unexpected(std::format(
                             "Unsupported texture attribute class '{}': {}", *cls, e.error()));
                     }
-                    texture_cache_.emplace(id, -1);
+                    object_cache_.emplace(id, CachedTexture{.texture_index = -1});
                     return -1;
                 }
 
@@ -1247,7 +1388,7 @@ namespace geosun::splat::mesh {
                     return std::unexpected(e.error());
                 }
 
-                texture_cache_.emplace(id, tex_idx);
+                object_cache_.emplace(id, CachedTexture{.texture_index = tex_idx});
                 return tex_idx;
             }
 
@@ -1269,8 +1410,13 @@ namespace geosun::splat::mesh {
                 if (id == 0u) {
                     return -1;
                 }
-                if (const auto it = stateset_cache_.find(id); it != stateset_cache_.end()) {
-                    return it->second;
+                if (const auto it = object_cache_.find(id); it != object_cache_.end()) {
+                    const auto* cached = std::get_if<CachedStateSet>(&it->second);
+                    if (cached == nullptr) {
+                        return std::unexpected(std::format(
+                            "OSGB UniqueID {} already bound to incompatible object type (expected StateSet)", id));
+                    }
+                    return cached->texture_index;
                 }
 
                 if (auto b = read_begin_bracket(); !b) {
@@ -1280,7 +1426,7 @@ namespace geosun::splat::mesh {
                     if (auto e = advance_to_end_bracket(); !e) {
                         return std::unexpected(e.error());
                     }
-                    stateset_cache_.emplace(id, -1);
+                    object_cache_.emplace(id, CachedStateSet{.texture_index = -1});
                     return -1;
                 }
                 if (auto r = skip_object_fields(depth + 1); !r) {
@@ -1466,7 +1612,7 @@ namespace geosun::splat::mesh {
                 if (auto e = read_end_bracket(); !e) {
                     return std::unexpected(e.error());
                 }
-                stateset_cache_.emplace(id, tex_idx);
+                object_cache_.emplace(id, CachedStateSet{.texture_index = tex_idx});
                 return tex_idx;
             }
 
@@ -1766,8 +1912,13 @@ namespace geosun::splat::mesh {
                 if (id == 0u) {
                     return ParsedArray{};
                 }
-                if (const auto it = array_cache_.find(id); it != array_cache_.end()) {
-                    return it->second;
+                if (const auto it = object_cache_.find(id); it != object_cache_.end()) {
+                    const auto* cached = std::get_if<ParsedArray>(&it->second);
+                    if (cached == nullptr) {
+                        return std::unexpected(std::format(
+                            "OSGB UniqueID {} already bound to incompatible object type (expected Array)", id));
+                    }
+                    return *cached;
                 }
                 if (auto b = read_begin_bracket(); !b) {
                     return std::unexpected(b.error());
@@ -1800,7 +1951,7 @@ namespace geosun::splat::mesh {
                     if (auto e = advance_to_end_bracket(); !e) {
                         return std::unexpected(e.error());
                     }
-                    array_cache_.emplace(id, ParsedArray{});
+                    object_cache_.emplace(id, ParsedArray{});
                     return ParsedArray{};
                 } else {
                     return std::unexpected(std::format("Unsupported OSGB Array class '{}'", *cls));
@@ -1838,14 +1989,15 @@ namespace geosun::splat::mesh {
                 if (auto e = read_end_bracket(); !e) {
                     return std::unexpected(e.error());
                 }
-                array_cache_.emplace(id, *arr);
+                object_cache_.emplace(id, *arr);
                 return *arr;
             }
 
             static std::expected<void, std::string> append_primitives_as_triangles(
                 const std::int32_t mode,
                 const std::vector<std::uint32_t>& raw_indices,
-                std::vector<std::uint32_t>& dst) {
+                std::vector<std::uint32_t>& dst,
+                std::uint64_t& total_tile_indices) {
                 if (raw_indices.empty()) {
                     return {};
                 }
@@ -1854,6 +2006,12 @@ namespace geosun::splat::mesh {
                         return std::unexpected(std::format(
                             "GL_TRIANGLES index count {} is not a multiple of 3", raw_indices.size()));
                     }
+                    const std::uint64_t add = static_cast<std::uint64_t>(raw_indices.size());
+                    if (add > kMaxTotalTileIndices - total_tile_indices) {
+                        return std::unexpected(std::format(
+                            "OSGB tile cumulative index count exceeds budget ({})", kMaxTotalTileIndices));
+                    }
+                    total_tile_indices += add;
                     dst.insert(dst.end(), raw_indices.begin(), raw_indices.end());
                     return {};
                 }
@@ -1861,6 +2019,13 @@ namespace geosun::splat::mesh {
                     if (raw_indices.size() < 3u) {
                         return std::unexpected("GL_TRIANGLE_STRIP has fewer than 3 indices");
                     }
+                    const std::uint64_t tri_count = static_cast<std::uint64_t>(raw_indices.size() - 2u);
+                    if (tri_count > (kMaxTotalTileIndices - total_tile_indices) / 3u) {
+                        return std::unexpected(std::format(
+                            "OSGB tile cumulative index count exceeds budget ({})", kMaxTotalTileIndices));
+                    }
+                    total_tile_indices += tri_count * 3u;
+                    dst.reserve(dst.size() + static_cast<std::size_t>(tri_count * 3u));
                     for (std::size_t i = 0u; i + 2u < raw_indices.size(); ++i) {
                         if ((i & 1u) == 0u) {
                             dst.push_back(raw_indices[i]);
@@ -1878,6 +2043,13 @@ namespace geosun::splat::mesh {
                     if (raw_indices.size() < 3u) {
                         return std::unexpected("GL_TRIANGLE_FAN has fewer than 3 indices");
                     }
+                    const std::uint64_t tri_count = static_cast<std::uint64_t>(raw_indices.size() - 2u);
+                    if (tri_count > (kMaxTotalTileIndices - total_tile_indices) / 3u) {
+                        return std::unexpected(std::format(
+                            "OSGB tile cumulative index count exceeds budget ({})", kMaxTotalTileIndices));
+                    }
+                    total_tile_indices += tri_count * 3u;
+                    dst.reserve(dst.size() + static_cast<std::size_t>(tri_count * 3u));
                     const std::uint32_t anchor = raw_indices[0];
                     for (std::size_t i = 1u; i + 1u < raw_indices.size(); ++i) {
                         dst.push_back(anchor);
@@ -1910,11 +2082,17 @@ namespace geosun::splat::mesh {
                         static_cast<std::uint32_t>(count) > kMaxContainerEntries) {
                         return std::unexpected("Invalid OSGB DrawArrays range");
                     }
-                    raw.reserve(static_cast<std::size_t>(count));
-                    for (std::int32_t i = 0; i < count; ++i) {
-                        raw.push_back(static_cast<std::uint32_t>(first + i));
+                    const std::uint64_t ufirst = static_cast<std::uint64_t>(first);
+                    const std::uint64_t ucount = static_cast<std::uint64_t>(count);
+                    if (ucount > 0u &&
+                        (ufirst + (ucount - 1u)) > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+                        return std::unexpected("OSGB DrawArrays index range overflows uint32");
                     }
-                    return append_primitives_as_triangles(mode, raw, out_indices);
+                    raw.reserve(static_cast<std::size_t>(ucount));
+                    for (std::uint64_t i = 0u; i < ucount; ++i) {
+                        raw.push_back(static_cast<std::uint32_t>(ufirst + i));
+                    }
+                    return append_primitives_as_triangles(mode, raw, out_indices, total_tile_indices_);
                 }
                 if (prim_type == kIdDrawArrayLength) {
                     std::int32_t first = 0;
@@ -1926,18 +2104,24 @@ namespace geosun::splat::mesh {
                     if (auto b = read_begin_bracket(); !b) {
                         return b;
                     }
-                    std::uint32_t cursor = static_cast<std::uint32_t>(first);
+                    std::uint64_t cursor = static_cast<std::uint64_t>(first);
                     for (std::uint32_t i = 0u; i < num_lengths; ++i) {
                         std::int32_t len = 0;
                         if (!read_pod(len) || len < 0 || static_cast<std::uint32_t>(len) > kMaxContainerEntries) {
                             return std::unexpected("Invalid OSGB DrawArrayLengths entry");
                         }
-                        raw.clear();
-                        raw.reserve(static_cast<std::size_t>(len));
-                        for (std::int32_t k = 0; k < len; ++k) {
-                            raw.push_back(cursor++);
+                        const std::uint64_t ulen = static_cast<std::uint64_t>(len);
+                        if (ulen > 0u &&
+                            (cursor + (ulen - 1u)) > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+                            return std::unexpected("OSGB DrawArrayLengths index range overflows uint32");
                         }
-                        if (auto r = append_primitives_as_triangles(mode, raw, out_indices); !r) {
+                        raw.clear();
+                        raw.reserve(static_cast<std::size_t>(ulen));
+                        for (std::uint64_t k = 0u; k < ulen; ++k) {
+                            raw.push_back(static_cast<std::uint32_t>(cursor + k));
+                        }
+                        cursor += ulen;
+                        if (auto r = append_primitives_as_triangles(mode, raw, out_indices, total_tile_indices_); !r) {
                             return r;
                         }
                     }
@@ -1956,7 +2140,7 @@ namespace geosun::splat::mesh {
                         }
                         raw[static_cast<std::size_t>(i)] = idx;
                     }
-                    return append_primitives_as_triangles(mode, raw, out_indices);
+                    return append_primitives_as_triangles(mode, raw, out_indices, total_tile_indices_);
                 }
                 if (prim_type == kIdDrawElementsUShort) {
                     std::int32_t count = 0;
@@ -1972,7 +2156,7 @@ namespace geosun::splat::mesh {
                         }
                         raw[static_cast<std::size_t>(i)] = idx;
                     }
-                    return append_primitives_as_triangles(mode, raw, out_indices);
+                    return append_primitives_as_triangles(mode, raw, out_indices, total_tile_indices_);
                 }
                 if (prim_type == kIdDrawElementsUInt) {
                     std::int32_t count = 0;
@@ -1986,7 +2170,7 @@ namespace geosun::splat::mesh {
                             static_cast<std::size_t>(count) * sizeof(std::uint32_t))) {
                         return std::unexpected("Truncated OSGB DrawElementsUInt");
                     }
-                    return append_primitives_as_triangles(mode, raw, out_indices);
+                    return append_primitives_as_triangles(mode, raw, out_indices, total_tile_indices_);
                 }
                 return std::unexpected(std::format("Unsupported OSGB PrimitiveSet type {}", prim_type));
             }
@@ -1994,9 +2178,18 @@ namespace geosun::splat::mesh {
             [[nodiscard]] std::expected<void, std::string> emit_batch(
                 const CachedGeometry& geom,
                 const glm::dmat4& world_transform,
-                const int fallback_texture_index) {
+                const int fallback_texture_index,
+                const bool count_indices) {
                 if (geom.positions.empty() || geom.indices.empty()) {
                     return {};
+                }
+                if (count_indices) {
+                    const std::uint64_t add = static_cast<std::uint64_t>(geom.indices.size());
+                    if (add > kMaxTotalTileIndices - total_tile_indices_) {
+                        return std::unexpected(std::format(
+                            "OSGB tile cumulative index count exceeds budget ({})", kMaxTotalTileIndices));
+                    }
+                    total_tile_indices_ += add;
                 }
                 const std::size_t nv = geom.positions.size();
                 if (!geom.normals.empty() && geom.normals.size() != nv) {
@@ -2076,8 +2269,13 @@ namespace geosun::splat::mesh {
                 if (id == 0u) {
                     return {};
                 }
-                if (const auto it = geometry_cache_.find(id); it != geometry_cache_.end()) {
-                    return emit_batch(it->second, world_transform, inherited_tex_idx);
+                if (const auto it = object_cache_.find(id); it != object_cache_.end()) {
+                    const auto* cached = std::get_if<CachedGeometry>(&it->second);
+                    if (cached == nullptr) {
+                        return std::unexpected(std::format(
+                            "OSGB UniqueID {} already bound to incompatible object type (expected Geometry)", id));
+                    }
+                    return emit_batch(*cached, world_transform, inherited_tex_idx, true);
                 }
 
                 if (auto b = read_begin_bracket(); !b) {
@@ -2351,9 +2549,9 @@ namespace geosun::splat::mesh {
                     uv.y = 1.0f - uv.y;
                 }
 
-                auto [it, inserted] = geometry_cache_.emplace(id, std::move(geom));
+                auto [it, inserted] = object_cache_.emplace(id, std::move(geom));
                 (void)inserted;
-                return emit_batch(it->second, world_transform, inherited_tex_idx);
+                return emit_batch(std::get<CachedGeometry>(it->second), world_transform, inherited_tex_idx, false);
             }
 
             struct LodFields {
@@ -2427,6 +2625,137 @@ namespace geosun::splat::mesh {
                 return lf;
             }
 
+            void recompute_tile_bounds() {
+                glm::dvec3 tile_min(std::numeric_limits<double>::infinity());
+                glm::dvec3 tile_max(-std::numeric_limits<double>::infinity());
+                bool any = false;
+                for (const auto& batch : tile_.batches) {
+                    tile_min = glm::min(tile_min, batch.world_aabb_min);
+                    tile_max = glm::max(tile_max, batch.world_aabb_max);
+                    any = true;
+                }
+                if (any) {
+                    tile_.world_aabb_min = tile_min;
+                    tile_.world_aabb_max = tile_max;
+                    tile_.has_bounds = true;
+                }
+            }
+
+            [[nodiscard]] std::expected<void, std::string> apply_transform_to_range(
+                const std::size_t batch_start,
+                const std::size_t plod_start,
+                const glm::dmat4& transform,
+                const bool mark_absolute) {
+                if (!is_finite_dmat4(transform)) {
+                    return std::unexpected("Non-finite transform in OSGB scene graph");
+                }
+                bool updated_any_batch = false;
+                for (std::size_t bi = batch_start; bi < tile_.batches.size(); ++bi) {
+                    if (batch_is_absolute_[bi]) {
+                        continue;
+                    }
+                    updated_any_batch = true;
+                    auto& batch = tile_.batches[bi];
+                    batch.world_transform = transform * batch.world_transform;
+                    batch.local_origin = glm::dvec3(
+                        batch.world_transform[3][0],
+                        batch.world_transform[3][1],
+                        batch.world_transform[3][2]);
+                    glm::dvec3 aabb_min(std::numeric_limits<double>::infinity());
+                    glm::dvec3 aabb_max(-std::numeric_limits<double>::infinity());
+                    for (const glm::vec3& p : batch.positions) {
+                        const glm::dvec4 wp4 = batch.world_transform * glm::dvec4(
+                            static_cast<double>(p.x), static_cast<double>(p.y), static_cast<double>(p.z), 1.0);
+                        const glm::dvec3 wp(wp4.x, wp4.y, wp4.z);
+                        if (!is_finite_dvec3(wp)) {
+                            return std::unexpected("Non-finite transformed vertex position after MatrixTransform");
+                        }
+                        aabb_min = glm::min(aabb_min, wp);
+                        aabb_max = glm::max(aabb_max, wp);
+                    }
+                    batch.world_aabb_min = aabb_min;
+                    batch.world_aabb_max = aabb_max;
+                    if (mark_absolute) {
+                        batch_is_absolute_[bi] = true;
+                    }
+                }
+                if (updated_any_batch) {
+                    recompute_tile_bounds();
+                }
+
+                const double sx = glm::length(glm::dvec3(transform[0]));
+                const double sy = glm::length(glm::dvec3(transform[1]));
+                const double sz = glm::length(glm::dvec3(transform[2]));
+                const double max_scale = std::max({sx, sy, sz});
+                for (std::size_t pi = plod_start; pi < tile_.paged_lods.size(); ++pi) {
+                    if (plod_is_absolute_[pi]) {
+                        continue;
+                    }
+                    auto& plod = tile_.paged_lods[pi];
+                    const glm::dvec4 wc4 = transform * glm::dvec4(plod.world_center, 1.0);
+                    plod.world_transform = transform * plod.world_transform;
+                    plod.world_center = {wc4.x, wc4.y, wc4.z};
+                    plod.world_radius *= max_scale;
+                    if (!is_finite_dmat4(plod.world_transform) ||
+                        !is_finite_dvec3(plod.world_center) ||
+                        !std::isfinite(plod.world_radius)) {
+                        return std::unexpected("Non-finite PagedLOD bounding sphere after MatrixTransform");
+                    }
+                    if (mark_absolute) {
+                        plod_is_absolute_[pi] = true;
+                    }
+                }
+                return {};
+            }
+
+            [[nodiscard]] CachedNodeSubtree snapshot_subtree(
+                const std::size_t batch_start,
+                const std::size_t plod_start) const {
+                CachedNodeSubtree sub;
+                sub.batches.assign(
+                    tile_.batches.begin() + static_cast<std::ptrdiff_t>(batch_start),
+                    tile_.batches.end());
+                sub.batch_is_absolute.assign(
+                    batch_is_absolute_.begin() + static_cast<std::ptrdiff_t>(batch_start),
+                    batch_is_absolute_.end());
+                sub.paged_lods.assign(
+                    tile_.paged_lods.begin() + static_cast<std::ptrdiff_t>(plod_start),
+                    tile_.paged_lods.end());
+                sub.plod_is_absolute.assign(
+                    plod_is_absolute_.begin() + static_cast<std::ptrdiff_t>(plod_start),
+                    plod_is_absolute_.end());
+                return sub;
+            }
+
+            [[nodiscard]] std::expected<void, std::string> replay_node_subtree(
+                const CachedNodeSubtree& sub,
+                const glm::dmat4& parent_world) {
+                if (sub.batches.size() > kMaxContainerEntries ||
+                    tile_.batches.size() > kMaxContainerEntries - sub.batches.size()) {
+                    return std::unexpected("OSGB instanced batch count exceeds limit");
+                }
+                std::uint64_t add_indices = 0u;
+                for (const auto& b : sub.batches) {
+                    const std::uint64_t sz = static_cast<std::uint64_t>(b.indices.size());
+                    if (sz > kMaxTotalTileIndices - total_tile_indices_ - add_indices) {
+                        return std::unexpected(std::format(
+                            "OSGB tile cumulative index count exceeds budget ({})", kMaxTotalTileIndices));
+                    }
+                    add_indices += sz;
+                }
+                total_tile_indices_ += add_indices;
+
+                const std::size_t batch_start = tile_.batches.size();
+                const std::size_t plod_start = tile_.paged_lods.size();
+                tile_.batches.insert(tile_.batches.end(), sub.batches.begin(), sub.batches.end());
+                batch_is_absolute_.insert(
+                    batch_is_absolute_.end(), sub.batch_is_absolute.begin(), sub.batch_is_absolute.end());
+                tile_.paged_lods.insert(tile_.paged_lods.end(), sub.paged_lods.begin(), sub.paged_lods.end());
+                plod_is_absolute_.insert(
+                    plod_is_absolute_.end(), sub.plod_is_absolute.begin(), sub.plod_is_absolute.end());
+                return apply_transform_to_range(batch_start, plod_start, parent_world, false);
+            }
+
             [[nodiscard]] std::expected<void, std::string> read_scene_object(
                 const glm::dmat4& parent_world,
                 const int inherited_tex_idx,
@@ -2453,10 +2782,17 @@ namespace geosun::splat::mesh {
                     return read_geometry(id, parent_world, inherited_tex_idx, depth);
                 }
 
-                if (seen_node_ids_.contains(id)) {
-                    return {};
+                if (const auto it = object_cache_.find(id); it != object_cache_.end()) {
+                    const auto* sub = std::get_if<CachedNodeSubtree>(&it->second);
+                    if (sub == nullptr) {
+                        return std::unexpected(std::format(
+                            "OSGB UniqueID {} already bound to incompatible object type (expected scene node)", id));
+                    }
+                    return replay_node_subtree(*sub, parent_world);
                 }
-                seen_node_ids_.insert(id);
+
+                const std::size_t batch_start = tile_.batches.size();
+                const std::size_t plod_start = tile_.paged_lods.size();
 
                 if (*cls == "osg::Group") {
                     if (auto b = read_begin_bracket(); !b) {
@@ -2483,7 +2819,7 @@ namespace geosun::splat::mesh {
                             return cb;
                         }
                         for (std::uint32_t i = 0u; i < n; ++i) {
-                            if (auto r = read_scene_object(parent_world, eff_tex, depth + 1); !r) {
+                            if (auto r = read_scene_object(glm::dmat4{1.0}, eff_tex, depth + 1); !r) {
                                 return r;
                             }
                         }
@@ -2491,7 +2827,11 @@ namespace geosun::splat::mesh {
                             return ce;
                         }
                     }
-                    return read_end_bracket();
+                    if (auto e = read_end_bracket(); !e) {
+                        return e;
+                    }
+                    object_cache_.emplace(id, snapshot_subtree(batch_start, plod_start));
+                    return apply_transform_to_range(batch_start, plod_start, parent_world, false);
                 }
 
                 if (*cls == "osg::MatrixTransform") {
@@ -2506,11 +2846,6 @@ namespace geosun::splat::mesh {
                         return std::unexpected(node_tex.error());
                     }
                     const int eff_tex = (*node_tex >= 0) ? *node_tex : inherited_tex_idx;
-
-                    // Record indices of newly added batches & PagedLODs so the MatrixTransform
-                    // (which follows Group::Children in OSG inheritance order) can be applied cleanly.
-                    const std::size_t batch_start = tile_.batches.size();
-                    const std::size_t plod_start = tile_.paged_lods.size();
 
                     auto has_children = read_bool();
                     if (!has_children) {
@@ -2538,6 +2873,9 @@ namespace geosun::splat::mesh {
                     if (!read_pod(ref_frame)) {
                         return std::unexpected("Truncated Transform::ReferenceFrame");
                     }
+                    // Standard OSG2 MatrixTransform serializes Matrixd directly as 16 doubles
+                    // (row-major; translation in elements [12..14] maps to GLM column 3) with no
+                    // in-stream float/double type tag in upstream OpenSceneGraph.
                     glm::dmat4 local_mat(0.0);
                     for (int c = 0; c < 4; ++c) {
                         for (int r = 0; r < 4; ++r) {
@@ -2553,76 +2891,13 @@ namespace geosun::splat::mesh {
                         return e;
                     }
 
-                    const glm::dmat4 combined = (ref_frame == 0) ? (parent_world * local_mat) : local_mat;
-                    if (!is_finite_dmat4(combined)) {
-                        return std::unexpected("Non-finite composed MatrixTransform");
+                    const bool is_abs = (ref_frame != 0);
+                    if (auto ar = apply_transform_to_range(batch_start, plod_start, local_mat, is_abs); !ar) {
+                        return ar;
                     }
-
-                    // Apply combined transform to relative subtree batches and PagedLOD spheres.
-                    bool updated_any_batch = false;
-                    for (std::size_t bi = batch_start; bi < tile_.batches.size(); ++bi) {
-                        if (batch_is_absolute_[bi]) {
-                            continue;
-                        }
-                        updated_any_batch = true;
-                        auto& batch = tile_.batches[bi];
-                        batch.world_transform = combined * batch.world_transform;
-                        batch.local_origin = glm::dvec3(
-                            batch.world_transform[3][0],
-                            batch.world_transform[3][1],
-                            batch.world_transform[3][2]);
-                        glm::dvec3 aabb_min(std::numeric_limits<double>::infinity());
-                        glm::dvec3 aabb_max(-std::numeric_limits<double>::infinity());
-                        for (const glm::vec3& p : batch.positions) {
-                            const glm::dvec4 wp4 = batch.world_transform * glm::dvec4(
-                                static_cast<double>(p.x), static_cast<double>(p.y), static_cast<double>(p.z), 1.0);
-                            const glm::dvec3 wp(wp4.x, wp4.y, wp4.z);
-                            if (!is_finite_dvec3(wp)) {
-                                return std::unexpected("Non-finite transformed vertex position after MatrixTransform");
-                            }
-                            aabb_min = glm::min(aabb_min, wp);
-                            aabb_max = glm::max(aabb_max, wp);
-                        }
-                        batch.world_aabb_min = aabb_min;
-                        batch.world_aabb_max = aabb_max;
-                        if (ref_frame != 0) {
-                            batch_is_absolute_[bi] = true;
-                        }
-                    }
-                    // Recompute overall tile bounds if any batches were updated.
-                    if (updated_any_batch) {
-                        glm::dvec3 tile_min(std::numeric_limits<double>::infinity());
-                        glm::dvec3 tile_max(-std::numeric_limits<double>::infinity());
-                        for (const auto& batch : tile_.batches) {
-                            tile_min = glm::min(tile_min, batch.world_aabb_min);
-                            tile_max = glm::max(tile_max, batch.world_aabb_max);
-                        }
-                        tile_.world_aabb_min = tile_min;
-                        tile_.world_aabb_max = tile_max;
-                        tile_.has_bounds = true;
-                    }
-
-                    const double sx = glm::length(glm::dvec3(combined[0]));
-                    const double sy = glm::length(glm::dvec3(combined[1]));
-                    const double sz = glm::length(glm::dvec3(combined[2]));
-                    const double max_scale = std::max({sx, sy, sz});
-                    for (std::size_t pi = plod_start; pi < tile_.paged_lods.size(); ++pi) {
-                        if (plod_is_absolute_[pi]) {
-                            continue;
-                        }
-                        auto& plod = tile_.paged_lods[pi];
-                        const glm::dvec4 wc4 = combined * glm::dvec4(plod.world_center, 1.0);
-                        plod.world_transform = combined * plod.world_transform;
-                        plod.world_center = {wc4.x, wc4.y, wc4.z};
-                        plod.world_radius *= max_scale;
-                        if (!is_finite_dmat4(plod.world_transform) ||
-                            !is_finite_dvec3(plod.world_center) ||
-                            !std::isfinite(plod.world_radius)) {
-                            return std::unexpected("Non-finite PagedLOD bounding sphere after MatrixTransform");
-                        }
-                        if (ref_frame != 0) {
-                            plod_is_absolute_[pi] = true;
-                        }
+                    object_cache_.emplace(id, snapshot_subtree(batch_start, plod_start));
+                    if (!is_abs) {
+                        return apply_transform_to_range(batch_start, plod_start, parent_world, false);
                     }
                     return {};
                 }
@@ -2652,7 +2927,7 @@ namespace geosun::splat::mesh {
                             return cb;
                         }
                         for (std::uint32_t i = 0u; i < n; ++i) {
-                            if (auto r = read_scene_object(parent_world, eff_tex, depth + 1); !r) {
+                            if (auto r = read_scene_object(glm::dmat4{1.0}, eff_tex, depth + 1); !r) {
                                 return r;
                             }
                         }
@@ -2664,7 +2939,11 @@ namespace geosun::splat::mesh {
                     if (!lf) {
                         return std::unexpected(lf.error());
                     }
-                    return read_end_bracket();
+                    if (auto e = read_end_bracket(); !e) {
+                        return e;
+                    }
+                    object_cache_.emplace(id, snapshot_subtree(batch_start, plod_start));
+                    return apply_transform_to_range(batch_start, plod_start, parent_world, false);
                 }
 
                 if (*cls == "osg::PagedLOD") {
@@ -2764,14 +3043,10 @@ namespace geosun::splat::mesh {
                     }
 
                     OsgbPagedLodInfo info;
-                    info.world_transform = parent_world;
+                    info.world_transform = glm::dmat4{1.0};
                     if (lf->has_sphere) {
-                        const glm::dvec4 wc4 = parent_world * glm::dvec4(lf->local_center, 1.0);
-                        const double sx = glm::length(glm::dvec3(parent_world[0]));
-                        const double sy = glm::length(glm::dvec3(parent_world[1]));
-                        const double sz = glm::length(glm::dvec3(parent_world[2]));
-                        info.world_center = {wc4.x, wc4.y, wc4.z};
-                        info.world_radius = lf->local_radius * std::max({sx, sy, sz});
+                        info.world_center = lf->local_center;
+                        info.world_radius = lf->local_radius;
                     }
                     info.range_mode = lf->range_mode;
 
@@ -2816,7 +3091,7 @@ namespace geosun::splat::mesh {
                             return cb;
                         }
                         for (std::uint32_t i = 0u; i < n; ++i) {
-                            if (auto r = read_scene_object(parent_world, eff_tex, depth + 1); !r) {
+                            if (auto r = read_scene_object(glm::dmat4{1.0}, eff_tex, depth + 1); !r) {
                                 return r;
                             }
                         }
@@ -2824,7 +3099,11 @@ namespace geosun::splat::mesh {
                             return ce;
                         }
                     }
-                    return read_end_bracket();
+                    if (auto e = read_end_bracket(); !e) {
+                        return e;
+                    }
+                    object_cache_.emplace(id, snapshot_subtree(batch_start, plod_start));
+                    return apply_transform_to_range(batch_start, plod_start, parent_world, false);
                 }
 
                 if (*cls == "osg::Geode") {
@@ -2852,7 +3131,7 @@ namespace geosun::splat::mesh {
                             return db;
                         }
                         for (std::uint32_t i = 0u; i < n; ++i) {
-                            if (auto r = read_scene_object(parent_world, eff_tex, depth + 1); !r) {
+                            if (auto r = read_scene_object(glm::dmat4{1.0}, eff_tex, depth + 1); !r) {
                                 return r;
                             }
                         }
@@ -2860,14 +3139,22 @@ namespace geosun::splat::mesh {
                             return de;
                         }
                     }
-                    return read_end_bracket();
+                    if (auto e = read_end_bracket(); !e) {
+                        return e;
+                    }
+                    object_cache_.emplace(id, snapshot_subtree(batch_start, plod_start));
+                    return apply_transform_to_range(batch_start, plod_start, parent_world, false);
                 }
 
                 if (use_brackets_) {
                     if (auto b = read_begin_bracket(); !b) {
                         return b;
                     }
-                    return advance_to_end_bracket();
+                    if (auto e = advance_to_end_bracket(); !e) {
+                        return e;
+                    }
+                    object_cache_.emplace(id, CachedNodeSubtree{});
+                    return {};
                 }
                 return std::unexpected(std::format("Unsupported OSGB scene object class '{}'", *cls));
             }
@@ -2880,13 +3167,12 @@ namespace geosun::splat::mesh {
             std::filesystem::path base_dir_;
             std::vector<BracketFrame> brackets_;
             OsgbParsedTile tile_;
-            std::unordered_map<std::uint32_t, int> image_cache_;
-            std::unordered_map<std::uint32_t, int> texture_cache_;
-            std::unordered_map<std::uint32_t, int> stateset_cache_;
+            // Unified OSG _identifierMap namespace for all osg::Object subclasses
+            // (Image, Texture, StateSet, Geometry, scene nodes, skipped objects, and v >= 112 Arrays).
+            std::unordered_map<std::uint32_t, CachedObject> object_cache_;
+            // Pre-v112 legacy Array IDs occupy a separate table (matching OSG v80-v111 and osgb_writer.cpp).
             std::unordered_map<std::uint32_t, ParsedArray> array_cache_;
-            std::unordered_map<std::uint32_t, CachedGeometry> geometry_cache_;
-            std::unordered_set<std::uint32_t> seen_node_ids_;
-            std::unordered_set<std::uint32_t> seen_generic_ids_;
+            std::uint64_t total_tile_indices_ = 0u;
             std::vector<bool> batch_is_absolute_;
             std::vector<bool> plod_is_absolute_;
         };
