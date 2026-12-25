@@ -154,6 +154,7 @@ namespace lfs::app {
         std::string output_name_str;
         std::string cancel_event_str;
         std::string progress_file_str;
+        std::string config_path_str;
         std::vector<lfs::core::param::OutputFormat> export_formats;
         std::optional<int> cli_iter;
         std::optional<int> cli_max_cap;
@@ -252,6 +253,13 @@ namespace lfs::app {
                 cancel_event_str = std::string(*val);
                 continue;
             }
+            if (flag == "-c" || flag == "--config") {
+                const auto val = consume_value();
+                if (!val)
+                    return std::unexpected(val.error());
+                config_path_str = std::string(*val);
+                continue;
+            }
             if (flag == "--progress-file") {
                 const auto val = consume_value();
                 if (!val)
@@ -299,7 +307,23 @@ namespace lfs::app {
             return std::unexpected("Missing required option: --output-path");
         }
 
-        auto params = std::make_unique<lfs::core::param::TrainingParameters>(default_training_parameters());
+        auto params = [&]() -> std::unique_ptr<lfs::core::param::TrainingParameters> {
+            if (config_path_str.empty()) {
+                return std::make_unique<lfs::core::param::TrainingParameters>(
+                    default_training_parameters());
+            }
+            auto loaded = lfs::core::param::read_training_parameters_from_json(
+                absolute_input_path(config_path_str), default_training_parameters());
+            if (!loaded) {
+                return nullptr;
+            }
+            auto built = std::make_unique<lfs::core::param::TrainingParameters>(std::move(*loaded));
+            built->optimization.config_file = config_path_str;
+            return built;
+        }();
+        if (!params) {
+            return std::unexpected(std::format("Cannot load training config: {}", config_path_str));
+        }
         params->include_provenance = false;
         params->optimization.headless = true;
 
@@ -2468,6 +2492,7 @@ namespace lfs::app {
                         policy_opts.explicit_steps_scaler = steps_scaler_present;
                         policy_opts.explicit_use_depth_loss = bool(use_depth_loss);
                         policy_opts.explicit_use_normal_loss = bool(use_normal_loss);
+                        policy_opts.explicit_normal_consistency_weight = normal_consistency_present;
                         policy_opts.explicit_cropbox = bool(cropbox) || params->cropbox.has_value();
                         policy_opts.lock_full_budget = opt.full_budget_schedule;
                         if (const auto res =

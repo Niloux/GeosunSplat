@@ -43,6 +43,12 @@ namespace lfs::gui {
     }
 
     bool GuiAppContext::startTraining() {
+        if (partition_flow.active()) {
+            banner_error = "分块训练进行中，请等待完成或先停止分块训练";
+            return false;
+        }
+        // GUI 不在相机数超阈值时自动改走分块：单次训练便于在界面里逐步调试，
+        // 需要分块时从侧栏「分块训练」手动进入（headless 仍按阈值自动切换）。
         std::string err;
         if (!session.startTraining(err)) {
             banner_error = err;
@@ -60,6 +66,10 @@ namespace lfs::gui {
     }
 
     bool GuiAppContext::resetTraining() {
+        if (partition_flow.active()) {
+            banner_error = "分块训练进行中，请等待完成或先停止分块训练";
+            return false;
+        }
         std::string err;
         if (!session.resetTraining(err)) {
             banner_error = err;

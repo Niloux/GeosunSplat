@@ -20,6 +20,7 @@ namespace lfs::io {
         bool explicit_steps_scaler = false;
         bool explicit_use_depth_loss = false;
         bool explicit_use_normal_loss = false;
+        bool explicit_normal_consistency_weight = false;
         bool explicit_cropbox = false;
         bool lock_full_budget = false;
         std::optional<double> vram_gb_override;

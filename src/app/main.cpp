@@ -4,6 +4,8 @@
 
 #include "app/cli_parser.hpp"
 #include "app/headless_runner.hpp"
+#include "app/partition_train_cli.hpp"
+#include "app/partition_training.hpp"
 #include "app/runtime_context.hpp"
 #include "core/crash_handler.hpp"
 #include "core/logger.hpp"
@@ -16,8 +18,11 @@
 #include "gui/gui_entry.hpp"
 #endif
 
+#include <cstdio>
+#include <cstdlib>
 #include <print>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -49,6 +54,14 @@ int main(int argc, char* argv[]) {
     constexpr bool gui_available = false;
 #endif
 
+    if (argc > 1 && std::string_view(argv[1]) == "partition-train") {
+        return lfs::app::run_partition_training(argc, argv);
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "mesh") {
+        lfs::core::Logger::get().init(lfs::core::LogLevel::Info);
+        return lfs::app::run_mesh_command(argc, argv, GSPLAT_MIN_SM);
+    }
+
     auto cli_res = lfs::app::parse_cli(argc, argv, gui_available);
     if (!cli_res) {
         std::println(stderr, "Error: {}", cli_res.error());
@@ -79,10 +92,27 @@ int main(int argc, char* argv[]) {
         false);
     lfs::app::initialize_process_diagnostics();
 
-    return lfs::core::run_with_exception_firewall([&cli]() -> int {
+    // 相机数超阈值时 headless 训练同样自动改走分块流程；该环境变量可强制单次训练，
+    // 分块派生的子进程也用它避免再次分块。
+    const bool no_auto_partition = std::getenv(lfs::app::kNoAutoPartitionEnv) != nullptr;
+
+    return lfs::core::run_with_exception_firewall([&cli, no_auto_partition, argc, argv]() -> int {
         switch (cli.mode) {
-        case lfs::app::AppMode::HeadlessTrain:
+        case lfs::app::AppMode::HeadlessTrain: {
+            if (!no_auto_partition && cli.params) {
+                const auto cameras =
+                    lfs::app::count_dataset_cameras(cli.params->dataset.data_path);
+                if (cameras && *cameras > lfs::app::kAutoPartitionCameraThreshold) {
+                    std::println(
+                        "[partition] {} cameras > auto-partition threshold {}: switching to "
+                        "partitioned training",
+                        *cameras, lfs::app::kAutoPartitionCameraThreshold);
+                    std::fflush(stdout);
+                    return lfs::app::run_partition_training(argc, argv, false);
+                }
+            }
             return lfs::app::run_headless_training(std::move(cli.params), GSPLAT_MIN_SM);
+        }
         case lfs::app::AppMode::HeadlessEvalOnly:
 #ifndef GSPLAT_DELIVERY_MODE
             return lfs::app::run_headless_eval_only(std::move(cli.params), GSPLAT_MIN_SM);
