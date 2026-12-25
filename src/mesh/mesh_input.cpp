@@ -8,6 +8,7 @@
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
 #include "core/fisheye_model.hpp"
+#include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
@@ -152,15 +153,36 @@ namespace geosun::splat::mesh {
             throw std::invalid_argument("load_classified_mask_gpu requires positive width and height");
         }
         const core::TensorShape out_shape({static_cast<size_t>(height), static_cast<size_t>(width)});
+        auto make_all_keep_on_stream = [&]() {
+            auto out = core::Tensor::empty(out_shape, core::Device::CUDA, core::DataType::UInt8);
+            if (out.stream() != stream) {
+                out.set_stream(stream);
+            }
+            const std::size_t bytes =
+                static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
+            if (const cudaError_t err = cudaMemsetAsync(
+                    out.ptr<std::uint8_t>(),
+                    static_cast<int>(MaskPixelClass::Keep),
+                    bytes,
+                    stream);
+                err != cudaSuccess) {
+                throw std::runtime_error(std::format(
+                    "cudaMemsetAsync failed for Keep mask: {}", cudaGetErrorString(err)));
+            }
+            return out;
+        };
+
         if (mask_mode == core::param::MaskMode::None || !camera.has_mask()) {
-            return core::Tensor::full(
-                out_shape,
-                static_cast<float>(MaskPixelClass::Keep),
-                core::Device::CUDA,
-                core::DataType::UInt8);
+            return make_all_keep_on_stream();
         }
 
         const bool sai = (mask_mode == core::param::MaskMode::SegmentAndIgnore);
+        bool effective_invert = invert;
+        if (sai && invert) {
+            LOG_WARN("invert_masks is ignored in SegmentAndIgnore mode (would scramble the mask bands)");
+            effective_invert = false;
+        }
+
         core::Tensor raw;
         if (camera.has_in_memory_mask()) {
             raw = camera.raw_mask_tensor();
@@ -180,11 +202,7 @@ namespace geosun::splat::mesh {
         } else {
             const auto path = camera.mask_path();
             if (path.empty()) {
-                return core::Tensor::full(
-                    out_shape,
-                    static_cast<float>(MaskPixelClass::Keep),
-                    core::Device::CUDA,
-                    core::DataType::UInt8);
+                return make_all_keep_on_stream();
             }
             raw = camera.load_mask_file(
                 path,
@@ -205,21 +223,22 @@ namespace geosun::splat::mesh {
                 "Failed to load valid 2D mask for camera '{}'", camera.image_name()));
         }
         raw = raw.contiguous();
+        raw.sync_to_stream(stream);
 
         // Always resample arbitrary mask dimensions with nearest-neighbor (never Lanczos).
         if (static_cast<int>(raw.shape()[0]) != height || static_cast<int>(raw.shape()[1]) != width) {
             raw = core::resize_mask_nearest(raw, height, width, stream, /*suppress_mixed_sky_keep=*/sai);
+            raw.sync_to_stream(stream);
         }
 
         auto out = core::Tensor::empty(out_shape, core::Device::CUDA, core::DataType::UInt8);
         if (out.stream() != stream) {
             out.set_stream(stream);
         }
-        raw.sync_to_stream(stream);
         const std::uint64_t count = static_cast<std::uint64_t>(height) * static_cast<std::uint64_t>(width);
         const float final_thresh = (threshold > 0.0f && threshold <= 1.0f) ? threshold : 0.5f;
         cuda::launch_classify_mask_gpu(
-            raw.ptr<float>(), out.ptr<std::uint8_t>(), count, sai, invert, final_thresh, stream);
+            raw.ptr<float>(), out.ptr<std::uint8_t>(), count, sai, effective_invert, final_thresh, stream);
         return out;
     }
 

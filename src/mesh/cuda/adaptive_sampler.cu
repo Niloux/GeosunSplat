@@ -27,6 +27,8 @@ namespace geosun::splat::mesh::cuda {
 
         constexpr int kBlockSize = 256;
         constexpr int kLbvhStackDepth = 128;
+        constexpr float kLbvhCutoffQ = 16.0f;
+        constexpr float kLbvhCutoffSigma = 4.0f;
 
         inline uint32_t div_up_u32(const uint64_t n, const uint32_t block) {
             return static_cast<uint32_t>((n + block - 1u) / block);
@@ -73,7 +75,7 @@ namespace geosun::splat::mesh::cuda {
                 return;
             }
             float v = src[i];
-            if (invert) {
+            if (!segment_and_ignore && invert) {
                 v = 1.0f - v;
             }
             if (segment_and_ignore) {
@@ -289,7 +291,7 @@ namespace geosun::splat::mesh::cuda {
             const float qy = local.y / sy;
             const float qz = local.z / sz;
             const float q = qx * qx + qy * qy + qz * qz;
-            if (q > 16.0f || !isfinite(q)) {
+            if (q > kLbvhCutoffQ || !isfinite(q)) {
                 return 0.0f;
             }
             return fminf(fmaxf(alpha0 * expf(-0.5f * q), 0.0f), 1.0f);
@@ -396,9 +398,8 @@ namespace geosun::splat::mesh::cuda {
             const float mx = means[g * 3u + 0u];
             const float my = means[g * 3u + 1u];
             const float mz = means[g * 3u + 2u];
-            const float alpha0 = opacities[g];
-            const float q_cut = fminf(fmaxf(2.0f * logf(fmaxf(alpha0 * 255.0f, 1.0f)), 0.0f), 16.0f);
-            const float k = sqrtf(q_cut);
+            // Must match eval_single_splat_alpha's kLbvhCutoffQ exactly so leaf AABBs never prune contributing tails.
+            const float k = kLbvhCutoffSigma;
             const float sx = fmaxf(scales[g * 3u + 0u], 0.0f);
             const float sy = fmaxf(scales[g * 3u + 1u], 0.0f);
             const float sz = fmaxf(scales[g * 3u + 2u], 0.0f);
@@ -750,8 +751,9 @@ namespace geosun::splat::mesh::cuda {
         if (count == 0u) {
             return;
         }
+        const bool effective_invert = !segment_and_ignore && invert;
         classify_mask_kernel<<<div_up_u32(count, kBlockSize), kBlockSize, 0, stream>>>(
-            src_f32, dst_u8, count, segment_and_ignore, invert, threshold);
+            src_f32, dst_u8, count, segment_and_ignore, effective_invert, threshold);
         LFS_CUDA_LAUNCH_CHECK(stream, "classify_mask_kernel");
     }
 

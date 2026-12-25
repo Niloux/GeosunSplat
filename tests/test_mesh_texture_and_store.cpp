@@ -4,8 +4,12 @@
 #include <gtest/gtest.h>
 
 #include "core/camera.hpp"
+#include "core/image_io.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
+#include "io/exporter.hpp"
+#include "io/scene_bundle.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
 #include "mesh/cuda/view_project.cuh"
 #include "mesh/mesh_input.hpp"
@@ -14,14 +18,18 @@
 #include <cuda_runtime.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numbers>
+#include <random>
 #include <vector>
 
 namespace {
@@ -382,6 +390,484 @@ namespace {
         EXPECT_EQ(rh[1 * 8 + 6], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Keep));
         EXPECT_EQ(rh[6 * 8 + 1], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Sky));
         EXPECT_EQ(rh[6 * 8 + 6], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Ignore));
+
+        // Verify invert=true under SegmentAndIgnore does NOT scramble the 4 bands.
+        auto inverted_sai = mesh::cuda::load_classified_mask_gpu(
+            cam, kW, kH, core::param::MaskMode::SegmentAndIgnore, true, 0.5f, nullptr);
+        ASSERT_TRUE(inverted_sai.is_valid());
+        const auto inv_sai_cpu = inverted_sai.cpu().contiguous();
+        const uint8_t* ish = inv_sai_cpu.ptr<uint8_t>();
+        EXPECT_EQ(ish[3 * kW + 3], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Keep));
+        EXPECT_EQ(ish[3 * kW + 12], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Keep));
+        EXPECT_EQ(ish[12 * kW + 3], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Sky));
+        EXPECT_EQ(ish[12 * kW + 12], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Ignore));
+
+        // Verify non-default CUDA stream ordering for both MaskMode::None and resized in-memory mask.
+        cudaStream_t non_default_stream = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&non_default_stream, cudaStreamNonBlocking), cudaSuccess);
+        std::vector<uint8_t> keep_none_h(kNpix, 0);
+        std::vector<uint8_t> stream_resized_h(64, 0);
+        {
+            auto keep_none = mesh::cuda::load_classified_mask_gpu(
+                cam, kW, kH, core::param::MaskMode::None, false, 0.5f, non_default_stream);
+            auto stream_resized = mesh::cuda::load_classified_mask_gpu(
+                cam, 8, 8, core::param::MaskMode::SegmentAndIgnore, false, 0.5f, non_default_stream);
+            ASSERT_EQ(cudaMemcpyAsync(
+                          keep_none_h.data(), keep_none.ptr<uint8_t>(), kNpix,
+                          cudaMemcpyDeviceToHost, non_default_stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(
+                          stream_resized_h.data(), stream_resized.ptr<uint8_t>(), 64,
+                          cudaMemcpyDeviceToHost, non_default_stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(non_default_stream), cudaSuccess);
+        }
+        core::CudaMemoryPool::instance().release_stream(non_default_stream);
+        ASSERT_EQ(cudaStreamDestroy(non_default_stream), cudaSuccess);
+        for (const uint8_t v : keep_none_h) {
+            EXPECT_EQ(v, static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Keep));
+        }
+        EXPECT_EQ(stream_resized_h[1 * 8 + 1], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Keep));
+        EXPECT_EQ(stream_resized_h[1 * 8 + 6], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Keep));
+        EXPECT_EQ(stream_resized_h[6 * 8 + 1], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Sky));
+        EXPECT_EQ(stream_resized_h[6 * 8 + 6], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Ignore));
+
+        // Verify empty-ray (m0 == 0) carving and no silhouette inflation across Keep(m0=1)/Keep(m0=0) edge.
+        std::vector<float> empty_band_host(static_cast<size_t>(3 * kNpix), 0.0f);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                if (x < 8) {
+                    const size_t pix = static_cast<size_t>(y * kW + x);
+                    empty_band_host[pix] = 1.0f;
+                    empty_band_host[static_cast<size_t>(kNpix) + pix] = c0_val;
+                    empty_band_host[static_cast<size_t>(2 * kNpix) + pix] = c1_val;
+                }
+            }
+        }
+        auto empty_band_gpu = core::Tensor::from_vector(
+            empty_band_host, {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CUDA);
+        const std::vector<glm::fvec3> empty_samples = {
+            world_at(10.5f, 3.5f), // Keep pixel with m0 == 0 -> empty ray carves
+            world_at(8.0f, 3.5f),  // Midpoint between x=7 (m0=1) and x=8 (m0=0)
+        };
+        std::vector<float> empty_flat;
+        for (const auto& p : empty_samples) {
+            empty_flat.push_back(p.x);
+            empty_flat.push_back(p.y);
+            empty_flat.push_back(p.z);
+        }
+        auto empty_samples_gpu = core::Tensor::from_vector(
+            empty_flat, {empty_samples.size(), 3}, core::Device::CUDA);
+        auto e_carve = core::Tensor::zeros({empty_samples.size()}, core::Device::CUDA, core::DataType::Float32);
+        auto e_weight = core::Tensor::zeros({empty_samples.size()}, core::Device::CUDA, core::DataType::Float32);
+        auto e_vote = core::Tensor::zeros({empty_samples.size()}, core::Device::CUDA, core::DataType::Float32);
+        auto e_solid = core::Tensor::zeros({empty_samples.size()}, core::Device::CUDA, core::DataType::Float32);
+        auto e_closest = core::Tensor::zeros({empty_samples.size()}, core::Device::CUDA, core::DataType::Float32);
+        uint16_t* e_vc_d = nullptr;
+        ASSERT_EQ(cudaMalloc(&e_vc_d, empty_samples.size() * sizeof(uint16_t)), cudaSuccess);
+        ASSERT_EQ(cudaMemset(e_vc_d, 0, empty_samples.size() * sizeof(uint16_t)), cudaSuccess);
+        mesh::cuda::adaptive_sample_view(
+            empty_samples_gpu.ptr<float>(),
+            empty_samples.size(),
+            view,
+            empty_band_gpu.ptr<float>(),
+            mask_gpu.ptr<uint8_t>(),
+            sp,
+            e_carve.ptr<float>(),
+            e_weight.ptr<float>(),
+            e_vote.ptr<float>(),
+            e_solid.ptr<float>(),
+            e_closest.ptr<float>(),
+            e_vc_d,
+            nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> e_vc_h(empty_samples.size(), 0u);
+        ASSERT_EQ(cudaMemcpy(e_vc_h.data(), e_vc_d, empty_samples.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), cudaSuccess);
+        cudaFree(e_vc_d);
+        const auto e_carve_h = e_carve.cpu().to_vector();
+        const auto e_weight_h = e_weight.cpu().to_vector();
+        const auto e_vote_h = e_vote.cpu().to_vector();
+        const auto e_solid_h = e_solid.cpu().to_vector();
+        EXPECT_EQ(e_vc_h[0], 1u);
+        EXPECT_GT(e_carve_h[0], 10.0f);
+        EXPECT_NEAR(e_vote_h[0], 0.0f, 1e-6f);
+        EXPECT_NEAR(e_solid_h[0], 0.0f, 1e-6f);
+        EXPECT_EQ(e_vc_h[1], 1u);
+        EXPECT_GT(e_weight_h[1], 0.0f);
+        EXPECT_LT(e_vote_h[1] / e_weight_h[1], 0.75f);
+        EXPECT_GT(e_vote_h[1] / e_weight_h[1], 0.25f);
+    }
+
+    TEST(ViewProjectTest, EquirectangularRoundTripAndOtherModels) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+
+        auto verify_round_trip_and_nu = [](
+                                            const mesh::MeshCameraView& view,
+                                            const std::vector<glm::fvec2>& pixels,
+                                            const std::vector<float>& depths,
+                                            const char* label) {
+            std::vector<glm::fvec2> ray_pixels;
+            std::vector<float> ray_depths;
+            for (const auto& px : pixels) {
+                for (const float d : depths) {
+                    ray_pixels.push_back(px);
+                    ray_depths.push_back(d);
+                }
+            }
+            const auto rays = mesh::cuda::unproject_world_rays_for_test(view, ray_pixels);
+            ASSERT_EQ(rays.size(), ray_pixels.size()) << label;
+
+            std::vector<glm::fvec3> world_pts;
+            world_pts.reserve(rays.size());
+            for (size_t i = 0; i < rays.size(); ++i) {
+                ASSERT_TRUE(rays[i].valid) << label << " ray " << i;
+                world_pts.push_back(rays[i].origin + ray_depths[i] * rays[i].dir);
+            }
+            const auto proj = mesh::cuda::project_world_points_for_test(view, world_pts);
+            ASSERT_EQ(proj.size(), world_pts.size()) << label;
+
+            for (size_t i = 0; i < proj.size(); ++i) {
+                EXPECT_TRUE(proj[i].valid) << label << " sample " << i;
+                EXPECT_NEAR(proj[i].u, ray_pixels[i].x, 1e-2f) << label << " sample " << i;
+                EXPECT_NEAR(proj[i].v, ray_pixels[i].y, 1e-2f) << label << " sample " << i;
+                const float expected_range =
+                    (view.camera_model == core::CameraModelType::PINHOLE)
+                        ? world_pts[i].z
+                        : ray_depths[i];
+                EXPECT_NEAR(proj[i].range, expected_range, 1e-3f) << label << " sample " << i;
+            }
+
+            // Verify analytical nu against finite differences along tangent basis at first depth.
+            constexpr float kStep = 5e-3f;
+            for (size_t k = 0; k < pixels.size(); ++k) {
+                const size_t base_i = k * depths.size();
+                const glm::fvec3 dir = glm::normalize(rays[base_i].dir);
+                const glm::fvec3 p = world_pts[base_i];
+                const glm::fvec3 ref = std::abs(dir.y) < 0.9f
+                                           ? glm::fvec3(0.0f, 1.0f, 0.0f)
+                                           : glm::fvec3(1.0f, 0.0f, 0.0f);
+                const glm::fvec3 e1 = glm::normalize(glm::cross(ref, dir));
+                const glm::fvec3 e2 = glm::normalize(glm::cross(dir, e1));
+                const auto fd = mesh::cuda::project_world_points_for_test(
+                    view, {p, p + kStep * e1, p - kStep * e1, p + kStep * e2, p - kStep * e2});
+                ASSERT_TRUE(fd[0].valid && fd[1].valid && fd[2].valid && fd[3].valid && fd[4].valid)
+                    << label << " fd " << k;
+                const float du1 = (fd[1].u - fd[2].u) / (2.0f * kStep);
+                const float dv1 = (fd[1].v - fd[2].v) / (2.0f * kStep);
+                const float du2 = (fd[3].u - fd[4].u) / (2.0f * kStep);
+                const float dv2 = (fd[3].v - fd[4].v) / (2.0f * kStep);
+                const float nu_fd = std::sqrt(std::abs(du1 * dv2 - dv1 * du2));
+                ASSERT_GT(nu_fd, 0.0f) << label << " fd " << k;
+                EXPECT_LT(std::abs(fd[0].nu - nu_fd) / nu_fd, 0.02f)
+                    << label << " px=(" << pixels[k].x << "," << pixels[k].y
+                    << ") nu=" << fd[0].nu << " nu_fd=" << nu_fd;
+            }
+        };
+
+        const core::Tensor R = core::Tensor::eye(3, core::Device::CPU);
+        const core::Tensor T = core::Tensor::zeros({3}, core::Device::CPU);
+
+        // 1. EQUIRECTANGULAR (also guards K[0]=W, K[4]=H layout in unproject_pixel_ray).
+        {
+            core::Camera cam(
+                R, T, 1024.0f, 512.0f, 0.0f, 0.0f,
+                core::Tensor{}, core::Tensor{}, core::CameraModelType::EQUIRECTANGULAR,
+                "equirect", std::filesystem::path{}, std::filesystem::path{},
+                1024, 512, 310, 0);
+            const auto view = mesh::make_mesh_camera_view(cam, 1024, 512);
+            verify_round_trip_and_nu(
+                view,
+                {{512.5f, 256.5f}, {200.5f, 180.5f}, {820.5f, 340.5f}},
+                {2.0f, 5.0f, 15.0f},
+                "EQUIRECTANGULAR");
+        }
+
+        // 2. OPENCV_PINHOLE with radial and tangential distortion.
+        {
+            const core::Tensor radial = core::Tensor::from_vector(
+                {-0.08f, 0.02f, 0.0f, 0.0f, 0.0f, 0.0f}, {6}, core::Device::CPU);
+            const core::Tensor tang = core::Tensor::from_vector(
+                {0.002f, -0.0015f}, {2}, core::Device::CPU);
+            core::Camera cam(
+                R, T, 600.0f, 580.0f, 400.0f, 300.0f,
+                radial, tang, core::CameraModelType::PINHOLE,
+                "opencv_pinhole", std::filesystem::path{}, std::filesystem::path{},
+                800, 600, 311, 0);
+            const auto view = mesh::make_mesh_camera_view(cam, 800, 600);
+            verify_round_trip_and_nu(
+                view,
+                {{400.5f, 300.5f}, {220.5f, 180.5f}, {610.5f, 440.5f}},
+                {2.0f, 5.0f, 15.0f},
+                "OPENCV_PINHOLE");
+        }
+
+        // 3. THIN_PRISM_FISHEYE with radial + tangential/prism terms.
+        {
+            const core::Tensor radial = core::Tensor::from_vector(
+                {-0.04f, 0.01f, -0.002f, 0.0004f}, {4}, core::Device::CPU);
+            const core::Tensor prism = core::Tensor::from_vector(
+                {0.003f, -0.002f, 0.0015f, -0.001f}, {4}, core::Device::CPU);
+            core::Camera cam(
+                R, T, 420.0f, 400.0f, 500.0f, 450.0f,
+                radial, prism, core::CameraModelType::THIN_PRISM_FISHEYE,
+                "thin_prism_fisheye", std::filesystem::path{}, std::filesystem::path{},
+                1000, 900, 312, 0);
+            const auto view = mesh::make_mesh_camera_view(cam, 1000, 900);
+            verify_round_trip_and_nu(
+                view,
+                {{500.5f, 450.5f}, {320.5f, 300.5f}, {740.5f, 650.5f}},
+                {2.0f, 5.0f, 15.0f},
+                "THIN_PRISM_FISHEYE");
+        }
+    }
+
+    TEST(AdaptiveSamplerTest, StaticLbvhParityAndLargeOffset) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+
+        constexpr size_t kNumSplats = 64;
+        constexpr size_t kNumQueries = 128;
+        const glm::dvec3 kOffset(15000.0, -12000.0, 300.0);
+
+        std::mt19937 rng(20261225u);
+        std::uniform_real_distribution<float> pos_dist(-5.0f, 5.0f);
+        std::uniform_real_distribution<float> scale_dist(0.15f, 1.2f);
+        std::uniform_real_distribution<float> op_dist(0.1f, 0.9f);
+        std::uniform_real_distribution<float> q_dist(-1.0f, 1.0f);
+
+        std::vector<float> means(kNumSplats * 3u);
+        std::vector<float> scales(kNumSplats * 3u);
+        std::vector<float> quats(kNumSplats * 4u);
+        std::vector<float> opacities(kNumSplats);
+
+        for (size_t i = 0; i < kNumSplats; ++i) {
+            means[i * 3u + 0u] = static_cast<float>(kOffset.x + pos_dist(rng));
+            means[i * 3u + 1u] = static_cast<float>(kOffset.y + pos_dist(rng));
+            means[i * 3u + 2u] = static_cast<float>(kOffset.z + pos_dist(rng));
+            scales[i * 3u + 0u] = scale_dist(rng);
+            scales[i * 3u + 1u] = scale_dist(rng);
+            scales[i * 3u + 2u] = scale_dist(rng);
+            glm::quat q = glm::normalize(glm::quat(q_dist(rng), q_dist(rng), q_dist(rng), q_dist(rng)));
+            if (!std::isfinite(q.w)) {
+                q = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+            }
+            quats[i * 4u + 0u] = q.w;
+            quats[i * 4u + 1u] = q.x;
+            quats[i * 4u + 2u] = q.y;
+            quats[i * 4u + 3u] = q.z;
+            opacities[i] = op_dist(rng);
+        }
+
+        std::vector<float> queries(kNumQueries * 3u);
+        for (size_t i = 0; i < kNumQueries; ++i) {
+            if (i < kNumSplats) {
+                queries[i * 3u + 0u] = means[i * 3u + 0u] + 0.15f * pos_dist(rng);
+                queries[i * 3u + 1u] = means[i * 3u + 1u] + 0.15f * pos_dist(rng);
+                queries[i * 3u + 2u] = means[i * 3u + 2u] + 0.15f * pos_dist(rng);
+            } else {
+                queries[i * 3u + 0u] = static_cast<float>(kOffset.x + pos_dist(rng) * 1.5f);
+                queries[i * 3u + 1u] = static_cast<float>(kOffset.y + pos_dist(rng) * 1.5f);
+                queries[i * 3u + 2u] = static_cast<float>(kOffset.z + pos_dist(rng) * 1.5f);
+            }
+        }
+
+        auto means_d = core::Tensor::from_vector(means, {kNumSplats, 3}, core::Device::CUDA);
+        auto scales_d = core::Tensor::from_vector(scales, {kNumSplats, 3}, core::Device::CUDA);
+        auto quats_d = core::Tensor::from_vector(quats, {kNumSplats, 4}, core::Device::CUDA);
+        auto op_d = core::Tensor::from_vector(opacities, {kNumSplats}, core::Device::CUDA);
+        auto queries_d = core::Tensor::from_vector(queries, {kNumQueries, 3}, core::Device::CUDA);
+        auto out_d = core::Tensor::zeros({kNumQueries}, core::Device::CUDA, core::DataType::Float32);
+
+        const auto ok = mesh::cuda::adaptive_eval_static_lbvh(
+            means_d.ptr<float>(),
+            scales_d.ptr<float>(),
+            quats_d.ptr<float>(),
+            op_d.ptr<float>(),
+            kNumSplats,
+            queries_d.ptr<float>(),
+            kNumQueries,
+            out_d.ptr<float>(),
+            nullptr);
+        ASSERT_TRUE(ok.has_value()) << ok.error();
+        const auto got = out_d.cpu().to_vector();
+
+        size_t nonzero_count = 0;
+        for (size_t qi = 0; qi < kNumQueries; ++qi) {
+            const glm::dvec3 p(
+                queries[qi * 3u + 0u],
+                queries[qi * 3u + 1u],
+                queries[qi * 3u + 2u]);
+            double T = 1.0;
+            for (size_t g = 0; g < kNumSplats; ++g) {
+                const glm::dvec3 m(
+                    means[g * 3u + 0u],
+                    means[g * 3u + 1u],
+                    means[g * 3u + 2u]);
+                const glm::dquat q(
+                    quats[g * 4u + 0u],
+                    quats[g * 4u + 1u],
+                    quats[g * 4u + 2u],
+                    quats[g * 4u + 3u]);
+                const glm::dmat3 R = glm::mat3_cast(glm::normalize(q));
+                const glm::dvec3 local = glm::transpose(R) * (p - m);
+                const double qx = local.x / scales[g * 3u + 0u];
+                const double qy = local.y / scales[g * 3u + 1u];
+                const double qz = local.z / scales[g * 3u + 2u];
+                const double q2 = qx * qx + qy * qy + qz * qz;
+                if (q2 <= 16.0) {
+                    const double a = std::clamp(
+                        static_cast<double>(opacities[g]) * std::exp(-0.5 * q2), 0.0, 1.0);
+                    T *= (1.0 - a);
+                }
+            }
+            const float expected = static_cast<float>(1.0 - T);
+            if (expected > 0.05f) {
+                ++nonzero_count;
+            }
+            EXPECT_NEAR(got[qi], expected, 1e-3f) << "query " << qi;
+        }
+        EXPECT_GT(nonzero_count, 10u);
+
+        // Edge cases: 0 and 1 splat.
+        const auto zero_ok = mesh::cuda::adaptive_eval_static_lbvh(
+            nullptr, nullptr, nullptr, nullptr, 0,
+            queries_d.ptr<float>(), kNumQueries, out_d.ptr<float>(), nullptr);
+        ASSERT_TRUE(zero_ok.has_value()) << zero_ok.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        for (const float v : out_d.cpu().to_vector()) {
+            EXPECT_EQ(v, 0.0f);
+        }
+        const auto one_ok = mesh::cuda::adaptive_eval_static_lbvh(
+            means_d.ptr<float>(), scales_d.ptr<float>(), quats_d.ptr<float>(), op_d.ptr<float>(), 1,
+            queries_d.ptr<float>(), 1, out_d.ptr<float>(), nullptr);
+        ASSERT_TRUE(one_ok.has_value()) << one_ok.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_GT(out_d.cpu().to_vector()[0], 0.0f);
+    }
+
+    TEST(MeshInputTest, DeliveryModeRequiresSceneDatAndUsesNativeResolution) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        namespace fs = std::filesystem;
+        namespace io = geosun::splat::io;
+
+        struct TempDirGuard {
+            fs::path path;
+            ~TempDirGuard() {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+        };
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        TempDirGuard tmp{fs::temp_directory_path() / ("gsplat_mesh_input_test_" + std::to_string(stamp))};
+        fs::create_directories(tmp.path / "images");
+        fs::create_directories(tmp.path / "sparse" / "0");
+
+        // Save minimal 16x12 RGB PNG.
+        constexpr int kImgW = 16;
+        constexpr int kImgH = 12;
+        const std::vector<uint8_t> img_rgb(kImgW * kImgH * 3, 128u);
+        ASSERT_TRUE(core::save_png(tmp.path / "images" / "frame0.png", img_rgb.data(), kImgW, kImgH, 3, 8, 1));
+
+        // Write minimal binary COLMAP dataset (cameras.bin, images.bin, points3D.bin).
+        auto write_pod = [](std::ofstream& out, const auto& val) {
+            out.write(reinterpret_cast<const char*>(&val), sizeof(val));
+        };
+        {
+            std::ofstream out(tmp.path / "sparse" / "0" / "cameras.bin", std::ios::binary);
+            const uint64_t n_cams = 1;
+            const uint32_t cam_id = 1;
+            const int32_t model_id = 1; // PINHOLE (fx, fy, cx, cy)
+            const uint64_t w = kImgW;
+            const uint64_t h = kImgH;
+            const std::array<double, 4> params = {20.0, 20.0, 8.0, 6.0};
+            write_pod(out, n_cams);
+            write_pod(out, cam_id);
+            write_pod(out, model_id);
+            write_pod(out, w);
+            write_pod(out, h);
+            out.write(reinterpret_cast<const char*>(params.data()), sizeof(params));
+        }
+        {
+            std::ofstream out(tmp.path / "sparse" / "0" / "images.bin", std::ios::binary);
+            const uint64_t n_images = 1;
+            const uint32_t img_id = 1;
+            const std::array<double, 4> qvec = {1.0, 0.0, 0.0, 0.0};
+            const std::array<double, 3> tvec = {0.0, 0.0, 0.0};
+            const uint32_t cam_id = 1;
+            const char name[] = "frame0.png";
+            const uint64_t n_pts2d = 0;
+            write_pod(out, n_images);
+            write_pod(out, img_id);
+            out.write(reinterpret_cast<const char*>(qvec.data()), sizeof(qvec));
+            out.write(reinterpret_cast<const char*>(tvec.data()), sizeof(tvec));
+            write_pod(out, cam_id);
+            out.write(name, sizeof(name)); // includes trailing NUL
+            write_pod(out, n_pts2d);
+        }
+        {
+            std::ofstream out(tmp.path / "sparse" / "0" / "points3D.bin", std::ios::binary);
+            const uint64_t n_pts = 1;
+            const uint64_t pt_id = 1;
+            const std::array<double, 3> xyz = {0.0, 0.0, 2.0};
+            const std::array<uint8_t, 3> rgb = {128, 128, 128};
+            const double err = 0.1;
+            const uint64_t track_len = 0;
+            write_pod(out, n_pts);
+            write_pod(out, pt_id);
+            out.write(reinterpret_cast<const char*>(xyz.data()), sizeof(xyz));
+            out.write(reinterpret_cast<const char*>(rgb.data()), sizeof(rgb));
+            write_pod(out, err);
+            write_pod(out, track_len);
+        }
+
+        // Write minimal 2-splat binary PLY model.
+        const fs::path ply_path = tmp.path / "model.ply";
+        auto model = make_synthetic_splat(
+            {0.0f, 0.0f, 2.0f, 0.5f, 0.0f, 2.5f},
+            {-2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f},
+            {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+            {3.0f, 3.0f});
+        const auto saved = io::save_ply(model, {.output_path = ply_path, .binary = true});
+        ASSERT_TRUE(saved.has_value()) << saved.error().message;
+
+        mesh::SplatMeshSettings settings;
+        // delivery_mode = true MUST reject a dataset directory lacking scene.dat.
+        const auto missing_bundle = mesh::load_mesh_input(ply_path, tmp.path, settings, /*delivery_mode=*/true);
+        EXPECT_FALSE(missing_bundle.has_value());
+        if (!missing_bundle) {
+            EXPECT_NE(missing_bundle.error().find("scene.dat"), std::string::npos)
+                << "error was: " << missing_bundle.error();
+        }
+
+        // delivery_mode = false succeeds without scene.dat and preserves native resolution (resize_factor=1).
+        const auto desktop_loaded = mesh::load_mesh_input(ply_path, tmp.path, settings, /*delivery_mode=*/false);
+        ASSERT_TRUE(desktop_loaded.has_value()) << desktop_loaded.error();
+        ASSERT_NE(desktop_loaded->model, nullptr);
+        EXPECT_EQ(desktop_loaded->model->size(), 2u);
+        ASSERT_EQ(desktop_loaded->cameras.size(), 1u);
+        EXPECT_EQ(desktop_loaded->cameras[0]->image_width(), kImgW);
+        EXPECT_EQ(desktop_loaded->cameras[0]->image_height(), kImgH);
+        EXPECT_EQ(desktop_loaded->scene_bundle, nullptr);
+
+        // Add scene.dat with ROI cropbox and confirm delivery_mode = true succeeds and reads it.
+        io::SceneBundle bundle;
+        bundle.flags = io::SceneBundle::kFlagHasCropbox;
+        bundle.registered_images = 1;
+        bundle.selected_images = 1;
+        bundle.cropbox = {-10.0, -10.0, -10.0, 10.0, 10.0, 10.0};
+        const auto wrote_bundle = io::write_scene_bundle(tmp.path / "scene.dat", bundle);
+        ASSERT_TRUE(wrote_bundle.has_value()) << wrote_bundle.error();
+
+        const auto delivery_loaded = mesh::load_mesh_input(ply_path, tmp.path, settings, /*delivery_mode=*/true);
+        ASSERT_TRUE(delivery_loaded.has_value()) << delivery_loaded.error();
+        ASSERT_TRUE(delivery_loaded->roi_cropbox.has_value());
+        EXPECT_EQ(delivery_loaded->cameras[0]->image_width(), kImgW);
+        EXPECT_EQ(delivery_loaded->cameras[0]->image_height(), kImgH);
     }
 
     TEST(MeshInputTest, FilterDropsSkyboxAndOutOfCropbox) {

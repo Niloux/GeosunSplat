@@ -355,11 +355,19 @@ namespace geosun::splat::mesh {
         const MeshCameraView& view,
         const float px,
         const float py) {
-        const float K[9] = {
+        float K[9] = {
             view.fx, 0.0f, view.cx,
             0.0f, view.fy, view.cy,
             0.0f, 0.0f, 1.0f,
         };
+        if (view.camera_model == core::CameraModelType::EQUIRECTANGULAR) {
+            // FromWorldRay.cuh encodes full equirectangular resolution in K[0]/K[4]
+            // and tile offsets in K[2]/K[5].
+            K[0] = static_cast<float>(view.width);
+            K[2] = 0.0f;
+            K[4] = static_cast<float>(view.height);
+            K[5] = 0.0f;
+        }
         const float* radial_ptr = nullptr;
         const float* tang_ptr = nullptr;
         const float* prism_ptr = nullptr;
