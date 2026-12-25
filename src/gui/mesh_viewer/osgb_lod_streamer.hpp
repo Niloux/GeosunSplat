@@ -116,10 +116,14 @@ namespace geosun::splat::gui {
 
             bool is_root = false;
             bool has_root_range = false;
+            bool has_root_sphere = false;
+            glm::dvec3 root_range_center{0.0};
+            double root_range_radius = 0.0;
             mesh::OsgbRangeMode root_range_mode = mesh::OsgbRangeMode::PixelSizeOnScreen;
             float root_range_min = 0.0f;
             float root_range_max = 0.0f;
 
+            // Conservative culling sphere (exact enclosing union; never mutates root range sphere).
             bool has_sphere = false;
             glm::dvec3 world_center{0.0};
             double world_radius = 0.0;
@@ -163,6 +167,18 @@ namespace geosun::splat::gui {
             int lod_depth = 0;
         };
 
+        struct EvictCandidate {
+            std::uint64_t last_used_frame = 0;
+            NodeId node_id = 0;
+
+            bool operator>(const EvictCandidate& o) const noexcept {
+                if (last_used_frame != o.last_used_frame) {
+                    return last_used_frame > o.last_used_frame;
+                }
+                return node_id > o.node_id;
+            }
+        };
+
         void worker_loop();
         void stop_workers() noexcept;
         bool release_orphans(IGpuTileUploader& uploader);
@@ -189,7 +205,6 @@ namespace geosun::splat::gui {
             std::vector<NodeId>& out_traversed,
             std::vector<std::uint8_t>& active_stack);
         bool evict_lru_if_needed(IGpuTileUploader& uploader);
-        [[nodiscard]] bool node_has_resident_gpu_descendant(NodeId root_id) const;
         void recompute_bounds_state();
         void publish_stats(std::size_t drawn_count, std::size_t queued_count);
         void set_error(std::string msg);
@@ -212,6 +227,14 @@ namespace geosun::splat::gui {
         std::vector<OrphanHandle> orphan_gpu_handles_;
         std::vector<SavedDraw> last_draws_;
         std::vector<NodeId> last_traversed_nodes_;
+
+        // Reusable scratch storage for single-pass O(N + M) bottom-up LRU eviction.
+        std::vector<std::vector<NodeId>> evict_parents_;
+        std::vector<std::size_t> evict_blocker_count_;
+        std::vector<std::uint8_t> evict_is_blocker_;
+        std::vector<std::uint32_t> evict_edge_stamp_;
+        std::vector<NodeId> evict_queue_;
+        std::vector<EvictCandidate> evict_heap_;
 
         std::uint64_t current_frame_ = 0;
         std::size_t resident_gpu_nodes_ = 0;

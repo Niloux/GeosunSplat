@@ -1893,13 +1893,19 @@ namespace {
     public:
         std::size_t bytes_per_tile = 1024u;
         std::size_t upload_count = 0u;
+        std::size_t upload_attempts = 0u;
         std::size_t release_count = 0u;
+        std::size_t fail_on_attempt = 0u;
         std::unordered_map<gui::GpuTileHandle, std::size_t> live_handles;
         std::unordered_map<gui::GpuTileHandle, glm::dvec3> handle_center;
 
         std::expected<gui::GpuTileHandle, std::string> upload_tile(
             mesh::OsgbParsedTile&& tile,
             std::size_t& out_gpu_bytes) override {
+            ++upload_attempts;
+            if (fail_on_attempt != 0u && upload_attempts == fail_on_attempt) {
+                return std::unexpected("simulated upload failure");
+            }
             const gui::GpuTileHandle h = next_handle_++;
             out_gpu_bytes = bytes_per_tile;
             live_handles.emplace(h, bytes_per_tile);
@@ -2146,6 +2152,67 @@ namespace {
         }
         EXPECT_TRUE(streamer.stats().bounds_ready);
         EXPECT_NEAR(streamer.stats().world_aabb_min.z, 12.0, 1e-3);
+        ASSERT_EQ(draws.size(), 1u);
+
+        // 5b. Root LOD range sphere must remain immutable (no sqrt(3) inflation) across evict/reload cycles.
+        mesh::OsgbRootManifest manifest_ranged = *manifest_a;
+        manifest_ranged.roots.resize(1u);
+        manifest_ranged.roots[0].range_min = 0.0f;
+        manifest_ranged.roots[0].range_max = 320.0f; // cam_far px ≈ 249.4 < 320; sqrt(3) inflation => 432 >= 320
+        streamer.open(manifest_ranged, 64u * 1024u * 1024u);
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            streamer.set_vram_budget(64u * 1024u * 1024u);
+            for (int i = 0; i < 200; ++i) {
+                streamer.update_and_collect(cam_far, settings, uploader, draws, 4u, 10.0);
+                if (streamer.stats().queued_jobs == 0u) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            ASSERT_EQ(draws.size(), 1u) << "Root vanished on reload cycle " << cycle;
+            streamer.set_vram_budget(0u);
+            streamer.update_and_collect(cam_away, settings, uploader, draws, 4u, 10.0);
+            EXPECT_EQ(streamer.stats().gpu_bytes, 0u);
+        }
+
+        // 5c. 2-root virtual manifest with 1 valid + 1 missing root (decode failure) -> bounds_ready == true.
+        mesh::OsgbRootManifest manifest_decode_fail = *manifest_virtual;
+        manifest_decode_fail.roots.push_back(mesh::OsgbRootEntry{
+            .file_path = temp.path / "missing_virtual_root.osgb",
+            .has_sphere = false,
+        });
+        streamer.open(manifest_decode_fail, 64u * 1024u * 1024u);
+        for (int i = 0; i < 200; ++i) {
+            streamer.update_and_collect(cam_far, settings, uploader, draws, 4u, 10.0);
+            if (streamer.stats().queued_jobs == 0u) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_TRUE(streamer.stats().bounds_ready);
+        EXPECT_EQ(streamer.stats().failed_nodes, 1u);
+        EXPECT_EQ(streamer.stats().resident_nodes, 1u);
+        ASSERT_EQ(draws.size(), 1u);
+
+        // 5d. 2-root virtual manifest with 1 upload failure -> bounds_ready == true.
+        mesh::OsgbRootManifest manifest_upload_fail = *manifest_virtual;
+        manifest_upload_fail.roots.push_back(mesh::OsgbRootEntry{
+            .file_path = manifest_a->roots[0].file_path,
+            .has_sphere = false,
+        });
+        uploader.fail_on_attempt = uploader.upload_attempts + 2u;
+        streamer.open(manifest_upload_fail, 64u * 1024u * 1024u);
+        for (int i = 0; i < 200; ++i) {
+            streamer.update_and_collect(cam_far, settings, uploader, draws, 4u, 10.0);
+            if (streamer.stats().queued_jobs == 0u) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        uploader.fail_on_attempt = 0u;
+        EXPECT_TRUE(streamer.stats().bounds_ready);
+        EXPECT_EQ(streamer.stats().failed_nodes, 1u);
+        EXPECT_EQ(streamer.stats().resident_nodes, 1u);
         ASSERT_EQ(draws.size(), 1u);
 
         // 6. Rapid open()/unload() mid-decode discards stale generations and shutdown() joins cleanly.

@@ -9,8 +9,8 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <limits>
-#include <optional>
 #include <utility>
 
 namespace geosun::splat::gui {
@@ -102,6 +102,41 @@ namespace geosun::splat::gui {
                 min_pt = glm::min(min_pt, lo);
                 max_pt = glm::max(max_pt, hi);
             }
+        }
+
+        struct BoundingSphere {
+            glm::dvec3 center{0.0};
+            double radius = 0.0;
+            bool valid = false;
+        };
+
+        void merge_sphere(BoundingSphere& acc, const glm::dvec3& center, const double radius) noexcept {
+            if (!is_finite_dvec3(center) || !std::isfinite(radius) || !(radius > 0.0)) {
+                return;
+            }
+            if (!acc.valid) {
+                acc = BoundingSphere{.center = center, .radius = radius, .valid = true};
+                return;
+            }
+            const glm::dvec3 diff = center - acc.center;
+            const double dist = glm::length(diff);
+            if (!std::isfinite(dist)) {
+                return;
+            }
+            if (dist + radius <= acc.radius) {
+                return;
+            }
+            if (dist + acc.radius <= radius) {
+                acc = BoundingSphere{.center = center, .radius = radius, .valid = true};
+                return;
+            }
+            const double new_radius = 0.5 * (acc.radius + dist + radius);
+            if (!std::isfinite(new_radius)) {
+                return;
+            }
+            const glm::dvec3 dir = (dist > 1e-12) ? (diff / dist) : glm::dvec3(0.0);
+            acc.center = acc.center + dir * (new_radius - acc.radius);
+            acc.radius = new_radius;
         }
 
     } // namespace
@@ -234,6 +269,12 @@ namespace geosun::splat::gui {
         path_to_id_.clear();
         last_draws_.clear();
         last_traversed_nodes_.clear();
+        evict_parents_.clear();
+        evict_blocker_count_.clear();
+        evict_is_blocker_.clear();
+        evict_edge_stamp_.clear();
+        evict_queue_.clear();
+        evict_heap_.clear();
         resident_gpu_nodes_ = 0u;
         failed_nodes_ = 0u;
         resident_gpu_bytes_ = 0u;
@@ -277,13 +318,16 @@ namespace geosun::splat::gui {
             }
             if (entry.has_sphere && std::isfinite(entry.world_radius) && entry.world_radius > 0.0 &&
                 is_finite_dvec3(entry.world_center)) {
-                n.has_sphere = true;
-                n.world_center = entry.world_center;
-                n.world_radius = entry.world_radius;
+                n.has_root_sphere = true;
+                n.root_range_center = entry.world_center;
+                n.root_range_radius = entry.world_radius;
                 n.has_root_range = true;
                 n.root_range_mode = entry.range_mode;
                 n.root_range_min = entry.range_min;
                 n.root_range_max = entry.range_max;
+                n.has_sphere = true;
+                n.world_center = entry.world_center;
+                n.world_radius = entry.world_radius;
             }
         }
 
@@ -373,6 +417,9 @@ namespace geosun::splat::gui {
                 failed_any = true;
                 state_changed = true;
                 set_error(job.result.error());
+                if (n.is_root) {
+                    recompute_bounds_state();
+                }
                 continue;
             }
             n.state = NodeState::PendingUpload;
@@ -431,18 +478,18 @@ namespace geosun::splat::gui {
             nodes_[id].paged_lods.push_back(std::move(grp));
         }
 
-        // Compute a conservative culling sphere that covers existing bounds, inline mesh AABB,
-        // and every child PagedLOD sphere so children are never culled early.
+        // Compute a conservative culling sphere idempotently via exact two-sphere enclosing union
+        // over the immutable root range sphere (if any), the tile's inline mesh AABB sphere, and
+        // every child PagedLOD sphere. Reloading the same tile always yields identical center/radius.
         Node& refreshed = nodes_[id];
-        bool any_cull = false;
-        glm::dvec3 cull_lo(0.0);
-        glm::dvec3 cull_hi(0.0);
-        if (refreshed.has_sphere && refreshed.world_radius > 0.0 && is_finite_dvec3(refreshed.world_center)) {
-            const glm::dvec3 r(refreshed.world_radius);
-            expand_aabb(any_cull, cull_lo, cull_hi, refreshed.world_center - r, refreshed.world_center + r);
+        BoundingSphere cull{};
+        if (refreshed.has_root_sphere) {
+            merge_sphere(cull, refreshed.root_range_center, refreshed.root_range_radius);
         }
         if (refreshed.has_bounds) {
-            expand_aabb(any_cull, cull_lo, cull_hi, refreshed.world_aabb_min, refreshed.world_aabb_max);
+            const glm::dvec3 mesh_center = 0.5 * (refreshed.world_aabb_min + refreshed.world_aabb_max);
+            const double mesh_radius = 0.5 * glm::length(refreshed.world_aabb_max - refreshed.world_aabb_min);
+            merge_sphere(cull, mesh_center, mesh_radius);
         }
         bool any_plod = false;
         glm::dvec3 plod_lo(0.0);
@@ -451,7 +498,7 @@ namespace geosun::splat::gui {
             if (grp.has_sphere) {
                 const glm::dvec3 r(grp.world_radius);
                 expand_aabb(any_plod, plod_lo, plod_hi, grp.world_center - r, grp.world_center + r);
-                expand_aabb(any_cull, cull_lo, cull_hi, grp.world_center - r, grp.world_center + r);
+                merge_sphere(cull, grp.world_center, grp.world_radius);
             }
         }
         // If a pure wrapper tile has no geometry bounds, infer world AABB from its PagedLOD spheres.
@@ -460,13 +507,10 @@ namespace geosun::splat::gui {
             refreshed.world_aabb_min = plod_lo;
             refreshed.world_aabb_max = plod_hi;
         }
-        if (any_cull) {
-            const double rad = 0.5 * glm::length(cull_hi - cull_lo);
-            if (std::isfinite(rad) && rad > 0.0) {
-                refreshed.world_center = 0.5 * (cull_lo + cull_hi);
-                refreshed.world_radius = rad;
-                refreshed.has_sphere = true;
-            }
+        if (cull.valid) {
+            refreshed.world_center = cull.center;
+            refreshed.world_radius = cull.radius;
+            refreshed.has_sphere = true;
         }
 
         if (refreshed.is_root) {
@@ -494,11 +538,11 @@ namespace geosun::splat::gui {
         if (n.has_sphere && !sphere_in_frustum(frustum, cam, n.world_center, n.world_radius)) {
             return true;
         }
-        if (n.is_root && n.has_root_range && n.has_sphere &&
+        if (n.is_root && n.has_root_range && n.has_root_sphere &&
             !is_range_active(
                 n.root_range_mode,
-                n.world_center,
-                n.world_radius,
+                n.root_range_center,
+                n.root_range_radius,
                 n.root_range_min,
                 n.root_range_max,
                 cam,
@@ -606,58 +650,85 @@ namespace geosun::splat::gui {
         return true;
     }
 
-    bool OsgbLodStreamer::node_has_resident_gpu_descendant(const NodeId root_id) const {
-        std::vector<std::uint8_t> visited(nodes_.size(), 0u);
-        std::vector<NodeId> stack;
-        stack.push_back(root_id);
-        visited[root_id] = 1u;
+    bool OsgbLodStreamer::evict_lru_if_needed(IGpuTileUploader& uploader) {
+        const std::size_t budget = vram_budget_bytes_.load(std::memory_order_relaxed);
+        if ((resident_gpu_bytes_ + orphan_gpu_bytes_) <= budget) {
+            return false;
+        }
 
-        while (!stack.empty()) {
-            const NodeId cur = stack.back();
-            stack.pop_back();
-            for (const PagedLodGroup& grp : nodes_[cur].paged_lods) {
+        const std::size_t n_nodes = nodes_.size();
+        if (evict_parents_.size() < n_nodes) {
+            evict_parents_.resize(n_nodes);
+        }
+        for (std::size_t i = 0u; i < n_nodes; ++i) {
+            evict_parents_[i].clear();
+        }
+        evict_blocker_count_.assign(n_nodes, 0u);
+        evict_is_blocker_.assign(n_nodes, 0u);
+        evict_edge_stamp_.assign(n_nodes, 0u);
+        evict_queue_.clear();
+        evict_heap_.clear();
+
+        // Single O(N + M) pass to build deduplicated reverse edges and seed ResidentGpu nodes.
+        std::uint32_t stamp = 0u;
+        for (NodeId u = 0u; u < n_nodes; ++u) {
+            if (nodes_[u].state == NodeState::ResidentGpu) {
+                evict_is_blocker_[u] = 1u;
+                evict_queue_.push_back(u);
+            }
+            ++stamp;
+            if (stamp == 0u) {
+                evict_edge_stamp_.assign(n_nodes, 0u);
+                stamp = 1u;
+            }
+            for (const PagedLodGroup& grp : nodes_[u].paged_lods) {
                 for (const ChildEdge& edge : grp.children) {
                     const NodeId cid = edge.node_id;
-                    if (cid >= nodes_.size() || visited[cid] != 0u) {
+                    if (cid >= n_nodes || cid == u || evict_edge_stamp_[cid] == stamp) {
                         continue;
                     }
-                    if (nodes_[cid].state == NodeState::ResidentGpu) {
-                        return true;
-                    }
-                    visited[cid] = 1u;
-                    stack.push_back(cid);
+                    evict_edge_stamp_[cid] = stamp;
+                    evict_parents_[cid].push_back(u);
                 }
             }
         }
-        return false;
-    }
 
-    bool OsgbLodStreamer::evict_lru_if_needed(IGpuTileUploader& uploader) {
-        const std::size_t budget = vram_budget_bytes_.load(std::memory_order_relaxed);
+        // Propagate blocker status upward in O(N + M) (handles ResidentEmpty intermediates).
+        std::size_t qhead = 0u;
+        while (qhead < evict_queue_.size()) {
+            const NodeId c = evict_queue_[qhead++];
+            for (const NodeId p : evict_parents_[c]) {
+                ++evict_blocker_count_[p];
+                if (evict_is_blocker_[p] == 0u) {
+                    evict_is_blocker_[p] = 1u;
+                    evict_queue_.push_back(p);
+                }
+            }
+        }
+
+        for (NodeId id = 0u; id < n_nodes; ++id) {
+            const Node& n = nodes_[id];
+            if (n.state == NodeState::ResidentGpu &&
+                n.last_used_frame < current_frame_ &&
+                evict_blocker_count_[id] == 0u) {
+                evict_heap_.push_back(EvictCandidate{
+                    .last_used_frame = n.last_used_frame,
+                    .node_id = id,
+                });
+            }
+        }
+        std::make_heap(evict_heap_.begin(), evict_heap_.end(), std::greater<>{});
+
         bool evicted_any = false;
-        while ((resident_gpu_bytes_ + orphan_gpu_bytes_) > budget) {
-            std::optional<NodeId> victim;
-            std::uint64_t oldest_frame = std::numeric_limits<std::uint64_t>::max();
-            for (NodeId id = 0u; id < nodes_.size(); ++id) {
-                const Node& n = nodes_[id];
-                if (n.state != NodeState::ResidentGpu) {
-                    continue;
-                }
-                if (n.last_used_frame >= current_frame_) {
-                    continue;
-                }
-                if (node_has_resident_gpu_descendant(id)) {
-                    continue;
-                }
-                if (n.last_used_frame < oldest_frame) {
-                    oldest_frame = n.last_used_frame;
-                    victim = id;
-                }
+        while ((resident_gpu_bytes_ + orphan_gpu_bytes_) > budget && !evict_heap_.empty()) {
+            std::pop_heap(evict_heap_.begin(), evict_heap_.end(), std::greater<>{});
+            const NodeId victim_id = evict_heap_.back().node_id;
+            evict_heap_.pop_back();
+
+            Node& v = nodes_[victim_id];
+            if (v.state != NodeState::ResidentGpu || v.last_used_frame >= current_frame_) {
+                continue;
             }
-            if (!victim.has_value()) {
-                break;
-            }
-            Node& v = nodes_[*victim];
             if (v.gpu_handle != 0u) {
                 uploader.release_tile(v.gpu_handle);
                 v.gpu_handle = 0u;
@@ -670,6 +741,34 @@ namespace geosun::splat::gui {
             v.state = NodeState::Unloaded;
             v.paged_lods.clear();
             evicted_any = true;
+
+            // Update parent blocker counts in O(1) amortized, unlocking newly-leaf parents.
+            evict_queue_.clear();
+            evict_is_blocker_[victim_id] = 0u;
+            evict_queue_.push_back(victim_id);
+            std::size_t pq = 0u;
+            while (pq < evict_queue_.size()) {
+                const NodeId cleared = evict_queue_[pq++];
+                for (const NodeId p : evict_parents_[cleared]) {
+                    if (evict_blocker_count_[p] > 0u) {
+                        --evict_blocker_count_[p];
+                    }
+                    if (evict_blocker_count_[p] == 0u) {
+                        if (nodes_[p].state == NodeState::ResidentGpu) {
+                            if (nodes_[p].last_used_frame < current_frame_) {
+                                evict_heap_.push_back(EvictCandidate{
+                                    .last_used_frame = nodes_[p].last_used_frame,
+                                    .node_id = p,
+                                });
+                                std::push_heap(evict_heap_.begin(), evict_heap_.end(), std::greater<>{});
+                            }
+                        } else if (evict_is_blocker_[p] != 0u) {
+                            evict_is_blocker_[p] = 0u;
+                            evict_queue_.push_back(p);
+                        }
+                    }
+                }
+            }
         }
         return evicted_any;
     }
@@ -684,9 +783,9 @@ namespace geosun::splat::gui {
             const Node& r = nodes_[rid];
             if (r.has_bounds) {
                 expand_aabb(any_aabb, lo, hi, r.world_aabb_min, r.world_aabb_max);
-            } else if (r.has_sphere) {
-                const glm::dvec3 rad(r.world_radius);
-                expand_aabb(any_aabb, lo, hi, r.world_center - rad, r.world_center + rad);
+            } else if (r.has_root_sphere) {
+                const glm::dvec3 rad(r.root_range_radius);
+                expand_aabb(any_aabb, lo, hi, r.root_range_center - rad, r.root_range_center + rad);
             } else if (r.state != NodeState::ResidentEmpty &&
                        r.state != NodeState::ResidentGpu &&
                        r.state != NodeState::Failed) {
@@ -825,6 +924,9 @@ namespace geosun::splat::gui {
                     failed_any = true;
                     state_changed = true;
                     set_error(handle_res.error());
+                    if (nodes_[nid].is_root) {
+                        recompute_bounds_state();
+                    }
                     continue;
                 }
                 if (*handle_res == 0u) {
@@ -833,6 +935,9 @@ namespace geosun::splat::gui {
                     failed_any = true;
                     state_changed = true;
                     set_error("GPU tile uploader returned invalid handle 0");
+                    if (nodes_[nid].is_root) {
+                        recompute_bounds_state();
+                    }
                     continue;
                 }
 
