@@ -43,6 +43,12 @@
       "dependencies": [
         "gtest"
       ]
+    },
+    "mesh": {
+      "description": "Dependencies of the Splat-to-Mesh and OSGB exporter",
+      "dependencies": [
+        "meshoptimizer"
+      ]
     }
   },
   "overrides": [
@@ -85,6 +91,10 @@
     {
       "name": "libpng",
       "version": "1.6.59"
+    },
+    {
+      "name": "meshoptimizer",
+      "version": "1.3"
     }
   ]
 }

@@ -23,20 +23,24 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GSPLAT_VCPKG_OV
 option(GSPLAT_ENABLE_GUI "Build the Win32/D3D11/ImGui graphical interface" ON)
 option(GSPLAT_BUILD_TESTS "Build tests" OFF)
 option(GSPLAT_DELIVERY_MODE "Build delivery binary without sensitive logging/metadata/plaintext configs" OFF)
+option(GSPLAT_ENABLE_MESH "Build Splat-to-Mesh and OSGB exporter" ON)
 
 if(GSPLAT_DELIVERY_MODE AND GSPLAT_ENABLE_GUI)
     message(FATAL_ERROR "GSPLAT_DELIVERY_MODE=ON requires GSPLAT_ENABLE_GUI=OFF")
 endif()
 
-# Keep GUI and test-only packages explicit in the manifest feature set.
+# Keep GUI, test, and mesh-only packages explicit in the manifest feature set.
 # Command-line cache values are visible before project(), when the vcpkg
 # toolchain resolves manifest features.
-list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES gui tests)
+list(REMOVE_ITEM VCPKG_MANIFEST_FEATURES gui tests mesh)
 if(GSPLAT_ENABLE_GUI)
     list(APPEND VCPKG_MANIFEST_FEATURES gui)
 endif()
 if(GSPLAT_BUILD_TESTS)
     list(APPEND VCPKG_MANIFEST_FEATURES tests)
+endif()
+if(GSPLAT_ENABLE_MESH)
+    list(APPEND VCPKG_MANIFEST_FEATURES mesh)
 endif()
 list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)
 
@@ -335,6 +339,9 @@ find_package(spdlog REQUIRED)
 find_package(WebP REQUIRED)
 find_package(LibArchive REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
+if(GSPLAT_ENABLE_MESH)
+    find_package(meshoptimizer CONFIG REQUIRED)
+endif()
 
 # Zero-to-one clip-space depth [0, 1] for D3D11/CUDA rasterizer camera conventions.
 target_compile_definitions(glm::glm INTERFACE GLM_FORCE_DEPTH_ZERO_TO_ONE)
@@ -492,6 +499,10 @@ add_compile_definitions(
 # =============================================================================
 # LIBRARY MODULES
 # =============================================================================
+if(GSPLAT_ENABLE_MESH)
+    add_compile_definitions(GSPLAT_ENABLE_MESH=1)
+endif()
+
 # Add gsplat_raster_backend first: it has no internal module dependencies, so
 # Ninja launches its heavy CUDA kernels immediately at t=0 instead of queueing
 # them behind core/io compilation.
@@ -500,6 +511,9 @@ add_subdirectory(src/core)        # Core module (geosun::splat::core namespace)
 add_subdirectory(src/training)    # Training module (geosun::splat::training namespace)
 add_subdirectory(src/io)          # I/O module (geosun::splat::io namespace)
 add_subdirectory(src/geometry)    # Geometry utilities
+if(GSPLAT_ENABLE_MESH)
+    add_subdirectory(src/mesh)    # Splat-to-Mesh and OSGB exporter
+endif()
 
 if(CMAKE_GENERATOR MATCHES "Ninja" AND _gsplat_effective_cuda_jobs GREATER 0)
     foreach(_gsplat_cuda_target IN ITEMS
@@ -510,6 +524,7 @@ if(CMAKE_GENERATOR MATCHES "Ninja" AND _gsplat_effective_cuda_jobs GREATER 0)
         gsplat_io_cuda
         gsplat_adam_cuda
         gsplat_nn_kernels
+        gsplat_mesh_cuda
     )
         if(TARGET ${_gsplat_cuda_target})
             set_property(TARGET ${_gsplat_cuda_target} PROPERTY JOB_POOL_COMPILE cuda_compile)
@@ -582,6 +597,7 @@ message(STATUS "  CUDA Standard: ${CMAKE_CUDA_STANDARD}")
 message(STATUS "  Tests: ${GSPLAT_BUILD_TESTS}")
 message(STATUS "  Portable Build: ${BUILD_PORTABLE}")
 message(STATUS "  GUI Enabled: ${GSPLAT_ENABLE_GUI}")
+message(STATUS "  Mesh Enabled: ${GSPLAT_ENABLE_MESH}")
 message(STATUS "===========================================")
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)

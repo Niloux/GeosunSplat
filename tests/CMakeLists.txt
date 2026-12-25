@@ -42,6 +42,16 @@ target_link_libraries(geosunsplat_tests PRIVATE
     $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
 )
 
+if(GSPLAT_ENABLE_MESH)
+    target_sources(geosunsplat_tests PRIVATE
+        test_mesh_geometry.cpp
+    )
+    target_link_libraries(geosunsplat_tests PRIVATE
+        gsplat_mesh
+        gsplat_delaunay
+    )
+endif()
+
 target_compile_features(geosunsplat_tests PRIVATE cxx_std_23)
 set_target_properties(geosunsplat_tests PROPERTIES
     CXX_STANDARD 23
