@@ -234,6 +234,10 @@ namespace geosun::splat::gui {
         write_path_buf(st.output_buf, default_mesh_output_path(ctx, st.format_idx));
         st.show_advanced = ctx.lab_mode;
         st.inline_error.clear();
+        st.has_completion = false;
+        st.completed_preview_path.clear();
+        st.completed_action_dir.clear();
+        st.completed_summary.clear();
         st.minimized = false;
         st.close_requested = false;
         st.open_requested = true;
@@ -337,6 +341,79 @@ namespace geosun::splat::gui {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             theme::popButtonColors();
             ImGui::EndDisabled();
+            return;
+        }
+
+        if (st.has_completion && !meshing) {
+            theme::statusBadge("生成完成", theme::colors::kSuccess);
+            ImGui::Spacing();
+            if (ctx.fonts.ui_semibold)
+                ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+            ImGui::TextWrapped("%s", st.completed_summary.empty() ? "Mesh / OSGB 生成完成" : st.completed_summary.c_str());
+            if (ctx.fonts.ui_semibold)
+                ImGui::PopFont();
+            ImGui::Spacing();
+            const std::string preview_utf8 = core::path_to_utf8(st.completed_preview_path);
+            if (!preview_utf8.empty()) {
+                ImGui::TextColored(theme::colors::kTextSecondary, "产物路径: %s",
+                                   theme::elideMiddleUtf8(preview_utf8, avail_w - 72.0f * dpi, 0.55f).c_str());
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("%s", preview_utf8.c_str());
+                }
+            }
+            const std::string dir_utf8 = core::path_to_utf8(st.completed_action_dir);
+            if (!dir_utf8.empty()) {
+                ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                ImGui::TextColored(theme::colors::kTextMuted, "输出目录: %s",
+                                   theme::elideMiddleUtf8(dir_utf8, avail_w - 72.0f * dpi, 0.55f).c_str());
+                ImGui::PopFont();
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            const float preview_btn_w = std::max(122.0f * dpi, ImGui::CalcTextSize("在视口中预览").x + style.FramePadding.x * 2.2f);
+            const float dir_btn_w = std::max(116.0f * dpi, ImGui::CalcTextSize("打开输出目录").x + style.FramePadding.x * 2.2f);
+            const float close_btn_w = std::max(84.0f * dpi, ImGui::CalcTextSize("关闭").x + style.FramePadding.x * 2.2f);
+            const float total_w = preview_btn_w + dir_btn_w + close_btn_w + style.ItemSpacing.x * 2.0f;
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, avail_w - total_w));
+
+            ImGui::BeginDisabled(st.completed_preview_path.empty());
+            theme::pushPrimaryButtonColors();
+            if (ImGui::Button("在视口中预览##MeshDonePreview", ImVec2(preview_btn_w, 0.0f))) {
+                const auto preview_path = st.completed_preview_path;
+                st.has_completion = false;
+                st.completed_preview_path.clear();
+                st.completed_action_dir.clear();
+                st.completed_summary.clear();
+                ctx.openMeshOrOsgb(preview_path, ctx.session.hasRenderableContent());
+                ImGui::CloseCurrentPopup();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            theme::popButtonColors();
+            ImGui::EndDisabled();
+
+            ImGui::SameLine();
+            ImGui::BeginDisabled(st.completed_action_dir.empty());
+            if (ImGui::Button("打开输出目录##MeshDoneDir", ImVec2(dir_btn_w, 0.0f))) {
+                openDirectoryInExplorer(st.completed_action_dir);
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::EndDisabled();
+
+            ImGui::SameLine();
+            if (ImGui::Button("关闭##MeshDoneClose", ImVec2(close_btn_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                st.has_completion = false;
+                st.completed_preview_path.clear();
+                st.completed_action_dir.clear();
+                st.completed_summary.clear();
+                ImGui::CloseCurrentPopup();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             return;
         }
 
@@ -725,8 +802,13 @@ namespace geosun::splat::gui {
                                 .use_model_file = false,
                             };
                             std::string start_err;
+                            ctx.unloadMeshViewer();
                             if (ctx.mesh_flow.start(std::move(req), start_err)) {
                                 st.inline_error.clear();
+                                st.has_completion = false;
+                                st.completed_preview_path.clear();
+                                st.completed_action_dir.clear();
+                                st.completed_summary.clear();
                                 st.minimized = false;
                             } else {
                                 st.inline_error = start_err;

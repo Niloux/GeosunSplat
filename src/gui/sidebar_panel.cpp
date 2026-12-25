@@ -2,6 +2,7 @@
 
 #include "gui/sidebar_panel.hpp"
 
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "gui/app_context.hpp"
 #include "gui/export_modal.hpp"
@@ -288,6 +289,318 @@ namespace geosun::splat::gui {
             add_tick(static_cast<int>(opt.grow_until_iter), "停生长");
             add_tick(static_cast<int>(opt.stop_refine), "停致密");
         }
+
+#ifdef GSPLAT_ENABLE_MESH
+        void drawMeshRenderControls(GuiAppContext& ctx, const MeshAssetInfo& minfo, const char* id_prefix) {
+            const float avail_w = ImGui::GetContentRegionAvail().x;
+            const bool is_osgb = (minfo.kind == MeshAssetKind::Osgb);
+            constexpr const char* kMeshModes3[] = {"纹理", "白模", "法线"};
+            constexpr const char* kMeshModes4[] = {"纹理", "白模", "法线", "LOD"};
+            const int m_count = is_osgb ? 4 : 3;
+            int mdm = static_cast<int>(ctx.mesh_render_settings.display_mode);
+            if (mdm >= m_count)
+                mdm = 0;
+            const std::string seg_id = std::format("##{}DispSeg", id_prefix);
+            if (theme::segmentedToggle(seg_id.c_str(), is_osgb ? kMeshModes4 : kMeshModes3, m_count, &mdm,
+                                       0.0f, nullptr, nullptr, avail_w)) {
+                ctx.mesh_render_settings.display_mode = static_cast<MeshDisplayMode>(mdm);
+                ctx.nav.markDirty();
+            }
+            ImGui::Spacing();
+            const std::string tbl_id = std::format("##{}CtrlTbl", id_prefix);
+            if (ImGui::BeginTable(tbl_id.c_str(), 2, ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.48f);
+                ImGui::TableSetupColumn("C", ImGuiTableColumnFlags_WidthStretch, 0.52f);
+
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(theme::colors::kTextSecondary, "线框叠加");
+                ImGui::TableNextColumn();
+                if (theme::toggleSwitch(std::format("##{}Wire", id_prefix).c_str(),
+                                        &ctx.mesh_render_settings.wireframe_overlay)) {
+                    ctx.nav.markDirty();
+                }
+
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(theme::colors::kTextSecondary, "背面剔除");
+                ImGui::TableNextColumn();
+                if (theme::toggleSwitch(std::format("##{}Cull", id_prefix).c_str(),
+                                        &ctx.mesh_render_settings.backface_culling)) {
+                    ctx.nav.markDirty();
+                }
+
+                if (is_osgb) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(theme::colors::kTextSecondary, "LOD 精细度");
+                    ImGui::TableNextColumn();
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    if (ImGui::SliderFloat(std::format("##{}LodBias", id_prefix).c_str(),
+                                           &ctx.mesh_render_settings.lod_bias, 0.5f, 2.0f, "%.2fx")) {
+                        ctx.nav.markDirty();
+                    }
+
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(theme::colors::kTextSecondary, "锁定当前 LOD");
+                    ImGui::TableNextColumn();
+                    if (theme::toggleSwitch(std::format("##{}LodFreeze", id_prefix).c_str(),
+                                            &ctx.mesh_render_settings.lod_freeze)) {
+                        ctx.nav.markDirty();
+                    }
+                }
+                ImGui::EndTable();
+            }
+        }
+
+        void drawCoexistingMeshSection(GuiAppContext& ctx, const char* id_prefix) {
+            if (!ctx.session.hasRenderableContent() || !ctx.mesh_viewer.hasContent())
+                return;
+            const std::string sec_id = std::format("##{}MeshOverlaySec", id_prefix);
+            if (!theme::collapsingSection(sec_id.c_str(), "对比网格图层", true, false, 0, true))
+                return;
+
+            const auto minfo = ctx.mesh_viewer.info();
+            const float avail_w = ImGui::GetContentRegionAvail().x;
+            const float dpi = ctx.dpi_scale;
+            const char* fmt_badge = (minfo.kind == MeshAssetKind::Osgb) ? "OSGB" : "PLY";
+            const std::string name_elided = theme::elideMiddleUtf8(
+                minfo.display_name, std::max(60.0f * dpi, avail_w - 58.0f * dpi), 0.65f);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(name_elided.c_str());
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) && !minfo.source_path.empty()) {
+                ImGui::SetTooltip("%s", core::path_to_utf8(minfo.source_path).c_str());
+            }
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f * dpi,
+                                     ImGui::GetWindowContentRegionMax().x - 46.0f * dpi));
+            theme::statusBadge(fmt_badge, theme::colors::kInfo);
+
+            ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+            const double gpu_mb = static_cast<double>(minfo.gpu_bytes) / (1024.0 * 1024.0);
+            if (minfo.kind == MeshAssetKind::Osgb) {
+                ImGui::TextColored(theme::colors::kTextMuted, "%s 三角面 · 瓦片 %zu/%zu · %.1f MB",
+                                   theme::formatCount(static_cast<int64_t>(minfo.triangle_count)).c_str(),
+                                   minfo.drawn_tiles, minfo.resident_tiles, gpu_mb);
+            } else {
+                ImGui::TextColored(theme::colors::kTextMuted, "%s 三角面 · %.1f MB",
+                                   theme::formatCount(static_cast<int64_t>(minfo.triangle_count)).c_str(),
+                                   gpu_mb);
+            }
+            if (minfo.srs_origin.has_value() && ctx.session.scenePtr() != nullptr) {
+                const glm::vec3 scene_origin_f = ctx.session.scenePtr()->getTrainingDataOrigin();
+                const glm::dvec3 scene_origin(scene_origin_f.x, scene_origin_f.y, scene_origin_f.z);
+                const double delta = glm::length(*minfo.srs_origin - scene_origin);
+                const double tol = std::max(0.05, 1e-6 * glm::length(scene_origin));
+                if (delta > tol) {
+                    ImGui::Spacing();
+                    ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kWarning);
+                    ImGui::TextWrapped(
+                        "提示：OSGB SRSOrigin (%.2f, %.2f, %.2f) 与当前数据集原点 (%.2f, %.2f, %.2f) 存在偏移 (Δ=%.2f m)，已按零偏移叠加。",
+                        minfo.srs_origin->x, minfo.srs_origin->y, minfo.srs_origin->z,
+                        scene_origin.x, scene_origin.y, scene_origin.z, delta);
+                    ImGui::PopStyleColor();
+                }
+            }
+            ImGui::PopFont();
+
+            ImGui::Spacing();
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            const float unload_w = std::max(76.0f * dpi, ImGui::CalcTextSize("卸载图层").x + ImGui::GetStyle().FramePadding.x * 1.6f);
+            const float switch_w = std::max(90.0f * dpi, avail_w - unload_w - gap);
+            const char* switch_lbl = (ctx.viewport_source == GuiAppContext::ViewportSource::Mesh)
+                                         ? "切回高斯 (M)"
+                                         : "切到网格 (M)";
+            if (ImGui::Button(std::format("{}##{}ToggleMesh", switch_lbl, id_prefix).c_str(), ImVec2(switch_w, 0.0f))) {
+                ctx.viewport_source = (ctx.viewport_source == GuiAppContext::ViewportSource::Mesh)
+                                          ? GuiAppContext::ViewportSource::Splat
+                                          : GuiAppContext::ViewportSource::Mesh;
+                ctx.nav_render_pending = true;
+                ctx.nav.markDirty();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SameLine(0.0f, gap);
+            if (ImGui::Button(std::format("卸载图层##{}UnloadMesh", id_prefix).c_str(), ImVec2(unload_w, 0.0f))) {
+                ctx.unloadMeshViewer();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+
+        void drawStudioMeshInspector(GuiAppContext& ctx) {
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float dpi = ctx.dpi_scale;
+            const auto minfo = ctx.mesh_viewer.info();
+            const bool is_osgb = (minfo.kind == MeshAssetKind::Osgb);
+            const float bottom_h = ImGui::GetFrameHeight() * 2.0f + style.ItemSpacing.y * 5.0f + 3.0f * dpi;
+            const float scroll_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_h);
+
+            ImGui::BeginChild("##StudioMeshScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
+            {
+                if (ctx.fonts.ui_semibold)
+                    ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("网格 / OSGB 检视");
+                if (ctx.fonts.ui_semibold)
+                    ImGui::PopFont();
+                if (minfo.kind != MeshAssetKind::None) {
+                    const char* badge = is_osgb ? "OSGB" : "PLY";
+                    ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f * dpi,
+                                             ImGui::GetWindowContentRegionMax().x - 48.0f * dpi));
+                    theme::statusBadge(badge, theme::colors::kInfo);
+                }
+
+                const float avail_w = ImGui::GetContentRegionAvail().x;
+                const std::string src_utf8 = core::path_to_utf8(minfo.source_path);
+                if (!src_utf8.empty()) {
+                    ImGui::TextColored(theme::colors::kTextSecondary, "%s",
+                                       theme::elideMiddleUtf8(src_utf8, avail_w, 0.55f).c_str());
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("%s", src_utf8.c_str());
+                    }
+                } else if (minfo.loading) {
+                    ImGui::TextColored(theme::colors::kTextMuted, "正在加载…");
+                }
+
+                ImGui::Spacing();
+                const float kpi_gap = style.ItemSpacing.x * 0.75f;
+                const float tile_w = (avail_w - kpi_gap) * 0.5f;
+                const std::string tri_s = theme::formatCount(static_cast<int64_t>(minfo.triangle_count));
+                const std::string gpu_s = std::format("{:.1f} MB",
+                                                      static_cast<double>(minfo.gpu_bytes) / (1024.0 * 1024.0));
+                theme::kpiTile("三角面数", tri_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
+                ImGui::SameLine(0.0f, kpi_gap);
+                theme::kpiTile("显存占用", gpu_s.c_str(), ctx.fonts.mono, theme::colors::kInfo, tile_w);
+
+                if (minfo.kind == MeshAssetKind::Ply) {
+                    ImGui::Spacing();
+                    if (ImGui::BeginTable("##TblPlyMeta", 2, ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+                        ImGui::TableSetupColumn("V", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        ImGui::TextColored(theme::colors::kTextMuted, "顶点数");
+                        ImGui::TableNextColumn();
+                        if (ctx.fonts.mono)
+                            ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                        ImGui::TextUnformatted(theme::formatCount(static_cast<int64_t>(minfo.vertex_count)).c_str());
+                        if (ctx.fonts.mono)
+                            ImGui::PopFont();
+                        ImGui::EndTable();
+                    }
+                } else if (is_osgb) {
+                    ImGui::Spacing();
+                    if (ImGui::BeginTable("##TblOsgbStats", 2, ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+                        ImGui::TableSetupColumn("V", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+                        auto kv = [&](const char* lbl, const std::string& val, const ImVec4& col = theme::colors::kTextPrimary) {
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::TextColored(theme::colors::kTextMuted, "%s", lbl);
+                            ImGui::TableNextColumn();
+                            if (ctx.fonts.mono)
+                                ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                            ImGui::TextColored(col, "%s", val.c_str());
+                            if (ctx.fonts.mono)
+                                ImGui::PopFont();
+                        };
+                        kv("已知 / 常驻", std::format("{} / {}", minfo.known_tiles, minfo.resident_tiles));
+                        kv("绘制 / 队列", std::format("{} / {}", minfo.drawn_tiles, minfo.queued_tiles));
+                        if (minfo.failed_tiles > 0) {
+                            kv("失败瓦片", std::format("{}", minfo.failed_tiles), theme::colors::kDanger);
+                        }
+                        if (minfo.vram_budget_bytes > 0) {
+                            kv("显存预算", std::format("{:.0f} MB",
+                                                       static_cast<double>(minfo.vram_budget_bytes) / (1024.0 * 1024.0)));
+                        }
+                        if (!minfo.srs.empty()) {
+                            kv("SRS", minfo.srs);
+                        }
+                        if (minfo.srs_origin.has_value()) {
+                            kv("SRSOrigin", std::format("{:.2f}, {:.2f}, {:.2f}",
+                                                        minfo.srs_origin->x, minfo.srs_origin->y, minfo.srs_origin->z));
+                        }
+                        ImGui::EndTable();
+                    }
+                }
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+
+                if (ctx.fonts.ui_semibold)
+                    ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+                ImGui::TextUnformatted("显示与渲染");
+                if (ctx.fonts.ui_semibold)
+                    ImGui::PopFont();
+                ImGui::Spacing();
+
+                drawMeshRenderControls(ctx, minfo, "InspMesh");
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                if (ImGui::BeginTable("##TblMeshHud", 2, ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.48f);
+                    ImGui::TableSetupColumn("C", ImGuiTableColumnFlags_WidthStretch, 0.52f);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(theme::colors::kTextSecondary, "3D 坐标轴导航球");
+                    ImGui::TableNextColumn();
+                    theme::toggleSwitch("##InspMeshGizmo", &ctx.show_gizmo);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(theme::colors::kTextSecondary, "视口性能 HUD");
+                    ImGui::TableNextColumn();
+                    theme::toggleSwitch("##InspMeshHud", &ctx.show_hud);
+                    ImGui::EndTable();
+                }
+            }
+            ImGui::EndChild();
+
+            ImGui::Separator();
+            ImGui::Spacing();
+            const float avail_w = ImGui::GetContentRegionAvail().x;
+            const float gap = style.ItemSpacing.x;
+            const float half_w = (avail_w - gap) * 0.5f;
+            ImGui::BeginDisabled(!ctx.mesh_viewer.renderer().valid());
+            if (theme::iconTextButton("保存截图 (.png)##MeshShot", theme::IconType::Camera, ImVec2(avail_w, 0.0f))) {
+                if (auto dst = D3D11Host::pickSaveFile(
+                        ctx.host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
+                    !dst.empty()) {
+                    std::string err;
+                    if (ctx.mesh_viewer.saveScreenshotPng(dst, err)) {
+                        ctx.showToast("已保存截图: " + core::path_to_utf8(dst.filename()),
+                                      ImGui::GetTime(), ToastLevel::Success, dst.parent_path());
+                    } else {
+                        ctx.banner_error = err;
+                        ctx.showToast(err, ImGui::GetTime(), ToastLevel::Error);
+                    }
+                }
+            }
+            ImGui::EndDisabled();
+
+            std::error_code ec;
+            const std::filesystem::path open_dir =
+                core::native_fs::is_directory(minfo.source_path, ec) ? minfo.source_path : minfo.source_path.parent_path();
+            ImGui::BeginDisabled(open_dir.empty());
+            if (theme::iconTextButton("打开目录##MeshOpenDir", theme::IconType::Folder, ImVec2(half_w, 0.0f))) {
+                openDirectoryInExplorer(open_dir);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, gap);
+            if (theme::iconTextButton("关闭网格##MeshCloseBtn", theme::IconType::Close, ImVec2(half_w, 0.0f))) {
+                ctx.unloadMeshViewer();
+            }
+        }
+#endif
 
         void drawStudioDatasetInspector(GuiAppContext& ctx, bool& request_reset_modal) {
             const ImGuiStyle& style = ImGui::GetStyle();
@@ -696,6 +1009,10 @@ namespace geosun::splat::gui {
                     }
                 }
                 ImGui::EndDisabled();
+#ifdef GSPLAT_ENABLE_MESH
+                ImGui::Spacing();
+                drawCoexistingMeshSection(ctx, "StudioDs");
+#endif
             }
             ImGui::PopStyleVar();
             ImGui::EndChild();
@@ -976,6 +1293,10 @@ namespace geosun::splat::gui {
                 }
                 if (vp_dirty)
                     ctx.nav.markDirty();
+#ifdef GSPLAT_ENABLE_MESH
+                ImGui::Spacing();
+                drawCoexistingMeshSection(ctx, "StudioPly");
+#endif
             }
             ImGui::EndChild();
 
@@ -999,13 +1320,25 @@ namespace geosun::splat::gui {
             ImGui::EndDisabled();
 #endif
             ImGui::Spacing();
-            ImGui::BeginDisabled(!ctx.viewport_tex.valid());
+#ifdef GSPLAT_ENABLE_MESH
+            const bool shot_ready = ctx.isViewingMesh() ? ctx.mesh_viewer.renderer().valid() : ctx.viewport_tex.valid();
+#else
+            const bool shot_ready = ctx.viewport_tex.valid();
+#endif
+            ImGui::BeginDisabled(!shot_ready);
             if (theme::iconTextButton("保存当前视口截图 (.png)", theme::IconType::Camera, ImVec2(avail_w, 0.0f))) {
                 if (auto dst = D3D11Host::pickSaveFile(
                         ctx.host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
                     !dst.empty()) {
                     std::string err;
-                    if (ctx.viewport_bridge.saveScreenshotPng(ctx.viewport_tex, dst, err)) {
+#ifdef GSPLAT_ENABLE_MESH
+                    const bool shot_ok = ctx.isViewingMesh()
+                                             ? ctx.mesh_viewer.saveScreenshotPng(dst, err)
+                                             : ctx.viewport_bridge.saveScreenshotPng(ctx.viewport_tex, dst, err);
+#else
+                    const bool shot_ok = ctx.viewport_bridge.saveScreenshotPng(ctx.viewport_tex, dst, err);
+#endif
+                    if (shot_ok) {
                         ctx.showToast("已保存截图: " + geosun::splat::core::path_to_utf8(dst.filename()),
                                       ImGui::GetTime(), ToastLevel::Success, dst.parent_path());
                     } else {
@@ -1183,6 +1516,10 @@ namespace geosun::splat::gui {
                     }
                     if (nav_dirty)
                         ctx.nav.markDirty();
+#ifdef GSPLAT_ENABLE_MESH
+                    ImGui::Spacing();
+                    drawCoexistingMeshSection(ctx, "LabInsp");
+#endif
                 }
                 ImGui::EndChild();
 
@@ -1268,13 +1605,25 @@ namespace geosun::splat::gui {
                     theme::popRestrainedCtaColors();
                     ImGui::EndDisabled();
                     ImGui::SameLine();
-                    ImGui::BeginDisabled(!ctx.viewport_tex.valid());
+#ifdef GSPLAT_ENABLE_MESH
+                    const bool lab_shot_ready = ctx.isViewingMesh() ? ctx.mesh_viewer.renderer().valid() : ctx.viewport_tex.valid();
+#else
+                    const bool lab_shot_ready = ctx.viewport_tex.valid();
+#endif
+                    ImGui::BeginDisabled(!lab_shot_ready);
                     if (theme::iconTextButton("保存截图", theme::IconType::Camera, ImVec2(half_w, 0.0f))) {
                         if (auto dst = D3D11Host::pickSaveFile(
                                 ctx.host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
                             !dst.empty()) {
                             std::string err;
-                            if (ctx.viewport_bridge.saveScreenshotPng(ctx.viewport_tex, dst, err)) {
+#ifdef GSPLAT_ENABLE_MESH
+                            const bool shot_ok = ctx.isViewingMesh()
+                                                     ? ctx.mesh_viewer.saveScreenshotPng(dst, err)
+                                                     : ctx.viewport_bridge.saveScreenshotPng(ctx.viewport_tex, dst, err);
+#else
+                            const bool shot_ok = ctx.viewport_bridge.saveScreenshotPng(ctx.viewport_tex, dst, err);
+#endif
+                            if (shot_ok) {
                                 ctx.showToast("已保存截图: " + geosun::splat::core::path_to_utf8(dst.filename()),
                                               ImGui::GetTime(), ToastLevel::Success, dst.parent_path());
                             } else {
@@ -1423,6 +1772,11 @@ namespace geosun::splat::gui {
             drawLabInspectorWithRail(ctx, body_y, body_h, target_right_w, request_reset_modal);
         } else if (ctx.isDatasetScene()) {
             drawStudioDatasetInspector(ctx, request_reset_modal);
+#ifdef GSPLAT_ENABLE_MESH
+        } else if (!ctx.session.hasStandaloneFile() && !ctx.session.hasRenderableContent() &&
+                   (ctx.mesh_viewer.hasContent() || ctx.mesh_viewer.isLoading())) {
+            drawStudioMeshInspector(ctx);
+#endif
         } else {
             drawStudioStandaloneInspector(ctx);
         }

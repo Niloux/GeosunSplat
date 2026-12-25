@@ -112,7 +112,7 @@ namespace geosun::splat::gui {
                         ctx.inspector_open = true;
                 }});
         }
-        if (loaded && ctx.session.hasRenderableContent() && !ctx.loading_status.active) {
+        if (loaded && ctx.hasAnyRenderableContent() && !ctx.loading_status.active) {
             all.push_back({
                 ctx.zen_mode ? "退出纯净审片模式" : "进入纯净审片模式 (隐藏全部 UI)",
                 "模式", "Z",
@@ -130,16 +130,46 @@ namespace geosun::splat::gui {
             }
         }
 
+#ifdef GSPLAT_ENABLE_MESH
+        if (ctx.session.hasRenderableContent() && ctx.mesh_viewer.hasContent()) {
+            all.push_back({
+                "切换 高斯 / 网格视图 (M)",
+                "视图", "M",
+                [&ctx]() {
+                    ctx.main_tab = 0;
+                    ctx.viewport_source = (ctx.viewport_source == GuiAppContext::ViewportSource::Mesh)
+                                              ? GuiAppContext::ViewportSource::Splat
+                                              : GuiAppContext::ViewportSource::Mesh;
+                    ctx.nav_render_pending = true;
+                    ctx.nav.markDirty();
+                }});
+        }
+#endif
+
         if (ctx.session.hasRenderableContent()) {
-            all.push_back({"渲染模式：RGB 真实着色", "视口", "1", [&]() { ctx.main_tab = 0; ctx.render_settings.display_mode = DisplayMode::RGB; ctx.nav.markDirty(); }});
-            all.push_back({"渲染模式：度量深度伪彩", "视口", "2", [&]() { ctx.main_tab = 0; ctx.render_settings.display_mode = DisplayMode::Depth; ctx.nav.markDirty(); }});
-            all.push_back({"渲染模式：表面法线", "视口", "3", [&]() { ctx.main_tab = 0; ctx.render_settings.display_mode = DisplayMode::Normal; ctx.nav.markDirty(); }});
-            all.push_back({"渲染模式：Alpha 透明度", "视口", "4", [&]() { ctx.main_tab = 0; ctx.render_settings.display_mode = DisplayMode::Alpha; ctx.nav.markDirty(); }});
-            all.push_back({"渲染模式：3D 点云", "视口", "5", [&]() { ctx.main_tab = 0; ctx.render_settings.display_mode = DisplayMode::PointCloud; ctx.nav.markDirty(); }});
-            all.push_back({"渲染模式：椭圆环 (Rings)", "视口", "6", [&]() { ctx.main_tab = 0; ctx.render_settings.display_mode = DisplayMode::Rings; ctx.nav.markDirty(); }});
+            auto switch_splat_mode = [&](DisplayMode mode) {
+                ctx.main_tab = 0;
+#ifdef GSPLAT_ENABLE_MESH
+                ctx.viewport_source = GuiAppContext::ViewportSource::Splat;
+#endif
+                ctx.render_settings.display_mode = mode;
+                ctx.nav_render_pending = true;
+                ctx.nav.markDirty();
+            };
+            all.push_back({"渲染模式：RGB 真实着色", "视口", "1", [switch_splat_mode]() { switch_splat_mode(DisplayMode::RGB); }});
+            all.push_back({"渲染模式：度量深度伪彩", "视口", "2", [switch_splat_mode]() { switch_splat_mode(DisplayMode::Depth); }});
+            all.push_back({"渲染模式：表面法线", "视口", "3", [switch_splat_mode]() { switch_splat_mode(DisplayMode::Normal); }});
+            all.push_back({"渲染模式：Alpha 透明度", "视口", "4", [switch_splat_mode]() { switch_splat_mode(DisplayMode::Alpha); }});
+            all.push_back({"渲染模式：3D 点云", "视口", "5", [switch_splat_mode]() { switch_splat_mode(DisplayMode::PointCloud); }});
+            all.push_back({"渲染模式：椭圆环 (Rings)", "视口", "6", [switch_splat_mode]() { switch_splat_mode(DisplayMode::Rings); }});
             all.push_back({"回到全景视角 (Home)", "视口", "H", [&]() { ctx.nav.resetHome(ctx.render_settings.vfov_deg); ctx.nav.markDirty(); }});
             all.push_back({"重新按场景框选视角", "视口", "", [&]() { ctx.viewport_bridge.reframeContent(ctx.session, ctx.nav); ctx.nav.markDirty(); }});
         }
+#ifdef GSPLAT_ENABLE_MESH
+        else if (ctx.mesh_viewer.hasContent()) {
+            all.push_back({"回到全景视角 (Home)", "视口", "H", [&]() { ctx.nav.resetHome(ctx.render_settings.vfov_deg); ctx.nav.markDirty(); }});
+        }
+#endif
 
         if (is_ds) {
             const bool running = (ctx.stats.state == app::SessionState::Training);
@@ -222,11 +252,37 @@ namespace geosun::splat::gui {
             all.push_back({"打开场景数据集 (SceneBundle / COLMAP)...", "文件", "", [&]() {
                 ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
             }});
+#ifdef GSPLAT_ENABLE_MESH
+            all.push_back({"打开独立模型 (.ply / .sog / .osgb / .resume)...", "文件", "", [&]() {
+                ctx.openFile(D3D11Host::pickOpenFile(
+                    ctx.host.hwnd(), L"打开 PLY / SOG / OSGB / Checkpoint",
+                    L"3DGS / Mesh / OSGB / Checkpoint", L"*.ply;*.sog;*.osgb;*.resume"));
+            }});
+            if (ctx.session.hasRenderableContent() && !ctx.session.isLoading() &&
+                !ctx.session.isTraining() && !ctx.session.isExporting() &&
+                !ctx.session.is_evaluating() && !ctx.session.isStopping()) {
+                all.push_back({"加载对比 Mesh / OSGB 文件...", "文件", "", [&]() {
+                    ctx.openMeshOrOsgb(D3D11Host::pickOpenFile(
+                                           ctx.host.hwnd(), L"选择对比 Mesh / OSGB 文件",
+                                           L"Mesh / OSGB (*.ply;*.osgb)", L"*.ply;*.osgb"),
+                                       true);
+                }});
+                all.push_back({"加载对比 OSGB 目录...", "文件", "", [&]() {
+                    ctx.openMeshOrOsgb(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择对比 OSGB 目录"), true);
+                }});
+            }
+            if (ctx.mesh_viewer.hasContent()) {
+                all.push_back({"卸载对比网格", "视图", "", [&]() {
+                    ctx.unloadMeshViewer();
+                }});
+            }
+#else
             all.push_back({"打开独立模型 (.ply / .sog / .resume)...", "文件", "", [&]() {
                 ctx.openFile(D3D11Host::pickOpenFile(
                     ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
                     L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
             }});
+#endif
             all.push_back({"加载训练配置 JSON...", "文件", "", [&]() {
                 ctx.openConfig(D3D11Host::pickOpenFile(
                     ctx.host.hwnd(), L"加载训练配置 JSON", L"JSON 配置文件 (*.json)", L"*.json"));
@@ -247,16 +303,35 @@ namespace geosun::splat::gui {
                 [&ctx]() { open_mesh_modal(ctx); }});
         }
 #endif
+#ifdef GSPLAT_ENABLE_MESH
+        const bool use_mesh_shot = (ctx.main_tab == 0 && ctx.isViewingMesh());
+#else
+        const bool use_mesh_shot = false;
+#endif
         const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
                                    ? ctx.compare_panel.primaryExportTexture()
                                    : &ctx.viewport_tex;
-        if (shot_tex && shot_tex->valid()) {
-            all.push_back({"保存当前视口截图 (.png)...", "导出", "", [&, shot_tex]() {
+#ifdef GSPLAT_ENABLE_MESH
+        const bool can_shot = use_mesh_shot
+                                  ? ctx.mesh_viewer.renderer().valid()
+                                  : (shot_tex != nullptr && shot_tex->valid());
+#else
+        const bool can_shot = (shot_tex != nullptr && shot_tex->valid());
+#endif
+        if (can_shot) {
+            all.push_back({"保存当前视口截图 (.png)...", "导出", "", [&, shot_tex, use_mesh_shot]() {
                 if (auto dst = D3D11Host::pickSaveFile(
                         ctx.host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
                     !dst.empty()) {
                     std::string err;
-                    if (ctx.viewport_bridge.saveScreenshotPng(*shot_tex, dst, err)) {
+#ifdef GSPLAT_ENABLE_MESH
+                    const bool shot_ok = use_mesh_shot
+                                             ? ctx.mesh_viewer.saveScreenshotPng(dst, err)
+                                             : ctx.viewport_bridge.saveScreenshotPng(*shot_tex, dst, err);
+#else
+                    const bool shot_ok = ctx.viewport_bridge.saveScreenshotPng(*shot_tex, dst, err);
+#endif
+                    if (shot_ok) {
                         ctx.showToast("已保存截图: " + geosun::splat::core::path_to_utf8(dst.filename()),
                                       ImGui::GetTime(), ToastLevel::Success, dst.parent_path());
                     } else {

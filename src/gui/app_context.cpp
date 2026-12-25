@@ -6,6 +6,10 @@
 #include "core/checkpoint_format.hpp"
 #include "core/path_utils.hpp"
 #include "gui/start_train_modal.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "mesh/reader/osgb_reader.hpp"
+#include "mesh/reader/ply_mesh_reader.hpp"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -27,7 +31,11 @@ namespace geosun::splat::gui {
 
         bool isSupportedStandaloneFile(const std::filesystem::path& p) {
             const std::string ext = lowerAsciiExt(p);
-            return ext == ".ply" || ext == ".sog" || ext == ".resume";
+            return ext == ".ply" || ext == ".sog" || ext == ".resume"
+#ifdef GSPLAT_ENABLE_MESH
+                   || ext == ".osgb"
+#endif
+                ;
         }
     } // namespace
 
@@ -53,7 +61,13 @@ namespace geosun::splat::gui {
         }
         if (!act.dataset_path.empty()) {
             openDataset(act.dataset_path, act.auto_load_config, true);
-        } else if (!act.file_path.empty()) {
+        }
+#ifdef GSPLAT_ENABLE_MESH
+        else if (!act.mesh_path.empty()) {
+            openMeshOrOsgb(act.mesh_path, act.mesh_as_overlay, true);
+        }
+#endif
+        else if (!act.file_path.empty()) {
             openFile(act.file_path, true);
         }
     }
@@ -120,6 +134,12 @@ namespace geosun::splat::gui {
             showToast(banner_error, ImGui::GetTime(), ToastLevel::Warning);
             return;
         }
+#ifdef GSPLAT_ENABLE_MESH
+        if (mesh::is_osgb_directory(dir)) {
+            openMeshOrOsgb(dir, /*as_overlay_layer=*/false, skip_confirm);
+            return;
+        }
+#endif
         if (!skip_confirm && needsReplaceConfirm()) {
             queueReplaceAction(PendingSceneAction{
                 .active = true,
@@ -132,6 +152,9 @@ namespace geosun::splat::gui {
         if (!session.startLoadDatasetAsync(dir, err, auto_load_config)) {
             banner_error = err;
         } else {
+#ifdef GSPLAT_ENABLE_MESH
+            unloadMeshViewer();
+#endif
             banner_error.clear();
             clearViewportStateOnSceneReset();
             viewport_bridge.syncRenderSettingsFromParams(session.params(), render_settings);
@@ -174,9 +197,32 @@ namespace geosun::splat::gui {
             return;
         }
         if (!isSupportedStandaloneFile(file)) {
+#ifdef GSPLAT_ENABLE_MESH
+            banner_error = "不支持的文件格式（仅支持 .ply / .sog / .osgb / .resume）";
+#else
             banner_error = "不支持的文件格式（仅支持 .ply / .sog / .resume）";
+#endif
             return;
         }
+#ifdef GSPLAT_ENABLE_MESH
+        const std::string ext = lowerAsciiExt(file);
+        if (ext == ".osgb") {
+            openMeshOrOsgb(file, /*as_overlay_layer=*/false, skip_confirm);
+            return;
+        }
+        if (ext == ".ply") {
+            const auto probe = mesh::probe_ply_is_triangle_mesh(file);
+            if (!probe) {
+                banner_error = probe.error();
+                showToast(banner_error, ImGui::GetTime(), ToastLevel::Error);
+                return;
+            }
+            if (*probe) {
+                openMeshOrOsgb(file, /*as_overlay_layer=*/false, skip_confirm);
+                return;
+            }
+        }
+#endif
         if (!skip_confirm && needsReplaceConfirm()) {
             queueReplaceAction(PendingSceneAction{
                 .active = true,
@@ -188,10 +234,94 @@ namespace geosun::splat::gui {
         if (!session.startLoadStandaloneFileAsync(file, err)) {
             banner_error = err;
         } else {
+#ifdef GSPLAT_ENABLE_MESH
+            unloadMeshViewer();
+#endif
             banner_error.clear();
             clearViewportStateOnSceneReset();
         }
     }
+
+#ifdef GSPLAT_ENABLE_MESH
+    void GuiAppContext::openMeshOrOsgb(
+        const std::filesystem::path& path,
+        const bool as_overlay_layer,
+        const bool skip_confirm) {
+        if (path.empty())
+            return;
+        if (isMeshing()) {
+            banner_error = "正在生成 Mesh / OSGB，请等待完成或取消后再打开网格";
+            showToast(banner_error, ImGui::GetTime(), ToastLevel::Warning);
+            return;
+        }
+        const bool session_busy = session.isLoading() || session.isTraining() ||
+                                  session.isExporting() || session.is_evaluating() ||
+                                  session.isStopping();
+        if (!as_overlay_layer) {
+            if (session.stats().state == app::SessionState::Paused) {
+                showToast("请先停止训练后再打开独立网格", ImGui::GetTime(), ToastLevel::Warning);
+                return;
+            }
+            if (session_busy) {
+                showToast("请等待当前任务完成或停止训练后再打开独立网格", ImGui::GetTime(), ToastLevel::Warning);
+                return;
+            }
+            if (!skip_confirm && needsReplaceConfirm()) {
+                queueReplaceAction(PendingSceneAction{
+                    .active = true,
+                    .mesh_path = path,
+                    .mesh_as_overlay = false,
+                });
+                return;
+            }
+            if (!mesh_viewer.renderer().initialized()) {
+                banner_error = "Mesh D3D11 渲染器未初始化，无法打开网格";
+                showToast(banner_error, ImGui::GetTime(), ToastLevel::Error);
+                return;
+            }
+            std::string clear_err;
+            if (!session.clearScene(clear_err)) {
+                banner_error = clear_err;
+                showToast(clear_err, ImGui::GetTime(), ToastLevel::Error);
+                return;
+            }
+            clearViewportStateOnSceneReset();
+            viewport_source = ViewportSource::Mesh;
+        } else {
+            if (session_busy) {
+                showToast("当前正在训练、加载、评估或导出，请完成后再叠加对比网格", ImGui::GetTime(), ToastLevel::Warning);
+                return;
+            }
+        }
+
+        const auto dxgi_vram = host.queryProcessVram();
+        const std::size_t budget_bytes =
+            dxgi_vram.valid ? static_cast<std::size_t>(dxgi_vram.budget_bytes) : 0u;
+        std::string err;
+        if (!mesh_viewer.startLoad(path, as_overlay_layer, budget_bytes, err)) {
+            mesh_load_toast_pending = false;
+            banner_error = err;
+            showToast(err, ImGui::GetTime(), ToastLevel::Error);
+            return;
+        }
+        banner_error.clear();
+        mesh_load_toast_pending = true;
+        viewport_source = ViewportSource::Mesh;
+        nav_render_pending = true;
+        nav.markDirty();
+    }
+
+    void GuiAppContext::unloadMeshViewer() {
+        mesh_viewer.unload();
+        mesh_load_toast_pending = false;
+        viewport_source = ViewportSource::Splat;
+        if (mesh_render_settings.display_mode == MeshDisplayMode::LodLevel) {
+            mesh_render_settings.display_mode = MeshDisplayMode::Textured;
+        }
+        nav_render_pending = true;
+        nav.markDirty();
+    }
+#endif
 
     bool GuiAppContext::setResumeCheckpoint(
         const std::filesystem::path& ckpt_path, std::string& error_out) {
@@ -359,6 +489,13 @@ namespace geosun::splat::gui {
             }
         }
 
+#ifdef GSPLAT_ENABLE_MESH
+        if (mesh_viewer.hasContent() || mesh_viewer.isLoading()) {
+            unloadMeshViewer();
+            showToast("已自动卸载对比网格以释放训练显存", ImGui::GetTime(), ToastLevel::Info);
+        }
+#endif
+
         bool ok = false;
         if (!resume_ckpt.empty()) {
             ok = session.resume_run(resume_ckpt, opts, error_out);
@@ -488,5 +625,31 @@ namespace geosun::splat::gui {
             toasts.erase(toasts.begin());
         }
     }
+
+#ifdef GSPLAT_ENABLE_MESH
+    void GuiAppContext::showToast(
+        const std::string& message,
+        double now_sec,
+        ToastLevel level,
+        const std::filesystem::path& action_dir,
+        const std::filesystem::path& preview_mesh_path) {
+        if (message.empty())
+            return;
+        const double duration =
+            (level == ToastLevel::Error) ? 7.5 : ((action_dir.empty() && preview_mesh_path.empty()) ? 4.5 : 6.5);
+        toasts.push_back(ToastItem{
+            .id = next_toast_id++,
+            .message = message,
+            .level = level,
+            .created_sec = now_sec,
+            .expire_sec = now_sec + duration,
+            .action_dir = action_dir,
+            .preview_mesh_path = preview_mesh_path,
+        });
+        if (toasts.size() > 4) {
+            toasts.erase(toasts.begin());
+        }
+    }
+#endif
 
 } // namespace geosun::splat::gui

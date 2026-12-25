@@ -36,7 +36,12 @@ namespace geosun::splat::gui {
         const float pad_x = 12.0f * dpi;
         const float pad_y = 5.0f * dpi;
         const ImU32 hairline_col = theme::colors::u32(theme::colors::kBorderSubtle);
-        const std::string src_title = ctx.session.sourceTitle();
+        std::string src_title = ctx.session.sourceTitle();
+#ifdef GSPLAT_ENABLE_MESH
+        if (src_title.empty() && ctx.mesh_viewer.hasContent()) {
+            src_title = ctx.mesh_viewer.info().display_name;
+        }
+#endif
         const bool loaded = ctx.hasLoadedScene();
 
         ImGui::SetNextWindowPos(vp->Pos);
@@ -224,15 +229,39 @@ namespace geosun::splat::gui {
                 if (ImGui::MenuItem("打开数据集", "SceneBundle / COLMAP", false, can_open)) {
                     ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
                 }
+#ifdef GSPLAT_ENABLE_MESH
+                if (ImGui::MenuItem("打开模型", ".ply / .sog / .osgb / .resume", false, can_open)) {
+                    ctx.openFile(D3D11Host::pickOpenFile(
+                        ctx.host.hwnd(), L"打开 PLY / SOG / OSGB / Checkpoint",
+                        L"3DGS / Mesh / OSGB / Checkpoint", L"*.ply;*.sog;*.osgb;*.resume"));
+                }
+#else
                 if (ImGui::MenuItem("打开模型", ".ply / .sog / .resume", false, can_open)) {
                     ctx.openFile(D3D11Host::pickOpenFile(
                         ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
                         L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
                 }
+#endif
                 if (ImGui::MenuItem("加载训练配置", ".json", false, can_open)) {
                     ctx.openConfig(D3D11Host::pickOpenFile(
                         ctx.host.hwnd(), L"加载训练配置 JSON", L"JSON 配置文件 (*.json)", L"*.json"));
                 }
+#ifdef GSPLAT_ENABLE_MESH
+                ImGui::Separator();
+                const bool can_overlay = ctx.session.hasRenderableContent() && can_open &&
+                                         !ctx.session.isLoading() && !ctx.session.isTraining() &&
+                                         !ctx.session.isExporting() && !ctx.session.is_evaluating() &&
+                                         !ctx.session.isStopping();
+                if (ImGui::MenuItem("加载对比 Mesh / OSGB 文件...", ".ply / .osgb", false, can_overlay)) {
+                    ctx.openMeshOrOsgb(D3D11Host::pickOpenFile(
+                                           ctx.host.hwnd(), L"选择对比 Mesh / OSGB 文件",
+                                           L"Mesh / OSGB (*.ply;*.osgb)", L"*.ply;*.osgb"),
+                                       true);
+                }
+                if (ImGui::MenuItem("加载对比 OSGB 目录...", "OSGB", false, can_overlay)) {
+                    ctx.openMeshOrOsgb(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择对比 OSGB 目录"), true);
+                }
+#endif
                 ImGui::Separator();
                 if (ImGui::BeginMenu("最近打开", can_open && !ctx.ui_state.recent.empty())) {
                     for (size_t ri = 0; ri < ctx.ui_state.recent.size(); ++ri) {
@@ -273,10 +302,21 @@ namespace geosun::splat::gui {
                                        !trainer_busy && !ctx.session.is_evaluating() && !meshing;
                 const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active &&
                                       !trainer_busy && !ctx.session.is_evaluating() && !meshing;
+#ifdef GSPLAT_ENABLE_MESH
+                const bool use_mesh_shot = (ctx.main_tab == 0 && ctx.isViewingMesh());
+#else
+                const bool use_mesh_shot = false;
+#endif
                 const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
                                            ? ctx.compare_panel.primaryExportTexture()
                                            : &ctx.viewport_tex;
+#ifdef GSPLAT_ENABLE_MESH
+                const bool can_shot = use_mesh_shot
+                                          ? ctx.mesh_viewer.renderer().valid()
+                                          : (shot_tex != nullptr && shot_tex->valid());
+#else
                 const bool can_shot = (shot_tex != nullptr && shot_tex->valid());
+#endif
 
                 if (ImGui::MenuItem("导出 PLY", ".ply", false, can_splat)) {
                     open_export_modal(ctx, 0);
@@ -310,7 +350,14 @@ namespace geosun::splat::gui {
                             ctx.host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
                         !dst.empty()) {
                         std::string err;
-                        if (ctx.viewport_bridge.saveScreenshotPng(*shot_tex, dst, err)) {
+#ifdef GSPLAT_ENABLE_MESH
+                        const bool shot_ok = use_mesh_shot
+                                                 ? ctx.mesh_viewer.saveScreenshotPng(dst, err)
+                                                 : ctx.viewport_bridge.saveScreenshotPng(*shot_tex, dst, err);
+#else
+                        const bool shot_ok = ctx.viewport_bridge.saveScreenshotPng(*shot_tex, dst, err);
+#endif
+                        if (shot_ok) {
                             ctx.showToast("已保存截图: " + geosun::splat::core::path_to_utf8(dst.filename()),
                                           ImGui::GetTime(), ToastLevel::Success, dst.parent_path());
                         } else {

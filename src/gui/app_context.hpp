@@ -9,6 +9,8 @@
 #include "gui/image_compare.hpp"
 #ifdef GSPLAT_ENABLE_MESH
 #include "gui/mesh_flow.hpp"
+#include "gui/mesh_viewer/mesh_render_types.hpp"
+#include "gui/mesh_viewer/mesh_viewport_controller.hpp"
 #endif
 #include "gui/nav_camera.hpp"
 #include "gui/params_panel.hpp"
@@ -45,6 +47,9 @@ namespace geosun::splat::gui {
         double created_sec = 0.0;
         double expire_sec = 0.0;
         std::filesystem::path action_dir;
+#ifdef GSPLAT_ENABLE_MESH
+        std::filesystem::path preview_mesh_path;
+#endif
     };
 
     struct GuiAppContext {
@@ -131,6 +136,10 @@ namespace geosun::splat::gui {
             std::filesystem::path dataset_path;
             std::filesystem::path file_path;
             bool auto_load_config = true;
+#ifdef GSPLAT_ENABLE_MESH
+            std::filesystem::path mesh_path;
+            bool mesh_as_overlay = false;
+#endif
         } pending_scene_action{};
 
         // Run persistence & checkpoint resume state (Task 7 LFKP .resume)
@@ -169,13 +178,26 @@ namespace geosun::splat::gui {
         } export_modal{};
 
 #ifdef GSPLAT_ENABLE_MESH
+        enum class ViewportSource : int {
+            Splat = 0,
+            Mesh = 1,
+        };
+
         MeshFlow mesh_flow{};
+        MeshViewportController mesh_viewer;
+        MeshRenderSettings mesh_render_settings{};
+        ViewportSource viewport_source = ViewportSource::Splat;
+        bool mesh_load_toast_pending = false;
 
         struct MeshModalState {
             bool initialized = false;
             bool open_requested = false;
             bool close_requested = false;
             bool minimized = false;
+            bool has_completion = false;
+            std::filesystem::path completed_preview_path;
+            std::filesystem::path completed_action_dir;
+            std::string completed_summary;
             int format_idx = 0; // 0 = OSGB, 1 = PLY, 2 = Both
             int preset_idx = 1; // 0 = Fast, 1 = Balanced, 2 = High
             char dataset_buf[1024]{};
@@ -239,7 +261,28 @@ namespace geosun::splat::gui {
 
         bool hasLoadedScene() const noexcept {
             return !session.params().dataset.data_path.empty() || session.hasStandaloneFile() ||
-                   session.hasRenderableContent() || loading_status.active;
+                   session.hasRenderableContent() || loading_status.active
+#ifdef GSPLAT_ENABLE_MESH
+                   || mesh_viewer.hasContent() || mesh_viewer.isLoading()
+#endif
+                ;
+        }
+
+        bool hasAnyRenderableContent() const noexcept {
+#ifdef GSPLAT_ENABLE_MESH
+            return session.hasRenderableContent() || mesh_viewer.hasContent();
+#else
+            return session.hasRenderableContent();
+#endif
+        }
+
+        bool isViewingMesh() const noexcept {
+#ifdef GSPLAT_ENABLE_MESH
+            return mesh_viewer.hasContent() &&
+                   (!session.hasRenderableContent() || viewport_source == ViewportSource::Mesh);
+#else
+            return false;
+#endif
         }
 
         bool isMeshing() const noexcept {
@@ -284,6 +327,10 @@ namespace geosun::splat::gui {
         void openDataset(const std::filesystem::path& dir, bool auto_load_config = true, bool skip_confirm = false);
         void openConfig(const std::filesystem::path& file);
         void openFile(const std::filesystem::path& file, bool skip_confirm = false);
+#ifdef GSPLAT_ENABLE_MESH
+        void openMeshOrOsgb(const std::filesystem::path& path, bool as_overlay_layer, bool skip_confirm = false);
+        void unloadMeshViewer();
+#endif
         bool setResumeCheckpoint(const std::filesystem::path& ckpt_path, std::string& error_out);
         void clearResumeCheckpoint(bool restore_prior_params = true);
         bool requestStartTraining();
@@ -303,6 +350,14 @@ namespace geosun::splat::gui {
             double now_sec,
             ToastLevel level = ToastLevel::Success,
             const std::filesystem::path& action_dir = {});
+#ifdef GSPLAT_ENABLE_MESH
+        void showToast(
+            const std::string& message,
+            double now_sec,
+            ToastLevel level,
+            const std::filesystem::path& action_dir,
+            const std::filesystem::path& preview_mesh_path);
+#endif
     };
 
 } // namespace geosun::splat::gui

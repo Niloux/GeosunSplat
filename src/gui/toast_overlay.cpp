@@ -33,7 +33,7 @@ void draw_toast_overlay(
   const float rounding = 6.0f * dpi;
 
   const bool gizmo_visible =
-      ctx.show_gizmo && !ctx.zen_mode && ctx.main_tab == 0 && ctx.session.hasRenderableContent();
+      ctx.show_gizmo && !ctx.zen_mode && ctx.main_tab == 0 && ctx.hasAnyRenderableContent();
   float cursor_bottom = stage_bottom_y - (gizmo_visible ? 106.0f * dpi : 14.0f * dpi);
   uint64_t dismiss_id = 0;
 
@@ -44,12 +44,21 @@ void draw_toast_overlay(
     const float alpha = std::min(fade_in, fade_out);
 
     const bool has_action = !t.action_dir.empty();
+#ifdef GSPLAT_ENABLE_MESH
+    const bool has_preview = !t.preview_mesh_path.empty();
+    const float preview_w = has_preview ? (ImGui::CalcTextSize("在视口中预览").x + 14.0f * dpi) : 0.0f;
+#else
+    const bool has_preview = false;
+    const float preview_w = 0.0f;
+#endif
+    const float card_w = (has_preview && has_action) ? 420.0f * dpi : (has_preview ? 380.0f * dpi : toast_w);
     const float open_w = has_action ? (ImGui::CalcTextSize("打开目录").x + 14.0f * dpi) : 0.0f;
     const float close_w = 20.0f * dpi;
-    const float text_w = std::max(80.0f * dpi, toast_w - pad_x * 2.0f - open_w - close_w - 14.0f * dpi);
+    const float btns_gap = (has_preview ? 4.0f * dpi : 0.0f) + (has_action ? 4.0f * dpi : 0.0f);
+    const float text_w = std::max(80.0f * dpi, card_w - pad_x * 2.0f - preview_w - open_w - close_w - btns_gap - 14.0f * dpi);
     const float text_h = ImGui::CalcTextSize(t.message.c_str(), nullptr, false, text_w).y;
     const float card_h = std::max(38.0f * dpi, text_h + pad_y * 2.0f);
-    const float card_x = stage_right_x - toast_w - 14.0f * dpi;
+    const float card_x = stage_right_x - card_w - 14.0f * dpi;
     const float card_y = cursor_bottom - card_h;
     cursor_bottom = card_y - gap;
 
@@ -60,7 +69,7 @@ void draw_toast_overlay(
 
     const std::string win_id = std::format("##ToastCard_{}", t.id);
     ImGui::SetNextWindowPos(ImVec2(card_x, card_y));
-    ImGui::SetNextWindowSize(ImVec2(toast_w, card_h));
+    ImGui::SetNextWindowSize(ImVec2(card_w, card_h));
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, rounding);
@@ -73,9 +82,9 @@ void draw_toast_overlay(
                          ImGuiWindowFlags_NoScrollbar)) {
       ImDrawList* dl = ImGui::GetWindowDrawList();
       const ImVec2 rmin(card_x, card_y);
-      const ImVec2 rmax(card_x + toast_w, card_y + card_h);
+      const ImVec2 rmax(card_x + card_w, card_y + card_h);
       dl->AddRect(rmin, rmax, ImGui::GetColorU32(theme::colors::kBorderStrong), rounding, 0, 1.0f);
-      if (toast_w > rounding * 2.0f + 4.0f) {
+      if (card_w > rounding * 2.0f + 4.0f) {
         dl->AddLine(
             ImVec2(rmin.x + rounding, rmin.y + 1.0f),
             ImVec2(rmax.x - rounding, rmin.y + 1.0f),
@@ -93,7 +102,7 @@ void draw_toast_overlay(
 
       const float btn_h = ImGui::GetTextLineHeight() + 6.0f * dpi;
       const float btn_y = std::floor((card_h - btn_h) * 0.5f + 0.5f);
-      float right_x = toast_w - pad_x - close_w;
+      float right_x = card_w - pad_x - close_w;
       ImGui::SetCursorPos(ImVec2(right_x, std::floor((card_h - close_w) * 0.5f + 0.5f)));
       if (theme::ghostIconButton("##ToastClose", theme::IconType::Close, nullptr, false, close_w)) {
         dismiss_id = t.id;
@@ -114,6 +123,23 @@ void draw_toast_overlay(
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(3);
       }
+#ifdef GSPLAT_ENABLE_MESH
+      if (has_preview) {
+        right_x -= preview_w + 4.0f * dpi;
+        ImGui::SetCursorPos(ImVec2(right_x, btn_y));
+        ImGui::PushStyleColor(ImGuiCol_Button, theme::colors::kAccentMuted);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractiveHover);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kAccentHover);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * dpi, 2.0f * dpi));
+        if (ImGui::Button("在视口中预览##ToastPreview", ImVec2(preview_w, btn_h))) {
+          ctx.openMeshOrOsgb(t.preview_mesh_path, ctx.session.hasRenderableContent());
+          dismiss_id = t.id;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(3);
+      }
+#endif
     }
     ImGui::End();
     ImGui::PopStyleColor();

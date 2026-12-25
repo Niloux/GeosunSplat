@@ -6,6 +6,7 @@
 #include "app/training_session.hpp"
 #include "core/executable_path.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "gui/app_context.hpp"
 #include "gui/command_palette.hpp"
@@ -148,6 +149,14 @@ namespace geosun::splat::gui {
             .gpu_label = gpu_label,
         };
         ctx.policy_defaults = app::default_training_parameters();
+#ifdef GSPLAT_ENABLE_MESH
+        {
+            std::string mesh_init_err;
+            if (!ctx.mesh_viewer.initialize(host.device(), host.context(), mesh_init_err)) {
+                LOG_WARN("MeshViewportController initialization failed: {}", mesh_init_err);
+            }
+        }
+#endif
         ctx.ui_scale_multiplier = std::clamp(ui_state.ui_scale_multiplier, 0.85f, 1.50f);
         ctx.left_outliner_width = ui_state.left_outliner_width;
         ctx.studio_inspector_width = ui_state.studio_inspector_width;
@@ -204,7 +213,7 @@ namespace geosun::splat::gui {
             std::filesystem::path dropped_file;
             for (const auto& dropped : paths) {
                 std::error_code ec;
-                if (std::filesystem::is_directory(dropped, ec)) {
+                if (geosun::splat::core::native_fs::is_directory(dropped, ec) && !ec) {
                     if (dropped_dataset.empty())
                         dropped_dataset = dropped;
                 } else if (lower_ext(dropped) == ".json") {
@@ -262,7 +271,12 @@ namespace geosun::splat::gui {
             const bool auto_load_cfg = !has_cli_params && options.config_path.empty();
             ctx.openDataset(options.data_path, auto_load_cfg);
         } else if (!options.view_path.empty()) {
-            ctx.openFile(options.view_path);
+            std::error_code ec;
+            if (geosun::splat::core::native_fs::is_directory(options.view_path, ec) && !ec) {
+                ctx.openDataset(options.view_path);
+            } else {
+                ctx.openFile(options.view_path);
+            }
         }
 
         host.run([&](float dt, float /*host_dpi_scale*/) {
@@ -308,6 +322,46 @@ namespace geosun::splat::gui {
                         ctx.banner_error = load_done.error;
                 }
             }
+
+#ifdef GSPLAT_ENABLE_MESH
+            if (const auto mesh_load = ctx.mesh_viewer.pollLoadCompletion(); mesh_load.completed) {
+                if (mesh_load.success) {
+                    const bool emit_toast = std::exchange(ctx.mesh_load_toast_pending, false);
+                    if (emit_toast && !mesh_load.is_overlay) {
+                        std::error_code ec;
+                        const bool is_dir = geosun::splat::core::native_fs::is_directory(mesh_load.path, ec) && !ec;
+                        pushRecent(ctx.ui_state, mesh_load.path, is_dir);
+                    }
+                    if (!ctx.mesh_viewer.isOsgb() &&
+                        ctx.mesh_render_settings.display_mode == MeshDisplayMode::LodLevel) {
+                        ctx.mesh_render_settings.display_mode = MeshDisplayMode::Textured;
+                    }
+                    if (mesh_load.frame_needed) {
+                        ctx.nav.setWorldUp(glm::vec3(0.0f, 0.0f, 1.0f));
+                        ctx.nav.frameBounds(mesh_load.local_bounds_min, mesh_load.local_bounds_max);
+                        ctx.zen_mode = false;
+                        ctx.main_tab = 0;
+                    }
+                    ctx.nav_render_pending = true;
+                    ctx.nav.markDirty();
+                    ctx.last_vram_poll_sec = -10.0;
+                    if (emit_toast) {
+                        const auto minfo = ctx.mesh_viewer.info();
+                        const char* kind_lbl = mesh_load.is_overlay
+                                                   ? "对比网格"
+                                                   : (minfo.kind == MeshAssetKind::Osgb ? " OSGB" : "网格");
+                        ctx.showToast(
+                            std::format("已加载{}: {}", kind_lbl, mesh_load.display_name),
+                            ImGui::GetTime(),
+                            ToastLevel::Info);
+                    }
+                } else {
+                    ctx.mesh_load_toast_pending = false;
+                    ctx.banner_error = mesh_load.error;
+                    ctx.showToast(mesh_load.error, ImGui::GetTime(), ToastLevel::Error);
+                }
+            }
+#endif
 
             ctx.stats = session.stats();
             ctx.export_status = session.exportStatus();
@@ -382,18 +436,38 @@ namespace geosun::splat::gui {
                     } else if (!mesh_done->ply_path.empty()) {
                         msg += " · 已输出 PLY";
                     }
+                    const std::filesystem::path preview_path =
+                        !mesh_done->osgb_path.empty() ? mesh_done->osgb_path : mesh_done->ply_path;
+                    const bool was_minimized = ctx.mesh_modal.minimized;
                     ctx.mesh_modal.inline_error.clear();
-                    ctx.mesh_modal.minimized = false;
-                    ctx.mesh_modal.close_requested = true;
-                    ctx.showToast(msg, now_sec, ToastLevel::Success, mesh_done->action_dir);
+                    if (!was_minimized) {
+                        ctx.mesh_modal.has_completion = true;
+                        ctx.mesh_modal.completed_preview_path = preview_path;
+                        ctx.mesh_modal.completed_action_dir = mesh_done->action_dir;
+                        ctx.mesh_modal.completed_summary = msg;
+                        ctx.mesh_modal.close_requested = false;
+                    } else {
+                        ctx.mesh_modal.has_completion = false;
+                        ctx.mesh_modal.completed_preview_path.clear();
+                        ctx.mesh_modal.completed_action_dir.clear();
+                        ctx.mesh_modal.completed_summary.clear();
+                        ctx.mesh_modal.minimized = false;
+                        ctx.mesh_modal.close_requested = true;
+                    }
+                    ctx.showToast(msg, now_sec, ToastLevel::Success, mesh_done->action_dir, preview_path);
                 } else if (mesh_done->cancelled) {
                     ctx.mesh_modal.inline_error.clear();
+                    ctx.mesh_modal.has_completion = false;
+                    ctx.mesh_modal.completed_preview_path.clear();
+                    ctx.mesh_modal.completed_action_dir.clear();
+                    ctx.mesh_modal.completed_summary.clear();
                     ctx.mesh_modal.minimized = false;
                     ctx.mesh_modal.close_requested = true;
                     ctx.showToast("已取消 Mesh 生成任务", now_sec, ToastLevel::Info);
                 } else {
                     const std::string err_msg = mesh_done->error.empty() ? std::string("未知错误") : mesh_done->error;
                     ctx.mesh_modal.inline_error = err_msg;
+                    ctx.mesh_modal.has_completion = false;
                     ctx.mesh_modal.minimized = false;
                     ctx.banner_error = "Mesh 生成失败: " + err_msg;
                     ctx.showToast(ctx.banner_error, now_sec, ToastLevel::Error);
@@ -425,7 +499,13 @@ namespace geosun::splat::gui {
                 const ViewerGpuMemory vmem = renderer.gpuMemoryBreakdown();
                 const size_t compare_bytes = compare_panel.gpuMemoryBytes();
                 const size_t vp_tex_bytes = viewport_tex.cudaStagingBytes() + viewport_tex.d3dTextureBytes();
-                const size_t viewer_bytes = vmem.point_cloud_bytes + compare_bytes + vp_tex_bytes;
+                const size_t mesh_bytes =
+#ifdef GSPLAT_ENABLE_MESH
+                    ctx.mesh_viewer.gpuMemoryBytes();
+#else
+                    0u;
+#endif
+                const size_t viewer_bytes = vmem.point_cloud_bytes + compare_bytes + vp_tex_bytes + mesh_bytes;
 
                 telemetry::VramBreakdownInput vin{};
                 vin.device_total_bytes = cuda_ok ? total_b : ctx.perf_snapshot.cuda_total_bytes;
@@ -475,6 +555,14 @@ namespace geosun::splat::gui {
 
             const std::string src_title = session.sourceTitle();
             std::string desired_title = src_title.empty() ? "Geosun Splat" : (src_title + " - Geosun Splat");
+#ifdef GSPLAT_ENABLE_MESH
+            if (!session.hasRenderableContent() && ctx.mesh_viewer.hasContent()) {
+                const std::string mesh_name = ctx.mesh_viewer.info().display_name;
+                if (!mesh_name.empty()) {
+                    desired_title = mesh_name + " [Mesh/OSGB] - Geosun Splat";
+                }
+            }
+#endif
             if ((ctx.stats.state == app::SessionState::Training ||
                  ctx.stats.state == app::SessionState::Paused) &&
                 ctx.stats.total_iterations > 0) {
@@ -536,7 +624,7 @@ namespace geosun::splat::gui {
                 const bool no_mods_or_shift = no_mods && !cur_io.KeyShift;
                 if (no_mods && !ImGui::IsAnyItemActive()) {
                     if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Z) &&
-                        ctx.session.hasRenderableContent() && !ctx.loading_status.active) {
+                        ctx.hasAnyRenderableContent() && !ctx.loading_status.active) {
                         ctx.zen_mode = !ctx.zen_mode;
                         if (ctx.zen_mode)
                             ctx.main_tab = 0;
@@ -573,7 +661,17 @@ namespace geosun::splat::gui {
                             ctx.startTraining();
                         }
                     }
-                    if (no_mods_or_shift && ctx.main_tab == 0 && !ctx.loading_status.active) {
+#ifdef GSPLAT_ENABLE_MESH
+                    if (no_mods_or_shift && ctx.main_tab == 0 && ImGui::IsKeyPressed(ImGuiKey_M) &&
+                        ctx.session.hasRenderableContent() && ctx.mesh_viewer.hasContent()) {
+                        ctx.viewport_source = (ctx.viewport_source == GuiAppContext::ViewportSource::Mesh)
+                                                  ? GuiAppContext::ViewportSource::Splat
+                                                  : GuiAppContext::ViewportSource::Mesh;
+                        ctx.nav_render_pending = true;
+                        ctx.nav.markDirty();
+                    }
+#endif
+                    if (no_mods_or_shift && ctx.main_tab == 0 && !ctx.loading_status.active && !ctx.isViewingMesh()) {
                         if (ImGui::IsKeyPressed(ImGuiKey_1)) {
                             render_settings.display_mode = DisplayMode::RGB;
                             nav.markDirty();
@@ -712,8 +810,10 @@ namespace geosun::splat::gui {
         saveUiState(ctx.ui_state);
 
 #ifdef GSPLAT_ENABLE_MESH
-        // Strictly stop and join MeshFlow worker BEFORE tearing down TrainingSession.
+        // Strictly stop and join MeshFlow worker, then release D3D11 mesh viewer resources
+        // BEFORE tearing down TrainingSession and D3D11Host.
         ctx.mesh_flow.shutdown();
+        ctx.mesh_viewer.shutdown();
 #endif
         session.shutdown();
         viewport_tex.reset();
