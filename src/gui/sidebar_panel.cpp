@@ -391,7 +391,7 @@ namespace geosun::splat::gui {
                                    theme::formatCount(static_cast<int64_t>(minfo.triangle_count)).c_str(),
                                    gpu_mb);
             }
-            if (minfo.srs_origin.has_value() && ctx.session.scenePtr() != nullptr) {
+            if (ctx.isDatasetScene() && minfo.srs_origin.has_value() && ctx.session.scenePtr() != nullptr) {
                 const glm::vec3 scene_origin_f = ctx.session.scenePtr()->getTrainingDataOrigin();
                 const glm::dvec3 scene_origin(scene_origin_f.x, scene_origin_f.y, scene_origin_f.z);
                 const double delta = glm::length(*minfo.srs_origin - scene_origin);

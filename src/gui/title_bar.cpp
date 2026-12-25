@@ -302,15 +302,11 @@ namespace geosun::splat::gui {
                                        !trainer_busy && !ctx.session.is_evaluating() && !meshing;
                 const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active &&
                                       !trainer_busy && !ctx.session.is_evaluating() && !meshing;
-#ifdef GSPLAT_ENABLE_MESH
-                const bool use_mesh_shot = (ctx.main_tab == 0 && ctx.isViewingMesh());
-#else
-                const bool use_mesh_shot = false;
-#endif
                 const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
                                            ? ctx.compare_panel.primaryExportTexture()
                                            : &ctx.viewport_tex;
 #ifdef GSPLAT_ENABLE_MESH
+                const bool use_mesh_shot = (ctx.main_tab == 0 && ctx.isViewingMesh());
                 const bool can_shot = use_mesh_shot
                                           ? ctx.mesh_viewer.renderer().valid()
                                           : (shot_tex != nullptr && shot_tex->valid());

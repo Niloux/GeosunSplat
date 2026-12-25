@@ -303,15 +303,11 @@ namespace geosun::splat::gui {
                 [&ctx]() { open_mesh_modal(ctx); }});
         }
 #endif
-#ifdef GSPLAT_ENABLE_MESH
-        const bool use_mesh_shot = (ctx.main_tab == 0 && ctx.isViewingMesh());
-#else
-        const bool use_mesh_shot = false;
-#endif
         const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
                                    ? ctx.compare_panel.primaryExportTexture()
                                    : &ctx.viewport_tex;
 #ifdef GSPLAT_ENABLE_MESH
+        const bool use_mesh_shot = (ctx.main_tab == 0 && ctx.isViewingMesh());
         const bool can_shot = use_mesh_shot
                                   ? ctx.mesh_viewer.renderer().valid()
                                   : (shot_tex != nullptr && shot_tex->valid());
@@ -319,7 +315,11 @@ namespace geosun::splat::gui {
         const bool can_shot = (shot_tex != nullptr && shot_tex->valid());
 #endif
         if (can_shot) {
+#ifdef GSPLAT_ENABLE_MESH
             all.push_back({"保存当前视口截图 (.png)...", "导出", "", [&, shot_tex, use_mesh_shot]() {
+#else
+            all.push_back({"保存当前视口截图 (.png)...", "导出", "", [&, shot_tex]() {
+#endif
                 if (auto dst = D3D11Host::pickSaveFile(
                         ctx.host.hwnd(), L"保存当前视口截图", L"PNG 图像 (*.png)", L"*.png", L"png", L"screenshot.png");
                     !dst.empty()) {

@@ -373,8 +373,6 @@ namespace geosun::splat::gui {
             const bool mesh_is_osgb = has_mesh_content && ctx.mesh_viewer.isOsgb();
             const bool mesh_loading = ctx.mesh_viewer.isLoading();
 #else
-            const bool both_loaded = false;
-            const bool mesh_is_osgb = false;
             const bool mesh_loading = false;
 #endif
 
@@ -735,7 +733,6 @@ namespace geosun::splat::gui {
                             ctx.last_viewport_err_sec = now_sec;
                             if (!render_err.empty()) {
                                 ctx.banner_error = render_err;
-                                ctx.showToast(render_err, now_sec, ToastLevel::Error);
                             }
                         }
                     }

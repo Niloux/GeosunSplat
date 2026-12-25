@@ -307,6 +307,7 @@ namespace geosun::splat::gui {
         banner_error.clear();
         mesh_load_toast_pending = true;
         viewport_source = ViewportSource::Mesh;
+        main_tab = 0;
         nav_render_pending = true;
         nav.markDirty();
     }
