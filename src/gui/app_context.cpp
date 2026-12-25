@@ -4,6 +4,7 @@
 
 #include "app/run_artifacts.hpp"
 #include "core/checkpoint_format.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "gui/start_train_modal.hpp"
 #ifdef GSPLAT_ENABLE_MESH
@@ -253,6 +254,37 @@ namespace geosun::splat::gui {
             banner_error = "正在生成 Mesh / OSGB，请等待完成或取消后再打开网格";
             showToast(banner_error, ImGui::GetTime(), ToastLevel::Warning);
             return;
+        }
+        std::error_code fs_ec;
+        if (!core::native_fs::exists(path, fs_ec) || fs_ec) {
+            banner_error = std::format("网格路径不存在：{}", core::path_to_utf8(path));
+            showToast(banner_error, ImGui::GetTime(), ToastLevel::Error);
+            return;
+        }
+        fs_ec.clear();
+        if (core::native_fs::is_directory(path, fs_ec) && !fs_ec) {
+            if (!mesh::is_osgb_directory(path)) {
+                banner_error = std::format(
+                    "目录不是有效的 OSGB 场景：{}", core::path_to_utf8(path));
+                showToast(banner_error, ImGui::GetTime(), ToastLevel::Error);
+                return;
+            }
+        } else {
+            fs_ec.clear();
+            if (!core::native_fs::is_regular_file(path, fs_ec) || fs_ec) {
+                banner_error = std::format(
+                    "网格路径不是有效的文件或目录：{}", core::path_to_utf8(path));
+                showToast(banner_error, ImGui::GetTime(), ToastLevel::Error);
+                return;
+            }
+            const std::string ext = lowerAsciiExt(path);
+            if (ext != ".ply" && ext != ".osgb") {
+                banner_error = std::format(
+                    "不支持的网格格式「{}」，仅支持 .ply、.osgb 或 OSGB 目录",
+                    core::path_to_utf8(path));
+                showToast(banner_error, ImGui::GetTime(), ToastLevel::Error);
+                return;
+            }
         }
         const bool session_busy = session.isLoading() || session.isTraining() ||
                                   session.isExporting() || session.is_evaluating() ||

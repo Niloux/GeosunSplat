@@ -212,6 +212,7 @@ namespace geosun::splat::gui {
         // Worker pool state (guarded by worker_mutex_).
         mutable std::mutex worker_mutex_;
         std::condition_variable worker_cv_;
+        std::condition_variable idle_cv_;
         std::vector<std::thread> workers_;
         bool stopping_ = false;
         std::uint64_t generation_ = 1;

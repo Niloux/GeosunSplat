@@ -199,6 +199,9 @@ namespace geosun::splat::gui {
                         .result = std::move(decoded),
                     });
                 }
+                if (inflight_count_ == 0u) {
+                    idle_cv_.notify_all();
+                }
             }
         }
     }
@@ -337,6 +340,11 @@ namespace geosun::splat::gui {
 
     void OsgbLodStreamer::unload(IGpuTileUploader& uploader) {
         reset_scene_locked_or_orphaned(&uploader);
+        {
+            std::unique_lock<std::mutex> lock(worker_mutex_);
+            idle_cv_.wait(lock, [this]() { return inflight_count_ == 0u; });
+            completed_queue_.clear();
+        }
         publish_stats(0u, 0u);
     }
 

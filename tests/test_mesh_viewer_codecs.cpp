@@ -1456,6 +1456,355 @@ namespace {
         expect5(48u, make_dxt5_block(0x11u, {0x0C4u, 0x0D3u, 0x0E2u, 0x0F1u}, {0x14u, 0x13u, 0x12u, 0x11u}));
     }
 
+    TEST(OsgbReaderTest, DecodesBottomLeftDxtWithNonBlockAlignedMipChainToRgba8) {
+        ScopedTempDir temp("osgb_dxt_unaligned_mip");
+
+        auto make_dxt1_2color = [](const std::uint16_t c0,
+                                   const std::uint16_t c1,
+                                   const std::array<std::uint8_t, 4>& rows) -> std::array<std::uint8_t, 8> {
+            return {
+                static_cast<std::uint8_t>(c0 & 0xFFu),
+                static_cast<std::uint8_t>((c0 >> 8u) & 0xFFu),
+                static_cast<std::uint8_t>(c1 & 0xFFu),
+                static_cast<std::uint8_t>((c1 >> 8u) & 0xFFu),
+                rows[0], rows[1], rows[2], rows[3],
+            };
+        };
+        auto make_dxt5_solid = [](const std::uint8_t a0,
+                                  const std::uint8_t a1,
+                                  const std::array<std::uint8_t, 4>& a_idx,
+                                  const std::uint16_t c0,
+                                  const std::uint16_t c1,
+                                  const std::array<std::uint8_t, 4>& c_rows) -> std::array<std::uint8_t, 16> {
+            std::uint64_t abits = 0u;
+            for (std::uint32_t ly = 0u; ly < 4u; ++ly) {
+                for (std::uint32_t lx = 0u; lx < 4u; ++lx) {
+                    abits |= static_cast<std::uint64_t>(a_idx[ly] & 0x7u) << ((ly * 4u + lx) * 3u);
+                }
+            }
+            return {
+                a0, a1,
+                static_cast<std::uint8_t>((abits >> 0u) & 0xFFu),
+                static_cast<std::uint8_t>((abits >> 8u) & 0xFFu),
+                static_cast<std::uint8_t>((abits >> 16u) & 0xFFu),
+                static_cast<std::uint8_t>((abits >> 24u) & 0xFFu),
+                static_cast<std::uint8_t>((abits >> 32u) & 0xFFu),
+                static_cast<std::uint8_t>((abits >> 40u) & 0xFFu),
+                static_cast<std::uint8_t>(c0 & 0xFFu),
+                static_cast<std::uint8_t>((c0 >> 8u) & 0xFFu),
+                static_cast<std::uint8_t>(c1 & 0xFFu),
+                static_cast<std::uint8_t>((c1 >> 8u) & 0xFFu),
+                c_rows[0], c_rows[1], c_rows[2], c_rows[3],
+            };
+        };
+        auto write_single_img = [&](const fs::path& p,
+                                    const std::int32_t s,
+                                    const std::int32_t t,
+                                    const std::int32_t fmt,
+                                    const std::vector<std::uint8_t>& img_bytes,
+                                    const std::vector<std::uint32_t>& mips,
+                                    const std::int32_t origin) {
+            SyntheticOsgWriter w(false);
+            w.str("osg::Geode");
+            w.pod(1u);
+            w.object_fields();
+            w.node_fields();
+            w.boolean(true);
+            w.pod(std::uint32_t{1});
+            w.str("osg::Geometry");
+            w.pod(2u);
+            w.object_fields();
+            w.write_drawable_fields_with_stateset(
+                3u, 4u, 5u, 91u, "unaligned_mip.dds", s, t, fmt, fmt, img_bytes, mips, origin);
+            w.pod(std::uint32_t{0});
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            write_synthetic_osgb(p, 91u, 0u, w.data());
+        };
+
+        // 1. DXT1 12x12 -> 6x6 (mip_h = 6 > 4 && 6 % 4 != 0) with origin = 0 (BOTTOM_LEFT).
+        std::vector<std::uint8_t> dxt1_12;
+        auto push8 = [&](const auto& a) { dxt1_12.insert(dxt1_12.end(), a.begin(), a.end()); };
+        // by=0: red (0xF800) / green (0x07E0), row indices: 0x00 (c0), 0x00 (c0), 0x55 (c1), 0x55 (c1)
+        for (int bx = 0; bx < 3; ++bx) {
+            push8(make_dxt1_2color(0xF800u, 0x07E0u, {0x00u, 0x00u, 0x55u, 0x55u}));
+        }
+        // by=1: cyan (0x07FF) / blue (0x001F), all index 0 (cyan)
+        for (int bx = 0; bx < 3; ++bx) {
+            push8(make_dxt1_2color(0x07FFu, 0x001Fu, {0x00u, 0x00u, 0x00u, 0x00u}));
+        }
+        // by=2: blue (0x001F) / red (0xF800), row 0..2 = c0 (blue), row 3 = c1 (red) -> c0<c1 so 1-bit alpha mode, c1=index 1 is opaque red!
+        for (int bx = 0; bx < 3; ++bx) {
+            push8(make_dxt1_2color(0x001Fu, 0xF800u, {0x00u, 0x00u, 0x00u, 0x55u}));
+        }
+        // mip 1: 6x6 (2x2 blocks = 32 B)
+        for (int i = 0; i < 4; ++i) {
+            push8(make_dxt1_2color(0xFFFFu, 0x0000u, {0x00u, 0x00u, 0x00u, 0x00u}));
+        }
+        const fs::path dxt1_path = temp.path / "dxt1_12x12_bl.osgb";
+        write_single_img(dxt1_path, 12, 12, 0x83F0, dxt1_12, {72u}, 0);
+
+        const auto r1 = mesh::read_osgb_tile(dxt1_path);
+        ASSERT_TRUE(r1.has_value()) << r1.error();
+        ASSERT_EQ(r1->textures.size(), 1u);
+        const auto& t1 = r1->textures[0];
+        EXPECT_EQ(t1.format, mesh::OsgbTextureFormat::Rgba8);
+        EXPECT_EQ(t1.width, 12u);
+        EXPECT_EQ(t1.height, 12u);
+        ASSERT_EQ(t1.mips.size(), 1u);
+        ASSERT_EQ(t1.bytes.size(), 12u * 12u * 4u);
+
+        auto px = [](const mesh::OsgbTexturePayload& t, const std::uint32_t x, const std::uint32_t y) {
+            const std::size_t off = (static_cast<std::size_t>(y) * t.width + x) * 4u;
+            return glm::u8vec4(t.bytes[off], t.bytes[off + 1u], t.bytes[off + 2u], t.bytes[off + 3u]);
+        };
+        // After vertical flip:
+        //   dst y=0  <- src y=11 (by=2, ly=3): Red (255, 0, 0, 255)
+        //   dst y=1  <- src y=10 (by=2, ly=2): Blue (0, 0, 255, 255)
+        //   dst y=4  <- src y=7  (by=1, ly=3): Cyan (0, 255, 255, 255)
+        //   dst y=8  <- src y=3  (by=0, ly=3): Green (0, 255, 0, 255)
+        //   dst y=11 <- src y=0  (by=0, ly=0): Red (255, 0, 0, 255)
+        for (std::uint32_t x = 0u; x < 12u; ++x) {
+            EXPECT_EQ(px(t1, x, 0u), glm::u8vec4(255u, 0u, 0u, 255u)) << "x=" << x;
+            EXPECT_EQ(px(t1, x, 1u), glm::u8vec4(0u, 0u, 255u, 255u)) << "x=" << x;
+            EXPECT_EQ(px(t1, x, 4u), glm::u8vec4(0u, 255u, 255u, 255u)) << "x=" << x;
+            EXPECT_EQ(px(t1, x, 8u), glm::u8vec4(0u, 255u, 0u, 255u)) << "x=" << x;
+            EXPECT_EQ(px(t1, x, 11u), glm::u8vec4(255u, 0u, 0u, 255u)) << "x=" << x;
+        }
+
+        // 2. DXT5 8x12 -> 4x6 (mip_h = 6 > 4 && 6 % 4 != 0) with origin = 0 (BOTTOM_LEFT).
+        std::vector<std::uint8_t> dxt5_8x12;
+        auto push16 = [&](const auto& a) { dxt5_8x12.insert(dxt5_8x12.end(), a.begin(), a.end()); };
+        // by=0: a0=210 > a1=70, row 0 idx=0 (210), row 1..3 idx=2 ((6*210+70)/7 = 190); color=Red
+        for (int bx = 0; bx < 2; ++bx) {
+            push16(make_dxt5_solid(210u, 70u, {0u, 2u, 2u, 2u}, 0xF800u, 0x0000u, {0x00u, 0x00u, 0x00u, 0x00u}));
+        }
+        // by=1: a0=50 <= a1=200, row 0..3 idx=6 (0); color=Green
+        for (int bx = 0; bx < 2; ++bx) {
+            push16(make_dxt5_solid(50u, 200u, {6u, 6u, 6u, 6u}, 0x07E0u, 0x0000u, {0x00u, 0x00u, 0x00u, 0x00u}));
+        }
+        // by=2: a0=50 <= a1=200, row 0..2 idx=7 (255), row 3 idx=1 (200); color=Blue
+        for (int bx = 0; bx < 2; ++bx) {
+            push16(make_dxt5_solid(50u, 200u, {7u, 7u, 7u, 1u}, 0x001Fu, 0x0000u, {0x00u, 0x00u, 0x00u, 0x00u}));
+        }
+        // mip 1: 4x6 (1x2 blocks = 32 B)
+        for (int i = 0; i < 2; ++i) {
+            push16(make_dxt5_solid(255u, 0u, {0u, 0u, 0u, 0u}, 0xFFFFu, 0x0000u, {0x00u, 0x00u, 0x00u, 0x00u}));
+        }
+        const fs::path dxt5_path = temp.path / "dxt5_8x12_bl.osgb";
+        write_single_img(dxt5_path, 8, 12, 0x83F3, dxt5_8x12, {96u}, 0);
+
+        const auto r5 = mesh::read_osgb_tile(dxt5_path);
+        ASSERT_TRUE(r5.has_value()) << r5.error();
+        ASSERT_EQ(r5->textures.size(), 1u);
+        const auto& t5 = r5->textures[0];
+        EXPECT_EQ(t5.format, mesh::OsgbTextureFormat::Rgba8);
+        EXPECT_EQ(t5.width, 8u);
+        EXPECT_EQ(t5.height, 12u);
+        ASSERT_EQ(t5.mips.size(), 1u);
+        EXPECT_EQ(px(t5, 0u, 0u), glm::u8vec4(0u, 0u, 255u, 200u));
+        EXPECT_EQ(px(t5, 7u, 1u), glm::u8vec4(0u, 0u, 255u, 255u));
+        EXPECT_EQ(px(t5, 3u, 5u), glm::u8vec4(0u, 255u, 0u, 0u));
+        EXPECT_EQ(px(t5, 0u, 10u), glm::u8vec4(255u, 0u, 0u, 190u));
+        EXPECT_EQ(px(t5, 7u, 11u), glm::u8vec4(255u, 0u, 0u, 210u));
+
+        // 3. Standard PoT 8x8 -> 4x4 -> 2x2 -> 1x1 origin = 0 DXT1 remains lossless Bc1.
+        std::vector<std::uint8_t> dxt1_pot(56u, 0u);
+        const fs::path dxt1_pot_path = temp.path / "dxt1_8x8_bl.osgb";
+        write_single_img(dxt1_pot_path, 8, 8, 0x83F0, dxt1_pot, {32u, 40u, 48u}, 0);
+        const auto r_pot = mesh::read_osgb_tile(dxt1_pot_path);
+        ASSERT_TRUE(r_pot.has_value()) << r_pot.error();
+        ASSERT_EQ(r_pot->textures.size(), 1u);
+        EXPECT_EQ(r_pot->textures[0].format, mesh::OsgbTextureFormat::Bc1);
+        EXPECT_EQ(r_pot->textures[0].mips.size(), 4u);
+    }
+
+    TEST(OsgbReaderTest, BroadcastsBindOverallSingleElementNormalAndColor) {
+        ScopedTempDir temp("osgb_bind_overall");
+
+        const std::vector<glm::vec3> verts = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        const glm::vec3 single_normal{0.0f, 1.0f, 0.0f};
+        const glm::u8vec4 single_color{12u, 200u, 55u, 255u};
+        const std::uint32_t indices[3] = {0u, 1u, 2u};
+
+        // 1. v112 object-serialized Array with BIND_OVERALL (1).
+        {
+            SyntheticOsgWriter w(true);
+            w.str("osg::Geode");
+            w.pod(1u);
+            w.begin_bracket();
+            w.object_fields();
+            w.node_fields();
+            w.boolean(true);
+            w.pod(std::uint32_t{1});
+            w.begin_bracket();
+            w.str("osg::Geometry");
+            w.pod(2u);
+            w.begin_bracket();
+            w.object_fields();
+            w.boolean(false); // StateSet
+            w.boolean(false); // InitialBound
+            w.boolean(false); // ComputeBoundingBoxCallback
+            w.boolean(false); // Shape
+            w.boolean(true);
+            w.boolean(false);
+            w.boolean(true);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.pod(std::uint32_t{1});
+            w.begin_bracket();
+            w.pod(std::int32_t{54}); // ID_DRAWELEMENTS_UINT
+            w.pod(std::int32_t{4});  // GL_TRIANGLES
+            w.pod(std::uint32_t{1}); // numInstances
+            w.pod(std::int32_t{3});
+            w.bytes(indices, sizeof(indices));
+            w.end_bracket();
+            // VertexArray
+            w.boolean(true);
+            w.write_vec3_array_object(10u, verts);
+            // NormalArray: 1-element BIND_OVERALL
+            w.boolean(true);
+            w.str("osg::Vec3Array");
+            w.pod(11u);
+            w.begin_bracket();
+            w.object_fields();
+            w.pod(std::int32_t{1}); // BIND_OVERALL
+            w.boolean(false);
+            w.boolean(false);
+            w.pod(std::uint32_t{1});
+            w.begin_bracket();
+            w.bytes(&single_normal, sizeof(single_normal));
+            w.end_bracket();
+            w.end_bracket();
+            // ColorArray: 1-element BIND_OVERALL Vec4ubArray
+            w.boolean(true);
+            w.str("osg::Vec4ubArray");
+            w.pod(12u);
+            w.begin_bracket();
+            w.object_fields();
+            w.pod(std::int32_t{1}); // BIND_OVERALL
+            w.boolean(true);
+            w.boolean(false);
+            w.pod(std::uint32_t{1});
+            w.begin_bracket();
+            w.bytes(&single_color, sizeof(single_color));
+            w.end_bracket();
+            w.end_bracket();
+            w.boolean(false); // SecondaryColorArray
+            w.boolean(false); // FogCoordArray
+            w.boolean(false); // TexCoordArrayList
+            w.boolean(false); // VertexAttribArrayList
+            w.end_bracket();  // Geometry
+            w.end_bracket();  // Drawables
+            w.end_bracket();  // Geode
+
+            const fs::path p = temp.path / "bind_overall_v112.osgb";
+            write_synthetic_osgb(p, 112u, 0x04u, w.data());
+            const auto parsed = mesh::read_osgb_tile(p);
+            ASSERT_TRUE(parsed.has_value()) << parsed.error();
+            ASSERT_EQ(parsed->batches.size(), 1u);
+            const auto& b = parsed->batches[0];
+            EXPECT_TRUE(b.has_vertex_colors);
+            ASSERT_EQ(b.normals.size(), 3u);
+            ASSERT_EQ(b.colors.size(), 3u);
+            for (std::size_t i = 0; i < 3u; ++i) {
+                EXPECT_FLOAT_EQ(b.normals[i].x, single_normal.x);
+                EXPECT_FLOAT_EQ(b.normals[i].y, single_normal.y);
+                EXPECT_FLOAT_EQ(b.normals[i].z, single_normal.z);
+                EXPECT_EQ(b.colors[i], single_color);
+            }
+        }
+
+        // 2. v91 legacy ArrayData with BIND_OVERALL (1).
+        {
+            SyntheticOsgWriter w(false);
+            w.str("osg::Geode");
+            w.pod(1u);
+            w.object_fields();
+            w.node_fields();
+            w.boolean(true);
+            w.pod(std::uint32_t{1});
+            w.str("osg::Geometry");
+            w.pod(2u);
+            w.object_fields();
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(true);
+            w.boolean(false);
+            w.boolean(true);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.boolean(false);
+            w.pod(std::uint32_t{1});
+            w.pod(std::int32_t{54});
+            w.pod(std::int32_t{4});
+            w.pod(std::int32_t{3});
+            w.bytes(indices, sizeof(indices));
+            // VertexData
+            w.boolean(true);
+            w.boolean(true);
+            w.pod(1u);
+            w.pod(std::int32_t{16}); // ID_VEC3_ARRAY
+            w.pod(std::int32_t{3});
+            w.bytes(verts.data(), verts.size() * sizeof(glm::vec3));
+            w.boolean(false);
+            w.pod(std::int32_t{4}); // BIND_PER_VERTEX
+            w.pod(std::int32_t{0});
+            // NormalData: 1-element BIND_OVERALL
+            w.boolean(true);
+            w.boolean(true);
+            w.pod(2u);
+            w.pod(std::int32_t{16}); // ID_VEC3_ARRAY
+            w.pod(std::int32_t{1});
+            w.bytes(&single_normal, sizeof(single_normal));
+            w.boolean(false);
+            w.pod(std::int32_t{1}); // BIND_OVERALL
+            w.pod(std::int32_t{0});
+            // ColorData: 1-element BIND_OVERALL Vec4ubArray
+            w.boolean(true);
+            w.boolean(true);
+            w.pod(3u);
+            w.pod(std::int32_t{11}); // ID_VEC4UB_ARRAY
+            w.pod(std::int32_t{1});
+            w.bytes(&single_color, sizeof(single_color));
+            w.boolean(false);
+            w.pod(std::int32_t{1}); // BIND_OVERALL
+            w.pod(std::int32_t{1});
+            w.boolean(false); // SecondaryColorData
+            w.boolean(false); // FogCoordData
+            w.boolean(false); // TexCoordData
+            w.boolean(false); // VertexAttribData
+            w.boolean(false); // FastPathHint
+
+            const fs::path p = temp.path / "bind_overall_v91.osgb";
+            write_synthetic_osgb(p, 91u, 0u, w.data());
+            const auto parsed = mesh::read_osgb_tile(p);
+            ASSERT_TRUE(parsed.has_value()) << parsed.error();
+            ASSERT_EQ(parsed->batches.size(), 1u);
+            const auto& b = parsed->batches[0];
+            EXPECT_TRUE(b.has_vertex_colors);
+            ASSERT_EQ(b.normals.size(), 3u);
+            ASSERT_EQ(b.colors.size(), 3u);
+            for (std::size_t i = 0; i < 3u; ++i) {
+                EXPECT_FLOAT_EQ(b.normals[i].x, single_normal.x);
+                EXPECT_FLOAT_EQ(b.normals[i].y, single_normal.y);
+                EXPECT_FLOAT_EQ(b.normals[i].z, single_normal.z);
+                EXPECT_EQ(b.colors[i], single_color);
+            }
+        }
+    }
+
     TEST(OsgbReaderTest, ReplaysInstancedGeodeAcrossMatrixTransformsAndRejectsTypeMismatch) {
         ScopedTempDir temp("osgb_instancing");
 
@@ -2225,7 +2574,23 @@ namespace {
         streamer.update_and_collect(cam_close, settings, uploader, draws, 4u, 10.0); // enqueue A
         streamer.open(*manifest_b, 64u * 1024u * 1024u);
         streamer.unload(uploader);
+        EXPECT_EQ(streamer.stats().queued_jobs, 0u);
+        EXPECT_EQ(streamer.stats().resident_nodes, 0u);
+        EXPECT_EQ(streamer.stats().gpu_bytes, 0u);
+        EXPECT_TRUE(uploader.live_handles.empty());
+        {
+            const fs::path renamed_a = manifest_a->roots[0].file_path.parent_path() / "Model_tmp_check.osgb";
+            std::error_code rename_ec;
+            nfs::rename(manifest_a->roots[0].file_path, renamed_a, rename_ec);
+            EXPECT_FALSE(rename_ec) << "unload() must release Win32 file handles before returning: "
+                                    << rename_ec.message();
+            if (!rename_ec) {
+                nfs::rename(renamed_a, manifest_a->roots[0].file_path, rename_ec);
+                ASSERT_FALSE(rename_ec);
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        EXPECT_EQ(streamer.stats().queued_jobs, 0u);
         EXPECT_EQ(streamer.stats().resident_nodes, 0u);
         EXPECT_EQ(streamer.stats().gpu_bytes, 0u);
         EXPECT_TRUE(uploader.live_handles.empty());

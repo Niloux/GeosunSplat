@@ -71,6 +71,9 @@ namespace geosun::splat::mesh {
         constexpr std::int32_t kGlCompressedRgbaDxt1 = 0x83F1;
         constexpr std::int32_t kGlCompressedRgbaDxt5 = 0x83F3;
 
+        constexpr std::int32_t kBindOff = 0;
+        constexpr std::int32_t kBindOverall = 1;
+
         constexpr std::int32_t kIdDrawArrays = 50;
         constexpr std::int32_t kIdDrawArrayLength = 51;
         constexpr std::int32_t kIdDrawElementsUByte = 52;
@@ -595,6 +598,168 @@ namespace geosun::splat::mesh {
             }
         }
 
+        [[nodiscard]] std::uint16_t read_le16(const std::uint8_t* p) noexcept {
+            return static_cast<std::uint16_t>(
+                static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8u));
+        }
+
+        [[nodiscard]] std::array<std::uint8_t, 3> decode_rgb565(const std::uint16_t c) noexcept {
+            const std::uint32_t r5 = (c >> 11u) & 0x1Fu;
+            const std::uint32_t g6 = (c >> 5u) & 0x3Fu;
+            const std::uint32_t b5 = c & 0x1Fu;
+            return {
+                static_cast<std::uint8_t>((r5 << 3u) | (r5 >> 2u)),
+                static_cast<std::uint8_t>((g6 << 2u) | (g6 >> 4u)),
+                static_cast<std::uint8_t>((b5 << 3u) | (b5 >> 2u)),
+            };
+        }
+
+        void decode_bc1_color_block(
+            const std::uint8_t* blk,
+            const bool allow_1bit_alpha,
+            std::array<std::array<std::uint8_t, 4>, 16>& out_rgba) noexcept {
+            const std::uint16_t c0 = read_le16(blk);
+            const std::uint16_t c1 = read_le16(blk + 2u);
+            const auto rgb0 = decode_rgb565(c0);
+            const auto rgb1 = decode_rgb565(c1);
+
+            std::array<std::array<std::uint8_t, 4>, 4> pal{};
+            pal[0] = {rgb0[0], rgb0[1], rgb0[2], 255u};
+            pal[1] = {rgb1[0], rgb1[1], rgb1[2], 255u};
+            if (!allow_1bit_alpha || c0 > c1) {
+                pal[2] = {
+                    static_cast<std::uint8_t>((2u * rgb0[0] + rgb1[0]) / 3u),
+                    static_cast<std::uint8_t>((2u * rgb0[1] + rgb1[1]) / 3u),
+                    static_cast<std::uint8_t>((2u * rgb0[2] + rgb1[2]) / 3u),
+                    255u,
+                };
+                pal[3] = {
+                    static_cast<std::uint8_t>((rgb0[0] + 2u * rgb1[0]) / 3u),
+                    static_cast<std::uint8_t>((rgb0[1] + 2u * rgb1[1]) / 3u),
+                    static_cast<std::uint8_t>((rgb0[2] + 2u * rgb1[2]) / 3u),
+                    255u,
+                };
+            } else {
+                pal[2] = {
+                    static_cast<std::uint8_t>((rgb0[0] + rgb1[0]) / 2u),
+                    static_cast<std::uint8_t>((rgb0[1] + rgb1[1]) / 2u),
+                    static_cast<std::uint8_t>((rgb0[2] + rgb1[2]) / 2u),
+                    255u,
+                };
+                pal[3] = {0u, 0u, 0u, 0u};
+            }
+
+            for (std::uint32_t ly = 0u; ly < 4u; ++ly) {
+                const std::uint8_t row_bits = blk[4u + ly];
+                for (std::uint32_t lx = 0u; lx < 4u; ++lx) {
+                    const std::uint32_t idx = (row_bits >> (lx * 2u)) & 0x3u;
+                    out_rgba[ly * 4u + lx] = pal[idx];
+                }
+            }
+        }
+
+        void decode_bc3_alpha_block(
+            const std::uint8_t* blk,
+            std::array<std::uint8_t, 16>& out_alpha) noexcept {
+            const std::uint32_t a0 = blk[0];
+            const std::uint32_t a1 = blk[1];
+            std::array<std::uint8_t, 8> pal{};
+            pal[0] = static_cast<std::uint8_t>(a0);
+            pal[1] = static_cast<std::uint8_t>(a1);
+            if (a0 > a1) {
+                for (std::uint32_t i = 1u; i <= 6u; ++i) {
+                    pal[i + 1u] = static_cast<std::uint8_t>(((7u - i) * a0 + i * a1) / 7u);
+                }
+            } else {
+                for (std::uint32_t i = 1u; i <= 4u; ++i) {
+                    pal[i + 1u] = static_cast<std::uint8_t>(((5u - i) * a0 + i * a1) / 5u);
+                }
+                pal[6] = 0u;
+                pal[7] = 255u;
+            }
+            std::uint64_t bits = 0u;
+            for (int i = 0; i < 6; ++i) {
+                bits |= static_cast<std::uint64_t>(blk[2u + static_cast<std::size_t>(i)])
+                        << (static_cast<unsigned>(i) * 8u);
+            }
+            for (std::uint32_t p = 0u; p < 16u; ++p) {
+                out_alpha[p] = pal[(bits >> (p * 3u)) & 0x7u];
+            }
+        }
+
+        [[nodiscard]] std::expected<OsgbTexturePayload, std::string> decode_dxt_mip0_to_rgba8(
+            const std::uint8_t* mip0_data,
+            const OsgbTextureFormat format,
+            const std::uint32_t width,
+            const std::uint32_t height,
+            const std::uint32_t row_pitch,
+            const std::uint32_t block_bytes,
+            const bool flip_y,
+            const std::string_view source_name) {
+            const std::uint64_t dst_bytes =
+                static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ULL;
+            if (dst_bytes > kMaxSingleImageBytes) {
+                return std::unexpected(std::format(
+                    "Decoded DXT image '{}' exceeds {} MiB limit ({}x{})",
+                    source_name, kMaxSingleImageBytes / (1024ULL * 1024ULL), width, height));
+            }
+            OsgbTexturePayload out;
+            out.format = OsgbTextureFormat::Rgba8;
+            out.width = width;
+            out.height = height;
+            out.source_name = std::string(source_name);
+            out.bytes.resize(static_cast<std::size_t>(dst_bytes));
+
+            const std::uint32_t blocks_x = (width + 3u) / 4u;
+            const std::uint32_t blocks_y = (height + 3u) / 4u;
+            const bool is_bc3 = (format == OsgbTextureFormat::Bc3);
+            std::array<std::array<std::uint8_t, 4>, 16> block_rgba{};
+            std::array<std::uint8_t, 16> block_alpha{};
+
+            for (std::uint32_t by = 0u; by < blocks_y; ++by) {
+                const std::uint8_t* block_row = mip0_data + static_cast<std::size_t>(by) * row_pitch;
+                for (std::uint32_t bx = 0u; bx < blocks_x; ++bx) {
+                    const std::uint8_t* blk = block_row + static_cast<std::size_t>(bx) * block_bytes;
+                    if (is_bc3) {
+                        decode_bc3_alpha_block(blk, block_alpha);
+                        decode_bc1_color_block(blk + 8u, false, block_rgba);
+                    } else {
+                        decode_bc1_color_block(blk, true, block_rgba);
+                    }
+                    for (std::uint32_t ly = 0u; ly < 4u; ++ly) {
+                        const std::uint32_t src_y = by * 4u + ly;
+                        if (src_y >= height) {
+                            break;
+                        }
+                        const std::uint32_t dst_y = flip_y ? (height - 1u - src_y) : src_y;
+                        std::uint8_t* dst_row =
+                            out.bytes.data() + static_cast<std::size_t>(dst_y) * width * 4u;
+                        for (std::uint32_t lx = 0u; lx < 4u; ++lx) {
+                            const std::uint32_t src_x = bx * 4u + lx;
+                            if (src_x >= width) {
+                                break;
+                            }
+                            const std::size_t pi = static_cast<std::size_t>(ly * 4u + lx);
+                            std::uint8_t* dp = dst_row + static_cast<std::size_t>(src_x) * 4u;
+                            dp[0] = block_rgba[pi][0];
+                            dp[1] = block_rgba[pi][1];
+                            dp[2] = block_rgba[pi][2];
+                            dp[3] = is_bc3 ? block_alpha[pi] : block_rgba[pi][3];
+                        }
+                    }
+                }
+            }
+
+            out.mips.push_back(OsgbMipLevel{
+                .width = width,
+                .height = height,
+                .row_pitch = width * 4u,
+                .byte_offset = 0u,
+                .byte_size = out.bytes.size(),
+            });
+            return out;
+        }
+
         [[nodiscard]] std::expected<OsgbTexturePayload, std::string> parse_inline_raw_image(
             const std::int32_t origin,
             const std::int32_t s,
@@ -685,8 +850,26 @@ namespace geosun::splat::mesh {
                     });
                     expected_total += expected_sz;
                 }
-                payload.bytes = raw;
                 if (origin == 0) { // OpenGL BOTTOM_LEFT -> D3D11 TOP_LEFT
+                    bool needs_rgba_decode_for_flip = false;
+                    for (const OsgbMipLevel& mip : payload.mips) {
+                        if (mip.height > 4u && (mip.height % 4u) != 0u) {
+                            needs_rgba_decode_for_flip = true;
+                            break;
+                        }
+                    }
+                    if (needs_rgba_decode_for_flip) {
+                        return decode_dxt_mip0_to_rgba8(
+                            raw.data(),
+                            bc_fmt,
+                            w0,
+                            h0,
+                            payload.mips[0].row_pitch,
+                            block_bytes,
+                            /*flip_y=*/true,
+                            source_name);
+                    }
+                    payload.bytes = raw;
                     for (const OsgbMipLevel& mip : payload.mips) {
                         flip_dxt_mip_vertical(
                             payload.bytes.data() + mip.byte_offset,
@@ -696,6 +879,8 @@ namespace geosun::splat::mesh {
                             mip.row_pitch,
                             block_bytes);
                     }
+                } else {
+                    payload.bytes = raw;
                 }
                 return payload;
             }
@@ -817,6 +1002,7 @@ namespace geosun::splat::mesh {
             std::vector<glm::vec2> vec2;
             std::vector<glm::u8vec4> color;
             std::vector<std::uint32_t> indices;
+            std::int32_t binding = kBindOff;
             bool has_vec3 = false;
             bool has_vec2 = false;
             bool has_color = false;
@@ -1935,11 +2121,12 @@ namespace geosun::splat::mesh {
                         return std::unexpected("OSGB legacy ArrayData index arrays are not supported");
                     }
                 }
-                std::int32_t binding = 0;
+                std::int32_t binding = kBindOff;
                 std::int32_t normalize = 0;
                 if (!read_pod(binding) || !read_pod(normalize)) {
                     return std::unexpected("Truncated OSGB ArrayData metadata");
                 }
+                result.binding = binding;
                 return result;
             }
 
@@ -2009,7 +2196,7 @@ namespace geosun::splat::mesh {
                 if (auto r = skip_object_fields(depth + 1); !r) {
                     return std::unexpected(r.error());
                 }
-                std::int32_t binding = 0;
+                std::int32_t binding = kBindOff;
                 if (!read_pod(binding)) {
                     return std::unexpected("Truncated OSGB Array::Binding");
                 }
@@ -2032,6 +2219,7 @@ namespace geosun::splat::mesh {
                 if (!arr) {
                     return std::unexpected(arr.error());
                 }
+                arr->binding = binding;
                 if (auto ve = read_end_bracket(); !ve) {
                     return std::unexpected(ve.error());
                 }
@@ -2397,6 +2585,9 @@ namespace geosun::splat::mesh {
                     return pe;
                 }
 
+                std::int32_t normal_binding = kBindOff;
+                std::int32_t color_binding = kBindOff;
+
                 if (version_ < 112u) {
                     auto read_opt_array_data = [&]() -> std::expected<ParsedArray, std::string> {
                         auto active = read_bool();
@@ -2420,6 +2611,7 @@ namespace geosun::splat::mesh {
                         return std::unexpected(n_res.error());
                     }
                     geom.normals = std::move(n_res->vec3);
+                    normal_binding = n_res->binding;
 
                     auto c_res = read_opt_array_data();
                     if (!c_res) {
@@ -2428,6 +2620,7 @@ namespace geosun::splat::mesh {
                     if (c_res->has_color) {
                         geom.colors = std::move(c_res->color);
                         geom.has_vertex_colors = !geom.colors.empty();
+                        color_binding = c_res->binding;
                     }
 
                     if (auto sc_res = read_opt_array_data(); !sc_res) {
@@ -2511,6 +2704,7 @@ namespace geosun::splat::mesh {
                         return std::unexpected(n_res.error());
                     }
                     geom.normals = std::move(n_res->vec3);
+                    normal_binding = n_res->binding;
 
                     auto c_res = read_opt_array_obj();
                     if (!c_res) {
@@ -2519,6 +2713,7 @@ namespace geosun::splat::mesh {
                     if (c_res->has_color) {
                         geom.colors = std::move(c_res->color);
                         geom.has_vertex_colors = !geom.colors.empty();
+                        color_binding = c_res->binding;
                     }
 
                     if (auto sc_res = read_opt_array_obj(); !sc_res) {
@@ -2579,6 +2774,17 @@ namespace geosun::splat::mesh {
 
                 if (auto e = read_end_bracket(); !e) {
                     return e;
+                }
+
+                const std::size_t nv = geom.positions.size();
+                if (normal_binding == kBindOverall && geom.normals.size() == 1u && nv > 0u) {
+                    const glm::vec3 n0 = geom.normals[0];
+                    geom.normals.assign(nv, n0);
+                }
+                if (color_binding == kBindOverall && geom.colors.size() == 1u && nv > 0u) {
+                    const glm::u8vec4 c0 = geom.colors[0];
+                    geom.colors.assign(nv, c0);
+                    geom.has_vertex_colors = true;
                 }
 
                 // Flip V from OpenGL bottom-left convention to D3D11 top-left convention.
