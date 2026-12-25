@@ -3,6 +3,7 @@
 
 add_library(gsplat_mesh_cuda STATIC
     cuda/adaptive_sampler.cu
+    cuda/mesh_bake_kernels.cu
 )
 
 set_target_properties(gsplat_mesh_cuda PROPERTIES
@@ -44,6 +45,7 @@ add_library(gsplat_mesh STATIC
     geometry/mesh_hole_fill.cpp
     geometry/mesh_simplify.cpp
     texture/page_store.cpp
+    texture/texture_bake.cpp
     texture/uv_unwrap.cpp
     export/ply_writer.cpp
 )
