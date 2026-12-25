@@ -116,11 +116,15 @@ namespace geosun::splat::mesh {
             return 0.5 * (bmin + bmax);
         }
 
-        // Welds child meshes by bit-exact float32 world position so shared cut-plane vertices
-        // collapse into a single manifold vertex prior to unlocking interior seams.
+        // Welds child meshes by bit-exact float32 world position ONLY when normals are compatible
+        // (dot >= 0) and UVs match within 1e-6, preserving opposing normals on double-sided thin
+        // walls and keeping distinct UV atlas seams separated.
         [[nodiscard]] TriangleMesh weld_child_meshes(
             const std::vector<HlodNode>& nodes,
             const std::vector<int>& child_indices) {
+            constexpr double kUvMatchTol = 1e-6;
+            constexpr std::uint32_t kNoNext = std::numeric_limits<std::uint32_t>::max();
+
             std::size_t total_v = 0u;
             std::size_t total_f = 0u;
             bool all_normals = true;
@@ -155,8 +159,10 @@ namespace geosun::splat::mesh {
                 uv_count.reserve(total_v);
             }
 
-            std::unordered_map<PosBitKey, std::uint32_t, PosBitKeyHash> weld_map;
-            weld_map.reserve(total_v);
+            std::unordered_map<PosBitKey, std::uint32_t, PosBitKeyHash> weld_head;
+            weld_head.reserve(total_v);
+            std::vector<std::uint32_t> next_coincident;
+            next_coincident.reserve(total_v);
 
             std::vector<std::uint32_t> local_remap;
             for (const int ci : child_indices) {
@@ -168,35 +174,68 @@ namespace geosun::splat::mesh {
                         canonical_zero(cm.vertices[vi].y),
                         canonical_zero(cm.vertices[vi].z));
                     const PosBitKey key{float_bits(pos.x), float_bits(pos.y), float_bits(pos.z)};
-                    const auto [it, inserted] = weld_map.try_emplace(
-                        key, static_cast<std::uint32_t>(merged.vertices.size()));
-                    const std::uint32_t dst = it->second;
-                    local_remap[vi] = dst;
-                    if (inserted) {
+                    const glm::dvec3 n_in = all_normals ? glm::dvec3(cm.normals[vi]) : glm::dvec3(0.0);
+                    const double n_in_len = all_normals ? glm::length(n_in) : 0.0;
+                    const glm::dvec2 uv_in = all_uvs ? glm::dvec2(cm.uvs[vi]) : glm::dvec2(0.0);
+
+                    auto head_it = weld_head.find(key);
+                    std::uint32_t matched = kNoNext;
+                    if (head_it != weld_head.end()) {
+                        for (std::uint32_t cand = head_it->second; cand != kNoNext; cand = next_coincident[cand]) {
+                            if (all_normals) {
+                                const double n_cand_len = glm::length(normal_accum[cand]);
+                                if (n_cand_len > 1e-12 && n_in_len > 1e-12 &&
+                                    glm::dot(normal_accum[cand] / n_cand_len, n_in / n_in_len) < 0.0) {
+                                    continue;
+                                }
+                            }
+                            if (all_uvs) {
+                                const glm::dvec2 cand_uv = uv_accum[cand] / static_cast<double>(uv_count[cand]);
+                                if (std::abs(uv_in.x - cand_uv.x) > kUvMatchTol ||
+                                    std::abs(uv_in.y - cand_uv.y) > kUvMatchTol) {
+                                    continue;
+                                }
+                            }
+                            matched = cand;
+                            break;
+                        }
+                    }
+
+                    if (matched == kNoNext) {
+                        const auto dst = static_cast<std::uint32_t>(merged.vertices.size());
                         merged.vertices.push_back(pos);
                         if (all_normals) {
-                            normal_accum.emplace_back(cm.normals[vi]);
+                            normal_accum.push_back(n_in);
                         }
                         if (all_colors) {
                             color_accum.emplace_back(cm.colors[vi]);
                             color_count.push_back(1u);
                         }
                         if (all_uvs) {
-                            uv_accum.emplace_back(cm.uvs[vi]);
+                            uv_accum.push_back(uv_in);
                             uv_count.push_back(1u);
                         }
+                        if (head_it == weld_head.end()) {
+                            next_coincident.push_back(kNoNext);
+                            weld_head.emplace(key, dst);
+                        } else {
+                            next_coincident.push_back(head_it->second);
+                            head_it->second = dst;
+                        }
+                        local_remap[vi] = dst;
                     } else {
                         if (all_normals) {
-                            normal_accum[dst] += glm::dvec3(cm.normals[vi]);
+                            normal_accum[matched] += n_in;
                         }
                         if (all_colors) {
-                            color_accum[dst] += glm::dvec3(cm.colors[vi]);
-                            color_count[dst] += 1u;
+                            color_accum[matched] += glm::dvec3(cm.colors[vi]);
+                            color_count[matched] += 1u;
                         }
                         if (all_uvs) {
-                            uv_accum[dst] += glm::dvec2(cm.uvs[vi]);
-                            uv_count[dst] += 1u;
+                            uv_accum[matched] += uv_in;
+                            uv_count[matched] += 1u;
                         }
+                        local_remap[vi] = matched;
                     }
                 }
                 for (const auto& f : cm.faces) {

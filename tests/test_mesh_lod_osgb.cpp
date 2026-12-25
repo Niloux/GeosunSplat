@@ -327,6 +327,57 @@ TEST(MeshClipperTest, WatertightPlaneClipAndSharedNormals) {
     EXPECT_LT(std::abs(z_sum_area - tower_area) / tower_area, 1e-5);
 }
 
+TEST(MeshClipperTest, VerticalColumnZSubdivisionNoTJunctions) {
+    // Asymmetric tall cylinder straddling x = 0: center at x = +5, radius = 10 =>
+    // gx = 0 overflows max_leaf_faces while gx = -1 stays below max_leaf_faces.
+    // Global uniform Z grid must still cut both columns at identical Z planes with
+    // bit-exact shared vertices along x = 0 (zero T-junctions).
+    const TriangleMesh tower = make_tall_cylinder(5.0, 15.0, 10.0, 110.0, 32, 64);
+    const double expected_area = compute_mesh_area(tower);
+    constexpr float kLeafSize = 40.0f;
+    constexpr std::size_t kMaxLeafFaces = 2200u;
+
+    const auto res = geosun::splat::mesh::clip_mesh_to_grid(tower, kLeafSize, kMaxLeafFaces);
+    ASSERT_TRUE(res.has_value()) << res.error();
+
+    std::size_t left_faces = 0u;
+    std::size_t right_faces = 0u;
+    std::set<std::int32_t> unique_gz_left;
+    std::set<std::int32_t> unique_gz_right;
+    std::map<BitVec3Key, BitVec3Key> left_x0;
+    std::map<BitVec3Key, BitVec3Key> right_x0;
+    double sum_area = 0.0;
+
+    for (const auto& cell : *res) {
+        sum_area += compute_mesh_area(cell.mesh);
+        if (cell.gx == -1) {
+            left_faces += cell.mesh.faces.size();
+            unique_gz_left.insert(cell.gz);
+        } else if (cell.gx == 0) {
+            right_faces += cell.mesh.faces.size();
+            unique_gz_right.insert(cell.gz);
+        }
+        for (std::size_t vi = 0; vi < cell.mesh.vertices.size(); ++vi) {
+            if (cell.mesh.vertices[vi].x == 0.0f) {
+                EXPECT_EQ(cell.boundary_vertex_mask[vi], 1u);
+                if (cell.gx == -1) {
+                    left_x0[make_bit_key(cell.mesh.vertices[vi])] = make_bit_key(cell.mesh.normals[vi]);
+                } else if (cell.gx == 0) {
+                    right_x0[make_bit_key(cell.mesh.vertices[vi])] = make_bit_key(cell.mesh.normals[vi]);
+                }
+            }
+        }
+    }
+
+    EXPECT_LE(left_faces, kMaxLeafFaces);
+    EXPECT_GT(right_faces, kMaxLeafFaces);
+    EXPECT_GE(unique_gz_left.size(), 2u);
+    EXPECT_GE(unique_gz_right.size(), 2u);
+    ASSERT_GT(left_x0.size(), 4u);
+    EXPECT_EQ(left_x0, right_x0) << "T-junction or normal drift detected across x = 0 during Z-subdivision";
+    EXPECT_LT(std::abs(sum_area - expected_area) / expected_area, 1e-5);
+}
+
 TEST(QuadtreeHlodTest, UnlocksInteriorSeamsAndBoundsLargeScene) {
     // 448 x 448 grid => 2 * 447 * 447 = 399,618 faces (~400k) across 1 km x 1 km.
     const TriangleMesh terrain = make_terrain_mesh(1000.0, 448);
@@ -356,9 +407,9 @@ TEST(QuadtreeHlodTest, UnlocksInteriorSeamsAndBoundsLargeScene) {
     // (a) Smart3D macro-root count bounded (<= 36; 240 m tiles over 1 km^2 yield <= 25).
     EXPECT_LE(tree.macro_roots.size(), 36u);
 
-    std::size_t interior_seam_checks = 0u;
-    double summed_child_interior_ratio = 0.0;
-    double welded_interior_ratio = 0.0;
+    std::map<int, std::size_t> interior_checks_by_level;
+    std::map<int, double> summed_ratio_by_level;
+    std::map<int, double> welded_ratio_by_level;
     std::size_t multi_child_parents = 0u;
 
     for (std::size_t ni = 0; ni < tree.nodes.size(); ++ni) {
@@ -401,7 +452,7 @@ TEST(QuadtreeHlodTest, UnlocksInteriorSeamsAndBoundsLargeScene) {
                 << "Parent did not reduce face count relative to children: " << node.id;
             ++multi_child_parents;
 
-            // (b) Measure interior seam vertex reduction across children merged into this parent.
+            // (b) Measure interior seam vertex reduction per level (including level == 0).
             if (node.children.size() == 4u) {
                 glm::dvec3 pmin(1e30);
                 glm::dvec3 pmax(-1e30);
@@ -433,24 +484,63 @@ TEST(QuadtreeHlodTest, UnlocksInteriorSeamsAndBoundsLargeScene) {
                 const std::size_t parent_seam_count = count_interior_plane_vertices(
                     node.mesh, bx_lo, bx_hi, by_lo, by_hi, mid_x, mid_y);
                 if (unique_child_seam.size() >= 20u) {
-                    summed_child_interior_ratio +=
+                    summed_ratio_by_level[node.level] +=
                         static_cast<double>(parent_seam_count) / static_cast<double>(child_seam_sum);
-                    welded_interior_ratio +=
+                    welded_ratio_by_level[node.level] +=
                         static_cast<double>(parent_seam_count) / static_cast<double>(unique_child_seam.size());
-                    ++interior_seam_checks;
+                    interior_checks_by_level[node.level] += 1u;
                 }
             }
         }
     }
 
     EXPECT_GT(multi_child_parents, 0u);
-    ASSERT_GT(interior_seam_checks, 0u);
-    const double avg_summed_ratio = summed_child_interior_ratio / static_cast<double>(interior_seam_checks);
-    const double avg_welded_ratio = welded_interior_ratio / static_cast<double>(interior_seam_checks);
-    EXPECT_LT(avg_summed_ratio, 0.5)
-        << "Expected interior seam vertices to drop sharply vs sum of children";
-    EXPECT_LT(avg_welded_ratio, 0.75)
-        << "Expected parent simplification to collapse unlocked interior seam vertices beyond welding";
+    ASSERT_GT(interior_checks_by_level[0], 0u) << "Expected macro-root level 0 interior seam checks";
+    ASSERT_GT(interior_checks_by_level[1], 0u) << "Expected quadrant level 1 interior seam checks";
+    for (const auto& [lvl, count] : interior_checks_by_level) {
+        const double avg_summed = summed_ratio_by_level[lvl] / static_cast<double>(count);
+        const double avg_welded = welded_ratio_by_level[lvl] / static_cast<double>(count);
+        EXPECT_LT(avg_summed, 0.5)
+            << "Level " << lvl << " interior seam vertices did not drop sharply vs sum of children";
+        EXPECT_LT(avg_welded, 0.75)
+            << "Level " << lvl << " simplification did not collapse unlocked interior seam vertices";
+    }
+
+    // Verify bit-exact shared outer-boundary vertex positions across adjacent macro-roots.
+    std::map<std::pair<std::int32_t, std::int32_t>, const HlodNode*> root_map;
+    for (const int root_idx : tree.macro_roots) {
+        const HlodNode& root = tree.nodes[static_cast<std::size_t>(root_idx)];
+        root_map[{root.macro_x, root.macro_y}] = &root;
+    }
+    auto check_macro_seam = [&](const HlodNode& a, const HlodNode& b, const int axis, const float plane_val) {
+        std::set<BitVec3Key> verts_a;
+        std::set<BitVec3Key> verts_b;
+        for (const auto& v : a.mesh.vertices) {
+            if (v[axis] == plane_val) {
+                verts_a.insert(make_bit_key(v));
+            }
+        }
+        for (const auto& v : b.mesh.vertices) {
+            if (v[axis] == plane_val) {
+                verts_b.insert(make_bit_key(v));
+            }
+        }
+        ASSERT_GT(verts_a.size(), 4u) << "Missing outer boundary vertices on " << a.id << " / " << b.id;
+        EXPECT_EQ(verts_a, verts_b)
+            << "Bit-exact outer boundary mismatch between macro-roots " << a.id << " and " << b.id;
+    };
+    const double macro_size = static_cast<double>(tree.macro_tile_size_m);
+    for (const auto& [coord, root] : root_map) {
+        const auto [mx, my] = coord;
+        if (const auto it_x = root_map.find({mx + 1, my}); it_x != root_map.end()) {
+            const float shared_x = static_cast<float>(static_cast<double>(mx + 1) * macro_size);
+            check_macro_seam(*root, *it_x->second, 0, shared_x);
+        }
+        if (const auto it_y = root_map.find({mx, my + 1}); it_y != root_map.end()) {
+            const float shared_y = static_cast<float>(static_cast<double>(my + 1) * macro_size);
+            check_macro_seam(*root, *it_y->second, 1, shared_y);
+        }
+    }
 
     // Small scene fitting inside 1 macro-tile produces exactly 1 macro-root.
     const TriangleMesh small_patch = make_terrain_mesh(40.0, 20);
@@ -464,4 +554,89 @@ TEST(QuadtreeHlodTest, UnlocksInteriorSeamsAndBoundsLargeScene) {
     const auto cancelled = geosun::splat::mesh::build_smart3d_quadtree_hlod(
         small_patch, settings, {}, stop_src.get_token());
     EXPECT_FALSE(cancelled.has_value());
+}
+
+TEST(QuadtreeHlodTest, WeldPreservesOpposingNormalsAndDistinctUvs) {
+    // Double-sided vertical thin wall at y = 10 spanning x in [-15, 15], z in [0, 10].
+    // Opposite sides share exact vertex positions but have opposing normals (+Y vs -Y)
+    // and disjoint UV islands ([0, 0.2] vs [0.8, 1.0]).
+    TriangleMesh wall;
+    constexpr int kNx = 16;
+    constexpr int kNz = 10;
+    auto add_side = [&](const float ny, const float u_base, const float v_base, const bool flip_winding) {
+        const auto base = static_cast<std::uint32_t>(wall.vertices.size());
+        for (int iz = 0; iz <= kNz; ++iz) {
+            const float z = 10.0f * (static_cast<float>(iz) / static_cast<float>(kNz));
+            const float v = v_base + 0.2f * (static_cast<float>(iz) / static_cast<float>(kNz));
+            for (int ix = 0; ix <= kNx; ++ix) {
+                const float x = -15.0f + 30.0f * (static_cast<float>(ix) / static_cast<float>(kNx));
+                const float u = u_base + 0.2f * (static_cast<float>(ix) / static_cast<float>(kNx));
+                wall.vertices.emplace_back(x, 10.0f, z);
+                wall.normals.emplace_back(0.0f, ny, 0.0f);
+                wall.uvs.emplace_back(u, v);
+            }
+        }
+        auto vid = [base](const int ix, const int iz) -> std::uint32_t {
+            return base + static_cast<std::uint32_t>(iz * (kNx + 1) + ix);
+        };
+        for (int iz = 0; iz < kNz; ++iz) {
+            for (int ix = 0; ix < kNx; ++ix) {
+                const std::uint32_t a = vid(ix, iz);
+                const std::uint32_t b = vid(ix + 1, iz);
+                const std::uint32_t c = vid(ix + 1, iz + 1);
+                const std::uint32_t d = vid(ix, iz + 1);
+                if (!flip_winding) {
+                    wall.faces.emplace_back(a, b, c);
+                    wall.faces.emplace_back(a, c, d);
+                } else {
+                    wall.faces.emplace_back(a, c, b);
+                    wall.faces.emplace_back(a, d, c);
+                }
+            }
+        }
+    };
+    add_side(1.0f, 0.0f, 0.0f, false);
+    add_side(-1.0f, 0.8f, 0.8f, true);
+
+    SplatMeshSettings settings;
+    settings.tile_size = 10.0f;
+    settings.leaf_target_faces = 45000u;
+    settings.lod_switch_pixels = 768.0f;
+
+    const auto tree_res = geosun::splat::mesh::build_smart3d_quadtree_hlod(wall, settings, {}, {});
+    ASSERT_TRUE(tree_res.has_value()) << tree_res.error();
+    ASSERT_EQ(tree_res->macro_roots.size(), 1u);
+
+    const HlodNode& root = tree_res->nodes[static_cast<std::size_t>(tree_res->macro_roots[0])];
+    ASSERT_GE(root.children.size(), 2u);
+    ASSERT_EQ(root.mesh.normals.size(), root.mesh.vertices.size());
+    ASSERT_EQ(root.mesh.uvs.size(), root.mesh.vertices.size());
+
+    std::size_t pos_y = 0u;
+    std::size_t neg_y = 0u;
+    std::size_t low_uv = 0u;
+    std::size_t high_uv = 0u;
+    for (std::size_t i = 0; i < root.mesh.vertices.size(); ++i) {
+        const auto& n = root.mesh.normals[i];
+        const auto& uv = root.mesh.uvs[i];
+        // Neither opposing normal should cancel toward (0, 0, 0) -> (0, 0, 1).
+        EXPECT_LT(std::abs(n.z), 0.1f);
+        if (n.y > 0.9f) {
+            ++pos_y;
+        } else if (n.y < -0.9f) {
+            ++neg_y;
+        }
+        // Disjoint UV islands must never average into the middle [0.3, 0.7].
+        EXPECT_TRUE((uv.x <= 0.25f && uv.y <= 0.25f) || (uv.x >= 0.75f && uv.y >= 0.75f))
+            << "UV seam corrupted by welding: (" << uv.x << ", " << uv.y << ")";
+        if (uv.x <= 0.25f) {
+            ++low_uv;
+        } else {
+            ++high_uv;
+        }
+    }
+    EXPECT_GT(pos_y, 8u);
+    EXPECT_GT(neg_y, 8u);
+    EXPECT_GT(low_uv, 8u);
+    EXPECT_GT(high_uv, 8u);
 }

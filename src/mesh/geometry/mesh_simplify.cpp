@@ -492,8 +492,13 @@ namespace geosun::splat::mesh {
             indices = std::move(dst);
         }
 
-        // Restore global positions before compacting.
+        // Restore global positions before compacting, preserving bit-exact coordinates
+        // for locked vertices so cross-tile boundaries never drift by float32 round-trip ULPs.
+        const bool has_locks = !vertex_locks.empty();
         for (std::size_t i = 0; i < nv; ++i) {
+            if (has_locks && (vertex_locks[i] & meshopt_SimplifyVertex_Lock) != 0u) {
+                continue;
+            }
             const glm::dvec3 world = origin + glm::dvec3(
                 local_pos[i * 3u + 0u],
                 local_pos[i * 3u + 1u],

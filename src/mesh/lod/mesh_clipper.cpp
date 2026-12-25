@@ -362,35 +362,13 @@ namespace geosun::splat::mesh {
             return normals;
         }
 
-        // Subdivides a single (gx, gy) column along Z planes when its face count exceeds max_leaf_faces.
+        // Subdivides a single (gx, gy) column along the caller-chosen global uniform Z grid
+        // (`kz * z_step`) so adjacent XY columns always agree on Z-cut vertices with zero T-junctions.
         [[nodiscard]] std::expected<std::vector<ClippedCell>, std::string> subdivide_column_z(
             CellBuilder&& col_builder,
-            const double leaf_size_d,
-            const std::size_t max_leaf_faces,
+            const double z_step,
             const std::stop_token stop) {
             const auto& cm = col_builder.cell.mesh;
-            double z_min = static_cast<double>(cm.vertices[0].z);
-            double z_max = z_min;
-            for (const auto& v : cm.vertices) {
-                const double z = static_cast<double>(v.z);
-                z_min = std::min(z_min, z);
-                z_max = std::max(z_max, z);
-            }
-            const double z_span = z_max - z_min;
-            if (!(z_span > 1e-3)) {
-                return std::vector<ClippedCell>{std::move(col_builder.cell)};
-            }
-
-            double z_step = leaf_size_d;
-            int halve_steps = 0;
-            while (z_span / z_step < 2.0 && z_step > 1e-2 && halve_steps < 8) {
-                z_step *= 0.5;
-                ++halve_steps;
-            }
-            if (z_span / z_step < 1.01) {
-                return std::vector<ClippedCell>{std::move(col_builder.cell)};
-            }
-
             const bool has_colors = col_builder.has_colors;
             const bool has_uvs = col_builder.has_uvs;
             const bool has_page = col_builder.has_face_page;
@@ -486,9 +464,6 @@ namespace geosun::splat::mesh {
             if (out.empty()) {
                 return std::vector<ClippedCell>{std::move(col_builder.cell)};
             }
-            // Note: max_leaf_faces is a soft subdivision trigger on vertical columns;
-            // keep exact grid-aligned slices without risking unaligned T-junctions.
-            (void)max_leaf_faces;
             return out;
         }
 
@@ -667,6 +642,42 @@ namespace geosun::splat::mesh {
             }
         }
 
+        // Determine whether any column exceeds max_leaf_faces. If so, select a single global
+        // uniform Z grid (power-of-2 divisor of leaf_size_m, anchored at Z = 0) and apply it to
+        // all columns uniformly so adjacent XY columns never develop T-junctions.
+        bool enable_global_z = false;
+        double global_z_step = leaf_size_d;
+        if (max_leaf_faces > 0u) {
+            bool any_overflow = false;
+            double global_z_min = std::numeric_limits<double>::infinity();
+            double global_z_max = -std::numeric_limits<double>::infinity();
+            for (const auto& [key, builder] : columns) {
+                (void)key;
+                if (builder.cell.mesh.faces.empty()) {
+                    continue;
+                }
+                if (builder.cell.mesh.faces.size() > max_leaf_faces) {
+                    any_overflow = true;
+                }
+                for (const auto& v : builder.cell.mesh.vertices) {
+                    const double z = static_cast<double>(v.z);
+                    global_z_min = std::min(global_z_min, z);
+                    global_z_max = std::max(global_z_max, z);
+                }
+            }
+            const double z_span = global_z_max - global_z_min;
+            if (any_overflow && z_span > 1e-3) {
+                int halve_steps = 0;
+                while (z_span / global_z_step < 2.0 && global_z_step > 1e-2 && halve_steps < 8) {
+                    global_z_step *= 0.5;
+                    ++halve_steps;
+                }
+                if (z_span / global_z_step >= 1.01) {
+                    enable_global_z = true;
+                }
+            }
+        }
+
         std::vector<ClippedCell> result;
         result.reserve(columns.size());
         for (auto& [key, builder] : columns) {
@@ -677,8 +688,8 @@ namespace geosun::splat::mesh {
             if (builder.cell.mesh.faces.empty()) {
                 continue;
             }
-            if (max_leaf_faces > 0u && builder.cell.mesh.faces.size() > max_leaf_faces) {
-                auto z_res = subdivide_column_z(std::move(builder), leaf_size_d, max_leaf_faces, stop);
+            if (enable_global_z) {
+                auto z_res = subdivide_column_z(std::move(builder), global_z_step, stop);
                 if (!z_res) {
                     return std::unexpected(z_res.error());
                 }
