@@ -43,12 +43,12 @@ namespace geosun::splat::mesh {
         int texture_max_width = 0;
 
         // Adaptive BAND extraction and Delaunay surface reconstruction.
-        float voxel_size = 0.0f;    // 0 = auto-derive from scene geometry
-        float max_range = 0.0f;     // 0 = unlimited distance from nearest camera
-        float band_pixels = 1.5f;   // shell band thickness in pixels
-        float iso_level = 0.5f;     // occupancy isosurface threshold in (0, 1)
-        float deep_weight = 4.0f;   // interior vote weight multiplier >= 1.0
-        float clean_threshold = 0.1f;
+        float voxel_size = 0.0f;      // 0 = auto-derive from spatial splat spacing
+        float max_range = 0.0f;       // 0 = unlimited distance from nearest camera
+        float band_pixels = 4.0f;     // shell band thickness in pixels
+        float iso_level = 0.4f;       // final occupancy isosurface threshold in (0, 1)
+        float deep_weight = 0.01f;    // occluded behind-surface vote weight in (0, 1]
+        float clean_threshold = 0.2f; // free-space carving threshold in (0, 1]
         int bisect_iters = 3;
 
         // Geometry cleanup and simplification.
@@ -56,7 +56,8 @@ namespace geosun::splat::mesh {
         int max_hole_edges = 64;
         bool smooth_surface = true;
         int smooth_iters = 2;
-        std::size_t target_faces = 0; // 0 = no global decimation
+        float simplify_error = 0.0f;  // world-space deviation (m); 0 = auto from voxel_size
+        std::size_t target_faces = 0; // 0 = no additional hard face-count cap
 
         // Quadtree HLOD tiling.
         float tile_size = 0.0f; // 0 = auto-derive leaf tile edge length (meters)

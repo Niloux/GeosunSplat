@@ -26,7 +26,7 @@ namespace geosun::splat::mesh {
     namespace {
 
         constexpr float kSimplifyTargetError = 0.03f;
-        constexpr float kMinAutoLeafSizeM = 30.0f;
+        constexpr float kMinAutoLeafSizeM = 5.0f;
         constexpr float kMaxAutoLeafSizeM = 60.0f;
         constexpr float kMacroTargetMinM = 180.0f;
         constexpr float kMacroTargetMaxM = 360.0f;

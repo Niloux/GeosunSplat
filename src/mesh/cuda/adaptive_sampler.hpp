@@ -32,10 +32,10 @@ namespace geosun::splat::mesh::cuda {
     };
 
     struct AdaptiveSampleParams {
-        float band_pixels = 1.5f;
+        float band_pixels = 4.0f;
         float iso_level = 0.5f;
-        float deep_weight = 4.0f;
-        float clean_threshold = 0.1f;
+        float deep_weight = 0.01f;
+        float clean_threshold = 0.2f;
     };
 
     // Classifies a contiguous CUDA float32 [H, W] mask in [0, 1] into MaskPixelClass uint8 [H, W].
@@ -66,9 +66,47 @@ namespace geosun::splat::mesh::cuda {
         std::uint16_t* view_count,
         cudaStream_t stream = nullptr);
 
-    // Builds a centroid-subtracted Karras LBVH over filtered Gaussians (linear scales & opacities)
-    // and evaluates f_static(p) = 1 - prod_g (1 - alpha_g * exp(-0.5 * q_g)) at query_points [N, 3].
-    // Returns false and populates *error_out on allocation error, CUDA error, or stack overflow (depth 128).
+    // Persistent GPU centroid-subtracted Karras LBVH over filtered Gaussians stored in
+    // Morton-sorted leaf order. Build once per extraction and reuse across initial sampling
+    // and all edge bisection passes.
+    class StaticSplatLbvh {
+    public:
+        StaticSplatLbvh() noexcept = default;
+        ~StaticSplatLbvh();
+        StaticSplatLbvh(StaticSplatLbvh&& other) noexcept;
+        StaticSplatLbvh& operator=(StaticSplatLbvh&& other) noexcept;
+        StaticSplatLbvh(const StaticSplatLbvh&) = delete;
+        StaticSplatLbvh& operator=(const StaticSplatLbvh&) = delete;
+
+        // Builds the LBVH on GPU. `splat_cutoff_q` is optional [num_splats] Mahalanobis q^2
+        // cutoffs (nullptr uses fixed 16.0f / 4-sigma cutoff).
+        [[nodiscard]] bool build(
+            const float* splat_means,
+            const float* splat_scales,
+            const float* splat_quats,
+            const float* splat_opacities,
+            const float* splat_cutoff_q,
+            std::size_t num_splats,
+            std::string* error_out,
+            cudaStream_t stream = nullptr);
+
+        // Evaluates f_static(p) = 1 - prod_g (1 - alpha_g * exp(-0.5 * q_g)) at query_points [N, 3].
+        [[nodiscard]] bool eval(
+            const float* query_points,
+            std::size_t num_queries,
+            float* out_static_occupancy,
+            std::string* error_out,
+            cudaStream_t stream = nullptr) const;
+
+        [[nodiscard]] std::size_t size() const noexcept;
+        void reset() noexcept;
+
+    private:
+        struct Impl;
+        Impl* impl_ = nullptr;
+    };
+
+    // One-shot convenience wrapper: builds a StaticSplatLbvh with fixed 4-sigma cutoff and evaluates.
     [[nodiscard]] bool adaptive_eval_static_lbvh_impl(
         const float* splat_means,
         const float* splat_scales,

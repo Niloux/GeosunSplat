@@ -12,6 +12,7 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/loader.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
 #include "training/components/rolling_shutter.hpp"
@@ -421,6 +422,15 @@ namespace geosun::splat::mesh {
             out.mask_mode = requested_mask_mode;
         }
         out.cameras = std::move(cameras);
+        // Configure CacheLoader explicitly so mask sidecar decodes never log
+        // "num_expected_images not set, disabling cache" errors.
+        io::CacheLoader::getInstance(/*use_cpu_memory=*/false).update_cache_params(
+            /*use_cpu_memory=*/false,
+            static_cast<int>(out.cameras.size()),
+            /*min_cpu_free_GB=*/1.0f,
+            /*min_cpu_free_memory_ratio=*/0.1f,
+            /*print_cache_status=*/false,
+            /*print_status_freq_num=*/0);
         return out;
     }
 

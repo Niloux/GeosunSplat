@@ -14,12 +14,15 @@
 namespace geosun::splat::mesh {
 
     // Extracts a clean raw surface mesh from filtered diffuse Gaussians and cameras using
-    // 3DGUT BAND renders, 4-band mask semantics, centroid-subtracted LBVH static occupancy,
-    // exact-predicate Delaunay_psm triangulation, and verified MarchingTets extraction.
+    // 3DGUT BAND renders, 4-band mask semantics, persistent centroid-subtracted LBVH static
+    // occupancy, exact-predicate Delaunay_psm triangulation with bridge-edge capping, and
+    // verified MarchingTets extraction. When `out_voxel_size` is non-null, writes the
+    // resolved voxel size in scene units.
     [[nodiscard]] std::expected<TriangleMesh, std::string> extract_adaptive_surface(
         const MeshInputScene& scene,
         const SplatMeshSettings& settings,
         const MeshProgressCallback& progress = {},
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        float* out_voxel_size = nullptr);
 
 } // namespace geosun::splat::mesh

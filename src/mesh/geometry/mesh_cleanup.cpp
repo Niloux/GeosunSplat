@@ -810,6 +810,205 @@ namespace geosun::splat::mesh {
         return nm_removed + comp_removed;
     }
 
+    std::size_t remove_spurious_faces_and_components(
+        TriangleMesh& mesh,
+        const float edge_factor,
+        const float component_factor,
+        std::unordered_set<std::uint64_t>* tracked_edges,
+        const std::stop_token stop) {
+        if ((!(edge_factor > 0.0f) && !(component_factor > 0.0f)) || mesh.faces.empty()) {
+            return 0u;
+        }
+        const std::size_t nf = mesh.faces.size();
+        std::vector<float> sq_edges;
+        sq_edges.reserve(nf * 3u);
+        for (const auto& f : mesh.faces) {
+            const glm::vec3& p0 = mesh.vertices[f.x];
+            const glm::vec3& p1 = mesh.vertices[f.y];
+            const glm::vec3& p2 = mesh.vertices[f.z];
+            const glm::vec3 d0 = p1 - p0;
+            const glm::vec3 d1 = p2 - p1;
+            const glm::vec3 d2 = p0 - p2;
+            sq_edges.push_back(glm::dot(d0, d0));
+            sq_edges.push_back(glm::dot(d1, d1));
+            sq_edges.push_back(glm::dot(d2, d2));
+        }
+        if (sq_edges.empty()) {
+            return 0u;
+        }
+        auto nth_pct = [&](const std::size_t pct) -> float {
+            const std::size_t idx = std::min(sq_edges.size() - 1u, (pct * sq_edges.size()) / 100u);
+            std::nth_element(
+                sq_edges.begin(),
+                sq_edges.begin() + static_cast<std::ptrdiff_t>(idx),
+                sq_edges.end());
+            return sq_edges[idx];
+        };
+        const float sq95 = nth_pct(95u);
+        const float sq55 = nth_pct(55u);
+        const float long_edge =
+            (edge_factor > 0.0f) ? (std::sqrt(std::max(sq95, 0.0f)) * edge_factor) : 0.0f;
+        const float min_diag =
+            (component_factor > 0.0f) ? (std::sqrt(std::max(sq55, 0.0f)) * component_factor) : 0.0f;
+
+        std::size_t removed = 0u;
+        if (long_edge > 0.0f) {
+            const float long_edge_sq = long_edge * long_edge;
+            const bool has_page = mesh.face_page.size() == mesh.faces.size();
+            std::size_t write = 0u;
+            for (std::size_t i = 0; i < mesh.faces.size(); ++i) {
+                const auto& f = mesh.faces[i];
+                const glm::vec3 d0 = mesh.vertices[f.y] - mesh.vertices[f.x];
+                const glm::vec3 d1 = mesh.vertices[f.z] - mesh.vertices[f.y];
+                const glm::vec3 d2 = mesh.vertices[f.x] - mesh.vertices[f.z];
+                if (glm::dot(d0, d0) > long_edge_sq ||
+                    glm::dot(d1, d1) > long_edge_sq ||
+                    glm::dot(d2, d2) > long_edge_sq) {
+                    ++removed;
+                    continue;
+                }
+                mesh.faces[write] = f;
+                if (has_page) {
+                    mesh.face_page[write] = mesh.face_page[i];
+                }
+                ++write;
+            }
+            mesh.faces.resize(write);
+            if (has_page) {
+                mesh.face_page.resize(write);
+            }
+            if (removed > 0u) {
+                compact_mesh_attributes(mesh, tracked_edges);
+            }
+        }
+
+        if (min_diag > 0.0f && !mesh.faces.empty() && !stop.stop_requested()) {
+            const std::size_t cur_nf = mesh.faces.size();
+            const CsrGraph v2f = build_vertex_to_face_csr(mesh);
+            std::vector<std::int32_t> comp_id(cur_nf, -1);
+            std::vector<std::size_t> comp_counts;
+            std::vector<float> comp_diags;
+            std::vector<std::uint32_t> queue;
+            std::size_t largest_comp = 0u;
+            std::size_t largest_cnt = 0u;
+
+            for (std::uint32_t seed = 0; seed < static_cast<std::uint32_t>(cur_nf); ++seed) {
+                if ((seed & 0x3FFFu) == 0u && stop.stop_requested()) {
+                    return removed;
+                }
+                if (comp_id[seed] >= 0) {
+                    continue;
+                }
+                const auto cid = static_cast<std::int32_t>(comp_counts.size());
+                comp_id[seed] = cid;
+                queue.clear();
+                queue.push_back(seed);
+                glm::vec3 lo = mesh.vertices[mesh.faces[seed].x];
+                glm::vec3 hi = lo;
+                for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+                    const auto& f = mesh.faces[queue[qi]];
+                    for (const std::uint32_t v : {f.x, f.y, f.z}) {
+                        lo = glm::min(lo, mesh.vertices[v]);
+                        hi = glm::max(hi, mesh.vertices[v]);
+                        for (std::size_t ei = v2f.offsets[v]; ei < v2f.offsets[v + 1u]; ++ei) {
+                            const std::uint32_t nfi = v2f.indices[ei];
+                            if (comp_id[nfi] < 0) {
+                                comp_id[nfi] = cid;
+                                queue.push_back(nfi);
+                            }
+                        }
+                    }
+                }
+                const std::size_t cnt = queue.size();
+                comp_counts.push_back(cnt);
+                comp_diags.push_back(glm::length(hi - lo));
+                if (cnt > largest_cnt) {
+                    largest_cnt = cnt;
+                    largest_comp = static_cast<std::size_t>(cid);
+                }
+            }
+
+            const bool has_page = mesh.face_page.size() == cur_nf;
+            std::size_t write = 0u;
+            std::size_t comp_dropped = 0u;
+            for (std::size_t i = 0; i < cur_nf; ++i) {
+                const auto cid = static_cast<std::size_t>(comp_id[i]);
+                if (cid != largest_comp && comp_diags[cid] < min_diag) {
+                    ++comp_dropped;
+                    continue;
+                }
+                mesh.faces[write] = mesh.faces[i];
+                if (has_page) {
+                    mesh.face_page[write] = mesh.face_page[i];
+                }
+                ++write;
+            }
+            if (comp_dropped > 0u) {
+                mesh.faces.resize(write);
+                if (has_page) {
+                    mesh.face_page.resize(write);
+                }
+                compact_mesh_attributes(mesh, tracked_edges);
+                removed += comp_dropped;
+            }
+        }
+
+        return removed;
+    }
+
+    std::size_t remove_mesh_spikes(
+        TriangleMesh& mesh,
+        std::unordered_set<std::uint64_t>* tracked_edges,
+        const std::stop_token stop) {
+        std::size_t removed = 0u;
+        std::vector<std::uint32_t> incident;
+        std::vector<std::uint8_t> dead;
+        while (mesh.faces.size() > 1u && !stop.stop_requested()) {
+            const std::size_t nv = mesh.vertices.size();
+            incident.assign(nv, 0u);
+            for (const auto& f : mesh.faces) {
+                ++incident[f.x];
+                ++incident[f.y];
+                ++incident[f.z];
+            }
+            dead.assign(nv, 0u);
+            bool any = false;
+            for (std::size_t v = 0; v < nv; ++v) {
+                if (incident[v] == 1u) {
+                    dead[v] = 1u;
+                    any = true;
+                }
+            }
+            if (!any) {
+                break;
+            }
+            const std::size_t cur_nf = mesh.faces.size();
+            const bool has_page = mesh.face_page.size() == cur_nf;
+            std::size_t write = 0u;
+            for (std::size_t i = 0; i < cur_nf; ++i) {
+                const auto& f = mesh.faces[i];
+                if (dead[f.x] != 0u || dead[f.y] != 0u || dead[f.z] != 0u) {
+                    continue;
+                }
+                mesh.faces[write] = f;
+                if (has_page) {
+                    mesh.face_page[write] = mesh.face_page[i];
+                }
+                ++write;
+            }
+            if (write == cur_nf || write == 0u) {
+                break;
+            }
+            removed += (cur_nf - write);
+            mesh.faces.resize(write);
+            if (has_page) {
+                mesh.face_page.resize(write);
+            }
+            compact_mesh_attributes(mesh, tracked_edges);
+        }
+        return removed;
+    }
+
     std::size_t relax_mesh_tangential(
         TriangleMesh& mesh,
         const int iters,
@@ -985,6 +1184,33 @@ namespace geosun::splat::mesh {
             stop);
         if (stop.stop_requested()) {
             return std::unexpected("Cancelled during mesh cleanup");
+        }
+        if (mesh.faces.empty()) {
+            return std::unexpected("All faces were removed during mesh cleanup");
+        }
+
+        // 3b. Optional spurious long-edge / small-diameter debris and dangling spike removal.
+        if (options.spurious_edge_factor > 0.0f || options.spurious_component_factor > 0.0f) {
+            report(46.0f, "Removing spurious faces and debris components");
+            stats.removed_spurious_faces = remove_spurious_faces_and_components(
+                mesh,
+                options.spurious_edge_factor,
+                options.spurious_component_factor,
+                rim_ptr != nullptr ? &tracked_rim : nullptr,
+                stop);
+            if (stop.stop_requested()) {
+                return std::unexpected("Cancelled during mesh cleanup");
+            }
+        }
+        if (options.remove_spikes) {
+            report(50.0f, "Removing dangling spike faces");
+            stats.removed_spike_faces = remove_mesh_spikes(
+                mesh,
+                rim_ptr != nullptr ? &tracked_rim : nullptr,
+                stop);
+            if (stop.stop_requested()) {
+                return std::unexpected("Cancelled during mesh cleanup");
+            }
         }
         if (mesh.faces.empty()) {
             return std::unexpected("All faces were removed during mesh cleanup");

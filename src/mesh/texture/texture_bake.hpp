@@ -50,13 +50,15 @@ namespace geosun::splat::mesh {
         int scoring_max_width = 0);
 
     // Bakes per-vertex sRGB colors onto `mesh.colors` using occluder-safe linear-light SH0
-    // ratio-anchored photo baking (for `--format ply`).
+    // ratio-anchored photo baking (for `--format ply`). When `precomputed_selection` matches
+    // `mesh.faces.size()`, skips the redundant depth-scoring pass.
     [[nodiscard]] std::expected<void, std::string> bake_vertex_colors(
         TriangleMesh& mesh,
         const MeshInputScene& scene,
         const SplatMeshSettings& settings,
         const MeshProgressCallback& progress = {},
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        const FaceViewSelection* precomputed_selection = nullptr);
 
     // Bakes atlas JPEG pages sequentially across `unwrapped` into `page_store` using:
     // - single-pass RGB_D + median_depth (enable_sb = false, pure diffuse SH0) per view,

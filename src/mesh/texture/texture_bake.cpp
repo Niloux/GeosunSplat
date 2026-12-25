@@ -7,6 +7,7 @@
 #include "core/image_io.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
 #include "mesh/cuda/mesh_bake_kernels.hpp"
 #include "mesh/cuda/view_project.cuh"
@@ -37,6 +38,9 @@ namespace geosun::splat::mesh {
         constexpr std::size_t kBytesPerPixelUnitRaysGpu = 16u;
         constexpr std::size_t kBytesPerTexelGpu =
             sizeof(cuda::BakeTexelSample) + 8u * sizeof(float);
+        // Cap per-batch GPU allocation (~2.88 GB for samples + FP32 accumulators, still bounded
+        // by 45% of free VRAM on smaller GPUs) so raw cudaMalloc and CudaMemoryPool never contend.
+        constexpr std::size_t kMaxTexelsPerBatchCap = 48'000'000u;
 
         struct CameraDimGuard {
             core::Camera* cam = nullptr;
@@ -471,6 +475,8 @@ namespace geosun::splat::mesh {
         [[nodiscard]] std::expected<std::size_t, std::string> compute_max_texels_per_batch(
             const std::vector<std::shared_ptr<core::Camera>>& cameras,
             const int texture_max_width) {
+            core::CudaMemoryPool::instance().trim_cached_memory();
+
             std::size_t free_bytes = 0u;
             std::size_t total_bytes = 0u;
             if (const cudaError_t err = cudaMemGetInfo(&free_bytes, &total_bytes); err != cudaSuccess) {
@@ -499,7 +505,7 @@ namespace geosun::splat::mesh {
             }
 
             const std::size_t budget_bytes = static_cast<std::size_t>(
-                static_cast<double>(free_bytes) * 0.65);
+                static_cast<double>(free_bytes) * 0.45);
             if (budget_bytes <= max_view_bytes) {
                 return std::unexpected(std::format(
                     "Insufficient free GPU memory for texture baking ({:.1f} MiB usable, {:.1f} MiB required per view)",
@@ -507,7 +513,8 @@ namespace geosun::splat::mesh {
                     static_cast<double>(max_view_bytes) / (1024.0 * 1024.0)));
             }
             const std::size_t texel_budget = budget_bytes - max_view_bytes;
-            const std::size_t max_texels = std::max<std::size_t>(1u, texel_budget / kBytesPerTexelGpu);
+            const std::size_t max_texels = std::clamp<std::size_t>(
+                texel_budget / kBytesPerTexelGpu, 1u, kMaxTexelsPerBatchCap);
             return max_texels;
         }
 
@@ -1246,7 +1253,8 @@ namespace geosun::splat::mesh {
         const MeshInputScene& scene,
         const SplatMeshSettings& settings,
         const MeshProgressCallback& progress,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const FaceViewSelection* precomputed_selection) {
         if (const auto valid = settings.validate(); !valid) {
             return std::unexpected(valid.error());
         }
@@ -1268,16 +1276,26 @@ namespace geosun::splat::mesh {
             compute_vertex_normals(mesh);
         }
 
-        auto sel = score_mesh_face_views(mesh, scene, settings, progress, stop, kDefaultScoringMaxWidth);
-        if (!sel) {
-            return std::unexpected(sel.error());
+        FaceViewSelection owned_sel;
+        const FaceViewSelection* sel_ptr = nullptr;
+        if (precomputed_selection != nullptr &&
+            precomputed_selection->best_score.size() == mesh.faces.size() &&
+            precomputed_selection->best_view.size() == mesh.faces.size()) {
+            sel_ptr = precomputed_selection;
+        } else {
+            auto sel = score_mesh_face_views(mesh, scene, settings, progress, stop, kDefaultScoringMaxWidth);
+            if (!sel) {
+                return std::unexpected(sel.error());
+            }
+            owned_sel = std::move(*sel);
+            sel_ptr = &owned_sel;
         }
 
         std::vector<float> best_vscore(vcount, 0.0f);
         std::vector<std::int32_t> best_vview(vcount, -1);
         for (std::size_t f = 0; f < mesh.faces.size(); ++f) {
-            const float sc = sel->best_score[f];
-            const std::int32_t bv = sel->best_view[f];
+            const float sc = sel_ptr->best_score[f];
+            const std::int32_t bv = sel_ptr->best_view[f];
             if (bv < 0 || !(sc > 0.0f)) {
                 continue;
             }
@@ -1298,14 +1316,26 @@ namespace geosun::splat::mesh {
             host_samples[i] = {p.x, p.y, p.z, n.x, n.y, n.z, best_vview[i]};
         }
 
+        // Vertex colors only sample at mesh vertex spacing, so cap vertex-color render width
+        // to extract_max_width (if narrower than texture_max_width) for much faster PLY export.
+        SplatMeshSettings vtx_settings = settings;
+        if (settings.extract_max_width > 0) {
+            vtx_settings.texture_max_width =
+                (settings.texture_max_width > 0)
+                    ? std::min(settings.texture_max_width, settings.extract_max_width)
+                    : settings.extract_max_width;
+        }
+        const std::size_t view_stride =
+            (settings.preset == MeshQualityPreset::Fast && scene.cameras.size() >= 16u) ? 2u : 1u;
+
         try {
             const cudaStream_t stream = core::getCurrentCUDAStream();
-            auto max_texels_res = compute_max_texels_per_batch(scene.cameras, settings.texture_max_width);
+            auto max_texels_res = compute_max_texels_per_batch(scene.cameras, vtx_settings.texture_max_width);
             if (!max_texels_res) {
                 return std::unexpected(max_texels_res.error());
             }
             const std::size_t chunk_cap = *max_texels_res;
-            const cuda::BakeAccumulateParams bake_params = make_bake_params(settings);
+            const cuda::BakeAccumulateParams bake_params = make_bake_params(vtx_settings);
             core::Tensor bg_color = core::Tensor::zeros({3u}, core::Device::CUDA, core::DataType::Float32);
             core::SplatData& model = const_cast<core::SplatData&>(*scene.model);
             BakeAccumulateBuffers bufs;
@@ -1336,13 +1366,13 @@ namespace geosun::splat::mesh {
                 d_fb_acc.set_stream(stream);
                 d_fb_w.set_stream(stream);
 
-                for (std::size_t vi = 0; vi < scene.cameras.size(); ++vi) {
+                for (std::size_t vi = 0; vi < scene.cameras.size(); vi += view_stride) {
                     if (stop.stop_requested()) {
                         return std::unexpected("Cancelled during vertex color baking");
                     }
                     if (const auto res = run_bake_view_onto_samples(
                             *scene.cameras[vi], model, static_cast<std::int32_t>(vi),
-                            scene.mask_mode, settings, bake_params, bg_color, stream, bufs,
+                            scene.mask_mode, vtx_settings, bake_params, bg_color, stream, bufs,
                             d_samples.as<cuda::BakeTexelSample>(),
                             static_cast<std::uint64_t>(count),
                             d_photo_acc.ptr<float>(), d_photo_w.ptr<float>(),
@@ -1560,6 +1590,7 @@ namespace geosun::splat::mesh {
                     }
                 }
 
+                core::CudaMemoryPool::instance().trim_cached_memory();
                 CudaRawBuffer d_samples(batch.total_texels * sizeof(cuda::BakeTexelSample));
                 if (const cudaError_t err = cudaMemcpyAsync(
                         d_samples.ptr, batch_samples.data(),

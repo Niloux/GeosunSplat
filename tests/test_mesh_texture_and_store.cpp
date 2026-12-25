@@ -336,10 +336,10 @@ namespace {
         ASSERT_EQ(cudaMemset(view_count_d, 0, samples.size() * sizeof(uint16_t)), cudaSuccess);
 
         mesh::cuda::AdaptiveSampleParams sp;
-        sp.band_pixels = 1.5f;
+        sp.band_pixels = 4.0f;
         sp.iso_level = 0.5f;
-        sp.deep_weight = 4.0f;
-        sp.clean_threshold = 0.1f;
+        sp.deep_weight = 0.01f;
+        sp.clean_threshold = 0.2f;
 
         mesh::cuda::adaptive_sample_view(
             samples_gpu.ptr<float>(),
@@ -452,7 +452,9 @@ namespace {
         EXPECT_EQ(stream_resized_h[6 * 8 + 1], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Sky));
         EXPECT_EQ(stream_resized_h[6 * 8 + 6], static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Ignore));
 
-        // Verify empty-ray (m0 == 0) carving and no silhouette inflation across Keep(m0=1)/Keep(m0=0) edge.
+        // Verify empty-ray (m0 == 0) on Keep pixels ABSTAINS (no false carving near silhouette
+        // gaps or fisheye borders) while a boundary midpoint still votes from the valid Keep corner,
+        // and verify deep occluded points receive 100x smaller weight (deep_weight = 0.01).
         std::vector<float> empty_band_host(static_cast<size_t>(3 * kNpix), 0.0f);
         for (int y = 0; y < kH; ++y) {
             for (int x = 0; x < kW; ++x) {
@@ -466,9 +468,14 @@ namespace {
         }
         auto empty_band_gpu = core::Tensor::from_vector(
             empty_band_host, {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CUDA);
+        const float z_deep = 5.0f; // 3.0 m behind the z = 2.0 m occluder wall (>> 2 * band_thick)
+        auto world_at_z = [&](const float u, const float v, const float depth) {
+            return glm::fvec3((u - 8.0f) * depth / 80.0f, (v - 8.0f) * depth / 80.0f, depth);
+        };
         const std::vector<glm::fvec3> empty_samples = {
-            world_at(10.5f, 3.5f), // Keep pixel with m0 == 0 -> empty ray carves
-            world_at(8.0f, 3.5f),  // Midpoint between x=7 (m0=1) and x=8 (m0=0)
+            world_at(10.5f, 3.5f),          // 0: Keep pixel with m0 == 0 -> MUST abstain
+            world_at(8.0f, 3.5f),           // 1: Midpoint between x=7 (m0=1) and x=8 (m0=0) -> valid corner votes
+            world_at_z(3.5f, 3.5f, z_deep), // 2: Deep behind z=2.0 m wall -> downweighted by deep_weight=0.01
         };
         std::vector<float> empty_flat;
         for (const auto& p : empty_samples) {
@@ -508,14 +515,23 @@ namespace {
         const auto e_weight_h = e_weight.cpu().to_vector();
         const auto e_vote_h = e_vote.cpu().to_vector();
         const auto e_solid_h = e_solid.cpu().to_vector();
-        EXPECT_EQ(e_vc_h[0], 1u);
-        EXPECT_GT(e_carve_h[0], 10.0f);
-        EXPECT_NEAR(e_vote_h[0], 0.0f, 1e-6f);
-        EXPECT_NEAR(e_solid_h[0], 0.0f, 1e-6f);
+        const auto e_closest_h = e_closest.cpu().to_vector();
+        // Keep pixel with m0 == 0 abstains completely.
+        EXPECT_EQ(e_vc_h[0], 0u);
+        EXPECT_EQ(e_carve_h[0], 0.0f);
+        EXPECT_EQ(e_weight_h[0], 0.0f);
+        EXPECT_EQ(e_vote_h[0], 0.0f);
+        EXPECT_EQ(e_solid_h[0], 0.0f);
+        // Boundary midpoint votes from the valid x=7 corner.
         EXPECT_EQ(e_vc_h[1], 1u);
         EXPECT_GT(e_weight_h[1], 0.0f);
-        EXPECT_LT(e_vote_h[1] / e_weight_h[1], 0.75f);
-        EXPECT_GT(e_vote_h[1] / e_weight_h[1], 0.25f);
+        EXPECT_NEAR(e_vote_h[1] / e_weight_h[1], 1.0f, 1e-4f);
+        // Deep behind wall: nu ~ 80/5 = 16, weight damped by deep_weight=0.01 -> ~0.16, solid == 0, closest < 0.
+        EXPECT_EQ(e_vc_h[2], 1u);
+        EXPECT_LT(e_weight_h[2], 0.5f);
+        EXPECT_GT(e_weight_h[2], 0.05f);
+        EXPECT_NEAR(e_solid_h[2], 0.0f, 1e-6f);
+        EXPECT_LT(e_closest_h[2], 0.0f);
     }
 
     TEST(ViewProjectTest, EquirectangularRoundTripAndOtherModels) {
@@ -766,6 +782,25 @@ namespace {
         ASSERT_TRUE(one_ok.has_value()) << one_ok.error();
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         EXPECT_GT(out_d.cpu().to_vector()[0], 0.0f);
+
+        // Persistent StaticSplatLbvh: build once, evaluate multiple times with tight per-splat cutoff_q.
+        mesh::cuda::StaticSplatLbvh persistent;
+        std::string perr;
+        ASSERT_TRUE(persistent.build(
+            means_d.ptr<float>(), scales_d.ptr<float>(), quats_d.ptr<float>(), op_d.ptr<float>(),
+            nullptr, kNumSplats, &perr, nullptr))
+            << perr;
+        EXPECT_EQ(persistent.size(), kNumSplats);
+        auto out_p1 = core::Tensor::zeros({kNumQueries}, core::Device::CUDA, core::DataType::Float32);
+        auto out_p2 = core::Tensor::zeros({kNumQueries}, core::Device::CUDA, core::DataType::Float32);
+        ASSERT_TRUE(persistent.eval(queries_d.ptr<float>(), kNumQueries, out_p1.ptr<float>(), &perr, nullptr)) << perr;
+        ASSERT_TRUE(persistent.eval(queries_d.ptr<float>(), kNumQueries, out_p2.ptr<float>(), &perr, nullptr)) << perr;
+        const auto got_p1 = out_p1.cpu().to_vector();
+        const auto got_p2 = out_p2.cpu().to_vector();
+        for (size_t qi = 0; qi < kNumQueries; ++qi) {
+            EXPECT_NEAR(got_p1[qi], got[qi], 1e-5f) << "persistent eval 1 mismatch at " << qi;
+            EXPECT_NEAR(got_p2[qi], got[qi], 1e-5f) << "persistent eval 2 mismatch at " << qi;
+        }
     }
 
     TEST(MeshInputTest, DeliveryModeRequiresSceneDatAndUsesNativeResolution) {

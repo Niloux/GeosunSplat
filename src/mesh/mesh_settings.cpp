@@ -34,7 +34,7 @@ namespace geosun::splat::mesh {
         case MeshQualityPreset::Fast:
             s.extract_max_width = 1024;
             s.texture_max_width = 2048;
-            s.band_pixels = 2.0f;
+            s.band_pixels = 4.0f;
             s.bisect_iters = 2;
             s.smooth_iters = 1;
             s.leaf_target_faces = 30000;
@@ -48,7 +48,7 @@ namespace geosun::splat::mesh {
         case MeshQualityPreset::High:
             s.extract_max_width = 2048;
             s.texture_max_width = 0;
-            s.band_pixels = 1.0f;
+            s.band_pixels = 3.0f;
             s.bisect_iters = 3;
             s.smooth_iters = 2;
             s.leaf_target_faces = 60000;
@@ -88,8 +88,8 @@ namespace geosun::splat::mesh {
         if (!std::isfinite(iso_level) || iso_level <= 0.0f || iso_level >= 1.0f) {
             return std::unexpected("iso_level must be finite and in (0, 1)");
         }
-        if (!std::isfinite(deep_weight) || deep_weight < 1.0f) {
-            return std::unexpected("deep_weight must be finite and >= 1");
+        if (!std::isfinite(deep_weight) || deep_weight <= 0.0f || deep_weight > 1.0f) {
+            return std::unexpected("deep_weight must be finite and in (0, 1]");
         }
         if (!std::isfinite(clean_threshold) || clean_threshold <= 0.0f || clean_threshold > 1.0f) {
             return std::unexpected("clean_threshold must be finite and in (0, 1]");
@@ -102,6 +102,9 @@ namespace geosun::splat::mesh {
         }
         if (smooth_iters < 0) {
             return std::unexpected("smooth_iters must be >= 0");
+        }
+        if (!std::isfinite(simplify_error) || simplify_error < 0.0f) {
+            return std::unexpected("simplify_error must be finite and >= 0");
         }
         if (leaf_target_faces == 0) {
             return std::unexpected("leaf_target_faces must be > 0");

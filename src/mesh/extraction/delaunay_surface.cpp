@@ -4,6 +4,7 @@
 #include "mesh/extraction/delaunay_surface.hpp"
 
 #include "mesh/geometry/mesh_cleanup.hpp"
+#include "core/logger.hpp"
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -21,6 +22,7 @@
 #include <format>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -295,6 +297,140 @@ namespace geosun::splat::mesh {
             }
         }
 
+        constexpr std::uint64_t kEmptyEdgeKey = std::numeric_limits<std::uint64_t>::max();
+        constexpr std::uint32_t kNoEdgeVert = std::numeric_limits<std::uint32_t>::max();
+
+        // Compact open-addressed cut-edge table (16 B/slot vs ~120 B/node for std::unordered_map).
+        class CutEdgeTable {
+        public:
+            explicit CutEdgeTable(const std::size_t expected_entries) {
+                std::size_t cap = 1024u;
+                while (cap < expected_entries * 2u) {
+                    cap <<= 1u;
+                }
+                keys_.assign(cap, kEmptyEdgeKey);
+                vals_.assign(cap, kNoEdgeVert);
+                mask_ = cap - 1u;
+            }
+
+            [[nodiscard]] std::uint32_t find(const std::uint64_t key) const noexcept {
+                std::size_t slot = mix(key) & mask_;
+                while (keys_[slot] != kEmptyEdgeKey) {
+                    if (keys_[slot] == key) {
+                        return vals_[slot];
+                    }
+                    slot = (slot + 1u) & mask_;
+                }
+                return kNoEdgeVert;
+            }
+
+            // Inserts `val` for `key` if absent and returns `kNoEdgeVert`; otherwise returns
+            // the existing vertex id without overwriting.
+            [[nodiscard]] std::uint32_t insert_if_absent(const std::uint64_t key, const std::uint32_t val) {
+                if ((load_ + 1u) * 4u > (mask_ + 1u) * 3u) {
+                    grow();
+                }
+                std::size_t slot = mix(key) & mask_;
+                while (keys_[slot] != kEmptyEdgeKey) {
+                    if (keys_[slot] == key) {
+                        return vals_[slot];
+                    }
+                    slot = (slot + 1u) & mask_;
+                }
+                keys_[slot] = key;
+                vals_[slot] = val;
+                ++load_;
+                return kNoEdgeVert;
+            }
+
+            void release() {
+                std::vector<std::uint64_t>().swap(keys_);
+                std::vector<std::uint32_t>().swap(vals_);
+                mask_ = 0u;
+                load_ = 0u;
+            }
+
+        private:
+            [[nodiscard]] static std::size_t mix(std::uint64_t x) noexcept {
+                x ^= x >> 33u;
+                x *= 0xff51afd7ed558ccdULL;
+                x ^= x >> 33u;
+                x *= 0xc4ceb9fe1a85ec53ULL;
+                return static_cast<std::size_t>(x ^ (x >> 33u));
+            }
+
+            void grow() {
+                const std::size_t new_cap = (mask_ + 1u) * 2u;
+                std::vector<std::uint64_t> nk(new_cap, kEmptyEdgeKey);
+                std::vector<std::uint32_t> nv(new_cap, kNoEdgeVert);
+                const std::size_t nmask = new_cap - 1u;
+                for (std::size_t i = 0; i <= mask_; ++i) {
+                    if (keys_[i] == kEmptyEdgeKey) {
+                        continue;
+                    }
+                    std::size_t slot = mix(keys_[i]) & nmask;
+                    while (nk[slot] != kEmptyEdgeKey) {
+                        slot = (slot + 1u) & nmask;
+                    }
+                    nk[slot] = keys_[i];
+                    nv[slot] = vals_[i];
+                }
+                keys_.swap(nk);
+                vals_.swap(nv);
+                mask_ = nmask;
+            }
+
+            std::vector<std::uint64_t> keys_;
+            std::vector<std::uint32_t> vals_;
+            std::size_t mask_ = 0u;
+            std::size_t load_ = 0u;
+        };
+
+        [[nodiscard]] std::uint64_t make_undirected_edge_key(
+            const std::uint32_t a,
+            const std::uint32_t b) noexcept {
+            const std::uint32_t lo = std::min(a, b);
+            const std::uint32_t hi = std::max(a, b);
+            return (static_cast<std::uint64_t>(lo) << 32u) | static_cast<std::uint64_t>(hi);
+        }
+
+        void compact_mesh_vertices_only(TriangleMesh& mesh) {
+            const std::size_t nv = mesh.vertices.size();
+            if (nv == 0u || mesh.faces.empty()) {
+                mesh.vertices.clear();
+                mesh.faces.clear();
+                return;
+            }
+            constexpr std::uint32_t kUnused = std::numeric_limits<std::uint32_t>::max();
+            std::vector<std::uint32_t> remap(nv, kUnused);
+            for (const auto& f : mesh.faces) {
+                remap[f.x] = 0u;
+                remap[f.y] = 0u;
+                remap[f.z] = 0u;
+            }
+            std::uint32_t out_nv = 0u;
+            for (std::size_t i = 0; i < nv; ++i) {
+                if (remap[i] != kUnused) {
+                    remap[i] = out_nv++;
+                }
+            }
+            if (static_cast<std::size_t>(out_nv) == nv) {
+                return;
+            }
+            std::vector<glm::vec3> new_v(out_nv);
+            for (std::size_t i = 0; i < nv; ++i) {
+                if (remap[i] != kUnused) {
+                    new_v[remap[i]] = mesh.vertices[i];
+                }
+            }
+            for (auto& f : mesh.faces) {
+                f.x = remap[f.x];
+                f.y = remap[f.y];
+                f.z = remap[f.z];
+            }
+            mesh.vertices.swap(new_v);
+        }
+
     } // namespace
 
     void extract_marching_tets(
@@ -315,16 +451,15 @@ namespace geosun::splat::mesh {
             return;
         }
 
-        std::unordered_map<std::uint64_t, std::uint32_t> edge_to_vert;
-        edge_to_vert.reserve(tets.size());
+        CutEdgeTable edge_to_vert(tets.size() / 2u + 64u);
 
         auto get_edge_vert = [&](const std::uint32_t a, const std::uint32_t b) -> std::uint32_t {
             const std::uint32_t lo = std::min(a, b);
             const std::uint32_t hi = std::max(a, b);
             const std::uint64_t key =
                 (static_cast<std::uint64_t>(lo) << 32u) | static_cast<std::uint64_t>(hi);
-            if (const auto it = edge_to_vert.find(key); it != edge_to_vert.end()) {
-                return it->second;
+            if (const std::uint32_t existing = edge_to_vert.find(key); existing != kNoEdgeVert) {
+                return existing;
             }
             const double fa = static_cast<double>(occ[lo]);
             const double fb = static_cast<double>(occ[hi]);
@@ -336,7 +471,7 @@ namespace geosun::splat::mesh {
             const glm::dvec3 p = points[lo] * (1.0 - t) + points[hi] * t;
             const auto vid = static_cast<std::uint32_t>(out_mesh.vertices.size());
             out_mesh.vertices.push_back(glm::vec3(p));
-            edge_to_vert.emplace(key, vid);
+            (void)edge_to_vert.insert_if_absent(key, vid);
             if (out_edge_endpoints != nullptr) {
                 out_edge_endpoints->emplace_back(lo, hi);
             }
@@ -449,8 +584,215 @@ namespace geosun::splat::mesh {
 
         std::vector<glm::uvec4> crossing_tets;
         std::size_t block_count = 0u;
+        const bool use_edge_cap =
+            std::isfinite(options.spacing_floor) && options.spacing_floor > 0.0f &&
+            std::isfinite(options.edge_local_factor) && options.edge_local_factor > 0.0f &&
+            std::isfinite(options.edge_ceiling_factor) && options.edge_ceiling_factor > 0.0f;
+        const std::size_t sample_count = std::min(points.size(), options.first_open_vertex);
+        std::vector<float> local2(
+            use_edge_cap ? sample_count : 0u,
+            std::numeric_limits<float>::infinity());
 
-        if (points.size() <= single_limit) {
+        auto record_tet_local_spacing = [&](const std::uint32_t c0,
+                                            const std::uint32_t c1,
+                                            const std::uint32_t c2,
+                                            const std::uint32_t c3) {
+            if (!use_edge_cap) {
+                return;
+            }
+            const std::uint32_t cv[4] = {c0, c1, c2, c3};
+            for (const auto& edge : kTetEdges) {
+                const std::uint32_t a = cv[edge[0]];
+                const std::uint32_t b = cv[edge[1]];
+                if (a >= sample_count || b >= sample_count) {
+                    continue;
+                }
+                const glm::dvec3 d = points[a] - points[b];
+                const float d2 = static_cast<float>(glm::dot(d, d));
+                if (d2 < local2[a]) {
+                    local2[a] = d2;
+                }
+                if (d2 < local2[b]) {
+                    local2[b] = d2;
+                }
+            }
+        };
+
+        constexpr std::size_t kBoundedKdBlockTarget = 3'000'000u;
+
+        struct KdBox {
+            glm::dvec3 lo{0.0};
+            glm::dvec3 hi{0.0};
+            std::array<bool, 3> is_min_face{true, true, true};
+            std::array<bool, 3> is_max_face{true, true, true};
+        };
+
+        auto build_balanced_kd_boxes = [&](
+            const std::size_t target_block_pts) -> std::vector<KdBox> {
+            std::vector<KdBox> boxes;
+            if (sample_count == 0u) {
+                return boxes;
+            }
+            glm::dvec3 smin(std::numeric_limits<double>::max());
+            glm::dvec3 smax(std::numeric_limits<double>::lowest());
+            for (std::size_t i = 0; i < sample_count; ++i) {
+                smin = glm::min(smin, points[i]);
+                smax = glm::max(smax, points[i]);
+            }
+
+            struct SplitTask {
+                std::size_t begin = 0u;
+                std::size_t end = 0u;
+                KdBox box;
+            };
+            std::vector<std::uint32_t> order(sample_count);
+            std::iota(order.begin(), order.end(), 0u);
+            std::vector<SplitTask> tasks;
+            tasks.push_back({0u, sample_count, KdBox{smin, smax, {true, true, true}, {true, true, true}}});
+
+            while (!tasks.empty()) {
+                const SplitTask task = tasks.back();
+                tasks.pop_back();
+                const std::size_t n = task.end - task.begin;
+                if (n <= target_block_pts) {
+                    boxes.push_back(task.box);
+                    continue;
+                }
+                int axis = 0;
+                double best_span = task.box.hi[0] - task.box.lo[0];
+                for (int a = 1; a < 3; ++a) {
+                    const double sp = task.box.hi[a] - task.box.lo[a];
+                    if (sp > best_span) {
+                        best_span = sp;
+                        axis = a;
+                    }
+                }
+                if (!(best_span > 1e-9)) {
+                    boxes.push_back(task.box);
+                    continue;
+                }
+                const std::size_t mid = task.begin + n / 2u;
+                std::nth_element(
+                    order.begin() + static_cast<std::ptrdiff_t>(task.begin),
+                    order.begin() + static_cast<std::ptrdiff_t>(mid),
+                    order.begin() + static_cast<std::ptrdiff_t>(task.end),
+                    [&](const std::uint32_t a, const std::uint32_t b) {
+                        return points[a][axis] < points[b][axis];
+                    });
+                const double split = points[order[mid]][axis];
+                if (!(split > task.box.lo[axis] && split < task.box.hi[axis])) {
+                    boxes.push_back(task.box);
+                    continue;
+                }
+                SplitTask left = task;
+                SplitTask right = task;
+                left.end = mid;
+                left.box.hi[axis] = split;
+                left.box.is_max_face[axis] = false;
+                right.begin = mid;
+                right.box.lo[axis] = split;
+                right.box.is_min_face[axis] = false;
+                tasks.push_back(left);
+                tasks.push_back(right);
+            }
+            return boxes;
+        };
+
+        if (use_edge_cap && (sample_count > kBoundedKdBlockTarget || points.size() > single_limit)) {
+            // Bounded-halo KD-tree blocked Delaunay: since every kept triangle has edges
+            // <= ceiling_factor * spacing_floor, a fixed halo of that width guarantees exact
+            // triangulation of every kept surface cell without ever expanding to the full cloud.
+            const std::size_t kd_target = options.block_target_points > 0u
+                                              ? options.block_target_points
+                                              : kBoundedKdBlockTarget;
+            const double block_margin =
+                static_cast<double>(options.edge_ceiling_factor) * static_cast<double>(options.spacing_floor);
+            const std::vector<KdBox> boxes = build_balanced_kd_boxes(kd_target);
+            const std::size_t open_count = points.size() - sample_count;
+            LOG_INFO("Mesh: KD-blocked Delaunay using {} blocks (~{:.2f}M pts/block, {:.3f} m halo, {} camera anchors)",
+                     boxes.size(),
+                     static_cast<double>(sample_count) / (1e6 * static_cast<double>(std::max<std::size_t>(boxes.size(), 1u))),
+                     block_margin,
+                     open_count);
+
+            std::vector<std::uint32_t> local_to_global;
+            std::vector<double> flat_local;
+            bool any_non_coplanar = false;
+            std::size_t total_owned_tets = 0u;
+
+            for (std::size_t bi = 0; bi < boxes.size(); ++bi) {
+                if (stop.stop_requested()) {
+                    return std::unexpected("Cancelled during KD-blocked Delaunay triangulation");
+                }
+                const KdBox& box = boxes[bi];
+                const glm::dvec3 elo = box.lo - glm::dvec3(block_margin);
+                const glm::dvec3 ehi = box.hi + glm::dvec3(block_margin);
+
+                local_to_global.clear();
+                flat_local.clear();
+                for (std::size_t gi = 0; gi < sample_count; ++gi) {
+                    const auto& p = points[gi];
+                    if (p.x < elo.x || p.x > ehi.x ||
+                        p.y < elo.y || p.y > ehi.y ||
+                        p.z < elo.z || p.z > ehi.z) {
+                        continue;
+                    }
+                    local_to_global.push_back(static_cast<std::uint32_t>(gi));
+                    flat_local.push_back(p.x);
+                    flat_local.push_back(p.y);
+                    flat_local.push_back(p.z);
+                }
+                for (std::size_t oi = sample_count; oi < points.size(); ++oi) {
+                    const auto& p = points[oi];
+                    local_to_global.push_back(static_cast<std::uint32_t>(oi));
+                    flat_local.push_back(p.x);
+                    flat_local.push_back(p.y);
+                    flat_local.push_back(p.z);
+                }
+
+                if (local_to_global.size() < 4u) {
+                    continue;
+                }
+                GEO::Delaunay_var del;
+                if (const auto ok = triangulate_points_bdel(flat_local, del); !ok) {
+                    continue;
+                }
+                any_non_coplanar = true;
+                ++block_count;
+
+                const GEO::index_t nc = del->nb_cells();
+                std::size_t owned_here = 0u;
+                for (GEO::index_t c = 0; c < nc; ++c) {
+                    if ((c & 0xFFFFu) == 0u && stop.stop_requested()) {
+                        return std::unexpected("Cancelled during KD-block cell extraction");
+                    }
+                    const std::uint32_t v0 = local_to_global[del->cell_vertex(c, 0)];
+                    const std::uint32_t v1 = local_to_global[del->cell_vertex(c, 1)];
+                    const std::uint32_t v2 = local_to_global[del->cell_vertex(c, 2)];
+                    const std::uint32_t v3 = local_to_global[del->cell_vertex(c, 3)];
+                    const glm::dvec3 centroid =
+                        0.25 * (points[v0] + points[v1] + points[v2] + points[v3]);
+                    if (!in_half_open_box(centroid, box.lo, box.hi, box.is_min_face, box.is_max_face)) {
+                        continue;
+                    }
+                    ++owned_here;
+                    record_tet_local_spacing(v0, v1, v2, v3);
+                    const std::uint32_t m = crossing_mask(v0, v1, v2, v3, occ, options.iso_level);
+                    if (m != 0u && m != 15u) {
+                        crossing_tets.emplace_back(v0, v1, v2, v3);
+                    }
+                }
+                total_owned_tets += owned_here;
+                LOG_INFO("Mesh: Delaunay block {}/{}: {} input pts, {} tets ({} owned)",
+                         bi + 1u, boxes.size(), local_to_global.size(), nc, owned_here);
+                report(0.1f + 0.65f * (static_cast<float>(bi + 1u) / static_cast<float>(boxes.size())),
+                       std::format("Delaunay block {}/{}", bi + 1u, boxes.size()));
+            }
+            if (!any_non_coplanar || total_owned_tets == 0u) {
+                return std::unexpected(
+                    "Exact Delaunay produced zero tetrahedra across all KD blocks (input may be coplanar)");
+            }
+        } else if (points.size() <= single_limit) {
             report(0.1f, "Running global exact Delaunay triangulation");
             std::vector<double> flat(points.size() * 3u);
             for (std::size_t i = 0; i < points.size(); ++i) {
@@ -473,6 +815,7 @@ namespace geosun::splat::mesh {
                 const std::uint32_t v1 = del->cell_vertex(c, 1);
                 const std::uint32_t v2 = del->cell_vertex(c, 2);
                 const std::uint32_t v3 = del->cell_vertex(c, 3);
+                record_tet_local_spacing(v0, v1, v2, v3);
                 const std::uint32_t m = crossing_mask(v0, v1, v2, v3, occ, options.iso_level);
                 if (m != 0u && m != 15u) {
                     crossing_tets.emplace_back(v0, v1, v2, v3);
@@ -628,12 +971,15 @@ namespace geosun::splat::mesh {
                                     }
                                 }
 
-                                if (!is_crossing) {
-                                    continue;
-                                }
                                 const glm::dvec3 owner_pt =
                                     usable_sphere ? (cc_rel + gorigin) : (0.25 * (p0 + p1 + p2 + p3));
                                 if (!in_half_open_box(owner_pt, core_min, core_max, is_min_face, is_max_face)) {
+                                    continue;
+                                }
+                                if (use_edge_cap) {
+                                    record_tet_local_spacing(ct.v[0], ct.v[1], ct.v[2], ct.v[3]);
+                                }
+                                if (!is_crossing) {
                                     continue;
                                 }
                                 owned_tets.push_back(ct);
@@ -678,48 +1024,98 @@ namespace geosun::splat::mesh {
         result.block_count = block_count;
         result.crossing_tets = crossing_tets.size();
 
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> edge_endpoints;
+        const bool has_unknown = !unknown_flags.empty() && unknown_flags.size() == points.size();
         const bool do_bisect = options.bisect_iters > 0 && static_cast<bool>(options.edge_occupancy_eval);
-        extract_marching_tets(
-            points,
-            crossing_tets,
-            occ,
-            unknown_flags,
-            options.iso_level,
-            result.mesh,
-            do_bisect ? &edge_endpoints : nullptr);
 
-        if (do_bisect && !edge_endpoints.empty()) {
-            const std::size_t ne = edge_endpoints.size();
+        // Filter unknown-only and zero-volume tets, orient positively, and collect unique cut edges.
+        std::vector<glm::uvec4> valid_tets;
+        valid_tets.reserve(crossing_tets.size());
+        CutEdgeTable edge_table(crossing_tets.size() / 2u + 64u);
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> edge_endpoints;
+        edge_endpoints.reserve(crossing_tets.size() / 2u + 64u);
+
+        for (const auto& raw_tet : crossing_tets) {
+            std::uint32_t v[4] = {raw_tet.x, raw_tet.y, raw_tet.z, raw_tet.w};
+            if (v[0] >= points.size() || v[1] >= points.size() ||
+                v[2] >= points.size() || v[3] >= points.size()) {
+                continue;
+            }
+            const std::uint32_t init_m = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
+            if (init_m == 0u || init_m == 15u) {
+                continue;
+            }
+            if (has_unknown) {
+                bool all_solid_unknown = true;
+                for (int k = 0; k < 4; ++k) {
+                    if (occ[v[k]] >= options.iso_level && unknown_flags[v[k]] == 0u) {
+                        all_solid_unknown = false;
+                        break;
+                    }
+                }
+                if (all_solid_unknown) {
+                    continue;
+                }
+            }
+            const GEO::Sign orient = GEO::PCK::orient_3d(
+                &points[v[0]].x, &points[v[1]].x, &points[v[2]].x, &points[v[3]].x);
+            if (orient == GEO::ZERO) {
+                continue;
+            }
+            if (orient == GEO::NEGATIVE) {
+                std::swap(v[2], v[3]);
+            }
+            const std::uint32_t mask = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
+            const auto& entry = kMarchingTetsTable[mask];
+            for (std::uint8_t ti = 0; ti < entry.count; ++ti) {
+                for (int c = 0; c < 3; ++c) {
+                    const auto edge_id = static_cast<std::size_t>(entry.tris[ti][c]);
+                    const std::uint32_t a = v[kTetEdges[edge_id][0]];
+                    const std::uint32_t b = v[kTetEdges[edge_id][1]];
+                    const std::uint32_t lo = std::min(a, b);
+                    const std::uint32_t hi = std::max(a, b);
+                    const std::uint64_t key = make_undirected_edge_key(lo, hi);
+                    const auto next_id = static_cast<std::uint32_t>(edge_endpoints.size());
+                    if (edge_table.insert_if_absent(key, next_id) == kNoEdgeVert) {
+                        edge_endpoints.emplace_back(lo, hi);
+                    }
+                }
+            }
+            valid_tets.emplace_back(v[0], v[1], v[2], v[3]);
+        }
+        std::vector<glm::uvec4>().swap(crossing_tets);
+
+        const std::size_t ne = edge_endpoints.size();
+        result.mesh.vertices.resize(ne);
+        const double iso_d = static_cast<double>(options.iso_level);
+
+        if (do_bisect && ne > 0u) {
             std::vector<double> t_lo(ne, 0.0);
             std::vector<double> t_hi(ne, 1.0);
-            std::vector<float> f_lo(ne, 0.0f);
-            std::vector<float> f_hi(ne, 0.0f);
+            std::vector<double> t_init(ne, 0.5);
+            std::vector<std::uint8_t> lo_solid(ne, 0u);
             for (std::size_t i = 0; i < ne; ++i) {
-                f_lo[i] = occ[edge_endpoints[i].first];
-                f_hi[i] = occ[edge_endpoints[i].second];
+                const double fa = static_cast<double>(occ[edge_endpoints[i].first]);
+                const double fb = static_cast<double>(occ[edge_endpoints[i].second]);
+                lo_solid[i] = (fa >= iso_d) ? 1u : 0u;
+                const double df = fb - fa;
+                t_init[i] = (std::abs(df) > 1e-12)
+                                ? std::clamp((iso_d - fa) / df, 0.05, 0.95)
+                                : 0.5;
             }
 
-            std::vector<double> t_mid(ne, 0.5);
             std::vector<glm::vec3> queries(ne);
             std::vector<float> eval_occ;
-            const double iso_d = static_cast<double>(options.iso_level);
 
             for (int iter = 0; iter < options.bisect_iters; ++iter) {
                 if (stop.stop_requested()) {
                     return std::unexpected("Cancelled during isosurface bisection");
                 }
-                report(0.82f + 0.16f * (static_cast<float>(iter) / static_cast<float>(options.bisect_iters)),
+                report(0.82f + 0.14f * (static_cast<float>(iter) / static_cast<float>(options.bisect_iters)),
                        std::format("Refining isosurface crossings ({}/{})", iter + 1, options.bisect_iters));
                 for (std::size_t i = 0; i < ne; ++i) {
-                    const double df = static_cast<double>(f_hi[i]) - static_cast<double>(f_lo[i]);
-                    double frac = 0.5;
-                    if (std::abs(df) > 1e-6) {
-                        frac = std::clamp((iso_d - static_cast<double>(f_lo[i])) / df, 0.05, 0.95);
-                    }
-                    t_mid[i] = t_lo[i] + frac * (t_hi[i] - t_lo[i]);
+                    const double t = (iter == 0) ? t_init[i] : 0.5 * (t_lo[i] + t_hi[i]);
                     const auto [a, b] = edge_endpoints[i];
-                    const glm::dvec3 p = points[a] * (1.0 - t_mid[i]) + points[b] * t_mid[i];
+                    const glm::dvec3 p = points[a] * (1.0 - t) + points[b] * t;
                     queries[i] = glm::vec3(p);
                 }
 
@@ -736,28 +1132,108 @@ namespace geosun::splat::mesh {
                     if (!std::isfinite(fm)) {
                         continue;
                     }
-                    const bool lo_solid = f_lo[i] >= options.iso_level;
-                    const bool mid_solid = fm >= options.iso_level;
-                    if (lo_solid == mid_solid) {
-                        t_lo[i] = t_mid[i];
-                        f_lo[i] = fm;
+                    const double t = (iter == 0) ? t_init[i] : 0.5 * (t_lo[i] + t_hi[i]);
+                    const std::uint8_t mid_solid = (fm >= options.iso_level) ? 1u : 0u;
+                    if (mid_solid == lo_solid[i]) {
+                        t_lo[i] = t;
                     } else {
-                        t_hi[i] = t_mid[i];
-                        f_hi[i] = fm;
+                        t_hi[i] = t;
                     }
                 }
             }
 
             for (std::size_t i = 0; i < ne; ++i) {
-                const double df = static_cast<double>(f_hi[i]) - static_cast<double>(f_lo[i]);
-                double frac = 0.5;
-                if (std::abs(df) > 1e-6) {
-                    frac = std::clamp((iso_d - static_cast<double>(f_lo[i])) / df, 0.0, 1.0);
-                }
-                const double t = t_lo[i] + frac * (t_hi[i] - t_lo[i]);
+                const double t = 0.5 * (t_lo[i] + t_hi[i]);
                 const auto [a, b] = edge_endpoints[i];
                 result.mesh.vertices[i] = glm::vec3(points[a] * (1.0 - t) + points[b] * t);
             }
+        } else {
+            for (std::size_t i = 0; i < ne; ++i) {
+                const auto [a, b] = edge_endpoints[i];
+                const double fa = static_cast<double>(occ[a]);
+                const double fb = static_cast<double>(occ[b]);
+                const double denom = fb - fa;
+                double t = 0.5;
+                if (std::abs(denom) > 1e-12) {
+                    t = std::clamp((iso_d - fa) / denom, 0.0, 1.0);
+                }
+                result.mesh.vertices[i] = glm::vec3(points[a] * (1.0 - t) + points[b] * t);
+            }
+        }
+        std::vector<std::pair<std::uint32_t, std::uint32_t>>().swap(edge_endpoints);
+
+        auto local_spacing_of = [&](const std::uint32_t v) noexcept -> float {
+            if (v >= sample_count) {
+                return options.spacing_floor;
+            }
+            const float d2 = local2[v];
+            return std::isfinite(d2)
+                       ? std::max(std::sqrt(d2), options.spacing_floor)
+                       : options.spacing_floor;
+        };
+
+        result.mesh.faces.reserve(valid_tets.size() * 2u);
+        for (const auto& vt : valid_tets) {
+            const std::uint32_t v[4] = {vt.x, vt.y, vt.z, vt.w};
+            const std::uint32_t mask = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
+            const auto& entry = kMarchingTetsTable[mask];
+
+            float cap2sq = std::numeric_limits<float>::infinity();
+            if (use_edge_cap) {
+                const float local_scale = std::min({
+                    local_spacing_of(v[0]),
+                    local_spacing_of(v[1]),
+                    local_spacing_of(v[2]),
+                    local_spacing_of(v[3]),
+                });
+                const float cap = std::min(
+                    options.edge_ceiling_factor * options.spacing_floor,
+                    options.edge_local_factor * local_scale);
+                cap2sq = cap * cap;
+            }
+
+            for (std::uint8_t ti = 0; ti < entry.count; ++ti) {
+                std::uint32_t tri[3]{};
+                bool ok = true;
+                for (int c = 0; c < 3; ++c) {
+                    const auto edge_id = static_cast<std::size_t>(entry.tris[ti][c]);
+                    const std::uint32_t a = v[kTetEdges[edge_id][0]];
+                    const std::uint32_t b = v[kTetEdges[edge_id][1]];
+                    const std::uint32_t vid = edge_table.find(make_undirected_edge_key(a, b));
+                    if (vid == kNoEdgeVert) {
+                        ok = false;
+                        break;
+                    }
+                    tri[c] = vid;
+                }
+                if (!ok || tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0]) {
+                    continue;
+                }
+                if (use_edge_cap) {
+                    const glm::vec3& p0 = result.mesh.vertices[tri[0]];
+                    const glm::vec3& p1 = result.mesh.vertices[tri[1]];
+                    const glm::vec3& p2 = result.mesh.vertices[tri[2]];
+                    const glm::vec3 e0 = p1 - p0;
+                    const glm::vec3 e1 = p2 - p1;
+                    const glm::vec3 e2 = p0 - p2;
+                    const float longest_sq = std::max({
+                        glm::dot(e0, e0),
+                        glm::dot(e1, e1),
+                        glm::dot(e2, e2),
+                    });
+                    if (longest_sq > cap2sq) {
+                        ++result.capped_faces;
+                        continue;
+                    }
+                }
+                result.mesh.faces.emplace_back(tri[0], tri[1], tri[2]);
+            }
+        }
+        edge_table.release();
+        std::vector<glm::uvec4>().swap(valid_tets);
+
+        if (result.capped_faces > 0u) {
+            compact_mesh_vertices_only(result.mesh);
         }
 
         report(1.0f, "Exact Delaunay surface extraction complete");

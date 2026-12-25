@@ -33,7 +33,15 @@ namespace geosun::splat::mesh {
         std::size_t max_single_block_points = 0;
         // Target points per spatial block when blocked mode is active (0 = match cap).
         std::size_t block_target_points = 0;
-        // Optional false-position / linear-prediction refinement passes on crossing edges.
+        // Vertices at index >= first_open_vertex (e.g. camera centers) are known-open hull
+        // anchors and are excluded from per-vertex local_spacing calculation.
+        std::size_t first_open_vertex = static_cast<std::size_t>(-1);
+        // When > 0, drops emitted bridge triangles whose longest edge exceeds
+        // min(edge_ceiling_factor * spacing_floor, edge_local_factor * min_corner_local_spacing).
+        float spacing_floor = 0.0f;
+        float edge_local_factor = 8.0f;
+        float edge_ceiling_factor = 20.0f;
+        // Optional bisection refinement passes on crossing edges.
         int bisect_iters = 0;
         EdgeOccupancyEval edge_occupancy_eval;
         MeshProgressCallback progress;
@@ -45,6 +53,7 @@ namespace geosun::splat::mesh {
         TriangleMesh mesh;
         std::size_t block_count = 0;
         std::size_t crossing_tets = 0;
+        std::size_t capped_faces = 0;
     };
 
     // Extracts the isosurface from tetrahedral cells using a verified 16-case outward-winding

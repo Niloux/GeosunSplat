@@ -25,6 +25,9 @@ namespace geosun::splat::mesh {
         float merge_distance_factor = 1e-3f; // multiplied by voxel_size
         std::size_t min_component_faces = 0; // 0 = disable small-component culling
         float min_component_area = 0.0f;     // 0 = disable area-based component culling
+        float spurious_edge_factor = 0.0f;   // 0 = disabled; >0 drops faces with edge > factor * p95
+        float spurious_component_factor = 0.0f; // 0 = disabled; >0 drops components with diag < factor * p55
+        bool remove_spikes = false;          // iteratively prune degree-1 spike faces
         bool relax_tangential = true;
         int relax_iters = 2;
         float relax_step = 0.35f;
@@ -43,6 +46,8 @@ namespace geosun::splat::mesh {
         std::size_t removed_duplicate_faces = 0;
         std::size_t removed_non_manifold_faces = 0;
         std::size_t removed_small_component_faces = 0;
+        std::size_t removed_spurious_faces = 0;
+        std::size_t removed_spike_faces = 0;
         std::size_t filled_holes = 0;
         std::size_t reverted_vertices = 0;
     };
@@ -73,6 +78,23 @@ namespace geosun::splat::mesh {
         std::unordered_set<std::uint64_t>* tracked_edges = nullptr,
         std::size_t* out_non_manifold_removed = nullptr,
         std::size_t* out_small_component_removed = nullptr,
+        std::stop_token stop = {});
+
+    // Drops faces with any edge longer than edge_factor * p95_edge and isolated connected
+    // components (other than the largest) whose AABB diagonal is shorter than
+    // component_factor * p55_edge. Compacts attributes and remaps tracked_edges.
+    std::size_t remove_spurious_faces_and_components(
+        TriangleMesh& mesh,
+        float edge_factor,
+        float component_factor,
+        std::unordered_set<std::uint64_t>* tracked_edges = nullptr,
+        std::stop_token stop = {});
+
+    // Iteratively drops faces incident to degree-1 dangling spike vertices, compacting
+    // attributes and remapping tracked_edges.
+    std::size_t remove_mesh_spikes(
+        TriangleMesh& mesh,
+        std::unordered_set<std::uint64_t>* tracked_edges = nullptr,
         std::stop_token stop = {});
 
     // Pure tangential umbrella relaxation (normal_weight = 0.0f) with iterative post-revert

@@ -53,6 +53,10 @@ namespace {
         const mesh::SplatMeshSettings defaults;
         EXPECT_EQ(defaults.extract_max_width, 1600);
         EXPECT_EQ(defaults.texture_max_width, 0);
+        EXPECT_FLOAT_EQ(defaults.band_pixels, 4.0f);
+        EXPECT_FLOAT_EQ(defaults.iso_level, 0.4f);
+        EXPECT_FLOAT_EQ(defaults.deep_weight, 0.01f);
+        EXPECT_FLOAT_EQ(defaults.clean_threshold, 0.2f);
         EXPECT_TRUE(defaults.osgb_write_metadata);
         EXPECT_TRUE(defaults.validate().has_value());
 
@@ -64,6 +68,20 @@ namespace {
             const auto s = mesh::SplatMeshSettings::from_preset(preset);
             EXPECT_TRUE(s.validate().has_value()) << "preset " << static_cast<int>(preset);
             EXPECT_EQ(s.preset, preset);
+            EXPECT_LE(s.deep_weight, 1.0f);
+            EXPECT_GT(s.deep_weight, 0.0f);
+            EXPECT_GE(s.band_pixels, 3.0f);
+        }
+
+        {
+            auto s = defaults;
+            s.deep_weight = 4.0f;
+            EXPECT_FALSE(s.validate().has_value());
+        }
+        {
+            auto s = defaults;
+            s.deep_weight = 0.0f;
+            EXPECT_FALSE(s.validate().has_value());
         }
 
         {
@@ -1299,6 +1317,101 @@ namespace {
 
         in.close();
         nfs::remove_all(dir, ec);
+    }
+
+    TEST(DelaunaySurfaceTest, BridgeEdgeCapDropsGapTriangles) {
+        // Two dense solid clusters separated by a 2.5 m empty gap, surrounded by open camera
+        // anchors. Without edge capping, Delaunay emits long bridge triangles across the gap;
+        // with spacing_floor + first_open_vertex, all bridge triangles are cleanly dropped.
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+        auto add_cluster = [&](const double cx) {
+            for (int iz = -1; iz <= 1; ++iz) {
+                for (int iy = -1; iy <= 1; ++iy) {
+                    for (int ix = -1; ix <= 1; ++ix) {
+                        const bool solid = (ix == 0 && iy == 0 && iz == 0);
+                        pts.emplace_back(cx + ix * 0.1, iy * 0.1, iz * 0.1);
+                        occ.push_back(solid ? 1.0f : 0.0f);
+                    }
+                }
+            }
+        };
+        add_cluster(0.0);
+        add_cluster(2.5);
+        const std::size_t first_open = pts.size();
+        // Distant open camera anchors.
+        pts.emplace_back(1.25, 0.0, 3.0);
+        occ.push_back(0.0f);
+        pts.emplace_back(1.25, 3.0, 0.0);
+        occ.push_back(0.0f);
+
+        mesh::DelaunaySurfaceOptions opts;
+        opts.iso_level = 0.5f;
+        opts.first_open_vertex = first_open;
+        opts.spacing_floor = 0.05f;
+        opts.edge_local_factor = 4.0f;
+        opts.edge_ceiling_factor = 10.0f;
+        auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+        ASSERT_TRUE(res.has_value()) << (res ? "" : res.error());
+        ASSERT_FALSE(res->mesh.empty());
+        for (const auto& f : res->mesh.faces) {
+            const glm::vec3& p0 = res->mesh.vertices[f.x];
+            const glm::vec3& p1 = res->mesh.vertices[f.y];
+            const glm::vec3& p2 = res->mesh.vertices[f.z];
+            const float emax = std::max({
+                glm::length(p1 - p0),
+                glm::length(p2 - p1),
+                glm::length(p0 - p2),
+            });
+            EXPECT_LE(emax, 0.55f) << "bridge triangle across 2.5 m gap must be dropped";
+        }
+    }
+
+    TEST(MeshCleanupTest, SpuriousAndSpikeRemovalAndWorldErrorSimplify) {
+        // Build a dense healthy subdivided sphere (~128 faces, radius 1 m), plus:
+        //  - 1 giant 50 m outlier triangle,
+        //  - 1 tiny disconnected 2-face debris shard far away,
+        //  - 1 dangling degree-1 spike triangle attached to the sphere.
+        mesh::TriangleMesh m = make_subdivided_octahedron_sphere(2);
+        const std::size_t healthy_faces = m.faces.size();
+        ASSERT_EQ(healthy_faces, 128u);
+
+        // Attach a dangling spike triangle (vertex spike_v has degree 1).
+        const auto spike_v = static_cast<std::uint32_t>(m.vertices.size());
+        m.vertices.emplace_back(0.0f, 0.0f, 1.4f);
+        m.faces.emplace_back(m.faces[0].x, m.faces[0].y, spike_v);
+
+        // Add a giant 50 m long-edge outlier triangle.
+        const auto big_base = static_cast<std::uint32_t>(m.vertices.size());
+        m.vertices.emplace_back(0.0f, 0.0f, 0.0f);
+        m.vertices.emplace_back(50.0f, 0.0f, 0.0f);
+        m.vertices.emplace_back(0.0f, 50.0f, 0.0f);
+        m.faces.emplace_back(big_base, big_base + 1u, big_base + 2u);
+
+        // Add a tiny disconnected 2-face debris component (diagonal ~0.02 m).
+        const auto deb_base = static_cast<std::uint32_t>(m.vertices.size());
+        m.vertices.emplace_back(10.0f, 10.0f, 10.0f);
+        m.vertices.emplace_back(10.01f, 10.0f, 10.0f);
+        m.vertices.emplace_back(10.0f, 10.01f, 10.0f);
+        m.vertices.emplace_back(10.01f, 10.01f, 10.0f);
+        m.faces.emplace_back(deb_base, deb_base + 1u, deb_base + 2u);
+        m.faces.emplace_back(deb_base + 1u, deb_base + 3u, deb_base + 2u);
+
+        const std::size_t spurious_removed =
+            mesh::remove_spurious_faces_and_components(m, 30.0f, 10.0f);
+        EXPECT_EQ(spurious_removed, 3u); // 1 giant outlier + 2 tiny debris faces
+        const std::size_t spikes_removed = mesh::remove_mesh_spikes(m);
+        EXPECT_EQ(spikes_removed, 1u);
+        EXPECT_EQ(m.faces.size(), healthy_faces);
+
+        // World-error simplification must reduce a fine sphere cleanly.
+        mesh::TriangleMesh fine_sphere = make_subdivided_octahedron_sphere(4);
+        const std::size_t before = fine_sphere.faces.size();
+        ASSERT_GT(before, 1000u);
+        auto err_res = mesh::simplify_mesh_world_error(fine_sphere, /*max_world_error=*/0.05f, 4u);
+        ASSERT_TRUE(err_res.has_value()) << err_res.error();
+        EXPECT_LT(fine_sphere.faces.size(), before / 2u);
+        EXPECT_GT(fine_sphere.faces.size(), 8u);
     }
 
 } // namespace

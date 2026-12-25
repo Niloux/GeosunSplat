@@ -554,4 +554,41 @@ namespace geosun::splat::mesh {
         return result_error;
     }
 
+    std::expected<float, std::string> simplify_mesh_world_error(
+        TriangleMesh& mesh,
+        const float max_world_error,
+        const std::size_t min_target_faces,
+        const std::span<const std::uint8_t> vertex_locks,
+        const bool prune_islands) {
+        if (!std::isfinite(max_world_error) || max_world_error < 0.0f) {
+            return std::unexpected("simplify_mesh_world_error requires finite max_world_error >= 0");
+        }
+        if (mesh.faces.empty() || mesh.vertices.empty()) {
+            return 0.0f;
+        }
+        const std::size_t nv = mesh.vertices.size();
+        glm::dvec3 origin(0.0);
+        for (const auto& v : mesh.vertices) {
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                return std::unexpected("simplify_mesh_world_error received non-finite vertex position");
+            }
+            origin += glm::dvec3(v);
+        }
+        origin /= static_cast<double>(nv);
+        std::vector<float> local_pos(nv * 3u);
+        for (std::size_t i = 0; i < nv; ++i) {
+            const glm::dvec3 rel = glm::dvec3(mesh.vertices[i]) - origin;
+            local_pos[i * 3u + 0u] = static_cast<float>(rel.x);
+            local_pos[i * 3u + 1u] = static_cast<float>(rel.y);
+            local_pos[i * 3u + 2u] = static_cast<float>(rel.z);
+        }
+        const float scale = meshopt_simplifyScale(local_pos.data(), nv, 3u * sizeof(float));
+        if (!(scale > 1e-6f) || !std::isfinite(scale)) {
+            return 0.0f;
+        }
+        const float rel_error = std::clamp(max_world_error / scale, 1e-6f, 0.5f);
+        return simplify_mesh_local_origin(
+            mesh, min_target_faces, rel_error, vertex_locks, prune_islands);
+    }
+
 } // namespace geosun::splat::mesh

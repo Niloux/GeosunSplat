@@ -49,4 +49,14 @@ namespace geosun::splat::mesh {
         std::span<const std::uint8_t> vertex_locks = {},
         bool prune_islands = false);
 
+    // Convenience wrapper that translates a world-space geometric error budget `max_world_error`
+    // (in scene units, e.g. 0.9 * voxel_size) into meshoptimizer's extent-relative target_error
+    // using meshopt_simplifyScale on the centroid-shifted mesh.
+    [[nodiscard]] std::expected<float, std::string> simplify_mesh_world_error(
+        TriangleMesh& mesh,
+        float max_world_error,
+        std::size_t min_target_faces = 4,
+        std::span<const std::uint8_t> vertex_locks = {},
+        bool prune_islands = true);
+
 } // namespace geosun::splat::mesh

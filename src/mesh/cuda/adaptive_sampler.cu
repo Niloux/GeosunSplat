@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,7 +29,6 @@ namespace geosun::splat::mesh::cuda {
         constexpr int kBlockSize = 256;
         constexpr int kLbvhStackDepth = 128;
         constexpr float kLbvhCutoffQ = 16.0f;
-        constexpr float kLbvhCutoffSigma = 4.0f;
 
         inline uint32_t div_up_u32(const uint64_t n, const uint32_t block) {
             return static_cast<uint32_t>((n + block - 1u) / block);
@@ -55,6 +55,19 @@ namespace geosun::splat::mesh::cuda {
                     cudaFree(ptr);
                     ptr = nullptr;
                 }
+            }
+            DeviceBuffer(DeviceBuffer&& other) noexcept : ptr(other.ptr) {
+                other.ptr = nullptr;
+            }
+            DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
+                if (this != &other) {
+                    if (ptr != nullptr) {
+                        cudaFree(ptr);
+                    }
+                    ptr = other.ptr;
+                    other.ptr = nullptr;
+                }
+                return *this;
             }
             DeviceBuffer(const DeviceBuffer&) = delete;
             DeviceBuffer& operator=(const DeviceBuffer&) = delete;
@@ -168,18 +181,19 @@ namespace geosun::splat::mesh::cuda {
                     if (mcls == MaskPixelClass::Ignore) {
                         continue;
                     }
-                    wsum += wt;
                     if (mcls == MaskPixelClass::Sky) {
-                        // Known empty ray: participates in wsum to carve floaters without silhouette bloat.
+                        // Known empty sky ray: participates in wsum to carve sky floaters.
+                        wsum += wt;
                         b_acc += wt * (-z);
                         continue;
                     }
                     const float m0 = band_chw[pix];
                     if (!(m0 > 0.0f)) {
-                        // Empty ray: participates in wsum with occ = 0, behind = -z.
-                        b_acc += wt * (-z);
+                        // Uncovered Keep pixel (no splat hit): abstain rather than falsely carving
+                        // thin structures or fisheye borders.
                         continue;
                     }
+                    wsum += wt;
                     const float c0 = band_chw[plane + pix];
                     const float c1 = band_chw[2u * plane + pix];
                     const float et = fmaxf(c0 + c1 * z, 0.0f);
@@ -264,34 +278,36 @@ namespace geosun::splat::mesh::cuda {
                 2.0f * (xz + wy), 2.0f * (yz - wx), 1.0f - 2.0f * (xx + yy));
         }
 
-        __device__ __forceinline__ float eval_single_splat_alpha(
+        __device__ __forceinline__ float eval_leaf_splat_alpha(
             const glm::fvec3& p,
-            const float* __restrict__ means,
-            const float* __restrict__ scales,
-            const float* __restrict__ quats,
-            const float* __restrict__ opacities,
-            const std::size_t g) {
-            const float alpha0 = opacities[g];
+            const float* __restrict__ leaf_means,
+            const float* __restrict__ leaf_scales,
+            const float* __restrict__ leaf_quats,
+            const float* __restrict__ leaf_opacities,
+            const float* __restrict__ leaf_cutoff_q,
+            const std::size_t leaf) {
+            const float alpha0 = leaf_opacities[leaf];
             if (!(alpha0 > 0.0f) || !isfinite(alpha0)) {
                 return 0.0f;
             }
-            const float sx = scales[g * 3u + 0u];
-            const float sy = scales[g * 3u + 1u];
-            const float sz = scales[g * 3u + 2u];
+            const float sx = leaf_scales[leaf * 3u + 0u];
+            const float sy = leaf_scales[leaf * 3u + 1u];
+            const float sz = leaf_scales[leaf * 3u + 2u];
             if (!(sx > 1e-8f && sy > 1e-8f && sz > 1e-8f)) {
                 return 0.0f;
             }
             const glm::fvec3 d(
-                p.x - means[g * 3u + 0u],
-                p.y - means[g * 3u + 1u],
-                p.z - means[g * 3u + 2u]);
-            const glm::fmat3 R = quat_to_mat3_safe(quats + g * 4u);
+                p.x - leaf_means[leaf * 3u + 0u],
+                p.y - leaf_means[leaf * 3u + 1u],
+                p.z - leaf_means[leaf * 3u + 2u]);
+            const glm::fmat3 R = quat_to_mat3_safe(leaf_quats + leaf * 4u);
             const glm::fvec3 local = glm::transpose(R) * d;
             const float qx = local.x / sx;
             const float qy = local.y / sy;
             const float qz = local.z / sz;
             const float q = qx * qx + qy * qy + qz * qz;
-            if (q > kLbvhCutoffQ || !isfinite(q)) {
+            const float q_cut = leaf_cutoff_q[leaf];
+            if (q > q_cut || !isfinite(q)) {
                 return 0.0f;
             }
             return fminf(fmaxf(alpha0 * expf(-0.5f * q), 0.0f), 1.0f);
@@ -381,29 +397,60 @@ namespace geosun::splat::mesh::cuda {
             indices[i] = static_cast<std::uint32_t>(i);
         }
 
-        __global__ void build_leaf_aabbs_kernel(
+        __global__ void build_sorted_leaves_and_aabbs_kernel(
             const float* __restrict__ means,
             const float* __restrict__ scales,
             const float* __restrict__ quats,
             const float* __restrict__ opacities,
+            const float* __restrict__ cutoff_q_in,
             const std::uint32_t* __restrict__ sorted_indices,
             const std::size_t n,
+            float* __restrict__ leaf_means,
+            float* __restrict__ leaf_scales,
+            float* __restrict__ leaf_quats,
+            float* __restrict__ leaf_opacities,
+            float* __restrict__ leaf_cutoff_q,
             float3* __restrict__ leaf_min,
             float3* __restrict__ leaf_max) {
             const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n) {
                 return;
             }
-            const std::size_t g = static_cast<std::size_t>(sorted_indices[i]);
+            const std::size_t g = (sorted_indices != nullptr)
+                                      ? static_cast<std::size_t>(sorted_indices[i])
+                                      : i;
             const float mx = means[g * 3u + 0u];
             const float my = means[g * 3u + 1u];
             const float mz = means[g * 3u + 2u];
-            // Must match eval_single_splat_alpha's kLbvhCutoffQ exactly so leaf AABBs never prune contributing tails.
-            const float k = kLbvhCutoffSigma;
             const float sx = fmaxf(scales[g * 3u + 0u], 0.0f);
             const float sy = fmaxf(scales[g * 3u + 1u], 0.0f);
             const float sz = fmaxf(scales[g * 3u + 2u], 0.0f);
-            const glm::fmat3 R = quat_to_mat3_safe(quats + g * 4u);
+            const float qw = quats[g * 4u + 0u];
+            const float qx = quats[g * 4u + 1u];
+            const float qy = quats[g * 4u + 2u];
+            const float qz = quats[g * 4u + 3u];
+            const float op = opacities[g];
+            const float q_cut = (cutoff_q_in != nullptr)
+                                    ? fminf(fmaxf(cutoff_q_in[g], 0.0f), kLbvhCutoffQ)
+                                    : kLbvhCutoffQ;
+
+            leaf_means[i * 3u + 0u] = mx;
+            leaf_means[i * 3u + 1u] = my;
+            leaf_means[i * 3u + 2u] = mz;
+            leaf_scales[i * 3u + 0u] = sx;
+            leaf_scales[i * 3u + 1u] = sy;
+            leaf_scales[i * 3u + 2u] = sz;
+            leaf_quats[i * 4u + 0u] = qw;
+            leaf_quats[i * 4u + 1u] = qx;
+            leaf_quats[i * 4u + 2u] = qy;
+            leaf_quats[i * 4u + 3u] = qz;
+            leaf_opacities[i] = op;
+            leaf_cutoff_q[i] = q_cut;
+
+            // Match eval_leaf_splat_alpha's per-splat q_cut exactly so leaf AABBs stay tight
+            // while never pruning contributing tails.
+            const float k = (op > 0.0f && isfinite(op)) ? sqrtf(q_cut) : 0.0f;
+            const glm::fmat3 R = quat_to_mat3_safe(leaf_quats + i * 4u);
             const float ex = k * sqrtf(
                                      (R[0][0] * sx) * (R[0][0] * sx) +
                                      (R[1][0] * sy) * (R[1][0] * sy) +
@@ -545,10 +592,11 @@ namespace geosun::splat::mesh::cuda {
         }
 
         __global__ void eval_single_splat_kernel(
-            const float* __restrict__ means,
-            const float* __restrict__ scales,
-            const float* __restrict__ quats,
-            const float* __restrict__ opacities,
+            const float* __restrict__ leaf_means,
+            const float* __restrict__ leaf_scales,
+            const float* __restrict__ leaf_quats,
+            const float* __restrict__ leaf_opacities,
+            const float* __restrict__ leaf_cutoff_q,
             const float* __restrict__ query_points,
             const std::size_t num_queries,
             float* __restrict__ out_occ) {
@@ -560,15 +608,16 @@ namespace geosun::splat::mesh::cuda {
                 query_points[qi * 3u + 0u],
                 query_points[qi * 3u + 1u],
                 query_points[qi * 3u + 2u]);
-            out_occ[qi] = eval_single_splat_alpha(p, means, scales, quats, opacities, 0u);
+            out_occ[qi] = eval_leaf_splat_alpha(
+                p, leaf_means, leaf_scales, leaf_quats, leaf_opacities, leaf_cutoff_q, 0u);
         }
 
         __global__ void eval_static_lbvh_kernel(
-            const float* __restrict__ means,
-            const float* __restrict__ scales,
-            const float* __restrict__ quats,
-            const float* __restrict__ opacities,
-            const std::uint32_t* __restrict__ sorted_indices,
+            const float* __restrict__ leaf_means,
+            const float* __restrict__ leaf_scales,
+            const float* __restrict__ leaf_quats,
+            const float* __restrict__ leaf_opacities,
+            const float* __restrict__ leaf_cutoff_q,
             const std::uint32_t* __restrict__ child_left,
             const std::uint32_t* __restrict__ child_right,
             const float3* __restrict__ leaf_min,
@@ -606,8 +655,9 @@ namespace geosun::splat::mesh::cuda {
                     if (ch & kLeafBit) {
                         const std::uint32_t leaf = ch & ~kLeafBit;
                         if (point_in_aabb(p, leaf_min[leaf], leaf_max[leaf])) {
-                            const std::size_t g = static_cast<std::size_t>(sorted_indices[leaf]);
-                            const float a = eval_single_splat_alpha(p, means, scales, quats, opacities, g);
+                            const float a = eval_leaf_splat_alpha(
+                                p, leaf_means, leaf_scales, leaf_quats, leaf_opacities, leaf_cutoff_q,
+                                static_cast<std::size_t>(leaf));
                             T *= (1.0f - a);
                         }
                     } else if (point_in_aabb(p, node_min[ch], node_max[ch])) {
@@ -780,39 +830,67 @@ namespace geosun::splat::mesh::cuda {
         LFS_CUDA_LAUNCH_CHECK(stream, "adaptive_sample_view_kernel");
     }
 
-    bool adaptive_eval_static_lbvh_impl(
+    struct StaticSplatLbvh::Impl {
+        std::size_t num_splats = 0u;
+        DeviceBuffer leaf_means;
+        DeviceBuffer leaf_scales;
+        DeviceBuffer leaf_quats;
+        DeviceBuffer leaf_opacities;
+        DeviceBuffer leaf_cutoff_q;
+        DeviceBuffer leaf_min;
+        DeviceBuffer leaf_max;
+        DeviceBuffer node_min;
+        DeviceBuffer node_max;
+        DeviceBuffer child_left;
+        DeviceBuffer child_right;
+        DeviceBuffer overflow_flag;
+    };
+
+    StaticSplatLbvh::~StaticSplatLbvh() {
+        reset();
+    }
+
+    StaticSplatLbvh::StaticSplatLbvh(StaticSplatLbvh&& other) noexcept
+        : impl_(other.impl_) {
+        other.impl_ = nullptr;
+    }
+
+    StaticSplatLbvh& StaticSplatLbvh::operator=(StaticSplatLbvh&& other) noexcept {
+        if (this != &other) {
+            reset();
+            impl_ = other.impl_;
+            other.impl_ = nullptr;
+        }
+        return *this;
+    }
+
+    void StaticSplatLbvh::reset() noexcept {
+        delete impl_;
+        impl_ = nullptr;
+    }
+
+    std::size_t StaticSplatLbvh::size() const noexcept {
+        return impl_ != nullptr ? impl_->num_splats : 0u;
+    }
+
+    bool StaticSplatLbvh::build(
         const float* splat_means,
         const float* splat_scales,
         const float* splat_quats,
         const float* splat_opacities,
+        const float* splat_cutoff_q,
         const std::size_t num_splats,
-        const float* query_points,
-        const std::size_t num_queries,
-        float* out_static_occupancy,
         std::string* error_out,
         const cudaStream_t stream) {
         auto fail = [&](std::string msg) {
+            reset();
             if (error_out != nullptr) {
                 *error_out = std::move(msg);
             }
             return false;
         };
-        if (num_queries == 0u) {
-            return true;
-        }
+        reset();
         if (num_splats == 0u) {
-            const cudaError_t err = cudaMemsetAsync(
-                out_static_occupancy, 0, num_queries * sizeof(float), stream);
-            if (err != cudaSuccess) {
-                return fail(std::string("cudaMemsetAsync failed: ") + cudaGetErrorString(err));
-            }
-            return true;
-        }
-        if (num_splats == 1u) {
-            eval_single_splat_kernel<<<div_up_u32(num_queries, kBlockSize), kBlockSize, 0, stream>>>(
-                splat_means, splat_scales, splat_quats, splat_opacities,
-                query_points, num_queries, out_static_occupancy);
-            LFS_CUDA_LAUNCH_CHECK(stream, "eval_single_splat_kernel");
             return true;
         }
         if (num_splats > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
@@ -821,6 +899,36 @@ namespace geosun::splat::mesh::cuda {
 
         const int n = static_cast<int>(num_splats);
         try {
+            auto next = std::make_unique<Impl>();
+            next->num_splats = num_splats;
+            next->leaf_means = DeviceBuffer(num_splats * 3u * sizeof(float));
+            next->leaf_scales = DeviceBuffer(num_splats * 3u * sizeof(float));
+            next->leaf_quats = DeviceBuffer(num_splats * 4u * sizeof(float));
+            next->leaf_opacities = DeviceBuffer(num_splats * sizeof(float));
+            next->leaf_cutoff_q = DeviceBuffer(num_splats * sizeof(float));
+            next->leaf_min = DeviceBuffer(num_splats * sizeof(float3));
+            next->leaf_max = DeviceBuffer(num_splats * sizeof(float3));
+            next->overflow_flag = DeviceBuffer(sizeof(unsigned int));
+
+            if (num_splats == 1u) {
+                build_sorted_leaves_and_aabbs_kernel<<<1, 1, 0, stream>>>(
+                    splat_means, splat_scales, splat_quats, splat_opacities, splat_cutoff_q,
+                    nullptr, 1u,
+                    next->leaf_means.as<float>(),
+                    next->leaf_scales.as<float>(),
+                    next->leaf_quats.as<float>(),
+                    next->leaf_opacities.as<float>(),
+                    next->leaf_cutoff_q.as<float>(),
+                    next->leaf_min.as<float3>(),
+                    next->leaf_max.as<float3>());
+                LFS_CUDA_LAUNCH_CHECK(stream, "build_sorted_leaves_and_aabbs_kernel");
+                if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+                    return fail(std::string("LBVH single-splat sync failed: ") + cudaGetErrorString(err));
+                }
+                impl_ = next.release();
+                return true;
+            }
+
             DeviceBuffer sum_xyz(3 * sizeof(double));
             DeviceBuffer bounds_ord(6 * sizeof(std::uint32_t));
             DeviceBuffer keys_in(num_splats * sizeof(std::uint64_t));
@@ -875,26 +983,29 @@ namespace geosun::splat::mesh::cuda {
             LFS_CUDA_LAUNCH_CHECK(stream, "cub_sort_morton_pairs");
 
             const std::size_t n_internal = num_splats - 1u;
-            DeviceBuffer leaf_min(num_splats * sizeof(float3));
-            DeviceBuffer leaf_max(num_splats * sizeof(float3));
-            DeviceBuffer node_min(n_internal * sizeof(float3));
-            DeviceBuffer node_max(n_internal * sizeof(float3));
-            DeviceBuffer child_left(n_internal * sizeof(std::uint32_t));
-            DeviceBuffer child_right(n_internal * sizeof(std::uint32_t));
+            next->node_min = DeviceBuffer(n_internal * sizeof(float3));
+            next->node_max = DeviceBuffer(n_internal * sizeof(float3));
+            next->child_left = DeviceBuffer(n_internal * sizeof(std::uint32_t));
+            next->child_right = DeviceBuffer(n_internal * sizeof(std::uint32_t));
             DeviceBuffer internal_parent(n_internal * sizeof(std::int32_t));
             DeviceBuffer leaf_parent(num_splats * sizeof(std::int32_t));
             DeviceBuffer visit_count(n_internal * sizeof(int));
-            DeviceBuffer overflow_flag(sizeof(unsigned int));
 
-            build_leaf_aabbs_kernel<<<div_up_u32(num_splats, kBlockSize), kBlockSize, 0, stream>>>(
-                splat_means, splat_scales, splat_quats, splat_opacities,
+            build_sorted_leaves_and_aabbs_kernel<<<div_up_u32(num_splats, kBlockSize), kBlockSize, 0, stream>>>(
+                splat_means, splat_scales, splat_quats, splat_opacities, splat_cutoff_q,
                 idx_sorted.as<std::uint32_t>(), num_splats,
-                leaf_min.as<float3>(), leaf_max.as<float3>());
-            LFS_CUDA_LAUNCH_CHECK(stream, "build_leaf_aabbs_kernel");
+                next->leaf_means.as<float>(),
+                next->leaf_scales.as<float>(),
+                next->leaf_quats.as<float>(),
+                next->leaf_opacities.as<float>(),
+                next->leaf_cutoff_q.as<float>(),
+                next->leaf_min.as<float3>(),
+                next->leaf_max.as<float3>());
+            LFS_CUDA_LAUNCH_CHECK(stream, "build_sorted_leaves_and_aabbs_kernel");
 
             build_karras_topology_kernel<<<div_up_u32(n_internal, kBlockSize), kBlockSize, 0, stream>>>(
                 keys_sorted.as<std::uint64_t>(), n,
-                child_left.as<std::uint32_t>(), child_right.as<std::uint32_t>(),
+                next->child_left.as<std::uint32_t>(), next->child_right.as<std::uint32_t>(),
                 internal_parent.as<std::int32_t>(), leaf_parent.as<std::int32_t>());
             LFS_CUDA_LAUNCH_CHECK(stream, "build_karras_topology_kernel");
 
@@ -902,54 +1013,127 @@ namespace geosun::splat::mesh::cuda {
                 err != cudaSuccess) {
                 return fail(std::string("cudaMemsetAsync(visit_count) failed: ") + cudaGetErrorString(err));
             }
-            if (const cudaError_t err = cudaMemsetAsync(overflow_flag.ptr, 0, sizeof(unsigned int), stream);
-                err != cudaSuccess) {
-                return fail(std::string("cudaMemsetAsync(overflow_flag) failed: ") + cudaGetErrorString(err));
-            }
 
             refit_lbvh_aabbs_kernel<<<div_up_u32(num_splats, kBlockSize), kBlockSize, 0, stream>>>(
                 n,
-                child_left.as<std::uint32_t>(), child_right.as<std::uint32_t>(),
+                next->child_left.as<std::uint32_t>(), next->child_right.as<std::uint32_t>(),
                 internal_parent.as<std::int32_t>(), leaf_parent.as<std::int32_t>(),
-                leaf_min.as<float3>(), leaf_max.as<float3>(),
-                node_min.as<float3>(), node_max.as<float3>(),
+                next->leaf_min.as<float3>(), next->leaf_max.as<float3>(),
+                next->node_min.as<float3>(), next->node_max.as<float3>(),
                 visit_count.as<int>());
             LFS_CUDA_LAUNCH_CHECK(stream, "refit_lbvh_aabbs_kernel");
 
-            eval_static_lbvh_kernel<<<div_up_u32(num_queries, kBlockSize), kBlockSize, 0, stream>>>(
-                splat_means, splat_scales, splat_quats, splat_opacities,
-                idx_sorted.as<std::uint32_t>(),
-                child_left.as<std::uint32_t>(), child_right.as<std::uint32_t>(),
-                leaf_min.as<float3>(), leaf_max.as<float3>(),
-                node_min.as<float3>(), node_max.as<float3>(),
-                query_points, num_queries, out_static_occupancy,
-                overflow_flag.as<unsigned int>());
-            LFS_CUDA_LAUNCH_CHECK(stream, "eval_static_lbvh_kernel");
-
-            unsigned int overflow_host = 0u;
-            const cudaError_t copy_err = cudaMemcpyAsync(
-                &overflow_host, overflow_flag.ptr, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
-            const cudaError_t sync_err = cudaStreamSynchronize(stream);
-            if (copy_err != cudaSuccess || sync_err != cudaSuccess) {
-                char msg[256];
-                std::snprintf(
-                    msg, sizeof(msg),
-                    "LBVH completion failed: copy=%s, sync=%s",
-                    cudaGetErrorString(copy_err), cudaGetErrorString(sync_err));
-                return fail(msg);
+            if (const cudaError_t sync_err = cudaStreamSynchronize(stream); sync_err != cudaSuccess) {
+                return fail(std::string("LBVH build sync failed: ") + cudaGetErrorString(sync_err));
             }
-            if (overflow_host != 0u) {
-                char msg[256];
-                std::snprintf(
-                    msg, sizeof(msg),
-                    "LBVH traversal stack overflow (depth %d exceeded by %u queries)",
-                    kLbvhStackDepth, overflow_host);
-                return fail(msg);
-            }
+            impl_ = next.release();
             return true;
         } catch (const std::exception& e) {
             return fail(e.what());
         }
+    }
+
+    bool StaticSplatLbvh::eval(
+        const float* query_points,
+        const std::size_t num_queries,
+        float* out_static_occupancy,
+        std::string* error_out,
+        const cudaStream_t stream) const {
+        auto fail = [&](std::string msg) {
+            if (error_out != nullptr) {
+                *error_out = std::move(msg);
+            }
+            return false;
+        };
+        if (num_queries == 0u) {
+            return true;
+        }
+        if (impl_ == nullptr || impl_->num_splats == 0u) {
+            const cudaError_t err = cudaMemsetAsync(
+                out_static_occupancy, 0, num_queries * sizeof(float), stream);
+            if (err != cudaSuccess) {
+                return fail(std::string("cudaMemsetAsync failed: ") + cudaGetErrorString(err));
+            }
+            return true;
+        }
+        if (impl_->num_splats == 1u) {
+            eval_single_splat_kernel<<<div_up_u32(num_queries, kBlockSize), kBlockSize, 0, stream>>>(
+                impl_->leaf_means.as<float>(),
+                impl_->leaf_scales.as<float>(),
+                impl_->leaf_quats.as<float>(),
+                impl_->leaf_opacities.as<float>(),
+                impl_->leaf_cutoff_q.as<float>(),
+                query_points, num_queries, out_static_occupancy);
+            LFS_CUDA_LAUNCH_CHECK(stream, "eval_single_splat_kernel");
+            return true;
+        }
+
+        if (const cudaError_t err = cudaMemsetAsync(
+                impl_->overflow_flag.ptr, 0, sizeof(unsigned int), stream);
+            err != cudaSuccess) {
+            return fail(std::string("cudaMemsetAsync(overflow_flag) failed: ") + cudaGetErrorString(err));
+        }
+
+        eval_static_lbvh_kernel<<<div_up_u32(num_queries, kBlockSize), kBlockSize, 0, stream>>>(
+            impl_->leaf_means.as<float>(),
+            impl_->leaf_scales.as<float>(),
+            impl_->leaf_quats.as<float>(),
+            impl_->leaf_opacities.as<float>(),
+            impl_->leaf_cutoff_q.as<float>(),
+            impl_->child_left.as<std::uint32_t>(),
+            impl_->child_right.as<std::uint32_t>(),
+            impl_->leaf_min.as<float3>(),
+            impl_->leaf_max.as<float3>(),
+            impl_->node_min.as<float3>(),
+            impl_->node_max.as<float3>(),
+            query_points, num_queries, out_static_occupancy,
+            impl_->overflow_flag.as<unsigned int>());
+        LFS_CUDA_LAUNCH_CHECK(stream, "eval_static_lbvh_kernel");
+
+        unsigned int overflow_host = 0u;
+        const cudaError_t copy_err = cudaMemcpyAsync(
+            &overflow_host, impl_->overflow_flag.ptr, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
+        const cudaError_t sync_err = cudaStreamSynchronize(stream);
+        if (copy_err != cudaSuccess || sync_err != cudaSuccess) {
+            char msg[256];
+            std::snprintf(
+                msg, sizeof(msg),
+                "LBVH completion failed: copy=%s, sync=%s",
+                cudaGetErrorString(copy_err), cudaGetErrorString(sync_err));
+            return fail(msg);
+        }
+        if (overflow_host != 0u) {
+            char msg[256];
+            std::snprintf(
+                msg, sizeof(msg),
+                "LBVH traversal stack overflow (depth %d exceeded by %u queries)",
+                kLbvhStackDepth, overflow_host);
+            return fail(msg);
+        }
+        return true;
+    }
+
+    bool adaptive_eval_static_lbvh_impl(
+        const float* splat_means,
+        const float* splat_scales,
+        const float* splat_quats,
+        const float* splat_opacities,
+        const std::size_t num_splats,
+        const float* query_points,
+        const std::size_t num_queries,
+        float* out_static_occupancy,
+        std::string* error_out,
+        const cudaStream_t stream) {
+        if (num_queries == 0u) {
+            return true;
+        }
+        StaticSplatLbvh lbvh;
+        if (!lbvh.build(
+                splat_means, splat_scales, splat_quats, splat_opacities,
+                nullptr, num_splats, error_out, stream)) {
+            return false;
+        }
+        return lbvh.eval(query_points, num_queries, out_static_occupancy, error_out, stream);
     }
 
     void filter_splats_mask_gpu(
