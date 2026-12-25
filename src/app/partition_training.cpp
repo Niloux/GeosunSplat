@@ -317,6 +317,23 @@ namespace lfs::app {
                 std::clamp(settings.outside_far_fraction, 0.0f, 1.0f);
             options.ring_fraction = settings.ring_fraction;
             options.ring_min_points = settings.ring_min_points;
+            // 路线 1：稠密点按“实际看得见它的相机”归属；找不到稠密点云时退回稀疏点标签场。
+            options.visibility_min_coverage =
+                settings.visibility_ownership ? std::max(1, settings.visibility_min_coverage) : 0;
+            options.coverage_ring_fraction =
+                std::clamp(settings.coverage_ring_fraction, 0.0f, 4.0f);
+            options.sparse_gap_factor = std::max(0.0f, settings.sparse_gap_factor);
+            {
+                std::error_code dense_ec;
+                const std::filesystem::path candidates[] = {
+                    dataset_root_ / "sparse" / "0" / "points3D.ply",
+                    dataset_root_ / "points3D.ply"};
+                for (const auto& path : candidates)
+                    if (std::filesystem::is_regular_file(path, dense_ec)) {
+                        options.dense_ply = lfs::core::path_to_utf8(path);
+                        break;
+                    }
+            }
 
             const part::PartitionLog log = make_log();
             part::Dataset dataset = part::read_colmap(data_path, "", images_folder, "masks", true);

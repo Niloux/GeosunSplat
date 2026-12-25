@@ -37,6 +37,13 @@ namespace lfs::app {
         // part's own region.
         float outside_near_fraction = 0.5f;
         float outside_far_fraction = 0.1f;
+        // 路线 1：用稠密点（LAS）的实际相机可见性决定点归属，并补 coverage ring。
+        bool visibility_ownership = true;
+        int visibility_min_coverage = 3;
+        float coverage_ring_fraction = 0.1f;
+        // 稀疏点用 track 定归属并保留观测方向；LAS 只在“最近稀疏点距离 >
+        // 该倍数 × 稀疏点间距中位数”的空缺处补种子。0 = 全用 LAS 建标签场。
+        float sparse_gap_factor = 2.0f;
         // Each part's gaussian budget is max_cap * point share * budget_scale.
         // Parts carry overlap and unobserved regions the merge discards, so a
         // straight proportional split would under-allocate.

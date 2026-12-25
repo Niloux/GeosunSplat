@@ -47,6 +47,20 @@ struct PartitionOptions {
     int max_projected_points = 200000;
     float projection_depth_slack = 0.0f;
     int proximity_neighbours = 8;
+    // Dense seed cloud (points3D.ply). When set, point ownership comes from the
+    // cameras that actually see each dense point instead of the nearest sparse
+    // point; empty keeps the sparse-point label field.
+    std::string dense_ply;
+    // A dense point needs at least this many core cameras; ring cameras are
+    // added to make up the difference.
+    int visibility_min_coverage = 3;
+    // Cap on coverage-ring cameras per part, as a fraction of its core size.
+    float coverage_ring_fraction = 0.1f;
+    // Sparse points own their region through their tracks; the dense cloud only
+    // fills the gaps where the nearest sparse point is farther than this factor
+    // times the median sparse spacing. 0 seeds the field from the dense cloud
+    // everywhere instead.
+    float sparse_gap_factor = 2.0f;
 };
 
 struct Covisibility {
@@ -86,6 +100,34 @@ struct ScenePartition {
     std::vector<int32_t> core_pieces;
     double cut_fraction = 0.0;
     std::vector<float> view_share;
+
+    // Per dense seed (points3D.ply order) the part whose cameras see it most;
+    // -1 for points no core camera sees. Empty when the visibility pass did not
+    // run, in which case prepare falls back to the label field.
+    std::vector<int32_t> dense_label;
+    // Coverage report: counts over dense points, for the log and partition.json.
+    int64_t dense_points = 0;
+    int64_t uncovered_points = 0;
+    int64_t coverage_data_limited = 0;   // owned points with < min_coverage views in the dataset
+    std::vector<int64_t> coverage_under_before;
+    std::vector<int64_t> coverage_under_after;
+    std::vector<int64_t> coverage_ring_added;
+    std::vector<double> coverage_mean;
+    std::vector<int64_t> coverage_points;   // dense points each part owns
+
+    // Seed mix of the label field: sparse points that own their region through
+    // their tracks, plus dense points that fill the sparse gaps.
+    int64_t sparse_seeds = 0;
+    int64_t sparse_track_votes = 0;
+    int64_t gap_seeds = 0;
+    // Gap seeds whose owner has fewer than min_coverage cameras, and how many of
+    // them agree with the nearest sparse point's track label.
+    int64_t gap_weak = 0;
+    int64_t gap_agree = 0;
+    int64_t gap_compared = 0;
+    // Median distance from a dense point to the nearest sparse point; the gap
+    // threshold is sparse_gap_factor times this.
+    double sparse_spacing = 0.0;
 
     bool empty() const { return num_parts == 0; }
     std::vector<int32_t> frames_of(int part) const;

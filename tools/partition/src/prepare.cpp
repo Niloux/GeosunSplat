@@ -290,7 +290,11 @@ bool sample_dense_ply(const fs::path& source, const fs::path& parts_root,
         if (!in) return false;
         const double q[3] = {scalar(row.data(), *px), scalar(row.data(), *py),
                              scalar(row.data(), *pz)};
-        const int label = p.field->label(q);
+        // The visibility pass labels the dense cloud by the cameras that see
+        // each point; without it the sparse-point field decides.
+        const int label = p.dense_label.size() == (size_t)n
+                              ? (int)p.dense_label[(size_t)i]
+                              : p.field->label(q);
         labels[(size_t)i] = label;
         const int owner = (label >= 0 && label < p.num_parts) ? slot_of[(size_t)label] : -1;
         for (size_t s = 0; s < alive_parts.size(); s++)

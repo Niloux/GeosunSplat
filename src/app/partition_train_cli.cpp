@@ -13,6 +13,7 @@
 #include "core/native_fs.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
+#include "core/runtime_paths.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -81,6 +82,14 @@ namespace lfs::app {
                 "  --partition-min-images N          absorb parts below N core images (default 300)\n"
                 "  --partition-outside-near-fraction F  keep F of dense points near a part (default 0.5)\n"
                 "  --partition-outside-far-fraction F   keep F of dense points far from a part (default 0.1)\n"
+                "  --partition-visibility-min-coverage N\n"
+                "                           cameras a dense point needs; 0 disables visibility ownership (default 3)\n"
+                "  --partition-coverage-ring-fraction F\n"
+                "                           cap on coverage-ring cameras per part, fraction of core (default 0.1)\n"
+                "  --partition-sparse-gap-factor F\n"
+                "                           seed dense points only where the nearest sparse point is\n"
+                "                           F x the median sparse spacing away; 0 uses dense points\n"
+                "                           everywhere (default 2.0)\n"
                 "  --partition-budget-scale F        multiplier on each part's gaussian budget\n"
                 "  --partition-method NAME           viewgraph (default), graph, voronoi\n"
                 "  --partition-source NAME           auto, tracks, projection, proximity\n"
@@ -204,6 +213,13 @@ namespace lfs::app {
                         if (!parse_float(value, opt.run.ring_fraction)) { error = "invalid " + name; return false; }
                     } else if (name == "--partition-ring-min-points") {
                         if (!parse_int(value, opt.run.ring_min_points)) { error = "invalid " + name; return false; }
+                    } else if (name == "--partition-visibility-min-coverage") {
+                        if (!parse_int(value, opt.run.visibility_min_coverage)) { error = "invalid " + name; return false; }
+                        opt.run.visibility_ownership = opt.run.visibility_min_coverage > 0;
+                    } else if (name == "--partition-coverage-ring-fraction") {
+                        if (!parse_float(value, opt.run.coverage_ring_fraction)) { error = "invalid " + name; return false; }
+                    } else if (name == "--partition-sparse-gap-factor") {
+                        if (!parse_float(value, opt.run.sparse_gap_factor)) { error = "invalid " + name; return false; }
                     } else {
                         error = "unknown partition option " + name;
                         return false;
@@ -590,6 +606,11 @@ namespace lfs::app {
         if (params->dataset.data_path.empty()) {
             std::println(stderr, "Error: partition-train requires -d/--data-path");
             return 1;
+        }
+        // 父进程自己也要写日志：分块/合并阶段的日志不能只留在控制台。
+        if (!lfs::core::Logger::get().is_ready()) {
+            lfs::core::configure_runtime_log_paths({}, params->dataset.output_path);
+            lfs::core::Logger::get().init(lfs::core::LogLevel::Info);
         }
         // 宿主（SDK）在训练结束后自己调 gs_train mesh 出 OSGB；这里再跑一遍就是同
         // 一份模型两次建网格。分块只在纯本地调用时允许自带 mesh。
