@@ -1695,4 +1695,207 @@ namespace {
         }
     }
 
+    TEST(TextureBakeTest, InteriorChartInpaintingConvergesWithoutGrayStripes) {
+        constexpr int kSide = 16;
+        constexpr size_t kPix = static_cast<size_t>(kSide * kSide);
+        const glm::u8vec3 wall_color(200u, 100u, 60u);
+
+        std::vector<uint8_t> rgb(kPix * 3u, 0u);
+        std::vector<uint8_t> valid(kPix, 0u);
+        std::vector<uint8_t> covered(kPix, 0u);
+
+        // Main covered chart [2..13] x [2..13] with a 5-pixel-wide occluded strip x in [6..10].
+        for (int y = 2; y <= 13; ++y) {
+            for (int x = 2; x <= 13; ++x) {
+                const size_t pidx = static_cast<size_t>(y * kSide + x);
+                covered[pidx] = 1u;
+                const bool occluded = (x >= 6 && x <= 10);
+                if (!occluded) {
+                    rgb[pidx * 3u + 0u] = wall_color.r;
+                    rgb[pidx * 3u + 1u] = wall_color.g;
+                    rgb[pidx * 3u + 2u] = wall_color.b;
+                    valid[pidx] = 1u;
+                }
+            }
+        }
+        // Separate disconnected 1x1 covered pixel in gutter corner with zero valid neighbors.
+        constexpr size_t kIsolated = 0u;
+        covered[kIsolated] = 1u;
+
+        // 5-pixel strip flanked on both sides converges cleanly in exactly 3 rings (no oscillation!).
+        const size_t filled = mesh::inpaint_covered_chart_pixels(rgb, valid, covered, kSide, 3);
+        EXPECT_EQ(filled, static_cast<size_t>(12 * 5 + 1));
+
+        for (int y = 2; y <= 13; ++y) {
+            for (int x = 6; x <= 10; ++x) {
+                const size_t pidx = static_cast<size_t>(y * kSide + x);
+                EXPECT_EQ(valid[pidx], 1u) << "(" << x << "," << y << ")";
+                EXPECT_EQ(rgb[pidx * 3u + 0u], wall_color.r) << "(" << x << "," << y << ")";
+                EXPECT_EQ(rgb[pidx * 3u + 1u], wall_color.g) << "(" << x << "," << y << ")";
+                EXPECT_EQ(rgb[pidx * 3u + 2u], wall_color.b) << "(" << x << "," << y << ")";
+            }
+        }
+        // Disconnected island gets neutral gray fallback.
+        EXPECT_EQ(valid[kIsolated], 1u);
+        EXPECT_EQ(rgb[kIsolated * 3u + 0u], 128u);
+        EXPECT_EQ(rgb[kIsolated * 3u + 1u], 128u);
+        EXPECT_EQ(rgb[kIsolated * 3u + 2u], 128u);
+        // Uncovered gutter remains untouched.
+        EXPECT_EQ(valid[1u], 0u);
+    }
+
+    TEST(TextureBakeTest, VertexColorNeighborFillPropagatesMultiHop) {
+        mesh::TriangleMesh m;
+        m.vertices = {
+            {0.0f, 0.0f, 0.0f}, // 0 (seeded)
+            {1.0f, 0.0f, 0.0f}, // 1 (hop 1)
+            {2.0f, 0.0f, 0.0f}, // 2 (hop 2)
+            {3.0f, 0.0f, 0.0f}, // 3 (hop 3)
+            {4.0f, 0.0f, 0.0f}, // 4 (hop 4)
+            {5.0f, 0.0f, 0.0f}, // 5 (hop 5)
+            {10.0f, 0.0f, 0.0f}, // 6 (isolated)
+        };
+        // Linear chain via skinny triangles (0-1, 1-2, 2-3, 3-4, 4-5).
+        m.faces = {
+            {0u, 1u, 1u},
+            {1u, 2u, 2u},
+            {2u, 3u, 3u},
+            {3u, 4u, 4u},
+            {4u, 5u, 5u},
+        };
+        const glm::u8vec3 seed(210u, 90u, 40u);
+        std::vector<glm::u8vec3> colors(m.vertices.size(), glm::u8vec3(128u));
+        std::vector<uint8_t> has_color(m.vertices.size(), 0u);
+        colors[0] = seed;
+        has_color[0] = 1u;
+
+        const size_t filled = mesh::fill_uncolored_vertex_colors(m, colors, has_color, 8);
+        EXPECT_EQ(filled, 5u);
+        for (size_t v = 0; v <= 5u; ++v) {
+            EXPECT_EQ(has_color[v], 1u) << "vertex " << v;
+            EXPECT_EQ(colors[v], seed) << "vertex " << v;
+        }
+        EXPECT_EQ(has_color[6], 0u);
+        EXPECT_EQ(colors[6], glm::u8vec3(128u));
+    }
+
+    TEST(TextureBakeTest, IgnoreMaskExcludedFromLowPassAndBake) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        constexpr int kW = 64;
+        constexpr int kH = 64;
+        constexpr size_t kPlane = static_cast<size_t>(kW) * static_cast<size_t>(kH);
+        constexpr float kF = 48.0f;
+        constexpr float kDepth = 6.0f;
+        const auto view = make_bake_test_pinhole_view(kW, kH, kF);
+
+        const glm::vec3 ignore_lin(1.0f, 0.0f, 1.0f); // bright magenta
+        const glm::vec3 roof_lin(0.08f, 0.08f, 0.08f);
+
+        std::vector<float> photo_lin(kPlane * 3u, 0.0f);
+        std::vector<float> splat_lin(kPlane * 3u, 0.0f);
+        // Intentionally IDENTICAL depth across Ignore/Keep border so ONLY the Ignore mask blocks bleed.
+        const std::vector<float> median_depth(kPlane, kDepth);
+        std::vector<uint8_t> mask(kPlane, static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Ignore));
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const bool is_roof = (y >= 32);
+                const glm::vec3 c = is_roof ? roof_lin : ignore_lin;
+                const size_t pix = static_cast<size_t>(y * kW + x);
+                photo_lin[pix] = splat_lin[pix] = c.r;
+                photo_lin[kPlane + pix] = splat_lin[kPlane + pix] = c.g;
+                photo_lin[2u * kPlane + pix] = splat_lin[2u * kPlane + pix] = c.b;
+                mask[pix] = static_cast<uint8_t>(
+                    is_roof ? mesh::cuda::MaskPixelClass::Keep : mesh::cuda::MaskPixelClass::Ignore);
+            }
+        }
+
+        auto d_photo = core::Tensor::from_vector(photo_lin, {3u, kH, kW}, core::Device::CUDA);
+        auto d_splat = core::Tensor::from_vector(splat_lin, {3u, kH, kW}, core::Device::CUDA);
+        auto d_depth = core::Tensor::from_vector(median_depth, {kH, kW}, core::Device::CUDA);
+        auto d_mask = core::Tensor::empty({kH, kW}, core::Device::CUDA, core::DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(d_mask.ptr<uint8_t>(), mask.data(), mask.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        auto d_tmp = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_photo_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_splat_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+
+        mesh::cuda::BilateralLowPassParams lp;
+        lp.radius = 16;
+        lp.sigma_spatial = 8.0f;
+        mesh::cuda::bilateral_low_pass_masked_gpu(
+            d_photo.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
+            kW, kH, lp, d_tmp.ptr<float>(), d_photo_low.ptr<float>(), nullptr);
+        mesh::cuda::bilateral_low_pass_masked_gpu(
+            d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
+            kW, kH, lp, d_tmp.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto h_photo_low = d_photo_low.cpu().to_vector();
+        const auto h_splat_low = d_splat_low.cpu().to_vector();
+        for (int y = 32; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t pix = static_cast<size_t>(y * kW + x);
+                EXPECT_NEAR(h_photo_low[pix], roof_lin.r, 1e-4f) << "magenta bled at (" << x << "," << y << ")";
+                EXPECT_NEAR(h_photo_low[2u * kPlane + pix], roof_lin.b, 1e-4f) << "magenta bled at (" << x << "," << y << ")";
+                EXPECT_NEAR(h_splat_low[pix], roof_lin.r, 1e-4f) << "magenta bled at (" << x << "," << y << ")";
+                EXPECT_NEAR(h_splat_low[2u * kPlane + pix], roof_lin.b, 1e-4f) << "magenta bled at (" << x << "," << y << ")";
+            }
+        }
+
+        std::vector<mesh::cuda::BakeTexelSample> samples;
+        std::vector<bool> is_ignore;
+        for (int y = 24; y < 40; ++y) {
+            for (int x = 20; x < 44; ++x) {
+                mesh::cuda::BakeTexelSample s;
+                s.px = (static_cast<float>(x) + 0.5f - 32.0f) * kDepth / kF;
+                s.py = (static_cast<float>(y) + 0.5f - 32.0f) * kDepth / kF;
+                s.pz = kDepth;
+                s.nx = 0.0f;
+                s.ny = 0.0f;
+                s.nz = -1.0f;
+                s.chosen_view = 0;
+                samples.push_back(s);
+                is_ignore.push_back(y < 32);
+            }
+        }
+        mesh::cuda::BakeTexelSample* d_samples = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_samples, samples.size() * sizeof(mesh::cuda::BakeTexelSample)), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_samples, samples.data(), samples.size() * sizeof(mesh::cuda::BakeTexelSample), cudaMemcpyHostToDevice), cudaSuccess);
+
+        auto d_photo_acc = core::Tensor::zeros({samples.size(), 3u}, core::Device::CUDA, core::DataType::Float32);
+        auto d_photo_w = core::Tensor::zeros({samples.size()}, core::Device::CUDA, core::DataType::Float32);
+        auto d_fb_acc = core::Tensor::zeros({samples.size(), 3u}, core::Device::CUDA, core::DataType::Float32);
+        auto d_fb_w = core::Tensor::zeros({samples.size()}, core::Device::CUDA, core::DataType::Float32);
+
+        mesh::cuda::BakeAccumulateParams bp;
+        mesh::cuda::mesh_bake_accumulate_gpu(
+            d_samples, samples.size(), view, 0,
+            d_photo.ptr<float>(), d_photo_low.ptr<float>(),
+            d_splat.ptr<float>(), d_splat_low.ptr<float>(),
+            d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
+            bp,
+            d_photo_acc.ptr<float>(), d_photo_w.ptr<float>(),
+            d_fb_acc.ptr<float>(), d_fb_w.ptr<float>(),
+            nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        cudaFree(d_samples);
+
+        const auto h_photo_acc = d_photo_acc.cpu().to_vector();
+        const auto h_photo_w = d_photo_w.cpu().to_vector();
+        const auto h_fb_w = d_fb_w.cpu().to_vector();
+        for (size_t i = 0; i < samples.size(); ++i) {
+            if (is_ignore[i]) {
+                EXPECT_EQ(h_photo_w[i], 0.0f) << "ignore texel " << i << " must abstain";
+                EXPECT_EQ(h_fb_w[i], 0.0f) << "ignore texel " << i << " must abstain from fallback";
+            } else {
+                ASSERT_GT(h_photo_w[i], 0.0f) << "roof texel " << i;
+                const float r = h_photo_acc[i * 3u + 0u] / h_photo_w[i];
+                const float b = h_photo_acc[i * 3u + 2u] / h_photo_w[i];
+                EXPECT_NEAR(r, roof_lin.r, 1e-3f) << "roof texel " << i << " had magenta bleed";
+                EXPECT_NEAR(b, roof_lin.b, 1e-3f) << "roof texel " << i << " had magenta bleed";
+            }
+        }
+    }
+
 } // namespace

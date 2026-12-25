@@ -32,7 +32,9 @@ namespace geosun::splat::mesh {
         constexpr float kDefaultSharpenAmount = 0.35f;
         constexpr int kDefaultScoringMaxWidth = 1024;
         constexpr int kMaxInteriorInpaintRings = 64;
-        constexpr std::size_t kRasterizerHeadroomBytes = 64u * 1024u * 1024u;
+        constexpr std::size_t kRasterizerHeadroomBytes = 256u * 1024u * 1024u;
+        constexpr std::size_t kBytesPerPixelBaseGpu = 140u;
+        constexpr std::size_t kBytesPerPixelUnitRaysGpu = 16u;
         constexpr std::size_t kBytesPerTexelGpu =
             sizeof(cuda::BakeTexelSample) + 8u * sizeof(float);
 
@@ -111,6 +113,19 @@ namespace geosun::splat::mesh {
             }
             CudaRawBuffer(const CudaRawBuffer&) = delete;
             CudaRawBuffer& operator=(const CudaRawBuffer&) = delete;
+            CudaRawBuffer(CudaRawBuffer&& other) noexcept : ptr(other.ptr) {
+                other.ptr = nullptr;
+            }
+            CudaRawBuffer& operator=(CudaRawBuffer&& other) noexcept {
+                if (this != &other) {
+                    if (ptr != nullptr) {
+                        (void)cudaFree(ptr);
+                    }
+                    ptr = other.ptr;
+                    other.ptr = nullptr;
+                }
+                return *this;
+            }
             template <typename T>
             [[nodiscard]] T* as() const noexcept {
                 return static_cast<T*>(ptr);
@@ -123,10 +138,27 @@ namespace geosun::splat::mesh {
             return static_cast<std::uint8_t>(std::clamp(v, 0L, 255L));
         }
 
-        [[nodiscard]] std::pair<int, int> resolve_camera_native_dims(const core::Camera& cam) noexcept {
-            const int w = cam.image_width() > 0 ? cam.image_width() : cam.camera_width();
-            const int h = cam.image_height() > 0 ? cam.image_height() : cam.camera_height();
+        [[nodiscard]] std::pair<int, int> resolve_camera_native_dims(const core::Camera& cam) {
+            if (!cam.image_path().empty()) {
+                const auto [pw, ph, pc] = core::probe_image_info(cam.image_path());
+                (void)pc;
+                if (pw > 0 && ph > 0) {
+                    return {pw, ph};
+                }
+            }
+            const int w = cam.camera_width() > 0 ? cam.camera_width() : cam.image_width();
+            const int h = cam.camera_height() > 0 ? cam.camera_height() : cam.image_height();
             return {w, h};
+        }
+
+        [[nodiscard]] int resolve_scoring_max_width(
+            const SplatMeshSettings& settings,
+            const int scoring_max_width) noexcept {
+            const int base = (scoring_max_width > 0) ? scoring_max_width : kDefaultScoringMaxWidth;
+            if (settings.texture_max_width > 0) {
+                return std::min(base, settings.texture_max_width);
+            }
+            return base;
         }
 
         [[nodiscard]] std::expected<void, std::string> render_rgbd_and_median_depth(
@@ -436,80 +468,6 @@ namespace geosun::splat::mesh {
             return out;
         }
 
-        // Propagates valid colors into covered-but-occluded pixels without crossing chart gutters.
-        std::size_t inpaint_covered_chart_pixels(
-            std::vector<std::uint8_t>& rgb,
-            std::vector<std::uint8_t>& valid,
-            const std::vector<std::uint8_t>& covered,
-            const int side) {
-            constexpr int kOffsets[8][2] = {
-                {-1, 0}, {1, 0}, {0, -1}, {0, 1},
-                {-1, -1}, {1, -1}, {-1, 1}, {1, 1},
-            };
-            std::size_t filled_total = 0u;
-            std::vector<std::uint8_t> next_rgb = rgb;
-            std::vector<std::uint8_t> next_valid = valid;
-
-            for (int ring = 0; ring < kMaxInteriorInpaintRings; ++ring) {
-                bool changed = false;
-                for (int y = 0; y < side; ++y) {
-                    for (int x = 0; x < side; ++x) {
-                        const std::size_t pidx =
-                            static_cast<std::size_t>(y) * static_cast<std::size_t>(side) +
-                            static_cast<std::size_t>(x);
-                        if (covered[pidx] == 0u || valid[pidx] != 0u) {
-                            continue;
-                        }
-                        int sr = 0;
-                        int sg = 0;
-                        int sb = 0;
-                        int count = 0;
-                        for (const auto& off : kOffsets) {
-                            const int nx = x + off[0];
-                            const int ny = y + off[1];
-                            if (nx < 0 || nx >= side || ny < 0 || ny >= side) {
-                                continue;
-                            }
-                            const std::size_t nidx =
-                                static_cast<std::size_t>(ny) * static_cast<std::size_t>(side) +
-                                static_cast<std::size_t>(nx);
-                            if (valid[nidx] != 0u) {
-                                sr += rgb[nidx * 3u + 0u];
-                                sg += rgb[nidx * 3u + 1u];
-                                sb += rgb[nidx * 3u + 2u];
-                                ++count;
-                            }
-                        }
-                        if (count > 0) {
-                            next_rgb[pidx * 3u + 0u] = static_cast<std::uint8_t>((sr + count / 2) / count);
-                            next_rgb[pidx * 3u + 1u] = static_cast<std::uint8_t>((sg + count / 2) / count);
-                            next_rgb[pidx * 3u + 2u] = static_cast<std::uint8_t>((sb + count / 2) / count);
-                            next_valid[pidx] = 1u;
-                            ++filled_total;
-                            changed = true;
-                        }
-                    }
-                }
-                if (!changed) {
-                    break;
-                }
-                rgb.swap(next_rgb);
-                valid.swap(next_valid);
-            }
-
-            // Neutral gray fallback only for disconnected chart islands with zero valid views.
-            for (std::size_t i = 0; i < covered.size(); ++i) {
-                if (covered[i] != 0u && valid[i] == 0u) {
-                    rgb[i * 3u + 0u] = 128u;
-                    rgb[i * 3u + 1u] = 128u;
-                    rgb[i * 3u + 2u] = 128u;
-                    valid[i] = 1u;
-                    ++filled_total;
-                }
-            }
-            return filled_total;
-        }
-
         [[nodiscard]] std::expected<std::size_t, std::string> compute_max_texels_per_batch(
             const std::vector<std::shared_ptr<core::Camera>>& cameras,
             const int texture_max_width) {
@@ -529,9 +487,14 @@ namespace geosun::splat::mesh {
                 const auto [w, h] = core::resized_image_dimensions(nw, nh, 1, texture_max_width);
                 const std::size_t pix = static_cast<std::size_t>(std::max(1, w)) *
                                         static_cast<std::size_t>(std::max(1, h));
-                // photo_u8(4) + photo_lin(12) + photo_low(12) + splat_lin(12) + splat_low(12)
-                // + tmp(12) + median_depth(4) + mask(1) + RGB_D output(16) = 85 bytes/pixel
-                const std::size_t bytes = pix * 85u + kRasterizerHeadroomBytes;
+                // Includes photo/splat/low-pass/tmp/depth/mask buffers, transient mask resize,
+                // rasterizer caches (image_chw, alpha_chw, median_ids, median_deltas, last_ids,
+                // depth_chw), plus unit_rays_cache for non-pinhole lenses and phase_arena headroom.
+                std::size_t bpp = kBytesPerPixelBaseGpu;
+                if (cam->camera_model_type() != core::CameraModelType::PINHOLE) {
+                    bpp += kBytesPerPixelUnitRaysGpu;
+                }
+                const std::size_t bytes = pix * bpp + kRasterizerHeadroomBytes;
                 max_view_bytes = std::max(max_view_bytes, bytes);
             }
 
@@ -592,7 +555,8 @@ namespace geosun::splat::mesh {
             std::vector<float>().swap(entry.fallback_weight);
             std::vector<PageTexel>().swap(entry.texels);
 
-            stats.inpainted_texels += inpaint_covered_chart_pixels(rgb, valid, covered, side);
+            stats.inpainted_texels += inpaint_covered_chart_pixels(
+                rgb, valid, covered, side, kMaxInteriorInpaintRings);
 
             // Dilate chart gutters BEFORE 2D unsharp masking so borders never sharpen against black.
             const int dilate_rings = std::max(8, settings.uv_padding);
@@ -753,6 +717,184 @@ namespace geosun::splat::mesh {
             return {};
         }
 
+        [[nodiscard]] std::expected<std::vector<FaceViewSelection>, std::string> score_mesh_set_views(
+            const std::vector<const TriangleMesh*>& meshes,
+            const MeshInputScene& scene,
+            const SplatMeshSettings& settings,
+            const MeshProgressCallback& progress,
+            const float progress_start,
+            const float progress_end,
+            const std::stop_token stop,
+            const int scoring_max_width) {
+            if (const auto valid = settings.validate(); !valid) {
+                return std::unexpected(valid.error());
+            }
+            if (stop.stop_requested()) {
+                return std::unexpected("Cancelled before face view scoring");
+            }
+
+            std::vector<FaceViewSelection> results(meshes.size());
+            bool any_faces = false;
+            for (std::size_t m = 0; m < meshes.size(); ++m) {
+                if (meshes[m] == nullptr) {
+                    return std::unexpected(std::format("score_mesh_set_views received null mesh at index {}", m));
+                }
+                const std::size_t nf = meshes[m]->faces.size();
+                results[m].best_view.assign(nf, -1);
+                results[m].best_score.assign(nf, 0.0f);
+                results[m].visible_view_count.assign(nf, 0u);
+                results[m].unseen_face_mask.assign(nf, 1u);
+                results[m].unseen_face_count = nf;
+                if (nf > 0u) {
+                    any_faces = true;
+                }
+            }
+            if (!any_faces) {
+                return results;
+            }
+            if (!scene.model || scene.model->size() == 0) {
+                return std::unexpected("score_mesh_face_views requires a non-empty splat model");
+            }
+            if (const auto cam_ok = validate_cameras_non_null(scene.cameras, "score_mesh_face_views"); !cam_ok) {
+                return std::unexpected(cam_ok.error());
+            }
+
+            struct MeshScoreGpuState {
+                std::size_t num_faces = 0u;
+                CudaRawBuffer d_faces;
+                core::Tensor d_best_score;
+                core::Tensor d_best_view;
+                core::Tensor d_vis_count;
+            };
+
+            try {
+                const cudaStream_t stream = core::getCurrentCUDAStream();
+                std::vector<MeshScoreGpuState> states;
+                states.reserve(meshes.size());
+                for (std::size_t m = 0; m < meshes.size(); ++m) {
+                    const std::size_t nf = meshes[m]->faces.size();
+                    if (nf == 0u) {
+                        states.emplace_back();
+                        continue;
+                    }
+                    auto face_data = build_face_data(*meshes[m]);
+                    if (!face_data) {
+                        return std::unexpected(face_data.error());
+                    }
+                    MeshScoreGpuState st;
+                    st.num_faces = nf;
+                    st.d_faces = CudaRawBuffer(face_data->size() * sizeof(cuda::BakeFaceData));
+                    if (const cudaError_t err = cudaMemcpyAsync(
+                            st.d_faces.ptr, face_data->data(),
+                            face_data->size() * sizeof(cuda::BakeFaceData),
+                            cudaMemcpyHostToDevice, stream);
+                        err != cudaSuccess) {
+                        return std::unexpected(std::format(
+                            "Face buffer upload failed: {}", cudaGetErrorString(err)));
+                    }
+                    st.d_best_score = core::Tensor::zeros({nf}, core::Device::CUDA, core::DataType::Float32);
+                    st.d_best_view = core::Tensor::empty({nf}, core::Device::CUDA, core::DataType::Int32);
+                    st.d_vis_count = core::Tensor::zeros({nf}, core::Device::CUDA, core::DataType::Int32);
+                    st.d_best_score.set_stream(stream);
+                    st.d_best_view.set_stream(stream);
+                    st.d_vis_count.set_stream(stream);
+                    if (const cudaError_t err = cudaMemsetAsync(
+                            st.d_best_view.ptr<std::int32_t>(), 0xFF, nf * sizeof(std::int32_t), stream);
+                        err != cudaSuccess) {
+                        return std::unexpected(std::format(
+                            "best_view buffer init failed: {}", cudaGetErrorString(err)));
+                    }
+                    states.push_back(std::move(st));
+                }
+
+                core::Tensor bg_color = core::Tensor::zeros({3u}, core::Device::CUDA, core::DataType::Float32);
+                core::Tensor d_median_depth;
+                core::Tensor d_mask;
+                core::SplatData& model = const_cast<core::SplatData&>(*scene.model);
+                const int cap_width = resolve_scoring_max_width(settings, scoring_max_width);
+                const cuda::FaceScoreParams score_params;
+
+                // Render depth + median_depth exactly ONCE per view and score all M meshes while resident.
+                for (std::size_t vi = 0; vi < scene.cameras.size(); ++vi) {
+                    if (stop.stop_requested()) {
+                        return std::unexpected("Cancelled during face view scoring");
+                    }
+                    core::Camera& cam = *scene.cameras[vi];
+                    const auto [nw, nh] = resolve_camera_native_dims(cam);
+                    const auto [w, h] = core::resized_image_dimensions(nw, nh, 1, cap_width);
+                    if (w <= 0 || h <= 0) {
+                        continue;
+                    }
+                    if (const auto rd = render_depth_and_median_depth(
+                            cam, model, w, h, bg_color, stream, d_median_depth);
+                        !rd) {
+                        return std::unexpected(rd.error());
+                    }
+                    load_camera_mask_gpu(cam, w, h, scene.mask_mode, stream, d_mask);
+                    const std::uint8_t* mask_ptr =
+                        d_mask.is_valid() ? d_mask.ptr<std::uint8_t>() : nullptr;
+                    const MeshCameraView view = make_mesh_camera_view(cam, w, h);
+
+                    for (std::size_t m = 0; m < states.size(); ++m) {
+                        auto& st = states[m];
+                        if (st.num_faces == 0u) {
+                            continue;
+                        }
+                        cuda::score_mesh_faces_view_gpu(
+                            st.d_faces.as<cuda::BakeFaceData>(),
+                            static_cast<std::uint64_t>(st.num_faces),
+                            view,
+                            static_cast<std::int32_t>(vi),
+                            d_median_depth.ptr<float>(),
+                            mask_ptr,
+                            score_params,
+                            st.d_best_score.ptr<float>(),
+                            st.d_best_view.ptr<std::int32_t>(),
+                            reinterpret_cast<std::uint32_t*>(st.d_vis_count.ptr<std::int32_t>()),
+                            stream);
+                    }
+                    if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+                        return std::unexpected(std::format(
+                            "Face scoring sync failed on view '{}': {}",
+                            cam.image_name(), cudaGetErrorString(err)));
+                    }
+                    if (progress) {
+                        const float frac = static_cast<float>(vi + 1u) /
+                                           static_cast<float>(scene.cameras.size());
+                        progress({MeshStage::Baking,
+                                  progress_start + (progress_end - progress_start) * frac,
+                                  std::format("Scoring view {}/{}", vi + 1u, scene.cameras.size())});
+                    }
+                }
+
+                for (std::size_t m = 0; m < states.size(); ++m) {
+                    auto& st = states[m];
+                    if (st.num_faces == 0u) {
+                        continue;
+                    }
+                    auto& res = results[m];
+                    res.best_score = st.d_best_score.cpu().contiguous().to_vector();
+                    const core::Tensor bv_cpu = st.d_best_view.cpu().contiguous();
+                    const core::Tensor vc_cpu = st.d_vis_count.cpu().contiguous();
+                    const auto* bv_ptr = bv_cpu.ptr<std::int32_t>();
+                    const auto* vc_ptr = reinterpret_cast<const std::uint32_t*>(vc_cpu.ptr<std::int32_t>());
+                    res.unseen_face_count = 0u;
+                    for (std::size_t f = 0; f < st.num_faces; ++f) {
+                        res.best_view[f] = bv_ptr[f];
+                        res.visible_view_count[f] = vc_ptr[f];
+                        const bool unseen = (vc_ptr[f] == 0u || bv_ptr[f] < 0);
+                        res.unseen_face_mask[f] = unseen ? 1u : 0u;
+                        if (unseen) {
+                            ++res.unseen_face_count;
+                        }
+                    }
+                }
+                return results;
+            } catch (const std::exception& e) {
+                return std::unexpected(std::format("Face view scoring failed: {}", e.what()));
+            }
+        }
+
         [[nodiscard]] cuda::BakeAccumulateParams make_bake_params(const SplatMeshSettings& settings) noexcept {
             cuda::BakeAccumulateParams bp;
             bp.low_freq_epsilon = settings.low_freq_epsilon;
@@ -833,6 +975,188 @@ namespace geosun::splat::mesh {
         }
     }
 
+    std::size_t inpaint_covered_chart_pixels(
+        const std::span<std::uint8_t> rgb,
+        const std::span<std::uint8_t> valid_mask,
+        const std::span<const std::uint8_t> covered_mask,
+        const int side,
+        const int max_rings) {
+        if (side <= 0) {
+            return 0u;
+        }
+        const std::size_t pixel_count =
+            static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
+        if (rgb.size() != pixel_count * 3u ||
+            valid_mask.size() != pixel_count ||
+            covered_mask.size() != pixel_count) {
+            throw std::invalid_argument("inpaint_covered_chart_pixels: buffer sizes do not match side");
+        }
+
+        std::vector<std::size_t> pending;
+        for (std::size_t i = 0; i < pixel_count; ++i) {
+            if (covered_mask[i] != 0u && valid_mask[i] == 0u) {
+                pending.push_back(i);
+            }
+        }
+        if (pending.empty()) {
+            return 0u;
+        }
+
+        constexpr int kOffsets[8][2] = {
+            {-1, 0}, {1, 0}, {0, -1}, {0, 1},
+            {-1, -1}, {1, -1}, {-1, 1}, {1, 1},
+        };
+        struct RingFill {
+            std::size_t pidx;
+            std::uint8_t r;
+            std::uint8_t g;
+            std::uint8_t b;
+        };
+
+        std::size_t filled_total = 0u;
+        std::vector<RingFill> ring_fills;
+        std::vector<std::size_t> next_pending;
+        ring_fills.reserve(pending.size());
+        next_pending.reserve(pending.size());
+
+        for (int ring = 0; ring < max_rings && !pending.empty(); ++ring) {
+            ring_fills.clear();
+            next_pending.clear();
+            for (const std::size_t pidx : pending) {
+                const int x = static_cast<int>(pidx % static_cast<std::size_t>(side));
+                const int y = static_cast<int>(pidx / static_cast<std::size_t>(side));
+                int sr = 0;
+                int sg = 0;
+                int sb = 0;
+                int count = 0;
+                for (const auto& off : kOffsets) {
+                    const int nx = x + off[0];
+                    const int ny = y + off[1];
+                    if (nx < 0 || nx >= side || ny < 0 || ny >= side) {
+                        continue;
+                    }
+                    const std::size_t nidx =
+                        static_cast<std::size_t>(ny) * static_cast<std::size_t>(side) +
+                        static_cast<std::size_t>(nx);
+                    if (valid_mask[nidx] != 0u) {
+                        sr += rgb[nidx * 3u + 0u];
+                        sg += rgb[nidx * 3u + 1u];
+                        sb += rgb[nidx * 3u + 2u];
+                        ++count;
+                    }
+                }
+                if (count > 0) {
+                    ring_fills.push_back({
+                        pidx,
+                        static_cast<std::uint8_t>((sr + count / 2) / count),
+                        static_cast<std::uint8_t>((sg + count / 2) / count),
+                        static_cast<std::uint8_t>((sb + count / 2) / count),
+                    });
+                } else {
+                    next_pending.push_back(pidx);
+                }
+            }
+            if (ring_fills.empty()) {
+                break;
+            }
+            // Commit newly filled ring entries atomically without double-buffer oscillation.
+            for (const RingFill& f : ring_fills) {
+                rgb[f.pidx * 3u + 0u] = f.r;
+                rgb[f.pidx * 3u + 1u] = f.g;
+                rgb[f.pidx * 3u + 2u] = f.b;
+                valid_mask[f.pidx] = 1u;
+            }
+            filled_total += ring_fills.size();
+            pending.swap(next_pending);
+        }
+
+        // Neutral gray fallback only for disconnected chart islands with zero valid views.
+        for (const std::size_t pidx : pending) {
+            rgb[pidx * 3u + 0u] = 128u;
+            rgb[pidx * 3u + 1u] = 128u;
+            rgb[pidx * 3u + 2u] = 128u;
+            valid_mask[pidx] = 1u;
+            ++filled_total;
+        }
+        return filled_total;
+    }
+
+    std::size_t fill_uncolored_vertex_colors(
+        const TriangleMesh& mesh,
+        const std::span<glm::u8vec3> colors,
+        const std::span<std::uint8_t> has_color,
+        const int max_iters) {
+        const std::size_t vcount = mesh.vertices.size();
+        if (colors.size() != vcount || has_color.size() != vcount) {
+            throw std::invalid_argument("fill_uncolored_vertex_colors: span sizes do not match mesh vertex count");
+        }
+        if (vcount == 0u || max_iters <= 0) {
+            return 0u;
+        }
+
+        struct VertexFill {
+            std::size_t v;
+            glm::u8vec3 color;
+        };
+        std::size_t filled_total = 0u;
+        std::vector<VertexFill> fills;
+        std::vector<std::array<int, 3>> sums(vcount, {0, 0, 0});
+        std::vector<int> counts(vcount, 0);
+
+        for (int iter = 0; iter < max_iters; ++iter) {
+            std::fill(sums.begin(), sums.end(), std::array<int, 3>{0, 0, 0});
+            std::fill(counts.begin(), counts.end(), 0);
+            fills.clear();
+
+            for (const glm::uvec3 tri : mesh.faces) {
+                if (tri.x >= vcount || tri.y >= vcount || tri.z >= vcount) {
+                    continue;
+                }
+                for (int a = 0; a < 3; ++a) {
+                    const std::uint32_t va = tri[a];
+                    if (has_color[va] != 0u) {
+                        continue;
+                    }
+                    for (int b = 0; b < 3; ++b) {
+                        if (a == b) {
+                            continue;
+                        }
+                        const std::uint32_t vb = tri[b];
+                        if (has_color[vb] != 0u) {
+                            sums[va][0] += colors[vb].r;
+                            sums[va][1] += colors[vb].g;
+                            sums[va][2] += colors[vb].b;
+                            ++counts[va];
+                        }
+                    }
+                }
+            }
+            for (std::size_t v = 0; v < vcount; ++v) {
+                if (has_color[v] == 0u && counts[v] > 0) {
+                    const int c = counts[v];
+                    fills.push_back({
+                        v,
+                        {
+                            static_cast<std::uint8_t>((sums[v][0] + c / 2) / c),
+                            static_cast<std::uint8_t>((sums[v][1] + c / 2) / c),
+                            static_cast<std::uint8_t>((sums[v][2] + c / 2) / c),
+                        },
+                    });
+                }
+            }
+            if (fills.empty()) {
+                break;
+            }
+            // Commit newly filled vertices atomically without double-buffer oscillation.
+            for (const VertexFill& f : fills) {
+                colors[f.v] = f.color;
+                has_color[f.v] = 1u;
+            }
+            filled_total += fills.size();
+        }
+        return filled_total;
+    }
+
     void dilate_page_charts(
         const std::span<std::uint8_t> rgb,
         const std::span<std::uint8_t> valid_mask,
@@ -908,129 +1232,13 @@ namespace geosun::splat::mesh {
         const MeshProgressCallback& progress,
         const std::stop_token stop,
         const int scoring_max_width) {
-        if (const auto valid = settings.validate(); !valid) {
-            return std::unexpected(valid.error());
+        const std::vector<const TriangleMesh*> single = {&mesh};
+        auto res = score_mesh_set_views(
+            single, scene, settings, progress, 0.0f, 100.0f, stop, scoring_max_width);
+        if (!res) {
+            return std::unexpected(res.error());
         }
-        if (stop.stop_requested()) {
-            return std::unexpected("Cancelled before face view scoring");
-        }
-        const std::size_t num_faces = mesh.faces.size();
-        FaceViewSelection result;
-        result.best_view.assign(num_faces, -1);
-        result.best_score.assign(num_faces, 0.0f);
-        result.visible_view_count.assign(num_faces, 0u);
-        result.unseen_face_mask.assign(num_faces, 1u);
-        result.unseen_face_count = num_faces;
-        if (num_faces == 0u) {
-            return result;
-        }
-        if (!scene.model || scene.model->size() == 0) {
-            return std::unexpected("score_mesh_face_views requires a non-empty splat model");
-        }
-        if (const auto cam_ok = validate_cameras_non_null(scene.cameras, "score_mesh_face_views"); !cam_ok) {
-            return std::unexpected(cam_ok.error());
-        }
-
-        auto face_data = build_face_data(mesh);
-        if (!face_data) {
-            return std::unexpected(face_data.error());
-        }
-
-        try {
-            const cudaStream_t stream = core::getCurrentCUDAStream();
-            CudaRawBuffer d_faces(face_data->size() * sizeof(cuda::BakeFaceData));
-            if (const cudaError_t err = cudaMemcpyAsync(
-                    d_faces.ptr, face_data->data(),
-                    face_data->size() * sizeof(cuda::BakeFaceData),
-                    cudaMemcpyHostToDevice, stream);
-                err != cudaSuccess) {
-                return std::unexpected(std::format(
-                    "Face buffer upload failed: {}", cudaGetErrorString(err)));
-            }
-
-            core::Tensor d_best_score = core::Tensor::zeros({num_faces}, core::Device::CUDA, core::DataType::Float32);
-            core::Tensor d_best_view = core::Tensor::empty({num_faces}, core::Device::CUDA, core::DataType::Int32);
-            core::Tensor d_vis_count = core::Tensor::zeros({num_faces}, core::Device::CUDA, core::DataType::Int32);
-            d_best_score.set_stream(stream);
-            d_best_view.set_stream(stream);
-            d_vis_count.set_stream(stream);
-            if (const cudaError_t err = cudaMemsetAsync(
-                    d_best_view.ptr<std::int32_t>(), 0xFF, num_faces * sizeof(std::int32_t), stream);
-                err != cudaSuccess) {
-                return std::unexpected(std::format(
-                    "best_view buffer init failed: {}", cudaGetErrorString(err)));
-            }
-
-            core::Tensor bg_color = core::Tensor::zeros({3u}, core::Device::CUDA, core::DataType::Float32);
-            core::Tensor d_median_depth;
-            core::Tensor d_mask;
-            core::SplatData& model = const_cast<core::SplatData&>(*scene.model);
-            const int cap_width = (scoring_max_width > 0)
-                                      ? scoring_max_width
-                                      : ((settings.texture_max_width > 0) ? settings.texture_max_width : kDefaultScoringMaxWidth);
-
-            cuda::FaceScoreParams score_params;
-            for (std::size_t vi = 0; vi < scene.cameras.size(); ++vi) {
-                if (stop.stop_requested()) {
-                    return std::unexpected("Cancelled during face view scoring");
-                }
-                core::Camera& cam = *scene.cameras[vi];
-                const auto [nw, nh] = resolve_camera_native_dims(cam);
-                const auto [w, h] = core::resized_image_dimensions(nw, nh, 1, cap_width);
-                if (w <= 0 || h <= 0) {
-                    continue;
-                }
-                if (const auto rd = render_depth_and_median_depth(
-                        cam, model, w, h, bg_color, stream, d_median_depth);
-                    !rd) {
-                    return std::unexpected(rd.error());
-                }
-                load_camera_mask_gpu(cam, w, h, scene.mask_mode, stream, d_mask);
-                const MeshCameraView view = make_mesh_camera_view(cam, w, h);
-                cuda::score_mesh_faces_view_gpu(
-                    d_faces.as<cuda::BakeFaceData>(),
-                    static_cast<std::uint64_t>(num_faces),
-                    view,
-                    static_cast<std::int32_t>(vi),
-                    d_median_depth.ptr<float>(),
-                    d_mask.is_valid() ? d_mask.ptr<std::uint8_t>() : nullptr,
-                    score_params,
-                    d_best_score.ptr<float>(),
-                    d_best_view.ptr<std::int32_t>(),
-                    reinterpret_cast<std::uint32_t*>(d_vis_count.ptr<std::int32_t>()),
-                    stream);
-                if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
-                    return std::unexpected(std::format(
-                        "Face scoring sync failed on view '{}': {}",
-                        cam.image_name(), cudaGetErrorString(err)));
-                }
-                if (progress) {
-                    const float pct = 100.0f * static_cast<float>(vi + 1u) /
-                                      static_cast<float>(scene.cameras.size());
-                    progress({MeshStage::Baking, pct,
-                              std::format("Scoring view {}/{}", vi + 1u, scene.cameras.size())});
-                }
-            }
-
-            result.best_score = d_best_score.cpu().contiguous().to_vector();
-            const core::Tensor bv_cpu = d_best_view.cpu().contiguous();
-            const core::Tensor vc_cpu = d_vis_count.cpu().contiguous();
-            const auto* bv_ptr = bv_cpu.ptr<std::int32_t>();
-            const auto* vc_ptr = reinterpret_cast<const std::uint32_t*>(vc_cpu.ptr<std::int32_t>());
-            result.unseen_face_count = 0u;
-            for (std::size_t f = 0; f < num_faces; ++f) {
-                result.best_view[f] = bv_ptr[f];
-                result.visible_view_count[f] = vc_ptr[f];
-                const bool unseen = (vc_ptr[f] == 0u || bv_ptr[f] < 0);
-                result.unseen_face_mask[f] = unseen ? 1u : 0u;
-                if (unseen) {
-                    ++result.unseen_face_count;
-                }
-            }
-            return result;
-        } catch (const std::exception& e) {
-            return std::unexpected(std::format("Face view scoring failed: {}", e.what()));
-        }
+        return std::move((*res)[0]);
     }
 
     std::expected<void, std::string> bake_vertex_colors(
@@ -1180,48 +1388,7 @@ namespace geosun::splat::mesh {
             }
 
             // Fill remaining uncolored vertices from adjacent valid vertices along mesh faces.
-            std::vector<std::uint8_t> next_has = has_color;
-            for (int iter = 0; iter < 8; ++iter) {
-                std::vector<std::array<int, 3>> sums(vcount, {0, 0, 0});
-                std::vector<int> counts(vcount, 0);
-                for (const glm::uvec3 tri : mesh.faces) {
-                    for (int a = 0; a < 3; ++a) {
-                        const std::uint32_t va = tri[a];
-                        if (has_color[va] != 0u) {
-                            continue;
-                        }
-                        for (int b = 0; b < 3; ++b) {
-                            if (a == b) {
-                                continue;
-                            }
-                            const std::uint32_t vb = tri[b];
-                            if (has_color[vb] != 0u) {
-                                sums[va][0] += out_colors[vb].r;
-                                sums[va][1] += out_colors[vb].g;
-                                sums[va][2] += out_colors[vb].b;
-                                ++counts[va];
-                            }
-                        }
-                    }
-                }
-                bool any_updated = false;
-                for (std::size_t v = 0; v < vcount; ++v) {
-                    if (has_color[v] == 0u && counts[v] > 0) {
-                        const int c = counts[v];
-                        out_colors[v] = {
-                            static_cast<std::uint8_t>((sums[v][0] + c / 2) / c),
-                            static_cast<std::uint8_t>((sums[v][1] + c / 2) / c),
-                            static_cast<std::uint8_t>((sums[v][2] + c / 2) / c),
-                        };
-                        next_has[v] = 1u;
-                        any_updated = true;
-                    }
-                }
-                if (!any_updated) {
-                    break;
-                }
-                has_color.swap(next_has);
-            }
+            (void)fill_uncolored_vertex_colors(mesh, out_colors, has_color, 8);
 
             mesh.colors = std::move(out_colors);
             return {};
@@ -1286,21 +1453,20 @@ namespace geosun::splat::mesh {
             return stats;
         }
 
-        // Step 1: Score faces for every unwrapped mesh once so chosen_view guides crisp texel selection.
+        // Step 1: Score ALL unwrapped meshes in a single V-view depth pass (not M * V renders).
+        std::vector<const TriangleMesh*> score_meshes;
+        score_meshes.reserve(unwrapped.size());
+        for (const UnwrapResult* item : unwrapped) {
+            score_meshes.push_back(&item->mesh);
+        }
+        auto selections = score_mesh_set_views(
+            score_meshes, scene, settings, progress, 0.0f, 20.0f, stop, kDefaultScoringMaxWidth);
+        if (!selections) {
+            return std::unexpected(selections.error());
+        }
         std::vector<std::vector<std::int32_t>> mesh_best_views(unwrapped.size());
         for (std::size_t u = 0; u < unwrapped.size(); ++u) {
-            if (stop.stop_requested()) {
-                return std::unexpected("Cancelled during bake view selection");
-            }
-            if (unwrapped[u]->mesh.faces.empty()) {
-                continue;
-            }
-            auto sel = score_mesh_face_views(
-                unwrapped[u]->mesh, scene, settings, {}, stop, kDefaultScoringMaxWidth);
-            if (!sel) {
-                return std::unexpected(sel.error());
-            }
-            mesh_best_views[u] = std::move(sel->best_view);
+            mesh_best_views[u] = std::move((*selections)[u].best_view);
         }
 
         // Step 2: Single-pass CPU texel rasterization cached once per page.
@@ -1435,7 +1601,7 @@ namespace geosun::splat::mesh {
                             (static_cast<float>(bi) +
                              static_cast<float>(vi + 1u) / static_cast<float>(scene.cameras.size())) /
                             static_cast<float>(std::max<std::size_t>(1u, batches.size()));
-                        progress({MeshStage::Baking, frac * 100.0f,
+                        progress({MeshStage::Baking, 20.0f + frac * 80.0f,
                                   std::format("Baking batch {}/{} view {}/{}",
                                               bi + 1u, batches.size(), vi + 1u, scene.cameras.size())});
                     }

@@ -76,6 +76,26 @@ namespace geosun::splat::mesh {
     // to tightly packed RGB8 pixels of size side * side * 3.
     void sharpen_page_2d(std::span<std::uint8_t> rgb, int side, float amount);
 
+    // Propagates valid colors into covered-but-occluded pixels (`covered_mask[i] != 0 && valid_mask[i] == 0`)
+    // without crossing chart gutters, committing each ring atomically and stopping immediately once a
+    // ring fills zero pixels. Disconnected chart islands with zero valid pixels receive neutral gray
+    // (128, 128, 128). Returns the number of filled pixels.
+    std::size_t inpaint_covered_chart_pixels(
+        std::span<std::uint8_t> rgb,
+        std::span<std::uint8_t> valid_mask,
+        std::span<const std::uint8_t> covered_mask,
+        int side,
+        int max_rings = 64);
+
+    // Propagates valid vertex colors into uncolored vertices along mesh triangle edges,
+    // committing each ring atomically and stopping immediately once a pass fills zero vertices.
+    // Returns the number of vertices filled.
+    std::size_t fill_uncolored_vertex_colors(
+        const TriangleMesh& mesh,
+        std::span<glm::u8vec3> colors,
+        std::span<std::uint8_t> has_color,
+        int max_iters = 8);
+
     // Dilates valid chart texels (`valid_mask[i] != 0`) into uncovered pixels (`valid_mask[i] == 0`)
     // for `rings` isotropic 8-neighbor rings.
     void dilate_page_charts(
