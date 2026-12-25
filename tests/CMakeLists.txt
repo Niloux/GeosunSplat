@@ -45,6 +45,7 @@ target_link_libraries(geosunsplat_tests PRIVATE
 if(GSPLAT_ENABLE_MESH)
     target_sources(geosunsplat_tests PRIVATE
         test_mesh_geometry.cpp
+        test_mesh_texture_and_store.cpp
     )
     target_link_libraries(geosunsplat_tests PRIVATE
         gsplat_mesh

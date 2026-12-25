@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 add_library(gsplat_mesh_cuda STATIC
-    cuda/mesh_cuda_stub.cu
+    cuda/adaptive_sampler.cu
 )
 
 set_target_properties(gsplat_mesh_cuda PROPERTIES
@@ -36,6 +36,7 @@ target_compile_options(gsplat_mesh_cuda PRIVATE
 )
 
 add_library(gsplat_mesh STATIC
+    mesh_input.cpp
     mesh_settings.cpp
 )
 
