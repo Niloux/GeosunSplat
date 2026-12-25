@@ -235,18 +235,25 @@ namespace geosun::splat::training::kernels {
     }
 
     constexpr float kLn2 = 0.6931471805599453f;
-    // Gain-space coordinate preserves TV scaling across [-5.5, 0] EV so small dark tunnel patches
-    // can still drop to -5..-6 EV; below -5.5 EV it continues linearly with a positive slope floor
-    // so spatial TV never collapses to zero. Outside the 10-stop physical range [-6, +4] EV, a
-    // C1-smooth quadratic range barrier prevents unphysical -9..-12 EV runaway.
+    // Symmetric bounded gain-space coordinate preserves TV scaling across [-5.5, +3.5] EV so both
+    // small dark tunnel openings (ev < 0) and bright sunlit doorway/courtyard openings (ev > 0)
+    // can bridge large indoor/outdoor exposure jumps without being choked by linear-EV TV. Beyond
+    // [-5.5, +3.5] EV it continues linearly with a positive slope floor so spatial TV never collapses
+    // to zero; outside the 10-stop physical range [-6, +4] EV, a C1-smooth quadratic range barrier
+    // prevents unphysical EV runaway.
     constexpr float kGainEvFloor = -5.5f;
+    constexpr float kGainEvCeil = 3.5f;
     constexpr float kEvRangeSoftMin = -6.0f;
     constexpr float kEvRangeSoftMax = 4.0f;
     constexpr float kEvRangeBarrierWeight = 0.25f;
 
     __device__ __forceinline__ float ev_to_tv_coord(const float ev) {
+        if (ev > kGainEvCeil) {
+            const float g_ceil = exp2f(-kGainEvCeil);
+            return (1.0f - g_ceil) + (ev - kGainEvCeil) * (g_ceil * kLn2);
+        }
         if (ev > 0.0f) {
-            return ev * kLn2;
+            return 1.0f - exp2f(-ev);
         }
         if (ev >= kGainEvFloor) {
             return exp2f(ev) - 1.0f;
@@ -256,8 +263,11 @@ namespace geosun::splat::training::kernels {
     }
 
     __device__ __forceinline__ float ev_to_tv_deriv(const float ev) {
+        if (ev > kGainEvCeil) {
+            return exp2f(-kGainEvCeil) * kLn2;
+        }
         if (ev > 0.0f) {
-            return kLn2;
+            return exp2f(-ev) * kLn2;
         }
         if (ev >= kGainEvFloor) {
             return exp2f(ev) * kLn2;

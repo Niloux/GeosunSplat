@@ -20,8 +20,23 @@ namespace geosun::splat::training::kernels {
 
     namespace {
         constexpr int PPISP_BLOCK_SIZE = 256;
+        constexpr float PPISP_SATURATED_RESTORE_LEAK = 0.10f;
 
         inline int divUp(int a, int b) { return (a + b - 1) / b; }
+
+        // Leaky clamp backward: block gradients pushing further past [0, 1]. For restoring gradients
+        // above sensor full-well (v >= 1), damp by alpha / v^2 so L1 sign(1 - gt) from camera/WB
+        // highlight rolloff cannot amplify by 2^ev and collapse BilateralGrid/SH0, while mistakenly
+        // saturated dark pixels and overshot bright walls still recover cleanly.
+        __device__ __forceinline__ float ppisp_clamp_bwd_grad(const float v, const float g) {
+            if ((v <= 0.0f && g > 0.0f) || (v >= 1.0f && g < 0.0f)) {
+                return 0.0f;
+            }
+            if (v >= 1.0f) {
+                return (PPISP_SATURATED_RESTORE_LEAK * g) / (v * v);
+            }
+            return g;
+        }
     } // namespace
 
     // Forward kernel (CHW layout). Processes a full-width row band starting at
@@ -427,16 +442,9 @@ namespace geosun::splat::training::kernels {
             if (main_nz) {
                 if constexpr (ClampMain) {
                     if (camera_idx != -1) {
-                        // Only block gradients that push further past [0, 1]; allow gradients that restore saturated values.
-                        if ((rgb_after_color.x <= 0.0f && main_grad.x > 0.0f) ||
-                            (rgb_after_color.x >= 1.0f && main_grad.x < 0.0f))
-                            main_grad.x = 0.0f;
-                        if ((rgb_after_color.y <= 0.0f && main_grad.y > 0.0f) ||
-                            (rgb_after_color.y >= 1.0f && main_grad.y < 0.0f))
-                            main_grad.y = 0.0f;
-                        if ((rgb_after_color.z <= 0.0f && main_grad.z > 0.0f) ||
-                            (rgb_after_color.z >= 1.0f && main_grad.z < 0.0f))
-                            main_grad.z = 0.0f;
+                        main_grad.x = ppisp_clamp_bwd_grad(rgb_after_color.x, main_grad.x);
+                        main_grad.y = ppisp_clamp_bwd_grad(rgb_after_color.y, main_grad.y);
+                        main_grad.z = ppisp_clamp_bwd_grad(rgb_after_color.z, main_grad.z);
                     }
                 }
 
@@ -534,15 +542,9 @@ namespace geosun::splat::training::kernels {
                     }
                     if constexpr (ClampAux) {
                         if (camera_idx != -1) {
-                            if ((rgb_after_color.x <= 0.0f && aux_grad.x > 0.0f) ||
-                                (rgb_after_color.x >= 1.0f && aux_grad.x < 0.0f))
-                                aux_grad.x = 0.0f;
-                            if ((rgb_after_color.y <= 0.0f && aux_grad.y > 0.0f) ||
-                                (rgb_after_color.y >= 1.0f && aux_grad.y < 0.0f))
-                                aux_grad.y = 0.0f;
-                            if ((rgb_after_color.z <= 0.0f && aux_grad.z > 0.0f) ||
-                                (rgb_after_color.z >= 1.0f && aux_grad.z < 0.0f))
-                                aux_grad.z = 0.0f;
+                            aux_grad.x = ppisp_clamp_bwd_grad(rgb_after_color.x, aux_grad.x);
+                            aux_grad.y = ppisp_clamp_bwd_grad(rgb_after_color.y, aux_grad.y);
+                            aux_grad.z = ppisp_clamp_bwd_grad(rgb_after_color.z, aux_grad.z);
                         }
                     }
 

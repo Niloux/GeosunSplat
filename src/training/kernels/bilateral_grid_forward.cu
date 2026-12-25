@@ -931,7 +931,8 @@ namespace geosun::splat::training::kernels {
         }
         if (!isfinite(tr) || !isfinite(tg) || !isfinite(tb))
             return;
-        float y_gt = fmaxf(0.0f, 0.2126f * tr + 0.7152f * tg + 0.0722f * tb);
+        const float y_gt_obs = fmaxf(0.0f, 0.2126f * tr + 0.7152f * tg + 0.0722f * tb);
+        float y_gt = y_gt_obs;
         if (bg_rgb_chw != nullptr && alpha < 1.0f) {
             const float br = bg_rgb_chw[0 * hw + idx];
             const float bg = bg_rgb_chw[1 * hw + idx];
@@ -941,6 +942,9 @@ namespace geosun::splat::training::kernels {
                 y_gt = fmaxf(0.0f, y_gt - (1.0f - alpha) * y_bg);
             }
         }
+
+        constexpr float kEps = 0.005f;
+        const float pix_ev = fminf(fmaxf(log2f((y_gt + kEps) / (y_in + kEps)), -6.0f), 5.0f);
 
         const int hi = idx / w;
         const int wi = idx % w;
@@ -978,16 +982,16 @@ namespace geosun::splat::training::kernels {
 
         const int stride = L * H * W;
         float* const sum_w = scratch_3lhw + 0 * stride;
-        float* const sum_in = scratch_3lhw + 1 * stride;
-        float* const sum_gt = scratch_3lhw + 2 * stride;
+        float* const sum_ev = scratch_3lhw + 1 * stride;
+        float* const sum_gt_obs = scratch_3lhw + 2 * stride;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const float wk = ws[k];
             if (wk > 0.0f) {
                 const int ci = cidx[k];
                 atomicAdd(&sum_w[ci], wk);
-                atomicAdd(&sum_in[ci], wk * y_in);
-                atomicAdd(&sum_gt[ci], wk * y_gt);
+                atomicAdd(&sum_ev[ci], wk * pix_ev);
+                atomicAdd(&sum_gt_obs[ci], wk * y_gt_obs);
             }
         }
     }
@@ -1002,14 +1006,21 @@ namespace geosun::splat::training::kernels {
         const float w = scratch_3lhw[0 * stride + ci];
         if (!(w > 1.0f) || !isfinite(w))
             return;
-        const float mean_in = scratch_3lhw[1 * stride + ci] / w;
-        const float mean_gt = scratch_3lhw[2 * stride + ci] / w;
-        constexpr float kEps = 0.005f;
+        const float mean_ev = scratch_3lhw[1 * stride + ci] / w;
+        const float mean_gt_obs = scratch_3lhw[2 * stride + ci] / w;
         constexpr float kSupportHalf = 16.0f;
         const float conf = w / (w + kSupportHalf);
-        const float ev = 0.85f * conf * log2f((mean_gt + kEps) / (mean_in + kEps));
+        // On right-censored clipped highlights (mean_gt_obs > 0.85) with positive lift, ramp
+        // damping from 0.85 -> 1.10 so dark textures inside bright sunlit openings are not
+        // undershot on Visit 1; keep conservative 0.85 damping on midtones and dark tunnels.
+        float damp = 0.85f;
+        if (mean_ev > 0.0f && mean_gt_obs > 0.85f) {
+            const float clip_t = fminf(1.0f, (mean_gt_obs - 0.85f) / 0.12f);
+            damp = 0.85f + 0.25f * clip_t;
+        }
+        const float ev = damp * conf * mean_ev;
         if (isfinite(ev)) {
-            grid_ch0[ci] = fminf(fmaxf(ev, -3.5f), 1.5f);
+            grid_ch0[ci] = fminf(fmaxf(ev, -3.5f), 3.0f);
         }
     }
 

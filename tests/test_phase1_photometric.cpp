@@ -3975,3 +3975,499 @@ TEST(Phase1PhotometricTest, CameraLightFrameGateCheckpointV5RoundTrip) {
         EXPECT_THROW(bg_mod.backward_in_place(rgb_hwc, grad_hwc, 0, {}, 0), std::invalid_argument);
     }
 }
+
+TEST(Phase1PhotometricTest, SymmetricPositiveGainSpaceTvFiniteDiffAndSoftTransition) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr int L = 8;
+    constexpr int H = 4;
+    constexpr int W = 4;
+    BilateralGridConfig cfg;
+    cfg.lr = 0.25;
+    cfg.beta1 = 0.7;
+    cfg.beta2 = 0.85;
+    cfg.eps = 1e-6;
+    cfg.warmup_steps = 0;
+    cfg.final_lr_factor = 0.05;
+    cfg.per_image_adam = true;
+    cfg.charbonnier_tv = true;
+    cfg.zero_prior_weight = 0.006f;
+
+    // 1. Exact odd symmetry of Charbonnier gain-space TV between +3.0 EV and -3.0 EV
+    //    within [-5.5, +3.5] EV so bright courtyard openings are not penalized harder than dark tunnels.
+    {
+        BilateralGrid grid_pos(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        BilateralGrid grid_neg(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        const size_t cell = static_cast<size_t>((L - 1) * H + 1) * W + 2;
+        {
+            auto cp = grid_pos.grids().contiguous();
+            cp.ptr<float>()[cell] = 3.0f;
+            grid_pos.grids().copy_from(cp);
+            auto cn = grid_neg.grids().contiguous();
+            cn.ptr<float>()[cell] = -3.0f;
+            grid_neg.grids().copy_from(cn);
+        }
+        const float tv_pos = grid_pos.tv_loss_gpu(0).item();
+        const float tv_neg = grid_neg.tv_loss_gpu(0).item();
+        EXPECT_GT(tv_neg, 1e-5f);
+        EXPECT_NEAR(tv_pos, tv_neg, 1e-3f * tv_neg)
+            << "Positive +3.0 EV cell must match negative -3.0 EV gain-space TV cost (pos="
+            << tv_pos << ", neg=" << tv_neg << ")";
+    }
+
+    // 2. Finite-difference check across the +3.5 EV positive slope ceiling and +4.0 EV soft range barrier.
+    {
+        BilateralGrid grid(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        auto& host_grids = grid.grids();
+        auto cpu_g = host_grids.contiguous();
+        float* ptr = cpu_g.ptr<float>();
+        const std::vector<float> probe_evs = {0.5f, 1.8f, 3.4f, 3.6f, 4.6f};
+        const std::vector<size_t> probe_idx = {
+            size_t{(1 * H + 1) * W + 1},
+            size_t{(2 * H + 2) * W + 1},
+            size_t{(3 * H + 1) * W + 2},
+            size_t{(4 * H + 2) * W + 2},
+            size_t{(5 * H + 1) * W + 2},
+        };
+        for (size_t k = 0; k < probe_evs.size(); ++k) {
+            ptr[probe_idx[k]] = probe_evs[k];
+        }
+        host_grids.copy_from(cpu_g);
+
+        constexpr float kTvWeight = 10.0f;
+        grid.zero_grad();
+        grid.tv_backward(kTvWeight, 0);
+        const Tensor tv_grad_cpu = grid.grad_slice().cpu().contiguous();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        constexpr float kEps = 1e-3f;
+        for (const size_t idx : probe_idx) {
+            Tensor base = grid.grids().clone();
+            Tensor plus = base.clone();
+            plus.ptr<float>()[idx] += kEps;
+            grid.grids().copy_from(plus);
+            const float lp = grid.tv_loss_gpu(0).item() * kTvWeight;
+
+            Tensor minus = base.clone();
+            minus.ptr<float>()[idx] -= kEps;
+            grid.grids().copy_from(minus);
+            const float lm = grid.tv_loss_gpu(0).item() * kTvWeight;
+            grid.grids().copy_from(base);
+
+            const float fd = (lp - lm) / (2.0f * kEps);
+            EXPECT_NEAR(tv_grad_cpu.ptr<float>()[idx], fd, std::max(2e-3f, 5e-3f * std::fabs(fd)))
+                << "idx=" << idx << " ev=" << base.ptr<float>()[idx];
+        }
+    }
+
+    // 3. Sustained bright push reaches > +3.0 EV yet stays bounded, and the soft +4 EV range barrier
+    //    pulls an over-pushed +7.0 EV cell back down toward the physical dynamic range.
+    {
+        BilateralGrid grid(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        constexpr int h = 16;
+        constexpr int w = 16;
+        const Tensor rgb = Tensor::full({3, h, w}, 0.08f, Device::CUDA, DataType::Float32);
+        const Tensor gt = Tensor::full({3, h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor guide = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        Tensor out;
+        const float inv_n = 1.0f / static_cast<float>(3 * h * w);
+        for (int s = 0; s < 80; ++s) {
+            grid.apply_to(rgb, out, 0, guide);
+            Tensor grad = (out.clamp(0.0f, 1.0f) - gt) * (2.0f * inv_n);
+            grid.zero_grad();
+            grid.backward_in_place(rgb, grad, 0, guide);
+            grid.step_image(0, 10.0f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto gcpu = grid.grids().cpu().contiguous();
+        const float* ch0 = gcpu.ptr<float>();
+        const size_t spatial = static_cast<size_t>(L) * H * W;
+        float max_ev = 0.0f;
+        for (size_t i = 0; i < spatial; ++i)
+            max_ev = std::max(max_ev, ch0[i]);
+        EXPECT_GT(max_ev, 3.0f) << "Bounded positive TV must allow bright courtyard lift";
+        EXPECT_LT(max_ev, 4.5f) << "Positive EV must settle near physical saturation, got " << max_ev;
+
+        // Pure TV + soft range barrier pull on an over-pushed +7.0 EV grid pulls it strictly below +5.0 EV.
+        BilateralGrid over_grid(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        {
+            auto og = over_grid.grids().contiguous();
+            float* ptr = og.ptr<float>();
+            for (size_t i = 0; i < spatial; ++i)
+                ptr[i] = 7.0f;
+            over_grid.grids().copy_from(og);
+        }
+        for (int s = 0; s < 30; ++s) {
+            over_grid.zero_grad();
+            over_grid.step_image(0, 10.0f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto og_after = over_grid.grids().cpu().contiguous();
+        EXPECT_LT(og_after.ptr<float>()[0], 5.0f)
+            << "Soft +4 EV range barrier must pull runaway +7.0 EV grid back down";
+    }
+}
+
+TEST(Phase1PhotometricTest, VisitOneColdStartExposureInitClippedBrightWindowAndWhiteWall) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr int L = 8;
+    constexpr int H = 4;
+    constexpr int W = 4;
+    constexpr int h = 32;
+    constexpr int w = 32;
+
+    BilateralGridConfig cfg;
+    cfg.per_image_adam = true;
+    cfg.charbonnier_tv = true;
+
+    // 1. Deep sunlit courtyard opening seen from dark corridor (y_in=0.15, gt=0.98) must jump past old +1.5 EV cap.
+    {
+        BilateralGrid grid(1, W, H, L, 100, cfg, BilateralGridParameterization::ExposureChroma);
+        const Tensor in_t = Tensor::full({3, h, w}, 0.15f, Device::CUDA, DataType::Float32);
+        const Tensor gt_t = Tensor::full({3, h, w}, 0.98f, Device::CUDA, DataType::Float32);
+        const Tensor guide_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor alpha_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        grid.initialize_image_exposure_from_luminance(0, in_t, gt_t, guide_t, alpha_t);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto gcpu = grid.grids().cpu().contiguous();
+        const float cell_ev = gcpu.ptr<float>()[((L - 1) * H + 1) * W + 1];
+        EXPECT_GT(cell_ev, 2.0f) << "Visit-1 cold-start must initialize clipped bright opening > +2.0 EV";
+        EXPECT_LE(cell_ev, 3.05f) << "Visit-1 cold-start must stay clamped at +3.0 EV";
+    }
+
+    // 2. Mixed textured clipped courtyard (80% limestone 0.58 + 20% dark stone inlay 0.22,
+    //    camera/WB-clipped GT = (0.992, 0.976, 0.929)) must exceed old arithmetic-mean +0.64 EV undershoot.
+    {
+        BilateralGrid grid(1, W, H, L, 100, cfg, BilateralGridParameterization::ExposureChroma);
+        std::vector<float> in_h(3 * h * w);
+        std::vector<float> gt_h(3 * h * w);
+        for (int p = 0; p < h * w; ++p) {
+            const float v = (p % 5 == 0) ? 0.22f : 0.58f;
+            in_h[0 * h * w + p] = v;
+            in_h[1 * h * w + p] = v;
+            in_h[2 * h * w + p] = v;
+            gt_h[0 * h * w + p] = 0.992f;
+            gt_h[1 * h * w + p] = 0.976f;
+            gt_h[2 * h * w + p] = 0.929f;
+        }
+        const Tensor in_t = Tensor::from_vector(in_h, {3, h, w}, Device::CUDA);
+        const Tensor gt_t = Tensor::from_vector(gt_h, {3, h, w}, Device::CUDA);
+        const Tensor guide_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor alpha_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        grid.initialize_image_exposure_from_luminance(0, in_t, gt_t, guide_t, alpha_t);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto gcpu = grid.grids().cpu().contiguous();
+        const float cell_ev = gcpu.ptr<float>()[((L - 1) * H + 1) * W + 1];
+        EXPECT_GT(cell_ev, 0.95f)
+            << "Per-pixel log-EV + highlight-clipping cold-start must overcome mixed-texture undershoot";
+    }
+
+    // 3. Genuine bright white wall (y_in=0.85, gt=0.97) stays mild without over-boosting.
+    {
+        BilateralGrid grid(1, W, H, L, 100, cfg, BilateralGridParameterization::ExposureChroma);
+        const Tensor in_t = Tensor::full({3, h, w}, 0.85f, Device::CUDA, DataType::Float32);
+        const Tensor gt_t = Tensor::full({3, h, w}, 0.97f, Device::CUDA, DataType::Float32);
+        const Tensor guide_t = Tensor::full({h, w}, 0.5f, Device::CUDA, DataType::Float32);
+        const Tensor alpha_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        grid.initialize_image_exposure_from_luminance(0, in_t, gt_t, guide_t, alpha_t);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto gcpu = grid.grids().cpu().contiguous();
+        const float cell_ev = gcpu.ptr<float>()[(3 * H + 1) * W + 1];
+        EXPECT_GT(cell_ev, 0.05f);
+        EXPECT_LT(cell_ev, 0.30f) << "White wall cold-start must remain gentle";
+    }
+
+    // 4. UInt8 target (production nvJPEG path) matches Float32 target cold-start initialization.
+    {
+        BilateralGrid grid_f32(1, W, H, L, 100, cfg, BilateralGridParameterization::ExposureChroma);
+        BilateralGrid grid_u8(1, W, H, L, 100, cfg, BilateralGridParameterization::ExposureChroma);
+        const Tensor in_t = Tensor::full({3, h, w}, 0.15f, Device::CUDA, DataType::Float32);
+        const Tensor gt_f32 = Tensor::full({3, h, w}, 250.0f / 255.0f, Device::CUDA, DataType::Float32);
+        Tensor gt_u8 = Tensor::empty({3, h, w}, Device::CUDA, DataType::UInt8);
+        const std::vector<uint8_t> gt_u8_h(static_cast<size_t>(3 * h * w), 250u);
+        ASSERT_EQ(cudaMemcpy(gt_u8.ptr<uint8_t>(), gt_u8_h.data(), gt_u8_h.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        const Tensor guide_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor alpha_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        grid_f32.initialize_image_exposure_from_luminance(0, in_t, gt_f32, guide_t, alpha_t);
+        grid_u8.initialize_image_exposure_from_luminance(0, in_t, gt_u8, guide_t, alpha_t);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float ev_f32 = grid_f32.grids().cpu().contiguous().ptr<float>()[((L - 1) * H + 1) * W + 1];
+        const float ev_u8 = grid_u8.grids().cpu().contiguous().ptr<float>()[((L - 1) * H + 1) * W + 1];
+        EXPECT_NEAR(ev_u8, ev_f32, 1e-4f) << "UInt8 target cold-start must match Float32";
+    }
+
+    // 5. bg_separate clipped bright opening (alpha=0.85, bg=1.0, observed gt=0.98): sum_gt_obs drives
+    //    the 0.85->1.10 clipped-highlight ramp even after subtracting (1-alpha)*bg from y_gt.
+    {
+        BilateralGrid grid_bg(1, W, H, L, 100, cfg, BilateralGridParameterization::ExposureChroma);
+        BilateralGrid grid_fg_only(1, W, H, L, 100, cfg, BilateralGridParameterization::ExposureChroma);
+        const Tensor fg_in = Tensor::full({3, h, w}, 0.25f, Device::CUDA, DataType::Float32);
+        const Tensor bg = Tensor::full({3, h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor gt_obs = Tensor::full({3, h, w}, 0.98f, Device::CUDA, DataType::Float32);
+        // Same foreground residual y_gt = 0.98 - 0.15*1.0 = 0.83, but observed luma is 0.83 (< 0.85 -> damp=0.85).
+        const Tensor gt_sub = Tensor::full({3, h, w}, 0.83f, Device::CUDA, DataType::Float32);
+        const Tensor guide_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor alpha_t = Tensor::full({h, w}, 0.85f, Device::CUDA, DataType::Float32);
+        grid_bg.initialize_image_exposure_from_luminance(0, fg_in, gt_obs, guide_t, alpha_t, {}, false, false, nullptr, bg);
+        grid_fg_only.initialize_image_exposure_from_luminance(0, fg_in, gt_sub, guide_t, alpha_t);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float ev_bg = grid_bg.grids().cpu().contiguous().ptr<float>()[((L - 1) * H + 1) * W + 1];
+        const float ev_fg = grid_fg_only.grids().cpu().contiguous().ptr<float>()[((L - 1) * H + 1) * W + 1];
+        EXPECT_NEAR(ev_bg / ev_fg, 1.10f / 0.85f, 0.03f)
+            << "Clipped bg_separate opening must use observed y_gt_obs=0.98 for highlight ramp";
+    }
+
+    // 6. Negative-EV bright cell (y_in=1.50, gt=0.96 -> mean_ev < 0 with mean_gt_obs > 0.85) must retain
+    //    conservative 0.85 damping rather than ramping to 1.10.
+    {
+        BilateralGrid grid(1, W, H, L, 100, cfg, BilateralGridParameterization::ExposureChroma);
+        const Tensor in_t = Tensor::full({3, h, w}, 1.50f, Device::CUDA, DataType::Float32);
+        const Tensor gt_t = Tensor::full({3, h, w}, 0.96f, Device::CUDA, DataType::Float32);
+        const Tensor guide_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor alpha_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        grid.initialize_image_exposure_from_luminance(0, in_t, gt_t, guide_t, alpha_t);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float cell_ev = grid.grids().cpu().contiguous().ptr<float>()[((L - 1) * H + 1) * W + 1];
+        const float raw_ev = std::log2((0.96f + 0.005f) / (1.50f + 0.005f));
+        // Interior cell weight w=1024/(3*3)=~113.8 -> conf ~0.88; 0.85*conf*raw_ev vs 1.10*conf*raw_ev.
+        EXPECT_GT(cell_ev, 0.92f * raw_ev)
+            << "Negative-EV bright cell must NOT apply >0.85 highlight boost (got " << cell_ev << ", raw=" << raw_ev << ")";
+        EXPECT_LT(cell_ev, 0.50f * raw_ev);
+    }
+}
+
+TEST(Phase1PhotometricTest, PpispSaturatedHighlightSteAllowsCourtyardLiftAndDarkRecovery) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr int L = 8;
+    constexpr int H = 4;
+    constexpr int W = 4;
+    constexpr int h = 32;
+    constexpr int w = 32;
+    constexpr int kSteps = 35;
+    const float inv_n = 1.0f / static_cast<float>(3 * h * w);
+
+    auto make_grid_cfg = []() {
+        BilateralGridConfig cfg;
+        cfg.lr = 0.55;
+        cfg.beta1 = 0.7;
+        cfg.beta2 = 0.85;
+        cfg.eps = 1e-6;
+        cfg.warmup_steps = 0;
+        cfg.final_lr_factor = 0.05;
+        cfg.per_image_adam = true;
+        cfg.charbonnier_tv = true;
+        cfg.zero_prior_weight = 0.003f;
+        return cfg;
+    };
+
+    auto make_identity_ppisp = []() {
+        PPISP ppisp(kSteps);
+        ppisp.register_frame(0, 0);
+        ppisp.finalize();
+        return ppisp;
+    };
+
+    // 0. Direct analytical check of ppisp_clamp_bwd_grad across all 5 branches on ClampMain,
+    //    ClampAux, ClampAux + mask_aux_lt_one, and PPISP exposure_grad().
+    {
+        PPISP ppisp = make_identity_ppisp();
+        // 5 pixels testing every branch on R (G=0.5, B=0.5 neutral in-range):
+        //   p0: v=-0.2, g=+1.0 -> blocked (0.0)
+        //   p1: v=-0.2, g=-1.0 -> restored (-1.0)
+        //   p2: v= 0.5, g=+1.0 -> pass-through (+1.0)
+        //   p3: v= 2.0, g=-1.0 -> blocked (0.0)
+        //   p4: v= 2.0, g=+1.0 -> damped restoring (+0.10 / 2^2 = +0.025)
+        constexpr int kN = 5;
+        const std::vector<float> rgb_h = {
+            -0.2f, -0.2f, 0.5f, 2.0f, 2.0f,
+             0.5f,  0.5f, 0.5f, 0.5f, 0.5f,
+             0.5f,  0.5f, 0.5f, 0.5f, 0.5f,
+        };
+        const std::vector<float> g_h = {
+            +1.0f, -1.0f, +1.0f, -1.0f, +1.0f,
+             0.0f,  0.0f,  0.0f,  0.0f,  0.0f,
+             0.0f,  0.0f,  0.0f,  0.0f,  0.0f,
+        };
+        const std::array<float, kN> expected_r = {0.0f, -1.0f, 1.0f, 0.0f, 0.10f / 4.0f};
+        const Tensor rgb = Tensor::from_vector(rgb_h, {3, 1, kN}, Device::CUDA);
+
+        // ClampMain=true, ClampAux=true, mask_aux_lt_one=false
+        {
+            Tensor mg = Tensor::from_vector(g_h, {3, 1, kN}, Device::CUDA);
+            Tensor ag = Tensor::from_vector(g_h, {3, 1, kN}, Device::CUDA);
+            ppisp.zero_grad();
+            ppisp.backward_dual_in_place(rgb, mg, ag, 0, 0,
+                                         /*clamp_main=*/true, /*clamp_aux=*/true,
+                                         /*accum_vignetting=*/false, /*mask_aux_lt_one=*/false);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto mv = mg.cpu().to_vector();
+            const auto av = ag.cpu().to_vector();
+            for (int p = 0; p < kN; ++p) {
+                // Note: negative rgb_in is zeroed by color-correction lower clamp (p1: v=-0.2 < 0 -> grad_rgb_in=0).
+                const float exp_in = (rgb_h[p] < 0.0f) ? 0.0f : expected_r[p];
+                EXPECT_NEAR(mv[p], exp_in, 1e-5f) << "ClampMain p=" << p;
+                EXPECT_NEAR(av[p], exp_in, 1e-5f) << "ClampAux p=" << p;
+            }
+            // exposure_grad = sum_p (v_p * grad_clamped_p * ln2) over positive pixels p2 (0.5*1) + p4 (2.0*0.025).
+            constexpr float kLn2 = 0.6931471805599453f;
+            const float expected_exp_grad = (0.5f * 1.0f + 2.0f * (0.10f / 4.0f)) * kLn2;
+            EXPECT_NEAR(ppisp.exposure_grad().cpu().to_vector()[0], expected_exp_grad, 1e-4f);
+        }
+
+        // ClampAux=true + mask_aux_lt_one=true: p4 (v=2.0 >= 1.0) must be strictly zeroed on aux.
+        {
+            Tensor mg = Tensor::from_vector(g_h, {3, 1, kN}, Device::CUDA);
+            Tensor ag = Tensor::from_vector(g_h, {3, 1, kN}, Device::CUDA);
+            ppisp.zero_grad();
+            ppisp.backward_dual_in_place(rgb, mg, ag, 0, 0,
+                                         /*clamp_main=*/true, /*clamp_aux=*/true,
+                                         /*accum_vignetting=*/false, /*mask_aux_lt_one=*/true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto av = ag.cpu().to_vector();
+            EXPECT_NEAR(av[2], 1.0f, 1e-5f);
+            EXPECT_FLOAT_EQ(av[4], 0.0f);
+        }
+    }
+
+    // 1. Mixed sunlit courtyard (80% bright limestone + 20% dark inlays) vs camera/WB-clipped GT (0.992, 0.976, 0.929).
+    //    Unscaled PPISP clamp STE amplifies L1 sign(1 - gt) = +1 by 2^ev and pins ev around +0.75 EV, leaving
+    //    dark inlays near 0.38; damped saturation STE must let BilateralGrid lift dark inlays > 0.85 with L1 < 0.06.
+    {
+        BilateralGrid grid(1, W, H, L, kSteps, make_grid_cfg(), BilateralGridParameterization::ExposureChroma);
+        PPISP ppisp = make_identity_ppisp();
+        std::vector<float> in_h(3 * h * w);
+        std::vector<float> gt_h(3 * h * w);
+        for (int p = 0; p < h * w; ++p) {
+            const bool dark_inlay = (p % 5 == 0);
+            in_h[0 * h * w + p] = dark_inlay ? 0.24f : 0.60f;
+            in_h[1 * h * w + p] = dark_inlay ? 0.22f : 0.58f;
+            in_h[2 * h * w + p] = dark_inlay ? 0.20f : 0.54f;
+            gt_h[0 * h * w + p] = 0.992f;
+            gt_h[1 * h * w + p] = 0.976f;
+            gt_h[2 * h * w + p] = 0.929f;
+        }
+        const Tensor render = Tensor::from_vector(in_h, {3, h, w}, Device::CUDA);
+        const Tensor gt = Tensor::from_vector(gt_h, {3, h, w}, Device::CUDA);
+        const Tensor guide = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+        const Tensor alpha = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+
+        grid.initialize_image_exposure_from_luminance(0, render, gt, guide, alpha);
+        Tensor lit, out;
+        for (int s = 0; s < kSteps; ++s) {
+            grid.apply_to(render, lit, 0, guide);
+            ppisp.apply_to(lit, out, 0, 0, {}, /*clamp_without_crf=*/true);
+            Tensor grad = (out - gt).sign() * inv_n;
+            ppisp.zero_grad();
+            ppisp.backward_in_place(lit, grad, 0, 0, /*clamp_without_crf=*/true, /*accum_vignetting=*/false);
+            grid.zero_grad();
+            grid.backward_in_place(render, grad, 0, guide);
+            grid.step_image(0, 10.0f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        grid.apply_to(render, lit, 0, guide);
+        ppisp.apply_to(lit, out, 0, 0, {}, /*clamp_without_crf=*/true);
+        const auto out_v = out.cpu().to_vector();
+        double l1_sum = 0.0;
+        double dark_g_sum = 0.0;
+        int dark_cnt = 0;
+        for (int p = 0; p < h * w; ++p) {
+            for (int c = 0; c < 3; ++c) {
+                l1_sum += std::fabs(out_v[static_cast<size_t>(c) * h * w + p] - gt_h[static_cast<size_t>(c) * h * w + p]);
+            }
+            if (p % 5 == 0) {
+                dark_g_sum += out_v[static_cast<size_t>(1) * h * w + p];
+                ++dark_cnt;
+            }
+        }
+        const double mean_l1 = l1_sum / static_cast<double>(3 * h * w);
+        const double dark_g_mean = dark_g_sum / static_cast<double>(dark_cnt);
+        EXPECT_GT(dark_g_mean, 0.85) << "Dark courtyard inlays stayed unsaturated (mean G=" << dark_g_mean << ")";
+        EXPECT_LT(mean_l1, 0.06) << "Clipped courtyard L1 stayed too high (" << mean_l1 << ")";
+    }
+
+    // 2. Mistakenly saturated dark patch (init +2.5 EV, render=0.50, gt=0.30) must still recover cleanly.
+    {
+        BilateralGrid grid(1, W, H, L, kSteps, make_grid_cfg(), BilateralGridParameterization::ExposureChroma);
+        PPISP ppisp = make_identity_ppisp();
+        {
+            auto cg = grid.grids().contiguous();
+            float* ch0 = cg.ptr<float>();
+            const size_t spatial = static_cast<size_t>(L) * H * W;
+            for (size_t i = 0; i < spatial; ++i)
+                ch0[i] = 2.5f;
+            grid.grids().copy_from(cg);
+        }
+        const Tensor render = Tensor::full({3, h, w}, 0.50f, Device::CUDA, DataType::Float32);
+        const Tensor gt = Tensor::full({3, h, w}, 0.30f, Device::CUDA, DataType::Float32);
+        const Tensor guide = Tensor::full({h, w}, 0.5f, Device::CUDA, DataType::Float32);
+        Tensor lit, out;
+        for (int s = 0; s < kSteps; ++s) {
+            grid.apply_to(render, lit, 0, guide);
+            ppisp.apply_to(lit, out, 0, 0, {}, /*clamp_without_crf=*/true);
+            Tensor grad = (out - gt).sign() * inv_n;
+            ppisp.zero_grad();
+            ppisp.backward_in_place(lit, grad, 0, 0, /*clamp_without_crf=*/true, /*accum_vignetting=*/false);
+            grid.zero_grad();
+            grid.backward_in_place(render, grad, 0, guide);
+            grid.step_image(0, 10.0f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        grid.apply_to(render, lit, 0, guide);
+        ppisp.apply_to(lit, out, 0, 0, {}, /*clamp_without_crf=*/true);
+        const auto out_v = out.cpu().to_vector();
+        double mean_out = 0.0;
+        for (float v : out_v)
+            mean_out += v;
+        mean_out /= static_cast<double>(out_v.size());
+        EXPECT_NEAR(mean_out, 0.30, 0.04) << "Mistakenly saturated dark patch failed to recover";
+    }
+
+    // 3. Genuine bright white wall (0.90/0.82 -> 0.96/0.88) stays accurate with no overexposure blowout.
+    {
+        BilateralGrid grid(1, W, H, L, kSteps, make_grid_cfg(), BilateralGridParameterization::ExposureChroma);
+        PPISP ppisp = make_identity_ppisp();
+        std::vector<float> in_h(3 * h * w);
+        std::vector<float> gt_h(3 * h * w);
+        for (int p = 0; p < h * w; ++p) {
+            const bool hi = (p % 2 == 0);
+            in_h[0 * h * w + p] = hi ? 0.90f : 0.82f;
+            in_h[1 * h * w + p] = hi ? 0.89f : 0.81f;
+            in_h[2 * h * w + p] = hi ? 0.87f : 0.79f;
+            gt_h[0 * h * w + p] = hi ? 0.96f : 0.88f;
+            gt_h[1 * h * w + p] = hi ? 0.95f : 0.87f;
+            gt_h[2 * h * w + p] = hi ? 0.93f : 0.85f;
+        }
+        const Tensor render = Tensor::from_vector(in_h, {3, h, w}, Device::CUDA);
+        const Tensor gt = Tensor::from_vector(gt_h, {3, h, w}, Device::CUDA);
+        const Tensor guide = Tensor::full({h, w}, 0.5f, Device::CUDA, DataType::Float32);
+        const Tensor alpha = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+
+        grid.initialize_image_exposure_from_luminance(0, render, gt, guide, alpha);
+        Tensor lit, out;
+        for (int s = 0; s < kSteps; ++s) {
+            grid.apply_to(render, lit, 0, guide);
+            ppisp.apply_to(lit, out, 0, 0, {}, /*clamp_without_crf=*/true);
+            Tensor grad = (out - gt).sign() * inv_n;
+            ppisp.zero_grad();
+            ppisp.backward_in_place(lit, grad, 0, 0, /*clamp_without_crf=*/true, /*accum_vignetting=*/false);
+            grid.zero_grad();
+            grid.backward_in_place(render, grad, 0, guide);
+            grid.step_image(0, 10.0f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        grid.apply_to(render, lit, 0, guide);
+        ppisp.apply_to(lit, out, 0, 0, {}, /*clamp_without_crf=*/true);
+        const auto out_v = out.cpu().to_vector();
+        double l1_sum = 0.0;
+        for (size_t i = 0; i < out_v.size(); ++i) {
+            l1_sum += std::fabs(out_v[i] - gt_h[i]);
+        }
+        const double mean_l1 = l1_sum / static_cast<double>(out_v.size());
+        EXPECT_LT(mean_l1, 0.02) << "Bright white wall drifted or blew out (L1=" << mean_l1 << ")";
+    }
+}
