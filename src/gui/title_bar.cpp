@@ -6,6 +6,9 @@
 #include "gui/app_context.hpp"
 #include "gui/export_modal.hpp"
 #include "gui/gui_helpers.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "gui/mesh_modal.hpp"
+#endif
 #include "gui/theme.hpp"
 
 #include <imgui.h>
@@ -170,7 +173,10 @@ namespace geosun::splat::gui {
                 const float target_cx = std::clamp(ideal_center_x, min_cx, max_cx);
                 ImGui::SameLine(target_cx);
                 ImGui::SetCursorPosY(bar_item_y);
-                theme::segmentedToggle("##MainTab", kMainTabs, 2, &ctx.main_tab);
+                const bool meshing_now = ctx.isMeshing();
+                const bool tab_enabled[2] = {true, !meshing_now};
+                const char* const tab_tips[2] = {nullptr, "正在生成 Mesh / OSGB，已临时禁用图像对比视图"};
+                theme::segmentedToggle("##MainTab", kMainTabs, 2, &ctx.main_tab, 0.0f, tab_enabled, tab_tips);
                 recordTitlebarItem();
             }
 
@@ -214,20 +220,21 @@ namespace geosun::splat::gui {
 
             ImGui::SetNextWindowPos(ImVec2(open_btn_min.x, open_btn_max.y + 4.0f * dpi), ImGuiCond_Appearing);
             if (theme::PopupScope pop("##OpenPopup", dpi); pop) {
-                if (ImGui::MenuItem("打开数据集", "SceneBundle / COLMAP")) {
+                const bool can_open = !ctx.isMeshing();
+                if (ImGui::MenuItem("打开数据集", "SceneBundle / COLMAP", false, can_open)) {
                     ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
                 }
-                if (ImGui::MenuItem("打开模型", ".ply / .sog / .resume")) {
+                if (ImGui::MenuItem("打开模型", ".ply / .sog / .resume", false, can_open)) {
                     ctx.openFile(D3D11Host::pickOpenFile(
                         ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
                         L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
                 }
-                if (ImGui::MenuItem("加载训练配置", ".json")) {
+                if (ImGui::MenuItem("加载训练配置", ".json", false, can_open)) {
                     ctx.openConfig(D3D11Host::pickOpenFile(
                         ctx.host.hwnd(), L"加载训练配置 JSON", L"JSON 配置文件 (*.json)", L"*.json"));
                 }
                 ImGui::Separator();
-                if (ImGui::BeginMenu("最近打开", !ctx.ui_state.recent.empty())) {
+                if (ImGui::BeginMenu("最近打开", can_open && !ctx.ui_state.recent.empty())) {
                     for (size_t ri = 0; ri < ctx.ui_state.recent.size(); ++ri) {
                         const auto& r = ctx.ui_state.recent[ri];
                         const auto p = geosun::splat::core::utf8_to_path(r.path);
@@ -261,10 +268,11 @@ namespace geosun::splat::gui {
             ImGui::SetNextWindowPos(ImVec2(export_btn_min.x, export_btn_max.y + 4.0f * dpi), ImGuiCond_Appearing);
             if (theme::PopupScope pop("##ExportPopup", dpi); pop) {
                 const bool trainer_busy = ctx.session.isTrainerBusyForModelOps();
+                const bool meshing = ctx.isMeshing();
                 const bool can_splat = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active &&
-                                       !trainer_busy && !ctx.session.is_evaluating();
+                                       !trainer_busy && !ctx.session.is_evaluating() && !meshing;
                 const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active &&
-                                      !trainer_busy && !ctx.session.is_evaluating();
+                                      !trainer_busy && !ctx.session.is_evaluating() && !meshing;
                 const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
                                            ? ctx.compare_panel.primaryExportTexture()
                                            : &ctx.viewport_tex;
@@ -276,6 +284,13 @@ namespace geosun::splat::gui {
                 if (ImGui::MenuItem("导出 SOG", ".sog", false, can_splat)) {
                     open_export_modal(ctx, 1);
                 }
+#ifdef GSPLAT_ENABLE_MESH
+                const bool can_mesh_entry = meshing || can_splat;
+                if (ImGui::MenuItem(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
+                                    ".osgb / .ply", false, can_mesh_entry)) {
+                    open_mesh_modal(ctx);
+                }
+#endif
                 if (ImGui::MenuItem("保存 Checkpoint", ".resume", false, can_ckpt)) {
                     if (auto dst = D3D11Host::pickSaveFile(
                             ctx.host.hwnd(), L"保存训练 Checkpoint", L"LFKP Checkpoint (*.resume)", L"*.resume", L"resume", L"checkpoint.resume");

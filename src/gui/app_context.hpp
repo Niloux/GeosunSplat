@@ -7,6 +7,9 @@
 #include "gui/cuda_renderer.hpp"
 #include "gui/d3d11_host.hpp"
 #include "gui/image_compare.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "gui/mesh_flow.hpp"
+#endif
 #include "gui/nav_camera.hpp"
 #include "gui/params_panel.hpp"
 #include "gui/telemetry_math.hpp"
@@ -165,6 +168,34 @@ namespace geosun::splat::gui {
             std::string inline_error;
         } export_modal{};
 
+#ifdef GSPLAT_ENABLE_MESH
+        MeshFlow mesh_flow{};
+
+        struct MeshModalState {
+            bool initialized = false;
+            bool open_requested = false;
+            bool close_requested = false;
+            bool minimized = false;
+            int format_idx = 0; // 0 = OSGB, 1 = PLY, 2 = Both
+            int preset_idx = 1; // 0 = Fast, 1 = Balanced, 2 = High
+            char dataset_buf[1024]{};
+            char output_buf[1024]{};
+            bool show_advanced = false;
+            float voxel_size = 0.0f;
+            float max_range = 0.0f;
+            float tile_size = 0.0f;
+            float texel_size = 0.0f;
+            int texture_size = 2048;
+            int extract_max_width = 1600;
+            int texture_max_width = 0;
+            bool respect_roi_cropbox = true;
+            bool osgb_write_metadata = true;
+            char osgb_srs_buf[128] = "ENU:0,0";
+            char osgb_origin_buf[128]{};
+            std::string inline_error;
+        } mesh_modal{};
+#endif
+
         int main_tab = 0; // 0 = 3D Viewport, 1 = Image Compare
         int prev_main_tab = 0;
         int last_render_w = 0;
@@ -209,6 +240,14 @@ namespace geosun::splat::gui {
         bool hasLoadedScene() const noexcept {
             return !session.params().dataset.data_path.empty() || session.hasStandaloneFile() ||
                    session.hasRenderableContent() || loading_status.active;
+        }
+
+        bool isMeshing() const noexcept {
+#ifdef GSPLAT_ENABLE_MESH
+            return mesh_flow.active();
+#else
+            return false;
+#endif
         }
 
         bool isDatasetScene() const noexcept {

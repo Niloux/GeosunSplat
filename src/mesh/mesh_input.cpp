@@ -312,7 +312,8 @@ namespace geosun::splat::mesh {
 
     } // namespace
 
-    std::expected<MeshInputScene, std::string> load_mesh_input(
+    std::expected<MeshInputScene, std::string> load_mesh_dataset_for_model(
+        std::unique_ptr<core::SplatData> model,
         const std::filesystem::path& model_path,
         const std::filesystem::path& data_path,
         const SplatMeshSettings& settings,
@@ -320,11 +321,10 @@ namespace geosun::splat::mesh {
         if (const auto valid = settings.validate(); !valid) {
             return std::unexpected(valid.error());
         }
-        std::error_code ec;
-        if (model_path.empty() || !core::native_fs::is_regular_file(model_path, ec)) {
-            return std::unexpected(std::format(
-                "Model file does not exist: '{}'", core::path_to_utf8(model_path)));
+        if (!model || model->size() == 0) {
+            return std::unexpected("Loaded splat model is empty");
         }
+        std::error_code ec;
         if (data_path.empty() || !core::native_fs::is_directory(data_path, ec)) {
             return std::unexpected(std::format(
                 "Dataset directory does not exist: '{}'", core::path_to_utf8(data_path)));
@@ -356,23 +356,9 @@ namespace geosun::splat::mesh {
             }
         }
 
-        auto model_loader = io::Loader::create();
-        auto loaded_model = model_loader->load(model_path);
-        if (!loaded_model) {
-            return std::unexpected(std::format(
-                "Failed to load model '{}': {}",
-                core::path_to_utf8(model_path),
-                loaded_model.error().format()));
-        }
-        auto* splat_ptr = std::get_if<std::shared_ptr<core::SplatData>>(&loaded_model->data);
-        if (!splat_ptr || !*splat_ptr || (*splat_ptr)->size() == 0) {
-            return std::unexpected(std::format(
-                "Loaded file '{}' is not a non-empty splat model",
-                core::path_to_utf8(model_path)));
-        }
-        out.model = ((*splat_ptr)->means_raw().device() == core::Device::CUDA)
-                        ? std::make_unique<core::SplatData>(std::move(**splat_ptr))
-                        : std::make_unique<core::SplatData>((*splat_ptr)->to(core::Device::CUDA));
+        out.model = (model->means_raw().device() == core::Device::CUDA)
+                        ? std::move(model)
+                        : std::make_unique<core::SplatData>(model->to(core::Device::CUDA));
 
         // Resolve requested mask mode before calling loadTrainingDataIntoScene so sidecar masks are scanned.
         core::param::MaskMode requested_mask_mode = settings.mask_mode;
@@ -436,6 +422,43 @@ namespace geosun::splat::mesh {
         }
         out.cameras = std::move(cameras);
         return out;
+    }
+
+    std::expected<MeshInputScene, std::string> load_mesh_input(
+        const std::filesystem::path& model_path,
+        const std::filesystem::path& data_path,
+        const SplatMeshSettings& settings,
+        const bool delivery_mode) {
+        if (const auto valid = settings.validate(); !valid) {
+            return std::unexpected(valid.error());
+        }
+        std::error_code ec;
+        if (model_path.empty() || !core::native_fs::is_regular_file(model_path, ec)) {
+            return std::unexpected(std::format(
+                "Model file does not exist: '{}'", core::path_to_utf8(model_path)));
+        }
+        if (data_path.empty() || !core::native_fs::is_directory(data_path, ec)) {
+            return std::unexpected(std::format(
+                "Dataset directory does not exist: '{}'", core::path_to_utf8(data_path)));
+        }
+
+        auto model_loader = io::Loader::create();
+        auto loaded_model = model_loader->load(model_path);
+        if (!loaded_model) {
+            return std::unexpected(std::format(
+                "Failed to load model '{}': {}",
+                core::path_to_utf8(model_path),
+                loaded_model.error().format()));
+        }
+        auto* splat_ptr = std::get_if<std::shared_ptr<core::SplatData>>(&loaded_model->data);
+        if (!splat_ptr || !*splat_ptr || (*splat_ptr)->size() == 0) {
+            return std::unexpected(std::format(
+                "Loaded file '{}' is not a non-empty splat model",
+                core::path_to_utf8(model_path)));
+        }
+        auto model = std::make_unique<core::SplatData>(std::move(**splat_ptr));
+        return load_mesh_dataset_for_model(
+            std::move(model), model_path, data_path, settings, delivery_mode);
     }
 
     std::expected<core::SplatData, std::string> filter_splats_for_mesh(

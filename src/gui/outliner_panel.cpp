@@ -272,7 +272,7 @@ namespace geosun::splat::gui {
                                 if (ImGui::Selectable(elided.c_str(), sel, ImGuiSelectableFlags_SpanAllColumns)) {
                                     ctx.nav.jumpToCamera(cam, idx, match_fov);
                                     ctx.nav.markDirty();
-                                    if (ctx.main_tab == 1) {
+                                    if (ctx.main_tab == 1 && !ctx.isMeshing()) {
                                         ctx.compare_panel.syncCameraIndex(idx);
                                     }
                                 }

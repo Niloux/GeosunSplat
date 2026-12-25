@@ -5,6 +5,9 @@
 #include "core/path_utils.hpp"
 #include "gui/app_context.hpp"
 #include "gui/gui_helpers.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "gui/mesh_modal.hpp"
+#endif
 #include "gui/theme.hpp"
 
 #include <imgui.h>
@@ -398,25 +401,77 @@ namespace geosun::splat::gui {
             }
 
             if (ctx.main_tab == 1 && !ctx.zen_mode) {
-                const bool match_cam_fov = (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera);
-                ctx.compare_panel.draw(
-                    ctx.host.device(),
-                    ctx.host.pointSampler(),
-                    ctx.renderer,
-                    ctx.session,
-                    cams,
-                    ctx.render_settings,
-                    dpi_scale,
-                    ImGui::GetTime(),
-                    ctx.banner_error,
-                    ctx.fonts.mono,
-                    [&](int idx) {
-                        if (idx >= 0 && idx < static_cast<int>(cams.size())) {
+                if (ctx.isMeshing()) {
+                    const float card_w = std::min(440.0f * dpi_scale, avail.x - 32.0f * dpi_scale);
+                    const float est_h = 160.0f * dpi_scale;
+                    const ImVec2 cpos(
+                        rect_min.x + (avail.x - card_w) * 0.5f,
+                        rect_min.y + (avail.y - est_h) * 0.5f);
+                    ImGui::SetCursorScreenPos(cpos);
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgSurface);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * dpi_scale, 20.0f * dpi_scale));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * dpi_scale);
+                    ImGui::BeginChild("##ComparePausedMeshCard", ImVec2(card_w, 0.0f),
+                                      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+                                      ImGuiWindowFlags_NoScrollbar);
+                    {
+                        const ImVec2 wmin = ImGui::GetWindowPos();
+                        const ImVec2 wmax(wmin.x + ImGui::GetWindowWidth(), wmin.y + ImGui::GetWindowHeight());
+                        ImDrawList* stage_dl = ImGui::GetWindowDrawList();
+                        stage_dl->AddRect(wmin, wmax, theme::colors::u32(theme::colors::kBorderStrong),
+                                          10.0f * dpi_scale, 0, 1.0f);
+                        if (ctx.fonts.ui_semibold)
+                            ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+                        ImGui::TextUnformatted("图像对比已临时暂停");
+                        if (ctx.fonts.ui_semibold)
+                            ImGui::PopFont();
+                        ImGui::Spacing();
+                        ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextSecondary);
+                        ImGui::TextWrapped("正在后台生成 Mesh / OSGB，为避免 GPU 显存与纹理并发冲突，图像对比视图将在任务完成后恢复。");
+                        ImGui::PopStyleColor();
+                        ImGui::Spacing();
+                        const float gap = ui_style.ItemSpacing.x;
+                        const float bw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+                        if (ImGui::Button("返回 3D 视口##CmpBackVp", ImVec2(bw, 0.0f))) {
                             ctx.main_tab = 0;
-                            ctx.nav.jumpToCamera(cams[idx], idx, match_cam_fov);
                         }
-                    },
-                    ctx.pause_viewport_during_training);
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+#ifdef GSPLAT_ENABLE_MESH
+                        ImGui::SameLine(0.0f, gap);
+                        theme::pushPrimaryButtonColors();
+                        if (ImGui::Button("查看进度 / 取消##CmpOpenMesh", ImVec2(bw, 0.0f))) {
+                            open_mesh_modal(ctx);
+                        }
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        theme::popButtonColors();
+#endif
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar(2);
+                    ImGui::PopStyleColor();
+                } else {
+                    const bool match_cam_fov = (ctx.render_settings.lens_mode == ViewportLensMode::MatchCamera);
+                    ctx.compare_panel.draw(
+                        ctx.host.device(),
+                        ctx.host.pointSampler(),
+                        ctx.renderer,
+                        ctx.session,
+                        cams,
+                        ctx.render_settings,
+                        dpi_scale,
+                        ImGui::GetTime(),
+                        ctx.banner_error,
+                        ctx.fonts.mono,
+                        [&](int idx) {
+                            if (idx >= 0 && idx < static_cast<int>(cams.size())) {
+                                ctx.main_tab = 0;
+                                ctx.nav.jumpToCamera(cams[idx], idx, match_cam_fov);
+                            }
+                        },
+                        ctx.pause_viewport_during_training);
+                }
                 ctx.nav.update(ctx.frame_dt);
             } else {
                 ImGui::InvisibleButton("##ViewportCanvas", avail,

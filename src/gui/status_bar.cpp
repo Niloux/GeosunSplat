@@ -4,6 +4,9 @@
 
 #include "gui/app_context.hpp"
 #include "gui/gui_helpers.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "gui/mesh_modal.hpp"
+#endif
 #include "gui/theme.hpp"
 
 #include <imgui.h>
@@ -159,6 +162,51 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
       }
       ImGui::PopFont();
     }
+
+#ifdef GSPLAT_ENABLE_MESH
+    if (ctx.isMeshing()) {
+      const auto snap = ctx.mesh_flow.snapshot();
+      const int pct = std::clamp(static_cast<int>(std::lround(snap.percent)), 0, 100);
+      const std::string pill_full = snap.cancel_requested
+                                        ? std::string("Mesh: 正在取消...")
+                                        : std::format("Mesh: {} {}%", mesh_stage_label_zh(snap.stage), pct);
+      ImGui::SameLine(0.0f, 14.0f * dpi);
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      const float avail_w = std::max(0.0f, right_start_x - ImGui::GetCursorPosX() - 12.0f * dpi);
+      const float pill_pad_x = 9.0f * dpi;
+      const float dot_slot = 12.0f * dpi;
+      const float pill_h = small_btn_h;
+      const std::string pill_txt = truncateUtf8ToWidth(pill_full, std::max(0.0f, avail_w - pill_pad_x * 2.0f - dot_slot));
+      if (!pill_txt.empty() && avail_w >= 88.0f * dpi) {
+        const ImVec2 tsz = ImGui::CalcTextSize(pill_txt.c_str());
+        const float pill_w = std::min(avail_w, tsz.x + pill_pad_x * 2.0f + dot_slot);
+        ImGui::SetCursorPosY(btn_y);
+        const ImVec2 pmin = ImGui::GetCursorScreenPos();
+        const ImVec2 pmax(pmin.x + pill_w, pmin.y + pill_h);
+        const bool clicked = ImGui::InvisibleButton("##MeshProgressPill", ImVec2(pill_w, pill_h));
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered) {
+          ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+          ImGui::SetTooltip("点击查看 Mesh / OSGB 生成进度或取消任务");
+        }
+        const float r = pill_h * 0.5f;
+        const ImVec4 fill = hovered ? theme::colors::kBgInteractiveHover : theme::colors::kAccentMuted;
+        const ImVec4 border = snap.cancel_requested ? theme::colors::kWarning : theme::colors::kAccentBorder;
+        dl->AddRectFilled(pmin, pmax, theme::colors::u32(fill), r);
+        dl->AddRect(pmin, pmax, theme::colors::u32(border), r, 0, 1.0f);
+        const ImVec4 dot_col = snap.cancel_requested ? theme::colors::kWarning : theme::colors::kAccentHover;
+        dl->AddCircleFilled(ImVec2(pmin.x + pill_pad_x + 2.5f * dpi, (pmin.y + pmax.y) * 0.5f),
+                            3.0f * dpi, theme::colors::u32(dot_col), 10);
+        dl->AddText(ImVec2(pmin.x + pill_pad_x + dot_slot, std::floor((pmin.y + pmax.y - tsz.y) * 0.5f + 0.5f)),
+                    theme::colors::u32(hovered ? theme::colors::kTextPrimary : theme::colors::kAccentHover),
+                    pill_txt.c_str());
+        if (clicked) {
+          open_mesh_modal(ctx);
+        }
+      }
+      ImGui::PopFont();
+    }
+#endif
 
     dl->PopClipRect();
 

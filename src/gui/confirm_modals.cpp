@@ -71,7 +71,7 @@ namespace geosun::splat::gui {
             ImGui::Separator();
             ImGui::Spacing();
 
-            const bool can_export = ctx.session.hasSplats() && !ctx.export_status.active;
+            const bool can_export = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.isMeshing();
             const float b_cancel_w = std::max(88.0f * dpi, ImGui::CalcTextSize("取消").x + style.FramePadding.x * 2.2f);
             const float b_exp_w = std::max(100.0f * dpi, ImGui::CalcTextSize("先去导出").x + style.FramePadding.x * 2.2f);
             const float b_ok_w = std::max(114.0f * dpi, ImGui::CalcTextSize("放弃并打开").x + style.FramePadding.x * 2.2f);
@@ -122,7 +122,7 @@ namespace geosun::splat::gui {
         if (ctx.closing_after_stop) {
             const auto st = ctx.stats.state;
             if (st != app::SessionState::Training && st != app::SessionState::Paused &&
-                !ctx.session.is_evaluating()) {
+                !ctx.session.is_evaluating() && !ctx.isMeshing()) {
                 ctx.closing_after_stop = false;
                 ctx.confirmed_close = true;
                 ctx.host.requestClose();
@@ -144,9 +144,11 @@ namespace geosun::splat::gui {
                 ImGui::Spacing();
                 const std::string msg = !st.finalizing_stage.empty()
                                             ? st.finalizing_stage
-                                            : (ctx.session.is_evaluating()
-                                                   ? std::string("正在取消手动评估并安全退出...")
-                                                   : std::string("正在停止训练并安全落盘检查点与日志..."));
+                                            : (ctx.isMeshing()
+                                                   ? std::string("正在取消 Mesh / OSGB 生成并清理暂存资源...")
+                                                   : (ctx.session.is_evaluating()
+                                                          ? std::string("正在取消手动评估并安全退出...")
+                                                          : std::string("正在停止训练并安全落盘检查点与日志...")));
                 ImGui::TextWrapped("%s", msg.c_str());
             } else if (st.state == app::SessionState::Training || st.state == app::SessionState::Paused) {
                 if (ctx.run_options.save_checkpoint) {
@@ -205,6 +207,32 @@ namespace geosun::splat::gui {
                 if (ImGui::IsItemHovered())
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 theme::popButtonColors();
+            } else if (ctx.isMeshing()) {
+                ImGui::TextWrapped("当前正在后台生成 Mesh / OSGB，确定要取消任务并安全退出吗？");
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+
+                const float b_cancel_w = std::max(96.0f * dpi, ImGui::CalcTextSize("继续等待").x + style.FramePadding.x * 2.2f);
+                const float b_ok_w = std::max(120.0f * dpi, ImGui::CalcTextSize("取消并退出").x + style.FramePadding.x * 2.2f);
+                const float total_w = b_cancel_w + style.ItemSpacing.x + b_ok_w;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - total_w));
+                if (ImGui::Button("继续等待##CloseMeshWait", ImVec2(b_cancel_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                    ImGui::CloseCurrentPopup();
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SameLine();
+                theme::pushDangerButtonColors();
+                if (ImGui::Button("取消并退出##CloseMeshAbort", ImVec2(b_ok_w, 0.0f))) {
+#ifdef GSPLAT_ENABLE_MESH
+                    ctx.mesh_flow.requestCancel();
+#endif
+                    ctx.closing_after_stop = true;
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                theme::popButtonColors();
             } else if (ctx.session.isExporting()) {
                 ImGui::TextWrapped("当前正在导出模型文件，强行退出可能导致导出文件不完整。确定要中止并退出吗？");
                 ImGui::Spacing();
@@ -244,7 +272,7 @@ namespace geosun::splat::gui {
                 ImGui::Separator();
                 ImGui::Spacing();
 
-                const bool can_export = ctx.session.hasSplats() && !ctx.export_status.active;
+                const bool can_export = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.isMeshing();
                 const float b_cancel_w = std::max(88.0f * dpi, ImGui::CalcTextSize("取消").x + style.FramePadding.x * 2.2f);
                 const float b_exp_w = std::max(100.0f * dpi, ImGui::CalcTextSize("先去导出").x + style.FramePadding.x * 2.2f);
                 const float b_ok_w = std::max(104.0f * dpi, ImGui::CalcTextSize("直接退出").x + style.FramePadding.x * 2.2f);

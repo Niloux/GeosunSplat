@@ -55,6 +55,16 @@ add_library(gsplat_gui STATIC
     viewport_stage.cpp
 )
 
+if(GSPLAT_ENABLE_MESH)
+    target_sources(gsplat_gui PRIVATE
+        mesh_flow.hpp
+        mesh_flow.cpp
+        mesh_modal.hpp
+        mesh_modal.cpp
+    )
+    target_link_libraries(gsplat_gui PRIVATE gsplat_mesh)
+endif()
+
 target_include_directories(gsplat_gui
     PUBLIC
         ${CMAKE_SOURCE_DIR}/src

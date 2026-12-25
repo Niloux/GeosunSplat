@@ -6,6 +6,9 @@
 #include "gui/app_context.hpp"
 #include "gui/export_modal.hpp"
 #include "gui/gui_helpers.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "gui/mesh_modal.hpp"
+#endif
 #include "gui/start_train_modal.hpp"
 #include "gui/telemetry_math.hpp"
 #include "gui/theme.hpp"
@@ -57,9 +60,10 @@ namespace geosun::splat::gui {
             const bool has_eval = ctx.session.hasTrainer() && ctx.session.manual_eval_view_count() > 0;
             const bool evaluating = ctx.session.is_evaluating();
             const bool exporting = ctx.export_status.active;
+            const bool meshing = ctx.isMeshing();
 
             struct PostBtn {
-                int kind = 0; // 0=dir, 1=export, 2=resume, 3=eval
+                int kind = 0; // 0=dir, 1=export, 2=resume, 3=eval, 4=mesh
                 const char* label = "";
                 const char* short_label = "";
                 const char* id = "";
@@ -67,15 +71,19 @@ namespace geosun::splat::gui {
                 bool disabled = false;
             };
             std::vector<PostBtn> btns;
-            btns.reserve(4);
+            btns.reserve(5);
             if (has_dir)
                 btns.push_back({0, "输出目录", "目录", "##PostOpenOut", theme::IconType::Folder, false});
             btns.push_back({1, "导出", "导出", "##PostExport", theme::IconType::Export,
-                            !ctx.session.hasSplats() || exporting || evaluating});
+                            !ctx.session.hasSplats() || exporting || evaluating || meshing});
+#ifdef GSPLAT_ENABLE_MESH
+            btns.push_back({4, meshing ? "进度" : "Mesh", meshing ? "进度" : "Mesh", "##PostMesh",
+                            theme::IconType::Layers, !meshing && (!ctx.session.hasSplats() || exporting || evaluating)});
+#endif
             if (has_ckpt)
-                btns.push_back({2, "续训", "续训", "##PostResume", theme::IconType::Play, exporting || evaluating});
+                btns.push_back({2, "续训", "续训", "##PostResume", theme::IconType::Play, exporting || evaluating || meshing});
             if (has_eval)
-                btns.push_back({3, "评估", "评估", "##PostEval", theme::IconType::Chart, exporting || evaluating});
+                btns.push_back({3, "评估", "评估", "##PostEval", theme::IconType::Chart, exporting || evaluating || meshing});
             if (btns.empty())
                 return;
 
@@ -123,6 +131,8 @@ namespace geosun::splat::gui {
                         ImGui::SetTooltip("从已保存的 .resume 检查点继续训练");
                     else if (b.kind == 3)
                         ImGui::SetTooltip("%s", buildManualEvalTooltip(ctx).c_str());
+                    else if (b.kind == 4)
+                        ImGui::SetTooltip("%s", meshing ? "查看 Mesh / OSGB 生成进度或取消任务" : "生成 Mesh / OSGB 网格成果");
                 }
                 ImGui::EndDisabled();
                 if (clicked) {
@@ -134,6 +144,10 @@ namespace geosun::splat::gui {
                         open_start_train_modal(ctx, false, saved_ckpt);
                     else if (b.kind == 3)
                         triggerManualEval(ctx);
+#ifdef GSPLAT_ENABLE_MESH
+                    else if (b.kind == 4)
+                        open_mesh_modal(ctx);
+#endif
                 }
             }
         }
@@ -151,12 +165,13 @@ namespace geosun::splat::gui {
             const bool paused = (st.state == app::SessionState::Paused);
             const bool stopping = ctx.session.isStopping();
             const bool evaluating = ctx.session.is_evaluating();
+            const bool meshing = ctx.isMeshing();
 
             const float stop_w = std::max((compact ? 54.0f : 60.0f) * dpi, theme::iconTextButtonWidth("停止"));
             const float rst_w = std::max((compact ? 54.0f : 60.0f) * dpi, theme::iconTextButtonWidth("重置"));
             const float primary_w = std::max(72.0f * dpi, row_w - stop_w - rst_w - ui_style.ItemSpacing.x * 2.0f);
 
-            const bool primary_disabled = (exp_st.active && !running) || evaluating || stopping;
+            const bool primary_disabled = (exp_st.active && !running) || evaluating || stopping || meshing;
             ImGui::BeginDisabled(primary_disabled);
             if (running)
                 theme::pushRestrainedCtaColors();
@@ -191,7 +206,8 @@ namespace geosun::splat::gui {
 
             ImGui::SameLine();
             const bool can_reset =
-                !exp_st.active && !evaluating && !stopping && (ctx.session.hasTrainer() || ctx.session.hasRenderableContent());
+                !exp_st.active && !evaluating && !stopping && !meshing &&
+                (ctx.session.hasTrainer() || ctx.session.hasRenderableContent());
             ImGui::BeginDisabled(!can_reset);
             if (theme::iconTextButton("重置", theme::IconType::Reset, ImVec2(rst_w, 0.0f))) {
                 if (running || paused || st.iteration > 0)
@@ -886,7 +902,7 @@ namespace geosun::splat::gui {
 
                 if (show_paused_eval) {
                     ImGui::Dummy(ImVec2(0.0f, 7.0f * dpi));
-                    ImGui::BeginDisabled(evaluating || ctx.export_status.active || ctx.session.isTrainerBusyForModelOps());
+                    ImGui::BeginDisabled(evaluating || ctx.export_status.active || ctx.isMeshing() || ctx.session.isTrainerBusyForModelOps());
                     if (theme::iconTextButton("手动评估当前模型##StudioPausedEval", theme::IconType::Chart, ImVec2(card_w, 0.0f))) {
                         triggerManualEval(ctx);
                     }
@@ -909,7 +925,12 @@ namespace geosun::splat::gui {
             const float dpi = ctx.dpi_scale;
             const auto ms = ctx.session.modelSummary();
             const auto& exp_st = ctx.export_status;
+            const bool meshing = ctx.isMeshing();
+#ifdef GSPLAT_ENABLE_MESH
+            const float bottom_h = ImGui::GetFrameHeight() * 3.0f + style.ItemSpacing.y * 7.0f + 3.0f * dpi;
+#else
             const float bottom_h = ImGui::GetFrameHeight() * 2.0f + style.ItemSpacing.y * 5.0f + 3.0f * dpi;
+#endif
             const float scroll_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - bottom_h);
 
             ImGui::BeginChild("##StudioPlyScroll", ImVec2(-1.0f, scroll_h), ImGuiChildFlags_None);
@@ -961,13 +982,22 @@ namespace geosun::splat::gui {
             ImGui::Separator();
             ImGui::Spacing();
             const float avail_w = ImGui::GetContentRegionAvail().x;
-            ImGui::BeginDisabled(!ctx.session.hasSplats() || exp_st.active);
+            ImGui::BeginDisabled(!ctx.session.hasSplats() || exp_st.active || meshing);
             theme::pushRestrainedCtaColors();
             if (theme::iconTextButton("转换 / 导出模型 (PLY · SOG)", theme::IconType::Export, ImVec2(avail_w, 0.0f))) {
                 open_export_modal(ctx, 0);
             }
             theme::popRestrainedCtaColors();
             ImGui::EndDisabled();
+#ifdef GSPLAT_ENABLE_MESH
+            ImGui::Spacing();
+            ImGui::BeginDisabled(!meshing && (!ctx.session.hasSplats() || exp_st.active));
+            if (theme::iconTextButton(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
+                                      theme::IconType::Layers, ImVec2(avail_w, 0.0f))) {
+                open_mesh_modal(ctx);
+            }
+            ImGui::EndDisabled();
+#endif
             ImGui::Spacing();
             ImGui::BeginDisabled(!ctx.viewport_tex.valid());
             if (theme::iconTextButton("保存当前视口截图 (.png)", theme::IconType::Camera, ImVec2(avail_w, 0.0f))) {
@@ -1037,6 +1067,11 @@ namespace geosun::splat::gui {
 
                 const float item_sp = style.ItemSpacing.y;
                 float foot_h = ImGui::GetFrameHeight() + item_sp * 3.0f + 1.0f + 2.0f * dpi;
+#ifdef GSPLAT_ENABLE_MESH
+                if (!is_ds) {
+                    foot_h += ImGui::GetFrameHeight() + item_sp;
+                }
+#endif
                 if (show_compact_status) {
                     foot_h += mono_small_lh + item_sp + 8.5f * dpi + item_sp + item_sp;
                     if (show_finalizing)
@@ -1211,7 +1246,7 @@ namespace geosun::splat::gui {
                     }
                     drawTrainActionRow(ctx, row_w, true, request_reset_modal);
                     if (show_paused_eval) {
-                        ImGui::BeginDisabled(evaluating || ctx.export_status.active || ctx.session.isTrainerBusyForModelOps());
+                        ImGui::BeginDisabled(evaluating || ctx.export_status.active || ctx.isMeshing() || ctx.session.isTrainerBusyForModelOps());
                         if (theme::iconTextButton("手动评估当前模型##LabPausedEval", theme::IconType::Chart, ImVec2(row_w, 0.0f))) {
                             triggerManualEval(ctx);
                         }
@@ -1223,8 +1258,9 @@ namespace geosun::splat::gui {
                         drawPostRunActionRow(ctx, row_w, true);
                     }
                 } else {
+                    const bool meshing = ctx.isMeshing();
                     const float half_w = (row_w - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-                    ImGui::BeginDisabled(!ctx.session.hasSplats() || ctx.export_status.active);
+                    ImGui::BeginDisabled(!ctx.session.hasSplats() || ctx.export_status.active || meshing);
                     theme::pushRestrainedCtaColors();
                     if (theme::iconTextButton("导出模型", theme::IconType::Export, ImVec2(half_w, 0.0f))) {
                         open_export_modal(ctx, 0);
@@ -1247,6 +1283,14 @@ namespace geosun::splat::gui {
                         }
                     }
                     ImGui::EndDisabled();
+#ifdef GSPLAT_ENABLE_MESH
+                    ImGui::BeginDisabled(!meshing && (!ctx.session.hasSplats() || ctx.export_status.active));
+                    if (theme::iconTextButton(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
+                                              theme::IconType::Layers, ImVec2(row_w, 0.0f))) {
+                        open_mesh_modal(ctx);
+                    }
+                    ImGui::EndDisabled();
+#endif
                 }
             }
             ImGui::EndChild();

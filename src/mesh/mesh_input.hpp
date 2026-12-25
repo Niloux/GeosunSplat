@@ -36,6 +36,16 @@ namespace geosun::splat::mesh {
         std::shared_ptr<const io::SceneBundle> scene_bundle;
     };
 
+    // Loads dataset metadata, native-resolution cameras (resize_factor = 1, max_width = 0),
+    // rolling shutter parameters, roi_cropbox, and mask policy for an already-loaded model.
+    // When delivery_mode is true, scene.dat is mandatory.
+    [[nodiscard]] std::expected<MeshInputScene, std::string> load_mesh_dataset_for_model(
+        std::unique_ptr<core::SplatData> model,
+        const std::filesystem::path& model_path,
+        const std::filesystem::path& data_path,
+        const SplatMeshSettings& settings,
+        bool delivery_mode);
+
     // Loads a trained .ply/.sog model and dataset metadata without instantiating Trainer.
     // When delivery_mode is true, scene.dat is mandatory. Always forces resize_factor = 1
     // and probes native camera dimensions cleanly.

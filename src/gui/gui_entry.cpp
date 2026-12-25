@@ -15,6 +15,9 @@
 #include "gui/export_modal.hpp"
 #include "gui/gui_helpers.hpp"
 #include "gui/image_compare.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "gui/mesh_modal.hpp"
+#endif
 #include "gui/nav_camera.hpp"
 #include "gui/outliner_panel.hpp"
 #include "gui/params_panel.hpp"
@@ -184,6 +187,11 @@ namespace geosun::splat::gui {
         }
 
         host.setDropCallback([&](const std::vector<std::filesystem::path>& paths) {
+            if (ctx.isMeshing()) {
+                ctx.banner_error = "正在生成 Mesh / OSGB，请等待完成或取消后再拖放打开文件";
+                ctx.showToast(ctx.banner_error, ImGui::GetTime(), ToastLevel::Warning);
+                return;
+            }
             auto lower_ext = [](const std::filesystem::path& p) {
                 std::string ext = geosun::splat::core::path_to_utf8(p.extension());
                 for (char& c : ext) {
@@ -232,6 +240,9 @@ namespace geosun::splat::gui {
 
         host.setMinimizedTickCallback([&](float dt) {
             session.pollUpdates(static_cast<double>(dt));
+#ifdef GSPLAT_ENABLE_MESH
+            ctx.mesh_flow.tick(0.0);
+#endif
         });
 
         host.setCloseCheckCallback([&]() -> bool {
@@ -239,7 +250,8 @@ namespace geosun::splat::gui {
                 return true;
             const auto st = session.stats().state;
             if (st == app::SessionState::Training || st == app::SessionState::Paused ||
-                session.is_evaluating() || session.isExporting() || ctx.has_unexported_result) {
+                session.is_evaluating() || session.isExporting() || ctx.isMeshing() ||
+                ctx.has_unexported_result) {
                 ctx.show_close_confirm_modal = true;
                 return false;
             }
@@ -357,6 +369,37 @@ namespace geosun::splat::gui {
                     ctx.export_status.last_error ? ToastLevel::Error : ToastLevel::Success);
             }
             ctx.prev_export_active = ctx.export_status.active;
+
+#ifdef GSPLAT_ENABLE_MESH
+            ctx.mesh_flow.tick(now_sec);
+            if (const auto mesh_done = ctx.mesh_flow.consumeCompletion(); mesh_done.has_value()) {
+                if (mesh_done->succeeded) {
+                    std::string msg = std::format("Mesh 生成完成（用时 {}）", formatDuration(mesh_done->elapsed_seconds));
+                    if (!mesh_done->osgb_path.empty() && !mesh_done->ply_path.empty()) {
+                        msg += " · 已输出 OSGB 与 PLY";
+                    } else if (!mesh_done->osgb_path.empty()) {
+                        msg += " · 已输出 OSGB";
+                    } else if (!mesh_done->ply_path.empty()) {
+                        msg += " · 已输出 PLY";
+                    }
+                    ctx.mesh_modal.inline_error.clear();
+                    ctx.mesh_modal.minimized = false;
+                    ctx.mesh_modal.close_requested = true;
+                    ctx.showToast(msg, now_sec, ToastLevel::Success, mesh_done->action_dir);
+                } else if (mesh_done->cancelled) {
+                    ctx.mesh_modal.inline_error.clear();
+                    ctx.mesh_modal.minimized = false;
+                    ctx.mesh_modal.close_requested = true;
+                    ctx.showToast("已取消 Mesh 生成任务", now_sec, ToastLevel::Info);
+                } else {
+                    const std::string err_msg = mesh_done->error.empty() ? std::string("未知错误") : mesh_done->error;
+                    ctx.mesh_modal.inline_error = err_msg;
+                    ctx.mesh_modal.minimized = false;
+                    ctx.banner_error = "Mesh 生成失败: " + err_msg;
+                    ctx.showToast(ctx.banner_error, now_sec, ToastLevel::Error);
+                }
+            }
+#endif
 
             if (now_sec - ctx.last_vram_poll_sec >= 0.5) {
                 const auto dxgi_vram = host.queryProcessVram();
@@ -511,10 +554,16 @@ namespace geosun::splat::gui {
                     }
                     if (no_mods_or_shift && !ctx.zen_mode && ImGui::IsKeyPressed(ImGuiKey_Tab) &&
                         !viewport_bridge.cameras().empty()) {
-                        ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
+                        if (ctx.main_tab == 0 && ctx.isMeshing()) {
+                            ctx.showToast("正在生成 Mesh / OSGB，已临时禁用图像对比视图",
+                                          ImGui::GetTime(), ToastLevel::Warning);
+                        } else {
+                            ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
+                        }
                     }
                     if (no_mods_or_shift && ImGui::IsKeyPressed(ImGuiKey_Space) &&
-                        !ctx.loading_status.active && ctx.isDatasetScene() && !session.is_evaluating()) {
+                        !ctx.loading_status.active && ctx.isDatasetScene() &&
+                        !session.is_evaluating() && !ctx.isMeshing()) {
                         if (ctx.stats.state == app::SessionState::Training) {
                             session.pauseTraining();
                         } else if (ctx.stats.state == app::SessionState::Paused) {
@@ -553,7 +602,7 @@ namespace geosun::splat::gui {
                 }
             }
 
-            if (ctx.main_tab == 1 && ctx.prev_main_tab != 1 && nav.lockedCameraIndex() >= 0) {
+            if (ctx.main_tab == 1 && ctx.prev_main_tab != 1 && nav.lockedCameraIndex() >= 0 && !ctx.isMeshing()) {
                 compare_panel.syncCameraIndex(nav.lockedCameraIndex());
             }
             ctx.prev_main_tab = ctx.main_tab;
@@ -625,6 +674,9 @@ namespace geosun::splat::gui {
                 draw_status_bar(ctx, status_bar_y, status_bar_h);
             draw_toast_overlay(ctx, center_x + center_w, body_y + body_h);
             draw_export_modal(ctx);
+#ifdef GSPLAT_ENABLE_MESH
+            draw_mesh_modal(ctx);
+#endif
             draw_start_train_modal(ctx);
             draw_confirm_modals(ctx);
             draw_shortcuts_modal(ctx);
@@ -659,6 +711,10 @@ namespace geosun::splat::gui {
         ctx.ui_state.show_hud = ctx.show_hud;
         saveUiState(ctx.ui_state);
 
+#ifdef GSPLAT_ENABLE_MESH
+        // Strictly stop and join MeshFlow worker BEFORE tearing down TrainingSession.
+        ctx.mesh_flow.shutdown();
+#endif
         session.shutdown();
         viewport_tex.reset();
         compare_panel.resetResources();

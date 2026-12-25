@@ -33,7 +33,8 @@ namespace geosun::splat::gui {
 
     bool GuiAppContext::needsReplaceConfirm() const noexcept {
         return has_unexported_result && !session.isLoading() &&
-               !session.isTraining() && !session.isExporting() && !session.is_evaluating();
+               !session.isTraining() && !session.isExporting() && !session.is_evaluating() &&
+               !isMeshing();
     }
 
     void GuiAppContext::queueReplaceAction(PendingSceneAction action) {
@@ -114,6 +115,11 @@ namespace geosun::splat::gui {
     void GuiAppContext::openDataset(const std::filesystem::path& dir, bool auto_load_config, bool skip_confirm) {
         if (dir.empty())
             return;
+        if (isMeshing()) {
+            banner_error = "正在生成 Mesh / OSGB，请等待完成或取消后再打开数据集";
+            showToast(banner_error, ImGui::GetTime(), ToastLevel::Warning);
+            return;
+        }
         if (!skip_confirm && needsReplaceConfirm()) {
             queueReplaceAction(PendingSceneAction{
                 .active = true,
@@ -135,6 +141,11 @@ namespace geosun::splat::gui {
     void GuiAppContext::openConfig(const std::filesystem::path& file) {
         if (file.empty())
             return;
+        if (isMeshing()) {
+            banner_error = "正在生成 Mesh / OSGB，请等待完成或取消后再加载配置文件";
+            showToast(banner_error, ImGui::GetTime(), ToastLevel::Warning);
+            return;
+        }
         if (session.isTraining() || session.isLoading() || session.is_evaluating()) {
             banner_error = "请先停止训练、取消评估或等待加载完成后再加载配置文件";
             return;
@@ -157,6 +168,11 @@ namespace geosun::splat::gui {
     void GuiAppContext::openFile(const std::filesystem::path& file, bool skip_confirm) {
         if (file.empty())
             return;
+        if (isMeshing()) {
+            banner_error = "正在生成 Mesh / OSGB，请等待完成或取消后再打开模型文件";
+            showToast(banner_error, ImGui::GetTime(), ToastLevel::Warning);
+            return;
+        }
         if (!isSupportedStandaloneFile(file)) {
             banner_error = "不支持的文件格式（仅支持 .ply / .sog / .resume）";
             return;
@@ -229,6 +245,11 @@ namespace geosun::splat::gui {
     }
 
     bool GuiAppContext::requestStartTraining() {
+        if (isMeshing()) {
+            banner_error = "正在生成 Mesh / OSGB，请等待完成或取消后再启动训练";
+            showToast(banner_error, ImGui::GetTime(), ToastLevel::Warning);
+            return false;
+        }
         if (session.isLoading() || session.isTraining() || session.isExporting() || session.is_evaluating()) {
             return false;
         }
@@ -265,6 +286,12 @@ namespace geosun::splat::gui {
         const std::filesystem::path& resume_ckpt,
         const bool clean_existing,
         std::string& error_out) {
+        if (isMeshing()) {
+            error_out = "正在生成 Mesh / OSGB，请等待完成或取消后再启动训练";
+            banner_error = error_out;
+            showToast(error_out, ImGui::GetTime(), ToastLevel::Warning);
+            return false;
+        }
         if (clean_existing && !opts.output_dir.empty()) {
             if (auto clean_res = app::RunArtifacts::clean_run_artifacts_for_overwrite(
                     opts.output_dir, opts.output_stem, resume_ckpt);
@@ -370,6 +397,11 @@ namespace geosun::splat::gui {
     }
 
     bool GuiAppContext::resetTraining() {
+        if (isMeshing()) {
+            banner_error = "正在生成 Mesh / OSGB，请等待完成或取消后再重置训练";
+            showToast(banner_error, ImGui::GetTime(), ToastLevel::Warning);
+            return false;
+        }
         std::string err;
         if (!session.resetTraining(err)) {
             banner_error = err;

@@ -6,6 +6,9 @@
 #include "gui/app_context.hpp"
 #include "gui/export_modal.hpp"
 #include "gui/gui_helpers.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "gui/mesh_modal.hpp"
+#endif
 #include "gui/start_train_modal.hpp"
 #include "gui/theme.hpp"
 
@@ -95,6 +98,7 @@ namespace geosun::splat::gui {
         const bool loaded = ctx.hasLoadedScene();
         const bool has_cams = !ctx.viewport_bridge.cameras().empty();
         const bool is_ds = ctx.isDatasetScene();
+        const bool meshing = ctx.isMeshing();
 
         if (is_ds) {
             all.push_back({
@@ -121,7 +125,9 @@ namespace geosun::splat::gui {
 
         if (has_cams) {
             all.push_back({"切换到 3D 视口", "视图", "Tab", [&]() { ctx.main_tab = 0; ctx.zen_mode = false; }});
-            all.push_back({"切换到 GT 图像对比视图", "视图", "Tab", [&]() { ctx.main_tab = 1; ctx.zen_mode = false; }});
+            if (!meshing) {
+                all.push_back({"切换到 GT 图像对比视图", "视图", "Tab", [&]() { ctx.main_tab = 1; ctx.zen_mode = false; }});
+            }
         }
 
         if (ctx.session.hasRenderableContent()) {
@@ -138,22 +144,24 @@ namespace geosun::splat::gui {
         if (is_ds) {
             const bool running = (ctx.stats.state == app::SessionState::Training);
             const bool paused = (ctx.stats.state == app::SessionState::Paused);
-            all.push_back({
-                running ? "暂停训练" : (paused ? "继续训练" : "开始训练"),
-                "训练", "Space",
-                [&ctx]() {
-                    if (ctx.loading_status.active)
-                        return;
-                    const auto cur = ctx.stats.state;
-                    if (cur == app::SessionState::Training) {
-                        ctx.session.pauseTraining();
-                    } else if (cur == app::SessionState::Paused) {
-                        if (!ctx.export_status.active && !ctx.session.is_evaluating())
+            if (!meshing) {
+                all.push_back({
+                    running ? "暂停训练" : (paused ? "继续训练" : "开始训练"),
+                    "训练", "Space",
+                    [&ctx]() {
+                        if (ctx.loading_status.active || ctx.isMeshing())
+                            return;
+                        const auto cur = ctx.stats.state;
+                        if (cur == app::SessionState::Training) {
                             ctx.session.pauseTraining();
-                    } else if (!ctx.export_status.active && !ctx.session.is_evaluating()) {
-                        ctx.startTraining();
-                    }
-                }});
+                        } else if (cur == app::SessionState::Paused) {
+                            if (!ctx.export_status.active && !ctx.session.is_evaluating())
+                                ctx.session.pauseTraining();
+                        } else if (!ctx.export_status.active && !ctx.session.is_evaluating()) {
+                            ctx.startTraining();
+                        }
+                    }});
+            }
             if (running || paused) {
                 all.push_back({"停止训练 (保留当前模型)", "训练", "", [&ctx]() { ctx.session.requestStopTraining(); }});
             }
@@ -206,24 +214,35 @@ namespace geosun::splat::gui {
         }
         all.push_back({"底部遥测：实时日志终端", "诊断", "`", [&]() { ctx.bottom_dock_open = true; ctx.zen_mode = false; ctx.bottom_dock_tab = 2; }});
 
-        all.push_back({"打开场景数据集 (SceneBundle / COLMAP)...", "文件", "", [&]() {
-            ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
-        }});
-        all.push_back({"打开独立模型 (.ply / .sog / .resume)...", "文件", "", [&]() {
-            ctx.openFile(D3D11Host::pickOpenFile(
-                ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
-                L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
-        }});
-        all.push_back({"加载训练配置 JSON...", "文件", "", [&]() {
-            ctx.openConfig(D3D11Host::pickOpenFile(
-                ctx.host.hwnd(), L"加载训练配置 JSON", L"JSON 配置文件 (*.json)", L"*.json"));
-        }});
+        if (!meshing) {
+            all.push_back({"打开场景数据集 (SceneBundle / COLMAP)...", "文件", "", [&]() {
+                ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
+            }});
+            all.push_back({"打开独立模型 (.ply / .sog / .resume)...", "文件", "", [&]() {
+                ctx.openFile(D3D11Host::pickOpenFile(
+                    ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
+                    L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
+            }});
+            all.push_back({"加载训练配置 JSON...", "文件", "", [&]() {
+                ctx.openConfig(D3D11Host::pickOpenFile(
+                    ctx.host.hwnd(), L"加载训练配置 JSON", L"JSON 配置文件 (*.json)", L"*.json"));
+            }});
+        }
 
         if (ctx.session.hasSplats() && !ctx.export_status.active &&
-            !ctx.loading_status.active && !ctx.session.is_evaluating()) {
+            !ctx.loading_status.active && !ctx.session.is_evaluating() && !meshing) {
             all.push_back({"导出 3DGS PLY 模型 (.ply)...", "导出", "", [&]() { open_export_modal(ctx, 0); }});
             all.push_back({"导出压缩 SOG 模型 (.sog)...", "导出", "", [&]() { open_export_modal(ctx, 1); }});
         }
+#ifdef GSPLAT_ENABLE_MESH
+        if (meshing || (ctx.session.hasSplats() && !ctx.export_status.active &&
+                        !ctx.loading_status.active && !ctx.session.is_evaluating())) {
+            all.push_back({
+                meshing ? "查看 Mesh / OSGB 进度…" : "Generate Mesh / OSGB…",
+                "导出", "",
+                [&ctx]() { open_mesh_modal(ctx); }});
+        }
+#endif
         const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
                                    ? ctx.compare_panel.primaryExportTexture()
                                    : &ctx.viewport_tex;
@@ -248,19 +267,21 @@ namespace geosun::splat::gui {
         all.push_back({"重置界面缩放 (100%)", "界面", "Ctrl+0", [&]() { ctx.resetUiScale(); }});
         all.push_back({"打开快捷键速查表", "帮助", "F1", [&]() { ctx.show_shortcuts_modal = true; }});
 
-        for (const auto& rec : ctx.ui_state.recent) {
-            const auto p = geosun::splat::core::utf8_to_path(rec.path);
-            const std::string name = geosun::splat::core::path_to_utf8(p.filename().empty() ? p : p.filename());
-            all.push_back({
-                std::format("打开最近: {}", name),
-                rec.is_dataset ? "最近数据集" : "最近模型",
-                "",
-                [&, p, is_d = rec.is_dataset]() {
-                    if (is_d)
-                        ctx.openDataset(p);
-                    else
-                        ctx.openFile(p);
-                }});
+        if (!meshing) {
+            for (const auto& rec : ctx.ui_state.recent) {
+                const auto p = geosun::splat::core::utf8_to_path(rec.path);
+                const std::string name = geosun::splat::core::path_to_utf8(p.filename().empty() ? p : p.filename());
+                all.push_back({
+                    std::format("打开最近: {}", name),
+                    rec.is_dataset ? "最近数据集" : "最近模型",
+                    "",
+                    [&, p, is_d = rec.is_dataset]() {
+                        if (is_d)
+                            ctx.openDataset(p);
+                        else
+                            ctx.openFile(p);
+                    }});
+            }
         }
 
         const std::string_view q(query_buf);
@@ -281,7 +302,7 @@ namespace geosun::splat::gui {
                             if (i >= 0 && i < static_cast<int>(cv.size())) {
                                 ctx.nav.jumpToCamera(cv[i], i, match_fov);
                                 ctx.nav.markDirty();
-                                if (ctx.main_tab == 1)
+                                if (ctx.main_tab == 1 && !ctx.isMeshing())
                                     ctx.compare_panel.syncCameraIndex(i);
                             }
                         }});

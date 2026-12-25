@@ -315,9 +315,15 @@ namespace geosun::splat::gui {
         ImGui::Spacing();
 
         const bool is_training = (ctx.stats.state == app::SessionState::Training);
+        const bool is_meshing = ctx.isMeshing();
         if (is_training) {
             ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kWarning);
             ImGui::TextWrapped("训练进行中，请先暂停或停止训练后再导出。");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+        } else if (is_meshing) {
+            ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kWarning);
+            ImGui::TextWrapped("Mesh / OSGB 生成进行中，请等待完成或取消后再导出。");
             ImGui::PopStyleColor();
             ImGui::Spacing();
         }
@@ -332,7 +338,7 @@ namespace geosun::splat::gui {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         ImGui::SameLine();
 
-        const bool can_export = ctx.session.hasSplats() && !is_training && !ctx.export_status.active && !ctx.loading_status.active;
+        const bool can_export = ctx.session.hasSplats() && !is_training && !is_meshing && !ctx.export_status.active && !ctx.loading_status.active;
         ImGui::BeginDisabled(!can_export);
         theme::pushPrimaryButtonColors();
         if (ImGui::Button("开始导出", ImVec2(btn_w, 0.0f))) {
