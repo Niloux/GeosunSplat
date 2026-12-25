@@ -779,6 +779,56 @@ namespace {
         }
     }
 
+    TEST(MeshCleanupTest, ThinPieceSeamsChainedCollapseValidatesInheritedFaces) {
+        // Builds a manifold planar patch with chained short edges w(0)->u(1)->v(2)
+        // (both length 0.05). All of u's original incident faces degenerate during
+        // w->u or u->v, while inherited face f0=(w, a, b) stays positive for w->u
+        // and flips negative if u->v runs.
+        for (const int axis : {2, 1}) {
+            auto map_pt = [axis](const float s, const float t, const float n) -> glm::vec3 {
+                glm::vec3 p(0.0f);
+                p[(axis + 1) % 3] = s;
+                p[(axis + 2) % 3] = t;
+                p[axis] = n;
+                return p;
+            };
+
+            mesh::TriangleMesh m;
+            m.vertices = {
+                map_pt(0.44f, 0.50f, 0.0f), // 0: w (interior)
+                map_pt(0.49f, 0.50f, 0.0f), // 1: u (interior)
+                map_pt(0.54f, 0.50f, 0.0f), // 2: v (boundary)
+                map_pt(0.52f, 0.56f, 0.0f), // 3: a (boundary)
+                map_pt(0.52f, 0.70f, 0.0f), // 4: b (boundary)
+                map_pt(0.49f, 0.30f, 0.0f), // 5: c (boundary)
+                map_pt(0.35f, 0.50f, 0.0f), // 6: d (boundary)
+            };
+            m.faces = {
+                {0u, 3u, 4u}, // f0: inherited from w; flips if u->v runs
+                {0u, 1u, 3u}, // f1: degenerates on w->u
+                {1u, 2u, 3u}, // f2: degenerates on u->v
+                {0u, 5u, 1u}, // f3: degenerates on w->u
+                {1u, 5u, 2u}, // f4: degenerates on u->v
+                {0u, 4u, 6u}, // f5: keeps w interior
+                {0u, 6u, 5u}, // f6: keeps w interior
+            };
+
+            const std::size_t collapses = mesh::thin_piece_seams(
+                m, axis, /*max_edge_len=*/0.06f, /*plane_tol=*/1e-3f);
+            EXPECT_EQ(collapses, 1u) << "axis=" << axis << " (w->u allowed, u->v must be rejected)";
+            EXPECT_EQ(m.faces.size(), 5u) << "axis=" << axis;
+
+            const int a1 = (axis + 1) % 3;
+            const int a2 = (axis + 2) % 3;
+            for (const auto& f : m.faces) {
+                const glm::vec3 e1 = m.vertices[f.y] - m.vertices[f.x];
+                const glm::vec3 e2 = m.vertices[f.z] - m.vertices[f.x];
+                const float n_axis = e1[a1] * e2[a2] - e1[a2] * e2[a1];
+                EXPECT_GT(n_axis, 0.0f) << "axis=" << axis << " inherited face inverted";
+            }
+        }
+    }
+
     mesh::TriangleMesh make_subdivided_octahedron_sphere(const int subdivisions) {
         mesh::TriangleMesh m;
         m.vertices = {
@@ -830,6 +880,77 @@ namespace {
             counts[mesh::edge_key(f.z, f.x)]++;
         }
         return counts;
+    }
+
+    TEST(MeshCleanupTest, TaubinDampsHighFrequencyPreservesRadius) {
+        // (a) Flat grid with pure Nyquist checkerboard noise on interior vertices.
+        {
+            constexpr int kN = 12;
+            mesh::TriangleMesh grid;
+            grid.vertices.reserve(kN * kN);
+            for (int y = 0; y < kN; ++y) {
+                for (int x = 0; x < kN; ++x) {
+                    const bool border = (x == 0 || y == 0 || x == kN - 1 || y == kN - 1);
+                    const float z = border ? 0.0f : (((x + y) % 2 == 0) ? 0.05f : -0.05f);
+                    grid.vertices.emplace_back(static_cast<float>(x) * 0.25f, static_cast<float>(y) * 0.25f, z);
+                }
+            }
+            auto vid = [](const int x, const int y) {
+                return static_cast<std::uint32_t>(y * kN + x);
+            };
+            for (int y = 0; y < kN - 1; ++y) {
+                for (int x = 0; x < kN - 1; ++x) {
+                    grid.faces.emplace_back(vid(x, y), vid(x + 1, y), vid(x + 1, y + 1));
+                    grid.faces.emplace_back(vid(x, y), vid(x + 1, y + 1), vid(x, y + 1));
+                }
+            }
+            auto interior_z_rms = [&]() {
+                double sum_sq = 0.0;
+                int count = 0;
+                for (int y = 1; y < kN - 1; ++y) {
+                    for (int x = 1; x < kN - 1; ++x) {
+                        const double z = grid.vertices[vid(x, y)].z;
+                        sum_sq += z * z;
+                        ++count;
+                    }
+                }
+                return std::sqrt(sum_sq / static_cast<double>(count));
+            };
+
+            const double rms_before = interior_z_rms();
+            mesh::smooth_mesh_taubin_csr(grid, /*iters=*/6, 0.5f, -0.53f);
+            const double rms_after = interior_z_rms();
+            EXPECT_LT(rms_after, rms_before * 0.15)
+                << "Taubin smoothing must strongly damp Nyquist checkerboard amplitude";
+        }
+
+        // (b) Closed sphere with alternating radial noise: RMS drops while mean radius is preserved.
+        {
+            auto sphere = make_subdivided_octahedron_sphere(3);
+            for (std::size_t i = 0; i < sphere.vertices.size(); ++i) {
+                const float r = (i % 2u == 0u) ? 1.03f : 0.97f;
+                sphere.vertices[i] *= r;
+            }
+            auto radial_stats = [&]() -> std::pair<double, double> {
+                double sum = 0.0;
+                for (const auto& v : sphere.vertices) {
+                    sum += glm::length(glm::dvec3(v));
+                }
+                const double mean = sum / static_cast<double>(sphere.vertices.size());
+                double var = 0.0;
+                for (const auto& v : sphere.vertices) {
+                    const double d = glm::length(glm::dvec3(v)) - 1.0;
+                    var += d * d;
+                }
+                return {mean, std::sqrt(var / static_cast<double>(sphere.vertices.size()))};
+            };
+
+            const auto [mean_before, rms_before] = radial_stats();
+            mesh::smooth_mesh_taubin_csr(sphere, /*iters=*/6, 0.5f, -0.53f);
+            const auto [mean_after, rms_after] = radial_stats();
+            EXPECT_LT(rms_after, rms_before * 0.65);
+            EXPECT_NEAR(mean_after, mean_before, 0.01);
+        }
     }
 
     TEST(MeshHoleFillTest, RespectsProtectedUnseenRims) {
@@ -940,6 +1061,99 @@ namespace {
 
         EXPECT_EQ(blocked_res->mesh.faces.size(), global_res->mesh.faces.size());
         EXPECT_NEAR(mesh_surface_area(blocked_res->mesh), mesh_surface_area(global_res->mesh), 1e-4);
+
+        // Case B: dense multi-layer solid volume containing many interior non-crossing solid tets
+        // adjacent to open points across block planes.
+        {
+            std::vector<glm::dvec3> vpts;
+            std::vector<float> vocc;
+            std::mt19937_64 rng(424242ULL);
+            std::uniform_real_distribution<double> jit(-0.01, 0.01);
+            for (int iz = -2; iz <= 2; ++iz) {
+                for (int iy = -2; iy <= 2; ++iy) {
+                    for (int ix = -2; ix <= 2; ++ix) {
+                        const bool inner = (std::abs(ix) <= 1 && std::abs(iy) <= 1 && std::abs(iz) <= 1);
+                        vpts.emplace_back(
+                            static_cast<double>(ix) * 0.6 + jit(rng),
+                            static_cast<double>(iy) * 0.6 + jit(rng),
+                            static_cast<double>(iz) * 0.6 + jit(rng));
+                        vocc.push_back(inner ? 1.0f : 0.0f);
+                    }
+                }
+            }
+            mesh::DelaunaySurfaceOptions g_opt;
+            g_opt.iso_level = 0.5f;
+            g_opt.max_single_block_points = 100000u;
+            auto g_vol = mesh::run_exact_delaunay_surface(vpts, vocc, {}, g_opt);
+            ASSERT_TRUE(g_vol.has_value()) << (g_vol ? "" : g_vol.error());
+
+            mesh::DelaunaySurfaceOptions b_opt;
+            b_opt.iso_level = 0.5f;
+            b_opt.max_single_block_points = 32u;
+            b_opt.block_target_points = 32u;
+            auto b_vol = mesh::run_exact_delaunay_surface(vpts, vocc, {}, b_opt);
+            ASSERT_TRUE(b_vol.has_value()) << (b_vol ? "" : b_vol.error());
+            EXPECT_GT(b_vol->block_count, 1u);
+
+            const auto edge_counts = count_undirected_edges(b_vol->mesh);
+            for (const auto& [ek, cnt] : edge_counts) {
+                (void)ek;
+                EXPECT_EQ(cnt, 2) << "multi-layer solid volume must stay watertight";
+            }
+            std::set<std::array<std::uint32_t, 3>> face_set;
+            for (const auto& f : b_vol->mesh.faces) {
+                EXPECT_TRUE(face_set.insert(canonical_face(f)).second);
+            }
+            EXPECT_EQ(b_vol->mesh.faces.size(), g_vol->mesh.faces.size());
+            EXPECT_NEAR(mesh_surface_area(b_vol->mesh), mesh_surface_area(g_vol->mesh), 1e-4);
+        }
+
+        // Case C: flat near-coplanar wall spanning a block plane (generates slivers with large radii).
+        {
+            std::vector<glm::dvec3> wpts;
+            std::vector<float> wocc;
+            std::mt19937_64 rng(991122ULL);
+            std::uniform_real_distribution<double> z_jit(-1e-4, 1e-4);
+            for (int iy = -3; iy <= 3; ++iy) {
+                for (int ix = -3; ix <= 3; ++ix) {
+                    const double x = static_cast<double>(ix) * 0.65;
+                    const double y = static_cast<double>(iy) * 0.65;
+                    const bool inside_xy = (std::abs(ix) <= 2 && std::abs(iy) <= 2);
+                    // Lower open sheet, near-coplanar solid/open middle slab, upper open sheet.
+                    wpts.emplace_back(x, y, -0.5 + z_jit(rng));
+                    wocc.push_back(0.0f);
+                    wpts.emplace_back(x, y, 0.0 + z_jit(rng));
+                    wocc.push_back(inside_xy ? 1.0f : 0.0f);
+                    wpts.emplace_back(x, y, 0.5 + z_jit(rng));
+                    wocc.push_back(0.0f);
+                }
+            }
+            mesh::DelaunaySurfaceOptions g_opt;
+            g_opt.iso_level = 0.5f;
+            g_opt.max_single_block_points = 100000u;
+            auto g_wall = mesh::run_exact_delaunay_surface(wpts, wocc, {}, g_opt);
+            ASSERT_TRUE(g_wall.has_value()) << (g_wall ? "" : g_wall.error());
+
+            mesh::DelaunaySurfaceOptions b_opt;
+            b_opt.iso_level = 0.5f;
+            b_opt.max_single_block_points = 40u;
+            b_opt.block_target_points = 40u;
+            auto b_wall = mesh::run_exact_delaunay_surface(wpts, wocc, {}, b_opt);
+            ASSERT_TRUE(b_wall.has_value()) << (b_wall ? "" : b_wall.error());
+            EXPECT_GT(b_wall->block_count, 1u);
+
+            const auto edge_counts = count_undirected_edges(b_wall->mesh);
+            for (const auto& [ek, cnt] : edge_counts) {
+                (void)ek;
+                EXPECT_EQ(cnt, 2) << "near-coplanar wall must stay watertight across block planes";
+            }
+            std::set<std::array<std::uint32_t, 3>> face_set;
+            for (const auto& f : b_wall->mesh.faces) {
+                EXPECT_TRUE(face_set.insert(canonical_face(f)).second);
+            }
+            EXPECT_EQ(b_wall->mesh.faces.size(), g_wall->mesh.faces.size());
+            EXPECT_NEAR(mesh_surface_area(b_wall->mesh), mesh_surface_area(g_wall->mesh), 1e-4);
+        }
     }
 
     TEST(DelaunaySurfaceTest, EmptyOrCoplanarFailsCleanly) {

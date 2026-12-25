@@ -158,23 +158,27 @@ namespace geosun::splat::mesh {
             }
         }
 
-        // Compact vertex-to-face CSR.
-        std::vector<std::size_t> offsets(nv + 1u, 0u);
-        for (const auto& f : mesh.faces) {
-            ++offsets[f.x + 1u];
-            ++offsets[f.y + 1u];
-            ++offsets[f.z + 1u];
-        }
-        for (std::size_t v = 0; v < nv; ++v) {
-            offsets[v + 1u] += offsets[v];
-        }
-        std::vector<std::uint32_t> v2f(offsets[nv]);
-        std::vector<std::size_t> cursor = offsets;
+        // Intrusive singly-linked incident face lists per union-find representative so
+        // chained collapses (w -> u -> v) validate every face inherited from earlier merges.
+        constexpr std::uint32_t kNoEntry = std::numeric_limits<std::uint32_t>::max();
+        std::vector<std::uint32_t> face_head(nv, kNoEntry);
+        std::vector<std::uint32_t> face_tail(nv, kNoEntry);
+        std::vector<std::uint32_t> entry_face(nf * 3u);
+        std::vector<std::uint32_t> entry_next(nf * 3u, kNoEntry);
+        std::uint32_t write_entry = 0u;
         for (std::uint32_t fi = 0; fi < static_cast<std::uint32_t>(nf); ++fi) {
             const auto& f = mesh.faces[fi];
-            v2f[cursor[f.x]++] = fi;
-            v2f[cursor[f.y]++] = fi;
-            v2f[cursor[f.z]++] = fi;
+            for (const std::uint32_t v : {f.x, f.y, f.z}) {
+                const std::uint32_t eid = write_entry++;
+                entry_face[eid] = fi;
+                if (face_head[v] == kNoEntry) {
+                    face_head[v] = eid;
+                    face_tail[v] = eid;
+                } else {
+                    entry_next[face_tail[v]] = eid;
+                    face_tail[v] = eid;
+                }
+            }
         }
 
         std::vector<std::uint32_t> rep(nv);
@@ -210,10 +214,11 @@ namespace geosun::splat::mesh {
                 continue;
             }
 
-            // Validate every surviving triangle incident to `u` remains strictly in-plane with same sign.
+            // Validate every surviving triangle incident to `u` (including faces inherited from
+            // vertices previously collapsed into `u`) remains strictly in-plane with same sign.
             bool ok = true;
-            for (std::size_t ei = offsets[u]; ei < offsets[u + 1u]; ++ei) {
-                const auto& f = mesh.faces[v2f[ei]];
+            for (std::uint32_t eid = face_head[u]; eid != kNoEntry; eid = entry_next[eid]) {
+                const auto& f = mesh.faces[entry_face[eid]];
                 const std::uint32_t a = find_rep(f.x);
                 const std::uint32_t b = find_rep(f.y);
                 const std::uint32_t c = find_rep(f.z);
@@ -250,6 +255,17 @@ namespace geosun::splat::mesh {
                 continue;
             }
             rep[u] = v;
+            if (face_head[u] != kNoEntry) {
+                if (face_head[v] == kNoEntry) {
+                    face_head[v] = face_head[u];
+                    face_tail[v] = face_tail[u];
+                } else {
+                    entry_next[face_tail[v]] = face_head[u];
+                    face_tail[v] = face_tail[u];
+                }
+                face_head[u] = kNoEntry;
+                face_tail[u] = kNoEntry;
+            }
             ++collapses;
         }
 

@@ -168,6 +168,23 @@ namespace geosun::splat::mesh {
             return std::isfinite(out_radius) && is_finite_dvec3(out_center_rel);
         }
 
+        [[nodiscard]] bool tet_aabb_intersects_box(
+            const glm::dvec3& p0,
+            const glm::dvec3& p1,
+            const glm::dvec3& p2,
+            const glm::dvec3& p3,
+            const glm::dvec3& bmin,
+            const glm::dvec3& bmax) noexcept {
+            for (int axis = 0; axis < 3; ++axis) {
+                const double tmin = std::min({p0[axis], p1[axis], p2[axis], p3[axis]});
+                const double tmax = std::max({p0[axis], p1[axis], p2[axis], p3[axis]});
+                if (tmax < bmin[axis] || tmin > bmax[axis]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         [[nodiscard]] bool sphere_intersects_box(
             const glm::dvec3& center,
             const double radius,
@@ -572,58 +589,50 @@ namespace geosun::splat::mesh {
                                 const std::uint32_t m =
                                     crossing_mask(ct.v[0], ct.v[1], ct.v[2], ct.v[3], occ, options.iso_level);
                                 const bool is_crossing = (m != 0u && m != 15u);
-                                bool is_hull_cell = false;
-                                if (!is_crossing && !covers_all) {
-                                    for (GEO::index_t lf = 0; lf < 4u; ++lf) {
-                                        if (del->cell_adjacent(c, lf) == GEO::NO_INDEX) {
-                                            is_hull_cell = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!is_hull_cell) {
-                                        continue;
-                                    }
-                                } else if (!is_crossing) {
+                                if (covers_all && !is_crossing) {
                                     continue;
                                 }
                                 std::sort(ct.v, ct.v + 4u);
 
+                                const glm::dvec3& p0 = points[ct.v[0]];
+                                const glm::dvec3& p1 = points[ct.v[1]];
+                                const glm::dvec3& p2 = points[ct.v[2]];
+                                const glm::dvec3& p3 = points[ct.v[3]];
+
                                 glm::dvec3 cc_rel(0.0);
                                 double radius = 0.0;
                                 const bool has_sphere = compute_circum_sphere(
-                                    points[ct.v[0]] - gorigin,
-                                    points[ct.v[1]] - gorigin,
-                                    points[ct.v[2]] - gorigin,
-                                    points[ct.v[3]] - gorigin,
-                                    cc_rel,
-                                    radius);
+                                    p0 - gorigin, p1 - gorigin, p2 - gorigin, p3 - gorigin,
+                                    cc_rel, radius);
+                                const bool usable_sphere = has_sphere && radius <= 2.0 * global_diag;
 
-                                glm::dvec3 owner_pt(0.0);
-                                bool check_sphere = false;
-                                if (has_sphere && radius <= 2.0 * global_diag) {
-                                    owner_pt = cc_rel + gorigin;
-                                    check_sphere = true;
-                                } else {
-                                    owner_pt = 0.25 * (points[ct.v[0]] + points[ct.v[1]] +
-                                                       points[ct.v[2]] + points[ct.v[3]]);
-                                }
-
-                                // Expand the halo if ANY crossing or convex-hull tet whose
-                                // circumsphere touches this core box protrudes past an interior
-                                // halo wall; otherwise a global tet with circumcenter in `core`
-                                // could be replaced locally by a neighbor-owned tet.
-                                if (check_sphere && !covers_all &&
-                                    sphere_intersects_box(owner_pt, radius, core_min, core_max) &&
-                                    sphere_exits_interior_halo(
-                                        owner_pt, radius, halo_min, halo_max, gmin, gmax,
-                                        is_min_face, is_max_face)) {
-                                    needs_expand = true;
-                                    break;
+                                // Verify ALL local Delaunay cells (crossing, interior non-crossing, and hull):
+                                // if a cell's circumsphere touches `core` and exits an interior halo wall,
+                                // or a near-coplanar/huge-radius cell touches `core`, expand the halo until
+                                // the triangulation around `core` is certifiably globally Delaunay.
+                                if (!covers_all) {
+                                    if (!usable_sphere) {
+                                        if (tet_aabb_intersects_box(p0, p1, p2, p3, core_min, core_max)) {
+                                            needs_expand = true;
+                                            break;
+                                        }
+                                    } else {
+                                        const glm::dvec3 cc = cc_rel + gorigin;
+                                        if (sphere_intersects_box(cc, radius, core_min, core_max) &&
+                                            sphere_exits_interior_halo(
+                                                cc, radius, halo_min, halo_max, gmin, gmax,
+                                                is_min_face, is_max_face)) {
+                                            needs_expand = true;
+                                            break;
+                                        }
+                                    }
                                 }
 
                                 if (!is_crossing) {
                                     continue;
                                 }
+                                const glm::dvec3 owner_pt =
+                                    usable_sphere ? (cc_rel + gorigin) : (0.25 * (p0 + p1 + p2 + p3));
                                 if (!in_half_open_box(owner_pt, core_min, core_max, is_min_face, is_max_face)) {
                                     continue;
                                 }

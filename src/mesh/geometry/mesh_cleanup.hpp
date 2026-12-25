@@ -84,7 +84,7 @@ namespace geosun::splat::mesh {
         const std::unordered_set<std::uint64_t>* locked_edges = nullptr,
         std::stop_token stop = {});
 
-    // Shrink-free Taubin smoothing using compact CSR 1-ring/2-ring traversal (no vector<vector>,
+    // Shrink-free Taubin smoothing using compact CSR 1-ring traversal (no vector<vector>,
     // no leaking thread_local buffers) with iterative post-revert inversion checking.
     std::size_t smooth_mesh_taubin_csr(
         TriangleMesh& mesh,
@@ -96,7 +96,7 @@ namespace geosun::splat::mesh {
 
     // Executes full cleanup in strict topological order:
     //   merge vertices -> drop degenerate & duplicate faces -> remove non-manifold & small components
-    //   -> tangential relaxation -> CSR 2-ring Taubin smoothing -> rim-preserving hole fill -> normals.
+    //   -> tangential relaxation -> CSR 1-ring Taubin smoothing -> rim-preserving hole fill -> normals.
     [[nodiscard]] std::expected<MeshCleanupStats, std::string> clean_mesh_geometry(
         TriangleMesh& mesh,
         float voxel_size,

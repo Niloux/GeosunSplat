@@ -280,10 +280,15 @@ namespace geosun::splat::mesh {
                 out_unknown->assign(num_points, 0u);
             }
 
-            // Decide whether BAND buffers fit inside the bounded cache to accelerate bisection.
-            std::size_t total_cache_bytes = 0u;
-            bool allow_cache = cache_out != nullptr;
+            bool cache_populated =
+                (cache_out != nullptr && cache_out->size() == cameras.size() && !cameras.empty() &&
+                 !(*cache_out)[0].band_chw_cpu.empty());
+
+            // Decide whether BAND buffers fit inside the bounded cache to accelerate subsequent
+            // sample chunks and bisection passes.
+            bool allow_cache = (cache_out != nullptr && !cache_populated);
             if (allow_cache) {
+                std::size_t total_cache_bytes = 0u;
                 for (std::size_t vi = 0; vi < cameras.size(); ++vi) {
                     const auto [w, h] = extract_dims[vi];
                     const std::size_t pix = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
@@ -299,9 +304,6 @@ namespace geosun::splat::mesh {
                     cache_out->clear();
                 }
             }
-
-            const bool use_cache = (cache_out != nullptr && cache_out->size() == cameras.size() && !cameras.empty() &&
-                                    !(*cache_out)[0].band_chw_cpu.empty());
 
             const std::size_t num_chunks = (num_points + kSampleChunkPoints - 1u) / kSampleChunkPoints;
             for (std::size_t ci = 0; ci < num_chunks; ++ci) {
@@ -323,6 +325,7 @@ namespace geosun::splat::mesh {
                 core::Tensor d_view_count = core::Tensor::zeros({count * sizeof(std::uint16_t)}, core::Device::CUDA, core::DataType::UInt8);
                 core::Tensor d_static = core::Tensor::zeros({count}, core::Device::CUDA, core::DataType::Float32);
 
+                const bool use_cache = cache_populated;
                 for (std::size_t vi = 0; vi < cameras.size(); ++vi) {
                     if (stop.stop_requested()) {
                         return std::unexpected("Cancelled during multi-view BAND sampling");
@@ -365,7 +368,7 @@ namespace geosun::splat::mesh {
                             d_mask = cuda::load_classified_mask_gpu(
                                 *cameras[vi], w, h, mask_mode, /*invert=*/false, /*threshold=*/0.5f, nullptr);
                         }
-                        if (allow_cache && ci == 0u) {
+                        if (allow_cache) {
                             auto& dst = (*cache_out)[vi];
                             dst.view = view;
                             dst.band_chw_cpu = d_band.cpu().contiguous().to_vector();
@@ -408,6 +411,10 @@ namespace geosun::splat::mesh {
                                   std::format("BAND sampling chunk {}/{} view {}/{}",
                                               ci + 1u, num_chunks, vi + 1u, cameras.size())});
                     }
+                }
+                if (allow_cache && !cameras.empty()) {
+                    cache_populated = true;
+                    allow_cache = false;
                 }
 
                 // Evaluate centroid-subtracted Karras LBVH static occupancy over filtered Gaussians.

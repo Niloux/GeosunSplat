@@ -879,30 +879,16 @@ namespace geosun::splat::mesh {
         const CsrGraph ring = build_vertex_1ring_csr(mesh, locked_edges, pinned);
         const CsrGraph v2f = build_vertex_to_face_csr(mesh);
 
-        std::vector<glm::vec3> lap1(nv);
         std::vector<glm::vec3> candidate(nv);
         std::vector<glm::dvec3> old_cross;
         std::vector<double> old_darea;
         std::size_t total_reverted = 0u;
 
-        // Implicit 2-ring CSR Taubin pass: combines 1-ring umbrella L(p) and 2-ring L(L(p))
-        // using strictly O(V + E) CSR storage.
+        // Standard 1-ring CSR Taubin substep: delta = (W - I)p = -Lp with L eigenvalue u in [0, 2].
+        // Combined pass gain (1 - lambda*u)(1 - mu*u) damps Nyquist noise to 0 while preserving
+        // low-frequency geometry using strictly O(V + E) CSR storage.
         auto run_substep = [&](const float weight) {
             capture_face_geometry(mesh.vertices, mesh.faces, old_cross, old_darea);
-            for (std::size_t v = 0; v < nv; ++v) {
-                const std::size_t begin = ring.offsets[v];
-                const std::size_t end = ring.offsets[v + 1u];
-                if (begin == end) {
-                    lap1[v] = glm::vec3(0.0f);
-                    continue;
-                }
-                glm::dvec3 avg(0.0);
-                for (std::size_t ei = begin; ei < end; ++ei) {
-                    avg += glm::dvec3(mesh.vertices[ring.indices[ei]]);
-                }
-                avg /= static_cast<double>(end - begin);
-                lap1[v] = glm::vec3(avg - glm::dvec3(mesh.vertices[v]));
-            }
             for (std::size_t v = 0; v < nv; ++v) {
                 const std::size_t begin = ring.offsets[v];
                 const std::size_t end = ring.offsets[v + 1u];
@@ -910,16 +896,14 @@ namespace geosun::splat::mesh {
                     candidate[v] = mesh.vertices[v];
                     continue;
                 }
-                glm::dvec3 avg_l1(0.0);
+                glm::dvec3 avg(0.0);
                 for (std::size_t ei = begin; ei < end; ++ei) {
-                    avg_l1 += glm::dvec3(lap1[ring.indices[ei]]);
+                    avg += glm::dvec3(mesh.vertices[ring.indices[ei]]);
                 }
-                avg_l1 /= static_cast<double>(end - begin);
-                const glm::dvec3 l1(lap1[v]);
-                const glm::dvec3 l2 = avg_l1 - l1;
-                // Mild bi-Laplacian blend keeps sharp features while damping high-frequency noise.
-                const glm::dvec3 delta = l1 - 0.25 * l2;
-                candidate[v] = glm::vec3(glm::dvec3(mesh.vertices[v]) + static_cast<double>(weight) * delta);
+                avg /= static_cast<double>(end - begin);
+                const glm::dvec3 pv(mesh.vertices[v]);
+                const glm::dvec3 l1 = avg - pv;
+                candidate[v] = glm::vec3(pv + static_cast<double>(weight) * l1);
             }
             total_reverted += revert_flipped_vertices(
                 mesh, mesh.vertices, candidate, old_cross, old_darea, v2f);
