@@ -539,6 +539,10 @@ namespace geosun::splat::mesh {
                     if (!retry_res) {
                         return std::unexpected(retry_res.error());
                     }
+                    if (merged.faces.empty()) {
+                        return std::unexpected(
+                            "HLOD parent simplification produced an empty mesh even without island pruning");
+                    }
                 }
             }
 

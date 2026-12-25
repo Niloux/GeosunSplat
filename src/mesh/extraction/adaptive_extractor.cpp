@@ -6,6 +6,8 @@
 #include "core/cuda/memory_arena.hpp"
 #include "core/logger.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "io/cache_image_loader.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
 #include "mesh/extraction/delaunay_surface.hpp"
 #include "mesh/geometry/mesh_cleanup.hpp"
@@ -31,7 +33,6 @@ namespace geosun::splat::mesh {
     namespace {
 
         constexpr float kAlphaThreshold = 1.0f / 255.0f;
-        constexpr float kCameraVoteIso = 0.5f;
         constexpr float kAutoVoxelDetail = 0.65f;
         constexpr float kAutoVoxelMin = 0.015f;
         constexpr float kAutoVoxelMax = 0.20f;
@@ -87,17 +88,21 @@ namespace geosun::splat::mesh {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         }
 
-        [[nodiscard]] std::pair<int, int> compute_extract_dims(
+        [[nodiscard]] std::expected<std::pair<int, int>, std::string> compute_extract_dims(
             const core::Camera& cam,
-            const int max_width) noexcept {
+            const int max_width) {
             const int orig_w = cam.image_width() > 0 ? cam.image_width() : cam.camera_width();
             const int orig_h = cam.image_height() > 0 ? cam.image_height() : cam.camera_height();
+            if (orig_w <= 0 || orig_h <= 0) {
+                return std::unexpected(std::format(
+                    "Camera '{}' has invalid dimensions ({}x{})", cam.image_name(), orig_w, orig_h));
+            }
             if (max_width <= 0 || orig_w <= max_width) {
-                return {orig_w, orig_h};
+                return std::pair<int, int>{orig_w, orig_h};
             }
             const double scale = static_cast<double>(max_width) / static_cast<double>(orig_w);
             const int new_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(orig_h) * scale)));
-            return {max_width, new_h};
+            return std::pair<int, int>{max_width, new_h};
         }
 
         // Estimates the point-weighted median 3D spatial spacing between Gaussian centers across
@@ -357,8 +362,10 @@ namespace geosun::splat::mesh {
             core::SplatData& model,
             const int width,
             const int height,
-            core::Tensor& bg_color) {
+            core::Tensor& bg_color,
+            const cudaStream_t stream) {
             CameraDimGuard guard(cam, width, height);
+            core::CUDAStreamGuard stream_guard(stream);
             auto res = training::gsplat_rasterize_forward(
                 cam,
                 model,
@@ -379,15 +386,18 @@ namespace geosun::splat::mesh {
             if (!res) {
                 return std::unexpected(res.error());
             }
-            const cudaStream_t stream = res->second.stream;
-            core::GlobalArenaManager::instance().get_arena().end_frame(res->second.frame_id, stream);
+            const cudaStream_t fwd_stream = res->second.stream;
+            core::GlobalArenaManager::instance().get_arena().end_frame(res->second.frame_id, fwd_stream);
             core::Tensor band = std::move(res->first.image);
-            if (!band.is_valid() || band.ndim() != 3u || band.shape()[0] != 3u) {
+            if (!band.is_valid() || band.ndim() != 3u || band.shape()[0] != 3u ||
+                band.shape()[1] != static_cast<std::size_t>(height) ||
+                band.shape()[2] != static_cast<std::size_t>(width)) {
                 return std::unexpected("BAND rasterizer returned unexpected tensor shape");
             }
-            if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+            if (const cudaError_t err = cudaStreamSynchronize(fwd_stream); err != cudaSuccess) {
                 return std::unexpected(std::format("BAND render sync failed: {}", cudaGetErrorString(err)));
             }
+            band.set_stream(stream);
             return band;
         }
 
@@ -415,11 +425,47 @@ namespace geosun::splat::mesh {
             const std::vector<std::shared_ptr<core::Camera>>& cameras,
             const std::vector<std::pair<int, int>>& extract_dims,
             const core::param::MaskMode mask_mode,
+            const cudaStream_t stream,
             const std::stop_token stop) {
             std::vector<CachedViewMask> masks(cameras.size());
             if (mask_mode == core::param::MaskMode::None) {
                 return masks;
             }
+            std::size_t total_bytes = 0u;
+            bool overflow = false;
+            for (std::size_t vi = 0; vi < cameras.size(); ++vi) {
+                if (!cameras[vi] || !cameras[vi]->has_mask()) {
+                    continue;
+                }
+                const auto [w, h] = extract_dims[vi];
+                if (w <= 0 || h <= 0) {
+                    continue;
+                }
+                const std::size_t sw = static_cast<std::size_t>(w);
+                const std::size_t sh = static_cast<std::size_t>(h);
+                if (sw > std::numeric_limits<std::size_t>::max() / sh) {
+                    overflow = true;
+                    break;
+                }
+                const std::size_t bytes = sw * sh;
+                if (bytes > std::numeric_limits<std::size_t>::max() - total_bytes) {
+                    overflow = true;
+                    break;
+                }
+                total_bytes += bytes;
+            }
+            const std::size_t avail_ram = io::get_available_physical_memory();
+            const std::size_t budget =
+                (avail_ram > 0u)
+                    ? std::min<std::size_t>(1024ULL * 1024ULL * 1024ULL, avail_ram / 8u)
+                    : 0u;
+            if (overflow || total_bytes > budget) {
+                LOG_INFO("Mesh: skipping mask preload ({:.1f} MiB > {:.1f} MiB budget); streaming per view",
+                         static_cast<double>(total_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(budget) / (1024.0 * 1024.0));
+                return masks;
+            }
+
             for (std::size_t vi = 0; vi < cameras.size(); ++vi) {
                 if (stop.stop_requested()) {
                     return std::unexpected("Cancelled while preloading camera masks");
@@ -429,7 +475,7 @@ namespace geosun::splat::mesh {
                 }
                 const auto [w, h] = extract_dims[vi];
                 core::Tensor d_mask = cuda::load_classified_mask_gpu(
-                    *cameras[vi], w, h, mask_mode, /*invert=*/false, /*threshold=*/0.5f, nullptr);
+                    *cameras[vi], w, h, mask_mode, /*invert=*/false, /*threshold=*/0.5f, stream);
                 if (d_mask.is_valid()) {
                     const core::Tensor mcpu = d_mask.cpu().contiguous();
                     const std::size_t bytes = mcpu.numel();
@@ -449,7 +495,9 @@ namespace geosun::splat::mesh {
             const std::vector<std::pair<int, int>>& extract_dims,
             const std::vector<MeshCameraView>& mesh_views,
             const std::vector<CachedViewMask>& cached_masks,
+            const core::param::MaskMode mask_mode,
             const cuda::AdaptiveSampleParams& sample_params,
+            const cudaStream_t stream,
             std::vector<float>& out_occ,
             std::vector<std::uint8_t>* out_unknown,
             const MeshProgressCallback& progress,
@@ -465,7 +513,9 @@ namespace geosun::splat::mesh {
                 return {};
             }
 
+            core::CUDAStreamGuard stream_guard(stream);
             core::Tensor bg_color = core::Tensor::zeros({3}, core::Device::CUDA);
+            bg_color.set_stream(stream);
             out_occ.assign(num_points, 0.0f);
             if (out_unknown != nullptr) {
                 out_unknown->assign(num_points, 0u);
@@ -499,13 +549,18 @@ namespace geosun::splat::mesh {
                 const std::size_t count = std::min(chunk_cap, num_points - start);
 
                 core::Tensor d_pts = core::Tensor::empty({count, 3u}, core::Device::CUDA, core::DataType::Float32);
-                if (const cudaError_t err = cudaMemcpy(
+                d_pts.set_stream(stream);
+                if (const cudaError_t err = cudaMemcpyAsync(
                         d_pts.ptr<float>(),
                         points_xyz.data() + start * 3u,
                         count * 3u * sizeof(float),
-                        cudaMemcpyHostToDevice);
+                        cudaMemcpyHostToDevice,
+                        stream);
                     err != cudaSuccess) {
                     return std::unexpected(std::format("Sample upload failed: {}", cudaGetErrorString(err)));
+                }
+                if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+                    return std::unexpected(std::format("Sample upload sync failed: {}", cudaGetErrorString(err)));
                 }
 
                 core::Tensor d_carve = core::Tensor::zeros({count}, core::Device::CUDA, core::DataType::Float32);
@@ -514,6 +569,12 @@ namespace geosun::splat::mesh {
                 core::Tensor d_solid = core::Tensor::zeros({count}, core::Device::CUDA, core::DataType::Float32);
                 core::Tensor d_closest = core::Tensor::zeros({count}, core::Device::CUDA, core::DataType::Float32);
                 core::Tensor d_view_count = core::Tensor::zeros({count * sizeof(std::uint16_t)}, core::Device::CUDA, core::DataType::UInt8);
+                d_carve.set_stream(stream);
+                d_weight.set_stream(stream);
+                d_vote.set_stream(stream);
+                d_solid.set_stream(stream);
+                d_closest.set_stream(stream);
+                d_view_count.set_stream(stream);
 
                 // Outer loop over views: each view renders BAND once and samples all points in the chunk.
                 for (std::size_t vi = 0; vi < cameras.size(); ++vi) {
@@ -521,17 +582,19 @@ namespace geosun::splat::mesh {
                         return std::unexpected("Cancelled during multi-view BAND sampling");
                     }
                     const auto [w, h] = extract_dims[vi];
-                    auto band_res = render_band_view(*cameras[vi], filtered_model, w, h, bg_color);
+                    auto band_res = render_band_view(*cameras[vi], filtered_model, w, h, bg_color, stream);
                     if (!band_res) {
                         return std::unexpected(band_res.error());
                     }
                     core::Tensor d_band = std::move(*band_res);
 
+                    core::Tensor d_streamed_mask;
                     const std::uint8_t* mask_ptr = nullptr;
                     if (!cached_masks[vi].hw_bytes.empty()) {
                         const std::size_t mbytes = cached_masks[vi].hw_bytes.size();
                         if (!d_mask_scratch.is_valid() || d_mask_cap < mbytes) {
                             d_mask_scratch = core::Tensor::empty({mbytes}, core::Device::CUDA, core::DataType::UInt8);
+                            d_mask_scratch.set_stream(stream);
                             d_mask_cap = mbytes;
                         }
                         if (const cudaError_t err = cudaMemcpyAsync(
@@ -539,12 +602,19 @@ namespace geosun::splat::mesh {
                                 cached_masks[vi].hw_bytes.data(),
                                 mbytes,
                                 cudaMemcpyHostToDevice,
-                                nullptr);
+                                stream);
                             err != cudaSuccess) {
                             return std::unexpected(std::format(
                                 "Mask upload failed on view {}: {}", vi, cudaGetErrorString(err)));
                         }
                         mask_ptr = d_mask_scratch.ptr<std::uint8_t>();
+                    } else if (mask_mode != core::param::MaskMode::None &&
+                               cameras[vi] && cameras[vi]->has_mask()) {
+                        d_streamed_mask = cuda::load_classified_mask_gpu(
+                            *cameras[vi], w, h, mask_mode, /*invert=*/false, /*threshold=*/0.5f, stream);
+                        if (d_streamed_mask.is_valid()) {
+                            mask_ptr = d_streamed_mask.ptr<std::uint8_t>();
+                        }
                     }
 
                     cuda::adaptive_sample_view(
@@ -560,9 +630,9 @@ namespace geosun::splat::mesh {
                         d_solid.ptr<float>(),
                         d_closest.ptr<float>(),
                         reinterpret_cast<std::uint16_t*>(d_view_count.ptr<std::uint8_t>()),
-                        nullptr);
+                        stream);
 
-                    if (const cudaError_t err = cudaStreamSynchronize(nullptr); err != cudaSuccess) {
+                    if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
                         return std::unexpected(std::format(
                             "adaptive_sample_view sync failed on view {}: {}", vi, cudaGetErrorString(err)));
                     }
@@ -580,8 +650,9 @@ namespace geosun::splat::mesh {
 
                 // Evaluate persistent Karras LBVH static occupancy once for the chunk.
                 core::Tensor d_static = core::Tensor::zeros({count}, core::Device::CUDA, core::DataType::Float32);
+                d_static.set_stream(stream);
                 std::string lbvh_err;
-                if (!static_lbvh.eval(d_pts.ptr<float>(), count, d_static.ptr<float>(), &lbvh_err, nullptr)) {
+                if (!static_lbvh.eval(d_pts.ptr<float>(), count, d_static.ptr<float>(), &lbvh_err, stream)) {
                     return std::unexpected(lbvh_err.empty() ? "Static LBVH evaluation failed" : lbvh_err);
                 }
 
@@ -597,7 +668,7 @@ namespace geosun::splat::mesh {
                     h_vc.resize(m);
 
                     auto copy_d2h = [&](void* dst, const void* src, const std::size_t bytes) -> bool {
-                        return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
                     };
                     if (!copy_d2h(h_carve.data(), d_carve.ptr<float>() + off, m * sizeof(float)) ||
                         !copy_d2h(h_weight.data(), d_weight.ptr<float>() + off, m * sizeof(float)) ||
@@ -607,16 +678,18 @@ namespace geosun::splat::mesh {
                         !copy_d2h(h_static.data(), d_static.ptr<float>() + off, m * sizeof(float)) ||
                         !copy_d2h(h_vc.data(),
                                   reinterpret_cast<const std::uint16_t*>(d_view_count.ptr<std::uint8_t>()) + off,
-                                  m * sizeof(std::uint16_t))) {
+                                  m * sizeof(std::uint16_t)) ||
+                        cudaStreamSynchronize(stream) != cudaSuccess) {
                         return std::unexpected("CUDA D2H copy failed during occupancy download");
                     }
 
+                    const float vote_iso = sample_params.iso_level;
                     for (std::size_t k = 0; k < m; ++k) {
                         const std::size_t gi = start + off + k;
                         float f_front = 0.0f;
                         if (h_weight[k] > 0.0f) {
                             const float f_carved = (h_carve[k] > 0.0f)
-                                                       ? std::min((kCameraVoteIso * h_solid[k]) / (2.0f * h_carve[k]), 1.0f)
+                                                       ? std::min((vote_iso * h_solid[k]) / (2.0f * h_carve[k]), 1.0f)
                                                        : 1.0f;
                             f_front = std::min(f_carved, h_vote[k] / h_weight[k]);
                             ++voted;
@@ -625,7 +698,7 @@ namespace geosun::splat::mesh {
                         const float ff = std::clamp(f_front, 0.0f, 1.0f);
                         out_occ[gi] = 1.0f - (1.0f - fs) * (1.0f - ff);
                         if (out_unknown != nullptr) {
-                            const bool is_unk = (h_vc[k] > 0u && h_closest[k] <= 0.0f && ff >= kCameraVoteIso);
+                            const bool is_unk = (h_vc[k] > 0u && h_closest[k] <= 0.0f && ff >= vote_iso);
                             (*out_unknown)[gi] = is_unk ? 1u : 0u;
                             if (is_unk) {
                                 ++unknown_cnt;
@@ -673,6 +746,8 @@ namespace geosun::splat::mesh {
         }
 
         const auto t_total = std::chrono::steady_clock::now();
+        const cudaStream_t stream = core::getCurrentCUDAStream();
+        core::CUDAStreamGuard stream_guard(stream);
         if (progress) {
             progress({MeshStage::Extracting, 2.0f, "Filtering Gaussians for surface extraction"});
         }
@@ -749,7 +824,7 @@ namespace geosun::splat::mesh {
                 d_cutoff_q.ptr<float>(),
                 num_splats,
                 &lbvh_err,
-                nullptr)) {
+                stream)) {
             return std::unexpected(lbvh_err.empty() ? "Failed to build static splat LBVH" : lbvh_err);
         }
         LOG_INFO("Mesh: built persistent static LBVH over {} splats in {:.2f}s", num_splats, elapsed_s(t_lbvh));
@@ -787,13 +862,16 @@ namespace geosun::splat::mesh {
         extract_dims.reserve(scene.cameras.size());
         mesh_views.reserve(scene.cameras.size());
         for (const auto& cam : scene.cameras) {
-            const auto dims = compute_extract_dims(*cam, settings.extract_max_width);
-            extract_dims.push_back(dims);
-            mesh_views.push_back(make_mesh_camera_view(*cam, dims.first, dims.second));
+            const auto dims_res = compute_extract_dims(*cam, settings.extract_max_width);
+            if (!dims_res) {
+                return std::unexpected(dims_res.error());
+            }
+            extract_dims.push_back(*dims_res);
+            mesh_views.push_back(make_mesh_camera_view(*cam, dims_res->first, dims_res->second));
         }
 
         const auto t_masks = std::chrono::steady_clock::now();
-        auto cached_masks_res = preload_classified_masks(scene.cameras, extract_dims, scene.mask_mode, stop);
+        auto cached_masks_res = preload_classified_masks(scene.cameras, extract_dims, scene.mask_mode, stream, stop);
         if (!cached_masks_res) {
             return std::unexpected(cached_masks_res.error());
         }
@@ -805,7 +883,7 @@ namespace geosun::splat::mesh {
 
         cuda::AdaptiveSampleParams sample_params;
         sample_params.band_pixels = settings.band_pixels;
-        sample_params.iso_level = kCameraVoteIso;
+        sample_params.iso_level = settings.camera_vote_iso;
         sample_params.deep_weight = settings.deep_weight;
         sample_params.clean_threshold = settings.clean_threshold;
 
@@ -821,7 +899,9 @@ namespace geosun::splat::mesh {
             extract_dims,
             mesh_views,
             cached_masks,
+            scene.mask_mode,
             sample_params,
+            stream,
             cloud_occ,
             &cloud_unknown,
             progress,
@@ -834,6 +914,9 @@ namespace geosun::splat::mesh {
         }
         LOG_INFO("Mesh: BAND + static occupancy sampled in {:.2f}s", elapsed_s(t_sample_occ));
         std::vector<float>().swap(sample_xyz);
+        if (settings.bisect_iters == 0) {
+            std::vector<CachedViewMask>().swap(cached_masks);
+        }
 
         // Camera anchors at [first_open_vertex, total) stay strictly open (occ = 0, known).
         std::vector<float> occ(sample_pts.size(), 0.0f);
@@ -873,7 +956,9 @@ namespace geosun::splat::mesh {
                     extract_dims,
                     mesh_views,
                     cached_masks,
+                    scene.mask_mode,
                     sample_params,
+                    stream,
                     out_eval_occ,
                     nullptr,
                     {},
@@ -891,6 +976,7 @@ namespace geosun::splat::mesh {
 
         const auto t_del = std::chrono::steady_clock::now();
         auto surface_res = run_exact_delaunay_surface(sample_pts, occ, unknown_flags, del_opts, stop);
+        std::vector<CachedViewMask>().swap(cached_masks);
         if (!surface_res) {
             return std::unexpected(surface_res.error());
         }

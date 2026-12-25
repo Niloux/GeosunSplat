@@ -46,7 +46,8 @@ namespace geosun::splat::mesh {
         float voxel_size = 0.0f;      // 0 = auto-derive from spatial splat spacing
         float max_range = 0.0f;       // 0 = unlimited distance from nearest camera
         float band_pixels = 4.0f;     // shell band thickness in pixels
-        float iso_level = 0.4f;       // final occupancy isosurface threshold in (0, 1)
+        float iso_level = 0.4f;       // MarchingTets surface extraction isosurface threshold in (0, 1)
+        float camera_vote_iso = 0.5f; // visibility / carve / unknown occupancy voting threshold in (0, 1)
         float deep_weight = 0.01f;    // occluded behind-surface vote weight in (0, 1]
         float clean_threshold = 0.2f; // free-space carving threshold in (0, 1]
         int bisect_iters = 3;

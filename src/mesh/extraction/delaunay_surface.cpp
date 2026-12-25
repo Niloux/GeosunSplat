@@ -19,9 +19,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <format>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -247,26 +249,56 @@ namespace geosun::splat::mesh {
             return true;
         }
 
-        [[nodiscard]] std::expected<void, std::string> triangulate_points_bdel(
+        [[nodiscard]] double squared_distance_to_box(
+            const glm::dvec3& p,
+            const glm::dvec3& lo,
+            const glm::dvec3& hi) noexcept {
+            double d2 = 0.0;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (p[axis] < lo[axis]) {
+                    const double d = lo[axis] - p[axis];
+                    d2 += d * d;
+                } else if (p[axis] > hi[axis]) {
+                    const double d = p[axis] - hi[axis];
+                    d2 += d * d;
+                }
+            }
+            return d2;
+        }
+
+        // Returns true when triangulated (nb_cells > 0), false when genuinely coplanar/degenerate
+        // (nb_cells == 0 without exception), or std::unexpected(err) on real failure.
+        [[nodiscard]] std::expected<bool, std::string> triangulate_points_bdel(
             const std::vector<double>& flat_pts,
             GEO::Delaunay_var& out_delaunay) {
-            const auto n = static_cast<GEO::index_t>(flat_pts.size() / 3u);
-            if (n < 4u) {
+            if (flat_pts.size() % 3u != 0u) {
+                return std::unexpected("Exact Delaunay coordinate buffer length is not divisible by 3");
+            }
+            const std::size_t n_pts = flat_pts.size() / 3u;
+            if (n_pts < 4u) {
                 return std::unexpected("Exact Delaunay requires at least 4 points");
             }
+            if (n_pts > static_cast<std::size_t>(std::numeric_limits<GEO::index_t>::max())) {
+                return std::unexpected("Exact Delaunay point count exceeds Geogram index limit");
+            }
+            const auto n = static_cast<GEO::index_t>(n_pts);
             // Always construct a fresh Delaunay3d instance: Delaunay3d::set_vertices returns
             // early on purely coplanar inputs without clearing nb_cells_ on reused instances.
-            out_delaunay = GEO::Delaunay::create(3, "BDEL");
-            if (out_delaunay.get() == nullptr) {
-                return std::unexpected("Failed to create Geogram Delaunay3d (BDEL) instance");
+            try {
+                out_delaunay = GEO::Delaunay::create(3, "BDEL");
+                if (out_delaunay.get() == nullptr) {
+                    return std::unexpected("Failed to create Geogram Delaunay3d (BDEL) instance");
+                }
+                out_delaunay->set_keeps_infinite(false);
+                out_delaunay->set_vertices(n, flat_pts.data());
+                return out_delaunay->nb_cells() > 0u;
+            } catch (const std::bad_alloc&) {
+                return std::unexpected("Out of memory during Geogram Delaunay3d triangulation");
+            } catch (const std::exception& e) {
+                return std::unexpected(std::format("Geogram Delaunay3d failed: {}", e.what()));
+            } catch (...) {
+                return std::unexpected("Geogram Delaunay3d failed with unknown exception");
             }
-            out_delaunay->set_keeps_infinite(false);
-            out_delaunay->set_vertices(n, flat_pts.data());
-            if (out_delaunay->nb_cells() == 0u) {
-                return std::unexpected(
-                    "Exact Delaunay produced zero tetrahedra (input is empty, duplicate, or coplanar)");
-            }
-            return {};
         }
 
         void choose_block_grid(
@@ -619,6 +651,7 @@ namespace geosun::splat::mesh {
         };
 
         constexpr std::size_t kBoundedKdBlockTarget = 3'000'000u;
+        constexpr std::size_t kMaxExteriorBlockCameras = 64u;
 
         struct KdBox {
             glm::dvec3 lo{0.0};
@@ -627,17 +660,32 @@ namespace geosun::splat::mesh {
             std::array<bool, 3> is_max_face{true, true, true};
         };
 
+        auto is_kept_scale_sample_tet = [&](const std::uint32_t v0,
+                                            const std::uint32_t v1,
+                                            const std::uint32_t v2,
+                                            const std::uint32_t v3,
+                                            const double edge_ceiling_sq) noexcept -> bool {
+            if (v0 >= sample_count || v1 >= sample_count ||
+                v2 >= sample_count || v3 >= sample_count) {
+                return false;
+            }
+            const std::uint32_t cv[4] = {v0, v1, v2, v3};
+            for (const auto& edge : kTetEdges) {
+                const glm::dvec3 d = points[cv[edge[0]]] - points[cv[edge[1]]];
+                if (glm::dot(d, d) > edge_ceiling_sq) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         auto build_balanced_kd_boxes = [&](
-            const std::size_t target_block_pts) -> std::vector<KdBox> {
+            const std::size_t target_pts,
+            const glm::dvec3& smin,
+            const glm::dvec3& smax) -> std::vector<KdBox> {
             std::vector<KdBox> boxes;
             if (sample_count == 0u) {
                 return boxes;
-            }
-            glm::dvec3 smin(std::numeric_limits<double>::max());
-            glm::dvec3 smax(std::numeric_limits<double>::lowest());
-            for (std::size_t i = 0; i < sample_count; ++i) {
-                smin = glm::min(smin, points[i]);
-                smax = glm::max(smax, points[i]);
             }
 
             struct SplitTask {
@@ -654,7 +702,7 @@ namespace geosun::splat::mesh {
                 const SplitTask task = tasks.back();
                 tasks.pop_back();
                 const std::size_t n = task.end - task.begin;
-                if (n <= target_block_pts) {
+                if (n <= target_pts) {
                     boxes.push_back(task.box);
                     continue;
                 }
@@ -698,24 +746,41 @@ namespace geosun::splat::mesh {
             return boxes;
         };
 
-        if (use_edge_cap && (sample_count > kBoundedKdBlockTarget || points.size() > single_limit)) {
-            // Bounded-halo KD-tree blocked Delaunay: since every kept triangle has edges
-            // <= ceiling_factor * spacing_floor, a fixed halo of that width guarantees exact
-            // triangulation of every kept surface cell without ever expanding to the full cloud.
+        if (use_edge_cap && points.size() > single_limit) {
+            // Bounded-halo KD-tree blocked Delaunay (only when total point count exceeds
+            // single_limit). Filters camera anchors to block halo (+ bounded nearest exterior
+            // cameras when touching an outer boundary or when no cameras fall inside the halo)
+            // and expands halo up to 8x edge_ceiling if any kept-scale crossing tet's
+            // circumsphere pokes past an interior halo face.
+            glm::dvec3 smin(std::numeric_limits<double>::max());
+            glm::dvec3 smax(std::numeric_limits<double>::lowest());
+            for (std::size_t i = 0; i < sample_count; ++i) {
+                smin = glm::min(smin, points[i]);
+                smax = glm::max(smax, points[i]);
+            }
+            const glm::dvec3 sorigin = 0.5 * (smin + smax);
             const std::size_t kd_target = options.block_target_points > 0u
                                               ? options.block_target_points
-                                              : kBoundedKdBlockTarget;
-            const double block_margin =
+                                              : std::min(kBoundedKdBlockTarget, single_limit);
+            const double edge_ceiling =
                 static_cast<double>(options.edge_ceiling_factor) * static_cast<double>(options.spacing_floor);
-            const std::vector<KdBox> boxes = build_balanced_kd_boxes(kd_target);
-            LOG_INFO("Mesh: KD-blocked Delaunay using {} blocks (~{:.2f}M pts/block, {:.3f} m halo, {} camera anchors)",
+            const double edge_ceiling_sq = edge_ceiling * edge_ceiling;
+            const double base_margin = std::max(2.0 * edge_ceiling, 1e-6 * global_diag);
+            const double max_margin = std::max(8.0 * edge_ceiling, base_margin);
+            const std::vector<KdBox> boxes = build_balanced_kd_boxes(kd_target, smin, smax);
+            LOG_INFO("Mesh: KD-blocked Delaunay using {} blocks (~{:.2f}M pts/block, {:.3f}-{:.3f} m halo, {} camera anchors)",
                      boxes.size(),
                      static_cast<double>(sample_count) / (1e6 * static_cast<double>(std::max<std::size_t>(boxes.size(), 1u))),
-                     block_margin,
+                     base_margin,
+                     max_margin,
                      points.size() - sample_count);
 
+            std::unordered_set<CanonicalTet, CanonicalTetHash> unique_tets;
             std::vector<std::uint32_t> local_to_global;
             std::vector<double> flat_local;
+            std::vector<std::pair<double, std::uint32_t>> exterior_cams;
+            std::vector<CanonicalTet> owned_crossing_tets;
+            std::vector<std::array<std::uint32_t, 4>> owned_all_tets;
             bool any_non_coplanar = false;
             std::size_t total_owned_tets = 0u;
 
@@ -724,72 +789,195 @@ namespace geosun::splat::mesh {
                     return std::unexpected("Cancelled during KD-blocked Delaunay triangulation");
                 }
                 const KdBox& box = boxes[bi];
-                const glm::dvec3 elo = box.lo - glm::dvec3(block_margin);
-                const glm::dvec3 ehi = box.hi + glm::dvec3(block_margin);
+                const bool touches_outer_boundary =
+                    box.is_min_face[0] || box.is_min_face[1] || box.is_min_face[2] ||
+                    box.is_max_face[0] || box.is_max_face[1] || box.is_max_face[2];
 
-                local_to_global.clear();
-                flat_local.clear();
-                for (std::size_t gi = 0; gi < sample_count; ++gi) {
-                    const auto& p = points[gi];
-                    if (p.x < elo.x || p.x > ehi.x ||
-                        p.y < elo.y || p.y > ehi.y ||
-                        p.z < elo.z || p.z > ehi.z) {
-                        continue;
-                    }
-                    local_to_global.push_back(static_cast<std::uint32_t>(gi));
-                    flat_local.push_back(p.x);
-                    flat_local.push_back(p.y);
-                    flat_local.push_back(p.z);
-                }
-                for (std::size_t oi = sample_count; oi < points.size(); ++oi) {
-                    const auto& p = points[oi];
-                    local_to_global.push_back(static_cast<std::uint32_t>(oi));
-                    flat_local.push_back(p.x);
-                    flat_local.push_back(p.y);
-                    flat_local.push_back(p.z);
-                }
-
-                if (local_to_global.size() < 4u) {
-                    continue;
-                }
-                GEO::Delaunay_var del;
-                if (const auto ok = triangulate_points_bdel(flat_local, del); !ok) {
-                    continue;
-                }
-                any_non_coplanar = true;
-                ++block_count;
-
-                const GEO::index_t nc = del->nb_cells();
+                double margin = base_margin;
+                bool block_done = false;
+                bool block_had_cells = false;
                 std::size_t owned_here = 0u;
-                for (GEO::index_t c = 0; c < nc; ++c) {
-                    if ((c & 0xFFFFu) == 0u && stop.stop_requested()) {
-                        return std::unexpected("Cancelled during KD-block cell extraction");
+                [[maybe_unused]] GEO::index_t last_nc = 0u;
+
+                while (!block_done) {
+                    if (stop.stop_requested()) {
+                        return std::unexpected("Cancelled during KD-blocked Delaunay expansion");
                     }
-                    const std::uint32_t v0 = local_to_global[del->cell_vertex(c, 0)];
-                    const std::uint32_t v1 = local_to_global[del->cell_vertex(c, 1)];
-                    const std::uint32_t v2 = local_to_global[del->cell_vertex(c, 2)];
-                    const std::uint32_t v3 = local_to_global[del->cell_vertex(c, 3)];
-                    const glm::dvec3 centroid =
-                        0.25 * (points[v0] + points[v1] + points[v2] + points[v3]);
-                    if (!in_half_open_box(centroid, box.lo, box.hi, box.is_min_face, box.is_max_face)) {
+                    glm::dvec3 elo = box.lo - glm::dvec3(margin);
+                    glm::dvec3 ehi = box.hi + glm::dvec3(margin);
+                    bool covers_all_samples = true;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        if (box.is_min_face[axis] || elo[axis] <= smin[axis]) {
+                            elo[axis] = smin[axis];
+                        } else {
+                            covers_all_samples = false;
+                        }
+                        if (box.is_max_face[axis] || ehi[axis] >= smax[axis]) {
+                            ehi[axis] = smax[axis];
+                        } else {
+                            covers_all_samples = false;
+                        }
+                    }
+
+                    local_to_global.clear();
+                    flat_local.clear();
+                    for (std::size_t gi = 0; gi < sample_count; ++gi) {
+                        const auto& p = points[gi];
+                        if (p.x < elo.x || p.x > ehi.x ||
+                            p.y < elo.y || p.y > ehi.y ||
+                            p.z < elo.z || p.z > ehi.z) {
+                            continue;
+                        }
+                        local_to_global.push_back(static_cast<std::uint32_t>(gi));
+                        flat_local.push_back(p.x);
+                        flat_local.push_back(p.y);
+                        flat_local.push_back(p.z);
+                    }
+
+                    bool any_cam_in_halo = false;
+                    exterior_cams.clear();
+                    for (std::size_t oi = sample_count; oi < points.size(); ++oi) {
+                        const auto& p = points[oi];
+                        if (p.x >= elo.x && p.x <= ehi.x &&
+                            p.y >= elo.y && p.y <= ehi.y &&
+                            p.z >= elo.z && p.z <= ehi.z) {
+                            any_cam_in_halo = true;
+                            local_to_global.push_back(static_cast<std::uint32_t>(oi));
+                            flat_local.push_back(p.x);
+                            flat_local.push_back(p.y);
+                            flat_local.push_back(p.z);
+                        } else {
+                            const double d2 = squared_distance_to_box(p, box.lo, box.hi);
+                            exterior_cams.emplace_back(d2, static_cast<std::uint32_t>(oi));
+                        }
+                    }
+                    if (!exterior_cams.empty() && (touches_outer_boundary || !any_cam_in_halo)) {
+                        const std::size_t take = std::min(kMaxExteriorBlockCameras, exterior_cams.size());
+                        std::partial_sort(
+                            exterior_cams.begin(),
+                            exterior_cams.begin() + static_cast<std::ptrdiff_t>(take),
+                            exterior_cams.end(),
+                            [](const auto& a, const auto& b) {
+                                return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+                            });
+                        for (std::size_t k = 0; k < take; ++k) {
+                            const std::uint32_t oi = exterior_cams[k].second;
+                            const auto& p = points[oi];
+                            local_to_global.push_back(oi);
+                            flat_local.push_back(p.x);
+                            flat_local.push_back(p.y);
+                            flat_local.push_back(p.z);
+                        }
+                    }
+
+                    if (local_to_global.size() < 4u) {
+                        if (covers_all_samples || margin >= max_margin) {
+                            block_done = true;
+                            break;
+                        }
+                        margin = std::min(margin * 2.0, max_margin);
                         continue;
                     }
-                    ++owned_here;
-                    record_tet_local_spacing(v0, v1, v2, v3);
-                    const std::uint32_t m = crossing_mask(v0, v1, v2, v3, occ, options.iso_level);
-                    if (m != 0u && m != 15u) {
-                        crossing_tets.emplace_back(v0, v1, v2, v3);
+
+                    GEO::Delaunay_var del;
+                    const auto ok = triangulate_points_bdel(flat_local, del);
+                    if (!ok) {
+                        return std::unexpected(ok.error());
                     }
+                    if (!*ok) {
+                        if (covers_all_samples || margin >= max_margin) {
+                            block_done = true;
+                            break;
+                        }
+                        margin = std::min(margin * 2.0, max_margin);
+                        continue;
+                    }
+
+                    any_non_coplanar = true;
+                    block_had_cells = true;
+                    owned_crossing_tets.clear();
+                    owned_all_tets.clear();
+                    bool needs_expand = false;
+                    const bool can_expand = !covers_all_samples && margin < max_margin;
+
+                    const GEO::index_t nc = del->nb_cells();
+                    last_nc = nc;
+                    owned_here = 0u;
+                    for (GEO::index_t c = 0; c < nc; ++c) {
+                        if ((c & 0xFFFFu) == 0u && stop.stop_requested()) {
+                            return std::unexpected("Cancelled during KD-block cell extraction");
+                        }
+                        const std::uint32_t v0 = local_to_global[del->cell_vertex(c, 0)];
+                        const std::uint32_t v1 = local_to_global[del->cell_vertex(c, 1)];
+                        const std::uint32_t v2 = local_to_global[del->cell_vertex(c, 2)];
+                        const std::uint32_t v3 = local_to_global[del->cell_vertex(c, 3)];
+                        const glm::dvec3 centroid =
+                            0.25 * (points[v0] + points[v1] + points[v2] + points[v3]);
+                        if (!in_half_open_box(centroid, box.lo, box.hi, box.is_min_face, box.is_max_face)) {
+                            continue;
+                        }
+                        const std::uint32_t m = crossing_mask(v0, v1, v2, v3, occ, options.iso_level);
+                        const bool is_crossing = (m != 0u && m != 15u);
+
+                        if (can_expand && is_crossing &&
+                            is_kept_scale_sample_tet(v0, v1, v2, v3, edge_ceiling_sq)) {
+                            CanonicalTet st{{v0, v1, v2, v3}};
+                            std::sort(st.v, st.v + 4u);
+                            glm::dvec3 cc_rel(0.0);
+                            double radius = 0.0;
+                            const bool has_sphere = compute_circum_sphere(
+                                points[st.v[0]] - sorigin,
+                                points[st.v[1]] - sorigin,
+                                points[st.v[2]] - sorigin,
+                                points[st.v[3]] - sorigin,
+                                cc_rel, radius);
+                            if (!has_sphere || radius > 2.0 * max_margin ||
+                                sphere_exits_interior_halo(
+                                    cc_rel + sorigin, radius, elo, ehi, smin, smax,
+                                    box.is_min_face, box.is_max_face)) {
+                                needs_expand = true;
+                                break;
+                            }
+                        }
+
+                        ++owned_here;
+                        owned_all_tets.push_back({v0, v1, v2, v3});
+                        if (is_crossing) {
+                            CanonicalTet ct{{v0, v1, v2, v3}};
+                            std::sort(ct.v, ct.v + 4u);
+                            owned_crossing_tets.push_back(ct);
+                        }
+                    }
+
+                    if (needs_expand) {
+                        margin = std::min(margin * 2.0, max_margin);
+                        continue;
+                    }
+                    for (const auto& t : owned_all_tets) {
+                        record_tet_local_spacing(t[0], t[1], t[2], t[3]);
+                    }
+                    for (const auto& ct : owned_crossing_tets) {
+                        unique_tets.insert(ct);
+                    }
+                    total_owned_tets += owned_here;
+                    block_done = true;
                 }
-                total_owned_tets += owned_here;
-                LOG_INFO("Mesh: Delaunay block {}/{}: {} input pts, {} tets ({} owned)",
-                         bi + 1u, boxes.size(), local_to_global.size(), nc, owned_here);
+
+                if (block_had_cells) {
+                    ++block_count;
+                }
+                LOG_INFO("Mesh: Delaunay block {}/{}: {} input pts, {} tets ({} owned, halo {:.3f} m)",
+                         bi + 1u, boxes.size(), local_to_global.size(), last_nc, owned_here, margin);
                 report(0.1f + 0.65f * (static_cast<float>(bi + 1u) / static_cast<float>(boxes.size())),
                        std::format("Delaunay block {}/{}", bi + 1u, boxes.size()));
             }
             if (!any_non_coplanar || total_owned_tets == 0u) {
                 return std::unexpected(
                     "Exact Delaunay produced zero tetrahedra across all KD blocks (input may be coplanar)");
+            }
+            crossing_tets.reserve(unique_tets.size());
+            for (const auto& ct : unique_tets) {
+                crossing_tets.emplace_back(ct.v[0], ct.v[1], ct.v[2], ct.v[3]);
             }
         } else if (points.size() <= single_limit) {
             report(0.1f, "Running global exact Delaunay triangulation");
@@ -800,8 +988,13 @@ namespace geosun::splat::mesh {
                 flat[i * 3u + 2u] = points[i].z;
             }
             GEO::Delaunay_var del;
-            if (const auto ok = triangulate_points_bdel(flat, del); !ok) {
+            const auto ok = triangulate_points_bdel(flat, del);
+            if (!ok) {
                 return std::unexpected(ok.error());
+            }
+            if (!*ok) {
+                return std::unexpected(
+                    "Exact Delaunay produced zero tetrahedra (input is empty, duplicate, or coplanar)");
             }
             block_count = 1u;
             const GEO::index_t nc = del->nb_cells();
@@ -910,8 +1103,12 @@ namespace geosun::splat::mesh {
                             GEO::Delaunay_var del;
                             const auto ok = triangulate_points_bdel(flat_local, del);
                             if (!ok) {
+                                return std::unexpected(ok.error());
+                            }
+                            if (!*ok) {
                                 if (covers_all) {
-                                    return std::unexpected(ok.error());
+                                    return std::unexpected(
+                                        "Exact Delaunay produced zero tetrahedra (input is empty, duplicate, or coplanar)");
                                 }
                                 margin *= 2.0;
                                 continue;

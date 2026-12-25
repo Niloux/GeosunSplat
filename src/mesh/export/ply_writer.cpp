@@ -74,8 +74,19 @@ namespace geosun::splat::mesh {
             }
         }
 
-        const bool has_normals = !mesh.normals.empty() && mesh.normals.size() == nv;
-        const bool has_colors = !mesh.colors.empty() && mesh.colors.size() == nv;
+        if (!mesh.normals.empty() && mesh.normals.size() != nv) {
+            return std::unexpected(std::format(
+                "PLY normal count ({}) does not match vertex count ({})",
+                mesh.normals.size(), nv));
+        }
+        if (!mesh.colors.empty() && mesh.colors.size() != nv) {
+            return std::unexpected(std::format(
+                "PLY color count ({}) does not match vertex count ({})",
+                mesh.colors.size(), nv));
+        }
+
+        const bool has_normals = !mesh.normals.empty();
+        const bool has_colors = !mesh.colors.empty();
 
         if (const auto parent = output_path.parent_path(); !parent.empty()) {
             std::error_code ec;

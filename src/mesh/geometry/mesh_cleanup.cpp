@@ -962,35 +962,68 @@ namespace geosun::splat::mesh {
         const std::stop_token stop) {
         std::size_t removed = 0u;
         std::vector<std::uint32_t> incident;
-        std::vector<std::uint8_t> dead;
+        std::vector<std::uint8_t> dead_face;
+        std::vector<float> edge_lengths;
         while (mesh.faces.size() > 1u && !stop.stop_requested()) {
             const std::size_t nv = mesh.vertices.size();
+            const std::size_t cur_nf = mesh.faces.size();
             incident.assign(nv, 0u);
+            edge_lengths.clear();
+            edge_lengths.reserve(cur_nf * 3u);
             for (const auto& f : mesh.faces) {
                 ++incident[f.x];
                 ++incident[f.y];
                 ++incident[f.z];
+                const glm::vec3& p0 = mesh.vertices[f.x];
+                const glm::vec3& p1 = mesh.vertices[f.y];
+                const glm::vec3& p2 = mesh.vertices[f.z];
+                edge_lengths.push_back(glm::length(p1 - p0));
+                edge_lengths.push_back(glm::length(p2 - p1));
+                edge_lengths.push_back(glm::length(p0 - p2));
             }
-            dead.assign(nv, 0u);
+            const std::size_t mid = edge_lengths.size() / 2u;
+            std::nth_element(
+                edge_lengths.begin(),
+                edge_lengths.begin() + static_cast<std::ptrdiff_t>(mid),
+                edge_lengths.end());
+            const float med_edge = edge_lengths[mid];
+
+            dead_face.assign(cur_nf, 0u);
             bool any = false;
-            for (std::size_t v = 0; v < nv; ++v) {
-                if (incident[v] == 1u) {
-                    dead[v] = 1u;
+            for (std::size_t i = 0; i < cur_nf; ++i) {
+                const auto& f = mesh.faces[i];
+                if (incident[f.x] != 1u && incident[f.y] != 1u && incident[f.z] != 1u) {
+                    continue;
+                }
+                const glm::vec3& p0 = mesh.vertices[f.x];
+                const glm::vec3& p1 = mesh.vertices[f.y];
+                const glm::vec3& p2 = mesh.vertices[f.z];
+                const float e0 = glm::length(p1 - p0);
+                const float e1 = glm::length(p2 - p1);
+                const float e2 = glm::length(p0 - p2);
+                const float max_edge = std::max({e0, e1, e2});
+                const float double_area = glm::length(glm::cross(p1 - p0, p2 - p0));
+                const float altitude = (max_edge > 1e-12f) ? (double_area / max_edge) : 0.0f;
+                const bool is_spike =
+                    !std::isfinite(max_edge) || !std::isfinite(double_area) ||
+                    !(altitude > 1e-12f) ||
+                    (med_edge > 0.0f && max_edge > 3.0f * med_edge) ||
+                    (max_edge / altitude > 10.0f);
+                if (is_spike) {
+                    dead_face[i] = 1u;
                     any = true;
                 }
             }
             if (!any) {
                 break;
             }
-            const std::size_t cur_nf = mesh.faces.size();
             const bool has_page = mesh.face_page.size() == cur_nf;
             std::size_t write = 0u;
             for (std::size_t i = 0; i < cur_nf; ++i) {
-                const auto& f = mesh.faces[i];
-                if (dead[f.x] != 0u || dead[f.y] != 0u || dead[f.z] != 0u) {
+                if (dead_face[i] != 0u) {
                     continue;
                 }
-                mesh.faces[write] = f;
+                mesh.faces[write] = mesh.faces[i];
                 if (has_page) {
                     mesh.face_page[write] = mesh.face_page[i];
                 }

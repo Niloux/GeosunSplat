@@ -105,12 +105,36 @@ namespace geosun::splat::io {
     void CacheLoader::update_cache_params(bool use_cpu_memory, int num_expected_images,
                                           float min_cpu_free_GB, float min_cpu_free_memory_ratio,
                                           bool print_cache_status, int print_status_freq_num) {
+        std::lock_guard lock(cache_mode_mutex_);
         use_cpu_memory_ = use_cpu_memory;
         num_expected_images_ = num_expected_images;
         min_cpu_free_GB_ = min_cpu_free_GB;
         min_cpu_free_memory_ratio_ = min_cpu_free_memory_ratio;
         print_cache_status_ = print_cache_status;
         print_status_freq_num_ = print_status_freq_num;
+    }
+
+    void CacheLoader::ensure_default_no_cache_params(const int num_expected_images) {
+        std::lock_guard lock(cache_mode_mutex_);
+        if (num_expected_images_ > 0) {
+            return;
+        }
+        use_cpu_memory_ = false;
+        num_expected_images_ = num_expected_images;
+        min_cpu_free_GB_ = DEFAULT_MIN_FREE_GB;
+        min_cpu_free_memory_ratio_ = DEFAULT_MIN_FREE_MEMORY_RATIO;
+        print_cache_status_ = false;
+        print_status_freq_num_ = DEFAULT_PRINT_STATUS_FREQ;
+    }
+
+    bool CacheLoader::use_cpu_memory() const {
+        std::lock_guard lock(cache_mode_mutex_);
+        return use_cpu_memory_;
+    }
+
+    int CacheLoader::num_expected_images() const {
+        std::lock_guard lock(cache_mode_mutex_);
+        return num_expected_images_;
     }
 
     std::unique_ptr<CacheLoader> CacheLoader::instance_ = nullptr;

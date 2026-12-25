@@ -8,6 +8,7 @@
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
 #include "io/scene_bundle.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
@@ -1812,6 +1813,230 @@ namespace {
         }
         EXPECT_EQ(has_color[6], 0u);
         EXPECT_EQ(colors[6], glm::u8vec3(128u));
+    }
+
+    TEST(MeshInputTest, EnsureDefaultNoCacheParamsPreservesConfiguredLoader) {
+        namespace io = geosun::splat::io;
+        namespace fs = std::filesystem;
+        auto& loader = io::CacheLoader::getInstance(/*use_cpu_memory=*/false);
+        struct CacheLoaderResetGuard {
+            io::CacheLoader& ref;
+            ~CacheLoaderResetGuard() {
+                ref.reset_cache();
+                ref.update_cache_params(
+                    false, 0,
+                    io::DEFAULT_MIN_FREE_GB,
+                    io::DEFAULT_MIN_FREE_MEMORY_RATIO,
+                    true,
+                    io::DEFAULT_PRINT_STATUS_FREQ);
+            }
+        } guard{loader};
+
+        // Unconfigured loader gets initialized to safe no-cache defaults.
+        loader.reset_cache();
+        loader.ensure_default_no_cache_params(12);
+        EXPECT_FALSE(loader.use_cpu_memory());
+        EXPECT_EQ(loader.num_expected_images(), 12);
+
+        // Already-configured loader (e.g. active/paused GUI TrainingSession) stays untouched.
+        loader.update_cache_params(true, 42, 2.5f, 0.25f, true, 123);
+        loader.ensure_default_no_cache_params(7);
+        EXPECT_TRUE(loader.use_cpu_memory());
+        EXPECT_EQ(loader.num_expected_images(), 42);
+
+        if (!has_cuda_device()) {
+            return;
+        }
+        struct TempDirGuard {
+            fs::path path;
+            ~TempDirGuard() {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+        };
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        TempDirGuard tmp{fs::temp_directory_path() / ("gsplat_mesh_cache_guard_" + std::to_string(stamp))};
+        fs::create_directories(tmp.path / "images");
+        fs::create_directories(tmp.path / "sparse" / "0");
+
+        constexpr int kImgW = 16;
+        constexpr int kImgH = 12;
+        const std::vector<uint8_t> img_rgb(kImgW * kImgH * 3, 128u);
+        ASSERT_TRUE(core::save_png(tmp.path / "images" / "frame0.png", img_rgb.data(), kImgW, kImgH, 3, 8, 1));
+        auto write_pod = [](std::ofstream& out, const auto& val) {
+            out.write(reinterpret_cast<const char*>(&val), sizeof(val));
+        };
+        {
+            std::ofstream out(tmp.path / "sparse" / "0" / "cameras.bin", std::ios::binary);
+            const uint64_t n_cams = 1;
+            const uint32_t cam_id = 1;
+            const int32_t model_id = 1;
+            const uint64_t w = kImgW;
+            const uint64_t h = kImgH;
+            const std::array<double, 4> params = {20.0, 20.0, 8.0, 6.0};
+            write_pod(out, n_cams);
+            write_pod(out, cam_id);
+            write_pod(out, model_id);
+            write_pod(out, w);
+            write_pod(out, h);
+            out.write(reinterpret_cast<const char*>(params.data()), sizeof(params));
+        }
+        {
+            std::ofstream out(tmp.path / "sparse" / "0" / "images.bin", std::ios::binary);
+            const uint64_t n_images = 1;
+            const uint32_t img_id = 1;
+            const std::array<double, 4> qvec = {1.0, 0.0, 0.0, 0.0};
+            const std::array<double, 3> tvec = {0.0, 0.0, 0.0};
+            const uint32_t cam_id = 1;
+            const char name[] = "frame0.png";
+            const uint64_t n_pts2d = 0;
+            write_pod(out, n_images);
+            write_pod(out, img_id);
+            out.write(reinterpret_cast<const char*>(qvec.data()), sizeof(qvec));
+            out.write(reinterpret_cast<const char*>(tvec.data()), sizeof(tvec));
+            write_pod(out, cam_id);
+            out.write(name, sizeof(name));
+            write_pod(out, n_pts2d);
+        }
+        {
+            std::ofstream out(tmp.path / "sparse" / "0" / "points3D.bin", std::ios::binary);
+            const uint64_t n_pts = 1;
+            const uint64_t pt_id = 1;
+            const std::array<double, 3> xyz = {0.0, 0.0, 2.0};
+            const std::array<uint8_t, 3> rgb = {128, 128, 128};
+            const double err = 0.1;
+            const uint64_t track_len = 0;
+            write_pod(out, n_pts);
+            write_pod(out, pt_id);
+            out.write(reinterpret_cast<const char*>(xyz.data()), sizeof(xyz));
+            out.write(reinterpret_cast<const char*>(rgb.data()), sizeof(rgb));
+            write_pod(out, err);
+            write_pod(out, track_len);
+        }
+
+        const fs::path ply_path = tmp.path / "model.ply";
+        auto model = make_synthetic_splat(
+            {0.0f, 0.0f, 2.0f},
+            {-2.0f, -2.0f, -2.0f},
+            {1.0f, 0.0f, 0.0f, 0.0f},
+            {3.0f});
+        ASSERT_TRUE(io::save_ply(model, {.output_path = ply_path, .binary = true}).has_value());
+
+        mesh::SplatMeshSettings settings;
+        const auto loaded = mesh::load_mesh_input(ply_path, tmp.path, settings, /*delivery_mode=*/false);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_TRUE(loader.use_cpu_memory());
+        EXPECT_EQ(loader.num_expected_images(), 42);
+    }
+
+    TEST(TextureBakeTest, FastPresetVertexColorsVisitOddCameras) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        namespace fs = std::filesystem;
+        struct TempDirGuard {
+            fs::path path;
+            ~TempDirGuard() {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+        };
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        TempDirGuard tmp{fs::temp_directory_path() / ("gsplat_fast_vtx_odd_cam_" + std::to_string(stamp))};
+        fs::create_directories(tmp.path);
+
+        constexpr int kW = 64;
+        constexpr int kH = 64;
+        std::vector<uint8_t> red_img(static_cast<size_t>(kW * kH * 3), 0u);
+        for (int i = 0; i < kW * kH; ++i) {
+            red_img[static_cast<size_t>(i * 3 + 0)] = 230u;
+            red_img[static_cast<size_t>(i * 3 + 1)] = 30u;
+            red_img[static_cast<size_t>(i * 3 + 2)] = 25u;
+        }
+        std::vector<uint8_t> blue_img(static_cast<size_t>(kW * kH * 3), 0u);
+        for (int i = 0; i < kW * kH; ++i) {
+            blue_img[static_cast<size_t>(i * 3 + 0)] = 20u;
+            blue_img[static_cast<size_t>(i * 3 + 1)] = 40u;
+            blue_img[static_cast<size_t>(i * 3 + 2)] = 220u;
+        }
+        const fs::path red_path = tmp.path / "red.png";
+        const fs::path blue_path = tmp.path / "blue.png";
+        ASSERT_TRUE(core::save_png(red_path, red_img.data(), kW, kH, 3, 8, 1));
+        ASSERT_TRUE(core::save_png(blue_path, blue_img.data(), kW, kH, 3, 8, 1));
+
+        // 16 cameras: cameras 0..14 sit far away facing away from the quad; only odd camera 15
+        // sits at the origin looking down +Z at the red wall at z = 2.0 m.
+        mesh::MeshInputScene scene;
+        scene.mask_mode = core::param::MaskMode::None;
+        const core::Tensor R_eye = core::Tensor::eye(3, core::Device::CPU);
+        const core::Tensor T_zero = core::Tensor::zeros({3}, core::Device::CPU);
+        for (int i = 0; i < 16; ++i) {
+            if (i == 15) {
+                scene.cameras.push_back(std::make_shared<core::Camera>(
+                    R_eye, T_zero, 48.0f, 48.0f, 32.0f, 32.0f,
+                    core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE,
+                    "odd_cam_15", red_path, fs::path{}, kW, kH, 500 + i, 0));
+            } else {
+                const core::Tensor T_away = core::Tensor::from_vector(
+                    {0.0f, 0.0f, 100.0f + static_cast<float>(i)}, {3}, core::Device::CPU);
+                scene.cameras.push_back(std::make_shared<core::Camera>(
+                    R_eye, T_away, 48.0f, 48.0f, 32.0f, 32.0f,
+                    core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE,
+                    "away_cam_" + std::to_string(i), blue_path, fs::path{}, kW, kH, 500 + i, 0));
+            }
+        }
+
+        // Single flat opaque wall of red SH0 Gaussians at z = 2.0 m.
+        constexpr float kC0 = 0.28209479f;
+        const std::vector<float> sh0_red = {
+            (230.0f / 255.0f - 0.5f) / kC0,
+            (30.0f / 255.0f - 0.5f) / kC0,
+            (25.0f / 255.0f - 0.5f) / kC0,
+        };
+        scene.model = std::make_unique<core::SplatData>(
+            0,
+            core::Tensor::from_vector({0.0f, 0.0f, 2.0f}, {1, 3}, core::Device::CUDA),
+            core::Tensor::from_vector(sh0_red, {1, 1, 3}, core::Device::CUDA),
+            core::Tensor::empty({1, 0, 3}, core::Device::CUDA),
+            core::Tensor::from_vector({std::log(3.0f), std::log(3.0f), std::log(0.05f)}, {1, 3}, core::Device::CUDA),
+            core::Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, core::Device::CUDA),
+            core::Tensor::from_vector({10.0f}, {1, 1}, core::Device::CUDA),
+            1.0f);
+
+        mesh::TriangleMesh quad;
+        quad.vertices = {
+            {-0.3f, -0.3f, 2.0f},
+            {0.3f, -0.3f, 2.0f},
+            {0.3f, 0.3f, 2.0f},
+            {-0.3f, 0.3f, 2.0f},
+        };
+        quad.normals = {
+            {0.0f, 0.0f, -1.0f},
+            {0.0f, 0.0f, -1.0f},
+            {0.0f, 0.0f, -1.0f},
+            {0.0f, 0.0f, -1.0f},
+        };
+        quad.faces = {
+            {0u, 2u, 1u},
+            {0u, 3u, 2u},
+        };
+
+        const mesh::SplatMeshSettings settings =
+            mesh::SplatMeshSettings::from_preset(mesh::MeshQualityPreset::Fast);
+        float last_pct = 0.0f;
+        const auto res = mesh::bake_vertex_colors(
+            quad, scene, settings,
+            [&](const mesh::MeshProgressEvent& ev) {
+                last_pct = ev.percent;
+            });
+        ASSERT_TRUE(res.has_value()) << res.error();
+        EXPECT_FLOAT_EQ(last_pct, 100.0f);
+        ASSERT_EQ(quad.colors.size(), quad.vertices.size());
+        for (std::size_t v = 0; v < quad.colors.size(); ++v) {
+            EXPECT_GT(quad.colors[v].r, 180u) << "vertex " << v << " missed odd camera 15";
+            EXPECT_LT(quad.colors[v].g, 90u) << "vertex " << v;
+            EXPECT_LT(quad.colors[v].b, 90u) << "vertex " << v;
+        }
     }
 
     TEST(TextureBakeTest, IgnoreMaskExcludedFromLowPassAndBake) {

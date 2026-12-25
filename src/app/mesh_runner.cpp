@@ -54,6 +54,36 @@ namespace geosun::splat::app {
             return ext == ".ply";
         }
 
+        [[nodiscard]] std::filesystem::path normalize_dir_no_trailing_sep(
+            const std::filesystem::path& path) {
+            std::filesystem::path norm = path.lexically_normal();
+            if (norm.empty()) {
+                return norm;
+            }
+            const std::filesystem::path root = norm.root_path();
+            while (norm != root && !norm.has_filename()) {
+                const std::filesystem::path trimmed = norm.parent_path();
+                if (trimmed == norm) {
+                    break;
+                }
+                norm = trimmed;
+            }
+            return norm;
+        }
+
+        [[nodiscard]] std::filesystem::path resolve_page_scratch_dir(
+            const std::filesystem::path& output_dir) {
+            const std::filesystem::path norm = normalize_dir_no_trailing_sep(output_dir);
+            if (norm.empty()) {
+                return std::filesystem::path(".");
+            }
+            const std::filesystem::path parent = norm.parent_path();
+            if (!parent.empty() && parent != norm.root_path()) {
+                return parent;
+            }
+            return norm;
+        }
+
         [[nodiscard]] std::string format_mesh_error(
             const std::string_view base_msg,
             const std::string_view detail) {
@@ -159,14 +189,7 @@ namespace geosun::splat::app {
 
                     if (output_ready) {
                         if (settings.page_scratch_dir.empty()) {
-                            const std::filesystem::path parent = output_dir.parent_path();
-                            if (!parent.empty()) {
-                                settings.page_scratch_dir = parent;
-                            } else if (!output_dir.empty()) {
-                                settings.page_scratch_dir = output_dir;
-                            } else {
-                                settings.page_scratch_dir = std::filesystem::path(".");
-                            }
+                            settings.page_scratch_dir = resolve_page_scratch_dir(output_dir);
                         }
 
                         last_stage.store(mesh::MeshStage::Loading, std::memory_order_release);

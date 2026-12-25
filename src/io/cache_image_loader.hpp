@@ -114,8 +114,11 @@ namespace geosun::splat::io {
         void update_cache_params(bool use_cpu_memory, int num_expected_images,
                                  float min_cpu_free_GB, float min_cpu_free_memory_ratio,
                                  bool print_cache_status, int print_status_freq_num);
+        void ensure_default_no_cache_params(int num_expected_images);
 
         [[nodiscard]] CacheMode get_cache_mode() const { return cache_mode_; }
+        [[nodiscard]] bool use_cpu_memory() const;
+        [[nodiscard]] int num_expected_images() const;
 
     private:
         explicit CacheLoader(bool use_cpu_memory);
@@ -163,7 +166,7 @@ namespace geosun::splat::io {
         int print_status_freq_num_ = DEFAULT_PRINT_STATUS_FREQ;
 
         CacheMode cache_mode_ = CacheMode::Undetermined;
-        std::mutex cache_mode_mutex_;
+        mutable std::mutex cache_mode_mutex_;
         int num_expected_images_ = 0;
         GpuJpegDecoderMode gpu_jpeg_decoder_available_ = GpuJpegDecoderMode::Undetermined;
         std::mutex jpeg_decoder_mutex_;

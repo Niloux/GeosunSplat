@@ -30,11 +30,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numbers>
 #include <random>
 #include <set>
@@ -55,6 +57,7 @@ namespace {
         EXPECT_EQ(defaults.texture_max_width, 0);
         EXPECT_FLOAT_EQ(defaults.band_pixels, 4.0f);
         EXPECT_FLOAT_EQ(defaults.iso_level, 0.4f);
+        EXPECT_FLOAT_EQ(defaults.camera_vote_iso, 0.5f);
         EXPECT_FLOAT_EQ(defaults.deep_weight, 0.01f);
         EXPECT_FLOAT_EQ(defaults.clean_threshold, 0.2f);
         EXPECT_TRUE(defaults.osgb_write_metadata);
@@ -82,6 +85,11 @@ namespace {
             auto s = defaults;
             s.deep_weight = 0.0f;
             EXPECT_FALSE(s.validate().has_value());
+        }
+        for (const float bad_vote_iso : {0.0f, -0.2f, 1.0f, 1.5f, std::numeric_limits<float>::quiet_NaN()}) {
+            auto s = defaults;
+            s.camera_vote_iso = bad_vote_iso;
+            EXPECT_FALSE(s.validate().has_value()) << "camera_vote_iso=" << bad_vote_iso;
         }
 
         {
@@ -1412,6 +1420,141 @@ namespace {
         ASSERT_TRUE(err_res.has_value()) << err_res.error();
         EXPECT_LT(fine_sphere.faces.size(), before / 2u);
         EXPECT_GT(fine_sphere.faces.size(), 8u);
+    }
+
+    TEST(DelaunaySurfaceTest, EdgeCapSinglePassAndKdBlockedAgreement) {
+        // Thick spherical shell + distant exterior camera anchors.
+        constexpr int kShellCount = 180;
+        const double golden_angle = std::numbers::pi * (3.0 - std::sqrt(5.0));
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+        pts.reserve(static_cast<std::size_t>(kShellCount) * 2u + 1u + 80u);
+        occ.reserve(static_cast<std::size_t>(kShellCount) * 2u + 1u + 80u);
+
+        pts.emplace_back(0.0, 0.0, 0.0);
+        occ.push_back(1.0f);
+        for (int i = 0; i < kShellCount; ++i) {
+            const double y = 1.0 - (2.0 * (static_cast<double>(i) + 0.5)) / static_cast<double>(kShellCount);
+            const double r = std::sqrt(std::max(0.0, 1.0 - y * y));
+            const double theta = golden_angle * static_cast<double>(i);
+            const glm::dvec3 dir(r * std::cos(theta), y, r * std::sin(theta));
+            pts.push_back(dir * 0.85);
+            occ.push_back(1.0f);
+            pts.push_back(dir * 1.15);
+            occ.push_back(0.0f);
+        }
+        const std::size_t first_open = pts.size();
+        for (int i = 0; i < 80; ++i) {
+            const double angle = (2.0 * std::numbers::pi * static_cast<double>(i)) / 80.0;
+            const double z = (i % 2 == 0) ? 2.5 : -2.5;
+            pts.emplace_back(4.5 * std::cos(angle), 4.5 * std::sin(angle), z);
+            occ.push_back(0.0f);
+        }
+
+        // (a) points.size() <= single_limit with use_edge_cap MUST run 1 single global pass.
+        mesh::DelaunaySurfaceOptions global_opts;
+        global_opts.iso_level = 0.5f;
+        global_opts.first_open_vertex = first_open;
+        global_opts.spacing_floor = 0.06f;
+        global_opts.edge_local_factor = 8.0f;
+        global_opts.edge_ceiling_factor = 9.0f;
+        global_opts.max_single_block_points = pts.size() + 10u;
+        auto global_res = mesh::run_exact_delaunay_surface(pts, occ, {}, global_opts);
+        ASSERT_TRUE(global_res.has_value()) << (global_res ? "" : global_res.error());
+        EXPECT_EQ(global_res->block_count, 1u);
+        ASSERT_FALSE(global_res->mesh.empty());
+
+        // (b) Forced KD-blocked run with use_edge_cap + exterior camera anchors must match
+        //     global Delaunay with zero duplicate faces and zero seam cracks.
+        mesh::DelaunaySurfaceOptions kd_opts = global_opts;
+        kd_opts.max_single_block_points = 64u;
+        kd_opts.block_target_points = 64u;
+        auto kd_res = mesh::run_exact_delaunay_surface(pts, occ, {}, kd_opts);
+        ASSERT_TRUE(kd_res.has_value()) << (kd_res ? "" : kd_res.error());
+        EXPECT_GT(kd_res->block_count, 1u);
+        ASSERT_FALSE(kd_res->mesh.empty());
+
+        const auto edge_counts = count_undirected_edges(kd_res->mesh);
+        for (const auto& [ek, cnt] : edge_counts) {
+            (void)ek;
+            EXPECT_EQ(cnt, 2) << "KD-blocked surface must be closed and manifold without seam cracks";
+        }
+        std::set<std::array<std::uint32_t, 3>> face_set;
+        for (const auto& f : kd_res->mesh.faces) {
+            EXPECT_TRUE(face_set.insert(canonical_face(f)).second) << "duplicate face in KD-blocked output";
+        }
+        EXPECT_EQ(kd_res->mesh.faces.size(), global_res->mesh.faces.size());
+        EXPECT_NEAR(mesh_surface_area(kd_res->mesh), mesh_surface_area(global_res->mesh), 1e-4);
+    }
+
+    TEST(MeshCleanupTest, RemoveSpikesPreservesOpenCornersAndDropsNeedles) {
+        // Build a healthy open 3x3 rectangular grid (18 faces, regular unit squares with degree-1 corners).
+        mesh::TriangleMesh grid;
+        constexpr int kCols = 4;
+        constexpr int kRows = 4;
+        for (int y = 0; y < kRows; ++y) {
+            for (int x = 0; x < kCols; ++x) {
+                grid.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.0f);
+            }
+        }
+        auto vid = [](const int x, const int y) {
+            return static_cast<std::uint32_t>(y * kCols + x);
+        };
+        for (int y = 0; y < kRows - 1; ++y) {
+            for (int x = 0; x < kCols - 1; ++x) {
+                grid.faces.emplace_back(vid(x, y), vid(x + 1, y), vid(x + 1, y + 1));
+                grid.faces.emplace_back(vid(x, y), vid(x + 1, y + 1), vid(x, y + 1));
+            }
+        }
+        const std::size_t healthy_faces = grid.faces.size();
+        ASSERT_EQ(healthy_faces, 18u);
+
+        // (a) Healthy open-boundary corners must lose 0 faces.
+        EXPECT_EQ(mesh::remove_mesh_spikes(grid), 0u);
+        EXPECT_EQ(grid.faces.size(), healthy_faces);
+
+        // (b) A true stretched needle spike attached to an open boundary edge must be removed.
+        const auto needle_v = static_cast<std::uint32_t>(grid.vertices.size());
+        grid.vertices.emplace_back(0.5f, -6.0f, 0.0f);
+        grid.faces.emplace_back(vid(0, 0), vid(1, 0), needle_v);
+        ASSERT_EQ(grid.faces.size(), healthy_faces + 1u);
+
+        EXPECT_EQ(mesh::remove_mesh_spikes(grid), 1u);
+        EXPECT_EQ(grid.faces.size(), healthy_faces);
+    }
+
+    TEST(PlyWriterTest, RejectsMismatchedNormalsAndColors) {
+        namespace fs = std::filesystem;
+        namespace nfs = geosun::splat::core::native_fs;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path out_path = nfs::temp_directory_path() /
+                                  ("gsplat_ply_mismatch_" + std::to_string(stamp) + ".ply");
+        std::error_code ec;
+        nfs::remove(out_path, ec);
+
+        mesh::TriangleMesh base;
+        base.vertices = {
+            {0.0f, 0.0f, 0.0f},
+            {1.0f, 0.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+        };
+        base.faces = {{0u, 1u, 2u}};
+
+        {
+            mesh::TriangleMesh bad = base;
+            bad.normals = {{0.0f, 0.0f, 1.0f}};
+            const auto res = mesh::write_binary_ply_atomic(out_path, bad);
+            EXPECT_FALSE(res.has_value());
+            EXPECT_FALSE(nfs::exists(out_path, ec));
+        }
+        {
+            mesh::TriangleMesh bad = base;
+            bad.colors = {{255u, 0u, 0u}, {0u, 255u, 0u}};
+            const auto res = mesh::write_binary_ply_atomic(out_path, bad);
+            EXPECT_FALSE(res.has_value());
+            EXPECT_FALSE(nfs::exists(out_path, ec));
+        }
+        nfs::remove(out_path, ec);
     }
 
 } // namespace

@@ -46,16 +46,34 @@ namespace geosun::splat::gui {
             return output_path;
         }
 
+        [[nodiscard]] std::filesystem::path normalize_dir_no_trailing_sep(
+            const std::filesystem::path& path) {
+            std::filesystem::path norm = path.lexically_normal();
+            if (norm.empty()) {
+                return norm;
+            }
+            const std::filesystem::path root = norm.root_path();
+            while (norm != root && !norm.has_filename()) {
+                const std::filesystem::path trimmed = norm.parent_path();
+                if (trimmed == norm) {
+                    break;
+                }
+                norm = trimmed;
+            }
+            return norm;
+        }
+
         [[nodiscard]] std::filesystem::path resolve_page_scratch_dir(
             const std::filesystem::path& output_dir) {
-            const std::filesystem::path parent = output_dir.parent_path();
-            if (!parent.empty() && parent != output_dir.root_path()) {
+            const std::filesystem::path norm = normalize_dir_no_trailing_sep(output_dir);
+            if (norm.empty()) {
+                return std::filesystem::path(".");
+            }
+            const std::filesystem::path parent = norm.parent_path();
+            if (!parent.empty() && parent != norm.root_path()) {
                 return parent;
             }
-            if (!output_dir.empty()) {
-                return output_dir;
-            }
-            return std::filesystem::path(".");
+            return norm;
         }
 
         [[nodiscard]] core::Tensor clone_core_tensor_cuda_f32(const core::Tensor& src) {
@@ -272,127 +290,137 @@ namespace geosun::splat::gui {
         }
         active_.store(true, std::memory_order_release);
 
-        worker_ = std::jthread([this, req = std::move(request), output_dir, stop_tok]() mutable {
-            auto finish = [&](MeshFlowCompletion comp) {
-                const double elapsed =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
-                comp.elapsed_seconds = elapsed;
-                if (comp.action_dir.empty()) {
-                    comp.action_dir = !comp.osgb_dir.empty()
-                                          ? comp.osgb_dir
-                                          : (!comp.ply_path.empty() ? comp.ply_path.parent_path() : output_dir);
-                }
-                {
-                    std::lock_guard<std::mutex> lk(mutex_);
-                    status_.active = false;
-                    status_.elapsed_seconds = elapsed;
-                    pending_completion_ = std::move(comp);
-                    worker_done_ = true;
-                }
-                active_.store(false, std::memory_order_release);
-            };
-
-            try {
-                if (const cudaError_t dev_err = core::bind_active_cuda_device(); dev_err != cudaSuccess) {
-                    finish(MeshFlowCompletion{
-                        .succeeded = false,
-                        .cancelled = false,
-                        .error = std::format("CUDA 设备绑定失败: {}", cudaGetErrorString(dev_err)),
-                    });
-                    return;
-                }
-
-                // Release thread-local gsplat rasterizer caches after scene_res is destroyed.
-                WorkerRasterCacheCleanup raster_cleanup;
-
-                std::expected<mesh::MeshInputScene, std::string> scene_res;
-                if (req.use_model_file) {
-                    scene_res = mesh::load_mesh_input(
-                        req.model_path, req.data_path, req.settings, /*delivery_mode=*/false);
-                } else {
-                    scene_res = mesh::load_mesh_dataset_for_model(
-                        std::move(req.model_snapshot),
-                        req.model_path,
-                        req.data_path,
-                        req.settings,
-                        /*delivery_mode=*/false);
-                }
-
-                if (stop_tok.stop_requested()) {
-                    finish(MeshFlowCompletion{.cancelled = true});
-                    return;
-                }
-                if (!scene_res) {
-                    finish(MeshFlowCompletion{
-                        .succeeded = false,
-                        .cancelled = false,
-                        .error = scene_res.error(),
-                    });
-                    return;
-                }
-
-                auto on_progress = [this](const mesh::MeshProgressEvent& ev) {
-                    std::lock_guard<std::mutex> lk(mutex_);
-                    status_.stage = ev.stage;
-                    status_.percent = std::clamp(ev.percent, 0.0f, 100.0f);
-                    if (!ev.message.empty()) {
-                        status_.message = ev.message;
-                    }
-                    status_.elapsed_seconds =
+        try {
+            worker_ = std::jthread([this, req = std::move(request), output_dir, stop_tok]() mutable {
+                auto finish = [&](MeshFlowCompletion comp) {
+                    const double elapsed =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
+                    comp.elapsed_seconds = elapsed;
+                    if (comp.action_dir.empty()) {
+                        comp.action_dir = !comp.osgb_dir.empty()
+                                              ? comp.osgb_dir
+                                              : (!comp.ply_path.empty() ? comp.ply_path.parent_path() : output_dir);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mutex_);
+                        status_.active = false;
+                        status_.elapsed_seconds = elapsed;
+                        pending_completion_ = std::move(comp);
+                        worker_done_ = true;
+                    }
+                    active_.store(false, std::memory_order_release);
                 };
 
-                auto build_res = mesh::run_mesh_pipeline(
-                    *scene_res, req.output_path, req.settings, on_progress, stop_tok);
-                if (stop_tok.stop_requested()) {
-                    finish(MeshFlowCompletion{.cancelled = true});
-                    return;
-                }
-                if (!build_res) {
-                    finish(MeshFlowCompletion{
-                        .succeeded = false,
-                        .cancelled = false,
-                        .error = build_res.error(),
-                    });
-                    return;
-                }
+                try {
+                    if (const cudaError_t dev_err = core::bind_active_cuda_device(); dev_err != cudaSuccess) {
+                        finish(MeshFlowCompletion{
+                            .succeeded = false,
+                            .cancelled = false,
+                            .error = std::format("CUDA 设备绑定失败: {}", cudaGetErrorString(dev_err)),
+                        });
+                        return;
+                    }
 
-                LOG_INFO("GUI mesh generation completed (faces={} nodes={} pages={})",
-                         build_res->stats.final_faces,
-                         build_res->stats.hlod_node_count,
-                         build_res->stats.texture_page_count);
-                finish(MeshFlowCompletion{
-                    .succeeded = true,
-                    .cancelled = false,
-                    .ply_path = std::move(build_res->ply_path),
-                    .osgb_path = std::move(build_res->osgb_path),
-                    .osgb_dir = std::move(build_res->osgb_dir),
-                    .stats = build_res->stats,
-                });
-            } catch (const std::exception& e) {
-                if (stop_tok.stop_requested()) {
-                    finish(MeshFlowCompletion{.cancelled = true});
-                } else {
-                    LOG_ERROR("GUI mesh generation failed: {}", e.what());
+                    // Release thread-local gsplat rasterizer caches after scene_res is destroyed.
+                    WorkerRasterCacheCleanup raster_cleanup;
+
+                    std::expected<mesh::MeshInputScene, std::string> scene_res;
+                    if (req.use_model_file) {
+                        scene_res = mesh::load_mesh_input(
+                            req.model_path, req.data_path, req.settings, /*delivery_mode=*/false);
+                    } else {
+                        scene_res = mesh::load_mesh_dataset_for_model(
+                            std::move(req.model_snapshot),
+                            req.model_path,
+                            req.data_path,
+                            req.settings,
+                            /*delivery_mode=*/false);
+                    }
+
+                    if (stop_tok.stop_requested()) {
+                        finish(MeshFlowCompletion{.cancelled = true});
+                        return;
+                    }
+                    if (!scene_res) {
+                        finish(MeshFlowCompletion{
+                            .succeeded = false,
+                            .cancelled = false,
+                            .error = scene_res.error(),
+                        });
+                        return;
+                    }
+
+                    auto on_progress = [this](const mesh::MeshProgressEvent& ev) {
+                        std::lock_guard<std::mutex> lk(mutex_);
+                        status_.stage = ev.stage;
+                        status_.percent = std::clamp(ev.percent, 0.0f, 100.0f);
+                        if (!ev.message.empty()) {
+                            status_.message = ev.message;
+                        }
+                        status_.elapsed_seconds =
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
+                    };
+
+                    auto build_res = mesh::run_mesh_pipeline(
+                        *scene_res, req.output_path, req.settings, on_progress, stop_tok);
+                    if (stop_tok.stop_requested()) {
+                        finish(MeshFlowCompletion{.cancelled = true});
+                        return;
+                    }
+                    if (!build_res) {
+                        finish(MeshFlowCompletion{
+                            .succeeded = false,
+                            .cancelled = false,
+                            .error = build_res.error(),
+                        });
+                        return;
+                    }
+
+                    LOG_INFO("GUI mesh generation completed (faces={} nodes={} pages={})",
+                             build_res->stats.final_faces,
+                             build_res->stats.hlod_node_count,
+                             build_res->stats.texture_page_count);
                     finish(MeshFlowCompletion{
-                        .succeeded = false,
+                        .succeeded = true,
                         .cancelled = false,
-                        .error = e.what(),
+                        .ply_path = std::move(build_res->ply_path),
+                        .osgb_path = std::move(build_res->osgb_path),
+                        .osgb_dir = std::move(build_res->osgb_dir),
+                        .stats = build_res->stats,
                     });
+                } catch (const std::exception& e) {
+                    if (stop_tok.stop_requested()) {
+                        finish(MeshFlowCompletion{.cancelled = true});
+                    } else {
+                        LOG_ERROR("GUI mesh generation failed: {}", e.what());
+                        finish(MeshFlowCompletion{
+                            .succeeded = false,
+                            .cancelled = false,
+                            .error = e.what(),
+                        });
+                    }
+                } catch (...) {
+                    if (stop_tok.stop_requested()) {
+                        finish(MeshFlowCompletion{.cancelled = true});
+                    } else {
+                        LOG_ERROR("GUI mesh generation failed with unknown error");
+                        finish(MeshFlowCompletion{
+                            .succeeded = false,
+                            .cancelled = false,
+                            .error = "网格生成发生未知异常",
+                        });
+                    }
                 }
-            } catch (...) {
-                if (stop_tok.stop_requested()) {
-                    finish(MeshFlowCompletion{.cancelled = true});
-                } else {
-                    LOG_ERROR("GUI mesh generation failed with unknown error");
-                    finish(MeshFlowCompletion{
-                        .succeeded = false,
-                        .cancelled = false,
-                        .error = "网格生成发生未知异常",
-                    });
-                }
+            });
+        } catch (const std::exception& e) {
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                status_.active = false;
             }
-        });
+            active_.store(false, std::memory_order_release);
+            error_out = std::format("Failed to start mesh worker thread: {}", e.what());
+            return false;
+        }
 
         return true;
     }

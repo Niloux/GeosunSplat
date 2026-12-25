@@ -88,6 +88,9 @@ namespace geosun::splat::mesh {
         if (!std::isfinite(iso_level) || iso_level <= 0.0f || iso_level >= 1.0f) {
             return std::unexpected("iso_level must be finite and in (0, 1)");
         }
+        if (!std::isfinite(camera_vote_iso) || camera_vote_iso <= 0.0f || camera_vote_iso >= 1.0f) {
+            return std::unexpected("camera_vote_iso must be finite and in (0, 1)");
+        }
         if (!std::isfinite(deep_weight) || deep_weight <= 0.0f || deep_weight > 1.0f) {
             return std::unexpected("deep_weight must be finite and in (0, 1]");
         }

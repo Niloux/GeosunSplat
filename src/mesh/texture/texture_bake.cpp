@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -98,8 +99,10 @@ namespace geosun::splat::mesh {
 
         struct CudaRawBuffer {
             void* ptr = nullptr;
+            cudaStream_t stream_ = nullptr;
             CudaRawBuffer() = default;
-            explicit CudaRawBuffer(const std::size_t bytes) {
+            explicit CudaRawBuffer(const std::size_t bytes, const cudaStream_t stream = nullptr)
+                : stream_(stream) {
                 if (bytes > 0u) {
                     const cudaError_t err = cudaMalloc(&ptr, bytes);
                     if (err != cudaSuccess) {
@@ -111,22 +114,32 @@ namespace geosun::splat::mesh {
             }
             ~CudaRawBuffer() {
                 if (ptr != nullptr) {
+                    if (std::uncaught_exceptions() > 0) {
+                        (void)cudaStreamSynchronize(stream_);
+                    }
                     (void)cudaFree(ptr);
                     ptr = nullptr;
                 }
             }
+            void set_stream(const cudaStream_t s) noexcept { stream_ = s; }
             CudaRawBuffer(const CudaRawBuffer&) = delete;
             CudaRawBuffer& operator=(const CudaRawBuffer&) = delete;
-            CudaRawBuffer(CudaRawBuffer&& other) noexcept : ptr(other.ptr) {
+            CudaRawBuffer(CudaRawBuffer&& other) noexcept : ptr(other.ptr), stream_(other.stream_) {
                 other.ptr = nullptr;
+                other.stream_ = nullptr;
             }
             CudaRawBuffer& operator=(CudaRawBuffer&& other) noexcept {
                 if (this != &other) {
                     if (ptr != nullptr) {
+                        if (std::uncaught_exceptions() > 0) {
+                            (void)cudaStreamSynchronize(stream_);
+                        }
                         (void)cudaFree(ptr);
                     }
                     ptr = other.ptr;
+                    stream_ = other.stream_;
                     other.ptr = nullptr;
+                    other.stream_ = nullptr;
                 }
                 return *this;
             }
@@ -790,7 +803,7 @@ namespace geosun::splat::mesh {
                     }
                     MeshScoreGpuState st;
                     st.num_faces = nf;
-                    st.d_faces = CudaRawBuffer(face_data->size() * sizeof(cuda::BakeFaceData));
+                    st.d_faces = CudaRawBuffer(face_data->size() * sizeof(cuda::BakeFaceData), stream);
                     if (const cudaError_t err = cudaMemcpyAsync(
                             st.d_faces.ptr, face_data->data(),
                             face_data->size() * sizeof(cuda::BakeFaceData),
@@ -1325,9 +1338,6 @@ namespace geosun::splat::mesh {
                     ? std::min(settings.texture_max_width, settings.extract_max_width)
                     : settings.extract_max_width;
         }
-        const std::size_t view_stride =
-            (settings.preset == MeshQualityPreset::Fast && scene.cameras.size() >= 16u) ? 2u : 1u;
-
         try {
             const cudaStream_t stream = core::getCurrentCUDAStream();
             auto max_texels_res = compute_max_texels_per_batch(scene.cameras, vtx_settings.texture_max_width);
@@ -1348,7 +1358,7 @@ namespace geosun::splat::mesh {
                 const std::size_t begin = ci * chunk_cap;
                 const std::size_t count = std::min(chunk_cap, vcount - begin);
 
-                CudaRawBuffer d_samples(count * sizeof(cuda::BakeTexelSample));
+                CudaRawBuffer d_samples(count * sizeof(cuda::BakeTexelSample), stream);
                 if (const cudaError_t err = cudaMemcpyAsync(
                         d_samples.ptr, host_samples.data() + begin,
                         count * sizeof(cuda::BakeTexelSample),
@@ -1366,7 +1376,7 @@ namespace geosun::splat::mesh {
                 d_fb_acc.set_stream(stream);
                 d_fb_w.set_stream(stream);
 
-                for (std::size_t vi = 0; vi < scene.cameras.size(); vi += view_stride) {
+                for (std::size_t vi = 0; vi < scene.cameras.size(); ++vi) {
                     if (stop.stop_requested()) {
                         return std::unexpected("Cancelled during vertex color baking");
                     }
@@ -1591,7 +1601,7 @@ namespace geosun::splat::mesh {
                 }
 
                 core::CudaMemoryPool::instance().trim_cached_memory();
-                CudaRawBuffer d_samples(batch.total_texels * sizeof(cuda::BakeTexelSample));
+                CudaRawBuffer d_samples(batch.total_texels * sizeof(cuda::BakeTexelSample), stream);
                 if (const cudaError_t err = cudaMemcpyAsync(
                         d_samples.ptr, batch_samples.data(),
                         batch.total_texels * sizeof(cuda::BakeTexelSample),

@@ -422,15 +422,10 @@ namespace geosun::splat::mesh {
             out.mask_mode = requested_mask_mode;
         }
         out.cameras = std::move(cameras);
-        // Configure CacheLoader explicitly so mask sidecar decodes never log
-        // "num_expected_images not set, disabling cache" errors.
-        io::CacheLoader::getInstance(/*use_cpu_memory=*/false).update_cache_params(
-            /*use_cpu_memory=*/false,
-            static_cast<int>(out.cameras.size()),
-            /*min_cpu_free_GB=*/1.0f,
-            /*min_cpu_free_memory_ratio=*/0.1f,
-            /*print_cache_status=*/false,
-            /*print_status_freq_num=*/0);
+        // Initialize CacheLoader defaults only when unconfigured so mask sidecar decodes
+        // never clobber an active/paused GUI TrainingSession's CPU cache settings.
+        io::CacheLoader::getInstance(/*use_cpu_memory=*/false).ensure_default_no_cache_params(
+            static_cast<int>(out.cameras.size()));
         return out;
     }
 

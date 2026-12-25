@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -36,8 +37,10 @@ namespace geosun::splat::mesh::cuda {
 
         struct DeviceBuffer {
             void* ptr = nullptr;
+            cudaStream_t stream_ = nullptr;
             explicit DeviceBuffer() = default;
-            explicit DeviceBuffer(const size_t bytes) {
+            explicit DeviceBuffer(const size_t bytes, const cudaStream_t stream = nullptr)
+                : stream_(stream) {
                 if (bytes > 0) {
                     const cudaError_t err = cudaMalloc(&ptr, bytes);
                     if (err != cudaSuccess) {
@@ -52,20 +55,30 @@ namespace geosun::splat::mesh::cuda {
             }
             ~DeviceBuffer() {
                 if (ptr != nullptr) {
-                    cudaFree(ptr);
+                    if (std::uncaught_exceptions() > 0) {
+                        (void)cudaStreamSynchronize(stream_);
+                    }
+                    (void)cudaFree(ptr);
                     ptr = nullptr;
                 }
             }
-            DeviceBuffer(DeviceBuffer&& other) noexcept : ptr(other.ptr) {
+            void set_stream(const cudaStream_t s) noexcept { stream_ = s; }
+            DeviceBuffer(DeviceBuffer&& other) noexcept : ptr(other.ptr), stream_(other.stream_) {
                 other.ptr = nullptr;
+                other.stream_ = nullptr;
             }
             DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
                 if (this != &other) {
                     if (ptr != nullptr) {
-                        cudaFree(ptr);
+                        if (std::uncaught_exceptions() > 0) {
+                            (void)cudaStreamSynchronize(stream_);
+                        }
+                        (void)cudaFree(ptr);
                     }
                     ptr = other.ptr;
+                    stream_ = other.stream_;
                     other.ptr = nullptr;
+                    other.stream_ = nullptr;
                 }
                 return *this;
             }
@@ -832,6 +845,7 @@ namespace geosun::splat::mesh::cuda {
 
     struct StaticSplatLbvh::Impl {
         std::size_t num_splats = 0u;
+        cudaStream_t stream_ = nullptr;
         DeviceBuffer leaf_means;
         DeviceBuffer leaf_scales;
         DeviceBuffer leaf_quats;
@@ -844,6 +858,22 @@ namespace geosun::splat::mesh::cuda {
         DeviceBuffer child_left;
         DeviceBuffer child_right;
         DeviceBuffer overflow_flag;
+
+        void set_stream(const cudaStream_t s) noexcept {
+            stream_ = s;
+            leaf_means.set_stream(s);
+            leaf_scales.set_stream(s);
+            leaf_quats.set_stream(s);
+            leaf_opacities.set_stream(s);
+            leaf_cutoff_q.set_stream(s);
+            leaf_min.set_stream(s);
+            leaf_max.set_stream(s);
+            node_min.set_stream(s);
+            node_max.set_stream(s);
+            child_left.set_stream(s);
+            child_right.set_stream(s);
+            overflow_flag.set_stream(s);
+        }
     };
 
     StaticSplatLbvh::~StaticSplatLbvh() {
@@ -901,14 +931,15 @@ namespace geosun::splat::mesh::cuda {
         try {
             auto next = std::make_unique<Impl>();
             next->num_splats = num_splats;
-            next->leaf_means = DeviceBuffer(num_splats * 3u * sizeof(float));
-            next->leaf_scales = DeviceBuffer(num_splats * 3u * sizeof(float));
-            next->leaf_quats = DeviceBuffer(num_splats * 4u * sizeof(float));
-            next->leaf_opacities = DeviceBuffer(num_splats * sizeof(float));
-            next->leaf_cutoff_q = DeviceBuffer(num_splats * sizeof(float));
-            next->leaf_min = DeviceBuffer(num_splats * sizeof(float3));
-            next->leaf_max = DeviceBuffer(num_splats * sizeof(float3));
-            next->overflow_flag = DeviceBuffer(sizeof(unsigned int));
+            next->stream_ = stream;
+            next->leaf_means = DeviceBuffer(num_splats * 3u * sizeof(float), stream);
+            next->leaf_scales = DeviceBuffer(num_splats * 3u * sizeof(float), stream);
+            next->leaf_quats = DeviceBuffer(num_splats * 4u * sizeof(float), stream);
+            next->leaf_opacities = DeviceBuffer(num_splats * sizeof(float), stream);
+            next->leaf_cutoff_q = DeviceBuffer(num_splats * sizeof(float), stream);
+            next->leaf_min = DeviceBuffer(num_splats * sizeof(float3), stream);
+            next->leaf_max = DeviceBuffer(num_splats * sizeof(float3), stream);
+            next->overflow_flag = DeviceBuffer(sizeof(unsigned int), stream);
 
             if (num_splats == 1u) {
                 build_sorted_leaves_and_aabbs_kernel<<<1, 1, 0, stream>>>(
@@ -929,12 +960,12 @@ namespace geosun::splat::mesh::cuda {
                 return true;
             }
 
-            DeviceBuffer sum_xyz(3 * sizeof(double));
-            DeviceBuffer bounds_ord(6 * sizeof(std::uint32_t));
-            DeviceBuffer keys_in(num_splats * sizeof(std::uint64_t));
-            DeviceBuffer keys_sorted(num_splats * sizeof(std::uint64_t));
-            DeviceBuffer idx_in(num_splats * sizeof(std::uint32_t));
-            DeviceBuffer idx_sorted(num_splats * sizeof(std::uint32_t));
+            DeviceBuffer sum_xyz(3 * sizeof(double), stream);
+            DeviceBuffer bounds_ord(6 * sizeof(std::uint32_t), stream);
+            DeviceBuffer keys_in(num_splats * sizeof(std::uint64_t), stream);
+            DeviceBuffer keys_sorted(num_splats * sizeof(std::uint64_t), stream);
+            DeviceBuffer idx_in(num_splats * sizeof(std::uint32_t), stream);
+            DeviceBuffer idx_sorted(num_splats * sizeof(std::uint32_t), stream);
 
             const std::uint32_t init_bounds[6] = {
                 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
@@ -971,7 +1002,7 @@ namespace geosun::splat::mesh::cuda {
             if (sort_q != cudaSuccess) {
                 return fail(std::string("CUB radix sort query failed: ") + cudaGetErrorString(sort_q));
             }
-            DeviceBuffer sort_temp(sort_temp_bytes);
+            DeviceBuffer sort_temp(sort_temp_bytes, stream);
             const cudaError_t sort_e = cub::DeviceRadixSort::SortPairs(
                 sort_temp.ptr, sort_temp_bytes,
                 keys_in.as<std::uint64_t>(), keys_sorted.as<std::uint64_t>(),
@@ -983,13 +1014,13 @@ namespace geosun::splat::mesh::cuda {
             LFS_CUDA_LAUNCH_CHECK(stream, "cub_sort_morton_pairs");
 
             const std::size_t n_internal = num_splats - 1u;
-            next->node_min = DeviceBuffer(n_internal * sizeof(float3));
-            next->node_max = DeviceBuffer(n_internal * sizeof(float3));
-            next->child_left = DeviceBuffer(n_internal * sizeof(std::uint32_t));
-            next->child_right = DeviceBuffer(n_internal * sizeof(std::uint32_t));
-            DeviceBuffer internal_parent(n_internal * sizeof(std::int32_t));
-            DeviceBuffer leaf_parent(num_splats * sizeof(std::int32_t));
-            DeviceBuffer visit_count(n_internal * sizeof(int));
+            next->node_min = DeviceBuffer(n_internal * sizeof(float3), stream);
+            next->node_max = DeviceBuffer(n_internal * sizeof(float3), stream);
+            next->child_left = DeviceBuffer(n_internal * sizeof(std::uint32_t), stream);
+            next->child_right = DeviceBuffer(n_internal * sizeof(std::uint32_t), stream);
+            DeviceBuffer internal_parent(n_internal * sizeof(std::int32_t), stream);
+            DeviceBuffer leaf_parent(num_splats * sizeof(std::int32_t), stream);
+            DeviceBuffer visit_count(n_internal * sizeof(int), stream);
 
             build_sorted_leaves_and_aabbs_kernel<<<div_up_u32(num_splats, kBlockSize), kBlockSize, 0, stream>>>(
                 splat_means, splat_scales, splat_quats, splat_opacities, splat_cutoff_q,
@@ -1056,6 +1087,7 @@ namespace geosun::splat::mesh::cuda {
             }
             return true;
         }
+        impl_->set_stream(stream);
         if (impl_->num_splats == 1u) {
             eval_single_splat_kernel<<<div_up_u32(num_queries, kBlockSize), kBlockSize, 0, stream>>>(
                 impl_->leaf_means.as<float>(),
