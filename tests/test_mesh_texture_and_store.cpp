@@ -14,13 +14,19 @@
 #include "mesh/cuda/view_project.cuh"
 #include "mesh/mesh_input.hpp"
 #include "mesh/mesh_settings.hpp"
+#include "mesh/texture/page_store.hpp"
+#include "mesh/texture/uv_unwrap.hpp"
 
 #include <cuda_runtime.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <turbojpeg.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -30,7 +36,19 @@
 #include <limits>
 #include <numbers>
 #include <random>
+#include <stop_token>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -943,6 +961,317 @@ namespace {
         EXPECT_NEAR(kept_means[3], 4.0958f, 1e-3f);
         EXPECT_NEAR(kept_means[4], 2.8679f, 1e-3f);
         EXPECT_NEAR(kept_means[5], 0.0f, 1e-3f);
+    }
+
+    struct UnicodeTempDirGuard {
+        std::filesystem::path path;
+        ~UnicodeTempDirGuard() {
+            std::error_code ec;
+            core::native_fs::remove_all(path, ec);
+        }
+    };
+
+    std::filesystem::path make_unicode_temp_dir(const char* prefix) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const std::string name = std::string(prefix) + "_页缓存_" + std::to_string(stamp);
+        const std::filesystem::path dir = core::native_fs::temp_directory_path() / core::utf8_to_path(name);
+        std::error_code ec;
+        core::native_fs::create_directories(dir, ec);
+        return dir;
+    }
+
+    std::vector<uint8_t> decode_jpeg_rgb(const std::vector<uint8_t>& jpeg, int& out_w, int& out_h) {
+        tjhandle dec = tjInitDecompress();
+        EXPECT_NE(dec, nullptr);
+        if (!dec) {
+            return {};
+        }
+        int subsamp = 0;
+        int colorspace = 0;
+        int rc = tjDecompressHeader3(
+            dec, jpeg.data(), static_cast<unsigned long>(jpeg.size()),
+            &out_w, &out_h, &subsamp, &colorspace);
+        EXPECT_EQ(rc, 0) << tjGetErrorStr2(dec);
+        if (rc != 0 || out_w <= 0 || out_h <= 0) {
+            tjDestroy(dec);
+            return {};
+        }
+        std::vector<uint8_t> rgb(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3u, 0u);
+        rc = tjDecompress2(
+            dec, jpeg.data(), static_cast<unsigned long>(jpeg.size()),
+            rgb.data(), out_w, out_w * 3, out_h, TJPF_RGB, TJFLAG_ACCURATEDCT);
+        EXPECT_EQ(rc, 0) << tjGetErrorStr2(dec);
+        tjDestroy(dec);
+        return rgb;
+    }
+
+    std::vector<uint8_t> make_test_pattern_rgb(const int w, const int h, const size_t page_id) {
+        std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0u);
+        const int r_base = static_cast<int>((page_id * 13u) % 128u);
+        const int g_base = static_cast<int>((page_id * 23u) % 128u);
+        const int b_base = static_cast<int>((page_id * 37u) % 128u);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+                rgb[idx + 0u] = static_cast<uint8_t>(std::clamp(r_base + x * 2, 0, 255));
+                rgb[idx + 1u] = static_cast<uint8_t>(std::clamp(g_base + y * 2, 0, 255));
+                rgb[idx + 2u] = static_cast<uint8_t>(std::clamp(b_base + x + y, 0, 255));
+            }
+        }
+        return rgb;
+    }
+
+    size_t count_dir_entries(const std::filesystem::path& dir) {
+        size_t count = 0;
+        std::error_code ec;
+        for (const auto& entry : core::native_fs::directory_iterator(dir, ec)) {
+            (void)entry;
+            ++count;
+        }
+        EXPECT_FALSE(ec) << ec.message();
+        return count;
+    }
+
+    TEST(PageStoreTest, ConcurrentWriteReadBoundsAndZeroLeak) {
+        UnicodeTempDirGuard tmp{make_unicode_temp_dir("gsplat_pagestore")};
+        ASSERT_TRUE(core::native_fs::is_directory(tmp.path));
+
+        constexpr size_t kPages = 16;
+        constexpr size_t kThreads = 8;
+        constexpr int kW = 64;
+        constexpr int kH = 64;
+
+        std::vector<std::vector<uint8_t>> expected_rgb(kPages);
+        for (size_t p = 0; p < kPages; ++p) {
+            expected_rgb[p] = make_test_pattern_rgb(kW, kH, p);
+        }
+
+        std::filesystem::path scratch_file_path;
+        {
+            auto created = mesh::PageStore::create(tmp.path, kPages, 1024u * 1024u);
+            ASSERT_TRUE(created.has_value()) << created.error();
+            auto store = std::move(*created);
+            EXPECT_EQ(store->page_count(), kPages);
+            EXPECT_EQ(store->total_bytes(), 0u);
+            scratch_file_path = store->scratch_path();
+            EXPECT_FALSE(scratch_file_path.empty());
+            EXPECT_TRUE(core::native_fs::exists(scratch_file_path));
+            EXPECT_EQ(count_dir_entries(tmp.path), 1u);
+
+            // Unwritten valid page must fail explicitly.
+            EXPECT_FALSE(store->read_jpeg(0).has_value());
+
+            std::atomic<bool> write_failed{false};
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads);
+            for (size_t t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (size_t p = t; p < kPages; p += kThreads) {
+                        const auto res = store->write_rgb_encode_jpeg(
+                            p, expected_rgb[p].data(), kW, kH, 95);
+                        if (!res.has_value()) {
+                            write_failed.store(true);
+                        }
+                        (void)store->page_count();
+                        (void)store->total_bytes();
+                    }
+                });
+            }
+            for (auto& w : workers) {
+                w.join();
+            }
+            ASSERT_FALSE(write_failed.load());
+            EXPECT_GT(store->total_bytes(), 0u);
+
+            for (size_t p = 0; p < kPages; ++p) {
+                const auto jpeg = store->read_jpeg(p);
+                ASSERT_TRUE(jpeg.has_value()) << "page " << p << ": " << jpeg.error();
+                ASSERT_GE(jpeg->size(), 4u);
+                EXPECT_EQ((*jpeg)[0], 0xFFu);
+                EXPECT_EQ((*jpeg)[1], 0xD8u);
+                EXPECT_EQ((*jpeg)[jpeg->size() - 2u], 0xFFu);
+                EXPECT_EQ((*jpeg)[jpeg->size() - 1u], 0xD9u);
+
+                int dw = 0;
+                int dh = 0;
+                const auto decoded = decode_jpeg_rgb(*jpeg, dw, dh);
+                ASSERT_EQ(dw, kW);
+                ASSERT_EQ(dh, kH);
+                ASSERT_EQ(decoded.size(), expected_rgb[p].size());
+                double abs_err_sum = 0.0;
+                int max_err = 0;
+                for (size_t i = 0; i < decoded.size(); ++i) {
+                    const int err = std::abs(static_cast<int>(decoded[i]) - static_cast<int>(expected_rgb[p][i]));
+                    abs_err_sum += static_cast<double>(err);
+                    max_err = std::max(max_err, err);
+                }
+                EXPECT_LT(abs_err_sum / static_cast<double>(decoded.size()), 2.0) << "page " << p;
+                EXPECT_LE(max_err, 12) << "page " << p;
+            }
+
+            // Out-of-bounds read/write must return errors rather than UB.
+            EXPECT_FALSE(store->read_jpeg(999).has_value());
+            const std::array<uint8_t, 4> dummy = {0xFFu, 0xD8u, 0xFFu, 0xD9u};
+            EXPECT_FALSE(store->write_jpeg(999, dummy).has_value());
+
+            // Explicit release closes handle and deletes backing file immediately.
+            store->release();
+            EXPECT_FALSE(core::native_fs::exists(scratch_file_path));
+            EXPECT_FALSE(store->read_jpeg(0).has_value());
+            EXPECT_EQ(store->page_count(), 0u);
+            EXPECT_EQ(store->total_bytes(), 0u);
+        }
+
+        // Zero scratch files remain after destruction without any DeleteFileW call.
+        EXPECT_EQ(count_dir_entries(tmp.path), 0u);
+
+#ifdef _WIN32
+        // Directly confirm Win32 FILE_FLAG_DELETE_ON_CLOSE deletes on CloseHandle alone.
+        const std::filesystem::path raw_path = tmp.path / L"delete_on_close_check.bin";
+        const std::filesystem::path native_raw = core::native_fs::native_path(raw_path);
+        HANDLE h = CreateFileW(
+            native_raw.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
+            nullptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+            nullptr);
+        ASSERT_NE(h, INVALID_HANDLE_VALUE);
+        DWORD written = 0;
+        const char payload[] = "zero-leak";
+        ASSERT_TRUE(WriteFile(h, payload, sizeof(payload), &written, nullptr));
+        ASSERT_TRUE(core::native_fs::exists(raw_path));
+        ASSERT_TRUE(CloseHandle(h));
+        EXPECT_FALSE(core::native_fs::exists(raw_path));
+        EXPECT_EQ(count_dir_entries(tmp.path), 0u);
+#endif
+    }
+
+    TEST(PageStoreTest, DiskSpacePreflightRejectsOversized) {
+        UnicodeTempDirGuard tmp{make_unicode_temp_dir("gsplat_pagestore_oom")};
+        ASSERT_TRUE(core::native_fs::is_directory(tmp.path));
+
+        const auto res = mesh::PageStore::create(
+            tmp.path, 4, std::numeric_limits<std::uint64_t>::max() / 4u);
+        ASSERT_FALSE(res.has_value());
+        std::string lower_err = res.error();
+        std::transform(lower_err.begin(), lower_err.end(), lower_err.begin(),
+                       [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        EXPECT_NE(lower_err.find("space"), std::string::npos) << "error was: " << res.error();
+        EXPECT_EQ(count_dir_entries(tmp.path), 0u);
+    }
+
+    mesh::TriangleMesh make_unit_cube_mesh() {
+        mesh::TriangleMesh m;
+        m.vertices = {
+            {0.0f, 0.0f, 0.0f}, // 0
+            {1.0f, 0.0f, 0.0f}, // 1
+            {1.0f, 1.0f, 0.0f}, // 2
+            {0.0f, 1.0f, 0.0f}, // 3
+            {0.0f, 0.0f, 1.0f}, // 4
+            {1.0f, 0.0f, 1.0f}, // 5
+            {1.0f, 1.0f, 1.0f}, // 6
+            {0.0f, 1.0f, 1.0f}, // 7
+        };
+        m.normals.reserve(m.vertices.size());
+        m.colors.reserve(m.vertices.size());
+        for (size_t i = 0; i < m.vertices.size(); ++i) {
+            m.normals.push_back(glm::normalize(m.vertices[i] - glm::vec3(0.5f)));
+            m.colors.push_back(glm::u8vec3(
+                static_cast<uint8_t>(20 + i * 25),
+                static_cast<uint8_t>(200 - i * 15),
+                static_cast<uint8_t>(100 + i * 10)));
+        }
+        m.faces = {
+            // -Z
+            {0, 2, 1}, {0, 3, 2},
+            // +Z
+            {4, 5, 6}, {4, 6, 7},
+            // -Y
+            {0, 1, 5}, {0, 5, 4},
+            // +Y
+            {2, 3, 7}, {2, 7, 6},
+            // -X
+            {0, 4, 7}, {0, 7, 3},
+            // +X
+            {1, 2, 6}, {1, 6, 5},
+        };
+        return m;
+    }
+
+    TEST(UvUnwrapTest, DropsNaNAndDegenerateFacesCleanly) {
+        mesh::TriangleMesh cube = make_unit_cube_mesh();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+
+        // Add 2 NaN-vertex faces (vertices 8, 9, 10).
+        const uint32_t nan_v0 = static_cast<uint32_t>(cube.vertices.size());
+        cube.vertices.push_back({nan, 0.0f, 0.0f});
+        cube.vertices.push_back({0.0f, nan, 0.0f});
+        cube.vertices.push_back({1.0f, 0.0f, 0.0f});
+        for (int k = 0; k < 3; ++k) {
+            cube.normals.push_back({0.0f, 0.0f, 1.0f});
+            cube.colors.push_back({255, 0, 0});
+        }
+        cube.faces.push_back({nan_v0, nan_v0 + 2u, 1u});
+        cube.faces.push_back({nan_v0 + 1u, 2u, 3u});
+
+        // Add 2 zero-area faces: one collinear and one with repeated vertex index.
+        const uint32_t col_v0 = static_cast<uint32_t>(cube.vertices.size());
+        cube.vertices.push_back({2.0f, 0.0f, 0.0f});
+        cube.vertices.push_back({3.0f, 0.0f, 0.0f});
+        cube.vertices.push_back({4.0f, 0.0f, 0.0f});
+        for (int k = 0; k < 3; ++k) {
+            cube.normals.push_back({0.0f, 1.0f, 0.0f});
+            cube.colors.push_back({0, 255, 0});
+        }
+        cube.faces.push_back({col_v0, col_v0 + 1u, col_v0 + 2u});
+        cube.faces.push_back({0u, 0u, 1u});
+
+        const auto res = mesh::unwrap_mesh_uvs(cube, 0.05f, 256, 8);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        EXPECT_EQ(res->dropped_degenerate_faces, 4u);
+        EXPECT_EQ(res->mesh.faces.size(), 12u);
+        EXPECT_EQ(res->mesh.face_page.size(), 12u);
+        EXPECT_EQ(res->mesh.uvs.size(), res->mesh.vertices.size());
+        EXPECT_EQ(res->mesh.normals.size(), res->mesh.vertices.size());
+        EXPECT_EQ(res->mesh.colors.size(), res->mesh.vertices.size());
+        ASSERT_FALSE(res->page_sizes.empty());
+        for (const int sz : res->page_sizes) {
+            EXPECT_GT(sz, 0);
+            EXPECT_LE(sz, 256);
+        }
+        for (const auto& uv : res->mesh.uvs) {
+            EXPECT_TRUE(std::isfinite(uv.x) && std::isfinite(uv.y));
+            EXPECT_GE(uv.x, 0.0f);
+            EXPECT_LE(uv.x, 1.0f);
+            EXPECT_GE(uv.y, 0.0f);
+            EXPECT_LE(uv.y, 1.0f);
+        }
+        for (const int32_t page : res->mesh.face_page) {
+            EXPECT_GE(page, 0);
+            EXPECT_LT(page, static_cast<int32_t>(res->page_sizes.size()));
+        }
+        for (const auto& v : res->mesh.vertices) {
+            EXPECT_TRUE(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z));
+        }
+
+        // Batch helper runs cleanly across independent meshes and honors cancellation.
+        const mesh::TriangleMesh cube_b = make_unit_cube_mesh();
+        const std::array<mesh::UnwrapBatchItem, 2> items = {{
+            {.mesh = &cube_b, .texel_size = 0.05f, .max_page_size = 256, .padding = 8},
+            {.mesh = &cube_b, .texel_size = 0.05f, .max_page_size = 256, .padding = 8},
+        }};
+        const auto batch_ok = mesh::unwrap_mesh_batch(items);
+        ASSERT_TRUE(batch_ok.has_value()) << batch_ok.error();
+        ASSERT_EQ(batch_ok->size(), 2u);
+        EXPECT_TRUE((*batch_ok)[0].has_value());
+        EXPECT_TRUE((*batch_ok)[1].has_value());
+
+        std::stop_source cancel_src;
+        cancel_src.request_stop();
+        const auto cancelled = mesh::unwrap_mesh_uvs(cube_b, 0.05f, 256, 8, cancel_src.get_token());
+        EXPECT_FALSE(cancelled.has_value());
     }
 
 } // namespace

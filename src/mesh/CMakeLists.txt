@@ -43,6 +43,8 @@ add_library(gsplat_mesh STATIC
     geometry/mesh_cleanup.cpp
     geometry/mesh_hole_fill.cpp
     geometry/mesh_simplify.cpp
+    texture/page_store.cpp
+    texture/uv_unwrap.cpp
     export/ply_writer.cpp
 )
 
