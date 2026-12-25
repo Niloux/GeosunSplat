@@ -1561,6 +1561,18 @@ TEST(OsgbWriterTest, MetadataXmlModes) {
     nometa_opts.write_metadata = false;
     ASSERT_TRUE(geosun::splat::mesh::write_osgb_hlod_atomic(dir_nometa, tree, *store, nometa_opts, {}, {}).has_value());
     EXPECT_FALSE(fs::exists(dir_nometa / "metadata.xml"));
+
+    // 4. Re-exporting with write_metadata = false cleanly removes pre-existing metadata.xml
+    //    and leaves zero .osgb.* staging/backup residue.
+    ASSERT_TRUE(fs::exists(dir_custom / "metadata.xml"));
+    ASSERT_TRUE(geosun::splat::mesh::write_osgb_hlod_atomic(dir_custom, tree, *store, nometa_opts, {}, {}).has_value());
+    EXPECT_FALSE(fs::exists(dir_custom / "metadata.xml"));
+    EXPECT_FALSE(fs::exists(dir_custom / ".osgb.pending"));
+    EXPECT_FALSE(fs::exists(dir_custom / ".osgb.old_data"));
+    EXPECT_FALSE(fs::exists(dir_custom / ".osgb.old_model"));
+    EXPECT_FALSE(fs::exists(dir_custom / ".osgb.old_meta"));
+    EXPECT_TRUE(fs::exists(dir_custom / "Model.osgb"));
+    EXPECT_TRUE(fs::exists(dir_custom / "Data" / "Tile_+000_+000" / "Tile_+000_+000.osgb"));
 }
 
 TEST(OsgbWriterTest, PayloadAtomicSwapPreservesLogsAndCleansStaleTiles) {
@@ -1604,8 +1616,53 @@ TEST(OsgbWriterTest, PayloadAtomicSwapPreservesLogsAndCleansStaleTiles) {
     EXPECT_FALSE(fs::exists(out_dir / "Data" / "Tile_+099_+099"));
     EXPECT_FALSE(fs::exists(out_dir / ".osgb.pending"));
     EXPECT_FALSE(fs::exists(out_dir / ".osgb.old_data"));
+    EXPECT_FALSE(fs::exists(out_dir / ".osgb.old_model"));
+    EXPECT_FALSE(fs::exists(out_dir / ".osgb.old_meta"));
     EXPECT_EQ(read_file_text(out_dir / "model.ply"), "ply-sentinel-content");
     EXPECT_EQ(read_file_text(out_dir / "logs" / "run.log"), "before publish\nafter publish\n");
+}
+
+TEST(OsgbWriterTest, WriteMetadataFalseRemovesPreexistingAndStalePendingFails) {
+    ScopedTempDir tmp(u8"osgb_rollback_guards");
+    const auto out_dir = tmp.path / "out";
+    const HlodTree tree = make_test_hlod_tree(glm::dvec3(0.0));
+    auto store = make_test_page_store(tmp.path);
+    ASSERT_NE(store, nullptr);
+
+    // 1. Seed output with metadata.xml, then re-export with write_metadata = false.
+    OsgbWriteOptions with_meta;
+    with_meta.write_metadata = true;
+    ASSERT_TRUE(geosun::splat::mesh::write_osgb_hlod_atomic(out_dir, tree, *store, with_meta, {}, {}).has_value());
+    ASSERT_TRUE(fs::exists(out_dir / "metadata.xml"));
+
+    OsgbWriteOptions no_meta;
+    no_meta.write_metadata = false;
+    const auto res_nometa = geosun::splat::mesh::write_osgb_hlod_atomic(out_dir, tree, *store, no_meta, {}, {});
+    ASSERT_TRUE(res_nometa.has_value()) << res_nometa.error();
+    EXPECT_FALSE(fs::exists(out_dir / "metadata.xml"));
+    EXPECT_FALSE(fs::exists(out_dir / ".osgb.pending"));
+    EXPECT_FALSE(fs::exists(out_dir / ".osgb.old_data"));
+    EXPECT_FALSE(fs::exists(out_dir / ".osgb.old_model"));
+    EXPECT_FALSE(fs::exists(out_dir / ".osgb.old_meta"));
+
+    // 2. Locked stale file inside .osgb.pending/Data fails explicitly instead of silently publishing stale bytes.
+    const auto stale_pending = out_dir / ".osgb.pending" / "Data" / "Tile_+088_+088";
+    fs::create_directories(stale_pending);
+    const auto locked_path = stale_pending / "locked.osgb";
+    std::ofstream lock_stream;
+    ASSERT_TRUE(geosun::splat::core::open_file_for_write(
+        locked_path, std::ios::binary | std::ios::trunc, lock_stream));
+    lock_stream << "locked";
+    lock_stream.flush();
+
+    const auto res_locked = geosun::splat::mesh::write_osgb_hlod_atomic(out_dir, tree, *store, with_meta, {}, {});
+#ifdef _WIN32
+    EXPECT_FALSE(res_locked.has_value());
+    EXPECT_FALSE(fs::exists(out_dir / "Data" / "Tile_+088_+088"));
+#else
+    (void)res_locked;
+#endif
+    lock_stream.close();
 }
 
 TEST(OsgbWriterTest, EmptyTreeFailsExplicitly) {

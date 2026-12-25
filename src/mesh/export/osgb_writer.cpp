@@ -127,6 +127,69 @@ namespace geosun::splat::mesh {
             core::native_fs::remove_all(path, ec);
         }
 
+        [[nodiscard]] std::expected<bool, std::string> checked_exists(
+            const std::filesystem::path& path,
+            const std::string_view label) {
+            std::error_code ec;
+            const bool ex = core::native_fs::exists(path, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed checking {} '{}': {}",
+                    label, core::path_to_utf8(path), ec.message()));
+            }
+            return ex;
+        }
+
+        [[nodiscard]] std::expected<void, std::string> checked_remove_all(
+            const std::filesystem::path& path,
+            const std::string_view label) {
+            std::error_code ec;
+            core::native_fs::remove_all(path, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed removing {} '{}': {}",
+                    label, core::path_to_utf8(path), ec.message()));
+            }
+            std::error_code check_ec;
+            const bool still_exists = core::native_fs::exists(path, check_ec);
+            if (check_ec) {
+                return std::unexpected(std::format(
+                    "Failed verifying removal of {} '{}': {}",
+                    label, core::path_to_utf8(path), check_ec.message()));
+            }
+            if (still_exists) {
+                return std::unexpected(std::format(
+                    "Failed removing {} '{}': path still exists after removal",
+                    label, core::path_to_utf8(path)));
+            }
+            return {};
+        }
+
+        [[nodiscard]] std::expected<void, std::string> checked_remove_file(
+            const std::filesystem::path& path,
+            const std::string_view label) {
+            std::error_code ec;
+            core::native_fs::remove(path, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed removing {} '{}': {}",
+                    label, core::path_to_utf8(path), ec.message()));
+            }
+            std::error_code check_ec;
+            const bool still_exists = core::native_fs::exists(path, check_ec);
+            if (check_ec) {
+                return std::unexpected(std::format(
+                    "Failed verifying removal of {} '{}': {}",
+                    label, core::path_to_utf8(path), check_ec.message()));
+            }
+            if (still_exists) {
+                return std::unexpected(std::format(
+                    "Failed removing {} '{}': file still exists after removal",
+                    label, core::path_to_utf8(path)));
+            }
+            return {};
+        }
+
         struct PendingDirGuard {
             std::filesystem::path path;
             bool active = false;
@@ -1018,18 +1081,31 @@ namespace geosun::splat::mesh {
         const ValidatedTreePlan& plan = *plan_res;
 
         {
-            std::error_code ec;
-            if (core::native_fs::exists(output_dir, ec) && !ec &&
-                !core::native_fs::is_directory(output_dir, ec)) {
-                return std::unexpected(std::format(
-                    "OSGB output path '{}' exists and is not a directory",
-                    core::path_to_utf8(output_dir)));
+            const auto out_exists = checked_exists(output_dir, "OSGB output path");
+            if (!out_exists) {
+                return std::unexpected(out_exists.error());
             }
-            core::native_fs::create_directories(output_dir, ec);
-            if (ec) {
-                return std::unexpected(std::format(
-                    "Failed to create OSGB output directory '{}': {}",
-                    core::path_to_utf8(output_dir), ec.message()));
+            if (*out_exists) {
+                std::error_code ec;
+                const bool is_dir = core::native_fs::is_directory(output_dir, ec);
+                if (ec) {
+                    return std::unexpected(std::format(
+                        "Failed checking whether OSGB output path '{}' is a directory: {}",
+                        core::path_to_utf8(output_dir), ec.message()));
+                }
+                if (!is_dir) {
+                    return std::unexpected(std::format(
+                        "OSGB output path '{}' exists and is not a directory",
+                        core::path_to_utf8(output_dir)));
+                }
+            } else {
+                std::error_code ec;
+                core::native_fs::create_directories(output_dir, ec);
+                if (ec) {
+                    return std::unexpected(std::format(
+                        "Failed to create OSGB output directory '{}': {}",
+                        core::path_to_utf8(output_dir), ec.message()));
+                }
             }
         }
 
@@ -1040,20 +1116,49 @@ namespace geosun::splat::mesh {
         const std::filesystem::path final_data = output_dir / "Data";
         const std::filesystem::path old_data = output_dir / ".osgb.old_data";
         const std::filesystem::path final_model = output_dir / "Model.osgb";
+        const std::filesystem::path old_model = output_dir / ".osgb.old_model";
         const std::filesystem::path final_meta = output_dir / "metadata.xml";
+        const std::filesystem::path old_meta = output_dir / ".osgb.old_meta";
 
+        auto clear_stale_backup = [](const std::filesystem::path& backup_path,
+                                     const std::filesystem::path& live_path,
+                                     const std::string_view label,
+                                     const bool is_dir) -> std::expected<void, std::string> {
+            const auto bk_exists = checked_exists(backup_path, label);
+            if (!bk_exists) {
+                return std::unexpected(bk_exists.error());
+            }
+            if (!*bk_exists) {
+                return {};
+            }
+            const auto live_exists = checked_exists(live_path, "live OSGB artifact");
+            if (!live_exists) {
+                return std::unexpected(live_exists.error());
+            }
+            if (!*live_exists) {
+                return std::unexpected(std::format(
+                    "Found interrupted publish backup '{}' without '{}'; recover before re-exporting",
+                    core::path_to_utf8(backup_path), core::path_to_utf8(live_path)));
+            }
+            return is_dir ? checked_remove_all(backup_path, label)
+                          : checked_remove_file(backup_path, label);
+        };
+
+        if (auto r = clear_stale_backup(old_data, final_data, "stale OSGB Data backup", true); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = clear_stale_backup(old_model, final_model, "stale Model.osgb backup", false); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = clear_stale_backup(old_meta, final_meta, "stale metadata.xml backup", false); !r) {
+            return std::unexpected(r.error());
+        }
+
+        if (auto r = checked_remove_all(pending_dir, "stale OSGB staging directory"); !r) {
+            return std::unexpected(r.error());
+        }
         {
             std::error_code ec;
-            if (core::native_fs::exists(old_data, ec) && !ec) {
-                if (core::native_fs::exists(final_data, ec) && !ec) {
-                    remove_all_best_effort(old_data);
-                } else {
-                    return std::unexpected(std::format(
-                        "Found interrupted publish backup '{}' without '{}'; recover before re-exporting",
-                        core::path_to_utf8(old_data), core::path_to_utf8(final_data)));
-                }
-            }
-            remove_all_best_effort(pending_dir);
             core::native_fs::create_directories(pending_data, ec);
             if (ec) {
                 return std::unexpected(std::format(
@@ -1107,9 +1212,56 @@ namespace geosun::splat::mesh {
         }
 
         // Payload-only atomic publish: never touch `<output_dir>/logs/` or sibling `.ply`/`.sog`.
-        std::error_code ec;
+        const auto has_final_data = checked_exists(final_data, "previous OSGB Data directory");
+        if (!has_final_data) {
+            return std::unexpected(has_final_data.error());
+        }
+        const auto has_final_model = checked_exists(final_model, "previous Model.osgb");
+        if (!has_final_model) {
+            return std::unexpected(has_final_model.error());
+        }
+        const auto has_final_meta = checked_exists(final_meta, "previous metadata.xml");
+        if (!has_final_meta) {
+            return std::unexpected(has_final_meta.error());
+        }
+
         bool moved_old_data = false;
-        if (core::native_fs::exists(final_data, ec) && !ec) {
+        bool moved_old_model = false;
+        bool moved_old_meta = false;
+        bool moved_new_data = false;
+        bool moved_new_model = false;
+        bool moved_new_meta = false;
+
+        auto rollback = [&]() noexcept {
+            std::error_code rb_ec;
+            if (moved_new_meta) {
+                rb_ec.clear();
+                core::native_fs::rename(final_meta, pending_meta, rb_ec);
+            }
+            if (moved_old_meta) {
+                rb_ec.clear();
+                core::native_fs::rename(old_meta, final_meta, rb_ec);
+            }
+            if (moved_new_model) {
+                rb_ec.clear();
+                core::native_fs::rename(final_model, pending_model, rb_ec);
+            }
+            if (moved_old_model) {
+                rb_ec.clear();
+                core::native_fs::rename(old_model, final_model, rb_ec);
+            }
+            if (moved_new_data) {
+                rb_ec.clear();
+                core::native_fs::rename(final_data, pending_data, rb_ec);
+            }
+            if (moved_old_data) {
+                rb_ec.clear();
+                core::native_fs::rename(old_data, final_data, rb_ec);
+            }
+        };
+
+        std::error_code ec;
+        if (*has_final_data) {
             core::native_fs::rename(final_data, old_data, ec);
             if (ec) {
                 return std::unexpected(std::format(
@@ -1118,48 +1270,100 @@ namespace geosun::splat::mesh {
             }
             moved_old_data = true;
         }
+        if (*has_final_model) {
+            core::native_fs::rename(final_model, old_model, ec);
+            if (ec) {
+                const std::string err_msg = ec.message();
+                rollback();
+                return std::unexpected(std::format(
+                    "Failed to stage previous Model.osgb '{}' aside: {}",
+                    core::path_to_utf8(final_model), err_msg));
+            }
+            moved_old_model = true;
+        }
+        if (*has_final_meta) {
+            core::native_fs::rename(final_meta, old_meta, ec);
+            if (ec) {
+                const std::string err_msg = ec.message();
+                rollback();
+                return std::unexpected(std::format(
+                    "Failed to stage previous metadata.xml '{}' aside: {}",
+                    core::path_to_utf8(final_meta), err_msg));
+            }
+            moved_old_meta = true;
+        }
 
         core::native_fs::rename(pending_data, final_data, ec);
         if (ec) {
             const std::string err_msg = ec.message();
-            if (moved_old_data) {
-                std::error_code rb_ec;
-                core::native_fs::rename(old_data, final_data, rb_ec);
-            }
+            rollback();
             return std::unexpected(std::format(
                 "Failed to publish OSGB Data directory '{}': {}",
                 core::path_to_utf8(final_data), err_msg));
         }
+        moved_new_data = true;
 
         core::native_fs::rename(pending_model, final_model, ec);
         if (ec) {
             const std::string err_msg = ec.message();
-            if (moved_old_data) {
-                std::error_code rb_ec;
-                core::native_fs::rename(final_data, pending_data, rb_ec);
-                core::native_fs::rename(old_data, final_data, rb_ec);
-            }
+            rollback();
             return std::unexpected(std::format(
                 "Failed to publish Model.osgb to '{}': {}",
                 core::path_to_utf8(final_model), err_msg));
         }
+        moved_new_model = true;
 
         if (options.write_metadata) {
             core::native_fs::rename(pending_meta, final_meta, ec);
             if (ec) {
+                const std::string err_msg = ec.message();
+                rollback();
                 return std::unexpected(std::format(
                     "Failed to publish metadata.xml to '{}': {}",
-                    core::path_to_utf8(final_meta), ec.message()));
+                    core::path_to_utf8(final_meta), err_msg));
             }
-        } else if (core::native_fs::exists(final_meta, ec) && !ec) {
-            core::native_fs::remove(final_meta, ec);
+            moved_new_meta = true;
+        } else if (moved_old_meta) {
+            if (auto rm = checked_remove_file(old_meta, "previous metadata.xml"); !rm) {
+                rollback();
+                return std::unexpected(rm.error());
+            }
+            moved_old_meta = false;
         }
 
+        std::string cleanup_err;
         if (moved_old_data) {
-            remove_all_best_effort(old_data);
+            if (auto rm = checked_remove_all(old_data, "previous OSGB Data backup"); !rm) {
+                cleanup_err = rm.error();
+            }
+        }
+        if (moved_old_model) {
+            if (auto rm = checked_remove_file(old_model, "previous Model.osgb backup"); !rm) {
+                if (!cleanup_err.empty()) {
+                    cleanup_err += "; ";
+                }
+                cleanup_err += rm.error();
+            }
+        }
+        if (moved_old_meta) {
+            if (auto rm = checked_remove_file(old_meta, "previous metadata.xml backup"); !rm) {
+                if (!cleanup_err.empty()) {
+                    cleanup_err += "; ";
+                }
+                cleanup_err += rm.error();
+            }
         }
         pending_guard.active = false;
-        remove_all_best_effort(pending_dir);
+        if (auto rm = checked_remove_all(pending_dir, "OSGB staging directory"); !rm) {
+            if (!cleanup_err.empty()) {
+                cleanup_err += "; ";
+            }
+            cleanup_err += rm.error();
+        }
+        if (!cleanup_err.empty()) {
+            return std::unexpected(std::format(
+                "OSGB publish committed, but cleanup failed: {}", cleanup_err));
+        }
 
         if (progress) {
             progress({MeshStage::Exporting, 100.0f, "OSGB export complete"});
