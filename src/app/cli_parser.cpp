@@ -10,6 +10,564 @@
 #include "core/path_utils.hpp"
 #include "product_identity.hpp"
 
+#ifdef GSPLAT_ENABLE_MESH
+#include "mesh/mesh_settings.hpp"
+#ifndef GSPLAT_DELIVERY_MODE
+#include "core/environment.hpp"
+#endif
+
+#include <glm/glm.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <format>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace geosun::splat::app {
+
+    namespace {
+
+        [[nodiscard]] std::string mesh_to_lower_ascii(std::string_view text) {
+            std::string out(text);
+            for (char& ch : out) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            return out;
+        }
+
+        [[nodiscard]] std::string_view mesh_trim_view(std::string_view text) {
+            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+                text.remove_prefix(1);
+            }
+            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+                text.remove_suffix(1);
+            }
+            return text;
+        }
+
+        [[nodiscard]] bool mesh_has_ply_extension(const std::filesystem::path& path) {
+            return mesh_to_lower_ascii(core::path_to_utf8(path.extension())) == ".ply";
+        }
+
+        [[nodiscard]] std::expected<int, std::string> mesh_parse_nonnegative_int(
+            const std::string_view flag,
+            const std::string_view raw) {
+            int val = 0;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val);
+            if (raw.empty() || ec != std::errc{} || ptr != raw.data() + raw.size() || val < 0) {
+                return std::unexpected(std::format("Invalid non-negative integer for {}", flag));
+            }
+            return val;
+        }
+
+#ifndef GSPLAT_DELIVERY_MODE
+        [[nodiscard]] std::expected<float, std::string> mesh_parse_nonnegative_float(
+            const std::string_view flag,
+            std::string_view raw) {
+            raw = mesh_trim_view(raw);
+            if (raw.starts_with('+')) {
+                raw.remove_prefix(1);
+            }
+            float val = 0.0f;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val);
+            if (raw.empty() || ec != std::errc{} || ptr != raw.data() + raw.size() ||
+                !std::isfinite(val) || val < 0.0f) {
+                return std::unexpected(std::format("Invalid non-negative number for {}", flag));
+            }
+            return val;
+        }
+
+        [[nodiscard]] bool mesh_parse_log_level(
+            const std::string_view level_str,
+            core::LogLevel& level,
+            std::string& error) {
+            const std::string normalized = mesh_to_lower_ascii(level_str);
+            if (normalized == "trace")
+                level = core::LogLevel::Trace;
+            else if (normalized == "debug")
+                level = core::LogLevel::Debug;
+            else if (normalized == "info")
+                level = core::LogLevel::Info;
+            else if (normalized == "perf" || normalized == "performance")
+                level = core::LogLevel::Performance;
+            else if (normalized == "warn" || normalized == "warning")
+                level = core::LogLevel::Warn;
+            else if (normalized == "error")
+                level = core::LogLevel::Error;
+            else if (normalized == "critical")
+                level = core::LogLevel::Critical;
+            else if (normalized == "off")
+                level = core::LogLevel::Off;
+            else {
+                error = std::format(
+                    "Invalid log level '{}'. Use: trace, debug, info, perf, warn, error, critical, off",
+                    level_str);
+                return false;
+            }
+            return true;
+        }
+#endif
+
+        [[nodiscard]] std::expected<mesh::MeshOutputFormat, std::string> mesh_parse_format(
+            const std::string_view raw) {
+            const std::string lower = mesh_to_lower_ascii(mesh_trim_view(raw));
+            if (lower == "osgb") {
+                return mesh::MeshOutputFormat::Osgb;
+            }
+            if (lower == "ply") {
+                return mesh::MeshOutputFormat::Ply;
+            }
+            if (lower == "both") {
+                return mesh::MeshOutputFormat::Both;
+            }
+            return std::unexpected(std::format("Invalid --format '{}'. Use: osgb, ply, both", raw));
+        }
+
+        [[nodiscard]] std::expected<mesh::MeshQualityPreset, std::string> mesh_parse_quality(
+            const std::string_view raw) {
+            const std::string lower = mesh_to_lower_ascii(mesh_trim_view(raw));
+            if (lower == "fast") {
+                return mesh::MeshQualityPreset::Fast;
+            }
+            if (lower == "balanced") {
+                return mesh::MeshQualityPreset::Balanced;
+            }
+            if (lower == "high") {
+                return mesh::MeshQualityPreset::High;
+            }
+            return std::unexpected(std::format("Invalid --quality '{}'. Use: fast, balanced, high", raw));
+        }
+
+        [[nodiscard]] std::expected<glm::dvec3, std::string> mesh_parse_origin(const std::string_view raw) {
+            std::string_view rest = raw;
+            double coords[3]{};
+            for (int i = 0; i < 3; ++i) {
+                const size_t comma = rest.find(',');
+                if (i < 2 && comma == std::string_view::npos) {
+                    return std::unexpected(std::format(
+                        "Invalid --osgb-origin '{}'. Expected x,y,z", raw));
+                }
+                if (i == 2 && comma != std::string_view::npos) {
+                    return std::unexpected(std::format(
+                        "Invalid --osgb-origin '{}'. Expected x,y,z", raw));
+                }
+                std::string_view token = mesh_trim_view(rest.substr(0, comma));
+                if (token.starts_with('+')) {
+                    token.remove_prefix(1);
+                }
+                double value = 0.0;
+                const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), value);
+                if (token.empty() || ec != std::errc{} || ptr != token.data() + token.size() ||
+                    !std::isfinite(value)) {
+                    return std::unexpected(std::format(
+                        "Invalid --osgb-origin '{}'. Expected three finite numbers x,y,z", raw));
+                }
+                coords[i] = value;
+                if (i < 2) {
+                    rest.remove_prefix(comma + 1);
+                }
+            }
+            return glm::dvec3(coords[0], coords[1], coords[2]);
+        }
+
+        [[nodiscard]] std::string mesh_help_text() {
+            return std::format(
+                "Usage: {} mesh --model <ply|sog> --data-path <dir> --output-path <dir> [options]\n\n"
+                "Options:\n"
+                "  -h, --help                     Show mesh help\n"
+                "  --version                      Show version information\n"
+                "  --model <path>                 Trained splat model (.ply or .sog)\n"
+                "  -d, --data-path <dir>          Dataset input directory\n"
+                "  -o, --output-path <dir>        Output directory (or .ply file when --format ply)\n"
+                "  --format <osgb|ply|both>       Output format (default: osgb)\n"
+                "  --quality <fast|balanced|high> Quality preset (default: balanced)\n"
+                "  --osgb-srs <srs>               Optional SRS string for metadata.xml\n"
+                "  --osgb-origin <x,y,z>          Optional SRSOrigin for metadata.xml\n"
+                "  --no-osgb-metadata             Do not write metadata.xml\n"
+                "  --gpu <index>                  CUDA GPU device index\n"
+                "  --progress-file <path>         JSONL progress output file\n"
+                "  --cancel-event <name>          Cancellation event handle name\n"
+#ifndef GSPLAT_DELIVERY_MODE
+                "  --voxel-size <m>               Surface extraction voxel size (0 = auto)\n"
+                "  --texel-size <m>               Target texture texel size (0 = auto)\n"
+                "  --texture-size <px>            Atlas page resolution (power of 2 in [256, 8192])\n"
+                "  --texture-max-width <px>       Max image width for texture baking (0 = native)\n"
+                "  --extract-max-width <px>       Max image width for BAND extraction (0 = native)\n"
+                "  --max-range <m>                Max Gaussian range from nearest camera (0 = unlimited)\n"
+                "  --tile-size <m>                Leaf tile edge length in meters (0 = auto)\n"
+                "  --from-mesh <ply>              Skip extraction and use existing PLY mesh\n"
+                "  --log-level <level>            Log level: trace, debug, info, perf, warn, error, critical, off\n"
+                "  --log-file <file>              Optional log file path\n"
+#endif
+                ,
+                GSPLAT_PRODUCT_COMMAND);
+        }
+
+        [[nodiscard]] std::expected<ParsedCli, std::string> parse_mesh_subcommand(
+            const int argc,
+            const char* const* argv) {
+            ParsedCli out;
+            std::string model_path_str;
+            std::string data_path_str;
+            std::string output_path_str;
+            std::string osgb_srs_str;
+            std::string progress_file_str;
+            std::string cancel_event_str;
+            bool osgb_srs_set = false;
+            bool write_osgb_metadata = true;
+            std::optional<glm::dvec3> osgb_origin;
+            std::optional<int> gpu_device;
+            mesh::MeshOutputFormat format = mesh::MeshOutputFormat::Osgb;
+            mesh::MeshQualityPreset quality = mesh::MeshQualityPreset::Balanced;
+
+#ifndef GSPLAT_DELIVERY_MODE
+            std::optional<float> opt_voxel_size;
+            std::optional<float> opt_texel_size;
+            std::optional<int> opt_texture_size;
+            std::optional<int> opt_texture_max_width;
+            std::optional<int> opt_extract_max_width;
+            std::optional<float> opt_max_range;
+            std::optional<float> opt_tile_size;
+            std::optional<std::string> opt_from_mesh;
+            std::optional<std::string> opt_log_level;
+            std::optional<std::string> opt_log_file;
+#endif
+
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view raw = argv[i] ? std::string_view(argv[i]) : std::string_view{};
+                if (raw.empty()) {
+                    continue;
+                }
+
+                std::string_view flag = raw;
+                std::optional<std::string_view> inline_value;
+                if (raw.starts_with("--")) {
+                    if (const size_t eq = raw.find('='); eq != std::string_view::npos) {
+                        flag = raw.substr(0, eq);
+                        inline_value = raw.substr(eq + 1);
+                    }
+                }
+
+                const auto consume_value = [&]() -> std::expected<std::string_view, std::string> {
+                    if (inline_value.has_value()) {
+                        return *inline_value;
+                    }
+                    if (i + 1 >= argc || argv[i + 1] == nullptr) {
+                        return std::unexpected(std::format("Missing value for {}", flag));
+                    }
+                    return std::string_view(argv[++i]);
+                };
+
+                if (flag == "-h" || flag == "--help") {
+                    out.mode = AppMode::Help;
+                    out.help_text = mesh_help_text();
+                    return out;
+                }
+                if (flag == "--version") {
+                    out.mode = AppMode::Version;
+                    return out;
+                }
+                if (flag == "--no-osgb-metadata") {
+                    if (inline_value.has_value()) {
+                        return std::unexpected(std::format("Unexpected value for {}", flag));
+                    }
+                    write_osgb_metadata = false;
+                    continue;
+                }
+                if (flag == "--model") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    if (val->empty())
+                        return std::unexpected("Value for --model cannot be empty");
+                    model_path_str.assign(*val);
+                    continue;
+                }
+                if (flag == "-d" || flag == "--data-path") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    if (val->empty())
+                        return std::unexpected("Value for --data-path cannot be empty");
+                    data_path_str.assign(*val);
+                    continue;
+                }
+                if (flag == "-o" || flag == "--output-path") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    if (val->empty())
+                        return std::unexpected("Value for --output-path cannot be empty");
+                    output_path_str.assign(*val);
+                    continue;
+                }
+                if (flag == "--format") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_format(*val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    format = *parsed;
+                    continue;
+                }
+                if (flag == "--quality") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_quality(*val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    quality = *parsed;
+                    continue;
+                }
+                if (flag == "--osgb-srs") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    if (val->empty())
+                        return std::unexpected("Value for --osgb-srs cannot be empty");
+                    osgb_srs_str.assign(*val);
+                    osgb_srs_set = true;
+                    continue;
+                }
+                if (flag == "--osgb-origin") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_origin(*val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    osgb_origin = *parsed;
+                    continue;
+                }
+                if (flag == "--gpu") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_int(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    gpu_device = *parsed;
+                    continue;
+                }
+                if (flag == "--progress-file") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    progress_file_str.assign(*val);
+                    continue;
+                }
+                if (flag == "--cancel-event") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    cancel_event_str.assign(*val);
+                    continue;
+                }
+#ifndef GSPLAT_DELIVERY_MODE
+                if (flag == "--voxel-size") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_float(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    opt_voxel_size = *parsed;
+                    continue;
+                }
+                if (flag == "--texel-size") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_float(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    opt_texel_size = *parsed;
+                    continue;
+                }
+                if (flag == "--texture-size") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_int(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    opt_texture_size = *parsed;
+                    continue;
+                }
+                if (flag == "--texture-max-width") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_int(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    opt_texture_max_width = *parsed;
+                    continue;
+                }
+                if (flag == "--extract-max-width") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_int(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    opt_extract_max_width = *parsed;
+                    continue;
+                }
+                if (flag == "--max-range") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_float(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    opt_max_range = *parsed;
+                    continue;
+                }
+                if (flag == "--tile-size") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_float(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    opt_tile_size = *parsed;
+                    continue;
+                }
+                if (flag == "--from-mesh") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    if (val->empty())
+                        return std::unexpected("Value for --from-mesh cannot be empty");
+                    opt_from_mesh = std::string(*val);
+                    continue;
+                }
+                if (flag == "--log-level") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    opt_log_level = std::string(*val);
+                    continue;
+                }
+                if (flag == "--log-file") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    opt_log_file = std::string(*val);
+                    continue;
+                }
+#endif
+                return std::unexpected(std::format("Unknown option: {}", raw));
+            }
+
+            if (model_path_str.empty()) {
+                return std::unexpected("Missing required option: --model");
+            }
+            if (data_path_str.empty()) {
+                return std::unexpected("Missing required option: --data-path");
+            }
+            if (output_path_str.empty()) {
+                return std::unexpected("Missing required option: --output-path");
+            }
+
+#ifndef GSPLAT_DELIVERY_MODE
+            {
+                auto level = core::LogLevel::Info;
+                auto env_level = core::environment::value("GSPLAT_LOG_LEVEL");
+                if (const auto geosun_level = core::environment::value("GEOSUN_LOG_LEVEL")) {
+                    env_level = geosun_level;
+                }
+                if (env_level) {
+                    std::string err;
+                    if (!mesh_parse_log_level(*env_level, level, err)) {
+                        return std::unexpected(err);
+                    }
+                }
+                if (opt_log_level.has_value()) {
+                    std::string err;
+                    if (!mesh_parse_log_level(*opt_log_level, level, err)) {
+                        return std::unexpected(err);
+                    }
+                }
+                out.log_level = level;
+                if (opt_log_file.has_value()) {
+                    out.log_file = core::utf8_to_path(*opt_log_file);
+                }
+            }
+#endif
+
+            // Apply --quality preset first, then overlay explicit fine-tuning flags regardless of order.
+            mesh::SplatMeshSettings settings = mesh::SplatMeshSettings::from_preset(quality);
+            settings.format = format;
+            settings.osgb_write_metadata = write_osgb_metadata;
+            if (osgb_srs_set) {
+                settings.osgb_srs = std::move(osgb_srs_str);
+            }
+            if (osgb_origin.has_value()) {
+                settings.osgb_origin = *osgb_origin;
+            }
+#ifndef GSPLAT_DELIVERY_MODE
+            if (opt_voxel_size.has_value()) {
+                settings.voxel_size = *opt_voxel_size;
+            }
+            if (opt_texel_size.has_value()) {
+                settings.texel_size = *opt_texel_size;
+            }
+            if (opt_texture_size.has_value()) {
+                settings.texture_size = *opt_texture_size;
+            }
+            if (opt_texture_max_width.has_value()) {
+                settings.texture_max_width = *opt_texture_max_width;
+            }
+            if (opt_extract_max_width.has_value()) {
+                settings.extract_max_width = *opt_extract_max_width;
+            }
+            if (opt_max_range.has_value()) {
+                settings.max_range = *opt_max_range;
+            }
+            if (opt_tile_size.has_value()) {
+                settings.tile_size = *opt_tile_size;
+            }
+            if (opt_from_mesh.has_value()) {
+                out.mesh_from_mesh_path = core::utf8_to_path(*opt_from_mesh);
+                settings.from_mesh_path = out.mesh_from_mesh_path;
+            }
+#endif
+            if (const auto valid = settings.validate(); !valid) {
+                return std::unexpected(std::format("Invalid mesh option: {}", valid.error()));
+            }
+
+            out.mode = AppMode::HeadlessMesh;
+            out.mesh_model_path = core::utf8_to_path(model_path_str);
+            out.data_path = core::utf8_to_path(data_path_str);
+            out.output_path = core::utf8_to_path(output_path_str);
+            out.output_path_explicit = true;
+            if (settings.format == mesh::MeshOutputFormat::Ply && mesh_has_ply_extension(out.output_path)) {
+                out.log_root_output_path = out.output_path.parent_path();
+            } else {
+                out.log_root_output_path = out.output_path;
+            }
+            out.mesh_gpu_device = gpu_device;
+            if (!progress_file_str.empty()) {
+                out.mesh_progress_file = core::utf8_to_path(progress_file_str);
+            }
+            out.mesh_cancel_event = std::move(cancel_event_str);
+            out.mesh_settings = std::move(settings);
+            return out;
+        }
+
+    } // namespace
+
+} // namespace geosun::splat::app
+#endif
+
 #ifdef GSPLAT_DELIVERY_MODE
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
@@ -147,6 +705,13 @@ namespace geosun::splat::app {
         const char* const* argv,
         const bool gui_available) {
         (void)gui_available;
+
+#ifdef GSPLAT_ENABLE_MESH
+        if (argc > 1 && argv != nullptr && argv[1] != nullptr &&
+            std::string_view(argv[1]) == "mesh") {
+            return parse_mesh_subcommand(argc, argv);
+        }
+#endif
 
         ParsedCli out;
         std::string data_path_str;
@@ -368,6 +933,7 @@ namespace geosun::splat::app {
         out.mode = AppMode::HeadlessTrain;
         out.data_path = params->dataset.data_path;
         out.output_path = params->dataset.output_path;
+        out.log_root_output_path = out.output_path;
         out.output_path_explicit = true;
         out.params = std::move(params);
         return out;
@@ -759,6 +1325,12 @@ namespace geosun::splat::app {
         const char* const* argv,
         const bool gui_available) {
         try {
+#ifdef GSPLAT_ENABLE_MESH
+            if (argc > 1 && argv != nullptr && argv[1] != nullptr &&
+                std::string_view(argv[1]) == "mesh") {
+                return parse_mesh_subcommand(argc, argv);
+            }
+#endif
             std::vector<std::string> args;
             if (argc > 0 && argv != nullptr) {
                 args.reserve(static_cast<size_t>(argc));
@@ -1667,6 +2239,7 @@ namespace geosun::splat::app {
             out.config_path = resolved_config_path;
             out.view_path = resolved_view_path;
             out.output_path = params->dataset.output_path;
+            out.log_root_output_path = out.output_path;
             out.output_path_explicit = params->dataset.output_path_explicit;
             out.params = std::move(params);
             return out;

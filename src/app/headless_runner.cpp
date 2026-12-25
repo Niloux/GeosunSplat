@@ -5,6 +5,7 @@
 #include "app/headless_runner.hpp"
 
 #include "app/headless_run_coordinator.hpp"
+#include "app/progress_reporter.hpp"
 #include "app/run_artifacts.hpp"
 #include "app/runtime_context.hpp"
 #include "core/environment.hpp"
@@ -28,68 +29,47 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <chrono>
-#include <fstream>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace geosun::splat::app {
 
+    std::string classify_delivery_init_error(
+        const std::string_view base_msg,
+        const std::string_view detail) {
+        std::string lower;
+        lower.reserve(detail.size());
+        for (const unsigned char c : detail) {
+            lower.push_back(static_cast<char>(std::tolower(c)));
+        }
+        if (lower.find("out of memory") != std::string::npos ||
+            lower.find("memoryallocation") != std::string::npos ||
+            lower.find("cuda error: memory") != std::string::npos) {
+            return std::string(base_msg) + " (insufficient GPU memory)";
+        }
+        if (lower.find("insufficient disk") != std::string::npos ||
+            lower.find("disk space") != std::string::npos ||
+            lower.find("no space") != std::string::npos) {
+            return std::string(base_msg) + " (insufficient disk space)";
+        }
+        if (lower.find("corrupt") != std::string::npos ||
+            lower.find("checksum") != std::string::npos ||
+            lower.find("invalid dataset") != std::string::npos ||
+            lower.find("invalid magic") != std::string::npos) {
+            return std::string(base_msg) + " (invalid or corrupt dataset)";
+        }
+        if (lower.find("missing") != std::string::npos ||
+            lower.find("not found") != std::string::npos ||
+            lower.find("cannot open") != std::string::npos ||
+            lower.find("does not exist") != std::string::npos) {
+            return std::string(base_msg) + " (missing required file)";
+        }
+        return std::string(base_msg);
+    }
+
     namespace {
-
-        class ProgressReporter {
-        public:
-            explicit ProgressReporter(std::filesystem::path path) : path_(std::move(path)) {}
-
-            void emit(const nlohmann::json& payload) {
-                if (path_.empty()) {
-                    return;
-                }
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (!dir_created_) {
-                    std::error_code ec;
-                    if (const auto parent = path_.parent_path(); !parent.empty()) {
-                        geosun::splat::core::native_fs::create_directories(parent, ec);
-                    }
-                    dir_created_ = true;
-                }
-                std::ofstream out(path_, std::ios::app | std::ios::binary);
-                if (!out) {
-                    return;
-                }
-                const std::string line =
-                    payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
-                out.write(line.data(), static_cast<std::streamsize>(line.size()));
-                out.flush();
-            }
-
-            void emit_throttled_progress(const int iter, const int total_iters) {
-                if (path_.empty()) {
-                    return;
-                }
-                const auto now = std::chrono::steady_clock::now();
-                const bool force = (iter <= 1 || iter >= total_iters);
-                if (!force && (now - last_progress_at_) < std::chrono::milliseconds(250)) {
-                    return;
-                }
-                last_progress_at_ = now;
-                emit({
-                    {"type", "progress"},
-                    {"stage", "training"},
-                    {"current_iteration", iter},
-                    {"total_iterations", total_iters},
-                });
-            }
-
-        private:
-            std::filesystem::path path_;
-            std::mutex mutex_;
-            bool dir_created_ = false;
-            std::chrono::steady_clock::time_point last_progress_at_{};
-        };
 
         [[nodiscard]] const char* format_name(const geosun::splat::core::param::OutputFormat fmt) noexcept {
             switch (fmt) {
@@ -116,36 +96,6 @@ namespace geosun::splat::app {
                 ps.raster_fwd_ms, ps.raster_bwd_ms, ps.loss_ms,
                 ps.optim_ms, ps.densify_amortized_ms, ps.total_ms,
                 trainer.last_wall_step_ms(), trainer.last_prefetch_wait_ms());
-        }
-#endif
-
-#ifdef GSPLAT_DELIVERY_MODE
-        [[nodiscard]] std::string classify_delivery_init_error(
-            const std::string_view base_msg,
-            const std::string_view detail) {
-            std::string lower;
-            lower.reserve(detail.size());
-            for (const unsigned char c : detail) {
-                lower.push_back(static_cast<char>(std::tolower(c)));
-            }
-            if (lower.find("out of memory") != std::string::npos ||
-                lower.find("memoryallocation") != std::string::npos ||
-                lower.find("cuda error: memory") != std::string::npos) {
-                return std::string(base_msg) + " (insufficient GPU memory)";
-            }
-            if (lower.find("corrupt") != std::string::npos ||
-                lower.find("checksum") != std::string::npos ||
-                lower.find("invalid dataset") != std::string::npos ||
-                lower.find("invalid magic") != std::string::npos) {
-                return std::string(base_msg) + " (invalid or corrupt dataset)";
-            }
-            if (lower.find("missing") != std::string::npos ||
-                lower.find("not found") != std::string::npos ||
-                lower.find("cannot open") != std::string::npos ||
-                lower.find("does not exist") != std::string::npos) {
-                return std::string(base_msg) + " (missing required file)";
-            }
-            return std::string(base_msg);
         }
 #endif
 

@@ -7,8 +7,14 @@
 #include "core/parameters.hpp"
 
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace geosun::splat::app {
+
+    [[nodiscard]] std::string classify_delivery_init_error(
+        std::string_view base_msg,
+        std::string_view detail);
 
     int run_headless_training(
         std::unique_ptr<geosun::splat::core::param::TrainingParameters> params,

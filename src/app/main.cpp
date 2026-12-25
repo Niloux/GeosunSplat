@@ -4,6 +4,9 @@
 
 #include "app/cli_parser.hpp"
 #include "app/headless_runner.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "app/mesh_runner.hpp"
+#endif
 #include "app/runtime_context.hpp"
 #include "core/crash_handler.hpp"
 #include "core/logger.hpp"
@@ -71,7 +74,7 @@ int main(int argc, char* argv[]) {
 
     geosun::splat::core::configure_runtime_log_paths(
         cli.log_file,
-        cli.output_path_explicit ? cli.output_path : std::filesystem::path{});
+        cli.output_path_explicit ? cli.log_root_output_path : std::filesystem::path{});
     geosun::splat::core::Logger::get().init(
         cli.log_level,
         geosun::splat::core::path_to_utf8(cli.log_file),
@@ -88,6 +91,10 @@ int main(int argc, char* argv[]) {
             return geosun::splat::app::run_headless_eval_only(std::move(cli.params), GSPLAT_MIN_SM);
 #else
             return 1;
+#endif
+#ifdef GSPLAT_ENABLE_MESH
+        case geosun::splat::app::AppMode::HeadlessMesh:
+            return geosun::splat::app::run_headless_mesh(cli, GSPLAT_MIN_SM);
 #endif
         case geosun::splat::app::AppMode::Gui: {
 #if defined(GSPLAT_ENABLE_GUI) && GSPLAT_ENABLE_GUI

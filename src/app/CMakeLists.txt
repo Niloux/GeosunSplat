@@ -13,6 +13,11 @@ if(NOT GSPLAT_DELIVERY_MODE)
         training_session.cpp
     )
 endif()
+if(GSPLAT_ENABLE_MESH)
+    list(APPEND _gsplat_app_sources
+        mesh_runner.cpp
+    )
+endif()
 
 add_library(gsplat_app STATIC
     ${_gsplat_app_sources}
@@ -33,6 +38,7 @@ target_link_libraries(gsplat_app
         gsplat_io
         gsplat_core
         gsplat_geometry
+        $<$<BOOL:${GSPLAT_ENABLE_MESH}>:gsplat_mesh>
         CUDA::cudart
         spdlog::spdlog
         nlohmann_json::nlohmann_json
