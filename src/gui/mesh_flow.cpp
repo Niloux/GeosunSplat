@@ -159,6 +159,8 @@ namespace geosun::splat::gui {
             return "网格净化";
         case mesh::MeshStage::Tiling:
             return "四叉树分块";
+        case mesh::MeshStage::Unwrapping:
+            return "UV 展平";
         case mesh::MeshStage::Baking:
             return "纹理烘焙";
         case mesh::MeshStage::Exporting:
@@ -342,6 +344,7 @@ namespace geosun::splat::gui {
                         return;
                     }
                     if (!scene_res) {
+                        LOG_ERROR("GUI mesh input loading failed: {}", scene_res.error());
                         finish(MeshFlowCompletion{
                             .succeeded = false,
                             .cancelled = false,
@@ -368,6 +371,7 @@ namespace geosun::splat::gui {
                         return;
                     }
                     if (!build_res) {
+                        LOG_ERROR("GUI mesh generation failed: {}", build_res.error());
                         finish(MeshFlowCompletion{
                             .succeeded = false,
                             .cancelled = false,

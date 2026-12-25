@@ -1676,3 +1676,35 @@ TEST(OsgbWriterTest, EmptyTreeFailsExplicitly) {
     EXPECT_FALSE(res.has_value());
     EXPECT_FALSE(fs::exists(out_dir));
 }
+
+TEST(QuadtreeHlodTest, OversizedDenseLeafSubdividesInXY) {
+    // Build a dense flat indoor-floor patch (220x220 = 95,922 faces, z in [-0.02, 0.02]) inside
+    // a single 10m leaf tile so Z-subdivision cannot split it and recursive XY quadrant subdivision
+    // splits it into 4 balanced ~24k-face children while keeping the outer boundary locked.
+    TriangleMesh dense = make_terrain_mesh(10.0, 220);
+    for (auto& v : dense.vertices) {
+        v.z *= 1e-3f;
+    }
+    ASSERT_GT(dense.faces.size(), 90000u);
+
+    SplatMeshSettings settings;
+    settings.tile_size = 10.0f;
+    settings.leaf_target_faces = 45000u;
+    settings.lod_switch_pixels = 768.0f;
+
+    const auto tree_res = geosun::splat::mesh::build_smart3d_quadtree_hlod(dense, settings, {}, {});
+    ASSERT_TRUE(tree_res.has_value()) << tree_res.error();
+    ASSERT_EQ(tree_res->macro_roots.size(), 1u);
+
+    const HlodNode& root = tree_res->nodes[static_cast<std::size_t>(tree_res->macro_roots[0])];
+    EXPECT_EQ(root.children.size(), 4u) << "Oversized 10m leaf should split into 4 XY sub-quadrants";
+    EXPECT_LT(root.mesh.faces.size(), dense.faces.size());
+
+    std::size_t max_leaf_faces = 0u;
+    for (const auto& node : tree_res->nodes) {
+        if (node.children.empty()) {
+            max_leaf_faces = std::max(max_leaf_faces, node.mesh.faces.size());
+        }
+    }
+    EXPECT_LE(max_leaf_faces, 30000u) << "Subdivided leaves should each be ~1/4 of original dense cell";
+}

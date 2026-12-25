@@ -575,7 +575,7 @@ namespace geosun::splat::mesh {
             }
         }
 
-        // Stage 6b: Smart3D Quadtree HLOD -> parallel xatlas UV unwrap -> RAII PageStore ->
+        // Stage 6b: Smart3D Quadtree HLOD -> parallel planar-cluster UV unwrap -> RAII PageStore ->
         // occlusion-safe linear-light SH0-anchored baking -> payload-atomic OSGB v91 export.
         const auto t_hlod = std::chrono::steady_clock::now();
         auto hlod_res = build_smart3d_quadtree_hlod(mesh, settings, progress, stop);
@@ -593,7 +593,9 @@ namespace geosun::splat::mesh {
         }
 
         const float auto_texel_factor =
-            (settings.preset == MeshQualityPreset::Fast) ? 0.4f : 0.25f;
+            (settings.preset == MeshQualityPreset::Fast)
+                ? 0.70f
+                : ((settings.preset == MeshQualityPreset::High) ? 0.30f : 0.48f);
         const float effective_texel_size =
             (settings.texel_size > 0.0f)
                 ? settings.texel_size
@@ -637,7 +639,7 @@ namespace geosun::splat::mesh {
         }
 
         const auto t_uv = std::chrono::steady_clock::now();
-        auto unwrap_batch_res = unwrap_mesh_batch(unwrap_items, stop);
+        auto unwrap_batch_res = unwrap_mesh_batch(unwrap_items, stop, progress);
         if (!unwrap_batch_res) {
             return std::unexpected(unwrap_batch_res.error());
         }

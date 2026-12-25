@@ -6,12 +6,16 @@
 #include "mesh/geometry/mesh_cleanup.hpp"
 
 #include <meshoptimizer.h>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace geosun::splat::mesh {
@@ -566,12 +570,276 @@ namespace geosun::splat::mesh {
         if (mesh.faces.empty() || mesh.vertices.empty()) {
             return 0.0f;
         }
-        const std::size_t nv = mesh.vertices.size();
-        glm::dvec3 origin(0.0);
+        const std::size_t init_nv = mesh.vertices.size();
+        const std::size_t init_nf = mesh.faces.size();
         for (const auto& v : mesh.vertices) {
             if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
                 return std::unexpected("simplify_mesh_world_error received non-finite vertex position");
             }
+        }
+
+        // Stage A: For large raw surfaces (>= 500k faces) without caller locks, run TBB-parallel
+        // spatial-bucket QEM simplification with exact seam-vertex locking (preserving original
+        // global vertex indices on every inter-bucket boundary so stitching is 100% watertight),
+        // followed by Stage B global seamless polish with unlocked seams.
+        constexpr std::size_t kParallelSpatialThresholdFaces = 500'000u;
+        constexpr std::size_t kTargetFacesPerBucket = 150'000u;
+        if (init_nf >= kParallelSpatialThresholdFaces &&
+            init_nf > min_target_faces &&
+            max_world_error > 0.0f &&
+            vertex_locks.empty()) {
+            glm::dvec3 bmin(std::numeric_limits<double>::max());
+            glm::dvec3 bmax(std::numeric_limits<double>::lowest());
+            for (const auto& v : mesh.vertices) {
+                const glm::dvec3 p(v);
+                bmin = glm::min(bmin, p);
+                bmax = glm::max(bmax, p);
+            }
+            const glm::dvec3 ext = bmax - bmin;
+            const std::size_t desired_buckets = std::clamp<std::size_t>(
+                init_nf / kTargetFacesPerBucket, 8u, 128u);
+            std::array<std::size_t, 3> dims = {1u, 1u, 1u};
+            while (dims[0] * dims[1] * dims[2] < desired_buckets) {
+                int best_axis = -1;
+                double best_step = 1e-6;
+                for (int a = 0; a < 3; ++a) {
+                    if (dims[a] >= 8u) {
+                        continue;
+                    }
+                    const double step = ext[a] / static_cast<double>(dims[a]);
+                    if (step > best_step) {
+                        best_step = step;
+                        best_axis = a;
+                    }
+                }
+                if (best_axis < 0) {
+                    break;
+                }
+                dims[best_axis] *= 2u;
+            }
+
+            const std::size_t num_buckets = dims[0] * dims[1] * dims[2];
+            if (num_buckets >= 2u) {
+                const glm::dvec3 inv_step(
+                    (ext.x > 1e-9) ? (static_cast<double>(dims[0]) / ext.x) : 0.0,
+                    (ext.y > 1e-9) ? (static_cast<double>(dims[1]) / ext.y) : 0.0,
+                    (ext.z > 1e-9) ? (static_cast<double>(dims[2]) / ext.z) : 0.0);
+
+                std::vector<std::uint16_t> face_bucket(init_nf, 0u);
+                tbb::parallel_for(
+                    tbb::blocked_range<std::size_t>(0u, init_nf, 16384u),
+                    [&](const tbb::blocked_range<std::size_t>& range) {
+                        for (std::size_t fi = range.begin(); fi < range.end(); ++fi) {
+                            const auto& f = mesh.faces[fi];
+                            const glm::dvec3 cen =
+                                (glm::dvec3(mesh.vertices[f.x]) +
+                                 glm::dvec3(mesh.vertices[f.y]) +
+                                 glm::dvec3(mesh.vertices[f.z])) *
+                                (1.0 / 3.0);
+                            const auto bx = static_cast<std::size_t>(
+                                std::clamp<double>((cen.x - bmin.x) * inv_step.x, 0.0, static_cast<double>(dims[0] - 1u)));
+                            const auto by = static_cast<std::size_t>(
+                                std::clamp<double>((cen.y - bmin.y) * inv_step.y, 0.0, static_cast<double>(dims[1] - 1u)));
+                            const auto bz = static_cast<std::size_t>(
+                                std::clamp<double>((cen.z - bmin.z) * inv_step.z, 0.0, static_cast<double>(dims[2] - 1u)));
+                            face_bucket[fi] = static_cast<std::uint16_t>((bz * dims[1] + by) * dims[0] + bx);
+                        }
+                    });
+
+                std::vector<std::size_t> bucket_off(num_buckets + 1u, 0u);
+                constexpr std::uint16_t kUnassigned = 0xFFFFu;
+                constexpr std::uint16_t kSeamVertex = 0xFFFEu;
+                std::vector<std::uint16_t> vert_owner(init_nv, kUnassigned);
+
+                for (std::size_t fi = 0; fi < init_nf; ++fi) {
+                    const std::uint16_t b = face_bucket[fi];
+                    ++bucket_off[static_cast<std::size_t>(b) + 1u];
+                    const auto& f = mesh.faces[fi];
+                    for (const std::uint32_t v : {f.x, f.y, f.z}) {
+                        std::uint16_t& cur = vert_owner[v];
+                        if (cur == kUnassigned) {
+                            cur = b;
+                        } else if (cur != b) {
+                            cur = kSeamVertex;
+                        }
+                    }
+                }
+                for (std::size_t b = 0; b < num_buckets; ++b) {
+                    bucket_off[b + 1u] += bucket_off[b];
+                }
+                std::vector<std::uint32_t> bucket_faces(init_nf);
+                std::vector<std::size_t> write_cur = bucket_off;
+                for (std::size_t fi = 0; fi < init_nf; ++fi) {
+                    bucket_faces[write_cur[face_bucket[fi]]++] = static_cast<std::uint32_t>(fi);
+                }
+                std::vector<std::uint16_t>().swap(face_bucket);
+
+                std::vector<std::vector<glm::uvec3>> out_bucket_faces(num_buckets);
+                const float stage_a_abs_err = max_world_error * 0.75f;
+                const unsigned int stage_a_opts =
+                    static_cast<unsigned int>(meshopt_SimplifyErrorAbsolute) |
+                    (prune_islands ? static_cast<unsigned int>(meshopt_SimplifyPrune) : 0u);
+
+                tbb::parallel_for(
+                    tbb::blocked_range<std::size_t>(0u, num_buckets, 1u),
+                    [&](const tbb::blocked_range<std::size_t>& range) {
+                        for (std::size_t b = range.begin(); b < range.end(); ++b) {
+                            const std::size_t f_begin = bucket_off[b];
+                            const std::size_t f_end = bucket_off[b + 1u];
+                            const std::size_t bnf = f_end - f_begin;
+                            if (bnf == 0u) {
+                                continue;
+                            }
+
+                            std::unordered_map<std::uint32_t, std::uint32_t> g2l;
+                            g2l.reserve(bnf);
+                            std::vector<std::uint32_t> l2g;
+                            l2g.reserve(bnf);
+                            std::vector<unsigned int> local_idx;
+                            local_idx.reserve(bnf * 3u);
+
+                            auto map_v = [&](const std::uint32_t gv) -> std::uint32_t {
+                                const auto [it, ins] = g2l.emplace(gv, static_cast<std::uint32_t>(l2g.size()));
+                                if (ins) {
+                                    l2g.push_back(gv);
+                                }
+                                return it->second;
+                            };
+
+                            for (std::size_t k = f_begin; k < f_end; ++k) {
+                                const auto& f = mesh.faces[bucket_faces[k]];
+                                local_idx.push_back(map_v(f.x));
+                                local_idx.push_back(map_v(f.y));
+                                local_idx.push_back(map_v(f.z));
+                            }
+                            g2l.clear();
+
+                            const std::size_t bnv = l2g.size();
+                            glm::dvec3 b_origin(0.0);
+                            for (const std::uint32_t gv : l2g) {
+                                b_origin += glm::dvec3(mesh.vertices[gv]);
+                            }
+                            b_origin /= static_cast<double>(bnv);
+
+                            std::vector<float> b_pos(bnv * 3u);
+                            std::vector<unsigned char> b_locks(bnv, 0u);
+                            for (std::size_t lv = 0; lv < bnv; ++lv) {
+                                const std::uint32_t gv = l2g[lv];
+                                const glm::dvec3 rel = glm::dvec3(mesh.vertices[gv]) - b_origin;
+                                b_pos[lv * 3u + 0u] = static_cast<float>(rel.x);
+                                b_pos[lv * 3u + 1u] = static_cast<float>(rel.y);
+                                b_pos[lv * 3u + 2u] = static_cast<float>(rel.z);
+                                if (vert_owner[gv] == kSeamVertex) {
+                                    b_locks[lv] = static_cast<unsigned char>(meshopt_SimplifyVertex_Lock);
+                                }
+                            }
+
+                            const std::size_t b_target_faces = std::max<std::size_t>(
+                                4u, (min_target_faces * bnf) / init_nf);
+                            std::vector<unsigned int> dst_idx(local_idx.size());
+                            float b_err = 0.0f;
+                            const std::size_t new_ic = meshopt_simplifyWithAttributes(
+                                dst_idx.data(),
+                                local_idx.data(),
+                                local_idx.size(),
+                                b_pos.data(),
+                                bnv,
+                                3u * sizeof(float),
+                                nullptr,
+                                0u,
+                                nullptr,
+                                0u,
+                                b_locks.data(),
+                                std::min(b_target_faces, bnf) * 3u,
+                                stage_a_abs_err,
+                                stage_a_opts,
+                                &b_err);
+
+                            const std::size_t new_bnf = new_ic / 3u;
+                            auto& out_f = out_bucket_faces[b];
+                            out_f.reserve(new_bnf);
+                            for (std::size_t t = 0; t < new_bnf; ++t) {
+                                const std::uint32_t ga = l2g[dst_idx[t * 3u + 0u]];
+                                const std::uint32_t gb = l2g[dst_idx[t * 3u + 1u]];
+                                const std::uint32_t gc = l2g[dst_idx[t * 3u + 2u]];
+                                if (ga != gb && gb != gc && gc != ga) {
+                                    out_f.emplace_back(ga, gb, gc);
+                                }
+                            }
+                        }
+                    });
+
+                std::size_t stitched_nf = 0u;
+                for (const auto& bf : out_bucket_faces) {
+                    stitched_nf += bf.size();
+                }
+                if (stitched_nf > 0u && stitched_nf < init_nf) {
+                    constexpr std::uint32_t kUnused = std::numeric_limits<std::uint32_t>::max();
+                    std::vector<std::uint32_t> remap(init_nv, kUnused);
+                    const bool has_normals = (mesh.normals.size() == init_nv);
+                    const bool has_colors = (mesh.colors.size() == init_nv);
+                    const bool has_uvs = (mesh.uvs.size() == init_nv);
+
+                    std::vector<glm::vec3> new_v;
+                    std::vector<glm::vec3> new_n;
+                    std::vector<glm::u8vec3> new_c;
+                    std::vector<glm::vec2> new_u;
+                    new_v.reserve(std::min(init_nv, stitched_nf));
+                    if (has_normals) {
+                        new_n.reserve(std::min(init_nv, stitched_nf));
+                    }
+                    if (has_colors) {
+                        new_c.reserve(std::min(init_nv, stitched_nf));
+                    }
+                    if (has_uvs) {
+                        new_u.reserve(std::min(init_nv, stitched_nf));
+                    }
+                    std::vector<glm::uvec3> new_f;
+                    new_f.reserve(stitched_nf);
+
+                    auto remap_v = [&](const std::uint32_t gv) -> std::uint32_t {
+                        std::uint32_t& dst = remap[gv];
+                        if (dst == kUnused) {
+                            dst = static_cast<std::uint32_t>(new_v.size());
+                            new_v.push_back(mesh.vertices[gv]);
+                            if (has_normals) {
+                                new_n.push_back(mesh.normals[gv]);
+                            }
+                            if (has_colors) {
+                                new_c.push_back(mesh.colors[gv]);
+                            }
+                            if (has_uvs) {
+                                new_u.push_back(mesh.uvs[gv]);
+                            }
+                        }
+                        return dst;
+                    };
+
+                    for (auto& bf : out_bucket_faces) {
+                        for (const auto& tri : bf) {
+                            new_f.emplace_back(remap_v(tri.x), remap_v(tri.y), remap_v(tri.z));
+                        }
+                        std::vector<glm::uvec3>().swap(bf);
+                    }
+                    mesh.vertices = std::move(new_v);
+                    mesh.faces = std::move(new_f);
+                    if (has_normals) {
+                        mesh.normals = std::move(new_n);
+                    }
+                    if (has_colors) {
+                        mesh.colors = std::move(new_c);
+                    }
+                    if (has_uvs) {
+                        mesh.uvs = std::move(new_u);
+                    }
+                    mesh.face_page.clear();
+                }
+            }
+        }
+
+        const std::size_t nv = mesh.vertices.size();
+        glm::dvec3 origin(0.0);
+        for (const auto& v : mesh.vertices) {
             origin += glm::dvec3(v);
         }
         origin /= static_cast<double>(nv);

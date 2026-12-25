@@ -22,7 +22,7 @@ namespace geosun::splat::mesh {
     // - `MeshOutputFormat::Ply`: bakes vertex colors and atomically writes binary PLY, cleanly
     //   skipping HLOD, UV unwrap, PageStore, and atlas baking.
     // - `MeshOutputFormat::Osgb` / `Both`: builds Smart3D quadtree HLOD, unwraps UVs in parallel
-    //   (single-threaded xatlas per node), creates an RAII DELETE_ON_CLOSE PageStore beside the
+    //   (planar-cluster charts + Skyline-BL packing per node), creates an RAII DELETE_ON_CLOSE PageStore beside the
     //   output (`settings.page_scratch_dir` or `output_dir`), bakes occlusion-safe linear-light
     //   SH0-anchored textures, and publishes OSGB payload atomically.
     [[nodiscard]] std::expected<MeshBuildResult, std::string> run_mesh_pipeline(

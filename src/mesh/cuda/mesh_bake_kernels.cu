@@ -92,21 +92,22 @@ namespace geosun::splat::mesh::cuda {
             chw[2u * plane + pix] = rgb.z;
         }
 
-        // Masked depth-aware bilinear sample: strictly excludes non-Keep pixels, non-positive
-        // depth taps, and neighbors across |d_q - ref_depth| > depth_tol. Falls back to the
-        // validated center pixel (ix, iy) if all corner weights vanish.
-        __device__ __forceinline__ glm::fvec3 sample_chw_masked_bilinear(
-            const float* __restrict__ chw,
+        // Joint depth-aware masked bilinear sample for a pair of CHW images sharing identical
+        // depth/mask grids (e.g. downsampled photo_low & splat_low). Returns true when at least
+        // one depth-consistent Keep tap contributed; otherwise leaves outputs untouched.
+        __device__ __forceinline__ bool sample_dual_chw_masked_bilinear_checked(
+            const float* __restrict__ chw_a,
+            const float* __restrict__ chw_b,
             const float* __restrict__ depth_hw,
             const std::uint8_t* __restrict__ mask_hw,
             const int width,
             const int height,
             const float u,
             const float v,
-            const int fallback_x,
-            const int fallback_y,
             const float ref_depth,
-            const float depth_tol) noexcept {
+            const float depth_tol,
+            glm::fvec3& out_a,
+            glm::fvec3& out_b) noexcept {
             const std::size_t w = static_cast<std::size_t>(width);
             const std::size_t plane = w * static_cast<std::size_t>(height);
 
@@ -122,7 +123,8 @@ namespace geosun::splat::mesh::cuda {
             const float wx[2] = {1.0f - fx, fx};
             const float wy[2] = {1.0f - fy, fy};
 
-            glm::fvec3 acc(0.0f);
+            glm::fvec3 acc_a(0.0f);
+            glm::fvec3 acc_b(0.0f);
             float wsum = 0.0f;
 
 #pragma unroll
@@ -151,17 +153,19 @@ namespace geosun::splat::mesh::cuda {
                             continue;
                         }
                     }
-                    acc += wt * read_chw_rgb(chw, plane, pix);
+                    acc_a += wt * read_chw_rgb(chw_a, plane, pix);
+                    acc_b += wt * read_chw_rgb(chw_b, plane, pix);
                     wsum += wt;
                 }
             }
 
             if (wsum > 0.0f) {
-                return acc * (1.0f / wsum);
+                const float inv_w = 1.0f / wsum;
+                out_a = acc_a * inv_w;
+                out_b = acc_b * inv_w;
+                return true;
             }
-            const std::size_t fb_pix =
-                static_cast<std::size_t>(fallback_y) * w + static_cast<std::size_t>(fallback_x);
-            return read_chw_rgb(chw, plane, fb_pix);
+            return false;
         }
 
         __global__ void rgb_u8_hwc_srgb_to_linear_chw_kernel(
@@ -284,6 +288,209 @@ namespace geosun::splat::mesh::cuda {
             }
         }
 
+        // Depth-consistent integer block downsample (scale in [2, 4]) producing coarse photo/splat
+        // linear RGB, depth, and Keep mask without mixing across foreground/background depth jumps.
+        __global__ void downsample_dual_depth_consistent_kernel(
+            const float* __restrict__ photo_chw,
+            const float* __restrict__ splat_chw,
+            const float* __restrict__ depth_hw,
+            const std::uint8_t* __restrict__ mask_hw,
+            const int width,
+            const int height,
+            const int low_w,
+            const int low_h,
+            const int scale,
+            const float depth_rel_sigma,
+            const float min_depth_sigma,
+            const float depth_hard_cutoff_sigmas,
+            float* __restrict__ ds_photo_chw,
+            float* __restrict__ ds_splat_chw,
+            float* __restrict__ ds_depth_hw,
+            std::uint8_t* __restrict__ ds_mask_hw) {
+            const int lx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int ly = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (lx >= low_w || ly >= low_h) {
+                return;
+            }
+            const std::size_t lw = static_cast<std::size_t>(low_w);
+            const std::size_t lplane = lw * static_cast<std::size_t>(low_h);
+            const std::size_t lp = static_cast<std::size_t>(ly) * lw + static_cast<std::size_t>(lx);
+
+            const std::size_t w = static_cast<std::size_t>(width);
+            const std::size_t plane = w * static_cast<std::size_t>(height);
+
+            const int x0 = lx * scale;
+            const int y0 = ly * scale;
+            const int x1 = min(x0 + scale, width);
+            const int y1 = min(y0 + scale, height);
+
+            float valid_d[16];
+            int n_valid = 0;
+            for (int y = y0; y < y1; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * w;
+                for (int x = x0; x < x1; ++x) {
+                    const std::size_t pix = row + static_cast<std::size_t>(x);
+                    if (!is_keep_pixel(mask_hw, pix)) {
+                        continue;
+                    }
+                    const float d = (depth_hw != nullptr) ? depth_hw[pix] : 1.0f;
+                    if (!(d > 0.0f) || !isfinite(d)) {
+                        continue;
+                    }
+                    if (n_valid < 16) {
+                        valid_d[n_valid++] = d;
+                    }
+                }
+            }
+
+            if (n_valid == 0) {
+                write_chw_rgb(ds_photo_chw, lplane, lp, glm::fvec3(0.0f));
+                write_chw_rgb(ds_splat_chw, lplane, lp, glm::fvec3(0.0f));
+                ds_depth_hw[lp] = 0.0f;
+                ds_mask_hw[lp] = static_cast<std::uint8_t>(MaskPixelClass::Ignore);
+                return;
+            }
+
+            // Tiny in-register insertion sort to find median valid Keep depth.
+            for (int i = 1; i < n_valid; ++i) {
+                const float key = valid_d[i];
+                int j = i - 1;
+                while (j >= 0 && valid_d[j] > key) {
+                    valid_d[j + 1] = valid_d[j];
+                    --j;
+                }
+                valid_d[j + 1] = key;
+            }
+            const float d_med = valid_d[n_valid / 2];
+            const float sigma_d = fmaxf(depth_rel_sigma * d_med, min_depth_sigma);
+            const float max_dd = depth_hard_cutoff_sigmas * sigma_d;
+
+            glm::fvec3 sum_photo(0.0f);
+            glm::fvec3 sum_splat(0.0f);
+            float sum_d = 0.0f;
+            int cnt = 0;
+            for (int y = y0; y < y1; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * w;
+                for (int x = x0; x < x1; ++x) {
+                    const std::size_t pix = row + static_cast<std::size_t>(x);
+                    if (!is_keep_pixel(mask_hw, pix)) {
+                        continue;
+                    }
+                    const float d = (depth_hw != nullptr) ? depth_hw[pix] : 1.0f;
+                    if (!(d > 0.0f) || !isfinite(d)) {
+                        continue;
+                    }
+                    if (fabsf(d - d_med) > max_dd) {
+                        continue;
+                    }
+                    sum_photo += read_chw_rgb(photo_chw, plane, pix);
+                    sum_splat += read_chw_rgb(splat_chw, plane, pix);
+                    sum_d += d;
+                    ++cnt;
+                }
+            }
+
+            if (cnt > 0) {
+                const float inv_c = 1.0f / static_cast<float>(cnt);
+                write_chw_rgb(ds_photo_chw, lplane, lp, sum_photo * inv_c);
+                write_chw_rgb(ds_splat_chw, lplane, lp, sum_splat * inv_c);
+                ds_depth_hw[lp] = sum_d * inv_c;
+                ds_mask_hw[lp] = static_cast<std::uint8_t>(MaskPixelClass::Keep);
+            } else {
+                write_chw_rgb(ds_photo_chw, lplane, lp, glm::fvec3(0.0f));
+                write_chw_rgb(ds_splat_chw, lplane, lp, glm::fvec3(0.0f));
+                ds_depth_hw[lp] = 0.0f;
+                ds_mask_hw[lp] = static_cast<std::uint8_t>(MaskPixelClass::Ignore);
+            }
+        }
+
+        // Fused 1D separable depth-aware bilateral pass computing the spatial+depth weight ONCE
+        // and applying it identically to both photo and splat channels.
+        template <bool kHorizontal>
+        __global__ void bilateral_low_pass_dual_1d_kernel(
+            const float* __restrict__ src_photo_chw,
+            const float* __restrict__ src_splat_chw,
+            const float* __restrict__ depth_hw,
+            const std::uint8_t* __restrict__ mask_hw,
+            const int width,
+            const int height,
+            const int radius,
+            const float inv_2_sigma_s2,
+            const float depth_rel_sigma,
+            const float min_depth_sigma,
+            const float depth_hard_cutoff_sigmas,
+            float* __restrict__ dst_photo_chw,
+            float* __restrict__ dst_splat_chw) {
+            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (x >= width || y >= height) {
+                return;
+            }
+            const std::size_t w = static_cast<std::size_t>(width);
+            const std::size_t plane = w * static_cast<std::size_t>(height);
+            const std::size_t p = static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x);
+
+            if (!is_keep_pixel(mask_hw, p)) {
+                write_chw_rgb(dst_photo_chw, plane, p, glm::fvec3(0.0f));
+                write_chw_rgb(dst_splat_chw, plane, p, glm::fvec3(0.0f));
+                return;
+            }
+            const float d_p = (depth_hw != nullptr) ? depth_hw[p] : 1.0f;
+            if (!(d_p > 0.0f) || !isfinite(d_p)) {
+                write_chw_rgb(dst_photo_chw, plane, p, glm::fvec3(0.0f));
+                write_chw_rgb(dst_splat_chw, plane, p, glm::fvec3(0.0f));
+                return;
+            }
+            if (radius <= 0) {
+                write_chw_rgb(dst_photo_chw, plane, p, read_chw_rgb(src_photo_chw, plane, p));
+                write_chw_rgb(dst_splat_chw, plane, p, read_chw_rgb(src_splat_chw, plane, p));
+                return;
+            }
+
+            const float sigma_d = fmaxf(depth_rel_sigma * d_p, min_depth_sigma);
+            const float inv_2_sigma_d2 = 0.5f / (sigma_d * sigma_d);
+            const float max_dd = depth_hard_cutoff_sigmas * sigma_d;
+
+            glm::fvec3 sum_photo(0.0f);
+            glm::fvec3 sum_splat(0.0f);
+            float sum_w = 0.0f;
+
+            for (int offset = -radius; offset <= radius; ++offset) {
+                const int qx = kHorizontal ? (x + offset) : x;
+                const int qy = kHorizontal ? y : (y + offset);
+                if (qx < 0 || qx >= width || qy < 0 || qy >= height) {
+                    continue;
+                }
+                const std::size_t q =
+                    static_cast<std::size_t>(qy) * w + static_cast<std::size_t>(qx);
+                if (!is_keep_pixel(mask_hw, q)) {
+                    continue;
+                }
+                const float d_q = (depth_hw != nullptr) ? depth_hw[q] : 1.0f;
+                if (!(d_q > 0.0f) || !isfinite(d_q)) {
+                    continue;
+                }
+                const float dd = fabsf(d_q - d_p);
+                if (dd > max_dd) {
+                    continue;
+                }
+                const float dist2 = static_cast<float>(offset * offset);
+                const float wt = expf(-dist2 * inv_2_sigma_s2 - (dd * dd) * inv_2_sigma_d2);
+                sum_photo += wt * read_chw_rgb(src_photo_chw, plane, q);
+                sum_splat += wt * read_chw_rgb(src_splat_chw, plane, q);
+                sum_w += wt;
+            }
+
+            if (sum_w > 0.0f) {
+                const float inv_w = 1.0f / sum_w;
+                write_chw_rgb(dst_photo_chw, plane, p, sum_photo * inv_w);
+                write_chw_rgb(dst_splat_chw, plane, p, sum_splat * inv_w);
+            } else {
+                write_chw_rgb(dst_photo_chw, plane, p, glm::fvec3(0.0f));
+                write_chw_rgb(dst_splat_chw, plane, p, glm::fvec3(0.0f));
+            }
+        }
+
         __global__ void score_mesh_faces_view_kernel(
             const BakeFaceData* __restrict__ faces,
             const std::uint64_t num_faces,
@@ -294,7 +501,8 @@ namespace geosun::splat::mesh::cuda {
             const FaceScoreParams params,
             float* __restrict__ best_score,
             std::int32_t* __restrict__ best_view,
-            std::uint32_t* __restrict__ visible_view_count) {
+            std::uint32_t* __restrict__ visible_view_count,
+            std::uint8_t* __restrict__ out_any_visible) {
             const std::uint64_t f =
                 static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (f >= num_faces) {
@@ -328,6 +536,7 @@ namespace geosun::splat::mesh::cuda {
 
             float score_sum = 0.0f;
             int accepted = 0;
+            bool any_bake_candidate = false;
 
             for (int s = 0; s < budget; ++s) {
                 const glm::fvec3 p = kBary[s][0] * v0 + kBary[s][1] * v1 + kBary[s][2] * v2;
@@ -356,15 +565,21 @@ namespace geosun::splat::mesh::cuda {
                 }
                 if (median_depth_hw != nullptr) {
                     const float measured = median_depth_hw[pix];
-                    if (!(measured > 0.0f) || !isfinite(measured)) {
-                        continue;
-                    }
                     const float tol = bake_depth_tolerance(
                         proj.range, proj.nu, params.depth_base_tol, params.depth_rel_tol);
+                    const bool valid_d = (measured > 0.0f) && isfinite(measured);
+                    if (!valid_d || measured >= proj.range - 2.0f * tol) {
+                        any_bake_candidate = true;
+                    }
+                    if (!valid_d) {
+                        continue;
+                    }
                     if (measured < proj.range - tol ||
                         measured > proj.range + tol * params.back_tol_multiplier) {
                         continue;
                     }
+                } else {
+                    any_bake_candidate = true;
                 }
                 const float vignette = edge_vignette_weight(
                     proj.u, proj.v, view.width, view.height, params.edge_vignette_px, 0.0f);
@@ -375,6 +590,9 @@ namespace geosun::splat::mesh::cuda {
                 }
             }
 
+            if (any_bake_candidate && out_any_visible != nullptr && *out_any_visible == 0u) {
+                *out_any_visible = 1u;
+            }
             if (accepted == 0) {
                 return;
             }
@@ -402,6 +620,11 @@ namespace geosun::splat::mesh::cuda {
             const float* __restrict__ splat_low_chw,
             const float* __restrict__ median_depth_hw,
             const std::uint8_t* __restrict__ mask_hw,
+            const int low_width,
+            const int low_height,
+            const float low_inv_scale,
+            const float* __restrict__ low_depth_hw,
+            const std::uint8_t* __restrict__ low_mask_hw,
             const BakeAccumulateParams params,
             float* __restrict__ photo_accum_rgb,
             float* __restrict__ photo_weight,
@@ -477,18 +700,15 @@ namespace geosun::splat::mesh::cuda {
             const std::size_t rgb_base = static_cast<std::size_t>(i) * 3u;
 
             if (has_valid_depth) {
-                const glm::fvec3 i_lin = sample_chw_masked_bilinear(
-                    photo_lin_chw, median_depth_hw, mask_hw,
-                    view.width, view.height, proj.u, proj.v, ix, iy, measured, depth_tol);
-                const glm::fvec3 i_low = sample_chw_masked_bilinear(
-                    photo_low_chw, median_depth_hw, mask_hw,
-                    view.width, view.height, proj.u, proj.v, ix, iy, measured, depth_tol);
-                const glm::fvec3 s_lin = sample_chw_masked_bilinear(
-                    splat_lin_chw, median_depth_hw, mask_hw,
-                    view.width, view.height, proj.u, proj.v, ix, iy, measured, depth_tol);
-                const glm::fvec3 s_low = sample_chw_masked_bilinear(
-                    splat_low_chw, median_depth_hw, mask_hw,
-                    view.width, view.height, proj.u, proj.v, ix, iy, measured, depth_tol);
+                glm::fvec3 i_lin;
+                glm::fvec3 s_lin;
+                if (!sample_dual_chw_masked_bilinear_checked(
+                        photo_lin_chw, splat_lin_chw, median_depth_hw, mask_hw,
+                        view.width, view.height, proj.u, proj.v, measured, depth_tol,
+                        i_lin, s_lin)) {
+                    i_lin = read_chw_rgb(photo_lin_chw, plane, pix);
+                    s_lin = read_chw_rgb(splat_lin_chw, plane, pix);
+                }
 
                 // Accumulate unoccluded diffuse SH0 fallback color (handles grazing crevices cleanly).
                 const float fb_r = fminf(fmaxf(s_lin.x, 0.0f), 1.0f);
@@ -501,6 +721,30 @@ namespace geosun::splat::mesh::cuda {
 
                 if (cosine < params.min_cosine) {
                     return;
+                }
+
+                glm::fvec3 i_low;
+                glm::fvec3 s_low;
+                if (low_width == view.width && low_height == view.height) {
+                    if (!sample_dual_chw_masked_bilinear_checked(
+                            photo_low_chw, splat_low_chw, median_depth_hw, mask_hw,
+                            view.width, view.height, proj.u, proj.v, measured, depth_tol,
+                            i_low, s_low)) {
+                        i_low = read_chw_rgb(photo_low_chw, plane, pix);
+                        s_low = read_chw_rgb(splat_low_chw, plane, pix);
+                    }
+                } else {
+                    const float lu = proj.u * low_inv_scale;
+                    const float lv = proj.v * low_inv_scale;
+                    if (!sample_dual_chw_masked_bilinear_checked(
+                            photo_low_chw, splat_low_chw, low_depth_hw, low_mask_hw,
+                            low_width, low_height, lu, lv, measured, 2.0f * depth_tol,
+                            i_low, s_low)) {
+                        // Razor-thin silhouette where all 4 coarse cells sit across a depth jump:
+                        // anchor cleanly to diffuse SH0 (ratio = 1.0) without halo bleed.
+                        i_low = i_lin;
+                        s_low = s_lin;
+                    }
                 }
 
                 // Scale epsilon proportionally to low-frequency luminance (floored at 0.05 * eps)
@@ -541,6 +785,49 @@ namespace geosun::splat::mesh::cuda {
                 fallback_accum_rgb[rgb_base + 2u] += hole_w * fminf(fmaxf(i_raw.z, 0.0f), 1.0f);
                 fallback_weight[i] += hole_w;
             }
+        }
+
+        __device__ __forceinline__ std::uint8_t linear_to_srgb_u8_dev(const float c) noexcept {
+            const float s = fminf(fmaxf(linear_to_srgb_channel(c), 0.0f), 1.0f);
+            return static_cast<std::uint8_t>(s * 255.0f + 0.5f);
+        }
+
+        __global__ void resolve_bake_texels_u8_kernel(
+            const float* __restrict__ photo_accum_rgb,
+            const float* __restrict__ photo_weight,
+            const float* __restrict__ fallback_accum_rgb,
+            const float* __restrict__ fallback_weight,
+            const std::uint64_t num_samples,
+            std::uint8_t* __restrict__ out_rgba_status) {
+            const std::uint64_t i =
+                static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= num_samples) {
+                return;
+            }
+            const std::size_t out_base = static_cast<std::size_t>(i) * 4u;
+            const std::size_t rgb_base = static_cast<std::size_t>(i) * 3u;
+            const float pw = photo_weight[i];
+            if (pw > 0.0f) {
+                const float inv_w = 1.0f / pw;
+                out_rgba_status[out_base + 0u] = linear_to_srgb_u8_dev(photo_accum_rgb[rgb_base + 0u] * inv_w);
+                out_rgba_status[out_base + 1u] = linear_to_srgb_u8_dev(photo_accum_rgb[rgb_base + 1u] * inv_w);
+                out_rgba_status[out_base + 2u] = linear_to_srgb_u8_dev(photo_accum_rgb[rgb_base + 2u] * inv_w);
+                out_rgba_status[out_base + 3u] = 1u;
+                return;
+            }
+            const float fw = fallback_weight[i];
+            if (fw > 0.0f) {
+                const float inv_w = 1.0f / fw;
+                out_rgba_status[out_base + 0u] = linear_to_srgb_u8_dev(fallback_accum_rgb[rgb_base + 0u] * inv_w);
+                out_rgba_status[out_base + 1u] = linear_to_srgb_u8_dev(fallback_accum_rgb[rgb_base + 1u] * inv_w);
+                out_rgba_status[out_base + 2u] = linear_to_srgb_u8_dev(fallback_accum_rgb[rgb_base + 2u] * inv_w);
+                out_rgba_status[out_base + 3u] = 2u;
+                return;
+            }
+            out_rgba_status[out_base + 0u] = 0u;
+            out_rgba_status[out_base + 1u] = 0u;
+            out_rgba_status[out_base + 2u] = 0u;
+            out_rgba_status[out_base + 3u] = 0u;
         }
 
     } // namespace
@@ -623,6 +910,89 @@ namespace geosun::splat::mesh::cuda {
         LFS_CUDA_LAUNCH_CHECK(stream, "bilateral_low_pass_v_kernel");
     }
 
+    void bilateral_low_pass_dual_downsampled_gpu(
+        const float* photo_lin_chw,
+        const float* splat_lin_chw,
+        const float* median_depth_hw,
+        const std::uint8_t* mask_hw,
+        const int width,
+        const int height,
+        const int low_scale,
+        const BilateralLowPassParams& params,
+        float* ds_photo_chw,
+        float* ds_splat_chw,
+        float* ds_depth_hw,
+        std::uint8_t* ds_mask_hw,
+        float* tmp_photo_chw,
+        float* tmp_splat_chw,
+        float* out_photo_low_chw,
+        float* out_splat_low_chw,
+        const cudaStream_t stream) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        if (low_scale < 1 || low_scale > 4) {
+            throw std::invalid_argument("bilateral_low_pass_dual_downsampled_gpu requires low_scale in [1, 4]");
+        }
+        if (photo_lin_chw == nullptr || splat_lin_chw == nullptr ||
+            tmp_photo_chw == nullptr || tmp_splat_chw == nullptr ||
+            out_photo_low_chw == nullptr || out_splat_low_chw == nullptr) {
+            throw std::invalid_argument("bilateral_low_pass_dual_downsampled_gpu received null buffer pointer");
+        }
+        if (low_scale > 1 && (ds_photo_chw == nullptr || ds_splat_chw == nullptr ||
+                              ds_depth_hw == nullptr || ds_mask_hw == nullptr)) {
+            throw std::invalid_argument(
+                "bilateral_low_pass_dual_downsampled_gpu requires non-null downsample buffers when low_scale > 1");
+        }
+
+        const int low_w = (width + low_scale - 1) / low_scale;
+        const int low_h = (height + low_scale - 1) / low_scale;
+        const float depth_rel = (params.depth_rel_sigma > 1e-5f) ? params.depth_rel_sigma : 0.05f;
+        const float min_depth_s = (params.min_depth_sigma > 1e-5f) ? params.min_depth_sigma : 0.05f;
+        const float cutoff = (params.depth_hard_cutoff_sigmas > 0.0f) ? params.depth_hard_cutoff_sigmas : 3.0f;
+
+        const dim3 block(16u, 16u);
+        const dim3 low_grid(
+            div_up_u32(static_cast<std::uint64_t>(low_w), block.x),
+            div_up_u32(static_cast<std::uint64_t>(low_h), block.y));
+
+        const float* in_photo = photo_lin_chw;
+        const float* in_splat = splat_lin_chw;
+        const float* in_depth = median_depth_hw;
+        const std::uint8_t* in_mask = mask_hw;
+        if (low_scale > 1) {
+            downsample_dual_depth_consistent_kernel<<<low_grid, block, 0, stream>>>(
+                photo_lin_chw, splat_lin_chw, median_depth_hw, mask_hw,
+                width, height, low_w, low_h, low_scale,
+                depth_rel, min_depth_s, cutoff,
+                ds_photo_chw, ds_splat_chw, ds_depth_hw, ds_mask_hw);
+            LFS_CUDA_LAUNCH_CHECK(stream, "downsample_dual_depth_consistent_kernel");
+            in_photo = ds_photo_chw;
+            in_splat = ds_splat_chw;
+            in_depth = ds_depth_hw;
+            in_mask = ds_mask_hw;
+        }
+
+        const int radius = (params.radius > 0)
+                               ? ((low_scale > 1) ? max(1, (params.radius + low_scale / 2) / low_scale) : params.radius)
+                               : 0;
+        const float sigma_s_raw = (params.sigma_spatial > 1e-4f) ? params.sigma_spatial : 1.0f;
+        const float sigma_s = fmaxf(sigma_s_raw / static_cast<float>(low_scale), 0.5f);
+        const float inv_2_sigma_s2 = 0.5f / (sigma_s * sigma_s);
+
+        bilateral_low_pass_dual_1d_kernel<true><<<low_grid, block, 0, stream>>>(
+            in_photo, in_splat, in_depth, in_mask,
+            low_w, low_h, radius, inv_2_sigma_s2, depth_rel, min_depth_s, cutoff,
+            tmp_photo_chw, tmp_splat_chw);
+        LFS_CUDA_LAUNCH_CHECK(stream, "bilateral_low_pass_dual_h_kernel");
+
+        bilateral_low_pass_dual_1d_kernel<false><<<low_grid, block, 0, stream>>>(
+            tmp_photo_chw, tmp_splat_chw, in_depth, in_mask,
+            low_w, low_h, radius, inv_2_sigma_s2, depth_rel, min_depth_s, cutoff,
+            out_photo_low_chw, out_splat_low_chw);
+        LFS_CUDA_LAUNCH_CHECK(stream, "bilateral_low_pass_dual_v_kernel");
+    }
+
     void score_mesh_faces_view_gpu(
         const BakeFaceData* faces,
         const std::uint64_t num_faces,
@@ -634,7 +1004,8 @@ namespace geosun::splat::mesh::cuda {
         float* best_score,
         std::int32_t* best_view,
         std::uint32_t* visible_view_count,
-        const cudaStream_t stream) {
+        const cudaStream_t stream,
+        std::uint8_t* out_any_visible) {
         if (num_faces == 0u) {
             return;
         }
@@ -643,7 +1014,7 @@ namespace geosun::splat::mesh::cuda {
         }
         score_mesh_faces_view_kernel<<<div_up_u32(num_faces, kBlock1D), kBlock1D, 0, stream>>>(
             faces, num_faces, view, view_index, median_depth_hw, mask_hw,
-            params, best_score, best_view, visible_view_count);
+            params, best_score, best_view, visible_view_count, out_any_visible);
         LFS_CUDA_LAUNCH_CHECK(stream, "score_mesh_faces_view_kernel");
     }
 
@@ -663,7 +1034,12 @@ namespace geosun::splat::mesh::cuda {
         float* photo_weight,
         float* fallback_accum_rgb,
         float* fallback_weight,
-        const cudaStream_t stream) {
+        const cudaStream_t stream,
+        const int low_width,
+        const int low_height,
+        const int low_scale,
+        const float* low_depth_hw,
+        const std::uint8_t* low_mask_hw) {
         if (num_samples == 0u) {
             return;
         }
@@ -673,12 +1049,42 @@ namespace geosun::splat::mesh::cuda {
             fallback_accum_rgb == nullptr || fallback_weight == nullptr) {
             throw std::invalid_argument("mesh_bake_accumulate_gpu received null required pointer");
         }
+        const int eff_low_w = (low_width > 0) ? low_width : view.width;
+        const int eff_low_h = (low_height > 0) ? low_height : view.height;
+        const int eff_low_scale = (low_scale > 0) ? low_scale : 1;
+        const float low_inv_scale = 1.0f / static_cast<float>(eff_low_scale);
+        const float* eff_low_depth = (low_depth_hw != nullptr) ? low_depth_hw : median_depth_hw;
+        const std::uint8_t* eff_low_mask = (low_mask_hw != nullptr) ? low_mask_hw : mask_hw;
         mesh_bake_accumulate_kernel<<<div_up_u32(num_samples, kBlock1D), kBlock1D, 0, stream>>>(
             samples, num_samples, view, view_index,
             photo_lin_chw, photo_low_chw, splat_lin_chw, splat_low_chw,
-            median_depth_hw, mask_hw, params,
+            median_depth_hw, mask_hw,
+            eff_low_w, eff_low_h, low_inv_scale, eff_low_depth, eff_low_mask,
+            params,
             photo_accum_rgb, photo_weight, fallback_accum_rgb, fallback_weight);
         LFS_CUDA_LAUNCH_CHECK(stream, "mesh_bake_accumulate_kernel");
+    }
+
+    void resolve_bake_texels_u8_gpu(
+        const float* photo_accum_rgb,
+        const float* photo_weight,
+        const float* fallback_accum_rgb,
+        const float* fallback_weight,
+        const std::uint64_t num_samples,
+        std::uint8_t* out_rgba_status,
+        const cudaStream_t stream) {
+        if (num_samples == 0u) {
+            return;
+        }
+        if (photo_accum_rgb == nullptr || photo_weight == nullptr ||
+            fallback_accum_rgb == nullptr || fallback_weight == nullptr ||
+            out_rgba_status == nullptr) {
+            throw std::invalid_argument("resolve_bake_texels_u8_gpu received null required pointer");
+        }
+        resolve_bake_texels_u8_kernel<<<div_up_u32(num_samples, kBlock1D), kBlock1D, 0, stream>>>(
+            photo_accum_rgb, photo_weight, fallback_accum_rgb, fallback_weight,
+            num_samples, out_rgba_status);
+        LFS_CUDA_LAUNCH_CHECK(stream, "resolve_bake_texels_u8_kernel");
     }
 
 } // namespace geosun::splat::mesh::cuda

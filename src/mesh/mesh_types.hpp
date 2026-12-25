@@ -19,6 +19,7 @@ namespace geosun::splat::mesh {
         Extracting,
         Cleaning,
         Tiling,
+        Unwrapping,
         Baking,
         Exporting,
     };

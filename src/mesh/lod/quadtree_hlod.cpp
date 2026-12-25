@@ -554,6 +554,117 @@ namespace geosun::splat::mesh {
             return parent_idx;
         };
 
+        // Subdivides an oversized leaf cell (e.g., dense indoor floor patch > leaf_target_faces)
+        // into 2x2 XY sub-quadrants (up to depth 2) while keeping the unsplit parent simplified
+        // with its exact outer boundary locked (zero outer seam drift).
+        const std::size_t max_xy_leaf_faces =
+            std::max<std::size_t>(settings.leaf_target_faces, 45000u);
+        constexpr int kMaxXyLeafSubdivDepth = 2;
+        constexpr double kMinSubLeafSpanM = 1.0;
+
+        auto insert_leaf_cell_recursive = [&](auto&& self,
+                                              ClippedCell&& cell,
+                                              const double bx0,
+                                              const double bx1,
+                                              const double by0,
+                                              const double by1,
+                                              const int depth) -> std::expected<int, std::string> {
+            if (stop.stop_requested()) {
+                return std::unexpected("HLOD construction cancelled");
+            }
+            const std::size_t nf = cell.mesh.faces.size();
+            if (depth >= kMaxXyLeafSubdivDepth ||
+                nf <= max_xy_leaf_faces ||
+                (bx1 - bx0) < kMinSubLeafSpanM * 2.0 ||
+                (by1 - by0) < kMinSubLeafSpanM * 2.0) {
+                const int idx = static_cast<int>(tree.nodes.size());
+                HlodNode leaf;
+                leaf.mesh = std::move(cell.mesh);
+                tree.nodes.push_back(std::move(leaf));
+                return idx;
+            }
+
+            auto quads_res = split_mesh_xy_quadrants(cell.mesh, bx0, bx1, by0, by1, stop);
+            if (!quads_res) {
+                return std::unexpected(quads_res.error());
+            }
+            auto& quads = *quads_res;
+            if (quads.size() < 2u) {
+                const int idx = static_cast<int>(tree.nodes.size());
+                HlodNode leaf;
+                leaf.mesh = std::move(cell.mesh);
+                tree.nodes.push_back(std::move(leaf));
+                return idx;
+            }
+
+            // Simplify the unsplit cell first with its exact outer boundary locked so we only
+            // attach sub-quadrant children if parent simplification strictly reduces face count.
+            std::vector<std::uint8_t> locks;
+            if (cell.boundary_vertex_mask.size() == cell.mesh.vertices.size()) {
+                locks.resize(cell.mesh.vertices.size(), 0u);
+                for (std::size_t i = 0; i < cell.boundary_vertex_mask.size(); ++i) {
+                    if (cell.boundary_vertex_mask[i] != 0u) {
+                        locks[i] = static_cast<std::uint8_t>(meshopt_SimplifyVertex_Lock);
+                    }
+                }
+            } else {
+                locks = build_outer_boundary_locks(cell.mesh, bx0, bx1, by0, by1);
+            }
+
+            const std::size_t target_faces = std::min(
+                settings.leaf_target_faces,
+                std::max<std::size_t>(nf / 2u, 4u));
+            TriangleMesh parent_mesh = cell.mesh;
+            const auto simp_res = simplify_mesh_local_origin(
+                parent_mesh, target_faces, kSimplifyTargetError, locks, /*prune_islands=*/true);
+            if (!simp_res) {
+                return std::unexpected(simp_res.error());
+            }
+            if (parent_mesh.faces.empty()) {
+                parent_mesh = cell.mesh;
+                const auto retry_res = simplify_mesh_local_origin(
+                    parent_mesh, target_faces, kSimplifyTargetError, locks, /*prune_islands=*/false);
+                if (!retry_res) {
+                    return std::unexpected(retry_res.error());
+                }
+            }
+
+            std::size_t child_face_sum = 0u;
+            for (const auto& q : quads) {
+                child_face_sum += q.mesh.faces.size();
+            }
+            if (parent_mesh.faces.empty() || parent_mesh.faces.size() >= child_face_sum) {
+                const int idx = static_cast<int>(tree.nodes.size());
+                HlodNode leaf;
+                leaf.mesh = std::move(cell.mesh);
+                tree.nodes.push_back(std::move(leaf));
+                return idx;
+            }
+
+            const double xm = 0.5 * (bx0 + bx1);
+            const double ym = 0.5 * (by0 + by1);
+            std::vector<int> child_indices;
+            child_indices.reserve(quads.size());
+            for (auto& q : quads) {
+                const double qx0 = (q.gx == 0) ? bx0 : xm;
+                const double qx1 = (q.gx == 0) ? xm : bx1;
+                const double qy0 = (q.gy == 0) ? by0 : ym;
+                const double qy1 = (q.gy == 0) ? ym : by1;
+                auto child_res = self(self, std::move(q), qx0, qx1, qy0, qy1, depth + 1);
+                if (!child_res) {
+                    return std::unexpected(child_res.error());
+                }
+                child_indices.push_back(*child_res);
+            }
+
+            const int parent_idx = static_cast<int>(tree.nodes.size());
+            HlodNode parent;
+            parent.mesh = std::move(parent_mesh);
+            parent.children = std::move(child_indices);
+            tree.nodes.push_back(std::move(parent));
+            return parent_idx;
+        };
+
         // Bucket leaf slots into Smart3D macro-tiles anchored at (min_gx, min_gy).
         using Coord2 = std::pair<std::int32_t, std::int32_t>;
         std::map<Coord2, std::vector<std::pair<Coord2, int>>> macro_buckets;
@@ -564,27 +675,30 @@ namespace geosun::splat::mesh {
             }
             const std::int32_t gx = coord.first;
             const std::int32_t gy = coord.second;
+            const double px0 = static_cast<double>(gx) * leaf_size_d;
+            const double px1 = static_cast<double>(gx + 1) * leaf_size_d;
+            const double py0 = static_cast<double>(gy) * leaf_size_d;
+            const double py1 = static_cast<double>(gy + 1) * leaf_size_d;
             int slot_node_idx = -1;
 
             if (col_cells.size() == 1u) {
-                slot_node_idx = static_cast<int>(tree.nodes.size());
-                HlodNode leaf;
-                leaf.mesh = std::move(col_cells[0].mesh);
-                tree.nodes.push_back(std::move(leaf));
+                auto leaf_res = insert_leaf_cell_recursive(
+                    insert_leaf_cell_recursive, std::move(col_cells[0]), px0, px1, py0, py1, 0);
+                if (!leaf_res) {
+                    return std::unexpected(leaf_res.error());
+                }
+                slot_node_idx = *leaf_res;
             } else {
                 std::vector<int> z_children;
                 z_children.reserve(col_cells.size());
                 for (auto& zc : col_cells) {
-                    const int z_idx = static_cast<int>(tree.nodes.size());
-                    HlodNode leaf;
-                    leaf.mesh = std::move(zc.mesh);
-                    tree.nodes.push_back(std::move(leaf));
-                    z_children.push_back(z_idx);
+                    auto z_res = insert_leaf_cell_recursive(
+                        insert_leaf_cell_recursive, std::move(zc), px0, px1, py0, py1, 0);
+                    if (!z_res) {
+                        return std::unexpected(z_res.error());
+                    }
+                    z_children.push_back(*z_res);
                 }
-                const double px0 = static_cast<double>(gx) * leaf_size_d;
-                const double px1 = static_cast<double>(gx + 1) * leaf_size_d;
-                const double py0 = static_cast<double>(gy) * leaf_size_d;
-                const double py1 = static_cast<double>(gy + 1) * leaf_size_d;
                 auto merged_z = merge_and_simplify_parent(z_children, px0, px1, py0, py1);
                 if (!merged_z) {
                     return std::unexpected(merged_z.error());

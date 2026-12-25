@@ -6,8 +6,11 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <zlib.h>
 
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +19,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string_view>
 #include <unordered_map>
@@ -69,7 +73,8 @@ namespace geosun::splat::mesh {
         constexpr float kMaxAnisotropy = 4.0f;
 
         constexpr std::size_t kZlibChunkBytes = 32768u;
-        constexpr int kZlibLevel = 6;
+        // Level 1 matches OSG ZLibCompressor framing while running ~4x faster on JPEG-dominated tiles.
+        constexpr int kZlibLevel = 1;
 
         [[nodiscard]] bool is_finite_dvec3(const glm::dvec3& v) noexcept {
             return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -1169,31 +1174,84 @@ namespace geosun::splat::mesh {
 
         PendingDirGuard pending_guard{pending_dir, true};
 
+        // Pre-create all macro-tile subdirectories once so parallel tile writers never race on mkdir.
+        {
+            std::unordered_set<std::string> created_dirs;
+            for (const int node_idx : plan.reachable_nodes) {
+                const std::string& dir_name = plan.node_macro_dir[static_cast<std::size_t>(node_idx)];
+                if (created_dirs.insert(dir_name).second) {
+                    const std::filesystem::path dir_path = pending_data / core::utf8_to_path(dir_name);
+                    std::error_code ec;
+                    core::native_fs::create_directories(dir_path, ec);
+                    if (ec) {
+                        return std::unexpected(std::format(
+                            "Failed to create OSGB tile directory '{}': {}",
+                            core::path_to_utf8(dir_path), ec.message()));
+                    }
+                }
+            }
+        }
+
         const std::size_t total_nodes = plan.reachable_nodes.size();
-        for (std::size_t i = 0; i < total_nodes; ++i) {
-            if (stop.stop_requested()) {
-                return std::unexpected("OSGB export cancelled");
-            }
-            const int node_idx = plan.reachable_nodes[i];
-            const auto node_u = static_cast<std::size_t>(node_idx);
-            const HlodNode& node = tree.nodes[node_u];
+        std::atomic<bool> failed{false};
+        std::atomic<std::size_t> written_count{0u};
+        std::mutex err_mutex;
+        std::string first_error;
+        std::mutex progress_mutex;
 
-            auto bytes_res = serialize_hlod_node(tree, node_idx, plan.page_offsets[node_u], page_store);
-            if (!bytes_res) {
-                return std::unexpected(bytes_res.error());
-            }
+        tbb::parallel_for(
+            tbb::blocked_range<std::size_t>(0u, total_nodes, 1u),
+            [&](const tbb::blocked_range<std::size_t>& range) {
+                for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                    if (failed.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    if (stop.stop_requested()) {
+                        std::lock_guard<std::mutex> lk(err_mutex);
+                        if (first_error.empty()) {
+                            first_error = "OSGB export cancelled";
+                        }
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    const int node_idx = plan.reachable_nodes[i];
+                    const auto node_u = static_cast<std::size_t>(node_idx);
+                    const HlodNode& node = tree.nodes[node_u];
 
-            const std::filesystem::path node_path =
-                pending_data / core::utf8_to_path(plan.node_macro_dir[node_u]) /
-                core::utf8_to_path(node.id + ".osgb");
-            if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
-                return std::unexpected(wr.error());
-            }
+                    auto bytes_res = serialize_hlod_node(tree, node_idx, plan.page_offsets[node_u], page_store);
+                    if (!bytes_res) {
+                        std::lock_guard<std::mutex> lk(err_mutex);
+                        if (first_error.empty()) {
+                            first_error = bytes_res.error();
+                        }
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
 
-            if (progress) {
-                const float pct = 90.0f * (static_cast<float>(i + 1u) / static_cast<float>(std::max<std::size_t>(1u, total_nodes)));
-                progress({MeshStage::Exporting, pct, std::format("Wrote {}", node.id)});
-            }
+                    const std::filesystem::path node_path =
+                        pending_data / core::utf8_to_path(plan.node_macro_dir[node_u]) /
+                        core::utf8_to_path(node.id + ".osgb");
+                    if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
+                        std::lock_guard<std::mutex> lk(err_mutex);
+                        if (first_error.empty()) {
+                            first_error = wr.error();
+                        }
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+
+                    const std::size_t done = written_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (progress) {
+                        std::lock_guard<std::mutex> lk(progress_mutex);
+                        const float pct = 90.0f * (static_cast<float>(done) /
+                                                   static_cast<float>(std::max<std::size_t>(1u, total_nodes)));
+                        progress({MeshStage::Exporting, pct, std::format("Wrote {}", node.id)});
+                    }
+                }
+            });
+
+        if (failed.load(std::memory_order_acquire)) {
+            return std::unexpected(first_error.empty() ? "OSGB export failed" : first_error);
         }
 
         if (stop.stop_requested()) {

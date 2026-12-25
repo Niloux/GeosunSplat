@@ -1294,22 +1294,161 @@ namespace {
             EXPECT_TRUE(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z));
         }
 
-        // Batch helper runs cleanly across independent meshes and honors cancellation.
+        // Batch helper runs cleanly across independent meshes, reports Unwrapping progress, and honors cancellation.
         const mesh::TriangleMesh cube_b = make_unit_cube_mesh();
         const std::array<mesh::UnwrapBatchItem, 2> items = {{
             {.mesh = &cube_b, .texel_size = 0.05f, .max_page_size = 256, .padding = 8},
             {.mesh = &cube_b, .texel_size = 0.05f, .max_page_size = 256, .padding = 8},
         }};
-        const auto batch_ok = mesh::unwrap_mesh_batch(items);
+        std::vector<mesh::MeshProgressEvent> events;
+        const auto batch_ok = mesh::unwrap_mesh_batch(
+            items, {}, [&](const mesh::MeshProgressEvent& ev) { events.push_back(ev); });
         ASSERT_TRUE(batch_ok.has_value()) << batch_ok.error();
         ASSERT_EQ(batch_ok->size(), 2u);
         EXPECT_TRUE((*batch_ok)[0].has_value());
         EXPECT_TRUE((*batch_ok)[1].has_value());
+        ASSERT_GE(events.size(), 3u);
+        for (const auto& ev : events) {
+            EXPECT_EQ(ev.stage, mesh::MeshStage::Unwrapping);
+        }
+        EXPECT_FLOAT_EQ(events.front().percent, 0.0f);
+        EXPECT_FLOAT_EQ(events.back().percent, 100.0f);
 
         std::stop_source cancel_src;
         cancel_src.request_stop();
         const auto cancelled = mesh::unwrap_mesh_uvs(cube_b, 0.05f, 256, 8, cancel_src.get_token());
         EXPECT_FALSE(cancelled.has_value());
+    }
+
+    TEST(UvUnwrapTest, PlanarClusterGuaranteesZeroOverlapPositiveWindingAndPageShrink) {
+        // Build a closed curved torus + a double-layered overhang spiral ribbon facing +Z so both
+        // curved normal clustering and 2D self-overlap rejection are strictly exercised.
+        mesh::TriangleMesh combined;
+        constexpr int kMajor = 24;
+        constexpr int kMinor = 16;
+        constexpr float kR = 1.2f;
+        constexpr float kr = 0.35f;
+        for (int i = 0; i < kMajor; ++i) {
+            const float phi = (2.0f * std::numbers::pi_v<float> * static_cast<float>(i)) / static_cast<float>(kMajor);
+            for (int j = 0; j < kMinor; ++j) {
+                const float theta = (2.0f * std::numbers::pi_v<float> * static_cast<float>(j)) / static_cast<float>(kMinor);
+                const float ring = kR + kr * std::cos(theta);
+                combined.vertices.emplace_back(ring * std::cos(phi), ring * std::sin(phi), kr * std::sin(theta));
+                combined.normals.emplace_back(std::cos(theta) * std::cos(phi), std::cos(theta) * std::sin(phi), std::sin(theta));
+                combined.colors.emplace_back(200, 180, 160);
+            }
+        }
+        for (int i = 0; i < kMajor; ++i) {
+            const int ni = (i + 1) % kMajor;
+            for (int j = 0; j < kMinor; ++j) {
+                const int nj = (j + 1) % kMinor;
+                const uint32_t v00 = static_cast<uint32_t>(i * kMinor + j);
+                const uint32_t v10 = static_cast<uint32_t>(ni * kMinor + j);
+                const uint32_t v11 = static_cast<uint32_t>(ni * kMinor + nj);
+                const uint32_t v01 = static_cast<uint32_t>(i * kMinor + nj);
+                combined.faces.emplace_back(v00, v10, v11);
+                combined.faces.emplace_back(v00, v11, v01);
+            }
+        }
+
+        // Add a 1.5-turn helicoid ramp whose faces all have normal ~ +Z but overlap in XY projection.
+        const uint32_t helicoid_base = static_cast<uint32_t>(combined.vertices.size());
+        constexpr int kSteps = 36;
+        for (int s = 0; s <= kSteps; ++s) {
+            const float t = static_cast<float>(s) / static_cast<float>(kSteps);
+            const float ang = 3.0f * std::numbers::pi_v<float> * t; // 1.5 full turns
+            const float z = 1.5f + 0.6f * t;
+            const float c = std::cos(ang);
+            const float sn = std::sin(ang);
+            combined.vertices.emplace_back(0.25f * c, 0.25f * sn, z);
+            combined.vertices.emplace_back(0.75f * c, 0.75f * sn, z);
+            combined.normals.emplace_back(0.0f, 0.0f, 1.0f);
+            combined.normals.emplace_back(0.0f, 0.0f, 1.0f);
+            combined.colors.emplace_back(120, 220, 140);
+            combined.colors.emplace_back(120, 220, 140);
+        }
+        for (int s = 0; s < kSteps; ++s) {
+            const uint32_t a0 = helicoid_base + static_cast<uint32_t>(s * 2);
+            const uint32_t a1 = a0 + 1u;
+            const uint32_t b0 = a0 + 2u;
+            const uint32_t b1 = a0 + 3u;
+            combined.faces.emplace_back(a0, a1, b1);
+            combined.faces.emplace_back(a0, b1, b0);
+        }
+
+        constexpr int kPadding = 8;
+        constexpr int kMaxPage = 2048;
+        const auto res = mesh::unwrap_mesh_uvs(combined, 0.02f, kMaxPage, kPadding);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        EXPECT_EQ(res->dropped_degenerate_faces, 0u);
+        EXPECT_EQ(res->mesh.faces.size(), combined.faces.size());
+        ASSERT_FALSE(res->page_sizes.empty());
+
+        // Small surface area (~15 m^2 at 0.02 m/px -> ~38k texels) should shrink well below 2048 px.
+        EXPECT_LE(res->page_sizes.front(), 1024);
+
+        // Verify positive 2D UV winding, strict border padding, and ZERO pixel overlap across all pages.
+        std::vector<std::vector<int32_t>> page_owner;
+        page_owner.reserve(res->page_sizes.size());
+        for (const int sz : res->page_sizes) {
+            ASSERT_GT(sz, 2 * kPadding);
+            ASSERT_LE(sz, kMaxPage);
+            page_owner.emplace_back(static_cast<size_t>(sz) * static_cast<size_t>(sz), -1);
+        }
+
+        const auto& um = res->mesh;
+        for (size_t fi = 0; fi < um.faces.size(); ++fi) {
+            const int32_t p = um.face_page[fi];
+            ASSERT_GE(p, 0);
+            ASSERT_LT(p, static_cast<int32_t>(res->page_sizes.size()));
+            const int side = res->page_sizes[static_cast<size_t>(p)];
+            const glm::uvec3 f = um.faces[fi];
+            const glm::dvec2 uv0 = glm::dvec2(um.uvs[f.x]) * static_cast<double>(side);
+            const glm::dvec2 uv1 = glm::dvec2(um.uvs[f.y]) * static_cast<double>(side);
+            const glm::dvec2 uv2 = glm::dvec2(um.uvs[f.z]) * static_cast<double>(side);
+
+            // Strict positive 2D orientation (no flipped or zero-area UV triangles).
+            const double area2 = (uv1.x - uv0.x) * (uv2.y - uv0.y) - (uv2.x - uv0.x) * (uv1.y - uv0.y);
+            EXPECT_GT(area2, 1e-6) << "face " << fi;
+
+            // Strict border margin >= padding on all 4 page edges.
+            for (const glm::dvec2& pt : {uv0, uv1, uv2}) {
+                EXPECT_GE(pt.x, static_cast<double>(kPadding) + 0.25) << "face " << fi;
+                EXPECT_LE(pt.x, static_cast<double>(side - kPadding) - 0.25) << "face " << fi;
+                EXPECT_GE(pt.y, static_cast<double>(kPadding) + 0.25) << "face " << fi;
+                EXPECT_LE(pt.y, static_cast<double>(side - kPadding) - 0.25) << "face " << fi;
+            }
+
+            // Verify interior pixel centers never collide between distinct triangles.
+            const int min_x = std::clamp(static_cast<int>(std::floor(std::min({uv0.x, uv1.x, uv2.x}))), 0, side - 1);
+            const int max_x = std::clamp(static_cast<int>(std::ceil(std::max({uv0.x, uv1.x, uv2.x}))), 0, side - 1);
+            const int min_y = std::clamp(static_cast<int>(std::floor(std::min({uv0.y, uv1.y, uv2.y}))), 0, side - 1);
+            const int max_y = std::clamp(static_cast<int>(std::ceil(std::max({uv0.y, uv1.y, uv2.y}))), 0, side - 1);
+            const double inv_area2 = 1.0 / area2;
+            auto& owner = page_owner[static_cast<size_t>(p)];
+            for (int py = min_y; py <= max_y; ++py) {
+                const double cy = static_cast<double>(py) + 0.5;
+                for (int px = min_x; px <= max_x; ++px) {
+                    const double cx = static_cast<double>(px) + 0.5;
+                    const double w0 = ((uv1.x - cx) * (uv2.y - cy) - (uv2.x - cx) * (uv1.y - cy)) * inv_area2;
+                    const double w1 = ((uv2.x - cx) * (uv0.y - cy) - (uv0.x - cx) * (uv2.y - cy)) * inv_area2;
+                    const double w2 = 1.0 - w0 - w1;
+                    if (w0 > 1e-3 && w1 > 1e-3 && w2 > 1e-3) {
+                        const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(side) + static_cast<size_t>(px);
+                        EXPECT_EQ(owner[pidx], -1)
+                            << "UV overlap at page " << p << " pixel (" << px << "," << py
+                            << ") between face " << owner[pidx] << " and face " << fi;
+                        owner[pidx] = static_cast<int32_t>(fi);
+                    }
+                }
+            }
+        }
+
+        // Auto texel_size == 0 mode must also succeed cleanly.
+        const auto auto_res = mesh::unwrap_mesh_uvs(combined, 0.0f, 512, 8);
+        ASSERT_TRUE(auto_res.has_value()) << auto_res.error();
+        EXPECT_EQ(auto_res->mesh.faces.size(), combined.faces.size());
+        EXPECT_FALSE(auto_res->page_sizes.empty());
     }
 
     mesh::MeshCameraView make_bake_test_pinhole_view(const int w, const int h, const float f) {
@@ -1780,6 +1919,80 @@ namespace {
         EXPECT_EQ(valid[1u], 0u);
     }
 
+    TEST(TextureBakeTest, DilatePageChartsMatchesIsotropicRings) {
+        constexpr int kSide = 24;
+        constexpr int kRings = 6;
+        constexpr size_t kPix = static_cast<size_t>(kSide * kSide);
+        std::vector<uint8_t> rgb_bfs(kPix * 3u, 0u);
+        std::vector<uint8_t> valid_bfs(kPix, 0u);
+        // Two separated colored charts to exercise multi-ring meeting & diagonal averages.
+        for (int y = 4; y <= 7; ++y) {
+            for (int x = 3; x <= 6; ++x) {
+                const size_t p = static_cast<size_t>(y * kSide + x);
+                rgb_bfs[p * 3u + 0u] = static_cast<uint8_t>(200 + x * 4);
+                rgb_bfs[p * 3u + 1u] = static_cast<uint8_t>(40 + y * 5);
+                rgb_bfs[p * 3u + 2u] = 20u;
+                valid_bfs[p] = 1u;
+            }
+        }
+        for (int y = 14; y <= 18; ++y) {
+            for (int x = 13; x <= 17; ++x) {
+                const size_t p = static_cast<size_t>(y * kSide + x);
+                rgb_bfs[p * 3u + 0u] = 30u;
+                rgb_bfs[p * 3u + 1u] = static_cast<uint8_t>(180 + x);
+                rgb_bfs[p * 3u + 2u] = static_cast<uint8_t>(220 - y);
+                valid_bfs[p] = 1u;
+            }
+        }
+        std::vector<uint8_t> rgb_ref = rgb_bfs;
+        std::vector<uint8_t> valid_ref = valid_bfs;
+
+        // Naive full-scan reference implementation.
+        constexpr int kOffsets[8][2] = {
+            {-1, 0}, {1, 0}, {0, -1}, {0, 1},
+            {-1, -1}, {1, -1}, {-1, 1}, {1, 1},
+        };
+        for (int r = 0; r < kRings; ++r) {
+            auto next_rgb = rgb_ref;
+            auto next_valid = valid_ref;
+            for (int y = 0; y < kSide; ++y) {
+                for (int x = 0; x < kSide; ++x) {
+                    const size_t p = static_cast<size_t>(y * kSide + x);
+                    if (valid_ref[p] != 0u) {
+                        continue;
+                    }
+                    int sr = 0, sg = 0, sb = 0, cnt = 0;
+                    for (const auto& off : kOffsets) {
+                        const int nx = x + off[0];
+                        const int ny = y + off[1];
+                        if (nx < 0 || nx >= kSide || ny < 0 || ny >= kSide) {
+                            continue;
+                        }
+                        const size_t np = static_cast<size_t>(ny * kSide + nx);
+                        if (valid_ref[np] != 0u) {
+                            sr += rgb_ref[np * 3u + 0u];
+                            sg += rgb_ref[np * 3u + 1u];
+                            sb += rgb_ref[np * 3u + 2u];
+                            ++cnt;
+                        }
+                    }
+                    if (cnt > 0) {
+                        next_rgb[p * 3u + 0u] = static_cast<uint8_t>((sr + cnt / 2) / cnt);
+                        next_rgb[p * 3u + 1u] = static_cast<uint8_t>((sg + cnt / 2) / cnt);
+                        next_rgb[p * 3u + 2u] = static_cast<uint8_t>((sb + cnt / 2) / cnt);
+                        next_valid[p] = 1u;
+                    }
+                }
+            }
+            rgb_ref.swap(next_rgb);
+            valid_ref.swap(next_valid);
+        }
+
+        mesh::dilate_page_charts(rgb_bfs, valid_bfs, kSide, kRings);
+        EXPECT_EQ(valid_bfs, valid_ref);
+        EXPECT_EQ(rgb_bfs, rgb_ref);
+    }
+
     TEST(TextureBakeTest, VertexColorNeighborFillPropagatesMultiHop) {
         mesh::TriangleMesh m;
         m.vertices = {
@@ -2155,6 +2368,88 @@ namespace {
                 EXPECT_NEAR(r, roof_lin.r, 1e-3f) << "roof texel " << i << " had magenta bleed";
                 EXPECT_NEAR(b, roof_lin.b, 1e-3f) << "roof texel " << i << " had magenta bleed";
             }
+        }
+    }
+
+    TEST(TextureBakeTest, DualDownsampledBilateralBlocksDepthEdgeBleed) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+
+        constexpr int kW = 128;
+        constexpr int kH = 128;
+        constexpr int kScale = 2;
+        constexpr int kLw = kW / kScale;
+        constexpr int kLh = kH / kScale;
+        constexpr size_t kN = static_cast<size_t>(kW) * static_cast<size_t>(kH);
+        constexpr size_t kLn = static_cast<size_t>(kLw) * static_cast<size_t>(kLh);
+
+        // Left half: near surface (depth 2.0m, bright warm color);
+        // Right half: far surface (depth 10.0m, cool dark color).
+        std::vector<float> h_photo(3u * kN, 0.0f);
+        std::vector<float> h_splat(3u * kN, 0.0f);
+        std::vector<float> h_depth(kN, 0.0f);
+        std::vector<uint8_t> h_mask(kN, static_cast<uint8_t>(mesh::cuda::MaskPixelClass::Keep));
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t p = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+                if (x < kW / 2) {
+                    h_depth[p] = 2.0f;
+                    h_photo[0u * kN + p] = 0.80f;
+                    h_photo[1u * kN + p] = 0.20f;
+                    h_photo[2u * kN + p] = 0.10f;
+                    h_splat[0u * kN + p] = 0.60f;
+                    h_splat[1u * kN + p] = 0.25f;
+                    h_splat[2u * kN + p] = 0.15f;
+                } else {
+                    h_depth[p] = 10.0f;
+                    h_photo[0u * kN + p] = 0.05f;
+                    h_photo[1u * kN + p] = 0.15f;
+                    h_photo[2u * kN + p] = 0.75f;
+                    h_splat[0u * kN + p] = 0.10f;
+                    h_splat[1u * kN + p] = 0.20f;
+                    h_splat[2u * kN + p] = 0.65f;
+                }
+            }
+        }
+
+        auto d_photo = core::Tensor::from_vector(h_photo, {3u, static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CUDA);
+        auto d_splat = core::Tensor::from_vector(h_splat, {3u, static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CUDA);
+        auto d_depth = core::Tensor::from_vector(h_depth, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CUDA);
+        auto d_mask = core::Tensor::empty({static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CUDA, core::DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(d_mask.ptr<uint8_t>(), h_mask.data(), kN, cudaMemcpyHostToDevice), cudaSuccess);
+
+        auto d_photo_low = core::Tensor::empty({3u, static_cast<size_t>(kLh), static_cast<size_t>(kLw)}, core::Device::CUDA, core::DataType::Float32);
+        auto d_splat_low = core::Tensor::empty({3u, static_cast<size_t>(kLh), static_cast<size_t>(kLw)}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_p = core::Tensor::empty({3u, static_cast<size_t>(kLh), static_cast<size_t>(kLw)}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_s = core::Tensor::empty({3u, static_cast<size_t>(kLh), static_cast<size_t>(kLw)}, core::Device::CUDA, core::DataType::Float32);
+        auto d_low_depth = core::Tensor::empty({static_cast<size_t>(kLh), static_cast<size_t>(kLw)}, core::Device::CUDA, core::DataType::Float32);
+        auto d_low_mask = core::Tensor::empty({static_cast<size_t>(kLh), static_cast<size_t>(kLw)}, core::Device::CUDA, core::DataType::UInt8);
+
+        mesh::cuda::BilateralLowPassParams lp;
+        mesh::cuda::bilateral_low_pass_dual_downsampled_gpu(
+            d_photo.ptr<float>(), d_splat.ptr<float>(),
+            d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
+            kW, kH, kScale, lp,
+            d_photo_low.ptr<float>(), d_splat_low.ptr<float>(),
+            d_low_depth.ptr<float>(), d_low_mask.ptr<uint8_t>(),
+            d_tmp_p.ptr<float>(), d_tmp_s.ptr<float>(),
+            d_photo_low.ptr<float>(), d_splat_low.ptr<float>(),
+            nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto hp_low = d_photo_low.cpu().to_vector();
+        const auto hs_low = d_splat_low.cpu().to_vector();
+        // Check columns directly adjacent to the x = kLw/2 depth jump: zero bleed across sides.
+        for (int ly = 4; ly < kLh - 4; ++ly) {
+            const size_t left_p = static_cast<size_t>(ly) * kLw + static_cast<size_t>(kLw / 2 - 1);
+            const size_t right_p = static_cast<size_t>(ly) * kLw + static_cast<size_t>(kLw / 2);
+            EXPECT_NEAR(hp_low[0u * kLn + left_p], 0.80f, 1e-4f);
+            EXPECT_NEAR(hp_low[2u * kLn + left_p], 0.10f, 1e-4f);
+            EXPECT_NEAR(hs_low[0u * kLn + left_p], 0.60f, 1e-4f);
+            EXPECT_NEAR(hp_low[0u * kLn + right_p], 0.05f, 1e-4f);
+            EXPECT_NEAR(hp_low[2u * kLn + right_p], 0.75f, 1e-4f);
+            EXPECT_NEAR(hs_low[2u * kLn + right_p], 0.65f, 1e-4f);
         }
     }
 

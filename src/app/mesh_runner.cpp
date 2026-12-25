@@ -40,6 +40,7 @@ namespace geosun::splat::app {
             case mesh::MeshStage::Extracting: return "extracting";
             case mesh::MeshStage::Cleaning: return "cleaning";
             case mesh::MeshStage::Tiling: return "tiling";
+            case mesh::MeshStage::Unwrapping: return "unwrapping";
             case mesh::MeshStage::Baking: return "baking";
             case mesh::MeshStage::Exporting: return "exporting";
             }

@@ -4,6 +4,7 @@
 #include "mesh/lod/mesh_clipper.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -705,6 +706,121 @@ namespace geosun::splat::mesh {
             return std::unexpected("clip_mesh_to_grid produced no non-empty cells");
         }
         return result;
+    }
+
+    std::expected<std::vector<ClippedCell>, std::string> split_mesh_xy_quadrants(
+        const TriangleMesh& cell_mesh,
+        const double x_lo,
+        const double x_hi,
+        const double y_lo,
+        const double y_hi,
+        const std::stop_token stop) {
+        if (stop.stop_requested()) {
+            return std::unexpected("mesh quadrant split cancelled");
+        }
+        if (cell_mesh.vertices.empty() || cell_mesh.faces.empty()) {
+            return std::unexpected("split_mesh_xy_quadrants requires a non-empty mesh");
+        }
+        if (!(x_hi > x_lo) || !(y_hi > y_lo) ||
+            !std::isfinite(x_lo) || !std::isfinite(x_hi) ||
+            !std::isfinite(y_lo) || !std::isfinite(y_hi)) {
+            return std::unexpected("split_mesh_xy_quadrants requires valid finite XY bounds");
+        }
+
+        const std::size_t nv = cell_mesh.vertices.size();
+        const std::size_t nf = cell_mesh.faces.size();
+        const bool has_normals = (cell_mesh.normals.size() == nv);
+        const bool has_colors = (cell_mesh.colors.size() == nv);
+        const bool has_uvs = (cell_mesh.uvs.size() == nv);
+        const bool has_face_page = (cell_mesh.face_page.size() == nf);
+        std::vector<glm::vec3> computed_normals;
+        const std::vector<glm::vec3>* normals_ptr = &cell_mesh.normals;
+        if (!has_normals) {
+            computed_normals = compute_area_weighted_normals_local(cell_mesh);
+            normals_ptr = &computed_normals;
+        }
+        const auto& normals = *normals_ptr;
+
+        const double xm = 0.5 * (x_lo + x_hi);
+        const double ym = 0.5 * (y_lo + y_hi);
+        std::array<CellBuilder, 4> quads;
+        for (int qy = 0; qy < 2; ++qy) {
+            for (int qx = 0; qx < 2; ++qx) {
+                CellBuilder& dst = quads[static_cast<std::size_t>(qy * 2 + qx)];
+                dst.cell.gx = qx;
+                dst.cell.gy = qy;
+                dst.cell.gz = 0;
+                dst.has_colors = has_colors;
+                dst.has_uvs = has_uvs;
+                dst.has_face_page = has_face_page;
+                dst.x_lo_f = canonical_zero(static_cast<float>(qx == 0 ? x_lo : xm));
+                dst.x_hi_f = canonical_zero(static_cast<float>(qx == 0 ? xm : x_hi));
+                dst.y_lo_f = canonical_zero(static_cast<float>(qy == 0 ? y_lo : ym));
+                dst.y_hi_f = canonical_zero(static_cast<float>(qy == 0 ? ym : y_hi));
+            }
+        }
+
+        std::vector<ClipVertex> tri_poly;
+        std::vector<ClipVertex> x_neg;
+        std::vector<ClipVertex> x_pos;
+        std::vector<ClipVertex> y_neg;
+        std::vector<ClipVertex> y_pos;
+        tri_poly.reserve(8u);
+        x_neg.reserve(8u);
+        x_pos.reserve(8u);
+        y_neg.reserve(8u);
+        y_pos.reserve(8u);
+
+        auto emit_x_slice = [&](const int qx, const std::vector<ClipVertex>& slice, const std::int32_t page_id) {
+            if (slice.size() < 3u) {
+                return;
+            }
+            split_polygon_against_plane(slice, 1, ym, has_colors, has_uvs, y_neg, y_pos);
+            if (y_neg.size() >= 3u) {
+                quads[static_cast<std::size_t>(qx)].add_polygon(y_neg, page_id);
+            }
+            if (y_pos.size() >= 3u) {
+                quads[static_cast<std::size_t>(2 + qx)].add_polygon(y_pos, page_id);
+            }
+        };
+
+        for (std::size_t fi = 0; fi < nf; ++fi) {
+            if ((fi & 0x3FFFu) == 0u && stop.stop_requested()) {
+                return std::unexpected("mesh quadrant split cancelled");
+            }
+            const auto& f = cell_mesh.faces[fi];
+            if (f.x == f.y || f.y == f.z || f.z == f.x) {
+                continue;
+            }
+            const std::int32_t page_id = has_face_page ? cell_mesh.face_page[fi] : 0;
+            tri_poly.clear();
+            for (const std::uint32_t vi : {f.x, f.y, f.z}) {
+                ClipVertex cv;
+                cv.pos = glm::dvec3(cell_mesh.vertices[vi]);
+                const glm::dvec3 n_d(normals[vi]);
+                const double n_len = glm::length(n_d);
+                cv.normal = (n_len > 1e-12 && std::isfinite(n_len)) ? (n_d / n_len) : glm::dvec3(0.0, 0.0, 1.0);
+                if (has_colors) {
+                    cv.color = glm::dvec3(cell_mesh.colors[vi]);
+                }
+                if (has_uvs) {
+                    cv.uv = glm::dvec2(cell_mesh.uvs[vi]);
+                }
+                tri_poly.push_back(cv);
+            }
+            split_polygon_against_plane(tri_poly, 0, xm, has_colors, has_uvs, x_neg, x_pos);
+            emit_x_slice(0, x_neg, page_id);
+            emit_x_slice(1, x_pos, page_id);
+        }
+
+        std::vector<ClippedCell> out;
+        out.reserve(4u);
+        for (auto& qb : quads) {
+            if (!qb.cell.mesh.faces.empty()) {
+                out.push_back(std::move(qb.cell));
+            }
+        }
+        return out;
     }
 
 } // namespace geosun::splat::mesh

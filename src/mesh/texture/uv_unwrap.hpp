@@ -28,10 +28,11 @@ namespace geosun::splat::mesh {
         int padding = 8;
     };
 
-    // Unwraps a single mesh using single-threaded xatlas (XA_MULTITHREADED=0).
+    // Unwraps a single mesh using fast normal-clustered planar projection with exact 2D overlap
+    // elimination, minimum-area oriented bounding boxes, and multi-page Skyline-BL packing.
     // Faces with out-of-range/repeated indices, non-finite coordinates, or near-zero area are dropped
-    // prior to xatlas::AddMesh and counted in `dropped_degenerate_faces`.
-    // Vertex normals and colors are preserved via xatlas::Vertex::xref.
+    // prior to charting and counted in `dropped_degenerate_faces`.
+    // Vertex normals and colors are preserved across chart seam splits.
     [[nodiscard]] std::expected<UnwrapResult, std::string> unwrap_mesh_uvs(
         const TriangleMesh& input,
         float texel_size,
@@ -39,10 +40,11 @@ namespace geosun::splat::mesh {
         int padding = 8,
         std::stop_token stop = {});
 
-    // Unwraps independent meshes in parallel via TBB while keeping each xatlas instance single-threaded.
+    // Unwraps independent meshes in parallel via TBB.
     [[nodiscard]] std::expected<std::vector<std::expected<UnwrapResult, std::string>>, std::string>
     unwrap_mesh_batch(
         std::span<const UnwrapBatchItem> items,
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        const MeshProgressCallback& progress = {});
 
 } // namespace geosun::splat::mesh

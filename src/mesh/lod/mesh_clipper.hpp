@@ -37,4 +37,15 @@ namespace geosun::splat::mesh {
         std::size_t max_leaf_faces = 0u,
         std::stop_token stop = {});
 
+    // Splits a single cell mesh into up to 4 axis-aligned XY quadrants along the midpoint planes
+    // `x == 0.5 * (x_lo + x_hi)` and `y == 0.5 * (y_lo + y_hi)` using exact double-precision
+    // ordered-endpoint clipping. Returns non-empty quadrants with `gx` in {0, 1} and `gy` in {0, 1}.
+    [[nodiscard]] std::expected<std::vector<ClippedCell>, std::string> split_mesh_xy_quadrants(
+        const TriangleMesh& cell_mesh,
+        double x_lo,
+        double x_hi,
+        double y_lo,
+        double y_hi,
+        std::stop_token stop = {});
+
 } // namespace geosun::splat::mesh

@@ -33,9 +33,9 @@ namespace geosun::splat::mesh {
         switch (preset) {
         case MeshQualityPreset::Fast:
             s.extract_max_width = 1024;
-            s.texture_max_width = 2048;
+            s.texture_max_width = 1600;
             s.band_pixels = 4.0f;
-            s.bisect_iters = 2;
+            s.bisect_iters = 1;
             s.smooth_iters = 1;
             s.leaf_target_faces = 30000;
             s.lod_switch_pixels = 512.0f;

@@ -120,9 +120,35 @@ namespace geosun::splat::mesh::cuda {
         float* dst_chw_low,
         cudaStream_t stream = nullptr);
 
+    // Computes depth-aware bilateral low-pass simultaneously for BOTH photo and splat linear RGB
+    // at integer downscale factor `low_scale` (>= 1). Output/scratch grids have shape
+    // `low_w = (width + low_scale - 1) / low_scale`, `low_h = (height + low_scale - 1) / low_scale`.
+    // When `low_scale > 1`, each block selects a median-consistent Keep depth and averages only
+    // depth-consistent Keep pixels so foreground/background lighting never mixes across depth edges.
+    void bilateral_low_pass_dual_downsampled_gpu(
+        const float* photo_lin_chw,
+        const float* splat_lin_chw,
+        const float* median_depth_hw,
+        const std::uint8_t* mask_hw,
+        int width,
+        int height,
+        int low_scale,
+        const BilateralLowPassParams& params,
+        float* ds_photo_chw,
+        float* ds_splat_chw,
+        float* ds_depth_hw,
+        std::uint8_t* ds_mask_hw,
+        float* tmp_photo_chw,
+        float* tmp_splat_chw,
+        float* out_photo_low_chw,
+        float* out_splat_low_chw,
+        cudaStream_t stream = nullptr);
+
     // Evaluates one view's visibility & quality score per face using a fixed <= 7-point interior
     // barycentric budget, strict cosine > min_cosine, exact fisheye Jacobian, Keep-only mask,
     // and depth tolerance shared with mesh_bake_accumulate_gpu.
+    // When `out_any_visible` is non-null, sets `*out_any_visible = 1` if any face has at least one
+    // front-facing, in-bounds, Keep-masked sample not strictly occluded by foreground geometry.
     void score_mesh_faces_view_gpu(
         const BakeFaceData* faces,
         std::uint64_t num_faces,
@@ -134,13 +160,16 @@ namespace geosun::splat::mesh::cuda {
         float* best_score,
         std::int32_t* best_view,
         std::uint32_t* visible_view_count,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        std::uint8_t* out_any_visible = nullptr);
 
     // Accumulates one view's linear-light SH0 ratio-anchored photo color AND unoccluded diffuse SH0
     // fallback color onto `samples[0..num_samples-1]`.
     // Foreground occluders (measured_depth > 0 && measured_depth < pixel.range - depth_tol) are ALWAYS
     // rejected even when `sample.chosen_view == view_index`.
     // Non-Keep pixels (Sky & Ignore) are strictly excluded everywhere.
+    // Optional `low_width`/`low_height`/`low_scale`/`low_depth_hw`/`low_mask_hw` allow `photo_low_chw`
+    // and `splat_low_chw` to live on a downsampled grid with joint depth-aware upsampling.
     void mesh_bake_accumulate_gpu(
         const BakeTexelSample* samples,
         std::uint64_t num_samples,
@@ -157,6 +186,23 @@ namespace geosun::splat::mesh::cuda {
         float* photo_weight,
         float* fallback_accum_rgb,
         float* fallback_weight,
+        cudaStream_t stream = nullptr,
+        int low_width = 0,
+        int low_height = 0,
+        int low_scale = 1,
+        const float* low_depth_hw = nullptr,
+        const std::uint8_t* low_mask_hw = nullptr);
+
+    // Resolves FP32 linear photo/fallback accumulators directly into packed RGBA8 on GPU
+    // (channels 0..2 = sRGB u8, channel 3 = status: 0=invalid, 1=photo, 2=fallback), cutting
+    // host readback traffic by 8x (4 B/texel instead of 32 B/texel) and moving sRGB powf to GPU.
+    void resolve_bake_texels_u8_gpu(
+        const float* photo_accum_rgb,
+        const float* photo_weight,
+        const float* fallback_accum_rgb,
+        const float* fallback_weight,
+        std::uint64_t num_samples,
+        std::uint8_t* out_rgba_status,
         cudaStream_t stream = nullptr);
 
 } // namespace geosun::splat::mesh::cuda

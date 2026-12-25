@@ -3,11 +3,14 @@
 
 #include "mesh/extraction/adaptive_extractor.hpp"
 
+#include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/cuda/mask_normalization.hpp"
 #include "core/cuda/memory_arena.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
-#include "io/cache_image_loader.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
 #include "mesh/extraction/delaunay_surface.hpp"
 #include "mesh/geometry/mesh_cleanup.hpp"
@@ -15,16 +18,23 @@
 
 #include <cuda_runtime.h>
 #include <glm/gtc/quaternion.hpp>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
+#include <functional>
 #include <limits>
-#include <unordered_set>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -37,7 +47,7 @@ namespace geosun::splat::mesh {
         constexpr float kAutoVoxelMin = 0.015f;
         constexpr float kAutoVoxelMax = 0.20f;
         constexpr float kFlatThicknessLimit = 0.05f;
-        constexpr float kSampleReachFactor = 2.5f;
+        constexpr float kSampleReachFactor = 1.35f;
         constexpr float kMinAxisShare = 0.25f;
         constexpr float kEdgeLocalFactor = 8.0f;
         constexpr float kEdgeCeilingFactor = 20.0f;
@@ -46,6 +56,92 @@ namespace geosun::splat::mesh {
         constexpr std::size_t kDownloadSlicePoints = 4'194'304u;
         // Device memory per sample: xyz (12) + carve/weight/vote/solid/closest/static (24) + vc (2) = 38 B.
         constexpr std::size_t kBytesPerSampleGpu = 48u;
+
+        // Dedicated non-blocking CUDA stream so RasterizerMemoryArena chains BAND frames GPU-side
+        // via cudaStreamWaitEvent instead of falling back to device-wide cudaDeviceSynchronize.
+        struct ScopedExtractCudaStream {
+            cudaStream_t stream = nullptr;
+            bool owned = false;
+
+            ScopedExtractCudaStream() {
+                if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess) {
+                    owned = true;
+                } else {
+                    (void)cudaGetLastError();
+                    stream = core::getCurrentCUDAStream();
+                }
+            }
+
+            ~ScopedExtractCudaStream() {
+                if (owned && stream != nullptr) {
+                    (void)cudaStreamSynchronize(stream);
+                    (void)training::release_gsplat_rasterizer_thread_local_caches();
+                    core::CudaMemoryPool::instance().release_stream(stream);
+                    (void)cudaStreamDestroy(stream);
+                    stream = nullptr;
+                }
+            }
+
+            ScopedExtractCudaStream(const ScopedExtractCudaStream&) = delete;
+            ScopedExtractCudaStream& operator=(const ScopedExtractCudaStream&) = delete;
+        };
+
+        struct ScopedExtractCudaEvent {
+            cudaEvent_t event = nullptr;
+            bool recorded = false;
+
+            ScopedExtractCudaEvent() {
+                if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    event = nullptr;
+                }
+            }
+            ~ScopedExtractCudaEvent() {
+                if (event != nullptr) {
+                    (void)cudaEventDestroy(event);
+                    event = nullptr;
+                }
+            }
+            ScopedExtractCudaEvent(const ScopedExtractCudaEvent&) = delete;
+            ScopedExtractCudaEvent& operator=(const ScopedExtractCudaEvent&) = delete;
+
+            void wait() {
+                if (recorded && event != nullptr) {
+                    const cudaError_t err = cudaEventSynchronize(event);
+                    recorded = false;
+                    if (err != cudaSuccess) {
+                        throw std::runtime_error(std::format(
+                            "Extract CUDA event sync failed: {}", cudaGetErrorString(err)));
+                    }
+                }
+            }
+
+            void record(const cudaStream_t stream) {
+                if (event != nullptr) {
+                    const cudaError_t err = cudaEventRecord(event, stream);
+                    if (err != cudaSuccess) {
+                        throw std::runtime_error(std::format(
+                            "Extract CUDA event record failed: {}", cudaGetErrorString(err)));
+                    }
+                    recorded = true;
+                } else {
+                    const cudaError_t err = cudaStreamSynchronize(stream);
+                    if (err != cudaSuccess) {
+                        throw std::runtime_error(std::format(
+                            "Extract CUDA stream sync fallback failed: {}", cudaGetErrorString(err)));
+                    }
+                }
+            }
+        };
+
+        struct ExtractStreamSyncGuard {
+            cudaStream_t stream = nullptr;
+            ~ExtractStreamSyncGuard() {
+                if (stream != nullptr) {
+                    (void)cudaStreamSynchronize(stream);
+                }
+            }
+        };
 
         struct CameraDimGuard {
             core::Camera* cam = nullptr;
@@ -80,6 +176,12 @@ namespace geosun::splat::mesh {
                 std::uint64_t h = static_cast<std::uint64_t>(k.x) * 0x9E3779B97F4A7C15ULL;
                 h ^= static_cast<std::uint64_t>(k.y) * 0xBF58476D1CE4E5B9ULL + (h << 6u) + (h >> 2u);
                 h ^= static_cast<std::uint64_t>(k.z) * 0x94D049BB133111EBULL + (h << 6u) + (h >> 2u);
+                // SplitMix64 finalizer so both high shard bits and low table-index bits mix uniformly.
+                h ^= h >> 30u;
+                h *= 0xBF58476D1CE4E5B9ULL;
+                h ^= h >> 27u;
+                h *= 0x94D049BB133111EBULL;
+                h ^= h >> 31u;
                 return static_cast<std::size_t>(h);
             }
         };
@@ -230,9 +332,65 @@ namespace geosun::splat::mesh {
             return spacing;
         }
 
+        struct FlatQuantKeySet {
+            static constexpr std::int64_t kEmptyX = std::numeric_limits<std::int64_t>::min();
+            std::vector<QuantKey> table;
+            std::size_t mask = 0u;
+            std::size_t count = 0u;
+
+            void init(std::size_t min_cap) {
+                std::size_t cap = 1024u;
+                while (cap < min_cap) {
+                    cap <<= 1u;
+                }
+                table.assign(cap, QuantKey{kEmptyX, 0, 0});
+                mask = cap - 1u;
+                count = 0u;
+            }
+
+            void grow() {
+                const std::size_t new_cap = table.size() * 2u;
+                const std::size_t new_mask = new_cap - 1u;
+                std::vector<QuantKey> next(new_cap, QuantKey{kEmptyX, 0, 0});
+                const QuantKeyHash hasher{};
+                for (const QuantKey& k : table) {
+                    if (k.x == kEmptyX) {
+                        continue;
+                    }
+                    std::size_t slot = hasher(k) & new_mask;
+                    while (next[slot].x != kEmptyX) {
+                        slot = (slot + 1u) & new_mask;
+                    }
+                    next[slot] = k;
+                }
+                table.swap(next);
+                mask = new_mask;
+            }
+
+            bool insert(const QuantKey& k, const std::size_t h) {
+                if ((count + 1u) * 10u >= table.size() * 7u) {
+                    grow();
+                }
+                std::size_t slot = h & mask;
+                while (true) {
+                    QuantKey& cur = table[slot];
+                    if (cur.x == kEmptyX) {
+                        cur = k;
+                        ++count;
+                        return true;
+                    }
+                    if (cur == k) {
+                        return false;
+                    }
+                    slot = (slot + 1u) & mask;
+                }
+            }
+        };
+
         // Generates 7 bracket samples per Gaussian (center + 6 axis endpoints floored at
         // 0.25 * max_scale so flat surfels always receive front/back normal bracket samples),
-        // deduplicated at 0.35 * voxel_size, then appends camera centers as known-open vertices.
+        // deduplicated via 64-shard parallel flat open-addressing hash sets, then appends
+        // camera centers as known-open vertices.
         [[nodiscard]] std::vector<glm::dvec3> generate_adaptive_samples_with_cameras(
             const std::vector<float>& means_xyz,
             const std::vector<float>& scales_xyz,
@@ -246,11 +404,6 @@ namespace geosun::splat::mesh {
             const std::stop_token stop) {
             const double dedup_cell = std::max(static_cast<double>(voxel_size) * static_cast<double>(dedup_factor), 1e-4);
             const double inv_cell = 1.0 / dedup_cell;
-
-            std::unordered_set<QuantKey, QuantKeyHash> seen;
-            seen.reserve(num_splats * 3u);
-            std::vector<glm::dvec3> out;
-            out.reserve(num_splats * 3u + cameras.size());
 
             glm::dvec3 origin(0.0);
             std::size_t valid_n = 0u;
@@ -268,70 +421,145 @@ namespace geosun::splat::mesh {
                 origin /= static_cast<double>(valid_n);
             }
 
-            auto try_add = [&](const glm::dvec3& p) {
-                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-                    return;
-                }
-                const glm::dvec3 r = p - origin;
-                const QuantKey key{
-                    static_cast<std::int64_t>(std::floor(r.x * inv_cell)),
-                    static_cast<std::int64_t>(std::floor(r.y * inv_cell)),
-                    static_cast<std::int64_t>(std::floor(r.z * inv_cell)),
-                };
-                if (seen.insert(key).second) {
-                    out.push_back(p);
-                }
+            constexpr std::size_t kNumShards = 64u;
+            constexpr std::size_t kShardMask = kNumShards - 1u;
+            constexpr std::size_t kBatchSplats = 262'144u;
+            constexpr std::size_t kWorkerChunks = 16u;
+
+            struct CandidateSample {
+                QuantKey key;
+                std::size_t hash = 0u;
+                glm::vec3 pos{0.0f};
             };
 
-            for (std::size_t i = 0; i < num_splats; ++i) {
-                if ((i & 0xFFFFu) == 0u && stop.stop_requested()) {
+            struct ShardState {
+                FlatQuantKeySet seen;
+                std::vector<glm::dvec3> pts;
+            };
+            std::vector<ShardState> shards(kNumShards);
+            const std::size_t init_shard_cap = std::max<std::size_t>(
+                2048u, (num_splats * 2u) / kNumShards);
+            for (auto& sh : shards) {
+                sh.seen.init(init_shard_cap);
+                sh.pts.reserve(init_shard_cap / 2u);
+            }
+
+            std::vector<std::array<std::vector<CandidateSample>, kNumShards>> worker_bins(kWorkerChunks);
+            const QuantKeyHash hasher{};
+
+            for (std::size_t batch_begin = 0u; batch_begin < num_splats; batch_begin += kBatchSplats) {
+                if (stop.stop_requested()) {
                     out_first_open_vertex = 0u;
                     return {};
                 }
-                const float alpha = opacities_lin[i];
-                if (!(alpha > kAlphaThreshold) || !std::isfinite(alpha)) {
-                    continue;
-                }
-                const glm::dvec3 mu(
-                    means_xyz[i * 3u + 0u],
-                    means_xyz[i * 3u + 1u],
-                    means_xyz[i * 3u + 2u]);
-                try_add(mu);
+                const std::size_t batch_end = std::min(num_splats, batch_begin + kBatchSplats);
+                const std::size_t batch_n = batch_end - batch_begin;
+                const std::size_t active_chunks = std::min<std::size_t>(
+                    kWorkerChunks, std::max<std::size_t>(1u, (batch_n + 4095u) / 4096u));
 
-                const glm::quat q_raw(
-                    quats_wxyz[i * 4u + 0u],
-                    quats_wxyz[i * 4u + 1u],
-                    quats_wxyz[i * 4u + 2u],
-                    quats_wxyz[i * 4u + 3u]);
-                const float qlen = glm::length(q_raw);
-                if (!(qlen > 1e-8f) || !std::isfinite(qlen)) {
-                    continue;
-                }
-                const glm::mat3 rot = glm::mat3_cast(q_raw / qlen);
-                const float sx = scales_xyz[i * 3u + 0u];
-                const float sy = scales_xyz[i * 3u + 1u];
-                const float sz = scales_xyz[i * 3u + 2u];
-                const float s_max = std::max({sx, sy, sz});
-                if (!std::isfinite(s_max) || !(s_max > 0.0f)) {
-                    continue;
-                }
-                const float k2 = 2.0f * std::log(alpha / kAlphaThreshold);
-                const float reach = std::sqrt(std::max(k2, 0.0f)) * kSampleReachFactor;
-                const float lo = kMinAxisShare * s_max;
-                const float sigmas[3] = {sx, sy, sz};
-                for (int axis = 0; axis < 3; ++axis) {
-                    const float step = reach * std::max(sigmas[axis], lo);
-                    if (!std::isfinite(step) || !(step > 0.0f)) {
-                        continue;
-                    }
-                    const glm::dvec3 off = glm::dvec3(rot[axis]) * static_cast<double>(step);
-                    try_add(mu + off);
-                    try_add(mu - off);
-                }
+                tbb::parallel_for(
+                    tbb::blocked_range<std::size_t>(0u, active_chunks, 1u),
+                    [&](const tbb::blocked_range<std::size_t>& range) {
+                        for (std::size_t ci = range.begin(); ci < range.end(); ++ci) {
+                            auto& bins = worker_bins[ci];
+                            for (auto& b : bins) {
+                                b.clear();
+                            }
+                            const std::size_t lo_i = batch_begin + (batch_n * ci) / active_chunks;
+                            const std::size_t hi_i = batch_begin + (batch_n * (ci + 1u)) / active_chunks;
+
+                            auto emit = [&](const glm::dvec3& p) {
+                                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                                    return;
+                                }
+                                const glm::dvec3 r = p - origin;
+                                const std::int64_t qx = static_cast<std::int64_t>(std::floor(r.x * inv_cell));
+                                if (qx == FlatQuantKeySet::kEmptyX) {
+                                    return;
+                                }
+                                const QuantKey key{
+                                    qx,
+                                    static_cast<std::int64_t>(std::floor(r.y * inv_cell)),
+                                    static_cast<std::int64_t>(std::floor(r.z * inv_cell)),
+                                };
+                                const std::size_t h = hasher(key);
+                                bins[(h >> 58u) & kShardMask].push_back({key, h, glm::vec3(p)});
+                            };
+
+                            for (std::size_t i = lo_i; i < hi_i; ++i) {
+                                const float alpha = opacities_lin[i];
+                                if (!(alpha > kAlphaThreshold) || !std::isfinite(alpha)) {
+                                    continue;
+                                }
+                                const glm::dvec3 mu(
+                                    means_xyz[i * 3u + 0u],
+                                    means_xyz[i * 3u + 1u],
+                                    means_xyz[i * 3u + 2u]);
+                                emit(mu);
+
+                                const glm::quat q_raw(
+                                    quats_wxyz[i * 4u + 0u],
+                                    quats_wxyz[i * 4u + 1u],
+                                    quats_wxyz[i * 4u + 2u],
+                                    quats_wxyz[i * 4u + 3u]);
+                                const float qlen = glm::length(q_raw);
+                                if (!(qlen > 1e-8f) || !std::isfinite(qlen)) {
+                                    continue;
+                                }
+                                const glm::mat3 rot = glm::mat3_cast(q_raw / qlen);
+                                const float sx = scales_xyz[i * 3u + 0u];
+                                const float sy = scales_xyz[i * 3u + 1u];
+                                const float sz = scales_xyz[i * 3u + 2u];
+                                const float s_max = std::max({sx, sy, sz});
+                                if (!std::isfinite(s_max) || !(s_max > 0.0f)) {
+                                    continue;
+                                }
+                                const float k2 = 2.0f * std::log(alpha / kAlphaThreshold);
+                                const float reach = std::sqrt(std::max(k2, 0.0f)) * kSampleReachFactor;
+                                const float lo = kMinAxisShare * s_max;
+                                const float sigmas[3] = {sx, sy, sz};
+                                for (int axis = 0; axis < 3; ++axis) {
+                                    const float step = reach * std::max(sigmas[axis], lo);
+                                    if (!std::isfinite(step) || !(step > 0.0f)) {
+                                        continue;
+                                    }
+                                    const glm::dvec3 off = glm::dvec3(rot[axis]) * static_cast<double>(step);
+                                    emit(mu + off);
+                                    emit(mu - off);
+                                }
+                            }
+                        }
+                    });
+
+                tbb::parallel_for(
+                    tbb::blocked_range<std::size_t>(0u, kNumShards, 1u),
+                    [&](const tbb::blocked_range<std::size_t>& range) {
+                        for (std::size_t s = range.begin(); s < range.end(); ++s) {
+                            ShardState& sh = shards[s];
+                            for (std::size_t ci = 0u; ci < active_chunks; ++ci) {
+                                for (const CandidateSample& cand : worker_bins[ci][s]) {
+                                    if (sh.seen.insert(cand.key, cand.hash)) {
+                                        sh.pts.emplace_back(cand.pos);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
+
+            std::size_t total_unique = 0u;
+            for (const auto& sh : shards) {
+                total_unique += sh.pts.size();
+            }
+            std::vector<glm::dvec3> out;
+            out.reserve(total_unique + cameras.size());
+            for (auto& sh : shards) {
+                out.insert(out.end(), sh.pts.begin(), sh.pts.end());
+                std::vector<glm::dvec3>().swap(sh.pts);
+                std::vector<QuantKey>().swap(sh.seen.table);
             }
 
             out_first_open_vertex = out.size();
-            seen.clear();
 
             // Append camera centers as known-open double-precision hull anchors so Delaunay
             // opens outward into free space rather than capping concave gaps across the scene.
@@ -394,10 +622,7 @@ namespace geosun::splat::mesh {
                 band.shape()[2] != static_cast<std::size_t>(width)) {
                 return std::unexpected("BAND rasterizer returned unexpected tensor shape");
             }
-            if (const cudaError_t err = cudaStreamSynchronize(fwd_stream); err != cudaSuccess) {
-                return std::unexpected(std::format("BAND render sync failed: {}", cudaGetErrorString(err)));
-            }
-            band.set_stream(stream);
+            band.set_stream(fwd_stream);
             return band;
         }
 
@@ -417,73 +642,239 @@ namespace geosun::splat::mesh {
             return std::min(num_points, cap);
         }
 
-        struct CachedViewMask {
-            std::vector<std::uint8_t> hw_bytes;
+        struct PrefetchedExtractMask {
+            std::size_t view_index = 0u;
+            std::vector<std::uint8_t> mask_u8;
+            int mask_w = 0;
+            int mask_h = 0;
+            bool has_mask_u8 = false;
         };
 
-        [[nodiscard]] std::expected<std::vector<CachedViewMask>, std::string> preload_classified_masks(
-            const std::vector<std::shared_ptr<core::Camera>>& cameras,
-            const std::vector<std::pair<int, int>>& extract_dims,
-            const core::param::MaskMode mask_mode,
-            const cudaStream_t stream,
-            const std::stop_token stop) {
-            std::vector<CachedViewMask> masks(cameras.size());
-            if (mask_mode == core::param::MaskMode::None) {
-                return masks;
-            }
-            std::size_t total_bytes = 0u;
-            bool overflow = false;
-            for (std::size_t vi = 0; vi < cameras.size(); ++vi) {
-                if (!cameras[vi] || !cameras[vi]->has_mask()) {
-                    continue;
+        // Multi-worker bounded background decoder for 8-bit disk masks so CPU PNG decoding
+        // never stalls GPU BAND rasterization and zero persistent mask RAM is held.
+        class AsyncExtractMaskPrefetcher {
+        public:
+            static constexpr std::size_t kMaxInFlight = 8u;
+            static constexpr std::size_t kMaxWorkers = 6u;
+
+            AsyncExtractMaskPrefetcher(
+                const std::vector<std::shared_ptr<core::Camera>>& cameras,
+                const core::param::MaskMode mask_mode,
+                std::stop_token external_stop)
+                : num_views_(cameras.size()),
+                  slots_(kMaxInFlight),
+                  slot_ready_(kMaxInFlight, false),
+                  stop_bridge_(external_stop, [this]() { request_stop(); }) {
+                if (num_views_ == 0u || mask_mode == core::param::MaskMode::None) {
+                    bypass_ = true;
+                    return;
                 }
-                const auto [w, h] = extract_dims[vi];
-                if (w <= 0 || h <= 0) {
-                    continue;
+                const unsigned int hw = std::max(1u, std::thread::hardware_concurrency());
+                const std::size_t num_workers = std::min<std::size_t>(
+                    {kMaxWorkers, num_views_, static_cast<std::size_t>(std::max(1u, hw / 2u))});
+                const std::stop_token worker_tok = stop_source_.get_token();
+                workers_.reserve(num_workers);
+                for (std::size_t wi = 0; wi < num_workers; ++wi) {
+                    workers_.emplace_back([this, &cameras, worker_tok]() {
+                        while (!worker_tok.stop_requested()) {
+                            std::size_t vi = 0u;
+                            {
+                                std::unique_lock<std::mutex> lk(mutex_);
+                                cv_.wait(lk, [&]() {
+                                    return worker_tok.stop_requested() ||
+                                           next_assign_ >= num_views_ ||
+                                           (next_assign_ - next_consume_) < kMaxInFlight;
+                                });
+                                if (worker_tok.stop_requested() || next_assign_ >= num_views_) {
+                                    break;
+                                }
+                                vi = next_assign_++;
+                            }
+
+                            PrefetchedExtractMask item;
+                            item.view_index = vi;
+                            const core::Camera* cam = cameras[vi].get();
+                            if (cam != nullptr && cam->has_mask() && !cam->has_in_memory_mask()) {
+                                const auto mask_path = cam->mask_path();
+                                if (!mask_path.empty()) {
+                                    const float qstep = core::image_quantization_step(mask_path);
+                                    if (qstep > 0.0f && qstep >= (1.0f / 300.0f)) {
+                                        try {
+                                            auto [mptr, mw, mh, mc] = core::load_image(mask_path, 1, 0);
+                                            if (mptr != nullptr && mw > 0 && mh > 0 &&
+                                                (mc == 1 || mc == 3 || mc == 4)) {
+                                                const std::size_t npix =
+                                                    static_cast<std::size_t>(mw) * static_cast<std::size_t>(mh);
+                                                item.mask_u8.resize(npix);
+                                                if (mc == 1) {
+                                                    std::memcpy(item.mask_u8.data(), mptr, npix);
+                                                } else {
+                                                    for (std::size_t p = 0; p < npix; ++p) {
+                                                        const std::size_t off = p * static_cast<std::size_t>(mc);
+                                                        const unsigned int sum =
+                                                            static_cast<unsigned int>(mptr[off + 0u]) +
+                                                            static_cast<unsigned int>(mptr[off + 1u]) +
+                                                            static_cast<unsigned int>(mptr[off + 2u]);
+                                                        item.mask_u8[p] = static_cast<std::uint8_t>((sum + 1u) / 3u);
+                                                    }
+                                                }
+                                                item.mask_w = mw;
+                                                item.mask_h = mh;
+                                                item.has_mask_u8 = true;
+                                            }
+                                            if (mptr != nullptr) {
+                                                core::free_image(mptr);
+                                            }
+                                        } catch (const std::exception&) {
+                                            item.mask_u8.clear();
+                                            item.has_mask_u8 = false;
+                                        }
+                                    }
+                                }
+                            }
+
+                            {
+                                std::lock_guard<std::mutex> lk(mutex_);
+                                const std::size_t slot = vi % kMaxInFlight;
+                                slots_[slot] = std::move(item);
+                                slot_ready_[slot] = true;
+                            }
+                            cv_.notify_all();
+                        }
+                    });
                 }
-                const std::size_t sw = static_cast<std::size_t>(w);
-                const std::size_t sh = static_cast<std::size_t>(h);
-                if (sw > std::numeric_limits<std::size_t>::max() / sh) {
-                    overflow = true;
-                    break;
-                }
-                const std::size_t bytes = sw * sh;
-                if (bytes > std::numeric_limits<std::size_t>::max() - total_bytes) {
-                    overflow = true;
-                    break;
-                }
-                total_bytes += bytes;
-            }
-            const std::size_t avail_ram = io::get_available_physical_memory();
-            const std::size_t budget =
-                (avail_ram > 0u)
-                    ? std::min<std::size_t>(1024ULL * 1024ULL * 1024ULL, avail_ram / 8u)
-                    : 0u;
-            if (overflow || total_bytes > budget) {
-                LOG_INFO("Mesh: skipping mask preload ({:.1f} MiB > {:.1f} MiB budget); streaming per view",
-                         static_cast<double>(total_bytes) / (1024.0 * 1024.0),
-                         static_cast<double>(budget) / (1024.0 * 1024.0));
-                return masks;
             }
 
-            for (std::size_t vi = 0; vi < cameras.size(); ++vi) {
-                if (stop.stop_requested()) {
-                    return std::unexpected("Cancelled while preloading camera masks");
-                }
-                if (!cameras[vi] || !cameras[vi]->has_mask()) {
-                    continue;
-                }
-                const auto [w, h] = extract_dims[vi];
-                core::Tensor d_mask = cuda::load_classified_mask_gpu(
-                    *cameras[vi], w, h, mask_mode, /*invert=*/false, /*threshold=*/0.5f, stream);
-                if (d_mask.is_valid()) {
-                    const core::Tensor mcpu = d_mask.cpu().contiguous();
-                    const std::size_t bytes = mcpu.numel();
-                    masks[vi].hw_bytes.resize(bytes);
-                    std::copy_n(mcpu.ptr<std::uint8_t>(), bytes, masks[vi].hw_bytes.data());
+            ~AsyncExtractMaskPrefetcher() {
+                request_stop();
+                for (auto& w : workers_) {
+                    if (w.joinable()) {
+                        w.join();
+                    }
                 }
             }
-            return masks;
+
+            AsyncExtractMaskPrefetcher(const AsyncExtractMaskPrefetcher&) = delete;
+            AsyncExtractMaskPrefetcher& operator=(const AsyncExtractMaskPrefetcher&) = delete;
+
+            void request_stop() noexcept {
+                stop_source_.request_stop();
+                cv_.notify_all();
+            }
+
+            [[nodiscard]] bool pop(PrefetchedExtractMask& out) {
+                if (bypass_) {
+                    if (next_consume_ >= num_views_) {
+                        return false;
+                    }
+                    out = PrefetchedExtractMask{};
+                    out.view_index = next_consume_++;
+                    return true;
+                }
+                std::unique_lock<std::mutex> lk(mutex_);
+                if (next_consume_ >= num_views_) {
+                    return false;
+                }
+                const std::size_t slot = next_consume_ % kMaxInFlight;
+                cv_.wait(lk, [&]() {
+                    return slot_ready_[slot] || stop_source_.stop_requested();
+                });
+                if (!slot_ready_[slot]) {
+                    return false;
+                }
+                out = std::move(slots_[slot]);
+                slot_ready_[slot] = false;
+                ++next_consume_;
+                lk.unlock();
+                cv_.notify_all();
+                return true;
+            }
+
+        private:
+            std::size_t num_views_ = 0u;
+            bool bypass_ = false;
+            std::mutex mutex_;
+            std::condition_variable cv_;
+            std::vector<PrefetchedExtractMask> slots_;
+            std::vector<bool> slot_ready_;
+            std::size_t next_assign_ = 0u;
+            std::size_t next_consume_ = 0u;
+            std::stop_source stop_source_;
+            std::stop_callback<std::function<void()>> stop_bridge_;
+            std::vector<std::jthread> workers_;
+        };
+
+        [[nodiscard]] std::expected<void, std::string> upload_or_load_extract_mask_gpu(
+            const core::Camera& cam,
+            const PrefetchedExtractMask& prefetched,
+            const int width,
+            const int height,
+            const core::param::MaskMode mask_mode,
+            const cudaStream_t stream,
+            core::Tensor& scratch_mask_u8,
+            core::Tensor& out_mask_gpu) {
+            if (mask_mode == core::param::MaskMode::None || !cam.has_mask()) {
+                out_mask_gpu = {};
+                return {};
+            }
+            if (prefetched.has_mask_u8 && !prefetched.mask_u8.empty() &&
+                prefetched.mask_w > 0 && prefetched.mask_h > 0) {
+                const auto mh = static_cast<std::size_t>(prefetched.mask_h);
+                const auto mw = static_cast<std::size_t>(prefetched.mask_w);
+                if (!scratch_mask_u8.is_valid() ||
+                    scratch_mask_u8.ndim() != 2u ||
+                    scratch_mask_u8.shape()[0] != mh ||
+                    scratch_mask_u8.shape()[1] != mw ||
+                    scratch_mask_u8.stream() != stream) {
+                    scratch_mask_u8 = core::Tensor::empty({mh, mw}, core::Device::CUDA, core::DataType::UInt8);
+                    scratch_mask_u8.set_stream(stream);
+                }
+                if (const cudaError_t err = cudaMemcpyAsync(
+                        scratch_mask_u8.ptr<std::uint8_t>(),
+                        prefetched.mask_u8.data(),
+                        mh * mw,
+                        cudaMemcpyHostToDevice,
+                        stream);
+                    err != cudaSuccess) {
+                    return std::unexpected(std::format(
+                        "Extract mask H2D copy failed on view '{}': {}",
+                        cam.image_name(), cudaGetErrorString(err)));
+                }
+                const bool sai = (mask_mode == core::param::MaskMode::SegmentAndIgnore);
+                core::CUDAStreamGuard stream_guard(stream);
+                core::Tensor norm_f32;
+                if (prefetched.mask_w != width || prefetched.mask_h != height) {
+                    norm_f32 = core::resize_mask_nearest(
+                        scratch_mask_u8, height, width, stream, /*suppress_mixed_sky_keep=*/sai);
+                } else {
+                    norm_f32 = core::cuda::normalize_mask_bytes(scratch_mask_u8);
+                }
+                norm_f32.set_stream(stream);
+
+                const auto hw_h = static_cast<std::size_t>(height);
+                const auto hw_w = static_cast<std::size_t>(width);
+                if (!out_mask_gpu.is_valid() ||
+                    out_mask_gpu.ndim() != 2u ||
+                    out_mask_gpu.shape()[0] != hw_h ||
+                    out_mask_gpu.shape()[1] != hw_w ||
+                    out_mask_gpu.stream() != stream) {
+                    out_mask_gpu = core::Tensor::empty({hw_h, hw_w}, core::Device::CUDA, core::DataType::UInt8);
+                    out_mask_gpu.set_stream(stream);
+                }
+                cuda::launch_classify_mask_gpu(
+                    norm_f32.ptr<float>(),
+                    out_mask_gpu.ptr<std::uint8_t>(),
+                    static_cast<std::uint64_t>(hw_h) * static_cast<std::uint64_t>(hw_w),
+                    sai,
+                    /*invert=*/false,
+                    /*threshold=*/0.5f,
+                    stream);
+                return {};
+            }
+
+            out_mask_gpu = cuda::load_classified_mask_gpu(
+                cam, width, height, mask_mode, /*invert=*/false, /*threshold=*/0.5f, stream);
+            return {};
         }
 
         [[nodiscard]] std::expected<void, std::string> accumulate_and_combine_occupancy(
@@ -494,7 +885,6 @@ namespace geosun::splat::mesh {
             const std::vector<std::shared_ptr<core::Camera>>& cameras,
             const std::vector<std::pair<int, int>>& extract_dims,
             const std::vector<MeshCameraView>& mesh_views,
-            const std::vector<CachedViewMask>& cached_masks,
             const core::param::MaskMode mask_mode,
             const cuda::AdaptiveSampleParams& sample_params,
             const cudaStream_t stream,
@@ -538,8 +928,8 @@ namespace geosun::splat::mesh {
             std::vector<float> h_static;
             std::vector<std::uint16_t> h_vc;
 
-            core::Tensor d_mask_scratch;
-            std::size_t d_mask_cap = 0u;
+            core::Tensor d_mask_u8_raw;
+            core::Tensor d_mask_classified;
 
             for (std::size_t ci = 0; ci < num_chunks; ++ci) {
                 if (stop.stop_requested()) {
@@ -576,76 +966,75 @@ namespace geosun::splat::mesh {
                 d_closest.set_stream(stream);
                 d_view_count.set_stream(stream);
 
-                // Outer loop over views: each view renders BAND once and samples all points in the chunk.
-                for (std::size_t vi = 0; vi < cameras.size(); ++vi) {
+                // Outer loop over views: prefetch 8-bit disk masks off-thread and keep at most
+                // 2 views in flight on our dedicated non-blocking CUDA stream.
+                std::array<PrefetchedExtractMask, 2> slot_masks;
+                std::array<ScopedExtractCudaEvent, 2> slot_events;
+                {
+                    ExtractStreamSyncGuard sync_guard{stream};
+                    AsyncExtractMaskPrefetcher prefetcher(cameras, mask_mode, stop);
+
+                    std::size_t step = 0u;
+                    while (true) {
+                        const std::size_t slot = step & 1u;
+                        slot_events[slot].wait();
+                        if (!prefetcher.pop(slot_masks[slot])) {
+                            break;
+                        }
+                        if (stop.stop_requested()) {
+                            return std::unexpected("Cancelled during multi-view BAND sampling");
+                        }
+                        const std::size_t vi = slot_masks[slot].view_index;
+                        const auto [w, h] = extract_dims[vi];
+                        auto band_res = render_band_view(*cameras[vi], filtered_model, w, h, bg_color, stream);
+                        if (!band_res) {
+                            return std::unexpected(band_res.error());
+                        }
+                        core::Tensor d_band = std::move(*band_res);
+
+                        if (const auto mr = upload_or_load_extract_mask_gpu(
+                                *cameras[vi], slot_masks[slot], w, h, mask_mode,
+                                stream, d_mask_u8_raw, d_mask_classified);
+                            !mr) {
+                            return std::unexpected(mr.error());
+                        }
+                        const std::uint8_t* mask_ptr =
+                            d_mask_classified.is_valid() ? d_mask_classified.ptr<std::uint8_t>() : nullptr;
+
+                        cuda::adaptive_sample_view(
+                            d_pts.ptr<float>(),
+                            static_cast<std::uint64_t>(count),
+                            mesh_views[vi],
+                            d_band.ptr<float>(),
+                            mask_ptr,
+                            sample_params,
+                            d_carve.ptr<float>(),
+                            d_weight.ptr<float>(),
+                            d_vote.ptr<float>(),
+                            d_solid.ptr<float>(),
+                            d_closest.ptr<float>(),
+                            reinterpret_cast<std::uint16_t*>(d_view_count.ptr<std::uint8_t>()),
+                            stream);
+                        slot_events[slot].record(stream);
+                        ++step;
+
+                        if (progress) {
+                            const float done_frac =
+                                (static_cast<float>(ci) +
+                                 static_cast<float>(step) / static_cast<float>(std::max<std::size_t>(1u, cameras.size()))) /
+                                static_cast<float>(num_chunks);
+                            progress({MeshStage::Extracting,
+                                      pct_start + (pct_end - pct_start) * done_frac,
+                                      std::format("BAND sampling view {}/{}", step, cameras.size())});
+                        }
+                    }
                     if (stop.stop_requested()) {
                         return std::unexpected("Cancelled during multi-view BAND sampling");
                     }
-                    const auto [w, h] = extract_dims[vi];
-                    auto band_res = render_band_view(*cameras[vi], filtered_model, w, h, bg_color, stream);
-                    if (!band_res) {
-                        return std::unexpected(band_res.error());
-                    }
-                    core::Tensor d_band = std::move(*band_res);
-
-                    core::Tensor d_streamed_mask;
-                    const std::uint8_t* mask_ptr = nullptr;
-                    if (!cached_masks[vi].hw_bytes.empty()) {
-                        const std::size_t mbytes = cached_masks[vi].hw_bytes.size();
-                        if (!d_mask_scratch.is_valid() || d_mask_cap < mbytes) {
-                            d_mask_scratch = core::Tensor::empty({mbytes}, core::Device::CUDA, core::DataType::UInt8);
-                            d_mask_scratch.set_stream(stream);
-                            d_mask_cap = mbytes;
-                        }
-                        if (const cudaError_t err = cudaMemcpyAsync(
-                                d_mask_scratch.ptr<std::uint8_t>(),
-                                cached_masks[vi].hw_bytes.data(),
-                                mbytes,
-                                cudaMemcpyHostToDevice,
-                                stream);
-                            err != cudaSuccess) {
-                            return std::unexpected(std::format(
-                                "Mask upload failed on view {}: {}", vi, cudaGetErrorString(err)));
-                        }
-                        mask_ptr = d_mask_scratch.ptr<std::uint8_t>();
-                    } else if (mask_mode != core::param::MaskMode::None &&
-                               cameras[vi] && cameras[vi]->has_mask()) {
-                        d_streamed_mask = cuda::load_classified_mask_gpu(
-                            *cameras[vi], w, h, mask_mode, /*invert=*/false, /*threshold=*/0.5f, stream);
-                        if (d_streamed_mask.is_valid()) {
-                            mask_ptr = d_streamed_mask.ptr<std::uint8_t>();
-                        }
-                    }
-
-                    cuda::adaptive_sample_view(
-                        d_pts.ptr<float>(),
-                        static_cast<std::uint64_t>(count),
-                        mesh_views[vi],
-                        d_band.ptr<float>(),
-                        mask_ptr,
-                        sample_params,
-                        d_carve.ptr<float>(),
-                        d_weight.ptr<float>(),
-                        d_vote.ptr<float>(),
-                        d_solid.ptr<float>(),
-                        d_closest.ptr<float>(),
-                        reinterpret_cast<std::uint16_t*>(d_view_count.ptr<std::uint8_t>()),
-                        stream);
-
-                    if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
-                        return std::unexpected(std::format(
-                            "adaptive_sample_view sync failed on view {}: {}", vi, cudaGetErrorString(err)));
-                    }
-
-                    if (progress) {
-                        const float done_frac =
-                            (static_cast<float>(ci) +
-                             static_cast<float>(vi + 1u) / static_cast<float>(std::max<std::size_t>(1u, cameras.size()))) /
-                            static_cast<float>(num_chunks);
-                        progress({MeshStage::Extracting,
-                                  pct_start + (pct_end - pct_start) * done_frac,
-                                  std::format("BAND sampling view {}/{}", vi + 1u, cameras.size())});
-                    }
+                }
+                if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+                    return std::unexpected(std::format(
+                        "adaptive_sample_view final sync failed: {}", cudaGetErrorString(err)));
                 }
 
                 // Evaluate persistent Karras LBVH static occupancy once for the chunk.
@@ -746,7 +1135,8 @@ namespace geosun::splat::mesh {
         }
 
         const auto t_total = std::chrono::steady_clock::now();
-        const cudaStream_t stream = core::getCurrentCUDAStream();
+        ScopedExtractCudaStream scoped_stream;
+        const cudaStream_t stream = scoped_stream.stream;
         core::CUDAStreamGuard stream_guard(stream);
         if (progress) {
             progress({MeshStage::Extracting, 2.0f, "Filtering Gaussians for surface extraction"});
@@ -835,8 +1225,8 @@ namespace geosun::splat::mesh {
         const auto t_samples = std::chrono::steady_clock::now();
         const float dedup_factor =
             (settings.preset == MeshQualityPreset::Fast)
-                ? 0.55f
-                : ((settings.preset == MeshQualityPreset::High) ? 0.35f : 0.45f);
+                ? 1.30f
+                : ((settings.preset == MeshQualityPreset::High) ? 0.50f : 0.95f);
         std::size_t first_open_vertex = 0u;
         const std::vector<glm::dvec3> sample_pts = generate_adaptive_samples_with_cameras(
             h_means, h_scales, h_quats, h_opacities, num_splats, voxel_size, dedup_factor,
@@ -870,17 +1260,6 @@ namespace geosun::splat::mesh {
             mesh_views.push_back(make_mesh_camera_view(*cam, dims_res->first, dims_res->second));
         }
 
-        const auto t_masks = std::chrono::steady_clock::now();
-        auto cached_masks_res = preload_classified_masks(scene.cameras, extract_dims, scene.mask_mode, stream, stop);
-        if (!cached_masks_res) {
-            return std::unexpected(cached_masks_res.error());
-        }
-        std::vector<CachedViewMask> cached_masks = std::move(*cached_masks_res);
-        if (scene.mask_mode != core::param::MaskMode::None) {
-            LOG_INFO("Mesh: preloaded classified masks for {} views in {:.2f}s",
-                     scene.cameras.size(), elapsed_s(t_masks));
-        }
-
         cuda::AdaptiveSampleParams sample_params;
         sample_params.band_pixels = settings.band_pixels;
         sample_params.iso_level = settings.camera_vote_iso;
@@ -898,7 +1277,6 @@ namespace geosun::splat::mesh {
             scene.cameras,
             extract_dims,
             mesh_views,
-            cached_masks,
             scene.mask_mode,
             sample_params,
             stream,
@@ -914,9 +1292,6 @@ namespace geosun::splat::mesh {
         }
         LOG_INFO("Mesh: BAND + static occupancy sampled in {:.2f}s", elapsed_s(t_sample_occ));
         std::vector<float>().swap(sample_xyz);
-        if (settings.bisect_iters == 0) {
-            std::vector<CachedViewMask>().swap(cached_masks);
-        }
 
         // Camera anchors at [first_open_vertex, total) stay strictly open (occ = 0, known).
         std::vector<float> occ(sample_pts.size(), 0.0f);
@@ -955,7 +1330,6 @@ namespace geosun::splat::mesh {
                     scene.cameras,
                     extract_dims,
                     mesh_views,
-                    cached_masks,
                     scene.mask_mode,
                     sample_params,
                     stream,
@@ -976,7 +1350,6 @@ namespace geosun::splat::mesh {
 
         const auto t_del = std::chrono::steady_clock::now();
         auto surface_res = run_exact_delaunay_surface(sample_pts, occ, unknown_flags, del_opts, stop);
-        std::vector<CachedViewMask>().swap(cached_masks);
         if (!surface_res) {
             return std::unexpected(surface_res.error());
         }

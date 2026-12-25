@@ -39,8 +39,8 @@ namespace geosun::splat::mesh {
         bool respect_roi_cropbox = true;
 
         // Image resolution caps (0 = full native resolution).
-        int extract_max_width = 1600;
-        int texture_max_width = 0;
+        int extract_max_width = 1280;
+        int texture_max_width = 2048;
 
         // Adaptive BAND extraction and Delaunay surface reconstruction.
         float voxel_size = 0.0f;      // 0 = auto-derive from spatial splat spacing
@@ -50,7 +50,7 @@ namespace geosun::splat::mesh {
         float camera_vote_iso = 0.5f; // visibility / carve / unknown occupancy voting threshold in (0, 1)
         float deep_weight = 0.01f;    // occluded behind-surface vote weight in (0, 1]
         float clean_threshold = 0.2f; // free-space carving threshold in (0, 1]
-        int bisect_iters = 3;
+        int bisect_iters = 1;
 
         // Geometry cleanup and simplification.
         bool fill_small_holes = true;

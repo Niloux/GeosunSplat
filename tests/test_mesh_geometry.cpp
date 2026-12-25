@@ -53,8 +53,9 @@ namespace {
 
     TEST(MeshSettingsTest, PresetsAndValidation) {
         const mesh::SplatMeshSettings defaults;
-        EXPECT_EQ(defaults.extract_max_width, 1600);
-        EXPECT_EQ(defaults.texture_max_width, 0);
+        EXPECT_EQ(defaults.extract_max_width, 1280);
+        EXPECT_EQ(defaults.texture_max_width, 2048);
+        EXPECT_EQ(defaults.bisect_iters, 1);
         EXPECT_FLOAT_EQ(defaults.band_pixels, 4.0f);
         EXPECT_FLOAT_EQ(defaults.iso_level, 0.4f);
         EXPECT_FLOAT_EQ(defaults.camera_vote_iso, 0.5f);
@@ -62,6 +63,10 @@ namespace {
         EXPECT_FLOAT_EQ(defaults.clean_threshold, 0.2f);
         EXPECT_TRUE(defaults.osgb_write_metadata);
         EXPECT_TRUE(defaults.validate().has_value());
+
+        const auto high = mesh::SplatMeshSettings::from_preset(mesh::MeshQualityPreset::High);
+        EXPECT_EQ(high.texture_max_width, 0);
+        EXPECT_EQ(high.bisect_iters, 3);
 
         for (const auto preset : {
                  mesh::MeshQualityPreset::Fast,
@@ -1555,6 +1560,71 @@ namespace {
             EXPECT_FALSE(nfs::exists(out_path, ec));
         }
         nfs::remove(out_path, ec);
+    }
+
+    TEST(MeshSimplifyTest, ParallelSpatialWorldErrorIsWatertight) {
+        // Closed torus with 520x520 = 540,800 faces (> 500k parallel threshold) and 0 boundary edges.
+        constexpr int kNu = 520;
+        constexpr int kNv = 520;
+        constexpr double kR = 4.0;
+        constexpr double kr = 1.2;
+        mesh::TriangleMesh torus;
+        torus.vertices.reserve(static_cast<std::size_t>(kNu) * static_cast<std::size_t>(kNv));
+        torus.faces.reserve(2u * static_cast<std::size_t>(kNu) * static_cast<std::size_t>(kNv));
+        for (int iv = 0; iv < kNv; ++iv) {
+            const double v = (2.0 * std::numbers::pi * static_cast<double>(iv)) / static_cast<double>(kNv);
+            const double cv = std::cos(v);
+            const double sv = std::sin(v);
+            for (int iu = 0; iu < kNu; ++iu) {
+                const double u = (2.0 * std::numbers::pi * static_cast<double>(iu)) / static_cast<double>(kNu);
+                const double rad = kR + kr * cv;
+                torus.vertices.emplace_back(
+                    static_cast<float>(rad * std::cos(u)),
+                    static_cast<float>(rad * std::sin(u)),
+                    static_cast<float>(kr * sv));
+            }
+        }
+        auto vid = [](const int iu, const int iv) -> std::uint32_t {
+            return static_cast<std::uint32_t>((iv % kNv) * kNu + (iu % kNu));
+        };
+        for (int iv = 0; iv < kNv; ++iv) {
+            for (int iu = 0; iu < kNu; ++iu) {
+                const std::uint32_t a = vid(iu, iv);
+                const std::uint32_t b = vid(iu + 1, iv);
+                const std::uint32_t c = vid(iu + 1, iv + 1);
+                const std::uint32_t d = vid(iu, iv + 1);
+                torus.faces.emplace_back(a, b, c);
+                torus.faces.emplace_back(a, c, d);
+            }
+        }
+        ASSERT_EQ(torus.faces.size(), 540800u);
+
+        const auto res = mesh::simplify_mesh_world_error(torus, 0.02f, 4u, {}, /*prune_islands=*/true);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        EXPECT_LT(torus.faces.size(), 100000u) << "Parallel spatial QEM should heavily decimate smooth torus";
+        EXPECT_GT(torus.faces.size(), 200u);
+
+        // Verify strictly 0 boundary edges (every undirected edge shared by >= 2 faces): no seam cracks.
+        std::vector<std::uint64_t> edges;
+        edges.reserve(torus.faces.size() * 3u);
+        for (const auto& f : torus.faces) {
+            edges.push_back(mesh::edge_key(f.x, f.y));
+            edges.push_back(mesh::edge_key(f.y, f.z));
+            edges.push_back(mesh::edge_key(f.z, f.x));
+        }
+        std::sort(edges.begin(), edges.end());
+        std::size_t open_edges = 0u;
+        for (std::size_t i = 0; i < edges.size();) {
+            std::size_t j = i + 1u;
+            while (j < edges.size() && edges[j] == edges[i]) {
+                ++j;
+            }
+            if (j - i == 1u) {
+                ++open_edges;
+            }
+            i = j;
+        }
+        EXPECT_EQ(open_edges, 0u) << "Parallel spatial QEM must remain strictly watertight across bucket seams";
     }
 
 } // namespace

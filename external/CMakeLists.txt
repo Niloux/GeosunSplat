@@ -25,21 +25,4 @@ if(GSPLAT_ENABLE_MESH)
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
         target_compile_options(gsplat_delaunay PRIVATE -w -frounding-math -ffp-contract=off)
     endif()
-
-    # jpcy/xatlas (MIT, embedded thekla_atlas/Fast-BVH MIT & OpenNL BSD-3 notices).
-    # Disable internal threading so outer TBB pool governs concurrency.
-    add_library(gsplat_xatlas STATIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/xatlas/xatlas.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/xatlas/xatlas.h
-    )
-    target_include_directories(gsplat_xatlas PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/xatlas
-    )
-    target_compile_features(gsplat_xatlas PUBLIC cxx_std_17)
-    target_compile_definitions(gsplat_xatlas PRIVATE XA_MULTITHREADED=0)
-    if(MSVC)
-        target_compile_options(gsplat_xatlas PRIVATE /W0)
-    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-        target_compile_options(gsplat_xatlas PRIVATE -w)
-    endif()
 endif()
