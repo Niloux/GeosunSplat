@@ -24,10 +24,14 @@
 #include <vector>
 
 #ifdef GSPLAT_ENABLE_GUI
+#include "core/image_io.hpp"
+#include "gui/mesh_viewer/d3d11_mesh_renderer.hpp"
 #include "gui/mesh_viewer/mesh_render_types.hpp"
 #include "gui/mesh_viewer/osgb_lod_streamer.hpp"
 #include "gui/nav_camera.hpp"
+#include <d3d11.h>
 #include <glm/gtc/matrix_transform.hpp>
+#include <wrl/client.h>
 #include <thread>
 #include <unordered_map>
 #endif
@@ -2232,6 +2236,404 @@ namespace {
         streamer.shutdown(uploader);
         EXPECT_TRUE(uploader.live_handles.empty());
         EXPECT_EQ(streamer.stats().gpu_bytes, 0u);
+    }
+
+    // -------------------------------------------------------------------------
+    // D3D11MeshRendererTest (headless WARP device)
+    // -------------------------------------------------------------------------
+
+    mesh::OsgbParsedTile make_facing_quad_tile(
+        const float x_min,
+        const float x_max,
+        const float y_min,
+        const float y_max,
+        const float z,
+        const glm::u8vec4 color,
+        const int texture_index = -1,
+        const bool with_vertex_colors = true,
+        const bool with_normals = true) {
+        mesh::OsgbParsedTile tile;
+        tile.has_bounds = true;
+        tile.world_aabb_min = glm::dvec3(x_min, y_min, z);
+        tile.world_aabb_max = glm::dvec3(x_max, y_max, z);
+
+        mesh::OsgbDrawBatch batch;
+        batch.world_transform = glm::dmat4(1.0);
+        batch.local_origin = glm::dvec3(0.0);
+        // Outward-facing CCW toward -Z_cam in OpenCV (+X right, +Y down, +Z forward):
+        // top-left -> bottom-left -> bottom-right -> top-right.
+        batch.positions = {
+            {x_min, y_min, z},
+            {x_min, y_max, z},
+            {x_max, y_max, z},
+            {x_max, y_min, z},
+        };
+        if (with_normals) {
+            batch.normals = {
+                {0.0f, 0.0f, -1.0f},
+                {0.0f, 0.0f, -1.0f},
+                {0.0f, 0.0f, -1.0f},
+                {0.0f, 0.0f, -1.0f},
+            };
+        }
+        // D3D11 top-left UV convention (matching osgb_reader's flipped output):
+        // v = 0 at top (y_min), v = 1 at bottom (y_max).
+        batch.uvs = {
+            {0.0f, 0.0f},
+            {0.0f, 1.0f},
+            {1.0f, 1.0f},
+            {1.0f, 0.0f},
+        };
+        if (with_vertex_colors) {
+            batch.colors = {color, color, color, color};
+            batch.has_vertex_colors = true;
+        }
+        batch.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        batch.texture_index = texture_index;
+        batch.world_aabb_min = tile.world_aabb_min;
+        batch.world_aabb_max = tile.world_aabb_max;
+        tile.batches.push_back(std::move(batch));
+        return tile;
+    }
+
+    glm::u8vec4 sample_rgba(const std::vector<std::uint8_t>& rgba, const int w, const int x, const int y) {
+        const std::size_t off = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 4u;
+        return glm::u8vec4(rgba[off + 0u], rgba[off + 1u], rgba[off + 2u], rgba[off + 3u]);
+    }
+
+    TEST(D3D11MeshRendererTest, RendersTexturedShadedNormalLodWireframeAndVFlip) {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
+        D3D_FEATURE_LEVEL created_level{};
+        const HRESULT hr = D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_WARP,
+            nullptr,
+            0u,
+            levels,
+            2u,
+            D3D11_SDK_VERSION,
+            &device,
+            &created_level,
+            &context);
+        ASSERT_TRUE(SUCCEEDED(hr)) << "Failed to create WARP D3D11 device: 0x" << std::hex << hr;
+
+        gui::D3D11MeshRenderer renderer;
+        std::string err;
+        ASSERT_TRUE(renderer.initialize(device.Get(), context.Get(), err)) << err;
+        EXPECT_TRUE(renderer.initialized());
+
+        // Camera at origin looking along +Z in OpenCV coordinates (+X right, +Y down, +Z forward).
+        constexpr int kW = 200;
+        constexpr int kH = 150;
+        gui::MeshCameraParams cam{};
+        cam.r_w2c = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+        cam.cam_world = glm::dvec3(0.0, 0.0, 0.0);
+        cam.fx = 150.0f;
+        cam.fy = 150.0f;
+        cam.cx = 100.0f;
+        cam.cy = 75.0f;
+        cam.width = kW;
+        cam.height = kH;
+        cam.near_z = 0.1f;
+
+        gui::MeshRenderSettings settings{};
+        settings.bg_rgb = {0.0f, 0.0f, 0.0f};
+
+        std::vector<std::uint8_t> rgba;
+        int rw = 0;
+        int rh = 0;
+
+        // 1. Textured quad with top-half red (255,0,0,255) and bottom-half blue (0,0,255,255)
+        //    in D3D11 top-left order matching osgb_reader's output (no double V-flip!).
+        mesh::OsgbParsedTile tex_tile = make_facing_quad_tile(
+            -1.0f, 1.0f, -1.0f, 1.0f, 2.0f, glm::u8vec4(255u), 0, true, true);
+        mesh::OsgbTexturePayload tex;
+        tex.format = mesh::OsgbTextureFormat::Rgba8;
+        tex.width = 4u;
+        tex.height = 4u;
+        tex.mips.push_back(mesh::OsgbMipLevel{
+            .width = 4u,
+            .height = 4u,
+            .row_pitch = 16u,
+            .byte_offset = 0u,
+            .byte_size = 64u,
+        });
+        tex.bytes.resize(64u);
+        for (std::uint32_t y = 0u; y < 4u; ++y) {
+            for (std::uint32_t x = 0u; x < 4u; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * 4u + x) * 4u;
+                tex.bytes[off + 0u] = (y < 2u) ? 255u : 0u;
+                tex.bytes[off + 1u] = 0u;
+                tex.bytes[off + 2u] = (y >= 2u) ? 255u : 0u;
+                tex.bytes[off + 3u] = 255u;
+            }
+        }
+        tex_tile.textures.push_back(std::move(tex));
+
+        std::size_t tex_bytes = 0u;
+        const auto tex_handle = renderer.upload_tile(std::move(tex_tile), tex_bytes);
+        ASSERT_TRUE(tex_handle.has_value()) << tex_handle.error();
+        EXPECT_GT(tex_bytes, 0u);
+
+        // Save/restore D3D11 state verification: bind a dummy RTV and viewport before render().
+        D3D11_TEXTURE2D_DESC dummy_desc{};
+        dummy_desc.Width = 32u;
+        dummy_desc.Height = 32u;
+        dummy_desc.MipLevels = 1u;
+        dummy_desc.ArraySize = 1u;
+        dummy_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        dummy_desc.SampleDesc.Count = 1u;
+        dummy_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> dummy_tex;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> dummy_rtv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> dummy_srv;
+        ASSERT_TRUE(SUCCEEDED(device->CreateTexture2D(&dummy_desc, nullptr, &dummy_tex)));
+        ASSERT_TRUE(SUCCEEDED(device->CreateRenderTargetView(dummy_tex.Get(), nullptr, &dummy_rtv)));
+        ASSERT_TRUE(SUCCEEDED(device->CreateShaderResourceView(dummy_tex.Get(), nullptr, &dummy_srv)));
+        ID3D11RenderTargetView* dummy_rtv_ptr = dummy_rtv.Get();
+        context->OMSetRenderTargets(1u, &dummy_rtv_ptr, nullptr);
+        D3D11_VIEWPORT dummy_vp{};
+        dummy_vp.TopLeftX = 3.0f;
+        dummy_vp.TopLeftY = 5.0f;
+        dummy_vp.Width = 17.0f;
+        dummy_vp.Height = 19.0f;
+        dummy_vp.MinDepth = 0.0f;
+        dummy_vp.MaxDepth = 1.0f;
+        context->RSSetViewports(1u, &dummy_vp);
+
+        const gui::OsgbDrawItem tex_draw{.gpu_handle = *tex_handle, .lod_depth = 0};
+        settings.display_mode = gui::MeshDisplayMode::Textured;
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&tex_draw, 1u), err)) << err;
+        EXPECT_TRUE(renderer.valid());
+        EXPECT_NE(renderer.srv(), nullptr);
+        EXPECT_EQ(renderer.imgui_tex_id(), reinterpret_cast<void*>(renderer.srv()));
+        EXPECT_EQ(renderer.width(), kW);
+        EXPECT_EQ(renderer.height(), kH);
+        EXPECT_NEAR(renderer.uv_max_x(), (static_cast<float>(kW) - 0.5f) / 256.0f, 1e-5f);
+        EXPECT_NEAR(renderer.uv_max_y(), (static_cast<float>(kH) - 0.5f) / 256.0f, 1e-5f);
+        EXPECT_EQ(renderer.last_rendered_triangles(), 2u);
+
+        // Verify caller RTV, viewport restored and PS SRV slot 0 unbound.
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> after_rtv;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> after_dsv;
+        context->OMGetRenderTargets(1u, &after_rtv, &after_dsv);
+        EXPECT_EQ(after_rtv.Get(), dummy_rtv.Get());
+        EXPECT_EQ(after_dsv.Get(), nullptr);
+        D3D11_VIEWPORT after_vp{};
+        UINT vp_count = 1u;
+        context->RSGetViewports(&vp_count, &after_vp);
+        EXPECT_EQ(vp_count, 1u);
+        EXPECT_FLOAT_EQ(after_vp.TopLeftX, dummy_vp.TopLeftX);
+        EXPECT_FLOAT_EQ(after_vp.TopLeftY, dummy_vp.TopLeftY);
+        EXPECT_FLOAT_EQ(after_vp.Width, dummy_vp.Width);
+        EXPECT_FLOAT_EQ(after_vp.Height, dummy_vp.Height);
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> after_srv;
+        context->PSGetShaderResources(0u, 1u, &after_srv);
+        EXPECT_EQ(after_srv.Get(), nullptr);
+
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        ASSERT_EQ(rw, kW);
+        ASSERT_EQ(rh, kH);
+        const glm::u8vec4 upper_px = sample_rgba(rgba, rw, 100, 40);
+        const glm::u8vec4 lower_px = sample_rgba(rgba, rw, 100, 110);
+        EXPECT_GT(upper_px.r, 220u);
+        EXPECT_LT(upper_px.g, 30u);
+        EXPECT_LT(upper_px.b, 30u);
+        EXPECT_GT(lower_px.b, 220u);
+        EXPECT_LT(lower_px.r, 30u);
+        EXPECT_LT(lower_px.g, 30u);
+
+        // 2. Backface culling check matching OpenCV +Y down screen handedness:
+        //    Left triangle (x in [-1.1, -0.1]) has outward CCW winding toward -Z_cam.
+        //    Right triangle (x in [0.1, 1.1]) has reversed CW winding away from camera.
+        mesh::OsgbParsedTile cull_tile;
+        mesh::OsgbDrawBatch cull_batch;
+        cull_batch.world_transform = glm::dmat4(1.0);
+        cull_batch.positions = {
+            // Left triangle: top -> bottom-left -> bottom-right (e1 x e2 -> -Z_cam)
+            {-0.6f, -0.6f, 2.0f},
+            {-1.1f, 0.6f, 2.0f},
+            {-0.1f, 0.6f, 2.0f},
+            // Right triangle: top -> bottom-right -> bottom-left (e1 x e2 -> +Z_cam)
+            {0.6f, -0.6f, 2.0f},
+            {1.1f, 0.6f, 2.0f},
+            {0.1f, 0.6f, 2.0f},
+        };
+        cull_batch.colors = std::vector<glm::u8vec4>(6u, glm::u8vec4(255u, 0u, 255u, 255u));
+        cull_batch.has_vertex_colors = true;
+        cull_batch.indices = {0u, 1u, 2u, 3u, 4u, 5u};
+        cull_batch.texture_index = -1;
+        cull_tile.batches.push_back(std::move(cull_batch));
+
+        std::size_t cull_bytes = 0u;
+        const auto cull_handle = renderer.upload_tile(std::move(cull_tile), cull_bytes);
+        ASSERT_TRUE(cull_handle.has_value()) << cull_handle.error();
+        const gui::OsgbDrawItem cull_draw{.gpu_handle = *cull_handle, .lod_depth = 0};
+        settings.display_mode = gui::MeshDisplayMode::Textured;
+        settings.backface_culling = true;
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&cull_draw, 1u), err)) << err;
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        // Centroids: x = +/-0.6, y = +0.2, z = 2.0 -> screen (100 +/- 45, 75 + 15) = (55, 90) and (145, 90).
+        const glm::u8vec4 left_tri_px = sample_rgba(rgba, rw, 55, 90);
+        const glm::u8vec4 right_tri_px = sample_rgba(rgba, rw, 145, 90);
+        EXPECT_GT(left_tri_px.r, 200u);
+        EXPECT_GT(left_tri_px.b, 200u);
+        EXPECT_LT(right_tri_px.r, 5u);
+        EXPECT_LT(right_tri_px.g, 5u);
+        EXPECT_LT(right_tri_px.b, 5u);
+
+        settings.backface_culling = false;
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&cull_draw, 1u), err)) << err;
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        EXPECT_GT(sample_rgba(rgba, rw, 145, 90).r, 200u);
+
+        // 3. Reversed-Z depth ordering independent of draw order.
+        std::size_t far_bytes = 0u;
+        std::size_t near_bytes = 0u;
+        const auto far_red = renderer.upload_tile(
+            make_facing_quad_tile(-2.0f, 2.0f, -2.0f, 2.0f, 5.0f, glm::u8vec4(255u, 0u, 0u, 255u)),
+            far_bytes);
+        const auto near_green = renderer.upload_tile(
+            make_facing_quad_tile(-1.0f, 1.0f, -1.0f, 1.0f, 2.0f, glm::u8vec4(0u, 255u, 0u, 255u)),
+            near_bytes);
+        ASSERT_TRUE(far_red.has_value()) << far_red.error();
+        ASSERT_TRUE(near_green.has_value()) << near_green.error();
+
+        const gui::OsgbDrawItem order_far_first[2] = {
+            {.gpu_handle = *far_red, .lod_depth = 0},
+            {.gpu_handle = *near_green, .lod_depth = 0},
+        };
+        const gui::OsgbDrawItem order_near_first[2] = {
+            {.gpu_handle = *near_green, .lod_depth = 0},
+            {.gpu_handle = *far_red, .lod_depth = 0},
+        };
+        for (const auto* order : {order_far_first, order_near_first}) {
+            ASSERT_TRUE(renderer.render(cam, settings, std::span(order, 2u), err)) << err;
+            ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+            const glm::u8vec4 center = sample_rgba(rgba, rw, 100, 75);
+            EXPECT_GT(center.g, 220u);
+            EXPECT_LT(center.r, 30u);
+            EXPECT_LT(center.b, 30u);
+        }
+
+        // 4. Native BC1 (DXT1) single 4x4 block upload (solid bright cyan RGB565 0x07FF)
+        //    and explicit rejection of non-4-aligned BC1 dimensions.
+        mesh::OsgbParsedTile bc1_tile = make_facing_quad_tile(
+            -1.0f, 1.0f, -1.0f, 1.0f, 2.0f, glm::u8vec4(255u), 0, true, true);
+        mesh::OsgbTexturePayload bc1_tex;
+        bc1_tex.format = mesh::OsgbTextureFormat::Bc1;
+        bc1_tex.width = 4u;
+        bc1_tex.height = 4u;
+        bc1_tex.mips.push_back(mesh::OsgbMipLevel{
+            .width = 4u,
+            .height = 4u,
+            .row_pitch = 8u,
+            .byte_offset = 0u,
+            .byte_size = 8u,
+        });
+        bc1_tex.bytes = {0xFFu, 0x07u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+        bc1_tile.textures.push_back(std::move(bc1_tex));
+
+        std::size_t bc1_bytes = 0u;
+        const auto bc1_handle = renderer.upload_tile(std::move(bc1_tile), bc1_bytes);
+        ASSERT_TRUE(bc1_handle.has_value()) << bc1_handle.error();
+        EXPECT_GT(bc1_bytes, 0u);
+        const gui::OsgbDrawItem bc1_draw{.gpu_handle = *bc1_handle, .lod_depth = 0};
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&bc1_draw, 1u), err)) << err;
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        const glm::u8vec4 bc1_px = sample_rgba(rgba, rw, 100, 75);
+        EXPECT_LT(bc1_px.r, 30u);
+        EXPECT_GT(bc1_px.g, 220u);
+        EXPECT_GT(bc1_px.b, 220u);
+
+        const std::size_t gpu_bytes_before_bad = renderer.total_gpu_bytes();
+        mesh::OsgbParsedTile bad_bc1_tile = make_facing_quad_tile(
+            -1.0f, 1.0f, -1.0f, 1.0f, 2.0f, glm::u8vec4(255u), 0, true, true);
+        mesh::OsgbTexturePayload bad_bc1_tex;
+        bad_bc1_tex.format = mesh::OsgbTextureFormat::Bc1;
+        bad_bc1_tex.width = 6u;
+        bad_bc1_tex.height = 4u;
+        bad_bc1_tex.mips.push_back(mesh::OsgbMipLevel{
+            .width = 6u,
+            .height = 4u,
+            .row_pitch = 16u,
+            .byte_offset = 0u,
+            .byte_size = 16u,
+        });
+        bad_bc1_tex.bytes.assign(16u, 0u);
+        bad_bc1_tile.textures.push_back(std::move(bad_bc1_tex));
+        std::size_t bad_bytes = 0u;
+        const auto bad_bc1_handle = renderer.upload_tile(std::move(bad_bc1_tile), bad_bytes);
+        EXPECT_FALSE(bad_bc1_handle.has_value());
+        EXPECT_EQ(renderer.total_gpu_bytes(), gpu_bytes_before_bad);
+
+        // 5. Shaded, Normal, LodLevel (distinct lod_depth colors), wireframe overlay, and upload_ply.
+        settings.display_mode = gui::MeshDisplayMode::Shaded;
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&tex_draw, 1u), err)) << err;
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        const glm::u8vec4 shaded_px = sample_rgba(rgba, rw, 100, 75);
+        EXPECT_GT(shaded_px.r, 80u);
+        EXPECT_GT(shaded_px.g, 80u);
+        EXPECT_GT(shaded_px.b, 80u);
+
+        settings.display_mode = gui::MeshDisplayMode::Normal;
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&tex_draw, 1u), err)) << err;
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        const glm::u8vec4 normal_px = sample_rgba(rgba, rw, 100, 75);
+        // World normal (0, 0, -1) -> n * 0.5 + 0.5 = (0.5, 0.5, 0.0).
+        EXPECT_NEAR(normal_px.r, 128, 12);
+        EXPECT_NEAR(normal_px.g, 128, 12);
+        EXPECT_LT(normal_px.b, 20u);
+
+        settings.display_mode = gui::MeshDisplayMode::LodLevel;
+        const gui::OsgbDrawItem lod0{.gpu_handle = *tex_handle, .lod_depth = 0};
+        const gui::OsgbDrawItem lod1{.gpu_handle = *tex_handle, .lod_depth = 1};
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&lod0, 1u), err)) << err;
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        const glm::u8vec4 lod0_px = sample_rgba(rgba, rw, 100, 75);
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&lod1, 1u), err)) << err;
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        const glm::u8vec4 lod1_px = sample_rgba(rgba, rw, 100, 75);
+        EXPECT_NE(lod0_px, lod1_px);
+
+        settings.display_mode = gui::MeshDisplayMode::Shaded;
+        settings.wireframe_overlay = true;
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&tex_draw, 1u), err)) << err;
+        settings.wireframe_overlay = false;
+
+        mesh::LoadedPlyMesh ply;
+        ply.mesh.vertices = {{-1.0f, -1.0f, 2.0f}, {-1.0f, 1.0f, 2.0f}, {1.0f, 1.0f, 2.0f}};
+        ply.mesh.normals = {{0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, -1.0f}};
+        ply.mesh.colors = {{240u, 180u, 40u}, {240u, 180u, 40u}, {240u, 180u, 40u}};
+        ply.mesh.faces = {{0u, 1u, 2u}};
+        ply.has_vertex_colors = true;
+        std::size_t ply_bytes = 0u;
+        const auto ply_handle = renderer.upload_ply(ply, ply_bytes);
+        ASSERT_TRUE(ply_handle.has_value()) << ply_handle.error();
+        const gui::OsgbDrawItem ply_draw{.gpu_handle = *ply_handle, .lod_depth = 0};
+        settings.display_mode = gui::MeshDisplayMode::Textured;
+        ASSERT_TRUE(renderer.render(cam, settings, std::span(&ply_draw, 1u), err)) << err;
+        ASSERT_TRUE(renderer.readback_rgba8(rgba, rw, rh));
+        const glm::u8vec4 ply_px = sample_rgba(rgba, rw, 70, 105);
+        EXPECT_GT(ply_px.r, 200u);
+        EXPECT_GT(ply_px.g, 150u);
+        EXPECT_LT(ply_px.b, 70u);
+
+        // 6. Save PNG screenshot under Chinese UTF-8 path.
+        ScopedTempDir temp("d3d11_shot");
+        const fs::path shot_path = temp.path / geosun::splat::core::utf8_to_path("截屏测试/shot.png");
+        ASSERT_TRUE(renderer.save_screenshot_png(shot_path, err)) << err;
+        EXPECT_TRUE(nfs::exists(shot_path));
+        const auto [pw, ph, pc] = geosun::splat::core::get_image_info(shot_path);
+        EXPECT_EQ(pw, kW);
+        EXPECT_EQ(ph, kH);
+        EXPECT_EQ(pc, 4);
+
+        renderer.shutdown();
+        EXPECT_FALSE(renderer.initialized());
+        EXPECT_EQ(renderer.total_gpu_bytes(), 0u);
     }
 
 #endif // GSPLAT_ENABLE_GUI

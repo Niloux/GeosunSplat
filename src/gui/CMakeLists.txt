@@ -61,11 +61,13 @@ if(GSPLAT_ENABLE_MESH)
         mesh_flow.cpp
         mesh_modal.hpp
         mesh_modal.cpp
+        mesh_viewer/d3d11_mesh_renderer.hpp
+        mesh_viewer/d3d11_mesh_renderer.cpp
         mesh_viewer/mesh_render_types.hpp
         mesh_viewer/osgb_lod_streamer.hpp
         mesh_viewer/osgb_lod_streamer.cpp
     )
-    target_link_libraries(gsplat_gui PRIVATE gsplat_mesh)
+    target_link_libraries(gsplat_gui PRIVATE gsplat_mesh d3dcompiler)
 endif()
 
 target_include_directories(gsplat_gui
