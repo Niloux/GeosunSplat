@@ -50,6 +50,8 @@ add_library(gsplat_mesh STATIC
     texture/texture_bake.cpp
     texture/uv_unwrap.cpp
     export/ply_writer.cpp
+    export/osgb_writer.cpp
+    mesh_pipeline.cpp
 )
 
 set_target_properties(gsplat_mesh PROPERTIES
@@ -62,6 +64,9 @@ target_include_directories(gsplat_mesh
     PUBLIC
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_BINARY_DIR}/include
+)
+target_include_directories(gsplat_mesh SYSTEM PRIVATE
+    ${CMAKE_SOURCE_DIR}/external
 )
 
 target_link_libraries(gsplat_mesh

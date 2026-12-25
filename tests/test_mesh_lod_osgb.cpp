@@ -1,22 +1,37 @@
 /* SPDX-FileCopyrightText: 2026 Geosun
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "mesh/export/osgb_writer.hpp"
 #include "mesh/lod/mesh_clipper.hpp"
 #include "mesh/lod/quadtree_hlod.hpp"
 #include "mesh/mesh_settings.hpp"
 #include "mesh/mesh_types.hpp"
+#include "mesh/texture/page_store.hpp"
+
+#include "core/native_fs.hpp"
+#include "core/path_utils.hpp"
 
 #include <gtest/gtest.h>
+#include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <map>
+#include <memory>
 #include <numbers>
 #include <set>
 #include <stop_token>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -639,4 +654,968 @@ TEST(QuadtreeHlodTest, WeldPreservesOpposingNormalsAndDistinctUvs) {
     EXPECT_GT(neg_y, 8u);
     EXPECT_GT(low_uv, 8u);
     EXPECT_GT(high_uv, 8u);
+}
+
+namespace {
+
+    namespace fs = geosun::splat::core::native_fs;
+    using geosun::splat::mesh::OsgbWriteOptions;
+    using geosun::splat::mesh::PageStore;
+
+    struct ScopedTempDir {
+        std::filesystem::path path;
+        explicit ScopedTempDir(const std::u8string& label) {
+            const auto base = fs::temp_directory_path();
+            const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+            path = base / (std::filesystem::path(label + u8"_" +
+                                                 std::u8string(reinterpret_cast<const char8_t*>(
+                                                     std::to_string(tick).c_str()))));
+            std::error_code ec;
+            fs::remove_all(path, ec);
+            fs::create_directories(path, ec);
+        }
+        ~ScopedTempDir() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+        ScopedTempDir(const ScopedTempDir&) = delete;
+        ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+    };
+
+    [[nodiscard]] std::vector<std::uint8_t> read_file_bytes(const std::filesystem::path& path) {
+        std::ifstream in;
+        if (!geosun::splat::core::open_file_for_read(path, std::ios::binary, in) || !in) {
+            return {};
+        }
+        return std::vector<std::uint8_t>(
+            std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+
+    [[nodiscard]] std::string read_file_text(const std::filesystem::path& path) {
+        const auto bytes = read_file_bytes(path);
+        return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    }
+
+    // Builds a grid mesh with `2 * nx * ny` faces offset by `origin`.
+    [[nodiscard]] TriangleMesh make_offset_textured_grid(
+        const int nx,
+        const int ny,
+        const double size_xy,
+        const glm::dvec3& origin,
+        const std::int32_t page_idx) {
+        TriangleMesh mesh;
+        const std::size_t nv = static_cast<std::size_t>(nx + 1) * static_cast<std::size_t>(ny + 1);
+        const std::size_t nf = 2u * static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+        mesh.vertices.reserve(nv);
+        mesh.normals.reserve(nv);
+        mesh.uvs.reserve(nv);
+        mesh.faces.reserve(nf);
+        mesh.face_page.assign(nf, page_idx);
+
+        for (int iy = 0; iy <= ny; ++iy) {
+            const double v = static_cast<double>(iy) / static_cast<double>(ny);
+            const double y = origin.y + (v - 0.5) * size_xy;
+            for (int ix = 0; ix <= nx; ++ix) {
+                const double u = static_cast<double>(ix) / static_cast<double>(nx);
+                const double x = origin.x + (u - 0.5) * size_xy;
+                const double z = origin.z + 0.5 * std::sin(u * 6.283185307179586);
+                mesh.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+                mesh.normals.emplace_back(0.0f, 0.0f, 1.0f);
+                mesh.uvs.emplace_back(static_cast<float>(u), static_cast<float>(v));
+            }
+        }
+        auto vid = [nx](const int ix, const int iy) -> std::uint32_t {
+            return static_cast<std::uint32_t>(iy * (nx + 1) + ix);
+        };
+        for (int iy = 0; iy < ny; ++iy) {
+            for (int ix = 0; ix < nx; ++ix) {
+                const std::uint32_t a = vid(ix, iy);
+                const std::uint32_t b = vid(ix + 1, iy);
+                const std::uint32_t c = vid(ix + 1, iy + 1);
+                const std::uint32_t d = vid(ix, iy + 1);
+                mesh.faces.emplace_back(a, b, c);
+                mesh.faces.emplace_back(a, c, d);
+            }
+        }
+        return mesh;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> make_test_rgb(const int side, const std::uint8_t r, const std::uint8_t g, const std::uint8_t b) {
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(side) * static_cast<std::size_t>(side) * 3u);
+        for (int y = 0; y < side; ++y) {
+            for (int x = 0; x < side; ++x) {
+                const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(side) + static_cast<std::size_t>(x)) * 3u;
+                const bool chk = ((x / 4) + (y / 4)) % 2 == 0;
+                rgb[i + 0u] = chk ? r : static_cast<std::uint8_t>(255u - r);
+                rgb[i + 1u] = chk ? g : static_cast<std::uint8_t>(255u - g);
+                rgb[i + 2u] = chk ? b : static_cast<std::uint8_t>(255u - b);
+            }
+        }
+        return rgb;
+    }
+
+    // Independent OSG v91 binary stream parser matching upstream OpenSceneGraph SOVERSION=91.
+    struct ParsedOsgImage {
+        std::uint32_t id = 0;
+        std::string file_name;
+        std::int32_t write_hint = -1;
+        std::int32_t decision = -1;
+        std::vector<std::uint8_t> jpeg;
+    };
+
+    struct ParsedOsgTexture {
+        std::uint32_t wrap_s = 0;
+        std::uint32_t wrap_t = 0;
+        std::uint32_t wrap_r = 0;
+        std::uint32_t min_filter = 0;
+        std::uint32_t mag_filter = 0;
+        float max_anisotropy = 0.0f;
+        std::uint32_t image_id = 0;
+    };
+
+    struct ParsedOsgGeom {
+        std::vector<std::uint32_t> indices;
+        std::vector<glm::vec3> vertices;
+        std::vector<glm::vec3> normals;
+        std::vector<glm::vec2> uvs;
+        bool has_stateset = false;
+        std::vector<std::pair<std::uint32_t, std::int32_t>> modes;
+        std::vector<std::pair<std::uint32_t, std::int32_t>> tex_modes;
+        std::uint32_t tex_id = 0;
+    };
+
+    struct ParsedOsgPagedLod {
+        std::int32_t center_mode = -1;
+        glm::dvec3 center{0.0};
+        double radius = 0.0;
+        std::int32_t range_mode = -1;
+        std::vector<std::pair<float, float>> ranges;
+        std::string db_path;
+        std::uint32_t num_unexpirable = 0;
+        std::vector<std::string> file_names;
+        std::vector<std::pair<float, float>> priorities;
+        std::size_t inline_child_count = 0;
+        std::vector<ParsedOsgGeom> inline_geoms;
+    };
+
+    struct ParsedOsgScene {
+        std::uint32_t header_low = 0;
+        std::uint32_t header_high = 0;
+        std::uint32_t write_type = 0;
+        std::uint32_t version = 0;
+        std::uint32_t attributes = 0;
+        std::string compressor;
+        std::string root_class;
+        std::vector<glm::dmat4> matrices;
+        std::vector<ParsedOsgPagedLod> paged_lods;
+        std::size_t geode_count = 0;
+        std::vector<ParsedOsgGeom> all_geoms;
+        std::vector<ParsedOsgTexture> textures;
+        std::vector<ParsedOsgImage> images;
+        std::size_t trailing_bytes = 0;
+    };
+
+    class OsgV91TestReader {
+    public:
+        explicit OsgV91TestReader(std::span<const std::uint8_t> data) : data_(data) {}
+
+        [[nodiscard]] std::size_t remaining() const noexcept { return data_.size() - pos_; }
+
+        template <typename T>
+        void read(T& out) {
+            ASSERT_LE(sizeof(T), remaining()) << "Truncated OSG v91 stream at offset " << pos_;
+            std::memcpy(&out, data_.data() + pos_, sizeof(T));
+            pos_ += sizeof(T);
+        }
+
+        void read_bytes(std::uint8_t* dst, const std::size_t n) {
+            ASSERT_LE(n, remaining()) << "Truncated OSG v91 byte array at offset " << pos_;
+            if (n > 0) {
+                std::memcpy(dst, data_.data() + pos_, n);
+                pos_ += n;
+            }
+        }
+
+        bool read_bool() {
+            std::uint8_t c = 0;
+            read(c);
+            return c != 0;
+        }
+
+        std::string read_string() {
+            std::int32_t len = 0;
+            read(len);
+            EXPECT_GE(len, 0);
+            EXPECT_LE(static_cast<std::size_t>(len), remaining());
+            std::string s(static_cast<std::size_t>(len), '\0');
+            if (len > 0) {
+                std::memcpy(s.data(), data_.data() + pos_, static_cast<std::size_t>(len));
+                pos_ += static_cast<std::size_t>(len);
+            }
+            return s;
+        }
+
+        void skip_object_fields() {
+            (void)read_string(); // Name
+            std::int32_t variance = -1;
+            read(variance);
+            EXPECT_TRUE(variance == 0 || variance == 1 || variance == 2);
+            const bool has_udc = read_bool();
+            EXPECT_FALSE(has_udc);
+        }
+
+        void skip_node_fields(const bool expect_no_stateset = true) {
+            EXPECT_FALSE(read_bool()); // InitialBound
+            EXPECT_FALSE(read_bool()); // ComputeBoundingSphereCallback
+            EXPECT_FALSE(read_bool()); // UpdateCallback
+            EXPECT_FALSE(read_bool()); // EventCallback
+            EXPECT_FALSE(read_bool()); // CullCallback
+            (void)read_bool();         // CullingActive
+            std::uint32_t mask = 0;
+            read(mask);
+            if (expect_no_stateset) {
+                EXPECT_FALSE(read_bool()); // StateSet
+            }
+        }
+
+        std::uint32_t read_image(ParsedOsgScene& scene) {
+            std::uint32_t id = 0;
+            read(id);
+            if (seen_objects_.contains(id)) {
+                return id;
+            }
+            seen_objects_.insert(id);
+            ParsedOsgImage img;
+            img.id = id;
+            img.file_name = read_string();
+            read(img.write_hint);
+            read(img.decision);
+            EXPECT_EQ(img.decision, 1) << "Expected IMAGE_INLINE_FILE (1)";
+            std::uint32_t size = 0;
+            read(size);
+            img.jpeg.resize(size);
+            read_bytes(img.jpeg.data(), size);
+            skip_object_fields();
+            scene.images.push_back(std::move(img));
+            return id;
+        }
+
+        std::uint32_t read_stateset_texture(ParsedOsgGeom& geom, ParsedOsgScene& scene) {
+            const std::string cls = read_string();
+            EXPECT_EQ(cls, "osg::StateSet");
+            std::uint32_t id = 0;
+            read(id);
+            if (seen_objects_.contains(id)) {
+                return id;
+            }
+            seen_objects_.insert(id);
+            skip_object_fields();
+            if (read_bool()) { // ModeList
+                std::uint32_t n = 0;
+                read(n);
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    std::uint32_t mode = 0;
+                    std::int32_t val = 0;
+                    read(mode);
+                    read(val);
+                    geom.modes.emplace_back(mode, val);
+                }
+            }
+            EXPECT_FALSE(read_bool()); // AttributeList
+            if (read_bool()) {         // TextureModeList
+                std::uint32_t units = 0;
+                read(units);
+                for (std::uint32_t u = 0; u < units; ++u) {
+                    std::uint32_t n = 0;
+                    read(n);
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        std::uint32_t mode = 0;
+                        std::int32_t val = 0;
+                        read(mode);
+                        read(val);
+                        geom.tex_modes.emplace_back(mode, val);
+                    }
+                }
+            }
+            if (read_bool()) { // TextureAttributeList
+                std::uint32_t units = 0;
+                read(units);
+                for (std::uint32_t u = 0; u < units; ++u) {
+                    std::uint32_t n = 0;
+                    read(n);
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        const std::string tcls = read_string();
+                        EXPECT_EQ(tcls, "osg::Texture2D");
+                        std::uint32_t tid = 0;
+                        read(tid);
+                        geom.tex_id = tid;
+                        if (!seen_objects_.contains(tid)) {
+                            seen_objects_.insert(tid);
+                            skip_object_fields();
+                            EXPECT_FALSE(read_bool()); // StateAttribute UpdateCallback
+                            EXPECT_FALSE(read_bool()); // StateAttribute EventCallback
+                            ParsedOsgTexture tex;
+                            EXPECT_TRUE(read_bool()); // WRAP_S
+                            read(tex.wrap_s);
+                            EXPECT_TRUE(read_bool()); // WRAP_T
+                            read(tex.wrap_t);
+                            EXPECT_TRUE(read_bool()); // WRAP_R
+                            read(tex.wrap_r);
+                            EXPECT_TRUE(read_bool()); // MIN_FILTER
+                            read(tex.min_filter);
+                            EXPECT_TRUE(read_bool()); // MAG_FILTER
+                            read(tex.mag_filter);
+                            read(tex.max_anisotropy);
+                            (void)read_bool(); // UseHardwareMipMapGeneration
+                            (void)read_bool(); // UnRefImageDataAfterApply
+                            (void)read_bool(); // ClientStorageHint
+                            (void)read_bool(); // ResizeNonPowerOfTwoHint
+                            double border[4] = {};
+                            for (double& b : border) {
+                                read(b);
+                            }
+                            std::int32_t border_w = 0;
+                            read(border_w);
+                            std::int32_t if_mode = 0;
+                            read(if_mode);
+                            EXPECT_FALSE(read_bool()); // InternalFormat
+                            EXPECT_FALSE(read_bool()); // SourceFormat
+                            EXPECT_FALSE(read_bool()); // SourceType
+                            (void)read_bool();         // ShadowComparison
+                            std::int32_t cmp_func = 0;
+                            read(cmp_func);
+                            EXPECT_EQ(cmp_func, 0x0203); // GL_LEQUAL
+                            std::int32_t shadow_mode = 0;
+                            read(shadow_mode);
+                            EXPECT_EQ(shadow_mode, 0x1909); // GL_LUMINANCE
+                            float shadow_amb = 0.0f;
+                            read(shadow_amb);
+                            // Texture2D fields:
+                            const bool has_img = read_bool();
+                            EXPECT_TRUE(has_img);
+                            if (has_img) {
+                                tex.image_id = read_image(scene);
+                            }
+                            std::int32_t tw = 0, th = 0;
+                            read(tw);
+                            read(th);
+                            scene.textures.push_back(tex);
+                        }
+                        std::int32_t attr_val = 0;
+                        read(attr_val);
+                        EXPECT_EQ(attr_val, 0x1);
+                    }
+                }
+            }
+            EXPECT_FALSE(read_bool()); // UniformList
+            std::int32_t render_hint = 0;
+            read(render_hint);
+            std::int32_t bin_mode = 0;
+            read(bin_mode);
+            std::int32_t bin_num = 0;
+            read(bin_num);
+            (void)read_string(); // BinName
+            (void)read_bool();   // NestRenderBins
+            EXPECT_FALSE(read_bool()); // UpdateCallback
+            EXPECT_FALSE(read_bool()); // EventCallback
+            return id;
+        }
+
+        void read_array_data(
+            std::vector<glm::vec3>* out_v3,
+            std::vector<glm::vec2>* out_v2) {
+            const bool has_array = read_bool();
+            if (has_array) {
+                std::uint32_t arr_id = 0;
+                read(arr_id);
+                std::int32_t arr_type = -1;
+                read(arr_type);
+                std::int32_t count = 0;
+                read(count);
+                EXPECT_GE(count, 0);
+                if (arr_type == 16) { // ID_VEC3_ARRAY
+                    if (out_v3 != nullptr) {
+                        out_v3->resize(static_cast<std::size_t>(count));
+                        read_bytes(
+                            reinterpret_cast<std::uint8_t*>(out_v3->data()),
+                            static_cast<std::size_t>(count) * sizeof(glm::vec3));
+                    } else {
+                        pos_ += static_cast<std::size_t>(count) * sizeof(glm::vec3);
+                    }
+                } else if (arr_type == 15) { // ID_VEC2_ARRAY
+                    if (out_v2 != nullptr) {
+                        out_v2->resize(static_cast<std::size_t>(count));
+                        read_bytes(
+                            reinterpret_cast<std::uint8_t*>(out_v2->data()),
+                            static_cast<std::size_t>(count) * sizeof(glm::vec2));
+                    } else {
+                        pos_ += static_cast<std::size_t>(count) * sizeof(glm::vec2);
+                    }
+                } else {
+                    ADD_FAILURE() << "Unexpected array type " << arr_type;
+                }
+            }
+            EXPECT_FALSE(read_bool()); // Indices
+            std::int32_t binding = 0;
+            read(binding);
+            EXPECT_EQ(binding, 4); // BIND_PER_VERTEX
+            std::int32_t normalize = 0;
+            read(normalize);
+            EXPECT_EQ(normalize, 0);
+        }
+
+        ParsedOsgGeom read_geometry(ParsedOsgScene& scene) {
+            ParsedOsgGeom geom;
+            std::uint32_t id = 0;
+            read(id);
+            seen_objects_.insert(id);
+            skip_object_fields();
+            // Drawable (v91: NO Node fields!)
+            geom.has_stateset = read_bool();
+            if (geom.has_stateset) {
+                (void)read_stateset_texture(geom, scene);
+            }
+            EXPECT_FALSE(read_bool()); // InitialBound
+            EXPECT_FALSE(read_bool()); // ComputeBoundingBoxCallback
+            EXPECT_FALSE(read_bool()); // Shape
+            (void)read_bool();         // SupportsDisplayList
+            (void)read_bool();         // UseDisplayList
+            (void)read_bool();         // UseVertexBufferObjects
+            EXPECT_FALSE(read_bool()); // UpdateCallback
+            EXPECT_FALSE(read_bool()); // EventCallback
+            EXPECT_FALSE(read_bool()); // CullCallback
+            EXPECT_FALSE(read_bool()); // DrawCallback
+
+            // Geometry (v91 < 112)
+            std::uint32_t prim_count = 0;
+            read(prim_count);
+            for (std::uint32_t p = 0; p < prim_count; ++p) {
+                std::int32_t prim_type = -1;
+                std::int32_t prim_mode = -1;
+                read(prim_type);
+                read(prim_mode);
+                EXPECT_EQ(prim_type, 54); // ID_DRAWELEMENTS_UINT
+                EXPECT_EQ(prim_mode, 4);  // GL_TRIANGLES
+                std::int32_t idx_count = 0;
+                read(idx_count);
+                EXPECT_GE(idx_count, 0);
+                const std::size_t base = geom.indices.size();
+                geom.indices.resize(base + static_cast<std::size_t>(idx_count));
+                read_bytes(
+                    reinterpret_cast<std::uint8_t*>(geom.indices.data() + base),
+                    static_cast<std::size_t>(idx_count) * sizeof(std::uint32_t));
+            }
+
+            if (read_bool()) { // VertexData
+                read_array_data(&geom.vertices, nullptr);
+            }
+            if (read_bool()) { // NormalData
+                read_array_data(&geom.normals, nullptr);
+            }
+            EXPECT_FALSE(read_bool()); // ColorData
+            EXPECT_FALSE(read_bool()); // SecondaryColorData
+            EXPECT_FALSE(read_bool()); // FogCoordData
+            if (read_bool()) {         // TexCoordData
+                std::uint32_t units = 0;
+                read(units);
+                for (std::uint32_t u = 0; u < units; ++u) {
+                    read_array_data(nullptr, u == 0 ? &geom.uvs : nullptr);
+                }
+            }
+            EXPECT_FALSE(read_bool()); // VertexAttribData
+            (void)read_bool();         // FastPathHint (1 bool byte in v91)
+            return geom;
+        }
+
+        void read_object(ParsedOsgScene& scene, ParsedOsgPagedLod* parent_plod = nullptr) {
+            const std::string cls = read_string();
+            if (scene.root_class.empty()) {
+                scene.root_class = cls;
+            }
+            if (cls == "osg::Group") {
+                std::uint32_t id = 0;
+                read(id);
+                seen_objects_.insert(id);
+                skip_object_fields();
+                skip_node_fields();
+                if (read_bool()) {
+                    std::uint32_t n = 0;
+                    read(n);
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        read_object(scene);
+                    }
+                }
+            } else if (cls == "osg::MatrixTransform") {
+                std::uint32_t id = 0;
+                read(id);
+                seen_objects_.insert(id);
+                skip_object_fields();
+                skip_node_fields();
+                if (read_bool()) { // Group children
+                    std::uint32_t n = 0;
+                    read(n);
+                    std::vector<std::size_t> child_dummy;
+                    (void)child_dummy;
+                    // ReferenceFrame and Matrix follow Group::Children in inheritance order.
+                    // Wait: in OSG, Associates order is Object -> Node -> Group -> Transform -> MatrixTransform,
+                    // so Group::Children is serialized BEFORE Transform::ReferenceFrame and MatrixTransform::Matrix!
+                    // Re-read carefully using a placeholder count stored before descending.
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        read_object(scene);
+                    }
+                }
+                std::int32_t ref_frame = -1;
+                read(ref_frame);
+                EXPECT_EQ(ref_frame, 0); // RELATIVE_RF
+                glm::dmat4 mat(0.0);
+                for (int r = 0; r < 4; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        read(mat[r][c]);
+                    }
+                }
+                scene.matrices.push_back(mat);
+            } else if (cls == "osg::PagedLOD") {
+                std::uint32_t id = 0;
+                read(id);
+                seen_objects_.insert(id);
+                skip_object_fields();
+                skip_node_fields();
+                ParsedOsgPagedLod plod;
+                read(plod.center_mode);
+                if (plod.center_mode == 1 || plod.center_mode == 2) {
+                    EXPECT_TRUE(read_bool()); // UserCenter
+                    read(plod.center.x);
+                    read(plod.center.y);
+                    read(plod.center.z);
+                    read(plod.radius);
+                } else {
+                    EXPECT_FALSE(read_bool());
+                }
+                read(plod.range_mode);
+                if (read_bool()) { // RangeList
+                    std::uint32_t n = 0;
+                    read(n);
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        float lo = 0.0f, hi = 0.0f;
+                        read(lo);
+                        read(hi);
+                        plod.ranges.emplace_back(lo, hi);
+                    }
+                }
+                // PagedLOD fields (no osg::Group!):
+                EXPECT_TRUE(read_bool()); // DatabasePath UserSerializer check always true
+                if (read_bool()) {
+                    plod.db_path = read_string();
+                }
+                read(plod.num_unexpirable);
+                (void)read_bool(); // DisableExternalChildrenPaging
+                if (read_bool()) { // RangeDataList
+                    std::uint32_t fn_count = 0;
+                    read(fn_count);
+                    for (std::uint32_t i = 0; i < fn_count; ++i) {
+                        plod.file_names.push_back(read_string());
+                    }
+                    std::uint32_t pr_count = 0;
+                    read(pr_count);
+                    for (std::uint32_t i = 0; i < pr_count; ++i) {
+                        float off = 0.0f, scl = 0.0f;
+                        read(off);
+                        read(scl);
+                        plod.priorities.emplace_back(off, scl);
+                    }
+                }
+                if (read_bool()) { // Inline Children
+                    std::uint32_t n = 0;
+                    read(n);
+                    plod.inline_child_count = n;
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        read_object(scene, &plod);
+                    }
+                }
+                scene.paged_lods.push_back(std::move(plod));
+            } else if (cls == "osg::Geode") {
+                ++scene.geode_count;
+                std::uint32_t id = 0;
+                read(id);
+                seen_objects_.insert(id);
+                skip_object_fields();
+                skip_node_fields();
+                if (read_bool()) {
+                    std::uint32_t n = 0;
+                    read(n);
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        const std::string dcls = read_string();
+                        EXPECT_EQ(dcls, "osg::Geometry");
+                        ParsedOsgGeom g = read_geometry(scene);
+                        if (parent_plod != nullptr) {
+                            parent_plod->inline_geoms.push_back(g);
+                        }
+                        scene.all_geoms.push_back(std::move(g));
+                    }
+                }
+            } else {
+                ADD_FAILURE() << "Unexpected OSG class: " << cls;
+            }
+        }
+
+    private:
+        std::span<const std::uint8_t> data_;
+        std::size_t pos_ = 0;
+        std::set<std::uint32_t> seen_objects_;
+    };
+
+    [[nodiscard]] bool gunzip_bytes(
+        const std::uint8_t* src,
+        const std::size_t src_len,
+        std::vector<std::uint8_t>& out) {
+        z_stream strm{};
+        if (inflateInit2(&strm, 15 + 32) != Z_OK) {
+            return false;
+        }
+        strm.next_in = const_cast<Bytef*>(src);
+        strm.avail_in = static_cast<uInt>(src_len);
+        std::uint8_t buf[32768];
+        int ret = Z_OK;
+        do {
+            strm.next_out = buf;
+            strm.avail_out = sizeof(buf);
+            ret = inflate(&strm, Z_NO_FLUSH);
+            if (ret != Z_OK && ret != Z_STREAM_END) {
+                inflateEnd(&strm);
+                return false;
+            }
+            const std::size_t have = sizeof(buf) - strm.avail_out;
+            out.insert(out.end(), buf, buf + have);
+        } while (ret != Z_STREAM_END);
+        inflateEnd(&strm);
+        return true;
+    }
+
+    [[nodiscard]] ParsedOsgScene parse_osgb_v91(const std::filesystem::path& path) {
+        ParsedOsgScene scene;
+        const auto raw = read_file_bytes(path);
+        EXPECT_GT(raw.size(), 24u) << "OSGB too small: " << path;
+        if (raw.size() <= 24u) {
+            return scene;
+        }
+        std::size_t off = 0;
+        auto rd_u32 = [&]() -> std::uint32_t {
+            std::uint32_t v = 0;
+            std::memcpy(&v, raw.data() + off, 4);
+            off += 4;
+            return v;
+        };
+        scene.header_low = rd_u32();
+        scene.header_high = rd_u32();
+        scene.write_type = rd_u32();
+        scene.version = rd_u32();
+        scene.attributes = rd_u32();
+        const std::uint32_t comp_len = rd_u32();
+        EXPECT_EQ(comp_len, 4u);
+        if (off + comp_len <= raw.size()) {
+            scene.compressor.assign(reinterpret_cast<const char*>(raw.data() + off), comp_len);
+            off += comp_len;
+        }
+        std::vector<std::uint8_t> inflated;
+        EXPECT_TRUE(gunzip_bytes(raw.data() + off, raw.size() - off, inflated))
+            << "gzip inflate failed for " << path;
+        OsgV91TestReader reader(inflated);
+        reader.read_object(scene);
+        scene.trailing_bytes = reader.remaining();
+        return scene;
+    }
+
+    [[nodiscard]] HlodTree make_test_hlod_tree(const glm::dvec3& origin) {
+        HlodTree tree;
+        tree.leaf_size_m = 50.0f;
+        tree.macro_tile_size_m = 100.0f;
+        tree.max_depth = 1;
+
+        HlodNode root;
+        root.id = "Tile_+000_+000";
+        root.level = 0;
+        root.macro_x = 0;
+        root.macro_y = 0;
+        root.local_origin = origin;
+        root.sphere_center = origin;
+        root.sphere_radius = 40.0;
+        root.switch_px = 768.0f;
+        // >60k faces (180 * 180 * 2 = 64,800 faces) on a SINGLE texture page (0).
+        root.mesh = make_offset_textured_grid(180, 180, 50.0, origin, 0);
+        root.children = {1, 2};
+
+        HlodNode leaf0;
+        leaf0.id = "Tile_+000_+000_L1_0";
+        leaf0.level = 1;
+        leaf0.macro_x = 0;
+        leaf0.macro_y = 0;
+        leaf0.local_origin = origin + glm::dvec3(-12.5, 0.0, 0.0);
+        leaf0.sphere_center = leaf0.local_origin;
+        leaf0.sphere_radius = 22.0;
+        leaf0.switch_px = 0.0f;
+        leaf0.mesh = make_offset_textured_grid(8, 8, 25.0, leaf0.local_origin, 0);
+
+        HlodNode leaf1;
+        leaf1.id = "Tile_+000_+000_L1_1";
+        leaf1.level = 1;
+        leaf1.macro_x = 0;
+        leaf1.macro_y = 0;
+        leaf1.local_origin = origin + glm::dvec3(12.5, 0.0, 0.0);
+        leaf1.sphere_center = leaf1.local_origin;
+        leaf1.sphere_radius = 22.0;
+        leaf1.switch_px = 0.0f;
+        leaf1.mesh = make_offset_textured_grid(8, 8, 25.0, leaf1.local_origin, 0);
+
+        tree.nodes.push_back(std::move(root));
+        tree.nodes.push_back(std::move(leaf0));
+        tree.nodes.push_back(std::move(leaf1));
+        tree.macro_roots = {0};
+        return tree;
+    }
+
+    [[nodiscard]] std::unique_ptr<PageStore> make_test_page_store(const std::filesystem::path& scratch_dir) {
+        auto store_res = PageStore::create(scratch_dir, 3u, 256u * 1024u);
+        EXPECT_TRUE(store_res.has_value()) << (store_res ? "" : store_res.error());
+        if (!store_res) {
+            return nullptr;
+        }
+        auto store = std::move(*store_res);
+        const auto rgb0 = make_test_rgb(64, 220, 40, 40);
+        const auto rgb1 = make_test_rgb(64, 40, 220, 40);
+        const auto rgb2 = make_test_rgb(64, 40, 40, 220);
+        EXPECT_TRUE(store->write_rgb_encode_jpeg(0, rgb0.data(), 64, 64, 95).has_value());
+        EXPECT_TRUE(store->write_rgb_encode_jpeg(1, rgb1.data(), 64, 64, 95).has_value());
+        EXPECT_TRUE(store->write_rgb_encode_jpeg(2, rgb2.data(), 64, 64, 95).has_value());
+        return store;
+    }
+
+} // namespace
+
+TEST(OsgbWriterTest, BinaryV91RoundTripAndZeroDuplicateJpeg) {
+    ScopedTempDir tmp(u8"osgb_v91_\u4e2d\u6587\u6d4b\u8bd5");
+    const std::filesystem::path out_dir = tmp.path / geosun::splat::core::utf8_to_path("输出目录");
+    const glm::dvec3 kOrigin(15000.0, -12000.0, 300.0);
+
+    const HlodTree tree = make_test_hlod_tree(kOrigin);
+    ASSERT_GT(tree.nodes[0].mesh.faces.size(), 60000u);
+    auto store = make_test_page_store(tmp.path);
+    ASSERT_NE(store, nullptr);
+
+    OsgbWriteOptions opts;
+    opts.write_metadata = true;
+    const auto res = geosun::splat::mesh::write_osgb_hlod_atomic(out_dir, tree, *store, opts, {}, {});
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(*res, out_dir / "Model.osgb");
+    ASSERT_TRUE(fs::exists(*res));
+
+    // Verify root Model.osgb.
+    const ParsedOsgScene model = parse_osgb_v91(*res);
+    EXPECT_EQ(model.header_low, 0x6c910ea1u);
+    EXPECT_EQ(model.header_high, 0x1afb4545u);
+    EXPECT_EQ(model.write_type, 1u);
+    EXPECT_EQ(model.version, 91u);
+    EXPECT_EQ(model.attributes, 0u);
+    EXPECT_EQ(model.compressor, "zlib");
+    EXPECT_EQ(model.root_class, "osg::Group");
+    EXPECT_EQ(model.trailing_bytes, 0u);
+    ASSERT_EQ(model.paged_lods.size(), 1u);
+    EXPECT_EQ(model.paged_lods[0].range_mode, 1); // PIXEL_SIZE_ON_SCREEN
+    EXPECT_EQ(model.paged_lods[0].inline_child_count, 0u);
+    ASSERT_EQ(model.paged_lods[0].file_names.size(), 1u);
+    EXPECT_EQ(model.paged_lods[0].file_names[0], "Data/Tile_+000_+000/Tile_+000_+000.osgb");
+    EXPECT_EQ(model.paged_lods[0].file_names[0].find('\\'), std::string::npos);
+    ASSERT_EQ(model.paged_lods[0].ranges.size(), 1u);
+    EXPECT_FLOAT_EQ(model.paged_lods[0].ranges[0].first, 0.0f);
+    EXPECT_FLOAT_EQ(model.paged_lods[0].ranges[0].second, std::numeric_limits<float>::max());
+
+    // Verify non-leaf >60k-face single-page node.
+    const auto root_path = out_dir / "Data" / "Tile_+000_+000" / "Tile_+000_+000.osgb";
+    ASSERT_TRUE(fs::exists(root_path));
+    const ParsedOsgScene root = parse_osgb_v91(root_path);
+    EXPECT_EQ(root.header_low, 0x6c910ea1u);
+    EXPECT_EQ(root.header_high, 0x1afb4545u);
+    EXPECT_EQ(root.write_type, 1u);
+    EXPECT_EQ(root.version, 91u);
+    EXPECT_EQ(root.attributes, 0u);
+    EXPECT_EQ(root.compressor, "zlib");
+    EXPECT_EQ(root.trailing_bytes, 0u);
+
+    ASSERT_EQ(root.matrices.size(), 1u);
+    EXPECT_DOUBLE_EQ(root.matrices[0][3][0], kOrigin.x);
+    EXPECT_DOUBLE_EQ(root.matrices[0][3][1], kOrigin.y);
+    EXPECT_DOUBLE_EQ(root.matrices[0][3][2], kOrigin.z);
+    EXPECT_DOUBLE_EQ(root.matrices[0][3][3], 1.0);
+
+    ASSERT_EQ(root.paged_lods.size(), 1u);
+    const auto& plod = root.paged_lods[0];
+    EXPECT_EQ(plod.center_mode, 1); // USER_DEFINED_CENTER
+    EXPECT_NEAR(plod.center.x, 0.0, 1e-9);
+    EXPECT_NEAR(plod.center.y, 0.0, 1e-9);
+    EXPECT_NEAR(plod.center.z, 0.0, 1e-9);
+    EXPECT_NEAR(plod.radius, 40.0, 1e-9);
+    EXPECT_EQ(plod.range_mode, 1); // PIXEL_SIZE_ON_SCREEN
+    EXPECT_EQ(plod.num_unexpirable, 1u);
+    EXPECT_EQ(plod.inline_child_count, 1u);
+    ASSERT_EQ(plod.ranges.size(), 3u);
+    EXPECT_FLOAT_EQ(plod.ranges[0].first, 0.0f);
+    EXPECT_FLOAT_EQ(plod.ranges[0].second, 768.0f);
+    EXPECT_FLOAT_EQ(plod.ranges[1].first, 768.0f);
+    EXPECT_FLOAT_EQ(plod.ranges[1].second, std::numeric_limits<float>::max());
+    EXPECT_FLOAT_EQ(plod.ranges[2].first, 768.0f);
+    EXPECT_FLOAT_EQ(plod.ranges[2].second, std::numeric_limits<float>::max());
+    ASSERT_EQ(plod.file_names.size(), 3u);
+    EXPECT_TRUE(plod.file_names[0].empty());
+    EXPECT_EQ(plod.file_names[1], "Tile_+000_+000_L1_0.osgb");
+    EXPECT_EQ(plod.file_names[2], "Tile_+000_+000_L1_1.osgb");
+    EXPECT_EQ(plod.file_names[1].find('\\'), std::string::npos);
+
+    // Exactly ONE geometry and ONE embedded JPEG for the 64,800-face single-page node.
+    ASSERT_EQ(root.all_geoms.size(), 1u);
+    ASSERT_EQ(root.images.size(), 1u);
+    ASSERT_EQ(root.textures.size(), 1u);
+    EXPECT_EQ(root.images[0].write_hint, 1); // STORE_INLINE
+    ASSERT_GE(root.images[0].jpeg.size(), 4u);
+    EXPECT_EQ(root.images[0].jpeg[0], 0xFFu);
+    EXPECT_EQ(root.images[0].jpeg[1], 0xD8u);
+    EXPECT_EQ(root.images[0].jpeg[root.images[0].jpeg.size() - 2u], 0xFFu);
+    EXPECT_EQ(root.images[0].jpeg[root.images[0].jpeg.size() - 1u], 0xD9u);
+
+    EXPECT_EQ(root.textures[0].wrap_s, 0x812Fu);     // GL_CLAMP_TO_EDGE
+    EXPECT_EQ(root.textures[0].wrap_t, 0x812Fu);     // GL_CLAMP_TO_EDGE
+    EXPECT_EQ(root.textures[0].wrap_r, 0x812Fu);     // GL_CLAMP_TO_EDGE
+    EXPECT_EQ(root.textures[0].min_filter, 0x2703u); // GL_LINEAR_MIPMAP_LINEAR
+    EXPECT_EQ(root.textures[0].mag_filter, 0x2601u); // GL_LINEAR
+    EXPECT_FLOAT_EQ(root.textures[0].max_anisotropy, 4.0f);
+
+    const auto& g0 = root.all_geoms[0];
+    EXPECT_EQ(g0.indices.size(), tree.nodes[0].mesh.faces.size() * 3u);
+    for (const std::uint32_t idx : g0.indices) {
+        EXPECT_LT(idx, g0.vertices.size());
+    }
+    ASSERT_EQ(g0.uvs.size(), g0.vertices.size());
+    EXPECT_NEAR(g0.uvs[0].x, 0.0f, 1e-6f);
+    EXPECT_NEAR(g0.uvs[0].y, 1.0f, 1e-6f); // V-flipped from 0.0 -> 1.0
+    EXPECT_NEAR(g0.uvs.back().x, 1.0f, 1e-6f);
+    EXPECT_NEAR(g0.uvs.back().y, 0.0f, 1e-6f); // V-flipped from 1.0 -> 0.0
+    // Local vertices are centered near 0, not at (15000, -12000, 300).
+    for (const auto& v : g0.vertices) {
+        EXPECT_LT(std::abs(v.x), 30.0f);
+        EXPECT_LT(std::abs(v.y), 30.0f);
+        EXPECT_LT(std::abs(v.z), 5.0f);
+    }
+
+    // Verify leaf node omits PagedLOD wrapper and emits Group -> MatrixTransform -> Geode.
+    const auto leaf_path = out_dir / "Data" / "Tile_+000_+000" / "Tile_+000_+000_L1_0.osgb";
+    ASSERT_TRUE(fs::exists(leaf_path));
+    const ParsedOsgScene leaf = parse_osgb_v91(leaf_path);
+    EXPECT_EQ(leaf.version, 91u);
+    EXPECT_EQ(leaf.attributes, 0u);
+    EXPECT_EQ(leaf.trailing_bytes, 0u);
+    EXPECT_TRUE(leaf.paged_lods.empty()) << "Leaf node must omit degenerate PagedLOD wrapper";
+    EXPECT_EQ(leaf.geode_count, 1u);
+    ASSERT_EQ(leaf.matrices.size(), 1u);
+    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][0], kOrigin.x - 12.5);
+    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][1], kOrigin.y);
+    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][2], kOrigin.z);
+    ASSERT_EQ(leaf.images.size(), 1u);
+}
+
+TEST(OsgbWriterTest, MetadataXmlModes) {
+    ScopedTempDir tmp(u8"osgb_meta");
+    const glm::dvec3 kOrigin(15000.0, -12000.0, 300.0);
+    const HlodTree tree = make_test_hlod_tree(kOrigin);
+    auto store = make_test_page_store(tmp.path);
+    ASSERT_NE(store, nullptr);
+
+    // 1. Default ENU metadata.xml.
+    const auto dir_default = tmp.path / "default";
+    OsgbWriteOptions default_opts;
+    ASSERT_TRUE(geosun::splat::mesh::write_osgb_hlod_atomic(dir_default, tree, *store, default_opts, {}, {}).has_value());
+    const std::string xml_default = read_file_text(dir_default / "metadata.xml");
+    EXPECT_NE(xml_default.find("<SRS>ENU:0,0</SRS>"), std::string::npos);
+    EXPECT_NE(xml_default.find("<SRSOrigin>0,0,0</SRSOrigin>"), std::string::npos);
+
+    // 2. Custom SRS & SRSOrigin (metadata-only: MatrixTransform & vertices unchanged!).
+    const auto dir_custom = tmp.path / "custom";
+    OsgbWriteOptions custom_opts;
+    custom_opts.srs = "EPSG:4547";
+    custom_opts.srs_origin = glm::dvec3(500123.5, 3456789.25, 42.125);
+    custom_opts.write_metadata = true;
+    ASSERT_TRUE(geosun::splat::mesh::write_osgb_hlod_atomic(dir_custom, tree, *store, custom_opts, {}, {}).has_value());
+    const std::string xml_custom = read_file_text(dir_custom / "metadata.xml");
+    EXPECT_NE(xml_custom.find("<SRS>EPSG:4547</SRS>"), std::string::npos);
+    EXPECT_NE(xml_custom.find("<SRSOrigin>500123.5,3456789.25,42.125</SRSOrigin>"), std::string::npos);
+
+    const ParsedOsgScene root_default = parse_osgb_v91(dir_default / "Data" / "Tile_+000_+000" / "Tile_+000_+000.osgb");
+    const ParsedOsgScene root_custom = parse_osgb_v91(dir_custom / "Data" / "Tile_+000_+000" / "Tile_+000_+000.osgb");
+    ASSERT_EQ(root_default.matrices.size(), 1u);
+    ASSERT_EQ(root_custom.matrices.size(), 1u);
+    EXPECT_DOUBLE_EQ(root_custom.matrices[0][3][0], root_default.matrices[0][3][0]);
+    EXPECT_DOUBLE_EQ(root_custom.matrices[0][3][1], root_default.matrices[0][3][1]);
+    EXPECT_DOUBLE_EQ(root_custom.matrices[0][3][2], root_default.matrices[0][3][2]);
+    EXPECT_EQ(root_custom.all_geoms[0].vertices, root_default.all_geoms[0].vertices);
+
+    // 3. write_metadata = false omits metadata.xml.
+    const auto dir_nometa = tmp.path / "nometa";
+    OsgbWriteOptions nometa_opts;
+    nometa_opts.write_metadata = false;
+    ASSERT_TRUE(geosun::splat::mesh::write_osgb_hlod_atomic(dir_nometa, tree, *store, nometa_opts, {}, {}).has_value());
+    EXPECT_FALSE(fs::exists(dir_nometa / "metadata.xml"));
+}
+
+TEST(OsgbWriterTest, PayloadAtomicSwapPreservesLogsAndCleansStaleTiles) {
+    ScopedTempDir tmp(u8"osgb_atomic");
+    const auto out_dir = tmp.path / "out";
+    fs::create_directories(out_dir / "logs");
+    fs::create_directories(out_dir / "Data" / "Tile_+099_+099");
+
+    // Hold logs/run.log open with a live ofstream handle throughout the atomic publish!
+    std::ofstream log_stream;
+    ASSERT_TRUE(geosun::splat::core::open_file_for_write(
+        out_dir / "logs" / "run.log", std::ios::binary | std::ios::trunc, log_stream));
+    log_stream << "before publish\n";
+    log_stream.flush();
+
+    {
+        std::ofstream ply;
+        ASSERT_TRUE(geosun::splat::core::open_file_for_write(
+            out_dir / "model.ply", std::ios::binary | std::ios::trunc, ply));
+        ply << "ply-sentinel-content";
+    }
+    {
+        std::ofstream stale;
+        ASSERT_TRUE(geosun::splat::core::open_file_for_write(
+            out_dir / "Data" / "Tile_+099_+099" / "stale.osgb", std::ios::binary | std::ios::trunc, stale));
+        stale << "stale";
+    }
+
+    const HlodTree tree = make_test_hlod_tree(glm::dvec3(0.0));
+    auto store = make_test_page_store(tmp.path);
+    ASSERT_NE(store, nullptr);
+
+    const auto res = geosun::splat::mesh::write_osgb_hlod_atomic(out_dir, tree, *store, {}, {}, {});
+    ASSERT_TRUE(res.has_value()) << res.error();
+
+    log_stream << "after publish\n";
+    log_stream.close();
+
+    EXPECT_TRUE(fs::exists(out_dir / "Model.osgb"));
+    EXPECT_TRUE(fs::exists(out_dir / "Data" / "Tile_+000_+000" / "Tile_+000_+000.osgb"));
+    EXPECT_FALSE(fs::exists(out_dir / "Data" / "Tile_+099_+099"));
+    EXPECT_FALSE(fs::exists(out_dir / ".osgb.pending"));
+    EXPECT_FALSE(fs::exists(out_dir / ".osgb.old_data"));
+    EXPECT_EQ(read_file_text(out_dir / "model.ply"), "ply-sentinel-content");
+    EXPECT_EQ(read_file_text(out_dir / "logs" / "run.log"), "before publish\nafter publish\n");
+}
+
+TEST(OsgbWriterTest, EmptyTreeFailsExplicitly) {
+    ScopedTempDir tmp(u8"osgb_empty");
+    const auto out_dir = tmp.path / "must_not_exist";
+    HlodTree empty_tree;
+    auto store = make_test_page_store(tmp.path);
+    ASSERT_NE(store, nullptr);
+
+    const auto res = geosun::splat::mesh::write_osgb_hlod_atomic(out_dir, empty_tree, *store, {}, {}, {});
+    EXPECT_FALSE(res.has_value());
+    EXPECT_FALSE(fs::exists(out_dir));
 }
