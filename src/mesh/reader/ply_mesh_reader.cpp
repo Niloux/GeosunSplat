@@ -609,8 +609,11 @@ namespace geosun::splat::mesh {
         }
 
         [[nodiscard]] std::uint8_t clamp_u8_rounded(const double value) noexcept {
-            const long long rounded = std::llround(value);
-            return static_cast<std::uint8_t>(std::clamp(rounded, 0LL, 255LL));
+            if (!std::isfinite(value)) {
+                return 0u;
+            }
+            const double clamped = std::clamp(value, 0.0, 255.0);
+            return static_cast<std::uint8_t>(std::llround(clamped));
         }
 
     } // namespace
@@ -919,7 +922,11 @@ namespace geosun::splat::mesh {
                     const double x = scalar_row[static_cast<std::size_t>(layout.x)];
                     const double y = scalar_row[static_cast<std::size_t>(layout.y)];
                     const double z = scalar_row[static_cast<std::size_t>(layout.z)];
-                    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                    const float fx = static_cast<float>(x);
+                    const float fy = static_cast<float>(y);
+                    const float fz = static_cast<float>(z);
+                    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                        !std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
                         return std::unexpected(std::format(
                             "Input mesh PLY '{}' contains non-finite vertex {}",
                             core::path_to_utf8(ply_path), vi));
@@ -927,18 +934,20 @@ namespace geosun::splat::mesh {
                     const glm::dvec3 p_d(x, y, z);
                     bmin = glm::min(bmin, p_d);
                     bmax = glm::max(bmax, p_d);
-                    result.mesh.vertices.emplace_back(
-                        static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+                    result.mesh.vertices.emplace_back(fx, fy, fz);
 
                     if (layout.has_normals) {
                         const double nx = scalar_row[static_cast<std::size_t>(layout.nx)];
                         const double ny = scalar_row[static_cast<std::size_t>(layout.ny)];
                         const double nz = scalar_row[static_cast<std::size_t>(layout.nz)];
-                        if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) {
+                        const float fnx = static_cast<float>(nx);
+                        const float fny = static_cast<float>(ny);
+                        const float fnz = static_cast<float>(nz);
+                        if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
+                            !std::isfinite(fnx) || !std::isfinite(fny) || !std::isfinite(fnz)) {
                             normals_need_synthesis = true;
                         }
-                        result.mesh.normals.emplace_back(
-                            static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz));
+                        result.mesh.normals.emplace_back(fnx, fny, fnz);
                     }
 
                     if (layout.has_colors) {
@@ -968,12 +977,15 @@ namespace geosun::splat::mesh {
                     if (layout.has_uvs) {
                         const double u = scalar_row[static_cast<std::size_t>(layout.u)];
                         const double v = scalar_row[static_cast<std::size_t>(layout.v)];
-                        if (!std::isfinite(u) || !std::isfinite(v)) {
+                        const float fu = static_cast<float>(u);
+                        const float fv = static_cast<float>(v);
+                        if (!std::isfinite(u) || !std::isfinite(v) ||
+                            !std::isfinite(fu) || !std::isfinite(fv)) {
                             return std::unexpected(std::format(
                                 "Input mesh PLY '{}' contains non-finite UV at vertex {}",
                                 core::path_to_utf8(ply_path), vi));
                         }
-                        result.mesh.uvs.emplace_back(static_cast<float>(u), static_cast<float>(v));
+                        result.mesh.uvs.emplace_back(fu, fv);
                     }
                 }
             } else if (elem.name == "face") {

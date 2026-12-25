@@ -400,4 +400,105 @@ namespace {
         EXPECT_FALSE(deg_res.has_value());
     }
 
+    TEST(PlyMeshReaderTest, HandlesFloatColorClampAndDoubleToFloatOverflow) {
+        ScopedTempDir temp("overflow");
+
+        // 1. Large finite float color 1e20 (outside long long range) clamps to 255, -1e20 clamps to 0.
+        const fs::path big_color_path = temp.path / "big_float_color.ply";
+        write_bytes_file(
+            big_color_path,
+            "ply\n"
+            "format ascii 1.0\n"
+            "element vertex 3\n"
+            "property float x\n"
+            "property float y\n"
+            "property float z\n"
+            "property float red\n"
+            "property float green\n"
+            "property float blue\n"
+            "element face 1\n"
+            "property list uchar int vertex_indices\n"
+            "end_header\n"
+            "0 0 0 1e20 -1e20 128.4\n"
+            "1 0 0 0 255 0\n"
+            "0 1 0 0 0 255\n"
+            "3 0 1 2\n");
+        const auto color_res = mesh::load_ply_mesh(big_color_path);
+        ASSERT_TRUE(color_res.has_value()) << color_res.error();
+        ASSERT_EQ(color_res->mesh.colors.size(), 3u);
+        EXPECT_EQ(color_res->mesh.colors[0], glm::u8vec3(255u, 0u, 128u));
+
+        // 2. Finite double vertex coordinate 1e40 overflows float -> rejected.
+        const fs::path big_vert_path = temp.path / "big_double_vertex.ply";
+        write_bytes_file(
+            big_vert_path,
+            "ply\n"
+            "format ascii 1.0\n"
+            "element vertex 3\n"
+            "property double x\n"
+            "property double y\n"
+            "property double z\n"
+            "element face 1\n"
+            "property list uchar int vertex_indices\n"
+            "end_header\n"
+            "0 0 0\n"
+            "1e40 0 0\n"
+            "0 1 0\n"
+            "3 0 1 2\n");
+        const auto vert_res = mesh::load_ply_mesh(big_vert_path);
+        EXPECT_FALSE(vert_res.has_value());
+
+        // 3. Finite double normal component 1e40 overflows float -> triggers synthesis.
+        const fs::path big_norm_path = temp.path / "big_double_normal.ply";
+        write_bytes_file(
+            big_norm_path,
+            "ply\n"
+            "format ascii 1.0\n"
+            "element vertex 3\n"
+            "property float x\n"
+            "property float y\n"
+            "property float z\n"
+            "property double nx\n"
+            "property double ny\n"
+            "property double nz\n"
+            "element face 1\n"
+            "property list uchar int vertex_indices\n"
+            "end_header\n"
+            "0 0 0 1e40 0 1\n"
+            "1 0 0 0 0 1\n"
+            "0 1 0 0 0 1\n"
+            "3 0 1 2\n");
+        const auto norm_res = mesh::load_ply_mesh(big_norm_path);
+        ASSERT_TRUE(norm_res.has_value()) << norm_res.error();
+        EXPECT_TRUE(norm_res->normals_synthesized);
+        ASSERT_EQ(norm_res->mesh.normals.size(), 3u);
+        for (const auto& n : norm_res->mesh.normals) {
+            EXPECT_TRUE(std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z));
+            EXPECT_NEAR(glm::length(n), 1.0f, 1e-4f);
+            EXPECT_NEAR(n.z, 1.0f, 1e-4f);
+        }
+
+        // 4. Finite double UV component 1e40 overflows float -> rejected.
+        const fs::path big_uv_path = temp.path / "big_double_uv.ply";
+        write_bytes_file(
+            big_uv_path,
+            "ply\n"
+            "format ascii 1.0\n"
+            "element vertex 3\n"
+            "property float x\n"
+            "property float y\n"
+            "property float z\n"
+            "property double u\n"
+            "property double v\n"
+            "element face 1\n"
+            "property list uchar int vertex_indices\n"
+            "end_header\n"
+            "0 0 0 1e40 0\n"
+            "1 0 0 1 0\n"
+            "0 1 0 0 1\n"
+            "3 0 1 2\n");
+        const auto uv_res = mesh::load_ply_mesh(big_uv_path);
+        EXPECT_FALSE(uv_res.has_value());
+    }
+
 } // namespace
