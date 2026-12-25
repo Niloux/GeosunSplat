@@ -192,7 +192,7 @@ namespace geosun::splat::gui {
             ImGui::EndDisabled();
 
             ImGui::SameLine();
-            ImGui::BeginDisabled((!running && !paused) || stopping);
+            ImGui::BeginDisabled((!running && !paused) || stopping || meshing);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kDanger);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::colors::kDangerActive);
             if (theme::iconTextButton("停止", theme::IconType::Stop, ImVec2(stop_w, 0.0f))) {

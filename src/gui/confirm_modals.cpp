@@ -151,6 +151,7 @@ namespace geosun::splat::gui {
                                                           : std::string("正在停止训练并安全落盘检查点与日志...")));
                 ImGui::TextWrapped("%s", msg.c_str());
             } else if (st.state == app::SessionState::Training || st.state == app::SessionState::Paused) {
+                const bool also_meshing = ctx.isMeshing();
                 if (ctx.run_options.save_checkpoint) {
                     ImGui::TextWrapped(
                         "当前训练正在运行（%d / %d 步），确定要停止训练并退出吗？\n\n"
@@ -160,6 +161,12 @@ namespace geosun::splat::gui {
                     ImGui::TextWrapped(
                         "当前训练正在运行（%d / %d 步），且未开启自动保存检查点。确定要停止训练并退出吗？",
                         st.iteration, st.total_iterations);
+                }
+                if (also_meshing) {
+                    ImGui::Spacing();
+                    ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kWarning);
+                    ImGui::TextWrapped("同时检测到后台正在生成 Mesh / OSGB，“停止并退出”将一并取消网格生成任务并等待清理完成后退出。");
+                    ImGui::PopStyleColor();
                 }
                 ImGui::Spacing();
                 ImGui::Separator();
@@ -177,6 +184,11 @@ namespace geosun::splat::gui {
                 ImGui::SameLine();
                 theme::pushDangerButtonColors();
                 if (ImGui::Button("停止并退出##CloseStopExit", ImVec2(b_ok_w, 0.0f))) {
+#ifdef GSPLAT_ENABLE_MESH
+                    if (ctx.isMeshing()) {
+                        ctx.mesh_flow.requestCancel();
+                    }
+#endif
                     ctx.session.requestStopTraining();
                     ctx.closing_after_stop = true;
                 }
