@@ -51,6 +51,7 @@ add_library(gsplat_mesh STATIC
     texture/uv_unwrap.cpp
     export/ply_writer.cpp
     export/osgb_writer.cpp
+    reader/ply_mesh_reader.cpp
     mesh_pipeline.cpp
 )
 

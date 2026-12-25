@@ -48,6 +48,7 @@ if(GSPLAT_ENABLE_MESH)
         test_mesh_geometry.cpp
         test_mesh_lod_osgb.cpp
         test_mesh_texture_and_store.cpp
+        test_mesh_viewer_codecs.cpp
     )
     target_link_libraries(geosunsplat_tests PRIVATE
         gsplat_mesh

@@ -14,23 +14,19 @@
 #include "mesh/geometry/mesh_hole_fill.hpp"
 #include "mesh/geometry/mesh_simplify.hpp"
 #include "mesh/lod/quadtree_hlod.hpp"
+#include "mesh/reader/ply_mesh_reader.hpp"
 #include "mesh/texture/page_store.hpp"
 #include "mesh/texture/texture_bake.hpp"
 #include "mesh/texture/uv_unwrap.hpp"
-
-#include "tinyply.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <memory>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -59,245 +55,6 @@ namespace geosun::splat::mesh {
                 }
             }
             return "model";
-        }
-
-        [[nodiscard]] double read_scalar_as_double(
-            const std::uint8_t* ptr,
-            const tinyply::Type t) noexcept {
-            switch (t) {
-            case tinyply::Type::INT8: {
-                std::int8_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<double>(v);
-            }
-            case tinyply::Type::UINT8: {
-                std::uint8_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<double>(v);
-            }
-            case tinyply::Type::INT16: {
-                std::int16_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<double>(v);
-            }
-            case tinyply::Type::UINT16: {
-                std::uint16_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<double>(v);
-            }
-            case tinyply::Type::INT32: {
-                std::int32_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<double>(v);
-            }
-            case tinyply::Type::UINT32: {
-                std::uint32_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<double>(v);
-            }
-            case tinyply::Type::FLOAT32: {
-                float v = 0.0f;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<double>(v);
-            }
-            case tinyply::Type::FLOAT64: {
-                double v = 0.0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return v;
-            }
-            default:
-                return 0.0;
-            }
-        }
-
-        [[nodiscard]] std::int64_t read_index_as_i64(
-            const std::uint8_t* ptr,
-            const tinyply::Type t) noexcept {
-            switch (t) {
-            case tinyply::Type::INT8: {
-                std::int8_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<std::int64_t>(v);
-            }
-            case tinyply::Type::UINT8: {
-                std::uint8_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<std::int64_t>(v);
-            }
-            case tinyply::Type::INT16: {
-                std::int16_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<std::int64_t>(v);
-            }
-            case tinyply::Type::UINT16: {
-                std::uint16_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<std::int64_t>(v);
-            }
-            case tinyply::Type::INT32: {
-                std::int32_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<std::int64_t>(v);
-            }
-            case tinyply::Type::UINT32: {
-                std::uint32_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
-                return static_cast<std::int64_t>(v);
-            }
-            default:
-                return -1;
-            }
-        }
-
-        [[nodiscard]] std::expected<TriangleMesh, std::string> load_ply_mesh(
-            const std::filesystem::path& ply_path) {
-            std::ifstream in;
-            if (!core::open_file_for_read(ply_path, std::ios::binary, in) || !in) {
-                return std::unexpected(std::format(
-                    "Failed to open input mesh PLY '{}'", core::path_to_utf8(ply_path)));
-            }
-
-            try {
-                tinyply::PlyFile file;
-                if (!file.parse_header(in)) {
-                    return std::unexpected(std::format(
-                        "Failed to parse PLY header of '{}'", core::path_to_utf8(ply_path)));
-                }
-
-                bool has_normals = false;
-                bool has_colors = false;
-                std::string face_prop_name;
-                for (const auto& elem : file.get_elements()) {
-                    if (elem.name == "vertex") {
-                        bool nx = false, ny = false, nz = false;
-                        bool cr = false, cg = false, cb = false;
-                        for (const auto& p : elem.properties) {
-                            nx = nx || (p.name == "nx");
-                            ny = ny || (p.name == "ny");
-                            nz = nz || (p.name == "nz");
-                            cr = cr || (p.name == "red");
-                            cg = cg || (p.name == "green");
-                            cb = cb || (p.name == "blue");
-                        }
-                        has_normals = nx && ny && nz;
-                        has_colors = cr && cg && cb;
-                    } else if (elem.name == "face") {
-                        for (const auto& p : elem.properties) {
-                            if (p.name == "vertex_indices" || p.name == "vertex_index") {
-                                face_prop_name = p.name;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (face_prop_name.empty()) {
-                    return std::unexpected(std::format(
-                        "Input mesh PLY '{}' has no face vertex_indices property",
-                        core::path_to_utf8(ply_path)));
-                }
-
-                auto verts_data = file.request_properties_from_element("vertex", {"x", "y", "z"});
-                std::shared_ptr<tinyply::PlyData> norms_data;
-                if (has_normals) {
-                    norms_data = file.request_properties_from_element("vertex", {"nx", "ny", "nz"});
-                }
-                std::shared_ptr<tinyply::PlyData> cols_data;
-                if (has_colors) {
-                    cols_data = file.request_properties_from_element("vertex", {"red", "green", "blue"});
-                }
-                auto faces_data = file.request_properties_from_element("face", {face_prop_name}, 3);
-
-                file.read(in);
-
-                if (!verts_data || !faces_data || verts_data->count == 0u || faces_data->count == 0u) {
-                    return std::unexpected(std::format(
-                        "Input mesh PLY '{}' is empty", core::path_to_utf8(ply_path)));
-                }
-                if (verts_data->count > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
-                    return std::unexpected("Input mesh PLY vertex count exceeds uint32 range");
-                }
-
-                TriangleMesh mesh;
-                const std::size_t nv = verts_data->count;
-                const std::size_t nf = faces_data->count;
-                const std::size_t v_stride = static_cast<std::size_t>(tinyply::PropertyTable.at(verts_data->t).stride);
-                const auto* vp = verts_data->buffer.get_const();
-
-                mesh.vertices.resize(nv);
-                for (std::size_t i = 0; i < nv; ++i) {
-                    const double x = read_scalar_as_double(vp + (i * 3u + 0u) * v_stride, verts_data->t);
-                    const double y = read_scalar_as_double(vp + (i * 3u + 1u) * v_stride, verts_data->t);
-                    const double z = read_scalar_as_double(vp + (i * 3u + 2u) * v_stride, verts_data->t);
-                    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-                        return std::unexpected(std::format(
-                            "Input mesh PLY '{}' contains non-finite vertex {}",
-                            core::path_to_utf8(ply_path), i));
-                    }
-                    mesh.vertices[i] = glm::vec3(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
-                }
-
-                if (norms_data && norms_data->count == nv) {
-                    const std::size_t n_stride = static_cast<std::size_t>(tinyply::PropertyTable.at(norms_data->t).stride);
-                    const auto* np = norms_data->buffer.get_const();
-                    mesh.normals.resize(nv);
-                    for (std::size_t i = 0; i < nv; ++i) {
-                        const double nx = read_scalar_as_double(np + (i * 3u + 0u) * n_stride, norms_data->t);
-                        const double ny = read_scalar_as_double(np + (i * 3u + 1u) * n_stride, norms_data->t);
-                        const double nz = read_scalar_as_double(np + (i * 3u + 2u) * n_stride, norms_data->t);
-                        mesh.normals[i] = glm::vec3(static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz));
-                    }
-                }
-
-                if (cols_data && cols_data->count == nv) {
-                    const std::size_t c_stride = static_cast<std::size_t>(tinyply::PropertyTable.at(cols_data->t).stride);
-                    const auto* cp = cols_data->buffer.get_const();
-                    mesh.colors.resize(nv);
-                    for (std::size_t i = 0; i < nv; ++i) {
-                        const auto clamp_u8 = [](const double val) -> std::uint8_t {
-                            return static_cast<std::uint8_t>(std::clamp(std::lround(val), 0L, 255L));
-                        };
-                        mesh.colors[i] = glm::u8vec3(
-                            clamp_u8(read_scalar_as_double(cp + (i * 3u + 0u) * c_stride, cols_data->t)),
-                            clamp_u8(read_scalar_as_double(cp + (i * 3u + 1u) * c_stride, cols_data->t)),
-                            clamp_u8(read_scalar_as_double(cp + (i * 3u + 2u) * c_stride, cols_data->t)));
-                    }
-                }
-
-                const std::size_t f_stride = static_cast<std::size_t>(tinyply::PropertyTable.at(faces_data->t).stride);
-                if (faces_data->buffer.size_bytes() != nf * 3u * f_stride) {
-                    return std::unexpected(std::format(
-                        "Input mesh PLY '{}' contains non-triangular faces",
-                        core::path_to_utf8(ply_path)));
-                }
-                const auto* fp = faces_data->buffer.get_const();
-                mesh.faces.resize(nf);
-                for (std::size_t i = 0; i < nf; ++i) {
-                    const std::int64_t a = read_index_as_i64(fp + (i * 3u + 0u) * f_stride, faces_data->t);
-                    const std::int64_t b = read_index_as_i64(fp + (i * 3u + 1u) * f_stride, faces_data->t);
-                    const std::int64_t c = read_index_as_i64(fp + (i * 3u + 2u) * f_stride, faces_data->t);
-                    if (a < 0 || b < 0 || c < 0 ||
-                        static_cast<std::size_t>(a) >= nv ||
-                        static_cast<std::size_t>(b) >= nv ||
-                        static_cast<std::size_t>(c) >= nv) {
-                        return std::unexpected(std::format(
-                            "Input mesh PLY '{}' face {} has out-of-range index ({}, {}, {})",
-                            core::path_to_utf8(ply_path), i, a, b, c));
-                    }
-                    mesh.faces[i] = glm::uvec3(
-                        static_cast<std::uint32_t>(a),
-                        static_cast<std::uint32_t>(b),
-                        static_cast<std::uint32_t>(c));
-                }
-
-                if (mesh.normals.empty()) {
-                    compute_vertex_normals(mesh);
-                }
-                return mesh;
-            } catch (const std::exception& e) {
-                return std::unexpected(std::format(
-                    "Failed loading input mesh PLY '{}': {}",
-                    core::path_to_utf8(ply_path), e.what()));
-            }
         }
 
         [[nodiscard]] float derive_cleanup_voxel_size(
@@ -626,11 +383,11 @@ namespace geosun::splat::mesh {
             if (progress) {
                 progress({MeshStage::Loading, 0.0f, "Loading input mesh PLY"});
             }
-            auto loaded_res = load_ply_mesh(settings.from_mesh_path);
+            auto loaded_res = geosun::splat::mesh::load_ply_mesh(settings.from_mesh_path);
             if (!loaded_res) {
                 return std::unexpected(loaded_res.error());
             }
-            mesh = std::move(*loaded_res);
+            mesh = std::move(loaded_res->mesh);
             result.stats.extracted_vertices = mesh.vertices.size();
             result.stats.extracted_faces = mesh.faces.size();
             resolved_voxel = derive_cleanup_voxel_size(mesh, settings.voxel_size);
