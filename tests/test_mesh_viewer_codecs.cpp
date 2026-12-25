@@ -23,6 +23,15 @@
 #include <string>
 #include <vector>
 
+#ifdef GSPLAT_ENABLE_GUI
+#include "gui/mesh_viewer/mesh_render_types.hpp"
+#include "gui/mesh_viewer/osgb_lod_streamer.hpp"
+#include "gui/nav_camera.hpp"
+#include <glm/gtc/matrix_transform.hpp>
+#include <thread>
+#include <unordered_map>
+#endif
+
 namespace {
 
     namespace fs = std::filesystem;
@@ -1674,5 +1683,490 @@ namespace {
         EXPECT_NO_THROW(res = mesh::read_osgb_tile(collide_path));
         EXPECT_FALSE(res.has_value());
     }
+
+#ifdef GSPLAT_ENABLE_GUI
+
+    namespace gui = geosun::splat::gui;
+
+    gui::CameraEntry make_camera_entry(
+        const glm::vec3& pos,
+        const glm::mat3& r_c2w,
+        const int width,
+        const int height,
+        const float fx,
+        const float fy,
+        const float cx,
+        const float cy,
+        const geosun::splat::core::CameraModelType model_type = geosun::splat::core::CameraModelType::PINHOLE) {
+        gui::CameraEntry e;
+        e.width = width;
+        e.height = height;
+        e.fx = fx;
+        e.fy = fy;
+        e.cx = cx;
+        e.cy = cy;
+        e.model_type = model_type;
+        e.world_pos = pos;
+        e.cam_to_world_rot = glm::normalize(glm::quat_cast(r_c2w));
+        constexpr float kPi = 3.14159265358979323846f;
+        e.vfov_deg = 2.0f * std::atan(0.5f * static_cast<float>(height) / std::max(fy, 1e-3f)) * (180.0f / kPi);
+        const glm::mat3 r_w2c = glm::transpose(r_c2w);
+        e.r_w2c = {
+            r_w2c[0][0], r_w2c[1][0], r_w2c[2][0],
+            r_w2c[0][1], r_w2c[1][1], r_w2c[2][1],
+            r_w2c[0][2], r_w2c[1][2], r_w2c[2][2],
+        };
+        const glm::vec3 t = -(r_w2c * pos);
+        e.t_w2c = {t.x, t.y, t.z};
+        return e;
+    }
+
+    void snap_nav_to_camera(gui::NavCamera& nav, const gui::CameraEntry& cam) {
+        nav.jumpToCamera(cam, 0, true);
+        nav.update(1.0f);
+    }
+
+    TEST(MeshViewProjectionTest, MatchesNavCameraAndReversedZAtLargeCoordinates) {
+        constexpr int kW = 1280;
+        constexpr int kH = 720;
+
+        gui::NavCamera nav;
+        nav.setVfovDeg(58.0f);
+        nav.frameBounds(glm::vec3(-10.0f, -5.0f, -8.0f), glm::vec3(12.0f, 7.0f, 9.0f));
+
+        const gui::MeshCameraParams cam = gui::compute_mesh_camera_params(
+            nav, nullptr, gui::ViewportLensMode::Pinhole, glm::dvec3(0.0), 30.0f, kW, kH);
+        EXPECT_FALSE(cam.forced_perspective_fallback);
+        EXPECT_GE(cam.near_z, 0.01f);
+        EXPECT_LE(cam.near_z, 0.5f);
+
+        // Compare clip-matrix projection against NavCamera::projectWorldPoint across off-axis points.
+        const glm::mat4 clip_ident = gui::build_tile_clip_matrix(cam, glm::dmat4(1.0));
+        const glm::dmat4 non_ident_xform =
+            glm::translate(glm::dmat4(1.0), glm::dvec3(3.25, -2.5, 4.75));
+        const glm::mat4 clip_xform = gui::build_tile_clip_matrix(cam, non_ident_xform);
+
+        const std::vector<glm::vec3> world_pts = {
+            {0.0f, 0.0f, 0.0f},
+            {5.0f, -2.0f, 3.0f},
+            {-6.0f, 4.0f, -3.5f},
+            {2.5f, 3.5f, 6.0f},
+            {-4.0f, -3.0f, 5.0f},
+        };
+        int projected_count = 0;
+        for (const glm::vec3& wp : world_pts) {
+            ImVec2 nav_px{};
+            if (!nav.projectWorldPoint(wp, ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(kW), static_cast<float>(kH)), nav_px)) {
+                continue;
+            }
+            ++projected_count;
+
+            const glm::vec4 c0 = clip_ident * glm::vec4(wp, 1.0f);
+            ASSERT_GT(c0.w, 0.0f);
+            const float u0 = ((c0.x / c0.w) + 1.0f) * 0.5f * static_cast<float>(kW);
+            const float v0 = (1.0f - (c0.y / c0.w)) * 0.5f * static_cast<float>(kH);
+            EXPECT_NEAR(u0, nav_px.x, 1e-4f);
+            EXPECT_NEAR(v0, nav_px.y, 1e-4f);
+
+            const glm::vec3 local_pt = glm::vec3(glm::dvec3(wp) - glm::dvec3(3.25, -2.5, 4.75));
+            const glm::vec4 c1 = clip_xform * glm::vec4(local_pt, 1.0f);
+            ASSERT_GT(c1.w, 0.0f);
+            const float u1 = ((c1.x / c1.w) + 1.0f) * 0.5f * static_cast<float>(kW);
+            const float v1 = (1.0f - (c1.y / c1.w)) * 0.5f * static_cast<float>(kH);
+            EXPECT_NEAR(u1, nav_px.x, 1e-4f);
+            EXPECT_NEAR(v1, nav_px.y, 1e-4f);
+        }
+        EXPECT_EQ(projected_count, static_cast<int>(world_pts.size()));
+
+        // Near plane clamping checks.
+        const gui::MeshCameraParams cam_large_diag = gui::compute_mesh_camera_params(
+            nav, nullptr, gui::ViewportLensMode::Pinhole, glm::dvec3(0.0), 100000.0f, kW, kH);
+        EXPECT_FLOAT_EQ(cam_large_diag.near_z, 0.5f);
+
+        const gui::MeshCameraParams cam_small_diag = gui::compute_mesh_camera_params(
+            nav, nullptr, gui::ViewportLensMode::Pinhole, glm::dvec3(0.0), 10.0f, kW, kH);
+        EXPECT_FLOAT_EQ(cam_small_diag.near_z, 0.01f);
+
+        gui::NavCamera close_nav;
+        close_nav.frameBounds(glm::vec3(-1.0f), glm::vec3(1.0f));
+        ASSERT_LT(close_nav.orbitDistance(), 5.0f);
+        const gui::MeshCameraParams cam_close = gui::compute_mesh_camera_params(
+            close_nav, nullptr, gui::ViewportLensMode::Pinhole, glm::dvec3(0.0), 2000.0f, kW, kH);
+        EXPECT_LE(cam_close.near_z, 0.05f);
+        EXPECT_GE(cam_close.near_z, 0.01f);
+
+        // MatchCamera with asymmetric PINHOLE intrinsics + uniform scale.
+        const float src_w = 1920.0f;
+        const float src_h = 1080.0f;
+        const gui::CameraEntry pinhole_cam = make_camera_entry(
+            glm::vec3(0.0f),
+            glm::mat3(1.0f),
+            1920,
+            1080,
+            1100.0f,
+            1050.0f,
+            0.62f * src_w,
+            0.41f * src_h,
+            geosun::splat::core::CameraModelType::PINHOLE);
+        snap_nav_to_camera(nav, pinhole_cam);
+        const gui::MeshCameraParams matched = gui::compute_mesh_camera_params(
+            nav, &pinhole_cam, gui::ViewportLensMode::MatchCamera, glm::dvec3(0.0), 1000.0f, 1000, 900);
+        EXPECT_FALSE(matched.forced_perspective_fallback);
+        const float s = std::min(1000.0f / src_w, 900.0f / src_h);
+        const float exp_fx = pinhole_cam.fx * s;
+        const float exp_fy = pinhole_cam.fy * s;
+        const float exp_cx = 0.5f * 1000.0f + (pinhole_cam.cx - 0.5f * src_w) * s;
+        const float exp_cy = 0.5f * 900.0f + (pinhole_cam.cy - 0.5f * src_h) * s;
+        EXPECT_NEAR(matched.fx, exp_fx, 1e-4f);
+        EXPECT_NEAR(matched.fy, exp_fy, 1e-4f);
+        EXPECT_NEAR(matched.cx, exp_cx, 1e-4f);
+        EXPECT_NEAR(matched.cy, exp_cy, 1e-4f);
+
+        const glm::mat4 matched_clip = gui::build_tile_clip_matrix(matched, glm::dmat4(1.0));
+        const glm::vec4 cp = matched_clip * glm::vec4(1.5f, -0.8f, 5.0f, 1.0f);
+        const float u_m = ((cp.x / cp.w) + 1.0f) * 0.5f * 1000.0f;
+        const float v_m = (1.0f - (cp.y / cp.w)) * 0.5f * 900.0f;
+        EXPECT_NEAR(u_m, exp_fx * (1.5f / 5.0f) + exp_cx, 1e-4f);
+        EXPECT_NEAR(v_m, exp_fy * (-0.8f / 5.0f) + exp_cy, 1e-4f);
+
+        // Fisheye / Equirectangular modes force perspective fallback.
+        const gui::MeshCameraParams fish_mode = gui::compute_mesh_camera_params(
+            nav, &pinhole_cam, gui::ViewportLensMode::Fisheye, glm::dvec3(0.0), 1000.0f, kW, kH);
+        EXPECT_TRUE(fish_mode.forced_perspective_fallback);
+        const gui::MeshCameraParams eq_mode = gui::compute_mesh_camera_params(
+            nav, &pinhole_cam, gui::ViewportLensMode::Equirectangular, glm::dvec3(0.0), 1000.0f, kW, kH);
+        EXPECT_TRUE(eq_mode.forced_perspective_fallback);
+
+        const gui::CameraEntry fisheye_cam = make_camera_entry(
+            glm::vec3(0.0f),
+            glm::mat3(1.0f),
+            1920,
+            1080,
+            900.0f,
+            900.0f,
+            960.0f,
+            540.0f,
+            geosun::splat::core::CameraModelType::FISHEYE);
+        const gui::MeshCameraParams match_fish = gui::compute_mesh_camera_params(
+            nav, &fisheye_cam, gui::ViewportLensMode::MatchCamera, glm::dvec3(0.0), 1000.0f, kW, kH);
+        EXPECT_TRUE(match_fish.forced_perspective_fallback);
+
+        // Reversed-Z infinite far checks.
+        const glm::mat4 identity_clip = gui::build_tile_clip_matrix(matched, glm::dmat4(1.0));
+        auto z_ndc_at = [&](const float z_cam) {
+            const glm::vec4 c = identity_clip * glm::vec4(0.0f, 0.0f, z_cam, 1.0f);
+            return c.z / c.w;
+        };
+        EXPECT_NEAR(z_ndc_at(matched.near_z), 1.0f, 1e-5f);
+        EXPECT_GT(z_ndc_at(10.0f), z_ndc_at(100.0f));
+        EXPECT_GT(z_ndc_at(100.0f), z_ndc_at(10000.0f));
+        EXPECT_GT(z_ndc_at(10000.0f), 0.0f);
+
+        // Frustum extraction & sphere culling checks (camera at origin looking +Z).
+        const gui::FrustumPlanes frustum = gui::extract_frustum_planes(matched);
+        EXPECT_TRUE(gui::sphere_in_frustum(frustum, matched, glm::dvec3(0.0, 0.0, 20.0), 1.0));
+        EXPECT_FALSE(gui::sphere_in_frustum(frustum, matched, glm::dvec3(0.0, 0.0, -10.0), 1.0));
+        EXPECT_FALSE(gui::sphere_in_frustum(frustum, matched, glm::dvec3(50.0, 0.0, 10.0), 1.0));
+        EXPECT_TRUE(gui::sphere_in_frustum(frustum, matched, glm::dvec3(0.0, 0.0, -0.5), 1.0));
+
+        // Double-precision UTM origin check.
+        const glm::dvec3 utm_origin(500000.0, 3500000.0, 120.0);
+        const glm::dvec3 vert_offset(0.123, -0.456, 0.789);
+        gui::NavCamera utm_nav;
+        utm_nav.setVfovDeg(60.0f);
+        utm_nav.frameBounds(glm::vec3(-20.0f), glm::vec3(20.0f));
+        const gui::MeshCameraParams utm_cam = gui::compute_mesh_camera_params(
+            utm_nav, nullptr, gui::ViewportLensMode::Pinhole, utm_origin, 500.0f, kW, kH);
+        const glm::dmat4 tile_utm = glm::translate(glm::dmat4(1.0), utm_origin);
+        const glm::mat4 tile_cam_mat = gui::build_tile_cam_matrix(utm_cam, tile_utm);
+        const glm::vec3 got_cam_pt = glm::vec3(tile_cam_mat * glm::vec4(glm::vec3(vert_offset), 1.0f));
+
+        const glm::dvec3 rel = (utm_origin + vert_offset) - utm_cam.cam_world;
+        const glm::dvec3 exp_cam_pt(
+            utm_cam.r_w2c[0] * rel.x + utm_cam.r_w2c[1] * rel.y + utm_cam.r_w2c[2] * rel.z,
+            utm_cam.r_w2c[3] * rel.x + utm_cam.r_w2c[4] * rel.y + utm_cam.r_w2c[5] * rel.z,
+            utm_cam.r_w2c[6] * rel.x + utm_cam.r_w2c[7] * rel.y + utm_cam.r_w2c[8] * rel.z);
+        EXPECT_LT(glm::length(glm::dvec3(got_cam_pt) - exp_cam_pt), 1e-4);
+    }
+
+    class MockGpuTileUploader final : public gui::IGpuTileUploader {
+    public:
+        std::size_t bytes_per_tile = 1024u;
+        std::size_t upload_count = 0u;
+        std::size_t release_count = 0u;
+        std::unordered_map<gui::GpuTileHandle, std::size_t> live_handles;
+        std::unordered_map<gui::GpuTileHandle, glm::dvec3> handle_center;
+
+        std::expected<gui::GpuTileHandle, std::string> upload_tile(
+            mesh::OsgbParsedTile&& tile,
+            std::size_t& out_gpu_bytes) override {
+            const gui::GpuTileHandle h = next_handle_++;
+            out_gpu_bytes = bytes_per_tile;
+            live_handles.emplace(h, bytes_per_tile);
+            if (tile.has_bounds) {
+                handle_center.emplace(h, 0.5 * (tile.world_aabb_min + tile.world_aabb_max));
+            }
+            ++upload_count;
+            return h;
+        }
+
+        void release_tile(const gui::GpuTileHandle handle) override {
+            const auto it = live_handles.find(handle);
+            if (it != live_handles.end()) {
+                live_handles.erase(it);
+                ++release_count;
+            }
+        }
+
+        [[nodiscard]] std::size_t live_bytes() const noexcept {
+            std::size_t sum = 0u;
+            for (const auto& [h, b] : live_handles) {
+                (void)h;
+                sum += b;
+            }
+            return sum;
+        }
+
+    private:
+        gui::GpuTileHandle next_handle_ = 1u;
+    };
+
+    void write_streamer_test_osgb_tree(
+        const fs::path& osgb_dir,
+        const fs::path& store_dir,
+        const std::vector<glm::dvec3>& root_centers,
+        const bool include_children_on_first_root,
+        const float switch_px = 400.0f) {
+        auto make_quad = [](const glm::dvec3& origin, const std::int32_t page) {
+            mesh::TriangleMesh m;
+            m.vertices = {
+                {static_cast<float>(origin.x - 1.0), static_cast<float>(origin.y - 1.0), static_cast<float>(origin.z)},
+                {static_cast<float>(origin.x + 1.0), static_cast<float>(origin.y - 1.0), static_cast<float>(origin.z)},
+                {static_cast<float>(origin.x + 1.0), static_cast<float>(origin.y + 1.0), static_cast<float>(origin.z)},
+                {static_cast<float>(origin.x - 1.0), static_cast<float>(origin.y + 1.0), static_cast<float>(origin.z)},
+            };
+            m.normals = {{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}};
+            m.uvs = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+            m.faces = {{0u, 1u, 2u}, {0u, 2u, 3u}};
+            m.face_page = {page, page};
+            return m;
+        };
+
+        mesh::HlodTree tree;
+        tree.leaf_size_m = 4.0f;
+        tree.macro_tile_size_m = 8.0f;
+        tree.max_depth = include_children_on_first_root ? 1 : 0;
+
+        std::size_t node_count = 0u;
+        for (std::size_t ri = 0u; ri < root_centers.size(); ++ri) {
+            mesh::HlodNode root;
+            root.id = "Tile_+00" + std::to_string(ri) + "_+000";
+            root.level = 0;
+            root.local_origin = root_centers[ri];
+            root.sphere_center = root_centers[ri];
+            root.sphere_radius = 4.0;
+            root.switch_px = switch_px;
+            root.mesh = make_quad(root_centers[ri], 0);
+            const int root_idx = static_cast<int>(tree.nodes.size());
+            tree.macro_roots.push_back(root_idx);
+            tree.nodes.push_back(std::move(root));
+            ++node_count;
+
+            if (ri == 0u && include_children_on_first_root) {
+                for (int ci = 0; ci < 2; ++ci) {
+                    mesh::HlodNode child;
+                    child.id = "Tile_+000_+000_L1_" + std::to_string(ci);
+                    child.level = 1;
+                    child.local_origin = root_centers[ri] + glm::dvec3(ci == 0 ? -1.5 : 1.5, 0.0, 0.0);
+                    child.sphere_center = child.local_origin;
+                    child.sphere_radius = 2.0;
+                    child.mesh = make_quad(child.local_origin, 0);
+                    const int child_idx = static_cast<int>(tree.nodes.size());
+                    tree.nodes[static_cast<std::size_t>(root_idx)].children.push_back(child_idx);
+                    tree.nodes.push_back(std::move(child));
+                    ++node_count;
+                }
+            }
+        }
+
+        auto store_res = mesh::PageStore::create(store_dir, node_count, 64u * 1024u);
+        ASSERT_TRUE(store_res.has_value()) << store_res.error();
+        auto store = std::move(*store_res);
+        const std::vector<std::uint8_t> rgb(16u * 16u * 3u, 160u);
+        for (std::size_t p = 0u; p < node_count; ++p) {
+            ASSERT_TRUE(store->write_rgb_encode_jpeg(p, rgb.data(), 16, 16, 90).has_value());
+        }
+
+        mesh::OsgbWriteOptions opts;
+        opts.write_metadata = false;
+        ASSERT_TRUE(mesh::write_osgb_hlod_atomic(osgb_dir, tree, *store, opts).has_value());
+    }
+
+    TEST(OsgbLodStreamerTest, FrustumCullHoleFreeSwitchLruAndCancel) {
+        ScopedTempDir temp("osgb_streamer");
+        const fs::path osgb_dir_a = temp.path / "tree_a";
+        const fs::path osgb_dir_b = temp.path / "tree_b";
+
+        // Root 0 at (0, 0, 10) in front of camera; Root 1 at (0, 0, -50) behind camera.
+        write_streamer_test_osgb_tree(
+            osgb_dir_a,
+            temp.path / "store_a",
+            {glm::dvec3(0.0, 0.0, 10.0), glm::dvec3(0.0, 0.0, -50.0)},
+            true,
+            400.0f);
+        write_streamer_test_osgb_tree(
+            osgb_dir_b,
+            temp.path / "store_b",
+            {glm::dvec3(0.0, 0.0, 12.0)},
+            false,
+            400.0f);
+
+        auto manifest_a = mesh::open_osgb_root(osgb_dir_a);
+        ASSERT_TRUE(manifest_a.has_value()) << manifest_a.error();
+        auto manifest_b = mesh::open_osgb_root(osgb_dir_b);
+        ASSERT_TRUE(manifest_b.has_value()) << manifest_b.error();
+
+        auto make_cam_at = [](const glm::vec3& pos, const glm::mat3& r_c2w = glm::mat3(1.0f)) {
+            gui::NavCamera nav;
+            const gui::CameraEntry entry = make_camera_entry(pos, r_c2w, 1280, 720, 623.5f, 623.5f, 640.0f, 360.0f);
+            snap_nav_to_camera(nav, entry);
+            return gui::compute_mesh_camera_params(
+                nav, nullptr, gui::ViewportLensMode::Pinhole, glm::dvec3(0.0), 100.0f, 1280, 720);
+        };
+
+        MockGpuTileUploader uploader;
+        uploader.bytes_per_tile = 1024u;
+        gui::OsgbLodStreamer streamer(2u);
+        streamer.open(*manifest_a, 64u * 1024u * 1024u);
+
+        gui::MeshRenderSettings settings;
+        std::vector<gui::OsgbDrawItem> draws;
+
+        // 1. Far pose: only Root 0 is visible; Root 1 behind camera must be culled.
+        // At z=-10 looking +Z toward z=10 (dist=20, radius=4, fy=623.5): px ≈ 249 < 400.
+        const gui::MeshCameraParams cam_far = make_cam_at(glm::vec3(0.0f, 0.0f, -10.0f));
+        for (int i = 0; i < 200; ++i) {
+            streamer.update_and_collect(cam_far, settings, uploader, draws, 4u, 10.0);
+            if (streamer.stats().queued_jobs == 0u && !draws.empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_EQ(draws.size(), 1u);
+        EXPECT_EQ(uploader.upload_count, 1u);
+        const gui::GpuTileHandle root0_handle = draws[0].gpu_handle;
+        EXPECT_NE(root0_handle, 0u);
+        EXPECT_EQ(draws[0].lod_depth, 0);
+        EXPECT_EQ(streamer.stats().resident_nodes, 1u);
+        EXPECT_EQ(streamer.stats().failed_nodes, 0u);
+
+        // 2. lod_freeze == true keeps traversal frozen at Root 0 even when moving past switch_px.
+        // At z=2 looking +Z toward z=10 (dist=8, radius=4, fy=623.5): px ≈ 623.5 >= 400.
+        const gui::MeshCameraParams cam_close = make_cam_at(glm::vec3(0.0f, 0.0f, 2.0f));
+        settings.lod_freeze = true;
+        for (int i = 0; i < 20; ++i) {
+            streamer.update_and_collect(cam_close, settings, uploader, draws, 1u, 10.0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_EQ(draws.size(), 1u);
+        EXPECT_EQ(draws[0].gpu_handle, root0_handle);
+        EXPECT_EQ(uploader.upload_count, 1u);
+
+        // 3. Unfreeze and switch with max_uploads_per_frame = 1:
+        //    While only 1 of 2 children is uploaded, parent MUST stay in out_draws (zero holes!).
+        settings.lod_freeze = false;
+        bool saw_partial_parent_fallback = false;
+        bool switched_to_children = false;
+        for (int i = 0; i < 200; ++i) {
+            streamer.update_and_collect(cam_close, settings, uploader, draws, 1u, 10.0);
+            if (uploader.upload_count == 2u) {
+                ASSERT_EQ(draws.size(), 1u) << "Parent must remain visible while only 1 of 2 children is uploaded";
+                EXPECT_EQ(draws[0].gpu_handle, root0_handle);
+                saw_partial_parent_fallback = true;
+            } else if (uploader.upload_count == 3u) {
+                ASSERT_EQ(draws.size(), 2u) << "Must switch cleanly to both children once all children are resident";
+                EXPECT_NE(draws[0].gpu_handle, root0_handle);
+                EXPECT_NE(draws[1].gpu_handle, root0_handle);
+                EXPECT_EQ(draws[0].lod_depth, 1);
+                EXPECT_EQ(draws[1].lod_depth, 1);
+                switched_to_children = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_TRUE(saw_partial_parent_fallback);
+        EXPECT_TRUE(switched_to_children);
+        EXPECT_EQ(streamer.stats().gpu_bytes, 3u * uploader.bytes_per_tile);
+
+        // 4. Tight VRAM budget while moving camera away: evict off-screen LRU leaves first, then parent.
+        const gui::MeshCameraParams cam_away = make_cam_at(glm::vec3(0.0f, 0.0f, 100.0f));
+        streamer.set_vram_budget(2u * uploader.bytes_per_tile);
+        streamer.update_and_collect(cam_away, settings, uploader, draws, 4u, 10.0);
+        EXPECT_TRUE(draws.empty());
+        EXPECT_EQ(streamer.stats().gpu_bytes, 2u * uploader.bytes_per_tile);
+        EXPECT_EQ(uploader.live_bytes(), 2u * uploader.bytes_per_tile);
+        EXPECT_EQ(uploader.release_count, 1u);
+        // Root 0 must still be resident after only 1 leaf is evicted.
+        EXPECT_TRUE(uploader.live_handles.contains(root0_handle));
+
+        streamer.set_vram_budget(0u);
+        streamer.update_and_collect(cam_away, settings, uploader, draws, 4u, 10.0);
+        EXPECT_EQ(streamer.stats().gpu_bytes, 0u);
+        EXPECT_EQ(uploader.live_handles.size(), 0u);
+        EXPECT_EQ(uploader.release_count, 3u);
+
+        // Moving back with adequate budget re-streams cleanly.
+        streamer.set_vram_budget(64u * 1024u * 1024u);
+        for (int i = 0; i < 200; ++i) {
+            streamer.update_and_collect(cam_far, settings, uploader, draws, 4u, 10.0);
+            if (streamer.stats().queued_jobs == 0u && !draws.empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_EQ(draws.size(), 1u);
+        EXPECT_EQ(streamer.stats().failed_nodes, 0u);
+
+        // 5. Virtual Data/ root (no Model.osgb, has_sphere == false) must still load and report bounds.
+        std::error_code ec;
+        nfs::remove(osgb_dir_b / "Model.osgb", ec);
+        ASSERT_FALSE(ec);
+        auto manifest_virtual = mesh::open_osgb_root(osgb_dir_b);
+        ASSERT_TRUE(manifest_virtual.has_value()) << manifest_virtual.error();
+        ASSERT_EQ(manifest_virtual->roots.size(), 1u);
+        EXPECT_FALSE(manifest_virtual->roots[0].has_sphere);
+
+        streamer.open(*manifest_virtual, 64u * 1024u * 1024u);
+        for (int i = 0; i < 200; ++i) {
+            streamer.update_and_collect(cam_far, settings, uploader, draws, 4u, 10.0);
+            if (streamer.stats().queued_jobs == 0u && !draws.empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_TRUE(streamer.stats().bounds_ready);
+        EXPECT_NEAR(streamer.stats().world_aabb_min.z, 12.0, 1e-3);
+        ASSERT_EQ(draws.size(), 1u);
+
+        // 6. Rapid open()/unload() mid-decode discards stale generations and shutdown() joins cleanly.
+        const std::size_t uploads_before_cancel = uploader.upload_count;
+        streamer.open(*manifest_a, 64u * 1024u * 1024u);
+        streamer.update_and_collect(cam_close, settings, uploader, draws, 4u, 10.0); // enqueue A
+        streamer.open(*manifest_b, 64u * 1024u * 1024u);
+        streamer.unload(uploader);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        EXPECT_EQ(streamer.stats().resident_nodes, 0u);
+        EXPECT_EQ(streamer.stats().gpu_bytes, 0u);
+        EXPECT_TRUE(uploader.live_handles.empty());
+        EXPECT_EQ(uploader.upload_count, uploads_before_cancel);
+
+        streamer.open(*manifest_a, 64u * 1024u * 1024u);
+        streamer.update_and_collect(cam_far, settings, uploader, draws, 4u, 10.0);
+        streamer.shutdown(uploader);
+        EXPECT_TRUE(uploader.live_handles.empty());
+        EXPECT_EQ(streamer.stats().gpu_bytes, 0u);
+    }
+
+#endif // GSPLAT_ENABLE_GUI
 
 } // namespace

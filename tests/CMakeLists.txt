@@ -54,6 +54,15 @@ if(GSPLAT_ENABLE_MESH)
         gsplat_mesh
         gsplat_delaunay
     )
+    if(GSPLAT_ENABLE_GUI)
+        find_package(imgui CONFIG REQUIRED)
+        target_link_libraries(geosunsplat_tests PRIVATE
+            gsplat_gui
+            d3d11
+            imgui::imgui
+        )
+        target_compile_definitions(geosunsplat_tests PRIVATE GSPLAT_ENABLE_GUI=1)
+    endif()
 endif()
 
 target_compile_features(geosunsplat_tests PRIVATE cxx_std_23)
