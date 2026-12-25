@@ -1672,6 +1672,57 @@ namespace geosun::splat::app {
         return true;
     }
 
+    bool TrainingSession::clearScene(std::string& error_out) {
+        if (isLoading()) {
+            error_out = "正在加载数据，请稍候";
+            return false;
+        }
+        if (isTraining()) {
+            error_out = "训练进行中，请先停止训练后再清空场景";
+            return false;
+        }
+        if (isExporting()) {
+            error_out = "正在导出模型，请等待导出完成后再清空场景";
+            return false;
+        }
+        if (is_evaluating()) {
+            error_out = "正在执行手动评估，请等待或取消评估后再清空场景";
+            return false;
+        }
+        if (isStopping()) {
+            error_out = "训练正在停止，请稍候再清空场景";
+            return false;
+        }
+
+        joinLoadWorker();
+        {
+            std::lock_guard<std::mutex> lk(load_mutex_);
+            pending_load_.reset();
+            loading_status_ = {};
+        }
+        if (export_thread_.joinable()) {
+            export_thread_.join();
+        }
+        clearLoadedScene();
+        params_.dataset.data_path.clear();
+        params_.dataset.output_path.clear();
+        params_.dataset.output_path_explicit = false;
+        params_.resume_checkpoint.reset();
+        params_.cropbox.reset();
+        params_.cropbox_rotation.reset();
+        loaded_config_path_.clear();
+        training_render_dirty_.store(false, std::memory_order_release);
+        if (auto* pool = geosun::splat::core::try_live_cuda_memory_pool()) {
+            pool->trim_cached_memory();
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            state_ = SessionState::Idle;
+            last_error_.clear();
+        }
+        return true;
+    }
+
     bool TrainingSession::request_manual_eval(const bool save_summary_json, std::string& error_out) {
         if (isLoading()) {
             error_out = "正在加载数据，请稍候";

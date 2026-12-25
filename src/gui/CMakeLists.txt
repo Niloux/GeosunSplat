@@ -64,6 +64,8 @@ if(GSPLAT_ENABLE_MESH)
         mesh_viewer/d3d11_mesh_renderer.hpp
         mesh_viewer/d3d11_mesh_renderer.cpp
         mesh_viewer/mesh_render_types.hpp
+        mesh_viewer/mesh_viewport_controller.hpp
+        mesh_viewer/mesh_viewport_controller.cpp
         mesh_viewer/osgb_lod_streamer.hpp
         mesh_viewer/osgb_lod_streamer.cpp
     )

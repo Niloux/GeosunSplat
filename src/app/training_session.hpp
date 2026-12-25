@@ -500,6 +500,7 @@ namespace geosun::splat::app {
         void requestStopTraining();
         void stopTraining();
         bool resetTraining(std::string& error_out);
+        bool clearScene(std::string& error_out);
         [[nodiscard]] bool isStopping() const noexcept { return stop_in_progress_.load(std::memory_order_acquire); }
         [[nodiscard]] bool isTrainerBusyForModelOps() const noexcept;
 

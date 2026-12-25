@@ -947,6 +947,9 @@ namespace geosun::splat::app {
 #include "core/logger.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
+#ifdef GSPLAT_ENABLE_MESH
+#include "mesh/reader/osgb_reader.hpp"
+#endif
 
 #include <algorithm>
 #include <args.hxx>
@@ -1289,7 +1292,15 @@ namespace geosun::splat::app {
 
         bool is_supported_view_extension(const std::filesystem::path& p) {
             const auto ext = to_lower_ascii(geosun::splat::core::path_to_utf8(p.extension()));
-            return ext == ".ply" || ext == ".sog" || ext == ".resume";
+            if (ext == ".ply" || ext == ".sog" || ext == ".resume") {
+                return true;
+            }
+#ifdef GSPLAT_ENABLE_MESH
+            if (ext == ".osgb") {
+                return true;
+            }
+#endif
+            return false;
         }
 
         std::expected<std::filesystem::path, std::string> resolve_view_file(const std::filesystem::path& view_path) {
@@ -1297,6 +1308,11 @@ namespace geosun::splat::app {
                 return std::unexpected(std::format("Path does not exist: {}", geosun::splat::core::path_to_utf8(view_path)));
             }
             if (geosun::splat::core::native_fs::is_directory(view_path)) {
+#ifdef GSPLAT_ENABLE_MESH
+                if (geosun::splat::mesh::is_osgb_directory(view_path)) {
+                    return view_path;
+                }
+#endif
                 std::vector<std::filesystem::path> found;
                 for (const auto& entry : geosun::splat::core::native_fs::directory_iterator(view_path)) {
                     if (geosun::splat::core::native_fs::entry_is_regular_file(view_path, entry) &&
@@ -1373,8 +1389,13 @@ namespace geosun::splat::app {
             ::args::Flag version(mode_group, "version", "Display version information", {'V', "version"});
             ::args::Flag headless(mode_group, "headless",
                                   optimization_cli_help("--headless"), {"headless"});
+#ifdef GSPLAT_ENABLE_MESH
+            ::args::ValueFlag<std::string> view_flag(
+                mode_group, "file", "Open standalone .ply / .sog / .resume / .osgb or OSGB directory in GUI", {'v', "view"});
+#else
             ::args::ValueFlag<std::string> view_flag(
                 mode_group, "file", "Open standalone .ply / .sog / .resume in GUI", {'v', "view"});
+#endif
             ::args::ValueFlag<std::string> data_path(
                 mode_group, "data_path", "Path to training dataset directory", {'d', "data-path"});
             ::args::ValueFlag<std::string> output_path(
@@ -1387,8 +1408,13 @@ namespace geosun::splat::app {
                 mode_group, "path", "Initialize from a splat or point cloud file", {"init"});
             ::args::ValueFlag<std::string> resume_path(
                 mode_group, "path", "Resume training from a .resume checkpoint file", {"resume"});
+#ifdef GSPLAT_ENABLE_MESH
+            ::args::PositionalList<std::string> positional_args(
+                parser, "source", "Dataset directory, model file (.ply/.sog/.resume/.osgb), OSGB directory, or config JSON");
+#else
             ::args::PositionalList<std::string> positional_args(
                 parser, "source", "Dataset directory, model file (.ply/.sog/.resume), or config JSON");
+#endif
 
             // =========================================================================
             // OUTPUT & DEVICE
@@ -1692,16 +1718,26 @@ namespace geosun::splat::app {
                             return std::unexpected("Multiple configuration files specified");
                         }
                         pos_config_path = absolute_input_path(raw_pos);
-                    } else if (ext == ".ply" || ext == ".sog" || ext == ".resume") {
+                    } else if (is_supported_view_extension(p)) {
                         if (!pos_view_path.empty() || view_flag) {
                             return std::unexpected("Multiple view files specified");
                         }
                         pos_view_path = p;
                     } else if (geosun::splat::core::native_fs::is_directory(p, ec)) {
-                        if (!pos_data_path.empty() || data_path) {
-                            return std::unexpected("Multiple dataset directories specified");
+#ifdef GSPLAT_ENABLE_MESH
+                        if (geosun::splat::mesh::is_osgb_directory(p)) {
+                            if (!pos_view_path.empty() || view_flag) {
+                                return std::unexpected("Multiple view files specified");
+                            }
+                            pos_view_path = p;
+                        } else
+#endif
+                        {
+                            if (!pos_data_path.empty() || data_path) {
+                                return std::unexpected("Multiple dataset directories specified");
+                            }
+                            pos_data_path = absolute_input_path(raw_pos);
                         }
-                        pos_data_path = absolute_input_path(raw_pos);
                     } else if (geosun::splat::core::native_fs::exists(p, ec)) {
                         return std::unexpected(std::format("Unsupported file format: {}", raw_pos));
                     } else {
