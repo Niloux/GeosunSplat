@@ -7,8 +7,15 @@
 #include "core/cuda/memory_arena.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "mesh/export/ply_writer.hpp"
+#include "mesh/extraction/delaunay_surface.hpp"
+#include "mesh/geometry/mesh_cleanup.hpp"
+#include "mesh/geometry/mesh_hole_fill.hpp"
+#include "mesh/geometry/mesh_simplify.hpp"
 #include "mesh/mesh_settings.hpp"
 #include "mesh/mesh_types.hpp"
+#include "core/native_fs.hpp"
+#include "core/path_utils.hpp"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 
 #ifdef _MSC_VER
@@ -25,9 +32,15 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <numbers>
 #include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -502,6 +515,576 @@ namespace {
             EXPECT_NEAR(r_cross, kRadius - kScaleR, 0.10f)
                 << "pixel (" << px << "," << py << ") must report radial distance ~3.0 m, not pinhole z";
         }
+    }
+
+    struct DirectedEdgeKey {
+        std::uint32_t a = 0;
+        std::uint32_t b = 0;
+        bool operator==(const DirectedEdgeKey&) const = default;
+    };
+
+    struct DirectedEdgeHash {
+        std::size_t operator()(const DirectedEdgeKey& e) const noexcept {
+            return std::hash<std::uint64_t>{}(
+                (static_cast<std::uint64_t>(e.a) << 32u) | static_cast<std::uint64_t>(e.b));
+        }
+    };
+
+    std::array<std::uint32_t, 3> canonical_face(const glm::uvec3& f) {
+        std::array<std::uint32_t, 3> s = {f.x, f.y, f.z};
+        std::sort(s.begin(), s.end());
+        return s;
+    }
+
+    double mesh_surface_area(const mesh::TriangleMesh& m) {
+        double area = 0.0;
+        for (const auto& f : m.faces) {
+            const glm::dvec3 a(m.vertices[f.x]);
+            const glm::dvec3 b(m.vertices[f.y]);
+            const glm::dvec3 c(m.vertices[f.z]);
+            area += 0.5 * glm::length(glm::cross(b - a, c - a));
+        }
+        return area;
+    }
+
+    TEST(MarchingTetsTest, All16CasesManifoldAndOutwardWinding) {
+        mesh::ensure_geogram_initialized();
+
+        const std::vector<std::array<glm::dvec3, 4>> tets = {
+            // Canonical positive tet
+            {glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(1.0, 0.0, 0.0),
+             glm::dvec3(0.0, 1.0, 0.0), glm::dvec3(0.0, 0.0, 1.0)},
+            // Rotated/skewed positive tet
+            {glm::dvec3(1.2, -0.5, 0.3), glm::dvec3(2.8, -0.1, 0.7),
+             glm::dvec3(1.5, 1.1, 0.2), glm::dvec3(1.4, 0.1, 2.0)},
+        };
+
+        for (std::size_t ti = 0; ti < tets.size(); ++ti) {
+            const auto& tv = tets[ti];
+            const std::vector<glm::dvec3> pts(tv.begin(), tv.end());
+            const std::vector<glm::uvec4> tet_idx = {glm::uvec4(0u, 1u, 2u, 3u)};
+            ASSERT_EQ(GEO::PCK::orient_3d(
+                          &pts[0].x, &pts[1].x, &pts[2].x, &pts[3].x),
+                      GEO::POSITIVE)
+                << "tet " << ti;
+
+            std::array<mesh::TriangleMesh, 16> outputs;
+            for (std::uint32_t mask = 0; mask < 16u; ++mask) {
+                std::vector<float> occ(4u, 0.0f);
+                for (std::uint32_t k = 0; k < 4u; ++k) {
+                    occ[k] = ((mask & (1u << k)) != 0u) ? 1.0f : 0.0f;
+                }
+                mesh::extract_marching_tets(pts, tet_idx, occ, {}, 0.5f, outputs[mask]);
+            }
+
+            EXPECT_TRUE(outputs[0].faces.empty());
+            EXPECT_TRUE(outputs[15].faces.empty());
+
+            for (std::uint32_t mask = 1u; mask < 15u; ++mask) {
+                const auto& m = outputs[mask];
+                ASSERT_FALSE(m.faces.empty()) << "tet=" << ti << " mask=" << mask;
+
+                glm::dvec3 avg_open(0.0);
+                glm::dvec3 avg_solid(0.0);
+                int n_open = 0;
+                int n_solid = 0;
+                for (std::uint32_t k = 0; k < 4u; ++k) {
+                    if ((mask & (1u << k)) != 0u) {
+                        avg_solid += pts[k];
+                        ++n_solid;
+                    } else {
+                        avg_open += pts[k];
+                        ++n_open;
+                    }
+                }
+                avg_open /= static_cast<double>(n_open);
+                avg_solid /= static_cast<double>(n_solid);
+                const glm::dvec3 toward_open = avg_open - avg_solid;
+
+                for (const auto& f : m.faces) {
+                    const glm::dvec3 a(m.vertices[f.x]);
+                    const glm::dvec3 b(m.vertices[f.y]);
+                    const glm::dvec3 c(m.vertices[f.z]);
+                    const glm::dvec3 n = glm::cross(b - a, c - a);
+                    ASSERT_GT(glm::length(n), 1e-6) << "tet=" << ti << " mask=" << mask;
+                    EXPECT_GT(glm::dot(n, toward_open), 0.0)
+                        << "tet=" << ti << " mask=" << mask << " normal must point toward open side";
+                    const glm::dvec3 tri_center = (a + b + c) / 3.0;
+                    for (std::uint32_t k = 0; k < 4u; ++k) {
+                        const double side = glm::dot(n, pts[k] - tri_center);
+                        if ((mask & (1u << k)) != 0u) {
+                            EXPECT_LT(side, 0.0) << "tet=" << ti << " mask=" << mask << " solid corner " << k;
+                        } else {
+                            EXPECT_GT(side, 0.0) << "tet=" << ti << " mask=" << mask << " open corner " << k;
+                        }
+                    }
+                }
+
+                // Quad cases must emit 2 triangles traversing the shared diagonal in opposite directions.
+                if (mask == 3u || mask == 5u || mask == 6u ||
+                    mask == 9u || mask == 10u || mask == 12u) {
+                    ASSERT_EQ(m.faces.size(), 2u) << "tet=" << ti << " mask=" << mask;
+                    std::unordered_map<std::uint64_t, std::vector<DirectedEdgeKey>> undirected;
+                    for (const auto& f : m.faces) {
+                        const std::uint32_t v[3] = {f.x, f.y, f.z};
+                        for (int e = 0; e < 3; ++e) {
+                            const std::uint32_t u = v[e];
+                            const std::uint32_t w = v[(e + 1) % 3];
+                            undirected[mesh::edge_key(u, w)].push_back({u, w});
+                        }
+                    }
+                    int shared_count = 0;
+                    for (const auto& [k, dirs] : undirected) {
+                        (void)k;
+                        if (dirs.size() == 2u) {
+                            ++shared_count;
+                            EXPECT_EQ(dirs[0].a, dirs[1].b) << "tet=" << ti << " mask=" << mask;
+                            EXPECT_EQ(dirs[0].b, dirs[1].a) << "tet=" << ti << " mask=" << mask;
+                        } else {
+                            EXPECT_EQ(dirs.size(), 1u);
+                        }
+                    }
+                    EXPECT_EQ(shared_count, 1) << "tet=" << ti << " mask=" << mask;
+                }
+            }
+
+            // Complementary pairs must emit opposite normals.
+            for (std::uint32_t mask = 1u; mask <= 7u; ++mask) {
+                const std::uint32_t comp = 15u ^ mask;
+                const auto& a = outputs[mask];
+                const auto& b = outputs[comp];
+                ASSERT_EQ(a.faces.size(), b.faces.size()) << "tet=" << ti << " mask=" << mask;
+                glm::dvec3 na(0.0);
+                glm::dvec3 nb(0.0);
+                for (const auto& f : a.faces) {
+                    na += glm::cross(glm::dvec3(a.vertices[f.y]) - glm::dvec3(a.vertices[f.x]),
+                                     glm::dvec3(a.vertices[f.z]) - glm::dvec3(a.vertices[f.x]));
+                }
+                for (const auto& f : b.faces) {
+                    nb += glm::cross(glm::dvec3(b.vertices[f.y]) - glm::dvec3(b.vertices[f.x]),
+                                     glm::dvec3(b.vertices[f.z]) - glm::dvec3(b.vertices[f.x]));
+                }
+                const double cos_ab = glm::dot(glm::normalize(na), glm::normalize(nb));
+                EXPECT_LT(cos_ab, -0.9999) << "tet=" << ti << " mask=" << mask << " vs " << comp;
+            }
+        }
+    }
+
+    TEST(MeshCleanupTest, ScaleInvariantDegenerateDrop) {
+        mesh::TriangleMesh m;
+        auto add_tri = [&](const glm::vec3& p0, const glm::vec3& p1, const glm::vec3& p2) {
+            const auto base = static_cast<std::uint32_t>(m.vertices.size());
+            m.vertices.push_back(p0);
+            m.vertices.push_back(p1);
+            m.vertices.push_back(p2);
+            m.faces.emplace_back(base, base + 1u, base + 2u);
+        };
+
+        // Two anchor triangles spanning 1000 m.
+        add_tri({0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+        add_tri({1000.0f, 1000.0f, 0.0f}, {1001.0f, 1000.0f, 0.0f}, {1000.0f, 1001.0f, 0.0f});
+
+        // 10 healthy equilateral triangles with 2 cm edges near (500, 500, 0).
+        constexpr float kEdge = 0.02f;
+        const float h = kEdge * std::sqrt(3.0f) * 0.5f;
+        for (int i = 0; i < 10; ++i) {
+            const float ox = 500.0f + static_cast<float>(i) * 0.1f;
+            add_tri({ox, 500.0f, 0.0f}, {ox + kEdge, 500.0f, 0.0f}, {ox + 0.5f * kEdge, 500.0f + h, 0.0f});
+        }
+
+        // 5 truly degenerate / near-zero-area slivers.
+        for (int i = 0; i < 5; ++i) {
+            const float ox = 502.0f + static_cast<float>(i) * 0.1f;
+            add_tri({ox, 500.0f, 0.0f}, {ox + 0.02f, 500.0f, 0.0f}, {ox + 0.01f, 500.0f + 1e-7f, 0.0f});
+        }
+
+        ASSERT_EQ(m.faces.size(), 17u);
+        const std::size_t dropped = mesh::drop_degenerate_faces(m, kEdge);
+        EXPECT_EQ(dropped, 5u);
+        EXPECT_EQ(m.faces.size(), 12u);
+    }
+
+    mesh::TriangleMesh make_planar_strip_for_seam(const int axis, const float spike) {
+        // Builds a planar quad split into 4 triangles meeting at a center vertex plus
+        // one short interior edge along tangent axis 1.
+        auto map_pt = [axis](const float u, const float v, const float w) -> glm::vec3 {
+            glm::vec3 p(0.0f);
+            p[(axis + 1) % 3] = u;
+            p[(axis + 2) % 3] = v;
+            p[axis] = w;
+            return p;
+        };
+
+        mesh::TriangleMesh m;
+        m.vertices = {
+            map_pt(0.0f, 0.0f, 0.0f),   // 0
+            map_pt(1.0f, 0.0f, 0.0f),   // 1
+            map_pt(1.0f, 1.0f, 0.0f),   // 2
+            map_pt(0.0f, 1.0f, 0.0f),   // 3
+            map_pt(0.48f, 0.50f, 0.0f), // 4 (short edge to 5)
+            map_pt(0.52f, 0.50f, spike),// 5 (spikes along `axis` when spike != 0)
+        };
+        m.faces = {
+            {0u, 1u, 5u},
+            {1u, 2u, 5u},
+            {2u, 4u, 5u},
+            {2u, 3u, 4u},
+            {3u, 0u, 4u},
+            {0u, 5u, 4u},
+        };
+        return m;
+    }
+
+    TEST(MeshCleanupTest, ThinPieceSeamsHorizontalAndVertical) {
+        // Flat XY floor (normal = +Z, axis = 2) and vertical XZ wall (normal = +Y, axis = 1).
+        for (const int axis : {2, 1}) {
+            // In-plane collapse must be accepted.
+            {
+                auto flat = make_planar_strip_for_seam(axis, 0.0f);
+                const std::size_t before_faces = flat.faces.size();
+                const std::size_t collapses = mesh::thin_piece_seams(
+                    flat, axis, /*max_edge_len=*/0.1f, /*plane_tol=*/1e-3f);
+                EXPECT_GE(collapses, 1u) << "axis=" << axis;
+                EXPECT_LT(flat.faces.size(), before_faces) << "axis=" << axis;
+
+                // All surviving triangles must retain right-handed normal strictly along +axis.
+                const int a1 = (axis + 1) % 3;
+                const int a2 = (axis + 2) % 3;
+                for (const auto& f : flat.faces) {
+                    const glm::vec3 e1 = flat.vertices[f.y] - flat.vertices[f.x];
+                    const glm::vec3 e2 = flat.vertices[f.z] - flat.vertices[f.x];
+                    const float n_axis = e1[a1] * e2[a2] - e1[a2] * e2[a1];
+                    EXPECT_GT(n_axis, 0.0f) << "axis=" << axis;
+                }
+            }
+
+            // Out-of-plane spike collapse must be rejected.
+            {
+                auto spiked = make_planar_strip_for_seam(axis, 0.5f);
+                const std::size_t before_faces = spiked.faces.size();
+                EXPECT_FALSE(mesh::seam_collapse_preserves_plane(
+                    spiked.vertices[4], spiked.vertices[5], spiked.vertices[2],
+                    axis, /*normal_cos_min=*/0.9f, /*plane_tol=*/1e-3f))
+                    << "axis=" << axis;
+                // Also rejected even with loose plane_tol via the cross-product normal check.
+                EXPECT_FALSE(mesh::seam_collapse_preserves_plane(
+                    spiked.vertices[4], spiked.vertices[5], spiked.vertices[2],
+                    axis, /*normal_cos_min=*/0.9f, /*plane_tol=*/10.0f))
+                    << "axis=" << axis;
+                const std::size_t collapses = mesh::thin_piece_seams(
+                    spiked, axis, /*max_edge_len=*/0.1f, /*plane_tol=*/1e-3f);
+                EXPECT_EQ(collapses, 0u) << "axis=" << axis;
+                EXPECT_EQ(spiked.faces.size(), before_faces) << "axis=" << axis;
+            }
+        }
+    }
+
+    mesh::TriangleMesh make_subdivided_octahedron_sphere(const int subdivisions) {
+        mesh::TriangleMesh m;
+        m.vertices = {
+            {1.0f, 0.0f, 0.0f},
+            {-1.0f, 0.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, -1.0f, 0.0f},
+            {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, -1.0f},
+        };
+        m.faces = {
+            {0u, 2u, 4u}, {2u, 1u, 4u}, {1u, 3u, 4u}, {3u, 0u, 4u},
+            {2u, 0u, 5u}, {1u, 2u, 5u}, {3u, 1u, 5u}, {0u, 3u, 5u},
+        };
+        for (int s = 0; s < subdivisions; ++s) {
+            std::unordered_map<std::uint64_t, std::uint32_t> midpoint_cache;
+            auto get_mid = [&](const std::uint32_t a, const std::uint32_t b) {
+                const std::uint64_t k = mesh::edge_key(a, b);
+                if (const auto it = midpoint_cache.find(k); it != midpoint_cache.end()) {
+                    return it->second;
+                }
+                const glm::vec3 mid = glm::normalize(m.vertices[a] + m.vertices[b]);
+                const auto idx = static_cast<std::uint32_t>(m.vertices.size());
+                m.vertices.push_back(mid);
+                midpoint_cache.emplace(k, idx);
+                return idx;
+            };
+            std::vector<glm::uvec3> next_faces;
+            next_faces.reserve(m.faces.size() * 4u);
+            for (const auto& f : m.faces) {
+                const std::uint32_t ab = get_mid(f.x, f.y);
+                const std::uint32_t bc = get_mid(f.y, f.z);
+                const std::uint32_t ca = get_mid(f.z, f.x);
+                next_faces.emplace_back(f.x, ab, ca);
+                next_faces.emplace_back(ab, f.y, bc);
+                next_faces.emplace_back(ca, bc, f.z);
+                next_faces.emplace_back(ab, bc, ca);
+            }
+            m.faces = std::move(next_faces);
+        }
+        return m;
+    }
+
+    std::unordered_map<std::uint64_t, int> count_undirected_edges(const mesh::TriangleMesh& m) {
+        std::unordered_map<std::uint64_t, int> counts;
+        for (const auto& f : m.faces) {
+            counts[mesh::edge_key(f.x, f.y)]++;
+            counts[mesh::edge_key(f.y, f.z)]++;
+            counts[mesh::edge_key(f.z, f.x)]++;
+        }
+        return counts;
+    }
+
+    TEST(MeshHoleFillTest, RespectsProtectedUnseenRims) {
+        auto sphere = make_subdivided_octahedron_sphere(2);
+        ASSERT_EQ(sphere.faces.size(), 128u);
+
+        // Open two disjoint small holes: face 0 (protected) and a far-side face (unprotected).
+        const glm::uvec3 protected_face = sphere.faces[0];
+        std::size_t other_idx = 0;
+        for (std::size_t i = 1; i < sphere.faces.size(); ++i) {
+            const auto& f = sphere.faces[i];
+            const bool shares_vert =
+                f.x == protected_face.x || f.x == protected_face.y || f.x == protected_face.z ||
+                f.y == protected_face.x || f.y == protected_face.y || f.y == protected_face.z ||
+                f.z == protected_face.x || f.z == protected_face.y || f.z == protected_face.z;
+            if (!shares_vert) {
+                other_idx = i;
+                break;
+            }
+        }
+        ASSERT_GT(other_idx, 0u);
+        const glm::uvec3 open_face = sphere.faces[other_idx];
+
+        std::vector<glm::uvec3> remaining;
+        remaining.reserve(sphere.faces.size() - 2u);
+        for (std::size_t i = 0; i < sphere.faces.size(); ++i) {
+            if (i != 0u && i != other_idx) {
+                remaining.push_back(sphere.faces[i]);
+            }
+        }
+        sphere.faces = std::move(remaining);
+
+        std::unordered_set<std::uint64_t> protected_rim = {
+            mesh::edge_key(protected_face.x, protected_face.y),
+            mesh::edge_key(protected_face.y, protected_face.z),
+            mesh::edge_key(protected_face.z, protected_face.x),
+        };
+
+        const std::size_t filled = mesh::fill_small_mesh_holes(sphere, 16, &protected_rim);
+        EXPECT_EQ(filled, 1u);
+
+        const auto edge_counts = count_undirected_edges(sphere);
+        // Unprotected hole must be closed (all 3 rim edges have 2 incident faces).
+        EXPECT_EQ(edge_counts.at(mesh::edge_key(open_face.x, open_face.y)), 2);
+        EXPECT_EQ(edge_counts.at(mesh::edge_key(open_face.y, open_face.z)), 2);
+        EXPECT_EQ(edge_counts.at(mesh::edge_key(open_face.z, open_face.x)), 2);
+        // Protected rim must remain open (all 3 rim edges have 1 incident face).
+        for (const std::uint64_t ek : protected_rim) {
+            EXPECT_EQ(edge_counts.at(ek), 1);
+        }
+    }
+
+    TEST(DelaunaySurfaceTest, BlockedStitchingMatchesGlobalWatertight) {
+        // Thick spherical shell: center + inner solid shell (occ=1) + outer open shell (occ=0).
+        // Surface tetrahedra are local between the two shells so spatial blocks genuinely partition.
+        constexpr int kShellCount = 180;
+        const double golden_angle = std::numbers::pi * (3.0 - std::sqrt(5.0));
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+        pts.reserve(static_cast<std::size_t>(kShellCount) * 2u + 1u);
+        occ.reserve(static_cast<std::size_t>(kShellCount) * 2u + 1u);
+
+        pts.emplace_back(0.0, 0.0, 0.0);
+        occ.push_back(1.0f);
+        for (int i = 0; i < kShellCount; ++i) {
+            const double y = 1.0 - (2.0 * (static_cast<double>(i) + 0.5)) / static_cast<double>(kShellCount);
+            const double r = std::sqrt(std::max(0.0, 1.0 - y * y));
+            const double theta = golden_angle * static_cast<double>(i);
+            const glm::dvec3 dir(r * std::cos(theta), y, r * std::sin(theta));
+            pts.push_back(dir * 0.85);
+            occ.push_back(1.0f);
+            pts.push_back(dir * 1.15);
+            occ.push_back(0.0f);
+        }
+
+        mesh::DelaunaySurfaceOptions global_opts;
+        global_opts.iso_level = 0.5f;
+        global_opts.max_single_block_points = 100000u;
+        auto global_res = mesh::run_exact_delaunay_surface(pts, occ, {}, global_opts);
+        ASSERT_TRUE(global_res.has_value()) << (global_res ? "" : global_res.error());
+        EXPECT_EQ(global_res->block_count, 1u);
+        ASSERT_FALSE(global_res->mesh.empty());
+
+        mesh::DelaunaySurfaceOptions blocked_opts;
+        blocked_opts.iso_level = 0.5f;
+        blocked_opts.max_single_block_points = 64u;
+        blocked_opts.block_target_points = 64u;
+        auto blocked_res = mesh::run_exact_delaunay_surface(pts, occ, {}, blocked_opts);
+        ASSERT_TRUE(blocked_res.has_value()) << (blocked_res ? "" : blocked_res.error());
+        EXPECT_GT(blocked_res->block_count, 1u);
+        ASSERT_FALSE(blocked_res->mesh.empty());
+
+        for (const auto* res : {&*global_res, &*blocked_res}) {
+            const auto& m = res->mesh;
+            // Zero duplicate faces (by quantized canonical vertex coordinates).
+            std::unordered_set<std::uint64_t> unique_edges;
+            const auto edge_counts = count_undirected_edges(m);
+            for (const auto& [ek, cnt] : edge_counts) {
+                (void)ek;
+                EXPECT_EQ(cnt, 2) << "surface must be closed and manifold (blocks=" << res->block_count << ")";
+            }
+            std::set<std::array<std::uint32_t, 3>> face_set;
+            for (const auto& f : m.faces) {
+                const auto cf = canonical_face(f);
+                EXPECT_TRUE(face_set.insert(cf).second) << "duplicate face detected";
+            }
+        }
+
+        EXPECT_EQ(blocked_res->mesh.faces.size(), global_res->mesh.faces.size());
+        EXPECT_NEAR(mesh_surface_area(blocked_res->mesh), mesh_surface_area(global_res->mesh), 1e-4);
+    }
+
+    TEST(DelaunaySurfaceTest, EmptyOrCoplanarFailsCleanly) {
+        mesh::DelaunaySurfaceOptions opts;
+        opts.iso_level = 0.5f;
+
+        // Empty.
+        {
+            auto res = mesh::run_exact_delaunay_surface({}, {}, {}, opts);
+            EXPECT_FALSE(res.has_value());
+        }
+        // Fewer than 4 points.
+        {
+            const std::vector<glm::dvec3> pts = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+            const std::vector<float> occ = {1.0f, 0.0f, 0.0f};
+            auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+            EXPECT_FALSE(res.has_value());
+        }
+        // Mismatched occupancy length.
+        {
+            const std::vector<glm::dvec3> pts = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+            const std::vector<float> occ = {1.0f, 0.0f};
+            auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+            EXPECT_FALSE(res.has_value());
+        }
+        // Purely coplanar points.
+        {
+            std::vector<glm::dvec3> pts;
+            std::vector<float> occ;
+            for (int y = 0; y < 10; ++y) {
+                for (int x = 0; x < 10; ++x) {
+                    pts.emplace_back(static_cast<double>(x), static_cast<double>(y), 5.0);
+                    occ.push_back((x < 5) ? 1.0f : 0.0f);
+                }
+            }
+            auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+            EXPECT_FALSE(res.has_value());
+        }
+    }
+
+    TEST(PlyWriterTest, RoundTripUnicodePath) {
+        namespace fs = std::filesystem;
+        namespace nfs = geosun::splat::core::native_fs;
+
+        const fs::path dir = nfs::temp_directory_path() /
+                             geosun::splat::core::utf8_to_path("geosunsplat_ply_测试目录");
+        std::error_code ec;
+        nfs::remove_all(dir, ec);
+        nfs::create_directories(dir, ec);
+        ASSERT_FALSE(ec);
+
+        const fs::path out_path = dir / geosun::splat::core::utf8_to_path("测试网格.ply");
+
+        mesh::TriangleMesh src;
+        src.vertices = {
+            {0.0f, 0.0f, 0.0f},
+            {1.5f, 0.0f, 0.0f},
+            {0.0f, 2.25f, 0.0f},
+            {0.0f, 0.0f, 3.0f},
+        };
+        src.normals = {
+            {0.0f, 0.0f, -1.0f},
+            {1.0f, 0.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, 0.0f, 1.0f},
+        };
+        src.colors = {
+            {255u, 0u, 16u},
+            {0u, 200u, 32u},
+            {12u, 34u, 240u},
+            {128u, 128u, 128u},
+        };
+        src.faces = {
+            {0u, 2u, 1u},
+            {0u, 1u, 3u},
+            {1u, 2u, 3u},
+            {2u, 0u, 3u},
+        };
+
+        const auto wr = mesh::write_binary_ply_atomic(out_path, src);
+        ASSERT_TRUE(wr.has_value()) << (wr ? "" : wr.error());
+        ASSERT_TRUE(nfs::is_regular_file(out_path, ec));
+
+        // Verify no leftover .tmp siblings exist.
+        int file_count = 0;
+        for (const auto& entry : nfs::directory_iterator(dir)) {
+            (void)entry;
+            ++file_count;
+        }
+        EXPECT_EQ(file_count, 1);
+
+        // Read back binary PLY and validate header & contents.
+        std::ifstream in;
+        ASSERT_TRUE(geosun::splat::core::open_file_for_read(out_path, std::ios::binary, in));
+        std::string line;
+        std::size_t nv = 0;
+        std::size_t nf = 0;
+        bool saw_end = false;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.starts_with("element vertex ")) {
+                nv = static_cast<std::size_t>(std::stoull(line.substr(15)));
+            } else if (line.starts_with("element face ")) {
+                nf = static_cast<std::size_t>(std::stoull(line.substr(13)));
+            } else if (line == "end_header") {
+                saw_end = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(saw_end);
+        ASSERT_EQ(nv, src.vertices.size());
+        ASSERT_EQ(nf, src.faces.size());
+
+        for (std::size_t i = 0; i < nv; ++i) {
+            float xyz[3]{};
+            float nrm[3]{};
+            std::uint8_t rgb[3]{};
+            ASSERT_TRUE(static_cast<bool>(in.read(reinterpret_cast<char*>(xyz), sizeof(xyz))));
+            ASSERT_TRUE(static_cast<bool>(in.read(reinterpret_cast<char*>(nrm), sizeof(nrm))));
+            ASSERT_TRUE(static_cast<bool>(in.read(reinterpret_cast<char*>(rgb), sizeof(rgb))));
+            EXPECT_FLOAT_EQ(xyz[0], src.vertices[i].x);
+            EXPECT_FLOAT_EQ(xyz[1], src.vertices[i].y);
+            EXPECT_FLOAT_EQ(xyz[2], src.vertices[i].z);
+            EXPECT_FLOAT_EQ(nrm[0], src.normals[i].x);
+            EXPECT_FLOAT_EQ(nrm[1], src.normals[i].y);
+            EXPECT_FLOAT_EQ(nrm[2], src.normals[i].z);
+            EXPECT_EQ(rgb[0], src.colors[i].x);
+            EXPECT_EQ(rgb[1], src.colors[i].y);
+            EXPECT_EQ(rgb[2], src.colors[i].z);
+        }
+        for (std::size_t i = 0; i < nf; ++i) {
+            std::uint8_t count = 0;
+            std::int32_t idx[3]{};
+            ASSERT_TRUE(static_cast<bool>(in.read(reinterpret_cast<char*>(&count), sizeof(count))));
+            ASSERT_TRUE(static_cast<bool>(in.read(reinterpret_cast<char*>(idx), sizeof(idx))));
+            EXPECT_EQ(count, 3u);
+            EXPECT_EQ(static_cast<std::uint32_t>(idx[0]), src.faces[i].x);
+            EXPECT_EQ(static_cast<std::uint32_t>(idx[1]), src.faces[i].y);
+            EXPECT_EQ(static_cast<std::uint32_t>(idx[2]), src.faces[i].z);
+        }
+
+        in.close();
+        nfs::remove_all(dir, ec);
     }
 
 } // namespace
