@@ -4,10 +4,13 @@
 #include "mesh/extraction/delaunay_surface.hpp"
 
 #include "mesh/geometry/mesh_cleanup.hpp"
+#include "mesh/geometry/mesh_simplify.hpp"
 #include "core/logger.hpp"
 
+#include <meshoptimizer.h>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_sort.h>
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -27,11 +30,10 @@
 #include <exception>
 #include <format>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <numeric>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -111,6 +113,22 @@ namespace geosun::splat::mesh {
             return 10'000'000u;
         }
 
+        [[nodiscard]] std::size_t default_stream_flush_tets() noexcept {
+            constexpr std::size_t kHardMin = 8'000'000u;
+            constexpr std::size_t kHardMax = 35'000'000u;
+#ifdef _WIN32
+            MEMORYSTATUSEX status{};
+            status.dwLength = sizeof(status);
+            if (GlobalMemoryStatusEx(&status) != FALSE) {
+                // Budget ~20% of available physical RAM at ~160 B/crossing_tet peak during flush.
+                const double est_bytes = static_cast<double>(status.ullAvailPhys) * 0.20;
+                const auto cap = static_cast<std::size_t>(std::max(0.0, est_bytes / 160.0));
+                return std::clamp(cap, kHardMin, kHardMax);
+            }
+#endif
+            return 25'000'000u;
+        }
+
         [[nodiscard]] bool is_finite_dvec3(const glm::dvec3& p) noexcept {
             return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
         }
@@ -125,16 +143,6 @@ namespace geosun::splat::mesh {
         struct CanonicalTet {
             std::uint32_t v[4] = {0, 0, 0, 0};
             bool operator==(const CanonicalTet&) const = default;
-        };
-
-        struct CanonicalTetHash {
-            std::size_t operator()(const CanonicalTet& t) const noexcept {
-                std::uint64_t h = static_cast<std::uint64_t>(t.v[0]) * 0x9E3779B97F4A7C15ULL;
-                h ^= static_cast<std::uint64_t>(t.v[1]) * 0xBF58476D1CE4E5B9ULL + (h << 6u) + (h >> 2u);
-                h ^= static_cast<std::uint64_t>(t.v[2]) * 0x94D049BB133111EBULL + (h << 6u) + (h >> 2u);
-                h ^= static_cast<std::uint64_t>(t.v[3]) * 0xD6E8FEB86659FD93ULL + (h << 6u) + (h >> 2u);
-                return static_cast<std::size_t>(h);
-            }
         };
 
         [[nodiscard]] std::uint32_t crossing_mask(
@@ -487,11 +495,16 @@ namespace geosun::splat::mesh {
             return (static_cast<std::uint64_t>(lo) << 32u) | static_cast<std::uint64_t>(hi);
         }
 
-        void compact_mesh_vertices_only(TriangleMesh& mesh) {
+        void compact_mesh_vertices_only(
+            TriangleMesh& mesh,
+            std::vector<std::uint64_t>* sync_edge_keys = nullptr) {
             const std::size_t nv = mesh.vertices.size();
             if (nv == 0u || mesh.faces.empty()) {
                 mesh.vertices.clear();
                 mesh.faces.clear();
+                if (sync_edge_keys != nullptr) {
+                    sync_edge_keys->clear();
+                }
                 return;
             }
             constexpr std::uint32_t kUnused = std::numeric_limits<std::uint32_t>::max();
@@ -510,10 +523,15 @@ namespace geosun::splat::mesh {
             if (static_cast<std::size_t>(out_nv) == nv) {
                 return;
             }
+            const bool sync_keys = (sync_edge_keys != nullptr && sync_edge_keys->size() == nv);
             std::vector<glm::vec3> new_v(out_nv);
+            std::vector<std::uint64_t> new_k(sync_keys ? out_nv : 0u);
             for (std::size_t i = 0; i < nv; ++i) {
                 if (remap[i] != kUnused) {
                     new_v[remap[i]] = mesh.vertices[i];
+                    if (sync_keys) {
+                        new_k[remap[i]] = (*sync_edge_keys)[i];
+                    }
                 }
             }
             for (auto& f : mesh.faces) {
@@ -522,6 +540,9 @@ namespace geosun::splat::mesh {
                 f.z = remap[f.z];
             }
             mesh.vertices.swap(new_v);
+            if (sync_keys) {
+                sync_edge_keys->swap(new_k);
+            }
         }
 
     } // namespace
@@ -667,10 +688,13 @@ namespace geosun::splat::mesh {
                                                  ? options.block_target_points
                                                  : single_limit;
 
+        float max_reported_frac = 0.0f;
         auto report = [&](const float frac, const std::string& msg) {
             if (options.progress) {
+                const float clamped = std::clamp(std::max(frac, max_reported_frac), 0.0f, 1.0f);
+                max_reported_frac = clamped;
                 const float pct =
-                    options.progress_start + (options.progress_end - options.progress_start) * frac;
+                    options.progress_start + (options.progress_end - options.progress_start) * clamped;
                 options.progress({MeshStage::Extracting, pct, msg});
             }
         };
@@ -807,14 +831,431 @@ namespace geosun::splat::mesh {
             return boxes;
         };
 
-        double tri_s = 0.0;
-        double scan_s = 0.0;
+        DelaunaySurfaceResult result;
+        const bool has_unknown = !unknown_flags.empty() && unknown_flags.size() == points.size();
+        const bool do_bisect = options.bisect_iters > 0 && static_cast<bool>(options.edge_occupancy_eval);
+        const bool stream_simplify_enabled =
+            std::isfinite(options.stream_simplify_world_error) &&
+            options.stream_simplify_world_error > 0.0f;
+        const std::size_t flush_threshold = options.stream_flush_tets > 0u
+                                                ? options.stream_flush_tets
+                                                : default_stream_flush_tets();
+
+        [[maybe_unused]] double tri_s = 0.0;
+        [[maybe_unused]] double scan_s = 0.0;
+        [[maybe_unused]] double edges_s = 0.0;
+        [[maybe_unused]] double bisect_s = 0.0;
+        [[maybe_unused]] double emit_s = 0.0;
+        [[maybe_unused]] double simp_s = 0.0;
+        [[maybe_unused]] std::size_t total_cut_edges = 0u;
+        std::unique_ptr<CutEdgeTable> seam_edge_to_out_vert;
+
+        auto local_spacing_of = [&](const std::uint32_t v) noexcept -> float {
+            if (v >= sample_count) {
+                return options.spacing_floor;
+            }
+            const float d2 = local2[v];
+            return std::isfinite(d2)
+                       ? std::max(std::sqrt(d2), options.spacing_floor)
+                       : options.spacing_floor;
+        };
+
+        auto flush_crossing_batch = [&](
+            std::vector<glm::uvec4>& batch_tets,
+            const bool run_streaming_simplify,
+            const bool report_bisect_progress) -> std::expected<void, std::string> {
+            if (batch_tets.empty()) {
+                return {};
+            }
+            if (stop.stop_requested()) {
+                return std::unexpected("Cancelled before MarchingTets extraction");
+            }
+            result.crossing_tets += batch_tets.size();
+
+            const auto t_edges0 = std::chrono::steady_clock::now();
+            const std::size_t est_edges = (batch_tets.size() * 2u) / 3u + 64u;
+            CutEdgeTable edge_table(est_edges);
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> edge_endpoints;
+            edge_endpoints.reserve(est_edges);
+
+            // Compact valid, positively-oriented crossing tets IN-PLACE (zero second copy).
+            std::size_t write_tet = 0u;
+            for (std::size_t ti_idx = 0; ti_idx < batch_tets.size(); ++ti_idx) {
+                const auto& raw_tet = batch_tets[ti_idx];
+                std::uint32_t v[4] = {raw_tet.x, raw_tet.y, raw_tet.z, raw_tet.w};
+                if (v[0] >= points.size() || v[1] >= points.size() ||
+                    v[2] >= points.size() || v[3] >= points.size()) {
+                    continue;
+                }
+                const std::uint32_t init_m = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
+                if (init_m == 0u || init_m == 15u) {
+                    continue;
+                }
+                if (has_unknown) {
+                    bool all_solid_unknown = true;
+                    for (int k = 0; k < 4; ++k) {
+                        if (occ[v[k]] >= options.iso_level && unknown_flags[v[k]] == 0u) {
+                            all_solid_unknown = false;
+                            break;
+                        }
+                    }
+                    if (all_solid_unknown) {
+                        continue;
+                    }
+                }
+                const GEO::Sign orient = GEO::PCK::orient_3d(
+                    &points[v[0]].x, &points[v[1]].x, &points[v[2]].x, &points[v[3]].x);
+                if (orient == GEO::ZERO) {
+                    continue;
+                }
+                if (orient == GEO::NEGATIVE) {
+                    std::swap(v[2], v[3]);
+                }
+                const std::uint32_t mask = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
+                const auto& entry = kMarchingTetsTable[mask];
+                for (std::uint8_t ti = 0; ti < entry.count; ++ti) {
+                    for (int c = 0; c < 3; ++c) {
+                        const auto edge_id = static_cast<std::size_t>(entry.tris[ti][c]);
+                        const std::uint32_t a = v[kTetEdges[edge_id][0]];
+                        const std::uint32_t b = v[kTetEdges[edge_id][1]];
+                        const std::uint32_t lo = std::min(a, b);
+                        const std::uint32_t hi = std::max(a, b);
+                        const std::uint64_t key = make_undirected_edge_key(lo, hi);
+                        const auto next_id = static_cast<std::uint32_t>(edge_endpoints.size());
+                        if (edge_table.insert_if_absent(key, next_id) == kNoEdgeVert) {
+                            edge_endpoints.emplace_back(lo, hi);
+                        }
+                    }
+                }
+                batch_tets[write_tet++] = glm::uvec4(v[0], v[1], v[2], v[3]);
+            }
+            batch_tets.resize(write_tet);
+            edges_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_edges0).count();
+
+            const auto t_bisect0 = std::chrono::steady_clock::now();
+            const std::size_t ne = edge_endpoints.size();
+            total_cut_edges += ne;
+            TriangleMesh batch_mesh;
+            batch_mesh.vertices.resize(ne);
+            const double iso_d = static_cast<double>(options.iso_level);
+
+            if (do_bisect && ne > 0u) {
+                auto edge_init_t = [&](const std::uint32_t a, const std::uint32_t b) noexcept -> float {
+                    const double fa = static_cast<double>(occ[a]);
+                    const double fb = static_cast<double>(occ[b]);
+                    const double df = fb - fa;
+                    return (std::abs(df) > 1e-12)
+                               ? static_cast<float>(std::clamp((iso_d - fa) / df, 0.05, 0.95))
+                               : 0.5f;
+                };
+
+                std::vector<float> t_lo(ne, 0.0f);
+                std::vector<float> t_hi(ne, 1.0f);
+                std::vector<glm::vec3> queries(ne);
+                std::vector<float> eval_occ;
+
+                for (int iter = 0; iter < options.bisect_iters; ++iter) {
+                    if (stop.stop_requested()) {
+                        return std::unexpected("Cancelled during isosurface bisection");
+                    }
+                    if (report_bisect_progress) {
+                        report(0.82f + 0.14f * (static_cast<float>(iter) / static_cast<float>(options.bisect_iters)),
+                               std::format("Refining isosurface crossings ({}/{})", iter + 1, options.bisect_iters));
+                    }
+                    tbb::parallel_for(
+                        tbb::blocked_range<std::size_t>(0u, ne, 16384u),
+                        [&](const tbb::blocked_range<std::size_t>& range) {
+                            for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                                const auto [a, b] = edge_endpoints[i];
+                                const double t = (iter == 0)
+                                                     ? static_cast<double>(edge_init_t(a, b))
+                                                     : 0.5 * (static_cast<double>(t_lo[i]) + static_cast<double>(t_hi[i]));
+                                const glm::dvec3 p = points[a] * (1.0 - t) + points[b] * t;
+                                queries[i] = glm::vec3(p);
+                            }
+                        });
+
+                    std::string err;
+                    if (!options.edge_occupancy_eval(queries, eval_occ, err)) {
+                        return std::unexpected(err.empty() ? "Edge occupancy evaluation failed" : err);
+                    }
+                    if (eval_occ.size() != ne) {
+                        return std::unexpected("Edge occupancy evaluation returned unexpected size");
+                    }
+
+                    tbb::parallel_for(
+                        tbb::blocked_range<std::size_t>(0u, ne, 16384u),
+                        [&](const tbb::blocked_range<std::size_t>& range) {
+                            for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                                const float fm = eval_occ[i];
+                                if (!std::isfinite(fm)) {
+                                    continue;
+                                }
+                                const auto [a, b] = edge_endpoints[i];
+                                const float t = (iter == 0)
+                                                    ? edge_init_t(a, b)
+                                                    : 0.5f * (t_lo[i] + t_hi[i]);
+                                const bool lo_solid = (occ[a] >= options.iso_level);
+                                const bool mid_solid = (fm >= options.iso_level);
+                                if (mid_solid == lo_solid) {
+                                    t_lo[i] = t;
+                                } else {
+                                    t_hi[i] = t;
+                                }
+                            }
+                        });
+                }
+
+                tbb::parallel_for(
+                    tbb::blocked_range<std::size_t>(0u, ne, 16384u),
+                    [&](const tbb::blocked_range<std::size_t>& range) {
+                        for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                            const double t = 0.5 * (static_cast<double>(t_lo[i]) + static_cast<double>(t_hi[i]));
+                            const auto [a, b] = edge_endpoints[i];
+                            batch_mesh.vertices[i] = glm::vec3(points[a] * (1.0 - t) + points[b] * t);
+                        }
+                    });
+            } else {
+                tbb::parallel_for(
+                    tbb::blocked_range<std::size_t>(0u, ne, 16384u),
+                    [&](const tbb::blocked_range<std::size_t>& range) {
+                        for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                            const auto [a, b] = edge_endpoints[i];
+                            const double fa = static_cast<double>(occ[a]);
+                            const double fb = static_cast<double>(occ[b]);
+                            const double denom = fb - fa;
+                            double t = 0.5;
+                            if (std::abs(denom) > 1e-12) {
+                                t = std::clamp((iso_d - fa) / denom, 0.0, 1.0);
+                            }
+                            batch_mesh.vertices[i] = glm::vec3(points[a] * (1.0 - t) + points[b] * t);
+                        }
+                    });
+            }
+            bisect_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_bisect0).count();
+
+            const auto t_emit0 = std::chrono::steady_clock::now();
+            std::vector<std::uint64_t> vert_edge_keys;
+            if (run_streaming_simplify) {
+                vert_edge_keys.resize(ne);
+                tbb::parallel_for(
+                    tbb::blocked_range<std::size_t>(0u, ne, 16384u),
+                    [&](const tbb::blocked_range<std::size_t>& range) {
+                        for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                            vert_edge_keys[i] = make_undirected_edge_key(
+                                edge_endpoints[i].first, edge_endpoints[i].second);
+                        }
+                    });
+            }
+            std::vector<std::pair<std::uint32_t, std::uint32_t>>().swap(edge_endpoints);
+
+            std::size_t batch_capped = 0u;
+            batch_mesh.faces.reserve(batch_tets.size() + batch_tets.size() / 2u);
+            for (const auto& vt : batch_tets) {
+                const std::uint32_t v[4] = {vt.x, vt.y, vt.z, vt.w};
+                const std::uint32_t mask = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
+                const auto& entry = kMarchingTetsTable[mask];
+
+                float cap2sq = std::numeric_limits<float>::infinity();
+                if (use_edge_cap) {
+                    const float local_scale = std::min({
+                        local_spacing_of(v[0]),
+                        local_spacing_of(v[1]),
+                        local_spacing_of(v[2]),
+                        local_spacing_of(v[3]),
+                    });
+                    const float cap = std::min(
+                        options.edge_ceiling_factor * options.spacing_floor,
+                        options.edge_local_factor * local_scale);
+                    cap2sq = cap * cap;
+                }
+
+                for (std::uint8_t ti = 0; ti < entry.count; ++ti) {
+                    std::uint32_t tri[3]{};
+                    bool ok = true;
+                    for (int c = 0; c < 3; ++c) {
+                        const auto edge_id = static_cast<std::size_t>(entry.tris[ti][c]);
+                        const std::uint32_t a = v[kTetEdges[edge_id][0]];
+                        const std::uint32_t b = v[kTetEdges[edge_id][1]];
+                        const std::uint32_t vid = edge_table.find(make_undirected_edge_key(a, b));
+                        if (vid == kNoEdgeVert) {
+                            ok = false;
+                            break;
+                        }
+                        tri[c] = vid;
+                    }
+                    if (!ok || tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0]) {
+                        continue;
+                    }
+                    if (use_edge_cap) {
+                        const glm::vec3& p0 = batch_mesh.vertices[tri[0]];
+                        const glm::vec3& p1 = batch_mesh.vertices[tri[1]];
+                        const glm::vec3& p2 = batch_mesh.vertices[tri[2]];
+                        const glm::vec3 e0 = p1 - p0;
+                        const glm::vec3 e1 = p2 - p1;
+                        const glm::vec3 e2 = p0 - p2;
+                        const float longest_sq = std::max({
+                            glm::dot(e0, e0),
+                            glm::dot(e1, e1),
+                            glm::dot(e2, e2),
+                        });
+                        if (longest_sq > cap2sq) {
+                            ++batch_capped;
+                            continue;
+                        }
+                    }
+                    batch_mesh.faces.emplace_back(tri[0], tri[1], tri[2]);
+                }
+            }
+            result.capped_faces += batch_capped;
+            edge_table.release();
+            std::vector<glm::uvec4>().swap(batch_tets);
+
+            if (batch_capped > 0u) {
+                compact_mesh_vertices_only(batch_mesh, run_streaming_simplify ? &vert_edge_keys : nullptr);
+            }
+            emit_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_emit0).count();
+
+            if (!run_streaming_simplify) {
+                result.mesh = std::move(batch_mesh);
+                return {};
+            }
+
+            if (batch_mesh.faces.empty()) {
+                ++result.stream_batches;
+                return {};
+            }
+
+            if (stop.stop_requested()) {
+                return std::unexpected("Cancelled during streaming batch simplification");
+            }
+            const auto t_simp0 = std::chrono::steady_clock::now();
+            [[maybe_unused]] const std::size_t raw_bnf = batch_mesh.faces.size();
+            const std::size_t bnv = batch_mesh.vertices.size();
+
+            // Lock every vertex on a boundary or non-manifold edge of this batch so every
+            // inter-batch seam edge stays bit-exact and welds watertight across batches.
+            std::vector<std::uint64_t> tri_edges(raw_bnf * 3u);
+            tbb::parallel_for(
+                tbb::blocked_range<std::size_t>(0u, raw_bnf, 16384u),
+                [&](const tbb::blocked_range<std::size_t>& range) {
+                    for (std::size_t fi = range.begin(); fi < range.end(); ++fi) {
+                        const auto& f = batch_mesh.faces[fi];
+                        tri_edges[fi * 3u + 0u] = edge_key(f.x, f.y);
+                        tri_edges[fi * 3u + 1u] = edge_key(f.y, f.z);
+                        tri_edges[fi * 3u + 2u] = edge_key(f.z, f.x);
+                    }
+                });
+            tbb::parallel_sort(tri_edges.begin(), tri_edges.end());
+
+            // Identify ring-0 boundary/non-manifold vertices (the exact cross-batch weld set),
+            // and lock ring-0 + ring-1 (every vertex sharing a triangle with a ring-0 vertex)
+            // during batch QEM so the 1-ring star of every seam vertex stays 100% invariant
+            // (eliminating cross-seam chord folds and duplicate triangles across jagged KD seams).
+            std::vector<std::uint8_t> is_boundary_vert(bnv, 0u);
+            for (std::size_t i = 0; i < tri_edges.size();) {
+                std::size_t j = i + 1u;
+                while (j < tri_edges.size() && tri_edges[j] == tri_edges[i]) {
+                    ++j;
+                }
+                if (j - i != 2u) {
+                    const auto u = static_cast<std::uint32_t>(tri_edges[i] >> 32u);
+                    const auto w = static_cast<std::uint32_t>(tri_edges[i] & 0xFFFFFFFFu);
+                    is_boundary_vert[u] = 1u;
+                    is_boundary_vert[w] = 1u;
+                }
+                i = j;
+            }
+            std::vector<std::uint64_t>().swap(tri_edges);
+
+            std::vector<std::uint8_t> boundary_locks(bnv, 0u);
+            for (const auto& f : batch_mesh.faces) {
+                if (is_boundary_vert[f.x] != 0u ||
+                    is_boundary_vert[f.y] != 0u ||
+                    is_boundary_vert[f.z] != 0u) {
+                    boundary_locks[f.x] = static_cast<std::uint8_t>(meshopt_SimplifyVertex_Lock);
+                    boundary_locks[f.y] = static_cast<std::uint8_t>(meshopt_SimplifyVertex_Lock);
+                    boundary_locks[f.z] = static_cast<std::uint8_t>(meshopt_SimplifyVertex_Lock);
+                }
+            }
+
+            std::vector<glm::uvec3> simp_faces;
+            auto simp_res = simplify_mesh_absolute_error_indexed(
+                batch_mesh,
+                options.stream_simplify_world_error,
+                /*min_target_faces=*/4u,
+                boundary_locks,
+                /*prune_islands=*/false,
+                simp_faces);
+            if (!simp_res) {
+                return std::unexpected(simp_res.error());
+            }
+            std::vector<std::uint8_t>().swap(boundary_locks);
+            std::vector<glm::uvec3>().swap(batch_mesh.faces);
+
+            if (!seam_edge_to_out_vert) {
+                const std::size_t init_cap = std::clamp<std::size_t>(bnv / 4u, 4096u, 1'048'576u);
+                seam_edge_to_out_vert = std::make_unique<CutEdgeTable>(init_cap);
+            }
+            constexpr std::uint32_t kUnused = std::numeric_limits<std::uint32_t>::max();
+            std::vector<std::uint32_t> local_to_out(bnv, kUnused);
+            const std::size_t needed_faces = result.mesh.faces.size() + simp_faces.size();
+            if (needed_faces > result.mesh.faces.capacity()) {
+                const std::size_t cap = result.mesh.faces.capacity();
+                result.mesh.faces.reserve(std::max(needed_faces, cap + cap / 2u));
+            }
+
+            [[maybe_unused]] std::size_t welded_here = 0u;
+            auto map_out_vert = [&](const std::uint32_t lv) -> std::uint32_t {
+                std::uint32_t& dst = local_to_out[lv];
+                if (dst != kUnused) {
+                    return dst;
+                }
+                if (is_boundary_vert[lv] != 0u) {
+                    const std::uint64_t key = vert_edge_keys[lv];
+                    const std::uint32_t existing = seam_edge_to_out_vert->find(key);
+                    if (existing != kNoEdgeVert) {
+                        dst = existing;
+                        ++welded_here;
+                        return dst;
+                    }
+                    const auto nid = static_cast<std::uint32_t>(result.mesh.vertices.size());
+                    result.mesh.vertices.push_back(batch_mesh.vertices[lv]);
+                    (void)seam_edge_to_out_vert->insert_if_absent(key, nid);
+                    dst = nid;
+                    return dst;
+                }
+                const auto nid = static_cast<std::uint32_t>(result.mesh.vertices.size());
+                result.mesh.vertices.push_back(batch_mesh.vertices[lv]);
+                dst = nid;
+                return dst;
+            };
+
+            for (const auto& tri : simp_faces) {
+                const std::uint32_t a = map_out_vert(tri.x);
+                const std::uint32_t b = map_out_vert(tri.y);
+                const std::uint32_t c = map_out_vert(tri.z);
+                if (a != b && b != c && c != a) {
+                    result.mesh.faces.emplace_back(a, b, c);
+                }
+            }
+            ++result.stream_batches;
+            simp_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_simp0).count();
+            if (points.size() >= 100'000u) {
+                LOG_INFO("Mesh: streaming batch #{}: {} raw -> {} simplified faces ({} seam verts welded; total {} faces)",
+                         result.stream_batches, raw_bnf, simp_faces.size(), welded_here, result.mesh.faces.size());
+            }
+            return {};
+        };
+
         if (use_edge_cap && points.size() > single_limit) {
             // Bounded-halo KD-tree blocked Delaunay (only when total point count exceeds
             // single_limit). Filters camera anchors to block halo (+ bounded nearest exterior
             // cameras when touching an outer boundary or when no cameras fall inside the halo)
             // and expands halo up to 8x edge_ceiling if any kept-scale crossing tet's
             // circumsphere pokes past an interior halo face.
+            // Ownership uses canonically sorted tet vertices in half-open KD boxes (strict R^3
+            // partition -> mathematically duplicate-free without a global unique_tets hash set).
             glm::dvec3 smin(std::numeric_limits<double>::max());
             glm::dvec3 smax(std::numeric_limits<double>::lowest());
             for (std::size_t i = 0; i < sample_count; ++i) {
@@ -831,19 +1272,19 @@ namespace geosun::splat::mesh {
             const double base_margin = std::max(2.0 * edge_ceiling, 1e-6 * global_diag);
             const double max_margin = std::max(8.0 * edge_ceiling, base_margin);
             const std::vector<KdBox> boxes = build_balanced_kd_boxes(kd_target, smin, smax);
-            LOG_INFO("Mesh: KD-blocked Delaunay using {} blocks (~{:.2f}M pts/block, {:.3f}-{:.3f} m halo, {} camera anchors)",
+            LOG_INFO("Mesh: KD-blocked Delaunay using {} blocks (~{:.2f}M pts/block, {:.3f}-{:.3f} m halo, {} camera anchors, stream_flush={:.2f}M tets)",
                      boxes.size(),
                      static_cast<double>(sample_count) / (1e6 * static_cast<double>(std::max<std::size_t>(boxes.size(), 1u))),
                      base_margin,
                      max_margin,
-                     points.size() - sample_count);
+                     points.size() - sample_count,
+                     stream_simplify_enabled ? (static_cast<double>(flush_threshold) / 1e6) : 0.0);
 
-            std::unordered_set<CanonicalTet, CanonicalTetHash> unique_tets;
             std::vector<std::uint32_t> local_to_global;
             std::vector<double> flat_local;
             std::vector<std::pair<double, std::uint32_t>> exterior_cams;
-            std::vector<CanonicalTet> owned_crossing_tets;
-            std::vector<std::array<std::uint32_t, 4>> owned_all_tets;
+            std::vector<glm::uvec4> owned_crossing_tets;
+            std::vector<std::uint8_t> local_crossing_vert;
             bool any_non_coplanar = false;
             std::size_t total_owned_tets = 0u;
 
@@ -942,8 +1383,10 @@ namespace geosun::splat::mesh {
                         continue;
                     }
 
+                    const auto t_tri0 = std::chrono::steady_clock::now();
                     GEO::Delaunay_var del;
                     const auto ok = triangulate_points_bdel(flat_local, del);
+                    tri_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tri0).count();
                     if (!ok) {
                         return std::unexpected(ok.error());
                     }
@@ -956,10 +1399,11 @@ namespace geosun::splat::mesh {
                         continue;
                     }
 
+                    const auto t_scan0 = std::chrono::steady_clock::now();
                     any_non_coplanar = true;
                     block_had_cells = true;
                     owned_crossing_tets.clear();
-                    owned_all_tets.clear();
+                    local_crossing_vert.assign(local_to_global.size(), 0u);
                     bool needs_expand = false;
                     const bool can_expand = !covers_all_samples && margin < max_margin;
 
@@ -970,29 +1414,35 @@ namespace geosun::splat::mesh {
                         if ((c & 0xFFFFu) == 0u && stop.stop_requested()) {
                             return std::unexpected("Cancelled during KD-block cell extraction");
                         }
-                        const std::uint32_t v0 = local_to_global[del->cell_vertex(c, 0)];
-                        const std::uint32_t v1 = local_to_global[del->cell_vertex(c, 1)];
-                        const std::uint32_t v2 = local_to_global[del->cell_vertex(c, 2)];
-                        const std::uint32_t v3 = local_to_global[del->cell_vertex(c, 3)];
+                        const std::uint32_t lv0 = del->cell_vertex(c, 0);
+                        const std::uint32_t lv1 = del->cell_vertex(c, 1);
+                        const std::uint32_t lv2 = del->cell_vertex(c, 2);
+                        const std::uint32_t lv3 = del->cell_vertex(c, 3);
+                        CanonicalTet ct{{
+                            local_to_global[lv0],
+                            local_to_global[lv1],
+                            local_to_global[lv2],
+                            local_to_global[lv3],
+                        }};
+                        std::sort(ct.v, ct.v + 4u);
                         const glm::dvec3 centroid =
-                            0.25 * (points[v0] + points[v1] + points[v2] + points[v3]);
+                            0.25 * (points[ct.v[0]] + points[ct.v[1]] + points[ct.v[2]] + points[ct.v[3]]);
                         if (!in_half_open_box(centroid, box.lo, box.hi, box.is_min_face, box.is_max_face)) {
                             continue;
                         }
-                        const std::uint32_t m = crossing_mask(v0, v1, v2, v3, occ, options.iso_level);
+                        const std::uint32_t m =
+                            crossing_mask(ct.v[0], ct.v[1], ct.v[2], ct.v[3], occ, options.iso_level);
                         const bool is_crossing = (m != 0u && m != 15u);
 
                         if (can_expand && is_crossing &&
-                            is_kept_scale_sample_tet(v0, v1, v2, v3, edge_ceiling_sq)) {
-                            CanonicalTet st{{v0, v1, v2, v3}};
-                            std::sort(st.v, st.v + 4u);
+                            is_kept_scale_sample_tet(ct.v[0], ct.v[1], ct.v[2], ct.v[3], edge_ceiling_sq)) {
                             glm::dvec3 cc_rel(0.0);
                             double radius = 0.0;
                             const bool has_sphere = compute_circum_sphere(
-                                points[st.v[0]] - sorigin,
-                                points[st.v[1]] - sorigin,
-                                points[st.v[2]] - sorigin,
-                                points[st.v[3]] - sorigin,
+                                points[ct.v[0]] - sorigin,
+                                points[ct.v[1]] - sorigin,
+                                points[ct.v[2]] - sorigin,
+                                points[ct.v[3]] - sorigin,
                                 cc_rel, radius);
                             if (!has_sphere || radius > 2.0 * max_margin ||
                                 sphere_exits_interior_halo(
@@ -1004,25 +1454,130 @@ namespace geosun::splat::mesh {
                         }
 
                         ++owned_here;
-                        owned_all_tets.push_back({v0, v1, v2, v3});
                         if (is_crossing) {
-                            CanonicalTet ct{{v0, v1, v2, v3}};
-                            std::sort(ct.v, ct.v + 4u);
-                            owned_crossing_tets.push_back(ct);
+                            owned_crossing_tets.emplace_back(ct.v[0], ct.v[1], ct.v[2], ct.v[3]);
+                            local_crossing_vert[lv0] = 1u;
+                            local_crossing_vert[lv1] = 1u;
+                            local_crossing_vert[lv2] = 1u;
+                            local_crossing_vert[lv3] = 1u;
                         }
                     }
 
                     if (needs_expand) {
+                        owned_crossing_tets.clear();
+                        scan_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_scan0).count();
                         margin = std::min(margin * 2.0, max_margin);
                         continue;
                     }
-                    for (const auto& t : owned_all_tets) {
-                        record_tet_local_spacing(t[0], t[1], t[2], t[3]);
+
+                    // Update per-vertex local spacing directly from all cells in `del` incident to
+                    // crossing-tet vertices (zero owned_all_tets buffer). Every kept-scale corner
+                    // sits well inside the >= 2*edge_ceiling halo so its true nearest neighbor is
+                    // always present in `del`; outer halo skin bridge corners are capped or pruned
+                    // in Stage 3 regardless of block order.
+                    if (!owned_crossing_tets.empty()) {
+                        const std::size_t local_n = local_to_global.size();
+                        if (nc >= 65536u) {
+                            constexpr std::size_t kSpaceChunks = 64u;
+                            const std::size_t num_chunks =
+                                std::min<std::size_t>(kSpaceChunks, static_cast<std::size_t>(nc));
+                            std::vector<std::atomic<float>> local_min2(local_n);
+                            for (std::size_t lv = 0; lv < local_n; ++lv) {
+                                local_min2[lv].store(std::numeric_limits<float>::infinity(), std::memory_order_relaxed);
+                            }
+                            const auto* del_ptr = del.get();
+                            tbb::parallel_for(
+                                tbb::blocked_range<std::size_t>(0u, num_chunks, 1u),
+                                [&](const tbb::blocked_range<std::size_t>& range) {
+                                    for (std::size_t ci = range.begin(); ci < range.end(); ++ci) {
+                                        const GEO::index_t c_begin =
+                                            static_cast<GEO::index_t>((static_cast<std::uint64_t>(nc) * ci) / num_chunks);
+                                        const GEO::index_t c_end =
+                                            static_cast<GEO::index_t>((static_cast<std::uint64_t>(nc) * (ci + 1u)) / num_chunks);
+                                        for (GEO::index_t c = c_begin; c < c_end; ++c) {
+                                            const std::uint32_t lv[4] = {
+                                                del_ptr->cell_vertex(c, 0),
+                                                del_ptr->cell_vertex(c, 1),
+                                                del_ptr->cell_vertex(c, 2),
+                                                del_ptr->cell_vertex(c, 3),
+                                            };
+                                            for (const auto& edge : kTetEdges) {
+                                                const std::uint32_t la = lv[edge[0]];
+                                                const std::uint32_t lb = lv[edge[1]];
+                                                if (local_crossing_vert[la] == 0u && local_crossing_vert[lb] == 0u) {
+                                                    continue;
+                                                }
+                                                const std::uint32_t ga = local_to_global[la];
+                                                const std::uint32_t gb = local_to_global[lb];
+                                                if (ga >= sample_count || gb >= sample_count) {
+                                                    continue;
+                                                }
+                                                const glm::dvec3 d = points[ga] - points[gb];
+                                                const float d2 = static_cast<float>(glm::dot(d, d));
+                                                if (local_crossing_vert[la] != 0u) {
+                                                    atomic_min_float(local_min2[la], d2);
+                                                }
+                                                if (local_crossing_vert[lb] != 0u) {
+                                                    atomic_min_float(local_min2[lb], d2);
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            for (std::size_t lv = 0; lv < local_n; ++lv) {
+                                if (local_crossing_vert[lv] == 0u) {
+                                    continue;
+                                }
+                                const std::uint32_t gv = local_to_global[lv];
+                                if (gv < sample_count) {
+                                    const float d2 = local_min2[lv].load(std::memory_order_relaxed);
+                                    if (d2 < local2[gv]) {
+                                        local2[gv] = d2;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (GEO::index_t c = 0; c < nc; ++c) {
+                                const std::uint32_t lv[4] = {
+                                    del->cell_vertex(c, 0),
+                                    del->cell_vertex(c, 1),
+                                    del->cell_vertex(c, 2),
+                                    del->cell_vertex(c, 3),
+                                };
+                                for (const auto& edge : kTetEdges) {
+                                    const std::uint32_t la = lv[edge[0]];
+                                    const std::uint32_t lb = lv[edge[1]];
+                                    if (local_crossing_vert[la] == 0u && local_crossing_vert[lb] == 0u) {
+                                        continue;
+                                    }
+                                    const std::uint32_t ga = local_to_global[la];
+                                    const std::uint32_t gb = local_to_global[lb];
+                                    if (ga >= sample_count || gb >= sample_count) {
+                                        continue;
+                                    }
+                                    const glm::dvec3 d = points[ga] - points[gb];
+                                    const float d2 = static_cast<float>(glm::dot(d, d));
+                                    if (local_crossing_vert[la] != 0u && d2 < local2[ga]) {
+                                        local2[ga] = d2;
+                                    }
+                                    if (local_crossing_vert[lb] != 0u && d2 < local2[gb]) {
+                                        local2[gb] = d2;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    for (const auto& ct : owned_crossing_tets) {
-                        unique_tets.insert(ct);
-                    }
+
+                    // Release Geogram's multi-GB triangulation BEFORE appending to crossing_tets so
+                    // any reallocation of crossing_tets never overlaps Geogram's peak working set.
+                    del.reset();
+                    crossing_tets.insert(
+                        crossing_tets.end(),
+                        owned_crossing_tets.begin(),
+                        owned_crossing_tets.end());
+                    owned_crossing_tets.clear();
                     total_owned_tets += owned_here;
+                    scan_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_scan0).count();
                     block_done = true;
                 }
 
@@ -1031,17 +1586,36 @@ namespace geosun::splat::mesh {
                 }
                 LOG_INFO("Mesh: Delaunay block {}/{}: {} input pts, {} tets ({} owned, halo {:.3f} m)",
                          bi + 1u, boxes.size(), local_to_global.size(), last_nc, owned_here, margin);
-                report(0.1f + 0.65f * (static_cast<float>(bi + 1u) / static_cast<float>(boxes.size())),
-                       std::format("Delaunay block {}/{}", bi + 1u, boxes.size()));
+
+                const float block_frac =
+                    0.10f + 0.68f * (static_cast<float>(bi + 1u) / static_cast<float>(boxes.size()));
+                const bool is_last_block = (bi + 1u == boxes.size());
+                if (stream_simplify_enabled && !is_last_block && crossing_tets.size() >= flush_threshold) {
+                    report(block_frac,
+                           std::format("Streaming surface batch #{} (block {}/{})",
+                                       result.stream_batches + 1u, bi + 1u, boxes.size()));
+                    // Release per-block scratch before flushing so Geogram and MarchingTets peaks never overlap.
+                    std::vector<double>().swap(flat_local);
+                    std::vector<std::uint32_t>().swap(local_to_global);
+                    std::vector<std::uint8_t>().swap(local_crossing_vert);
+                    std::vector<glm::uvec4>().swap(owned_crossing_tets);
+                    if (auto fl = flush_crossing_batch(
+                            crossing_tets, /*run_streaming_simplify=*/true, /*report_bisect_progress=*/false);
+                        !fl) {
+                        return std::unexpected(fl.error());
+                    }
+                }
+                report(block_frac, std::format("Delaunay block {}/{}", bi + 1u, boxes.size()));
             }
             if (!any_non_coplanar || total_owned_tets == 0u) {
                 return std::unexpected(
                     "Exact Delaunay produced zero tetrahedra across all KD blocks (input may be coplanar)");
             }
-            crossing_tets.reserve(unique_tets.size());
-            for (const auto& ct : unique_tets) {
-                crossing_tets.emplace_back(ct.v[0], ct.v[1], ct.v[2], ct.v[3]);
-            }
+            std::vector<double>().swap(flat_local);
+            std::vector<std::uint32_t>().swap(local_to_global);
+            std::vector<std::uint8_t>().swap(local_crossing_vert);
+            std::vector<glm::uvec4>().swap(owned_crossing_tets);
+            std::vector<std::pair<double, std::uint32_t>>().swap(exterior_cams);
         } else if (points.size() <= single_limit) {
             report(0.1f, "Running global exact Delaunay triangulation");
             const auto t_tri0 = std::chrono::steady_clock::now();
@@ -1164,7 +1738,6 @@ namespace geosun::splat::mesh {
             std::array<int, 3> dims{};
             choose_block_grid(points.size(), target_block_pts, extent, dims);
 
-            std::unordered_set<CanonicalTet, CanonicalTetHash> unique_tets;
             const int total_cells = dims[0] * dims[1] * dims[2];
             int done_cells = 0;
             bool any_non_coplanar = false;
@@ -1330,8 +1903,9 @@ namespace geosun::splat::mesh {
                                 margin *= 2.0;
                                 continue;
                             }
+                            crossing_tets.reserve(crossing_tets.size() + owned_tets.size());
                             for (const auto& ct : owned_tets) {
-                                unique_tets.insert(ct);
+                                crossing_tets.emplace_back(ct.v[0], ct.v[1], ct.v[2], ct.v[3]);
                             }
                             block_complete = true;
                         }
@@ -1350,268 +1924,34 @@ namespace geosun::splat::mesh {
                 return std::unexpected(
                     "Exact Delaunay produced zero tetrahedra across all blocks (input may be coplanar)");
             }
-            crossing_tets.reserve(unique_tets.size());
-            for (const auto& ct : unique_tets) {
-                crossing_tets.emplace_back(ct.v[0], ct.v[1], ct.v[2], ct.v[3]);
-            }
         }
 
         if (stop.stop_requested()) {
             return std::unexpected("Cancelled before MarchingTets extraction");
         }
 
-        report(0.8f, "Extracting isosurface with MarchingTets");
-        DelaunaySurfaceResult result;
         result.block_count = block_count;
-        result.crossing_tets = crossing_tets.size();
-
-        const bool has_unknown = !unknown_flags.empty() && unknown_flags.size() == points.size();
-        const bool do_bisect = options.bisect_iters > 0 && static_cast<bool>(options.edge_occupancy_eval);
-
-        const auto t_edges0 = std::chrono::steady_clock::now();
-        // Filter unknown-only and zero-volume tets, orient positively, and collect unique cut edges.
-        std::vector<glm::uvec4> valid_tets;
-        valid_tets.reserve(crossing_tets.size());
-        CutEdgeTable edge_table(crossing_tets.size() / 2u + 64u);
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> edge_endpoints;
-        edge_endpoints.reserve(crossing_tets.size() / 2u + 64u);
-
-        for (const auto& raw_tet : crossing_tets) {
-            std::uint32_t v[4] = {raw_tet.x, raw_tet.y, raw_tet.z, raw_tet.w};
-            if (v[0] >= points.size() || v[1] >= points.size() ||
-                v[2] >= points.size() || v[3] >= points.size()) {
-                continue;
-            }
-            const std::uint32_t init_m = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
-            if (init_m == 0u || init_m == 15u) {
-                continue;
-            }
-            if (has_unknown) {
-                bool all_solid_unknown = true;
-                for (int k = 0; k < 4; ++k) {
-                    if (occ[v[k]] >= options.iso_level && unknown_flags[v[k]] == 0u) {
-                        all_solid_unknown = false;
-                        break;
-                    }
-                }
-                if (all_solid_unknown) {
-                    continue;
-                }
-            }
-            const GEO::Sign orient = GEO::PCK::orient_3d(
-                &points[v[0]].x, &points[v[1]].x, &points[v[2]].x, &points[v[3]].x);
-            if (orient == GEO::ZERO) {
-                continue;
-            }
-            if (orient == GEO::NEGATIVE) {
-                std::swap(v[2], v[3]);
-            }
-            const std::uint32_t mask = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
-            const auto& entry = kMarchingTetsTable[mask];
-            for (std::uint8_t ti = 0; ti < entry.count; ++ti) {
-                for (int c = 0; c < 3; ++c) {
-                    const auto edge_id = static_cast<std::size_t>(entry.tris[ti][c]);
-                    const std::uint32_t a = v[kTetEdges[edge_id][0]];
-                    const std::uint32_t b = v[kTetEdges[edge_id][1]];
-                    const std::uint32_t lo = std::min(a, b);
-                    const std::uint32_t hi = std::max(a, b);
-                    const std::uint64_t key = make_undirected_edge_key(lo, hi);
-                    const auto next_id = static_cast<std::uint32_t>(edge_endpoints.size());
-                    if (edge_table.insert_if_absent(key, next_id) == kNoEdgeVert) {
-                        edge_endpoints.emplace_back(lo, hi);
-                    }
-                }
-            }
-            valid_tets.emplace_back(v[0], v[1], v[2], v[3]);
-        }
-        std::vector<glm::uvec4>().swap(crossing_tets);
-
-        const double edges_s =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_edges0).count();
-        const auto t_bisect0 = std::chrono::steady_clock::now();
-
-        const std::size_t ne = edge_endpoints.size();
-        result.mesh.vertices.resize(ne);
-        const double iso_d = static_cast<double>(options.iso_level);
-
-        if (do_bisect && ne > 0u) {
-            std::vector<double> t_lo(ne, 0.0);
-            std::vector<double> t_hi(ne, 1.0);
-            std::vector<double> t_init(ne, 0.5);
-            std::vector<std::uint8_t> lo_solid(ne, 0u);
-            tbb::parallel_for(
-                tbb::blocked_range<std::size_t>(0u, ne, 16384u),
-                [&](const tbb::blocked_range<std::size_t>& range) {
-                    for (std::size_t i = range.begin(); i < range.end(); ++i) {
-                        const double fa = static_cast<double>(occ[edge_endpoints[i].first]);
-                        const double fb = static_cast<double>(occ[edge_endpoints[i].second]);
-                        lo_solid[i] = (fa >= iso_d) ? 1u : 0u;
-                        const double df = fb - fa;
-                        t_init[i] = (std::abs(df) > 1e-12)
-                                        ? std::clamp((iso_d - fa) / df, 0.05, 0.95)
-                                        : 0.5;
-                    }
-                });
-
-            std::vector<glm::vec3> queries(ne);
-            std::vector<float> eval_occ;
-
-            for (int iter = 0; iter < options.bisect_iters; ++iter) {
-                if (stop.stop_requested()) {
-                    return std::unexpected("Cancelled during isosurface bisection");
-                }
-                report(0.82f + 0.14f * (static_cast<float>(iter) / static_cast<float>(options.bisect_iters)),
-                       std::format("Refining isosurface crossings ({}/{})", iter + 1, options.bisect_iters));
-                tbb::parallel_for(
-                    tbb::blocked_range<std::size_t>(0u, ne, 16384u),
-                    [&](const tbb::blocked_range<std::size_t>& range) {
-                        for (std::size_t i = range.begin(); i < range.end(); ++i) {
-                            const double t = (iter == 0) ? t_init[i] : 0.5 * (t_lo[i] + t_hi[i]);
-                            const auto [a, b] = edge_endpoints[i];
-                            const glm::dvec3 p = points[a] * (1.0 - t) + points[b] * t;
-                            queries[i] = glm::vec3(p);
-                        }
-                    });
-
-                std::string err;
-                if (!options.edge_occupancy_eval(queries, eval_occ, err)) {
-                    return std::unexpected(err.empty() ? "Edge occupancy evaluation failed" : err);
-                }
-                if (eval_occ.size() != ne) {
-                    return std::unexpected("Edge occupancy evaluation returned unexpected size");
-                }
-
-                tbb::parallel_for(
-                    tbb::blocked_range<std::size_t>(0u, ne, 16384u),
-                    [&](const tbb::blocked_range<std::size_t>& range) {
-                        for (std::size_t i = range.begin(); i < range.end(); ++i) {
-                            const float fm = eval_occ[i];
-                            if (!std::isfinite(fm)) {
-                                continue;
-                            }
-                            const double t = (iter == 0) ? t_init[i] : 0.5 * (t_lo[i] + t_hi[i]);
-                            const std::uint8_t mid_solid = (fm >= options.iso_level) ? 1u : 0u;
-                            if (mid_solid == lo_solid[i]) {
-                                t_lo[i] = t;
-                            } else {
-                                t_hi[i] = t;
-                            }
-                        }
-                    });
-            }
-
-            tbb::parallel_for(
-                tbb::blocked_range<std::size_t>(0u, ne, 16384u),
-                [&](const tbb::blocked_range<std::size_t>& range) {
-                    for (std::size_t i = range.begin(); i < range.end(); ++i) {
-                        const double t = 0.5 * (t_lo[i] + t_hi[i]);
-                        const auto [a, b] = edge_endpoints[i];
-                        result.mesh.vertices[i] = glm::vec3(points[a] * (1.0 - t) + points[b] * t);
-                    }
-                });
-        } else {
-            tbb::parallel_for(
-                tbb::blocked_range<std::size_t>(0u, ne, 16384u),
-                [&](const tbb::blocked_range<std::size_t>& range) {
-                    for (std::size_t i = range.begin(); i < range.end(); ++i) {
-                        const auto [a, b] = edge_endpoints[i];
-                        const double fa = static_cast<double>(occ[a]);
-                        const double fb = static_cast<double>(occ[b]);
-                        const double denom = fb - fa;
-                        double t = 0.5;
-                        if (std::abs(denom) > 1e-12) {
-                            t = std::clamp((iso_d - fa) / denom, 0.0, 1.0);
-                        }
-                        result.mesh.vertices[i] = glm::vec3(points[a] * (1.0 - t) + points[b] * t);
-                    }
-                });
-        }
-        const double bisect_s =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_bisect0).count();
-        const auto t_emit0 = std::chrono::steady_clock::now();
-        std::vector<std::pair<std::uint32_t, std::uint32_t>>().swap(edge_endpoints);
-
-        auto local_spacing_of = [&](const std::uint32_t v) noexcept -> float {
-            if (v >= sample_count) {
-                return options.spacing_floor;
-            }
-            const float d2 = local2[v];
-            return std::isfinite(d2)
-                       ? std::max(std::sqrt(d2), options.spacing_floor)
-                       : options.spacing_floor;
-        };
-
-        result.mesh.faces.reserve(valid_tets.size() * 2u);
-        for (const auto& vt : valid_tets) {
-            const std::uint32_t v[4] = {vt.x, vt.y, vt.z, vt.w};
-            const std::uint32_t mask = crossing_mask(v[0], v[1], v[2], v[3], occ, options.iso_level);
-            const auto& entry = kMarchingTetsTable[mask];
-
-            float cap2sq = std::numeric_limits<float>::infinity();
-            if (use_edge_cap) {
-                const float local_scale = std::min({
-                    local_spacing_of(v[0]),
-                    local_spacing_of(v[1]),
-                    local_spacing_of(v[2]),
-                    local_spacing_of(v[3]),
-                });
-                const float cap = std::min(
-                    options.edge_ceiling_factor * options.spacing_floor,
-                    options.edge_local_factor * local_scale);
-                cap2sq = cap * cap;
-            }
-
-            for (std::uint8_t ti = 0; ti < entry.count; ++ti) {
-                std::uint32_t tri[3]{};
-                bool ok = true;
-                for (int c = 0; c < 3; ++c) {
-                    const auto edge_id = static_cast<std::size_t>(entry.tris[ti][c]);
-                    const std::uint32_t a = v[kTetEdges[edge_id][0]];
-                    const std::uint32_t b = v[kTetEdges[edge_id][1]];
-                    const std::uint32_t vid = edge_table.find(make_undirected_edge_key(a, b));
-                    if (vid == kNoEdgeVert) {
-                        ok = false;
-                        break;
-                    }
-                    tri[c] = vid;
-                }
-                if (!ok || tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0]) {
-                    continue;
-                }
-                if (use_edge_cap) {
-                    const glm::vec3& p0 = result.mesh.vertices[tri[0]];
-                    const glm::vec3& p1 = result.mesh.vertices[tri[1]];
-                    const glm::vec3& p2 = result.mesh.vertices[tri[2]];
-                    const glm::vec3 e0 = p1 - p0;
-                    const glm::vec3 e1 = p2 - p1;
-                    const glm::vec3 e2 = p0 - p2;
-                    const float longest_sq = std::max({
-                        glm::dot(e0, e0),
-                        glm::dot(e1, e1),
-                        glm::dot(e2, e2),
-                    });
-                    if (longest_sq > cap2sq) {
-                        ++result.capped_faces;
-                        continue;
-                    }
-                }
-                result.mesh.faces.emplace_back(tri[0], tri[1], tri[2]);
+        const bool final_streaming = (result.stream_batches > 0u);
+        if (!crossing_tets.empty()) {
+            report(0.80f, "Extracting isosurface with MarchingTets");
+            if (auto fl = flush_crossing_batch(
+                    crossing_tets, final_streaming, /*report_bisect_progress=*/true);
+                !fl) {
+                return std::unexpected(fl.error());
             }
         }
-        edge_table.release();
-        std::vector<glm::uvec4>().swap(valid_tets);
-
-        if (result.capped_faces > 0u) {
-            compact_mesh_vertices_only(result.mesh);
+        if (seam_edge_to_out_vert) {
+            seam_edge_to_out_vert->release();
+            seam_edge_to_out_vert.reset();
         }
 
-        const double emit_s =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_emit0).count();
         if (points.size() >= 100'000u) {
-            LOG_INFO("Mesh: Delaunay breakdown ({:.2f}M pts, {:.2f}M cut edges): tri {:.2f}s, scan {:.2f}s, edges {:.2f}s, bisect {:.2f}s, emit {:.2f}s",
+            LOG_INFO("Mesh: Delaunay breakdown ({:.2f}M pts, {:.2f}M cut edges, {} stream batches): "
+                     "tri {:.2f}s, scan {:.2f}s, edges {:.2f}s, bisect {:.2f}s, emit {:.2f}s, stream_simp {:.2f}s",
                      static_cast<double>(points.size()) / 1e6,
-                     static_cast<double>(ne) / 1e6,
-                     tri_s, scan_s, edges_s, bisect_s, emit_s);
+                     static_cast<double>(total_cut_edges) / 1e6,
+                     result.stream_batches,
+                     tri_s, scan_s, edges_s, bisect_s, emit_s, simp_s);
         }
 
         report(1.0f, "Exact Delaunay surface extraction complete");

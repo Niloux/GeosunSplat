@@ -878,7 +878,7 @@ namespace geosun::splat::mesh {
         }
 
         [[nodiscard]] std::expected<void, std::string> accumulate_and_combine_occupancy(
-            const std::vector<float>& points_xyz,
+            const float* points_xyz,
             const std::size_t num_points,
             core::SplatData& filtered_model,
             const cuda::StaticSplatLbvh& static_lbvh,
@@ -942,7 +942,7 @@ namespace geosun::splat::mesh {
                 d_pts.set_stream(stream);
                 if (const cudaError_t err = cudaMemcpyAsync(
                         d_pts.ptr<float>(),
-                        points_xyz.data() + start * 3u,
+                        points_xyz + start * 3u,
                         count * 3u * sizeof(float),
                         cudaMemcpyHostToDevice,
                         stream);
@@ -1155,10 +1155,10 @@ namespace geosun::splat::mesh {
         if (lin_opacities.ndim() == 2 && lin_opacities.shape()[1] == 1u) {
             lin_opacities = lin_opacities.squeeze(1).contiguous();
         }
-        const auto h_means = d_means.cpu().contiguous().to_vector();
-        const auto h_scales = lin_scales.cpu().contiguous().to_vector();
-        const auto h_quats = d_quats.cpu().contiguous().to_vector();
-        const auto h_opacities = lin_opacities.cpu().contiguous().to_vector();
+        auto h_means = d_means.cpu().contiguous().to_vector();
+        auto h_scales = lin_scales.cpu().contiguous().to_vector();
+        auto h_quats = d_quats.cpu().contiguous().to_vector();
+        auto h_opacities = lin_opacities.cpu().contiguous().to_vector();
 
         float voxel_size = settings.voxel_size;
         float spacing = 0.0f;
@@ -1231,6 +1231,11 @@ namespace geosun::splat::mesh {
         const std::vector<glm::dvec3> sample_pts = generate_adaptive_samples_with_cameras(
             h_means, h_scales, h_quats, h_opacities, num_splats, voxel_size, dedup_factor,
             scene.cameras, first_open_vertex, stop);
+        // Release ~1 GB+ host splat copies immediately before multi-view BAND sampling & Delaunay.
+        std::vector<float>().swap(h_means);
+        std::vector<float>().swap(h_scales);
+        std::vector<float>().swap(h_quats);
+        std::vector<float>().swap(h_opacities);
         if (stop.stop_requested()) {
             return std::unexpected("Cancelled during adaptive sample generation");
         }
@@ -1270,7 +1275,7 @@ namespace geosun::splat::mesh {
         std::vector<float> cloud_occ;
         std::vector<std::uint8_t> cloud_unknown;
         const auto sample_ok = accumulate_and_combine_occupancy(
-            sample_xyz,
+            sample_xyz.data(),
             first_open_vertex,
             filtered,
             static_lbvh,
@@ -1302,6 +1307,8 @@ namespace geosun::splat::mesh {
         std::copy(cloud_unknown.begin(), cloud_unknown.end(), unknown_flags.begin());
         std::vector<std::uint8_t>().swap(cloud_unknown);
 
+        const float max_world_err = resolve_simplify_world_error(settings, voxel_size);
+
         DelaunaySurfaceOptions del_opts;
         del_opts.iso_level = settings.iso_level;
         del_opts.first_open_vertex = first_open_vertex;
@@ -1309,21 +1316,17 @@ namespace geosun::splat::mesh {
         del_opts.edge_local_factor = kEdgeLocalFactor;
         del_opts.edge_ceiling_factor = kEdgeCeilingFactor;
         del_opts.bisect_iters = settings.bisect_iters;
+        del_opts.stream_simplify_world_error = (max_world_err > 0.0f) ? (max_world_err * 0.75f) : 0.0f;
         del_opts.progress = progress;
         del_opts.progress_start = 56.0f;
         del_opts.progress_end = 98.0f;
         if (settings.bisect_iters > 0) {
+            static_assert(sizeof(glm::vec3) == 3u * sizeof(float), "glm::vec3 must be tightly packed");
             del_opts.edge_occupancy_eval = [&](const std::vector<glm::vec3>& query_pts,
                                                std::vector<float>& out_eval_occ,
                                                std::string& err_out) -> bool {
-                std::vector<float> q_xyz(query_pts.size() * 3u);
-                for (std::size_t i = 0; i < query_pts.size(); ++i) {
-                    q_xyz[i * 3u + 0u] = query_pts[i].x;
-                    q_xyz[i * 3u + 1u] = query_pts[i].y;
-                    q_xyz[i * 3u + 2u] = query_pts[i].z;
-                }
                 const auto eval_res = accumulate_and_combine_occupancy(
-                    q_xyz,
+                    query_pts.empty() ? nullptr : &query_pts[0].x,
                     query_pts.size(),
                     filtered,
                     static_lbvh,
@@ -1356,10 +1359,11 @@ namespace geosun::splat::mesh {
         if (surface_res->mesh.empty()) {
             return std::unexpected("Surface extraction produced an empty mesh");
         }
-        LOG_INFO("Mesh: Delaunay + MarchingTets ({} blocks, {} crossing tets, {} bridge faces capped) -> "
+        LOG_INFO("Mesh: Delaunay + MarchingTets ({} blocks, {} crossing tets, {} stream batches, {} bridge faces capped) -> "
                  "{} vertices, {} faces in {:.2f}s (extract total {:.2f}s)",
                  surface_res->block_count,
                  surface_res->crossing_tets,
+                 surface_res->stream_batches,
                  surface_res->capped_faces,
                  surface_res->mesh.vertices.size(),
                  surface_res->mesh.faces.size(),

@@ -414,12 +414,7 @@ namespace geosun::splat::mesh {
             // Stage 2: Error-bounded simplification FIRST so raw MarchingTets micro-triangles
             // decimate cleanly before topology cleanup, view scoring, and hole filling.
             const auto t_simp = std::chrono::steady_clock::now();
-            const float auto_err_factor =
-                (settings.preset == MeshQualityPreset::Fast)
-                    ? 1.25f
-                    : ((settings.preset == MeshQualityPreset::High) ? 0.6f : 0.9f);
-            const float max_world_err =
-                (settings.simplify_error > 0.0f) ? settings.simplify_error : (auto_err_factor * resolved_voxel);
+            const float max_world_err = resolve_simplify_world_error(settings, resolved_voxel);
             [[maybe_unused]] const std::size_t raw_faces_before_simp = mesh.faces.size();
             const std::size_t min_target =
                 (settings.target_faces > 0u) ? std::min(settings.target_faces, mesh.faces.size()) : 4u;
@@ -577,12 +572,15 @@ namespace geosun::splat::mesh {
 
         // Stage 6b: Smart3D Quadtree HLOD -> parallel planar-cluster UV unwrap -> RAII PageStore ->
         // occlusion-safe linear-light SH0-anchored baking -> payload-atomic OSGB v91 export.
+        reusable_view_sel.reset();
         const auto t_hlod = std::chrono::steady_clock::now();
         auto hlod_res = build_smart3d_quadtree_hlod(mesh, settings, progress, stop);
         if (!hlod_res) {
             return std::unexpected(hlod_res.error());
         }
         HlodTree tree = std::move(*hlod_res);
+        // Release full-scene mesh immediately after HLOD construction to minimize host RAM during UV & baking.
+        mesh = TriangleMesh{};
         result.stats.tile_count = tree.macro_roots.size();
         result.stats.hlod_node_count = tree.nodes.size();
         LOG_INFO("Mesh: built HLOD ({} macro-tiles, {} nodes, leaf {:.1f} m) in {:.2f}s",
@@ -668,6 +666,8 @@ namespace geosun::splat::mesh {
             }
             total_pages += unwrap_results[ni]->page_sizes.size();
             unwrapped_ok.push_back(std::move(*unwrap_results[ni]));
+            // Release pre-unwrap node geometry now that unwrapped_ok owns the baked input mesh.
+            tree.nodes[ni].mesh = TriangleMesh{};
         }
 
         if (total_pages == 0u) {

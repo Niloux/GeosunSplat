@@ -88,4 +88,19 @@ namespace geosun::splat::mesh {
         [[nodiscard]] std::expected<void, std::string> validate() const;
     };
 
+    // Resolves the world-space QEM geometric error budget (meters) shared by streaming
+    // pre-simplification and Stage 2 global world-error simplification.
+    [[nodiscard]] inline float resolve_simplify_world_error(
+        const SplatMeshSettings& settings,
+        const float voxel_size) noexcept {
+        if (settings.simplify_error > 0.0f) {
+            return settings.simplify_error;
+        }
+        const float auto_err_factor =
+            (settings.preset == MeshQualityPreset::Fast)
+                ? 1.25f
+                : ((settings.preset == MeshQualityPreset::High) ? 0.6f : 0.9f);
+        return auto_err_factor * voxel_size;
+    }
+
 } // namespace geosun::splat::mesh

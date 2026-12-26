@@ -1627,4 +1627,434 @@ namespace {
         EXPECT_EQ(open_edges, 0u) << "Parallel spatial QEM must remain strictly watertight across bucket seams";
     }
 
+    TEST(MeshSimplifyTest, AbsoluteErrorIndexedHonorsCallerLocksAndPreservesWatertightness) {
+        // Closed torus with 520x520 = 540,800 faces (> 500k parallel threshold) and explicit locked
+        // seam rings along iu == 0 and iu == kNu / 2.
+        constexpr int kNu = 520;
+        constexpr int kNv = 520;
+        constexpr double kR = 4.0;
+        constexpr double kr = 1.2;
+        mesh::TriangleMesh torus;
+        torus.vertices.reserve(static_cast<std::size_t>(kNu) * static_cast<std::size_t>(kNv));
+        torus.faces.reserve(2u * static_cast<std::size_t>(kNu) * static_cast<std::size_t>(kNv));
+        std::vector<std::uint8_t> locks(
+            static_cast<std::size_t>(kNu) * static_cast<std::size_t>(kNv), 0u);
+        for (int iv = 0; iv < kNv; ++iv) {
+            const double v = (2.0 * std::numbers::pi * static_cast<double>(iv)) / static_cast<double>(kNv);
+            const double cv = std::cos(v);
+            const double sv = std::sin(v);
+            for (int iu = 0; iu < kNu; ++iu) {
+                const double u = (2.0 * std::numbers::pi * static_cast<double>(iu)) / static_cast<double>(kNu);
+                const double rad = kR + kr * cv;
+                const std::size_t idx = static_cast<std::size_t>(iv) * static_cast<std::size_t>(kNu) +
+                                        static_cast<std::size_t>(iu);
+                torus.vertices.emplace_back(
+                    static_cast<float>(rad * std::cos(u)),
+                    static_cast<float>(rad * std::sin(u)),
+                    static_cast<float>(kr * sv));
+                if (iu == 0 || iu == kNu / 2) {
+                    locks[idx] = 1u; // meshopt_SimplifyVertex_Lock
+                }
+            }
+        }
+        auto vid = [](const int iu, const int iv) -> std::uint32_t {
+            return static_cast<std::uint32_t>((iv % kNv) * kNu + (iu % kNu));
+        };
+        for (int iv = 0; iv < kNv; ++iv) {
+            for (int iu = 0; iu < kNu; ++iu) {
+                const std::uint32_t a = vid(iu, iv);
+                const std::uint32_t b = vid(iu + 1, iv);
+                const std::uint32_t c = vid(iu + 1, iv + 1);
+                const std::uint32_t d = vid(iu, iv + 1);
+                torus.faces.emplace_back(a, b, c);
+                torus.faces.emplace_back(a, c, d);
+            }
+        }
+
+        std::vector<glm::uvec3> out_faces;
+        const auto res = mesh::simplify_mesh_absolute_error_indexed(
+            torus, 0.015f, 4u, locks, /*prune_islands=*/false, out_faces);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        EXPECT_LT(out_faces.size(), torus.faces.size() / 4u);
+        EXPECT_GT(out_faces.size(), 500u);
+
+        // Every locked ring edge must remain present and the mesh must stay 100% watertight.
+        std::vector<std::uint64_t> edges;
+        edges.reserve(out_faces.size() * 3u);
+        for (const auto& f : out_faces) {
+            ASSERT_LT(f.x, torus.vertices.size());
+            ASSERT_LT(f.y, torus.vertices.size());
+            ASSERT_LT(f.z, torus.vertices.size());
+            edges.push_back(mesh::edge_key(f.x, f.y));
+            edges.push_back(mesh::edge_key(f.y, f.z));
+            edges.push_back(mesh::edge_key(f.z, f.x));
+        }
+        std::sort(edges.begin(), edges.end());
+        std::size_t open_edges = 0u;
+        for (std::size_t i = 0; i < edges.size();) {
+            std::size_t j = i + 1u;
+            while (j < edges.size() && edges[j] == edges[i]) {
+                ++j;
+            }
+            if (j - i == 1u) {
+                ++open_edges;
+            }
+            i = j;
+        }
+        EXPECT_EQ(open_edges, 0u);
+        for (const int iu : {0, kNu / 2}) {
+            for (int iv = 0; iv < kNv; ++iv) {
+                const std::uint64_t ek = mesh::edge_key(vid(iu, iv), vid(iu, iv + 1));
+                EXPECT_TRUE(std::binary_search(edges.begin(), edges.end(), ek))
+                    << "Locked seam ring edge lost at iu=" << iu << " iv=" << iv;
+            }
+        }
+    }
+
+    TEST(DelaunaySurfaceTest, StreamingBatchSimplifyIsWatertightAndMatchesGlobal) {
+        // Dense multi-layer spherical shell + exterior camera anchors + analytic bisection callback.
+        constexpr int kShellCount = 600;
+        const double golden_angle = std::numbers::pi * (3.0 - std::sqrt(5.0));
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+        pts.reserve(static_cast<std::size_t>(kShellCount) * 4u + 1u + 64u);
+        occ.reserve(static_cast<std::size_t>(kShellCount) * 4u + 1u + 64u);
+
+        auto analytic_occ = [](const double r) -> float {
+            // Smooth radial transition centered at r = 1.0 (occ = 0.5).
+            return static_cast<float>(1.0 / (1.0 + std::exp((r - 1.0) * 14.0)));
+        };
+
+        pts.emplace_back(0.0, 0.0, 0.0);
+        occ.push_back(1.0f);
+        for (int i = 0; i < kShellCount; ++i) {
+            const double y = 1.0 - (2.0 * (static_cast<double>(i) + 0.5)) / static_cast<double>(kShellCount);
+            const double rad_xy = std::sqrt(std::max(0.0, 1.0 - y * y));
+            const double theta = golden_angle * static_cast<double>(i);
+            const glm::dvec3 dir(rad_xy * std::cos(theta), y, rad_xy * std::sin(theta));
+            for (const double r : {0.82, 0.96, 1.06, 1.22}) {
+                pts.push_back(dir * r);
+                occ.push_back(analytic_occ(r));
+            }
+        }
+        const std::size_t first_open = pts.size();
+        for (int i = 0; i < 64; ++i) {
+            const double angle = (2.0 * std::numbers::pi * static_cast<double>(i)) / 64.0;
+            const double z = (i % 2 == 0) ? 2.5 : -2.5;
+            pts.emplace_back(4.5 * std::cos(angle), 4.5 * std::sin(angle), z);
+            occ.push_back(0.0f);
+        }
+
+        auto eval_cb = [&](const std::vector<glm::vec3>& queries,
+                           std::vector<float>& out_eval,
+                           std::string&) -> bool {
+            out_eval.resize(queries.size());
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                const double r = glm::length(glm::dvec3(queries[i]));
+                out_eval[i] = analytic_occ(r);
+            }
+            return true;
+        };
+
+        // Reference A: global + KD-blocked WITHOUT streaming simplify (bisect_iters = 1).
+        mesh::DelaunaySurfaceOptions global_opts;
+        global_opts.iso_level = 0.5f;
+        global_opts.first_open_vertex = first_open;
+        global_opts.spacing_floor = 0.05f;
+        global_opts.edge_local_factor = 8.0f;
+        global_opts.edge_ceiling_factor = 12.0f;
+        global_opts.bisect_iters = 1;
+        global_opts.edge_occupancy_eval = eval_cb;
+        global_opts.max_single_block_points = pts.size() + 100u;
+        auto global_res = mesh::run_exact_delaunay_surface(pts, occ, {}, global_opts);
+        ASSERT_TRUE(global_res.has_value()) << (global_res ? "" : global_res.error());
+        ASSERT_FALSE(global_res->mesh.empty());
+
+        mesh::DelaunaySurfaceOptions kd_raw_opts = global_opts;
+        kd_raw_opts.max_single_block_points = 300u;
+        kd_raw_opts.block_target_points = 300u;
+        auto kd_raw_res = mesh::run_exact_delaunay_surface(pts, occ, {}, kd_raw_opts);
+        ASSERT_TRUE(kd_raw_res.has_value()) << (kd_raw_res ? "" : kd_raw_res.error());
+        EXPECT_EQ(kd_raw_res->mesh.faces.size(), global_res->mesh.faces.size());
+        {
+            const auto raw_edges = count_undirected_edges(kd_raw_res->mesh);
+            for (const auto& [ek, cnt] : raw_edges) {
+                (void)ek;
+                EXPECT_EQ(cnt, 2) << "kd_raw without unique_tets must remain strictly closed manifold";
+            }
+        }
+
+        // Case 1: Smooth linear crossing (bisect_iters = 0) with multi-batch streaming simplify.
+        {
+            mesh::DelaunaySurfaceOptions smooth_ref_opts = global_opts;
+            smooth_ref_opts.bisect_iters = 0;
+            auto smooth_ref = mesh::run_exact_delaunay_surface(pts, occ, {}, smooth_ref_opts);
+            ASSERT_TRUE(smooth_ref.has_value()) << (smooth_ref ? "" : smooth_ref.error());
+            const double smooth_area = mesh_surface_area(smooth_ref->mesh);
+
+            mesh::DelaunaySurfaceOptions smooth_stream = smooth_ref_opts;
+            smooth_stream.max_single_block_points = 300u;
+            smooth_stream.block_target_points = 300u;
+            smooth_stream.stream_simplify_world_error = 0.015f;
+            smooth_stream.stream_flush_tets = 1200u;
+            auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, smooth_stream);
+            ASSERT_TRUE(res.has_value()) << (res ? "" : res.error());
+            EXPECT_GT(res->block_count, 2u);
+            EXPECT_GE(res->stream_batches, 2u);
+            EXPECT_LT(res->mesh.faces.size(), smooth_ref->mesh.faces.size());
+            EXPECT_NEAR(mesh_surface_area(res->mesh), smooth_area, smooth_area * 0.02);
+
+            const auto edges = count_undirected_edges(res->mesh);
+            for (const auto& [ek, cnt] : edges) {
+                (void)ek;
+                EXPECT_NE(cnt, 1) << "Smooth streaming stitch must have 0 open seam edges";
+            }
+            mesh::TriangleMesh polished = res->mesh;
+            const auto pol_res = mesh::simplify_mesh_world_error(polished, 0.02f, 4u, {}, /*prune_islands=*/true);
+            ASSERT_TRUE(pol_res.has_value()) << pol_res.error();
+            for (const auto& [ek, cnt] : count_undirected_edges(polished)) {
+                (void)ek;
+                EXPECT_NE(cnt, 1) << "Post-streaming global simplify must have 0 open seam edges";
+            }
+        }
+
+        // Case 2: Production-like bisect_iters = 1 multi-batch streaming simplify + global polish.
+        {
+            mesh::DelaunaySurfaceOptions stream_opts = global_opts;
+            stream_opts.max_single_block_points = 300u;
+            stream_opts.block_target_points = 300u;
+            stream_opts.stream_simplify_world_error = 0.02f;
+            stream_opts.stream_flush_tets = 1200u;
+            auto stream_res = mesh::run_exact_delaunay_surface(pts, occ, {}, stream_opts);
+            ASSERT_TRUE(stream_res.has_value()) << (stream_res ? "" : stream_res.error());
+            EXPECT_GT(stream_res->block_count, 2u);
+            EXPECT_GE(stream_res->stream_batches, 2u);
+            EXPECT_LT(stream_res->mesh.faces.size(), global_res->mesh.faces.size());
+
+            // Every surviving bisected vertex must lie tightly on the analytic r = 1.0 isosurface
+            // and match the unstreamed global extraction's mean radius.
+            double global_r_sum = 0.0;
+            for (const auto& v : global_res->mesh.vertices) {
+                global_r_sum += glm::length(glm::dvec3(v));
+            }
+            const double global_mean_r = global_r_sum / static_cast<double>(global_res->mesh.vertices.size());
+
+            double r_sum = 0.0;
+            double max_r_err = 0.0;
+            for (const auto& v : stream_res->mesh.vertices) {
+                const double r = glm::length(glm::dvec3(v));
+                r_sum += r;
+                max_r_err = std::max(max_r_err, std::abs(r - 1.0));
+            }
+            const double mean_r = r_sum / static_cast<double>(stream_res->mesh.vertices.size());
+            EXPECT_NEAR(mean_r, global_mean_r, 0.01);
+            EXPECT_LT(max_r_err, 0.05);
+
+            // Strictly 0 open boundary edges across all streaming seams (bit-exact bisected weld).
+            for (const auto& [ek, cnt] : count_undirected_edges(stream_res->mesh)) {
+                (void)ek;
+                EXPECT_NE(cnt, 1) << "Bisected streaming stitch must have 0 open seam edges";
+            }
+
+            mesh::TriangleMesh global_polished = global_res->mesh;
+            const auto gpol_res = mesh::simplify_mesh_world_error(global_polished, 0.025f, 4u, {}, /*prune_islands=*/true);
+            ASSERT_TRUE(gpol_res.has_value()) << gpol_res.error();
+
+            mesh::TriangleMesh polished = stream_res->mesh;
+            const auto pol_res = mesh::simplify_mesh_world_error(polished, 0.025f, 4u, {}, /*prune_islands=*/true);
+            ASSERT_TRUE(pol_res.has_value()) << pol_res.error();
+            const double global_pol_area = mesh_surface_area(global_polished);
+            EXPECT_NEAR(mesh_surface_area(polished), global_pol_area, global_pol_area * 0.05);
+            for (const auto& [ek, cnt] : count_undirected_edges(polished)) {
+                (void)ek;
+                EXPECT_NE(cnt, 1) << "Post-streaming global simplify must remain watertight (0 open edges)";
+            }
+        }
+    }
+
+    TEST(MeshSimplifyTest, AbsoluteErrorIndexedValidationAndSmallMeshLocks) {
+        // Small closed torus (40x40 = 3,200 faces, below the 500k parallel threshold) testing
+        // input validation, aliasing safety, and single-bucket caller lock honoring.
+        constexpr int kNu = 40;
+        constexpr int kNv = 40;
+        mesh::TriangleMesh torus;
+        torus.vertices.reserve(static_cast<std::size_t>(kNu * kNv));
+        torus.faces.reserve(static_cast<std::size_t>(2 * kNu * kNv));
+        std::vector<std::uint8_t> locks(static_cast<std::size_t>(kNu * kNv), 0u);
+        for (int iv = 0; iv < kNv; ++iv) {
+            const double v = (2.0 * std::numbers::pi * static_cast<double>(iv)) / static_cast<double>(kNv);
+            for (int iu = 0; iu < kNu; ++iu) {
+                const double u = (2.0 * std::numbers::pi * static_cast<double>(iu)) / static_cast<double>(kNu);
+                const double rad = 3.0 + 1.0 * std::cos(v);
+                torus.vertices.emplace_back(
+                    static_cast<float>(rad * std::cos(u)),
+                    static_cast<float>(rad * std::sin(u)),
+                    static_cast<float>(1.0 * std::sin(v)));
+                if (iu == 0) {
+                    locks[static_cast<std::size_t>(iv * kNu + iu)] = 1u;
+                }
+            }
+        }
+        auto vid = [](const int iu, const int iv) -> std::uint32_t {
+            return static_cast<std::uint32_t>((iv % kNv) * kNu + (iu % kNu));
+        };
+        for (int iv = 0; iv < kNv; ++iv) {
+            for (int iu = 0; iu < kNu; ++iu) {
+                const std::uint32_t a = vid(iu, iv);
+                const std::uint32_t b = vid(iu + 1, iv);
+                const std::uint32_t c = vid(iu + 1, iv + 1);
+                const std::uint32_t d = vid(iu, iv + 1);
+                torus.faces.emplace_back(a, b, c);
+                torus.faces.emplace_back(a, c, d);
+            }
+        }
+
+        std::vector<glm::uvec3> out_faces;
+        // Validation errors: negative/NaN error, locks size mismatch, non-finite vertex, OOB index.
+        EXPECT_FALSE(mesh::simplify_mesh_absolute_error_indexed(torus, -0.01f, 4u, {}, false, out_faces).has_value());
+        EXPECT_FALSE(mesh::simplify_mesh_absolute_error_indexed(
+                         torus, std::numeric_limits<float>::quiet_NaN(), 4u, {}, false, out_faces)
+                         .has_value());
+        std::vector<std::uint8_t> bad_locks(10u, 0u);
+        EXPECT_FALSE(mesh::simplify_mesh_absolute_error_indexed(torus, 0.05f, 4u, bad_locks, false, out_faces).has_value());
+        {
+            mesh::TriangleMesh bad_v = torus;
+            bad_v.vertices[5].y = std::numeric_limits<float>::quiet_NaN();
+            EXPECT_FALSE(mesh::simplify_mesh_absolute_error_indexed(bad_v, 0.05f, 4u, {}, false, out_faces).has_value());
+        }
+        {
+            mesh::TriangleMesh bad_f = torus;
+            bad_f.faces[0].z = static_cast<std::uint32_t>(bad_f.vertices.size());
+            EXPECT_FALSE(mesh::simplify_mesh_absolute_error_indexed(bad_f, 0.05f, 4u, {}, false, out_faces).has_value());
+        }
+
+        // Single-bucket caller lock honoring + aliased &out_faces == &mesh.faces safety.
+        mesh::TriangleMesh aliased = torus;
+        const std::size_t orig_nf = aliased.faces.size();
+        const auto res = mesh::simplify_mesh_absolute_error_indexed(
+            aliased, 0.05f, 4u, locks, /*prune_islands=*/false, aliased.faces);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        EXPECT_LT(aliased.faces.size(), orig_nf / 2u);
+        EXPECT_GT(aliased.faces.size(), 50u);
+
+        const auto edge_counts = count_undirected_edges(aliased);
+        for (const auto& [ek, cnt] : edge_counts) {
+            (void)ek;
+            EXPECT_EQ(cnt, 2) << "Small-mesh locked simplify must stay watertight";
+        }
+        for (int iv = 0; iv < kNv; ++iv) {
+            const std::uint64_t ek = mesh::edge_key(vid(0, iv), vid(0, iv + 1));
+            EXPECT_TRUE(edge_counts.contains(ek)) << "Locked ring edge lost in single-bucket path at iv=" << iv;
+        }
+    }
+
+    TEST(DelaunaySurfaceTest, StreamingBatchSimplifyWithBridgeCappingPreservesSeamWelding) {
+        // Two well-separated dense spherical shells (centers at x = -4 and x = +4, radius = 1)
+        // with bridge tets across the 6 m gap exceeding edge_ceiling so batch_capped > 0 exercises
+        // compact_mesh_vertices_only(..., &vert_edge_keys) in multi-batch streaming mode.
+        constexpr int kShellCount = 320;
+        const double golden_angle = std::numbers::pi * (3.0 - std::sqrt(5.0));
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+
+        auto add_shell = [&](const glm::dvec3& center) {
+            pts.push_back(center);
+            occ.push_back(1.0f);
+            for (int i = 0; i < kShellCount; ++i) {
+                const double y = 1.0 - (2.0 * (static_cast<double>(i) + 0.5)) / static_cast<double>(kShellCount);
+                const double rad_xy = std::sqrt(std::max(0.0, 1.0 - y * y));
+                const double theta = golden_angle * static_cast<double>(i);
+                const glm::dvec3 dir(rad_xy * std::cos(theta), y, rad_xy * std::sin(theta));
+                for (const double r : {0.82, 0.96, 1.06, 1.22}) {
+                    pts.push_back(center + dir * r);
+                    occ.push_back(r < 1.0 ? 0.9f : 0.1f);
+                }
+            }
+        };
+        add_shell(glm::dvec3(-4.0, 0.0, 0.0));
+        add_shell(glm::dvec3(4.0, 0.0, 0.0));
+        // Add an isolated solid outlier cluster at the origin (2.78 m from the nearest open shell
+        // >> edge_ceiling = 0.60 m) so crossing bridge tets span the gap and get capped, forcing
+        // compact_mesh_vertices_only(batch_mesh, &vert_edge_keys) to run inside streaming batches.
+        for (int ix = -1; ix <= 1; ++ix) {
+            for (int iy = -1; iy <= 1; ++iy) {
+                for (int iz = -1; iz <= 1; ++iz) {
+                    pts.emplace_back(0.05 * ix, 0.05 * iy, 0.05 * iz);
+                    occ.push_back(0.9f);
+                }
+            }
+        }
+        const std::size_t first_open = pts.size();
+        // Surround both spheres with exterior open camera anchors.
+        for (int i = 0; i < 64; ++i) {
+            const double angle = (2.0 * std::numbers::pi * static_cast<double>(i)) / 64.0;
+            const double z = (i % 2 == 0) ? 3.5 : -3.5;
+            pts.emplace_back(9.0 * std::cos(angle), 9.0 * std::sin(angle), z);
+            occ.push_back(0.0f);
+        }
+
+        mesh::DelaunaySurfaceOptions opts;
+        opts.iso_level = 0.5f;
+        opts.first_open_vertex = first_open;
+        opts.spacing_floor = 0.05f;
+        opts.edge_local_factor = 8.0f;
+        opts.edge_ceiling_factor = 12.0f; // 0.60 m << 6 m inter-sphere gap -> caps bridge faces
+        opts.bisect_iters = 0;
+        opts.max_single_block_points = 300u;
+        opts.block_target_points = 300u;
+        opts.stream_simplify_world_error = 0.015f;
+        opts.stream_flush_tets = 1200u;
+
+        // Also check progress monotonicity on both single-batch KD and multi-batch streaming KD.
+        float prev_pct = -1.0f;
+        opts.progress = [&](const mesh::MeshProgressEvent& p) {
+            EXPECT_GE(p.percent, prev_pct - 1e-4f) << "Progress must be monotonic";
+            prev_pct = p.percent;
+        };
+
+        auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+        ASSERT_TRUE(res.has_value()) << (res ? "" : res.error());
+        EXPECT_GT(res->block_count, 2u);
+        EXPECT_GE(res->stream_batches, 2u);
+        EXPECT_GT(res->capped_faces, 0u) << "Test must exercise compact_mesh_vertices_only with vert_edge_keys";
+
+        // Single-batch KD (stream_simplify_world_error > 0, stream_flush_tets huge) must also stay monotonic.
+        mesh::DelaunaySurfaceOptions single_batch_opts = opts;
+        single_batch_opts.stream_flush_tets = 10'000'000u;
+        float prev_single = -1.0f;
+        single_batch_opts.progress = [&](const mesh::MeshProgressEvent& p) {
+            EXPECT_GE(p.percent, prev_single - 1e-4f) << "Single-batch KD progress must not regress";
+            prev_single = p.percent;
+        };
+        auto single_res = mesh::run_exact_delaunay_surface(pts, occ, {}, single_batch_opts);
+        ASSERT_TRUE(single_res.has_value()) << (single_res ? "" : single_res.error());
+        EXPECT_EQ(single_res->stream_batches, 0u);
+        EXPECT_GT(single_res->capped_faces, 0u);
+
+        // Extract only the two closed spheres (|x - (-4)| < 1.8 or |x - (+4)| < 1.8), excluding
+        // the intentionally partially-capped origin outlier bridge cluster, and verify that
+        // compact_mesh_vertices_only(..., &vert_edge_keys) keeps both spheres 100% watertight
+        // across all streaming seams and matches single-batch sphere area.
+        auto extract_spheres_only = [](const mesh::TriangleMesh& m) {
+            mesh::TriangleMesh out;
+            out.vertices = m.vertices;
+            for (const auto& f : m.faces) {
+                const glm::vec3 c = (m.vertices[f.x] + m.vertices[f.y] + m.vertices[f.z]) * (1.0f / 3.0f);
+                if (std::abs(c.x + 4.0f) < 1.8f || std::abs(c.x - 4.0f) < 1.8f) {
+                    out.faces.push_back(f);
+                }
+            }
+            return out;
+        };
+        const mesh::TriangleMesh stream_spheres = extract_spheres_only(res->mesh);
+        const mesh::TriangleMesh single_spheres = extract_spheres_only(single_res->mesh);
+        const double single_area = mesh_surface_area(single_spheres);
+        EXPECT_NEAR(mesh_surface_area(stream_spheres), single_area, single_area * 0.02);
+
+        for (const auto& [ek, cnt] : count_undirected_edges(stream_spheres)) {
+            (void)ek;
+            EXPECT_NE(cnt, 1) << "Streaming seam welding with capped bridge faces must have 0 open edges on spheres";
+        }
+    }
+
 } // namespace

@@ -59,4 +59,16 @@ namespace geosun::splat::mesh {
         std::span<const std::uint8_t> vertex_locks = {},
         bool prune_islands = true);
 
+    // Parallel absolute-error QEM simplification via meshopt_simplifyWithAttributes without
+    // modifying vertex positions: every surviving triangle in `out_faces` references original
+    // vertex indices of `mesh` with bit-exact coordinates. Honors caller `vertex_locks` and
+    // automatically locks internal spatial-bucket seams when parallelized.
+    [[nodiscard]] std::expected<void, std::string> simplify_mesh_absolute_error_indexed(
+        const TriangleMesh& mesh,
+        float max_world_error,
+        std::size_t min_target_faces,
+        std::span<const std::uint8_t> vertex_locks,
+        bool prune_islands,
+        std::vector<glm::uvec3>& out_faces);
+
 } // namespace geosun::splat::mesh

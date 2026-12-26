@@ -44,6 +44,12 @@ namespace geosun::splat::mesh {
         // Optional bisection refinement passes on crossing edges.
         int bisect_iters = 0;
         EdgeOccupancyEval edge_occupancy_eval;
+        // Optional error-bounded streaming pre-simplification for KD-blocked extraction (> 0 enables).
+        // Each flush batch runs MarchingTets + boundary-locked QEM simplification and welds across
+        // batches by exact global cut-edge keys so peak host RAM stays O(batch) instead of O(scene).
+        float stream_simplify_world_error = 0.0f;
+        // Crossing-tet flush threshold for streaming mode (0 = auto-derive from available host RAM).
+        std::size_t stream_flush_tets = 0;
         MeshProgressCallback progress;
         float progress_start = 0.0f;
         float progress_end = 100.0f;
@@ -54,6 +60,7 @@ namespace geosun::splat::mesh {
         std::size_t block_count = 0;
         std::size_t crossing_tets = 0;
         std::size_t capped_faces = 0;
+        std::size_t stream_batches = 0;
     };
 
     // Extracts the isosurface from tetrahedral cells using a verified 16-case outward-winding
