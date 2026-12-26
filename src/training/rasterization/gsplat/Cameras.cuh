@@ -330,11 +330,16 @@ inline __device__ glm::fquat fast_normalize_quat(glm::fquat const& q) {
     return glm::fquat(q.w * inv, q.x * inv, q.y * inv, q.z * inv);
 }
 
-inline __device__ auto interpolate_shutter_pose_fast(
+struct ShutterRotCenter {
+    glm::fquat q;
+    glm::fvec3 c;
+};
+
+inline __device__ auto interpolate_shutter_qc_fast(
     float relative_frame_time,
-    FastRollingShutter const& frs) -> ShutterPose {
+    FastRollingShutter const& frs) -> ShutterRotCenter {
     if (relative_frame_time == 0.0f) {
-        return {frs.t_start, frs.q_start, frs.c_start};
+        return {frs.q_start, frs.c_start};
     }
     glm::fquat rotation;
     if (frs.use_nlerp) {
@@ -344,11 +349,21 @@ inline __device__ auto interpolate_shutter_pose_fast(
         const float end_weight = slerp_sin_f32(relative_frame_time * frs.angle);
         rotation = fast_normalize_quat(start_weight * frs.q_start + end_weight * frs.q_end);
     }
+    const glm::fvec3 center = frs.c_start + relative_frame_time * frs.dc;
+    return {rotation, center};
+}
+
+inline __device__ auto interpolate_shutter_pose_fast(
+    float relative_frame_time,
+    FastRollingShutter const& frs) -> ShutterPose {
+    if (relative_frame_time == 0.0f) {
+        return {frs.t_start, frs.q_start, frs.c_start};
+    }
+    const auto qc = interpolate_shutter_qc_fast(relative_frame_time, frs);
     // Interpolate world camera center C(t) linearly and reconstruct w2c translation t(t) = -R(t) C(t)
     // to preserve world translation invariance and match GeosunPre's SO(3) rolling-shutter model exactly.
-    const glm::fvec3 center = frs.c_start + relative_frame_time * frs.dc;
-    const glm::fvec3 translation = -glm::rotate(rotation, center);
-    return {translation, rotation, center};
+    const glm::fvec3 translation = -glm::rotate(qc.q, qc.c);
+    return {translation, qc.q, qc.c};
 }
 
 inline __device__ auto interpolate_shutter_pose(
@@ -593,9 +608,9 @@ struct BaseCameraModel {
             }
             prev_t = relative_frame_time;
             has_prev_t = true;
-            const auto pose = interpolate_shutter_pose_fast(relative_frame_time, frs);
+            const auto qc = interpolate_shutter_qc_fast(relative_frame_time, frs);
             auto const projection_rs = derived->camera_ray_to_image_point(
-                glm::rotate(pose.q, world_point - pose.c), margin_factor);
+                glm::rotate(qc.q, world_point - qc.c), margin_factor);
             if (!projection_rs.valid_flag) {
                 return {{0.f, 0.f}, false};
             }
@@ -1551,28 +1566,29 @@ world_gaussian_to_image_gaussian_unscented_transform_from_p0(
 
     const float margin = unscented_transform_parameters.in_image_margin_factor;
     glm::fmat3 R_p0;
-    glm::fvec3 t_p0;
+    glm::fvec3 c0;
     [[maybe_unused]] const bool is_global =
         (!kCompileRollingShutter) ||
         (!kUseFastRs && camera_model.parameters.shutter_type == ShutterType::GLOBAL);
     if constexpr (!kCompileRollingShutter) {
         R_p0 = (precomp_R_start != nullptr) ? *precomp_R_start : glm::mat3_cast(rolling_shutter_parameters.q_start);
-        t_p0 = rolling_shutter_parameters.t_start;
+        c0 = R_p0 * (gaussian_world_mean - rolling_shutter_parameters.c_start);
     } else if constexpr (kUseFastRs) {
-        const ShutterPose pose_p0 = interpolate_shutter_pose_fast(mean_relative_time, *precomp_frs);
-        R_p0 = glm::mat3_cast(pose_p0.q);
-        t_p0 = pose_p0.t;
+        const auto qc_p0 = interpolate_shutter_qc_fast(mean_relative_time, *precomp_frs);
+        R_p0 = glm::mat3_cast(qc_p0.q);
+        c0 = R_p0 * (gaussian_world_mean - qc_p0.c);
     } else if (is_global) {
         R_p0 = (precomp_R_start != nullptr) ? *precomp_R_start : glm::mat3_cast(rolling_shutter_parameters.q_start);
-        t_p0 = rolling_shutter_parameters.t_start;
+        c0 = R_p0 * (gaussian_world_mean - rolling_shutter_parameters.c_start);
+    } else if (precomp_frs != nullptr) {
+        const auto qc_p0 = interpolate_shutter_qc_fast(mean_relative_time, *precomp_frs);
+        R_p0 = glm::mat3_cast(qc_p0.q);
+        c0 = R_p0 * (gaussian_world_mean - qc_p0.c);
     } else {
-        const ShutterPose pose_p0 = (precomp_frs != nullptr)
-                                        ? interpolate_shutter_pose_fast(mean_relative_time, *precomp_frs)
-                                        : interpolate_shutter_pose(mean_relative_time, rolling_shutter_parameters);
+        const ShutterPose pose_p0 = interpolate_shutter_pose(mean_relative_time, rolling_shutter_parameters);
         R_p0 = glm::mat3_cast(pose_p0.q);
-        t_p0 = pose_p0.t;
+        c0 = R_p0 * (gaussian_world_mean - pose_p0.c);
     }
-    const glm::fvec3 c0 = R_p0 * gaussian_world_mean + t_p0;
 
     auto project_sigma = [&](glm::fvec3 const& world_pt, glm::fvec3 const& cam_pt_p0)
         -> typename CameraModel::ImagePointReturn {

@@ -4643,4 +4643,240 @@ namespace {
         }
     }
 
+    TEST(Phase2PerfTest, ProjectionUtOpacityEarlyOutBoundaryAndLargeCoordInvariance) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        constexpr uint32_t kW = 128;
+        constexpr uint32_t kH = 96;
+
+        // 1) Opacity raw-logit early-out boundary check around kMinRawOpacityForAlphaThreshold (-5.55f)
+        //    and logit(1/255) = -5.537334f across dense + compact, global + rolling shutter.
+        const std::vector<float> test_opacities = {
+            std::numeric_limits<float>::quiet_NaN(),
+            -std::numeric_limits<float>::infinity(),
+            -10.0f,
+            gsplat_lfs::kMinRawOpacityForAlphaThreshold - 1e-4f,
+            gsplat_lfs::kMinRawOpacityForAlphaThreshold,
+            -5.54f,
+            -5.5374f,
+            -5.53f,
+            0.0f,
+            std::numeric_limits<float>::infinity(),
+        };
+        const std::vector<bool> expect_visible = {
+            false, false, false, false, false, false, false, true, true, true};
+        const uint32_t kN = static_cast<uint32_t>(test_opacities.size());
+
+        std::vector<float> means_h(kN * 3, 0.0f);
+        std::vector<float> quats_h(kN * 4, 0.0f);
+        // Large enough scale so even raw=-5.53f (extend=sqrt(2*log(sigmoid(-5.53)*255))~0.12)
+        // covers multiple pixel centers and is not rejected by zero-pixel-center culling.
+        std::vector<float> scales_h(kN * 3, std::log(1.5f));
+        for (uint32_t i = 0; i < kN; ++i) {
+            means_h[i * 3 + 0] = 0.05f * (static_cast<float>(i) - 4.5f);
+            means_h[i * 3 + 1] = 0.03f * (static_cast<float>(i % 3) - 1.0f);
+            means_h[i * 3 + 2] = 10.0f;
+            quats_h[i * 4 + 0] = 1.0f;
+        }
+
+        const Tensor means = Tensor::from_vector(means_h, {kN, 3}, Device::CUDA);
+        const Tensor quats = Tensor::from_vector(quats_h, {kN, 4}, Device::CUDA);
+        const Tensor scales = Tensor::from_vector(scales_h, {kN, 3}, Device::CUDA);
+        const Tensor opacities = Tensor::from_vector(test_opacities, {kN}, Device::CUDA);
+        const Tensor vm0 = Tensor::eye(4, Device::CUDA);
+        const Tensor vm1 = Tensor::from_vector(
+            {1.0f, 0.0f, 0.0f, -0.02f,
+             0.0f, 1.0f, 0.0f, 0.01f,
+             0.0f, 0.0f, 1.0f, 0.0f,
+             0.0f, 0.0f, 0.0f, 1.0f},
+            {4, 4}, Device::CUDA);
+        const Tensor K = Tensor::from_vector(
+            {60.0f, 0.0f, 0.5f * kW,
+             0.0f, 60.0f, 0.5f * kH,
+             0.0f, 0.0f, 1.0f},
+            {3, 3}, Device::CUDA);
+        const Tensor radial = Tensor::from_vector({0.02f, -0.005f, 0.0f, 0.0f, 0.0f, 0.0f}, {6}, Device::CUDA);
+
+        struct OpCase {
+            ::CameraModelType model;
+            ::ShutterType shutter;
+            bool use_vm1;
+        };
+        const std::vector<OpCase> op_cases = {
+            {::CameraModelType::PINHOLE, ::ShutterType::GLOBAL, false},
+            {::CameraModelType::FISHEYE, ::ShutterType::GLOBAL, false},
+            {::CameraModelType::FISHEYE, ::ShutterType::ROLLING_RIGHT_TO_LEFT, true},
+        };
+
+        for (const auto& c : op_cases) {
+            UnscentedTransformParameters ut{};
+            const float* r_ptr = (c.model == ::CameraModelType::PINHOLE) ? nullptr : radial.ptr<float>();
+            const float* vm1_ptr = c.use_vm1 ? vm1.ptr<float>() : nullptr;
+
+            // Dense path
+            Tensor d_radii = Tensor::zeros({kN, 2}, Device::CUDA, DataType::Int32);
+            Tensor d_means2d = Tensor::zeros({kN, 2}, Device::CUDA);
+            Tensor d_depths = Tensor::zeros({kN}, Device::CUDA);
+            Tensor d_conics = Tensor::zeros({kN, 3}, Device::CUDA);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), opacities.ptr<float>(),
+                vm0.ptr<float>(), vm1_ptr, K.ptr<float>(),
+                kN, 1u, kW, kH, 0.3f, 0.01f, 1000.0f, 0.0f, false,
+                c.model, ut, c.shutter, r_ptr, nullptr, nullptr,
+                d_radii.ptr<int32_t>(), d_means2d.ptr<float>(), d_depths.ptr<float>(), d_conics.ptr<float>(),
+                nullptr, nullptr, nullptr, 0u, nullptr);
+
+            // Compact path
+            Tensor c_gids = Tensor::zeros({kN}, Device::CUDA, DataType::Int32);
+            Tensor c_vis = Tensor::empty({kN * sizeof(gsplat_lfs::VisibleSplat)}, Device::CUDA, DataType::UInt8);
+            Tensor c_nnz = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            Tensor c_radii = Tensor::zeros({kN, 2}, Device::CUDA, DataType::Int32);
+            Tensor c_means2d = Tensor::zeros({kN, 2}, Device::CUDA);
+            Tensor c_depths = Tensor::zeros({kN}, Device::CUDA);
+            Tensor c_conics = Tensor::zeros({kN, 3}, Device::CUDA);
+            gsplat_lfs::projection_ut_3dgs_compact(
+                means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), opacities.ptr<float>(),
+                vm0.ptr<float>(), vm1_ptr, K.ptr<float>(),
+                kN, kW, kH, 0.3f, 0.01f, 1000.0f, 0.0f, false,
+                c.model, ut, c.shutter, r_ptr, nullptr, nullptr,
+                kN, c_gids.ptr<int32_t>(),
+                c_radii.ptr<int32_t>(), c_means2d.ptr<float>(), c_depths.ptr<float>(), c_conics.ptr<float>(),
+                nullptr, nullptr,
+                reinterpret_cast<gsplat_lfs::VisibleSplat*>(c_vis.data_ptr()),
+                reinterpret_cast<uint32_t*>(c_nnz.ptr<int32_t>()), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            const auto dr = d_radii.cpu().to_vector_int();
+            uint32_t expected_nnz = 0;
+            for (uint32_t i = 0; i < kN; ++i) {
+                const bool vis = (dr[i * 2] > 0 && dr[i * 2 + 1] > 0);
+                EXPECT_EQ(vis, expect_visible[i]) << "dense opacity boundary mismatch at idx=" << i
+                                                  << " raw=" << test_opacities[i];
+                if (expect_visible[i]) {
+                    expected_nnz++;
+                }
+            }
+            const uint32_t nnz = static_cast<uint32_t>(c_nnz.cpu().to_vector_int()[0]);
+            EXPECT_EQ(nnz, expected_nnz);
+            const auto gids_h = c_gids.cpu().to_vector_int();
+            for (uint32_t v = 0; v < nnz; ++v) {
+                ASSERT_GE(gids_h[v], 0);
+                ASSERT_LT(static_cast<uint32_t>(gids_h[v]), kN);
+                EXPECT_TRUE(expect_visible[static_cast<uint32_t>(gids_h[v])]);
+            }
+        }
+
+        // 2) Large-coordinate world-translation invariance (verifies c0 = R_p0 * (mean - c) across
+        //    both global shutter and fast rolling shutter without catastrophic cancellation).
+        constexpr uint32_t kM = 6;
+        const float ox = 500.0f;
+        const float oy = -300.0f;
+        const float oz = 400.0f;
+        std::vector<float> m0_h = {
+            0.0f, 0.0f, 6.0f,
+            1.8f, -1.2f, 5.0f,
+            -2.4f, 1.5f, 7.5f,
+            0.6f, 0.9f, 3.2f,
+            -1.1f, -0.7f, 8.0f,
+            2.2f, 1.6f, 4.5f};
+        std::vector<float> m1_h = m0_h;
+        for (uint32_t i = 0; i < kM; ++i) {
+            m1_h[i * 3 + 0] += ox;
+            m1_h[i * 3 + 1] += oy;
+            m1_h[i * 3 + 2] += oz;
+        }
+        std::vector<float> q_h(kM * 4, 0.0f);
+        std::vector<float> s_h(kM * 3, std::log(0.18f));
+        std::vector<float> o_h(kM, 2.0f);
+        for (uint32_t i = 0; i < kM; ++i) {
+            q_h[i * 4 + 0] = std::cos(0.15f * static_cast<float>(i));
+            q_h[i * 4 + 1] = std::sin(0.15f * static_cast<float>(i));
+        }
+
+        // Rotated camera pose R0 (yaw=0.3 rad) + slight rolling-shutter rotation R1 (yaw=0.315 rad)
+        auto make_yaw_w2c = [](float yaw, float cx, float cy, float cz) {
+            const float c = std::cos(yaw);
+            const float s = std::sin(yaw);
+            // R = [c 0 s; 0 1 0; -s 0 c], t = -R * C
+            const float tx = -(c * cx + s * cz);
+            const float ty = -cy;
+            const float tz = -(-s * cx + c * cz);
+            return std::vector<float>{
+                c, 0.0f, s, tx,
+                0.0f, 1.0f, 0.0f, ty,
+                -s, 0.0f, c, tz,
+                0.0f, 0.0f, 0.0f, 1.0f};
+        };
+
+        const Tensor t_m0 = Tensor::from_vector(m0_h, {kM, 3}, Device::CUDA);
+        const Tensor t_m1 = Tensor::from_vector(m1_h, {kM, 3}, Device::CUDA);
+        const Tensor t_q = Tensor::from_vector(q_h, {kM, 4}, Device::CUDA);
+        const Tensor t_s = Tensor::from_vector(s_h, {kM, 3}, Device::CUDA);
+        const Tensor t_o = Tensor::from_vector(o_h, {kM}, Device::CUDA);
+
+        const Tensor w0_orig = Tensor::from_vector(make_yaw_w2c(0.30f, 0.0f, 0.0f, 0.0f), {4, 4}, Device::CUDA);
+        const Tensor w1_orig = Tensor::from_vector(make_yaw_w2c(0.315f, 0.04f, -0.02f, 0.01f), {4, 4}, Device::CUDA);
+        const Tensor w0_shift = Tensor::from_vector(make_yaw_w2c(0.30f, ox, oy, oz), {4, 4}, Device::CUDA);
+        const Tensor w1_shift = Tensor::from_vector(make_yaw_w2c(0.315f, ox + 0.04f, oy - 0.02f, oz + 0.01f), {4, 4}, Device::CUDA);
+
+        for (const bool rs : {false, true}) {
+            UnscentedTransformParameters ut{};
+            const ::ShutterType st = rs ? ::ShutterType::ROLLING_RIGHT_TO_LEFT : ::ShutterType::GLOBAL;
+
+            Tensor r_a = Tensor::zeros({kM, 2}, Device::CUDA, DataType::Int32);
+            Tensor p_a = Tensor::zeros({kM, 2}, Device::CUDA);
+            Tensor d_a = Tensor::zeros({kM}, Device::CUDA);
+            Tensor c_a = Tensor::zeros({kM, 3}, Device::CUDA);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                t_m0.ptr<float>(), t_q.ptr<float>(), t_s.ptr<float>(), t_o.ptr<float>(),
+                w0_orig.ptr<float>(), rs ? w1_orig.ptr<float>() : nullptr, K.ptr<float>(),
+                kM, 1u, kW, kH, 0.3f, 0.01f, 1000.0f, 0.0f, false,
+                ::CameraModelType::FISHEYE, ut, st, radial.ptr<float>(), nullptr, nullptr,
+                r_a.ptr<int32_t>(), p_a.ptr<float>(), d_a.ptr<float>(), c_a.ptr<float>(),
+                nullptr, nullptr, nullptr, 0u, nullptr);
+
+            Tensor r_b = Tensor::zeros({kM, 2}, Device::CUDA, DataType::Int32);
+            Tensor p_b = Tensor::zeros({kM, 2}, Device::CUDA);
+            Tensor d_b = Tensor::zeros({kM}, Device::CUDA);
+            Tensor c_b = Tensor::zeros({kM, 3}, Device::CUDA);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                t_m1.ptr<float>(), t_q.ptr<float>(), t_s.ptr<float>(), t_o.ptr<float>(),
+                w0_shift.ptr<float>(), rs ? w1_shift.ptr<float>() : nullptr, K.ptr<float>(),
+                kM, 1u, kW, kH, 0.3f, 0.01f, 1000.0f, 0.0f, false,
+                ::CameraModelType::FISHEYE, ut, st, radial.ptr<float>(), nullptr, nullptr,
+                r_b.ptr<int32_t>(), p_b.ptr<float>(), d_b.ptr<float>(), c_b.ptr<float>(),
+                nullptr, nullptr, nullptr, 0u, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            const auto ra = r_a.cpu().to_vector_int();
+            const auto rb = r_b.cpu().to_vector_int();
+            const auto pa = p_a.cpu().to_vector();
+            const auto pb = p_b.cpu().to_vector();
+            const auto da = d_a.cpu().to_vector();
+            const auto db = d_b.cpu().to_vector();
+            const auto ca = c_a.cpu().to_vector();
+            const auto cb = c_b.cpu().to_vector();
+
+            // At +500 m world shift, FP32 w2c translation t = -R*C loses ~1e-4 m (amplified ~33x by
+            // UT alpha=0.1f on rolling-shutter dc = c_end - c_start), so allow 1e-2 px / 1.5e-2 rel conic.
+            const float px_tol = rs ? 1e-2f : 1e-3f;
+            const float conic_rel_tol = rs ? 1.5e-2f : 1e-3f;
+            for (uint32_t i = 0; i < kM; ++i) {
+                EXPECT_GT(ra[i * 2], 0);
+                EXPECT_EQ(ra[i * 2 + 0], rb[i * 2 + 0]) << "rs=" << rs << " i=" << i;
+                EXPECT_EQ(ra[i * 2 + 1], rb[i * 2 + 1]) << "rs=" << rs << " i=" << i;
+                EXPECT_NEAR(pa[i * 2 + 0], pb[i * 2 + 0], px_tol) << "rs=" << rs << " i=" << i;
+                EXPECT_NEAR(pa[i * 2 + 1], pb[i * 2 + 1], px_tol) << "rs=" << rs << " i=" << i;
+                EXPECT_NEAR(da[i], db[i], 1e-3f) << "rs=" << rs << " i=" << i;
+                for (int k = 0; k < 3; ++k) {
+                    EXPECT_NEAR(ca[i * 3 + k], cb[i * 3 + k], conic_rel_tol * std::max(1.0f, std::fabs(ca[i * 3 + k])))
+                        << "rs=" << rs << " i=" << i << " k=" << k;
+                }
+            }
+        }
+    }
+
 } // namespace

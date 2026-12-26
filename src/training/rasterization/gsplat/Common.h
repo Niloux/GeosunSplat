@@ -253,4 +253,10 @@ namespace gsplat_lfs {
 #define N_THREADS_PACKED 256
 #define ALPHA_THRESHOLD  (1.f / 255.f)
 
+    // Safe lower bound on raw opacity logit below which sigmoid(raw) < ALPHA_THRESHOLD even under
+    // --use_fast_math: logit(1/255) = -5.537334f, sigmoid(-5.55f) = 0.0038724f < 1/255 = 0.0039216f.
+    inline constexpr float kMinRawOpacityForAlphaThreshold = -5.55f;
+    static_assert(ALPHA_THRESHOLD >= (1.f / 256.f),
+                  "ALPHA_THRESHOLD lowered below 1/256; update kMinRawOpacityForAlphaThreshold.");
+
 } // namespace gsplat_lfs

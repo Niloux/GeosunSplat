@@ -436,10 +436,17 @@ namespace gsplat_lfs {
         }
     }
 
+    // Rolling-shutter UT paths and !kRequireAllSigma fallback paths need ~92-128 regs/thread;
+    // capping them at 3 blocks/SM (80 regs/thread on 64K-reg SMs 8.0/8.6/8.9/12.0) forces heavy
+    // hot-path local stack spills. Global-shutter kRequireAllSigma paths (including fisheye on
+    // SM 8.6/8.9) fit in <=80 regs with zero hot-path spills, so keep 3 blocks/SM for occupancy.
+    template <bool kRollingShutter, bool kRequireAllSigma>
+    inline constexpr int kProjUtMinBlocksPerSm = (kRollingShutter || !kRequireAllSigma) ? 2 : 3;
+
     template <typename scalar_t, UtCameraTag kCamTag, bool kRollingShutter, bool kCullOnly,
               bool kCompact = false, bool kCalcMip = false, bool kRequireAllSigma = true,
               bool kUseTileMask = false>
-    __global__ void __launch_bounds__(256, 3) projection_ut_3dgs_fused_kernel(
+    __global__ void __launch_bounds__(256, kProjUtMinBlocksPerSm<kRollingShutter, kRequireAllSigma>) projection_ut_3dgs_fused_kernel(
         const uint32_t C,
         const uint32_t N,
         const uint32_t count,
@@ -723,12 +730,13 @@ namespace gsplat_lfs {
         constexpr bool kIsFisheye =
             (kCamTag == UtCameraTag::FISHEYE || kCamTag == UtCameraTag::THIN_PRISM_FISHEYE);
 
-        glm::fvec3 mean{0.f};
-        vec3 mean_c{0.f};
+        // Uninitialized by design; guaranteed written by project_one() before returning true.
+        glm::fvec3 mean;
+        vec3 mean_c;
         float cull_depth = 0.f;
-        glm::fvec3 scale{0.f};
-        glm::fquat quat{1.f, 0.f, 0.f, 0.f};
-        glm::fvec2 mean2d{0.f};
+        glm::fvec3 scale;
+        glm::fquat quat;
+        glm::fvec2 mean2d;
         float sigma2 = 0.f;
         float compensation = 1.f;
         float foot_xx = 0.f;
@@ -755,7 +763,9 @@ namespace gsplat_lfs {
                 qx * q_inv_norm,
                 qy * q_inv_norm,
                 qz * q_inv_norm}; // w,x,y,z quaternion
-            const glm::fvec3 scale_raw = glm::make_vec3(scales + gid * 3);
+            // Direct 32-bit loads instead of glm::make_vec3 (NVCC lowers glm's memcpy to 12x LDG.E.U8).
+            const size_t s_base = static_cast<size_t>(gid) * 3u;
+            const glm::fvec3 scale_raw(scales[s_base + 0], scales[s_base + 1], scales[s_base + 2]);
             scale = glm::fvec3(expf(scale_raw.x), expf(scale_raw.y), expf(scale_raw.z));
             if (!isfinite(scale.x) || !isfinite(scale.y) || !isfinite(scale.z)) {
                 return false;
@@ -772,14 +782,20 @@ namespace gsplat_lfs {
             }
             // Mip compensation is always <= 1, so raw opacity below ALPHA_THRESHOLD (or NaN) can never survive.
             if (opacities != nullptr) {
-                opac_act = activated_opacity(opacities[gid]);
+                const float opac_raw = opacities[gid];
+                // Reject raw logits strictly below kMinRawOpacityForAlphaThreshold (and NaN) before expf+rcp.
+                if (!(opac_raw >= kMinRawOpacityForAlphaThreshold)) {
+                    return false;
+                }
+                opac_act = activated_opacity(opac_raw);
                 if (!(opac_act >= ALPHA_THRESHOLD) || !isfinite(opac_act)) {
                     return false;
                 }
             }
 
             // transform Gaussian center to camera space before loading quats/scales
-            mean = glm::make_vec3(means + gid * 3);
+            const size_t m_base = static_cast<size_t>(gid) * 3u;
+            mean = glm::fvec3(means[m_base + 0], means[m_base + 1], means[m_base + 2]);
             mean_c = R_mid * (mean - shutter_pose.c);
             cull_depth = kIsPinhole ? mean_c.z : glm::length(mean_c);
             if (!(cull_depth >= near_plane && cull_depth <= far_plane)) {
