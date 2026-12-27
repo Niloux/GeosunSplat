@@ -4,24 +4,32 @@
 
 #include "core/camera.hpp"
 #include "core/checkpoint_format.hpp"
+#include "core/image_codecs.hpp"
+#include "core/image_io.hpp"
 #include "core/native_fs.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
+#include "core/supervision_map.hpp"
 #include "core/tensor.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/filesystem_utils.hpp"
+#include "io/pipelined_image_loader.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
 #include "training/components/rolling_shutter.hpp"
 #include "training/las_prior_sidecar.hpp"
 #include "training/photometric_weights_sidecar.hpp"
 
+#include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -580,6 +588,414 @@ namespace {
         const auto fourth = geosun::splat::io::read_scene_bundle_cached(bundle_path);
         ASSERT_TRUE(fourth.has_value()) << fourth.error();
         EXPECT_NE(third->get(), fourth->get());
+    }
+
+    TEST(CrossRepoContracts, SupervisionMapGsdGsnCodecDiscoveryAndLoaderParity) {
+        using namespace geosun::splat::core;
+        ScopedTempDir root("gsup");
+
+        // Non-multiple-of-64 dimensions to exercise partial trailing bitmap words.
+        constexpr uint32_t kWidth = 137;
+        constexpr uint32_t kHeight = 89;
+        constexpr size_t kPixels = static_cast<size_t>(kWidth) * kHeight;
+
+        // 1. Build realistic sparse 16-bit depth + Oct16 normal fixtures.
+        std::vector<uint16_t> depth_src(kPixels, 0u);
+        std::vector<uint8_t> normal_oct16_hw2(kPixels * 2u, kNormalOct16Invalid);
+        std::vector<std::array<float, 3>> normal_ref_unit(kPixels, {0.0f, 0.0f, 0.0f});
+
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                const size_t i = static_cast<size_t>(y) * kWidth + x;
+                if ((x + y * 3u) % 5u == 0u) {
+                    depth_src[i] = static_cast<uint16_t>(1311u + ((i * 73u) % (65535u - 1311u + 1u)));
+                }
+                if (i == 0) {
+                    depth_src[i] = 1311u;
+                } else if (i == 1) {
+                    depth_src[i] = 65535u;
+                } else if (i == 2) {
+                    depth_src[i] = 0u;
+                }
+
+                if ((x % 7u) != 0u || (y % 5u) != 0u) {
+                    // Mix front-facing (nz <= 0) and grazing/back-facing (nz > 0) unit normals.
+                    const float fx = (static_cast<float>(x) / static_cast<float>(kWidth - 1)) * 2.0f - 1.0f;
+                    const float fy = (static_cast<float>(y) / static_cast<float>(kHeight - 1)) * 2.0f - 1.0f;
+                    const float fz = ((x + y) % 19u == 0u) ? 0.35f : -0.85f;
+                    const float inv = 1.0f / std::sqrt(fx * fx + fy * fy + fz * fz);
+                    uint8_t u8 = kNormalOct16Invalid;
+                    uint8_t v8 = kNormalOct16Invalid;
+                    encode_normal_oct16(fx * inv, fy * inv, fz * inv, u8, v8);
+                    normal_oct16_hw2[i * 2u + 0u] = u8;
+                    normal_oct16_hw2[i * 2u + 1u] = v8;
+                    decode_normal_oct16(u8, v8, normal_ref_unit[i][0], normal_ref_unit[i][1], normal_ref_unit[i][2]);
+                    // Verify angular error against original unit normal is well within Oct16 bound (< 1.1 deg).
+                    const float dot = std::clamp(
+                        fx * inv * normal_ref_unit[i][0] + fy * inv * normal_ref_unit[i][1] +
+                            fz * inv * normal_ref_unit[i][2],
+                        -1.0f, 1.0f);
+                    EXPECT_LT(std::acos(dot) * 57.2957795f, 1.1f);
+                }
+            }
+        }
+        // Verify exact front center (0, 0, -1) -> (127, 127) -> (0, 0, -1).
+        {
+            uint8_t cu = 0;
+            uint8_t cv = 0;
+            encode_normal_oct16(0.0f, 0.0f, -1.0f, cu, cv);
+            EXPECT_EQ(cu, 127u);
+            EXPECT_EQ(cv, 127u);
+            float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+            decode_normal_oct16(cu, cv, dx, dy, dz);
+            EXPECT_NEAR(dx, 0.0f, 1e-6f);
+            EXPECT_NEAR(dy, 0.0f, 1e-6f);
+            EXPECT_NEAR(dz, -1.0f, 1e-6f);
+
+            // Non-finite and zero vectors must encode to invalid sentinel (255, 255) without UB.
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float inf = std::numeric_limits<float>::infinity();
+            for (const auto& bad : std::array<std::array<float, 3>, 3>{
+                     {{0.0f, 0.0f, 0.0f}, {qnan, 0.0f, -1.0f}, {inf, 0.0f, 0.0f}}}) {
+                uint8_t bu = 0, bv = 0;
+                encode_normal_oct16(bad[0], bad[1], bad[2], bu, bv);
+                EXPECT_EQ(bu, kNormalOct16Invalid);
+                EXPECT_EQ(bv, kNormalOct16Invalid);
+            }
+        }
+
+        std::vector<uint8_t> gsd_bytes;
+        std::vector<uint8_t> gsn_bytes;
+        std::string err;
+        ASSERT_TRUE(encode_supervision_depth_gsd(depth_src.data(), kWidth, kHeight, gsd_bytes, err)) << err;
+        ASSERT_TRUE(encode_supervision_normal_gsn(normal_oct16_hw2.data(), kWidth, kHeight, gsn_bytes, err)) << err;
+        EXPECT_TRUE(is_supervision_map(gsd_bytes));
+        EXPECT_TRUE(is_supervision_map(gsn_bytes));
+
+        // Write into real GeosunPre naming: images/L/0001.JPG, depths/L/0001.JPG.gsd, normals/L/0001.JPG.gsn
+        const fs::path img_path = root.path / "images" / "L" / "0001.JPG";
+        const fs::path depth_path = root.path / "depths" / "L" / "0001.JPG.gsd";
+        const fs::path normal_path = root.path / "normals" / "L" / "0001.JPG.gsn";
+        std::error_code ec;
+        native_fs::create_directories(img_path.parent_path(), ec);
+        native_fs::create_directories(depth_path.parent_path(), ec);
+        native_fs::create_directories(normal_path.parent_path(), ec);
+
+        // Create a valid RGB JPEG for PipelinedImageLoader primary image pairing.
+        std::vector<uint8_t> rgb(kPixels * 3u, 128u);
+        ASSERT_TRUE(image_codecs::write_jpeg(img_path, rgb.data(), static_cast<int>(kWidth),
+                                             static_cast<int>(kHeight), 3, 95, std::nullopt, err))
+            << err;
+        {
+            std::ofstream f(native_fs::native_path(depth_path), std::ios::binary);
+            f.write(reinterpret_cast<const char*>(gsd_bytes.data()), static_cast<std::streamsize>(gsd_bytes.size()));
+            ASSERT_TRUE(f.good());
+        }
+        {
+            std::ofstream f(native_fs::native_path(normal_path), std::ios::binary);
+            f.write(reinterpret_cast<const char*>(gsn_bytes.data()), static_cast<std::streamsize>(gsn_bytes.size()));
+            ASSERT_TRUE(f.good());
+        }
+
+        // 2. Discovery (.gsd / .gsn in ordinary and delivery .gs/c1 & .gs/c2 layouts),
+        //    detect_dataset_info counts, and supervision.json depth_format recognition.
+        {
+            geosun::splat::io::DepthDirCache depth_cache(root.path);
+            geosun::splat::io::NormalDirCache normal_cache(root.path);
+            EXPECT_EQ(depth_cache.find("L/0001.JPG"), depth_path);
+            EXPECT_EQ(normal_cache.find("L/0001.JPG"), normal_path);
+
+            const auto ds_info = geosun::splat::io::detect_dataset_info(root.path);
+            EXPECT_TRUE(ds_info.has_depths);
+            EXPECT_EQ(ds_info.depth_count, 1);
+            EXPECT_TRUE(ds_info.has_normals);
+            EXPECT_EQ(ds_info.normal_count, 1);
+
+            ScopedTempDir deliv_root("gsup_delivery_layout");
+            const fs::path c1_path = deliv_root.path / ".gs" / "c1" / "L" / "0001.JPG.gsd";
+            const fs::path c2_path = deliv_root.path / ".gs" / "c2" / "L" / "0001.JPG.gsn";
+            native_fs::create_directories(c1_path.parent_path(), ec);
+            native_fs::create_directories(c2_path.parent_path(), ec);
+            {
+                std::ofstream f(native_fs::native_path(c1_path), std::ios::binary);
+                f.write(reinterpret_cast<const char*>(gsd_bytes.data()), static_cast<std::streamsize>(gsd_bytes.size()));
+            }
+            {
+                std::ofstream f(native_fs::native_path(c2_path), std::ios::binary);
+                f.write(reinterpret_cast<const char*>(gsn_bytes.data()), static_cast<std::streamsize>(gsn_bytes.size()));
+            }
+            geosun::splat::io::DepthDirCache deliv_d(deliv_root.path);
+            geosun::splat::io::NormalDirCache deliv_n(deliv_root.path);
+            EXPECT_EQ(deliv_d.find("L/0001.JPG"), c1_path);
+            EXPECT_EQ(deliv_n.find("L/0001.JPG"), c2_path);
+            const auto deliv_info = geosun::splat::io::detect_dataset_info(deliv_root.path);
+            EXPECT_TRUE(deliv_info.has_depths);
+            EXPECT_EQ(deliv_info.depth_count, 1);
+            EXPECT_TRUE(deliv_info.has_normals);
+            EXPECT_EQ(deliv_info.normal_count, 1);
+
+#ifndef GSPLAT_DELIVERY_MODE
+            std::ofstream sup_f(native_fs::native_path(root.path / "supervision.json"));
+            sup_f << R"({
+                "depth_format": "gsd_u16_zstd_v1",
+                "depth_type": "ray_distance",
+                "normal_frame": "opencv_camera",
+                "depth_alignment": "las_verified_sparse_v1",
+                "depth_encoding": "linear_[min_d,max_d]_to_[0.02,1.0]*65535",
+                "images": [{"name": "L/0001.JPG", "monocular": {"min_distance_m": 1.2, "max_distance_m": 18.5}}]
+            })";
+            sup_f.close();
+            const auto sidecar = geosun::splat::training::read_las_prior_sidecar(root.path);
+            ASSERT_TRUE(sidecar.has_value());
+            EXPECT_TRUE(sidecar->ssi_depth);
+            EXPECT_TRUE(sidecar->ray_distance);
+            EXPECT_TRUE(sidecar->normals_camera_opencv);
+            EXPECT_TRUE(sidecar->metric_aligned);
+#endif
+        }
+
+        // 3. image_codecs + image_io probe/decode/quantization_step/sample_normal_prior_pixels.
+        {
+            std::string probe_err;
+            EXPECT_TRUE(probe_image_header_bounded(depth_path, probe_err)) << probe_err;
+            EXPECT_TRUE(probe_image_header_bounded(normal_path, probe_err)) << probe_err;
+            EXPECT_FLOAT_EQ(image_quantization_step(depth_path), 1.0f / 65535.0f);
+
+            image_codecs::Probe dp{};
+            ASSERT_TRUE(image_codecs::probe(depth_path, dp, probe_err)) << probe_err;
+            EXPECT_EQ(dp.width, static_cast<int>(kWidth));
+            EXPECT_EQ(dp.height, static_cast<int>(kHeight));
+            EXPECT_EQ(dp.channels, 1);
+            EXPECT_EQ(dp.sample_type, image_codecs::SampleType::UInt16);
+
+            image_codecs::Probe np{};
+            ASSERT_TRUE(image_codecs::probe(normal_path, np, probe_err)) << probe_err;
+            EXPECT_EQ(np.width, static_cast<int>(kWidth));
+            EXPECT_EQ(np.height, static_cast<int>(kHeight));
+            EXPECT_EQ(np.channels, 3);
+            EXPECT_EQ(np.sample_type, image_codecs::SampleType::Float32);
+
+            auto [d_f32, dw, dh] = load_image_gray_high_bitdepth(depth_path);
+            ASSERT_NE(d_f32, nullptr);
+            ASSERT_EQ(dw, static_cast<int>(kWidth));
+            ASSERT_EQ(dh, static_cast<int>(kHeight));
+            for (size_t i = 0; i < kPixels; ++i) {
+                const uint16_t rec = static_cast<uint16_t>(std::llround(std::clamp(d_f32[i], 0.0f, 1.0f) * 65535.0f));
+                ASSERT_EQ(rec, depth_src[i]) << "Depth mismatch at pixel " << i;
+            }
+            free_image_float(d_f32);
+
+            auto [n_f32, nw, nh] = load_image_rgb_high_bitdepth(normal_path);
+            ASSERT_NE(n_f32, nullptr);
+            ASSERT_EQ(nw, static_cast<int>(kWidth));
+            ASSERT_EQ(nh, static_cast<int>(kHeight));
+            for (size_t i = 0; i < kPixels; ++i) {
+                const bool valid = normal_oct16_hw2[i * 2u] <= kNormalOct16MaxValid;
+                if (!valid) {
+                    EXPECT_FLOAT_EQ(n_f32[i * 3u + 0u], 0.0f);
+                    EXPECT_FLOAT_EQ(n_f32[i * 3u + 1u], 0.0f);
+                    EXPECT_FLOAT_EQ(n_f32[i * 3u + 2u], 0.0f);
+                } else {
+                    EXPECT_NEAR(n_f32[i * 3u + 0u], normal_ref_unit[i][0] * 0.5f + 0.5f, 1e-5f);
+                    EXPECT_NEAR(n_f32[i * 3u + 1u], normal_ref_unit[i][1] * 0.5f + 0.5f, 1e-5f);
+                    EXPECT_NEAR(n_f32[i * 3u + 2u], normal_ref_unit[i][2] * 0.5f + 0.5f, 1e-5f);
+                }
+            }
+            free_image_float(n_f32);
+
+            const auto samples = sample_normal_prior_pixels(normal_path, 256);
+            EXPECT_FALSE(samples.empty());
+        }
+
+        // 4. Corruption detection (bitflip in Zstd payload, truncation, bad magic).
+        {
+            SupervisionMapHeader hdr{};
+            std::vector<uint16_t> out_d;
+            std::string bad_err;
+
+            auto flipped = gsd_bytes;
+            flipped.back() ^= 0x55u;
+            EXPECT_FALSE(decode_supervision_depth_u16(flipped.data(), flipped.size(), out_d, hdr, bad_err));
+
+            EXPECT_FALSE(decode_supervision_depth_u16(gsd_bytes.data(), gsd_bytes.size() - 3u, out_d, hdr, bad_err));
+
+            auto bad_magic = gsd_bytes;
+            bad_magic[0] = 'X';
+            EXPECT_FALSE(decode_supervision_depth_u16(bad_magic.data(), bad_magic.size(), out_d, hdr, bad_err));
+        }
+
+        // 5. PipelinedImageLoader cold-miss + hot-cache hit parity (both compressed GSD/GSN cache
+        //    with raw_cache_memory_ratio = 0.0f and raw cache with raw_cache_memory_ratio = 0.25f).
+        for (const float raw_ratio : {0.0f, 0.25f}) {
+            geosun::splat::io::PipelinedLoaderConfig cfg;
+            cfg.io_threads = 1;
+            cfg.cold_process_threads = 1;
+            cfg.raw_cache_memory_ratio = raw_ratio;
+            cfg.use_gpu_jpeg_decode = true;
+            cfg.depth_policy = geosun::splat::io::SidecarPolicy::Required;
+            cfg.normal_policy = geosun::splat::io::SidecarPolicy::Required;
+            geosun::splat::io::PipelinedImageLoader loader(cfg);
+
+            // Passes 0-1: identity (cold + hot); Passes 2-3: flip_yz (cold + hot);
+            // Passes 4-5: world_to_camera 90-deg Z rotation (cold + hot);
+            // Passes 6-7: resized priors own_size=false 64x48 (cold + hot).
+            constexpr std::array<float, 9> kRotZ90{0.0f, -1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+            for (size_t pass = 0; pass < 8; ++pass) {
+                const bool flip = (pass == 2 || pass == 3);
+                const bool use_w2c = (pass == 4 || pass == 5);
+                const bool resized = (pass == 6 || pass == 7);
+                geosun::splat::io::ImageRequest req;
+                req.sequence_id = pass + 1u;
+                req.path = img_path;
+                req.depth_path = depth_path;
+                req.normal_path = normal_path;
+                req.depth_own_size = !resized;
+                req.normal_own_size = !resized;
+                if (resized) {
+                    req.aux_target_width = 64;
+                    req.aux_target_height = 48;
+                }
+                req.normal_flip_yz = flip;
+                req.normal_transform_world_to_camera = use_w2c;
+                if (use_w2c) {
+                    req.normal_world_to_camera = kRotZ90;
+                }
+                loader.prefetch({req});
+
+                auto ready = loader.get();
+                if (ready.depth_ready_event) {
+                    ASSERT_EQ(cudaEventSynchronize(ready.depth_ready_event), cudaSuccess);
+                    cudaEventDestroy(ready.depth_ready_event);
+                }
+                if (ready.normal_ready_event) {
+                    ASSERT_EQ(cudaEventSynchronize(ready.normal_ready_event), cudaSuccess);
+                    cudaEventDestroy(ready.normal_ready_event);
+                }
+                ASSERT_TRUE(ready.depth.has_value());
+                ASSERT_TRUE(ready.normal.has_value());
+                if (resized) {
+                    ASSERT_EQ(ready.depth->shape(), TensorShape({size_t{48}, size_t{64}}));
+                    ASSERT_EQ(ready.normal->shape(), TensorShape({size_t{3}, size_t{48}, size_t{64}}));
+                    continue;
+                }
+                ASSERT_EQ(ready.depth->shape(), TensorShape({size_t(kHeight), size_t(kWidth)}));
+                ASSERT_EQ(ready.normal->shape(), TensorShape({size_t{3}, size_t(kHeight), size_t(kWidth)}));
+
+                const auto d_cpu = ready.depth->cpu().contiguous();
+                const float* dp = d_cpu.ptr<float>();
+                for (size_t i = 0; i < kPixels; ++i) {
+                    const uint16_t rec = static_cast<uint16_t>(std::llround(std::clamp(dp[i], 0.0f, 1.0f) * 65535.0f));
+                    ASSERT_EQ(rec, depth_src[i]) << "Loader depth mismatch raw_ratio=" << raw_ratio << " pass=" << pass;
+                }
+
+                const auto n_cpu = ready.normal->cpu().contiguous();
+                const float* np = n_cpu.ptr<float>();
+                const float yz_sign = flip ? -1.0f : 1.0f;
+                for (size_t i = 0; i < kPixels; ++i) {
+                    float ex = normal_ref_unit[i][0];
+                    float ey = normal_ref_unit[i][1] * yz_sign;
+                    float ez = normal_ref_unit[i][2] * yz_sign;
+                    if (use_w2c) {
+                        const float rx = -ey;
+                        const float ry = ex;
+                        ex = rx;
+                        ey = ry;
+                    }
+                    EXPECT_NEAR(np[i], ex, 1e-4f);
+                    EXPECT_NEAR(np[kPixels + i], ey, 1e-4f);
+                    EXPECT_NEAR(np[2u * kPixels + i], ez, 1e-4f);
+                }
+            }
+            EXPECT_GE(loader.get_stats().hot_path_hits, 8u);
+            loader.shutdown();
+        }
+
+        // 5b. All-zero depth & all-invalid normal (valid_pixels == 0) + CPU-only (use_gpu_jpeg_decode = false).
+        {
+            const std::vector<uint16_t> empty_depth(kPixels, 0u);
+            const std::vector<uint8_t> empty_normal(kPixels * 2u, kNormalOct16Invalid);
+            std::vector<uint8_t> empty_gsd, empty_gsn;
+            ASSERT_TRUE(encode_supervision_depth_gsd(empty_depth.data(), kWidth, kHeight, empty_gsd, err)) << err;
+            ASSERT_TRUE(encode_supervision_normal_gsn(empty_normal.data(), kWidth, kHeight, empty_gsn, err)) << err;
+            const fs::path empty_d_path = root.path / "depths" / "L" / "0002.JPG.gsd";
+            const fs::path empty_n_path = root.path / "normals" / "L" / "0002.JPG.gsn";
+            {
+                std::ofstream f(native_fs::native_path(empty_d_path), std::ios::binary);
+                f.write(reinterpret_cast<const char*>(empty_gsd.data()), static_cast<std::streamsize>(empty_gsd.size()));
+            }
+            {
+                std::ofstream f(native_fs::native_path(empty_n_path), std::ios::binary);
+                f.write(reinterpret_cast<const char*>(empty_gsn.data()), static_cast<std::streamsize>(empty_gsn.size()));
+            }
+            geosun::splat::io::PipelinedLoaderConfig cpu_cfg;
+            cpu_cfg.io_threads = 1;
+            cpu_cfg.cold_process_threads = 1;
+            cpu_cfg.use_gpu_jpeg_decode = false;
+            cpu_cfg.depth_policy = geosun::splat::io::SidecarPolicy::Required;
+            cpu_cfg.normal_policy = geosun::splat::io::SidecarPolicy::Required;
+            geosun::splat::io::PipelinedImageLoader cpu_loader(cpu_cfg);
+            geosun::splat::io::ImageRequest req;
+            req.sequence_id = 1u;
+            req.path = img_path;
+            req.depth_path = empty_d_path;
+            req.normal_path = empty_n_path;
+            req.depth_own_size = true;
+            req.normal_own_size = true;
+            cpu_loader.prefetch({req});
+            auto ready = cpu_loader.get();
+            if (ready.depth_ready_event) {
+                ASSERT_EQ(cudaEventSynchronize(ready.depth_ready_event), cudaSuccess);
+                cudaEventDestroy(ready.depth_ready_event);
+            }
+            if (ready.normal_ready_event) {
+                ASSERT_EQ(cudaEventSynchronize(ready.normal_ready_event), cudaSuccess);
+                cudaEventDestroy(ready.normal_ready_event);
+            }
+            ASSERT_TRUE(ready.depth.has_value());
+            ASSERT_TRUE(ready.normal.has_value());
+            const auto d_cpu = ready.depth->cpu().contiguous();
+            const auto n_cpu = ready.normal->cpu().contiguous();
+            for (size_t i = 0; i < kPixels; ++i) {
+                EXPECT_FLOAT_EQ(d_cpu.ptr<float>()[i], 0.0f);
+                EXPECT_FLOAT_EQ(n_cpu.ptr<float>()[i], 0.0f);
+                EXPECT_FLOAT_EQ(n_cpu.ptr<float>()[kPixels + i], 0.0f);
+                EXPECT_FLOAT_EQ(n_cpu.ptr<float>()[2u * kPixels + i], 0.0f);
+            }
+            cpu_loader.shutdown();
+        }
+
+        // 6. Camera direct load_and_get_depth / load_and_get_normal on .gsd / .gsn (even with srgb=true).
+        {
+            Camera cam(
+                Tensor::eye(3, Device::CPU),
+                Tensor::zeros({3}, Device::CPU),
+                100.0f, 100.0f, 50.0f, 50.0f,
+                Tensor{}, Tensor{},
+                CameraModelType::PINHOLE,
+                "L/0001.JPG",
+                img_path,
+                fs::path{},
+                static_cast<int>(kWidth), static_cast<int>(kHeight),
+                0, 1,
+                depth_path,
+                normal_path);
+            EXPECT_FLOAT_EQ(cam.depth_prior_quantization_step(), 1.0f / 65535.0f);
+            const Tensor cam_d = cam.load_and_get_depth(1, 0);
+            ASSERT_TRUE(cam_d.is_valid());
+            EXPECT_EQ(cam_d.shape(), TensorShape({size_t(kHeight), size_t(kWidth)}));
+            Camera::NormalPriorDecode dec_srgb{};
+            dec_srgb.srgb = true; // .gsn is already linear; Camera must skip sRGB inverse transform.
+            const Tensor cam_n = cam.load_and_get_normal(1, 0, dec_srgb);
+            ASSERT_TRUE(cam_n.is_valid());
+            EXPECT_EQ(cam_n.shape(), TensorShape({size_t{3}, size_t(kHeight), size_t(kWidth)}));
+            const auto cam_n_cpu = cam_n.cpu().contiguous();
+            const float* cnp = cam_n_cpu.ptr<float>();
+            for (size_t i = 0; i < kPixels; ++i) {
+                EXPECT_NEAR(cnp[i], normal_ref_unit[i][0], 1e-4f);
+                EXPECT_NEAR(cnp[kPixels + i], normal_ref_unit[i][1], 1e-4f);
+                EXPECT_NEAR(cnp[2u * kPixels + i], normal_ref_unit[i][2], 1e-4f);
+            }
+        }
     }
 
 } // namespace

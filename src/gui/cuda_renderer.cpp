@@ -1178,7 +1178,10 @@ namespace geosun::splat::gui {
                             (opt.normal_loss_space == geosun::splat::core::param::NormalLossSpace::CameraOpenGL &&
                              !(prior_sidecar && prior_sidecar->normals_camera_opencv));
                     }
-                    if (decode.srgb) {
+                    auto normal_ext = geosun::splat::core::path_to_utf8(gt_cam.normal_path().extension());
+                    std::transform(normal_ext.begin(), normal_ext.end(), normal_ext.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (decode.srgb && normal_ext != ".gsn") {
                         geosun::splat::core::srgb_normal_prior_to_linear_chw(cpu_norm.data(), nat_hw * 3);
                     }
                     if (decode.flip_yz) {

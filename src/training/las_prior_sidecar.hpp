@@ -23,7 +23,7 @@ namespace geosun::splat::training {
             float max_distance_m = 0.0f;
         };
 
-        bool ssi_depth = false;             // depth_format "uint16_png_ssi" or MoGe-2 SSI metadata
+        bool ssi_depth = false;             // depth_format "gsd_u16_zstd_v1" / "uint16_png_ssi" or MoGe-2 SSI metadata
         bool ray_distance = false;          // depth_type "ray_distance", as GUT renders non-pinhole depth
         bool normals_camera_opencv = false; // normal_frame "opencv_camera..."
         bool metric_aligned = false;        // exact per-image metric [min_d, max_d] ranges present

@@ -101,6 +101,7 @@ namespace geosun::splat::training {
         const auto source = string_field(json, "source");
         sidecar.ssi_depth =
             depth_format == "uint16_png_ssi" ||
+            depth_format == "gsd_u16_zstd_v1" ||
             depth_source == "moge2_ssi" ||
             source == "moge2_ssi";
         sidecar.ray_distance = string_field(json, "depth_type") == "ray_distance";

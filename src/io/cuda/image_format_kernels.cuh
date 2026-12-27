@@ -127,6 +127,16 @@ namespace geosun::splat::io::cuda {
         const NormalPriorTransform& transform,
         cudaStream_t stream = nullptr);
 
+    // Fused kernel: planar Oct16 normal prior [2,H,W] (uint8, [0..254] valid, 255 invalid)
+    // -> float32 CHW normals in [-1, 1] (OpenCV camera space, front -Z centered).
+    void launch_normal_prior_oct16_planar_to_float32_chw(
+        const uint8_t* input_planar_2hw,
+        float* output_3hw,
+        size_t height,
+        size_t width,
+        const NormalPriorTransform& transform,
+        cudaStream_t stream = nullptr);
+
     // Fused kernel: uint8 HWC -> uint8 CHW
     void launch_uint8_hwc_to_uint8_chw(
         const uint8_t* input,

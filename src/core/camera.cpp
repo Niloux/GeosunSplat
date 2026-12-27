@@ -993,11 +993,15 @@ namespace geosun::splat::core {
         // Decode vectors before validity-aware resampling and normalization.
         normal = normal.mul(2.0f).sub(1.0f);
 
+        auto normal_ext = path_to_utf8(_normal_path.extension());
+        std::transform(normal_ext.begin(), normal_ext.end(), normal_ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool apply_srgb = decode.srgb && normal_ext != ".gsn";
         const auto rotation = normal_prior_rotation(*this, decode.world_space, decode.world_rotation);
-        if (decode.srgb || decode.flip_yz || rotation) {
+        if (apply_srgb || decode.flip_yz || rotation) {
             auto normal_cpu = normal.cpu().contiguous();
             const size_t pixel_count = normal_cpu.shape()[1] * normal_cpu.shape()[2];
-            if (decode.srgb) {
+            if (apply_srgb) {
                 srgb_normal_prior_to_linear_chw(normal_cpu.ptr<float>(), pixel_count * 3);
             }
             if (decode.flip_yz) {

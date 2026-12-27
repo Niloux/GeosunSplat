@@ -277,6 +277,57 @@ namespace geosun::splat::io::cuda {
         }
     }
 
+    __global__ void normal_prior_oct16_planar_to_float32_chw_kernel(
+        const uint8_t* __restrict__ input_planar,
+        float* __restrict__ output,
+        const size_t pixel_count,
+        const NormalPriorTransform transform) {
+
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= pixel_count)
+            return;
+
+        const uint8_t u8 = input_planar[idx];
+        const uint8_t v8 = input_planar[pixel_count + idx];
+        if (u8 > 254u || v8 > 254u) {
+            output[idx] = 0.0f;
+            output[pixel_count + idx] = 0.0f;
+            output[2 * pixel_count + idx] = 0.0f;
+            return;
+        }
+
+        float x = static_cast<float>(u8) * (1.0f / 127.0f) - 1.0f;
+        float y = static_cast<float>(v8) * (1.0f / 127.0f) - 1.0f;
+        const float fz = 1.0f - fabsf(x) - fabsf(y);
+        if (fz < 0.0f) {
+            const float sx = (x >= 0.0f) ? 1.0f : -1.0f;
+            const float sy = (y >= 0.0f) ? 1.0f : -1.0f;
+            const float tx = (1.0f - fabsf(y)) * sx;
+            const float ty = (1.0f - fabsf(x)) * sy;
+            x = tx;
+            y = ty;
+        }
+        const float inv = rsqrtf(x * x + y * y + fz * fz);
+        float nx = x * inv;
+        float ny = y * inv;
+        float nz = -fz * inv;
+        if (transform.flip_yz) {
+            ny = -ny;
+            nz = -nz;
+        }
+        if (transform.world_to_camera) {
+            const float wx = nx;
+            const float wy = ny;
+            const float wz = nz;
+            nx = transform.w2c[0] * wx + transform.w2c[1] * wy + transform.w2c[2] * wz;
+            ny = transform.w2c[3] * wx + transform.w2c[4] * wy + transform.w2c[5] * wz;
+            nz = transform.w2c[6] * wx + transform.w2c[7] * wy + transform.w2c[8] * wz;
+        }
+        output[idx] = nx;
+        output[pixel_count + idx] = ny;
+        output[2 * pixel_count + idx] = nz;
+    }
+
     __global__ void uint8_hwc_to_uint8_chw_kernel(
         const uint8_t* __restrict__ input,
         uint8_t* __restrict__ output,
@@ -439,6 +490,24 @@ namespace geosun::splat::io::cuda {
         normal_prior_hwc_to_float32_chw_kernel<float><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
             input, output, pixel_count, transform);
         LFS_CUDA_LAUNCH_CHECK(stream, "io.image.normal_prior_f32");
+    }
+
+    void launch_normal_prior_oct16_planar_to_float32_chw(
+        const uint8_t* input_planar_2hw,
+        float* output_3hw,
+        size_t height,
+        size_t width,
+        const NormalPriorTransform& transform,
+        cudaStream_t stream) {
+
+        const size_t pixel_count = height * width;
+        if (pixel_count == 0)
+            return;
+        const int num_blocks = static_cast<int>((pixel_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
+        normal_prior_oct16_planar_to_float32_chw_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+            input_planar_2hw, output_3hw, pixel_count, transform);
+        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.normal_prior_oct16");
     }
 
     void launch_float32_hwc_to_uint16_hwc(

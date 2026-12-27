@@ -73,6 +73,7 @@ set(CORE_SOURCES
         cuda_version.cpp
         image_io.cpp
         image_codecs.cpp
+        supervision_map.cpp
         mapped_file.cpp
         parameters.cpp
         provenance.cpp
@@ -119,6 +120,7 @@ target_link_libraries(gsplat_core
         gsplat_nn_kernels
         JPEG::JPEG
         PNG::PNG
+        ${GSPLAT_ZSTD_TARGET}
 )
 # Link OpenMP if found at top of core module
 if(OpenMP_CXX_FOUND)

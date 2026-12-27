@@ -4,6 +4,7 @@
 #include "image_codecs.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/supervision_map.hpp"
 
 #include <jpeglib.h>
 #include <png.h>
@@ -108,6 +109,102 @@ namespace geosun::splat::core::image_codecs {
             if (!target.data)
                 error = "Could not allocate image buffer";
             return target.data;
+        }
+
+        Probe probe_from_supervision_header(const SupervisionMapHeader& hdr) {
+            if (hdr.format == SupervisionMapFormat::DepthU16) {
+                return {static_cast<int>(hdr.width), static_cast<int>(hdr.height), 1, SampleType::UInt16};
+            }
+            return {static_cast<int>(hdr.width), static_cast<int>(hdr.height), 3, SampleType::Float32};
+        }
+
+        bool decode_supervision_memory(const std::uint8_t* data, const std::size_t size,
+                                       Image& result, std::string& error) {
+            SupervisionMapHeader hdr{};
+            if (!parse_supervision_map_header(data, size, hdr, error)) {
+                return false;
+            }
+            const std::size_t pixels = static_cast<std::size_t>(hdr.width) * static_cast<std::size_t>(hdr.height);
+            if (hdr.format == SupervisionMapFormat::DepthU16) {
+                std::vector<std::uint16_t> depth_u16;
+                if (!decode_supervision_depth_u16(data, size, depth_u16, hdr, error)) {
+                    return false;
+                }
+                result.width = static_cast<int>(hdr.width);
+                result.height = static_cast<int>(hdr.height);
+                result.channels = 1;
+                result.sample_type = SampleType::UInt16;
+                result.data.resize(pixels * sizeof(std::uint16_t));
+                std::memcpy(result.data.data(), depth_u16.data(), result.data.size());
+                return true;
+            }
+            std::vector<std::uint8_t> uv_planar;
+            if (!decode_supervision_normal_oct16_planar(data, size, uv_planar, hdr, error)) {
+                return false;
+            }
+            result.width = static_cast<int>(hdr.width);
+            result.height = static_cast<int>(hdr.height);
+            result.channels = 3;
+            result.sample_type = SampleType::Float32;
+            result.data.resize(pixels * 3u * sizeof(float));
+            decode_normal_oct16_planar_to_rgb_float(
+                uv_planar.data(), pixels, reinterpret_cast<float*>(result.data.data()));
+            return true;
+        }
+
+        bool decode_supervision_memory_to_buffer(const std::uint8_t* data, const std::size_t size,
+                                                 DecodeTarget& target, Probe& result, std::string& error) {
+            SupervisionMapHeader hdr{};
+            if (!parse_supervision_map_header(data, size, hdr, error)) {
+                return false;
+            }
+            const std::size_t pixels = static_cast<std::size_t>(hdr.width) * static_cast<std::size_t>(hdr.height);
+            if (hdr.format == SupervisionMapFormat::DepthU16) {
+                if (target.channels != 1 ||
+                    (target.sample_type != SampleType::UInt16 && target.sample_type != SampleType::Float32)) {
+                    error = "Supervision depth layout requires conversion";
+                    return false;
+                }
+                std::vector<std::uint16_t> depth_u16;
+                if (!decode_supervision_depth_u16(data, size, depth_u16, hdr, error)) {
+                    return false;
+                }
+                if (target.sample_type == SampleType::UInt16) {
+                    const std::size_t bytes = pixels * sizeof(std::uint16_t);
+                    if (!allocate_target(target, bytes, error)) {
+                        return false;
+                    }
+                    std::memcpy(target.data, depth_u16.data(), bytes);
+                } else {
+                    const std::size_t bytes = pixels * sizeof(float);
+                    if (!allocate_target(target, bytes, error)) {
+                        return false;
+                    }
+                    auto* dst = static_cast<float*>(target.data);
+                    constexpr float kScale = 1.0f / 65535.0f;
+                    for (std::size_t i = 0; i < pixels; ++i) {
+                        dst[i] = static_cast<float>(depth_u16[i]) * kScale;
+                    }
+                }
+                result = {static_cast<int>(hdr.width), static_cast<int>(hdr.height), 1, target.sample_type};
+                return true;
+            }
+            if (target.channels != 3 || target.sample_type != SampleType::Float32) {
+                error = "Supervision normal layout requires conversion";
+                return false;
+            }
+            std::vector<std::uint8_t> uv_planar;
+            if (!decode_supervision_normal_oct16_planar(data, size, uv_planar, hdr, error)) {
+                return false;
+            }
+            const std::size_t bytes = pixels * 3u * sizeof(float);
+            if (!allocate_target(target, bytes, error)) {
+                return false;
+            }
+            decode_normal_oct16_planar_to_rgb_float(
+                uv_planar.data(), pixels, static_cast<float*>(target.data));
+            result = {static_cast<int>(hdr.width), static_cast<int>(hdr.height), 3, SampleType::Float32};
+            return true;
         }
 
         struct PngReadContext {
@@ -506,6 +603,12 @@ namespace geosun::splat::core::image_codecs {
             return decode_jpeg_file_to_buffer(path, target, result, error);
         if (extension == ".png")
             return decode_png_file_to_buffer(path, target, result, error);
+        if (extension == ".gsd" || extension == ".gsn") {
+            std::vector<std::uint8_t> data;
+            if (!read_file(path, data, error))
+                return false;
+            return decode_supervision_memory_to_buffer(data.data(), data.size(), target, result, error);
+        }
         error = "Unsupported image extension: " + path_to_utf8(path);
         return false;
     }
@@ -520,6 +623,8 @@ namespace geosun::splat::core::image_codecs {
             return decode_jpeg_memory_to_buffer(data, size, target, result, error);
         if (size >= kPngSignature.size() && std::equal(kPngSignature.begin(), kPngSignature.end(), data))
             return decode_png_memory_to_buffer(data, size, target, result, error);
+        if (is_supervision_map({data, size}))
+            return decode_supervision_memory_to_buffer(data, size, target, result, error);
         error = "Unsupported image buffer format";
         return false;
     }
@@ -530,6 +635,10 @@ namespace geosun::splat::core::image_codecs {
         if (!read_prefix(path, header, error, kReadLimit))
             return false;
 
+        if (is_supervision_map(header)) {
+            SupervisionMapHeader sup_hdr{};
+            return parse_supervision_map_header(header.data(), header.size(), sup_hdr, error);
+        }
         if (is_png(header)) {
             if (header.size() >= 26 && std::memcmp(header.data() + 12, "IHDR", 4) == 0 &&
                 std::any_of(header.begin() + 16, header.begin() + 20, [](auto byte) { return byte != 0; }) &&
@@ -559,10 +668,24 @@ namespace geosun::splat::core::image_codecs {
             return probe_jpeg_file(path, result, error);
         if (extension == ".png")
             return probe_png_file(path, result, error);
+        if (extension == ".gsd" || extension == ".gsn") {
+            SupervisionMapHeader sup_hdr{};
+            if (!probe_supervision_map(path, sup_hdr, error))
+                return false;
+            result = probe_from_supervision_header(sup_hdr);
+            return true;
+        }
 
         std::vector<std::uint8_t> data;
         if (!read_file(path, data, error))
             return false;
+        if (is_supervision_map(data)) {
+            SupervisionMapHeader sup_hdr{};
+            if (!parse_supervision_map_header(data.data(), data.size(), sup_hdr, error))
+                return false;
+            result = probe_from_supervision_header(sup_hdr);
+            return true;
+        }
         if (is_png(data)) {
             if (data.size() < 26 || std::memcmp(data.data() + 12, "IHDR", 4) != 0) {
                 error = "Invalid PNG header";
@@ -596,6 +719,8 @@ namespace geosun::splat::core::image_codecs {
         std::vector<std::uint8_t> data;
         if (!read_file(path, data, error))
             return false;
+        if (is_supervision_map(data))
+            return decode_supervision_memory(data.data(), data.size(), result, error);
         if (is_jpeg(data))
             return decode_jpeg_bytes(data.data(), data.size(), result, error);
         if (is_png(data))
@@ -609,6 +734,8 @@ namespace geosun::splat::core::image_codecs {
             error = "Empty image buffer";
             return false;
         }
+        if (is_supervision_map({data, size}))
+            return decode_supervision_memory(data, size, result, error);
         if (size >= 2 && data[0] == 0xff && data[1] == 0xd8)
             return decode_jpeg_bytes(data, size, result, error);
         if (size >= kPngSignature.size() && std::equal(kPngSignature.begin(), kPngSignature.end(), data)) {

@@ -80,7 +80,8 @@ namespace geosun::splat::io {
         ".gs/c1",
     };
 
-    inline constexpr std::array<const char*, 4> DEPTH_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 5> DEPTH_SEARCH_EXTENSIONS = {
+        ".gsd",
         ".png",
         ".jpg",
         ".jpeg",
@@ -112,7 +113,8 @@ namespace geosun::splat::io {
         ".gs/c1",
     };
 
-    inline constexpr std::array<const char*, 4> DEPTH_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 5> DEPTH_SEARCH_EXTENSIONS = {
+        ".gsd",
         ".png",
         ".jpg",
         ".jpeg",
@@ -126,7 +128,8 @@ namespace geosun::splat::io {
     };
 #endif
 
-    inline constexpr std::array<const char*, 1> NORMAL_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 2> NORMAL_SEARCH_EXTENSIONS = {
+        ".gsn",
         ".png",
     };
 
@@ -986,6 +989,60 @@ namespace geosun::splat::io {
         return count;
     }
 
+    inline bool has_sidecar_extension(const std::filesystem::path& path,
+                                      const std::span<const char* const> extensions) {
+        std::string name = geosun::splat::core::path_to_utf8(path.filename());
+        detail::ascii_lower_inplace(name);
+        for (const auto* ext : extensions) {
+            const std::string_view suffix(ext);
+            if (name.size() >= suffix.size() && name.ends_with(suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline int count_sidecar_files(const std::filesystem::path& root_path,
+                                   const std::span<const char* const> extensions,
+                                   const bool recursive) {
+        if (!safe_is_directory(root_path)) {
+            return 0;
+        }
+
+        int count = 0;
+        std::error_code ec;
+
+        if (recursive) {
+            for (std::filesystem::recursive_directory_iterator it(geosun::splat::core::native_fs::traversal_path(root_path),
+                                                                  std::filesystem::directory_options::skip_permission_denied,
+                                                                  ec),
+                 end;
+                 !ec && it != end;
+                 it.increment(ec)) {
+                std::error_code file_ec;
+                if (!it->is_regular_file(file_ec) || file_ec)
+                    continue;
+                if (has_sidecar_extension(it->path(), extensions)) {
+                    ++count;
+                }
+            }
+            return count;
+        }
+
+        for (std::filesystem::directory_iterator it(geosun::splat::core::native_fs::traversal_path(root_path), ec), end;
+             !ec && it != end;
+             it.increment(ec)) {
+            std::error_code file_ec;
+            if (!it->is_regular_file(file_ec) || file_ec)
+                continue;
+            if (has_sidecar_extension(it->path(), extensions)) {
+                ++count;
+            }
+        }
+
+        return count;
+    }
+
     struct DatasetInfo {
         std::filesystem::path base_path;
         std::filesystem::path images_path;
@@ -1066,7 +1123,7 @@ namespace geosun::splat::io {
             if (safe_is_directory(search_root / name)) {
                 info.depths_path = search_root / name;
                 info.has_depths = true;
-                info.depth_count = count_image_files(info.depths_path, true);
+                info.depth_count = count_sidecar_files(info.depths_path, DEPTH_SEARCH_EXTENSIONS, true);
                 break;
             }
         }
@@ -1075,7 +1132,7 @@ namespace geosun::splat::io {
             if (safe_is_directory(search_root / name)) {
                 info.normals_path = search_root / name;
                 info.has_normals = true;
-                info.normal_count = count_image_files(info.normals_path, true);
+                info.normal_count = count_sidecar_files(info.normals_path, NORMAL_SEARCH_EXTENSIONS, true);
                 break;
             }
         }
