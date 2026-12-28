@@ -17,7 +17,9 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
+#include "io/formats/rad_lod_builder.hpp"
 #include "io/loader.hpp"
+#include "io/loaders/rad_loader.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
 #include "training/checkpoint.hpp"
@@ -373,7 +375,93 @@ namespace geosun::splat::app {
         tel_loss_color_var_.clear();
         tel_loss_other_reg_.clear();
         tel_splats_millions_.clear();
+        telemetry_series_label_.clear();
         telemetry_revision_.fetch_add(1, std::memory_order_release);
+    }
+
+    void TrainingSession::appendLossSamplesLocked(
+        const std::vector<geosun::splat::training::LossTelemetrySample>& samples) {
+        bool appended = false;
+        for (const auto& s : samples) {
+            if (s.iter <= 0 || s.iter <= last_recorded_iter_ || !std::isfinite(s.total)) {
+                continue;
+            }
+            last_recorded_iter_ = s.iter;
+            if (tel_iters_.size() >= kMaxTelemetrySamples) {
+                downsample_paired_avg(tel_iters_);
+                downsample_paired_avg(tel_loss_total_);
+                downsample_paired_avg(tel_loss_photo_);
+                downsample_paired_avg(tel_loss_grad_);
+                downsample_paired_avg(tel_loss_depth_);
+                downsample_paired_avg(tel_loss_mask_);
+                downsample_paired_avg(tel_loss_normal_);
+                downsample_paired_avg(tel_loss_tv_);
+                downsample_paired_avg(tel_loss_color_var_);
+                downsample_paired_avg(tel_loss_other_reg_);
+                downsample_paired_avg(tel_splats_millions_);
+            }
+            tel_iters_.push_back(static_cast<float>(s.iter));
+            tel_loss_total_.push_back(s.total);
+            tel_loss_photo_.push_back(s.photo);
+            tel_loss_grad_.push_back(s.grad_res);
+            tel_loss_depth_.push_back(s.depth);
+            tel_loss_mask_.push_back(s.mask_reg);
+            tel_loss_normal_.push_back(s.normal);
+            tel_loss_tv_.push_back(s.tv_reg);
+            tel_loss_color_var_.push_back(s.color_var);
+            tel_loss_other_reg_.push_back(s.other_reg);
+            tel_splats_millions_.push_back(static_cast<float>(s.active_splats) * 1.0e-6f);
+            appended = true;
+        }
+        if (appended) {
+            telemetry_revision_.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    glm::dvec3 TrainingSession::estimateSceneExtentMeters(
+        const std::optional<geosun::splat::training::TrainingCropBoxGeometry>& cropbox,
+        const geosun::splat::core::PointCloud* pc,
+        const geosun::splat::core::Scene* scene) {
+        if (cropbox.has_value()) {
+            const glm::dvec3 ext = glm::abs(glm::dvec3(cropbox->max) - glm::dvec3(cropbox->min));
+            if (std::isfinite(ext.x) && std::isfinite(ext.y) && std::isfinite(ext.z) &&
+                ext.x > 0.0 && ext.y > 0.0) {
+                return ext;
+            }
+        }
+        glm::dvec3 bmin(std::numeric_limits<double>::infinity());
+        glm::dvec3 bmax(-std::numeric_limits<double>::infinity());
+        bool any = false;
+        if (pc && pc->size() > 0 && pc->means.is_valid()) {
+            const auto cpu = pc->means.to(geosun::splat::core::DataType::Float32).cpu().contiguous();
+            const float* ptr = cpu.ptr<float>();
+            const int64_t n = pc->size();
+            const int64_t step = std::max<int64_t>(1, n / 4096);
+            for (int64_t i = 0; i < n; i += step) {
+                const glm::dvec3 p(ptr[i * 3 + 0], ptr[i * 3 + 1], ptr[i * 3 + 2]);
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                    continue;
+                }
+                bmin = glm::min(bmin, p);
+                bmax = glm::max(bmax, p);
+                any = true;
+            }
+        }
+        if (!any && scene) {
+            for (const auto& cam : scene->getAllCameras()) {
+                if (!cam) continue;
+                const auto pos = cam->cam_position().to(geosun::splat::core::DataType::Float32).cpu().contiguous();
+                const float* p = pos.ptr<float>();
+                const glm::dvec3 c(p[0], p[1], p[2]);
+                if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) {
+                    continue;
+                }
+                bmin = glm::min(bmin, c);
+                bmax = glm::max(bmax, c);
+                any = true;
+            }
+        }
+        return any ? glm::max(bmax - bmin, glm::dvec3(0.0)) : glm::dvec3(0.0);
     }
 
     void TrainingSession::clearLoadedScene() {
@@ -382,12 +470,24 @@ namespace geosun::splat::app {
             trainer_->shutdown();
             trainer_.reset();
         }
+        {
+            std::lock_guard<std::mutex> plk(partition_runner_mutex_);
+            partition_runner_.reset();
+            last_partition_snapshot_.reset();
+            pending_rad_preview_.reset();
+        }
+        pending_rad_preview_attach_.store(false, std::memory_order_release);
+        active_tiles_manifest_path_.clear();
+        last_partition_stage_epoch_ = 0;
         standalone_splat_.reset();
         standalone_path_.clear();
         initial_pc_.reset();
         standalone_cameras_.clear();
         cropbox_geom_.reset();
         las_prior_sidecar_.reset();
+        loaded_scene_bundle_.reset();
+        scene_extent_m_ = glm::dvec3(0.0);
+        policy_default_max_cap_ = 0;
         loaded_dataset_fingerprint_.reset();
         train_cam_count_ = 0;
         val_cam_count_ = 0;
@@ -423,6 +523,13 @@ namespace geosun::splat::app {
             trainer_->shutdown();
             trainer_.reset();
         }
+        {
+            std::lock_guard<std::mutex> plk(partition_runner_mutex_);
+            partition_runner_.reset();
+            last_partition_snapshot_.reset();
+            pending_rad_preview_.reset();
+        }
+        active_tiles_manifest_path_.clear();
         standalone_splat_.reset();
         initial_pc_.reset();
         standalone_cameras_.clear();
@@ -616,6 +723,13 @@ namespace geosun::splat::app {
         initial_pc_ = scene_->getInitialPointCloud();
         cropbox_geom_ = geosun::splat::training::resolve_training_cropbox_geom(*scene_);
         las_prior_sidecar_ = geosun::splat::training::read_las_prior_sidecar(dir);
+        loaded_scene_bundle_.reset();
+        if (const auto bundle_res = geosun::splat::io::read_scene_bundle_cached(dir / "scene.dat");
+            bundle_res.has_value() && *bundle_res != nullptr) {
+            loaded_scene_bundle_ = **bundle_res;
+        }
+        scene_extent_m_ = estimateSceneExtentMeters(cropbox_geom_, initial_pc_.get(), scene_.get());
+        policy_default_max_cap_ = params_.optimization.max_cap;
         loaded_dataset_fingerprint_ = captureDatasetLoadFingerprint(params_);
 
         {
@@ -783,6 +897,12 @@ namespace geosun::splat::app {
                 out.initial_pc = out.scene->getInitialPointCloud();
                 out.cropbox_geom = geosun::splat::training::resolve_training_cropbox_geom(*out.scene);
                 out.las_prior_sidecar = geosun::splat::training::read_las_prior_sidecar(dir);
+                if (const auto bundle_res = geosun::splat::io::read_scene_bundle_cached(dir / "scene.dat");
+                    bundle_res.has_value() && *bundle_res != nullptr) {
+                    out.scene_bundle = **bundle_res;
+                }
+                out.scene_extent_m = estimateSceneExtentMeters(out.cropbox_geom, out.initial_pc.get(), out.scene.get());
+                out.policy_default_max_cap = out.params.optimization.max_cap;
                 out.success = true;
                 LOG_INFO("Dataset ready: {} train + {} eval cameras, {} initial points",
                          out.train_cam_count, out.val_cam_count,
@@ -949,6 +1069,9 @@ namespace geosun::splat::app {
             initial_pc_ = std::move(ready_data->initial_pc);
             cropbox_geom_ = std::move(ready_data->cropbox_geom);
             las_prior_sidecar_ = std::move(ready_data->las_prior_sidecar);
+            loaded_scene_bundle_ = std::move(ready_data->scene_bundle);
+            scene_extent_m_ = ready_data->scene_extent_m;
+            policy_default_max_cap_ = ready_data->policy_default_max_cap;
             train_cam_count_ = ready_data->train_cam_count;
             val_cam_count_ = ready_data->val_cam_count;
             loaded_dataset_fingerprint_ = captureDatasetLoadFingerprint(ready_data->params);
@@ -1163,7 +1286,472 @@ namespace geosun::splat::app {
         return start_run(copy, error_out);
     }
 
+    geosun::splat::core::param::TrainingParameters TrainingSession::preparePartitionBaseParams(
+        const geosun::splat::core::param::TrainingParameters& session_params,
+        const RunOptions& options) {
+        auto out = session_params;
+        if (options.partition_holdout_eval_views) {
+            out.optimization.enable_eval = true;
+            out.optimization.eval_all = false;
+        } else {
+            out.optimization.enable_eval = false;
+            out.optimization.eval_all = false;
+            out.optimization.eval_steps.clear();
+        }
+        return out;
+    }
+
+    geosun::splat::io::PartitionPolicyDecision TrainingSession::evaluatePartitionRouting(
+        const geosun::splat::core::param::TrainingParameters& params,
+        const geosun::splat::io::SceneBundle& bundle,
+        const std::optional<double> vram_gb_override,
+        const PartitionRunMode mode,
+        const int policy_default_max_cap,
+        std::string* warning_out) {
+        if (warning_out) {
+            warning_out->clear();
+        }
+        geosun::splat::io::ScenePolicyOptions opts;
+        opts.vram_gb_override = vram_gb_override;
+        const auto base_decision = geosun::splat::io::evaluate_partition_policy(params, bundle, opts);
+
+        if (mode == PartitionRunMode::Auto) {
+            const uint64_t user_cap = static_cast<uint64_t>(std::max(0, params.optimization.max_cap));
+            const bool lowered_below_default =
+                (policy_default_max_cap > 0 && params.optimization.max_cap < policy_default_max_cap);
+            if (lowered_below_default && user_cap > 0 && user_cap <= base_decision.single_gpu_max_cap) {
+                opts.explicit_max_cap = params.optimization.max_cap;
+                return geosun::splat::io::evaluate_partition_policy(params, bundle, opts);
+            }
+            return base_decision;
+        }
+
+        if (mode == PartitionRunMode::ForceSingle) {
+            auto d = base_decision;
+            d.use_partitioning = false;
+            d.reason = "user_force_single";
+            const uint64_t user_cap = static_cast<uint64_t>(std::max(0, params.optimization.max_cap));
+            if (warning_out &&
+                (d.estimated_scene_cap > d.single_gpu_max_cap || user_cap > d.single_gpu_max_cap)) {
+                *warning_out = std::format(
+                    "当前场景或最大点数超出本机单卡建议上限（{:.1f}M），强制单块可能导致显存不足或降容",
+                    static_cast<double>(d.single_gpu_max_cap) * 1.0e-6);
+            }
+            return d;
+        }
+
+        // PartitionRunMode::ForcePartition
+        auto d = base_decision;
+        d.use_partitioning = true;
+        d.reason = "user_force_partition";
+        return d;
+    }
+
+    geosun::splat::io::PartitionPolicyDecision TrainingSession::evaluateEffectivePartitionPolicy(
+        const PartitionRunMode mode,
+        const int policy_default_max_cap,
+        std::string* warning_out) const {
+        const geosun::splat::io::SceneBundle empty_bundle{};
+        const auto& bundle = loaded_scene_bundle_.has_value() ? *loaded_scene_bundle_ : empty_bundle;
+        const int ref_cap = (policy_default_max_cap > 0) ? policy_default_max_cap : policy_default_max_cap_;
+        return evaluatePartitionRouting(params_, bundle, std::nullopt, mode, ref_cap, warning_out);
+    }
+
+    bool TrainingSession::willUsePartitioning(
+        const PartitionRunMode mode,
+        const int policy_default_max_cap) const {
+        return evaluateEffectivePartitionPolicy(mode, policy_default_max_cap).use_partitioning;
+    }
+
+    geosun::splat::training::partition::PartitionRunConfig TrainingSession::resolvePartitionRunConfig(
+        const RunOptions& options,
+        std::string* note_out) const {
+        const auto decision = evaluateEffectivePartitionPolicy(options.partition_mode);
+        auto cfg = options.partition_config_override.has_value()
+                       ? *options.partition_config_override
+                       : geosun::splat::training::partition::build_partition_run_config(params_, decision);
+        if (options.partition_mode == PartitionRunMode::ForcePartition &&
+            !options.partition_config_override.has_value()) {
+            cfg = geosun::splat::training::partition::resolve_force_partition_config(
+                cfg, decision.estimated_scene_cap, scene_extent_m_, /*force_partition=*/true, note_out);
+        } else if (note_out) {
+            note_out->clear();
+        }
+        cfg.stitch_ply = options.auto_export_partition_ply;
+        return cfg;
+    }
+
+    std::optional<geosun::splat::training::partition::PartitionFingerprints>
+    TrainingSession::computeCurrentPartitionFingerprints(const RunOptions& options) const {
+        if (!scene_ || params_.dataset.data_path.empty()) {
+            return std::nullopt;
+        }
+        const auto base_params = preparePartitionBaseParams(params_, options);
+        const auto cfg = resolvePartitionRunConfig(options);
+        const bool holdout = base_params.optimization.holds_out_eval_images();
+        const auto active_cams = scene_->getActiveCameras();
+        std::vector<std::string> train_names;
+        train_names.reserve(active_cams.size());
+        for (const auto& cam : active_cams) {
+            if (!cam || !cam->has_image()) {
+                continue;
+            }
+            if (holdout && cam->split() == geosun::splat::core::CameraSplit::Eval) {
+                continue;
+            }
+            train_names.push_back(cam->image_name());
+        }
+        return geosun::splat::training::partition::compute_partition_fingerprints(base_params, cfg, train_names);
+    }
+
+    std::optional<geosun::splat::training::partition::PartitionRuntimeSnapshot>
+    TrainingSession::partitionSnapshot() const {
+        std::shared_ptr<geosun::splat::training::partition::PartitionRunner> runner;
+        std::optional<geosun::splat::training::partition::PartitionRuntimeSnapshot> fallback;
+        {
+            std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+            runner = partition_runner_;
+            fallback = last_partition_snapshot_;
+        }
+        if (runner) {
+            return runner->snapshot();
+        }
+        return fallback;
+    }
+
+    bool TrainingSession::isPartitionTrainingActive() const noexcept {
+        std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+        return partition_runner_ != nullptr;
+    }
+
+    bool TrainingSession::hasStreamingRadPreview() const noexcept {
+        return standalone_splat_ != nullptr &&
+               standalone_splat_->lod_tree != nullptr &&
+               standalone_splat_->lod_tree->rad_source.valid();
+    }
+
+    bool TrainingSession::isImageCompareAllowed(std::string* reason_out) const {
+        if (isPartitionTrainingActive()) {
+            if (reason_out) {
+                *reason_out = "分块训练期间仅驻留当前分块，暂不支持图像对比视图";
+            }
+            return false;
+        }
+        if (hasStreamingRadPreview()) {
+            if (reason_out) {
+                *reason_out = ".rad 为按视角分页 LoD 流式模型，暂不支持 GT 图像对比；如需精确对比请打开完整 .ply 模型";
+            }
+            return false;
+        }
+        if (reason_out) {
+            reason_out->clear();
+        }
+        return true;
+    }
+
+    bool TrainingSession::attachPartitionRadPreview(
+        const std::filesystem::path& rad_path,
+        const std::filesystem::path& manifest_path,
+        const geosun::splat::training::partition::PartitionRuntimeSnapshot& final_snapshot,
+        std::string& error_out) {
+        geosun::splat::io::RadLoader rad_loader;
+        auto loaded = rad_loader.load(rad_path);
+        if (!loaded) {
+            error_out = loaded.error().format();
+            return false;
+        }
+        auto* splat_ptr = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded->data);
+        if (!splat_ptr || !(*splat_ptr) || (*splat_ptr)->size() == 0) {
+            error_out = "加载 .rad 预览模型返回空数据";
+            return false;
+        }
+        standalone_splat_ = *splat_ptr;
+        active_tiles_manifest_path_ = manifest_path;
+        {
+            std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+            last_partition_snapshot_ = final_snapshot;
+        }
+        pending_rad_preview_attach_.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool TrainingSession::startPartitionedRun(const RunOptions& opts, std::string& error_out) {
+        joinWorker();
+        if (opts.overwrite_output) {
+            if (const auto clean = RunArtifacts::clean_run_artifacts_for_overwrite(
+                    opts.output_dir, opts.output_stem, {}, /*cleanup_partition_artifacts=*/true);
+                !clean) {
+                error_out = clean.error();
+                return false;
+            }
+        }
+
+        if (trainer_) {
+            trainer_->shutdown();
+            trainer_.reset();
+        }
+        standalone_splat_.reset();
+        standalone_cameras_.clear();
+        active_tiles_manifest_path_.clear();
+        last_partition_stage_epoch_ = 0;
+        {
+            std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+            partition_runner_.reset();
+            last_partition_snapshot_.reset();
+            pending_rad_preview_.reset();
+        }
+        pending_rad_preview_attach_.store(false, std::memory_order_release);
+        geosun::splat::core::Tensor::trim_memory_pool();
+        resetTelemetryBuffers();
+
+        auto base_params = preparePartitionBaseParams(params_, opts);
+        base_params.dataset.output_path = opts.output_dir;
+        base_params.dataset.output_path_explicit = true;
+        base_params.dataset.output_name = opts.output_stem;
+        base_params.export_formats.clear();
+        if (opts.auto_export_partition_ply) {
+            base_params.export_formats.push_back(geosun::splat::core::param::OutputFormat::PLY);
+        }
+        base_params.export_background_variants = opts.export_background_variants;
+        base_params.resume_checkpoint.reset();
+        base_params.overrides = {};
+
+        std::string config_note;
+        const auto part_cfg = resolvePartitionRunConfig(opts, &config_note);
+        if (!config_note.empty()) {
+            LOG_INFO("Partition run config note: {}", config_note);
+        }
+
+        auto runner = std::make_shared<geosun::splat::training::partition::PartitionRunner>(
+            base_params, part_cfg);
+        {
+            std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+            partition_runner_ = runner;
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.reset(0);
+            clock_tracker_.start(steady_now_sec());
+            active_output_dir_ = opts.output_dir;
+            last_checkpoint_path_.clear();
+            pending_run_completion_.reset();
+            pending_eval_completion_.reset();
+            finalizing_stage_.clear();
+            eval_records_.clear();
+            last_eval_.reset();
+            state_ = SessionState::Training;
+            last_error_.clear();
+        }
+        telemetry_revision_.fetch_add(1, std::memory_order_release);
+        training_render_dirty_.store(true);
+
+        const auto out_dir_snap = opts.output_dir;
+        const auto run_params_snap = base_params;
+        stop_in_progress_.store(false, std::memory_order_release);
+        train_worker_active_.store(true, std::memory_order_release);
+        train_thread_ = std::jthread(
+            [this, runner, opts, out_dir_snap, run_params_snap](std::stop_token stop_tok) {
+                struct WorkerActiveGuard {
+                    std::atomic<bool>& active;
+                    std::atomic<bool>& stopping;
+                    ~WorkerActiveGuard() {
+                        stopping.store(false, std::memory_order_release);
+                        active.store(false, std::memory_order_release);
+                    }
+                } worker_guard{train_worker_active_, stop_in_progress_};
+                (void)geosun::splat::core::bind_active_cuda_device();
+                ScopedRunLogFile log_guard;
+                std::vector<std::string> warnings;
+
+                if (opts.save_log && !out_dir_snap.empty()) {
+                    if (const auto attached = RunArtifacts::attach_run_log(out_dir_snap, opts.overwrite_output); attached) {
+                        log_guard.attached = true;
+                    } else {
+                        LOG_WARN("Failed attaching partition run log: {}", attached.error());
+                        warnings.push_back("日志文件挂接失败: " + attached.error());
+                    }
+                }
+                if (opts.save_config && !out_dir_snap.empty()) {
+                    if (const auto cfg_res = RunArtifacts::save_run_config(out_dir_snap, run_params_snap); !cfg_res) {
+                        LOG_WARN("Failed saving training_config.json: {}", cfg_res.error());
+                        warnings.push_back("参数配置保存失败: " + cfg_res.error());
+                    }
+                }
+
+                std::expected<geosun::splat::training::partition::PartitionRunSummary, std::string> run_res =
+                    std::unexpected("Partition run did not execute");
+                do {
+                    if (const auto r = runner->prepare(stop_tok); !r) {
+                        run_res = std::unexpected(r.error());
+                        break;
+                    }
+                    if (const auto r = runner->run_stage1(stop_tok); !r) {
+                        run_res = std::unexpected(r.error());
+                        break;
+                    }
+                    if (const auto r = runner->build_or_load_plan(stop_tok); !r) {
+                        run_res = std::unexpected(r.error());
+                        break;
+                    }
+                    const std::size_t n_blocks = runner->block_count();
+                    bool blk_ok = true;
+                    for (std::size_t bi = 0; bi < n_blocks; ++bi) {
+                        if (const auto r = runner->run_block(bi, stop_tok); !r) {
+                            run_res = std::unexpected(r.error());
+                            blk_ok = false;
+                            break;
+                        }
+                    }
+                    if (!blk_ok) {
+                        break;
+                    }
+                    run_res = runner->finalize_stitch(stop_tok);
+                } while (false);
+
+                const bool user_stopped = stop_tok.stop_requested();
+                bool succeeded = false;
+                bool rad_loaded = false;
+                std::filesystem::path manifest_path;
+                std::filesystem::path rad_path;
+                std::vector<std::filesystem::path> exported_files;
+                std::string err_msg;
+
+                if (run_res.has_value() && !user_stopped) {
+                    succeeded = true;
+                    manifest_path = run_res->manifest_path;
+                    if (!manifest_path.empty()) {
+                        exported_files.push_back(manifest_path);
+                    }
+                    for (const auto& f : run_res->export_summary.files) {
+                        if (!f.path.empty()) {
+                            exported_files.push_back(f.path);
+                        }
+                    }
+                    if (opts.auto_build_rad_preview && !manifest_path.empty() && !stop_tok.stop_requested()) {
+                        const std::filesystem::path target_rad = out_dir_snap / (opts.output_stem + ".rad");
+                        runner->set_post_phase(
+                            geosun::splat::training::partition::PartitionPhase::BuildingRad,
+                            "构建 .rad 流式预览",
+                            0.97f,
+                            target_rad);
+                        {
+                            std::lock_guard<std::mutex> lk(state_mutex_);
+                            finalizing_stage_ = "正在构建 .rad 流式预览...";
+                        }
+                        const auto built = geosun::splat::io::build_rad_from_manifest(
+                            manifest_path, target_rad, {}, stop_tok);
+                        if (!built) {
+                            if (stop_tok.stop_requested()) {
+                                succeeded = false;
+                            } else {
+                                LOG_WARN("Post-partition .rad build failed: {}", built.error());
+                                warnings.push_back(".rad 流式预览构建失败（已保留 tiles_manifest.json 与 PLY）: " + built.error());
+                            }
+                        } else {
+                            rad_path = built->rad_path;
+                            exported_files.push_back(rad_path);
+                            geosun::splat::io::RadLoader rad_loader;
+                            if (auto loaded = rad_loader.load(rad_path); loaded.has_value()) {
+                                if (auto* sp = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded->data);
+                                    sp && *sp && (*sp)->size() > 0) {
+                                    std::lock_guard<std::mutex> plk(partition_runner_mutex_);
+                                    pending_rad_preview_ = *sp;
+                                    rad_loaded = true;
+                                } else {
+                                    warnings.push_back("已生成 .rad，但预览加载返回空模型");
+                                }
+                            } else {
+                                LOG_WARN("Post-partition .rad load failed: {}", loaded.error().format());
+                                warnings.push_back("已生成 .rad，但载入预览失败: " + loaded.error().format());
+                            }
+                        }
+                    }
+                    if (succeeded) {
+                        runner->mark_terminal(
+                            geosun::splat::training::partition::PartitionPhase::Completed,
+                            "分块训练已完成");
+                    } else {
+                        runner->mark_terminal(
+                            geosun::splat::training::partition::PartitionPhase::Cancelled,
+                            "已停止");
+                    }
+                } else {
+                    if (!user_stopped && !run_res.has_value()) {
+                        err_msg = run_res.error();
+                        runner->mark_terminal(
+                            geosun::splat::training::partition::PartitionPhase::Failed,
+                            "分块训练失败");
+                    } else {
+                        runner->mark_terminal(
+                            geosun::splat::training::partition::PartitionPhase::Cancelled,
+                            "已停止");
+                    }
+                }
+
+                const auto final_snap = runner->snapshot();
+                {
+                    std::lock_guard<std::mutex> plk(partition_runner_mutex_);
+                    last_partition_snapshot_ = final_snap;
+                    if (!manifest_path.empty()) {
+                        active_tiles_manifest_path_ = manifest_path;
+                    }
+                    partition_runner_.reset();
+                }
+
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                clock_tracker_.pause(steady_now_sec());
+                finalizing_stage_.clear();
+                if (!succeeded && !user_stopped) {
+                    last_error_ = err_msg;
+                    state_ = SessionState::Failed;
+                    LOG_ERROR("Partitioned training failed: {}", last_error_);
+                } else if (succeeded) {
+                    state_ = SessionState::Completed;
+                    LOG_INFO("Partitioned training completed (blocks={}, core_splats={}, rad={})",
+                             run_res->blocks_completed, run_res->total_core_splats, rad_loaded ? "loaded" : "none");
+                } else {
+                    state_ = SessionState::Stopped;
+                    LOG_INFO("Partitioned training stopped by user");
+                }
+                pending_run_completion_ = RunCompletionSummary{
+                    .completed = true,
+                    .succeeded = succeeded,
+                    .stopped = user_stopped || (!succeeded && err_msg.empty()),
+                    .was_partitioned = true,
+                    .final_iteration = final_snap.current_step,
+                    .elapsed_seconds = final_snap.elapsed_seconds,
+                    .output_dir = out_dir_snap,
+                    .checkpoint_path = {},
+                    .manifest_path = manifest_path,
+                    .rad_path = rad_path,
+                    .rad_preview_loaded = rad_loaded,
+                    .exported_files = std::move(exported_files),
+                    .error = err_msg,
+                    .warnings = std::move(warnings),
+                };
+                training_render_dirty_.store(true);
+            });
+
+        LOG_INFO("Started partitioned run (mode={}, out='{}', holdout={}, rad_preview={})",
+                 static_cast<int>(opts.partition_mode),
+                 geosun::splat::core::path_to_utf8(opts.output_dir),
+                 opts.partition_holdout_eval_views ? "on" : "off",
+                 opts.auto_build_rad_preview ? "on" : "off");
+        return true;
+    }
+
     bool TrainingSession::startTraining(std::string& error_out) {
+        if (auto runner = [&]() {
+                std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+                return partition_runner_;
+            }();
+            runner && runner->is_paused()) {
+            runner->request_resume();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            clock_tracker_.start(steady_now_sec());
+            state_ = SessionState::Training;
+            return true;
+        }
         if (trainer_ && trainer_->is_paused()) {
             if (is_evaluating()) {
                 error_out = "正在执行手动评估，请等待或取消评估后再继续训练";
@@ -1243,6 +1831,21 @@ namespace geosun::splat::app {
         params_.dataset.output_path = opts.output_dir;
         params_.dataset.output_path_explicit = true;
 
+        // Route to M3 stateful PartitionRunner whenever resolved to partitioned mode (and not single-block .resume).
+        const auto routing_decision = evaluateEffectivePartitionPolicy(opts.partition_mode);
+        if (!is_resume && routing_decision.use_partitioning) {
+            return startPartitionedRun(opts, error_out);
+        }
+        if (!is_resume && opts.partition_mode == PartitionRunMode::ForceSingle) {
+            const uint64_t single_cap = routing_decision.single_gpu_max_cap;
+            const bool user_raised_cap =
+                (policy_default_max_cap_ > 0 && params_.optimization.max_cap > policy_default_max_cap_);
+            if (!user_raised_cap && single_cap > 0 &&
+                static_cast<uint64_t>(std::max(0, params_.optimization.max_cap)) > single_cap) {
+                params_.optimization.max_cap = static_cast<int>(single_cap);
+            }
+        }
+
         if (opts.apply_eval_policy) {
             set_eval_policy(opts.eval_mode, opts.eval_interval);
         } else {
@@ -1315,6 +1918,13 @@ namespace geosun::splat::app {
             trainer_->shutdown();
             trainer_.reset();
         }
+        {
+            std::lock_guard<std::mutex> plk(partition_runner_mutex_);
+            partition_runner_.reset();
+            last_partition_snapshot_.reset();
+            pending_rad_preview_.reset();
+        }
+        active_tiles_manifest_path_.clear();
         standalone_splat_.reset();
         standalone_cameras_.clear();
 
@@ -1586,6 +2196,24 @@ namespace geosun::splat::app {
     }
 
     void TrainingSession::pauseTraining() {
+        if (auto runner = [&]() {
+                std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+                return partition_runner_;
+            }();
+            runner) {
+            if (runner->is_paused()) {
+                runner->request_resume();
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                clock_tracker_.start(steady_now_sec());
+                state_ = SessionState::Training;
+            } else {
+                runner->request_pause();
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                clock_tracker_.pause(steady_now_sec());
+                state_ = SessionState::Paused;
+            }
+            return;
+        }
         if (!trainer_) {
             return;
         }
@@ -1619,6 +2247,18 @@ namespace geosun::splat::app {
         if (train_thread_.joinable()) {
             train_thread_.request_stop();
         }
+        if (auto runner = [&]() {
+                std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+                return partition_runner_;
+            }();
+            runner) {
+            if (runner->is_paused()) {
+                runner->request_resume();
+            }
+            runner->with_active_trainer([](geosun::splat::training::Trainer& tr) {
+                tr.request_stop();
+            });
+        }
         if (trainer_) {
             trainer_->request_stop();
         }
@@ -1626,6 +2266,9 @@ namespace geosun::splat::app {
 
     bool TrainingSession::isTrainerBusyForModelOps() const noexcept {
         if (stop_in_progress_.load(std::memory_order_acquire) || isTraining()) {
+            return true;
+        }
+        if (isPartitionTrainingActive()) {
             return true;
         }
         if (train_worker_active_.load(std::memory_order_acquire)) {
@@ -1650,6 +2293,18 @@ namespace geosun::splat::app {
         if (trainer_) {
             trainer_->shutdown();
             trainer_.reset();
+        }
+        {
+            std::lock_guard<std::mutex> plk(partition_runner_mutex_);
+            partition_runner_.reset();
+            last_partition_snapshot_.reset();
+            pending_rad_preview_.reset();
+        }
+        pending_rad_preview_attach_.store(false, std::memory_order_release);
+        active_tiles_manifest_path_.clear();
+        last_partition_stage_epoch_ = 0;
+        if (!params_.dataset.data_path.empty()) {
+            standalone_splat_.reset();
         }
         resetTelemetryBuffers();
         {
@@ -1897,6 +2552,64 @@ namespace geosun::splat::app {
             }
         }
 
+        // Attach any post-partition .rad preview model on the main thread without clearing dataset context.
+        {
+            std::shared_ptr<geosun::splat::core::SplatData> ready_rad;
+            {
+                std::lock_guard<std::mutex> plk(partition_runner_mutex_);
+                if (pending_rad_preview_) {
+                    ready_rad = std::move(pending_rad_preview_);
+                }
+            }
+            if (ready_rad) {
+                standalone_splat_ = std::move(ready_rad);
+                pending_rad_preview_attach_.store(true, std::memory_order_release);
+                training_render_dirty_.store(true);
+            }
+        }
+
+        if (auto runner = [&]() {
+                std::lock_guard<std::mutex> plk(partition_runner_mutex_);
+                return partition_runner_;
+            }();
+            runner) {
+            const auto part_snap = runner->snapshot();
+            if (part_snap.stage_epoch != last_partition_stage_epoch_) {
+                last_partition_stage_epoch_ = part_snap.stage_epoch;
+                resetTelemetryBuffers();
+                {
+                    std::lock_guard<std::mutex> tlk(telemetry_mutex_);
+                    telemetry_series_label_ = part_snap.stage_label;
+                    telemetry_revision_.fetch_add(1, std::memory_order_release);
+                }
+                training_render_dirty_.store(true);
+            }
+            runner->with_active_trainer([&](geosun::splat::training::Trainer& tr) {
+                const bool actively_stepping = tr.is_running() && !tr.is_paused();
+                const int iter = tr.get_current_iteration();
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    if (runner->is_paused() || tr.is_paused()) {
+                        if (state_ == SessionState::Training) {
+                            state_ = SessionState::Paused;
+                        }
+                    } else if (state_ == SessionState::Paused && actively_stepping) {
+                        state_ = SessionState::Training;
+                    }
+                }
+                if (actively_stepping && iter > last_render_dirty_iter_) {
+                    last_render_dirty_iter_ = iter;
+                    training_render_dirty_.store(true);
+                }
+                tr.drain_loss_telemetry(drain_scratch_);
+                if (!drain_scratch_.empty()) {
+                    std::lock_guard<std::mutex> tlk(telemetry_mutex_);
+                    appendLossSamplesLocked(drain_scratch_);
+                }
+            });
+            return;
+        }
+
         if (!trainer_) {
             return;
         }
@@ -1924,41 +2637,7 @@ namespace geosun::splat::app {
         trainer_->drain_loss_telemetry(drain_scratch_);
         if (!drain_scratch_.empty()) {
             std::lock_guard<std::mutex> tlk(telemetry_mutex_);
-            bool appended = false;
-            for (const auto& s : drain_scratch_) {
-                if (s.iter <= 0 || s.iter <= last_recorded_iter_ || !std::isfinite(s.total)) {
-                    continue;
-                }
-                last_recorded_iter_ = s.iter;
-                if (tel_iters_.size() >= kMaxTelemetrySamples) {
-                    downsample_paired_avg(tel_iters_);
-                    downsample_paired_avg(tel_loss_total_);
-                    downsample_paired_avg(tel_loss_photo_);
-                    downsample_paired_avg(tel_loss_grad_);
-                    downsample_paired_avg(tel_loss_depth_);
-                    downsample_paired_avg(tel_loss_mask_);
-                    downsample_paired_avg(tel_loss_normal_);
-                    downsample_paired_avg(tel_loss_tv_);
-                    downsample_paired_avg(tel_loss_color_var_);
-                    downsample_paired_avg(tel_loss_other_reg_);
-                    downsample_paired_avg(tel_splats_millions_);
-                }
-                tel_iters_.push_back(static_cast<float>(s.iter));
-                tel_loss_total_.push_back(s.total);
-                tel_loss_photo_.push_back(s.photo);
-                tel_loss_grad_.push_back(s.grad_res);
-                tel_loss_depth_.push_back(s.depth);
-                tel_loss_mask_.push_back(s.mask_reg);
-                tel_loss_normal_.push_back(s.normal);
-                tel_loss_tv_.push_back(s.tv_reg);
-                tel_loss_color_var_.push_back(s.color_var);
-                tel_loss_other_reg_.push_back(s.other_reg);
-                tel_splats_millions_.push_back(static_cast<float>(s.active_splats) * 1.0e-6f);
-                appended = true;
-            }
-            if (appended) {
-                telemetry_revision_.fetch_add(1, std::memory_order_release);
-            }
+            appendLossSamplesLocked(drain_scratch_);
         }
     }
 
@@ -1969,6 +2648,15 @@ namespace geosun::splat::app {
     bool TrainingSession::hasSplats() const noexcept {
         if (trainer_) {
             return true;
+        }
+        if (isPartitionTrainingActive()) {
+            bool has_active = false;
+            (void)withActivePartitionTrainer([&](const geosun::splat::training::Trainer&) {
+                has_active = true;
+            });
+            if (has_active) {
+                return true;
+            }
         }
         return standalone_splat_ != nullptr && standalone_splat_->size() > 0;
     }
@@ -1994,6 +2682,31 @@ namespace geosun::splat::app {
             st.last_eval = last_eval_;
         }
         st.is_evaluating = is_evaluating();
+        if (auto part_snap = partitionSnapshot(); part_snap.has_value() &&
+            (isPartitionTrainingActive() ||
+             part_snap->phase == geosun::splat::training::partition::PartitionPhase::Completed ||
+             part_snap->phase == geosun::splat::training::partition::PartitionPhase::Cancelled ||
+             part_snap->phase == geosun::splat::training::partition::PartitionPhase::Failed)) {
+            if (isPartitionTrainingActive()) {
+                st.is_partitioned = true;
+                st.partition_phase = part_snap->phase;
+                st.partition_stage_label = part_snap->stage_label;
+                st.partition_block_index = part_snap->current_block_index;
+                st.partition_blocks_done = part_snap->blocks_done;
+                st.partition_blocks_total = part_snap->blocks_total;
+                st.partition_overall_progress = part_snap->overall_progress;
+                st.partition_eta_seconds = part_snap->eta_seconds;
+                st.iteration = part_snap->current_step;
+                st.total_iterations = part_snap->total_steps;
+                st.loss = part_snap->current_loss;
+                st.splat_count = part_snap->active_splats;
+                st.elapsed_seconds = part_snap->elapsed_seconds;
+                st.eta_seconds = part_snap->eta_seconds;
+                st.has_skybox = (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox);
+                st.has_ppisp = params_.optimization.ppisp_active();
+                return st;
+            }
+        }
         if (trainer_) {
             st.iteration = trainer_->get_progress_iteration();
             st.total_iterations = trainer_->get_total_iterations();
@@ -2021,7 +2734,11 @@ namespace geosun::splat::app {
 
     geosun::splat::training::PerfSnapshot TrainingSession::perf_snapshot() const {
         geosun::splat::training::PerfSnapshot snap{};
-        if (trainer_) {
+        if (isPartitionTrainingActive()) {
+            (void)withActivePartitionTrainer([&](const geosun::splat::training::Trainer& tr) {
+                snap = tr.perf_snapshot();
+            });
+        } else if (trainer_) {
             snap = trainer_->perf_snapshot();
         }
         uint64_t dxgi_used = 0;
@@ -2076,6 +2793,7 @@ namespace geosun::splat::app {
             out.loss_color_var = tel_loss_color_var_;
             out.loss_other_reg = tel_loss_other_reg_;
             out.splats_millions = tel_splats_millions_;
+            out.series_label = telemetry_series_label_;
             out.resume_marker_iter = resume_marker_iter_;
         }
         return out;
@@ -2084,6 +2802,23 @@ namespace geosun::splat::app {
     ModelSummary TrainingSession::modelSummary() const {
         ModelSummary ms;
         ms.source_name = sourceTitle();
+        if (isPartitionTrainingActive()) {
+            bool filled = false;
+            (void)withActivePartitionTrainer([&](const geosun::splat::training::Trainer& tr) {
+                std::shared_lock<std::shared_mutex> mlock(tr.getModelAccessMutex());
+                const auto& mdl = tr.get_strategy().get_model();
+                ms.splat_count = mdl.active_trainable_count();
+                ms.sh_degree = mdl.get_max_sh_degree();
+                ms.active_sh_degree = mdl.get_active_sh_degree();
+                ms.sb_lobes = mdl.has_spherical_beta() ? mdl.get_sb_lobes() : 0;
+                ms.has_skybox = (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox);
+                ms.has_ppisp = tr.hasPPISP();
+                filled = true;
+            });
+            if (filled) {
+                return ms;
+            }
+        }
         if (trainer_) {
             std::shared_lock<std::shared_mutex> mlock(trainer_->getModelAccessMutex());
             const auto& mdl = trainer_->get_strategy().get_model();

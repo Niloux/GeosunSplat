@@ -12,9 +12,14 @@
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_export_prepare.hpp"
+#include "io/scene_bundle.hpp"
+#include "io/scene_policy.hpp"
 #include "training/las_prior_sidecar.hpp"
+#include "training/partition/partition_orchestrator.hpp"
 #include "training/trainer.hpp"
 #include "training/training_cropbox_mask.hpp"
+
+#include <glm/glm.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -54,6 +59,12 @@ namespace geosun::splat::app {
         FinalOnly,
     };
 
+    enum class PartitionRunMode : int {
+        Auto = 0,
+        ForcePartition = 1,
+        ForceSingle = 2,
+    };
+
     struct RunOptions {
         std::filesystem::path output_dir;
         std::string output_stem = "splats";
@@ -70,16 +81,25 @@ namespace geosun::splat::app {
         bool overwrite_output = false;
         bool apply_eval_policy = true; // false preserves caller-configured params_.optimization.eval_steps
         std::filesystem::path resume_checkpoint;
+        PartitionRunMode partition_mode = PartitionRunMode::Auto;
+        bool partition_holdout_eval_views = false;
+        bool auto_build_rad_preview = true;
+        bool auto_export_partition_ply = true;
+        std::optional<geosun::splat::training::partition::PartitionRunConfig> partition_config_override;
     };
 
     struct RunCompletionSummary {
         bool completed = false;
         bool succeeded = false;
         bool stopped = false;
+        bool was_partitioned = false;
         int final_iteration = 0;
         double elapsed_seconds = 0.0;
         std::filesystem::path output_dir;
         std::filesystem::path checkpoint_path;
+        std::filesystem::path manifest_path;
+        std::filesystem::path rad_path;
+        bool rad_preview_loaded = false;
         std::vector<std::filesystem::path> exported_files;
         std::string error;
         std::vector<std::string> warnings;
@@ -173,6 +193,15 @@ namespace geosun::splat::app {
         bool is_evaluating = false;
         bool is_roi_cropped = false;
         std::optional<EvalSummary> last_eval;
+        bool is_partitioned = false;
+        geosun::splat::training::partition::PartitionPhase partition_phase =
+            geosun::splat::training::partition::PartitionPhase::Idle;
+        std::string partition_stage_label;
+        int partition_block_index = -1;
+        int partition_blocks_done = 0;
+        int partition_blocks_total = 0;
+        float partition_overall_progress = 0.0f;
+        std::optional<double> partition_eta_seconds;
     };
 
     struct TelemetrySnapshot {
@@ -188,6 +217,7 @@ namespace geosun::splat::app {
         std::vector<float> loss_other_reg;
         std::vector<float> splats_millions;
         std::vector<EvalHistoryRecord> eval_history;
+        std::string series_label;
         int resume_marker_iter = 0;
         uint64_t revision = 0;
         double elapsed_seconds = 0.0;
@@ -481,6 +511,59 @@ namespace geosun::splat::app {
         [[nodiscard]] std::filesystem::path active_output_dir() const;
         [[nodiscard]] std::filesystem::path last_checkpoint_path() const;
 
+        // Spatial partitioning policy, runtime access, and .rad/manifest coexistence APIs.
+        [[nodiscard]] static geosun::splat::core::param::TrainingParameters preparePartitionBaseParams(
+            const geosun::splat::core::param::TrainingParameters& session_params,
+            const RunOptions& options);
+        [[nodiscard]] static geosun::splat::io::PartitionPolicyDecision evaluatePartitionRouting(
+            const geosun::splat::core::param::TrainingParameters& params,
+            const geosun::splat::io::SceneBundle& bundle,
+            std::optional<double> vram_gb_override,
+            PartitionRunMode mode,
+            int policy_default_max_cap,
+            std::string* warning_out = nullptr);
+        [[nodiscard]] geosun::splat::io::PartitionPolicyDecision evaluateEffectivePartitionPolicy(
+            PartitionRunMode mode,
+            int policy_default_max_cap = 0,
+            std::string* warning_out = nullptr) const;
+        [[nodiscard]] bool willUsePartitioning(
+            PartitionRunMode mode,
+            int policy_default_max_cap = 0) const;
+        [[nodiscard]] geosun::splat::training::partition::PartitionRunConfig resolvePartitionRunConfig(
+            const RunOptions& options,
+            std::string* note_out = nullptr) const;
+        [[nodiscard]] std::optional<geosun::splat::training::partition::PartitionFingerprints>
+        computeCurrentPartitionFingerprints(const RunOptions& options) const;
+        [[nodiscard]] std::optional<geosun::splat::training::partition::PartitionRuntimeSnapshot>
+        partitionSnapshot() const;
+        [[nodiscard]] bool isPartitionTrainingActive() const noexcept;
+        [[nodiscard]] const std::filesystem::path& activeTilesManifestPath() const noexcept {
+            return active_tiles_manifest_path_;
+        }
+        [[nodiscard]] bool hasStreamingRadPreview() const noexcept;
+        [[nodiscard]] bool isImageCompareAllowed(std::string* reason_out = nullptr) const;
+        [[nodiscard]] bool consumePendingRadPreviewAttach() noexcept {
+            return pending_rad_preview_attach_.exchange(false, std::memory_order_acq_rel);
+        }
+        bool attachPartitionRadPreview(
+            const std::filesystem::path& rad_path,
+            const std::filesystem::path& manifest_path,
+            const geosun::splat::training::partition::PartitionRuntimeSnapshot& final_snapshot,
+            std::string& error_out);
+
+        template <typename Fn>
+        bool withActivePartitionTrainer(Fn&& fn) const {
+            std::shared_ptr<geosun::splat::training::partition::PartitionRunner> runner;
+            {
+                std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+                runner = partition_runner_;
+            }
+            if (!runner) {
+                return false;
+            }
+            return runner->with_active_trainer(std::forward<Fn>(fn));
+        }
+
         // 3-state eval policy & cancellable manual eval.
         void set_eval_policy(EvalMode mode, int eval_interval);
         void sync_eval_mode_from_params();
@@ -587,6 +670,9 @@ namespace geosun::splat::app {
             std::vector<std::shared_ptr<geosun::splat::core::Camera>> standalone_cameras;
             std::optional<geosun::splat::training::TrainingCropBoxGeometry> cropbox_geom;
             std::optional<geosun::splat::training::LasPriorSidecar> las_prior_sidecar;
+            std::optional<geosun::splat::io::SceneBundle> scene_bundle;
+            glm::dvec3 scene_extent_m{0.0};
+            int policy_default_max_cap = 0;
             int train_cam_count = 0;
             int val_cam_count = 0;
             geosun::splat::core::param::TrainingParameters params;
@@ -634,6 +720,12 @@ namespace geosun::splat::app {
             std::string& error_out,
             std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot>* skybox_out = nullptr) const;
         void resetTelemetryBuffers();
+        void appendLossSamplesLocked(const std::vector<geosun::splat::training::LossTelemetrySample>& samples);
+        bool startPartitionedRun(const RunOptions& opts, std::string& error_out);
+        static glm::dvec3 estimateSceneExtentMeters(
+            const std::optional<geosun::splat::training::TrainingCropBoxGeometry>& cropbox,
+            const geosun::splat::core::PointCloud* pc,
+            const geosun::splat::core::Scene* scene);
 
         bool runtime_ready_ = false;
         geosun::splat::core::param::TrainingParameters params_;
@@ -644,6 +736,17 @@ namespace geosun::splat::app {
         std::vector<std::shared_ptr<geosun::splat::core::Camera>> standalone_cameras_;
         std::optional<geosun::splat::training::TrainingCropBoxGeometry> cropbox_geom_;
         std::optional<geosun::splat::training::LasPriorSidecar> las_prior_sidecar_;
+        std::optional<geosun::splat::io::SceneBundle> loaded_scene_bundle_;
+        glm::dvec3 scene_extent_m_{0.0};
+        int policy_default_max_cap_ = 0;
+
+        mutable std::mutex partition_runner_mutex_;
+        std::shared_ptr<geosun::splat::training::partition::PartitionRunner> partition_runner_;
+        std::optional<geosun::splat::training::partition::PartitionRuntimeSnapshot> last_partition_snapshot_;
+        std::filesystem::path active_tiles_manifest_path_;
+        std::uint64_t last_partition_stage_epoch_ = 0;
+        std::shared_ptr<geosun::splat::core::SplatData> pending_rad_preview_;
+        std::atomic<bool> pending_rad_preview_attach_{false};
 
         int train_cam_count_ = 0;
         int val_cam_count_ = 0;
@@ -701,6 +804,7 @@ namespace geosun::splat::app {
         std::vector<float> tel_loss_color_var_;
         std::vector<float> tel_loss_other_reg_;
         std::vector<float> tel_splats_millions_;
+        std::string telemetry_series_label_;
         std::vector<geosun::splat::training::LossTelemetrySample> drain_scratch_;
         static constexpr size_t kMaxTelemetrySamples = 4096;
 
