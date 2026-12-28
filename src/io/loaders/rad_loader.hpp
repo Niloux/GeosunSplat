@@ -44,7 +44,7 @@ namespace geosun::splat::io {
     struct RadStreamerConfig {
         std::uint32_t max_resident_pages = 64u;   // 64 * 64K = 4.19M splats (< 460 MB pool+active VRAM)
         std::uint32_t max_uploads_per_frame = 6u; // bounded NVMe -> pinned DMA uploads per frame
-        float target_pixel_error = 2.5f;          // screen-space refinement threshold (px)
+        float target_pixel_error = 1.5f;          // 1-sigma screen-space refinement threshold (px)
     };
 
     struct RadViewFrustum {

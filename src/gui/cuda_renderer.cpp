@@ -561,15 +561,19 @@ namespace geosun::splat::gui {
                     if (total_gib > 20.0) {
                         rcfg.max_resident_pages = 192u; // ~1.35 GiB pool+active on 24 GB+ GPUs
                         rcfg.max_uploads_per_frame = 8u;
+                        rcfg.target_pixel_error = 1.0f;
                     } else if (total_gib > 14.0) {
                         rcfg.max_resident_pages = 128u; // ~0.90 GiB pool+active on 16 GB GPUs
                         rcfg.max_uploads_per_frame = 8u;
+                        rcfg.target_pixel_error = 1.15f;
                     } else if (total_gib > 9.5) {
                         rcfg.max_resident_pages = 96u;  // ~0.68 GiB pool+active on 12 GB GPUs
                         rcfg.max_uploads_per_frame = 6u;
+                        rcfg.target_pixel_error = 1.3f;
                     } else {
                         rcfg.max_resident_pages = 64u;  // ~0.45 GiB pool+active on 8 GB GPUs
                         rcfg.max_uploads_per_frame = 6u;
+                        rcfg.target_pixel_error = 1.5f;
                     }
                 }
                 rad_streamer_.set_config(rcfg);
