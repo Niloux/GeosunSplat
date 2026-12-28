@@ -69,11 +69,14 @@ namespace geosun::splat::training::partition {
     struct PartitionPlannerConfig {
         double macro_tile_align_m = 50.0;
         double halo_m = 10.0;
+        bool adaptive_halo = true;
         std::size_t target_block_splats = 4'000'000u;
         std::size_t max_block_splats = 5'000'000u;
         double min_block_extent_m = 20.0;
-        double z_split_min_span_m = 12.0;
-        double z_split_trigger_ratio = 1.4;
+        double z_split_min_span_m = 10.0;
+        double z_split_min_floor_height_m = 3.2;
+        double z_split_valley_peak_ratio = 0.35;
+        double z_split_trigger_ratio = 1.4; // retained for compatibility; unused by bimodal valley Z-split
         std::size_t force_block_count = 0; // 0 = automatic from splat budget
         int max_recursion_depth = 10;
     };
@@ -84,8 +87,8 @@ namespace geosun::splat::training::partition {
     };
 
     // Plans a disjoint content-aware spatial partition (recursive weighted XY bisection
-    // aligned to macro_tile_align_m multiples when balanced, with interior low-density
-    // valley snapping and optional 3D Z split for dense multi-floor columns).
+    // scoring low-density valleys with a soft macro_tile_align_m preference, dual-axis
+    // X/Y comparison, adaptive per-block halo, and bimodal/multimodal 3D Z split).
     [[nodiscard]] std::expected<PartitionPlan, std::string> plan_scene_partition(
         std::span<const DensitySample> samples,
         std::span<const glm::dvec3> camera_centers,

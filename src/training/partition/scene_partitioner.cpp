@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <optional>
 
 namespace geosun::splat::training::partition {
 
@@ -56,24 +57,57 @@ namespace geosun::splat::training::partition {
             return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
         }
 
-        // Picks a split coordinate along `axis` (0=X, 1=Y, 2=Z) balancing sample weight near 50%,
-        // preferring (1) a macro_tile_align_m grid multiple if balance stays within [0.32, 0.68],
-        // else (2) a low-density local valley within +/-10% of the balanced cut.
-        [[nodiscard]] bool choose_split_plane(
+        struct SplitCandidate {
+            int axis = -1;
+            double cut = 0.0;
+            double left_frac = 0.5;
+            double score = std::numeric_limits<double>::infinity();
+        };
+
+        [[nodiscard]] std::array<double, kHistBins> smooth_histogram_3bin(
+            const std::array<double, kHistBins>& hist) noexcept {
+            std::array<double, kHistBins> smooth{};
+            for (int b = 0; b < kHistBins; ++b) {
+                double acc = 0.0;
+                double wsum = 0.0;
+                if (b > 0) {
+                    acc += 0.25 * hist[static_cast<std::size_t>(b - 1)];
+                    wsum += 0.25;
+                }
+                acc += 0.50 * hist[static_cast<std::size_t>(b)];
+                wsum += 0.50;
+                if (b + 1 < kHistBins) {
+                    acc += 0.25 * hist[static_cast<std::size_t>(b + 1)];
+                    wsum += 0.25;
+                }
+                smooth[static_cast<std::size_t>(b)] = acc / wsum;
+            }
+            return smooth;
+        }
+
+        // Jointly scores all 64-bin boundaries and macro_tile_align_m grid lines along an XY axis,
+        // trading off lightly smoothed local density against balance with a 20% soft alignment bonus.
+        [[nodiscard]] std::optional<SplitCandidate> choose_xy_split_candidate(
             const WorkNode& node,
             std::span<const DensitySample> samples,
             const int axis,
             const double align_m,
-            const double min_extent_m,
-            const bool require_valley,
-            double& out_cut,
-            double& out_left_frac) {
+            const double min_extent_m) {
             const double lo = node.bmin[axis];
             const double hi = node.bmax[axis];
             const double span = hi - lo;
             if (!std::isfinite(span) || span < 2.0 * min_extent_m) {
-                return false;
+                return std::nullopt;
             }
+            const double mid = 0.5 * (lo + hi);
+            const bool has_align = std::isfinite(align_m) && align_m > 0.0;
+            auto is_macro_grid_line = [&](const double c) -> bool {
+                if (!has_align) {
+                    return false;
+                }
+                const double snapped = std::round(c / align_m) * align_m;
+                return std::abs(c - snapped) <= kEps;
+            };
 
             std::array<double, kHistBins> hist{};
             double total_w = 0.0;
@@ -85,23 +119,38 @@ namespace geosun::splat::training::partition {
                 total_w += s.weight;
             }
             if (total_w <= 0.0) {
-                // Uniform geometric split when no samples land in the node.
-                out_cut = 0.5 * (lo + hi);
-                if (align_m > 0.0 && axis < 2) {
-                    const double snapped = std::round(out_cut / align_m) * align_m;
-                    if (snapped >= lo + min_extent_m && snapped <= hi - min_extent_m) {
-                        out_cut = snapped;
+                // Uniform geometric split (with balanced macro-grid alignment) when no samples land here.
+                double cut = mid;
+                if (has_align) {
+                    const double snapped = std::round(mid / align_m) * align_m;
+                    if (snapped >= lo + min_extent_m - kEps &&
+                        snapped <= hi - min_extent_m + kEps) {
+                        const double f_snap = (snapped - lo) / span;
+                        if (f_snap >= 0.30 && f_snap <= 0.70) {
+                            const double s_mid = (0.15 + 1.0) * 1.0;
+                            const double s_snap =
+                                (0.15 + 1.0) * (1.0 + 1.8 * std::abs(f_snap - 0.5)) * 0.80;
+                            if (s_snap < s_mid) {
+                                cut = snapped;
+                            }
+                        }
                     }
                 }
-                out_left_frac = 0.5;
-                return !require_valley;
+                const double left_frac = std::clamp((cut - lo) / span, 0.0, 1.0);
+                const double align_bonus = is_macro_grid_line(cut) ? 0.80 : 1.0;
+                const double score =
+                    (0.15 + 1.0) * (1.0 + 1.8 * std::abs(left_frac - 0.5)) * align_bonus;
+                return SplitCandidate{axis, cut, left_frac, score};
             }
 
+            const auto smooth = smooth_histogram_3bin(hist);
             std::array<double, kHistBins + 1> cdf{};
             for (int b = 0; b < kHistBins; ++b) {
                 cdf[static_cast<std::size_t>(b + 1)] =
                     cdf[static_cast<std::size_t>(b)] + hist[static_cast<std::size_t>(b)];
             }
+            const double mean_density = total_w / static_cast<double>(kHistBins);
+            const double denom = std::max(mean_density, 1e-9);
 
             auto frac_at_coord = [&](const double c) -> double {
                 const double u = std::clamp((c - lo) / span, 0.0, 1.0) * kHistBins;
@@ -111,117 +160,160 @@ namespace geosun::splat::training::partition {
                                  rem * hist[static_cast<std::size_t>(b)];
                 return w / total_w;
             };
+            auto smooth_density_at_coord = [&](const double c) -> double {
+                const double u = std::clamp((c - lo) / span, 0.0, 1.0) * kHistBins;
+                const double idx = std::clamp(u - 0.5, 0.0, static_cast<double>(kHistBins - 1));
+                const int i0 = static_cast<int>(std::floor(idx));
+                const int i1 = std::min(i0 + 1, kHistBins - 1);
+                const double t = idx - static_cast<double>(i0);
+                return smooth[static_cast<std::size_t>(i0)] * (1.0 - t) +
+                       smooth[static_cast<std::size_t>(i1)] * t;
+            };
 
-            // 1. Find balanced median coordinate.
-            double best_coord = 0.5 * (lo + hi);
+            std::optional<SplitCandidate> best;
+            auto consider = [&](const double c, const bool macro_line) {
+                if (c < lo + min_extent_m - kEps || c > hi - min_extent_m + kEps) {
+                    return;
+                }
+                if (!(c > lo && c < hi)) {
+                    return;
+                }
+                const double f = frac_at_coord(c);
+                if (f < 0.30 || f > 0.70) {
+                    return;
+                }
+                const double rel_density = smooth_density_at_coord(c) / denom;
+                const double balance_pen = 1.0 + 1.8 * std::abs(f - 0.5);
+                const double align_bonus = macro_line ? 0.80 : 1.0;
+                const double score = (0.15 + rel_density) * balance_pen * align_bonus;
+                if (!best.has_value() || score < best->score - 1e-12 ||
+                    (std::abs(score - best->score) <= 1e-12 &&
+                     std::abs(c - mid) < std::abs(best->cut - mid))) {
+                    best = SplitCandidate{axis, c, f, score};
+                }
+            };
+
+            for (int b = 1; b < kHistBins; ++b) {
+                const double c = lo + (static_cast<double>(b) / static_cast<double>(kHistBins)) * span;
+                consider(c, is_macro_grid_line(c));
+            }
+            if (has_align) {
+                const double k_lo = std::ceil((lo + min_extent_m - kEps) / align_m);
+                const double k_hi = std::floor((hi - min_extent_m + kEps) / align_m);
+                if (std::isfinite(k_lo) && std::isfinite(k_hi) &&
+                    k_hi >= k_lo && (k_hi - k_lo) <= 4096.0) {
+                    for (double k = k_lo; k <= k_hi; k += 1.0) {
+                        consider(k * align_m, /*macro_line=*/true);
+                    }
+                }
+            }
+            if (best.has_value()) {
+                return best;
+            }
+
+            // Fallback to clamped median when heavily skewed samples leave no cut in [0.30, 0.70].
+            double median_coord = mid;
             for (int b = 0; b < kHistBins; ++b) {
                 if (cdf[static_cast<std::size_t>(b + 1)] >= 0.5 * total_w) {
                     const double bin_w = hist[static_cast<std::size_t>(b)];
                     const double rem = (bin_w > 0.0)
                                            ? (0.5 * total_w - cdf[static_cast<std::size_t>(b)]) / bin_w
                                            : 0.5;
-                    best_coord = lo + (static_cast<double>(b) + std::clamp(rem, 0.0, 1.0)) *
-                                          (span / static_cast<double>(kHistBins));
+                    median_coord = lo + (static_cast<double>(b) + std::clamp(rem, 0.0, 1.0)) *
+                                            (span / static_cast<double>(kHistBins));
                     break;
                 }
             }
-            best_coord = std::clamp(best_coord, lo + min_extent_m, hi - min_extent_m);
+            median_coord = std::clamp(median_coord, lo + min_extent_m, hi - min_extent_m);
+            const double f = frac_at_coord(median_coord);
+            const double rel_density = smooth_density_at_coord(median_coord) / denom;
+            const double align_bonus = is_macro_grid_line(median_coord) ? 0.80 : 1.0;
+            const double score =
+                (0.15 + rel_density) * (1.0 + 1.8 * std::abs(f - 0.5)) * align_bonus;
+            return SplitCandidate{axis, median_coord, f, score};
+        }
 
-            // 2. For Z-split, verify there is a genuine vertical density valley (e.g. multi-floor gap).
-            if (require_valley) {
-                double max_bin = 0.0;
-                for (double v : hist) {
-                    max_bin = std::max(max_bin, v);
-                }
-                if (max_bin <= 0.0) {
-                    return false;
-                }
-                const int b_lo = std::max(2, static_cast<int>(std::ceil((min_extent_m / span) * kHistBins)));
-                const int b_hi = std::min(kHistBins - 2, kHistBins - b_lo);
-                int valley_bin = -1;
-                double valley_val = std::numeric_limits<double>::infinity();
-                for (int b = b_lo; b <= b_hi; ++b) {
-                    const double f = cdf[static_cast<std::size_t>(b)] / total_w;
-                    if (f < 0.25 || f > 0.75) {
-                        continue;
-                    }
-                    const double local_d = 0.5 * (hist[static_cast<std::size_t>(b - 1)] +
-                                                  hist[static_cast<std::size_t>(b)]);
-                    if (local_d < valley_val) {
-                        valley_val = local_d;
-                        valley_bin = b;
-                    }
-                }
-                if (valley_bin < 0 || valley_val > 0.65 * max_bin) {
-                    return false;
-                }
-                out_cut = lo + (static_cast<double>(valley_bin) / static_cast<double>(kHistBins)) * span;
-                out_left_frac = frac_at_coord(out_cut);
-                return true;
+        // Detects a genuine bimodal/multimodal vertical floor gap on a 3-bin smoothed Z histogram.
+        // Rejects unimodal ground + continuous canopy/slope distributions and empty nodes.
+        [[nodiscard]] std::optional<SplitCandidate> choose_z_split_candidate(
+            const WorkNode& node,
+            std::span<const DensitySample> samples,
+            const double min_span_m,
+            const double min_floor_height_m,
+            const double valley_peak_ratio) {
+            const double lo = node.bmin.z;
+            const double hi = node.bmax.z;
+            const double span = hi - lo;
+            if (!std::isfinite(span) || !std::isfinite(min_span_m) ||
+                !std::isfinite(min_floor_height_m) || !std::isfinite(valley_peak_ratio) ||
+                valley_peak_ratio < 0.0 ||
+                span < min_span_m || span < 2.0 * std::max(0.0, min_floor_height_m)) {
+                return std::nullopt;
+            }
+            const double floor_h = std::max(0.0, min_floor_height_m);
+            const double mid = 0.5 * (lo + hi);
+
+            std::array<double, kHistBins> hist{};
+            double total_w = 0.0;
+            for (const std::size_t idx : node.sample_indices) {
+                const auto& s = samples[idx];
+                const double t = (s.pos.z - lo) / span;
+                const int bin = std::clamp(static_cast<int>(t * kHistBins), 0, kHistBins - 1);
+                hist[static_cast<std::size_t>(bin)] += s.weight;
+                total_w += s.weight;
+            }
+            if (total_w <= 0.0) {
+                return std::nullopt;
             }
 
-            // 3. Try snapping to a macro_tile_align_m grid line if balance stays in [0.32, 0.68].
-            if (align_m > 0.0 && axis < 2) {
-                const double k0 = std::floor(best_coord / align_m);
-                double best_snap = std::numeric_limits<double>::quiet_NaN();
-                double best_imbalance = 1.0;
-                for (const double k : {k0, k0 + 1.0, k0 - 1.0, k0 + 2.0}) {
-                    const double c = k * align_m;
-                    if (c < lo + min_extent_m - kEps || c > hi - min_extent_m + kEps) {
-                        continue;
-                    }
-                    const double f = frac_at_coord(c);
-                    if (f >= 0.32 && f <= 0.68) {
-                        const double imb = std::abs(f - 0.5);
-                        if (imb < best_imbalance) {
-                            best_imbalance = imb;
-                            best_snap = c;
-                        }
-                    }
-                }
-                if (std::isfinite(best_snap)) {
-                    out_cut = best_snap;
-                    out_left_frac = frac_at_coord(out_cut);
-                    return true;
-                }
+            const auto smooth = smooth_histogram_3bin(hist);
+            std::array<double, kHistBins + 1> cdf{};
+            std::array<double, kHistBins> prefix_peak{};
+            std::array<double, kHistBins> suffix_peak{};
+            for (int b = 0; b < kHistBins; ++b) {
+                cdf[static_cast<std::size_t>(b + 1)] =
+                    cdf[static_cast<std::size_t>(b)] + hist[static_cast<std::size_t>(b)];
+                const double sv = smooth[static_cast<std::size_t>(b)];
+                prefix_peak[static_cast<std::size_t>(b)] =
+                    (b == 0) ? sv : std::max(prefix_peak[static_cast<std::size_t>(b - 1)], sv);
+            }
+            for (int b = kHistBins - 1; b >= 0; --b) {
+                const double sv = smooth[static_cast<std::size_t>(b)];
+                suffix_peak[static_cast<std::size_t>(b)] =
+                    (b + 1 == kHistBins)
+                        ? sv
+                        : std::max(suffix_peak[static_cast<std::size_t>(b + 1)], sv);
             }
 
-            // 4. Otherwise look for an interior low-density bottleneck within +/-10% of the balanced cut.
-            const double search_lo = std::max(lo + min_extent_m, best_coord - 0.10 * span);
-            const double search_hi = std::min(hi - min_extent_m, best_coord + 0.10 * span);
-            const int b_start = std::clamp(static_cast<int>(std::floor(((search_lo - lo) / span) * kHistBins)),
-                                           1, kHistBins - 1);
-            const int b_end = std::clamp(static_cast<int>(std::ceil(((search_hi - lo) / span) * kHistBins)),
-                                         b_start, kHistBins - 1);
-            int best_bin = -1;
-            double best_score = std::numeric_limits<double>::infinity();
-            for (int b = b_start; b <= b_end; ++b) {
+            const double mean_density = total_w / static_cast<double>(kHistBins);
+            const double denom = std::max(mean_density, 1e-9);
+            std::optional<SplitCandidate> best;
+            for (int b = 1; b < kHistBins; ++b) {
                 const double c = lo + (static_cast<double>(b) / static_cast<double>(kHistBins)) * span;
-                if (c < lo + min_extent_m || c > hi - min_extent_m) {
+                if (c < lo + floor_h || c > hi - floor_h) {
                     continue;
                 }
                 const double f = cdf[static_cast<std::size_t>(b)] / total_w;
-                if (f < 0.30 || f > 0.70) {
+                if (f < 0.25 || f > 0.75) {
                     continue;
                 }
-                const double density = 0.5 * (hist[static_cast<std::size_t>(b - 1)] +
-                                              hist[static_cast<std::size_t>(b)]);
-                const double balance_penalty = 1.0 + 2.0 * std::abs(f - 0.5);
-                const double score = density * balance_penalty;
-                if (score < best_score) {
-                    best_score = score;
-                    best_bin = b;
+                const double peak_lo = prefix_peak[static_cast<std::size_t>(b - 1)];
+                const double peak_hi = suffix_peak[static_cast<std::size_t>(b)];
+                const double valley_val = 0.5 * (smooth[static_cast<std::size_t>(b - 1)] +
+                                                 smooth[static_cast<std::size_t>(b)]);
+                if (peak_lo <= 0.0 || peak_hi <= 0.0 ||
+                    valley_val > valley_peak_ratio * std::min(peak_lo, peak_hi)) {
+                    continue;
+                }
+                const double score =
+                    0.85 * (0.15 + valley_val / denom) * (1.0 + 1.8 * std::abs(f - 0.5));
+                if (!best.has_value() || score < best->score - 1e-12 ||
+                    (std::abs(score - best->score) <= 1e-12 &&
+                     std::abs(c - mid) < std::abs(best->cut - mid))) {
+                    best = SplitCandidate{2, c, f, score};
                 }
             }
-            if (best_bin > 0) {
-                out_cut = lo + (static_cast<double>(best_bin) / static_cast<double>(kHistBins)) * span;
-                out_left_frac = frac_at_coord(out_cut);
-                return true;
-            }
-
-            out_cut = best_coord;
-            out_left_frac = frac_at_coord(out_cut);
-            return true;
+            return best;
         }
 
         void populate_neighbor_flags(std::vector<PartitionBlock>& blocks) {
@@ -343,8 +435,15 @@ namespace geosun::splat::training::partition {
 
         const std::size_t effective_total_splats =
             std::max<std::size_t>(total_estimated_splats, 1u);
-        const std::size_t max_block_splats = std::max<std::size_t>(config.max_block_splats, 100'000u);
-        const double min_ext = std::max(config.min_block_extent_m, std::max(4.0, 2.0 * config.halo_m));
+        const std::size_t target_block_splats =
+            std::max<std::size_t>(config.target_block_splats, 100'000u);
+        const std::size_t max_block_splats =
+            std::max<std::size_t>(config.max_block_splats, 100'000u);
+        const std::size_t split_threshold = std::min(
+            max_block_splats,
+            static_cast<std::size_t>(std::llround(static_cast<double>(target_block_splats) * 1.15)));
+        const double min_ext =
+            std::max(config.min_block_extent_m, std::max(4.0, 2.0 * std::min(config.halo_m, 6.0)));
 
         auto est_splats_for_node = [&](const WorkNode& n) -> std::size_t {
             if (combined.empty()) {
@@ -376,17 +475,20 @@ namespace geosun::splat::training::partition {
                     continue;
                 }
                 const std::size_t est = est_splats_for_node(lf);
-                const bool over_budget = (config.force_block_count == 0u) && (est > max_block_splats);
+                const bool over_budget = (config.force_block_count == 0u) && (est > split_threshold);
                 if (!over_budget && !want_more_by_count) {
                     continue;
                 }
                 const double span_x = lf.bmax.x - lf.bmin.x;
                 const double span_y = lf.bmax.y - lf.bmin.y;
                 const double span_z = lf.bmax.z - lf.bmin.z;
+                const double min_xy = std::min(span_x, span_y);
                 const bool can_xy = (span_x >= 2.0 * min_ext) || (span_y >= 2.0 * min_ext);
                 const bool can_z =
                     (span_z >= config.z_split_min_span_m) &&
-                    (static_cast<double>(est) >= config.z_split_trigger_ratio * static_cast<double>(max_block_splats));
+                    (span_z >= 2.0 * std::max(0.0, config.z_split_min_floor_height_m)) &&
+                    (over_budget || (want_more_by_count && !can_xy)) &&
+                    ((min_xy <= 2.5 * min_ext) || (span_z >= 0.45 * min_xy));
                 if (!can_xy && !can_z) {
                     continue;
                 }
@@ -403,32 +505,68 @@ namespace geosun::splat::training::partition {
             WorkNode cur = std::move(leaves[pick]);
             leaves.erase(leaves.begin() + static_cast<std::ptrdiff_t>(pick));
 
+            const std::size_t cur_est = est_splats_for_node(cur);
+            const bool cur_over_budget =
+                (config.force_block_count == 0u) && (cur_est > split_threshold);
             const double span_x = cur.bmax.x - cur.bmin.x;
             const double span_y = cur.bmax.y - cur.bmin.y;
             const double span_z = cur.bmax.z - cur.bmin.z;
+            const double min_xy = std::min(span_x, span_y);
+            const double max_xy = std::max(span_x, span_y);
             const int primary_xy = (span_x >= span_y) ? 0 : 1;
             const int secondary_xy = 1 - primary_xy;
+            const bool can_x = span_x >= 2.0 * min_ext;
+            const bool can_y = span_y >= 2.0 * min_ext;
+            const bool can_xy = can_x || can_y;
 
-            int chosen_axis = -1;
-            double cut = 0.0;
-            double left_frac = 0.5;
-            if (choose_split_plane(cur, combined, primary_xy, config.macro_tile_align_m, min_ext,
-                                   /*require_valley=*/false, cut, left_frac)) {
-                chosen_axis = primary_xy;
-            } else if (choose_split_plane(cur, combined, secondary_xy, config.macro_tile_align_m, min_ext,
-                                          /*require_valley=*/false, cut, left_frac)) {
-                chosen_axis = secondary_xy;
-            } else if (span_z >= config.z_split_min_span_m &&
-                       choose_split_plane(cur, combined, 2, 0.0, 0.35 * config.z_split_min_span_m,
-                                          /*require_valley=*/true, cut, left_frac)) {
-                chosen_axis = 2;
-                any_z_split = true;
+            std::optional<SplitCandidate> chosen;
+            if (can_x && can_y && (max_xy / min_xy) < 1.8) {
+                auto cand_p = choose_xy_split_candidate(
+                    cur, combined, primary_xy, config.macro_tile_align_m, min_ext);
+                auto cand_s = choose_xy_split_candidate(
+                    cur, combined, secondary_xy, config.macro_tile_align_m, min_ext);
+                if (cand_s.has_value()) {
+                    cand_s->score *= 1.15;
+                }
+                if (cand_p.has_value() && cand_s.has_value()) {
+                    chosen = (cand_s->score < cand_p->score) ? cand_s : cand_p;
+                } else {
+                    chosen = cand_p.has_value() ? cand_p : cand_s;
+                }
+            } else {
+                chosen = choose_xy_split_candidate(
+                    cur, combined, primary_xy, config.macro_tile_align_m, min_ext);
+                if (!chosen.has_value()) {
+                    chosen = choose_xy_split_candidate(
+                        cur, combined, secondary_xy, config.macro_tile_align_m, min_ext);
+                }
             }
 
-            if (chosen_axis < 0) {
+            const bool z_eligible =
+                (span_z >= config.z_split_min_span_m) &&
+                (cur_over_budget || (want_more_by_count && !can_xy)) &&
+                ((min_xy <= 2.5 * min_ext) || (span_z >= 0.45 * min_xy));
+            if (z_eligible) {
+                const auto cand_z = choose_z_split_candidate(
+                    cur, combined,
+                    config.z_split_min_span_m,
+                    config.z_split_min_floor_height_m,
+                    config.z_split_valley_peak_ratio);
+                if (cand_z.has_value() &&
+                    (!chosen.has_value() || cand_z->score < chosen->score)) {
+                    chosen = cand_z;
+                }
+            }
+
+            if (!chosen.has_value()) {
                 cur.depth = config.max_recursion_depth;
                 leaves.push_back(std::move(cur));
                 continue;
+            }
+            const int chosen_axis = chosen->axis;
+            const double cut = chosen->cut;
+            if (chosen_axis == 2) {
+                any_z_split = true;
             }
 
             WorkNode left_node;
@@ -495,18 +633,29 @@ namespace geosun::splat::training::partition {
 
         populate_neighbor_flags(plan.blocks);
         for (auto& blk : plan.blocks) {
-            blk.halo_min.x = blk.core_min.x - config.halo_m;
-            blk.halo_max.x = blk.core_max.x + config.halo_m;
-            blk.halo_min.y = blk.core_min.y - config.halo_m;
-            blk.halo_max.y = blk.core_max.y + config.halo_m;
-            if (any_z_split) {
-                const double z_halo = std::min(config.halo_m, 0.25 * (blk.core_max.z - blk.core_min.z));
-                blk.halo_min.z = blk.has_neighbor_z_neg ? (blk.core_min.z - z_halo) : blk.core_min.z;
-                blk.halo_max.z = blk.has_neighbor_z_pos ? (blk.core_max.z + z_halo) : blk.core_max.z;
+            const double dx = blk.core_max.x - blk.core_min.x;
+            const double dy = blk.core_max.y - blk.core_min.y;
+            const double dz = blk.core_max.z - blk.core_min.z;
+            if (config.adaptive_halo && plan.blocks.size() > 1u) {
+                blk.halo_m = std::clamp(
+                    0.15 * std::min(dx, dy),
+                    std::min(4.0, config.halo_m),
+                    config.halo_m);
             } else {
-                const double z_margin = std::min(config.halo_m, 2.0);
-                blk.halo_min.z = blk.core_min.z - z_margin;
-                blk.halo_max.z = blk.core_max.z + z_margin;
+                blk.halo_m = config.halo_m;
+            }
+            const double ext_margin = std::min(blk.halo_m, 2.0);
+            blk.halo_min.x = blk.core_min.x - (blk.has_neighbor_x_neg ? blk.halo_m : ext_margin);
+            blk.halo_max.x = blk.core_max.x + (blk.has_neighbor_x_pos ? blk.halo_m : ext_margin);
+            blk.halo_min.y = blk.core_min.y - (blk.has_neighbor_y_neg ? blk.halo_m : ext_margin);
+            blk.halo_max.y = blk.core_max.y + (blk.has_neighbor_y_pos ? blk.halo_m : ext_margin);
+            if (any_z_split) {
+                const double z_in = std::min(blk.halo_m, 0.25 * dz);
+                blk.halo_min.z = blk.core_min.z - (blk.has_neighbor_z_neg ? z_in : ext_margin);
+                blk.halo_max.z = blk.core_max.z + (blk.has_neighbor_z_pos ? z_in : ext_margin);
+            } else {
+                blk.halo_min.z = blk.core_min.z - ext_margin;
+                blk.halo_max.z = blk.core_max.z + ext_margin;
             }
         }
         plan.plan_hash = compute_partition_plan_hash(plan);

@@ -216,13 +216,264 @@ namespace {
         EXPECT_EQ(zplan->blocks.size(), 2u);
         EXPECT_GT(zplan->blocks[0].core_max.z, 3.0);
         EXPECT_LT(zplan->blocks[0].core_max.z, 15.0);
-        // Exterior Z faces without a Z neighbor must not be halo-padded; interior Z halo is clamped.
-        EXPECT_DOUBLE_EQ(zplan->blocks[0].halo_min.z, 0.0);
-        EXPECT_DOUBLE_EQ(zplan->blocks[1].halo_max.z, 18.0);
+        // Exterior Z faces keep lightweight min(halo_m, 2.0) margin; interior Z halo is clamped.
+        EXPECT_DOUBLE_EQ(zplan->blocks[0].halo_min.z, -2.0);
+        EXPECT_DOUBLE_EQ(zplan->blocks[1].halo_max.z, 20.0);
         EXPECT_LE(zplan->blocks[0].halo_max.z - zplan->blocks[0].core_max.z,
                   0.25 * (zplan->blocks[0].core_max.z - zplan->blocks[0].core_min.z) + 1e-6);
         EXPECT_LE(zplan->blocks[1].core_min.z - zplan->blocks[1].halo_min.z,
                   0.25 * (zplan->blocks[1].core_max.z - zplan->blocks[1].core_min.z) + 1e-6);
+    }
+
+    TEST(PartitioningTest, CoreBudgetDecouplingAdaptiveHaloAndExteriorMargins) {
+        std::mt19937 rng(4242u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        std::vector<part::DensitySample> samples;
+        samples.reserve(4000);
+        for (int i = 0; i < 4000; ++i) {
+            samples.push_back({{u01(rng) * 100.0, u01(rng) * 100.0, u01(rng) * 8.0}, 1.0});
+        }
+
+        // 1. 100m x 100m uniform scene, 10M total splats, target=4.0M, max=5.8M, halo=10.0.
+        //    Core split threshold = min(5.8M, 4.0M * 1.15) = 4.6M => must split into >= 3 blocks.
+        part::PartitionPlannerConfig cfg;
+        cfg.macro_tile_align_m = 50.0;
+        cfg.halo_m = 10.0;
+        cfg.target_block_splats = 4'000'000u;
+        cfg.max_block_splats = 5'800'000u;
+
+        const auto plan = part::plan_scene_partition(
+            samples, {}, {0.0, 0.0, 0.0}, {100.0, 100.0, 8.0}, 10'000'000u, cfg);
+        ASSERT_TRUE(plan.has_value()) << plan.error();
+        EXPECT_GE(plan->blocks.size(), 3u);
+        EXPECT_FALSE(plan->has_z_split);
+
+        constexpr double kTol = 1e-9;
+        for (const auto& b : plan->blocks) {
+            EXPECT_LE(b.estimated_splats, 4'800'000u);
+            const double dx = b.core_max.x - b.core_min.x;
+            const double dy = b.core_max.y - b.core_min.y;
+            const double short_xy = std::min(dx, dy);
+            const double expected_halo = std::clamp(0.15 * short_xy, 4.0, 10.0);
+            EXPECT_NEAR(b.halo_m, expected_halo, kTol);
+            if (short_xy <= 50.0 + kTol) {
+                EXPECT_LT(b.halo_m, 10.0);
+            }
+
+            const double ext_margin = std::min(b.halo_m, 2.0);
+            EXPECT_NEAR(b.core_min.x - b.halo_min.x, b.has_neighbor_x_neg ? b.halo_m : ext_margin, kTol);
+            EXPECT_NEAR(b.halo_max.x - b.core_max.x, b.has_neighbor_x_pos ? b.halo_m : ext_margin, kTol);
+            EXPECT_NEAR(b.core_min.y - b.halo_min.y, b.has_neighbor_y_neg ? b.halo_m : ext_margin, kTol);
+            EXPECT_NEAR(b.halo_max.y - b.core_max.y, b.has_neighbor_y_pos ? b.halo_m : ext_margin, kTol);
+            EXPECT_NEAR(b.core_min.z - b.halo_min.z, ext_margin, kTol);
+            EXPECT_NEAR(b.halo_max.z - b.core_max.z, ext_margin, kTol);
+        }
+
+        // 2. Explicit halo_m=2.5 with default adaptive_halo=true keeps floor = min(4.0, 2.5) = 2.5.
+        part::PartitionPlannerConfig small_halo_cfg = cfg;
+        small_halo_cfg.halo_m = 2.5;
+        const auto small_plan = part::plan_scene_partition(
+            samples, {}, {0.0, 0.0, 0.0}, {100.0, 100.0, 8.0}, 10'000'000u, small_halo_cfg);
+        ASSERT_TRUE(small_plan.has_value()) << small_plan.error();
+        ASSERT_GE(small_plan->blocks.size(), 3u);
+        for (const auto& b : small_plan->blocks) {
+            EXPECT_DOUBLE_EQ(b.halo_m, 2.5);
+            EXPECT_NEAR(b.core_min.z - b.halo_min.z, 2.0, kTol);
+            EXPECT_NEAR(b.halo_max.z - b.core_max.z, 2.0, kTol);
+        }
+
+        // 2b. Explicit adaptive_halo=false preserves full config.halo_m on interior faces across all blocks.
+        part::PartitionPlannerConfig fixed_halo_cfg = cfg;
+        fixed_halo_cfg.adaptive_halo = false;
+        const auto fixed_plan = part::plan_scene_partition(
+            samples, {}, {0.0, 0.0, 0.0}, {100.0, 100.0, 8.0}, 10'000'000u, fixed_halo_cfg);
+        ASSERT_TRUE(fixed_plan.has_value()) << fixed_plan.error();
+        ASSERT_GE(fixed_plan->blocks.size(), 3u);
+        for (const auto& b : fixed_plan->blocks) {
+            EXPECT_DOUBLE_EQ(b.halo_m, 10.0);
+            EXPECT_NEAR(b.core_min.x - b.halo_min.x, b.has_neighbor_x_neg ? 10.0 : 2.0, kTol);
+            EXPECT_NEAR(b.halo_max.x - b.core_max.x, b.has_neighbor_x_pos ? 10.0 : 2.0, kTol);
+            EXPECT_NEAR(b.core_min.y - b.halo_min.y, b.has_neighbor_y_neg ? 10.0 : 2.0, kTol);
+            EXPECT_NEAR(b.halo_max.y - b.core_max.y, b.has_neighbor_y_pos ? 10.0 : 2.0, kTol);
+        }
+
+        // 3. Empty-sample node splits cleanly without NaN/div-by-zero and never triggers Z-split.
+        const auto empty_plan = part::plan_scene_partition(
+            {}, {}, {0.0, 0.0, 0.0}, {100.0, 100.0, 16.0}, 10'000'000u, cfg);
+        ASSERT_TRUE(empty_plan.has_value()) << empty_plan.error();
+        EXPECT_GE(empty_plan->blocks.size(), 3u);
+        EXPECT_FALSE(empty_plan->has_z_split);
+        for (const auto& b : empty_plan->blocks) {
+            EXPECT_TRUE(std::isfinite(b.core_min.x) && std::isfinite(b.core_max.x));
+            EXPECT_TRUE(std::isfinite(b.halo_min.x) && std::isfinite(b.halo_max.x));
+            EXPECT_TRUE(std::isfinite(b.halo_m));
+        }
+    }
+
+    TEST(PartitioningTest, SoftGridAlignmentYieldsToLowDensityValleyAndDualAxisSelection) {
+        part::PartitionPlannerConfig cfg;
+        cfg.macro_tile_align_m = 50.0;
+        cfg.halo_m = 10.0;
+        cfg.min_block_extent_m = 20.0;
+        cfg.force_block_count = 2u;
+
+        // Low-discrepancy 2D R2 sequence avoids artificial empty-bin aliasing on 64-bin histograms.
+        auto r2_point = [](const int i) -> std::pair<double, double> {
+            constexpr double g1 = 0.7548776662466927;
+            constexpr double g2 = 0.5698402909980532;
+            const double ux = std::fmod(0.5 + g1 * static_cast<double>(i), 1.0);
+            const double uy = std::fmod(0.5 + g2 * static_cast<double>(i), 1.0);
+            return {ux, uy};
+        };
+
+        // 1. 120m x 80m scene with a dense wall centered on x=50m and an empty corridor at x=60m.
+        //    Cut must avoid the dense wall at x=50m and land near the valley x in [56, 64].
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(4400);
+            // Uniform background across [0, 120] x [0, 80] excluding the corridor [56.5, 63.5].
+            for (int i = 0; i < 4000; ++i) {
+                const auto [ux, uy] = r2_point(i);
+                const double x = ux * 120.0;
+                if (x >= 56.5 && x <= 63.5) {
+                    continue;
+                }
+                samples.push_back({{x, uy * 80.0, 2.0}, 1.0});
+            }
+            // Dense wall centered directly on the 50m macro grid line (balanced enough that x=60 stays in [0.3, 0.7]).
+            for (int i = 0; i < 800; ++i) {
+                const auto [ux, uy] = r2_point(i + 10000);
+                samples.push_back({{47.5 + ux * 5.0, uy * 80.0, 2.0}, 1.0});
+            }
+            const auto plan = part::plan_scene_partition(
+                samples, {}, {0.0, 0.0, 0.0}, {120.0, 80.0, 8.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            ASSERT_EQ(plan->blocks.size(), 2u);
+            const double cut_x = plan->blocks[0].core_max.x;
+            EXPECT_GT(cut_x, 56.0);
+            EXPECT_LT(cut_x, 64.0);
+            EXPECT_DOUBLE_EQ(plan->blocks[0].core_min.y, 0.0);
+            EXPECT_DOUBLE_EQ(plan->blocks[0].core_max.y, 80.0);
+        }
+
+        // 2. Uniform 120m x 80m scene: 20% soft alignment bonus snaps cut cleanly to x=50m.
+        {
+            std::vector<part::DensitySample> uniform;
+            uniform.reserve(4096);
+            for (int i = 0; i < 4096; ++i) {
+                const auto [ux, uy] = r2_point(i);
+                uniform.push_back({{ux * 120.0, uy * 80.0, 2.0}, 1.0});
+            }
+            const auto plan = part::plan_scene_partition(
+                uniform, {}, {0.0, 0.0, 0.0}, {120.0, 80.0, 8.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            ASSERT_EQ(plan->blocks.size(), 2u);
+            EXPECT_NEAR(plan->blocks[0].core_max.x, 50.0, 1e-6);
+        }
+
+        // 3. 100m x 90m scene (aspect < 1.8) with a zero-density gap at Y=45m and uniform X:
+        //    dual-axis scoring picks the Y cut over the slightly longer X axis.
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(4096);
+            for (int i = 0; i < 4096; ++i) {
+                const auto [ux, uy] = r2_point(i);
+                const double y = uy * 90.0;
+                if (y >= 41.0 && y <= 49.0) {
+                    continue;
+                }
+                samples.push_back({{ux * 100.0, y, 2.0}, 1.0});
+            }
+            const auto plan = part::plan_scene_partition(
+                samples, {}, {0.0, 0.0, 0.0}, {100.0, 90.0, 8.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            ASSERT_EQ(plan->blocks.size(), 2u);
+            EXPECT_DOUBLE_EQ(plan->blocks[0].core_min.x, 0.0);
+            EXPECT_DOUBLE_EQ(plan->blocks[0].core_max.x, 100.0);
+            const double cut_y = plan->blocks[0].core_max.y;
+            EXPECT_GT(cut_y, 41.0);
+            EXPECT_LT(cut_y, 49.0);
+        }
+    }
+
+    TEST(PartitioningTest, BimodalMultiFloorZSplitTriggersBeforeXYExhaustionAndRejectsUnimodalOutdoor) {
+        std::mt19937 rng(7331u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+        part::PartitionPlannerConfig cfg;
+        cfg.macro_tile_align_m = 50.0;
+        cfg.halo_m = 10.0;
+        cfg.min_block_extent_m = 20.0;
+        cfg.target_block_splats = 4'000'000u;
+        cfg.max_block_splats = 5'800'000u;
+
+        // Case A (multi-floor, XY > 40m so XY IS splittable, min_xy=50 <= 2.5*min_ext=50):
+        // 50m x 50m x 16m building with dense floors z in [0, 2.5] and [12.5, 15.5], empty shaft between.
+        {
+            std::vector<part::DensitySample> multifloor;
+            multifloor.reserve(4000);
+            for (int i = 0; i < 2000; ++i) {
+                multifloor.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, u01(rng) * 2.5}, 1.0});
+                multifloor.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, 12.5 + u01(rng) * 3.0}, 1.0});
+            }
+            const auto plan = part::plan_scene_partition(
+                multifloor, {}, {0.0, 0.0, 0.0}, {50.0, 50.0, 16.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_TRUE(plan->has_z_split);
+            ASSERT_EQ(plan->blocks.size(), 2u);
+            const double cut_z = plan->blocks[0].core_max.z;
+            EXPECT_GE(cut_z, 3.2);
+            EXPECT_LE(cut_z, 12.5);
+            EXPECT_GE(plan->blocks[0].core_max.z - plan->blocks[0].core_min.z, 3.2);
+            EXPECT_GE(plan->blocks[1].core_max.z - plan->blocks[1].core_min.z, 3.2);
+            // Exterior Z faces keep min(blk.halo_m, 2.0) = 2.0 margin.
+            EXPECT_DOUBLE_EQ(plan->blocks[0].halo_min.z, -2.0);
+            EXPECT_DOUBLE_EQ(plan->blocks[1].halo_max.z, 18.0);
+        }
+
+        // Case A2 (tall wide building triggering via span_z >= 0.45 * min(span_x, span_y)):
+        // 60m x 60m x 28m (min_xy=60 > 50, span_z=28 >= 27).
+        {
+            std::vector<part::DensitySample> tall_multifloor;
+            tall_multifloor.reserve(4000);
+            for (int i = 0; i < 2000; ++i) {
+                tall_multifloor.push_back({{u01(rng) * 60.0, u01(rng) * 60.0, u01(rng) * 3.0}, 1.0});
+                tall_multifloor.push_back({{u01(rng) * 60.0, u01(rng) * 60.0, 24.0 + u01(rng) * 3.5}, 1.0});
+            }
+            const auto plan = part::plan_scene_partition(
+                tall_multifloor, {}, {0.0, 0.0, 0.0}, {60.0, 60.0, 28.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_TRUE(plan->has_z_split);
+            ASSERT_EQ(plan->blocks.size(), 2u);
+            const double cut_z = plan->blocks[0].core_max.z;
+            EXPECT_GE(cut_z, 3.2);
+            EXPECT_LE(cut_z, 24.8);
+        }
+
+        // Case B (Review Focus #4 — unimodal outdoor ground + continuous decaying tree canopy):
+        // 50m x 50m x 16m outdoor block must NOT falsely Z-split.
+        {
+            std::vector<part::DensitySample> outdoor;
+            outdoor.reserve(5000);
+            for (int i = 0; i < 3000; ++i) {
+                outdoor.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, u01(rng) * 2.0}, 1.0});
+            }
+            // Monotonically decaying continuous canopy from z=2 to z=16 (exponential rejection sampling).
+            int canopy_added = 0;
+            while (canopy_added < 2000) {
+                const double z = 2.0 + u01(rng) * 14.0;
+                const double accept_p = std::exp(-(z - 2.0) / 5.0);
+                if (u01(rng) <= accept_p) {
+                    outdoor.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, z}, 1.0});
+                    ++canopy_added;
+                }
+            }
+            const auto plan = part::plan_scene_partition(
+                outdoor, {}, {0.0, 0.0, 0.0}, {50.0, 50.0, 16.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_FALSE(plan->has_z_split);
+            EXPECT_GE(plan->blocks.size(), 2u);
+        }
     }
 
     TEST(PartitioningTest, O1CameraAssignmentBoundedMultiplicityAndNoStarvation) {
