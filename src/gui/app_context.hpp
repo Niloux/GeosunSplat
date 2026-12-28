@@ -95,6 +95,15 @@ namespace geosun::splat::gui {
         // Outliner filters
         bool outliner_only_val = false;
         char outliner_cam_search[128]{};
+        int outliner_list_tab = 0; // 0 = Cameras, 1 = Partition Blocks
+
+        // Spatial partition UI & overlay state
+        bool follow_active_partition_block = false;
+        int selected_partition_block_idx = -1;
+        int hovered_partition_block_idx = -1;
+        uint64_t last_seen_partition_stage_epoch = 0;
+        bool rad_suspended_for_mesh = false;
+        bool partition_blocks_collapsed_studio = false;
 
         // Loss & telemetry curve view controls
         std::array<bool, telemetry::kLossChannelCount> plot_loss_visible = {
@@ -154,6 +163,7 @@ namespace geosun::splat::gui {
             bool was_open = false;
             bool settings_only = false;
             bool conflict_attached_resume = false;
+            bool conflict_attached_partition_resume = false;
             app::RunOptions options_backup{};
             std::filesystem::path resume_path_backup;
             std::optional<app::CheckpointPeekInfo> resume_info_backup;
@@ -161,7 +171,7 @@ namespace geosun::splat::gui {
             std::optional<geosun::splat::core::param::TrainingParameters> pre_resume_params_backup_snap;
             char output_dir_buf[1024]{};
             char output_stem_buf[128]{};
-            int conflict_action = 0; // 0 = timestamped subdir, 1 = resume from dir ckpt, 2 = overwrite
+            int conflict_action = 0; // 0 = timestamped subdir, 1 = resume LFKP ckpt, 2 = overwrite, 3 = resume partition_state
             std::filesystem::path inspected_dir;
             app::OutputDirInspection inspection{};
             std::filesystem::path preview_timestamp_dir;

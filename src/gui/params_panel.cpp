@@ -291,15 +291,23 @@ namespace geosun::splat::gui {
     int ParamsPanel::countModifiedOnPage(
         LabParamPage page,
         const TrainParams& params,
-        const TrainParams& defaults) const {
+        const TrainParams& defaults,
+        const app::RunOptions* run_options) const {
         const auto& opt = params.optimization;
         const auto& def_opt = defaults.optimization;
         const auto& ds = params.dataset;
         const auto& def_ds = defaults.dataset;
 
         switch (page) {
-        case LabParamPage::RunData:
-            return (opt.iterations != def_opt.iterations) +
+        case LabParamPage::RunData: {
+            int part_mods = 0;
+            if (run_options) {
+                part_mods += (run_options->partition_mode != app::PartitionRunMode::Auto) ? 1 : 0;
+                part_mods += run_options->partition_holdout_eval_views ? 1 : 0;
+                part_mods += run_options->partition_config_override.has_value() ? 1 : 0;
+            }
+            return part_mods +
+                   (opt.iterations != def_opt.iterations) +
                    (opt.max_cap != def_opt.max_cap) +
                    floatDiff(opt.steps_scaler, def_opt.steps_scaler) +
                    (opt.full_budget_schedule != def_opt.full_budget_schedule) +
@@ -322,6 +330,7 @@ namespace geosun::splat::gui {
                    (opt.eval_mask_report != def_opt.eval_mask_report) +
                    (opt.save_steps != def_opt.save_steps) +
                    (opt.keep_all_checkpoints != def_opt.keep_all_checkpoints);
+        }
 
         case LabParamPage::Supervision:
             return (opt.mask_mode != def_opt.mask_mode) +
@@ -420,12 +429,13 @@ namespace geosun::splat::gui {
 
     int ParamsPanel::countTotalModified(
         const TrainParams& params,
-        const TrainParams& defaults) const {
-        return countModifiedOnPage(LabParamPage::RunData, params, defaults) +
-               countModifiedOnPage(LabParamPage::Supervision, params, defaults) +
-               countModifiedOnPage(LabParamPage::Appearance, params, defaults) +
-               countModifiedOnPage(LabParamPage::DensityRoi, params, defaults) +
-               countModifiedOnPage(LabParamPage::LossOptim, params, defaults);
+        const TrainParams& defaults,
+        const app::RunOptions* run_options) const {
+        return countModifiedOnPage(LabParamPage::RunData, params, defaults, run_options) +
+               countModifiedOnPage(LabParamPage::Supervision, params, defaults, run_options) +
+               countModifiedOnPage(LabParamPage::Appearance, params, defaults, run_options) +
+               countModifiedOnPage(LabParamPage::DensityRoi, params, defaults, run_options) +
+               countModifiedOnPage(LabParamPage::LossOptim, params, defaults, run_options);
     }
 
     bool ParamsPanel::drawLabInspectorPage(
@@ -478,7 +488,7 @@ namespace geosun::splat::gui {
         // Top search bar + "仅改 (N)" cross-page diff filter
         const ImGuiStyle& st = ImGui::GetStyle();
         const float avail_w = ImGui::GetContentRegionAvail().x;
-        const int total_mods = countTotalModified(params, defaults);
+        const int total_mods = countTotalModified(params, defaults, &run_options);
         const std::string diff_lbl = total_mods > 0 ? std::format("仅改 ({})", total_mods) : "仅改";
         const float only_mod_w = std::max(52.0f * dpi_scale, ImGui::CalcTextSize(diff_lbl.c_str()).x + st.FramePadding.x * 1.8f);
         const float search_w = std::max(72.0f * dpi_scale, avail_w - only_mod_w - st.ItemSpacing.x);
@@ -571,6 +581,9 @@ namespace geosun::splat::gui {
                 run_options.eval_mode = session.eval_mode();
                 run_options.eval_interval = 5000;
                 run_options.apply_eval_policy = params.optimization.eval_steps.empty();
+                run_options.partition_mode = app::PartitionRunMode::Auto;
+                run_options.partition_holdout_eval_views = false;
+                run_options.partition_config_override.reset();
                 render_settings.show_skybox = (params.optimization.bg_mode == BgMode::Skybox);
                 render_settings.enable_sb = (params.optimization.sb_lobes > 0);
                 render_settings.apply_ppisp = params.optimization.ppisp_active();
@@ -997,6 +1010,245 @@ namespace geosun::splat::gui {
                 bool_row("保留全部快照", "keep_all_checkpoints", opt.keep_all_checkpoints, def_opt.keep_all_checkpoints,
                          "保留所有保存步数的检查点而非仅保留最新");
                 ImGui::EndTable();
+            }
+
+            // Collapsible Spatial Partitioning Advanced Parameters (Lab mode only)
+            {
+                const bool part_mod = (run_options.partition_mode != app::PartitionRunMode::Auto) ||
+                                      run_options.partition_holdout_eval_views ||
+                                      run_options.partition_config_override.has_value();
+                const bool show_part_section =
+                    !searching ||
+                    matchFilter("空间分块高级参数", "partition block halo stage1 stage2 proxy", query, only_modified_, part_mod);
+                if (show_part_section) {
+                    ImGui::Spacing();
+                    const ImGuiTreeNodeFlags pflags =
+                        ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_SpanAvailWidth |
+                        (part_mod || searching ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+                    if (ImGui::TreeNodeEx("空间分块高级参数 (Partition)##LabPartTree", pflags)) {
+                        any_rendered = true;
+                        std::string pnote;
+                        const auto default_part_cfg = [&]() {
+                            app::RunOptions tmp = run_options;
+                            tmp.partition_config_override.reset();
+                            return session.resolvePartitionRunConfig(tmp, &pnote);
+                        }();
+                        auto ensure_override = [&]() -> geosun::splat::training::partition::PartitionRunConfig& {
+                            if (!run_options.partition_config_override.has_value()) {
+                                run_options.partition_config_override = default_part_cfg;
+                            }
+                            return *run_options.partition_config_override;
+                        };
+
+                        const auto active_cfg = run_options.partition_config_override.value_or(default_part_cfg);
+                        if (ImGui::BeginTable("##TblLabPart", 2, ImGuiTableFlags_SizingStretchProp)) {
+                            ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.48f);
+                            ImGui::TableSetupColumn("C", ImGuiTableColumnFlags_WidthStretch, 0.52f);
+
+                            {
+                                const bool m = (run_options.partition_mode != app::PartitionRunMode::Auto);
+                                drawPropertyLabel("分块模式", "自动沿用 scene_policy；可强制分块或强制单块", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_mode", m, lock_training_params, true,
+                                    [&]() {
+                                        constexpr const char* kModes[3] = {"自动 (推荐)", "强制分块", "强制单块"};
+                                        int idx = static_cast<int>(run_options.partition_mode);
+                                        if (theme::combo("##pm", &idx, kModes, 3)) {
+                                            run_options.partition_mode = static_cast<app::PartitionRunMode>(std::clamp(idx, 0, 2));
+                                        }
+                                    },
+                                    [&]() { run_options.partition_mode = app::PartitionRunMode::Auto; });
+                            }
+                            {
+                                const bool m = run_options.partition_holdout_eval_views;
+                                drawPropertyLabel("留出验证视角", "分块模式下按 test_every 留出 1/N 视角供训后评测", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_holdout", m, lock_training_params, false,
+                                    [&]() { theme::toggleSwitch("##ph", &run_options.partition_holdout_eval_views); },
+                                    [&]() { run_options.partition_holdout_eval_views = false; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.force_block_count != default_part_cfg.force_block_count;
+                                drawPropertyLabel("强制块数", "0 = 按单块点数预算自动划分；>1 强制划分目标块数", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_fbc", m, lock_training_params, true,
+                                    [&]() {
+                                        int v = static_cast<int>(active_cfg.force_block_count);
+                                        if (ImGui::DragInt("##fbc", &v, 1.0f, 0, 64, v == 0 ? "自动 (0)" : "%d 块")) {
+                                            ensure_override().force_block_count = static_cast<std::size_t>(std::clamp(v, 0, 64));
+                                        }
+                                    },
+                                    [&]() { ensure_override().force_block_count = default_part_cfg.force_block_count; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.target_block_splats != default_part_cfg.target_block_splats;
+                                drawPropertyLabel("单块目标点数 (M)", "内容感知切块目标高斯数（百万）", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_tgt", m, lock_training_params, true,
+                                    [&]() {
+                                        float vm = static_cast<float>(active_cfg.target_block_splats) * 1.0e-6f;
+                                        if (ImGui::DragFloat("##ptgt", &vm, 0.1f, 0.25f, 12.0f, "%.2f M")) {
+                                            auto& ov = ensure_override();
+                                            ov.target_block_splats = static_cast<std::size_t>(std::llround(std::clamp(vm, 0.25f, 12.0f) * 1.0e6));
+                                            ov.max_block_splats = std::max(ov.max_block_splats, ov.target_block_splats);
+                                        }
+                                    },
+                                    [&]() { ensure_override().target_block_splats = default_part_cfg.target_block_splats; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.max_block_splats != default_part_cfg.max_block_splats;
+                                drawPropertyLabel("单块硬上限 (M)", "超过该阈值触发继续拆分（百万）", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_max", m, lock_training_params, true,
+                                    [&]() {
+                                        float vm = static_cast<float>(active_cfg.max_block_splats) * 1.0e-6f;
+                                        if (ImGui::DragFloat("##pmax", &vm, 0.1f, 0.25f, 16.0f, "%.2f M")) {
+                                            auto& ov = ensure_override();
+                                            ov.max_block_splats = static_cast<std::size_t>(std::llround(std::clamp(vm, 0.25f, 16.0f) * 1.0e6));
+                                            ov.target_block_splats = std::min(ov.target_block_splats, ov.max_block_splats);
+                                        }
+                                    },
+                                    [&]() { ensure_override().max_block_splats = default_part_cfg.max_block_splats; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               floatDiff(static_cast<float>(active_cfg.macro_tile_align_m), static_cast<float>(default_part_cfg.macro_tile_align_m));
+                                drawPropertyLabel("宏瓦片对齐 (m)", "优先贴齐 OSGB 宏瓦片倍数边界", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_align", m, lock_training_params, true,
+                                    [&]() {
+                                        float v = static_cast<float>(active_cfg.macro_tile_align_m);
+                                        if (ImGui::DragFloat("##palign", &v, 1.0f, 10.0f, 200.0f, "%.0f m")) {
+                                            ensure_override().macro_tile_align_m = std::clamp<double>(v, 10.0, 200.0);
+                                        }
+                                    },
+                                    [&]() { ensure_override().macro_tile_align_m = default_part_cfg.macro_tile_align_m; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               floatDiff(static_cast<float>(active_cfg.halo_m), static_cast<float>(default_part_cfg.halo_m));
+                                drawPropertyLabel("Halo 缓冲宽 (m)", "块边界外扩过渡带宽度", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_halo", m, lock_training_params, true,
+                                    [&]() {
+                                        float v = static_cast<float>(active_cfg.halo_m);
+                                        if (ImGui::DragFloat("##phalo", &v, 0.5f, 2.0f, 30.0f, "%.1f m")) {
+                                            ensure_override().halo_m = std::clamp<double>(v, 2.0, 30.0);
+                                        }
+                                    },
+                                    [&]() { ensure_override().halo_m = default_part_cfg.halo_m; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               floatDiff(static_cast<float>(active_cfg.min_block_extent_m), static_cast<float>(default_part_cfg.min_block_extent_m));
+                                drawPropertyLabel("最小块边长 (m)", "允许拆分的最小水平块尺寸", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_minext", m, lock_training_params, true,
+                                    [&]() {
+                                        float v = static_cast<float>(active_cfg.min_block_extent_m);
+                                        if (ImGui::DragFloat("##pminext", &v, 0.5f, 4.0f, 50.0f, "%.1f m")) {
+                                            ensure_override().min_block_extent_m = std::clamp<double>(v, 4.0, 50.0);
+                                        }
+                                    },
+                                    [&]() { ensure_override().min_block_extent_m = default_part_cfg.min_block_extent_m; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.stage1_iterations != default_part_cfg.stage1_iterations;
+                                drawPropertyLabel("Stage 1 步数", "全局外观与粗糙脚手架迭代步数", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_s1it", m, lock_training_params, true,
+                                    [&]() {
+                                        int v = static_cast<int>(active_cfg.stage1_iterations);
+                                        if (ImGui::DragInt("##ps1it", &v, 500.0f, 1000, 40000)) {
+                                            ensure_override().stage1_iterations = static_cast<std::size_t>(std::clamp(v, 1000, 40000));
+                                        }
+                                    },
+                                    [&]() { ensure_override().stage1_iterations = default_part_cfg.stage1_iterations; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.stage1_max_width != default_part_cfg.stage1_max_width;
+                                drawPropertyLabel("Stage 1 最大宽", "Stage 1 图像最大边长 (px)", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_s1w", m, lock_training_params, true,
+                                    [&]() {
+                                        int v = active_cfg.stage1_max_width;
+                                        if (ImGui::DragInt("##ps1w", &v, 64.0f, 256, 2048, "%d px")) {
+                                            ensure_override().stage1_max_width = std::clamp(v, 256, 2048);
+                                        }
+                                    },
+                                    [&]() { ensure_override().stage1_max_width = default_part_cfg.stage1_max_width; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.stage2_explicit_block_iters != default_part_cfg.stage2_explicit_block_iters;
+                                drawPropertyLabel("Stage 2 固定步数", "0 = 按块内相机数自适应线性分配", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_s2exp", m, lock_training_params, true,
+                                    [&]() {
+                                        int v = static_cast<int>(active_cfg.stage2_explicit_block_iters);
+                                        if (ImGui::DragInt("##ps2exp", &v, 500.0f, 0, 100000, v == 0 ? "自适应 (0)" : "%d 步")) {
+                                            ensure_override().stage2_explicit_block_iters = static_cast<std::size_t>(std::clamp(v, 0, 100000));
+                                        }
+                                    },
+                                    [&]() { ensure_override().stage2_explicit_block_iters = default_part_cfg.stage2_explicit_block_iters; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.max_proxy_splats != default_part_cfg.max_proxy_splats;
+                                drawPropertyLabel("冻结代理点数", "每块外围静态背景代理高斯上限", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_proxy", m, lock_training_params, true,
+                                    [&]() {
+                                        int v = static_cast<int>(active_cfg.max_proxy_splats);
+                                        if (ImGui::DragInt("##pproxy", &v, 10000.0f, 0, 1000000)) {
+                                            ensure_override().max_proxy_splats = static_cast<std::size_t>(std::clamp(v, 0, 1000000));
+                                        }
+                                    },
+                                    [&]() { ensure_override().max_proxy_splats = default_part_cfg.max_proxy_splats; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.stage2_bilateral_mode != default_part_cfg.stage2_bilateral_mode;
+                                drawPropertyLabel("Stage 2 曝光网格", "默认禁用（仅用冻结 Stage 1 全局 PPISP 防块间色偏）", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_bilat", m, lock_training_params, true,
+                                    [&]() {
+                                        constexpr const char* kBModes[3] = {"ZeroDcOnly", "Disabled (推荐)", "Unconstrained"};
+                                        int idx = static_cast<int>(active_cfg.stage2_bilateral_mode);
+                                        if (theme::combo("##pbilat", &idx, kBModes, 3)) {
+                                            ensure_override().stage2_bilateral_mode =
+                                                static_cast<geosun::splat::training::partition::Stage2BilateralMode>(std::clamp(idx, 0, 2));
+                                        }
+                                    },
+                                    [&]() { ensure_override().stage2_bilateral_mode = default_part_cfg.stage2_bilateral_mode; });
+                            }
+
+                            ImGui::EndTable();
+                        }
+
+                        if (!pnote.empty()) {
+                            ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                            ImGui::TextColored(theme::colors::kInfo, "%s", pnote.c_str());
+                            ImGui::PopFont();
+                        }
+                        if (part_mod) {
+                            ImGui::Spacing();
+                            if (ImGui::Button("恢复分块默认##LabResetPart", ImVec2(ImGui::GetContentRegionAvail().x, 0.0f))) {
+                                run_options.partition_mode = app::PartitionRunMode::Auto;
+                                run_options.partition_holdout_eval_views = false;
+                                run_options.partition_config_override.reset();
+                            }
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        }
+                        ImGui::TreePop();
+                    }
+                }
             }
 
             if (!searching && callbacks.on_open_run_settings) {

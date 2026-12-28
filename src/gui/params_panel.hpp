@@ -48,10 +48,12 @@ namespace geosun::splat::gui {
         int countModifiedOnPage(
             LabParamPage page,
             const geosun::splat::core::param::TrainingParameters& params,
-            const geosun::splat::core::param::TrainingParameters& defaults) const;
+            const geosun::splat::core::param::TrainingParameters& defaults,
+            const app::RunOptions* run_options = nullptr) const;
         int countTotalModified(
             const geosun::splat::core::param::TrainingParameters& params,
-            const geosun::splat::core::param::TrainingParameters& defaults) const;
+            const geosun::splat::core::param::TrainingParameters& defaults,
+            const app::RunOptions* run_options = nullptr) const;
         bool isSearchOrDiffActive() const noexcept { return search_buf_[0] != '\0' || only_modified_; }
         void clearSearchAndDiff() noexcept {
             search_buf_[0] = '\0';

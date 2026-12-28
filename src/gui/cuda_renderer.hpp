@@ -294,6 +294,7 @@ namespace geosun::splat::gui {
         double lastGpuRenderMs() const noexcept { return last_gpu_render_ms_; }
         bool hasPendingRadStreaming() const noexcept { return rad_streamer_.has_pending_uploads(); }
         void invalidatePointCloudCache() noexcept;
+        void releaseRadPool() noexcept;
         ViewerGpuMemory gpuMemoryBreakdown() const noexcept;
 
     private:

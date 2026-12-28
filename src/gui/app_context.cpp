@@ -117,6 +117,12 @@ namespace geosun::splat::gui {
         has_unexported_result = false;
         output_dir_confirmed_for_scene = false;
         run_options.output_dir.clear();
+        run_options.partition_config_override.reset();
+        outliner_list_tab = 0;
+        selected_partition_block_idx = -1;
+        hovered_partition_block_idx = -1;
+        last_seen_partition_stage_epoch = 0;
+        rad_suspended_for_mesh = false;
         resume_ckpt_path.clear();
         resume_ckpt_info.reset();
         pre_resume_params_backup.reset();
@@ -457,12 +463,22 @@ namespace geosun::splat::gui {
         }
         if (clean_existing && !opts.output_dir.empty()) {
             if (auto clean_res = app::RunArtifacts::clean_run_artifacts_for_overwrite(
-                    opts.output_dir, opts.output_stem, resume_ckpt);
+                    opts.output_dir, opts.output_stem, resume_ckpt, /*cleanup_partition_artifacts=*/true);
                 !clean_res) {
                 error_out = clean_res.error();
                 banner_error = error_out;
                 return false;
             }
+        }
+
+        // Release any active .rad VRAM streaming pool before launching training (protects 8 GB VRAM).
+        renderer.releaseRadPool();
+        rad_suspended_for_mesh = false;
+        selected_partition_block_idx = -1;
+        hovered_partition_block_idx = -1;
+        last_seen_partition_stage_epoch = 0;
+        if (resume_ckpt.empty() && session.willUsePartitioning(opts.partition_mode, policy_defaults.optimization.max_cap)) {
+            main_tab = 0;
         }
 
         run_options = opts;

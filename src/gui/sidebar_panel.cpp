@@ -1716,7 +1716,7 @@ namespace geosun::splat::gui {
                     const bool active = !searching && (rail_active_page == item.page);
                     const int mods = item.dataset_only
                                          ? ctx.params_panel.countModifiedOnPage(
-                                               item.page, ctx.session.params(), ctx.policy_defaults)
+                                               item.page, ctx.session.params(), ctx.policy_defaults, &ctx.run_options)
                                          : 0;
 
                     ImGui::SetCursorPosX(pad_x);

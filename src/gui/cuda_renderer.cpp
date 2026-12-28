@@ -338,6 +338,10 @@ namespace geosun::splat::gui {
         rad_streamer_.reset();
     }
 
+    void CudaViewportRenderer::releaseRadPool() noexcept {
+        rad_streamer_.reset();
+    }
+
     ViewerGpuMemory CudaViewportRenderer::gpuMemoryBreakdown() const noexcept {
         ViewerGpuMemory out{};
         size_t bytes = (d_pc_zbuffer_ != nullptr) ? (pc_zbuffer_pixels_ * sizeof(unsigned long long)) : 0u;

@@ -25,6 +25,17 @@ namespace geosun::splat::gui {
             std::snprintf(buf, sizeof(buf), "%s", utf8.c_str());
         }
 
+        void restore_partition_backup_if_attached(GuiAppContext& ctx) {
+            auto& st = ctx.start_train_modal;
+            if (!st.conflict_attached_partition_resume) {
+                return;
+            }
+            ctx.run_options.partition_mode = st.options_backup.partition_mode;
+            ctx.run_options.partition_holdout_eval_views = st.options_backup.partition_holdout_eval_views;
+            ctx.run_options.partition_config_override = st.options_backup.partition_config_override;
+            st.conflict_attached_partition_resume = false;
+        }
+
         void refresh_dir_inspection(GuiAppContext& ctx, bool user_changed_dir = false) {
             auto& st = ctx.start_train_modal;
             const std::filesystem::path dir = geosun::splat::core::utf8_to_path(st.output_dir_buf);
@@ -33,20 +44,45 @@ namespace geosun::splat::gui {
                     ctx.clearResumeCheckpoint(true);
                     st.conflict_attached_resume = false;
                 }
+                restore_partition_backup_if_attached(ctx);
                 st.conflict_action = 0;
             }
             st.inspected_dir = dir;
-            st.inspection = app::RunArtifacts::inspect_output_dir(dir);
+            const auto part_fps = ctx.session.computeCurrentPartitionFingerprints(ctx.run_options);
+            st.inspection = app::RunArtifacts::inspect_output_dir(dir, part_fps);
             st.preview_timestamp_dir = dir.empty() ? std::filesystem::path{} : app::RunArtifacts::make_timestamped_run_dir(dir);
             if (!st.inspection.has_any_artifacts) {
                 st.conflict_action = 0;
             } else if (st.conflict_action == 1 && (!st.inspection.checkpoint_info.has_value() || !st.inspection.checkpoint_info->valid)) {
                 st.conflict_action = 0;
+            } else if (st.conflict_action == 3) {
+                const auto compat = st.inspection.partition_info.compat;
+                if (!st.inspection.has_partition_artifacts ||
+                    compat == geosun::splat::training::partition::PartitionResumeCompat::DatasetMismatch ||
+                    compat == geosun::splat::training::partition::PartitionResumeCompat::Corrupted) {
+                    restore_partition_backup_if_attached(ctx);
+                    st.conflict_action = 0;
+                }
             }
         }
 
         std::string summarize_existing_artifacts(const app::OutputDirInspection& insp) {
             std::vector<std::string> parts;
+            if (insp.has_partition_artifacts) {
+                const auto& pi = insp.partition_info;
+                if (pi.has_plan && pi.total_blocks > 0) {
+                    parts.push_back(std::format(
+                        "分块进度 ({} · 已完成 {}/{} 块)",
+                        pi.stage1_done ? "Stage 1 已完成" : "Stage 1 未完成",
+                        pi.completed_blocks, pi.total_blocks));
+                } else if (pi.stage1_done) {
+                    parts.emplace_back("分块进度 (Stage 1 已完成)");
+                } else if (pi.has_manifest) {
+                    parts.emplace_back("tiles_manifest.json");
+                } else {
+                    parts.emplace_back("partition_state/");
+                }
+            }
             if (insp.has_log)
                 parts.emplace_back(app::RunArtifacts::kRunLogFileName);
             if (insp.has_config)
@@ -65,7 +101,7 @@ namespace geosun::splat::gui {
                 }
             }
             if (insp.has_models)
-                parts.emplace_back("已有 PLY/SOG 模型");
+                parts.emplace_back("已有 PLY/SOG/RAD 模型");
 
             std::string out;
             for (size_t i = 0; i < parts.size(); ++i) {
@@ -104,6 +140,7 @@ namespace geosun::splat::gui {
                 }
             }
             st.conflict_attached_resume = false;
+            st.conflict_attached_partition_resume = false;
             st.was_open = false;
         }
     } // namespace
@@ -118,6 +155,7 @@ namespace geosun::splat::gui {
         st.inline_error.clear();
 
         st.conflict_attached_resume = false;
+        st.conflict_attached_partition_resume = false;
         st.options_backup = ctx.run_options;
         st.resume_path_backup = ctx.resume_ckpt_path;
         st.resume_info_backup = ctx.resume_ckpt_info;
@@ -244,8 +282,89 @@ namespace geosun::splat::gui {
             }
         }
 
+        // 1.5. Spatial Partition Routing Card
+        std::string routing_warn;
+        const auto part_decision = ctx.session.evaluateEffectivePartitionPolicy(
+            ctx.run_options.partition_mode, ctx.policy_defaults.optimization.max_cap, &routing_warn);
+        std::string part_cfg_note;
+        const auto resolved_part_cfg = ctx.session.resolvePartitionRunConfig(ctx.run_options, &part_cfg_note);
+        {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.085f, 0.095f, 0.112f, 0.72f));
+            ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kBorderSubtle);
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f * dpi);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * dpi, 10.0f * dpi));
+            ImGui::BeginChild("##PartRouteCard", ImVec2(-1.0f, 0.0f),
+                              ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                              ImGuiWindowFlags_NoScrollbar);
+            {
+                if (ctx.fonts.ui_semibold)
+                    ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+                ImGui::TextUnformatted("训练规模与空间分块策略");
+                if (ctx.fonts.ui_semibold)
+                    ImGui::PopFont();
+
+                ImGui::SameLine();
+                const char* badge_txt = part_decision.use_partitioning ? "空间分块" : "单块快速";
+                const ImVec4 badge_col = part_decision.use_partitioning ? theme::colors::kAccent : theme::colors::kSuccess;
+                theme::statusBadge(badge_txt, badge_col);
+
+                ImGui::PushFont(ctx.fonts.mono ? ctx.fonts.mono : nullptr, theme::kFontSizeSmall);
+                ImGui::TextColored(
+                    theme::colors::kTextSecondary,
+                    "显存 %.1f GB · 预估容量 %s · 单卡上限 %s",
+                    part_decision.vram_gb,
+                    theme::formatCount(static_cast<int64_t>(part_decision.estimated_scene_cap)).c_str(),
+                    theme::formatCount(static_cast<int64_t>(part_decision.single_gpu_max_cap)).c_str());
+                ImGui::PopFont();
+
+                ImGui::Spacing();
+                ImGui::BeginDisabled(training_locked);
+                constexpr const char* kPartModes[3] = {"自动（推荐）", "强制分块", "强制单块"};
+                int pmode = static_cast<int>(ctx.run_options.partition_mode);
+                const float seg_w = std::min(ImGui::GetContentRegionAvail().x, 300.0f * dpi);
+                if (theme::segmentedToggle("##ModalPartMode", kPartModes, 3, &pmode, 0.0f, nullptr, nullptr, seg_w)) {
+                    ctx.run_options.partition_mode = static_cast<app::PartitionRunMode>(std::clamp(pmode, 0, 2));
+                    restore_partition_backup_if_attached(ctx);
+                    refresh_dir_inspection(ctx, false);
+                }
+                ImGui::EndDisabled();
+
+                ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                if (part_decision.use_partitioning) {
+                    const std::string detail = (resolved_part_cfg.force_block_count > 0)
+                                                   ? std::format("将启用空间分块（目标 {} 块 · 单块上限 {:.1f}M · Halo {:.1f}m）",
+                                                                 resolved_part_cfg.force_block_count,
+                                                                 static_cast<double>(resolved_part_cfg.max_block_splats) * 1.0e-6,
+                                                                 resolved_part_cfg.halo_m)
+                                                   : std::format("将启用空间分块（单块目标 {:.1f}M · 上限 {:.1f}M · Halo {:.1f}m）",
+                                                                 static_cast<double>(resolved_part_cfg.target_block_splats) * 1.0e-6,
+                                                                 static_cast<double>(resolved_part_cfg.max_block_splats) * 1.0e-6,
+                                                                 resolved_part_cfg.halo_m);
+                    ImGui::TextColored(theme::colors::kTextMuted, "%s", detail.c_str());
+                    if (!part_cfg_note.empty()) {
+                        ImGui::TextColored(theme::colors::kInfo, "%s", part_cfg_note.c_str());
+                    }
+                } else if (!routing_warn.empty()) {
+                    ImGui::TextColored(theme::colors::kWarning, "%s", routing_warn.c_str());
+                } else {
+                    ImGui::TextColored(theme::colors::kTextMuted, "当前场景可由单卡完整承载，将走单块快速通道。");
+                }
+                ImGui::PopFont();
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+        }
+
         // 2. Existing Artifacts Conflict Card
         const bool has_valid_dir_ckpt = st.inspection.checkpoint_info.has_value() && st.inspection.checkpoint_info->valid;
+        const auto& pi = st.inspection.partition_info;
+        const bool part_resume_blocked =
+            st.inspection.has_partition_artifacts &&
+            (pi.compat == geosun::splat::training::partition::PartitionResumeCompat::DatasetMismatch ||
+             pi.compat == geosun::splat::training::partition::PartitionResumeCompat::Corrupted);
+        const bool has_resumable_partition = st.inspection.has_partition_artifacts && !part_resume_blocked;
         if (st.inspection.has_any_artifacts && !training_locked) {
             ImGui::Spacing();
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.145f, 0.125f, 0.075f, 0.55f));
@@ -269,11 +388,18 @@ namespace geosun::splat::gui {
                 ImGui::PopStyleColor();
                 ImGui::PopFont();
 
+                if (part_resume_blocked && !pi.status_detail.empty()) {
+                    ImGui::Spacing();
+                    ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                    ImGui::TextColored(theme::colors::kDanger, "%s", pi.status_detail.c_str());
+                    ImGui::PopFont();
+                }
+
                 if (st.settings_only) {
                     ImGui::Spacing();
                     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
                     ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kTextMuted);
-                    ImGui::TextWrapped("开始训练时将提示选择新建时间戳子目录、从检查点续训或覆盖当前目录。");
+                    ImGui::TextWrapped("开始训练时将提示选择新建时间戳子目录、断点续训或覆盖当前目录。");
                     ImGui::PopStyleColor();
                     ImGui::PopFont();
                     if (has_valid_dir_ckpt) {
@@ -299,6 +425,7 @@ namespace geosun::splat::gui {
                             ctx.clearResumeCheckpoint(true);
                             st.conflict_attached_resume = false;
                         }
+                        restore_partition_backup_if_attached(ctx);
                         st.inline_error.clear();
                     }
                     if (st.conflict_action == 0 && !st.preview_timestamp_dir.empty()) {
@@ -311,12 +438,57 @@ namespace geosun::splat::gui {
                         ImGui::Unindent(24.0f * dpi);
                     }
 
+                    if (has_resumable_partition) {
+                        const std::string part_lbl =
+                            (pi.has_plan && pi.total_blocks > 0)
+                                ? std::format("继续分块续训（{} · 已完成 {}/{} 块）",
+                                              pi.stage1_done ? "Stage 1 已完成" : "从 Stage 1 继续",
+                                              pi.completed_blocks, pi.total_blocks)
+                                : std::string("继续分块续训（复用已有 partition_state/）");
+                        if (ImGui::RadioButton(part_lbl.c_str(), &st.conflict_action, 3)) {
+                            if (st.conflict_attached_resume) {
+                                ctx.clearResumeCheckpoint(true);
+                                st.conflict_attached_resume = false;
+                            }
+                            if (!ctx.session.willUsePartitioning(
+                                    ctx.run_options.partition_mode, ctx.policy_defaults.optimization.max_cap)) {
+                                ctx.run_options.partition_mode = app::PartitionRunMode::ForcePartition;
+                            }
+                            if (pi.saved_run_config.has_value()) {
+                                ctx.run_options.partition_config_override = *pi.saved_run_config;
+                                if (pi.saved_holdout_eval_views.has_value()) {
+                                    ctx.run_options.partition_holdout_eval_views = *pi.saved_holdout_eval_views;
+                                }
+                            }
+                            st.conflict_attached_partition_resume = true;
+                            st.inline_error.clear();
+                            refresh_dir_inspection(ctx, false);
+                        }
+                        if (st.conflict_action == 3) {
+                            ImGui::Indent(24.0f * dpi);
+                            ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                            if (pi.compat == geosun::splat::training::partition::PartitionResumeCompat::ExactResume) {
+                                ImGui::TextColored(
+                                    theme::colors::kInfo,
+                                    "%s",
+                                    pi.has_saved_run_config
+                                        ? "已自动还原上次分块配置，将直接跳过已完成阶段与分块。"
+                                        : "指纹完全匹配，将直接从上次中断的分块接续训练。");
+                            } else if (!pi.status_detail.empty()) {
+                                ImGui::TextColored(theme::colors::kWarning, "%s", pi.status_detail.c_str());
+                            }
+                            ImGui::PopFont();
+                            ImGui::Unindent(24.0f * dpi);
+                        }
+                    }
+
                     if (has_valid_dir_ckpt) {
                         const auto& ci = *st.inspection.checkpoint_info;
                         const std::string res_lbl = std::format(
                             "从该目录检查点续训 (Iter {} · {} 高斯)",
                             ci.iteration, theme::formatCount(static_cast<int64_t>(ci.num_gaussians)));
                         if (ImGui::RadioButton(res_lbl.c_str(), &st.conflict_action, 1)) {
+                            restore_partition_backup_if_attached(ctx);
                             std::string err;
                             if (!ctx.setResumeCheckpoint(st.inspection.checkpoint_path, err)) {
                                 st.inline_error = err;
@@ -341,13 +513,14 @@ namespace geosun::splat::gui {
                             ctx.clearResumeCheckpoint(true);
                             st.conflict_attached_resume = false;
                         }
+                        restore_partition_backup_if_attached(ctx);
                         st.inline_error.clear();
                     }
                     if (st.conflict_action == 2) {
                         ImGui::Indent(24.0f * dpi);
                         ImGui::PushFont(nullptr, theme::kFontSizeSmall);
                         ImGui::PushStyleColor(ImGuiCol_Text, theme::colors::kDangerHover);
-                        ImGui::TextWrapped("将清理旧的 %s / %s / %s / %s 与同名导出文件（保留其他无关文件）。",
+                        ImGui::TextWrapped("将清理旧的 %s / %s / %s / %s、分块缓存 (partition_state/、shards/、tiles_manifest.json、.rad) 与同名导出文件（保留其他无关文件）。",
                                            app::RunArtifacts::kRunLogFileName,
                                            app::RunArtifacts::kConfigFileName,
                                            app::RunArtifacts::kEvalSummaryFileName,
@@ -363,13 +536,30 @@ namespace geosun::splat::gui {
             ImGui::PopStyleColor(2);
         }
 
+        const bool has_single_resume =
+            !ctx.resume_ckpt_path.empty() && ctx.resume_ckpt_info.has_value() && ctx.resume_ckpt_info->valid;
+        const bool effective_partition_run =
+            !has_single_resume &&
+            (st.conflict_action == 3 || part_decision.use_partitioning);
+
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
 
-        // 3. Checkpoint Resume Row (.resume LFKP)
+        // 3. Checkpoint Resume Row (.resume LFKP for single-block; note for partitioned)
         ImGui::BeginDisabled(training_locked);
-        {
+        if (effective_partition_run) {
+            if (ctx.fonts.ui_semibold)
+                ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+            ImGui::TextUnformatted("断点续训");
+            if (ctx.fonts.ui_semibold)
+                ImGui::PopFont();
+            ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+            ImGui::TextColored(
+                theme::colors::kTextMuted,
+                "分块训练按块原子保存断点至 partition_state/ 与 shards/，随时停止后选回同一输出目录即可自动续训。");
+            ImGui::PopFont();
+        } else {
             if (ctx.fonts.ui_semibold)
                 ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
             ImGui::TextUnformatted("断点续训（可选）");
@@ -505,115 +695,174 @@ namespace geosun::splat::gui {
             ImGui::AlignTextToFramePadding();
             ImGui::TextWrapped("保存参数快照 (%s)", app::RunArtifacts::kConfigFileName);
 
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(theme::colors::kTextSecondary, "评估策略");
-            ImGui::TableSetColumnIndex(1);
-            {
+            if (effective_partition_run) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
                 ImGui::BeginDisabled(training_locked);
-                constexpr const char* kEvalLabels[3] = {"关闭", "阶段评估", "仅终评"};
-                const float col_avail_w = ImGui::GetContentRegionAvail().x;
-                const float drag_w = 128.0f * dpi;
-                const float nat_seg_w = theme::segmentedToggleWidth(kEvalLabels, 3);
-                const bool show_interval = (p.eval_mode == app::EvalMode::Periodic);
-                const bool fits_inline = show_interval && (nat_seg_w + 10.0f * dpi + drag_w <= col_avail_w);
-                const float seg_w = fits_inline ? std::min(nat_seg_w + 10.0f * dpi, col_avail_w - drag_w - 10.0f * dpi)
-                                                : std::min(col_avail_w, std::max(nat_seg_w, 220.0f * dpi));
-                int mode_idx = telemetry::evalModeToUiIndex(p.eval_mode);
-                if (theme::segmentedToggle("##ModalEvalMode", kEvalLabels, 3, &mode_idx, 0.0f, nullptr, nullptr, seg_w)) {
-                    p.eval_mode = telemetry::evalModeFromUiIndex(mode_idx);
-                    p.apply_eval_policy = true;
-                    ctx.session.set_eval_policy(p.eval_mode, p.eval_interval);
-                    ctx.syncCameraSplitFromParams();
+                if (theme::toggleSwitch("##OptPartHoldout", &p.partition_holdout_eval_views)) {
+                    refresh_dir_inspection(ctx, false);
                 }
-                if (show_interval) {
-                    if (fits_inline)
-                        ImGui::SameLine(0.0f, 10.0f * dpi);
-                    ImGui::SetNextItemWidth(fits_inline ? drag_w : std::min(168.0f * dpi, col_avail_w));
-                    if (ImGui::DragInt("##ModalEvalEvery", &p.eval_interval, 250.0f, 100, 500000, "每 %d 步")) {
-                        p.eval_interval = std::clamp(p.eval_interval, 100, 500000);
+                ImGui::EndDisabled();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::AlignTextToFramePadding();
+                const int total_cams = ctx.session.trainCameraCount() + ctx.session.valCameraCount();
+                const int te = std::max(2, ctx.session.params().dataset.test_every);
+                const int est_val = (total_cams > 0) ? ((total_cams + te - 1) / te) : 0;
+                ImGui::TextWrapped(
+                    "留出验证视角 (1/%d，约 %d 张，仅用于训后评测；默认关闭 = 100%% 相机训练)",
+                    te, est_val);
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(theme::colors::kTextSecondary, "输出文件名");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(std::min(220.0f * dpi, ImGui::GetContentRegionAvail().x));
+                ImGui::InputText("##OptStem", st.output_stem_buf, sizeof(st.output_stem_buf));
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(theme::colors::kTextSecondary, "分块产物");
+                ImGui::TableSetColumnIndex(1);
+                {
+                    bool manifest_always = true;
+                    ImGui::BeginDisabled();
+                    ImGui::Checkbox("tiles_manifest.json + shards/（必选，支持直连流式 OSGB）", &manifest_always);
+                    ImGui::EndDisabled();
+                    ImGui::Checkbox("训完自动构建 .rad 并载入 3D 视口流式漫游", &p.auto_build_rad_preview);
+                    ImGui::Checkbox("拼接导出整场标准 PLY (.ply)", &p.auto_export_partition_ply);
+                    bool sog_disabled = false;
+                    ImGui::BeginDisabled();
+                    ImGui::Checkbox("自动导出压缩 SOG (.sog)", &sog_disabled);
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("分块模式暂不支持 SOG 导出");
+                    }
+                }
+
+                const bool any_part_ply = p.auto_export_partition_ply;
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::BeginDisabled(!any_part_ply);
+                theme::toggleSwitch("##OptBgVar", &p.export_background_variants);
+                ImGui::EndDisabled();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::AlignTextToFramePadding();
+                ImGui::PushStyleColor(ImGuiCol_Text, any_part_ply ? theme::colors::kTextSecondary : theme::colors::kTextMuted);
+                ImGui::TextWrapped("场景启用天空盒时同步导出 _with_background 与纯前景 PLY");
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(theme::colors::kTextSecondary, "评估策略");
+                ImGui::TableSetColumnIndex(1);
+                {
+                    ImGui::BeginDisabled(training_locked);
+                    constexpr const char* kEvalLabels[3] = {"关闭", "阶段评估", "仅终评"};
+                    const float col_avail_w = ImGui::GetContentRegionAvail().x;
+                    const float drag_w = 128.0f * dpi;
+                    const float nat_seg_w = theme::segmentedToggleWidth(kEvalLabels, 3);
+                    const bool show_interval = (p.eval_mode == app::EvalMode::Periodic);
+                    const bool fits_inline = show_interval && (nat_seg_w + 10.0f * dpi + drag_w <= col_avail_w);
+                    const float seg_w = fits_inline ? std::min(nat_seg_w + 10.0f * dpi, col_avail_w - drag_w - 10.0f * dpi)
+                                                    : std::min(col_avail_w, std::max(nat_seg_w, 220.0f * dpi));
+                    int mode_idx = telemetry::evalModeToUiIndex(p.eval_mode);
+                    if (theme::segmentedToggle("##ModalEvalMode", kEvalLabels, 3, &mode_idx, 0.0f, nullptr, nullptr, seg_w)) {
+                        p.eval_mode = telemetry::evalModeFromUiIndex(mode_idx);
                         p.apply_eval_policy = true;
                         ctx.session.set_eval_policy(p.eval_mode, p.eval_interval);
-                    }
-                }
-                if (p.eval_mode != app::EvalMode::Off) {
-                    ImGui::Checkbox("全量评估 (eval_all，不留出验证集)", &opt.eval_all);
-                    if (ImGui::IsItemDeactivatedAfterEdit() || ImGui::IsItemEdited()) {
                         ctx.syncCameraSplitFromParams();
                     }
+                    if (show_interval) {
+                        if (fits_inline)
+                            ImGui::SameLine(0.0f, 10.0f * dpi);
+                        ImGui::SetNextItemWidth(fits_inline ? drag_w : std::min(168.0f * dpi, col_avail_w));
+                        if (ImGui::DragInt("##ModalEvalEvery", &p.eval_interval, 250.0f, 100, 500000, "每 %d 步")) {
+                            p.eval_interval = std::clamp(p.eval_interval, 100, 500000);
+                            p.apply_eval_policy = true;
+                            ctx.session.set_eval_policy(p.eval_mode, p.eval_interval);
+                        }
+                    }
+                    if (p.eval_mode != app::EvalMode::Off) {
+                        ImGui::Checkbox("全量评估 (eval_all，不留出验证集)", &opt.eval_all);
+                        if (ImGui::IsItemDeactivatedAfterEdit() || ImGui::IsItemEdited()) {
+                            ctx.syncCameraSplitFromParams();
+                        }
+                    }
+                    ImGui::EndDisabled();
                 }
+
+                const bool eval_on = (p.eval_mode != app::EvalMode::Off);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::BeginDisabled(!eval_on);
+                theme::toggleSwitch("##OptEval", &p.save_eval_summary);
                 ImGui::EndDisabled();
-            }
-
-            const bool eval_on = (p.eval_mode != app::EvalMode::Off);
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::BeginDisabled(!eval_on);
-            theme::toggleSwitch("##OptEval", &p.save_eval_summary);
-            ImGui::EndDisabled();
-            ImGui::TableSetColumnIndex(1);
-            ImGui::AlignTextToFramePadding();
-            ImGui::PushStyleColor(ImGuiCol_Text, eval_on ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
-            ImGui::TextWrapped("%s", eval_on
-                                         ? "自动保存评估报告 (eval_summary.json + metrics.csv)"
-                                         : "自动保存评估报告（当前已关闭自动评估，可训后手动评估）");
-            ImGui::PopStyleColor();
-
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            theme::toggleSwitch("##OptCkpt", &p.save_checkpoint);
-            ImGui::TableSetColumnIndex(1);
-            {
-                const std::string ckpt_lbl = std::format("自动保存检查点 ({})", app::RunArtifacts::kDefaultCheckpointName);
-                const float col_avail_w = ImGui::GetContentRegionAvail().x;
-                const float lbl_w = ImGui::CalcTextSize(ckpt_lbl.c_str()).x;
-                const float drag_w = 128.0f * dpi;
-                const bool fits_inline = (lbl_w + 12.0f * dpi + drag_w <= col_avail_w);
+                ImGui::TableSetColumnIndex(1);
                 ImGui::AlignTextToFramePadding();
-                if (fits_inline) {
-                    ImGui::TextUnformatted(ckpt_lbl.c_str());
-                    ImGui::SameLine(0.0f, 12.0f * dpi);
-                } else {
-                    ImGui::TextWrapped("%s", ckpt_lbl.c_str());
+                ImGui::PushStyleColor(ImGuiCol_Text, eval_on ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
+                ImGui::TextWrapped("%s", eval_on
+                                             ? "自动保存评估报告 (eval_summary.json + metrics.csv)"
+                                             : "自动保存评估报告（当前已关闭自动评估，可训后手动评估）");
+                ImGui::PopStyleColor();
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                theme::toggleSwitch("##OptCkpt", &p.save_checkpoint);
+                ImGui::TableSetColumnIndex(1);
+                {
+                    const std::string ckpt_lbl = std::format("自动保存检查点 ({})", app::RunArtifacts::kDefaultCheckpointName);
+                    const float col_avail_w = ImGui::GetContentRegionAvail().x;
+                    const float lbl_w = ImGui::CalcTextSize(ckpt_lbl.c_str()).x;
+                    const float drag_w = 128.0f * dpi;
+                    const bool fits_inline = (lbl_w + 12.0f * dpi + drag_w <= col_avail_w);
+                    ImGui::AlignTextToFramePadding();
+                    if (fits_inline) {
+                        ImGui::TextUnformatted(ckpt_lbl.c_str());
+                        ImGui::SameLine(0.0f, 12.0f * dpi);
+                    } else {
+                        ImGui::TextWrapped("%s", ckpt_lbl.c_str());
+                    }
+                    ImGui::BeginDisabled(!p.save_checkpoint);
+                    ImGui::SetNextItemWidth(fits_inline ? drag_w : std::min(168.0f * dpi, col_avail_w));
+                    if (ImGui::DragInt("##OptCkptEvery", &p.checkpoint_every, 500.0f, 0, 500000,
+                                       p.checkpoint_every > 0 ? "每 %d 步" : "仅完成/停止")) {
+                        p.checkpoint_every = std::clamp(p.checkpoint_every, 0, 500000);
+                    }
+                    ImGui::EndDisabled();
                 }
-                ImGui::BeginDisabled(!p.save_checkpoint);
-                ImGui::SetNextItemWidth(fits_inline ? drag_w : std::min(168.0f * dpi, col_avail_w));
-                if (ImGui::DragInt("##OptCkptEvery", &p.checkpoint_every, 500.0f, 0, 500000,
-                                   p.checkpoint_every > 0 ? "每 %d 步" : "仅完成/停止")) {
-                    p.checkpoint_every = std::clamp(p.checkpoint_every, 0, 500000);
-                }
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(theme::colors::kTextSecondary, "输出文件名");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(std::min(220.0f * dpi, ImGui::GetContentRegionAvail().x));
+                ImGui::InputText("##OptStem", st.output_stem_buf, sizeof(st.output_stem_buf));
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(theme::colors::kTextSecondary, "完成后");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Checkbox("自动导出压缩 SOG (.sog)", &p.auto_export_sog);
+                ImGui::SameLine(0.0f, 16.0f * dpi);
+                ImGui::Checkbox("自动导出标准 PLY (.ply)", &p.auto_export_ply);
+
+                const bool any_export = p.auto_export_sog || p.auto_export_ply;
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::BeginDisabled(!any_export);
+                theme::toggleSwitch("##OptBgVar", &p.export_background_variants);
                 ImGui::EndDisabled();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::AlignTextToFramePadding();
+                ImGui::PushStyleColor(ImGuiCol_Text, any_export ? theme::colors::kTextSecondary : theme::colors::kTextMuted);
+                ImGui::TextWrapped("场景启用天空盒时同步导出 _with_bg 与 _fg 版本");
+                ImGui::PopStyleColor();
             }
-
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(theme::colors::kTextSecondary, "输出文件名");
-            ImGui::TableSetColumnIndex(1);
-            ImGui::SetNextItemWidth(std::min(220.0f * dpi, ImGui::GetContentRegionAvail().x));
-            ImGui::InputText("##OptStem", st.output_stem_buf, sizeof(st.output_stem_buf));
-
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(theme::colors::kTextSecondary, "完成后");
-            ImGui::TableSetColumnIndex(1);
-            ImGui::Checkbox("自动导出压缩 SOG (.sog)", &p.auto_export_sog);
-            ImGui::SameLine(0.0f, 16.0f * dpi);
-            ImGui::Checkbox("自动导出标准 PLY (.ply)", &p.auto_export_ply);
-
-            const bool any_export = p.auto_export_sog || p.auto_export_ply;
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::BeginDisabled(!any_export);
-            theme::toggleSwitch("##OptBgVar", &p.export_background_variants);
-            ImGui::EndDisabled();
-            ImGui::TableSetColumnIndex(1);
-            ImGui::AlignTextToFramePadding();
-            ImGui::PushStyleColor(ImGuiCol_Text, any_export ? theme::colors::kTextSecondary : theme::colors::kTextMuted);
-            ImGui::TextWrapped("场景启用天空盒时同步导出 _with_bg 与 _fg 版本");
-            ImGui::PopStyleColor();
 
             ImGui::EndTable();
         }
@@ -629,12 +878,15 @@ namespace geosun::splat::gui {
         ImGui::Separator();
         ImGui::Spacing();
 
-        const bool has_resume = !ctx.resume_ckpt_path.empty() && ctx.resume_ckpt_info.has_value() && ctx.resume_ckpt_info->valid;
+        const bool has_resume = has_single_resume;
         const std::string primary_lbl = st.settings_only
                                             ? std::string("保存设置")
                                             : (has_resume
                                                    ? std::format("从 Iter {} 继续训练", ctx.resume_ckpt_info->iteration)
-                                                   : std::string("开始训练"));
+                                                   : (effective_partition_run
+                                                          ? (st.conflict_action == 3 ? std::string("继续分块训练")
+                                                                                     : std::string("开始分块训练"))
+                                                          : std::string("开始训练")));
         const float cancel_w = std::max(96.0f * dpi, ImGui::CalcTextSize("取消").x + style.FramePadding.x * 2.2f);
         const float ok_w = std::max(128.0f * dpi, ImGui::CalcTextSize(primary_lbl.c_str()).x + style.FramePadding.x * 2.6f);
         const float total_w = cancel_w + style.ItemSpacing.x + ok_w;
@@ -667,6 +919,7 @@ namespace geosun::splat::gui {
                     }
                 }
                 st.conflict_attached_resume = false;
+                st.conflict_attached_partition_resume = false;
                 st.was_open = false;
                 ImGui::CloseCurrentPopup();
             } else {
@@ -681,11 +934,12 @@ namespace geosun::splat::gui {
                 }
                 app::RunOptions opts = p;
                 opts.output_dir = target_dir;
-                opts.resume_checkpoint = ctx.resume_ckpt_path;
+                opts.resume_checkpoint = (st.conflict_action == 3) ? std::filesystem::path{} : ctx.resume_ckpt_path;
                 opts.overwrite_output = clean_existing;
                 std::string err;
-                if (ctx.launchTraining(opts, ctx.resume_ckpt_path, clean_existing, err)) {
+                if (ctx.launchTraining(opts, opts.resume_checkpoint, clean_existing, err)) {
                     st.conflict_attached_resume = false;
+                    st.conflict_attached_partition_resume = false;
                     st.was_open = false;
                     ImGui::CloseCurrentPopup();
                 } else {
