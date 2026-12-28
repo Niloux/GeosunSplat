@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -33,6 +34,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -859,6 +861,294 @@ namespace {
             EXPECT_NE(res.error().find("different dataset"), std::string::npos) << res.error();
             EXPECT_TRUE(core::native_fs::is_regular_file(s1_done));
         }
+    }
+
+    TEST(PartitioningTest, InspectPartitionStateCompatAndLegacyDir) {
+        ScopedTempDir tmp("inspect_state");
+
+        // 1. Empty directory has no partition state.
+        {
+            const auto insp = part::inspect_partition_state_dir(tmp.path());
+            EXPECT_FALSE(insp.has_partition_state);
+            EXPECT_EQ(insp.compat, part::PartitionResumeCompat::None);
+            EXPECT_EQ(insp.total_blocks, 0);
+            EXPECT_EQ(insp.completed_blocks, 0);
+        }
+
+        // 2. Populate valid stage1_done + plan_meta + partition_plan (2 blocks) + 1 shard + run_config.
+        const fs::path state_dir = tmp.path() / "partition_state";
+        const fs::path s1_dir = state_dir / "stage1";
+        const fs::path blk_dir = state_dir / "blocks";
+        const fs::path shards_dir = tmp.path() / "shards";
+        std::error_code ec;
+        core::native_fs::create_directories(s1_dir, ec);
+        core::native_fs::create_directories(blk_dir, ec);
+        core::native_fs::create_directories(shards_dir, ec);
+
+        part::PartitionRunConfig cfg;
+        cfg.halo_m = 8.5;
+        cfg.min_block_extent_m = 16.0;
+        cfg.force_block_count = 2;
+
+        core::param::TrainingParameters base_params;
+        base_params.dataset.data_path = tmp.path() / "ds_main";
+        const std::vector<std::string> cams = {"L/0001.JPG", "L/0002.JPG"};
+        const auto fp = part::compute_partition_fingerprints(base_params, cfg, cams);
+
+        // Coarse scaffold + appearance bundle dummy files
+        const std::vector<io::DiffuseSplatRecord> dummy_recs(4);
+        ASSERT_TRUE(io::write_gshard_atomic(s1_dir / "coarse_model.gshard", dummy_recs).has_value());
+        {
+            std::ofstream ofs(s1_dir / "global_appearance.gsb", std::ios::binary | std::ios::trunc);
+            ofs << "GSAP";
+        }
+        {
+            std::ofstream ofs(s1_dir / "stage1_done.json", std::ios::binary | std::ios::trunc);
+            ofs << R"({"version":2,"dataset_fingerprint":)" << fp.dataset_fingerprint
+                << R"(,"stage1_config_hash":)" << fp.stage1_config_hash
+                << R"(,"coarse_splats":4,"scene_scale":1.0})";
+        }
+
+        part::PartitionPlan plan;
+        plan.world_min = glm::dvec3(-20.0, -10.0, -5.0);
+        plan.world_max = glm::dvec3(20.0, 10.0, 5.0);
+        plan.halo_m = cfg.halo_m;
+        for (int i = 0; i < 2; ++i) {
+            part::PartitionBlock b;
+            b.id = (i == 0) ? "B0000" : "B0001";
+            b.gx = i;
+            b.core_min = glm::dvec3(i == 0 ? -20.0 : 0.0, -10.0, -5.0);
+            b.core_max = glm::dvec3(i == 0 ? 0.0 : 20.0, 10.0, 5.0);
+            b.halo_min = b.core_min - glm::dvec3(cfg.halo_m);
+            b.halo_max = b.core_max + glm::dvec3(cfg.halo_m);
+            b.halo_m = cfg.halo_m;
+            plan.blocks.push_back(b);
+        }
+        plan.plan_hash = part::compute_partition_plan_hash(plan);
+        ASSERT_TRUE(part::save_partition_plan_atomic(state_dir / "partition_plan.json", plan).has_value());
+        {
+            std::ofstream ofs(state_dir / "partition_plan_meta.json", std::ios::binary | std::ios::trunc);
+            ofs << R"({"version":1,"dataset_fingerprint":)" << fp.dataset_fingerprint
+                << R"(,"stage1_config_hash":)" << fp.stage1_config_hash
+                << R"(,"plan_config_hash":)" << fp.plan_config_hash
+                << R"(,"plan_hash":)" << plan.plan_hash << "}";
+        }
+        // Complete block B0000 only.
+        ASSERT_TRUE(io::write_gshard_atomic(shards_dir / "block_B0000.gshard", dummy_recs).has_value());
+        {
+            std::ofstream ofs(blk_dir / "block_B0000.done.json", std::ios::binary | std::ios::trunc);
+            ofs << R"({"plan_hash":)" << plan.plan_hash
+                << R"(,"dataset_fingerprint":)" << fp.dataset_fingerprint
+                << R"(,"stage2_config_hash":)" << fp.stage2_config_hash
+                << R"(,"block_id":"B0000","core_splats":2,"total_splats":4})";
+        }
+        ASSERT_TRUE(part::save_partition_run_config_atomic(
+                        state_dir / "run_config.json", cfg, /*holdout_eval_views=*/true)
+                        .has_value());
+
+        // Exact match check
+        {
+            const auto insp = part::inspect_partition_state_dir(tmp.path(), fp);
+            EXPECT_TRUE(insp.has_partition_state);
+            EXPECT_TRUE(insp.stage1_done);
+            EXPECT_TRUE(insp.has_plan);
+            EXPECT_TRUE(insp.has_saved_run_config);
+            ASSERT_TRUE(insp.saved_run_config.has_value());
+            EXPECT_DOUBLE_EQ(insp.saved_run_config->halo_m, 8.5);
+            EXPECT_DOUBLE_EQ(insp.saved_run_config->min_block_extent_m, 16.0);
+            ASSERT_TRUE(insp.saved_holdout_eval_views.has_value());
+            EXPECT_TRUE(*insp.saved_holdout_eval_views);
+            EXPECT_EQ(insp.total_blocks, 2);
+            EXPECT_EQ(insp.completed_blocks, 1);
+            EXPECT_EQ(insp.compat, part::PartitionResumeCompat::ExactResume);
+        }
+
+        // Dataset mismatch check
+        {
+            auto fp_diff_ds = fp;
+            fp_diff_ds.dataset_fingerprint ^= 0x1234ULL;
+            const auto insp = part::inspect_partition_state_dir(tmp.path(), fp_diff_ds);
+            EXPECT_EQ(insp.compat, part::PartitionResumeCompat::DatasetMismatch);
+            EXPECT_FALSE(insp.status_detail.empty());
+        }
+
+        // Legacy CLI dir without run_config.json + stage2/plan/stage1 hash changes
+        core::native_fs::remove(state_dir / "run_config.json", ec);
+        {
+            auto fp_s2 = fp;
+            fp_s2.stage2_config_hash ^= 0x55ULL;
+            const auto insp = part::inspect_partition_state_dir(tmp.path(), fp_s2);
+            EXPECT_FALSE(insp.has_saved_run_config);
+            EXPECT_EQ(insp.compat, part::PartitionResumeCompat::PartialInvalidateStage2);
+            EXPECT_FALSE(insp.status_detail.empty());
+        }
+        {
+            auto fp_plan = fp;
+            fp_plan.plan_config_hash ^= 0x77ULL;
+            const auto insp = part::inspect_partition_state_dir(tmp.path(), fp_plan);
+            EXPECT_EQ(insp.compat, part::PartitionResumeCompat::PartialInvalidatePlan);
+        }
+        {
+            auto fp_s1 = fp;
+            fp_s1.stage1_config_hash ^= 0x99ULL;
+            const auto insp = part::inspect_partition_state_dir(tmp.path(), fp_s1);
+            EXPECT_EQ(insp.compat, part::PartitionResumeCompat::InvalidateAll);
+        }
+
+        // Corrupted JSON
+        {
+            std::ofstream ofs(s1_dir / "stage1_done.json", std::ios::binary | std::ios::trunc);
+            ofs << "{broken_json";
+        }
+        {
+            const auto insp = part::inspect_partition_state_dir(tmp.path(), fp);
+            EXPECT_EQ(insp.compat, part::PartitionResumeCompat::Corrupted);
+            EXPECT_FALSE(insp.status_detail.empty());
+        }
+    }
+
+    TEST(PartitioningTest, ForcePartitionSmallExtentShrinkAndAutoInvariant) {
+        part::PartitionRunConfig base_cfg;
+        base_cfg.halo_m = 10.0;
+        base_cfg.min_block_extent_m = 20.0;
+        base_cfg.force_block_count = 0;
+
+        // 1. Auto mode preserves 20m / 10m physical floor untouched.
+        {
+            std::string note;
+            const auto auto_cfg = part::resolve_force_partition_config(
+                base_cfg, 2'000'000ULL, glm::dvec3(18.0, 18.0, 6.0), /*force_partition=*/false, &note);
+            EXPECT_DOUBLE_EQ(auto_cfg.min_block_extent_m, 20.0);
+            EXPECT_DOUBLE_EQ(auto_cfg.halo_m, 10.0);
+            EXPECT_EQ(auto_cfg.force_block_count, 0u);
+        }
+
+        // 2. ForcePartition on an 18m x 18m scene shrinks min_block_extent_m/halo_m >= (4m, 2m)
+        //    so plan_scene_partition produces >= 2 blocks.
+        {
+            std::string note;
+            const auto forced = part::resolve_force_partition_config(
+                base_cfg, 2'000'000ULL, glm::dvec3(18.0, 18.0, 6.0), /*force_partition=*/true, &note);
+            EXPECT_EQ(forced.force_block_count, 4u);
+            EXPECT_GE(forced.min_block_extent_m, 4.0);
+            EXPECT_GE(forced.halo_m, 2.0);
+            EXPECT_FALSE(note.empty());
+
+            std::vector<part::DensitySample> samples;
+            std::vector<glm::dvec3> cams;
+            for (int ix = 0; ix < 10; ++ix) {
+                for (int iy = 0; iy < 10; ++iy) {
+                    const glm::dvec3 p(-9.0 + ix * 2.0, -9.0 + iy * 2.0, 0.0);
+                    samples.push_back({p, 1.0});
+                    cams.push_back(p + glm::dvec3(0.0, 0.0, 2.0));
+                }
+            }
+            part::PartitionPlannerConfig pcfg;
+            pcfg.macro_tile_align_m = forced.macro_tile_align_m;
+            pcfg.halo_m = forced.halo_m;
+            pcfg.min_block_extent_m = forced.min_block_extent_m;
+            pcfg.target_block_splats = forced.target_block_splats;
+            pcfg.max_block_splats = forced.max_block_splats;
+            pcfg.force_block_count = forced.force_block_count;
+            const auto plan = part::plan_scene_partition(
+                samples, cams, glm::dvec3(-9.0, -9.0, -3.0), glm::dvec3(9.0, 9.0, 3.0), 2'000'000u, pcfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_GE(plan->blocks.size(), 2u);
+        }
+
+        // 3. Tiny room (< 8m) stays 1 block cleanly and reports diagnostic note.
+        {
+            std::string note;
+            const auto tiny = part::resolve_force_partition_config(
+                base_cfg, 500'000ULL, glm::dvec3(6.0, 6.0, 3.0), /*force_partition=*/true, &note);
+            EXPECT_FALSE(note.empty());
+            part::PartitionPlannerConfig pcfg;
+            pcfg.halo_m = tiny.halo_m;
+            pcfg.min_block_extent_m = tiny.min_block_extent_m;
+            pcfg.force_block_count = tiny.force_block_count;
+            const auto plan = part::plan_scene_partition(
+                {}, {}, glm::dvec3(-3.0, -3.0, -1.5), glm::dvec3(3.0, 3.0, 1.5), 500'000u, pcfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_EQ(plan->blocks.size(), 1u);
+        }
+
+        // 4. min_block_extent_m changes plan_config_hash cleanly.
+        {
+            core::param::TrainingParameters params;
+            params.dataset.data_path = fs::path("dummy_ds");
+            const std::vector<std::string> cams = {"a.jpg"};
+            part::PartitionRunConfig c1;
+            part::PartitionRunConfig c2 = c1;
+            c2.min_block_extent_m = 12.0;
+            const auto fp1 = part::compute_partition_fingerprints(params, c1, cams);
+            const auto fp2 = part::compute_partition_fingerprints(params, c2, cams);
+            EXPECT_EQ(fp1.stage1_config_hash, fp2.stage1_config_hash);
+            EXPECT_NE(fp1.plan_config_hash, fp2.plan_config_hash);
+            EXPECT_EQ(fp1.stage2_config_hash, fp2.stage2_config_hash);
+        }
+    }
+
+    TEST(PartitioningTest, ConcurrentActiveTrainerAttachDetachAndPauseStress) {
+        core::param::TrainingParameters params;
+        part::PartitionRunConfig cfg;
+        part::PartitionRunner runner(params, cfg);
+
+        EXPECT_FALSE(runner.is_paused());
+        EXPECT_TRUE(runner.request_pause());
+        EXPECT_TRUE(runner.is_paused());
+        EXPECT_TRUE(runner.request_resume());
+        EXPECT_FALSE(runner.is_paused());
+
+        runner.set_post_phase(part::PartitionPhase::BuildingRad, "构建 .rad 流式预览", 0.96f);
+        const auto s0 = runner.snapshot();
+        EXPECT_EQ(s0.phase, part::PartitionPhase::BuildingRad);
+        EXPECT_GE(s0.revision, 1u);
+
+        std::atomic<bool> stop_flag{false};
+        std::vector<std::thread> readers;
+        readers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            readers.emplace_back([&runner, &stop_flag]() {
+                std::uint64_t last_rev = 0;
+                for (int i = 0; i < 2000 && !stop_flag.load(std::memory_order_relaxed); ++i) {
+                    const auto snap = runner.snapshot();
+                    EXPECT_GE(snap.revision, last_rev);
+                    last_rev = snap.revision;
+                    (void)runner.with_active_trainer([](const geosun::splat::training::Trainer&) {});
+                    if ((i & 31) == 0) {
+                        (void)runner.request_pause();
+                        (void)runner.request_resume();
+                    }
+                }
+            });
+        }
+        for (int k = 0; k < 200; ++k) {
+            runner.set_post_phase(
+                (k & 1) ? part::PartitionPhase::BuildingRad : part::PartitionPhase::Stitching,
+                "phase",
+                0.5f + 0.002f * static_cast<float>(k));
+        }
+        stop_flag.store(true, std::memory_order_relaxed);
+        for (auto& th : readers) {
+            th.join();
+        }
+    }
+
+    TEST(PartitioningTest, PartitionRunnerStageProgressionAndPauseIntent) {
+        core::param::TrainingParameters params;
+        params.dataset.data_path = fs::path("nonexistent_partition_runner_ds_12345");
+        params.dataset.output_path = fs::path("nonexistent_partition_runner_out_12345");
+        part::PartitionRunConfig cfg;
+        part::PartitionRunner runner(params, cfg);
+
+        const auto init_snap = runner.snapshot();
+        EXPECT_EQ(init_snap.phase, part::PartitionPhase::Idle);
+        EXPECT_EQ(init_snap.stage_epoch, 0u);
+        EXPECT_EQ(runner.block_count(), 0u);
+
+        const auto prep = runner.prepare();
+        EXPECT_FALSE(prep.has_value());
+        EXPECT_EQ(runner.snapshot().phase, part::PartitionPhase::Failed);
     }
 
 } // namespace
