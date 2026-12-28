@@ -892,7 +892,8 @@ namespace geosun::splat::gui {
                             ctx.unloadMeshViewer();
                             const bool suspend_rad = ctx.session.hasStreamingRadPreview();
                             if (suspend_rad) {
-                                ctx.renderer.releaseRadPool();
+                                ctx.renderer.releaseRadPool(ctx.session.standaloneSplatPtr());
+                                ctx.rad_stream_poll_pending = false;
                                 ctx.rad_suspended_for_mesh = true;
                             }
                             if (ctx.mesh_flow.start(std::move(req), start_err)) {

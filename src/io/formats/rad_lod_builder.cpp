@@ -368,6 +368,9 @@ namespace geosun::splat::io {
                 if (cfg.cluster_ratio < 2u) {
                     cfg.cluster_ratio = 2u;
                 }
+                if (cfg.max_tile_root_splats < 1u) {
+                    cfg.max_tile_root_splats = 1u;
+                }
                 scene_scale = scale > 0.0f ? scale : 1.0f;
                 if (const auto parent = output_rad_path.parent_path(); !parent.empty()) {
                     std::error_code ec;
@@ -450,6 +453,13 @@ namespace geosun::splat::io {
             [[nodiscard]] std::expected<void, std::string> ingest_chunk(
                 std::vector<DiffuseSplatRecord> chunk_splats,
                 const std::stop_token stop) {
+                std::erase_if(chunk_splats, [](const DiffuseSplatRecord& r) noexcept {
+                    return !std::isfinite(r.x) || !std::isfinite(r.y) || !std::isfinite(r.z) ||
+                           !std::isfinite(r.f_dc[0]) || !std::isfinite(r.f_dc[1]) || !std::isfinite(r.f_dc[2]) ||
+                           !std::isfinite(r.opacity) ||
+                           !std::isfinite(r.scale[0]) || !std::isfinite(r.scale[1]) || !std::isfinite(r.scale[2]) ||
+                           !std::isfinite(r.rot[0]) || !std::isfinite(r.rot[1]) || !std::isfinite(r.rot[2]) || !std::isfinite(r.rot[3]);
+                });
                 if (chunk_splats.empty()) {
                     return {};
                 }
@@ -841,14 +851,14 @@ namespace geosun::splat::io {
                     }
                 }
 
-                if (const auto pub_meta = publish_atomic_file(pending_meta, meta_path); !pub_meta) {
-                    remove_file_if_exists(pending_rad);
-                    remove_file_if_exists(pending_meta);
-                    return std::unexpected(pub_meta.error());
-                }
                 if (const auto pub_rad = publish_atomic_file(pending_rad, output_rad_path); !pub_rad) {
                     remove_file_if_exists(pending_rad);
+                    remove_file_if_exists(pending_meta);
                     return std::unexpected(pub_rad.error());
+                }
+                if (const auto pub_meta = publish_atomic_file(pending_meta, meta_path); !pub_meta) {
+                    remove_file_if_exists(pending_meta);
+                    return std::unexpected(pub_meta.error());
                 }
 
                 std::error_code ec;
@@ -1151,8 +1161,10 @@ namespace geosun::splat::io {
                    std::isfinite(r.rot[0]) && std::isfinite(r.rot[1]) && std::isfinite(r.rot[2]) && std::isfinite(r.rot[3]);
         };
 
-        // Pass 1: Bounded-RAM 64K-record scan to compute global AABB, valid count, and scene scale.
-        constexpr std::size_t kReadBatch = 65'536u;
+        // Pass 1: Bounded-RAM scan (<= 16 MiB raw buffer even for wide PLY strides) to compute global AABB & valid count.
+        constexpr std::size_t kMaxRawBatchBytes = 16u * 1024u * 1024u;
+        const std::size_t kReadBatch = std::clamp<std::size_t>(
+            kMaxRawBatchBytes / std::max<std::size_t>(1u, stride), 1u, 65'536u);
         std::vector<std::uint8_t> raw_buf(static_cast<std::size_t>(std::min<std::uint64_t>(vertex_count, kReadBatch)) * stride);
         glm::dvec3 bmin(std::numeric_limits<double>::infinity());
         glm::dvec3 bmax(-std::numeric_limits<double>::infinity());

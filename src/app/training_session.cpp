@@ -1474,6 +1474,16 @@ namespace geosun::splat::app {
                standalone_splat_->lod_tree->rad_source.valid();
     }
 
+    void TrainingSession::releaseStandalonePreview() noexcept {
+        standalone_splat_.reset();
+        standalone_cameras_.clear();
+        {
+            std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+            pending_rad_preview_.reset();
+        }
+        pending_rad_preview_attach_.store(false, std::memory_order_release);
+    }
+
     bool TrainingSession::isImageCompareAllowed(std::string* reason_out) const {
         if (isPartitionTrainingActive()) {
             if (reason_out) {
@@ -1521,6 +1531,9 @@ namespace geosun::splat::app {
 
     bool TrainingSession::startPartitionedRun(const RunOptions& opts, std::string& error_out) {
         joinWorker();
+        // Release any active standalone preview (.rad.meta memory-map + sliced VRAM refs) BEFORE
+        // deleting existing artifacts so Windows never hits ERROR_SHARING_VIOLATION on overwrite.
+        releaseStandalonePreview();
         if (opts.overwrite_output) {
             if (const auto clean = RunArtifacts::clean_run_artifacts_for_overwrite(
                     opts.output_dir, opts.output_stem, {}, /*cleanup_partition_artifacts=*/true);
@@ -1534,8 +1547,6 @@ namespace geosun::splat::app {
             trainer_->shutdown();
             trainer_.reset();
         }
-        standalone_splat_.reset();
-        standalone_cameras_.clear();
         last_partition_stage_epoch_ = 0;
         {
             std::lock_guard<std::mutex> lk(partition_runner_mutex_);
@@ -1920,6 +1931,7 @@ namespace geosun::splat::app {
         joinWorker();
 
         if (opts.overwrite_output && !is_resume) {
+            releaseStandalonePreview();
             if (const auto clean = RunArtifacts::clean_run_artifacts_for_overwrite(
                     opts.output_dir, opts.output_stem, {});
                 !clean) {

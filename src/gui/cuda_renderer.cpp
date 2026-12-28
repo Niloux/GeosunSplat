@@ -338,12 +338,18 @@ namespace geosun::splat::gui {
         rad_streamer_.reset();
     }
 
-    void CudaViewportRenderer::releaseRadPool() noexcept {
+    void CudaViewportRenderer::releaseRadPool(geosun::splat::core::SplatData* const detach_splat) noexcept {
         if (viewer_stream_ != nullptr) {
             (void)cudaStreamSynchronize(viewer_stream_);
             (void)cudaGetLastError();
         }
+        if (detach_splat != nullptr) {
+            rad_streamer_.detach_from_splat(*detach_splat);
+        }
         rad_streamer_.reset();
+        rad_last_stat_check_ = {};
+        rad_failed_bind_path_.clear();
+        rad_failed_bind_until_ = {};
         try {
             geosun::splat::core::Tensor::trim_memory_pool();
         } catch (...) {
@@ -537,52 +543,75 @@ namespace geosun::splat::gui {
         const int width,
         int height,
         const RenderSettings& settings,
-        std::string& error_out) {
+        std::string& error_out,
+        const bool skip_if_rad_unchanged,
+        bool* const out_skipped) {
+        if (out_skipped != nullptr) {
+            *out_skipped = false;
+        }
         if (!viewer_stream_ && !initialize()) {
             error_out = "CUDA viewer stream init failed";
             return false;
         }
         if (width <= 0 || height <= 0 || splat.size() <= 0)
             return false;
+        const bool target_was_ready = target.valid() && target.width() == width && target.height() == height;
         if (!target.ensureSize(d3d_device, width, height)) {
             error_out = "D3D11/CUDA interop texture resize failed";
             return false;
         }
 
         // View-dependent streaming LoD update for out-of-core `.rad` models (VRAM-adaptive page pool + LRU eviction).
+        bool rad_cut_changed = false;
         if (splat.lod_tree && splat.lod_tree->rad_source.valid()) {
             geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
-            if (!rad_streamer_.is_bound_to(splat.lod_tree->rad_source.path)) {
-                geosun::splat::io::RadStreamerConfig rcfg{};
-                size_t free_b = 0;
-                size_t total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
-                    const double total_gib = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
-                    if (total_gib > 20.0) {
-                        rcfg.max_resident_pages = 192u; // ~1.35 GiB pool+active on 24 GB+ GPUs
-                        rcfg.max_uploads_per_frame = 8u;
-                        rcfg.target_pixel_error = 1.0f;
-                    } else if (total_gib > 14.0) {
-                        rcfg.max_resident_pages = 128u; // ~0.90 GiB pool+active on 16 GB GPUs
-                        rcfg.max_uploads_per_frame = 8u;
-                        rcfg.target_pixel_error = 1.15f;
-                    } else if (total_gib > 9.5) {
-                        rcfg.max_resident_pages = 96u;  // ~0.68 GiB pool+active on 12 GB GPUs
-                        rcfg.max_uploads_per_frame = 6u;
-                        rcfg.target_pixel_error = 1.3f;
+            const auto& rad_path = splat.lod_tree->rad_source.path;
+            const auto now = std::chrono::steady_clock::now();
+            bool need_bind = !rad_streamer_.is_bound_to_path(rad_path);
+            if (!need_bind && (now - rad_last_stat_check_) >= std::chrono::seconds(1)) {
+                rad_last_stat_check_ = now;
+                need_bind = !rad_streamer_.is_bound_to(rad_path);
+            }
+            if (need_bind) {
+                const bool in_backoff = (rad_path == rad_failed_bind_path_) && (now < rad_failed_bind_until_);
+                if (!in_backoff) {
+                    geosun::splat::io::RadStreamerConfig rcfg{};
+                    size_t free_b = 0;
+                    size_t total_b = 0;
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+                        const double total_gib = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
+                        if (total_gib > 20.0) {
+                            rcfg.max_resident_pages = 192u; // ~1.35 GiB pool+active on 24 GB+ GPUs
+                            rcfg.max_uploads_per_frame = 8u;
+                            rcfg.target_pixel_error = 1.0f;
+                        } else if (total_gib > 14.0) {
+                            rcfg.max_resident_pages = 128u; // ~0.90 GiB pool+active on 16 GB GPUs
+                            rcfg.max_uploads_per_frame = 8u;
+                            rcfg.target_pixel_error = 1.15f;
+                        } else if (total_gib > 9.5) {
+                            rcfg.max_resident_pages = 96u;  // ~0.68 GiB pool+active on 12 GB GPUs
+                            rcfg.max_uploads_per_frame = 6u;
+                            rcfg.target_pixel_error = 1.3f;
+                        } else {
+                            rcfg.max_resident_pages = 64u;  // ~0.45 GiB pool+active on 8 GB GPUs
+                            rcfg.max_uploads_per_frame = 6u;
+                            rcfg.target_pixel_error = 1.5f;
+                        }
+                    }
+                    rcfg.async_decode = true;
+                    rad_streamer_.set_config(rcfg);
+                    if (const auto b = rad_streamer_.bind(rad_path); !b) {
+                        rad_failed_bind_path_ = rad_path;
+                        rad_failed_bind_until_ = now + std::chrono::seconds(2);
+                        LOG_WARN("RAD LoD streamer bind failed ({}); rendering Chunk 0 fallback", b.error());
                     } else {
-                        rcfg.max_resident_pages = 64u;  // ~0.45 GiB pool+active on 8 GB GPUs
-                        rcfg.max_uploads_per_frame = 6u;
-                        rcfg.target_pixel_error = 1.5f;
+                        rad_last_stat_check_ = now;
+                        rad_failed_bind_path_.clear();
+                        rad_failed_bind_until_ = {};
                     }
                 }
-                rcfg.async_decode = true;
-                rad_streamer_.set_config(rcfg);
-                if (const auto b = rad_streamer_.bind(splat.lod_tree->rad_source.path); !b) {
-                    LOG_WARN("RAD LoD streamer bind failed ({}); rendering Chunk 0 fallback", b.error());
-                }
             }
-            if (rad_streamer_.is_bound_to(splat.lod_tree->rad_source.path)) {
+            if (rad_streamer_.is_bound_to_path(rad_path)) {
                 const ViewportProjection vp = computeViewportProjection(nav, locked_cam, width, height, settings);
                 const auto w2c = nav.worldToCameraMatrix3x3();
                 const glm::dvec3 cam_pos(nav.position());
@@ -606,10 +635,22 @@ namespace geosun::splat::gui {
                         splat, cam_pos, cam_fwd, focal_px, cos_half_fov, viewer_stream_, frustum_ptr);
                     !upd) {
                     LOG_WARN("RAD LoD streamer update failed: {}", upd.error());
+                } else {
+                    rad_cut_changed = *upd;
                 }
             }
         } else {
             rad_streamer_.reset();
+            rad_last_stat_check_ = {};
+            rad_failed_bind_path_.clear();
+            rad_failed_bind_until_ = {};
+        }
+
+        if (skip_if_rad_unchanged && !rad_cut_changed && target_was_ready) {
+            if (out_skipped != nullptr) {
+                *out_skipped = true;
+            }
+            return true;
         }
 
         const bool record_timing = (ev_gpu_start_ != nullptr && ev_gpu_end_ != nullptr);

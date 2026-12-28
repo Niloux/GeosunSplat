@@ -314,6 +314,9 @@ namespace geosun::splat::io {
         }
 
         const std::uint32_t num_pages = dir.header.num_pages;
+        if (dir.pages[dir.header.root_page_index].parent_page != 0xFFFFFFFFu) {
+            return std::unexpected("RAD root page must not specify a parent_page");
+        }
         std::vector<std::uint8_t> child_seen(num_pages, 0u);
         for (std::uint32_t i = 0; i < num_pages; ++i) {
             const auto& p = dir.pages[i];
@@ -334,6 +337,9 @@ namespace geosun::splat::io {
                     const std::uint32_t cid = p.first_child_page + k;
                     if (cid == i || child_seen[cid] != 0u) {
                         return std::unexpected("RAD page table contains duplicate or self-referential child link");
+                    }
+                    if (dir.pages[cid].parent_page != i) {
+                        return std::unexpected("RAD page child/parent linkage mismatch");
                     }
                     child_seen[cid] = 1u;
                 }

@@ -549,6 +549,7 @@ namespace geosun::splat::app {
             return active_tiles_manifest_path_;
         }
         [[nodiscard]] bool hasStreamingRadPreview() const noexcept;
+        void releaseStandalonePreview() noexcept;
         [[nodiscard]] bool isImageCompareAllowed(std::string* reason_out = nullptr) const;
         [[nodiscard]] bool consumePendingRadPreviewAttach() noexcept {
             return pending_rad_preview_attach_.exchange(false, std::memory_order_acq_rel);

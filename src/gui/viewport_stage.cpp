@@ -779,35 +779,45 @@ namespace geosun::splat::gui {
                                     theme::colors::u32(theme::colors::kTextSecondary), suspend_msg);
                         ImGui::PopFont();
                     } else {
+                    const bool full_render_due =
+                        interact_render_due || train_render_due || !ctx.viewport_tex.valid();
+                    const bool rad_poll_only =
+                        !full_render_due && !training_active && ctx.rad_stream_poll_pending && !ctx.nav.isInteracting();
                     if (!minimized && !err_backoff && ctx.session.hasRenderableContent() &&
-                        (interact_render_due || train_render_due || !ctx.viewport_tex.valid())) {
+                        (full_render_due || rad_poll_only)) {
                         const auto t0 = std::chrono::steady_clock::now();
                         std::string render_err;
+                        bool render_skipped = false;
                         if (ctx.viewport_bridge.renderViewport(
                                 ctx.session, ctx.renderer, ctx.host.device(), ctx.viewport_tex,
-                                ctx.nav, target_w, target_h, ctx.render_settings, render_err)) {
-                            ctx.last_render_w = target_w;
-                            ctx.last_render_h = target_h;
-                            const double wall_ms = std::chrono::duration<double, std::milli>(
-                                                       std::chrono::steady_clock::now() - t0)
-                                                       .count();
-                            const double gpu_ms = ctx.renderer.lastGpuRenderMs();
-                            ctx.last_viewer_gpu_ms = (gpu_ms > 0.0) ? gpu_ms : wall_ms;
-                            ctx.last_render_ms = (training_active && gpu_ms > 0.0) ? gpu_ms : wall_ms;
-                            if (training_active && (ctx.nav.isInteracting() || scale < 0.99f)) {
-                                const double sample_ms = (gpu_ms > 0.0) ? gpu_ms : wall_ms;
-                                ctx.interact_render_ema_ms =
-                                    (ctx.interact_render_ema_ms > 0.0)
-                                        ? (0.75 * ctx.interact_render_ema_ms + 0.25 * sample_ms)
-                                        : sample_ms;
+                                ctx.nav, target_w, target_h, ctx.render_settings, render_err,
+                                rad_poll_only, &render_skipped)) {
+                            if (!render_skipped) {
+                                ctx.last_render_w = target_w;
+                                ctx.last_render_h = target_h;
+                                const double wall_ms = std::chrono::duration<double, std::milli>(
+                                                           std::chrono::steady_clock::now() - t0)
+                                                           .count();
+                                const double gpu_ms = ctx.renderer.lastGpuRenderMs();
+                                ctx.last_viewer_gpu_ms = (gpu_ms > 0.0) ? gpu_ms : wall_ms;
+                                ctx.last_render_ms = (training_active && gpu_ms > 0.0) ? gpu_ms : wall_ms;
+                                if (training_active && (ctx.nav.isInteracting() || scale < 0.99f)) {
+                                    const double sample_ms = (gpu_ms > 0.0) ? gpu_ms : wall_ms;
+                                    ctx.interact_render_ema_ms =
+                                        (ctx.interact_render_ema_ms > 0.0)
+                                            ? (0.75 * ctx.interact_render_ema_ms + 0.25 * sample_ms)
+                                            : sample_ms;
+                                }
+                                if (scale >= 0.99f)
+                                    ctx.last_full_render_ms = ctx.last_viewer_gpu_ms;
+                                ctx.last_viewport_render_sec = now_sec;
+                                ctx.last_train_viewport_render_sec = now_sec;
                             }
-                            if (scale >= 0.99f)
-                                ctx.last_full_render_ms = ctx.last_viewer_gpu_ms;
-                            ctx.nav_render_pending = (!training_active && ctx.renderer.hasPendingRadStreaming());
+                            ctx.nav_render_pending = false;
+                            ctx.rad_stream_poll_pending = (!training_active && ctx.renderer.hasPendingRadStreaming());
                             ctx.training_render_pending = false;
-                            ctx.last_viewport_render_sec = now_sec;
-                            ctx.last_train_viewport_render_sec = now_sec;
                         } else {
+                            ctx.rad_stream_poll_pending = false;
                             ctx.last_viewport_render_sec = now_sec;
                             ctx.last_viewport_err_sec = now_sec;
                             if (!render_err.empty())

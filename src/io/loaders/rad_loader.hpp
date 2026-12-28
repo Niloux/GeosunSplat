@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -84,8 +85,14 @@ namespace geosun::splat::io {
         // Opens / binds a .rad file directory and allocates the fixed VRAM page pool + pinned DMA slot.
         [[nodiscard]] std::expected<void, std::string> bind(const std::filesystem::path& rad_path);
         void set_config(RadStreamerConfig config);
+        // Replaces any zero-copy `active_*_` slice views held by `target_splat` with a compact standalone
+        // Chunk 0 clone (<= 3.5 MiB) so `reset()` releases 100% of both `pool_*_` and `active_*_` VRAM.
+        void detach_from_splat(core::SplatData& target_splat) noexcept;
         void reset();
 
+        [[nodiscard]] bool is_bound_to_path(const std::filesystem::path& rad_path) const noexcept {
+            return bound_ && dir_.rad_path == rad_path;
+        }
         [[nodiscard]] bool is_bound_to(const std::filesystem::path& rad_path) const noexcept;
         [[nodiscard]] bool has_pending_uploads() const noexcept { return has_pending_uploads_; }
         [[nodiscard]] const RadStreamerStats& stats() const noexcept { return stats_; }
@@ -187,7 +194,7 @@ namespace geosun::splat::io {
         std::uint64_t generation_ = 0;
         bool worker_stop_ = false;
         std::uint32_t open_worker_streams_ = 0;
-        std::vector<std::uint32_t> pending_requests_;
+        std::deque<std::uint32_t> pending_requests_;
         std::unordered_set<std::uint32_t> in_flight_pages_;
         std::unordered_set<std::uint32_t> failed_pages_;
 

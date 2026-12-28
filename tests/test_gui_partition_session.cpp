@@ -780,6 +780,70 @@ namespace {
         EXPECT_LT(unused_after, 32u * 1024u * 1024u)
             << "releaseRadPool() left " << (unused_after / (1024u * 1024u)) << " MiB parked in CUDA memory pool";
     }
+
+    TEST(GuiPartitionSessionTest, ReleaseStandalonePreviewUnlocksRadOverwriteOnWindows) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+            GTEST_SKIP() << "No CUDA device available";
+        }
+        ScopedTempDir tmp("rad_overwrite_unlock");
+        const fs::path shards_dir = tmp.path() / "shards";
+        fs::create_directories(shards_dir);
+
+        std::vector<io::DiffuseSplatRecord> recs(1024u);
+        for (std::size_t i = 0; i < recs.size(); ++i) {
+            auto& r = recs[i];
+            r.x = static_cast<float>(i % 32u) * 0.25f;
+            r.y = static_cast<float>(i / 32u) * 0.25f;
+            r.z = 0.5f;
+            r.opacity = 1.0f;
+            r.scale[0] = r.scale[1] = r.scale[2] = -2.5f;
+            r.rot[0] = 1.0f;
+        }
+        const fs::path shard_fp = shards_dir / "B0000.gshard";
+        ASSERT_TRUE(io::write_gshard_atomic(shard_fp, recs).has_value());
+
+        io::TileShardManifest manifest;
+        manifest.macro_tile_size_m = 20.0;
+        manifest.scene_scale = 10.0f;
+        manifest.base_dir = tmp.path();
+        io::TileShardEntry entry;
+        entry.id = "B0000";
+        entry.file_path = shard_fp;
+        entry.core_splats = recs.size();
+        entry.total_splats = recs.size();
+        manifest.tiles.push_back(std::move(entry));
+        manifest.total_core_splats = recs.size();
+        const fs::path manifest_path = tmp.path() / "tiles_manifest.json";
+        ASSERT_TRUE(io::write_tile_shard_manifest_v1_atomic(manifest_path, manifest).has_value());
+
+        io::RadBuildConfig bcfg;
+        bcfg.page_splats = 1024u;
+        bcfg.cluster_ratio = 4u;
+        bcfg.zstd_level = 1;
+        const fs::path rad_path = tmp.path() / "splats.rad";
+        ASSERT_TRUE(io::build_rad_from_manifest(manifest_path, rad_path, bcfg).has_value());
+        ASSERT_TRUE(fs::is_regular_file(rad_path));
+        ASSERT_TRUE(fs::is_regular_file(tmp.path() / "splats.rad.meta"));
+
+        TestGuiHarness h;
+        part::PartitionRuntimeSnapshot snap;
+        std::string err;
+        ASSERT_TRUE(h.ctx.session.attachPartitionRadPreview(rad_path, manifest_path, snap, err)) << err;
+        ASSERT_TRUE(h.ctx.session.hasStreamingRadPreview());
+
+        // Releasing the RAD pool + standalone preview BEFORE clean_run_artifacts_for_overwrite()
+        // must unmap .rad.meta and allow Windows to delete both .rad and .rad.meta cleanly (C2).
+        h.ctx.renderer.releaseRadPool(h.ctx.session.standaloneSplatPtr());
+        h.ctx.session.releaseStandalonePreview();
+        EXPECT_FALSE(h.ctx.session.hasStreamingRadPreview());
+
+        const auto clean = app::RunArtifacts::clean_run_artifacts_for_overwrite(
+            tmp.path(), "splats", {}, /*cleanup_partition_artifacts=*/true);
+        ASSERT_TRUE(clean.has_value()) << clean.error();
+        EXPECT_FALSE(fs::exists(rad_path));
+        EXPECT_FALSE(fs::exists(tmp.path() / "splats.rad.meta"));
+    }
 #endif
 
 } // namespace

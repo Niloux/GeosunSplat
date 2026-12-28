@@ -208,7 +208,23 @@ namespace geosun::splat::io {
             tree->rad_source.chunks.push_back(cr);
         }
         if (auto meta_view = map_rad_meta_sidecar(dir.meta_path); meta_view.has_value()) {
-            tree->meta_view = std::move(*meta_view);
+            if (meta_view->node_count == dir.pages.size() &&
+                meta_view->leaf_count == dir.header.total_leaves) {
+                tree->meta_view = std::move(*meta_view);
+            } else {
+                LOG_WARN(
+                    "Ignoring mismatched RAD sidecar '{}' (meta nodes={} leaves={}, rad pages={} leaves={})",
+                    core::path_to_utf8(dir.meta_path),
+                    meta_view->node_count,
+                    meta_view->leaf_count,
+                    dir.pages.size(),
+                    dir.header.total_leaves);
+            }
+        } else {
+            LOG_WARN(
+                "RAD sidecar '{}' unavailable ({}); continuing without node meta view",
+                core::path_to_utf8(dir.meta_path),
+                meta_view.error());
         }
         splat_res->lod_tree = std::move(tree);
 
@@ -346,7 +362,7 @@ namespace geosun::splat::io {
                     }
                     while (!pending_requests_.empty()) {
                         const std::uint32_t cand = pending_requests_.front();
-                        pending_requests_.erase(pending_requests_.begin());
+                        pending_requests_.pop_front();
                         if (in_flight_pages_.contains(cand)) {
                             continue;
                         }
@@ -411,6 +427,8 @@ namespace geosun::splat::io {
                         *dir_snap, page_id, stream, ws, staging_view(staging_slots_[slot_idx]));
                 } catch (const std::exception& ex) {
                     decode_res = std::unexpected(std::format("RAD async page {} decode exception: {}", page_id, ex.what()));
+                } catch (...) {
+                    decode_res = std::unexpected(std::format("RAD async page {} decode unknown exception", page_id));
                 }
             }
 
@@ -449,6 +467,55 @@ namespace geosun::splat::io {
                 --open_worker_streams_;
             }
             stream_counted_open = false;
+        }
+    }
+
+    void RadLodStreamer::detach_from_splat(core::SplatData& target_splat) noexcept {
+        if (!active_means_.is_valid() || !target_splat.means_raw().is_valid()) {
+            return;
+        }
+        // Only detach when target_splat holds zero-copy slice views into `active_*_`.
+        if (target_splat.means_raw().data_ptr() != active_means_.data_ptr()) {
+            return;
+        }
+        try {
+            const std::uint32_t root_id = dir_.header.root_page_index;
+            const auto rit = page_to_slot_.find(root_id);
+            if (rit != page_to_slot_.end() && slots_[rit->second].splat_count > 0u && pool_means_.is_valid()) {
+                const std::size_t n = slots_[rit->second].splat_count;
+                const std::size_t row0 = static_cast<std::size_t>(rit->second) * pool_page_splats_;
+                target_splat.means_raw() = pool_means_.slice(0, row0, row0 + n).clone();
+                target_splat.sh0_raw() = pool_sh0_.slice(0, row0, row0 + n).clone();
+                target_splat.scaling_raw() = pool_scales_.slice(0, row0, row0 + n).clone();
+                target_splat.rotation_raw() = pool_rots_.slice(0, row0, row0 + n).clone();
+                target_splat.opacity_raw() = pool_opacs_.slice(0, row0, row0 + n).clone();
+            } else if (target_splat.size() > 0) {
+                const std::size_t keep_n = std::min<std::size_t>(
+                    static_cast<std::size_t>(target_splat.size()),
+                    std::max<std::size_t>(1u, pool_page_splats_));
+                target_splat.means_raw() = target_splat.means_raw().slice(0, 0, keep_n).clone();
+                target_splat.sh0_raw() = target_splat.sh0_raw().slice(0, 0, keep_n).clone();
+                target_splat.scaling_raw() = target_splat.scaling_raw().slice(0, 0, keep_n).clone();
+                target_splat.rotation_raw() = target_splat.rotation_raw().slice(0, 0, keep_n).clone();
+                target_splat.opacity_raw() = target_splat.opacity_raw().slice(0, 0, keep_n).clone();
+            } else {
+                target_splat.means_raw() = {};
+                target_splat.sh0_raw() = {};
+                target_splat.scaling_raw() = {};
+                target_splat.rotation_raw() = {};
+                target_splat.opacity_raw() = {};
+            }
+            target_splat.clear_deleted();
+            target_splat.note_param_layout_changed();
+        } catch (const std::exception& ex) {
+            (void)ex;
+            LOG_WARN("Failed cloning compact RAD fallback during pool detach ({}); clearing sliced tensors", ex.what());
+            target_splat.means_raw() = {};
+            target_splat.sh0_raw() = {};
+            target_splat.scaling_raw() = {};
+            target_splat.rotation_raw() = {};
+            target_splat.opacity_raw() = {};
+            target_splat.note_param_layout_changed();
         }
     }
 
@@ -755,10 +822,15 @@ namespace geosun::splat::io {
             return {};
         }
         const RadSoaPageView src = staging_view(staging_slots_[staging_idx]);
-        auto check_copy = [](const cudaError_t err, const char* what) -> std::expected<void, std::string> {
+        bool any_enqueued = false;
+        auto check_copy = [&](const cudaError_t err, const char* what) -> std::expected<void, std::string> {
             if (err != cudaSuccess) {
+                if (any_enqueued) {
+                    (void)cudaStreamSynchronize(stream);
+                }
                 return std::unexpected(std::format("RAD H2D {} cudaMemcpyAsync failed: {}", what, cudaGetErrorString(err)));
             }
+            any_enqueued = true;
             return {};
         };
 
@@ -769,6 +841,7 @@ namespace geosun::splat::io {
         if (auto c = check_copy(cudaMemcpyAsync(pool_rots_.ptr<float>() + dst_row * 4u, src.rots, static_cast<std::size_t>(n) * 4u * sizeof(float), cudaMemcpyHostToDevice, stream), "rots"); !c) return std::unexpected(c.error());
         if (auto c = check_copy(cudaMemcpyAsync(pool_opacs_.ptr<float>() + dst_row, src.opacs, static_cast<std::size_t>(n) * sizeof(float), cudaMemcpyHostToDevice, stream), "opacs"); !c) return std::unexpected(c.error());
         if (const cudaError_t err = cudaEventRecord(staging_slots_[staging_idx].dma_done_event, stream); err != cudaSuccess) {
+            (void)cudaStreamSynchronize(stream);
             return std::unexpected(std::format("RAD staging cudaEventRecord failed: {}", cudaGetErrorString(err)));
         }
         return {};
@@ -996,15 +1069,23 @@ namespace geosun::splat::io {
         }
         std::size_t pending_parent_pins = 0u;
         std::vector<std::uint32_t> best_visible;
-        bool best_all_vis_renderable = false;
+        bool best_all_vis_directly_resident = false;
         bool best_cull_empty = false;
         bool has_unexpanded_refinable = false;
+
+        auto page_priority_score = [&](const std::uint32_t pid) noexcept -> double {
+            const auto& p = dir_.pages[pid];
+            const double dist = std::max(0.25, dist_to_page_box(cam_pos, p));
+            const double err_px =
+                (static_cast<double>(p.geometric_error_m) * static_cast<double>(focal_px)) / dist;
+            return err_px * center_priority_boost(cam_pos, cam_fwd, p);
+        };
 
         for (;;) {
             std::size_t best_idx = desired_cut.size();
             double best_score = static_cast<double>(cfg_.target_pixel_error);
             best_visible.clear();
-            best_all_vis_renderable = false;
+            best_all_vis_directly_resident = false;
             best_cull_empty = false;
 
             for (std::size_t i = 0; i < desired_cut.size(); ++i) {
@@ -1035,19 +1116,28 @@ namespace geosun::splat::io {
 
                 const bool pid_resident = page_to_slot_.contains(pid);
                 bool all_vis_renderable = true;
+                bool all_vis_directly_resident = true;
                 for (const std::uint32_t cid : vis) {
+                    if (!page_to_slot_.contains(cid)) {
+                        all_vis_directly_resident = false;
+                    }
                     if (!is_all_renderable(is_all_renderable, cid)) {
                         all_vis_renderable = false;
-                        break;
                     }
                 }
                 const bool any_res_desc = has_any_res_desc(has_any_res_desc, pid);
                 const bool is_unroll_evicted = (!pid_resident && (all_vis_renderable || any_res_desc));
 
-                // Account for fallback pins held on resident parents while non-resident child batches stream in,
-                // guaranteeing `desired_set U pinned_ancestors` always fits inside `pool_slots_`.
-                const std::size_t extra_pin = (pid_resident && !all_vis_renderable && pid != root_id) ? 1u : 0u;
-                if (desired_cut.size() - 1u + vis.size() + pending_parent_pins + extra_pin > max_cut_pages) {
+                // Account for fallback pins whenever ANY visible child is not directly resident in `page_to_slot_`,
+                // guaranteeing `|desired_set U pinned_ancestors| <= pool_slots_` strictly even if a child whose
+                // descendants are resident stops expanding and pins `pid`.
+                const std::size_t extra_pin = (pid_resident && !all_vis_directly_resident && pid != root_id) ? 1u : 0u;
+                const std::size_t next_cut_size = desired_cut.size() - 1u + vis.size();
+                if (next_cut_size + pending_parent_pins + extra_pin > max_cut_pages) {
+                    // If blocked only by temporary in-flight parent pins, keep pumping so next frame refines it.
+                    if (pending_parent_pins > 0u && next_cut_size + extra_pin <= max_cut_pages) {
+                        has_unexpanded_refinable = true;
+                    }
                     continue;
                 }
                 if (!is_unroll_evicted && !frontier_ready.contains(pid)) {
@@ -1058,12 +1148,12 @@ namespace geosun::splat::io {
                 // Pure screen-space error priority with foveated center-of-screen weighting and a mild 15%
                 // resident hysteresis so fine peripheral leaves never starve coarse/center pages.
                 const double score =
-                    err_px * center_priority_boost(cam_pos, cam_fwd, p) * (all_vis_renderable ? 1.15 : 1.0);
+                    page_priority_score(pid) * (all_vis_renderable ? 1.15 : 1.0);
                 if (score > best_score) {
                     best_score = score;
                     best_idx = i;
                     best_visible = vis;
-                    best_all_vis_renderable = all_vis_renderable;
+                    best_all_vis_directly_resident = all_vis_directly_resident;
                 }
             }
             if (best_idx >= desired_cut.size()) {
@@ -1075,7 +1165,7 @@ namespace geosun::splat::io {
                 expanded_children.emplace(parent_id, std::vector<std::uint32_t>{});
                 continue;
             }
-            if (page_to_slot_.contains(parent_id) && !best_all_vis_renderable && parent_id != root_id) {
+            if (page_to_slot_.contains(parent_id) && !best_all_vis_directly_resident && parent_id != root_id) {
                 ++pending_parent_pins;
             }
             for (const std::uint32_t child_id : best_visible) {
@@ -1126,16 +1216,8 @@ namespace geosun::splat::io {
 
         // Order missing uploads: Chunk 0 first (if not yet resident), then highest screen-space error / center priority.
         std::sort(missing_cut.begin(), missing_cut.end(), [&](const std::uint32_t a, const std::uint32_t b) {
-            const auto& pa = dir_.pages[a];
-            const auto& pb = dir_.pages[b];
-            const double sa =
-                (static_cast<double>(pa.geometric_error_m) * static_cast<double>(focal_px) /
-                 std::max(0.25, dist_to_page_box(cam_pos, pa))) *
-                center_priority_boost(cam_pos, cam_fwd, pa);
-            const double sb =
-                (static_cast<double>(pb.geometric_error_m) * static_cast<double>(focal_px) /
-                 std::max(0.25, dist_to_page_box(cam_pos, pb))) *
-                center_priority_boost(cam_pos, cam_fwd, pb);
+            const double sa = page_priority_score(a);
+            const double sb = page_priority_score(b);
             if (sa != sb) {
                 return sa > sb;
             }
@@ -1235,16 +1317,8 @@ namespace geosun::splat::io {
                 if (b == root_id && a != root_id) {
                     return false;
                 }
-                const auto& pa = dir_.pages[a];
-                const auto& pb = dir_.pages[b];
-                const double score_a =
-                    (static_cast<double>(pa.geometric_error_m) * static_cast<double>(focal_px) /
-                     std::max(0.25, dist_to_page_box(cam_pos, pa))) *
-                    center_priority_boost(cam_pos, cam_fwd, pa);
-                const double score_b =
-                    (static_cast<double>(pb.geometric_error_m) * static_cast<double>(focal_px) /
-                     std::max(0.25, dist_to_page_box(cam_pos, pb))) *
-                    center_priority_boost(cam_pos, cam_fwd, pb);
+                const double score_a = page_priority_score(a);
+                const double score_b = page_priority_score(b);
                 if (score_a != score_b) {
                     return score_a > score_b;
                 }
@@ -1278,7 +1352,9 @@ namespace geosun::splat::io {
                     {
                         std::lock_guard<std::mutex> lock(async_mutex_);
                         for (const std::uint32_t rs : recycled_slots) {
-                            in_flight_pages_.erase(staging_slots_[rs].page_id);
+                            if (staging_slots_[rs].generation == generation_) {
+                                in_flight_pages_.erase(staging_slots_[rs].page_id);
+                            }
                             staging_slots_[rs].state = StagingState::Free;
                             staging_slots_[rs].page_id = 0xFFFFFFFFu;
                             staging_slots_[rs].splat_count = 0u;
@@ -1290,13 +1366,16 @@ namespace geosun::splat::io {
                             if (!has_dma) {
                                 staging_slots_[us].page_id = 0xFFFFFFFFu;
                                 staging_slots_[us].splat_count = 0u;
+                                staging_slots_[us].error.clear();
                             }
                         }
                         in_flight_pages_.erase(pid);
                         staging_slots_[s].state = StagingState::Free;
                         staging_slots_[s].page_id = 0xFFFFFFFFu;
                         staging_slots_[s].splat_count = 0u;
+                        staging_slots_[s].error.clear();
                     }
+                    worker_cv_.notify_all();
                     stats_.resident_pages = static_cast<std::uint32_t>(page_to_slot_.size());
                     return std::unexpected(dma.error());
                 }
@@ -1349,13 +1428,17 @@ namespace geosun::splat::io {
                     }
                 }
 
+                // Defensive anti-livelock guard: never re-enqueue pages if the VRAM pool has zero
+                // evictable slots available right now.
+                const bool pool_can_accept = !blocked_by_vram_pool && (pick_victim_slot() != 0xFFFFFFFFu);
                 pending_requests_.clear();
-                pending_requests_.reserve(missing_pages.size());
-                for (const std::uint32_t pid : missing_pages) {
-                    if (!page_to_slot_.contains(pid) &&
-                        !in_flight_pages_.contains(pid) &&
-                        !failed_pages_.contains(pid)) {
-                        pending_requests_.push_back(pid);
+                if (pool_can_accept) {
+                    for (const std::uint32_t pid : missing_pages) {
+                        if (!page_to_slot_.contains(pid) &&
+                            !in_flight_pages_.contains(pid) &&
+                            !failed_pages_.contains(pid)) {
+                            pending_requests_.push_back(pid);
+                        }
                     }
                 }
                 have_requests = !pending_requests_.empty();
@@ -1398,6 +1481,9 @@ namespace geosun::splat::io {
                 }
                 auto n_res = upload_page_sync_to_slot(pid, victim_slot, stream);
                 if (!n_res) {
+                    if (rad_stream_.is_open()) {
+                        rad_stream_.close();
+                    }
                     stats_.resident_pages = static_cast<std::uint32_t>(page_to_slot_.size());
                     return std::unexpected(n_res.error());
                 }
@@ -1423,6 +1509,9 @@ namespace geosun::splat::io {
                 }
                 auto n0 = upload_page_sync_to_slot(root_id, slot0, stream);
                 if (!n0) {
+                    if (rad_stream_.is_open()) {
+                        rad_stream_.close();
+                    }
                     stats_.resident_pages = static_cast<std::uint32_t>(page_to_slot_.size());
                     return std::unexpected(n0.error());
                 }

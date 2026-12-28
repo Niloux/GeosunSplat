@@ -111,6 +111,7 @@ namespace geosun::splat::gui {
         plot_loss_visible = {true, false, false, false, false, false, false};
         plot_expanded_card = -1;
         nav_render_pending = false;
+        rad_stream_poll_pending = false;
         training_render_pending = false;
         main_tab = 0;
         zen_mode = false;
@@ -463,6 +464,14 @@ namespace geosun::splat::gui {
             showToast(error_out, ImGui::GetTime(), ToastLevel::Warning);
             return false;
         }
+        // Release any active .rad VRAM streaming pool + memory-mapped standalone preview BEFORE
+        // cleaning existing artifacts (prevents Windows sharing violations on .rad / .rad.meta overwrite
+        // and protects 8 GB VRAM).
+        renderer.releaseRadPool();
+        session.releaseStandalonePreview();
+        rad_stream_poll_pending = false;
+        rad_suspended_for_mesh = false;
+
         if (clean_existing && !opts.output_dir.empty()) {
             if (auto clean_res = app::RunArtifacts::clean_run_artifacts_for_overwrite(
                     opts.output_dir, opts.output_stem, resume_ckpt, /*cleanup_partition_artifacts=*/true);
@@ -473,9 +482,6 @@ namespace geosun::splat::gui {
             }
         }
 
-        // Release any active .rad VRAM streaming pool before launching training (protects 8 GB VRAM).
-        renderer.releaseRadPool();
-        rad_suspended_for_mesh = false;
         selected_partition_block_idx = -1;
         hovered_partition_block_idx = -1;
         last_seen_partition_stage_epoch = 0;

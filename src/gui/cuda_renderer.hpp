@@ -18,7 +18,9 @@
 #include <d3d11.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 namespace geosun::splat::training {
@@ -227,7 +229,9 @@ namespace geosun::splat::gui {
             const RenderSettings& settings,
             std::string& error_out);
 
-        // Render standalone SplatData (e.g., PLY/SOG/Checkpoint viewer).
+        // Render standalone SplatData (e.g., PLY/SOG/RAD/Checkpoint viewer).
+        // When `skip_if_rad_unchanged` is true and the active .rad LoD cut did not change on a valid
+        // target texture, sets `*out_skipped = true` and returns without redundant GPU rasterization.
         bool renderStandaloneSplat(
             ID3D11Device* d3d_device,
             CudaD3D11Texture& target,
@@ -237,7 +241,9 @@ namespace geosun::splat::gui {
             int width,
             int height,
             const RenderSettings& settings,
-            std::string& error_out);
+            std::string& error_out,
+            bool skip_if_rad_unchanged = false,
+            bool* out_skipped = nullptr);
 
         // Render initial or standalone PointCloud via CUDA z-buffer projection.
         bool renderPointCloud(
@@ -296,7 +302,7 @@ namespace geosun::splat::gui {
         double lastGpuRenderMs() const noexcept { return last_gpu_render_ms_; }
         bool hasPendingRadStreaming() const noexcept { return rad_streamer_.has_pending_uploads(); }
         void invalidatePointCloudCache() noexcept;
-        void releaseRadPool() noexcept;
+        void releaseRadPool(geosun::splat::core::SplatData* detach_splat = nullptr) noexcept;
         ViewerGpuMemory gpuMemoryBreakdown() const noexcept;
 
     private:
@@ -350,6 +356,9 @@ namespace geosun::splat::gui {
         geosun::splat::core::Tensor cached_pc_means_cuda_;
         geosun::splat::core::Tensor cached_pc_colors_cuda_;
         geosun::splat::io::RadLodStreamer rad_streamer_;
+        std::chrono::steady_clock::time_point rad_last_stat_check_{};
+        std::filesystem::path rad_failed_bind_path_;
+        std::chrono::steady_clock::time_point rad_failed_bind_until_{};
     };
 
 } // namespace geosun::splat::gui

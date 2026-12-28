@@ -239,6 +239,7 @@ namespace geosun::splat::gui {
         double last_full_render_ms = 0.0;
         double interact_render_ema_ms = 0.0;
         bool nav_render_pending = false;
+        bool rad_stream_poll_pending = false;
         bool training_render_pending = false;
         bool pause_viewport_during_training = false;
         double last_viewport_render_sec = -10.0;

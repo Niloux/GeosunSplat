@@ -45,7 +45,9 @@ namespace geosun::splat::gui {
             int width,
             int height,
             const RenderSettings& settings,
-            std::string& error_out) const;
+            std::string& error_out,
+            bool skip_if_rad_unchanged = false,
+            bool* out_skipped = nullptr) const;
 
         bool saveScreenshotPng(
             const CudaD3D11Texture& tex,

@@ -250,7 +250,12 @@ namespace geosun::splat::gui {
         const int width,
         const int height,
         const RenderSettings& settings,
-        std::string& error_out) const {
+        std::string& error_out,
+        const bool skip_if_rad_unchanged,
+        bool* const out_skipped) const {
+        if (out_skipped != nullptr) {
+            *out_skipped = false;
+        }
         const CameraEntry* locked_cam = nullptr;
         const int cam_idx = nav.lockedCameraIndex();
         if (cam_idx >= 0 && cam_idx < static_cast<int>(cameras_.size())) {
@@ -299,7 +304,17 @@ namespace geosun::splat::gui {
         if (auto* splat = session.standaloneSplatPtr()) {
             if (splat->size() > 0) {
                 return renderer.renderStandaloneSplat(
-                    d3d_device, target, *splat, nav, locked_cam, width, height, settings, error_out);
+                    d3d_device,
+                    target,
+                    *splat,
+                    nav,
+                    locked_cam,
+                    width,
+                    height,
+                    settings,
+                    error_out,
+                    skip_if_rad_unchanged,
+                    out_skipped);
             }
         }
 

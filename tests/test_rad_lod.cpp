@@ -1268,5 +1268,241 @@ namespace geosun::splat::io {
             streamer.reset();
         }
 
+        TEST(RadLodTest, AsyncCorruptPageDirectoryLinkageAndDetachFullVramRelease) {
+            TempDirGuard tmp("rad_corrupt_and_detach");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.scene_scale = 20.0f;
+            manifest.base_dir = tmp.dir;
+            for (int gy = 0; gy < 2; ++gy) {
+                for (int gx = 0; gx < 2; ++gx) {
+                    const int idx = gy * 2 + gx;
+                    const glm::vec3 bmin(-20.0f + gx * 20.0f, -20.0f + gy * 20.0f, 0.0f);
+                    const glm::vec3 bmax(bmin.x + 20.0f, bmin.y + 20.0f, 6.0f);
+                    const auto recs = make_tile_splats(1024u, bmin, bmax, 2100u + static_cast<std::uint32_t>(idx));
+                    const auto fp = shards_dir / ("C" + std::to_string(idx) + ".gshard");
+                    ASSERT_TRUE(write_gshard_atomic(fp, recs).has_value());
+                    TileShardEntry e;
+                    e.id = "C" + std::to_string(idx);
+                    e.file_path = fp;
+                    e.core_splats = recs.size();
+                    e.total_splats = recs.size();
+                    manifest.tiles.push_back(std::move(e));
+                    manifest.total_core_splats += recs.size();
+                }
+            }
+            const auto mp = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.max_tile_root_splats = 0u; // Must clamp >= 1 without hanging (Minor #1).
+            bcfg.zstd_level = 1;
+            const auto rad_path = tmp.dir / "corrupt_test.rad";
+            ASSERT_TRUE(build_rad_from_manifest(mp, rad_path, bcfg).has_value());
+
+            const auto dir = read_rad_directory(rad_path);
+            ASSERT_TRUE(dir.has_value()) << dir.error();
+            ASSERT_EQ(dir->pages.size(), 5u);
+
+            // 1. Directory bidirectional validation (I6): mismatched child->parent linkage & non-empty root parent must fail.
+            {
+                const auto bad_link = tmp.dir / "bad_parent_link.rad";
+                std::filesystem::copy_file(rad_path, bad_link, std::filesystem::copy_options::overwrite_existing);
+                std::fstream fs(bad_link, std::ios::binary | std::ios::in | std::ios::out);
+                ASSERT_TRUE(fs.is_open());
+                RadPageHeader p1 = dir->pages[1];
+                p1.parent_page = 0xFFFFFFFFu; // Child 1 claims no parent while root 0 lists child 1.
+                fs.seekp(static_cast<std::streamoff>(dir->header.page_table_offset + sizeof(RadPageHeader) * 1u));
+                fs.write(reinterpret_cast<const char*>(&p1), sizeof(p1));
+                fs.close();
+                EXPECT_FALSE(read_rad_directory(bad_link).has_value());
+            }
+            {
+                const auto bad_root = tmp.dir / "bad_root_parent.rad";
+                std::filesystem::copy_file(rad_path, bad_root, std::filesystem::copy_options::overwrite_existing);
+                std::fstream fs(bad_root, std::ios::binary | std::ios::in | std::ios::out);
+                ASSERT_TRUE(fs.is_open());
+                RadPageHeader p0 = dir->pages[0];
+                p0.parent_page = 1u; // Root must have parent_page == 0xFFFFFFFFu.
+                fs.seekp(static_cast<std::streamoff>(dir->header.page_table_offset));
+                fs.write(reinterpret_cast<const char*>(&p0), sizeof(p0));
+                fs.close();
+                EXPECT_FALSE(read_rad_directory(bad_root).has_value());
+            }
+
+            // 2. Corrupt one leaf page Zstd payload on disk and verify async streamer records failure,
+            // converges without infinite retries, preserves fallback rendering, and releases OS handles.
+            {
+                const auto corrupt_rad = tmp.dir / "corrupt_leaf.rad";
+                std::filesystem::copy_file(rad_path, corrupt_rad, std::filesystem::copy_options::overwrite_existing);
+                std::filesystem::copy_file(dir->meta_path, tmp.dir / "corrupt_leaf.rad.meta",
+                                           std::filesystem::copy_options::overwrite_existing);
+                {
+                    std::fstream fs(corrupt_rad, std::ios::binary | std::ios::in | std::ios::out);
+                    ASSERT_TRUE(fs.is_open());
+                    const auto& leaf = dir->pages[1];
+                    ASSERT_GT(leaf.compressed_bytes, 4u);
+                    std::vector<std::uint8_t> junk(static_cast<std::size_t>(leaf.compressed_bytes), 0xABu);
+                    fs.seekp(static_cast<std::streamoff>(leaf.compressed_offset));
+                    fs.write(reinterpret_cast<const char*>(junk.data()), static_cast<std::streamsize>(junk.size()));
+                }
+
+                std::shared_ptr<core::SplatData> splat;
+                {
+                    LoaderService service;
+                    auto loaded = service.load(corrupt_rad);
+                    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+                    splat = std::get<std::shared_ptr<core::SplatData>>(std::move(loaded->data));
+                    ASSERT_NE(splat, nullptr);
+                }
+                RadStreamerConfig scfg;
+                scfg.max_resident_pages = 8u;
+                scfg.max_uploads_per_frame = 2u;
+                scfg.target_pixel_error = 1.0f;
+                scfg.async_decode = true;
+                RadLodStreamer streamer(scfg);
+                ASSERT_TRUE(streamer.bind(corrupt_rad).has_value());
+
+                bool settled = false;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    auto upd = streamer.update_for_view(
+                        *splat, glm::dvec3(0.0, 0.0, 4.0), glm::dvec3(0.0, 0.0, -1.0), 1200.0f, -1.0f, nullptr);
+                    ASSERT_TRUE(upd.has_value()) << upd.error();
+                    if (!streamer.has_pending_uploads()) {
+                        settled = true;
+                        break;
+                    }
+                }
+                EXPECT_TRUE(settled) << "Async streamer spun infinitely on corrupt page";
+                EXPECT_GT(splat->size(), 0u);
+
+                // Verify detach_from_splat() breaks zero-copy `active_*_` slice ownership (I1)
+                // AND Windows can overwrite corrupt_rad while idle streamer is still bound.
+                const void* sliced_ptr = splat->means_raw().data_ptr();
+                streamer.detach_from_splat(*splat);
+                EXPECT_NE(splat->means_raw().data_ptr(), sliced_ptr);
+                EXPECT_GT(splat->size(), 0u);
+                splat.reset();
+                ASSERT_TRUE(build_rad_from_manifest(mp, corrupt_rad, bcfg).has_value());
+            }
+        }
+
+        TEST(RadLodTest, AsyncTightBudgetZoomOutAndCrossStreamConvergesWithoutLivelock) {
+            TempDirGuard tmp("rad_c1_pin_budget");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.halo_m = 2.0;
+            manifest.scene_scale = 50.0f;
+            manifest.world_min = {0.0, 0.0, 0.0};
+            manifest.world_max = {100.0, 40.0, 6.0};
+            manifest.base_dir = tmp.dir;
+
+            constexpr std::size_t kPerTile = 8192u;
+            for (int gy = 0; gy < 2; ++gy) {
+                for (int gx = 0; gx < 5; ++gx) {
+                    const int idx = gy * 5 + gx;
+                    const glm::vec3 bmin(gx * 20.0f, gy * 20.0f, 0.0f);
+                    const glm::vec3 bmax(bmin.x + 20.0f, bmin.y + 20.0f, 6.0f);
+                    const auto recs = make_tile_splats(kPerTile, bmin, bmax, 3100u + static_cast<std::uint32_t>(idx));
+                    const auto fp = shards_dir / ("P" + std::to_string(idx) + ".gshard");
+                    ASSERT_TRUE(write_gshard_atomic(fp, recs).has_value());
+                    TileShardEntry e;
+                    e.id = "P" + std::to_string(idx);
+                    e.gx = gx;
+                    e.gy = gy;
+                    e.core_min = {bmin.x, bmin.y, bmin.z};
+                    e.core_max = {bmax.x, bmax.y, bmax.z};
+                    e.core_splats = recs.size();
+                    e.total_splats = recs.size();
+                    e.file_path = fp;
+                    manifest.tiles.push_back(std::move(e));
+                    manifest.total_core_splats += recs.size();
+                }
+            }
+            const auto mp = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+            const auto rad_path = tmp.dir / "tight_pin.rad";
+            ASSERT_TRUE(build_rad_from_manifest(mp, rad_path, bcfg).has_value());
+
+            std::shared_ptr<core::SplatData> splat;
+            {
+                LoaderService service;
+                auto loaded = service.load(rad_path);
+                ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+                splat = std::get<std::shared_ptr<core::SplatData>>(std::move(loaded->data));
+                ASSERT_NE(splat, nullptr);
+            }
+
+            cudaStream_t custom_stream = nullptr;
+            ASSERT_EQ(cudaStreamCreateWithFlags(&custom_stream, cudaStreamNonBlocking), cudaSuccess);
+            struct StreamGuard {
+                cudaStream_t s;
+                ~StreamGuard() {
+                    if (s) {
+                        (void)cudaStreamSynchronize(s);
+                        (void)cudaStreamDestroy(s);
+                    }
+                }
+            } sg{custom_stream};
+
+            RadStreamerConfig scfg;
+            scfg.max_resident_pages = 10u; // Deliberately tight budget (< total tree pages) to exercise C1/I2
+            scfg.max_uploads_per_frame = 2u;
+            scfg.target_pixel_error = 1.0f;
+            scfg.async_decode = true;
+            RadLodStreamer streamer(scfg);
+            ASSERT_TRUE(streamer.bind(rad_path).has_value());
+            EXPECT_TRUE(streamer.is_bound_to_path(rad_path));
+
+            // Zoom out across 5 distances from close (where intermediate L1 ancestors are evicted while L2 leaves
+            // stay resident) to medium/far so evicted ancestors re-enter desired_cut under full VRAM pin pressure.
+            const std::array<double, 5> heights = {4.0, 9.0, 16.0, 28.0, 60.0};
+            for (const double z : heights) {
+                const glm::dvec3 cam_pos(50.0, 20.0, z);
+                const glm::dvec3 cam_fwd(0.0, 0.25, -0.968);
+                bool converged = false;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    auto upd = streamer.update_for_view(*splat, cam_pos, cam_fwd, 1200.0f, 0.5f, custom_stream);
+                    ASSERT_TRUE(upd.has_value()) << upd.error();
+                    EXPECT_LE(streamer.stats().resident_pages, scfg.max_resident_pages);
+                    if (!streamer.has_pending_uploads()) {
+                        converged = true;
+                        break;
+                    }
+                }
+                ASSERT_TRUE(converged) << "Livelock or non-convergence at zoom height z=" << z;
+                EXPECT_GT(splat->size(), 0u);
+            }
+
+            // Runtime set_config() toggling async_decode while bound must reset cleanly and rebind without races.
+            scfg.async_decode = false;
+            scfg.max_resident_pages = 12u;
+            streamer.set_config(scfg);
+            EXPECT_FALSE(streamer.is_bound_to_path(rad_path));
+            ASSERT_TRUE(streamer.bind(rad_path).has_value());
+            ASSERT_TRUE(streamer.update_for_view(
+                *splat, glm::dvec3(50.0, 20.0, 8.0), glm::dvec3(0.0, 0.0, -1.0), 1200.0f, 0.5f, custom_stream).has_value());
+            ASSERT_EQ(cudaStreamSynchronize(custom_stream), cudaSuccess);
+            streamer.detach_from_splat(*splat);
+            streamer.reset();
+        }
+
     } // namespace
 } // namespace geosun::splat::io
