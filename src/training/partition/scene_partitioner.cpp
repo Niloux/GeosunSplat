@@ -62,7 +62,17 @@ namespace geosun::splat::training::partition {
             double cut = 0.0;
             double left_frac = 0.5;
             double score = std::numeric_limits<double>::infinity();
+            bool is_fallback = false;
         };
+
+        [[nodiscard]] bool is_better_candidate(
+            const SplitCandidate& challenger,
+            const SplitCandidate& current) noexcept {
+            if (challenger.is_fallback != current.is_fallback) {
+                return !challenger.is_fallback;
+            }
+            return challenger.score < current.score;
+        }
 
         [[nodiscard]] std::array<double, kHistBins> smooth_histogram_3bin(
             const std::array<double, kHistBins>& hist) noexcept {
@@ -230,7 +240,7 @@ namespace geosun::splat::training::partition {
             const double align_bonus = is_macro_grid_line(median_coord) ? 0.80 : 1.0;
             const double score =
                 (0.15 + rel_density) * (1.0 + 1.8 * std::abs(f - 0.5)) * align_bonus;
-            return SplitCandidate{axis, median_coord, f, score};
+            return SplitCandidate{axis, median_coord, f, score, /*is_fallback=*/true};
         }
 
         // Detects a genuine bimodal/multimodal vertical floor gap on a 3-bin smoothed Z histogram.
@@ -529,16 +539,20 @@ namespace geosun::splat::training::partition {
                     cand_s->score *= 1.15;
                 }
                 if (cand_p.has_value() && cand_s.has_value()) {
-                    chosen = (cand_s->score < cand_p->score) ? cand_s : cand_p;
+                    chosen = is_better_candidate(*cand_s, *cand_p) ? cand_s : cand_p;
                 } else {
                     chosen = cand_p.has_value() ? cand_p : cand_s;
                 }
             } else {
                 chosen = choose_xy_split_candidate(
                     cur, combined, primary_xy, config.macro_tile_align_m, min_ext);
-                if (!chosen.has_value()) {
-                    chosen = choose_xy_split_candidate(
+                if (!chosen.has_value() || chosen->is_fallback) {
+                    const auto cand_s = choose_xy_split_candidate(
                         cur, combined, secondary_xy, config.macro_tile_align_m, min_ext);
+                    if (cand_s.has_value() &&
+                        (!chosen.has_value() || is_better_candidate(*cand_s, *chosen))) {
+                        chosen = cand_s;
+                    }
                 }
             }
 
@@ -553,7 +567,7 @@ namespace geosun::splat::training::partition {
                     config.z_split_min_floor_height_m,
                     config.z_split_valley_peak_ratio);
                 if (cand_z.has_value() &&
-                    (!chosen.has_value() || cand_z->score < chosen->score)) {
+                    (!chosen.has_value() || is_better_candidate(*cand_z, *chosen))) {
                     chosen = cand_z;
                 }
             }

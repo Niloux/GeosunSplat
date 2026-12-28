@@ -76,7 +76,6 @@ namespace geosun::splat::training::partition {
         double z_split_min_span_m = 10.0;
         double z_split_min_floor_height_m = 3.2;
         double z_split_valley_peak_ratio = 0.35;
-        double z_split_trigger_ratio = 1.4; // retained for compatibility; unused by bimodal valley Z-split
         std::size_t force_block_count = 0; // 0 = automatic from splat budget
         int max_recursion_depth = 10;
     };

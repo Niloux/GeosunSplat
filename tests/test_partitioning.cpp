@@ -208,7 +208,6 @@ namespace {
         zcfg.min_block_extent_m = 20.0; // prevents XY split of 25x25m column
         zcfg.max_block_splats = 4'000'000u;
         zcfg.z_split_min_span_m = 12.0;
-        zcfg.z_split_trigger_ratio = 1.4;
         auto zplan = part::plan_scene_partition(
             multifloor, {}, {0.0, 0.0, 0.0}, {25.0, 25.0, 18.0}, 8'000'000u, zcfg);
         ASSERT_TRUE(zplan.has_value()) << zplan.error();
@@ -473,6 +472,79 @@ namespace {
             ASSERT_TRUE(plan.has_value()) << plan.error();
             EXPECT_FALSE(plan->has_z_split);
             EXPECT_GE(plan->blocks.size(), 2u);
+        }
+    }
+
+    TEST(PartitioningTest, ClampedMedianFallbackNeverBeatsBalancedXYOrBimodalZ) {
+        auto r2_point = [](const int i) -> std::pair<double, double> {
+            constexpr double g1 = 0.7548776662466927;
+            constexpr double g2 = 0.5698402909980532;
+            return {std::fmod(0.5 + g1 * static_cast<double>(i), 1.0),
+                    std::fmod(0.5 + g2 * static_cast<double>(i), 1.0)};
+        };
+
+        // 1. All samples clustered in x in [5, 10] inside [0, 100] x [0, 80] x [0, 8].
+        //    X has no candidate in f in [0.30, 0.70] (clamped-median fallback at x=20 scores 0.285),
+        //    while Y has a healthy balanced cut (~1.06..1.32). Y must win (no empty dead block).
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(4000);
+            for (int i = 0; i < 4000; ++i) {
+                const auto [ux, uy] = r2_point(i);
+                samples.push_back({{5.0 + ux * 5.0, uy * 80.0, 2.0}, 1.0});
+            }
+            part::PartitionPlannerConfig cfg;
+            cfg.macro_tile_align_m = 50.0;
+            cfg.halo_m = 10.0;
+            cfg.min_block_extent_m = 20.0;
+            cfg.force_block_count = 2u;
+
+            const auto plan = part::plan_scene_partition(
+                samples, {}, {0.0, 0.0, 0.0}, {100.0, 80.0, 8.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            ASSERT_EQ(plan->blocks.size(), 2u);
+            EXPECT_DOUBLE_EQ(plan->blocks[0].core_min.x, 0.0);
+            EXPECT_DOUBLE_EQ(plan->blocks[0].core_max.x, 100.0);
+            EXPECT_GE(plan->blocks[0].estimated_splats, 2'400'000u);
+            EXPECT_GE(plan->blocks[1].estimated_splats, 2'400'000u);
+        }
+
+        // 2. All samples clustered in x,y in [5, 10] inside [0, 50] x [0, 50] x [0, 16] with two
+        //    dense floors and a light nonzero shaft (valley_val / mean_density ~ 0.27 -> Z score
+        //    ~0.354 > 0.285 X/Y fallback, yet valley/peak ~0.16 <= 0.35). Valid bimodal Z must win.
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(4000);
+            for (int i = 0; i < 1700; ++i) {
+                const auto [ux, uy] = r2_point(i);
+                samples.push_back({{5.0 + ux * 5.0, 5.0 + uy * 5.0, (static_cast<double>(i) / 1700.0) * 3.0}, 1.0});
+            }
+            for (int i = 0; i < 600; ++i) {
+                const auto [ux, uy] = r2_point(i + 5000);
+                samples.push_back({{5.0 + ux * 5.0, 5.0 + uy * 5.0, 3.0 + (static_cast<double>(i) / 600.0) * 9.0}, 1.0});
+            }
+            for (int i = 0; i < 1700; ++i) {
+                const auto [ux, uy] = r2_point(i + 10000);
+                samples.push_back({{5.0 + ux * 5.0, 5.0 + uy * 5.0, 12.0 + (static_cast<double>(i) / 1700.0) * 4.0}, 1.0});
+            }
+            part::PartitionPlannerConfig cfg;
+            cfg.macro_tile_align_m = 50.0;
+            cfg.halo_m = 10.0;
+            cfg.min_block_extent_m = 20.0;
+            cfg.target_block_splats = 4'000'000u;
+            cfg.max_block_splats = 5'800'000u;
+
+            const auto plan = part::plan_scene_partition(
+                samples, {}, {0.0, 0.0, 0.0}, {50.0, 50.0, 16.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_TRUE(plan->has_z_split);
+            ASSERT_EQ(plan->blocks.size(), 2u);
+            EXPECT_DOUBLE_EQ(plan->blocks[0].core_max.x, 50.0);
+            EXPECT_DOUBLE_EQ(plan->blocks[0].core_max.y, 50.0);
+            EXPECT_GE(plan->blocks[0].core_max.z, 3.2);
+            EXPECT_LE(plan->blocks[0].core_max.z, 12.0);
+            EXPECT_GE(plan->blocks[0].estimated_splats, 3'000'000u);
+            EXPECT_GE(plan->blocks[1].estimated_splats, 3'000'000u);
         }
     }
 
