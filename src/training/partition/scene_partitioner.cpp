@@ -1,0 +1,755 @@
+/* SPDX-FileCopyrightText: 2026 Geosun
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "training/partition/scene_partitioner.hpp"
+
+#include "core/native_fs.hpp"
+#include "core/path_utils.hpp"
+#include "io/atomic_output_path.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <limits>
+#include <numeric>
+
+namespace geosun::splat::training::partition {
+
+    namespace {
+
+        constexpr int kHistBins = 64;
+        constexpr double kEps = 1e-6;
+
+        struct WorkNode {
+            glm::dvec3 bmin{0.0};
+            glm::dvec3 bmax{0.0};
+            std::vector<std::size_t> sample_indices;
+            double total_weight = 0.0;
+            int depth = 0;
+        };
+
+        void fnv1a_mix(std::uint64_t& h, const void* data, const std::size_t bytes) noexcept {
+            const auto* p = static_cast<const std::uint8_t*>(data);
+            for (std::size_t i = 0; i < bytes; ++i) {
+                h ^= static_cast<std::uint64_t>(p[i]);
+                h *= 1099511628211ULL;
+            }
+        }
+
+        void fnv1a_mix_double(std::uint64_t& h, const double v) noexcept {
+            const double canonical = (v == 0.0) ? 0.0 : v;
+            fnv1a_mix(h, &canonical, sizeof(canonical));
+        }
+
+        void fnv1a_mix_dvec3(std::uint64_t& h, const glm::dvec3& v) noexcept {
+            fnv1a_mix_double(h, v.x);
+            fnv1a_mix_double(h, v.y);
+            fnv1a_mix_double(h, v.z);
+        }
+
+        [[nodiscard]] bool is_finite_dvec3(const glm::dvec3& v) noexcept {
+            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+        }
+
+        // Picks a split coordinate along `axis` (0=X, 1=Y, 2=Z) balancing sample weight near 50%,
+        // preferring (1) a macro_tile_align_m grid multiple if balance stays within [0.32, 0.68],
+        // else (2) a low-density local valley within +/-10% of the balanced cut.
+        [[nodiscard]] bool choose_split_plane(
+            const WorkNode& node,
+            std::span<const DensitySample> samples,
+            const int axis,
+            const double align_m,
+            const double min_extent_m,
+            const bool require_valley,
+            double& out_cut,
+            double& out_left_frac) {
+            const double lo = node.bmin[axis];
+            const double hi = node.bmax[axis];
+            const double span = hi - lo;
+            if (!std::isfinite(span) || span < 2.0 * min_extent_m) {
+                return false;
+            }
+
+            std::array<double, kHistBins> hist{};
+            double total_w = 0.0;
+            for (const std::size_t idx : node.sample_indices) {
+                const auto& s = samples[idx];
+                const double t = (s.pos[axis] - lo) / span;
+                const int bin = std::clamp(static_cast<int>(t * kHistBins), 0, kHistBins - 1);
+                hist[static_cast<std::size_t>(bin)] += s.weight;
+                total_w += s.weight;
+            }
+            if (total_w <= 0.0) {
+                // Uniform geometric split when no samples land in the node.
+                out_cut = 0.5 * (lo + hi);
+                if (align_m > 0.0 && axis < 2) {
+                    const double snapped = std::round(out_cut / align_m) * align_m;
+                    if (snapped >= lo + min_extent_m && snapped <= hi - min_extent_m) {
+                        out_cut = snapped;
+                    }
+                }
+                out_left_frac = 0.5;
+                return !require_valley;
+            }
+
+            std::array<double, kHistBins + 1> cdf{};
+            for (int b = 0; b < kHistBins; ++b) {
+                cdf[static_cast<std::size_t>(b + 1)] =
+                    cdf[static_cast<std::size_t>(b)] + hist[static_cast<std::size_t>(b)];
+            }
+
+            auto frac_at_coord = [&](const double c) -> double {
+                const double u = std::clamp((c - lo) / span, 0.0, 1.0) * kHistBins;
+                const int b = std::clamp(static_cast<int>(std::floor(u)), 0, kHistBins - 1);
+                const double rem = u - static_cast<double>(b);
+                const double w = cdf[static_cast<std::size_t>(b)] +
+                                 rem * hist[static_cast<std::size_t>(b)];
+                return w / total_w;
+            };
+
+            // 1. Find balanced median coordinate.
+            double best_coord = 0.5 * (lo + hi);
+            for (int b = 0; b < kHistBins; ++b) {
+                if (cdf[static_cast<std::size_t>(b + 1)] >= 0.5 * total_w) {
+                    const double bin_w = hist[static_cast<std::size_t>(b)];
+                    const double rem = (bin_w > 0.0)
+                                           ? (0.5 * total_w - cdf[static_cast<std::size_t>(b)]) / bin_w
+                                           : 0.5;
+                    best_coord = lo + (static_cast<double>(b) + std::clamp(rem, 0.0, 1.0)) *
+                                          (span / static_cast<double>(kHistBins));
+                    break;
+                }
+            }
+            best_coord = std::clamp(best_coord, lo + min_extent_m, hi - min_extent_m);
+
+            // 2. For Z-split, verify there is a genuine vertical density valley (e.g. multi-floor gap).
+            if (require_valley) {
+                double max_bin = 0.0;
+                for (double v : hist) {
+                    max_bin = std::max(max_bin, v);
+                }
+                if (max_bin <= 0.0) {
+                    return false;
+                }
+                const int b_lo = std::max(2, static_cast<int>(std::ceil((min_extent_m / span) * kHistBins)));
+                const int b_hi = std::min(kHistBins - 2, kHistBins - b_lo);
+                int valley_bin = -1;
+                double valley_val = std::numeric_limits<double>::infinity();
+                for (int b = b_lo; b <= b_hi; ++b) {
+                    const double f = cdf[static_cast<std::size_t>(b)] / total_w;
+                    if (f < 0.25 || f > 0.75) {
+                        continue;
+                    }
+                    const double local_d = 0.5 * (hist[static_cast<std::size_t>(b - 1)] +
+                                                  hist[static_cast<std::size_t>(b)]);
+                    if (local_d < valley_val) {
+                        valley_val = local_d;
+                        valley_bin = b;
+                    }
+                }
+                if (valley_bin < 0 || valley_val > 0.65 * max_bin) {
+                    return false;
+                }
+                out_cut = lo + (static_cast<double>(valley_bin) / static_cast<double>(kHistBins)) * span;
+                out_left_frac = frac_at_coord(out_cut);
+                return true;
+            }
+
+            // 3. Try snapping to a macro_tile_align_m grid line if balance stays in [0.32, 0.68].
+            if (align_m > 0.0 && axis < 2) {
+                const double k0 = std::floor(best_coord / align_m);
+                double best_snap = std::numeric_limits<double>::quiet_NaN();
+                double best_imbalance = 1.0;
+                for (const double k : {k0, k0 + 1.0, k0 - 1.0, k0 + 2.0}) {
+                    const double c = k * align_m;
+                    if (c < lo + min_extent_m - kEps || c > hi - min_extent_m + kEps) {
+                        continue;
+                    }
+                    const double f = frac_at_coord(c);
+                    if (f >= 0.32 && f <= 0.68) {
+                        const double imb = std::abs(f - 0.5);
+                        if (imb < best_imbalance) {
+                            best_imbalance = imb;
+                            best_snap = c;
+                        }
+                    }
+                }
+                if (std::isfinite(best_snap)) {
+                    out_cut = best_snap;
+                    out_left_frac = frac_at_coord(out_cut);
+                    return true;
+                }
+            }
+
+            // 4. Otherwise look for an interior low-density bottleneck within +/-10% of the balanced cut.
+            const double search_lo = std::max(lo + min_extent_m, best_coord - 0.10 * span);
+            const double search_hi = std::min(hi - min_extent_m, best_coord + 0.10 * span);
+            const int b_start = std::clamp(static_cast<int>(std::floor(((search_lo - lo) / span) * kHistBins)),
+                                           1, kHistBins - 1);
+            const int b_end = std::clamp(static_cast<int>(std::ceil(((search_hi - lo) / span) * kHistBins)),
+                                         b_start, kHistBins - 1);
+            int best_bin = -1;
+            double best_score = std::numeric_limits<double>::infinity();
+            for (int b = b_start; b <= b_end; ++b) {
+                const double c = lo + (static_cast<double>(b) / static_cast<double>(kHistBins)) * span;
+                if (c < lo + min_extent_m || c > hi - min_extent_m) {
+                    continue;
+                }
+                const double f = cdf[static_cast<std::size_t>(b)] / total_w;
+                if (f < 0.30 || f > 0.70) {
+                    continue;
+                }
+                const double density = 0.5 * (hist[static_cast<std::size_t>(b - 1)] +
+                                              hist[static_cast<std::size_t>(b)]);
+                const double balance_penalty = 1.0 + 2.0 * std::abs(f - 0.5);
+                const double score = density * balance_penalty;
+                if (score < best_score) {
+                    best_score = score;
+                    best_bin = b;
+                }
+            }
+            if (best_bin > 0) {
+                out_cut = lo + (static_cast<double>(best_bin) / static_cast<double>(kHistBins)) * span;
+                out_left_frac = frac_at_coord(out_cut);
+                return true;
+            }
+
+            out_cut = best_coord;
+            out_left_frac = frac_at_coord(out_cut);
+            return true;
+        }
+
+        void populate_neighbor_flags(std::vector<PartitionBlock>& blocks) {
+            constexpr double kFaceTol = 1e-4;
+            auto overlap_1d = [](const double a0, const double a1, const double b0, const double b1) {
+                return std::min(a1, b1) - std::max(a0, b0) > 1e-4;
+            };
+            for (std::size_t i = 0; i < blocks.size(); ++i) {
+                auto& a = blocks[i];
+                a.has_neighbor_x_neg = false;
+                a.has_neighbor_x_pos = false;
+                a.has_neighbor_y_neg = false;
+                a.has_neighbor_y_pos = false;
+                a.has_neighbor_z_neg = false;
+                a.has_neighbor_z_pos = false;
+                for (std::size_t j = 0; j < blocks.size(); ++j) {
+                    if (i == j) {
+                        continue;
+                    }
+                    const auto& b = blocks[j];
+                    const bool ov_x = overlap_1d(a.core_min.x, a.core_max.x, b.core_min.x, b.core_max.x);
+                    const bool ov_y = overlap_1d(a.core_min.y, a.core_max.y, b.core_min.y, b.core_max.y);
+                    const bool ov_z = overlap_1d(a.core_min.z, a.core_max.z, b.core_min.z, b.core_max.z);
+                    if (ov_y && ov_z) {
+                        if (std::abs(b.core_max.x - a.core_min.x) <= kFaceTol) a.has_neighbor_x_neg = true;
+                        if (std::abs(b.core_min.x - a.core_max.x) <= kFaceTol) a.has_neighbor_x_pos = true;
+                    }
+                    if (ov_x && ov_z) {
+                        if (std::abs(b.core_max.y - a.core_min.y) <= kFaceTol) a.has_neighbor_y_neg = true;
+                        if (std::abs(b.core_min.y - a.core_max.y) <= kFaceTol) a.has_neighbor_y_pos = true;
+                    }
+                    if (ov_x && ov_y) {
+                        if (std::abs(b.core_max.z - a.core_min.z) <= kFaceTol) a.has_neighbor_z_neg = true;
+                        if (std::abs(b.core_min.z - a.core_max.z) <= kFaceTol) a.has_neighbor_z_pos = true;
+                    }
+                }
+            }
+        }
+
+    } // namespace
+
+    std::uint64_t compute_partition_plan_hash(const PartitionPlan& plan) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        fnv1a_mix(h, &plan.version, sizeof(plan.version));
+        fnv1a_mix_dvec3(h, plan.world_min);
+        fnv1a_mix_dvec3(h, plan.world_max);
+        fnv1a_mix_double(h, plan.macro_tile_align_m);
+        fnv1a_mix_double(h, plan.halo_m);
+        const std::uint8_t z_flag = plan.has_z_split ? 1u : 0u;
+        fnv1a_mix(h, &z_flag, sizeof(z_flag));
+        const std::uint64_t n = static_cast<std::uint64_t>(plan.blocks.size());
+        fnv1a_mix(h, &n, sizeof(n));
+        for (const auto& b : plan.blocks) {
+            const std::uint64_t id_len = static_cast<std::uint64_t>(b.id.size());
+            fnv1a_mix(h, &id_len, sizeof(id_len));
+            fnv1a_mix(h, b.id.data(), b.id.size());
+            fnv1a_mix_dvec3(h, b.core_min);
+            fnv1a_mix_dvec3(h, b.core_max);
+            fnv1a_mix_dvec3(h, b.halo_min);
+            fnv1a_mix_dvec3(h, b.halo_max);
+            fnv1a_mix_double(h, b.halo_m);
+            const std::uint8_t neighbor_bits =
+                static_cast<std::uint8_t>((b.has_neighbor_x_neg ? 1u : 0u) |
+                                          (b.has_neighbor_x_pos ? 2u : 0u) |
+                                          (b.has_neighbor_y_neg ? 4u : 0u) |
+                                          (b.has_neighbor_y_pos ? 8u : 0u) |
+                                          (b.has_neighbor_z_neg ? 16u : 0u) |
+                                          (b.has_neighbor_z_pos ? 32u : 0u));
+            fnv1a_mix(h, &neighbor_bits, sizeof(neighbor_bits));
+        }
+        return h;
+    }
+
+    std::expected<PartitionPlan, std::string> plan_scene_partition(
+        const std::span<const DensitySample> samples,
+        const std::span<const glm::dvec3> camera_centers,
+        const glm::dvec3& world_min,
+        const glm::dvec3& world_max,
+        const std::size_t total_estimated_splats,
+        const PartitionPlannerConfig& config) {
+        if (!is_finite_dvec3(world_min) || !is_finite_dvec3(world_max) ||
+            !(world_min.x < world_max.x && world_min.y < world_max.y && world_min.z < world_max.z)) {
+            return std::unexpected("plan_scene_partition requires finite strictly ordered world bounds");
+        }
+        if (!std::isfinite(config.halo_m) || config.halo_m < 0.0) {
+            return std::unexpected("plan_scene_partition requires finite non-negative halo_m");
+        }
+
+        // Combine point density samples with mild camera-density weight so camera-dense regions
+        // are never starved or overloaded.
+        std::vector<DensitySample> combined;
+        combined.reserve(samples.size() + camera_centers.size());
+        double sample_w_sum = 0.0;
+        for (const auto& s : samples) {
+            if (is_finite_dvec3(s.pos) && std::isfinite(s.weight) && s.weight > 0.0) {
+                combined.push_back(s);
+                sample_w_sum += s.weight;
+            }
+        }
+        if (!camera_centers.empty()) {
+            const double cam_total_w = (sample_w_sum > 0.0) ? (0.20 * sample_w_sum) : static_cast<double>(camera_centers.size());
+            const double per_cam_w = cam_total_w / static_cast<double>(camera_centers.size());
+            for (const auto& c : camera_centers) {
+                if (is_finite_dvec3(c)) {
+                    combined.push_back({c, per_cam_w});
+                }
+            }
+        }
+
+        WorkNode root;
+        root.bmin = world_min;
+        root.bmax = world_max;
+        root.sample_indices.resize(combined.size());
+        std::iota(root.sample_indices.begin(), root.sample_indices.end(), std::size_t{0});
+        for (const auto& s : combined) {
+            root.total_weight += s.weight;
+        }
+        const double root_weight = std::max(root.total_weight, 1e-9);
+
+        const std::size_t effective_total_splats =
+            std::max<std::size_t>(total_estimated_splats, 1u);
+        const std::size_t max_block_splats = std::max<std::size_t>(config.max_block_splats, 100'000u);
+        const double min_ext = std::max(config.min_block_extent_m, std::max(4.0, 2.0 * config.halo_m));
+
+        auto est_splats_for_node = [&](const WorkNode& n) -> std::size_t {
+            if (combined.empty()) {
+                const double vol_r =
+                    ((n.bmax.x - n.bmin.x) * (n.bmax.y - n.bmin.y) * (n.bmax.z - n.bmin.z)) /
+                    std::max(1e-9, (world_max.x - world_min.x) * (world_max.y - world_min.y) *
+                                       (world_max.z - world_min.z));
+                return static_cast<std::size_t>(std::llround(vol_r * static_cast<double>(effective_total_splats)));
+            }
+            return static_cast<std::size_t>(
+                std::llround((n.total_weight / root_weight) * static_cast<double>(effective_total_splats)));
+        };
+
+        std::vector<WorkNode> leaves;
+        leaves.push_back(std::move(root));
+        bool any_z_split = false;
+
+        // Iteratively split the heaviest splittable leaf until all leaves satisfy budget
+        // (or reach force_block_count when explicitly requested).
+        for (;;) {
+            const bool want_more_by_count =
+                (config.force_block_count > 1u && leaves.size() < config.force_block_count);
+
+            std::size_t pick = leaves.size();
+            double pick_weight = -1.0;
+            for (std::size_t i = 0; i < leaves.size(); ++i) {
+                const auto& lf = leaves[i];
+                if (lf.depth >= config.max_recursion_depth) {
+                    continue;
+                }
+                const std::size_t est = est_splats_for_node(lf);
+                const bool over_budget = (config.force_block_count == 0u) && (est > max_block_splats);
+                if (!over_budget && !want_more_by_count) {
+                    continue;
+                }
+                const double span_x = lf.bmax.x - lf.bmin.x;
+                const double span_y = lf.bmax.y - lf.bmin.y;
+                const double span_z = lf.bmax.z - lf.bmin.z;
+                const bool can_xy = (span_x >= 2.0 * min_ext) || (span_y >= 2.0 * min_ext);
+                const bool can_z =
+                    (span_z >= config.z_split_min_span_m) &&
+                    (static_cast<double>(est) >= config.z_split_trigger_ratio * static_cast<double>(max_block_splats));
+                if (!can_xy && !can_z) {
+                    continue;
+                }
+                const double key = (combined.empty() ? std::max(span_x, span_y) : lf.total_weight);
+                if (key > pick_weight) {
+                    pick_weight = key;
+                    pick = i;
+                }
+            }
+            if (pick >= leaves.size()) {
+                break;
+            }
+
+            WorkNode cur = std::move(leaves[pick]);
+            leaves.erase(leaves.begin() + static_cast<std::ptrdiff_t>(pick));
+
+            const double span_x = cur.bmax.x - cur.bmin.x;
+            const double span_y = cur.bmax.y - cur.bmin.y;
+            const double span_z = cur.bmax.z - cur.bmin.z;
+            const int primary_xy = (span_x >= span_y) ? 0 : 1;
+            const int secondary_xy = 1 - primary_xy;
+
+            int chosen_axis = -1;
+            double cut = 0.0;
+            double left_frac = 0.5;
+            if (choose_split_plane(cur, combined, primary_xy, config.macro_tile_align_m, min_ext,
+                                   /*require_valley=*/false, cut, left_frac)) {
+                chosen_axis = primary_xy;
+            } else if (choose_split_plane(cur, combined, secondary_xy, config.macro_tile_align_m, min_ext,
+                                          /*require_valley=*/false, cut, left_frac)) {
+                chosen_axis = secondary_xy;
+            } else if (span_z >= config.z_split_min_span_m &&
+                       choose_split_plane(cur, combined, 2, 0.0, 0.35 * config.z_split_min_span_m,
+                                          /*require_valley=*/true, cut, left_frac)) {
+                chosen_axis = 2;
+                any_z_split = true;
+            }
+
+            if (chosen_axis < 0) {
+                cur.depth = config.max_recursion_depth;
+                leaves.push_back(std::move(cur));
+                continue;
+            }
+
+            WorkNode left_node;
+            WorkNode right_node;
+            left_node.bmin = cur.bmin;
+            left_node.bmax = cur.bmax;
+            left_node.bmax[chosen_axis] = cut;
+            left_node.depth = cur.depth + 1;
+
+            right_node.bmin = cur.bmin;
+            right_node.bmax = cur.bmax;
+            right_node.bmin[chosen_axis] = cut;
+            right_node.depth = cur.depth + 1;
+
+            left_node.sample_indices.reserve(cur.sample_indices.size() / 2u + 1u);
+            right_node.sample_indices.reserve(cur.sample_indices.size() / 2u + 1u);
+            for (const std::size_t idx : cur.sample_indices) {
+                const auto& s = combined[idx];
+                if (s.pos[chosen_axis] < cut) {
+                    left_node.sample_indices.push_back(idx);
+                    left_node.total_weight += s.weight;
+                } else {
+                    right_node.sample_indices.push_back(idx);
+                    right_node.total_weight += s.weight;
+                }
+            }
+            leaves.push_back(std::move(left_node));
+            leaves.push_back(std::move(right_node));
+        }
+
+        // Deterministically sort blocks in spatial (gx, gy, gz) order.
+        std::sort(leaves.begin(), leaves.end(), [](const WorkNode& a, const WorkNode& b) {
+            if (std::abs(a.bmin.x - b.bmin.x) > 1e-4) return a.bmin.x < b.bmin.x;
+            if (std::abs(a.bmin.y - b.bmin.y) > 1e-4) return a.bmin.y < b.bmin.y;
+            return a.bmin.z < b.bmin.z;
+        });
+
+        PartitionPlan plan;
+        plan.version = 1;
+        plan.world_min = world_min;
+        plan.world_max = world_max;
+        plan.macro_tile_align_m = config.macro_tile_align_m;
+        plan.halo_m = config.halo_m;
+        plan.total_estimated_splats = effective_total_splats;
+        plan.target_block_splats = config.target_block_splats;
+        plan.has_z_split = any_z_split;
+        plan.blocks.reserve(leaves.size());
+
+        const double cell_step = (config.macro_tile_align_m > 0.0) ? config.macro_tile_align_m : 50.0;
+        for (std::size_t i = 0; i < leaves.size(); ++i) {
+            const auto& lf = leaves[i];
+            PartitionBlock blk;
+            blk.id = std::format("B{:04d}", static_cast<int>(i));
+            const glm::dvec3 c = 0.5 * (lf.bmin + lf.bmax);
+            blk.gx = static_cast<std::int32_t>(std::floor(c.x / cell_step));
+            blk.gy = static_cast<std::int32_t>(std::floor(c.y / cell_step));
+            blk.gz = static_cast<std::int32_t>(std::floor(c.z / std::max(1.0, config.z_split_min_span_m)));
+            blk.core_min = lf.bmin;
+            blk.core_max = lf.bmax;
+            blk.halo_m = config.halo_m;
+            blk.estimated_splats = std::max<std::size_t>(1u, est_splats_for_node(lf));
+            plan.blocks.push_back(std::move(blk));
+        }
+
+        populate_neighbor_flags(plan.blocks);
+        for (auto& blk : plan.blocks) {
+            blk.halo_min.x = blk.core_min.x - config.halo_m;
+            blk.halo_max.x = blk.core_max.x + config.halo_m;
+            blk.halo_min.y = blk.core_min.y - config.halo_m;
+            blk.halo_max.y = blk.core_max.y + config.halo_m;
+            if (any_z_split) {
+                const double z_halo = std::min(config.halo_m, 0.25 * (blk.core_max.z - blk.core_min.z));
+                blk.halo_min.z = blk.has_neighbor_z_neg ? (blk.core_min.z - z_halo) : blk.core_min.z;
+                blk.halo_max.z = blk.has_neighbor_z_pos ? (blk.core_max.z + z_halo) : blk.core_max.z;
+            } else {
+                const double z_margin = std::min(config.halo_m, 2.0);
+                blk.halo_min.z = blk.core_min.z - z_margin;
+                blk.halo_max.z = blk.core_max.z + z_margin;
+            }
+        }
+        plan.plan_hash = compute_partition_plan_hash(plan);
+        return plan;
+    }
+
+    std::expected<void, std::string> save_partition_plan_atomic(
+        const std::filesystem::path& path,
+        const PartitionPlan& plan) {
+        if (path.empty() || plan.blocks.empty()) {
+            return std::unexpected("save_partition_plan_atomic requires non-empty path and blocks");
+        }
+        if (const auto parent = path.parent_path(); !parent.empty()) {
+            std::error_code ec;
+            (void)core::native_fs::create_directories(parent, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed creating partition plan directory '{}': {}",
+                    core::path_to_utf8(parent), ec.message()));
+            }
+        }
+        nlohmann::json root;
+        root["version"] = plan.version;
+        root["plan_hash"] = plan.plan_hash;
+        root["world_min"] = {plan.world_min.x, plan.world_min.y, plan.world_min.z};
+        root["world_max"] = {plan.world_max.x, plan.world_max.y, plan.world_max.z};
+        root["macro_tile_align_m"] = plan.macro_tile_align_m;
+        root["halo_m"] = plan.halo_m;
+        root["total_estimated_splats"] = static_cast<std::uint64_t>(plan.total_estimated_splats);
+        root["target_block_splats"] = static_cast<std::uint64_t>(plan.target_block_splats);
+        root["has_z_split"] = plan.has_z_split;
+        nlohmann::json blocks_j = nlohmann::json::array();
+        for (const auto& b : plan.blocks) {
+            nlohmann::json bj;
+            bj["id"] = b.id;
+            bj["gx"] = b.gx;
+            bj["gy"] = b.gy;
+            bj["gz"] = b.gz;
+            bj["core_min"] = {b.core_min.x, b.core_min.y, b.core_min.z};
+            bj["core_max"] = {b.core_max.x, b.core_max.y, b.core_max.z};
+            bj["halo_min"] = {b.halo_min.x, b.halo_min.y, b.halo_min.z};
+            bj["halo_max"] = {b.halo_max.x, b.halo_max.y, b.halo_max.z};
+            bj["halo_m"] = b.halo_m;
+            bj["estimated_splats"] = static_cast<std::uint64_t>(b.estimated_splats);
+            bj["neighbors"] = {
+                b.has_neighbor_x_neg, b.has_neighbor_x_pos,
+                b.has_neighbor_y_neg, b.has_neighbor_y_pos,
+                b.has_neighbor_z_neg, b.has_neighbor_z_pos,
+            };
+            blocks_j.push_back(std::move(bj));
+        }
+        root["blocks"] = std::move(blocks_j);
+
+        std::string payload = root.dump(2);
+        payload.push_back('\n');
+        const auto pending = io::make_atomic_staging_path(path, ".plan.pending");
+        {
+            std::ofstream ofs;
+            if (!core::open_file_for_write(pending, std::ios::binary | std::ios::trunc, ofs)) {
+                return std::unexpected("Cannot open pending partition plan file");
+            }
+            ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            ofs.flush();
+            if (!ofs) {
+                ofs.close();
+                io::remove_file_if_exists(pending);
+                return std::unexpected("Failed writing pending partition plan file");
+            }
+        }
+        if (const auto pub = io::publish_atomic_file(pending, path); !pub) {
+            io::remove_file_if_exists(pending);
+            return std::unexpected(pub.error());
+        }
+        return {};
+    }
+
+    std::expected<PartitionPlan, std::string> load_partition_plan(const std::filesystem::path& path) {
+        std::ifstream ifs;
+        if (!core::open_file_for_read(path, std::ios::binary, ifs)) {
+            return std::unexpected(std::format("Cannot open partition plan '{}'", core::path_to_utf8(path)));
+        }
+        auto read_vec3 = [](const nlohmann::json& j, glm::dvec3& out) -> bool {
+            if (!j.is_array() || j.size() != 3u) return false;
+            for (std::size_t i = 0; i < 3u; ++i) {
+                if (!j[i].is_number()) return false;
+            }
+            out.x = j[0].get<double>();
+            out.y = j[1].get<double>();
+            out.z = j[2].get<double>();
+            return is_finite_dvec3(out);
+        };
+        try {
+            const nlohmann::json root = nlohmann::json::parse(ifs);
+            if (!root.is_object() ||
+                !root.contains("version") || !root.at("version").is_number_integer() ||
+                root.at("version").get<int>() != 1 ||
+                !root.contains("blocks") || !root.at("blocks").is_array() || root.at("blocks").empty()) {
+                return std::unexpected("Malformed partition plan");
+            }
+            if (!root.contains("world_min") || !root.contains("world_max") ||
+                !root.contains("plan_hash") || !root.at("plan_hash").is_number_unsigned()) {
+                return std::unexpected("Missing required fields in partition plan");
+            }
+
+            PartitionPlan plan;
+            plan.version = 1;
+            plan.plan_hash = root.at("plan_hash").get<std::uint64_t>();
+            if (root.contains("macro_tile_align_m")) {
+                if (!root.at("macro_tile_align_m").is_number()) {
+                    return std::unexpected("Invalid macro_tile_align_m in partition plan");
+                }
+                plan.macro_tile_align_m = root.at("macro_tile_align_m").get<double>();
+                if (!std::isfinite(plan.macro_tile_align_m) || plan.macro_tile_align_m < 0.0) {
+                    return std::unexpected("Invalid macro_tile_align_m value in partition plan");
+                }
+            }
+            if (root.contains("halo_m")) {
+                if (!root.at("halo_m").is_number()) {
+                    return std::unexpected("Invalid halo_m in partition plan");
+                }
+                plan.halo_m = root.at("halo_m").get<double>();
+                if (!std::isfinite(plan.halo_m) || plan.halo_m < 0.0) {
+                    return std::unexpected("Invalid halo_m value in partition plan");
+                }
+            }
+            if (root.contains("total_estimated_splats")) {
+                if (!root.at("total_estimated_splats").is_number_unsigned()) {
+                    return std::unexpected("Invalid total_estimated_splats in partition plan");
+                }
+                plan.total_estimated_splats = root.at("total_estimated_splats").get<std::size_t>();
+            }
+            if (root.contains("target_block_splats")) {
+                if (!root.at("target_block_splats").is_number_unsigned()) {
+                    return std::unexpected("Invalid target_block_splats in partition plan");
+                }
+                plan.target_block_splats = root.at("target_block_splats").get<std::size_t>();
+            }
+            if (root.contains("has_z_split")) {
+                if (!root.at("has_z_split").is_boolean()) {
+                    return std::unexpected("Invalid has_z_split in partition plan");
+                }
+                plan.has_z_split = root.at("has_z_split").get<bool>();
+            }
+            if (!read_vec3(root.at("world_min"), plan.world_min) ||
+                !read_vec3(root.at("world_max"), plan.world_max) ||
+                !(plan.world_min.x < plan.world_max.x &&
+                  plan.world_min.y < plan.world_max.y &&
+                  plan.world_min.z < plan.world_max.z)) {
+                return std::unexpected("Invalid world bounds in partition plan");
+            }
+
+            bool any_missing_neighbors = false;
+            for (const auto& bj : root.at("blocks")) {
+                if (!bj.is_object() ||
+                    !bj.contains("id") || !bj.at("id").is_string() ||
+                    !bj.contains("core_min") || !bj.contains("core_max") ||
+                    !bj.contains("halo_min") || !bj.contains("halo_max")) {
+                    return std::unexpected("Malformed block entry in partition plan");
+                }
+                PartitionBlock b;
+                b.id = bj.at("id").get<std::string>();
+                if (bj.contains("gx")) {
+                    if (!bj.at("gx").is_number_integer()) {
+                        return std::unexpected("Invalid block gx in partition plan");
+                    }
+                    b.gx = bj.at("gx").get<std::int32_t>();
+                }
+                if (bj.contains("gy")) {
+                    if (!bj.at("gy").is_number_integer()) {
+                        return std::unexpected("Invalid block gy in partition plan");
+                    }
+                    b.gy = bj.at("gy").get<std::int32_t>();
+                }
+                if (bj.contains("gz")) {
+                    if (!bj.at("gz").is_number_integer()) {
+                        return std::unexpected("Invalid block gz in partition plan");
+                    }
+                    b.gz = bj.at("gz").get<std::int32_t>();
+                }
+                if (bj.contains("halo_m")) {
+                    if (!bj.at("halo_m").is_number()) {
+                        return std::unexpected("Invalid block halo_m in partition plan");
+                    }
+                    b.halo_m = bj.at("halo_m").get<double>();
+                    if (!std::isfinite(b.halo_m) || b.halo_m < 0.0) {
+                        return std::unexpected("Invalid block halo_m value in partition plan");
+                    }
+                } else {
+                    b.halo_m = plan.halo_m;
+                }
+                if (bj.contains("estimated_splats")) {
+                    if (!bj.at("estimated_splats").is_number_unsigned()) {
+                        return std::unexpected("Invalid block estimated_splats in partition plan");
+                    }
+                    b.estimated_splats = bj.at("estimated_splats").get<std::size_t>();
+                } else {
+                    b.estimated_splats = 1u;
+                }
+                if (b.id.empty() ||
+                    !read_vec3(bj.at("core_min"), b.core_min) ||
+                    !read_vec3(bj.at("core_max"), b.core_max) ||
+                    !read_vec3(bj.at("halo_min"), b.halo_min) ||
+                    !read_vec3(bj.at("halo_max"), b.halo_max) ||
+                    !(b.core_min.x < b.core_max.x &&
+                      b.core_min.y < b.core_max.y &&
+                      b.core_min.z < b.core_max.z) ||
+                    !(b.halo_min.x <= b.halo_max.x &&
+                      b.halo_min.y <= b.halo_max.y &&
+                      b.halo_min.z <= b.halo_max.z)) {
+                    return std::unexpected("Invalid block entry in partition plan");
+                }
+                if (bj.contains("neighbors")) {
+                    const auto& nj = bj.at("neighbors");
+                    if (!nj.is_array() || nj.size() != 6u) {
+                        return std::unexpected("Invalid block neighbors in partition plan");
+                    }
+                    for (std::size_t k = 0; k < 6u; ++k) {
+                        if (!nj[k].is_boolean()) {
+                            return std::unexpected("Invalid block neighbor flag type in partition plan");
+                        }
+                    }
+                    b.has_neighbor_x_neg = nj[0].get<bool>();
+                    b.has_neighbor_x_pos = nj[1].get<bool>();
+                    b.has_neighbor_y_neg = nj[2].get<bool>();
+                    b.has_neighbor_y_pos = nj[3].get<bool>();
+                    b.has_neighbor_z_neg = nj[4].get<bool>();
+                    b.has_neighbor_z_pos = nj[5].get<bool>();
+                } else {
+                    any_missing_neighbors = true;
+                }
+                plan.blocks.push_back(std::move(b));
+            }
+            if (any_missing_neighbors) {
+                populate_neighbor_flags(plan.blocks);
+            }
+            const std::uint64_t expected = compute_partition_plan_hash(plan);
+            if (plan.plan_hash != expected) {
+                return std::unexpected("Partition plan hash mismatch (file corrupted or modified)");
+            }
+            return plan;
+        } catch (const nlohmann::json::exception& e) {
+            return std::unexpected(std::format("Invalid partition plan JSON: {}", e.what()));
+        }
+    }
+
+} // namespace geosun::splat::training::partition

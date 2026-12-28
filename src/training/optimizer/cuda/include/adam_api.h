@@ -18,6 +18,7 @@ namespace fast_lfs::optimizer {
         float* grad = nullptr;
         int n_prims = 0;
         int n_attr = 0;
+        int bits = 16;
         float lr = 0.0f;
         float bias_correction1_rcp = 1.0f;
         float bias_correction2_sqrt_rcp = 1.0f;

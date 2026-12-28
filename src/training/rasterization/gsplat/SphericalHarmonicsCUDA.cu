@@ -127,12 +127,16 @@ namespace gsplat_lfs {
         const float* __restrict__ v_colors,
         float* __restrict__ v_sh0,
         const int32_t* __restrict__ vis_gids,
-        const float* __restrict__ sh0_clamp_ref) {
+        const float* __restrict__ sh0_clamp_ref,
+        const uint32_t active_trainable_count) {
         const uint32_t vid = blockIdx.x * blockDim.x + threadIdx.x;
         if (vid >= N) {
             return;
         }
         const uint32_t p = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[vid]) : vid;
+        if (active_trainable_count > 0u && p >= active_trainable_count) {
+            return;
+        }
 
         float g0[3] = {0.f, 0.f, 0.f};
         bool any = false;
@@ -218,7 +222,8 @@ namespace gsplat_lfs {
         float* v_shN,
         cudaStream_t stream,
         const int32_t* vis_gids,
-        const float* sh0_clamp_ref) {
+        const float* sh0_clamp_ref,
+        const uint32_t active_trainable_count) {
         (void)dirs;
         if (degrees_to_use > 0u && v_shN != nullptr) {
             throw std::invalid_argument("spherical_harmonics_streamed_bwd: SH1-3 backward has been removed; training supports SH0 (+SB) only");
@@ -228,7 +233,7 @@ namespace gsplat_lfs {
         }
         const uint32_t blocks = (N + kShStreamThreads - 1) / kShStreamThreads;
         spherical_harmonics_sh0_streamed_bwd_kernel<<<blocks, kShStreamThreads, 0, stream>>>(
-            C, N, color_stride, v_colors, v_sh0, vis_gids, sh0_clamp_ref);
+            C, N, color_stride, v_colors, v_sh0, vis_gids, sh0_clamp_ref, active_trainable_count);
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh_streamed_bwd");
     }
 

@@ -16,7 +16,7 @@ namespace gsplat_lfs {
 
     void launch_spherical_beta_add_fwd_kernel(
         const float* dirs,       // [C, N, 3] unnormalized (mean - campos)
-        const __half* sb_params, // [N, sb_lobes * 6] float16
+        const __half* sb_params, // [N_sb, sb_lobes * 6] float16
         const int32_t* radii,    // [C, N, 2] optional
         uint32_t sb_lobes,
         uint32_t C,
@@ -24,19 +24,21 @@ namespace gsplat_lfs {
         uint32_t color_stride,
         float* colors, // [C, N, color_stride], added in-place
         cudaStream_t stream = nullptr,
-        const int32_t* vis_gids = nullptr);
+        const int32_t* vis_gids = nullptr,
+        uint32_t sb_active_count = 0);
 
     void launch_spherical_beta_bwd_kernel(
         const float* dirs,       // [C, N, 3] unnormalized (mean - campos)
-        const __half* sb_params, // [N, sb_lobes * 6] float16
+        const __half* sb_params, // [N_sb, sb_lobes * 6] float16
         const float* v_colors,   // [C, N, color_stride]
         uint32_t sb_lobes,
         uint32_t C,
         uint32_t N,
         uint32_t color_stride,
-        float* v_sb_params, // [N, sb_lobes * 6], accumulated (float32)
-        float* v_means,     // [N, 3] optional, accumulated
+        float* v_sb_params, // [N_active, sb_lobes * 6], accumulated (float32)
+        float* v_means,     // [N_active, 3] optional, accumulated
         cudaStream_t stream = nullptr,
-        const int32_t* vis_gids = nullptr);
+        const int32_t* vis_gids = nullptr,
+        uint32_t active_trainable_count = 0);
 
 } // namespace gsplat_lfs

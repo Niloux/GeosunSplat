@@ -146,10 +146,12 @@ namespace geosun::splat::training::kernels {
                     for (int a = 0; a < n_attr; ++a) {
                         const float2 us = C::decode_us(
                             src_packed, src * static_cast<std::int64_t>(n_attr) + a, src_mm);
-                        u_min = fminf(u_min, us.x);
-                        u_max = fmaxf(u_max, us.x);
-                        s_min = fminf(s_min, us.y);
-                        s_max = fmaxf(s_max, us.y);
+                        if (!C::kReserveZeroCode || us.y > 0.0f) {
+                            u_min = fminf(u_min, us.x);
+                            u_max = fmaxf(u_max, us.x);
+                            s_min = fminf(s_min, us.y);
+                            s_max = fmaxf(s_max, us.y);
+                        }
                     }
                 }
             }
@@ -228,10 +230,12 @@ namespace geosun::splat::training::kernels {
                                 src_packed,
                                 sh_moment_cell(static_cast<std::uint32_t>(src), k, c, slots),
                                 src_mm);
-                            u_min = fminf(u_min, us.x);
-                            u_max = fmaxf(u_max, us.x);
-                            s_min = fminf(s_min, us.y);
-                            s_max = fmaxf(s_max, us.y);
+                            if (!C::kReserveZeroCode || us.y > 0.0f) {
+                                u_min = fminf(u_min, us.x);
+                                u_max = fmaxf(u_max, us.x);
+                                s_min = fminf(s_min, us.y);
+                                s_max = fmaxf(s_max, us.y);
+                            }
                         }
                     }
                 }

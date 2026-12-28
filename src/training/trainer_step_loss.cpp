@@ -697,7 +697,10 @@ namespace geosun::splat::training {
         const geosun::splat::core::param::OptimizationParameters& opt_params,
         const int iteration) {
         geosun::splat::training::losses::ScaleRegularization::Params params{.weight = opt_params.scale_reg_at(iteration)};
-        return geosun::splat::training::losses::ScaleRegularization::forward(splatData.scaling_raw(), optimizer.get_grad(ParamType::Scaling), params);
+        const auto scaling = splatData.has_frozen_tail()
+                                 ? splatData.scaling_raw().slice(0, 0, splatData.active_trainable_count())
+                                 : splatData.scaling_raw();
+        return geosun::splat::training::losses::ScaleRegularization::forward(scaling, optimizer.get_grad(ParamType::Scaling), params);
     }
 
     // Returns GPU tensor for loss - NO SYNC!
@@ -706,7 +709,10 @@ namespace geosun::splat::training {
         AdamOptimizer& optimizer,
         const geosun::splat::core::param::OptimizationParameters& opt_params) {
         geosun::splat::training::losses::OpacityRegularization::Params params{.weight = opt_params.opacity_reg};
-        return geosun::splat::training::losses::OpacityRegularization::forward(splatData.opacity_raw(), optimizer.get_grad(ParamType::Opacity), params);
+        const auto opacity = splatData.has_frozen_tail()
+                                 ? splatData.opacity_raw().slice(0, 0, splatData.active_trainable_count())
+                                 : splatData.opacity_raw();
+        return geosun::splat::training::losses::OpacityRegularization::forward(opacity, optimizer.get_grad(ParamType::Opacity), params);
     }
 
     void Trainer::check_empty_ignore_mask(const float host_value, const geosun::splat::core::Tensor& device_value) {
@@ -1058,8 +1064,9 @@ namespace geosun::splat::training {
                 select_blur_tolerant_ssim(step_params, gt_image);
                 const bool update_gaussians_this_iter = true;
                 auto* const learning_fit = fit;
-                // The sky follows the photos under the same rule (closed-black locks are invariant).
+                // The sky follows the photos under the same rule (closed-black and frozen skyboxes are invariant).
                 const bool skybox_learns = update_gaussians_this_iter &&
+                                           !skybox_frozen_ &&
                                            step_params.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox &&
                                            !closed_black_skybox;
                 const bool refining_this_step =
@@ -1098,7 +1105,8 @@ namespace geosun::splat::training {
                 const float gut_sky_nullspace_weight =
                     run_gut_gaussian_backward &&
                             iter < static_cast<int>(step_params.stop_refine) &&
-                            skybox_learns && skybox_ && step_params.sky_nullspace_reg > 0.0f &&
+                            (skybox_learns || (skybox_frozen_ && !closed_black_skybox)) &&
+                            skybox_ && step_params.sky_nullspace_reg > 0.0f &&
                             skybox_->values().is_valid()
                         ? step_params.sky_nullspace_reg * sky_null_ramp
                         : 0.0f;
@@ -1106,7 +1114,7 @@ namespace geosun::splat::training {
                 geosun::splat::core::Tensor gut_sky_nullspace_eligible;
                 bool sky_eligible_fresh = false;
                 if (gut_sky_nullspace_weight > 0.0f) {
-                    const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
+                    const size_t n_splats = strategy_->get_model().active_trainable_count();
                     if (n_splats > 0) {
                         if (!gut_sky_nullspace_eligible_.is_valid() ||
                             gut_sky_nullspace_eligible_.numel() != n_splats ||
@@ -1131,7 +1139,7 @@ namespace geosun::splat::training {
                 uint32_t sparse_reset_active_mask = 0u;
                 std::array<const void*, 4> sparse_reset_ptrs{};
                 if (run_gut_gaussian_backward) {
-                    const size_t reset_model_size = static_cast<size_t>(strategy_->get_model().size());
+                    const size_t reset_model_size = strategy_->get_model().active_trainable_count();
                     blend_peak_rows = strategy_->blend_peak_scratch(iter);
                     if (sky_eligible_fresh) {
                         sparse_row_reset_.invalidate();
@@ -1208,7 +1216,8 @@ namespace geosun::splat::training {
                             kernels::launch_zero_rows_at_indices(
                                 prev_vis_gids_.ptr<int32_t>(), prev_vis_count,
                                 f32_ptr0, nullptr, nullptr, nullptr,
-                                nullptr, 0, z_stream, u8_ptr);
+                                nullptr, 0, z_stream, u8_ptr,
+                                static_cast<uint32_t>(reset_model_size));
                             prev_vis_gids_.set_stream(z_stream);
                         }
                     } else {
@@ -1681,7 +1690,8 @@ namespace geosun::splat::training {
                             };
 
                             const bool need_cold_init =
-                                grid_active_this_iter && bilateral_grid_->image_step_count(cam->uid()) == 0;
+                                grid_active_this_iter && !bilateral_zero_dc_only_ &&
+                                bilateral_grid_->image_step_count(cam->uid()) == 0;
                             bilateral_pair_fused =
                                 cam_light_active && grid_active_this_iter &&
                                 BilateralGrid::can_fuse_pair(
@@ -3193,7 +3203,7 @@ namespace geosun::splat::training {
                                 }
                                 bool fuse_mask_raw_in_ppisp = false;
                                 if (raw_loss_input.is_valid()) {
-                                    if (ppisp_on) {
+                                    if (ppisp_on && !ppisp_frozen_) {
                                         // raw_loss_input == clamped ppisp_forward(scene_lit): mask raw_grad where
                                         // rgb_after_color >= 1.0f directly inside ppisp_backward_dual_in_place.
                                         fuse_mask_raw_in_ppisp = true;
@@ -3214,17 +3224,29 @@ namespace geosun::splat::training {
                                 }
                                 if (ppisp_on) {
                                     nvtxRangePush("ppisp_backward");
-                                    ppisp_->backward_dual_in_place(
-                                        scene_lit, raster_grad, raw_grad, cam->camera_id(), cam->uid(), true, false,
-                                        /*accum_vignetting=*/false, /*mask_aux_lt_one=*/fuse_mask_raw_in_ppisp);
+                                    if (ppisp_frozen_) {
+                                        ppisp_->backward_rgb_only_in_place(
+                                            scene_lit, raster_grad, cam->camera_id(), cam->uid(), true);
+                                        ppisp_->backward_rgb_only_in_place(
+                                            scene_lit, raw_grad, cam->camera_id(), cam->uid(), false);
+                                    } else {
+                                        ppisp_->backward_dual_in_place(
+                                            scene_lit, raster_grad, raw_grad, cam->camera_id(), cam->uid(), true, false,
+                                            /*accum_vignetting=*/false, /*mask_aux_lt_one=*/fuse_mask_raw_in_ppisp);
+                                    }
                                     nvtxRangePop();
                                 }
                             }
                             if (ppisp_on && !use_raw_grad) {
                                 nvtxRangePush("ppisp_backward");
-                                ppisp_->backward_in_place(
-                                    scene_lit, raster_grad, cam->camera_id(), cam->uid(), true,
-                                    /*accum_vignetting=*/false);
+                                if (ppisp_frozen_) {
+                                    ppisp_->backward_rgb_only_in_place(
+                                        scene_lit, raster_grad, cam->camera_id(), cam->uid(), true);
+                                } else {
+                                    ppisp_->backward_in_place(
+                                        scene_lit, raster_grad, cam->camera_id(), cam->uid(), true,
+                                        /*accum_vignetting=*/false);
+                                }
                                 nvtxRangePop();
                             } else if (!ppisp_on && (any_spatial_grid || glare_active)) {
                                 const auto scene_in_contig = scene_lit.is_contiguous() ? scene_lit : scene_lit.contiguous();
@@ -3427,7 +3449,11 @@ namespace geosun::splat::training {
                         } else {
                             if (ppisp_on) {
                                 nvtxRangePush("ppisp_backward");
-                                ppisp_->backward_in_place(ppisp_input, raster_grad, cam->camera_id(), cam->uid());
+                                if (ppisp_frozen_) {
+                                    ppisp_->backward_rgb_only_in_place(ppisp_input, raster_grad, cam->camera_id(), cam->uid());
+                                } else {
+                                    ppisp_->backward_in_place(ppisp_input, raster_grad, cam->camera_id(), cam->uid());
+                                }
                                 ppisp_input = {};
                                 nvtxRangePop();
                             }
@@ -3531,7 +3557,7 @@ namespace geosun::splat::training {
                                 if (ctx.gut_visible_opacity_weight > 0.0f &&
                                     gsplat_ctx->compensations_ptr != nullptr &&
                                     tile_error_map.is_valid()) {
-                                    const size_t n_splats = static_cast<size_t>(strategy_->get_model().size());
+                                    const size_t n_splats = strategy_->get_model().active_trainable_count();
                                     if (n_splats > 0) {
                                         if (!gut_view_compensation_.is_valid() ||
                                             gut_view_compensation_.numel() != n_splats ||
@@ -3553,7 +3579,8 @@ namespace geosun::splat::training {
                                             gut_view_compensation.ptr<float>(),
                                             gsplat_ctx->vis_gids_ptr ? gsplat_ctx->nnz : gut_view_compensation.numel(),
                                             gsplat_ctx->stream,
-                                            gsplat_ctx->vis_gids_ptr);
+                                            gsplat_ctx->vis_gids_ptr,
+                                            n_splats);
                                     }
                                 }
                                 if (gut_sky_nullspace_eligible.is_valid()) {
@@ -3642,7 +3669,8 @@ namespace geosun::splat::training {
                                     kernels::capture_gut_sky_nullspace_eligibility(
                                         gsplat_ctx->radii_ptr, gsplat_ctx->means2d_ptr, sky_elig,
                                         gut_sky_nullspace_eligible.ptr<uint8_t>(), count,
-                                        gsplat_ctx->stream, gsplat_ctx->vis_gids_ptr);
+                                        gsplat_ctx->stream, gsplat_ctx->vis_gids_ptr,
+                                        gut_sky_nullspace_eligible.numel());
                                     gut_sky_nullspace_eligible.set_stream(gsplat_ctx->stream);
                                 }
                                 ctx.release_tile_context_guard();
@@ -3670,13 +3698,15 @@ namespace geosun::splat::training {
                                     gaussian_optimizer.set_gut_sh0_fusion(false, 0.0f, 1.0f, nullptr);
                                 }
                                 const size_t reset_model_size =
+                                    strategy_ ? strategy_->get_model().active_trainable_count() : 0u;
+                                const size_t total_model_size =
                                     strategy_ ? static_cast<size_t>(strategy_->get_model().size()) : 0u;
                                 const bool capture_sparse_vis =
                                     gsplat_ctx->vis_gids_ptr != nullptr &&
                                     ctx.sparse_reset_active_mask != 0u &&
                                     tiles_processed == 1 &&
                                     reset_model_size > 0u &&
-                                    static_cast<size_t>(gsplat_ctx->nnz) <= reset_model_size;
+                                    static_cast<size_t>(gsplat_ctx->nnz) <= total_model_size;
                                 if (capture_sparse_vis && gsplat_ctx->nnz > 0u) {
                                     const size_t need = static_cast<size_t>(gsplat_ctx->nnz);
                                     if (!prev_vis_gids_.is_valid() ||
@@ -3708,9 +3738,13 @@ namespace geosun::splat::training {
                                       tile_free_space_weight.is_valid() && tile_free_space_weight.numel() > 0));
                                 const bool has_pixel_error_map =
                                     use_pixel_error_densification && tile_error_map.is_valid() && tile_error_map.numel() > 0;
+                                const size_t active_n_for_bwd =
+                                    (gsplat_ctx->active_trainable_n > 0u && gsplat_ctx->active_trainable_n < gsplat_ctx->N)
+                                        ? static_cast<size_t>(gsplat_ctx->active_trainable_n)
+                                        : static_cast<size_t>(gsplat_ctx->N);
                                 const bool will_stage_means =
                                     !has_pixel_error_map &&
-                                    strategy_->get_model().densification_rows(gsplat_ctx->N).weight != nullptr;
+                                    strategy_->get_model().densification_rows(active_n_for_bwd).weight != nullptr;
                                 const bool backward_uses_fused_aos =
                                     gsplat_backward_will_use_fused_aos(
                                         *gsplat_ctx, has_extra_depth_bwd, value_only_geom, will_stage_means);
@@ -3720,7 +3754,7 @@ namespace geosun::splat::training {
                                     tiles_processed == 1 && backward_uses_fused_aos) {
                                     mrnf_fused_prepared = strategy_->prepare_fused_post_backward(
                                         iter, ctx.refining_this_step,
-                                        static_cast<size_t>(strategy_->get_model().size()),
+                                        strategy_->get_model().active_trainable_count(),
                                         static_cast<size_t>(gsplat_ctx->nnz),
                                         gsplat_ctx->vis_gids_ptr,
                                         gsplat_ctx->stream, mrnf_fused);
@@ -3753,7 +3787,7 @@ namespace geosun::splat::training {
                                     active_edge_score_scratch = strategy_->edge_score_scratch(iter);
                                     if (!active_edge_score_scratch.is_valid() ||
                                         active_edge_score_scratch.dtype() != geosun::splat::core::DataType::Float32 ||
-                                        active_edge_score_scratch.numel() != static_cast<size_t>(model.size())) {
+                                        active_edge_score_scratch.numel() != model.active_trainable_count()) {
                                         active_edge_score_scratch = {};
                                         edge_weight_scoring_active_ = false;
                                     }

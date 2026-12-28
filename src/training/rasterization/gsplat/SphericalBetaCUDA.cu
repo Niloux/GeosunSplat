@@ -42,7 +42,8 @@ namespace gsplat_lfs {
             const uint32_t N,
             const uint32_t color_stride,
             float* __restrict__ colors,
-            const int32_t* __restrict__ vis_gids) {
+            const int32_t* __restrict__ vis_gids,
+            const uint32_t sb_active_count) {
             const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
             if (idx >= C * N) {
                 return;
@@ -51,10 +52,16 @@ namespace gsplat_lfs {
                 return;
             }
             const uint32_t p = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[idx]) : (idx % N);
+            float* const out = colors + static_cast<size_t>(idx) * color_stride;
+            if (sb_active_count > 0u && p >= sb_active_count) {
+                out[0] = fmaxf(out[0], 0.0f);
+                out[1] = fmaxf(out[1], 0.0f);
+                out[2] = fmaxf(out[2], 0.0f);
+                return;
+            }
             const float dx = dirs[idx * 3u + 0u];
             const float dy = dirs[idx * 3u + 1u];
             const float dz = dirs[idx * 3u + 2u];
-            float* const out = colors + static_cast<size_t>(idx) * color_stride;
             const float dir_sq = dx * dx + dy * dy + dz * dz;
             if (dir_sq <= 1e-12f) {
                 out[0] = fmaxf(out[0], 0.0f);
@@ -112,12 +119,16 @@ namespace gsplat_lfs {
             const uint32_t color_stride,
             float* __restrict__ v_sb_params,
             float* __restrict__ v_means,
-            const int32_t* __restrict__ vis_gids) {
+            const int32_t* __restrict__ vis_gids,
+            const uint32_t active_trainable_count) {
             const uint32_t vid = blockIdx.x * blockDim.x + threadIdx.x;
             if (vid >= N) {
                 return;
             }
             const uint32_t p = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[vid]) : vid;
+            if (active_trainable_count > 0u && p >= active_trainable_count) {
+                return;
+            }
 
             const size_t lobe_stride = static_cast<size_t>(sb_lobes) * kSbParamsPerLobe;
             const __half* const row = sb_params + static_cast<size_t>(p) * lobe_stride;
@@ -247,7 +258,8 @@ namespace gsplat_lfs {
         const uint32_t color_stride,
         float* colors,
         cudaStream_t stream,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const uint32_t sb_active_count) {
         if (sb_lobes == 0 || sb_params == nullptr || dirs == nullptr || colors == nullptr || C == 0 || N == 0) {
             return;
         }
@@ -257,7 +269,7 @@ namespace gsplat_lfs {
         const uint64_t total = static_cast<uint64_t>(C) * N;
         const uint32_t blocks = static_cast<uint32_t>((total + kSbThreads - 1u) / kSbThreads);
         spherical_beta_add_fwd_kernel<<<blocks, kSbThreads, 0, stream>>>(
-            dirs, sb_params, radii, sb_lobes, C, N, color_stride, colors, vis_gids);
+            dirs, sb_params, radii, sb_lobes, C, N, color_stride, colors, vis_gids, sb_active_count);
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sb_add_fwd");
     }
 
@@ -272,7 +284,8 @@ namespace gsplat_lfs {
         float* v_sb_params,
         float* v_means,
         cudaStream_t stream,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const uint32_t active_trainable_count) {
         if (sb_lobes == 0 || sb_params == nullptr || dirs == nullptr || v_colors == nullptr ||
             v_sb_params == nullptr || C == 0 || N == 0) {
             return;
@@ -282,7 +295,8 @@ namespace gsplat_lfs {
         }
         const uint32_t blocks = (N + kSbThreads - 1u) / kSbThreads;
         spherical_beta_bwd_kernel<<<blocks, kSbThreads, 0, stream>>>(
-            dirs, sb_params, v_colors, sb_lobes, C, N, color_stride, v_sb_params, v_means, vis_gids);
+            dirs, sb_params, v_colors, sb_lobes, C, N, color_stride, v_sb_params, v_means, vis_gids,
+            active_trainable_count);
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sb_bwd");
     }
 

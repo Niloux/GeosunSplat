@@ -618,7 +618,8 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
     const size_t total_phys = get_total_physical_memory();
     ASSERT_GT(total_phys, 0u);
 
-    // 1. Default auto max_cache_bytes must be lowered to 0.55 * total_phys (<= 0.56 * total_phys).
+    // 1. Default auto max_cache_bytes: <=40 GiB systems cap at min(6 GiB, 25% RAM) to avoid WDDM
+    //    pagefile pressure; >40 GiB systems use 55% RAM.
     {
         PipelinedLoaderConfig default_cfg;
         default_cfg.use_gpu_jpeg_decode = false;
@@ -627,10 +628,20 @@ TEST(NvJpegIoTest, UnlockedSpillConcurrentLookupAndRecoveryRepromotion) {
         default_cfg.max_cache_bytes = 0;
         PipelinedImageLoader loader(default_cfg);
         const size_t cap = PipelinedImageLoaderCacheTestAccess::max_cache_bytes(loader);
-        EXPECT_LE(cap, static_cast<size_t>(static_cast<double>(total_phys) * 0.56))
-            << "cap=" << cap << " total_phys=" << total_phys;
-        EXPECT_GE(cap, static_cast<size_t>(static_cast<double>(total_phys) * 0.54))
-            << "cap=" << cap << " total_phys=" << total_phys;
+        constexpr size_t kLowRamThresholdBytes = 40ull * 1024ull * 1024ull * 1024ull;
+        constexpr size_t kLowRamImageCacheCapBytes = 6ull * 1024ull * 1024ull * 1024ull;
+        if (total_phys <= kLowRamThresholdBytes) {
+            const size_t expected = std::min(
+                kLowRamImageCacheCapBytes,
+                static_cast<size_t>(static_cast<double>(total_phys) * 0.25));
+            EXPECT_EQ(cap, expected)
+                << "cap=" << cap << " expected=" << expected << " total_phys=" << total_phys;
+        } else {
+            EXPECT_LE(cap, static_cast<size_t>(static_cast<double>(total_phys) * 0.56))
+                << "cap=" << cap << " total_phys=" << total_phys;
+            EXPECT_GE(cap, static_cast<size_t>(static_cast<double>(total_phys) * 0.54))
+                << "cap=" << cap << " total_phys=" << total_phys;
+        }
     }
 
     constexpr size_t kBudgetBytes = 256u * 1024u;
@@ -1715,7 +1726,31 @@ TEST(NvJpegIoTest, WddmHostCacheBudgetDropWithoutSpillAndCustomSpillDir) {
         .peer_host_cache_bytes = 3600u * kMiB,
         .wddm_shared_commit = true,
     });
-    EXPECT_GT(small_32g_budget, large_32g_budget + 4u * kGiB);
+    EXPECT_EQ(small_32g_budget, 6u * kGiB);
+    EXPECT_GT(small_32g_budget, large_32g_budget + 3u * kGiB);
+
+    // Simulated 32 GiB RAM with abundant headroom is strictly capped at <= 6 GiB;
+    // simulated 16 GiB RAM caps at min(6 GiB, 25% of 16 GiB) = 4 GiB.
+    const size_t cap_32g_budget = compute_training_host_cache_budget(TrainingHostCacheBudgetInput{
+        .total_physical_bytes = 32u * kGiB,
+        .available_host_bytes = 28u * kGiB,
+        .free_vram_bytes = 8u * kGiB,
+        .estimated_remaining_model_bytes = 512u * kMiB,
+        .peer_host_cache_bytes = 0u,
+        .wddm_shared_commit = false,
+    });
+    EXPECT_LE(cap_32g_budget, 6u * kGiB);
+    EXPECT_EQ(cap_32g_budget, 6u * kGiB);
+
+    const size_t cap_16g_budget = compute_training_host_cache_budget(TrainingHostCacheBudgetInput{
+        .total_physical_bytes = 16u * kGiB,
+        .available_host_bytes = 14u * kGiB,
+        .free_vram_bytes = 8u * kGiB,
+        .estimated_remaining_model_bytes = 512u * kMiB,
+        .peer_host_cache_bytes = 0u,
+        .wddm_shared_commit = false,
+    });
+    EXPECT_EQ(cap_16g_budget, 4u * kGiB);
 
     const size_t large_64g_budget = compute_training_host_cache_budget(TrainingHostCacheBudgetInput{
         .total_physical_bytes = 64u * kGiB,

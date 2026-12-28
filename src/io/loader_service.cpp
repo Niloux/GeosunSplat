@@ -11,6 +11,7 @@
 #include "io/loaders/checkpoint_loader.hpp"
 #include "io/loaders/colmap_loader.hpp"
 #include "io/loaders/ply_loader.hpp"
+#include "io/loaders/rad_loader.hpp"
 #include "io/loaders/sogs_loader.hpp"
 
 #include <algorithm>
@@ -26,6 +27,7 @@ namespace geosun::splat::io {
         // Register default loaders
         registry_->registerLoader(std::make_unique<PLYLoader>());
         registry_->registerLoader(std::make_unique<SogLoader>());
+        registry_->registerLoader(std::make_unique<RadLoader>());
         registry_->registerLoader(std::make_unique<CheckpointLoader>());
         registry_->registerLoader(std::make_unique<ColmapLoader>());
 
@@ -64,7 +66,7 @@ namespace geosun::splat::io {
                 message = std::format(
                     "Cannot open '{}' - unsupported file format.\n\n"
                     "Supported formats:\n"
-                    "  - Gaussian Splat files: .ply, .sog\n"
+                    "  - Gaussian Splat files: .ply, .sog, .rad\n"
                     "  - Training checkpoints: .resume",
                     filename);
             }

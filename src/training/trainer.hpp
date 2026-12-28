@@ -9,8 +9,10 @@
 #include "components/bilateral_grid.hpp"
 #include "components/camera_veiling_glare.hpp"
 #include "components/corner_wedges.hpp"
+#include "components/global_appearance.hpp"
 #include "components/host_camera_map_cache.hpp"
 #include "components/ppisp.hpp"
+#include "kernels/densification_kernels.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
 #include "core/nn/weight_file.hpp"
@@ -318,6 +320,29 @@ namespace geosun::splat::training {
             std::lock_guard<std::mutex> lock(latest_evaluation_mutex_);
             return latest_evaluation_;
         }
+
+        // Stage-1 -> Stage-2 partitioned training appearance & boundary hooks.
+        // Set before initialize() to load a frozen GlobalAppearanceBundle (.gsb) remapped
+        // to this run's cameras by image_name. Frozen PPISP / BackgroundSH still apply in
+        // forward and propagate dL/drgb in backward, while skipping optimizer updates.
+        void set_global_appearance_frozen_path(std::filesystem::path path) {
+            global_appearance_frozen_path_ = std::move(path);
+        }
+        // When true, per-image bilateral grid steps project each slice to zero-DC mean
+        // after every update so local residual grids cannot drift exposure across block seams.
+        void set_bilateral_zero_dc_only(const bool enabled) noexcept {
+            bilateral_zero_dc_only_ = enabled;
+        }
+        // Optional seam-band max-axis log-scale guard forwarded to MRNF after initialize().
+        void set_seam_scale_guard(const kernels::SeamScaleGuardConfig& cfg) noexcept {
+            seam_scale_guard_ = cfg;
+        }
+        [[nodiscard]] bool is_ppisp_frozen() const noexcept { return ppisp_frozen_; }
+        [[nodiscard]] bool is_skybox_frozen() const noexcept { return skybox_frozen_; }
+        // Captures and atomically saves the current PPISP (with image_name mapping) and
+        // BackgroundSH state to a portable GlobalAppearanceBundle (.gsb) file.
+        [[nodiscard]] std::expected<void, std::string> export_global_appearance(
+            const std::filesystem::path& path) const;
 
         // Control whether Trainer itself writes training_config.json / eval_summary.json / metrics_report.txt.
         // Defaults to true for headless/delivery runs; GUI TrainingSession sets these when RunArtifacts owns persistence.
@@ -1222,6 +1247,13 @@ namespace geosun::splat::training {
         std::function<void(int, int)> progress_callback_;
         std::function<void(const EvalMetrics&)> evaluation_callback_;
         GTLoadConfigSnapshot gt_load_config_snapshot_;
+
+        // M2 Stage-2 frozen global appearance & seam guard controls.
+        std::filesystem::path global_appearance_frozen_path_;
+        bool ppisp_frozen_ = false;
+        bool skybox_frozen_ = false;
+        bool bilateral_zero_dc_only_ = false;
+        kernels::SeamScaleGuardConfig seam_scale_guard_{};
     };
 
     // Test hooks for the crop box damping masks.

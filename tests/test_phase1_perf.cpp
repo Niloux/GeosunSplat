@@ -1238,6 +1238,7 @@ namespace {
             ent.grad = const_cast<float*>(v_colors.ptr<float>());
             ent.n_prims = static_cast<int>(st->size);
             ent.n_attr = 3;
+            ent.bits = st->joint_bits;
             ent.lr = kLr;
             ent.bias_correction1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(kBeta1, st->step_count)));
             ent.bias_correction2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(kBeta2, st->step_count)));
@@ -1269,6 +1270,7 @@ namespace {
             ent.grad = nullptr;
             ent.n_prims = static_cast<int>(st->size);
             ent.n_attr = 3;
+            ent.bits = st->joint_bits;
             ent.lr = kLr;
             ent.bias_correction1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(kBeta1, st->step_count)));
             ent.bias_correction2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(kBeta2, st->step_count)));

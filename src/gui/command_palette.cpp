@@ -253,10 +253,10 @@ namespace geosun::splat::gui {
                 ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
             }});
 #ifdef GSPLAT_ENABLE_MESH
-            all.push_back({"打开独立模型 (.ply / .sog / .osgb / .resume)...", "文件", "", [&]() {
+            all.push_back({"打开独立模型 (.ply / .sog / .rad / .osgb / .resume)...", "文件", "", [&]() {
                 ctx.openFile(D3D11Host::pickOpenFile(
-                    ctx.host.hwnd(), L"打开 PLY / SOG / OSGB / Checkpoint",
-                    L"3DGS / Mesh / OSGB / Checkpoint", L"*.ply;*.sog;*.osgb;*.resume"));
+                    ctx.host.hwnd(), L"打开 PLY / SOG / RAD / OSGB / Checkpoint",
+                    L"3DGS / Mesh / OSGB / Checkpoint", L"*.ply;*.sog;*.rad;*.osgb;*.resume"));
             }});
             if (ctx.session.hasRenderableContent() && !ctx.session.isLoading() &&
                 !ctx.session.isTraining() && !ctx.session.isExporting() &&
@@ -277,10 +277,10 @@ namespace geosun::splat::gui {
                 }});
             }
 #else
-            all.push_back({"打开独立模型 (.ply / .sog / .resume)...", "文件", "", [&]() {
+            all.push_back({"打开独立模型 (.ply / .sog / .rad / .resume)...", "文件", "", [&]() {
                 ctx.openFile(D3D11Host::pickOpenFile(
-                    ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
-                    L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
+                    ctx.host.hwnd(), L"打开 PLY / SOG / RAD / Checkpoint",
+                    L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.rad;*.resume"));
             }});
 #endif
             all.push_back({"加载训练配置 JSON...", "文件", "", [&]() {
@@ -289,13 +289,19 @@ namespace geosun::splat::gui {
             }});
         }
 
-        if (ctx.session.hasSplats() && !ctx.export_status.active &&
+        const auto* standalone_splat = ctx.session.standaloneSplatPtr();
+        const bool is_streaming_rad =
+            !ctx.session.hasTrainer() &&
+            standalone_splat != nullptr &&
+            standalone_splat->lod_tree != nullptr &&
+            standalone_splat->lod_tree->rad_source.valid();
+        if (ctx.session.hasSplats() && !is_streaming_rad && !ctx.export_status.active &&
             !ctx.loading_status.active && !ctx.session.is_evaluating() && !meshing) {
             all.push_back({"导出 3DGS PLY 模型 (.ply)...", "导出", "", [&]() { open_export_modal(ctx, 0); }});
             all.push_back({"导出压缩 SOG 模型 (.sog)...", "导出", "", [&]() { open_export_modal(ctx, 1); }});
         }
 #ifdef GSPLAT_ENABLE_MESH
-        if (meshing || (ctx.session.hasSplats() && !ctx.export_status.active &&
+        if (meshing || (ctx.session.hasSplats() && !is_streaming_rad && !ctx.export_status.active &&
                         !ctx.loading_status.active && !ctx.session.is_evaluating())) {
             all.push_back({
                 meshing ? "查看 Mesh / OSGB 进度…" : "Generate Mesh / OSGB…",

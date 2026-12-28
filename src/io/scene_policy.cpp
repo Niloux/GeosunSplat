@@ -3,6 +3,9 @@
 #include "io/scene_policy.hpp"
 
 #include "core/cuda_device.hpp"
+#ifndef GSPLAT_DELIVERY_MODE
+#include "core/environment.hpp"
+#endif
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 
@@ -11,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <mutex>
@@ -98,6 +102,16 @@ namespace geosun::splat::io {
     }
 
     std::optional<double> query_training_gpu_vram_gib() {
+#ifndef GSPLAT_DELIVERY_MODE
+        if (const auto env_gb = geosun::splat::core::environment::value("GSPLAT_VRAM_BUDGET_GB");
+            env_gb && !env_gb->empty()) {
+            char* end_ptr = nullptr;
+            const double override_gb = std::strtod(env_gb->c_str(), &end_ptr);
+            if (end_ptr != env_gb->c_str() && std::isfinite(override_gb) && override_gb > 0.0) {
+                return override_gb;
+            }
+        }
+#endif
         int device = geosun::splat::core::active_cuda_device();
         (void)cudaGetDevice(&device);
         cudaDeviceProp prop{};
@@ -107,6 +121,18 @@ namespace geosun::splat::io {
         }
         constexpr double kBytesPerGiB = 1024.0 * 1024.0 * 1024.0;
         return static_cast<double>(prop.totalGlobalMem) / kBytesPerGiB;
+    }
+
+    uint64_t compute_single_gpu_max_cap(const double vram_gb) noexcept {
+        if (!std::isfinite(vram_gb) || vram_gb <= 0.0) {
+            return 12'000'000ULL;
+        }
+        // With 8-bit non-Means joint Adam (22 B/splat saved) and compact AoS geometry grads,
+        // safe single-GPU capacity scales at ~2.2M splats per usable GiB above the 2.5 GiB
+        // WDDM/CUDA/rasterizer baseline (8 GiB -> 12.1M, 12 GiB -> 20.9M, >=16 GiB -> 24M cap).
+        return static_cast<uint64_t>(
+            std::llround(std::clamp((vram_gb - 2.5) * 2200000.0, 4000000.0, 24000000.0) / 100000.0) *
+            100000LL);
     }
 
     std::expected<void, std::string> apply_scene_bundle_policy(
@@ -271,9 +297,7 @@ namespace geosun::splat::io {
                 train_images > 0
                     ? static_cast<uint64_t>(train_images) * 12000ULL
                     : std::numeric_limits<uint64_t>::max();
-            const uint64_t cap_vram = static_cast<uint64_t>(
-                std::llround(std::clamp((vram_gb - 2.5) * 1800000.0, 4000000.0, 24000000.0) / 100000.0) *
-                100000LL);
+            const uint64_t cap_vram = compute_single_gpu_max_cap(vram_gb);
             const uint64_t scene_cap = std::min(cap_geom, cap_views);
             opt.max_cap = static_cast<int>(
                 std::llround(std::clamp(static_cast<double>(scene_cap), 1500000.0,
@@ -284,6 +308,102 @@ namespace geosun::splat::io {
 
         opt.resolve_mrnf_capacity_defaults();
         return {};
+    }
+
+    PartitionPolicyDecision evaluate_partition_policy(
+        const geosun::splat::core::param::TrainingParameters& params,
+        const SceneBundle& bundle,
+        const ScenePolicyOptions& options) {
+        PartitionPolicyDecision d;
+        d.vram_gb =
+            (options.vram_gb_override && std::isfinite(*options.vram_gb_override) &&
+             *options.vram_gb_override > 0.0)
+                ? *options.vram_gb_override
+                : query_training_gpu_vram_gib().value_or(12.0);
+        d.single_gpu_max_cap = compute_single_gpu_max_cap(d.vram_gb);
+
+        // Per-block active splat budget scaled conservatively for 8 GB+ GPUs
+        // (8 GiB -> 4.0M target / 5.0M max; 12 GiB -> 5.0M / 6.0M; 24 GiB -> 6.0M / 7.5M).
+        const double target_raw = std::clamp((d.vram_gb - 2.5) * 720000.0, 3000000.0, 6000000.0);
+        d.target_block_splats = static_cast<uint64_t>(std::llround(target_raw / 100000.0) * 100000LL);
+        d.max_block_splats = static_cast<uint64_t>(
+            std::llround((static_cast<double>(d.target_block_splats) * 1.25) / 100000.0) * 100000LL);
+
+        const size_t registered =
+            bundle.registered_images > 0 ? static_cast<size_t>(bundle.registered_images) : bundle.images.size();
+        size_t train_images = registered;
+        if (!options.lock_full_budget && !params.optimization.full_budget_schedule &&
+            params.optimization.holds_out_eval_images() && params.dataset.test_every > 1 && registered > 1) {
+            const size_t step = static_cast<size_t>(params.dataset.test_every);
+            train_images = std::max<size_t>(1, registered - (registered + step - 1) / step);
+        }
+
+        const uint64_t cap_geom_coarse =
+            bundle.geom_point_count > 0
+                ? static_cast<uint64_t>(std::llround(3.0 * static_cast<double>(bundle.geom_point_count)))
+                : 0ULL;
+        const uint64_t cap_geom_init =
+            bundle.init_point_count > 0
+                ? static_cast<uint64_t>(std::llround(2.0 * static_cast<double>(bundle.init_point_count)))
+                : 0ULL;
+        const uint64_t cap_geom =
+            (cap_geom_coarse > 0 || cap_geom_init > 0)
+                ? std::max(cap_geom_coarse, cap_geom_init)
+                : 0ULL;
+        const uint64_t cap_views =
+            train_images > 0 ? static_cast<uint64_t>(train_images) * 12000ULL : 0ULL;
+
+        if (cap_geom > 0 && cap_views > 0) {
+            d.estimated_scene_cap = std::min(cap_geom, cap_views);
+        } else {
+            d.estimated_scene_cap = std::max(cap_geom, cap_views);
+        }
+
+        // Never partition when resuming a single-block checkpoint or running eval-only.
+        if (params.resume_checkpoint.has_value() || !params.eval_only_model_path.empty()) {
+            d.use_partitioning = false;
+            d.reason = "checkpoint_or_eval_only";
+            return d;
+        }
+
+#ifndef GSPLAT_DELIVERY_MODE
+        if (geosun::splat::core::environment::flag("GSPLAT_DISABLE_PARTITION", false)) {
+            d.use_partitioning = false;
+            d.reason = "env_disabled";
+            return d;
+        }
+        if (geosun::splat::core::environment::flag("GSPLAT_FORCE_PARTITION", false)) {
+            d.use_partitioning = true;
+            d.reason = "env_forced";
+            return d;
+        }
+#endif
+
+        // Explicit --max-cap override within single-GPU capacity stays on single-block fast path.
+        const std::optional<int> explicit_cap =
+            options.explicit_max_cap
+                ? options.explicit_max_cap
+                : (params.overrides.has_optimization_key("max_cap")
+                       ? std::optional<int>(params.optimization.max_cap)
+                       : std::nullopt);
+        if (explicit_cap.has_value() &&
+            *explicit_cap > 0 &&
+            static_cast<uint64_t>(*explicit_cap) <= d.single_gpu_max_cap) {
+            d.use_partitioning = false;
+            d.reason = "explicit_max_cap_fits_single_gpu";
+            return d;
+        }
+
+        // Auto-route to spatial partitioning only when estimated scene capacity exceeds
+        // what a single GPU can safely hold natively.
+        if (d.estimated_scene_cap > d.single_gpu_max_cap && registered >= 64u) {
+            d.use_partitioning = true;
+            d.reason = "scene_exceeds_single_gpu_vram";
+        } else {
+            d.use_partitioning = false;
+            d.reason = "fits_single_gpu";
+        }
+        return d;
     }
 
 } // namespace geosun::splat::io

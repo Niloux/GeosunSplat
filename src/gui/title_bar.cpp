@@ -230,16 +230,16 @@ namespace geosun::splat::gui {
                     ctx.openDataset(D3D11Host::pickFolder(ctx.host.hwnd(), L"选择 SceneBundle / COLMAP 数据集目录"));
                 }
 #ifdef GSPLAT_ENABLE_MESH
-                if (ImGui::MenuItem("打开模型", ".ply / .sog / .osgb / .resume", false, can_open)) {
+                if (ImGui::MenuItem("打开模型", ".ply / .sog / .rad / .osgb / .resume", false, can_open)) {
                     ctx.openFile(D3D11Host::pickOpenFile(
-                        ctx.host.hwnd(), L"打开 PLY / SOG / OSGB / Checkpoint",
-                        L"3DGS / Mesh / OSGB / Checkpoint", L"*.ply;*.sog;*.osgb;*.resume"));
+                        ctx.host.hwnd(), L"打开 PLY / SOG / RAD / OSGB / Checkpoint",
+                        L"3DGS / Mesh / OSGB / Checkpoint", L"*.ply;*.sog;*.rad;*.osgb;*.resume"));
                 }
 #else
-                if (ImGui::MenuItem("打开模型", ".ply / .sog / .resume", false, can_open)) {
+                if (ImGui::MenuItem("打开模型", ".ply / .sog / .rad / .resume", false, can_open)) {
                     ctx.openFile(D3D11Host::pickOpenFile(
-                        ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
-                        L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
+                        ctx.host.hwnd(), L"打开 PLY / SOG / RAD / Checkpoint",
+                        L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.rad;*.resume"));
                 }
 #endif
                 if (ImGui::MenuItem("加载训练配置", ".json", false, can_open)) {
@@ -298,8 +298,14 @@ namespace geosun::splat::gui {
             if (theme::PopupScope pop("##ExportPopup", dpi); pop) {
                 const bool trainer_busy = ctx.session.isTrainerBusyForModelOps();
                 const bool meshing = ctx.isMeshing();
-                const bool can_splat = ctx.session.hasSplats() && !ctx.export_status.active && !ctx.loading_status.active &&
-                                       !trainer_busy && !ctx.session.is_evaluating() && !meshing;
+                const auto* standalone_splat = ctx.session.standaloneSplatPtr();
+                const bool is_streaming_rad =
+                    !ctx.session.hasTrainer() &&
+                    standalone_splat != nullptr &&
+                    standalone_splat->lod_tree != nullptr &&
+                    standalone_splat->lod_tree->rad_source.valid();
+                const bool can_splat = ctx.session.hasSplats() && !is_streaming_rad && !ctx.export_status.active &&
+                                       !ctx.loading_status.active && !trainer_busy && !ctx.session.is_evaluating() && !meshing;
                 const bool can_ckpt = ctx.session.hasTrainer() && !ctx.export_status.active && !ctx.loading_status.active &&
                                       !trainer_busy && !ctx.session.is_evaluating() && !meshing;
                 const auto* shot_tex = (ctx.main_tab == 1 && ctx.compare_panel.primaryExportTexture())
@@ -314,17 +320,29 @@ namespace geosun::splat::gui {
                 const bool can_shot = (shot_tex != nullptr && shot_tex->valid());
 #endif
 
+                constexpr const char* kRadExportBlockedTip =
+                    "流式 .rad 模型仅常驻当前视口 LoD 切片，不支持直接导出 PLY / SOG 或生成 Mesh";
                 if (ImGui::MenuItem("导出 PLY", ".ply", false, can_splat)) {
                     open_export_modal(ctx, 0);
                 }
+                if (is_streaming_rad && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s", kRadExportBlockedTip);
+                }
                 if (ImGui::MenuItem("导出 SOG", ".sog", false, can_splat)) {
                     open_export_modal(ctx, 1);
+                }
+                if (is_streaming_rad && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s", kRadExportBlockedTip);
                 }
 #ifdef GSPLAT_ENABLE_MESH
                 const bool can_mesh_entry = meshing || can_splat;
                 if (ImGui::MenuItem(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
                                     ".osgb / .ply", false, can_mesh_entry)) {
                     open_mesh_modal(ctx);
+                }
+                if (is_streaming_rad && !meshing &&
+                    ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s", kRadExportBlockedTip);
                 }
 #endif
                 if (ImGui::MenuItem("保存 Checkpoint", ".resume", false, can_ckpt)) {

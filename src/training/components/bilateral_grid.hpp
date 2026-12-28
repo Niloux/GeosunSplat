@@ -188,6 +188,9 @@ namespace geosun::splat::training {
         /// per_image==true: mean over (L, H, W) written in place.
         void project_mean(bool per_image);
         void project_image(int image_idx);
+        /// Center one image slice's per-channel spatial mean to identity (0) in-place
+        /// without updating channel_sum_ or shared_offset_ (for zero-DC fine grids).
+        void project_image_zero_dc(int image_idx);
         void anchor_mid_depth_gauge(int image_idx);
 
         [[nodiscard]] float max_abs_channel_mean_deviation() const;

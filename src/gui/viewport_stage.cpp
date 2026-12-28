@@ -133,9 +133,9 @@ namespace geosun::splat::gui {
                         theme::colors::u32(theme::colors::kTextPrimary), drop_main);
                     ImGui::PushFont(nullptr, theme::kFontSizeSmall);
 #ifdef GSPLAT_ENABLE_MESH
-                    const char* drop_sub = "支持 SceneBundle / COLMAP / OSGB 目录 · .ply / .sog / .osgb / .resume";
+                    const char* drop_sub = "支持 SceneBundle / COLMAP / OSGB 目录 · .ply / .sog / .rad / .osgb / .resume";
 #else
-                    const char* drop_sub = "支持 SceneBundle / COLMAP 目录 · .ply / .sog / .resume";
+                    const char* drop_sub = "支持 SceneBundle / COLMAP 目录 · .ply / .sog / .rad / .resume";
 #endif
                     const float sub_max_w = std::max(120.0f * dpi_scale, col_w - 20.0f * dpi_scale);
                     const ImVec2 ds_sz = ImGui::CalcTextSize(drop_sub, nullptr, false, sub_max_w);
@@ -165,11 +165,11 @@ namespace geosun::splat::gui {
                     if (theme::iconTextButton("浏览独立模型##OnboardMdl", theme::IconType::Eye, ImVec2(secondary_w, btn_h))) {
                         ctx.openFile(D3D11Host::pickOpenFile(
 #ifdef GSPLAT_ENABLE_MESH
-                            ctx.host.hwnd(), L"打开 PLY / SOG / OSGB / Checkpoint",
-                            L"3DGS / Mesh / OSGB / Checkpoint", L"*.ply;*.sog;*.osgb;*.resume"));
+                            ctx.host.hwnd(), L"打开 PLY / SOG / RAD / OSGB / Checkpoint",
+                            L"3DGS / Mesh / OSGB / Checkpoint", L"*.ply;*.sog;*.rad;*.osgb;*.resume"));
 #else
-                            ctx.host.hwnd(), L"打开 PLY / SOG / Checkpoint",
-                            L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.resume"));
+                            ctx.host.hwnd(), L"打开 PLY / SOG / RAD / Checkpoint",
+                            L"3DGS / PointCloud / Checkpoint", L"*.ply;*.sog;*.rad;*.resume"));
 #endif
                     }
 
@@ -773,7 +773,7 @@ namespace geosun::splat::gui {
                             }
                             if (scale >= 0.99f)
                                 ctx.last_full_render_ms = ctx.last_viewer_gpu_ms;
-                            ctx.nav_render_pending = false;
+                            ctx.nav_render_pending = (!training_active && ctx.renderer.hasPendingRadStreaming());
                             ctx.training_render_pending = false;
                             ctx.last_viewport_render_sec = now_sec;
                             ctx.last_train_viewport_render_sec = now_sec;

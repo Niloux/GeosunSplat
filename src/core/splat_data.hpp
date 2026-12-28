@@ -251,12 +251,74 @@ namespace geosun::splat::core {
         Tensor get_scaling() const;  // Returns exp(scaling_raw)
         Tensor get_shs() const;      // Returns concatenated sh0 + shN
 
+        struct FrozenTailSnapshot {
+            Tensor means;
+            Tensor sh0;
+            Tensor scaling;
+            Tensor rotation;
+            Tensor opacity;
+            std::size_t count = 0;
+
+            [[nodiscard]] bool empty() const noexcept { return count == 0u; }
+        };
+
         // ========== Simple inline getters ==========
         int get_active_sh_degree() const { return _active_sh_degree; }
         int get_max_sh_degree() const { return _max_sh_degree; }
         float get_scene_scale() const { return _scene_scale; }
         void set_scene_scale(float scene_scale) { _scene_scale = scene_scale; }
         unsigned long size() const { return static_cast<unsigned long>(_means.shape()[0]); }
+        [[nodiscard]] std::size_t active_trainable_count() const noexcept {
+            const std::size_t total = static_cast<std::size_t>(size());
+            return (_active_trainable_count > 0u && _active_trainable_count < total)
+                       ? _active_trainable_count
+                       : total;
+        }
+        [[nodiscard]] bool has_frozen_tail() const noexcept {
+            const std::size_t total = static_cast<std::size_t>(size());
+            return _active_trainable_count > 0u && _active_trainable_count < total;
+        }
+        [[nodiscard]] std::size_t frozen_tail_count() const noexcept {
+            return has_frozen_tail() ? (static_cast<std::size_t>(size()) - _active_trainable_count) : 0u;
+        }
+        void set_active_trainable_count(const std::size_t count) noexcept {
+            const std::size_t total = static_cast<std::size_t>(size());
+            _active_trainable_count = (count > 0u && count < total) ? count : 0u;
+        }
+
+        // Appends diffuse SH0 external proxy splats onto [active_trainable_count, N_total) without
+        // expanding sb_params or shN. The appended tail renders in exact depth-sorted order and
+        // propagates transmittance gradients onto [0, active_trainable_count) while receiving zero
+        // parameter gradients and zero Adam/MRNF state.
+        void append_frozen_tail(const SplatData& proxy_sh0);
+        // Temporarily detaches [active_trainable_count, N_total) into a compact GPU snapshot so
+        // topology mutations (MRNF refine/prune, Morton reorder) touch strictly [0, N_active).
+        [[nodiscard]] FrozenTailSnapshot detach_frozen_tail();
+        // Re-attaches a detached frozen tail onto the end of [0, N_active) and restores active count.
+        void reattach_frozen_tail(FrozenTailSnapshot&& tail);
+        // Permanently drops the frozen tail, leaving only [0, active_trainable_count).
+        void strip_frozen_tail();
+
+        class ScopedFrozenTailDetach {
+        public:
+            explicit ScopedFrozenTailDetach(SplatData* model)
+                : model_(model) {
+                if (model_ && model_->has_frozen_tail()) {
+                    tail_ = model_->detach_frozen_tail();
+                }
+            }
+            ~ScopedFrozenTailDetach() {
+                if (model_ && !tail_.empty()) {
+                    model_->reattach_frozen_tail(std::move(tail_));
+                }
+            }
+            ScopedFrozenTailDetach(const ScopedFrozenTailDetach&) = delete;
+            ScopedFrozenTailDetach& operator=(const ScopedFrozenTailDetach&) = delete;
+
+        private:
+            SplatData* model_ = nullptr;
+            FrozenTailSnapshot tail_{};
+        };
 
         // ========== Raw tensor access (for optimization) ==========
         inline Tensor& means() { return _means; }
@@ -284,7 +346,8 @@ namespace geosun::splat::core {
         [[nodiscard]] int get_sb_lobes() const { return _sb_lobes; }
         [[nodiscard]] bool has_spherical_beta() const {
             return _sb_lobes > 0 && _sb_params.is_valid() &&
-                   _sb_params.ndim() == 2 && _sb_params.shape()[0] == size() &&
+                   _sb_params.ndim() == 2 &&
+                   (_sb_params.shape()[0] == size() || _sb_params.shape()[0] == active_trainable_count()) &&
                    _sb_params.shape()[1] == static_cast<size_t>(_sb_lobes) * SB_PARAMS_PER_LOBE;
         }
         void set_sb_params(Tensor sb_params, int sb_lobes);
@@ -584,9 +647,12 @@ namespace geosun::splat::core {
         Tensor _scaling;
         Tensor _rotation;
         Tensor _opacity;
-        // Spherical Beta lobes, dense Float16 [N, _sb_lobes * 6]; empty when disabled.
+        // Spherical Beta lobes, dense Float16 [N_active, _sb_lobes * 6]; empty when disabled.
         Tensor _sb_params;
         int _sb_lobes = 0;
+        // 0 means all size() rows are trainable; (0 < _active_trainable_count < size()) marks
+        // [_active_trainable_count, size()) as a frozen SH0 external coarse proxy tail.
+        std::size_t _active_trainable_count = 0;
 
         // Soft deletion mask: bool tensor [N], true = hidden from rendering
         Tensor _deleted;

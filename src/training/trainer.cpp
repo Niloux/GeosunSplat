@@ -620,7 +620,14 @@ namespace geosun::splat::training {
             const bool have_vram_info =
                 vram_status == cudaSuccess && free_bytes > 0 && total_bytes > 0;
 
-            if (config.max_cache_bytes == 0) {
+            if (const auto env_mb =
+                    geosun::splat::core::environment::unsigned_integer<unsigned long long>(
+                        "GSPLAT_IMAGE_CACHE_MAX_MB");
+                env_mb && *env_mb >= 64ull &&
+                *env_mb <= std::numeric_limits<size_t>::max() / (1024ull * 1024ull)) {
+                config.max_cache_bytes = static_cast<size_t>(*env_mb) * 1024ull * 1024ull;
+                LOG_INFO("Overriding image host cache budget via GSPLAT_IMAGE_CACHE_MAX_MB={} MiB", *env_mb);
+            } else if (config.max_cache_bytes == 0) {
                 const size_t total_host = geosun::splat::io::get_total_physical_memory();
                 const size_t avail_host = geosun::splat::io::get_available_physical_memory();
                 const size_t default_cap = static_cast<size_t>(static_cast<double>(total_host) * 0.55);
@@ -1752,6 +1759,7 @@ namespace geosun::splat::training {
         ++heatmap->published_generation;
     }
 
+#ifndef GSPLAT_DELIVERY_MODE
     void write_splat_model_health(
         const geosun::splat::core::SplatData& model,
         const std::optional<TrainingCropBoxGeometry>& crop,
@@ -1759,14 +1767,14 @@ namespace geosun::splat::training {
         const int iteration,
         const char* const stage_label) {
         try {
-            const size_t n = static_cast<size_t>(model.size());
+            const size_t n = model.active_trainable_count();
             if (n == 0)
                 return;
 
             std::vector<uint8_t> deleted_host;
             if (model.deleted_mask_matches_size()) {
                 const auto del_u8 = model.deleted().to(geosun::splat::core::DataType::UInt8).cpu().contiguous();
-                if (del_u8.is_valid() && del_u8.numel() == n) {
+                if (del_u8.is_valid() && del_u8.numel() >= n) {
                     const auto* p = del_u8.ptr<uint8_t>();
                     deleted_host.assign(p, p + n);
                 }
@@ -1776,7 +1784,7 @@ namespace geosun::splat::training {
             if (crop) {
                 if (const auto mask = training_cropbox_crop_mask(model, *crop)) {
                     const auto out_u8 = mask->to(geosun::splat::core::DataType::UInt8).cpu().contiguous();
-                    if (out_u8.is_valid() && out_u8.numel() == n) {
+                    if (out_u8.is_valid() && out_u8.numel() >= n) {
                         const auto* p = out_u8.ptr<uint8_t>();
                         outside_host.assign(p, p + n);
                     }
@@ -2025,13 +2033,21 @@ namespace geosun::splat::training {
             LOG_WARN("Failed to compute model health diagnostics: {}", e.what());
         }
     }
+#endif
 
     void Trainer::log_and_save_model_health(const std::filesystem::path& out_path,
                                             const int iteration,
                                             const char* const stage_label) const {
+#ifdef GSPLAT_DELIVERY_MODE
+        (void)out_path;
+        (void)iteration;
+        (void)stage_label;
+        return;
+#else
         if (!strategy_)
             return;
         write_splat_model_health(strategy_->get_model(), current_cropbox(), out_path, iteration, stage_label);
+#endif
     }
 
     void Trainer::write_training_diagnostics_reports(const int terminal_iteration, const bool user_stopped) const {
@@ -2427,6 +2443,11 @@ namespace geosun::splat::training {
             // Re-initialize strategy with new parameters
             strategy_->set_training_dataset(train_dataset_);
             strategy_->initialize(get_runtime_optimization_params());
+            if (seam_scale_guard_.enabled) {
+                if (auto* mrnf = dynamic_cast<MRNF*>(strategy_.get())) {
+                    mrnf->set_seam_scale_guard(seam_scale_guard_);
+                }
+            }
             LOG_DEBUG("Strategy initialized");
 
             // Initialize bilateral grid if enabled
@@ -2437,13 +2458,71 @@ namespace geosun::splat::training {
             }
             skybox_.reset();
             clear_skybox_snapshot();
+            ppisp_frozen_ = false;
+            skybox_frozen_ = false;
             if (auto result = initialize_bilateral_grid(); !result) {
                 return std::unexpected(result.error());
             }
 
-            // Initialize PPISP if enabled
-            if (auto result = initialize_ppisp(); !result) {
-                return std::unexpected(result.error());
+            std::optional<GlobalAppearanceBundle> frozen_bundle;
+            if (!global_appearance_frozen_path_.empty()) {
+                auto loaded = GlobalAppearanceBundle::load(global_appearance_frozen_path_);
+                if (!loaded) {
+                    return std::unexpected(std::format(
+                        "Failed to load frozen global appearance bundle '{}': {}",
+                        geosun::splat::core::path_to_utf8(global_appearance_frozen_path_),
+                        loaded.error()));
+                }
+                frozen_bundle = std::move(*loaded);
+            }
+
+            // Initialize PPISP (either frozen from Stage-1 bundle or fresh)
+            if (frozen_bundle && params_.optimization.ppisp_active()) {
+                if (!frozen_bundle->has_ppisp) {
+                    return std::unexpected(
+                        "Frozen global appearance bundle does not contain PPISP state while PPISP is enabled");
+                }
+                std::vector<GlobalAppearanceBundle::LocalCameraMapping> local_cameras;
+                if (train_dataset_) {
+                    local_cameras.reserve(train_dataset_->get_cameras().size());
+                    for (const auto& cam : train_dataset_->get_cameras()) {
+                        if (cam) {
+                            local_cameras.push_back({
+                                .uid = cam->uid(),
+                                .camera_id = cam->camera_id(),
+                                .image_name = cam->image_name(),
+                            });
+                        }
+                    }
+                }
+                auto inst = frozen_bundle->instantiate_ppisp_for_cameras(
+                    get_total_iterations(), local_cameras, /*allow_missing_frames=*/false);
+                if (!inst) {
+                    return std::unexpected(std::format(
+                        "Failed to instantiate frozen PPISP from global appearance bundle: {}",
+                        inst.error()));
+                }
+                for (const auto& cam : local_cameras) {
+                    if (!(*inst)->is_known_frame(cam.uid)) {
+                        return std::unexpected(std::format(
+                            "Frozen PPISP is missing local training frame UID {} ('{}')",
+                            cam.uid, cam.image_name));
+                    }
+                    if (!(*inst)->is_known_camera(cam.camera_id)) {
+                        return std::unexpected(std::format(
+                            "Frozen PPISP is missing local training camera_id {} for frame UID {} ('{}')",
+                            cam.camera_id, cam.uid, cam.image_name));
+                    }
+                }
+                ppisp_ = std::move(*inst);
+                ppisp_frozen_ = true;
+                refresh_dc_max_rgb();
+                LOG_INFO("PPISP loaded frozen from global appearance bundle ({} local frames)",
+                         local_cameras.size());
+            } else {
+                if (auto result = initialize_ppisp(); !result) {
+                    return std::unexpected(result.error());
+                }
             }
 
             // Validate masks if mask mode is enabled
@@ -2463,22 +2542,40 @@ namespace geosun::splat::training {
             }
 
             if (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
-                auto& sky = ensure_skybox();
-                if (!params_.resume_checkpoint.has_value() && train_dataset_) {
-                    const auto prior_mode =
-                        params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
-                            ? SkyPriorMaskMode::SegmentAndIgnore
-                            : SkyPriorMaskMode::None;
-                    const auto summary = sky.fit_parallax_prior(
-                        train_dataset_->get_cameras(),
-                        prior_mode,
-                        params_.optimization.use_alpha_as_mask,
-                        params_.optimization.invert_masks,
-                        params_.optimization.mask_threshold,
-                        !mask_solid_band_authored_);
-                    mask_solid_band_authored_ = mask_solid_band_authored_ || summary.has_transition_mask_band;
+                if (frozen_bundle) {
+                    if (!frozen_bundle->has_background_sh) {
+                        return std::unexpected(
+                            "Frozen global appearance bundle does not contain BackgroundSH state while Skybox mode is enabled");
+                    }
+                    auto inst_sky = frozen_bundle->instantiate_background_sh();
+                    if (!inst_sky) {
+                        return std::unexpected(std::format(
+                            "Failed to instantiate frozen BackgroundSH from global appearance bundle: {}",
+                            inst_sky.error()));
+                    }
+                    skybox_ = std::move(*inst_sky);
+                    skybox_frozen_ = true;
+                    publish_skybox_snapshot();
+                    LOG_INFO("Skybox loaded frozen from global appearance bundle (closed_black={})",
+                             skybox_->is_closed_black());
+                } else {
+                    auto& sky = ensure_skybox();
+                    if (!params_.resume_checkpoint.has_value() && train_dataset_) {
+                        const auto prior_mode =
+                            params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore
+                                ? SkyPriorMaskMode::SegmentAndIgnore
+                                : SkyPriorMaskMode::None;
+                        const auto summary = sky.fit_parallax_prior(
+                            train_dataset_->get_cameras(),
+                            prior_mode,
+                            params_.optimization.use_alpha_as_mask,
+                            params_.optimization.invert_masks,
+                            params_.optimization.mask_threshold,
+                            !mask_solid_band_authored_);
+                        mask_solid_band_authored_ = mask_solid_band_authored_ || summary.has_transition_mask_band;
+                    }
+                    publish_skybox_snapshot();
                 }
-                publish_skybox_snapshot();
             }
 
             // Initialize background color tensor from params
@@ -4774,6 +4871,30 @@ namespace geosun::splat::training {
         return current;
     }
 
+    std::expected<void, std::string> Trainer::export_global_appearance(
+        const std::filesystem::path& path) const {
+        if (training_stream_ != nullptr) {
+            LFS_CUDA_CHECK(cudaStreamSynchronize(training_stream_));
+        }
+        std::vector<std::pair<int, std::string>> uid_names;
+        if (ppisp_ && train_dataset_) {
+            uid_names.reserve(train_dataset_->get_cameras().size());
+            for (const auto& cam : train_dataset_->get_cameras()) {
+                if (cam && ppisp_->is_known_frame(cam->uid())) {
+                    uid_names.emplace_back(cam->uid(), cam->image_name());
+                }
+            }
+        }
+        auto bundle = GlobalAppearanceBundle::capture(
+            (ppisp_ && ppisp_->isFinalized()) ? ppisp_.get() : nullptr,
+            uid_names,
+            skybox_.get());
+        if (!bundle) {
+            return std::unexpected(bundle.error());
+        }
+        return bundle->save_atomic(path);
+    }
+
     std::expected<int, std::string> Trainer::load_checkpoint(
         const std::filesystem::path& checkpoint_path) {
         std::error_code error;
@@ -4837,6 +4958,10 @@ namespace geosun::splat::training {
         const bool has_ppisp_block =
             core::has_flag(saved_header->flags, core::CheckpointFlags::HAS_PPISP);
 
+        const bool preserve_frozen_appearance = !global_appearance_frozen_path_.empty();
+        const bool preserve_frozen_ppisp = preserve_frozen_appearance && ppisp_frozen_ && ppisp_ != nullptr;
+        const bool preserve_frozen_skybox = preserve_frozen_appearance && skybox_frozen_ && skybox_ != nullptr;
+
         const auto saved_opt_backup = params_.optimization;
         bool patched_appearance_for_load = false;
         bool rebuilt_bilateral_for_load = false;
@@ -4857,7 +4982,7 @@ namespace geosun::splat::training {
                         peeked_params->optimization.exposure_correction_grid_start_iter;
                     patched_appearance_for_load = true;
                 }
-                if (has_ppisp_block && !params_.optimization.ppisp_active() &&
+                if (has_ppisp_block && !preserve_frozen_ppisp && !params_.optimization.ppisp_active() &&
                     peeked_params->optimization.use_exposure_correction) {
                     params_.optimization.use_exposure_correction = true;
                     patched_appearance_for_load = true;
@@ -4877,7 +5002,7 @@ namespace geosun::splat::training {
                     (void)initialize_bilateral_grid();
                 }
             }
-            if (rebuilt_ppisp_for_load) {
+            if (rebuilt_ppisp_for_load && !preserve_frozen_ppisp) {
                 ppisp_.reset();
                 if (params_.optimization.ppisp_active()) {
                     (void)initialize_ppisp();
@@ -4894,8 +5019,8 @@ namespace geosun::splat::training {
             }
         }
 
-        // Create PPISP before loading if needed
-        if ((params_.optimization.ppisp_active() || has_ppisp_block) && !ppisp_) {
+        // Create PPISP before loading if needed (skip when frozen from global appearance bundle)
+        if (!preserve_frozen_ppisp && (params_.optimization.ppisp_active() || has_ppisp_block) && !ppisp_) {
             rebuilt_ppisp_for_load = true;
             if (auto init_result = initialize_ppisp(); !init_result) {
                 LOG_WARN("Failed to init PPISP for resume: {}", init_result.error());
@@ -4913,13 +5038,17 @@ namespace geosun::splat::training {
         source.clear();
         source.seekg(0, std::ios::beg);
         // Only allocate CUDA skybox buffers when loading a skybox checkpoint or Skybox mode is active.
-        if (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox || has_skybox_block)
+        if (!preserve_frozen_skybox &&
+            (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox || has_skybox_block)) {
             ensure_skybox();
+        }
         auto result = geosun::splat::training::load_checkpoint(
             source, source_bytes, *strategy_, params_,
-            bilateral_grid_.get(), ppisp_.get(),
+            bilateral_grid_.get(),
+            preserve_frozen_ppisp ? nullptr : ppisp_.get(),
             source_name, preloaded_model,
-            calibration_correction_.get(), skybox_.get(),
+            calibration_correction_.get(),
+            preserve_frozen_skybox ? nullptr : skybox_.get(),
             camera_light_grid_.get(), camera_veiling_glare_.get());
         if (!result) {
             return result;
@@ -4944,12 +5073,14 @@ namespace geosun::splat::training {
                     "Failed to reconcile bilateral grid after checkpoint override: {}", init_result.error()));
             }
         }
-        if (!params_.optimization.ppisp_active()) {
-            ppisp_.reset();
-        } else if (!ppisp_) {
-            if (auto init_result = initialize_ppisp(); !init_result) {
-                return std::unexpected(std::format(
-                    "Failed to initialize PPISP after checkpoint override: {}", init_result.error()));
+        if (!preserve_frozen_ppisp) {
+            if (!params_.optimization.ppisp_active()) {
+                ppisp_.reset();
+            } else if (!ppisp_) {
+                if (auto init_result = initialize_ppisp(); !init_result) {
+                    return std::unexpected(std::format(
+                        "Failed to initialize PPISP after checkpoint override: {}", init_result.error()));
+                }
             }
         }
         if (!params_.optimization.use_exposure_correction) {
@@ -4957,7 +5088,9 @@ namespace geosun::splat::training {
             camera_veiling_glare_.reset();
             camera_light_slot_map_.clear();
         }
-        if (params_.optimization.bg_mode != geosun::splat::core::param::BackgroundMode::Skybox) {
+        if (preserve_frozen_skybox) {
+            publish_skybox_snapshot();
+        } else if (params_.optimization.bg_mode != geosun::splat::core::param::BackgroundMode::Skybox) {
             skybox_bg_buffer_ = {};
             legacy_solid_mask_ = {};
             eval_skybox_bg_buffer_ = {};

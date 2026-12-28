@@ -13,6 +13,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "io/nvjpeg_decoder.hpp"
+#include "io/scene_policy.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
 #include "mesh/cuda/mesh_bake_kernels.hpp"
 #include "mesh/cuda/view_project.cuh"
@@ -939,6 +940,20 @@ namespace geosun::splat::mesh {
             if (const cudaError_t err = cudaMemGetInfo(&free_bytes, &total_bytes); err != cudaSuccess) {
                 return std::unexpected(std::format(
                     "cudaMemGetInfo failed during bake budget planning: {}", cudaGetErrorString(err)));
+            }
+            if (const auto budget_gib = io::query_training_gpu_vram_gib(); budget_gib.has_value()) {
+                constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                const double total_gib = static_cast<double>(total_bytes) / kGiB;
+                if (std::isfinite(*budget_gib) && total_gib > 0.0) {
+                    const double clamped_gib = std::clamp(*budget_gib, 0.5, std::max(0.5, total_gib));
+                    const std::size_t cap_total =
+                        std::min(total_bytes, static_cast<std::size_t>(clamped_gib * kGiB));
+                    if (cap_total < total_bytes) {
+                        const std::size_t used = (total_bytes > free_bytes) ? (total_bytes - free_bytes) : 0u;
+                        const std::size_t sim_free = (cap_total > used) ? (cap_total - used) : 0u;
+                        free_bytes = std::min(free_bytes, sim_free);
+                    }
+                }
             }
 
             std::size_t max_view_bytes = 0u;

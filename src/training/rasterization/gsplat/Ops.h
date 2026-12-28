@@ -53,7 +53,8 @@ namespace gsplat_lfs {
         float* v_shN, // must be null (SH1-3 backward removed)
         cudaStream_t stream,
         const int32_t* vis_gids = nullptr,
-        const float* sh0_clamp_ref = nullptr);
+        const float* sh0_clamp_ref = nullptr,
+        uint32_t active_trainable_count = 0);
 
     //=========================================================================
     // Tile Intersection
@@ -289,6 +290,10 @@ namespace gsplat_lfs {
         // (f[0..2]=v_means, f[4..7]=v_quats, f[8..10]=v_scales, f[11]=v_opacities) back into
         // aos[vid] and clears f[12..31], instead of scattering into dense [N] gradient buffers.
         bool compact_geom_out = false;
+        // 0 = all N splats trainable; > 0 freezes [active_trainable_count, N) so frozen proxy
+        // splats participate in exact depth-sorted forward & transmittance-coupled backward
+        // while receiving zero parameter/meta writes and zero Adam/MRNF state.
+        uint32_t active_trainable_count = 0;
         [[nodiscard]] __host__ __device__ bool enabled() const noexcept {
             return nnz > 0 && v_mt != nullptr && v_gro != nullptr && v_opac != nullptr;
         }
@@ -765,7 +770,8 @@ namespace gsplat_lfs {
         uint32_t nnz = 0,
         float ring_width = 0.0f,
         bool allow_speculative = false,
-        int64_t spec_cap_override = 0);
+        int64_t spec_cap_override = 0,
+        uint32_t sb_active_count = 0);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters
@@ -858,6 +864,7 @@ namespace gsplat_lfs {
         bool tile_keys32_exact_4x8 = false,
         const FusedScatterPostBwd* fused_post_bwd = nullptr,
         bool* out_fused_applied = nullptr,
-        const PersistentCompactAos* persistent_aos = nullptr);
+        const PersistentCompactAos* persistent_aos = nullptr,
+        uint32_t active_trainable_count = 0);
 
 } // namespace gsplat_lfs

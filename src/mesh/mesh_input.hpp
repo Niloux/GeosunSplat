@@ -34,6 +34,12 @@ namespace geosun::splat::mesh {
         std::filesystem::path model_path;
         std::filesystem::path data_path;
         std::shared_ptr<const io::SceneBundle> scene_bundle;
+        // When set, `model` may be null and `run_mesh_pipeline` streams diffuse SH0 splats
+        // per macro-tile directly from `tiles_manifest.json` or an out-of-core `.ply` bucketizer
+        // without ever materializing the full splat cloud in VRAM.
+        std::optional<std::filesystem::path> tile_manifest_path;
+        bool defer_monolithic_model_load = false;
+        std::size_t probed_input_splats = 0;
     };
 
     // Loads dataset metadata, native-resolution cameras (resize_factor = 1, max_width = 0),

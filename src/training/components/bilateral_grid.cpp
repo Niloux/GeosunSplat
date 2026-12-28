@@ -34,7 +34,92 @@ namespace geosun::splat::training {
     namespace {
         constexpr uint32_t CHECKPOINT_MAGIC = 0x4C464247; // "LFBG"
         constexpr uint32_t CHECKPOINT_MIN_VERSION = 1;
-        constexpr uint32_t CHECKPOINT_VERSION = 6;
+        // v6: 8-bit linear joint Adam moments (no reserved zero code).
+        // v7: 8-bit zero-reserved joint Adam moments (s_q=0 -> exact (0,0), s_q in [1..255] spans nonzero [smin,smax]).
+        constexpr uint32_t CHECKPOINT_VERSION = 7;
+
+        void decode_legacy_linear_8bit_us(
+            const uint8_t* packed,
+            const size_t idx,
+            const float umin,
+            const float umax,
+            const float smin,
+            const float smax,
+            float& u,
+            float& log_s) noexcept {
+            constexpr float kInv255 = 1.0f / 255.0f;
+            const float u_q = static_cast<float>(packed[idx * 2u + 0u]);
+            const float s_q = static_cast<float>(packed[idx * 2u + 1u]);
+            u = umin + (umax - umin) * (u_q * kInv255);
+            log_s = smin + (smax - smin) * (s_q * kInv255);
+            if (!(log_s > 0.0f)) {
+                u = 0.0f;
+                log_s = 0.0f;
+            }
+        }
+
+        void transcode_legacy_v6_joint8_to_zero_reserved(
+            uint8_t* packed_io,
+            float* bounds_io,
+            const size_t num_images,
+            const size_t slice_elems,
+            const size_t bounds_blocks) {
+            using Codec8 = joint_adam::Codec<8>;
+            constexpr size_t kBlock = static_cast<size_t>(joint_adam::kBlockSize);
+            std::array<float, kBlock> u_buf{};
+            std::array<float, kBlock> s_buf{};
+            for (size_t img = 0; img < num_images; ++img) {
+                uint8_t* const p_slice = packed_io + img * slice_elems * 2u;
+                float* const b_slice = bounds_io + img * bounds_blocks * 4u;
+                for (size_t blk = 0; blk < bounds_blocks; ++blk) {
+                    const size_t base = blk * kBlock;
+                    const size_t count = std::min(kBlock, slice_elems - base);
+                    const float old_umin = b_slice[blk * 4u + 0u];
+                    const float old_umax = b_slice[blk * 4u + 1u];
+                    const float old_smin = b_slice[blk * 4u + 2u];
+                    const float old_smax = b_slice[blk * 4u + 3u];
+                    float umin = std::numeric_limits<float>::max();
+                    float umax = std::numeric_limits<float>::lowest();
+                    float smin = std::numeric_limits<float>::max();
+                    float smax = std::numeric_limits<float>::lowest();
+                    for (size_t j = 0; j < count; ++j) {
+                        float u = 0.0f;
+                        float ls = 0.0f;
+                        decode_legacy_linear_8bit_us(
+                            p_slice, base + j, old_umin, old_umax, old_smin, old_smax, u, ls);
+                        if (!std::isfinite(u) || !std::isfinite(ls)) {
+                            throw std::runtime_error(
+                                "Invalid BilateralGrid v6 checkpoint: non-finite decoded moment");
+                        }
+                        u_buf[j] = u;
+                        s_buf[j] = ls;
+                        if (ls > 0.0f) {
+                            umin = std::min(umin, u);
+                            umax = std::max(umax, u);
+                            smin = std::min(smin, ls);
+                            smax = std::max(smax, ls);
+                        }
+                    }
+                    if (!(umin <= umax) || !std::isfinite(umin) || !std::isfinite(umax) ||
+                        !std::isfinite(umax - umin)) {
+                        umin = 0.0f;
+                        umax = 0.0f;
+                    }
+                    if (!(smin <= smax) || !std::isfinite(smin) || !std::isfinite(smax) ||
+                        !std::isfinite(smax - smin)) {
+                        smin = 0.0f;
+                        smax = 0.0f;
+                    }
+                    b_slice[blk * 4u + 0u] = umin;
+                    b_slice[blk * 4u + 1u] = umax;
+                    b_slice[blk * 4u + 2u] = smin;
+                    b_slice[blk * 4u + 3u] = smax;
+                    for (size_t j = 0; j < count; ++j) {
+                        Codec8::encode_us(p_slice, base + j, u_buf[j], s_buf[j], umin, umax, smin, smax);
+                    }
+                }
+            }
+        }
 
         void encode_legacy_fp32_moments_to_joint8(
             const float* exp_avg,
@@ -78,10 +163,12 @@ namespace geosun::splat::training {
                         }
                         u_buf[j] = u;
                         s_buf[j] = ls;
-                        umin = std::min(umin, u);
-                        umax = std::max(umax, u);
-                        smin = std::min(smin, ls);
-                        smax = std::max(smax, ls);
+                        if (!Codec8::kReserveZeroCode || ls > 0.0f) {
+                            umin = std::min(umin, u);
+                            umax = std::max(umax, u);
+                            smin = std::min(smin, ls);
+                            smax = std::max(smax, ls);
+                        }
                     }
                     if (!(umin <= umax) || !std::isfinite(umin) || !std::isfinite(umax) ||
                         !std::isfinite(umax - umin)) {
@@ -1558,8 +1645,26 @@ namespace geosun::splat::training {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::project_image: image_idx out of range");
         }
+        if (config_.charbonnier_tv) {
+            project_image_zero_dc(image_idx);
+            return;
+        }
         const auto mean_old = channel_mean_of_image(image_idx);
         project_image_with_old_mean(image_idx, mean_old);
+    }
+
+    void BilateralGrid::project_image_zero_dc(int image_idx) {
+        if (image_idx < 0 || image_idx >= num_images_) {
+            throw std::out_of_range("BilateralGrid::project_image_zero_dc: image_idx out of range");
+        }
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+        const auto mean_curr = channel_mean_of_image(image_idx);
+        mean_curr.sync_to_stream(stream);
+        const int slot = resident_slot(image_idx);
+        slots_[static_cast<size_t>(slot)].dirty = true;
+        kernels::launch_bilateral_grid_project_mean(
+            device_slice(resident_grids_, slot), mean_curr.ptr<float>(), identity_mean_.ptr<float>(),
+            1, channels_, grid_guidance_, grid_height_, grid_width_, 1, stream);
     }
 
     void BilateralGrid::anchor_mid_depth_gauge(int image_idx) {
@@ -1892,8 +1997,15 @@ namespace geosun::splat::training {
                 const float smax = bp[blk * 4u + 3u];
                 if (!std::isfinite(umin) || !std::isfinite(umax) || !(umin <= umax) || !std::isfinite(umax - umin) ||
                     !std::isfinite(smin) || !std::isfinite(smax) || !(smin <= smax) || !std::isfinite(smax - smin)) {
-                    throw std::runtime_error("Invalid BilateralGrid v6 checkpoint: corrupt moment_bounds");
+                    throw std::runtime_error("Invalid BilateralGrid checkpoint: corrupt moment_bounds");
                 }
+            }
+            if (version == 6) {
+                transcode_legacy_v6_joint8_to_zero_reserved(
+                    packed_moments.ptr<uint8_t>(), moment_bounds.ptr<float>(),
+                    static_cast<size_t>(num_images), loaded_slice_elems, loaded_bounds_blocks);
+                LOG_INFO("BilateralGrid: transcoded legacy v6 linear 8-bit moments to v7 zero-reserved codec ({} images)",
+                         num_images);
             }
         } else {
             if (moments_a.dtype() != geosun::splat::core::DataType::Float32 || moments_a.shape() != expected_shape ||

@@ -7,6 +7,7 @@
 
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
+#include "core/environment.hpp"
 #include "core/fisheye_model.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -14,7 +15,9 @@
 #include "core/scene.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/loader.hpp"
+#include "io/scene_policy.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
+#include "mesh/io/tile_shard_store.hpp"
 #include "training/components/rolling_shutter.hpp"
 #include "training/training_setup.hpp"
 
@@ -311,6 +314,143 @@ namespace geosun::splat::mesh {
             return centers;
         }
 
+        [[nodiscard]] bool has_ply_ext_ci(const std::filesystem::path& path) {
+            std::string ext = core::path_to_utf8(path.extension());
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return ext == ".ply";
+        }
+
+        // Auto-streaming splat threshold adapts to active GPU VRAM (respecting GSPLAT_VRAM_BUDGET_GB)
+        // so 8 GB cards avoid monolithic VRAM spikes above 5M splats while 24 GB cards keep small/medium
+        // scenes (< 18M splats) on the fast single-tile path.
+        [[nodiscard]] std::size_t auto_streaming_splat_threshold() noexcept {
+            const auto vram_gb = io::query_training_gpu_vram_gib();
+            if (!vram_gb.has_value()) {
+                return 8'000'000u;
+            }
+            if (*vram_gb <= 9.5) {
+                return 5'000'000u;
+            }
+            if (*vram_gb <= 14.0) {
+                return 10'000'000u;
+            }
+            return 18'000'000u;
+        }
+
+        [[nodiscard]] std::expected<MeshInputScene, std::string> load_mesh_dataset_metadata(
+            std::unique_ptr<core::SplatData> model,
+            const std::filesystem::path& model_path,
+            const std::filesystem::path& data_path,
+            const SplatMeshSettings& settings,
+            const bool delivery_mode) {
+            std::error_code ec;
+            if (data_path.empty() || !core::native_fs::is_directory(data_path, ec)) {
+                return std::unexpected(std::format(
+                    "Dataset directory does not exist: '{}'", core::path_to_utf8(data_path)));
+            }
+
+            MeshInputScene out;
+            out.model_path = model_path;
+            out.data_path = data_path;
+
+            const auto bundle_path = data_path / "scene.dat";
+            const bool has_bundle = core::native_fs::is_regular_file(bundle_path, ec);
+            if (delivery_mode && !has_bundle) {
+                return std::unexpected("Missing required dataset metadata (scene.dat)");
+            }
+            if (has_bundle) {
+                auto bundle = io::read_scene_bundle_cached(bundle_path);
+                if (!bundle) {
+                    return std::unexpected(bundle.error());
+                }
+                out.scene_bundle = *bundle;
+                out.has_solid_mask_band =
+                    ((*bundle)->flags & io::SceneBundle::kFlagHasSolidMaskBand) != 0;
+                if (settings.respect_roi_cropbox) {
+                    if (const auto crop_ok = extract_cropbox_from_bundle(
+                            **bundle, out.roi_cropbox, out.roi_cropbox_rotation);
+                        !crop_ok) {
+                        return std::unexpected(crop_ok.error());
+                    }
+                }
+            }
+
+            if (model) {
+                out.model = (model->means_raw().device() == core::Device::CUDA)
+                                ? std::move(model)
+                                : std::make_unique<core::SplatData>(model->to(core::Device::CUDA));
+            }
+
+            // Resolve requested mask mode before calling loadTrainingDataIntoScene so sidecar masks are scanned.
+            core::param::MaskMode requested_mask_mode = settings.mask_mode;
+            if (settings.auto_mask_mode) {
+                if (out.scene_bundle) {
+                    requested_mask_mode =
+                        (out.scene_bundle->flags & io::SceneBundle::kFlagHasMasks) != 0
+                            ? core::param::MaskMode::SegmentAndIgnore
+                            : core::param::MaskMode::None;
+                } else {
+                    requested_mask_mode = core::param::MaskMode::SegmentAndIgnore;
+                }
+            }
+
+            core::param::TrainingParameters params;
+            params.dataset.data_path = data_path;
+            // Never inherit training's resize_factor = 2; probe cameras at native resolution.
+            params.dataset.resize_factor = 1;
+            params.dataset.max_width = 0;
+            params.optimization.mask_mode = requested_mask_mode;
+            params.optimization.use_depth_loss = false;
+            params.optimization.use_normal_loss = false;
+            params.optimization.enable_eval = false;
+            params.optimization.eval_all = true;
+
+            core::Scene scene;
+            if (const auto loaded = training::loadTrainingDataIntoScene(params, scene); !loaded) {
+                return std::unexpected(loaded.error());
+            }
+
+            const glm::vec3 origin = scene.getTrainingDataOrigin();
+            out.world_origin = glm::dvec3(origin.x, origin.y, origin.z);
+
+            auto cameras = scene.getActiveCameras();
+            std::erase_if(cameras, [](const auto& cam) { return !cam || !cam->has_image(); });
+            if (cameras.empty()) {
+                return std::unexpected("Dataset contains no active cameras with images");
+            }
+
+            for (const auto& cam : cameras) {
+                cam->load_image_size(/*resize_factor=*/1, /*max_width=*/0);
+                if (cam->has_mask()) {
+                    out.has_masks = true;
+                }
+            }
+
+            if (const auto rs = training::attach_rolling_shutter_from_dataset(data_path, cameras); !rs) {
+                return std::unexpected(std::format("Failed to attach rolling shutter metadata: {}", rs.error()));
+            }
+            for (const auto& cam : cameras) {
+                if (cam->rolling_shutter().has_value()) {
+                    out.has_rolling_shutter = true;
+                    break;
+                }
+            }
+
+            if (settings.auto_mask_mode && !out.has_masks) {
+                out.mask_mode = core::param::MaskMode::None;
+            } else {
+                out.mask_mode = requested_mask_mode;
+            }
+            out.cameras = std::move(cameras);
+            // Initialize CacheLoader defaults only when unconfigured so mask sidecar decodes
+            // never clobber an active/paused GUI TrainingSession's CPU cache settings.
+            io::CacheLoader::getInstance(/*use_cpu_memory=*/false).ensure_default_no_cache_params(
+                static_cast<int>(out.cameras.size()));
+            return out;
+        }
+
     } // namespace
 
     std::expected<MeshInputScene, std::string> load_mesh_dataset_for_model(
@@ -325,108 +465,8 @@ namespace geosun::splat::mesh {
         if (!model || model->size() == 0) {
             return std::unexpected("Loaded splat model is empty");
         }
-        std::error_code ec;
-        if (data_path.empty() || !core::native_fs::is_directory(data_path, ec)) {
-            return std::unexpected(std::format(
-                "Dataset directory does not exist: '{}'", core::path_to_utf8(data_path)));
-        }
-
-        MeshInputScene out;
-        out.model_path = model_path;
-        out.data_path = data_path;
-
-        const auto bundle_path = data_path / "scene.dat";
-        const bool has_bundle = core::native_fs::is_regular_file(bundle_path, ec);
-        if (delivery_mode && !has_bundle) {
-            return std::unexpected("Missing required dataset metadata (scene.dat)");
-        }
-        if (has_bundle) {
-            auto bundle = io::read_scene_bundle_cached(bundle_path);
-            if (!bundle) {
-                return std::unexpected(bundle.error());
-            }
-            out.scene_bundle = *bundle;
-            out.has_solid_mask_band =
-                ((*bundle)->flags & io::SceneBundle::kFlagHasSolidMaskBand) != 0;
-            if (settings.respect_roi_cropbox) {
-                if (const auto crop_ok = extract_cropbox_from_bundle(
-                        **bundle, out.roi_cropbox, out.roi_cropbox_rotation);
-                    !crop_ok) {
-                    return std::unexpected(crop_ok.error());
-                }
-            }
-        }
-
-        out.model = (model->means_raw().device() == core::Device::CUDA)
-                        ? std::move(model)
-                        : std::make_unique<core::SplatData>(model->to(core::Device::CUDA));
-
-        // Resolve requested mask mode before calling loadTrainingDataIntoScene so sidecar masks are scanned.
-        core::param::MaskMode requested_mask_mode = settings.mask_mode;
-        if (settings.auto_mask_mode) {
-            if (out.scene_bundle) {
-                requested_mask_mode =
-                    (out.scene_bundle->flags & io::SceneBundle::kFlagHasMasks) != 0
-                        ? core::param::MaskMode::SegmentAndIgnore
-                        : core::param::MaskMode::None;
-            } else {
-                requested_mask_mode = core::param::MaskMode::SegmentAndIgnore;
-            }
-        }
-
-        core::param::TrainingParameters params;
-        params.dataset.data_path = data_path;
-        // Never inherit training's resize_factor = 2; probe cameras at native resolution.
-        params.dataset.resize_factor = 1;
-        params.dataset.max_width = 0;
-        params.optimization.mask_mode = requested_mask_mode;
-        params.optimization.use_depth_loss = false;
-        params.optimization.use_normal_loss = false;
-        params.optimization.enable_eval = false;
-        params.optimization.eval_all = true;
-
-        core::Scene scene;
-        if (const auto loaded = training::loadTrainingDataIntoScene(params, scene); !loaded) {
-            return std::unexpected(loaded.error());
-        }
-
-        const glm::vec3 origin = scene.getTrainingDataOrigin();
-        out.world_origin = glm::dvec3(origin.x, origin.y, origin.z);
-
-        auto cameras = scene.getActiveCameras();
-        std::erase_if(cameras, [](const auto& cam) { return !cam || !cam->has_image(); });
-        if (cameras.empty()) {
-            return std::unexpected("Dataset contains no active cameras with images");
-        }
-
-        for (const auto& cam : cameras) {
-            cam->load_image_size(/*resize_factor=*/1, /*max_width=*/0);
-            if (cam->has_mask()) {
-                out.has_masks = true;
-            }
-        }
-
-        if (const auto rs = training::attach_rolling_shutter_from_dataset(data_path, cameras); !rs) {
-            return std::unexpected(std::format("Failed to attach rolling shutter metadata: {}", rs.error()));
-        }
-        for (const auto& cam : cameras) {
-            if (cam->rolling_shutter().has_value()) {
-                out.has_rolling_shutter = true;
-                break;
-            }
-        }
-
-        if (settings.auto_mask_mode && !out.has_masks) {
-            out.mask_mode = core::param::MaskMode::None;
-        } else {
-            out.mask_mode = requested_mask_mode;
-        }
-        out.cameras = std::move(cameras);
-        // Initialize CacheLoader defaults only when unconfigured so mask sidecar decodes
-        // never clobber an active/paused GUI TrainingSession's CPU cache settings.
-        io::CacheLoader::getInstance(/*use_cpu_memory=*/false).ensure_default_no_cache_params(
-            static_cast<int>(out.cameras.size()));
-        return out;
+        return load_mesh_dataset_metadata(
+            std::move(model), model_path, data_path, settings, delivery_mode);
     }
 
     std::expected<MeshInputScene, std::string> load_mesh_input(
@@ -438,13 +478,72 @@ namespace geosun::splat::mesh {
             return std::unexpected(valid.error());
         }
         std::error_code ec;
-        if (model_path.empty() || !core::native_fs::is_regular_file(model_path, ec)) {
-            return std::unexpected(std::format(
-                "Model file does not exist: '{}'", core::path_to_utf8(model_path)));
-        }
         if (data_path.empty() || !core::native_fs::is_directory(data_path, ec)) {
             return std::unexpected(std::format(
                 "Dataset directory does not exist: '{}'", core::path_to_utf8(data_path)));
+        }
+        if (model_path.empty()) {
+            return std::unexpected("Model path is empty");
+        }
+
+        // 1. Native partitioned Tile Shard Manifest input (tiles_manifest.json or dir containing it).
+        if (const auto manifest_path = resolve_tile_manifest_path(model_path); manifest_path.has_value()) {
+            if (!settings.from_mesh_path.empty()) {
+                return std::unexpected(
+                    "Tile shard manifest input cannot be combined with --from-mesh");
+            }
+            if (settings.tiled_streaming == MeshTiledStreamingMode::Disabled) {
+                return std::unexpected(
+                    "Tile shard manifest input requires tiled streaming (cannot run with tiled_streaming=Disabled)");
+            }
+            auto manifest_res = read_tile_shard_manifest(*manifest_path);
+            if (!manifest_res) {
+                return std::unexpected(manifest_res.error());
+            }
+            auto meta_res = load_mesh_dataset_metadata(
+                nullptr, model_path, data_path, settings, delivery_mode);
+            if (!meta_res) {
+                return std::unexpected(meta_res.error());
+            }
+            meta_res->tile_manifest_path = *manifest_path;
+            meta_res->probed_input_splats = manifest_res->total_core_splats;
+            LOG_INFO("Mesh: opened tile shard manifest '{}' ({} shards, {} core splats) without monolithic VRAM load",
+                     core::path_to_utf8(*manifest_path),
+                     manifest_res->tiles.size(),
+                     manifest_res->total_core_splats);
+            return meta_res;
+        }
+
+        if (!core::native_fs::is_regular_file(model_path, ec)) {
+            return std::unexpected(std::format(
+                "Model file does not exist: '{}'", core::path_to_utf8(model_path)));
+        }
+
+        // 2. Large monolithic .ply streaming probe: avoid loading huge splat files into VRAM upfront.
+        const bool env_force_stream = core::environment::flag("GSPLAT_MESH_TILED_STREAMING", false);
+        const bool stream_allowed =
+            settings.from_mesh_path.empty() &&
+            settings.tiled_streaming != MeshTiledStreamingMode::Disabled;
+        if (stream_allowed && has_ply_ext_ci(model_path)) {
+            if (const auto probe_res = probe_ply_vertex_count(model_path); probe_res.has_value()) {
+                const std::size_t threshold = auto_streaming_splat_threshold();
+                const bool want_stream =
+                    (settings.tiled_streaming == MeshTiledStreamingMode::Force) ||
+                    env_force_stream ||
+                    (*probe_res > threshold);
+                if (want_stream) {
+                    auto meta_res = load_mesh_dataset_metadata(
+                        nullptr, model_path, data_path, settings, delivery_mode);
+                    if (!meta_res) {
+                        return std::unexpected(meta_res.error());
+                    }
+                    meta_res->defer_monolithic_model_load = true;
+                    meta_res->probed_input_splats = *probe_res;
+                    LOG_INFO("Mesh: deferring monolithic load for '{}' ({} splats, auto threshold {}); using two-phase tiled streaming",
+                             core::path_to_utf8(model_path), *probe_res, threshold);
+                    return meta_res;
+                }
+            }
         }
 
         auto model_loader = io::Loader::create();

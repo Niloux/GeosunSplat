@@ -95,7 +95,8 @@ namespace {
                    geosun::splat::io::SceneBundle::kFlagRsReadoutRows |
                    geosun::splat::io::SceneBundle::kFlagHasBlurWeights |
                    geosun::splat::io::SceneBundle::kFlagHasSupervision |
-                   geosun::splat::io::SceneBundle::kFlagHasSolidMaskBand;
+                   geosun::splat::io::SceneBundle::kFlagHasSolidMaskBand |
+                   geosun::splat::io::SceneBundle::kFlagHasInitShards;
         in.geom_point_count = 3500000;
         in.registered_images = 12;
         in.selected_images = 10;
@@ -121,6 +122,7 @@ namespace {
         const auto out = geosun::splat::io::read_scene_bundle(bundle_path);
         ASSERT_TRUE(out.has_value()) << out.error();
         EXPECT_EQ(out->flags, in.flags);
+        EXPECT_NE(out->flags & geosun::splat::io::SceneBundle::kFlagHasInitShards, 0u);
         EXPECT_EQ(out->geom_point_count, in.geom_point_count);
         EXPECT_EQ(out->registered_images, in.registered_images);
         EXPECT_EQ(out->selected_images, in.selected_images);
@@ -386,7 +388,7 @@ namespace {
     TEST(CrossRepoContracts, ScenePolicyAdaptiveVramAndUnifiedScaling) {
         using namespace geosun::splat::core::param;
 
-        // 1. 8 GiB VRAM + 1200 images + 10M geom points -> max_cap == 9900000, iterations == 48000 (scaled schedule).
+        // 1. 8 GiB VRAM + 1200 images + 10M geom points -> max_cap == 12100000 (with 8-bit non-Means Adam), iterations == 48000 (scaled schedule).
         {
             TrainingParameters params;
             params.optimization = OptimizationParameters::mrnf_defaults();
@@ -401,7 +403,10 @@ namespace {
             geosun::splat::io::ScenePolicyOptions opts;
             opts.vram_gb_override = 8.0;
             ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
-            EXPECT_EQ(params.optimization.max_cap, 9900000);
+            EXPECT_EQ(params.optimization.max_cap, 12100000);
+            EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(8.0), 12100000ULL);
+            EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(12.0), 20900000ULL);
+            EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(24.0), 24000000ULL);
             EXPECT_EQ(params.optimization.iterations, 48000u);
             EXPECT_GT(params.optimization.stop_refine, 25000u);
             EXPECT_FALSE(params.optimization.eval_steps.empty());

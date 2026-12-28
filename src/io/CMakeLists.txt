@@ -61,8 +61,11 @@ add_library(gsplat_io STATIC
         loader_service.cpp
         sidecar_discovery.hpp
         scene_policy.hpp
+        init_shards_reader.hpp
+        tile_shard_format.hpp
         sidecar_discovery.cpp
         scene_policy.cpp
+        tile_shard_format.cpp
 
         # Format implementations (load + save)
         formats/ply.hpp
@@ -71,6 +74,10 @@ add_library(gsplat_io STATIC
         formats/colmap.cpp
         formats/sogs.hpp
         formats/sogs.cpp
+        formats/rad_format.hpp
+        formats/rad_format.cpp
+        formats/rad_lod_builder.hpp
+        formats/rad_lod_builder.cpp
 
         # Concrete loader implementations
         loaders/loader_utils.hpp
@@ -81,6 +88,8 @@ add_library(gsplat_io STATIC
         loaders/colmap_loader.cpp
         loaders/sogs_loader.hpp
         loaders/sogs_loader.cpp
+        loaders/rad_loader.hpp
+        loaders/rad_loader.cpp
         loaders/checkpoint_loader.hpp
         loaders/checkpoint_loader.cpp
         cache_image_loader.cpp
@@ -158,6 +167,7 @@ target_link_libraries(gsplat_io
         CUDA::cudart           # CUDA runtime for nvJPEG & image kernels
         $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
         ZLIB::ZLIB             # Lossless sidecar cache compression
+        ${GSPLAT_ZSTD_TARGET}  # Zstd compression for .rad paged LoD streams
         gsplat_io_cuda         # IO-specific CUDA kernels (morton, nvJPEG)
 )
 target_compile_definitions(gsplat_io PRIVATE nsel_CONFIG_SELECT_EXPECTED=1)

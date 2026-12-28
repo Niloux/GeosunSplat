@@ -911,6 +911,9 @@ namespace geosun::splat::app {
         }
         if (cli_max_cap) {
             policy_opts.explicit_max_cap = *cli_max_cap;
+            geosun::splat::core::param::merge_explicit_json_overlay(
+                params->overrides.optimization_json,
+                std::format(R"({{"max_cap":{}}})", *cli_max_cap));
         }
         if (const auto res = geosun::splat::io::apply_scene_bundle_policy(*params, **bundle, policy_opts); !res) {
             return std::unexpected(res.error());
@@ -1292,7 +1295,7 @@ namespace geosun::splat::app {
 
         bool is_supported_view_extension(const std::filesystem::path& p) {
             const auto ext = to_lower_ascii(geosun::splat::core::path_to_utf8(p.extension()));
-            if (ext == ".ply" || ext == ".sog" || ext == ".resume") {
+            if (ext == ".ply" || ext == ".sog" || ext == ".rad" || ext == ".resume") {
                 return true;
             }
 #ifdef GSPLAT_ENABLE_MESH
@@ -1391,10 +1394,10 @@ namespace geosun::splat::app {
                                   optimization_cli_help("--headless"), {"headless"});
 #ifdef GSPLAT_ENABLE_MESH
             ::args::ValueFlag<std::string> view_flag(
-                mode_group, "file", "Open standalone .ply / .sog / .resume / .osgb or OSGB directory in GUI", {'v', "view"});
+                mode_group, "file", "Open standalone .ply / .sog / .rad / .resume / .osgb or OSGB directory in GUI", {'v', "view"});
 #else
             ::args::ValueFlag<std::string> view_flag(
-                mode_group, "file", "Open standalone .ply / .sog / .resume in GUI", {'v', "view"});
+                mode_group, "file", "Open standalone .ply / .sog / .rad / .resume in GUI", {'v', "view"});
 #endif
             ::args::ValueFlag<std::string> data_path(
                 mode_group, "data_path", "Path to training dataset directory", {'d', "data-path"});
@@ -1410,10 +1413,10 @@ namespace geosun::splat::app {
                 mode_group, "path", "Resume training from a .resume checkpoint file", {"resume"});
 #ifdef GSPLAT_ENABLE_MESH
             ::args::PositionalList<std::string> positional_args(
-                parser, "source", "Dataset directory, model file (.ply/.sog/.resume/.osgb), OSGB directory, or config JSON");
+                parser, "source", "Dataset directory, model file (.ply/.sog/.rad/.resume/.osgb), OSGB directory, or config JSON");
 #else
             ::args::PositionalList<std::string> positional_args(
-                parser, "source", "Dataset directory, model file (.ply/.sog/.resume), or config JSON");
+                parser, "source", "Dataset directory, model file (.ply/.sog/.rad/.resume), or config JSON");
 #endif
 
             // =========================================================================

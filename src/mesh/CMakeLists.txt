@@ -39,6 +39,7 @@ target_compile_options(gsplat_mesh_cuda PRIVATE
 add_library(gsplat_mesh STATIC
     mesh_input.cpp
     mesh_settings.cpp
+    io/tile_shard_store.cpp
     extraction/delaunay_surface.cpp
     extraction/adaptive_extractor.cpp
     geometry/mesh_cleanup.cpp

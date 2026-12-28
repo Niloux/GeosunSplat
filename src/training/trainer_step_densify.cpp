@@ -31,7 +31,7 @@ namespace geosun::splat::training {
             return;
         }
         auto& model = strategy_->get_model();
-        const size_t n = static_cast<size_t>(model.size());
+        const size_t n = model.active_trainable_count();
         const bool scheduled = morton_reorder_due(iter);
         const bool growth_due = after_refine && morton::should_reorder_after_refine(
             iter, params_.optimization.morton_reorder_interval, params_.optimization.stop_refine,
@@ -51,6 +51,7 @@ namespace geosun::splat::training {
         }
         const auto t0 = std::chrono::steady_clock::now();
         record_timing_morton_start();
+        core::SplatData::ScopedFrozenTailDetach tail_guard(&model);
         const auto res = morton::apply_morton_reorder(
             model, &strategy_->get_optimizer(), nullptr,
             [this](const morton::RowVisitor& visit) { strategy_->for_each_gaussian_row(visit); });
@@ -172,7 +173,7 @@ namespace geosun::splat::training {
         const geosun::splat::core::Camera& camera) {
         const float scale = params_.optimization.cropbox_lr_scale;
         optimizer.set_cropbox_lr_scale(scale);
-        const size_t n = static_cast<size_t>(model.size());
+        const size_t n = model.active_trainable_count();
         if (!cropbox_ || scale == 1.0f || n == 0) {
             if (optimizer.crop_damping_mask().is_valid())
                 optimizer.set_crop_damping_mask({});
@@ -236,6 +237,7 @@ namespace geosun::splat::training {
         std::unique_lock model_lock(model_access_mutex_);
         waitForModelReaders();
         auto& model = strategy_->get_model();
+        core::SplatData::ScopedFrozenTailDetach tail_guard(&model);
         auto& optimizer = strategy_->get_optimizer();
         optimizer.flush_lazy_steps();
         if (model.size() == 0)
@@ -297,7 +299,7 @@ namespace geosun::splat::training {
         const float scale = params_.optimization.cropbox_lr_scale;
         const float growth_inside = params_.optimization.cropbox_growth_inside;
         optimizer.set_cropbox_lr_scale(scale);
-        const size_t n = static_cast<size_t>(model.size());
+        const size_t n = model.active_trainable_count();
         if (!cropbox_ || n == 0 || !train_dataset_) {
             optimizer.set_crop_score_mask({});
             optimizer.set_crop_roi_rows({}, growth_inside);
@@ -673,7 +675,8 @@ namespace geosun::splat::training {
                     {
                         // GUT's backward leaves plain optimizer gradients: add the per-splat terms FastGS fuses.
                         auto& model = strategy_->get_model();
-                        const int n = static_cast<int>(model.size());
+                        const int n = static_cast<int>(model.active_trainable_count());
+                        const size_t total_n = static_cast<size_t>(model.size());
                         if ((gut_visible_opacity_weight > 0.0f || gut_sky_nullspace_weight > 0.0f) && n > 0) {
                             // Read the combined view coverage before MRNF folds and clears it.
                             const auto* coverage = model.densification_rows(n).weight;
@@ -736,7 +739,7 @@ namespace geosun::splat::training {
                                     sky_reg = {
                                         .means = model.means().ptr<float>(),
                                         .sh0 = sh0.ptr<float>(),
-                                        .sh0_stride = static_cast<int>(sh0.numel() / static_cast<size_t>(n)),
+                                        .sh0_stride = static_cast<int>(sh0.numel() / sh0.shape()[0]),
                                         .cam_position = cam->cam_position_ptr(),
                                         .sky_sh_coeffs = skybox_->values().ptr<float>(),
                                         .sky_sh_degree = skybox_->degree(),
@@ -760,7 +763,7 @@ namespace geosun::splat::training {
                                 const int32_t* vis_gids_ptr = nullptr;
                                 size_t vis_gids_count = 0;
                                 bool skip_empty_vis = false;
-                                if (r_output.has_vis_gids && r_output.vis_gids_model_size == static_cast<size_t>(n)) {
+                                if (r_output.has_vis_gids && r_output.vis_gids_model_size == total_n) {
                                     if (r_output.vis_gids.is_valid() && r_output.vis_gids.numel() > 0) {
                                         r_output.vis_gids.sync_to_stream(stream);
                                         vis_gids_ptr = r_output.vis_gids.ptr<int32_t>();
@@ -909,7 +912,7 @@ namespace geosun::splat::training {
                                     scaling_grad.ptr<float>(),
                                     sh0.ptr<float>(),
                                     sh0_grad_ptr,
-                                    static_cast<int>(sh0.numel() / static_cast<size_t>(n)), n,
+                                    static_cast<int>(sh0.numel() / sh0.shape()[0]), n,
                                     erank_weight, dc_weight,
                                     erank_weight > 0.0f ? fused_erank_reg_loss_gpu.ptr<float>() : nullptr,
                                     dc_weight > 0.0f ? fused_dc_reg_loss_gpu.ptr<float>() : nullptr,
@@ -1000,12 +1003,15 @@ namespace geosun::splat::training {
                                 accum_term(loss_breakdown.tv_reg, tv_loss);
                             }
                             bilateral_grid_->step_image(cam->uid(), tv_weight);
+                            if (bilateral_zero_dc_only_) {
+                                bilateral_grid_->project_image_zero_dc(cam->uid());
+                            }
                             ++mutation_epoch_;
                             persistent_commit = true;
                         }
                     }
 
-                    if (ppisp_ && step_params.ppisp_active()) {
+                    if (ppisp_ && step_params.ppisp_active() && !ppisp_frozen_) {
                         current_phase = StepPhase::OptimizerCommit;
                         nvtxRangePush("ppisp_reg_and_step");
 
@@ -1067,7 +1073,7 @@ namespace geosun::splat::training {
                         // The exclusive lock (when refining) additionally bars new readers.
                         waitForModelReaders();
                         auto& model = strategy_->get_model();
-                        const size_t model_size_before = static_cast<size_t>(model.size());
+                        const size_t model_size_before = model.active_trainable_count();
 
                         if (update_gaussians_this_iter) {
                             current_phase = StepPhase::RefinementCommit;
@@ -1122,7 +1128,7 @@ namespace geosun::splat::training {
                         }
 
                         const bool topology_changed =
-                            static_cast<size_t>(model.size()) != model_size_before;
+                            model.active_trainable_count() != model_size_before;
                         if (topology_changed || refining) {
                             sparse_row_reset_.invalidate();
                             // Reclaim genuine pool tails after densify/prune/refine spikes

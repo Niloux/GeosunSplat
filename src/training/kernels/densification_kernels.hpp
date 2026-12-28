@@ -176,6 +176,7 @@ namespace geosun::splat::training::kernels {
 
     /// Accumulate the exact 3D anisotropic angular screen-share metric
     /// (gaussian_screen_share) for visible splats on the GUT path.
+    /// When `shares_limit > 0`, indices `vis_gids[i] >= shares_limit` (frozen tail) are skipped.
     void launch_accumulate_angular_screen_share(
         const int32_t* radii,
         const float* means,
@@ -186,7 +187,8 @@ namespace geosun::splat::training::kernels {
         float* shares,
         size_t n,
         cudaStream_t stream,
-        const int32_t* vis_gids = nullptr);
+        const int32_t* vis_gids = nullptr,
+        size_t shares_limit = 0);
 
     /// Build per-256-splat-block max log-scale cache ([ceil(n/256)] float32)
     /// paired with SplatData::_chunk_aabb for conservative block culling.
@@ -256,6 +258,8 @@ namespace geosun::splat::training::kernels {
     /// Sparsely clear up to 4 float row buffers (to 0.0f), an optional int32 gid_to_vis
     /// table (to gid_fill_val), and an optional uint8 flag buffer (to 0) at the given indices.
     /// Any subset of pointers may be null; count == 0 is a no-op; negative indices are ignored.
+    /// When `row_limit > 0`, p0..p3 and u8_buf writes skip indices `>= row_limit` while gid_to_vis
+    /// still clears all valid visible indices.
     void launch_zero_rows_at_indices(
         const int32_t* indices,
         uint32_t count,
@@ -266,6 +270,25 @@ namespace geosun::splat::training::kernels {
         int32_t* gid_to_vis,
         int32_t gid_fill_val,
         cudaStream_t stream = nullptr,
-        uint8_t* u8_buf = nullptr);
+        uint8_t* u8_buf = nullptr,
+        uint32_t row_limit = 0);
+
+    struct SeamScaleGuardConfig {
+        bool enabled = false;
+        float core_min[3] = {0.0f, 0.0f, 0.0f};
+        float core_max[3] = {0.0f, 0.0f, 0.0f};
+        float band_width_m = 0.0f;
+        float max_log_scale = 0.0f;
+        bool guard_z_faces = false;
+    };
+
+    /// Clamps log-scales of active splats within +/-band_width_m of any core boundary face
+    /// to <= max_log_scale so oblique splats cannot bleed across spatial partition seams.
+    void launch_clamp_seam_band_log_scales(
+        const float* means,
+        float* log_scales,
+        size_t n,
+        const SeamScaleGuardConfig& cfg,
+        cudaStream_t stream = nullptr);
 
 } // namespace geosun::splat::training::kernels

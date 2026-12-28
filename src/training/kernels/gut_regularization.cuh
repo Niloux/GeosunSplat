@@ -88,12 +88,13 @@ namespace geosun::splat::training::kernels {
     // Only projected rows have initialized mip compensation. Preserve values from other tiles.
     void capture_gut_mip_compensation(
         const int32_t* radii, const float* compensation, float* view_compensation,
-        size_t n, cudaStream_t stream, const int32_t* vis_gids = nullptr);
+        size_t n, cudaStream_t stream, const int32_t* vis_gids = nullptr, size_t out_limit = 0);
 
     // Record per-splat sky-nullspace eligibility from 2D projection, masks, depth prior, and CropBox.
     void capture_gut_sky_nullspace_eligibility(
         const int32_t* radii, const float* means2d, const GutSkyEligibilityInputs& inputs,
-        uint8_t* eligible_out, size_t count, cudaStream_t stream, const int32_t* vis_gids = nullptr);
+        uint8_t* eligible_out, size_t count, cudaStream_t stream, const int32_t* vis_gids = nullptr,
+        size_t out_limit = 0);
 
     // One update per camera after all tiles have contributed to the MRNF coverage row.
     // When opacity_grad_stride != 1 (e.g. 32 for compact AoS geometry grads), opacity_grad is

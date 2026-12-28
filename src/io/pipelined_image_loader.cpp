@@ -5,6 +5,7 @@
 #include "core/assert.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/cuda_device.hpp"
+#include "core/environment.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
 #include "core/error_reporter.hpp"
@@ -685,13 +686,18 @@ namespace geosun::splat::io {
 
         std::filesystem::path get_temp_folder() {
 #ifdef _WIN32
-            const char* temp = std::getenv("TEMP");
-            if (!temp)
-                temp = std::getenv("TMP");
-            return temp ? std::filesystem::path(temp) : std::filesystem::path("C:/Temp");
+            if (const auto temp = core::environment::value("TEMP"); temp && !temp->empty()) {
+                return core::utf8_to_path(*temp);
+            }
+            if (const auto temp = core::environment::value("TMP"); temp && !temp->empty()) {
+                return core::utf8_to_path(*temp);
+            }
+            return std::filesystem::path("C:/Temp");
 #else
-            const char* temp = std::getenv("TMPDIR");
-            return temp && *temp ? std::filesystem::path(temp) : std::filesystem::path("/tmp");
+            if (const auto temp = core::environment::value("TMPDIR"); temp && !temp->empty()) {
+                return std::filesystem::path(*temp);
+            }
+            return std::filesystem::path("/tmp");
 #endif
         }
 
@@ -991,6 +997,43 @@ namespace geosun::splat::io {
             }
         }
 
+        // Process-wide pinned upload staging budget shared across concurrent train/val loaders
+        // so WDDM pinned memory stays bounded by kMaxTotalPinnedUploadBytes.
+        std::atomic<size_t> g_total_pinned_upload_bytes{0};
+
+        void release_global_pinned_upload_bytes(const size_t bytes) noexcept {
+            if (bytes == 0) {
+                return;
+            }
+            size_t cur = g_total_pinned_upload_bytes.load(std::memory_order_relaxed);
+            while (true) {
+                const size_t next = (cur >= bytes) ? (cur - bytes) : 0u;
+                if (g_total_pinned_upload_bytes.compare_exchange_weak(
+                        cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    return;
+                }
+            }
+        }
+
+        [[nodiscard]] bool try_reserve_global_pinned_upload_bytes(
+            const size_t bytes,
+            const size_t budget) noexcept {
+            if (bytes == 0) {
+                return true;
+            }
+            if (bytes > budget) {
+                return false;
+            }
+            size_t cur = g_total_pinned_upload_bytes.load(std::memory_order_relaxed);
+            while (cur <= budget - bytes) {
+                if (g_total_pinned_upload_bytes.compare_exchange_weak(
+                        cur, cur + bytes, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
     } // namespace
 
     bool PipelinedImageLoader::use_gpu_jpeg_decoder() const {
@@ -1008,9 +1051,28 @@ namespace geosun::splat::io {
         }
         config_.decode_frame_ring_capacity = std::clamp<size_t>(
             config_.decode_frame_ring_capacity, 4, DECODE_FRAME_RING_CAPACITY);
-        if (config_.max_cache_bytes == 0)
-            config_.max_cache_bytes = static_cast<size_t>(
-                static_cast<double>(get_total_physical_memory()) * 0.55);
+        if (config_.max_cache_bytes == 0) {
+            const size_t total_ram = get_total_physical_memory();
+            constexpr size_t kLowRamThresholdBytes = 40ull * 1024ull * 1024ull * 1024ull;
+            constexpr size_t kLowRamImageCacheCapBytes = 6ull * 1024ull * 1024ull * 1024ull;
+            if (total_ram > 0 && total_ram <= kLowRamThresholdBytes) {
+                // Keep 32 GB Windows systems safely under pagefile pressure while preserving
+                // hot-image caching and disk spill for large multi-thousand-view scenes.
+                config_.max_cache_bytes = std::min(
+                    kLowRamImageCacheCapBytes,
+                    static_cast<size_t>(static_cast<double>(total_ram) * 0.25));
+            } else {
+                config_.max_cache_bytes = static_cast<size_t>(
+                    static_cast<double>(total_ram) * 0.55);
+            }
+        }
+        if (const auto env_mb =
+                geosun::splat::core::environment::unsigned_integer<unsigned long long>(
+                    "GSPLAT_IMAGE_CACHE_MAX_MB");
+            env_mb && *env_mb >= 64ull &&
+            *env_mb <= std::numeric_limits<size_t>::max() / (1024ull * 1024ull)) {
+            config_.max_cache_bytes = static_cast<size_t>(*env_mb) * 1024ull * 1024ull;
+        }
         raw_cache_budget_bytes_ = std::min(
             config_.max_cache_bytes,
             static_cast<size_t>(static_cast<double>(get_total_physical_memory()) *
@@ -2061,11 +2123,23 @@ namespace geosun::splat::io {
             }
         }
         auto return_slot = [&]() {
-            if (have_slot) {
-                std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
-                pinned_upload_slots_.push_back(slot);
-                have_slot = false;
+            if (!have_slot) {
+                return;
             }
+            have_slot = false;
+            if (slot.ptr == nullptr) {
+                if (slot.done != nullptr) {
+                    (void)cudaEventDestroy(slot.done);
+                    slot.done = nullptr;
+                }
+                std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+                if (pinned_upload_allocated_ > 0) {
+                    --pinned_upload_allocated_;
+                }
+                return;
+            }
+            std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+            pinned_upload_slots_.push_back(slot);
         };
         if (have_slot) {
             try {
@@ -2076,18 +2150,108 @@ namespace geosun::splat::io {
                     }
                 }
                 if (slot.capacity < nbytes) {
+                    const size_t old_capacity = slot.capacity;
                     if (slot.ptr != nullptr) {
                         (void)cudaFreeHost(slot.ptr);
                         slot.ptr = nullptr;
                         slot.capacity = 0;
                     }
-                    const size_t alloc_bytes = std::max(nbytes, (nbytes + 65535u) & ~size_t{65535u});
-                    if (cudaHostAlloc(&slot.ptr, alloc_bytes, cudaHostAllocDefault) == cudaSuccess) {
-                        slot.capacity = alloc_bytes;
-                    } else {
-                        (void)cudaGetLastError();
-                        slot.ptr = nullptr;
-                        slot.capacity = 0;
+                    if (old_capacity > 0) {
+                        {
+                            std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+                            if (pinned_upload_bytes_ >= old_capacity) {
+                                pinned_upload_bytes_ -= old_capacity;
+                            } else {
+                                pinned_upload_bytes_ = 0;
+                            }
+                        }
+                        release_global_pinned_upload_bytes(old_capacity);
+                    }
+                    const size_t alloc_bytes =
+                        (nbytes <= std::numeric_limits<size_t>::max() - size_t{65535})
+                            ? ((nbytes + size_t{65535}) & ~size_t{65535})
+                            : nbytes;
+                    bool allow_pinned = false;
+                    if (alloc_bytes <= kMaxTotalPinnedUploadBytes) {
+                        allow_pinned = try_reserve_global_pinned_upload_bytes(
+                            alloc_bytes, kMaxTotalPinnedUploadBytes);
+                        while (!allow_pinned) {
+                            PinnedUploadSlot victim{};
+                            bool found_victim = false;
+                            bool victim_needs_sync = false;
+                            {
+                                std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+                                auto ready_victim = pinned_upload_slots_.end();
+                                auto fallback_victim = pinned_upload_slots_.end();
+                                for (auto it = pinned_upload_slots_.begin(); it != pinned_upload_slots_.end(); ++it) {
+                                    if (it->ptr == nullptr || it->capacity == 0) {
+                                        continue;
+                                    }
+                                    if (fallback_victim == pinned_upload_slots_.end()) {
+                                        fallback_victim = it;
+                                    }
+                                    if (it->done == nullptr) {
+                                        ready_victim = it;
+                                        break;
+                                    }
+                                    const cudaError_t q = cudaEventQuery(it->done);
+                                    if (q == cudaSuccess) {
+                                        ready_victim = it;
+                                        break;
+                                    }
+                                    if (q != cudaErrorNotReady) {
+                                        (void)cudaGetLastError();
+                                    }
+                                }
+                                const auto chosen_victim =
+                                    (ready_victim != pinned_upload_slots_.end()) ? ready_victim : fallback_victim;
+                                if (chosen_victim != pinned_upload_slots_.end()) {
+                                    victim = *chosen_victim;
+                                    pinned_upload_slots_.erase(chosen_victim);
+                                    if (pinned_upload_allocated_ > 0) {
+                                        --pinned_upload_allocated_;
+                                    }
+                                    if (pinned_upload_bytes_ >= victim.capacity) {
+                                        pinned_upload_bytes_ -= victim.capacity;
+                                    } else {
+                                        pinned_upload_bytes_ = 0;
+                                    }
+                                    found_victim = true;
+                                    victim_needs_sync = (victim.done != nullptr);
+                                }
+                            }
+                            if (!found_victim) {
+                                break;
+                            }
+                            if (victim_needs_sync) {
+                                const cudaError_t sync_err = cudaEventSynchronize(victim.done);
+                                if (sync_err != cudaSuccess) {
+                                    (void)cudaGetLastError();
+                                }
+                                (void)cudaEventDestroy(victim.done);
+                                victim.done = nullptr;
+                            }
+                            if (victim.ptr != nullptr) {
+                                (void)cudaFreeHost(victim.ptr);
+                                victim.ptr = nullptr;
+                            }
+                            release_global_pinned_upload_bytes(victim.capacity);
+                            victim.capacity = 0;
+                            allow_pinned = try_reserve_global_pinned_upload_bytes(
+                                alloc_bytes, kMaxTotalPinnedUploadBytes);
+                        }
+                    }
+                    if (allow_pinned) {
+                        if (cudaHostAlloc(&slot.ptr, alloc_bytes, cudaHostAllocDefault) == cudaSuccess) {
+                            slot.capacity = alloc_bytes;
+                            std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+                            pinned_upload_bytes_ += alloc_bytes;
+                        } else {
+                            (void)cudaGetLastError();
+                            slot.ptr = nullptr;
+                            slot.capacity = 0;
+                            release_global_pinned_upload_bytes(alloc_bytes);
+                        }
                     }
                 }
                 if (slot.ptr != nullptr) {
@@ -2131,20 +2295,30 @@ namespace geosun::splat::io {
     }
 
     void PipelinedImageLoader::release_pinned_upload_slots() noexcept {
-        std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
-        for (auto& slot : pinned_upload_slots_) {
-            if (slot.done != nullptr) {
-                (void)cudaEventDestroy(slot.done);
-                slot.done = nullptr;
+        size_t released_bytes = 0;
+        {
+            std::lock_guard<std::mutex> lock(pinned_upload_mutex_);
+            for (auto& slot : pinned_upload_slots_) {
+                if (slot.done != nullptr) {
+                    (void)cudaEventSynchronize(slot.done);
+                    (void)cudaEventDestroy(slot.done);
+                    slot.done = nullptr;
+                }
+                if (slot.ptr != nullptr) {
+                    (void)cudaFreeHost(slot.ptr);
+                    slot.ptr = nullptr;
+                }
+                released_bytes += slot.capacity;
+                slot.capacity = 0;
             }
-            if (slot.ptr != nullptr) {
-                (void)cudaFreeHost(slot.ptr);
-                slot.ptr = nullptr;
+            pinned_upload_slots_.clear();
+            pinned_upload_allocated_ = 0;
+            if (pinned_upload_bytes_ > released_bytes) {
+                released_bytes = pinned_upload_bytes_;
             }
-            slot.capacity = 0;
+            pinned_upload_bytes_ = 0;
         }
-        pinned_upload_slots_.clear();
-        pinned_upload_allocated_ = 0;
+        release_global_pinned_upload_bytes(released_bytes);
     }
 
     geosun::splat::core::Tensor PipelinedImageLoader::decode_cached_sidecar(const PrefetchedImage& item,

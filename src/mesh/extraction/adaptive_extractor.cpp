@@ -11,6 +11,7 @@
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "io/scene_policy.hpp"
 #include "mesh/cuda/adaptive_sampler.hpp"
 #include "mesh/extraction/delaunay_surface.hpp"
 #include "mesh/geometry/mesh_cleanup.hpp"
@@ -33,7 +34,9 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -332,9 +335,25 @@ namespace geosun::splat::mesh {
             return spacing;
         }
 
-        struct FlatQuantKeySet {
+        [[nodiscard]] bool lexico_less_vec3(const glm::vec3& a, const glm::vec3& b) noexcept {
+            if (a.x != b.x) return a.x < b.x;
+            if (a.y != b.y) return a.y < b.y;
+            return a.z < b.z;
+        }
+
+        [[nodiscard]] bool lexico_less_dvec3(const glm::dvec3& a, const glm::dvec3& b) noexcept {
+            if (a.x != b.x) return a.x < b.x;
+            if (a.y != b.y) return a.y < b.y;
+            return a.z < b.z;
+        }
+
+        struct FlatQuantKeyMap {
             static constexpr std::int64_t kEmptyX = std::numeric_limits<std::int64_t>::min();
-            std::vector<QuantKey> table;
+            struct Slot {
+                QuantKey key{kEmptyX, 0, 0};
+                std::uint32_t pt_idx = 0u;
+            };
+            std::vector<Slot> table;
             std::size_t mask = 0u;
             std::size_t count = 0u;
 
@@ -343,7 +362,7 @@ namespace geosun::splat::mesh {
                 while (cap < min_cap) {
                     cap <<= 1u;
                 }
-                table.assign(cap, QuantKey{kEmptyX, 0, 0});
+                table.assign(cap, Slot{QuantKey{kEmptyX, 0, 0}, 0u});
                 mask = cap - 1u;
                 count = 0u;
             }
@@ -351,36 +370,44 @@ namespace geosun::splat::mesh {
             void grow() {
                 const std::size_t new_cap = table.size() * 2u;
                 const std::size_t new_mask = new_cap - 1u;
-                std::vector<QuantKey> next(new_cap, QuantKey{kEmptyX, 0, 0});
+                std::vector<Slot> next(new_cap, Slot{QuantKey{kEmptyX, 0, 0}, 0u});
                 const QuantKeyHash hasher{};
-                for (const QuantKey& k : table) {
-                    if (k.x == kEmptyX) {
+                for (const Slot& s : table) {
+                    if (s.key.x == kEmptyX) {
                         continue;
                     }
-                    std::size_t slot = hasher(k) & new_mask;
-                    while (next[slot].x != kEmptyX) {
+                    std::size_t slot = hasher(s.key) & new_mask;
+                    while (next[slot].key.x != kEmptyX) {
                         slot = (slot + 1u) & new_mask;
                     }
-                    next[slot] = k;
+                    next[slot] = s;
                 }
                 table.swap(next);
                 mask = new_mask;
             }
 
-            bool insert(const QuantKey& k, const std::size_t h) {
+            // Inserts `pos` for `k` or updates the cell's representative to the lexicographically
+            // smallest coordinate so deduplication is 100% invariant to splat ordering and tile extent.
+            void insert_canonical(const QuantKey& k, const std::size_t h, const glm::vec3& pos, std::vector<glm::dvec3>& pts) {
                 if ((count + 1u) * 10u >= table.size() * 7u) {
                     grow();
                 }
                 std::size_t slot = h & mask;
                 while (true) {
-                    QuantKey& cur = table[slot];
-                    if (cur.x == kEmptyX) {
-                        cur = k;
+                    Slot& cur = table[slot];
+                    if (cur.key.x == kEmptyX) {
+                        cur.key = k;
+                        cur.pt_idx = static_cast<std::uint32_t>(pts.size());
+                        pts.emplace_back(pos);
                         ++count;
-                        return true;
+                        return;
                     }
-                    if (cur == k) {
-                        return false;
+                    if (cur.key == k) {
+                        const glm::vec3 existing(pts[cur.pt_idx]);
+                        if (lexico_less_vec3(pos, existing)) {
+                            pts[cur.pt_idx] = glm::dvec3(pos);
+                        }
+                        return;
                     }
                     slot = (slot + 1u) & mask;
                 }
@@ -389,8 +416,8 @@ namespace geosun::splat::mesh {
 
         // Generates 7 bracket samples per Gaussian (center + 6 axis endpoints floored at
         // 0.25 * max_scale so flat surfels always receive front/back normal bracket samples),
-        // deduplicated via 64-shard parallel flat open-addressing hash sets, then appends
-        // camera centers as known-open vertices.
+        // deduplicated on a world-origin-anchored grid with deterministic lexicographic canonical
+        // representatives per cell, canonically sorted before appending camera anchors.
         [[nodiscard]] std::vector<glm::dvec3> generate_adaptive_samples_with_cameras(
             const std::vector<float>& means_xyz,
             const std::vector<float>& scales_xyz,
@@ -405,22 +432,6 @@ namespace geosun::splat::mesh {
             const double dedup_cell = std::max(static_cast<double>(voxel_size) * static_cast<double>(dedup_factor), 1e-4);
             const double inv_cell = 1.0 / dedup_cell;
 
-            glm::dvec3 origin(0.0);
-            std::size_t valid_n = 0u;
-            for (std::size_t i = 0; i < num_splats; ++i) {
-                const glm::dvec3 p(
-                    means_xyz[i * 3u + 0u],
-                    means_xyz[i * 3u + 1u],
-                    means_xyz[i * 3u + 2u]);
-                if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
-                    origin += p;
-                    ++valid_n;
-                }
-            }
-            if (valid_n > 0u) {
-                origin /= static_cast<double>(valid_n);
-            }
-
             constexpr std::size_t kNumShards = 64u;
             constexpr std::size_t kShardMask = kNumShards - 1u;
             constexpr std::size_t kBatchSplats = 262'144u;
@@ -433,7 +444,7 @@ namespace geosun::splat::mesh {
             };
 
             struct ShardState {
-                FlatQuantKeySet seen;
+                FlatQuantKeyMap seen;
                 std::vector<glm::dvec3> pts;
             };
             std::vector<ShardState> shards(kNumShards);
@@ -472,15 +483,16 @@ namespace geosun::splat::mesh {
                                 if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
                                     return;
                                 }
-                                const glm::dvec3 r = p - origin;
-                                const std::int64_t qx = static_cast<std::int64_t>(std::floor(r.x * inv_cell));
-                                if (qx == FlatQuantKeySet::kEmptyX) {
+                                // Anchor strictly to world origin (0,0,0) so overlapping macro-tiles
+                                // quantize shared halo points onto the exact same voxel lattice.
+                                const std::int64_t qx = static_cast<std::int64_t>(std::floor(p.x * inv_cell));
+                                if (qx == FlatQuantKeyMap::kEmptyX) {
                                     return;
                                 }
                                 const QuantKey key{
                                     qx,
-                                    static_cast<std::int64_t>(std::floor(r.y * inv_cell)),
-                                    static_cast<std::int64_t>(std::floor(r.z * inv_cell)),
+                                    static_cast<std::int64_t>(std::floor(p.y * inv_cell)),
+                                    static_cast<std::int64_t>(std::floor(p.z * inv_cell)),
                                 };
                                 const std::size_t h = hasher(key);
                                 bins[(h >> 58u) & kShardMask].push_back({key, h, glm::vec3(p)});
@@ -538,9 +550,7 @@ namespace geosun::splat::mesh {
                             ShardState& sh = shards[s];
                             for (std::size_t ci = 0u; ci < active_chunks; ++ci) {
                                 for (const CandidateSample& cand : worker_bins[ci][s]) {
-                                    if (sh.seen.insert(cand.key, cand.hash)) {
-                                        sh.pts.emplace_back(cand.pos);
-                                    }
+                                    sh.seen.insert_canonical(cand.key, cand.hash, cand.pos, sh.pts);
                                 }
                             }
                         }
@@ -556,13 +566,18 @@ namespace geosun::splat::mesh {
             for (auto& sh : shards) {
                 out.insert(out.end(), sh.pts.begin(), sh.pts.end());
                 std::vector<glm::dvec3>().swap(sh.pts);
-                std::vector<QuantKey>().swap(sh.seen.table);
+                std::vector<FlatQuantKeyMap::Slot>().swap(sh.seen.table);
             }
 
+            // Sort samples canonically by world coordinates so downstream Delaunay + MarchingTets
+            // receives deterministic ordering independent of shard/splat iteration order.
+            std::sort(out.begin(), out.end(), lexico_less_dvec3);
             out_first_open_vertex = out.size();
 
             // Append camera centers as known-open double-precision hull anchors so Delaunay
             // opens outward into free space rather than capping concave gaps across the scene.
+            std::vector<glm::dvec3> cam_anchors;
+            cam_anchors.reserve(cameras.size());
             for (const auto& cam : cameras) {
                 if (!cam || !cam->R().is_valid() || !cam->T().is_valid()) {
                     continue;
@@ -579,9 +594,12 @@ namespace geosun::splat::mesh {
                     -(static_cast<double>(R[1]) * T[0] + static_cast<double>(R[4]) * T[1] + static_cast<double>(R[7]) * T[2]),
                     -(static_cast<double>(R[2]) * T[0] + static_cast<double>(R[5]) * T[1] + static_cast<double>(R[8]) * T[2]));
                 if (std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z)) {
-                    out.push_back(c);
+                    cam_anchors.push_back(c);
                 }
             }
+            std::sort(cam_anchors.begin(), cam_anchors.end(), lexico_less_dvec3);
+            cam_anchors.erase(std::unique(cam_anchors.begin(), cam_anchors.end()), cam_anchors.end());
+            out.insert(out.end(), cam_anchors.begin(), cam_anchors.end());
             return out;
         }
 
@@ -626,11 +644,29 @@ namespace geosun::splat::mesh {
             return band;
         }
 
-        [[nodiscard]] std::size_t choose_gpu_sample_chunk_capacity(const std::size_t num_points) noexcept {
+        [[nodiscard]] std::size_t choose_gpu_sample_chunk_capacity(const std::size_t num_points) {
+            core::CudaMemoryPool::instance().trim_cached_memory();
             std::size_t free_bytes = 0u;
             std::size_t total_bytes = 0u;
-            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes == 0u) {
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes == 0u || total_bytes == 0u) {
                 return std::min<std::size_t>(num_points, 8'388'608u);
+            }
+            if (const auto budget_gib = io::query_training_gpu_vram_gib(); budget_gib.has_value()) {
+                constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                const double total_gib = static_cast<double>(total_bytes) / kGiB;
+                if (std::isfinite(*budget_gib) && total_gib > 0.0) {
+                    const double clamped_gib = std::clamp(*budget_gib, 0.5, std::max(0.5, total_gib));
+                    const std::size_t cap_total =
+                        std::min(total_bytes, static_cast<std::size_t>(clamped_gib * kGiB));
+                    if (cap_total < total_bytes) {
+                        const std::size_t used = (total_bytes > free_bytes) ? (total_bytes - free_bytes) : 0u;
+                        const std::size_t sim_free = (cap_total > used) ? (cap_total - used) : 0u;
+                        // Monotonic simulated budget: as `used` reaches `cap_total`, `sim_free`
+                        // decreases monotonically to 0 so chunk capacity smoothly floors at
+                        // `kMinChunkPoints` instead of jumping UP to `cap_total / 4u`.
+                        free_bytes = std::min(free_bytes, sim_free);
+                    }
+                }
             }
             // Reserve 45% of free VRAM for sample coordinates + accumulators, leaving plenty of
             // headroom for 3DGUT BAND rasterization and mask uploads.
@@ -1113,7 +1149,307 @@ namespace geosun::splat::mesh {
             return {};
         }
 
+        [[nodiscard]] bool is_benign_empty_delaunay_error(const std::string_view err) noexcept {
+            return err == "Exact Delaunay input points are coincident or degenerate" ||
+                   err.starts_with("Exact Delaunay produced zero tetrahedra");
+        }
+
+        [[nodiscard]] std::expected<std::optional<TriangleMesh>, std::string> extract_adaptive_surface_impl(
+            const core::SplatData& source_splats,
+            const MeshInputScene& base_scene,
+            const std::vector<std::shared_ptr<core::Camera>>& cameras,
+            const SplatMeshSettings& settings,
+            const float forced_voxel_size,
+            const bool allow_stream_simplify,
+            const bool allow_empty_result,
+            const MeshProgressCallback& progress,
+            const std::stop_token stop,
+            float* out_voxel_size) {
+            try {
+            if (const auto valid = settings.validate(); !valid) {
+                return std::unexpected(valid.error());
+            }
+            if (source_splats.size() == 0) {
+                if (allow_empty_result) {
+                    return std::optional<TriangleMesh>{std::nullopt};
+                }
+                return std::unexpected("extract_adaptive_surface requires a non-empty splat model");
+            }
+            if (cameras.empty()) {
+                return std::unexpected("extract_adaptive_surface requires at least one camera");
+            }
+            if (stop.stop_requested()) {
+                return std::unexpected("Cancelled before surface extraction");
+            }
+
+            const auto t_total = std::chrono::steady_clock::now();
+            ScopedExtractCudaStream scoped_stream;
+            const cudaStream_t stream = scoped_stream.stream;
+            core::CUDAStreamGuard stream_guard(stream);
+            if (progress) {
+                progress({MeshStage::Extracting, 2.0f, "Filtering Gaussians for surface extraction"});
+            }
+            auto filtered_res = filter_splats_for_mesh(source_splats, base_scene, settings.max_range);
+            if (!filtered_res) {
+                if (allow_empty_result &&
+                    filtered_res.error() == "No valid Gaussians remain after mesh filtering") {
+                    return std::optional<TriangleMesh>{std::nullopt};
+                }
+                return std::unexpected(filtered_res.error());
+            }
+            core::SplatData filtered = std::move(*filtered_res);
+            const std::size_t num_splats = static_cast<std::size_t>(filtered.size());
+
+            core::Tensor d_means = filtered.means_raw().to(core::Device::CUDA).to(core::DataType::Float32).contiguous();
+            core::Tensor d_quats = filtered.rotation_raw().to(core::Device::CUDA).to(core::DataType::Float32).contiguous();
+            core::Tensor lin_scales = filtered.scaling_raw().to(core::Device::CUDA).to(core::DataType::Float32).exp().contiguous();
+            core::Tensor lin_opacities = filtered.opacity_raw().to(core::Device::CUDA).to(core::DataType::Float32).sigmoid().contiguous();
+            if (lin_opacities.ndim() == 2 && lin_opacities.shape()[1] == 1u) {
+                lin_opacities = lin_opacities.squeeze(1).contiguous();
+            }
+            auto h_means = d_means.cpu().contiguous().to_vector();
+            auto h_scales = lin_scales.cpu().contiguous().to_vector();
+            auto h_quats = d_quats.cpu().contiguous().to_vector();
+            auto h_opacities = lin_opacities.cpu().contiguous().to_vector();
+
+            float voxel_size = (forced_voxel_size > 0.0f) ? forced_voxel_size : settings.voxel_size;
+            float spacing = 0.0f;
+            if (!(voxel_size > 0.0f)) {
+                auto sp_res = estimate_spatial_spacing(h_means, num_splats);
+                if (!sp_res) {
+                    return std::unexpected(sp_res.error());
+                }
+                voxel_size = std::clamp(kAutoVoxelDetail * (*sp_res), kAutoVoxelMin, kAutoVoxelMax);
+                spacing = voxel_size / kAutoVoxelDetail;
+                LOG_INFO("Mesh: auto voxel_size {:.4f} m (spatial spacing {:.4f} m, {} filtered splats)",
+                         voxel_size, *sp_res, num_splats);
+            } else {
+                spacing = voxel_size / kAutoVoxelDetail;
+                LOG_INFO("Mesh: configured voxel_size {:.4f} m ({} filtered splats)", voxel_size, num_splats);
+            }
+            if (out_voxel_size != nullptr) {
+                *out_voxel_size = voxel_size;
+            }
+
+            // Precompute flat-Gaussian thickness-damped static opacities and per-splat Mahalanobis
+            // cutoff q^2 so flat surfels do not inflate into solid slabs and leaf AABBs stay tight.
+            const auto t_lbvh = std::chrono::steady_clock::now();
+            std::vector<float> h_damped_opac(num_splats, 0.0f);
+            std::vector<float> h_cutoff_q(num_splats, 0.0f);
+            for (std::size_t i = 0; i < num_splats; ++i) {
+                const float a = h_opacities[i];
+                if (!(a > kAlphaThreshold) || !std::isfinite(a)) {
+                    continue;
+                }
+                const float sx = std::max(h_scales[i * 3u + 0u], 1e-8f);
+                const float sy = std::max(h_scales[i * 3u + 1u], 1e-8f);
+                const float sz = std::max(h_scales[i * 3u + 2u], 1e-8f);
+                const float s_min = std::min({sx, sy, sz});
+                const float s_max = std::max({sx, sy, sz});
+                const float thick = std::min(s_min / s_max, 1.0f);
+                const float damp = std::min(thick / kFlatThicknessLimit, 1.0f);
+                h_damped_opac[i] = damp * a;
+                h_cutoff_q[i] = std::min(std::max(2.0f * std::log(a / kAlphaThreshold), 0.0f), 16.0f);
+            }
+            core::Tensor d_damped_opac = core::Tensor::from_vector(h_damped_opac, {num_splats}, core::Device::CUDA);
+            core::Tensor d_cutoff_q = core::Tensor::from_vector(h_cutoff_q, {num_splats}, core::Device::CUDA);
+            std::vector<float>().swap(h_damped_opac);
+            std::vector<float>().swap(h_cutoff_q);
+
+            cuda::StaticSplatLbvh static_lbvh;
+            std::string lbvh_err;
+            if (!static_lbvh.build(
+                    d_means.ptr<float>(),
+                    lin_scales.ptr<float>(),
+                    d_quats.ptr<float>(),
+                    d_damped_opac.ptr<float>(),
+                    d_cutoff_q.ptr<float>(),
+                    num_splats,
+                    &lbvh_err,
+                    stream)) {
+                return std::unexpected(lbvh_err.empty() ? "Failed to build static splat LBVH" : lbvh_err);
+            }
+            LOG_INFO("Mesh: built persistent static LBVH over {} splats in {:.2f}s", num_splats, elapsed_s(t_lbvh));
+
+            if (progress) {
+                progress({MeshStage::Extracting, 6.0f, "Generating adaptive sample points"});
+            }
+            const auto t_samples = std::chrono::steady_clock::now();
+            const float dedup_factor =
+                (settings.preset == MeshQualityPreset::Fast)
+                    ? 1.30f
+                    : ((settings.preset == MeshQualityPreset::High) ? 0.50f : 0.95f);
+            std::size_t first_open_vertex = 0u;
+            const std::vector<glm::dvec3> sample_pts = generate_adaptive_samples_with_cameras(
+                h_means, h_scales, h_quats, h_opacities, num_splats, voxel_size, dedup_factor,
+                cameras, first_open_vertex, stop);
+            // Release ~1 GB+ host splat copies immediately before multi-view BAND sampling & Delaunay.
+            std::vector<float>().swap(h_means);
+            std::vector<float>().swap(h_scales);
+            std::vector<float>().swap(h_quats);
+            std::vector<float>().swap(h_opacities);
+            if (stop.stop_requested()) {
+                return std::unexpected("Cancelled during adaptive sample generation");
+            }
+            if (sample_pts.size() < 4u || first_open_vertex < 4u) {
+                if (allow_empty_result) {
+                    return std::optional<TriangleMesh>{std::nullopt};
+                }
+                return std::unexpected("Insufficient adaptive sample points for exact Delaunay triangulation");
+            }
+            LOG_INFO("Mesh: generated {} unique adaptive samples + {} camera anchors in {:.2f}s",
+                     first_open_vertex, sample_pts.size() - first_open_vertex, elapsed_s(t_samples));
+
+            std::vector<float> sample_xyz(first_open_vertex * 3u);
+            for (std::size_t i = 0; i < first_open_vertex; ++i) {
+                sample_xyz[i * 3u + 0u] = static_cast<float>(sample_pts[i].x);
+                sample_xyz[i * 3u + 1u] = static_cast<float>(sample_pts[i].y);
+                sample_xyz[i * 3u + 2u] = static_cast<float>(sample_pts[i].z);
+            }
+
+            std::vector<std::pair<int, int>> extract_dims;
+            std::vector<MeshCameraView> mesh_views;
+            extract_dims.reserve(cameras.size());
+            mesh_views.reserve(cameras.size());
+            for (const auto& cam : cameras) {
+                const auto dims_res = compute_extract_dims(*cam, settings.extract_max_width);
+                if (!dims_res) {
+                    return std::unexpected(dims_res.error());
+                }
+                extract_dims.push_back(*dims_res);
+                mesh_views.push_back(make_mesh_camera_view(*cam, dims_res->first, dims_res->second));
+            }
+
+            cuda::AdaptiveSampleParams sample_params;
+            sample_params.band_pixels = settings.band_pixels;
+            sample_params.iso_level = settings.camera_vote_iso;
+            sample_params.deep_weight = settings.deep_weight;
+            sample_params.clean_threshold = settings.clean_threshold;
+
+            const auto t_sample_occ = std::chrono::steady_clock::now();
+            std::vector<float> cloud_occ;
+            std::vector<std::uint8_t> cloud_unknown;
+            const auto sample_ok = accumulate_and_combine_occupancy(
+                sample_xyz.data(),
+                first_open_vertex,
+                filtered,
+                static_lbvh,
+                cameras,
+                extract_dims,
+                mesh_views,
+                base_scene.mask_mode,
+                sample_params,
+                stream,
+                cloud_occ,
+                &cloud_unknown,
+                progress,
+                10.0f,
+                55.0f,
+                /*log_summary=*/true,
+                stop);
+            if (!sample_ok) {
+                return std::unexpected(sample_ok.error());
+            }
+            LOG_INFO("Mesh: BAND + static occupancy sampled in {:.2f}s", elapsed_s(t_sample_occ));
+            std::vector<float>().swap(sample_xyz);
+
+            // Camera anchors at [first_open_vertex, total) stay strictly open (occ = 0, known).
+            std::vector<float> occ(sample_pts.size(), 0.0f);
+            std::copy(cloud_occ.begin(), cloud_occ.end(), occ.begin());
+            std::vector<float>().swap(cloud_occ);
+
+            std::vector<std::uint8_t> unknown_flags(sample_pts.size(), 0u);
+            std::copy(cloud_unknown.begin(), cloud_unknown.end(), unknown_flags.begin());
+            std::vector<std::uint8_t>().swap(cloud_unknown);
+
+            const float max_world_err = resolve_simplify_world_error(settings, voxel_size);
+
+            DelaunaySurfaceOptions del_opts;
+            del_opts.iso_level = settings.iso_level;
+            del_opts.first_open_vertex = first_open_vertex;
+            del_opts.spacing_floor = spacing;
+            del_opts.edge_local_factor = kEdgeLocalFactor;
+            del_opts.edge_ceiling_factor = kEdgeCeilingFactor;
+            del_opts.bisect_iters = settings.bisect_iters;
+            del_opts.stream_simplify_world_error =
+                (allow_stream_simplify && max_world_err > 0.0f) ? (max_world_err * 0.75f) : 0.0f;
+            del_opts.progress = progress;
+            del_opts.progress_start = 56.0f;
+            del_opts.progress_end = 98.0f;
+            if (settings.bisect_iters > 0) {
+                static_assert(sizeof(glm::vec3) == 3u * sizeof(float), "glm::vec3 must be tightly packed");
+                del_opts.edge_occupancy_eval = [&](const std::vector<glm::vec3>& query_pts,
+                                                   std::vector<float>& out_eval_occ,
+                                                   std::string& err_out) -> bool {
+                    const auto eval_res = accumulate_and_combine_occupancy(
+                        query_pts.empty() ? nullptr : &query_pts[0].x,
+                        query_pts.size(),
+                        filtered,
+                        static_lbvh,
+                        cameras,
+                        extract_dims,
+                        mesh_views,
+                        base_scene.mask_mode,
+                        sample_params,
+                        stream,
+                        out_eval_occ,
+                        nullptr,
+                        {},
+                        0.0f,
+                        0.0f,
+                        /*log_summary=*/false,
+                        stop);
+                    if (!eval_res) {
+                        err_out = eval_res.error();
+                        return false;
+                    }
+                    return true;
+                };
+            }
+
+            const auto t_del = std::chrono::steady_clock::now();
+            auto surface_res = run_exact_delaunay_surface(sample_pts, occ, unknown_flags, del_opts, stop);
+            if (!surface_res) {
+                if (allow_empty_result && !stop.stop_requested() &&
+                    is_benign_empty_delaunay_error(surface_res.error())) {
+                    return std::optional<TriangleMesh>{std::nullopt};
+                }
+                return std::unexpected(surface_res.error());
+            }
+            if (surface_res->mesh.empty()) {
+                if (allow_empty_result) {
+                    return std::optional<TriangleMesh>{std::nullopt};
+                }
+                return std::unexpected("Surface extraction produced an empty mesh");
+            }
+            LOG_INFO("Mesh: Delaunay + MarchingTets ({} blocks, {} crossing tets, {} stream batches, {} bridge faces capped) -> "
+                     "{} vertices, {} faces in {:.2f}s (extract total {:.2f}s)",
+                     surface_res->block_count,
+                     surface_res->crossing_tets,
+                     surface_res->stream_batches,
+                     surface_res->capped_faces,
+                     surface_res->mesh.vertices.size(),
+                     surface_res->mesh.faces.size(),
+                     elapsed_s(t_del),
+                     elapsed_s(t_total));
+
+            compute_vertex_normals(surface_res->mesh);
+            if (progress) {
+                progress({MeshStage::Extracting, 100.0f, "Surface extraction complete"});
+            }
+            return std::optional<TriangleMesh>{std::move(surface_res->mesh)};
+            } catch (const std::exception& e) {
+                return std::unexpected(std::format("Surface extraction exception: {}", e.what()));
+            }
+        }
+
     } // namespace
+
+    std::expected<float, std::string> estimate_spatial_spacing_xyz(
+        const std::vector<float>& means_xyz,
+        const std::size_t num_splats) {
+        return estimate_spatial_spacing(means_xyz, num_splats);
+    }
 
     std::expected<TriangleMesh, std::string> extract_adaptive_surface(
         const MeshInputScene& scene,
@@ -1121,260 +1457,40 @@ namespace geosun::splat::mesh {
         const MeshProgressCallback& progress,
         const std::stop_token stop,
         float* out_voxel_size) {
-        if (const auto valid = settings.validate(); !valid) {
-            return std::unexpected(valid.error());
-        }
-        if (!scene.model || scene.model->size() == 0) {
+        if (!scene.model) {
             return std::unexpected("extract_adaptive_surface requires a non-empty splat model");
         }
-        if (scene.cameras.empty()) {
-            return std::unexpected("extract_adaptive_surface requires at least one camera");
+        auto res = extract_adaptive_surface_impl(
+            *scene.model, scene, scene.cameras, settings,
+            /*forced_voxel_size=*/0.0f,
+            /*allow_stream_simplify=*/true,
+            /*allow_empty_result=*/false,
+            progress, stop, out_voxel_size);
+        if (!res) {
+            return std::unexpected(res.error());
         }
-        if (stop.stop_requested()) {
-            return std::unexpected("Cancelled before surface extraction");
-        }
-
-        const auto t_total = std::chrono::steady_clock::now();
-        ScopedExtractCudaStream scoped_stream;
-        const cudaStream_t stream = scoped_stream.stream;
-        core::CUDAStreamGuard stream_guard(stream);
-        if (progress) {
-            progress({MeshStage::Extracting, 2.0f, "Filtering Gaussians for surface extraction"});
-        }
-        auto filtered_res = filter_splats_for_mesh(*scene.model, scene, settings.max_range);
-        if (!filtered_res) {
-            return std::unexpected(filtered_res.error());
-        }
-        core::SplatData filtered = std::move(*filtered_res);
-        const std::size_t num_splats = static_cast<std::size_t>(filtered.size());
-
-        core::Tensor d_means = filtered.means_raw().to(core::Device::CUDA).to(core::DataType::Float32).contiguous();
-        core::Tensor d_quats = filtered.rotation_raw().to(core::Device::CUDA).to(core::DataType::Float32).contiguous();
-        core::Tensor lin_scales = filtered.scaling_raw().to(core::Device::CUDA).to(core::DataType::Float32).exp().contiguous();
-        core::Tensor lin_opacities = filtered.opacity_raw().to(core::Device::CUDA).to(core::DataType::Float32).sigmoid().contiguous();
-        if (lin_opacities.ndim() == 2 && lin_opacities.shape()[1] == 1u) {
-            lin_opacities = lin_opacities.squeeze(1).contiguous();
-        }
-        auto h_means = d_means.cpu().contiguous().to_vector();
-        auto h_scales = lin_scales.cpu().contiguous().to_vector();
-        auto h_quats = d_quats.cpu().contiguous().to_vector();
-        auto h_opacities = lin_opacities.cpu().contiguous().to_vector();
-
-        float voxel_size = settings.voxel_size;
-        float spacing = 0.0f;
-        if (!(voxel_size > 0.0f)) {
-            auto sp_res = estimate_spatial_spacing(h_means, num_splats);
-            if (!sp_res) {
-                return std::unexpected(sp_res.error());
-            }
-            voxel_size = std::clamp(kAutoVoxelDetail * (*sp_res), kAutoVoxelMin, kAutoVoxelMax);
-            spacing = voxel_size / kAutoVoxelDetail;
-            LOG_INFO("Mesh: auto voxel_size {:.4f} m (spatial spacing {:.4f} m, {} filtered splats)",
-                     voxel_size, *sp_res, num_splats);
-        } else {
-            spacing = voxel_size / kAutoVoxelDetail;
-            LOG_INFO("Mesh: configured voxel_size {:.4f} m ({} filtered splats)", voxel_size, num_splats);
-        }
-        if (out_voxel_size != nullptr) {
-            *out_voxel_size = voxel_size;
-        }
-
-        // Precompute flat-Gaussian thickness-damped static opacities and per-splat Mahalanobis
-        // cutoff q^2 so flat surfels do not inflate into solid slabs and leaf AABBs stay tight.
-        const auto t_lbvh = std::chrono::steady_clock::now();
-        std::vector<float> h_damped_opac(num_splats, 0.0f);
-        std::vector<float> h_cutoff_q(num_splats, 0.0f);
-        for (std::size_t i = 0; i < num_splats; ++i) {
-            const float a = h_opacities[i];
-            if (!(a > kAlphaThreshold) || !std::isfinite(a)) {
-                continue;
-            }
-            const float sx = std::max(h_scales[i * 3u + 0u], 1e-8f);
-            const float sy = std::max(h_scales[i * 3u + 1u], 1e-8f);
-            const float sz = std::max(h_scales[i * 3u + 2u], 1e-8f);
-            const float s_min = std::min({sx, sy, sz});
-            const float s_max = std::max({sx, sy, sz});
-            const float thick = std::min(s_min / s_max, 1.0f);
-            const float damp = std::min(thick / kFlatThicknessLimit, 1.0f);
-            h_damped_opac[i] = damp * a;
-            h_cutoff_q[i] = std::min(std::max(2.0f * std::log(a / kAlphaThreshold), 0.0f), 16.0f);
-        }
-        core::Tensor d_damped_opac = core::Tensor::from_vector(h_damped_opac, {num_splats}, core::Device::CUDA);
-        core::Tensor d_cutoff_q = core::Tensor::from_vector(h_cutoff_q, {num_splats}, core::Device::CUDA);
-        std::vector<float>().swap(h_damped_opac);
-        std::vector<float>().swap(h_cutoff_q);
-
-        cuda::StaticSplatLbvh static_lbvh;
-        std::string lbvh_err;
-        if (!static_lbvh.build(
-                d_means.ptr<float>(),
-                lin_scales.ptr<float>(),
-                d_quats.ptr<float>(),
-                d_damped_opac.ptr<float>(),
-                d_cutoff_q.ptr<float>(),
-                num_splats,
-                &lbvh_err,
-                stream)) {
-            return std::unexpected(lbvh_err.empty() ? "Failed to build static splat LBVH" : lbvh_err);
-        }
-        LOG_INFO("Mesh: built persistent static LBVH over {} splats in {:.2f}s", num_splats, elapsed_s(t_lbvh));
-
-        if (progress) {
-            progress({MeshStage::Extracting, 6.0f, "Generating adaptive sample points"});
-        }
-        const auto t_samples = std::chrono::steady_clock::now();
-        const float dedup_factor =
-            (settings.preset == MeshQualityPreset::Fast)
-                ? 1.30f
-                : ((settings.preset == MeshQualityPreset::High) ? 0.50f : 0.95f);
-        std::size_t first_open_vertex = 0u;
-        const std::vector<glm::dvec3> sample_pts = generate_adaptive_samples_with_cameras(
-            h_means, h_scales, h_quats, h_opacities, num_splats, voxel_size, dedup_factor,
-            scene.cameras, first_open_vertex, stop);
-        // Release ~1 GB+ host splat copies immediately before multi-view BAND sampling & Delaunay.
-        std::vector<float>().swap(h_means);
-        std::vector<float>().swap(h_scales);
-        std::vector<float>().swap(h_quats);
-        std::vector<float>().swap(h_opacities);
-        if (stop.stop_requested()) {
-            return std::unexpected("Cancelled during adaptive sample generation");
-        }
-        if (sample_pts.size() < 4u || first_open_vertex < 4u) {
-            return std::unexpected("Insufficient adaptive sample points for exact Delaunay triangulation");
-        }
-        LOG_INFO("Mesh: generated {} unique adaptive samples + {} camera anchors in {:.2f}s",
-                 first_open_vertex, sample_pts.size() - first_open_vertex, elapsed_s(t_samples));
-
-        std::vector<float> sample_xyz(first_open_vertex * 3u);
-        for (std::size_t i = 0; i < first_open_vertex; ++i) {
-            sample_xyz[i * 3u + 0u] = static_cast<float>(sample_pts[i].x);
-            sample_xyz[i * 3u + 1u] = static_cast<float>(sample_pts[i].y);
-            sample_xyz[i * 3u + 2u] = static_cast<float>(sample_pts[i].z);
-        }
-
-        std::vector<std::pair<int, int>> extract_dims;
-        std::vector<MeshCameraView> mesh_views;
-        extract_dims.reserve(scene.cameras.size());
-        mesh_views.reserve(scene.cameras.size());
-        for (const auto& cam : scene.cameras) {
-            const auto dims_res = compute_extract_dims(*cam, settings.extract_max_width);
-            if (!dims_res) {
-                return std::unexpected(dims_res.error());
-            }
-            extract_dims.push_back(*dims_res);
-            mesh_views.push_back(make_mesh_camera_view(*cam, dims_res->first, dims_res->second));
-        }
-
-        cuda::AdaptiveSampleParams sample_params;
-        sample_params.band_pixels = settings.band_pixels;
-        sample_params.iso_level = settings.camera_vote_iso;
-        sample_params.deep_weight = settings.deep_weight;
-        sample_params.clean_threshold = settings.clean_threshold;
-
-        const auto t_sample_occ = std::chrono::steady_clock::now();
-        std::vector<float> cloud_occ;
-        std::vector<std::uint8_t> cloud_unknown;
-        const auto sample_ok = accumulate_and_combine_occupancy(
-            sample_xyz.data(),
-            first_open_vertex,
-            filtered,
-            static_lbvh,
-            scene.cameras,
-            extract_dims,
-            mesh_views,
-            scene.mask_mode,
-            sample_params,
-            stream,
-            cloud_occ,
-            &cloud_unknown,
-            progress,
-            10.0f,
-            55.0f,
-            /*log_summary=*/true,
-            stop);
-        if (!sample_ok) {
-            return std::unexpected(sample_ok.error());
-        }
-        LOG_INFO("Mesh: BAND + static occupancy sampled in {:.2f}s", elapsed_s(t_sample_occ));
-        std::vector<float>().swap(sample_xyz);
-
-        // Camera anchors at [first_open_vertex, total) stay strictly open (occ = 0, known).
-        std::vector<float> occ(sample_pts.size(), 0.0f);
-        std::copy(cloud_occ.begin(), cloud_occ.end(), occ.begin());
-        std::vector<float>().swap(cloud_occ);
-
-        std::vector<std::uint8_t> unknown_flags(sample_pts.size(), 0u);
-        std::copy(cloud_unknown.begin(), cloud_unknown.end(), unknown_flags.begin());
-        std::vector<std::uint8_t>().swap(cloud_unknown);
-
-        const float max_world_err = resolve_simplify_world_error(settings, voxel_size);
-
-        DelaunaySurfaceOptions del_opts;
-        del_opts.iso_level = settings.iso_level;
-        del_opts.first_open_vertex = first_open_vertex;
-        del_opts.spacing_floor = spacing;
-        del_opts.edge_local_factor = kEdgeLocalFactor;
-        del_opts.edge_ceiling_factor = kEdgeCeilingFactor;
-        del_opts.bisect_iters = settings.bisect_iters;
-        del_opts.stream_simplify_world_error = (max_world_err > 0.0f) ? (max_world_err * 0.75f) : 0.0f;
-        del_opts.progress = progress;
-        del_opts.progress_start = 56.0f;
-        del_opts.progress_end = 98.0f;
-        if (settings.bisect_iters > 0) {
-            static_assert(sizeof(glm::vec3) == 3u * sizeof(float), "glm::vec3 must be tightly packed");
-            del_opts.edge_occupancy_eval = [&](const std::vector<glm::vec3>& query_pts,
-                                               std::vector<float>& out_eval_occ,
-                                               std::string& err_out) -> bool {
-                const auto eval_res = accumulate_and_combine_occupancy(
-                    query_pts.empty() ? nullptr : &query_pts[0].x,
-                    query_pts.size(),
-                    filtered,
-                    static_lbvh,
-                    scene.cameras,
-                    extract_dims,
-                    mesh_views,
-                    scene.mask_mode,
-                    sample_params,
-                    stream,
-                    out_eval_occ,
-                    nullptr,
-                    {},
-                    0.0f,
-                    0.0f,
-                    /*log_summary=*/false,
-                    stop);
-                if (!eval_res) {
-                    err_out = eval_res.error();
-                    return false;
-                }
-                return true;
-            };
-        }
-
-        const auto t_del = std::chrono::steady_clock::now();
-        auto surface_res = run_exact_delaunay_surface(sample_pts, occ, unknown_flags, del_opts, stop);
-        if (!surface_res) {
-            return std::unexpected(surface_res.error());
-        }
-        if (surface_res->mesh.empty()) {
+        if (!res->has_value()) {
             return std::unexpected("Surface extraction produced an empty mesh");
         }
-        LOG_INFO("Mesh: Delaunay + MarchingTets ({} blocks, {} crossing tets, {} stream batches, {} bridge faces capped) -> "
-                 "{} vertices, {} faces in {:.2f}s (extract total {:.2f}s)",
-                 surface_res->block_count,
-                 surface_res->crossing_tets,
-                 surface_res->stream_batches,
-                 surface_res->capped_faces,
-                 surface_res->mesh.vertices.size(),
-                 surface_res->mesh.faces.size(),
-                 elapsed_s(t_del),
-                 elapsed_s(t_total));
+        return std::move(**res);
+    }
 
-        compute_vertex_normals(surface_res->mesh);
-        if (progress) {
-            progress({MeshStage::Extracting, 100.0f, "Surface extraction complete"});
+    std::expected<std::optional<TriangleMesh>, std::string> extract_adaptive_surface_for_tile(
+        const core::SplatData& tile_splats,
+        const MeshInputScene& base_scene,
+        const std::vector<std::shared_ptr<core::Camera>>& tile_cameras,
+        const SplatMeshSettings& settings,
+        const float forced_voxel_size,
+        const bool allow_stream_simplify,
+        const MeshProgressCallback& progress,
+        const std::stop_token stop) {
+        if (!(forced_voxel_size > 0.0f) || !std::isfinite(forced_voxel_size)) {
+            return std::unexpected("extract_adaptive_surface_for_tile requires a positive finite forced_voxel_size");
         }
-        return std::move(surface_res->mesh);
+        return extract_adaptive_surface_impl(
+            tile_splats, base_scene, tile_cameras, settings,
+            forced_voxel_size, allow_stream_simplify, /*allow_empty_result=*/true,
+            progress, stop, nullptr);
     }
 
 } // namespace geosun::splat::mesh

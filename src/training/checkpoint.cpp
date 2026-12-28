@@ -271,7 +271,7 @@ namespace geosun::splat::training {
             if (appearance_read<uint32_t>(source) != 0x4C464144)
                 throw std::runtime_error("Invalid appearance checkpoint optimizer");
             const auto version = appearance_read<uint32_t>(source);
-            if (version < 1 || version > 5)
+            if (version < 1 || version > 6)
                 throw std::runtime_error("Unsupported appearance checkpoint optimizer version");
             if (version >= 4) {
                 const auto joint_block_size = appearance_read<uint32_t>(source);
@@ -342,7 +342,7 @@ namespace geosun::splat::training {
             if (appearance_read<uint32_t>(source) != 0x4C464247)
                 throw std::runtime_error("Invalid appearance checkpoint grid");
             const auto version = appearance_read<uint32_t>(source);
-            if (version < 1 || version > 6)
+            if (version < 1 || version > 7)
                 throw std::runtime_error("Unsupported appearance checkpoint grid version");
             const auto images = appearance_read<int>(source);
             if (images <= 0)
@@ -445,6 +445,12 @@ namespace geosun::splat::training {
             }
 
             const auto& model = strategy.get_model();
+            if (model.has_frozen_tail()) {
+                return checkpoint_stream_error(
+                    geosun::splat::ErrorCode::FailedPrecondition,
+                    "Cannot serialize checkpoint while frozen proxy tail is attached to SplatData",
+                    LFS_SOURCE_SITE_CURRENT());
+            }
             if (model.size() <= 0 ||
                 static_cast<std::uint64_t>(model.size()) >
                     geosun::splat::core::MAX_CHECKPOINT_GAUSSIANS) {

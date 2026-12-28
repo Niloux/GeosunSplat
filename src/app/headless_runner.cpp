@@ -17,9 +17,12 @@
 #include "core/tensor.hpp"
 #include "git_version.h"
 #include "io/loader.hpp"
+#include "io/scene_bundle.hpp"
+#include "io/scene_policy.hpp"
 #include "product_identity.hpp"
 #include "training/dataset.hpp"
 #include "training/metrics/metrics.hpp"
+#include "training/partition/partition_orchestrator.hpp"
 #include "training/trainer.hpp"
 #include "training/training_cropbox_mask.hpp"
 #include "training/training_setup.hpp"
@@ -136,6 +139,143 @@ namespace geosun::splat::app {
 
         HeadlessRunCoordinator coordinator(params->cancel_event_name);
         progress.emit({{"type", "stage"}, {"stage", "loading"}});
+
+        // Auto-route scenes exceeding single-GPU VRAM capacity into M3 spatial partitioning.
+        // Small/medium scenes that fit natively on the active GPU stay on the single-block fast path.
+        {
+            geosun::splat::io::PartitionPolicyDecision part_decision;
+            if (const auto bundle_res = geosun::splat::io::read_scene_bundle_cached(
+                    params->dataset.data_path / "scene.dat");
+                bundle_res.has_value() && *bundle_res != nullptr) {
+                part_decision = geosun::splat::io::evaluate_partition_policy(*params, **bundle_res);
+            }
+#ifndef GSPLAT_DELIVERY_MODE
+            else if (geosun::splat::core::environment::flag("GSPLAT_FORCE_PARTITION", false)) {
+                geosun::splat::io::SceneBundle empty_bundle{};
+                part_decision = geosun::splat::io::evaluate_partition_policy(*params, empty_bundle);
+            }
+#endif
+            if (part_decision.use_partitioning) {
+                if (std::ranges::find(params->export_formats,
+                                      geosun::splat::core::param::OutputFormat::SOG) !=
+                    params->export_formats.end()) {
+                    const std::string err_msg =
+                        "Partitioned training does not support SOG export yet; use --export ply";
+                    LOG_ERROR("{}", err_msg);
+                    progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err_msg}});
+                    teardown_and_exit(1, false);
+                }
+                const auto part_cfg =
+                    geosun::splat::training::partition::build_partition_run_config(*params, part_decision);
+#ifdef GSPLAT_DELIVERY_MODE
+                LOG_DELIVERY("Training started");
+                std::atomic<int> last_logged_bucket{-1};
+#else
+                LOG_INFO("Routing to spatial partitioning (reason={}, vram={:.1f} GiB, est_cap={}, single_gpu_cap={})",
+                         part_decision.reason, part_decision.vram_gb,
+                         part_decision.estimated_scene_cap, part_decision.single_gpu_max_cap);
+#endif
+                progress.emit({
+                    {"type", "stage"},
+                    {"stage", "training"},
+                    {"current_iteration", 0},
+                    {"total_iterations", 1000},
+                });
+
+                std::atomic<int> last_global_step{0};
+                auto part_cb = [&progress, &last_global_step
+#ifdef GSPLAT_DELIVERY_MODE
+                                , &last_logged_bucket
+#endif
+                ](const geosun::splat::training::partition::PartitionProgressEvent& ev) {
+                    // Map Stage-1 (0..150), Stage-2 blocks (150..950), Stitching (950..1000) to unified [0..1000].
+                    int global_step = 0;
+                    if (ev.stage == "stage1_coarse") {
+                        const double f = ev.total_steps > 0
+                                             ? std::clamp(static_cast<double>(ev.current_step) / ev.total_steps, 0.0, 1.0)
+                                             : 0.0;
+                        global_step = static_cast<int>(std::llround(f * 150.0));
+                    } else if (ev.stage == "planning") {
+                        global_step = 150;
+                    } else if (ev.stage == "stage2_block" && ev.total_blocks > 0) {
+                        const double bf = ev.total_steps > 0
+                                              ? std::clamp(static_cast<double>(ev.current_step) / ev.total_steps, 0.0, 1.0)
+                                              : 0.0;
+                        const double frac =
+                            (static_cast<double>(std::max(0, ev.block_index)) + bf) /
+                            static_cast<double>(ev.total_blocks);
+                        global_step = 150 + static_cast<int>(std::llround(std::clamp(frac, 0.0, 1.0) * 800.0));
+                    } else if (ev.stage == "stitching") {
+                        global_step = (ev.current_step >= ev.total_steps) ? 1000 : 960;
+                    }
+                    last_global_step.store(global_step, std::memory_order_relaxed);
+                    progress.emit_throttled_progress(global_step, 1000);
+#ifdef GSPLAT_DELIVERY_MODE
+                    const int pct = std::clamp(global_step / 10, 0, 100);
+                    const int bucket = pct / 10;
+                    int prev = last_logged_bucket.load(std::memory_order_relaxed);
+                    while (bucket > prev &&
+                           !last_logged_bucket.compare_exchange_weak(prev, bucket, std::memory_order_relaxed)) {
+                    }
+                    if (bucket > prev) {
+                        LOG_DELIVERY("Progress: {}%", bucket * 10);
+                    }
+#endif
+                };
+
+                const auto part_res = geosun::splat::training::partition::PartitionOrchestrator::run(
+                    *params, part_cfg, std::move(part_cb), coordinator.stop_token());
+                if (!part_res) {
+                    if (coordinator.interrupted()) {
+#ifdef GSPLAT_DELIVERY_MODE
+                        LOG_DELIVERY("Cancelled");
+#else
+                        LOG_INFO("Partitioned training cancelled: {}", part_res.error());
+#endif
+                        progress.emit({
+                            {"type", "cancelled"},
+                            {"stage", "training"},
+                            {"current_iteration", last_global_step.load(std::memory_order_relaxed)},
+                            {"total_iterations", 1000},
+                        });
+                        teardown_and_exit(coordinator.interrupted_exit_code(), true);
+                    }
+#ifdef GSPLAT_DELIVERY_MODE
+                    const std::string err_msg = classify_delivery_init_error("Training failed", part_res.error());
+                    LOG_ERROR("{}", err_msg);
+                    progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", err_msg}});
+#else
+                    LOG_ERROR("Partitioned training failed: {}", part_res.error());
+                    progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", part_res.error()}});
+#endif
+                    teardown_and_exit(1, false);
+                }
+
+#ifdef GSPLAT_DELIVERY_MODE
+                LOG_DELIVERY("Completed ({} files exported)", part_res->export_summary.files.size());
+#else
+                LOG_INFO("Partitioned training completed: {} blocks (resumed={}), {} core splats, stage1={:.1f}s, stage2={:.1f}s",
+                         part_res->blocks_total, part_res->blocks_resumed, part_res->total_core_splats,
+                         part_res->stage1_seconds, part_res->stage2_seconds);
+#endif
+                nlohmann::json files_json = nlohmann::json::array();
+                for (const auto& f : part_res->export_summary.files) {
+                    files_json.push_back({
+                        {"format", format_name(f.format)},
+                        {"with_background", f.with_background},
+                        {"path", geosun::splat::core::path_to_utf8(f.path)},
+                        {"gaussians", f.gaussian_count},
+                    });
+                }
+                progress.emit({
+                    {"type", "completed"},
+                    {"completed_iterations", part_res->export_summary.completed_iterations},
+                    {"has_background", part_res->export_summary.has_background},
+                    {"files", std::move(files_json)},
+                });
+                teardown_and_exit(0, true);
+            }
+        }
 
         // Scene and trainer stay alive until flush_and_exit so CUDA allocations
         // are torn down explicitly through teardown_and_exit().

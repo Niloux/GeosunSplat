@@ -107,6 +107,7 @@ namespace geosun::splat::training {
 
         // Dimensions
         uint32_t N = 0;
+        uint32_t active_trainable_n = 0; // 0 = all N trainable; >0 freezes [active_trainable_n, N)
         uint32_t nnz = 0;
         int32_t* vis_gids_ptr = nullptr; // [nnz] sorted surviving global Gaussian ids (nullptr when dense)
         geosun::splat::core::Tensor vis_gids; // Keeps vis_gids_ptr alive when written directly into TLS cache

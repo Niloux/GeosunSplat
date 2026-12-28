@@ -105,8 +105,6 @@ namespace fast_lfs::optimizer {
         if (n_entries > kernels::adam::kMaxContiguousBatch) {
             throw std::runtime_error("adam_step_joint_contiguous_batched: too many entries");
         }
-        int max_prims = 0;
-        bool mean_step_enabled = false;
         for (int i = 0; i < n_entries; ++i) {
             if (!host_entries[i].param || !host_entries[i].packed ||
                 !host_entries[i].bounds || (!flush_only && !host_entries[i].grad)) {
@@ -139,8 +137,9 @@ namespace fast_lfs::optimizer {
             if (host_entries[i].n_prims <= 0 || host_entries[i].n_attr <= 0 || host_entries[i].n_attr > 4) {
                 throw std::runtime_error("adam_step_joint_contiguous_batched: n_prims/n_attr (n_attr must be 1..4)");
             }
-            max_prims = std::max(max_prims, host_entries[i].n_prims);
-            mean_step_enabled = mean_step_enabled || host_entries[i].apply_mean_step != 0;
+            if (host_entries[i].bits != 8 && host_entries[i].bits != 16) {
+                throw std::runtime_error("adam_step_joint_contiguous_batched: bits must be 8 or 16");
+            }
         }
         if (mean_step_scale_raw != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(mean_step_scale_raw, "mean_step_scale_raw");
@@ -169,30 +168,66 @@ namespace fast_lfs::optimizer {
         if (gut_reg.opacity_loss_out != nullptr) {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(gut_reg.opacity_loss_out, "gut_reg.opacity_loss_out");
         }
-        kernels::adam::JointContiguousBatch batch{};
-        std::copy_n(host_entries, n_entries, batch.entries);
+        // Partition mixed-precision entries by bit width (e.g. 16-bit Means + 8-bit Rot/Scale/Opacity/Sh0)
+        // onto the same CUDA stream; each sub-batch specializes MEAN_STEP_ENABLED independently.
+        kernels::adam::JointContiguousBatch batch16{};
+        kernels::adam::JointContiguousBatch batch8{};
+        int n16 = 0;
+        int n8 = 0;
+        int max_prims16 = 0;
+        int max_prims8 = 0;
+        bool mean_step16 = false;
+        bool mean_step8 = false;
+        for (int i = 0; i < n_entries; ++i) {
+            if (host_entries[i].bits == 8) {
+                batch8.entries[n8++] = host_entries[i];
+                max_prims8 = std::max(max_prims8, host_entries[i].n_prims);
+                mean_step8 = mean_step8 || host_entries[i].apply_mean_step != 0;
+            } else {
+                batch16.entries[n16++] = host_entries[i];
+                max_prims16 = std::max(max_prims16, host_entries[i].n_prims);
+                mean_step16 = mean_step16 || host_entries[i].apply_mean_step != 0;
+            }
+        }
         // 4 warps (128 splats) per CTA: maximizes SM occupancy for 72-reg batched Adam
         // (28 warps/SM on SM 8.9 vs 24 at 32/256) while avoiding 3M-CTA launch overhead.
         constexpr int kCtaThreads = 128;
         static_assert(kCtaThreads == 4 * geosun::splat::training::joint_adam::kBlockSizeDevice);
-        const int n_blocks = (max_prims + kCtaThreads - 1) / kCtaThreads;
-        const dim3 grid(n_blocks, n_entries);
-        auto launch = [&]<bool MEAN_STEP_ENABLED>() {
-            kernels::adam::adam_step_joint_contiguous_batched_cu<16, MEAN_STEP_ENABLED>
-                <<<grid, kCtaThreads, 0, stream>>>(
-                    batch,
-                    crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-                    beta1, beta2, eps,
-                    mean_step_scale_raw, mean_step_scale_n, mean_step_median_extent,
-                    mean_step_far_mask, mean_step_far_mask_n,
-                    screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty,
-                    gut_reg, flush_only);
+        auto launch_group = [&]<int BITS>(
+                                const kernels::adam::JointContiguousBatch& group,
+                                const int count,
+                                const int group_max_prims,
+                                const bool group_mean_step) {
+            if (count <= 0) {
+                return;
+            }
+            const int n_blocks = (group_max_prims + kCtaThreads - 1) / kCtaThreads;
+            const dim3 grid(n_blocks, count);
+            if (group_mean_step) {
+                kernels::adam::adam_step_joint_contiguous_batched_cu<BITS, true>
+                    <<<grid, kCtaThreads, 0, stream>>>(
+                        group,
+                        crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
+                        beta1, beta2, eps,
+                        mean_step_scale_raw, mean_step_scale_n, mean_step_median_extent,
+                        mean_step_far_mask, mean_step_far_mask_n,
+                        screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty,
+                        gut_reg, flush_only);
+            } else {
+                kernels::adam::adam_step_joint_contiguous_batched_cu<BITS, false>
+                    <<<grid, kCtaThreads, 0, stream>>>(
+                        group,
+                        crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
+                        beta1, beta2, eps,
+                        mean_step_scale_raw, mean_step_scale_n, mean_step_median_extent,
+                        mean_step_far_mask, mean_step_far_mask_n,
+                        screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty,
+                        gut_reg, flush_only);
+            }
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_joint_contiguous_batched");
         };
-        if (mean_step_enabled)
-            launch.template operator()<true>();
-        else
-            launch.template operator()<false>();
+        launch_group.template operator()<16>(batch16, n16, max_prims16, mean_step16);
+        launch_group.template operator()<8>(batch8, n8, max_prims8, mean_step8);
     }
 
     void ray_depth_propose(const RayDepthStepArgs& args, cudaStream_t stream) {

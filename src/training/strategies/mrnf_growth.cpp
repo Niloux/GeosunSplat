@@ -49,7 +49,8 @@ namespace geosun::splat::training {
     // footprint-exponent bias; also accumulates exchange view counts, coverage*peak, and coverage^2.
     void MRNF::fold_step_error(const int iter) {
         using namespace geosun::splat::core;
-        const size_t n = static_cast<size_t>(_splat_data->size());
+        const size_t n = _splat_data->active_trainable_count();
+        const size_t total_n = static_cast<size_t>(_splat_data->size());
         __half* coverage_views = nullptr;
         __half* coverage_peak_sum = nullptr;
         float* coverage_sq_sum = nullptr;
@@ -73,7 +74,7 @@ namespace geosun::splat::training {
                 step_blend_peak = _step_blend_peak.ptr<float>();
             }
         }
-        if (_has_step_vis_gids && _step_vis_gids_model_size == n &&
+        if (_has_step_vis_gids && _step_vis_gids_model_size == total_n &&
             _refine_weight_max.device() == Device::CUDA) {
             if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
                 const cudaStream_t cur_stream = geosun::splat::core::getCurrentCUDAStream();

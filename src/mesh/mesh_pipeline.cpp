@@ -1,32 +1,45 @@
 /* SPDX-FileCopyrightText: 2026 Geosun
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#define GLM_ENABLE_EXPERIMENTAL
+
 #include "mesh/mesh_pipeline.hpp"
 
+#include "core/environment.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "io/scene_policy.hpp"
 #include "mesh/export/osgb_writer.hpp"
 #include "mesh/export/ply_writer.hpp"
 #include "mesh/extraction/adaptive_extractor.hpp"
 #include "mesh/geometry/mesh_cleanup.hpp"
 #include "mesh/geometry/mesh_hole_fill.hpp"
 #include "mesh/geometry/mesh_simplify.hpp"
+#include "mesh/io/tile_shard_store.hpp"
+#include "mesh/lod/mesh_clipper.hpp"
 #include "mesh/lod/quadtree_hlod.hpp"
 #include "mesh/reader/ply_mesh_reader.hpp"
 #include "mesh/texture/page_store.hpp"
 #include "mesh/texture/texture_bake.hpp"
 #include "mesh/texture/uv_unwrap.hpp"
 
+#include <glm/gtc/matrix_inverse.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtx/euler_angles.hpp>
+#include <meshoptimizer.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -319,6 +332,816 @@ namespace geosun::splat::mesh {
             return total_dropped;
         }
 
+        [[nodiscard]] std::vector<glm::dvec3> extract_camera_world_centers(
+            const std::vector<std::shared_ptr<core::Camera>>& cameras) {
+            std::vector<glm::dvec3> out(cameras.size(), glm::dvec3(0.0));
+            for (std::size_t i = 0u; i < cameras.size(); ++i) {
+                const auto& cam = cameras[i];
+                if (!cam || !cam->R().is_valid() || !cam->T().is_valid()) {
+                    continue;
+                }
+                const core::Tensor R_cpu = cam->R().to(core::DataType::Float32).cpu().contiguous();
+                const core::Tensor T_cpu = cam->T().to(core::DataType::Float32).cpu().contiguous();
+                if (R_cpu.numel() != 9u || T_cpu.numel() != 3u) {
+                    continue;
+                }
+                const float* R = R_cpu.ptr<float>();
+                const float* T = T_cpu.ptr<float>();
+                out[i] = glm::dvec3(
+                    -(static_cast<double>(R[0]) * T[0] + static_cast<double>(R[3]) * T[1] + static_cast<double>(R[6]) * T[2]),
+                    -(static_cast<double>(R[1]) * T[0] + static_cast<double>(R[4]) * T[1] + static_cast<double>(R[7]) * T[2]),
+                    -(static_cast<double>(R[2]) * T[0] + static_cast<double>(R[5]) * T[1] + static_cast<double>(R[8]) * T[2]));
+            }
+            return out;
+        }
+
+        [[nodiscard]] double xy_distance_to_box(
+            const glm::dvec3& p,
+            const glm::dvec2& bmin,
+            const glm::dvec2& bmax) noexcept {
+            double dx = 0.0;
+            double dy = 0.0;
+            if (p.x < bmin.x) dx = bmin.x - p.x;
+            else if (p.x > bmax.x) dx = p.x - bmax.x;
+            if (p.y < bmin.y) dy = bmin.y - p.y;
+            else if (p.y > bmax.y) dy = p.y - bmax.y;
+            return std::sqrt(dx * dx + dy * dy);
+        }
+
+        [[nodiscard]] std::vector<std::shared_ptr<core::Camera>> select_cameras_for_xy_region(
+            const std::vector<std::shared_ptr<core::Camera>>& all_cameras,
+            const std::vector<glm::dvec3>& cam_centers,
+            const glm::dvec2& bmin,
+            const glm::dvec2& bmax,
+            const double radius_m,
+            const std::size_t max_count = 0u) {
+            std::vector<std::pair<double, std::size_t>> in_range;
+            std::vector<std::pair<double, std::size_t>> all_scored;
+            in_range.reserve(all_cameras.size());
+            all_scored.reserve(all_cameras.size());
+            for (std::size_t i = 0u; i < all_cameras.size(); ++i) {
+                const double d = xy_distance_to_box(cam_centers[i], bmin, bmax);
+                all_scored.emplace_back(d, i);
+                if (d <= radius_m) {
+                    in_range.emplace_back(d, i);
+                }
+            }
+            if (in_range.empty() && !all_scored.empty()) {
+                const std::size_t fallback_k = std::min<std::size_t>(16u, all_scored.size());
+                std::partial_sort(
+                    all_scored.begin(),
+                    all_scored.begin() + static_cast<std::ptrdiff_t>(fallback_k),
+                    all_scored.end());
+                in_range.assign(
+                    all_scored.begin(),
+                    all_scored.begin() + static_cast<std::ptrdiff_t>(fallback_k));
+            }
+            // Keep deterministic index ordering for reproducible view scoring & baking.
+            std::sort(in_range.begin(), in_range.end(), [](const auto& a, const auto& b) {
+                return a.second < b.second;
+            });
+            std::vector<std::shared_ptr<core::Camera>> selected;
+            if (max_count > 0u && in_range.size() > max_count) {
+                selected.reserve(max_count);
+                for (std::size_t k = 0u; k < max_count; ++k) {
+                    const std::size_t pick = (k * in_range.size()) / max_count;
+                    selected.push_back(all_cameras[in_range[pick].second]);
+                }
+            } else {
+                selected.reserve(in_range.size());
+                for (const auto& [dist, idx] : in_range) {
+                    (void)dist;
+                    selected.push_back(all_cameras[idx]);
+                }
+            }
+            return selected;
+        }
+
+        [[nodiscard]] std::expected<TileSpatialFilter, std::string> build_tile_spatial_filter(
+            const MeshInputScene& scene,
+            const float max_range) {
+            TileSpatialFilter filter;
+            if (scene.roi_cropbox.has_value()) {
+                const auto& box = *scene.roi_cropbox;
+                const glm::vec3 bmin{box[0], box[1], box[2]};
+                const glm::vec3 bmax{box[3], box[4], box[5]};
+                if (!std::isfinite(bmin.x) || !std::isfinite(bmin.y) || !std::isfinite(bmin.z) ||
+                    !std::isfinite(bmax.x) || !std::isfinite(bmax.y) || !std::isfinite(bmax.z) ||
+                    !(bmin.x < bmax.x && bmin.y < bmax.y && bmin.z < bmax.z)) {
+                    return std::unexpected("Invalid ROI cropbox bounds for tiled spatial filter");
+                }
+                const glm::vec3 center = 0.5f * (bmin + bmax);
+                filter.box_half_extents = 0.5f * (bmax - bmin);
+                glm::mat4 box_to_world = glm::translate(glm::mat4{1.0f}, center);
+                if (scene.roi_cropbox_rotation.has_value()) {
+                    const auto& deg = *scene.roi_cropbox_rotation;
+                    box_to_world *= glm::eulerAngleXYZ(
+                        glm::radians(deg[0]), glm::radians(deg[1]), glm::radians(deg[2]));
+                }
+                filter.world_to_box = glm::inverse(box_to_world);
+                filter.has_cropbox = true;
+            }
+            if (std::isfinite(max_range) && max_range > 0.0f && !scene.cameras.empty()) {
+                filter.max_range = max_range;
+                filter.camera_centers.reserve(scene.cameras.size());
+                glm::vec3 cmin(std::numeric_limits<float>::infinity());
+                glm::vec3 cmax(-std::numeric_limits<float>::infinity());
+                for (const auto& cam : scene.cameras) {
+                    if (!cam || !cam->R().is_valid() || !cam->T().is_valid()) {
+                        continue;
+                    }
+                    const core::Tensor R_cpu = cam->R().to(core::DataType::Float32).cpu().contiguous();
+                    const core::Tensor T_cpu = cam->T().to(core::DataType::Float32).cpu().contiguous();
+                    if (R_cpu.numel() != 9u || T_cpu.numel() != 3u) {
+                        continue;
+                    }
+                    const float* R = R_cpu.ptr<float>();
+                    const float* T = T_cpu.ptr<float>();
+                    const glm::vec3 c(
+                        -(R[0] * T[0] + R[3] * T[1] + R[6] * T[2]),
+                        -(R[1] * T[0] + R[4] * T[1] + R[7] * T[2]),
+                        -(R[2] * T[0] + R[5] * T[1] + R[8] * T[2]));
+                    if (std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z)) {
+                        filter.camera_centers.push_back(c);
+                        cmin = glm::min(cmin, c);
+                        cmax = glm::max(cmax, c);
+                    }
+                }
+                if (!filter.camera_centers.empty()) {
+                    filter.has_camera_bbox = true;
+                    filter.camera_bbox_min = cmin;
+                    filter.camera_bbox_max = cmax;
+                }
+            }
+            return filter;
+        }
+
+        void append_mesh_into(TriangleMesh& dst, const TriangleMesh& src) {
+            if (src.vertices.empty() || src.faces.empty()) {
+                return;
+            }
+            const auto base_v = static_cast<std::uint32_t>(dst.vertices.size());
+            const bool keep_normals = (dst.vertices.empty() || dst.normals.size() == dst.vertices.size()) &&
+                                      (src.normals.size() == src.vertices.size());
+            const bool keep_colors = (dst.vertices.empty() || dst.colors.size() == dst.vertices.size()) &&
+                                     (src.colors.size() == src.vertices.size());
+            dst.vertices.insert(dst.vertices.end(), src.vertices.begin(), src.vertices.end());
+            if (keep_normals) {
+                dst.normals.insert(dst.normals.end(), src.normals.begin(), src.normals.end());
+            } else {
+                dst.normals.clear();
+            }
+            if (keep_colors) {
+                dst.colors.insert(dst.colors.end(), src.colors.begin(), src.colors.end());
+            } else {
+                dst.colors.clear();
+            }
+            dst.faces.reserve(dst.faces.size() + src.faces.size());
+            for (const auto& f : src.faces) {
+                dst.faces.emplace_back(f.x + base_v, f.y + base_v, f.z + base_v);
+            }
+        }
+
+        [[nodiscard]] std::expected<MeshBuildResult, std::string> run_tiled_streaming_mesh_pipeline(
+            const MeshInputScene& scene,
+            const std::filesystem::path& ply_path,
+            const std::filesystem::path& osgb_dir,
+            const std::filesystem::path& scratch_dir,
+            const bool want_ply,
+            const bool want_osgb,
+            const SplatMeshSettings& settings,
+            const MeshProgressCallback& progress,
+            const std::stop_token stop) {
+            const auto t_start = std::chrono::steady_clock::now();
+
+            // Resolve world-origin-aligned macro-tile and leaf grid dimensions so every leaf cut
+            // plane aligns exactly with macro-tile boundaries.
+            float target_macro_m = settings.macro_tile_size;
+            if (!(target_macro_m > 0.0f)) {
+                if (const auto env_m = core::environment::value("GSPLAT_MESH_MACRO_TILE_M");
+                    env_m && !env_m->empty()) {
+                    char* end_p = nullptr;
+                    const double v = std::strtod(env_m->c_str(), &end_p);
+                    if (end_p != env_m->c_str() && std::isfinite(v) && v > 0.0) {
+                        target_macro_m = static_cast<float>(v);
+                    }
+                }
+            }
+            if (!(target_macro_m > 0.0f)) {
+                const double vram_gb = io::query_training_gpu_vram_gib().value_or(12.0);
+                target_macro_m = (vram_gb <= 10.0) ? 50.0f : ((vram_gb <= 16.0) ? 100.0f : 200.0f);
+                if (scene.tile_manifest_path.has_value()) {
+                    const auto mf = read_tile_shard_manifest(*scene.tile_manifest_path);
+                    if (!mf) {
+                        return std::unexpected(mf.error());
+                    }
+                    if (mf->macro_tile_size_m > 0.0) {
+                        target_macro_m = std::min(target_macro_m, static_cast<float>(mf->macro_tile_size_m));
+                    }
+                }
+            }
+
+            int macro_span_cells = 4;
+            float leaf_size_m = 50.0f;
+            float macro_tile_size_m = target_macro_m;
+            if (settings.tile_size > 0.0f) {
+                leaf_size_m = settings.tile_size;
+                macro_span_cells = 1;
+                while (macro_span_cells < 8 &&
+                       static_cast<float>(macro_span_cells * 2) * leaf_size_m <= target_macro_m * 1.25f) {
+                    macro_span_cells *= 2;
+                }
+                macro_tile_size_m = static_cast<float>(macro_span_cells) * leaf_size_m;
+            } else {
+                macro_span_cells = (target_macro_m >= 80.0f) ? 4 : ((target_macro_m >= 20.0f) ? 2 : 1);
+                leaf_size_m = target_macro_m / static_cast<float>(macro_span_cells);
+                macro_tile_size_m = target_macro_m;
+            }
+
+            const float halo_m =
+                (settings.tile_halo_m > 0.0f)
+                    ? settings.tile_halo_m
+                    : std::clamp(0.16f * macro_tile_size_m, std::min(8.0f, 0.35f * macro_tile_size_m), 20.0f);
+
+            if (progress) {
+                progress({MeshStage::Loading, 5.0f, "Building spatial tile shards"});
+            }
+
+            auto spatial_filter_res = build_tile_spatial_filter(scene, settings.max_range);
+            if (!spatial_filter_res) {
+                return std::unexpected(spatial_filter_res.error());
+            }
+            const TileSpatialFilter& spatial_filter = *spatial_filter_res;
+            const TileSpatialFilter* spatial_filter_ptr =
+                (spatial_filter.has_cropbox ||
+                 (spatial_filter.max_range > 0.0f &&
+                  (!spatial_filter.camera_centers.empty() || spatial_filter.has_camera_bbox)))
+                    ? &spatial_filter
+                    : nullptr;
+
+            std::expected<TileShardStore, std::string> store_res =
+                std::unexpected(std::string("No valid splat source for tiled streaming"));
+            if (scene.tile_manifest_path.has_value()) {
+                store_res = TileShardStore::open_from_manifest(
+                    *scene.tile_manifest_path, macro_tile_size_m, halo_m, stop);
+            } else if (scene.defer_monolithic_model_load) {
+                store_res = TileShardStore::create_from_ply(
+                    scene.model_path, scratch_dir, macro_tile_size_m, halo_m, stop, spatial_filter_ptr);
+            } else if (scene.model && scene.model->size() > 0u) {
+                store_res = TileShardStore::create_from_splat_data(
+                    *scene.model, scratch_dir, macro_tile_size_m, halo_m, stop, spatial_filter_ptr);
+            }
+            if (!store_res) {
+                return std::unexpected(store_res.error());
+            }
+            TileShardStore store = std::move(*store_res);
+            if (store.macro_tiles().empty()) {
+                return std::unexpected("TileShardStore discovered zero non-empty macro-tiles");
+            }
+
+            const float resolved_voxel =
+                (settings.voxel_size > 0.0f)
+                    ? settings.voxel_size
+                    : std::clamp(0.65f * store.estimated_spatial_spacing(), 0.015f, 0.20f);
+            const float auto_texel_factor =
+                (settings.preset == MeshQualityPreset::Fast)
+                    ? 0.70f
+                    : ((settings.preset == MeshQualityPreset::High) ? 0.30f : 0.48f);
+            const float effective_texel_size =
+                (settings.texel_size > 0.0f)
+                    ? settings.texel_size
+                    : std::clamp(auto_texel_factor * std::max(resolved_voxel, 1e-3f), 0.002f, 0.10f);
+            const float max_world_err = resolve_simplify_world_error(settings, resolved_voxel);
+            const float base_skirt_depth = std::clamp(3.0f * std::max(max_world_err, resolved_voxel), 0.02f, 0.35f);
+
+            LOG_INFO("Mesh [tiled]: {} macro-tiles (macro={:.1f}m, leaf={:.1f}m, halo={:.1f}m, voxel={:.4f}m, texel={:.4f}m, {} splats)",
+                     store.macro_tiles().size(), macro_tile_size_m, leaf_size_m, halo_m,
+                     resolved_voxel, effective_texel_size, store.total_input_splats());
+
+            std::optional<OsgbStreamingWriter> osgb_writer;
+            OsgbWriteOptions osgb_opts;
+            if (want_osgb) {
+                osgb_opts.srs = settings.osgb_srs.empty() ? "ENU:0,0" : settings.osgb_srs;
+                osgb_opts.srs_origin = settings.osgb_origin.has_value()
+                                           ? *settings.osgb_origin
+                                           : scene.world_origin;
+                osgb_opts.write_metadata = settings.osgb_write_metadata;
+                auto wr_res = OsgbStreamingWriter::begin(osgb_dir, osgb_opts);
+                if (!wr_res) {
+                    return std::unexpected(wr_res.error());
+                }
+                osgb_writer = std::move(*wr_res);
+            }
+
+            {
+                std::error_code ec;
+                core::native_fs::create_directories(scratch_dir, ec);
+                if (ec) {
+                    return std::unexpected(std::format(
+                        "Failed to create PageStore scratch directory '{}': {}",
+                        core::path_to_utf8(scratch_dir), ec.message()));
+                }
+            }
+
+            const std::vector<glm::dvec3> cam_centers = extract_camera_world_centers(scene.cameras);
+            const double cam_radius_m = std::max(
+                static_cast<double>(halo_m) + 45.0,
+                (settings.max_range > 0.0f) ? static_cast<double>(settings.max_range) : 60.0);
+
+            MeshBuildResult result;
+            result.stats.input_splats = store.total_input_splats();
+
+            std::vector<UpperPyramidInput> macro_root_inputs;
+            macro_root_inputs.reserve(store.macro_tiles().size());
+            TriangleMesh stitched_ply;
+            int max_macro_tree_depth = 0;
+
+            const std::size_t num_tiles = store.macro_tiles().size();
+            for (std::size_t ti = 0u; ti < num_tiles; ++ti) {
+                if (stop.stop_requested()) {
+                    return std::unexpected("Mesh tiled streaming pipeline cancelled");
+                }
+                const auto& tile = store.macro_tiles()[ti];
+                const float tile_pct = 100.0f * (static_cast<float>(ti) / static_cast<float>(std::max<std::size_t>(1u, num_tiles)));
+                if (progress) {
+                    progress({MeshStage::Extracting, tile_pct,
+                              std::format("Processing macro-tile {}/{} ({})", ti + 1u, num_tiles, tile.id)});
+                }
+
+                auto splats_res = store.load_macro_tile_splats(ti, stop);
+                if (!splats_res) {
+                    return std::unexpected(splats_res.error());
+                }
+                if (splats_res->size() == 0u) {
+                    continue;
+                }
+
+                MeshInputScene tile_scene;
+                tile_scene.model = std::make_unique<core::SplatData>(std::move(*splats_res));
+                tile_scene.cameras = select_cameras_for_xy_region(
+                    scene.cameras, cam_centers, tile.core_min, tile.core_max, cam_radius_m, 0u);
+                tile_scene.roi_cropbox = scene.roi_cropbox;
+                tile_scene.roi_cropbox_rotation = scene.roi_cropbox_rotation;
+                tile_scene.mask_mode = scene.mask_mode;
+                tile_scene.has_masks = scene.has_masks;
+                tile_scene.has_solid_mask_band = scene.has_solid_mask_band;
+                tile_scene.has_rolling_shutter = scene.has_rolling_shutter;
+                tile_scene.world_origin = scene.world_origin;
+                tile_scene.model_path = scene.model_path;
+                tile_scene.data_path = scene.data_path;
+                tile_scene.scene_bundle = scene.scene_bundle;
+
+                // 1. Halo-padded surface extraction with locked global voxel_size and canonical dedup.
+                auto extracted_res = extract_adaptive_surface_for_tile(
+                    *tile_scene.model, tile_scene, tile_scene.cameras, settings,
+                    resolved_voxel, /*allow_stream_simplify=*/false, {}, stop);
+                core::CudaMemoryPool::instance().trim_cached_memory();
+                if (!extracted_res) {
+                    return std::unexpected(std::format(
+                        "Surface extraction failed on macro-tile '{}': {}",
+                        tile.id, extracted_res.error()));
+                }
+                if (!extracted_res->has_value()) {
+                    LOG_INFO("Mesh [tiled]: skipping empty edge macro-tile '{}' (no surface crossing)", tile.id);
+                    tile_scene.model.reset();
+                    continue;
+                }
+                TriangleMesh halo_mesh = std::move(**extracted_res);
+                result.stats.extracted_vertices += halo_mesh.vertices.size();
+                result.stats.extracted_faces += halo_mesh.faces.size();
+
+                // 2. Cleanup, view scoring, relax, smooth, hole fill, and pre-clip smooth normals
+                //    strictly on the halo-padded mesh BEFORE clipping to the macro-tile core.
+                //    Skip centroid-shifted vertex merging (MarchingTets already welds deterministically
+                //    in world coords) and lock spurious/spike thresholds to global `resolved_voxel`
+                //    so adjacent macro-tiles make identical cleanup decisions on shared seams.
+                MeshCleanupOptions topo_opts;
+                topo_opts.merge_distance_factor = 0.0f;
+                topo_opts.min_component_faces = 32u;
+                topo_opts.spurious_edge_factor = 30.0f;
+                topo_opts.spurious_component_factor = 10.0f;
+                topo_opts.remove_spikes = true;
+                topo_opts.deterministic_world_thresholds = true;
+                topo_opts.relax_tangential = false;
+                topo_opts.smooth_surface = false;
+                topo_opts.fill_small_holes = false;
+                auto topo_res = clean_mesh_geometry(halo_mesh, resolved_voxel, nullptr, topo_opts, stop);
+                if (!topo_res) {
+                    return std::unexpected(topo_res.error());
+                }
+                if (halo_mesh.faces.empty()) {
+                    continue;
+                }
+
+                const int scoring_w = (settings.extract_max_width > 0)
+                                          ? std::min(1024, settings.extract_max_width)
+                                          : 1024;
+                auto view_sel = score_mesh_face_views(halo_mesh, tile_scene, settings, {}, stop, scoring_w);
+                if (!view_sel) {
+                    return std::unexpected(view_sel.error());
+                }
+                std::unordered_set<std::uint64_t> protected_rim_edges;
+                if (view_sel->unseen_face_count > 0u) {
+                    (void)drop_unseen_patches_preserving_rim(
+                        halo_mesh, view_sel->unseen_face_mask, protected_rim_edges);
+                }
+                if (halo_mesh.faces.empty()) {
+                    continue;
+                }
+
+                const std::unordered_set<std::uint64_t>* rim_ptr =
+                    protected_rim_edges.empty() ? nullptr : &protected_rim_edges;
+                (void)relax_mesh_tangential(halo_mesh, 2, 0.35f, rim_ptr, stop);
+                if (stop.stop_requested()) {
+                    return std::unexpected("Mesh tiled streaming pipeline cancelled");
+                }
+                if (settings.smooth_surface && settings.smooth_iters > 0) {
+                    (void)smooth_mesh_taubin_csr(halo_mesh, settings.smooth_iters, 0.5f, -0.53f, rim_ptr, stop);
+                    if (stop.stop_requested()) {
+                        return std::unexpected("Mesh tiled streaming pipeline cancelled");
+                    }
+                }
+                if (settings.fill_small_holes && settings.max_hole_edges >= 3) {
+                    (void)fill_small_mesh_holes(halo_mesh, settings.max_hole_edges, rim_ptr, stop);
+                    if (stop.stop_requested()) {
+                        return std::unexpected("Mesh tiled streaming pipeline cancelled");
+                    }
+                }
+                compute_vertex_normals(halo_mesh);
+
+                // 3. Exact double-precision clip to macro-tile core box [core_min, core_max].
+                auto clip_res = clip_mesh_to_xy_box(
+                    halo_mesh, tile.core_min.x, tile.core_max.x, tile.core_min.y, tile.core_max.y, stop);
+                halo_mesh = TriangleMesh{};
+                if (!clip_res) {
+                    return std::unexpected(clip_res.error());
+                }
+                ClippedCell clipped = std::move(*clip_res);
+                if (clipped.mesh.faces.empty()) {
+                    continue;
+                }
+
+                // 4. Boundary-locked QEM simplification: simplifies interior to `max_world_err`
+                //    while locking shared cut-plane vertices, preserving cross-tile components
+                //    (`prune_islands = false`), and restoring compatible pre-clip boundary normals.
+                if (max_world_err > 0.0f && clipped.mesh.faces.size() > 4u) {
+                    std::vector<BoundaryNormalSample> boundary_normals;
+                    std::vector<std::uint8_t> locks(clipped.mesh.vertices.size(), 0u);
+                    const bool has_bn = clipped.mesh.normals.size() == clipped.mesh.vertices.size();
+                    for (std::size_t vi = 0u; vi < clipped.boundary_vertex_mask.size(); ++vi) {
+                        if (clipped.boundary_vertex_mask[vi] != 0u) {
+                            locks[vi] = static_cast<std::uint8_t>(meshopt_SimplifyVertex_Lock);
+                            if (has_bn) {
+                                boundary_normals.push_back(BoundaryNormalSample{
+                                    clipped.mesh.vertices[vi],
+                                    clipped.mesh.normals[vi],
+                                });
+                            }
+                        }
+                    }
+                    clipped.mesh.normals.clear();
+                    auto simp_res = simplify_mesh_world_error(
+                        clipped.mesh, max_world_err, 4u, locks, /*prune_islands=*/false);
+                    if (!simp_res) {
+                        return std::unexpected(simp_res.error());
+                    }
+                    if (clipped.mesh.faces.empty()) {
+                        continue;
+                    }
+                    compute_vertex_normals(clipped.mesh);
+                    restore_compatible_boundary_normals(clipped.mesh, boundary_normals);
+                }
+
+                if (want_ply) {
+                    TriangleMesh tile_ply = want_osgb ? clipped.mesh : std::move(clipped.mesh);
+                    if (auto vb = bake_vertex_colors(tile_ply, tile_scene, settings, {}, stop, nullptr); !vb) {
+                        return std::unexpected(vb.error());
+                    }
+                    append_mesh_into(stitched_ply, tile_ply);
+                }
+
+                if (want_osgb) {
+                    auto hlod_res = build_single_macro_tile_hlod(
+                        clipped.mesh, tile.mx, tile.my, leaf_size_m, macro_span_cells, settings, stop);
+                    clipped = ClippedCell{};
+                    if (!hlod_res) {
+                        return std::unexpected(hlod_res.error());
+                    }
+                    HlodTree tile_tree = std::move(*hlod_res);
+                    max_macro_tree_depth = std::max(max_macro_tree_depth, tile_tree.max_depth);
+
+                    // Save lightweight untextured macro-root geometry (~15k-30k faces) for Phase 2.
+                    const int root_idx = tile_tree.macro_roots[0];
+                    const HlodNode& root_node = tile_tree.nodes[static_cast<std::size_t>(root_idx)];
+                    macro_root_inputs.push_back(UpperPyramidInput{
+                        .mx = tile.mx,
+                        .my = tile.my,
+                        .id = root_node.id,
+                        .data_rel_path = root_node.id + "/" + root_node.id + ".osgb",
+                        .sphere_center = root_node.sphere_center,
+                        .sphere_radius = root_node.sphere_radius,
+                        .mesh = root_node.mesh,
+                    });
+
+                    // Compute node heights for MIP texel scaling within this macro-tile.
+                    std::vector<int> subtree_height(tile_tree.nodes.size(), -1);
+                    auto compute_height = [&](auto& self, const int idx) -> int {
+                        int& cached = subtree_height[static_cast<std::size_t>(idx)];
+                        if (cached >= 0) return cached;
+                        const auto& chs = tile_tree.nodes[static_cast<std::size_t>(idx)].children;
+                        if (chs.empty()) return cached = 0;
+                        int mh = 0;
+                        for (const int ch : chs) mh = std::max(mh, self(self, ch));
+                        return cached = mh + 1;
+                    };
+                    for (std::size_t ni = 0u; ni < tile_tree.nodes.size(); ++ni) {
+                        (void)compute_height(compute_height, static_cast<int>(ni));
+                    }
+
+                    std::vector<UnwrapBatchItem> unwrap_items;
+                    unwrap_items.reserve(tile_tree.nodes.size());
+                    for (std::size_t ni = 0u; ni < tile_tree.nodes.size(); ++ni) {
+                        const int h = std::clamp(subtree_height[ni], 0, 5);
+                        unwrap_items.push_back(UnwrapBatchItem{
+                            &tile_tree.nodes[ni].mesh,
+                            std::ldexp(effective_texel_size, h),
+                            settings.texture_size,
+                            settings.uv_padding,
+                        });
+                    }
+                    auto unwrap_res = unwrap_mesh_batch(unwrap_items, stop, {});
+                    if (!unwrap_res) {
+                        return std::unexpected(unwrap_res.error());
+                    }
+
+                    std::vector<UnwrapResult> unwrapped_ok;
+                    std::vector<std::size_t> tile_page_offsets;
+                    unwrapped_ok.reserve(tile_tree.nodes.size());
+                    tile_page_offsets.reserve(tile_tree.nodes.size());
+                    std::size_t tile_pages = 0u;
+                    std::uint64_t tile_est_bytes = 0u;
+                    for (std::size_t ni = 0u; ni < tile_tree.nodes.size(); ++ni) {
+                        if (!(*unwrap_res)[ni]) {
+                            return std::unexpected(std::format(
+                                "UV unwrap failed for macro-tile node '{}': {}",
+                                tile_tree.nodes[ni].id, (*unwrap_res)[ni].error()));
+                        }
+                        tile_page_offsets.push_back(tile_pages);
+                        for (const int side : (*unwrap_res)[ni]->page_sizes) {
+                            const auto px = static_cast<std::uint64_t>(std::max(side, 0));
+                            tile_est_bytes += std::max<std::uint64_t>(kMinEstimatedPageBytes, (px * px * 3u) / 4u);
+                        }
+                        tile_pages += (*unwrap_res)[ni]->page_sizes.size();
+                        unwrapped_ok.push_back(std::move(*(*unwrap_res)[ni]));
+                        tile_tree.nodes[ni].mesh = TriangleMesh{};
+                    }
+                    if (tile_pages == 0u) {
+                        return std::unexpected(std::format(
+                            "UV unwrap produced zero pages for macro-tile '{}'", tile.id));
+                    }
+
+                    auto tile_ps_res = PageStore::create(scratch_dir, tile_pages, tile_est_bytes);
+                    if (!tile_ps_res) {
+                        return std::unexpected(tile_ps_res.error());
+                    }
+                    std::unique_ptr<PageStore> tile_ps = std::move(*tile_ps_res);
+
+                    std::vector<UnwrapResult*> unwrap_ptrs;
+                    unwrap_ptrs.reserve(unwrapped_ok.size());
+                    for (UnwrapResult& u : unwrapped_ok) {
+                        unwrap_ptrs.push_back(&u);
+                    }
+                    auto bake_res = bake_atlas_textures(unwrap_ptrs, tile_scene, *tile_ps, settings, {}, stop);
+                    if (!bake_res) {
+                        return std::unexpected(bake_res.error());
+                    }
+
+                    bool any_skirts_added = false;
+                    for (std::size_t ni = 0u; ni < tile_tree.nodes.size(); ++ni) {
+                        HlodNode& node = tile_tree.nodes[ni];
+                        node.mesh = std::move(unwrapped_ok[ni].mesh);
+                        if (settings.add_lod_skirts) {
+                            const double x_lo = node.has_xy_bounds ? node.bounds_min.x : tile.core_min.x;
+                            const double x_hi = node.has_xy_bounds ? node.bounds_max.x : tile.core_max.x;
+                            const double y_lo = node.has_xy_bounds ? node.bounds_min.y : tile.core_min.y;
+                            const double y_hi = node.has_xy_bounds ? node.bounds_max.y : tile.core_max.y;
+                            const float node_span = static_cast<float>(std::max(x_hi - x_lo, y_hi - y_lo));
+                            const float max_skirt = std::max(0.35f, 0.03f * node_span);
+                            const float node_skirt = std::clamp(
+                                std::ldexp(base_skirt_depth, std::clamp(subtree_height[ni], 0, 4)),
+                                0.02f, max_skirt);
+                            if (append_lod_boundary_skirts(node.mesh, x_lo, x_hi, y_lo, y_hi, node_skirt) > 0u) {
+                                any_skirts_added = true;
+                            }
+                        }
+                        if (node.children.empty()) {
+                            result.stats.final_vertices += node.mesh.vertices.size();
+                            result.stats.final_faces += node.mesh.faces.size();
+                        }
+                    }
+                    if (any_skirts_added) {
+                        expand_hlod_tree_spheres_to_geometry(tile_tree);
+                        const HlodNode& updated_root = tile_tree.nodes[static_cast<std::size_t>(root_idx)];
+                        macro_root_inputs.back().sphere_center = updated_root.sphere_center;
+                        macro_root_inputs.back().sphere_radius = updated_root.sphere_radius;
+                    }
+
+                    if (auto wr = osgb_writer->write_macro_tile_subtree(tile_tree, *tile_ps, tile_page_offsets, stop);
+                        !wr) {
+                        return std::unexpected(wr.error());
+                    }
+                    tile_ps->release();
+                    result.stats.hlod_node_count += tile_tree.nodes.size();
+                    result.stats.texture_page_count += tile_pages;
+                }
+
+                // Free per-tile GPU/CPU resources completely before loading the next macro-tile.
+                tile_scene.model.reset();
+                core::CudaMemoryPool::instance().trim_cached_memory();
+            }
+
+            if (want_ply) {
+                if (stitched_ply.faces.empty()) {
+                    return std::unexpected("Tiled mesh pipeline produced zero faces for PLY export");
+                }
+                if (auto wr = write_binary_ply_atomic(ply_path, stitched_ply); !wr) {
+                    return std::unexpected(wr.error());
+                }
+                result.ply_path = ply_path;
+                if (!want_osgb) {
+                    result.stats.final_vertices = stitched_ply.vertices.size();
+                    result.stats.final_faces = stitched_ply.faces.size();
+                    result.stats.elapsed_seconds = elapsed_s(t_start);
+                    store.cleanup();
+                    return result;
+                }
+                stitched_ply = TriangleMesh{};
+            }
+
+            if (want_osgb) {
+                if (macro_root_inputs.empty()) {
+                    return std::unexpected("Tiled mesh pipeline produced zero non-empty macro-tiles");
+                }
+                result.stats.tile_count = macro_root_inputs.size();
+
+                if (progress) {
+                    progress({MeshStage::Exporting, 10.0f, "Building upper macro-pyramid"});
+                }
+                auto pyramid_res = build_upper_macro_pyramid(
+                    std::move(macro_root_inputs), macro_tile_size_m, settings, stop);
+                if (!pyramid_res) {
+                    return std::unexpected(pyramid_res.error());
+                }
+                UpperPyramidPlan pyramid = std::move(*pyramid_res);
+
+                // Phase 2: bake & write each synthesized upper-pyramid node (empty when <= 4 macro-tiles).
+                std::unordered_map<std::string, std::pair<glm::dvec3, double>> published_spheres;
+                published_spheres.reserve(pyramid.upper_nodes.size());
+                for (std::size_t ui = 0u; ui < pyramid.upper_nodes.size(); ++ui) {
+                    if (stop.stop_requested()) {
+                        return std::unexpected("Mesh upper-pyramid export cancelled");
+                    }
+                    UpperPyramidNode& up = pyramid.upper_nodes[ui];
+                    const int mip_shift = std::clamp(max_macro_tree_depth + up.height_above_macro, 1, 6);
+                    UnwrapBatchItem item{
+                        &up.node.mesh,
+                        std::ldexp(effective_texel_size, mip_shift),
+                        settings.texture_size,
+                        settings.uv_padding,
+                    };
+                    auto uw_res = unwrap_mesh_batch({&item, 1u}, stop, {});
+                    if (!uw_res) {
+                        return std::unexpected(std::format(
+                            "UV unwrap failed for upper pyramid node '{}': {}", up.node.id, uw_res.error()));
+                    }
+                    if (uw_res->empty()) {
+                        return std::unexpected(std::format(
+                            "UV unwrap returned empty batch for upper pyramid node '{}'", up.node.id));
+                    }
+                    if (!(*uw_res)[0]) {
+                        return std::unexpected(std::format(
+                            "UV unwrap failed for upper pyramid node '{}': {}", up.node.id, (*uw_res)[0].error()));
+                    }
+                    UnwrapResult uw = std::move(*(*uw_res)[0]);
+                    const std::size_t up_pages = uw.page_sizes.size();
+                    std::uint64_t up_bytes = 0u;
+                    for (const int side : uw.page_sizes) {
+                        const auto px = static_cast<std::uint64_t>(std::max(side, 0));
+                        up_bytes += std::max<std::uint64_t>(kMinEstimatedPageBytes, (px * px * 3u) / 4u);
+                    }
+                    auto up_ps_res = PageStore::create(scratch_dir, std::max<std::size_t>(1u, up_pages), up_bytes);
+                    if (!up_ps_res) {
+                        return std::unexpected(up_ps_res.error());
+                    }
+                    std::unique_ptr<PageStore> up_ps = std::move(*up_ps_res);
+
+                    // Bounded proxy splats (<= 2M) + <= 96 spatially subsampled cameras keep Phase 2 VRAM < 1.5 GB.
+                    auto proxy_splats = store.load_region_proxy_splats(
+                        up.bounds_min, up.bounds_max, 2'000'000u, stop);
+                    if (!proxy_splats) {
+                        return std::unexpected(proxy_splats.error());
+                    }
+                    MeshInputScene up_scene;
+                    up_scene.model = std::make_unique<core::SplatData>(std::move(*proxy_splats));
+                    up_scene.cameras = select_cameras_for_xy_region(
+                        scene.cameras, cam_centers, up.bounds_min, up.bounds_max, 40.0, 96u);
+                    up_scene.roi_cropbox = scene.roi_cropbox;
+                    up_scene.roi_cropbox_rotation = scene.roi_cropbox_rotation;
+                    up_scene.mask_mode = scene.mask_mode;
+                    up_scene.has_masks = scene.has_masks;
+                    up_scene.has_solid_mask_band = scene.has_solid_mask_band;
+                    up_scene.has_rolling_shutter = scene.has_rolling_shutter;
+                    up_scene.world_origin = scene.world_origin;
+
+                    std::vector<UnwrapResult*> up_ptrs{&uw};
+                    if (auto br = bake_atlas_textures(up_ptrs, up_scene, *up_ps, settings, {}, stop); !br) {
+                        return std::unexpected(br.error());
+                    }
+                    up.node.mesh = std::move(uw.mesh);
+                    if (settings.add_lod_skirts) {
+                        const double x_lo = up.node.has_xy_bounds ? up.node.bounds_min.x : up.bounds_min.x;
+                        const double x_hi = up.node.has_xy_bounds ? up.node.bounds_max.x : up.bounds_max.x;
+                        const double y_lo = up.node.has_xy_bounds ? up.node.bounds_min.y : up.bounds_min.y;
+                        const double y_hi = up.node.has_xy_bounds ? up.node.bounds_max.y : up.bounds_max.y;
+                        const float node_span = static_cast<float>(std::max(x_hi - x_lo, y_hi - y_lo));
+                        const float max_skirt = std::max(0.35f, 0.03f * node_span);
+                        const float up_skirt = std::clamp(
+                            std::ldexp(base_skirt_depth, std::clamp(max_macro_tree_depth + up.height_above_macro, 1, 6)),
+                            0.02f, max_skirt);
+                        (void)append_lod_boundary_skirts(
+                            up.node.mesh, x_lo, x_hi, y_lo, y_hi, up_skirt);
+                    }
+                    // Expand bounding sphere to strictly enclose newly appended skirts and any
+                    // already-expanded child upper-pyramid spheres.
+                    {
+                        double max_r = up.node.sphere_radius;
+                        for (const std::string& ch_rel : up.child_rel_paths) {
+                            if (const auto it = published_spheres.find(ch_rel); it != published_spheres.end()) {
+                                const double d = glm::length(it->second.first - up.node.sphere_center) + it->second.second;
+                                if (std::isfinite(d) && d > max_r) {
+                                    max_r = d;
+                                }
+                            }
+                        }
+                        for (const glm::vec3& v : up.node.mesh.vertices) {
+                            const double d = glm::length(glm::dvec3(v) - up.node.sphere_center);
+                            if (std::isfinite(d) && d > max_r) {
+                                max_r = d;
+                            }
+                        }
+                        if (max_r > up.node.sphere_radius) {
+                            up.node.sphere_radius = max_r * (1.0 + 1e-12);
+                        }
+                        published_spheres[up.data_rel_path] = {up.node.sphere_center, up.node.sphere_radius};
+                    }
+                    if (auto wr = osgb_writer->write_upper_pyramid_node(
+                            up.node, up.child_rel_paths, *up_ps, 0u, stop);
+                        !wr) {
+                        return std::unexpected(wr.error());
+                    }
+                    up.node.mesh = TriangleMesh{};
+                    up_ps->release();
+                    up_scene.model.reset();
+                    core::CudaMemoryPool::instance().trim_cached_memory();
+                    result.stats.hlod_node_count += 1u;
+                    result.stats.texture_page_count += up_pages;
+                }
+
+                std::vector<OsgbRootRef> top_refs;
+                top_refs.reserve(pyramid.top_roots.size());
+                for (const auto& tr : pyramid.top_roots) {
+                    glm::dvec3 sc = tr.sphere_center;
+                    double sr = tr.sphere_radius;
+                    if (const auto it = published_spheres.find(tr.data_rel_path); it != published_spheres.end()) {
+                        sc = it->second.first;
+                        sr = it->second.second;
+                    }
+                    top_refs.push_back(OsgbRootRef{
+                        .id = tr.id,
+                        .data_rel_path = tr.data_rel_path,
+                        .sphere_center = sc,
+                        .sphere_radius = sr,
+                    });
+                }
+                auto pub_res = osgb_writer->publish_atomic(top_refs, stop);
+                if (!pub_res) {
+                    return std::unexpected(pub_res.error());
+                }
+                result.osgb_path = *pub_res;
+                result.osgb_dir = osgb_dir;
+            }
+
+            store.cleanup();
+            result.stats.elapsed_seconds = elapsed_s(t_start);
+            LOG_INFO("Mesh [tiled]: completed ({} macro-tiles, {} nodes, {} pages) in {:.2f}s",
+                     result.stats.tile_count, result.stats.hlod_node_count,
+                     result.stats.texture_page_count, result.stats.elapsed_seconds);
+            if (progress) {
+                progress({MeshStage::Exporting, 100.0f, "OSGB export complete"});
+            }
+            return result;
+        }
+
     } // namespace
 
     std::expected<MeshBuildResult, std::string> run_mesh_pipeline(
@@ -338,7 +1161,9 @@ namespace geosun::splat::mesh {
         if (const auto valid = settings.validate(); !valid) {
             return std::unexpected(valid.error());
         }
-        if (!scene.model || scene.model->size() == 0u) {
+        const bool has_streaming_source =
+            scene.tile_manifest_path.has_value() || scene.defer_monolithic_model_load;
+        if (!has_streaming_source && (!scene.model || scene.model->size() == 0u)) {
             return std::unexpected("Mesh pipeline requires a non-empty splat model");
         }
         if (scene.cameras.empty()) {
@@ -370,6 +1195,24 @@ namespace geosun::splat::mesh {
         }
         if (scratch_dir.empty()) {
             scratch_dir = std::filesystem::path(".");
+        }
+
+        const bool env_force_stream = core::environment::flag("GSPLAT_MESH_TILED_STREAMING", false);
+        const bool use_tiled_streaming =
+            settings.from_mesh_path.empty() &&
+            settings.tiled_streaming != MeshTiledStreamingMode::Disabled &&
+            (has_streaming_source ||
+             settings.tiled_streaming == MeshTiledStreamingMode::Force ||
+             env_force_stream);
+        if (use_tiled_streaming) {
+            return run_tiled_streaming_mesh_pipeline(
+                scene, ply_path, osgb_dir, scratch_dir, want_ply, want_osgb, settings, progress, stop);
+        }
+
+        if (!scene.model || scene.model->size() == 0u) {
+            return std::unexpected(
+                "Non-tiled mesh pipeline requires a loaded non-empty splat model "
+                "(cannot run when model load was deferred or manifest-backed with tiled streaming disabled or --from-mesh)");
         }
 
         MeshBuildResult result;

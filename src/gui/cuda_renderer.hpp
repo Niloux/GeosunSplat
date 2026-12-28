@@ -11,6 +11,7 @@
 #include "core/point_cloud.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "io/loaders/rad_loader.hpp"
 #include "training/components/background_sh.hpp"
 
 #include <cuda_runtime.h>
@@ -198,6 +199,7 @@ namespace geosun::splat::gui {
 
     struct ViewerGpuMemory {
         size_t point_cloud_bytes = 0;
+        size_t rad_pool_bytes = 0;
     };
 
     class CudaViewportRenderer {
@@ -290,6 +292,7 @@ namespace geosun::splat::gui {
 
         cudaStream_t stream() const noexcept { return viewer_stream_; }
         double lastGpuRenderMs() const noexcept { return last_gpu_render_ms_; }
+        bool hasPendingRadStreaming() const noexcept { return rad_streamer_.has_pending_uploads(); }
         void invalidatePointCloudCache() noexcept;
         ViewerGpuMemory gpuMemoryBreakdown() const noexcept;
 
@@ -343,6 +346,7 @@ namespace geosun::splat::gui {
         int64_t cached_pc_size_ = 0;
         geosun::splat::core::Tensor cached_pc_means_cuda_;
         geosun::splat::core::Tensor cached_pc_colors_cuda_;
+        geosun::splat::io::RadLodStreamer rad_streamer_;
     };
 
 } // namespace geosun::splat::gui

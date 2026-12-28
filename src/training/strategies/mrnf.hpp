@@ -7,6 +7,7 @@
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "istrategy.hpp"
+#include "kernels/densification_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/scheduler.hpp"
@@ -147,6 +148,15 @@ namespace geosun::splat::training {
                                          size_t nnz, const int32_t* vis_gids,
                                          void* stream, gsplat_lfs::FusedScatterPostBwd& out) override;
         void mark_fused_post_backward_applied(int iter, void* stream) override;
+
+        // Configures a per-step & post-refine seam-band max-axis log-scale guard so oblique
+        // splats within +/-band_width_m of a partition core boundary cannot bleed across seams.
+        void set_seam_scale_guard(const kernels::SeamScaleGuardConfig& cfg) noexcept {
+            _seam_scale_guard = cfg;
+        }
+        [[nodiscard]] const kernels::SeamScaleGuardConfig& seam_scale_guard() const noexcept {
+            return _seam_scale_guard;
+        }
 
     private:
         friend class ::MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
@@ -398,6 +408,7 @@ namespace geosun::splat::training {
 
         DensifyNScratch _densify_n_scratch;
         geosun::splat::core::Tensor _refine_counts_dev;
+        kernels::SeamScaleGuardConfig _seam_scale_guard{};
 
         mrnf_strategy::MRNFBounds _bounds = {};
         bool _bounds_valid = false;

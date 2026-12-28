@@ -471,6 +471,7 @@ namespace geosun::splat::training {
 
     void MRNF::initialize(const geosun::splat::core::param::OptimizationParameters& optimParams) {
         using namespace geosun::splat::core;
+        SplatData::ScopedFrozenTailDetach tail_guard(_splat_data);
 
         _topology_frozen = false;
         _pending_noise_steps = 0;
@@ -560,11 +561,11 @@ namespace geosun::splat::training {
         if (_topology_frozen || !_params || !_params->use_edge_map ||
             iter <= static_cast<int>(_params->start_refine) ||
             iter >= static_cast<int>(_params->stop_refine) ||
-            !_splat_data || _splat_data->size() == 0) {
+            !_splat_data || _splat_data->active_trainable_count() == 0) {
             return false;
         }
 
-        const size_t n = static_cast<size_t>(_splat_data->size());
+        const size_t n = _splat_data->active_trainable_count();
         if (!_edge_score_sum.is_valid() || _edge_score_sum.ndim() != 1 ||
             _edge_score_sum.numel() != n ||
             !_edge_view_counts.is_valid() || _edge_view_counts.ndim() != 1 ||
@@ -614,7 +615,7 @@ namespace geosun::splat::training {
             return {};
         }
 
-        const size_t n = static_cast<size_t>(_splat_data->size());
+        const size_t n = _splat_data->active_trainable_count();
         if (!_edge_view_scores.is_valid() || _edge_view_scores.ndim() != 1 ||
             _edge_view_scores.numel() != n) {
             _edge_view_scores = zero_splat_vector(n, _splat_data->means().device());
@@ -778,10 +779,10 @@ namespace geosun::splat::training {
         if (_edge_sample_count <= 0 ||
             !_edge_score_sum.is_valid() ||
             _edge_score_sum.ndim() != 1 ||
-            _edge_score_sum.numel() != static_cast<size_t>(_splat_data->size()) ||
+            _edge_score_sum.numel() != _splat_data->active_trainable_count() ||
             !_edge_view_counts.is_valid() ||
             _edge_view_counts.ndim() != 1 ||
-            _edge_view_counts.numel() != static_cast<size_t>(_splat_data->size())) {
+            _edge_view_counts.numel() != _splat_data->active_trainable_count()) {
             reset_edge_accumulator();
             return;
         }
@@ -822,7 +823,7 @@ namespace geosun::splat::training {
     }
 
     void MRNF::ensure_densification_info_shape() {
-        const size_t n = static_cast<size_t>(_splat_data->size());
+        const size_t n = _splat_data->active_trainable_count();
         ensure_densification_info_shape_inplace(
             _splat_data->_densification_info,
             n,
@@ -865,7 +866,7 @@ namespace geosun::splat::training {
         const bool refining_this_iter = is_refining(iter);
 
         const auto clip_and_decay_screen_share = [&]() {
-            const size_t n = static_cast<size_t>(_splat_data->size());
+            const size_t n = _splat_data->active_trainable_count();
             if (!_params || !screen_share_cap_active(_params->max_screen_share) ||
                 !_splat_data->_max_screen_share.is_valid() || _splat_data->_max_screen_share.numel() != n || n == 0) {
                 return;
@@ -913,6 +914,7 @@ namespace geosun::splat::training {
             _has_step_vis_gids = false;
             _step_vis_gids = Tensor();
             _step_vis_gids_model_size = 0;
+            _refine_counts_dev = Tensor();
             _topology_frozen = true;
             assert(!_refine_weight_max.is_valid());
             assert(_densify_n_scratch.resident_bytes() == 0);
@@ -942,7 +944,8 @@ namespace geosun::splat::training {
 
         ensure_densification_info_shape();
 
-        const size_t n = static_cast<size_t>(_splat_data->size());
+        const size_t n = _splat_data->active_trainable_count();
+        const size_t total_n = static_cast<size_t>(_splat_data->size());
         const auto& info = _splat_data->_densification_info;
 
         assert(info.is_valid());
@@ -951,7 +954,7 @@ namespace geosun::splat::training {
         assert(info.shape()[1] == n);
 
         const bool can_fuse_sparse =
-            _has_step_vis_gids && _step_vis_gids_model_size == n &&
+            _has_step_vis_gids && _step_vis_gids_model_size == total_n &&
             _refine_weight_max.numel() == n && _refine_weight_max.device() == Device::CUDA;
         if (_fused_post_bwd_iter == iter && !refining_this_iter) {
             _fused_post_bwd_iter = -1;
@@ -1100,7 +1103,7 @@ namespace geosun::splat::training {
         _pending_fused_edge_vis_gids = nullptr;
         if (refining_this_iter || !_splat_data || !_params || n == 0 ||
             iter >= static_cast<int>(_params->stop_refine) ||
-            static_cast<size_t>(_splat_data->size()) != n) {
+            _splat_data->active_trainable_count() != n) {
             return false;
         }
         if (!_refine_weight_max.is_valid() || _refine_weight_max.numel() != n ||
@@ -1270,8 +1273,9 @@ namespace geosun::splat::training {
     }
 
     void MRNF::prune_at_step(const int iter, const bool retire_dead) {
-        if (!_splat_data || _splat_data->size() == 0 || !_optimizer)
+        if (!_splat_data || _splat_data->active_trainable_count() == 0 || !_optimizer)
             return;
+        geosun::splat::core::SplatData::ScopedFrozenTailDetach tail_guard(_splat_data);
         auto prune_mask = build_prune_mask();
         if (retire_dead && prune_mask.is_valid()) {
             retire_lowest_reach(iter, prune_mask, /*dead_only=*/true);
@@ -1367,6 +1371,7 @@ namespace geosun::splat::training {
 
     void MRNF::refine(int iter) {
         LOG_TIMER("MRNF::refine");
+        geosun::splat::core::SplatData::ScopedFrozenTailDetach tail_guard(_splat_data);
         const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
         using namespace geosun::splat::core;
         // Return cached per-step image buffers to cudaMemPool (stream-ordered,
@@ -1527,6 +1532,19 @@ namespace geosun::splat::training {
             }
         }
         apply_decay(iter);
+        if (_seam_scale_guard.enabled && _splat_data && _splat_data->size() > 0) {
+            const cudaStream_t guard_stream = getCurrentCUDAStream();
+            _splat_data->means().sync_to_stream(guard_stream);
+            _splat_data->scaling_raw().sync_to_stream(guard_stream);
+            kernels::launch_clamp_seam_band_log_scales(
+                _splat_data->means().ptr<float>(),
+                _splat_data->scaling_raw().ptr<float>(),
+                static_cast<size_t>(_splat_data->size()),
+                _seam_scale_guard,
+                guard_stream);
+            _splat_data->scaling_raw().set_stream(guard_stream);
+            _splat_data->invalidate_chunk_max_log_scale();
+        }
         ensure_mean_step_far_mask();
         sync_ray_depth();
 
@@ -1669,7 +1687,7 @@ namespace geosun::splat::training {
         _cam_centroid[2] = cz;
         _orbit_radius = radius;
         _camera_hull_valid = true;
-        const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        const size_t n = _splat_data ? _splat_data->active_trainable_count() : 0;
         if (n > 0) {
             refresh_far_field_mask(n);
         }
@@ -1957,7 +1975,7 @@ namespace geosun::splat::training {
         if (!_optimizer) {
             return;
         }
-        const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        const size_t n = _splat_data ? _splat_data->active_trainable_count() : 0;
         if (!_camera_hull_valid || n == 0 || !_far_field_mask.is_valid() ||
             _far_field_mask.numel() != n) {
             _optimizer->set_mean_step_far_mask({});
@@ -1967,7 +1985,7 @@ namespace geosun::splat::training {
     }
 
     void MRNF::ensure_mean_step_far_mask() {
-        const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        const size_t n = _splat_data ? _splat_data->active_trainable_count() : 0;
         refresh_far_field_mask(n);
     }
 
@@ -2784,7 +2802,7 @@ namespace geosun::splat::training {
     }
 
     void MRNF::inject_noise(int iter, const float amplitude_scale) {
-        const size_t n = static_cast<size_t>(_splat_data->size());
+        const size_t n = _splat_data->active_trainable_count();
         if (n == 0)
             return;
 
@@ -2799,7 +2817,9 @@ namespace geosun::splat::training {
         }
         _splat_data->means().sync_to_stream(noise_stream);
         _splat_data->opacity_raw().sync_to_stream(noise_stream);
-        geosun::splat::core::Tensor chunk_aabb_hold = _splat_data->snapshot_valid_chunk_aabb(n);
+        const bool has_frozen_tail = _splat_data->has_frozen_tail();
+        geosun::splat::core::Tensor chunk_aabb_hold =
+            has_frozen_tail ? geosun::splat::core::Tensor{} : _splat_data->snapshot_valid_chunk_aabb(n);
         float* chunk_aabb_ptr = nullptr;
         if (chunk_aabb_hold.is_valid()) {
             chunk_aabb_hold.sync_to_stream(noise_stream);
@@ -2816,6 +2836,9 @@ namespace geosun::splat::training {
                 _params->means_noise_weight * amplitude_scale,
                 _bounds.median_size,
                 n, seed, noise_stream, chunk_aabb_ptr);
+        }
+        if (has_frozen_tail) {
+            _splat_data->invalidate_chunk_aabb();
         }
         _splat_data->means().set_stream(noise_stream);
     }
@@ -3252,7 +3275,7 @@ namespace geosun::splat::training {
         // Defer allocation until an actual non-skipped ray-depth step runs so
         // depth-supervised datasets never pay 211+ MB for an unused buffer.
         if (_ray_depth_state.is_valid()) {
-            ensure_ray_depth_rows(static_cast<size_t>(_splat_data->size()));
+            ensure_ray_depth_rows(_splat_data->active_trainable_count());
         }
     }
 
@@ -3284,7 +3307,7 @@ namespace geosun::splat::training {
         _optimizer->set_param_lr(ParamType::Means, _mean_lr_unscaled * _bounds.median_size);
         if (_median_splat_extent_valid) {
             _optimizer->set_per_splat_mean_step(true, _median_splat_extent);
-            const size_t n = static_cast<size_t>(_splat_data->size());
+            const size_t n = _splat_data->active_trainable_count();
             if (_camera_hull_valid && n > 0 && (!_far_field_mask.is_valid() || _far_field_mask.numel() != n)) {
                 refresh_far_field_mask(n);
             } else {
@@ -3308,9 +3331,22 @@ namespace geosun::splat::training {
             if (!_ray_depth_state.is_valid() && _params &&
                 _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f &&
                 _optimizer->will_run_ray_depth_step()) {
-                ensure_ray_depth_rows(static_cast<size_t>(_splat_data->size()));
+                ensure_ray_depth_rows(_splat_data->active_trainable_count());
             }
             _optimizer->step(iter);
+            if (_seam_scale_guard.enabled && _splat_data && _splat_data->active_trainable_count() > 0) {
+                const cudaStream_t guard_stream = geosun::splat::core::getCurrentCUDAStream();
+                _splat_data->means().sync_to_stream(guard_stream);
+                _splat_data->scaling_raw().sync_to_stream(guard_stream);
+                kernels::launch_clamp_seam_band_log_scales(
+                    _splat_data->means().ptr<float>(),
+                    _splat_data->scaling_raw().ptr<float>(),
+                    _splat_data->active_trainable_count(),
+                    _seam_scale_guard,
+                    guard_stream);
+                _splat_data->scaling_raw().set_stream(guard_stream);
+                _splat_data->invalidate_chunk_max_log_scale();
+            }
             {
                 const cudaStream_t post_stream = geosun::splat::core::getCurrentCUDAStream();
                 gsplat_lfs::GutProfScope prof_post(gsplat_lfs::GutProfStage::OptPostStep, post_stream);
@@ -3331,7 +3367,8 @@ namespace geosun::splat::training {
                         geosun::splat::core::waitForCUDAStream(clear_stream, _splat_data->sb_params().stream());
                     }
                     const size_t peak_n = static_cast<size_t>(_step_blend_peak.numel());
-                    if (_has_step_vis_gids && _step_vis_gids_model_size == peak_n &&
+                    const size_t total_n = static_cast<size_t>(_splat_data->size());
+                    if (_has_step_vis_gids && _step_vis_gids_model_size == total_n &&
                         _step_blend_peak.device() == geosun::splat::core::Device::CUDA) {
                         if (_step_vis_gids.is_valid() && _step_vis_gids.numel() > 0) {
                             _step_vis_gids.sync_to_stream(clear_stream);
@@ -3382,6 +3419,7 @@ namespace geosun::splat::training {
 
     void MRNF::remove_gaussians(const geosun::splat::core::Tensor& mask) {
         using namespace geosun::splat::core;
+        SplatData::ScopedFrozenTailDetach tail_guard(_splat_data);
 
         Tensor keep_mask = mask.logical_not();
         const size_t old_size = static_cast<size_t>(_splat_data->size());
@@ -3837,7 +3875,7 @@ namespace geosun::splat::training {
         _params = std::make_unique<const geosun::splat::core::param::OptimizationParameters>(resolved_params);
         if (_splat_data && support_changed) {
             if (params.opacity_decay_rendered_only)
-                reset_vector_buffer(_rendered_count, _splat_data->size(), _splat_data->means().device(),
+                reset_vector_buffer(_rendered_count, _splat_data->active_trainable_count(), _splat_data->means().device(),
                                     splat_reserved_capacity(*_splat_data), geosun::splat::core::DataType::Float16);
             else
                 _rendered_count = geosun::splat::core::Tensor();

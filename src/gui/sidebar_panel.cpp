@@ -27,6 +27,19 @@
 namespace geosun::splat::gui {
 
     namespace {
+        [[nodiscard]] bool isStreamingRadModel(const GuiAppContext& ctx) noexcept {
+            if (ctx.session.hasTrainer()) {
+                return false;
+            }
+            const auto* standalone = ctx.session.standaloneSplatPtr();
+            return standalone != nullptr &&
+                   standalone->lod_tree != nullptr &&
+                   standalone->lod_tree->rad_source.valid();
+        }
+
+        constexpr const char* kRadExportBlockedTip =
+            "流式 .rad 模型仅常驻当前视口 LoD 切片，不支持直接导出 PLY / SOG 或生成 Mesh";
+
         void triggerManualEval(GuiAppContext& ctx) {
             std::string err;
             if (!ctx.session.request_manual_eval(ctx.run_options.save_eval_summary, err)) {
@@ -1303,19 +1316,27 @@ namespace geosun::splat::gui {
             ImGui::Separator();
             ImGui::Spacing();
             const float avail_w = ImGui::GetContentRegionAvail().x;
-            ImGui::BeginDisabled(!ctx.session.hasSplats() || exp_st.active || meshing);
+            const bool is_streaming_rad = isStreamingRadModel(ctx);
+            ImGui::BeginDisabled(!ctx.session.hasSplats() || is_streaming_rad || exp_st.active || meshing);
             theme::pushRestrainedCtaColors();
             if (theme::iconTextButton("转换 / 导出模型 (PLY · SOG)", theme::IconType::Export, ImVec2(avail_w, 0.0f))) {
                 open_export_modal(ctx, 0);
             }
             theme::popRestrainedCtaColors();
+            if (is_streaming_rad && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", kRadExportBlockedTip);
+            }
             ImGui::EndDisabled();
 #ifdef GSPLAT_ENABLE_MESH
             ImGui::Spacing();
-            ImGui::BeginDisabled(!meshing && (!ctx.session.hasSplats() || exp_st.active));
+            ImGui::BeginDisabled(!meshing && (!ctx.session.hasSplats() || is_streaming_rad || exp_st.active));
             if (theme::iconTextButton(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
                                       theme::IconType::Layers, ImVec2(avail_w, 0.0f))) {
                 open_mesh_modal(ctx);
+            }
+            if (is_streaming_rad && !meshing &&
+                ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", kRadExportBlockedTip);
             }
             ImGui::EndDisabled();
 #endif
@@ -1596,13 +1617,17 @@ namespace geosun::splat::gui {
                     }
                 } else {
                     const bool meshing = ctx.isMeshing();
+                    const bool is_streaming_rad = isStreamingRadModel(ctx);
                     const float half_w = (row_w - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-                    ImGui::BeginDisabled(!ctx.session.hasSplats() || ctx.export_status.active || meshing);
+                    ImGui::BeginDisabled(!ctx.session.hasSplats() || is_streaming_rad || ctx.export_status.active || meshing);
                     theme::pushRestrainedCtaColors();
                     if (theme::iconTextButton("导出模型", theme::IconType::Export, ImVec2(half_w, 0.0f))) {
                         open_export_modal(ctx, 0);
                     }
                     theme::popRestrainedCtaColors();
+                    if (is_streaming_rad && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("%s", kRadExportBlockedTip);
+                    }
                     ImGui::EndDisabled();
                     ImGui::SameLine();
 #ifdef GSPLAT_ENABLE_MESH
@@ -1633,10 +1658,14 @@ namespace geosun::splat::gui {
                     }
                     ImGui::EndDisabled();
 #ifdef GSPLAT_ENABLE_MESH
-                    ImGui::BeginDisabled(!meshing && (!ctx.session.hasSplats() || ctx.export_status.active));
+                    ImGui::BeginDisabled(!meshing && (!ctx.session.hasSplats() || is_streaming_rad || ctx.export_status.active));
                     if (theme::iconTextButton(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
                                               theme::IconType::Layers, ImVec2(row_w, 0.0f))) {
                         open_mesh_modal(ctx);
+                    }
+                    if (is_streaming_rad && !meshing &&
+                        ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("%s", kRadExportBlockedTip);
                     }
                     ImGui::EndDisabled();
 #endif

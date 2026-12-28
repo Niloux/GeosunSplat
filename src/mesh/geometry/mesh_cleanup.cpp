@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -369,6 +370,93 @@ namespace geosun::splat::mesh {
         compute_normals_into(mesh.vertices, mesh.faces, mesh.normals);
     }
 
+    void restore_compatible_boundary_normals(
+        TriangleMesh& mesh,
+        const std::vector<BoundaryNormalSample>& saved_boundary_normals) {
+        if (saved_boundary_normals.empty() || mesh.vertices.empty()) {
+            return;
+        }
+        if (mesh.normals.size() != mesh.vertices.size()) {
+            compute_vertex_normals(mesh);
+        }
+
+        struct PosBitsKey {
+            std::uint32_t x = 0;
+            std::uint32_t y = 0;
+            std::uint32_t z = 0;
+            bool operator==(const PosBitsKey&) const = default;
+        };
+        struct PosBitsKeyHash {
+            std::size_t operator()(const PosBitsKey& k) const noexcept {
+                std::uint64_t h = (static_cast<std::uint64_t>(k.x) << 32u) | k.y;
+                h ^= static_cast<std::uint64_t>(k.z) * 0x9E3779B97F4A7C15ULL + (h << 6u) + (h >> 2u);
+                return static_cast<std::size_t>(h);
+            }
+        };
+        auto make_key = [](const glm::vec3& p) noexcept -> PosBitsKey {
+            const float x = (p.x == 0.0f) ? 0.0f : p.x;
+            const float y = (p.y == 0.0f) ? 0.0f : p.y;
+            const float z = (p.z == 0.0f) ? 0.0f : p.z;
+            return PosBitsKey{
+                std::bit_cast<std::uint32_t>(x),
+                std::bit_cast<std::uint32_t>(y),
+                std::bit_cast<std::uint32_t>(z),
+            };
+        };
+
+        std::unordered_map<PosBitsKey, std::vector<glm::vec3>, PosBitsKeyHash> normal_map;
+        normal_map.reserve(saved_boundary_normals.size());
+        for (const auto& sample : saved_boundary_normals) {
+            if (!is_finite_vec3(sample.position) || !is_finite_vec3(sample.normal)) {
+                continue;
+            }
+            const float nlen = glm::length(sample.normal);
+            if (!(nlen > 1e-12f) || !std::isfinite(nlen)) {
+                continue;
+            }
+            const glm::vec3 n = sample.normal / nlen;
+            auto& candidates = normal_map[make_key(sample.position)];
+            bool duplicate = false;
+            for (const glm::vec3& existing : candidates) {
+                if (glm::dot(existing, n) > 0.9999f) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                candidates.push_back(n);
+            }
+        }
+        if (normal_map.empty()) {
+            return;
+        }
+
+        for (std::size_t vi = 0u; vi < mesh.vertices.size(); ++vi) {
+            const auto it = normal_map.find(make_key(mesh.vertices[vi]));
+            if (it == normal_map.end() || it->second.empty()) {
+                continue;
+            }
+            const glm::vec3 cur_raw = mesh.normals[vi];
+            const float cur_len = glm::length(cur_raw);
+            if (!(cur_len > 1e-12f) || !std::isfinite(cur_len)) {
+                continue;
+            }
+            const glm::vec3 cur_n = cur_raw / cur_len;
+            float best_dot = -1.0f;
+            std::size_t best_idx = it->second.size();
+            for (std::size_t ci = 0u; ci < it->second.size(); ++ci) {
+                const float d = glm::dot(it->second[ci], cur_n);
+                if (d >= 0.0f && d > best_dot) {
+                    best_dot = d;
+                    best_idx = ci;
+                }
+            }
+            if (best_idx < it->second.size()) {
+                mesh.normals[vi] = it->second[best_idx];
+            }
+        }
+    }
+
     std::size_t drop_degenerate_faces(TriangleMesh& mesh, const float voxel_size) {
         if (!std::isfinite(voxel_size) || !(voxel_size > 0.0f)) {
             throw std::invalid_argument("drop_degenerate_faces requires finite positive voxel_size");
@@ -416,23 +504,26 @@ namespace geosun::splat::mesh {
     std::size_t merge_close_vertices(
         TriangleMesh& mesh,
         const float merge_dist,
-        std::unordered_set<std::uint64_t>* tracked_edges) {
+        std::unordered_set<std::uint64_t>* tracked_edges,
+        const bool anchor_world_origin) {
         if (!std::isfinite(merge_dist) || !(merge_dist > 0.0f) || mesh.vertices.empty()) {
             return 0u;
         }
         const std::size_t nv = mesh.vertices.size();
         glm::dvec3 origin(0.0);
-        std::size_t finite_count = 0u;
-        for (const auto& v : mesh.vertices) {
-            if (is_finite_vec3(v)) {
-                origin += glm::dvec3(v);
-                ++finite_count;
+        if (!anchor_world_origin) {
+            std::size_t finite_count = 0u;
+            for (const auto& v : mesh.vertices) {
+                if (is_finite_vec3(v)) {
+                    origin += glm::dvec3(v);
+                    ++finite_count;
+                }
             }
+            if (finite_count == 0u) {
+                return 0u;
+            }
+            origin /= static_cast<double>(finite_count);
         }
-        if (finite_count == 0u) {
-            return 0u;
-        }
-        origin /= static_cast<double>(finite_count);
 
         const double cell_size = static_cast<double>(merge_dist);
         const double inv_cell = 1.0 / cell_size;
@@ -815,41 +906,49 @@ namespace geosun::splat::mesh {
         const float edge_factor,
         const float component_factor,
         std::unordered_set<std::uint64_t>* tracked_edges,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const float fixed_ref_edge) {
         if ((!(edge_factor > 0.0f) && !(component_factor > 0.0f)) || mesh.faces.empty()) {
             return 0u;
         }
-        const std::size_t nf = mesh.faces.size();
-        std::vector<float> sq_edges;
-        sq_edges.reserve(nf * 3u);
-        for (const auto& f : mesh.faces) {
-            const glm::vec3& p0 = mesh.vertices[f.x];
-            const glm::vec3& p1 = mesh.vertices[f.y];
-            const glm::vec3& p2 = mesh.vertices[f.z];
-            const glm::vec3 d0 = p1 - p0;
-            const glm::vec3 d1 = p2 - p1;
-            const glm::vec3 d2 = p0 - p2;
-            sq_edges.push_back(glm::dot(d0, d0));
-            sq_edges.push_back(glm::dot(d1, d1));
-            sq_edges.push_back(glm::dot(d2, d2));
+        float long_edge = 0.0f;
+        float min_diag = 0.0f;
+        if (std::isfinite(fixed_ref_edge) && fixed_ref_edge > 0.0f) {
+            long_edge = (edge_factor > 0.0f) ? (fixed_ref_edge * edge_factor) : 0.0f;
+            min_diag = (component_factor > 0.0f) ? (fixed_ref_edge * component_factor) : 0.0f;
+        } else {
+            const std::size_t nf = mesh.faces.size();
+            std::vector<float> sq_edges;
+            sq_edges.reserve(nf * 3u);
+            for (const auto& f : mesh.faces) {
+                const glm::vec3& p0 = mesh.vertices[f.x];
+                const glm::vec3& p1 = mesh.vertices[f.y];
+                const glm::vec3& p2 = mesh.vertices[f.z];
+                const glm::vec3 d0 = p1 - p0;
+                const glm::vec3 d1 = p2 - p1;
+                const glm::vec3 d2 = p0 - p2;
+                sq_edges.push_back(glm::dot(d0, d0));
+                sq_edges.push_back(glm::dot(d1, d1));
+                sq_edges.push_back(glm::dot(d2, d2));
+            }
+            if (sq_edges.empty()) {
+                return 0u;
+            }
+            auto nth_pct = [&](const std::size_t pct) -> float {
+                const std::size_t idx = std::min(sq_edges.size() - 1u, (pct * sq_edges.size()) / 100u);
+                std::nth_element(
+                    sq_edges.begin(),
+                    sq_edges.begin() + static_cast<std::ptrdiff_t>(idx),
+                    sq_edges.end());
+                return sq_edges[idx];
+            };
+            const float sq95 = nth_pct(95u);
+            const float sq55 = nth_pct(55u);
+            long_edge =
+                (edge_factor > 0.0f) ? (std::sqrt(std::max(sq95, 0.0f)) * edge_factor) : 0.0f;
+            min_diag =
+                (component_factor > 0.0f) ? (std::sqrt(std::max(sq55, 0.0f)) * component_factor) : 0.0f;
         }
-        if (sq_edges.empty()) {
-            return 0u;
-        }
-        auto nth_pct = [&](const std::size_t pct) -> float {
-            const std::size_t idx = std::min(sq_edges.size() - 1u, (pct * sq_edges.size()) / 100u);
-            std::nth_element(
-                sq_edges.begin(),
-                sq_edges.begin() + static_cast<std::ptrdiff_t>(idx),
-                sq_edges.end());
-            return sq_edges[idx];
-        };
-        const float sq95 = nth_pct(95u);
-        const float sq55 = nth_pct(55u);
-        const float long_edge =
-            (edge_factor > 0.0f) ? (std::sqrt(std::max(sq95, 0.0f)) * edge_factor) : 0.0f;
-        const float min_diag =
-            (component_factor > 0.0f) ? (std::sqrt(std::max(sq55, 0.0f)) * component_factor) : 0.0f;
 
         std::size_t removed = 0u;
         if (long_edge > 0.0f) {
@@ -959,7 +1058,9 @@ namespace geosun::splat::mesh {
     std::size_t remove_mesh_spikes(
         TriangleMesh& mesh,
         std::unordered_set<std::uint64_t>* tracked_edges,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const float fixed_ref_edge) {
+        const bool use_fixed_ref = std::isfinite(fixed_ref_edge) && fixed_ref_edge > 0.0f;
         std::size_t removed = 0u;
         std::vector<std::uint32_t> incident;
         std::vector<std::uint8_t> dead_face;
@@ -968,25 +1069,32 @@ namespace geosun::splat::mesh {
             const std::size_t nv = mesh.vertices.size();
             const std::size_t cur_nf = mesh.faces.size();
             incident.assign(nv, 0u);
-            edge_lengths.clear();
-            edge_lengths.reserve(cur_nf * 3u);
+            if (!use_fixed_ref) {
+                edge_lengths.clear();
+                edge_lengths.reserve(cur_nf * 3u);
+            }
             for (const auto& f : mesh.faces) {
                 ++incident[f.x];
                 ++incident[f.y];
                 ++incident[f.z];
-                const glm::vec3& p0 = mesh.vertices[f.x];
-                const glm::vec3& p1 = mesh.vertices[f.y];
-                const glm::vec3& p2 = mesh.vertices[f.z];
-                edge_lengths.push_back(glm::length(p1 - p0));
-                edge_lengths.push_back(glm::length(p2 - p1));
-                edge_lengths.push_back(glm::length(p0 - p2));
+                if (!use_fixed_ref) {
+                    const glm::vec3& p0 = mesh.vertices[f.x];
+                    const glm::vec3& p1 = mesh.vertices[f.y];
+                    const glm::vec3& p2 = mesh.vertices[f.z];
+                    edge_lengths.push_back(glm::length(p1 - p0));
+                    edge_lengths.push_back(glm::length(p2 - p1));
+                    edge_lengths.push_back(glm::length(p0 - p2));
+                }
             }
-            const std::size_t mid = edge_lengths.size() / 2u;
-            std::nth_element(
-                edge_lengths.begin(),
-                edge_lengths.begin() + static_cast<std::ptrdiff_t>(mid),
-                edge_lengths.end());
-            const float med_edge = edge_lengths[mid];
+            float med_edge = fixed_ref_edge;
+            if (!use_fixed_ref) {
+                const std::size_t mid = edge_lengths.size() / 2u;
+                std::nth_element(
+                    edge_lengths.begin(),
+                    edge_lengths.begin() + static_cast<std::ptrdiff_t>(mid),
+                    edge_lengths.end());
+                med_edge = edge_lengths[mid];
+            }
 
             dead_face.assign(cur_nf, 0u);
             bool any = false;
@@ -1191,7 +1299,8 @@ namespace geosun::splat::mesh {
         if (options.merge_distance_factor > 0.0f) {
             stats.merged_vertices = merge_close_vertices(
                 mesh, voxel_size * options.merge_distance_factor,
-                rim_ptr != nullptr ? &tracked_rim : nullptr);
+                rim_ptr != nullptr ? &tracked_rim : nullptr,
+                options.deterministic_world_thresholds);
         }
 
         // 2. Drop degenerate faces and duplicate faces SECOND.
@@ -1223,6 +1332,7 @@ namespace geosun::splat::mesh {
         }
 
         // 3b. Optional spurious long-edge / small-diameter debris and dangling spike removal.
+        const float fixed_ref_edge = options.deterministic_world_thresholds ? voxel_size : 0.0f;
         if (options.spurious_edge_factor > 0.0f || options.spurious_component_factor > 0.0f) {
             report(46.0f, "Removing spurious faces and debris components");
             stats.removed_spurious_faces = remove_spurious_faces_and_components(
@@ -1230,7 +1340,8 @@ namespace geosun::splat::mesh {
                 options.spurious_edge_factor,
                 options.spurious_component_factor,
                 rim_ptr != nullptr ? &tracked_rim : nullptr,
-                stop);
+                stop,
+                fixed_ref_edge);
             if (stop.stop_requested()) {
                 return std::unexpected("Cancelled during mesh cleanup");
             }
@@ -1240,7 +1351,8 @@ namespace geosun::splat::mesh {
             stats.removed_spike_faces = remove_mesh_spikes(
                 mesh,
                 rim_ptr != nullptr ? &tracked_rim : nullptr,
-                stop);
+                stop,
+                fixed_ref_edge);
             if (stop.stop_requested()) {
                 return std::unexpected("Cancelled during mesh cleanup");
             }

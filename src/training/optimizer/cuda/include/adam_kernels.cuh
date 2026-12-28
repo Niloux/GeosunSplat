@@ -200,18 +200,22 @@ namespace fast_lfs::optimizer::kernels::adam {
                     const float2 prim_us = C::g1g2_to_us_with_sqrt(m, sqrt_v);
                     us_u[i] = prim_us.x;
                     us_s[i] = prim_us.y;
-                    local_u_min = fminf(local_u_min, prim_us.x);
-                    local_u_max = fmaxf(local_u_max, prim_us.x);
-                    local_s_min = fminf(local_s_min, prim_us.y);
-                    local_s_max = fmaxf(local_s_max, prim_us.y);
+                    if (!C::kReserveZeroCode || prim_us.y > 0.0f) {
+                        local_u_min = fminf(local_u_min, prim_us.x);
+                        local_u_max = fmaxf(local_u_max, prim_us.x);
+                        local_s_min = fminf(local_s_min, prim_us.y);
+                        local_s_max = fmaxf(local_s_max, prim_us.y);
+                    }
                 } else {
                     const float2 prim_us = C::g1g2_to_us(m, v);
                     us_u[i] = prim_us.x;
                     us_s[i] = prim_us.y;
-                    local_u_min = fminf(local_u_min, prim_us.x);
-                    local_u_max = fmaxf(local_u_max, prim_us.x);
-                    local_s_min = fminf(local_s_min, prim_us.y);
-                    local_s_max = fmaxf(local_s_max, prim_us.y);
+                    if (!C::kReserveZeroCode || prim_us.y > 0.0f) {
+                        local_u_min = fminf(local_u_min, prim_us.x);
+                        local_u_max = fmaxf(local_u_max, prim_us.x);
+                        local_s_min = fminf(local_s_min, prim_us.y);
+                        local_s_max = fmaxf(local_s_max, prim_us.y);
+                    }
                 }
             }
             if constexpr (std::is_same_v<ParamT, float>) {
@@ -242,7 +246,7 @@ namespace fast_lfs::optimizer::kernels::adam {
             *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
         }
         const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
-        const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
+        const float q_inv_s = C::kSQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
         if (in_range) {
             const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
@@ -735,10 +739,12 @@ namespace fast_lfs::optimizer::kernels::adam {
                 }
                 us_u[i] = prim_us.x;
                 us_s[i] = prim_us.y;
-                local_u_min = fminf(local_u_min, prim_us.x);
-                local_u_max = fmaxf(local_u_max, prim_us.x);
-                local_s_min = fminf(local_s_min, prim_us.y);
-                local_s_max = fmaxf(local_s_max, prim_us.y);
+                if (!C::kReserveZeroCode || prim_us.y > 0.0f) {
+                    local_u_min = fminf(local_u_min, prim_us.x);
+                    local_u_max = fmaxf(local_u_max, prim_us.x);
+                    local_s_min = fminf(local_s_min, prim_us.y);
+                    local_s_max = fmaxf(local_s_max, prim_us.y);
+                }
             }
             const bool do_axis_clamp =
                 scale_updated && ent.apply_gut_scale_reg && n_attr == 3 &&
@@ -861,11 +867,31 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float s_min = red.z;
         const float s_max = -red.w;
 
-        const float4 new_mm = (u_min > u_max)
-                                  ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
-                                  : make_float4(u_min, u_max, s_min, s_max);
+        const bool all_zero = (u_min > u_max);
+        const bool old_is_zero =
+            (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f);
+        // Bounds hysteresis: retain existing warp bounds while all live values remain inside
+        // and neither range has shrunk by >2x, eliminating redundant bounds writes and
+        // re-quantization drift on unchanged/frozen lanes.
+        bool keep_bounds = false;
+        if (all_zero) {
+            keep_bounds = old_is_zero;
+        } else if (!old_is_zero && old_mm.x <= old_mm.y && old_mm.z <= old_mm.w) {
+            const bool inside =
+                (u_min >= old_mm.x && u_max <= old_mm.y && s_min >= old_mm.z && s_max <= old_mm.w);
+            const bool u_tight_enough =
+                (old_mm.y - old_mm.x) <= 2.0f * fmaxf(u_max - u_min, 1e-2f);
+            const bool s_tight_enough =
+                (old_mm.w - old_mm.z) <= 2.0f * fmaxf(s_max - s_min, 0.25f);
+            keep_bounds = inside && u_tight_enough && s_tight_enough;
+        }
+        const float4 new_mm = keep_bounds
+                                  ? old_mm
+                                  : (all_zero
+                                         ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                                         : make_float4(u_min, u_max, s_min, s_max));
         if (lane == 0) {
-            if (bounds != nullptr) {
+            if (bounds != nullptr && !keep_bounds) {
                 *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
             }
             if (ent.lazy_step != nullptr) {
@@ -873,9 +899,9 @@ namespace fast_lfs::optimizer::kernels::adam {
             }
         }
         const float q_inv_u = C::kQMax / fmaxf(new_mm.y - new_mm.x, geosun::splat::training::joint_adam::kEpsDevice);
-        const float q_inv_s = C::kQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
+        const float q_inv_s = C::kSQMax / fmaxf(new_mm.w - new_mm.z, geosun::splat::training::joint_adam::kEpsDevice);
 
-        if (in_range) {
+        if (in_range && !(keep_bounds && !apply_step)) {
             const int64_t base_cell = static_cast<int64_t>(prim) * n_attr;
             bool encoded_vec4 = false;
             if constexpr (kMaxAttr >= 4) {
@@ -884,23 +910,30 @@ namespace fast_lfs::optimizer::kernels::adam {
                     const auto w1 = C::encode_us_sr_word_scaled(base_cell + 1, us_u[1], us_s[1], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
                     const auto w2 = C::encode_us_sr_word_scaled(base_cell + 2, us_u[2], us_s[2], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
                     const auto w3 = C::encode_us_sr_word_scaled(base_cell + 3, us_u[3], us_s[3], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
-                    if constexpr (BITS == 16) {
-                        reinterpret_cast<uint4*>(packed + base_cell * 4)[0] = make_uint4(w0, w1, w2, w3);
-                    } else {
-                        const uint32_t lo = static_cast<uint32_t>(w0) | (static_cast<uint32_t>(w1) << 16);
-                        const uint32_t hi = static_cast<uint32_t>(w2) | (static_cast<uint32_t>(w3) << 16);
-                        reinterpret_cast<uint2*>(packed + base_cell * 2)[0] = make_uint2(lo, hi);
+                    if (w0 != loaded_words[0] || w1 != loaded_words[1] ||
+                        w2 != loaded_words[2] || w3 != loaded_words[3]) {
+                        if constexpr (BITS == 16) {
+                            reinterpret_cast<uint4*>(packed + base_cell * 4)[0] = make_uint4(w0, w1, w2, w3);
+                        } else {
+                            const uint32_t lo = static_cast<uint32_t>(w0) | (static_cast<uint32_t>(w1) << 16);
+                            const uint32_t hi = static_cast<uint32_t>(w2) | (static_cast<uint32_t>(w3) << 16);
+                            reinterpret_cast<uint2*>(packed + base_cell * 2)[0] = make_uint2(lo, hi);
+                        }
                     }
                     encoded_vec4 = true;
                 }
             }
             if (!encoded_vec4) {
+                auto* const cw = reinterpret_cast<typename C::CellWord*>(packed) + base_cell;
 #pragma unroll
                 for (int i = 0; i < kMaxAttr; ++i) {
                     if (i >= row)
                         break;
-                    C::encode_us_sr_scaled(packed, base_cell + i,
-                                           us_u[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    const auto w = C::encode_us_sr_word_scaled(
+                        base_cell + i, us_u[i], us_s[i], new_mm.x, new_mm.z, q_inv_u, q_inv_s, sr_seed);
+                    if (w != loaded_words[i]) {
+                        cw[i] = w;
+                    }
                 }
             }
         }
@@ -1037,6 +1070,18 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int p = bidx * kBS + lane;
         const bool valid = p < n_prims;
 
+        if constexpr (C::kReserveZeroCode) {
+            // Reserved code 0 decodes to exact (m=0, v=0) under any warp bounds;
+            // zeroing flagged rows never widens bounds or disturbs active neighbors.
+            if (valid && flags[p] != 0) {
+                auto* const cw = reinterpret_cast<typename C::CellWord*>(packed) + static_cast<int64_t>(p) * n_attr;
+                for (int a = 0; a < n_attr; ++a) {
+                    cw[a] = static_cast<typename C::CellWord>(0u);
+                }
+            }
+            return;
+        }
+
         const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
         const float4 new_mm = joint_expand_bounds_include_zero(old_mm);
 
@@ -1107,10 +1152,12 @@ namespace fast_lfs::optimizer::kernels::adam {
             const int64_t base_cell = static_cast<int64_t>(p) * n_attr;
             for (int a = 0; a < n_attr; ++a) {
                 const float2 us = C::decode_us(packed, base_cell + a, row_mm);
-                local_u_min = fminf(local_u_min, us.x);
-                local_u_max = fmaxf(local_u_max, us.x);
-                local_s_min = fminf(local_s_min, us.y);
-                local_s_max = fmaxf(local_s_max, us.y);
+                if (!C::kReserveZeroCode || us.y > 0.0f) {
+                    local_u_min = fminf(local_u_min, us.x);
+                    local_u_max = fmaxf(local_u_max, us.x);
+                    local_s_min = fminf(local_s_min, us.y);
+                    local_s_max = fmaxf(local_s_max, us.y);
+                }
             }
         }
 
@@ -1159,6 +1206,16 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int p = bidx * kBS + lane;
         if (bidx * kBS >= end_prim)
             return;
+
+        if constexpr (C::kReserveZeroCode) {
+            if (p < n_prims && p >= start_prim && p < end_prim) {
+                auto* const cw = reinterpret_cast<typename C::CellWord*>(packed) + static_cast<int64_t>(p) * n_attr;
+                for (int a = 0; a < n_attr; ++a) {
+                    cw[a] = static_cast<typename C::CellWord>(0u);
+                }
+            }
+            return;
+        }
 
         const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
         const float4 new_mm = joint_expand_bounds_include_zero(old_mm);

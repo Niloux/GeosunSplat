@@ -80,7 +80,7 @@ namespace geosun::splat::training {
 
     void MRNF::ensure_peak_rows() {
         using namespace geosun::splat::core;
-        const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        const size_t n = _splat_data ? _splat_data->active_trainable_count() : 0;
         const bool track_history = peak_rows_on();
         if (!track_history) {
             _blend_peak_scale = 1.0;
@@ -107,7 +107,7 @@ namespace geosun::splat::training {
     }
 
     geosun::splat::core::Tensor MRNF::blend_peak_scratch(const int /*iter*/) {
-        if (!_params || !_splat_data || _splat_data->size() == 0) {
+        if (!_params || !_splat_data || _splat_data->active_trainable_count() == 0) {
             return {};
         }
         ensure_peak_rows();
@@ -117,12 +117,13 @@ namespace geosun::splat::training {
     // After the backward: folds the step's peak into the running peak, which halves every
     // peak_half_life_steps(), and counts the step as a render where the splat was seen.
     void MRNF::fold_blend_peak(const bool clear_step_peak) {
-        const size_t n = static_cast<size_t>(_splat_data->size());
+        const size_t n = _splat_data->active_trainable_count();
+        const size_t total_n = static_cast<size_t>(_splat_data->size());
         if (n == 0 || _blend_peak.numel() != n || _step_blend_peak.numel() != n || _renders.numel() != n) {
             return;
         }
         const double decay_d = std::pow(0.5, 1.0 / peak_half_life_steps());
-        if (_has_step_vis_gids && _step_vis_gids_model_size == n &&
+        if (_has_step_vis_gids && _step_vis_gids_model_size == total_n &&
             _blend_peak.device() == geosun::splat::core::Device::CUDA) {
             if (_blend_peak_scale * decay_d < 1e-4) {
                 flush_blend_peak_scale();

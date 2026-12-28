@@ -77,7 +77,8 @@ namespace gsplat_lfs {
             const int32_t* __restrict__ vis_gids,
             const uint32_t active_n,
             float* __restrict__ dirs_out,
-            float* __restrict__ colors_out) {
+            float* __restrict__ colors_out,
+            const uint32_t sb_active_count) {
             __shared__ float s_V[9];
             __shared__ float s_t[3];
             __shared__ float s_campos[3];
@@ -132,7 +133,7 @@ namespace gsplat_lfs {
                 cg = fmaxf(cg, 0.0f);
                 cb = fmaxf(cb, 0.0f);
                 const float dir_sq = dx * dx + dy * dy + dz * dz;
-                if (dir_sq > 1e-12f) {
+                if (dir_sq > 1e-12f && (sb_active_count == 0u || g < sb_active_count)) {
                     const float inv_len = rsqrtf(dir_sq);
                     const float vx = dx * inv_len;
                     const float vy = dy * inv_len;
@@ -225,7 +226,8 @@ namespace gsplat_lfs {
                                         const float* gf, float* gm, float* gq, float* gs,
                                         const float* splat_normal_prior,
                                         uint32_t N, uint32_t C, uint32_t channels, CameraModelType /*model*/,
-                                        const int32_t* radii, const int32_t* vis_gids) {
+                                        const int32_t* radii, const int32_t* vis_gids,
+                                        const uint32_t active_trainable_count) {
             if (channels != 8)
                 return;
             constexpr uint32_t kColorStride = splat_color_stride_for_channels(8u);
@@ -263,6 +265,11 @@ namespace gsplat_lfs {
                     return;
             }
             const uint32_t g = (vis_gids != nullptr) ? static_cast<uint32_t>(vis_gids[i]) : (i % N);
+            if constexpr (Backward) {
+                if (active_trainable_count > 0u && g >= active_trainable_count) {
+                    return;
+                }
+            }
             const float* v = (C == 1u) ? s_v0 : (views + (i / N) * 16);
             const mat3 V = camera_rotation(v);
             (void)gm;
@@ -344,17 +351,19 @@ namespace gsplat_lfs {
         if (!N || !C)
             return;
         features_kernel<false><<<(N * C + 255) / 256, 256, 0, stream>>>(
-            m, q, s, v, f, nullptr, nullptr, nullptr, nullptr, nullptr, N, C, channels, model, radii, vis_gids);
+            m, q, s, v, f, nullptr, nullptr, nullptr, nullptr, nullptr, N, C, channels, model, radii, vis_gids, 0u);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.forward");
     }
     void geometry_features_bwd(const float* m, const float* q, const float* s, const float* v,
                                const float* gf, float* gm, float* gq,
                                uint32_t N, uint32_t C, uint32_t channels, CameraModelType model, cudaStream_t stream,
-                               const int32_t* vis_gids, float* gs, const float* splat_normal_prior) {
+                               const int32_t* vis_gids, float* gs, const float* splat_normal_prior,
+                               const uint32_t active_trainable_count) {
         if (!N || !C)
             return;
         features_kernel<true><<<(N * C + 255) / 256, 256, 0, stream>>>(
-            m, q, s, v, nullptr, gf, gm, gq, gs, splat_normal_prior, N, C, channels, model, nullptr, vis_gids);
+            m, q, s, v, nullptr, gf, gm, gq, gs, splat_normal_prior, N, C, channels, model, nullptr, vis_gids,
+            active_trainable_count);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.backward");
     }
     void flatten_scale_grad(const float* s, float* gs, uint32_t N, float weight, cudaStream_t stream,
@@ -393,7 +402,8 @@ namespace gsplat_lfs {
         const uint32_t channels,
         float* dirs_out,
         float* colors_out,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const uint32_t sb_active_count) {
         if (active_n == 0u) {
             return;
         }
@@ -402,7 +412,7 @@ namespace gsplat_lfs {
         auto launch = [&]<bool kUseSb, uint32_t kCh>() {
             eval_visible_splat_features_fwd_kernel<kUseSb, kCh><<<blocks, 256u, 0, stream>>>(
                 means, quats, scales, sh0, sb_params, sb_lobes, viewmat, radii, vis_gids,
-                active_n, dirs_out, colors_out);
+                active_n, dirs_out, colors_out, sb_active_count);
             LFS_CUDA_LAUNCH_CHECK(stream, "gut.eval_visible_splat_features_fwd");
         };
         if (channels == 8u) {

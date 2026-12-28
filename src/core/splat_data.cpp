@@ -266,6 +266,7 @@ namespace geosun::splat::core {
         copy._opacity = copied(_opacity, "splat.opacity");
         copy._sb_params = copied(_sb_params, "splat.sb_params");
         copy._sb_lobes = _sb_lobes;
+        copy._active_trainable_count = _active_trainable_count;
         copy._densification_info = copied(_densification_info, "splat.densification_info");
         copy._max_screen_share = copied(_max_screen_share, "splat.max_screen_share");
         copy._deleted = copied(_deleted, "splat.deleted_mask");
@@ -316,6 +317,7 @@ namespace geosun::splat::core {
         copy._opacity = clone_tensor(_opacity);
         copy._sb_params = clone_tensor(_sb_params);
         copy._sb_lobes = _sb_lobes;
+        copy._active_trainable_count = _active_trainable_count;
         copy._densification_info = clone_tensor(_densification_info);
         copy._max_screen_share = clone_tensor(_max_screen_share);
         copy._deleted = clone_tensor(_deleted);
@@ -342,6 +344,7 @@ namespace geosun::splat::core {
           _opacity(std::move(other._opacity)),
           _sb_params(std::move(other._sb_params)),
           _sb_lobes(other._sb_lobes),
+          _active_trainable_count(other._active_trainable_count),
           _densification_info(std::move(other._densification_info)),
           _max_screen_share(std::move(other._max_screen_share)),
           _deleted(std::move(other._deleted)),
@@ -368,6 +371,7 @@ namespace geosun::splat::core {
         other._max_sh_degree = 0;
         other._scene_scale = 0.0f;
         other._sb_lobes = 0;
+        other._active_trainable_count = 0;
         other._deleted_count.store(0, std::memory_order_relaxed);
         other._deleted_mask_version.store(0, std::memory_order_relaxed);
         other._param_layout_generation = 0;
@@ -390,6 +394,8 @@ namespace geosun::splat::core {
             _sb_params = std::move(other._sb_params);
             _sb_lobes = other._sb_lobes;
             other._sb_lobes = 0;
+            _active_trainable_count = other._active_trainable_count;
+            other._active_trainable_count = 0;
             _densification_info = std::move(other._densification_info);
             _max_screen_share = std::move(other._max_screen_share);
             _deleted = std::move(other._deleted);
@@ -420,6 +426,210 @@ namespace geosun::splat::core {
             other._param_layout_generation = 0;
         }
         return *this;
+    }
+
+    void SplatData::append_frozen_tail(const SplatData& proxy_sh0) {
+        if (has_frozen_tail()) {
+            strip_frozen_tail();
+        }
+        const size_t n_proxy = static_cast<size_t>(proxy_sh0.size());
+        if (n_proxy == 0u) {
+            return;
+        }
+        if (_max_sh_degree > 0 || (_shN.is_valid() && _shN.numel() > 0)) {
+            throw std::invalid_argument(
+                "SplatData::append_frozen_tail requires an SH0-only model (_max_sh_degree == 0 and empty shN)");
+        }
+        const size_t n_active = static_cast<size_t>(size());
+        if (n_active == 0u || !_means.is_valid()) {
+            throw std::invalid_argument("SplatData::append_frozen_tail requires non-empty active splats");
+        }
+        if (!proxy_sh0._means.is_valid() || !proxy_sh0._sh0.is_valid() ||
+            !proxy_sh0._scaling.is_valid() || !proxy_sh0._rotation.is_valid() ||
+            !proxy_sh0._opacity.is_valid()) {
+            throw std::invalid_argument("SplatData::append_frozen_tail: proxy_sh0 has invalid attribute tensors");
+        }
+
+        const Device dst_dev = _means.device();
+        auto normalize_src = [dst_dev, n_proxy](const Tensor& src, const Tensor& dst_ref) -> Tensor {
+            Tensor t = src.device() == dst_dev ? src : src.to(dst_dev);
+            if (t.dtype() != dst_ref.dtype()) {
+                t = t.to(dst_ref.dtype());
+            }
+            if (!t.is_contiguous()) {
+                t = t.contiguous();
+            }
+            if (dst_ref.ndim() == 3 && t.ndim() == 2 && t.shape()[0] == n_proxy && t.shape()[1] == 3u) {
+                t = t.unsqueeze(1).contiguous();
+            } else if (dst_ref.ndim() == 2 && t.ndim() == 3 && t.shape()[0] == n_proxy &&
+                       t.shape()[1] == 1u && t.shape()[2] == 3u) {
+                t = t.squeeze(1).contiguous();
+            } else if (dst_ref.ndim() == 2 && dst_ref.shape()[1] == 1u && t.ndim() == 1 &&
+                       t.shape()[0] == n_proxy) {
+                t = t.unsqueeze(-1).contiguous();
+            } else if (dst_ref.ndim() == 1 && t.ndim() == 2 && t.shape()[0] == n_proxy &&
+                       t.shape()[1] == 1u) {
+                t = t.squeeze(-1).contiguous();
+            }
+            if (t.ndim() != dst_ref.ndim() || t.shape()[0] != n_proxy) {
+                throw std::invalid_argument(std::format(
+                    "SplatData::append_frozen_tail: proxy tensor shape {} incompatible with {}",
+                    t.shape().str(), dst_ref.shape().str()));
+            }
+            for (size_t d = 1; d < dst_ref.ndim(); ++d) {
+                if (t.shape()[d] != dst_ref.shape()[d]) {
+                    throw std::invalid_argument(std::format(
+                        "SplatData::append_frozen_tail: proxy tensor shape {} incompatible with {}",
+                        t.shape().str(), dst_ref.shape().str()));
+                }
+            }
+            return t;
+        };
+
+        FrozenTailSnapshot tail;
+        tail.means = normalize_src(proxy_sh0._means, _means);
+        tail.sh0 = normalize_src(proxy_sh0._sh0, _sh0);
+        tail.scaling = normalize_src(proxy_sh0._scaling, _scaling);
+        tail.rotation = normalize_src(proxy_sh0._rotation, _rotation);
+        tail.opacity = normalize_src(proxy_sh0._opacity, _opacity);
+        tail.count = n_proxy;
+        reattach_frozen_tail(std::move(tail));
+    }
+
+    SplatData::FrozenTailSnapshot SplatData::detach_frozen_tail() {
+        FrozenTailSnapshot snap;
+        if (!has_frozen_tail()) {
+            return snap;
+        }
+        const size_t n_active = _active_trainable_count;
+        const size_t n_total = static_cast<size_t>(size());
+        const size_t n_tail = n_total - n_active;
+
+        snap.means = _means.slice(0, n_active, n_total).contiguous().clone();
+        snap.sh0 = _sh0.slice(0, n_active, n_total).contiguous().clone();
+        snap.scaling = _scaling.slice(0, n_active, n_total).contiguous().clone();
+        snap.rotation = _rotation.slice(0, n_active, n_total).contiguous().clone();
+        snap.opacity = _opacity.slice(0, n_active, n_total).contiguous().clone();
+        snap.count = n_tail;
+
+        _means.truncate_rows(n_active);
+        _sh0.truncate_rows(n_active);
+        _scaling.truncate_rows(n_active);
+        _rotation.truncate_rows(n_active);
+        _opacity.truncate_rows(n_active);
+        if (_deleted.is_valid() && _deleted.ndim() == 1 && _deleted.numel() == n_total) {
+            _deleted.truncate_rows(n_active);
+            notify_deleted_mask_changed();
+        }
+        _active_trainable_count = 0u;
+        invalidate_chunk_aabb();
+        invalidate_chunk_max_log_scale();
+        return snap;
+    }
+
+    void SplatData::reattach_frozen_tail(FrozenTailSnapshot&& tail) {
+        if (tail.empty()) {
+            return;
+        }
+        if (_max_sh_degree > 0 || (_shN.is_valid() && _shN.numel() > 0)) {
+            throw std::invalid_argument(
+                "SplatData::reattach_frozen_tail requires an SH0-only model (_max_sh_degree == 0 and empty shN)");
+        }
+        if (has_frozen_tail()) {
+            strip_frozen_tail();
+        }
+        const size_t n_active = static_cast<size_t>(size());
+        const size_t n_tail = tail.count;
+        const size_t n_total = n_active + n_tail;
+        if (n_active == 0u || !_means.is_valid()) {
+            throw std::invalid_argument("SplatData::reattach_frozen_tail requires non-empty active splats");
+        }
+        const cudaStream_t stream = getCurrentCUDAStream();
+
+        auto append_rows = [n_active, n_tail, n_total, stream](Tensor& dst, const Tensor& src_in, const char* name) {
+            Tensor src = src_in.device() == dst.device() ? src_in : src_in.to(dst.device());
+            if (!src.is_contiguous()) {
+                src = src.contiguous();
+            }
+            if (dst.capacity() >= n_total && !dst.is_external_storage()) {
+                dst.sync_to_stream(stream);
+                src.sync_to_stream(stream);
+                dst.append_zeros(n_tail);
+                dst.slice(0, n_active, n_total).copy_from(src);
+                dst.set_stream(stream);
+                return;
+            }
+            if (dst.device() == Device::CUDA && !dst.is_external_storage()) {
+                auto dims = dst.shape().dims();
+                dims[0] = n_total;
+                const size_t new_cap = std::max(dst.capacity(), n_total);
+                Tensor grown = Tensor::zeros_direct(TensorShape(dims), new_cap, Device::CUDA, dst.dtype());
+                grown.set_stream(stream);
+                dst.sync_to_stream(stream);
+                src.sync_to_stream(stream);
+                if (n_active > 0u) {
+                    grown.slice(0, 0, n_active).copy_from(dst);
+                }
+                grown.slice(0, n_active, n_total).copy_from(src);
+                grown.set_name(name);
+                dst = std::move(grown);
+                return;
+            }
+            Tensor cat = Tensor::cat({dst, src}, 0);
+            cat.set_name(name);
+            dst = std::move(cat);
+        };
+
+        append_rows(_means, tail.means, "splat.positions");
+        append_rows(_sh0, tail.sh0, "splat.sh0");
+        append_rows(_scaling, tail.scaling, "splat.scaling");
+        append_rows(_rotation, tail.rotation, "splat.rotation");
+        append_rows(_opacity, tail.opacity, "splat.opacity");
+
+        if (_deleted.is_valid() && _deleted.ndim() == 1 && _deleted.numel() == n_active) {
+            if (_deleted.capacity() >= n_total && !_deleted.is_external_storage()) {
+                _deleted.append_zeros(n_tail);
+            } else if (_deleted.device() == Device::CUDA && !_deleted.is_external_storage()) {
+                const size_t new_cap = std::max(_deleted.capacity(), n_total);
+                Tensor grown = Tensor::zeros_direct(TensorShape({n_total}), new_cap, Device::CUDA, _deleted.dtype());
+                grown.set_stream(stream);
+                _deleted.sync_to_stream(stream);
+                if (n_active > 0u) {
+                    grown.slice(0, 0, n_active).copy_from(_deleted);
+                }
+                grown.set_name("splat.deleted_mask");
+                _deleted = std::move(grown);
+            } else {
+                Tensor pad = Tensor::zeros({n_tail}, _deleted.device(), _deleted.dtype());
+                _deleted = Tensor::cat({_deleted, pad}, 0);
+                _deleted.set_name("splat.deleted_mask");
+            }
+            notify_deleted_mask_changed();
+        }
+
+        _active_trainable_count = n_active;
+        note_param_layout_changed();
+        tail = {};
+    }
+
+    void SplatData::strip_frozen_tail() {
+        if (!has_frozen_tail()) {
+            return;
+        }
+        const size_t n_active = _active_trainable_count;
+        const size_t n_total = static_cast<size_t>(size());
+        _means.truncate_rows(n_active);
+        _sh0.truncate_rows(n_active);
+        _scaling.truncate_rows(n_active);
+        _rotation.truncate_rows(n_active);
+        _opacity.truncate_rows(n_active);
+        if (_deleted.is_valid() && _deleted.ndim() == 1 && _deleted.numel() == n_total) {
+            _deleted.truncate_rows(n_active);
+            notify_deleted_mask_changed();
+        }
+        _active_trainable_count = 0u;
+        invalidate_chunk_aabb();
+        invalidate_chunk_max_log_scale();
     }
 
     // ========== COMPUTED GETTERS ==========
@@ -789,10 +999,12 @@ namespace geosun::splat::core {
                 static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE,
                 dtype_name(sb_params.dtype()), sb_params.shape().str()));
         }
-        if (_means.is_valid() && sb_params.shape()[0] != size()) {
+        if (_means.is_valid() &&
+            sb_params.shape()[0] != size() &&
+            sb_params.shape()[0] != active_trainable_count()) {
             throw std::invalid_argument(std::format(
-                "Spherical Beta row count ({}) does not match splat count ({})",
-                sb_params.shape()[0], size()));
+                "Spherical Beta row count ({}) does not match splat count ({} total, {} active)",
+                sb_params.shape()[0], size(), active_trainable_count()));
         }
         Tensor cuda_sb = sb_params.device() == Device::CUDA ? std::move(sb_params) : sb_params.cuda();
         if (cuda_sb.dtype() != DataType::Float16) {
@@ -835,7 +1047,7 @@ namespace geosun::splat::core {
             throw std::invalid_argument(std::format(
                 "Spherical Beta supports at most {} lobes (got {})", MAX_SB_LOBES, sb_lobes));
         }
-        const size_t n = _means.is_valid() ? static_cast<size_t>(_means.shape()[0]) : 0;
+        const size_t n = _means.is_valid() ? active_trainable_count() : 0u;
         const size_t cols = static_cast<size_t>(sb_lobes) * SB_PARAMS_PER_LOBE;
         const size_t capacity = _means.is_valid() ? std::max<size_t>(_means.capacity(), n) : n;
         Tensor device = Tensor::zeros_direct(
@@ -1078,6 +1290,7 @@ namespace geosun::splat::core {
             return 0;
         }
 
+        ScopedFrozenTailDetach frozen_tail_guard(this);
         const size_t old_size = size();
 
         // Validate mask dimensions match data
@@ -1242,6 +1455,11 @@ namespace geosun::splat::core {
     } // namespace
 
     void SplatData::serialize(std::ostream& os) const {
+        if (has_frozen_tail()) {
+            throw std::runtime_error(
+                "SplatData::serialize: cannot serialize model while frozen proxy tail is attached; "
+                "detach or strip frozen tail first");
+        }
         const bool write_spherical_beta = has_spherical_beta();
         const uint32_t version =
             write_spherical_beta ? SPLAT_DATA_VERSION : SPLAT_DATA_VERSION_NO_SPHERICAL_BETA;

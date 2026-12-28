@@ -31,8 +31,19 @@ namespace geosun::splat::training::joint_adam {
 
     [[nodiscard]] inline bool stochastic_rounding_enabled() noexcept {
         static const bool enabled = [] {
+#ifdef _WIN32
+            char* raw = nullptr;
+            std::size_t len = 0;
+            if (_dupenv_s(&raw, &len, "GSPLAT_ADAM_SR") != 0 || raw == nullptr) {
+                return true;
+            }
+            const bool result = (raw[0] != '0');
+            std::free(raw);
+            return result;
+#else
             const char* v = std::getenv("GSPLAT_ADAM_SR");
             return v == nullptr || v[0] != '0';
+#endif
         }();
         return enabled;
     }
@@ -64,12 +75,18 @@ namespace geosun::splat::training::joint_adam {
     }
 
     /// Host-side codec (mirrors device math in joint_adam_codec.cuh).
+    /// For BITS == 8, s_q == 0 is reserved for exact zero (m=0, v=0) regardless of
+    /// block bounds, and s_q in [1..255] linearly spans nonzero [smin, smax]
+    /// (254 intervals, ~1.5% relative step even when active and inactive lanes share a warp).
     template <int BITS>
     struct Codec {
         static_assert(BITS == 8 || BITS == 16, "joint Adam codec supports 8 or 16 bits");
         static constexpr int kBits = BITS;
+        static constexpr bool kReserveZeroCode = (BITS == 8);
         static constexpr float kQMax = static_cast<float>((1 << BITS) - 1);
         static constexpr float kInvQMax = 1.0f / kQMax;
+        static constexpr float kSQMax = kReserveZeroCode ? static_cast<float>((1 << BITS) - 2) : kQMax;
+        static constexpr float kInvSQMax = 1.0f / kSQMax;
         static constexpr int kBytesPerCell = (BITS == 16) ? 4 : 2;
 
         // Host mirror of device fast-path thresholds (log1p/expm1 near 0;
@@ -91,6 +108,11 @@ namespace geosun::splat::training::joint_adam {
         }
 
         static void us_to_g1g2(float u, float log_s, float& g1, float& g2) {
+            if (log_s <= 0.0f) {
+                g1 = 0.0f;
+                g2 = 0.0f;
+                return;
+            }
             const float sqrt_g2 = inverse_sqrt_g2(log_s);
             g2 = sqrt_g2 * sqrt_g2;
             // Mixed-sign block bounds need not quantize u=0 exactly. With no
@@ -102,17 +124,23 @@ namespace geosun::splat::training::joint_adam {
         static void decode_us(const std::uint8_t* packed, std::size_t idx,
                               float umin, float umax, float smin, float smax,
                               float& u, float& log_s) {
-            float u_q = 0.0f, s_q = 0.0f;
             if constexpr (BITS == 16) {
                 const auto* p = reinterpret_cast<const std::uint16_t*>(packed);
-                u_q = static_cast<float>(p[idx * 2 + 0]);
-                s_q = static_cast<float>(p[idx * 2 + 1]);
+                const float u_q = static_cast<float>(p[idx * 2 + 0]);
+                const float s_q = static_cast<float>(p[idx * 2 + 1]);
+                u = umin + (umax - umin) * (u_q * kInvQMax);
+                log_s = smin + (smax - smin) * (s_q * kInvSQMax);
             } else {
-                u_q = static_cast<float>(packed[idx * 2 + 0]);
-                s_q = static_cast<float>(packed[idx * 2 + 1]);
+                const std::uint8_t u_qb = packed[idx * 2 + 0];
+                const std::uint8_t s_qb = packed[idx * 2 + 1];
+                if (s_qb == 0u) {
+                    u = 0.0f;
+                    log_s = 0.0f;
+                    return;
+                }
+                u = umin + (umax - umin) * (static_cast<float>(u_qb) * kInvQMax);
+                log_s = smin + (smax - smin) * (static_cast<float>(s_qb - 1u) * kInvSQMax);
             }
-            u = umin + (umax - umin) * (u_q * kInvQMax);
-            log_s = smin + (smax - smin) * (s_q * kInvQMax);
         }
 
         static void decode_g1g2(const std::uint8_t* packed, std::size_t idx,
@@ -127,17 +155,24 @@ namespace geosun::splat::training::joint_adam {
         static void encode_us(std::uint8_t* packed, std::size_t idx,
                               float u_val, float log_s_val,
                               float umin, float umax, float smin, float smax) {
+            if constexpr (kReserveZeroCode) {
+                if (!(log_s_val > 0.0f)) {
+                    packed[idx * 2 + 0] = 0u;
+                    packed[idx * 2 + 1] = 0u;
+                    return;
+                }
+            }
             const float inv_u = 1.0f / std::max(umax - umin, kEps);
             const float inv_s = 1.0f / std::max(smax - smin, kEps);
             const float u_qf = std::min(std::max(std::round(kQMax * (u_val - umin) * inv_u), 0.0f), kQMax);
-            const float s_qf = std::min(std::max(std::round(kQMax * (log_s_val - smin) * inv_s), 0.0f), kQMax);
+            const float s_qf = std::min(std::max(std::round(kSQMax * (log_s_val - smin) * inv_s), 0.0f), kSQMax);
             if constexpr (BITS == 16) {
                 auto* p = reinterpret_cast<std::uint16_t*>(packed);
                 p[idx * 2 + 0] = static_cast<std::uint16_t>(u_qf);
                 p[idx * 2 + 1] = static_cast<std::uint16_t>(s_qf);
             } else {
                 packed[idx * 2 + 0] = static_cast<std::uint8_t>(u_qf);
-                packed[idx * 2 + 1] = static_cast<std::uint8_t>(s_qf);
+                packed[idx * 2 + 1] = static_cast<std::uint8_t>(1u + static_cast<std::uint32_t>(s_qf));
             }
         }
 
@@ -149,28 +184,35 @@ namespace geosun::splat::training::joint_adam {
                 encode_us(packed, idx, u_val, log_s_val, umin, umax, smin, smax);
                 return;
             }
+            if constexpr (kReserveZeroCode) {
+                if (!(log_s_val > 0.0f)) {
+                    packed[idx * 2 + 0] = 0u;
+                    packed[idx * 2 + 1] = 0u;
+                    return;
+                }
+            }
             const float inv_u = 1.0f / std::max(umax - umin, kEps);
             const float inv_s = 1.0f / std::max(smax - smin, kEps);
             const float nu = kQMax * (u_val - umin) * inv_u;
-            const float ns = kQMax * (log_s_val - smin) * inv_s;
-            auto q_sr = [](const float nval, const float r) -> float {
+            const float ns = kSQMax * (log_s_val - smin) * inv_s;
+            auto q_sr = [](const float nval, const float r, const float qmax) -> float {
                 if (nval <= 0.0f)
                     return 0.0f;
-                if (nval >= kQMax)
-                    return kQMax;
-                return std::min(std::floor(nval + r), kQMax);
+                if (nval >= qmax)
+                    return qmax;
+                return std::min(std::floor(nval + r), qmax);
             };
             const float ru = host_sr_uniform01(static_cast<std::uint64_t>(idx) * 2ull, seed);
             const float rs = host_sr_uniform01(static_cast<std::uint64_t>(idx) * 2ull + 1ull, seed);
-            const float u_qf = q_sr(nu, ru);
-            const float s_qf = q_sr(ns, rs);
+            const float u_qf = q_sr(nu, ru, kQMax);
+            const float s_qf = q_sr(ns, rs, kSQMax);
             if constexpr (BITS == 16) {
                 auto* p = reinterpret_cast<std::uint16_t*>(packed);
                 p[idx * 2 + 0] = static_cast<std::uint16_t>(u_qf);
                 p[idx * 2 + 1] = static_cast<std::uint16_t>(s_qf);
             } else {
                 packed[idx * 2 + 0] = static_cast<std::uint8_t>(u_qf);
-                packed[idx * 2 + 1] = static_cast<std::uint8_t>(s_qf);
+                packed[idx * 2 + 1] = static_cast<std::uint8_t>(1u + static_cast<std::uint32_t>(s_qf));
             }
         }
 
@@ -183,6 +225,8 @@ namespace geosun::splat::training::joint_adam {
         }
 
         /// Reduce bounds over `n` (g1,g2) pairs; writes float4-style out[4].
+        /// For BITS == 8, zero-variance cells (log_s <= 0) are excluded so they
+        /// never widen [smin, smax] or [umin, umax].
         static void reduce_bounds(const float* g1, const float* g2, std::size_t n,
                                   float out[4]) {
             if (n == 0) {
@@ -193,15 +237,24 @@ namespace geosun::splat::training::joint_adam {
             for (std::size_t i = 0; i < n; ++i) {
                 float u = 0.0f, log_s = 0.0f;
                 g1g2_to_us(g1[i], g2[i], u, log_s);
+                if constexpr (kReserveZeroCode) {
+                    if (!(log_s > 0.0f)) {
+                        continue;
+                    }
+                }
                 umin = std::min(umin, u);
                 umax = std::max(umax, u);
                 smin = std::min(smin, log_s);
                 smax = std::max(smax, log_s);
             }
-            out[0] = umin;
-            out[1] = umax;
-            out[2] = smin;
-            out[3] = smax;
+            if (umin > umax) {
+                out[0] = out[1] = out[2] = out[3] = 0.0f;
+            } else {
+                out[0] = umin;
+                out[1] = umax;
+                out[2] = smin;
+                out[3] = smax;
+            }
         }
     };
 

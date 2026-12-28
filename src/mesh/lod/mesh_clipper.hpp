@@ -48,4 +48,18 @@ namespace geosun::splat::mesh {
         double y_hi,
         std::stop_token stop = {});
 
+    // Clips a halo-padded mesh strictly to the axis-aligned XY box `[x_lo, x_hi] x [y_lo, y_hi]`
+    // using exact double-precision ordered-endpoint plane intersection so adjacent macro-tiles
+    // sharing a cut plane share bit-identical boundary vertices, edges, and pre-clip normals.
+    // Polygons lying wholly on `x_lo` or `y_lo` are kept; polygons lying wholly on `x_hi` or
+    // `y_hi` are routed to the neighboring tile (half-open ownership, zero duplicate faces).
+    // Returns an empty `ClippedCell::mesh` (not an error) if no faces intersect the box.
+    [[nodiscard]] std::expected<ClippedCell, std::string> clip_mesh_to_xy_box(
+        const TriangleMesh& halo_mesh_with_normals,
+        double x_lo,
+        double x_hi,
+        double y_lo,
+        double y_hi,
+        std::stop_token stop = {});
+
 } // namespace geosun::splat::mesh

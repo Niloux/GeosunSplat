@@ -93,9 +93,17 @@ namespace geosun::splat::io {
         constexpr std::size_t kMinBudgetBytes = std::size_t{256} << 20;
         constexpr std::size_t kMinSafetyReserveBytes = std::size_t{3} << 30;
         constexpr std::size_t kTransientGpuReserveBytes = std::size_t{4} << 30;
+        constexpr std::size_t kLowRamThresholdBytes = std::size_t{40} << 30;
+        constexpr std::size_t kLowRamImageCacheCapBytes = std::size_t{6} << 30;
 
-        const std::size_t max_budget =
+        std::size_t max_budget =
             static_cast<std::size_t>(static_cast<double>(input.total_physical_bytes) * 0.45);
+        if (input.total_physical_bytes <= kLowRamThresholdBytes) {
+            const std::size_t low_ram_cap = std::min(
+                kLowRamImageCacheCapBytes,
+                input.total_physical_bytes / 4u);
+            max_budget = std::min(max_budget, low_ram_cap);
+        }
         const std::size_t min_budget =
             std::min(kMinBudgetBytes, input.total_physical_bytes / 16u);
 
@@ -834,9 +842,11 @@ namespace geosun::splat::io {
             cudaEvent_t done = nullptr;
         };
         static constexpr size_t kPinnedUploadSlots = 32;
+        static constexpr size_t kMaxTotalPinnedUploadBytes = 256ull * 1024ull * 1024ull;
         mutable std::mutex pinned_upload_mutex_;
         mutable std::deque<PinnedUploadSlot> pinned_upload_slots_;
         mutable size_t pinned_upload_allocated_ = 0;
+        mutable size_t pinned_upload_bytes_ = 0;
         geosun::splat::core::Tensor upload_bytes_pinned_async(
             const void* src, size_t nbytes,
             const geosun::splat::core::TensorShape& shape,

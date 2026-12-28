@@ -70,6 +70,12 @@ namespace geosun::splat::mesh {
         if (!std::isfinite(tile_size) || tile_size < 0.0f) {
             return std::unexpected("tile_size must be finite and >= 0");
         }
+        if (!std::isfinite(macro_tile_size) || macro_tile_size < 0.0f) {
+            return std::unexpected("macro_tile_size must be finite and >= 0");
+        }
+        if (!std::isfinite(tile_halo_m) || tile_halo_m < 0.0f) {
+            return std::unexpected("tile_halo_m must be finite and >= 0");
+        }
         if (!std::isfinite(texel_size) || texel_size < 0.0f) {
             return std::unexpected("texel_size must be finite and >= 0");
         }

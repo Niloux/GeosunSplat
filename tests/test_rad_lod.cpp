@@ -1,0 +1,846 @@
+/* SPDX-FileCopyrightText: 2026 Geosun
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include <gtest/gtest.h>
+
+#include "core/native_fs.hpp"
+#include "io/formats/rad_format.hpp"
+#include "io/formats/rad_lod_builder.hpp"
+#include "io/loader_service.hpp"
+#include "io/loaders/rad_loader.hpp"
+#include "io/tile_shard_format.hpp"
+
+#include <glm/glm.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace geosun::splat::io {
+    namespace {
+
+        struct TempDirGuard {
+            std::filesystem::path dir;
+            explicit TempDirGuard(const char* prefix) {
+                const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+                dir = std::filesystem::temp_directory_path() /
+                      (std::string("geosunsplat_") + prefix + "_" + std::to_string(stamp));
+                std::filesystem::create_directories(dir);
+            }
+            ~TempDirGuard() {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        };
+
+        std::vector<DiffuseSplatRecord> make_tile_splats(
+            const std::size_t count,
+            const glm::vec3& bmin,
+            const glm::vec3& bmax,
+            const std::uint32_t seed) {
+            std::mt19937 rng(seed);
+            std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+            std::vector<DiffuseSplatRecord> out(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                auto& s = out[i];
+                s.x = bmin.x + u01(rng) * (bmax.x - bmin.x);
+                s.y = bmin.y + u01(rng) * (bmax.y - bmin.y);
+                s.z = bmin.z + u01(rng) * (bmax.z - bmin.z);
+                s.f_dc[0] = (u01(rng) - 0.5f) * 2.0f;
+                s.f_dc[1] = (u01(rng) - 0.5f) * 2.0f;
+                s.f_dc[2] = (u01(rng) - 0.5f) * 2.0f;
+                s.opacity = -1.0f + u01(rng) * 4.0f;
+                s.scale[0] = -3.8f + u01(rng) * 1.4f;
+                s.scale[1] = -3.8f + u01(rng) * 1.4f;
+                s.scale[2] = -4.2f + u01(rng) * 1.0f;
+                float qw = 0.5f + u01(rng);
+                float qx = (u01(rng) - 0.5f) * 0.6f;
+                float qy = (u01(rng) - 0.5f) * 0.6f;
+                float qz = (u01(rng) - 0.5f) * 0.6f;
+                const float inv_n = 1.0f / std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+                s.rot[0] = qw * inv_n;
+                s.rot[1] = qx * inv_n;
+                s.rot[2] = qy * inv_n;
+                s.rot[3] = qz * inv_n;
+            }
+            return out;
+        }
+
+        void verify_parent_child_containment(const std::filesystem::path& rad_path) {
+            const auto dir_res = read_rad_directory(rad_path);
+            ASSERT_TRUE(dir_res.has_value()) << dir_res.error();
+            const auto& dir = *dir_res;
+
+            const auto meta_res = map_rad_meta_sidecar(dir.meta_path);
+            ASSERT_TRUE(meta_res.has_value()) << meta_res.error();
+            const auto& meta = *meta_res;
+            ASSERT_EQ(meta.node_count, dir.pages.size());
+
+            // Verify RadMetaLinksQ::packed upper 8 flag bits (bit0 = leaf, bit1 = root).
+            for (std::size_t fi = 0; fi < dir.pages.size(); ++fi) {
+                const std::uint32_t flags = (meta.links[fi].packed >> 24u) & 0xFFu;
+                EXPECT_EQ((flags & 1u) != 0u, dir.pages[fi].child_count == 0u) << "page " << fi;
+                EXPECT_EQ((flags & 2u) != 0u, fi == 0u) << "page " << fi;
+            }
+
+            // Compute exact decoded splat AABB for every page.
+            std::vector<glm::dvec3> smin(dir.pages.size(), glm::dvec3(std::numeric_limits<double>::infinity()));
+            std::vector<glm::dvec3> smax(dir.pages.size(), glm::dvec3(-std::numeric_limits<double>::infinity()));
+            for (std::uint32_t i = 0; i < dir.pages.size(); ++i) {
+                const auto recs = read_rad_page_records(dir, i);
+                ASSERT_TRUE(recs.has_value()) << recs.error();
+                ASSERT_FALSE(recs->empty()) << "page " << i;
+                for (const auto& r : *recs) {
+                    smin[i].x = std::min(smin[i].x, static_cast<double>(r.x));
+                    smin[i].y = std::min(smin[i].y, static_cast<double>(r.y));
+                    smin[i].z = std::min(smin[i].z, static_cast<double>(r.z));
+                    smax[i].x = std::max(smax[i].x, static_cast<double>(r.x));
+                    smax[i].y = std::max(smax[i].y, static_cast<double>(r.y));
+                    smax[i].z = std::max(smax[i].z, static_cast<double>(r.z));
+                }
+            }
+
+            // Verify every internal page strictly encloses all linked children and its own splats
+            // stay inside the union of its linked children's splat AABBs.
+            for (std::uint32_t pi = 0; pi < dir.pages.size(); ++pi) {
+                const auto& p = dir.pages[pi];
+                if (p.child_count == 0u) {
+                    continue;
+                }
+                glm::dvec3 union_cmin(std::numeric_limits<double>::infinity());
+                glm::dvec3 union_cmax(-std::numeric_limits<double>::infinity());
+                for (std::uint32_t k = 0; k < p.child_count; ++k) {
+                    const std::uint32_t ci = p.first_child_page + k;
+                    ASSERT_LT(ci, dir.pages.size());
+                    const auto& c = dir.pages[ci];
+                    EXPECT_EQ(c.parent_page, pi);
+                    for (int a = 0; a < 3; ++a) {
+                        const double p_lo = p.origin[a];
+                        const double p_hi = p.origin[a] + static_cast<double>(p.extent[a]);
+                        const double c_lo = c.origin[a];
+                        const double c_hi = c.origin[a] + static_cast<double>(c.extent[a]);
+                        EXPECT_LE(p_lo, c_lo + 1e-4) << "parent " << pi << " child " << ci << " axis " << a;
+                        EXPECT_GE(p_hi, c_hi - 1e-4) << "parent " << pi << " child " << ci << " axis " << a;
+                        // Child's decoded splat AABB is contained within parent's AABB.
+                        const double qtol = std::max(2e-3, 2.0 * static_cast<double>(c.extent[a]) / 65535.0);
+                        EXPECT_GE(smin[ci][a], p_lo - qtol) << "parent " << pi << " child " << ci << " axis " << a;
+                        EXPECT_LE(smax[ci][a], p_hi + qtol) << "parent " << pi << " child " << ci << " axis " << a;
+                        union_cmin[a] = std::min(union_cmin[a], smin[ci][a]);
+                        union_cmax[a] = std::max(union_cmax[a], smax[ci][a]);
+                    }
+                }
+                // Parent's own clustered splat centroids must lie within the union of its children's splat AABBs.
+                for (int a = 0; a < 3; ++a) {
+                    const double qtol = std::max(3e-3, 2.5 * static_cast<double>(p.extent[a]) / 65535.0);
+                    EXPECT_GE(smin[pi][a], union_cmin[a] - qtol) << "parent " << pi << " axis " << a;
+                    EXPECT_LE(smax[pi][a], union_cmax[a] + qtol) << "parent " << pi << " axis " << a;
+                }
+            }
+        }
+
+        TEST(RadLodTest, QuantizationAndZstdRoundTripAtKmWorldCoords) {
+            // 15 km ENU world coordinates with 20 m local page span -> sub-mm quantization precision.
+            const auto src = make_tile_splats(
+                2048u,
+                glm::vec3(15000.0f, -8000.0f, 250.0f),
+                glm::vec3(15020.0f, -7980.0f, 270.0f),
+                12345u);
+
+            RadPageHeader hdr{};
+            std::vector<RadQuantSplat> quant;
+            quantize_rad_page(src, hdr, quant);
+            ASSERT_EQ(quant.size(), src.size());
+            EXPECT_EQ(hdr.splat_count, static_cast<std::uint32_t>(src.size()));
+            EXPECT_GT(hdr.geometric_error_m, 0.0f);
+
+            const auto comp = compress_rad_page(quant, 3);
+            ASSERT_TRUE(comp.has_value()) << comp.error();
+            EXPECT_GT(comp->size(), 0u);
+
+            const auto decomp = decompress_rad_page(*comp, hdr.splat_count);
+            ASSERT_TRUE(decomp.has_value()) << decomp.error();
+            ASSERT_EQ(decomp->size(), quant.size());
+
+            std::vector<DiffuseSplatRecord> dst;
+            dequantize_rad_page(hdr, *decomp, dst);
+            ASSERT_EQ(dst.size(), src.size());
+
+            double max_pos_err = 0.0;
+            float max_scale_err = 0.0f;
+            for (std::size_t i = 0; i < src.size(); ++i) {
+                const double dx = static_cast<double>(dst[i].x) - static_cast<double>(src[i].x);
+                const double dy = static_cast<double>(dst[i].y) - static_cast<double>(src[i].y);
+                const double dz = static_cast<double>(dst[i].z) - static_cast<double>(src[i].z);
+                max_pos_err = std::max(max_pos_err, std::sqrt(dx * dx + dy * dy + dz * dz));
+                for (int k = 0; k < 3; ++k) {
+                    max_scale_err = std::max(max_scale_err, std::abs(dst[i].scale[k] - src[i].scale[k]));
+                }
+                const float qn = std::sqrt(
+                    dst[i].rot[0] * dst[i].rot[0] + dst[i].rot[1] * dst[i].rot[1] +
+                    dst[i].rot[2] * dst[i].rot[2] + dst[i].rot[3] * dst[i].rot[3]);
+                EXPECT_NEAR(qn, 1.0f, 1e-4f);
+            }
+            EXPECT_LT(max_pos_err, 3e-3);
+            EXPECT_LT(max_scale_err, 0.05f);
+        }
+
+        TEST(RadLodTest, BuildFromManifestAndPlyColdStartAndStreamingLruEviction) {
+            TempDirGuard tmp("rad_lod");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.halo_m = 2.0;
+            manifest.scene_scale = 20.0f;
+            manifest.world_min = {-20.0, -20.0, 0.0};
+            manifest.world_max = {20.0, 20.0, 8.0};
+            manifest.base_dir = tmp.dir;
+
+            constexpr std::size_t kPerTile = 6000u;
+            for (int gy = 0; gy < 2; ++gy) {
+                for (int gx = 0; gx < 2; ++gx) {
+                    const int idx = gy * 2 + gx;
+                    const glm::vec3 bmin(-20.0f + gx * 20.0f, -20.0f + gy * 20.0f, 0.0f);
+                    const glm::vec3 bmax(bmin.x + 20.0f, bmin.y + 20.0f, 8.0f);
+                    const auto recs = make_tile_splats(kPerTile, bmin, bmax, 100u + static_cast<std::uint32_t>(idx));
+                    const std::string id = "B000" + std::to_string(idx);
+                    const auto rel = std::filesystem::path("shards") / (id + ".gshard");
+                    const auto full = tmp.dir / rel;
+                    const auto w = write_gshard_atomic(full, recs);
+                    ASSERT_TRUE(w.has_value()) << w.error();
+
+                    TileShardEntry e;
+                    e.id = id;
+                    e.file_path = full;
+                    e.gx = gx;
+                    e.gy = gy;
+                    e.core_min = {bmin.x, bmin.y, bmin.z};
+                    e.core_max = {bmax.x, bmax.y, bmax.z};
+                    e.halo_m = 2.0;
+                    e.core_splats = recs.size();
+                    e.total_splats = recs.size();
+                    manifest.tiles.push_back(std::move(e));
+                    manifest.total_core_splats += recs.size();
+                }
+            }
+            const auto manifest_path = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(manifest_path, manifest).has_value());
+
+            const auto ply_path = tmp.dir / "stitched.ply";
+            const auto stitch = stitch_manifest_cores_to_ply_atomic(manifest, ply_path);
+            ASSERT_TRUE(stitch.has_value()) << stitch.error();
+            EXPECT_EQ(*stitch, 4u * kPerTile);
+
+            // Build .rad from manifest AND from stitched PLY with small page_splats=1024 to exercise multi-level LoD.
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+
+            const auto rad_from_manifest = tmp.dir / "scene_manifest.rad";
+            const auto sum_m = build_rad_from_manifest(manifest_path, rad_from_manifest, bcfg);
+            ASSERT_TRUE(sum_m.has_value()) << sum_m.error();
+            EXPECT_GE(sum_m->num_pages, 25u);
+            EXPECT_GE(sum_m->max_lod_level, 1u);
+            EXPECT_EQ(sum_m->total_leaves, 4u * kPerTile);
+            EXPECT_GT(sum_m->rad_file_bytes, 0u);
+            EXPECT_GT(sum_m->meta_file_bytes, 0u);
+
+            const auto rad_from_ply = tmp.dir / "scene_ply.rad";
+            const auto sum_p = build_rad_from_ply(ply_path, rad_from_ply, bcfg);
+            ASSERT_TRUE(sum_p.has_value()) << sum_p.error();
+            EXPECT_EQ(sum_p->total_leaves, 4u * kPerTile);
+            EXPECT_GE(sum_p->num_pages, 25u);
+
+            verify_parent_child_containment(rad_from_manifest);
+            verify_parent_child_containment(rad_from_ply);
+
+            // Verify zero leftover .pending staging files.
+            for (const auto& entry : std::filesystem::directory_iterator(tmp.dir)) {
+                const auto name = entry.path().filename().string();
+                EXPECT_EQ(name.find(".pending"), std::string::npos) << "Unexpected staging residue: " << name;
+            }
+
+            // Cold-start open via LoaderService: must dispatch to RAD and decode ONLY Chunk 0 (<= 1024 splats).
+            LoaderService service;
+            auto loaded = service.load(rad_from_manifest);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+            EXPECT_EQ(loaded->loader_used, "RAD");
+            ASSERT_TRUE(std::holds_alternative<std::shared_ptr<core::SplatData>>(loaded->data));
+            auto splat = std::get<std::shared_ptr<core::SplatData>>(loaded->data);
+            ASSERT_NE(splat, nullptr);
+            EXPECT_LE(splat->size(), bcfg.page_splats);
+            EXPECT_GT(splat->size(), 0u);
+            ASSERT_NE(splat->lod_tree, nullptr);
+            EXPECT_TRUE(splat->lod_tree->rad_source.valid());
+            EXPECT_TRUE(splat->lod_tree->meta_view.valid());
+            EXPECT_EQ(splat->lod_tree->total_nodes(), sum_m->num_pages);
+            for (std::size_t fi = 0; fi < splat->lod_tree->total_nodes(); ++fi) {
+                const auto c = splat->lod_tree->center_at(fi);
+                const float sz = splat->lod_tree->size_at(fi);
+                EXPECT_TRUE(std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z));
+                EXPECT_TRUE(std::isfinite(sz) && sz > 0.0f);
+            }
+
+            // Streaming LoD + LRU eviction under tight VRAM budget (8 resident pages < 25+ total pages).
+            RadStreamerConfig scfg;
+            scfg.max_resident_pages = 8u;
+            scfg.max_uploads_per_frame = 4u;
+            scfg.target_pixel_error = 1.5f;
+            RadLodStreamer streamer(scfg);
+            const auto bound = streamer.bind(rad_from_manifest);
+            ASSERT_TRUE(bound.has_value()) << bound.error();
+            EXPECT_LE(streamer.stats().pinned_dma_bytes, 64u * 1024u * 1024u);
+
+            // Far overview -> stays coarse on Chunk 0.
+            auto upd_far = streamer.update_for_view(
+                *splat, glm::dvec3(0.0, 0.0, 5000.0), glm::dvec3(0.0, 0.0, -1.0), 800.0f, 0.5f, nullptr);
+            ASSERT_TRUE(upd_far.has_value()) << upd_far.error();
+            EXPECT_EQ(streamer.stats().active_cut_pages, 1u);
+            EXPECT_LE(streamer.stats().resident_pages, scfg.max_resident_pages);
+
+            // Sweep close views across all 4 quadrants to force refinement AND LRU evictions.
+            const std::array<glm::dvec3, 4> close_views = {
+                glm::dvec3(-10.0, -10.0, 4.0),
+                glm::dvec3(10.0, -10.0, 4.0),
+                glm::dvec3(-10.0, 10.0, 4.0),
+                glm::dvec3(10.0, 10.0, 4.0),
+            };
+            std::uint32_t max_cut_pages = 0;
+            for (int pass = 0; pass < 3; ++pass) {
+                for (const auto& pos : close_views) {
+                    auto upd = streamer.update_for_view(
+                        *splat, pos, glm::dvec3(0.0, 0.0, -1.0), 1200.0f, 0.4f, nullptr);
+                    ASSERT_TRUE(upd.has_value()) << upd.error();
+                    EXPECT_LE(streamer.stats().resident_pages, scfg.max_resident_pages);
+                    EXPECT_GT(splat->size(), 0u);
+                    max_cut_pages = std::max(max_cut_pages, streamer.stats().active_cut_pages);
+                }
+            }
+            EXPECT_GT(max_cut_pages, 1u);
+            EXPECT_GT(streamer.stats().evictions, 0u);
+            EXPECT_GT(streamer.stats().cache_hits, 0u);
+            EXPECT_LE(streamer.stats().resident_pages, scfg.max_resident_pages);
+        }
+
+        TEST(RadLodTest, LargeManifest72TilesHierarchicalRootAndStreaming) {
+            TempDirGuard tmp("rad_72tiles");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.halo_m = 2.0;
+            manifest.scene_scale = 90.0f;
+            manifest.world_min = {0.0, 0.0, 0.0};
+            manifest.world_max = {180.0, 160.0, 6.0};
+            manifest.base_dir = tmp.dir;
+
+            constexpr int kNx = 9;
+            constexpr int kNy = 8;
+            constexpr std::size_t kPerTile = 256u;
+            for (int gy = 0; gy < kNy; ++gy) {
+                for (int gx = 0; gx < kNx; ++gx) {
+                    const int idx = gy * kNx + gx;
+                    const glm::vec3 bmin(gx * 20.0f, gy * 20.0f, 0.0f);
+                    const glm::vec3 bmax(bmin.x + 20.0f, bmin.y + 20.0f, 6.0f);
+                    const auto recs = make_tile_splats(kPerTile, bmin, bmax, 1000u + static_cast<std::uint32_t>(idx));
+                    const std::string id = "T" + std::to_string(idx);
+                    const auto full = shards_dir / (id + ".gshard");
+                    ASSERT_TRUE(write_gshard_atomic(full, recs).has_value());
+
+                    TileShardEntry e;
+                    e.id = id;
+                    e.file_path = full;
+                    e.gx = gx;
+                    e.gy = gy;
+                    e.core_min = {bmin.x, bmin.y, bmin.z};
+                    e.core_max = {bmax.x, bmax.y, bmax.z};
+                    e.halo_m = 2.0;
+                    e.core_splats = recs.size();
+                    e.total_splats = recs.size();
+                    manifest.tiles.push_back(std::move(e));
+                    manifest.total_core_splats += recs.size();
+                }
+            }
+            // Add a halo-only tile (core_splats == 0 && total_splats > 0) to verify it is skipped.
+            {
+                const auto halo_recs = make_tile_splats(
+                    128u, glm::vec3(180.0f, 0.0f, 0.0f), glm::vec3(200.0f, 20.0f, 6.0f), 9999u);
+                const auto halo_path = shards_dir / "THALO.gshard";
+                ASSERT_TRUE(write_gshard_atomic(halo_path, halo_recs).has_value());
+                TileShardEntry e;
+                e.id = "THALO";
+                e.file_path = halo_path;
+                e.gx = kNx;
+                e.gy = 0;
+                e.core_min = {180.0, 0.0, 0.0};
+                e.core_max = {200.0, 20.0, 6.0};
+                e.halo_m = 2.0;
+                e.core_splats = 0u;
+                e.total_splats = halo_recs.size();
+                manifest.tiles.push_back(std::move(e));
+            }
+
+            const auto manifest_path = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(manifest_path, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 8u;
+            bcfg.zstd_level = 1;
+            const auto rad_path = tmp.dir / "city72.rad";
+            const auto sum = build_rad_from_manifest(manifest_path, rad_path, bcfg);
+            ASSERT_TRUE(sum.has_value()) << sum.error();
+            EXPECT_EQ(sum->total_leaves, static_cast<std::uint64_t>(kNx * kNy) * kPerTile);
+            EXPECT_GE(sum->max_lod_level, 2u);
+
+            const auto dir = read_rad_directory(rad_path);
+            ASSERT_TRUE(dir.has_value()) << dir.error();
+            ASSERT_FALSE(dir->pages.empty());
+            EXPECT_GE(dir->pages[0].child_count, 2u);
+            EXPECT_LE(dir->pages[0].child_count, 8u);
+            verify_parent_child_containment(rad_path);
+
+            std::shared_ptr<core::SplatData> splat;
+            {
+                LoaderService service;
+                auto loaded = service.load(rad_path);
+                ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+                splat = std::get<std::shared_ptr<core::SplatData>>(std::move(loaded->data));
+                ASSERT_NE(splat, nullptr);
+            }
+
+            RadStreamerConfig scfg;
+            scfg.max_resident_pages = 16u;
+            scfg.max_uploads_per_frame = 4u;
+            scfg.target_pixel_error = 1.5f;
+            RadLodStreamer streamer(scfg);
+            ASSERT_TRUE(streamer.bind(rad_path).has_value());
+
+            // Close view over tile (4, 4): must refine cleanly past Chunk 0 under 16-page budget.
+            int frames = 0;
+            do {
+                auto upd = streamer.update_for_view(
+                    *splat, glm::dvec3(90.0, 90.0, 5.0), glm::dvec3(0.0, 0.0, -1.0), 1200.0f, 0.5f, nullptr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+                EXPECT_LE(streamer.stats().resident_pages, scfg.max_resident_pages);
+                EXPECT_GT(splat->size(), 0u);
+                ++frames;
+            } while (streamer.has_pending_uploads() && frames < 32);
+
+            EXPECT_FALSE(streamer.has_pending_uploads());
+            EXPECT_GT(streamer.stats().active_cut_pages, 1u);
+            EXPECT_LE(streamer.stats().resident_pages, scfg.max_resident_pages);
+        }
+
+        TEST(RadLodTest, RejectsCorruptRadAndMetaFiles) {
+            TempDirGuard tmp("rad_corrupt");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            // Build a small valid 3-level .rad + .rad.meta as a template for targeted corruptions.
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.scene_scale = 20.0f;
+            manifest.base_dir = tmp.dir;
+            for (int i = 0; i < 2; ++i) {
+                const auto recs = make_tile_splats(
+                    2500u,
+                    glm::vec3(static_cast<float>(i) * 20.0f, 0.0f, 0.0f),
+                    glm::vec3(static_cast<float>(i) * 20.0f + 20.0f, 20.0f, 5.0f),
+                    300u + static_cast<std::uint32_t>(i));
+                const auto fp = shards_dir / ("C" + std::to_string(i) + ".gshard");
+                ASSERT_TRUE(write_gshard_atomic(fp, recs).has_value());
+                TileShardEntry e;
+                e.id = "C" + std::to_string(i);
+                e.file_path = fp;
+                e.core_splats = recs.size();
+                e.total_splats = recs.size();
+                manifest.tiles.push_back(std::move(e));
+                manifest.total_core_splats += recs.size();
+            }
+            const auto mp = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+            const auto good_rad = tmp.dir / "good.rad";
+            const auto good_meta = tmp.dir / "good.rad.meta";
+            ASSERT_TRUE(build_rad_from_manifest(mp, good_rad, bcfg).has_value());
+
+            auto read_bytes = [](const std::filesystem::path& p) {
+                std::ifstream ifs(p, std::ios::binary);
+                return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(ifs), {});
+            };
+            auto write_bytes = [](const std::filesystem::path& p, const std::vector<std::uint8_t>& data) {
+                std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            };
+
+            const auto rad_bytes = read_bytes(good_rad);
+            const auto meta_bytes = read_bytes(good_meta);
+            ASSERT_GE(rad_bytes.size(), sizeof(RadFileHeader) + 3u * sizeof(RadPageHeader));
+            ASSERT_GE(meta_bytes.size(), sizeof(RadMetaFileHeader));
+
+            // 1) Truncated .rad
+            {
+                const auto p = tmp.dir / "trunc.rad";
+                write_bytes(p, std::vector<std::uint8_t>(rad_bytes.begin(), rad_bytes.begin() + 32));
+                EXPECT_FALSE(read_rad_directory(p).has_value());
+            }
+            // 2) Excessive page_splats (> 1,048,576)
+            {
+                auto b = rad_bytes;
+                RadFileHeader h{};
+                std::memcpy(&h, b.data(), sizeof(h));
+                h.page_splats = 2'000'000u;
+                std::memcpy(b.data(), &h, sizeof(h));
+                const auto p = tmp.dir / "huge_page_splats.rad";
+                write_bytes(p, b);
+                EXPECT_FALSE(read_rad_directory(p).has_value());
+            }
+            // 3) Cyclic parent_page (1 -> 2 -> 1)
+            {
+                auto b = rad_bytes;
+                RadFileHeader h{};
+                std::memcpy(&h, b.data(), sizeof(h));
+                ASSERT_GE(h.num_pages, 3u);
+                auto* pages = reinterpret_cast<RadPageHeader*>(b.data() + h.page_table_offset);
+                pages[1].parent_page = 2u;
+                pages[2].parent_page = 1u;
+                const auto p = tmp.dir / "cyclic_parent.rad";
+                write_bytes(p, b);
+                EXPECT_FALSE(read_rad_directory(p).has_value());
+            }
+            // 4) Out-of-bounds child range
+            {
+                auto b = rad_bytes;
+                RadFileHeader h{};
+                std::memcpy(&h, b.data(), sizeof(h));
+                auto* pages = reinterpret_cast<RadPageHeader*>(b.data() + h.page_table_offset);
+                pages[0].first_child_page = h.num_pages - 1u;
+                pages[0].child_count = 4u;
+                const auto p = tmp.dir / "oob_child.rad";
+                write_bytes(p, b);
+                EXPECT_FALSE(read_rad_directory(p).has_value());
+            }
+            // 5) Truncated .rad.meta
+            {
+                const auto p = tmp.dir / "trunc.rad.meta";
+                write_bytes(p, std::vector<std::uint8_t>(meta_bytes.begin(), meta_bytes.begin() + 24));
+                EXPECT_FALSE(map_rad_meta_sidecar(p).has_value());
+            }
+            // 6) Unaligned chunks_offset in .rad.meta
+            {
+                auto b = meta_bytes;
+                b.resize(b.size() + 16u, 0u);
+                RadMetaFileHeader mh{};
+                std::memcpy(&mh, b.data(), sizeof(mh));
+                mh.chunks_offset = sizeof(RadMetaFileHeader) + 1u;
+                std::memcpy(b.data(), &mh, sizeof(mh));
+                const auto p = tmp.dir / "unaligned.rad.meta";
+                write_bytes(p, b);
+                EXPECT_FALSE(map_rad_meta_sidecar(p).has_value());
+            }
+            // 7) chunks_offset < sizeof(RadMetaFileHeader)
+            {
+                auto b = meta_bytes;
+                RadMetaFileHeader mh{};
+                std::memcpy(&mh, b.data(), sizeof(mh));
+                mh.chunks_offset = 16u;
+                std::memcpy(b.data(), &mh, sizeof(mh));
+                const auto p = tmp.dir / "small_off.rad.meta";
+                write_bytes(p, b);
+                EXPECT_FALSE(map_rad_meta_sidecar(p).has_value());
+            }
+            // 8) chunk_count too small for node_count
+            {
+                auto b = meta_bytes;
+                b.resize(200'000u, 0u);
+                RadMetaFileHeader mh{};
+                std::memcpy(&mh, b.data(), sizeof(mh));
+                mh.node_count = core::SplatLodTree::kChunkSplats + 100u;
+                mh.chunk_count = 1u;
+                std::memcpy(b.data(), &mh, sizeof(mh));
+                const auto p = tmp.dir / "small_chunks.rad.meta";
+                write_bytes(p, b);
+                EXPECT_FALSE(map_rad_meta_sidecar(p).has_value());
+            }
+            // 9) Overflowing node_count (UINT64_MAX)
+            {
+                auto b = meta_bytes;
+                RadMetaFileHeader mh{};
+                std::memcpy(&mh, b.data(), sizeof(mh));
+                mh.node_count = std::numeric_limits<std::uint64_t>::max();
+                mh.chunk_count = 1u;
+                std::memcpy(b.data(), &mh, sizeof(mh));
+                const auto p = tmp.dir / "overflow_nodes.rad.meta";
+                write_bytes(p, b);
+                EXPECT_FALSE(map_rad_meta_sidecar(p).has_value());
+            }
+        }
+
+        TEST(RadLodTest, DoublePrecisionSpatialPlyAndMalformedPlyRejection) {
+            TempDirGuard tmp("rad_ply_edge");
+
+            // Guard quantize_rad_page against NaN/Inf inputs (no UB).
+            {
+                std::vector<DiffuseSplatRecord> dirty = make_tile_splats(
+                    16u, glm::vec3(0.0f), glm::vec3(1.0f), 77u);
+                dirty[0].x = std::numeric_limits<float>::quiet_NaN();
+                dirty[1].scale[0] = std::numeric_limits<float>::infinity();
+                dirty[2].opacity = -std::numeric_limits<float>::quiet_NaN();
+                RadPageHeader hdr{};
+                std::vector<RadQuantSplat> q;
+                quantize_rad_page(dirty, hdr, q);
+                ASSERT_EQ(q.size(), dirty.size());
+                EXPECT_TRUE(std::isfinite(hdr.geometric_error_m));
+                EXPECT_TRUE(std::isfinite(hdr.origin[0]) && std::isfinite(hdr.extent[0]));
+            }
+
+            // 1) Valid float64 (double) precision PLY with unsorted quadrants + trailing element face 0.
+            const auto dbl_ply = tmp.dir / "double_unsorted.ply";
+            constexpr std::size_t kQuadSplats = 1024u;
+            std::vector<DiffuseSplatRecord> all_splats;
+            all_splats.reserve(4u * kQuadSplats);
+            const std::array<glm::vec3, 4> qmins = {
+                glm::vec3(0.0f, 0.0f, 0.0f),
+                glm::vec3(180.0f, 0.0f, 0.0f),
+                glm::vec3(0.0f, 180.0f, 0.0f),
+                glm::vec3(180.0f, 180.0f, 0.0f),
+            };
+            for (std::size_t q = 0; q < 4u; ++q) {
+                const auto pts = make_tile_splats(
+                    kQuadSplats, qmins[q], qmins[q] + glm::vec3(20.0f, 20.0f, 4.0f), 500u + static_cast<std::uint32_t>(q));
+                all_splats.insert(all_splats.end(), pts.begin(), pts.end());
+            }
+            // Shuffle globally to simulate unsorted PLY input.
+            std::mt19937 shuf_rng(42u);
+            std::shuffle(all_splats.begin(), all_splats.end(), shuf_rng);
+
+            {
+                std::ofstream ofs(dbl_ply, std::ios::binary | std::ios::trunc);
+                ofs << "ply\n"
+                    << "format binary_little_endian 1.0\n"
+                    << "element vertex " << all_splats.size() << "\n"
+                    << "property double x\n"
+                    << "property double y\n"
+                    << "property double z\n"
+                    << "property uchar dummy_tag\n"
+                    << "property double f_dc_0\n"
+                    << "property double f_dc_1\n"
+                    << "property double f_dc_2\n"
+                    << "property double opacity\n"
+                    << "property double scale_0\n"
+                    << "property double scale_1\n"
+                    << "property double scale_2\n"
+                    << "property double rot_0\n"
+                    << "property double rot_1\n"
+                    << "property double rot_2\n"
+                    << "property double rot_3\n"
+                    << "element face 0\n"
+                    << "end_header\n";
+                for (const auto& s : all_splats) {
+                    auto wd = [&](float v) {
+                        const double dv = static_cast<double>(v);
+                        ofs.write(reinterpret_cast<const char*>(&dv), sizeof(dv));
+                    };
+                    wd(s.x);
+                    wd(s.y);
+                    wd(s.z);
+                    const std::uint8_t tag = 7u;
+                    ofs.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+                    wd(s.f_dc[0]);
+                    wd(s.f_dc[1]);
+                    wd(s.f_dc[2]);
+                    wd(s.opacity);
+                    wd(s.scale[0]);
+                    wd(s.scale[1]);
+                    wd(s.scale[2]);
+                    wd(s.rot[0]);
+                    wd(s.rot[1]);
+                    wd(s.rot[2]);
+                    wd(s.rot[3]);
+                }
+            }
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+            const auto dbl_rad = tmp.dir / "double_unsorted.rad";
+            // Pass chunk_splats = 1024 (< 4096) to exercise multi-chunk spatial grid bucketing!
+            const auto sum = build_rad_from_ply(dbl_ply, dbl_rad, bcfg, 1024u);
+            ASSERT_TRUE(sum.has_value()) << sum.error();
+            EXPECT_EQ(sum->total_leaves, all_splats.size());
+            verify_parent_child_containment(dbl_rad);
+
+            // Leaf pages must have tight local extents (<= 30 m), NOT the full 200 m scene span!
+            const auto dir = read_rad_directory(dbl_rad);
+            ASSERT_TRUE(dir.has_value()) << dir.error();
+            for (const auto& p : dir->pages) {
+                if (p.child_count == 0u) {
+                    EXPECT_LT(p.extent[0], 40.0f);
+                    EXPECT_LT(p.extent[1], 40.0f);
+                }
+            }
+
+            // 2) Missing required property (no rot_3) -> rejected.
+            {
+                const auto bad = tmp.dir / "missing_rot3.ply";
+                std::ofstream ofs(bad, std::ios::binary | std::ios::trunc);
+                ofs << "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+                    << "property float x\nproperty float y\nproperty float z\n"
+                    << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+                    << "property float opacity\n"
+                    << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+                    << "property float rot_0\nproperty float rot_1\nproperty float rot_2\n"
+                    << "end_header\n";
+                const std::array<float, 13> row{};
+                ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(sizeof(row)));
+                ofs.close();
+                EXPECT_FALSE(build_rad_from_ply(bad, tmp.dir / "bad1.rad", bcfg).has_value());
+            }
+            // 3) Non-vertex element preceding vertex -> rejected.
+            {
+                const auto bad = tmp.dir / "non_vertex_first.ply";
+                std::ofstream ofs(bad, std::ios::binary | std::ios::trunc);
+                ofs << "ply\nformat binary_little_endian 1.0\n"
+                    << "element camera 1\nproperty float focal\n"
+                    << "element vertex 1\n"
+                    << "property float x\nproperty float y\nproperty float z\n"
+                    << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+                    << "property float opacity\n"
+                    << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+                    << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+                    << "end_header\n";
+                const std::array<float, 15> row{};
+                ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(sizeof(row)));
+                ofs.close();
+                EXPECT_FALSE(build_rad_from_ply(bad, tmp.dir / "bad2.rad", bcfg).has_value());
+            }
+            // 4) Non-numeric vertex count -> rejected cleanly (no uncaught exception).
+            {
+                const auto bad = tmp.dir / "bad_vcount.ply";
+                std::ofstream ofs(bad, std::ios::binary | std::ios::trunc);
+                ofs << "ply\nformat binary_little_endian 1.0\nelement vertex not_a_number\n"
+                    << "property float x\nend_header\n";
+                ofs.close();
+                EXPECT_FALSE(build_rad_from_ply(bad, tmp.dir / "bad3.rad", bcfg).has_value());
+            }
+        }
+
+        TEST(RadLodTest, AtomicParentToChildCutAndPendingUploadsAndRebindOnOverwrite) {
+            TempDirGuard tmp("rad_atomic_cut");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.scene_scale = 20.0f;
+            manifest.base_dir = tmp.dir;
+            for (int gy = 0; gy < 2; ++gy) {
+                for (int gx = 0; gx < 2; ++gx) {
+                    const int idx = gy * 2 + gx;
+                    const glm::vec3 bmin(-20.0f + gx * 20.0f, -20.0f + gy * 20.0f, 0.0f);
+                    const glm::vec3 bmax(bmin.x + 20.0f, bmin.y + 20.0f, 6.0f);
+                    const auto recs = make_tile_splats(1024u, bmin, bmax, 700u + static_cast<std::uint32_t>(idx));
+                    const auto fp = shards_dir / ("Q" + std::to_string(idx) + ".gshard");
+                    ASSERT_TRUE(write_gshard_atomic(fp, recs).has_value());
+                    TileShardEntry e;
+                    e.id = "Q" + std::to_string(idx);
+                    e.file_path = fp;
+                    e.core_splats = recs.size();
+                    e.total_splats = recs.size();
+                    manifest.tiles.push_back(std::move(e));
+                    manifest.total_core_splats += recs.size();
+                }
+            }
+            const auto mp = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+            const auto rad_path = tmp.dir / "atomic4.rad";
+            ASSERT_TRUE(build_rad_from_manifest(mp, rad_path, bcfg).has_value());
+
+            const auto dir = read_rad_directory(rad_path);
+            ASSERT_TRUE(dir.has_value()) << dir.error();
+            ASSERT_EQ(dir->pages.size(), 5u); // 1 root + 4 leaf quadrant pages
+            ASSERT_EQ(dir->pages[0].child_count, 4u);
+            const std::size_t root_splats = dir->pages[0].splat_count;
+            std::size_t children_total_splats = 0;
+            for (std::uint32_t k = 0; k < 4u; ++k) {
+                children_total_splats += dir->pages[dir->pages[0].first_child_page + k].splat_count;
+            }
+
+            std::shared_ptr<core::SplatData> splat;
+            {
+                LoaderService service;
+                auto loaded = service.load(rad_path);
+                ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+                splat = std::get<std::shared_ptr<core::SplatData>>(std::move(loaded->data));
+                ASSERT_NE(splat, nullptr);
+            }
+
+            // Binding a nonexistent file must fail cleanly and leave streamer unbound with 0 VRAM.
+            RadStreamerConfig scfg;
+            scfg.max_resident_pages = 8u;
+            scfg.max_uploads_per_frame = 1u;
+            scfg.target_pixel_error = 1.5f;
+            RadLodStreamer streamer(scfg);
+            EXPECT_FALSE(streamer.bind(tmp.dir / "does_not_exist.rad").has_value());
+            EXPECT_FALSE(streamer.is_bound_to(tmp.dir / "does_not_exist.rad"));
+            EXPECT_EQ(streamer.stats().vram_pool_bytes, 0u);
+
+            ASSERT_TRUE(streamer.bind(rad_path).has_value());
+            EXPECT_TRUE(streamer.is_bound_to(rad_path));
+
+            // Pump 1 upload/frame at a close omnidirectional view (all 4 children desired).
+            // Frames 1..4 must stay atomically on Chunk 0 (zero double-rendering with partial children),
+            // and Frame 5 must switch atomically to all 4 children with has_pending_uploads() == false!
+            for (int frame = 1; frame <= 4; ++frame) {
+                auto upd = streamer.update_for_view(
+                    *splat, glm::dvec3(0.0, 0.0, 4.0), glm::dvec3(0.0, 0.0, -1.0), 1200.0f, -1.0f, nullptr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+                EXPECT_EQ(streamer.stats().active_cut_pages, 1u) << "frame " << frame;
+                EXPECT_EQ(static_cast<std::size_t>(splat->size()), root_splats) << "frame " << frame;
+                EXPECT_TRUE(streamer.has_pending_uploads()) << "frame " << frame;
+            }
+
+            auto upd5 = streamer.update_for_view(
+                *splat, glm::dvec3(0.0, 0.0, 4.0), glm::dvec3(0.0, 0.0, -1.0), 1200.0f, -1.0f, nullptr);
+            ASSERT_TRUE(upd5.has_value()) << upd5.error();
+            EXPECT_EQ(streamer.stats().active_cut_pages, 4u);
+            EXPECT_EQ(static_cast<std::size_t>(splat->size()), children_total_splats);
+            EXPECT_FALSE(streamer.has_pending_uploads());
+
+            // Release memory-mapped .rad.meta handle before overwriting rad_path on Windows,
+            // then verify is_bound_to detects the changed file size/mtime and rebinds cleanly.
+            splat.reset();
+            manifest.tiles.pop_back();
+            manifest.total_core_splats = 3u * 1024u;
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+            ASSERT_TRUE(build_rad_from_manifest(mp, rad_path, bcfg).has_value());
+            EXPECT_FALSE(streamer.is_bound_to(rad_path));
+            ASSERT_TRUE(streamer.bind(rad_path).has_value());
+            EXPECT_TRUE(streamer.is_bound_to(rad_path));
+        }
+
+    } // namespace
+} // namespace geosun::splat::io

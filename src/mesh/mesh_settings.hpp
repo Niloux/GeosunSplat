@@ -29,6 +29,12 @@ namespace geosun::splat::mesh {
         High,
     };
 
+    enum class MeshTiledStreamingMode : std::uint8_t {
+        Auto = 0,
+        Force = 1,
+        Disabled = 2,
+    };
+
     struct SplatMeshSettings {
         MeshOutputFormat format = MeshOutputFormat::Osgb;
         MeshQualityPreset preset = MeshQualityPreset::Balanced;
@@ -60,10 +66,14 @@ namespace geosun::splat::mesh {
         float simplify_error = 0.0f;  // world-space deviation (m); 0 = auto from voxel_size
         std::size_t target_faces = 0; // 0 = no additional hard face-count cap
 
-        // Quadtree HLOD tiling.
+        // Quadtree HLOD tiling and two-phase out-of-core tiled streaming.
         float tile_size = 0.0f; // 0 = auto-derive leaf tile edge length (meters)
         std::size_t leaf_target_faces = 45000;
         float lod_switch_pixels = 768.0f;
+        MeshTiledStreamingMode tiled_streaming = MeshTiledStreamingMode::Auto;
+        float macro_tile_size = 0.0f; // 0 = auto-derive (200-250 m aligned to leaf grid)
+        float tile_halo_m = 0.0f;     // 0 = auto-derive (15-25 m halo for watertight boundaries)
+        bool add_lod_skirts = true;   // inward-oriented anti-crack skirts along macro-tile cuts
 
         // UV unwrap and occlusion-safe linear-light ratio-anchored baking.
         float texel_size = 0.0f; // 0 = auto-derive

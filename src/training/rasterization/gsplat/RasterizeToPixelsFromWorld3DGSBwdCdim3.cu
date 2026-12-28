@@ -62,6 +62,10 @@ namespace gsplat_lfs {
 
             // g = vis_gids[vid] is strictly unique across vid in [0, nnz): lock-free direct writes.
             const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : static_cast<int32_t>(vid);
+            if (compact_vjp.active_trainable_count > 0u &&
+                static_cast<uint32_t>(g) >= compact_vjp.active_trainable_count) {
+                return;
+            }
             if (has_geom) {
                 const vec3 v_gro_sum{vg0, vg1, vg2};
                 mat3 v_Mt_sum(
@@ -190,13 +194,16 @@ namespace gsplat_lfs {
                 }
                 if (need_share) {
                     const int32_t g_sh = (vis_gids != nullptr) ? vis_gids[vid] : static_cast<int32_t>(vid);
-                    const float* const mp = means + static_cast<size_t>(g_sh) * 3u;
-                    const float* const sp = scales + static_cast<size_t>(g_sh) * 3u;
-                    const float4 q_sh = reinterpret_cast<const float4*>(quats)[g_sh];
-                    const float share = geosun::splat::training::gaussian_screen_share(
-                        mp[0], mp[1], mp[2], s_cam_pos[0], s_cam_pos[1], s_cam_pos[2],
-                        sp[0], sp[1], sp[2], q_sh.x, q_sh.y, q_sh.z, q_sh.w, opacities[g_sh]);
-                    fused.shares_out[g_sh] = fmaxf(fused.shares_out[g_sh], share);
+                    if (compact_vjp.active_trainable_count == 0u ||
+                        static_cast<uint32_t>(g_sh) < compact_vjp.active_trainable_count) {
+                        const float* const mp = means + static_cast<size_t>(g_sh) * 3u;
+                        const float* const sp = scales + static_cast<size_t>(g_sh) * 3u;
+                        const float4 q_sh = reinterpret_cast<const float4*>(quats)[g_sh];
+                        const float share = geosun::splat::training::gaussian_screen_share(
+                            mp[0], mp[1], mp[2], s_cam_pos[0], s_cam_pos[1], s_cam_pos[2],
+                            sp[0], sp[1], sp[2], q_sh.x, q_sh.y, q_sh.z, q_sh.w, opacities[g_sh]);
+                        fused.shares_out[g_sh] = fmaxf(fused.shares_out[g_sh], share);
+                    }
                 }
                 if (v_colors != nullptr && overwrite_v_colors && !skip_untouched_v_colors) {
                     float* const vc = v_colors + static_cast<size_t>(vid) * v_color_stride;
@@ -231,6 +238,27 @@ namespace gsplat_lfs {
             }
             if (!is_touched) {
                 handle_untouched();
+                return;
+            }
+
+            // Frozen external coarse proxy splats ([active_trainable_count, N_total)) participate
+            // in exact depth-sorted forward & pixel-backward transmittance propagation, but receive
+            // zero parameter/color/meta gradient writeback. Warp-coalesced AoS clear still runs below.
+            const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : static_cast<int32_t>(vid);
+            if (compact_vjp.active_trainable_count > 0u &&
+                static_cast<uint32_t>(g) >= compact_vjp.active_trainable_count) {
+                if (fused.edge_score_compact != nullptr) {
+                    fused.edge_score_compact[vid] = 0.f;
+                }
+                if (fused.edge_weight_compact != nullptr) {
+                    fused.edge_weight_compact[vid] = 0.f;
+                }
+                if (v_colors != nullptr && overwrite_v_colors) {
+                    float* const vc = v_colors + static_cast<size_t>(vid) * v_color_stride;
+                    for (uint32_t c = 0; c < v_color_stride; ++c) {
+                        vc[c] = 0.f;
+                    }
+                }
                 return;
             }
 
@@ -303,8 +331,7 @@ namespace gsplat_lfs {
                 return;
             }
 
-            // g = vis_gids[vid] is strictly unique across vid in [0, nnz): lock-free direct writes.
-            const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : static_cast<int32_t>(vid);
+            // g = vis_gids[vid] already resolved above; strictly unique across vid in [0, nnz).
             vec3 cached_scale{0.f};
             bool have_scale = false;
             vec3 cached_mean{0.f};

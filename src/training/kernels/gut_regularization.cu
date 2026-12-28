@@ -65,11 +65,14 @@ namespace geosun::splat::training::kernels {
             const GutSkyEligibilityInputs inputs,
             uint8_t* __restrict__ eligible_out,
             const size_t count,
-            const int32_t* __restrict__ vis_gids) {
+            const int32_t* __restrict__ vis_gids,
+            const size_t out_limit) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= count || radii[2 * i] <= 0 || radii[2 * i + 1] <= 0)
                 return;
             const size_t dst = vis_gids != nullptr ? static_cast<size_t>(vis_gids[i]) : i;
+            if (out_limit > 0u && dst >= out_limit)
+                return;
             const bool outside_cropbox = is_point_outside_cropbox(inputs, dst);
             bool eligible = false;
 
@@ -116,10 +119,12 @@ namespace geosun::splat::training::kernels {
 
         __global__ void capture_gut_mip_compensation_kernel(
             const int32_t* radii, const float* compensation, float* view_compensation,
-            const size_t n, const int32_t* vis_gids) {
+            const size_t n, const int32_t* vis_gids, const size_t out_limit) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i < n && radii[2 * i] > 0 && radii[2 * i + 1] > 0) {
                 const size_t dst = vis_gids != nullptr ? static_cast<size_t>(vis_gids[i]) : i;
+                if (out_limit > 0u && dst >= out_limit)
+                    return;
                 view_compensation[dst] = compensation[i];
             }
         }
@@ -324,25 +329,26 @@ namespace geosun::splat::training::kernels {
 
     void capture_gut_mip_compensation(
         const int32_t* radii, const float* compensation, float* view_compensation,
-        const size_t n, cudaStream_t stream, const int32_t* vis_gids) {
+        const size_t n, cudaStream_t stream, const int32_t* vis_gids, const size_t out_limit) {
         stream = resolve_stream(stream);
         if (n == 0 || !radii || !compensation || !view_compensation)
             return;
         constexpr int kBlock = 256;
         capture_gut_mip_compensation_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            radii, compensation, view_compensation, n, vis_gids);
+            radii, compensation, view_compensation, n, vis_gids, out_limit);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_opacity_mip");
     }
 
     void capture_gut_sky_nullspace_eligibility(
         const int32_t* radii, const float* means2d, const GutSkyEligibilityInputs& inputs,
-        uint8_t* eligible_out, const size_t count, cudaStream_t stream, const int32_t* vis_gids) {
+        uint8_t* eligible_out, const size_t count, cudaStream_t stream, const int32_t* vis_gids,
+        const size_t out_limit) {
         stream = resolve_stream(stream);
         if (count == 0 || !radii || !eligible_out)
             return;
         constexpr int kBlock = 256;
         capture_gut_sky_nullspace_eligibility_kernel<<<(count + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-            radii, means2d, inputs, eligible_out, count, vis_gids);
+            radii, means2d, inputs, eligible_out, count, vis_gids, out_limit);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.regularization.gut_sky_nullspace_eligibility");
     }
 

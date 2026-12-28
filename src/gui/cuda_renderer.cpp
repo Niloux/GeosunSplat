@@ -335,6 +335,7 @@ namespace geosun::splat::gui {
         cached_pc_size_ = 0;
         cached_pc_means_cuda_ = geosun::splat::core::Tensor();
         cached_pc_colors_cuda_ = geosun::splat::core::Tensor();
+        rad_streamer_.reset();
     }
 
     ViewerGpuMemory CudaViewportRenderer::gpuMemoryBreakdown() const noexcept {
@@ -345,6 +346,7 @@ namespace geosun::splat::gui {
         if (cached_pc_colors_cuda_.is_valid() && cached_pc_colors_cuda_.device() == geosun::splat::core::Device::CUDA)
             bytes += cached_pc_colors_cuda_.bytes();
         out.point_cloud_bytes = bytes;
+        out.rad_pool_bytes = rad_streamer_.stats().vram_pool_bytes;
         return out;
     }
 
@@ -533,6 +535,35 @@ namespace geosun::splat::gui {
         if (!target.ensureSize(d3d_device, width, height)) {
             error_out = "D3D11/CUDA interop texture resize failed";
             return false;
+        }
+
+        // View-dependent streaming LoD update for out-of-core `.rad` models (fixed VRAM pool + LRU eviction).
+        if (splat.lod_tree && splat.lod_tree->rad_source.valid()) {
+            geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
+            if (!rad_streamer_.is_bound_to(splat.lod_tree->rad_source.path)) {
+                if (const auto b = rad_streamer_.bind(splat.lod_tree->rad_source.path); !b) {
+                    LOG_WARN("RAD LoD streamer bind failed ({}); rendering Chunk 0 fallback", b.error());
+                }
+            }
+            if (rad_streamer_.is_bound_to(splat.lod_tree->rad_source.path)) {
+                const ViewportProjection vp = computeViewportProjection(nav, locked_cam, width, height, settings);
+                const auto w2c = nav.worldToCameraMatrix3x3();
+                const glm::dvec3 cam_pos(nav.position());
+                const glm::dvec3 cam_fwd(w2c[6], w2c[7], w2c[8]);
+                const float focal_px = std::max(1.0f, std::max(vp.fx, vp.fy));
+                float cos_half_fov = -1.0f;
+                if (vp.model_type == geosun::splat::core::CameraModelType::PINHOLE && vp.fy > 1.0f) {
+                    const double half_diag = 0.5 * std::hypot(static_cast<double>(width), static_cast<double>(height));
+                    cos_half_fov = static_cast<float>(std::cos(std::atan2(half_diag, static_cast<double>(vp.fy))));
+                }
+                if (const auto upd = rad_streamer_.update_for_view(
+                        splat, cam_pos, cam_fwd, focal_px, cos_half_fov, viewer_stream_);
+                    !upd) {
+                    LOG_WARN("RAD LoD streamer update failed: {}", upd.error());
+                }
+            }
+        } else {
+            rad_streamer_.reset();
         }
 
         const bool record_timing = (ev_gpu_start_ != nullptr && ev_gpu_end_ != nullptr);

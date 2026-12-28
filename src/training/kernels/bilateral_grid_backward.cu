@@ -1578,10 +1578,11 @@ namespace geosun::splat::training::kernels {
             ls_new = us.y;
         }
 
-        // Exclude non-finite lanes from warp bounds so a single overflow cannot poison healthy
-        // neighbors on subsequent decode via 0.0f * Inf = NaN or inverted [FLT_MAX, -FLT_MAX].
-        const bool valid_u = active && isfinite(u_new);
-        const bool valid_s = active && isfinite(ls_new);
+        // Exclude non-finite lanes (and exact zero lanes when Codec8 reserves s_q=0) from
+        // warp bounds so inactive zeros never widen nonzero [smin, smax] / [umin, umax].
+        const bool nonzero_s = !Codec8::kReserveZeroCode || (ls_new > 0.0f);
+        const bool valid_u = active && isfinite(u_new) && nonzero_s;
+        const bool valid_s = active && isfinite(ls_new) && nonzero_s;
         float umin = valid_u ? u_new : FLT_MAX;
         float umax = valid_u ? u_new : -FLT_MAX;
         float smin = valid_s ? ls_new : FLT_MAX;
@@ -1607,10 +1608,10 @@ namespace geosun::splat::training::kernels {
             reinterpret_cast<float4*>(moment_bounds)[block_idx] = make_float4(umin, umax, smin, smax);
         }
         if (active) {
-            const float u_safe = valid_u ? u_new : umin;
-            const float ls_safe = valid_s ? ls_new : smin;
+            const float u_safe = (active && isfinite(u_new)) ? u_new : umin;
+            const float ls_safe = (active && isfinite(ls_new)) ? ls_new : 0.0f;
             const float q_inv_u = Codec8::kQMax / fmaxf(umax - umin, joint_adam::kEpsDevice);
-            const float q_inv_s = Codec8::kQMax / fmaxf(smax - smin, joint_adam::kEpsDevice);
+            const float q_inv_s = Codec8::kSQMax / fmaxf(smax - smin, joint_adam::kEpsDevice);
             Codec8::encode_us_sr_scaled(
                 packed_moments, static_cast<int64_t>(idx),
                 u_safe, ls_safe, umin, smin, q_inv_u, q_inv_s, sr_seed);

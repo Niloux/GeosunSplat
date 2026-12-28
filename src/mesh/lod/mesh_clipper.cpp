@@ -343,6 +343,9 @@ namespace geosun::splat::mesh {
             const std::size_t nv = mesh.vertices.size();
             std::vector<glm::dvec3> accum(nv, glm::dvec3(0.0));
             for (const auto& f : mesh.faces) {
+                if (f.x >= nv || f.y >= nv || f.z >= nv) {
+                    continue;
+                }
                 const glm::dvec3 p0(mesh.vertices[f.x]);
                 const glm::dvec3 p1(mesh.vertices[f.y]);
                 const glm::dvec3 p2(mesh.vertices[f.z]);
@@ -729,6 +732,11 @@ namespace geosun::splat::mesh {
 
         const std::size_t nv = cell_mesh.vertices.size();
         const std::size_t nf = cell_mesh.faces.size();
+        for (const auto& f : cell_mesh.faces) {
+            if (f.x >= nv || f.y >= nv || f.z >= nv) {
+                return std::unexpected("split_mesh_xy_quadrants face index out of bounds");
+            }
+        }
         const bool has_normals = (cell_mesh.normals.size() == nv);
         const bool has_colors = (cell_mesh.colors.size() == nv);
         const bool has_uvs = (cell_mesh.uvs.size() == nv);
@@ -789,6 +797,9 @@ namespace geosun::splat::mesh {
                 return std::unexpected("mesh quadrant split cancelled");
             }
             const auto& f = cell_mesh.faces[fi];
+            if (f.x >= nv || f.y >= nv || f.z >= nv) {
+                return std::unexpected("split_mesh_xy_quadrants face index out of bounds");
+            }
             if (f.x == f.y || f.y == f.z || f.z == f.x) {
                 continue;
             }
@@ -821,6 +832,129 @@ namespace geosun::splat::mesh {
             }
         }
         return out;
+    }
+
+    std::expected<ClippedCell, std::string> clip_mesh_to_xy_box(
+        const TriangleMesh& halo_mesh_with_normals,
+        const double x_lo,
+        const double x_hi,
+        const double y_lo,
+        const double y_hi,
+        const std::stop_token stop) {
+        if (stop.stop_requested()) {
+            return std::unexpected("mesh XY box clip cancelled");
+        }
+        if (!(x_hi > x_lo) || !(y_hi > y_lo) ||
+            !std::isfinite(x_lo) || !std::isfinite(x_hi) ||
+            !std::isfinite(y_lo) || !std::isfinite(y_hi)) {
+            return std::unexpected("clip_mesh_to_xy_box requires valid finite XY bounds");
+        }
+
+        ClippedCell empty_out;
+        if (halo_mesh_with_normals.vertices.empty() || halo_mesh_with_normals.faces.empty()) {
+            return empty_out;
+        }
+
+        const std::size_t nv = halo_mesh_with_normals.vertices.size();
+        const std::size_t nf = halo_mesh_with_normals.faces.size();
+        for (const auto& f : halo_mesh_with_normals.faces) {
+            if (f.x >= nv || f.y >= nv || f.z >= nv) {
+                return std::unexpected("clip_mesh_to_xy_box face index out of bounds");
+            }
+        }
+        const bool has_normals = (halo_mesh_with_normals.normals.size() == nv);
+        const bool has_colors = (halo_mesh_with_normals.colors.size() == nv);
+        const bool has_uvs = (halo_mesh_with_normals.uvs.size() == nv);
+        const bool has_face_page = (halo_mesh_with_normals.face_page.size() == nf);
+        std::vector<glm::vec3> computed_normals;
+        const std::vector<glm::vec3>* normals_ptr = &halo_mesh_with_normals.normals;
+        if (!has_normals) {
+            computed_normals = compute_area_weighted_normals_local(halo_mesh_with_normals);
+            normals_ptr = &computed_normals;
+        }
+        const auto& normals = *normals_ptr;
+
+        CellBuilder builder;
+        builder.has_colors = has_colors;
+        builder.has_uvs = has_uvs;
+        builder.has_face_page = has_face_page;
+        builder.x_lo_f = canonical_zero(static_cast<float>(x_lo));
+        builder.x_hi_f = canonical_zero(static_cast<float>(x_hi));
+        builder.y_lo_f = canonical_zero(static_cast<float>(y_lo));
+        builder.y_hi_f = canonical_zero(static_cast<float>(y_hi));
+
+        std::vector<ClipVertex> poly;
+        std::vector<ClipVertex> neg;
+        std::vector<ClipVertex> pos;
+        poly.reserve(12u);
+        neg.reserve(12u);
+        pos.reserve(12u);
+
+        for (std::size_t fi = 0; fi < nf; ++fi) {
+            if ((fi & 0x3FFFu) == 0u && stop.stop_requested()) {
+                return std::unexpected("mesh XY box clip cancelled");
+            }
+            const auto& f = halo_mesh_with_normals.faces[fi];
+            if (f.x >= nv || f.y >= nv || f.z >= nv) {
+                return std::unexpected("clip_mesh_to_xy_box face index out of bounds");
+            }
+            if (f.x == f.y || f.y == f.z || f.z == f.x) {
+                continue;
+            }
+            const glm::vec3& p0 = halo_mesh_with_normals.vertices[f.x];
+            const glm::vec3& p1 = halo_mesh_with_normals.vertices[f.y];
+            const glm::vec3& p2 = halo_mesh_with_normals.vertices[f.z];
+            if (!is_finite_vec3(p0) || !is_finite_vec3(p1) || !is_finite_vec3(p2)) {
+                continue;
+            }
+            const double tx_min = std::min({static_cast<double>(p0.x), static_cast<double>(p1.x), static_cast<double>(p2.x)});
+            const double tx_max = std::max({static_cast<double>(p0.x), static_cast<double>(p1.x), static_cast<double>(p2.x)});
+            const double ty_min = std::min({static_cast<double>(p0.y), static_cast<double>(p1.y), static_cast<double>(p2.y)});
+            const double ty_max = std::max({static_cast<double>(p0.y), static_cast<double>(p1.y), static_cast<double>(p2.y)});
+            if (tx_max < x_lo || tx_min > x_hi || ty_max < y_lo || ty_min > y_hi) {
+                continue;
+            }
+
+            poly.clear();
+            for (const std::uint32_t vi : {f.x, f.y, f.z}) {
+                ClipVertex cv;
+                cv.pos = glm::dvec3(halo_mesh_with_normals.vertices[vi]);
+                const glm::dvec3 n_d(normals[vi]);
+                const double n_len = glm::length(n_d);
+                cv.normal = (n_len > 1e-12 && std::isfinite(n_len)) ? (n_d / n_len) : glm::dvec3(0.0, 0.0, 1.0);
+                if (has_colors) {
+                    cv.color = glm::dvec3(halo_mesh_with_normals.colors[vi]);
+                }
+                if (has_uvs) {
+                    cv.uv = glm::dvec2(halo_mesh_with_normals.uvs[vi]);
+                }
+                poly.push_back(cv);
+            }
+
+            // Keep x >= x_lo (polygons wholly on x == x_lo stay in out_pos).
+            split_polygon_against_plane(poly, 0, x_lo, has_colors, has_uvs, neg, pos);
+            if (pos.size() < 3u) continue;
+            poly.swap(pos);
+
+            // Keep x <= x_hi (polygons wholly on x == x_hi route to out_pos -> neighbor).
+            split_polygon_against_plane(poly, 0, x_hi, has_colors, has_uvs, neg, pos);
+            if (neg.size() < 3u) continue;
+            poly.swap(neg);
+
+            // Keep y >= y_lo (polygons wholly on y == y_lo stay in out_pos).
+            split_polygon_against_plane(poly, 1, y_lo, has_colors, has_uvs, neg, pos);
+            if (pos.size() < 3u) continue;
+            poly.swap(pos);
+
+            // Keep y <= y_hi (polygons wholly on y == y_hi route to out_pos -> neighbor).
+            split_polygon_against_plane(poly, 1, y_hi, has_colors, has_uvs, neg, pos);
+            if (neg.size() < 3u) continue;
+
+            const std::int32_t page_id = has_face_page ? halo_mesh_with_normals.face_page[fi] : 0;
+            builder.add_polygon(neg, page_id);
+        }
+
+        return std::move(builder.cell);
     }
 
 } // namespace geosun::splat::mesh

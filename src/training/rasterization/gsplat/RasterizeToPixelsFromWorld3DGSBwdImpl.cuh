@@ -393,7 +393,8 @@ namespace gsplat_lfs {
         const ColorVarianceRender, float* __restrict__ blend_peak_out,
         const RenderGradPlanes, const bool edge_weight_fp16,
         const ExtraDepthBwd,
-        const int32_t* __restrict__ vis_gids) {
+        const int32_t* __restrict__ vis_gids,
+        const uint32_t active_trainable_count) {
         auto block = cg::this_thread_block();
         const uint32_t cid = block.group_index().x;
         const uint32_t tile_id =
@@ -568,21 +569,24 @@ namespace gsplat_lfs {
                 if (warp.thread_rank() == 0) {
                     const int32_t vid = id_batch[t];
                     const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
-                    record_blend_peak(blend_peak_out, g, blend_peak);
-                    // The compensation scales the opacity gradient only and stays detached from the
-                    // covariance: feeding this determinant ratio into the scale and rotation gradients
-                    // creates long splats.
-                    if (compensations != nullptr)
-                        v_opacity_local *= compensations[vid];
-                    flush_splat_grads(
-                        g, vid, N, do_dens, v_rgb_local, v_mean_local, v_scale_local,
-                        v_quat_local, v_opacity_local, densification_weight_local,
-                        densification_error_weighted_local,
-                        log_scale_chain(scale_act, scales, dilations, g), opacities[g],
-                        v_means, v_quats, v_scales, v_colors, v_opacities, densification_weight,
-                        densification_error);
-                    if constexpr (kEdgeScoring) {
-                        gpuAtomicAdd(&edge_score_batch[t], edge_score_local);
+                    if (active_trainable_count == 0u ||
+                        static_cast<uint32_t>(g) < active_trainable_count) {
+                        record_blend_peak(blend_peak_out, g, blend_peak);
+                        // The compensation scales the opacity gradient only and stays detached from the
+                        // covariance: feeding this determinant ratio into the scale and rotation gradients
+                        // creates long splats.
+                        if (compensations != nullptr)
+                            v_opacity_local *= compensations[vid];
+                        flush_splat_grads(
+                            g, vid, N, do_dens, v_rgb_local, v_mean_local, v_scale_local,
+                            v_quat_local, v_opacity_local, densification_weight_local,
+                            densification_error_weighted_local,
+                            log_scale_chain(scale_act, scales, dilations, g), opacities[g],
+                            v_means, v_quats, v_scales, v_colors, v_opacities, densification_weight,
+                            densification_error);
+                        if constexpr (kEdgeScoring) {
+                            gpuAtomicAdd(&edge_score_batch[t], edge_score_local);
+                        }
                     }
                 }
             }
@@ -591,7 +595,10 @@ namespace gsplat_lfs {
                 for (uint32_t t = tr; t < static_cast<uint32_t>(batch_size); t += block.size()) {
                     const int32_t vid = id_batch[t];
                     const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
-                    gpuAtomicAdd(&edge_score_out[g], edge_score_batch[t]);
+                    if (active_trainable_count == 0u ||
+                        static_cast<uint32_t>(g) < active_trainable_count) {
+                        gpuAtomicAdd(&edge_score_out[g], edge_score_batch[t]);
+                    }
                 }
                 block.sync();
             }
@@ -699,7 +706,8 @@ namespace gsplat_lfs {
         const ColorVarianceRender color_variance, float* __restrict__ blend_peak_out,
         const RenderGradPlanes grad_planes, const bool edge_weight_fp16,
         const ExtraDepthBwd extra_depth,
-        const int32_t* __restrict__ vis_gids) {
+        const int32_t* __restrict__ vis_gids,
+        const uint32_t active_trainable_count) {
         auto block = cg::this_thread_block();
         uint32_t cid = block.group_index().x;
         uint32_t tile_id =
@@ -1211,63 +1219,66 @@ namespace gsplat_lfs {
                     if (warp.thread_rank() == 0) {
                         const int32_t vid = id_batch[t];
                         const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
-                        record_blend_peak(blend_peak_out, g, blend_peak);
-                        if constexpr (CDIM != 1) {
-                            constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
-                            float* v_rgb_ptr = (float*)(v_colors) + static_cast<size_t>(vid) * kColorStride;
-                            if constexpr (CDIM == 8) {
-                                gpuAtomicAdd(v_rgb_ptr + 0, v_rgb_local[0]);
-                                gpuAtomicAdd(v_rgb_ptr + 1, v_rgb_local[1]);
-                                gpuAtomicAdd(v_rgb_ptr + 2, v_rgb_local[2]);
-                                gpuAtomicAdd(v_rgb_ptr + 3, v_rgb_local[4]);
-                                gpuAtomicAdd(v_rgb_ptr + 4, v_rgb_local[5]);
-                                gpuAtomicAdd(v_rgb_ptr + 5, v_rgb_local[6]);
-                            } else if constexpr (CDIM == 4) {
-                                gpuAtomicAdd(v_rgb_ptr + 0, v_rgb_local[0]);
-                                gpuAtomicAdd(v_rgb_ptr + 1, v_rgb_local[1]);
-                                gpuAtomicAdd(v_rgb_ptr + 2, v_rgb_local[2]);
-                            } else {
+                        if (active_trainable_count == 0u ||
+                            static_cast<uint32_t>(g) < active_trainable_count) {
+                            record_blend_peak(blend_peak_out, g, blend_peak);
+                            if constexpr (CDIM != 1) {
+                                constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
+                                float* v_rgb_ptr = (float*)(v_colors) + static_cast<size_t>(vid) * kColorStride;
+                                if constexpr (CDIM == 8) {
+                                    gpuAtomicAdd(v_rgb_ptr + 0, v_rgb_local[0]);
+                                    gpuAtomicAdd(v_rgb_ptr + 1, v_rgb_local[1]);
+                                    gpuAtomicAdd(v_rgb_ptr + 2, v_rgb_local[2]);
+                                    gpuAtomicAdd(v_rgb_ptr + 3, v_rgb_local[4]);
+                                    gpuAtomicAdd(v_rgb_ptr + 4, v_rgb_local[5]);
+                                    gpuAtomicAdd(v_rgb_ptr + 5, v_rgb_local[6]);
+                                } else if constexpr (CDIM == 4) {
+                                    gpuAtomicAdd(v_rgb_ptr + 0, v_rgb_local[0]);
+                                    gpuAtomicAdd(v_rgb_ptr + 1, v_rgb_local[1]);
+                                    gpuAtomicAdd(v_rgb_ptr + 2, v_rgb_local[2]);
+                                } else {
 #pragma unroll
-                                for (uint32_t k = 0; k < CDIM; ++k) {
-                                    gpuAtomicAdd(v_rgb_ptr + k, v_rgb_local[k]);
+                                    for (uint32_t k = 0; k < CDIM; ++k) {
+                                        gpuAtomicAdd(v_rgb_ptr + k, v_rgb_local[k]);
+                                    }
                                 }
                             }
-                        }
-                        if constexpr (CDIM == 8) {
-                            if (grad_planes.splat_normal_prior != nullptr && nprior_local[3] > 0.f) {
-                                float* const np_dst = grad_planes.splat_normal_prior + static_cast<size_t>(vid) * 4u;
-                                if (nprior_local[0] != 0.f) gpuAtomicAdd(np_dst + 0, nprior_local[0]);
-                                if (nprior_local[1] != 0.f) gpuAtomicAdd(np_dst + 1, nprior_local[1]);
-                                if (nprior_local[2] != 0.f) gpuAtomicAdd(np_dst + 2, nprior_local[2]);
-                                gpuAtomicAdd(np_dst + 3, nprior_local[3]);
+                            if constexpr (CDIM == 8) {
+                                if (grad_planes.splat_normal_prior != nullptr && nprior_local[3] > 0.f) {
+                                    float* const np_dst = grad_planes.splat_normal_prior + static_cast<size_t>(vid) * 4u;
+                                    if (nprior_local[0] != 0.f) gpuAtomicAdd(np_dst + 0, nprior_local[0]);
+                                    if (nprior_local[1] != 0.f) gpuAtomicAdd(np_dst + 1, nprior_local[1]);
+                                    if (nprior_local[2] != 0.f) gpuAtomicAdd(np_dst + 2, nprior_local[2]);
+                                    gpuAtomicAdd(np_dst + 3, nprior_local[3]);
+                                }
                             }
-                        }
-                        float* v_mean_ptr = (float*)(v_means) + 3 * g;
-                        gpuAtomicAdd(v_mean_ptr, v_mean_local.x);
-                        gpuAtomicAdd(v_mean_ptr + 1, v_mean_local.y);
-                        gpuAtomicAdd(v_mean_ptr + 2, v_mean_local.z);
+                            float* v_mean_ptr = (float*)(v_means) + 3 * g;
+                            gpuAtomicAdd(v_mean_ptr, v_mean_local.x);
+                            gpuAtomicAdd(v_mean_ptr + 1, v_mean_local.y);
+                            gpuAtomicAdd(v_mean_ptr + 2, v_mean_local.z);
 
-                        float* v_scale_ptr = (float*)(v_scales) + 3 * g;
-                        const vec3 scale_act = log_scale_chain(scale_batch[t], scales, dilations, g);
-                        gpuAtomicAdd(v_scale_ptr, v_scale_local.x * scale_act.x);
-                        gpuAtomicAdd(v_scale_ptr + 1, v_scale_local.y * scale_act.y);
-                        gpuAtomicAdd(v_scale_ptr + 2, v_scale_local.z * scale_act.z);
+                            float* v_scale_ptr = (float*)(v_scales) + 3 * g;
+                            const vec3 scale_act = log_scale_chain(scale_batch[t], scales, dilations, g);
+                            gpuAtomicAdd(v_scale_ptr, v_scale_local.x * scale_act.x);
+                            gpuAtomicAdd(v_scale_ptr + 1, v_scale_local.y * scale_act.y);
+                            gpuAtomicAdd(v_scale_ptr + 2, v_scale_local.z * scale_act.z);
 
-                        float* v_quat_ptr = (float*)(v_quats) + 4 * g;
-                        gpuAtomicAdd(v_quat_ptr, v_quat_local.x);
-                        gpuAtomicAdd(v_quat_ptr + 1, v_quat_local.y);
-                        gpuAtomicAdd(v_quat_ptr + 2, v_quat_local.z);
-                        gpuAtomicAdd(v_quat_ptr + 3, v_quat_local.w);
+                            float* v_quat_ptr = (float*)(v_quats) + 4 * g;
+                            gpuAtomicAdd(v_quat_ptr, v_quat_local.x);
+                            gpuAtomicAdd(v_quat_ptr + 1, v_quat_local.y);
+                            gpuAtomicAdd(v_quat_ptr + 2, v_quat_local.z);
+                            gpuAtomicAdd(v_quat_ptr + 3, v_quat_local.w);
 
-                        // Detached from the covariance, as above.
-                        if (compensations != nullptr)
-                            v_opacity_local *= compensations[vid];
-                        const float derivative = geosun::splat::core::sigmoid_derivative_from_logit(opacities[g]);
-                        gpuAtomicAdd(v_opacities + g, v_opacity_local * derivative);
-                        if (do_dens) {
-                            if (densification_weight != nullptr)
-                                gpuAtomicAdd(densification_weight + g, densification_weight_local);
-                            gpuAtomicAdd(densification_error + g, densification_error_weighted_local);
+                            // Detached from the covariance, as above.
+                            if (compensations != nullptr)
+                                v_opacity_local *= compensations[vid];
+                            const float derivative = geosun::splat::core::sigmoid_derivative_from_logit(opacities[g]);
+                            gpuAtomicAdd(v_opacities + g, v_opacity_local * derivative);
+                            if (do_dens) {
+                                if (densification_weight != nullptr)
+                                    gpuAtomicAdd(densification_weight + g, densification_weight_local);
+                                gpuAtomicAdd(densification_error + g, densification_error_weighted_local);
+                            }
                         }
                     }
                 }
@@ -1283,7 +1294,10 @@ namespace gsplat_lfs {
                 for (uint32_t t = tr; t < static_cast<uint32_t>(batch_size); t += block.size()) {
                     const int32_t vid = id_batch[t];
                     const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
-                    gpuAtomicAdd(edge_score_out + g, edge_score_batch[t]);
+                    if (active_trainable_count == 0u ||
+                        static_cast<uint32_t>(g) < active_trainable_count) {
+                        gpuAtomicAdd(edge_score_out + g, edge_score_batch[t]);
+                    }
                 }
                 block.sync();
             }
@@ -2250,7 +2264,10 @@ namespace gsplat_lfs {
                             if (edge_score != 0.f) gpuAtomicAdd(&dst->f[22], edge_score);
                         }
                     } else {
-                    record_blend_peak(blend_peak_out, g, blend_peak);
+                    if (compact_vjp.active_trainable_count == 0u ||
+                        static_cast<uint32_t>(g) < compact_vjp.active_trainable_count) {
+                        record_blend_peak(blend_peak_out, g, blend_peak);
+                    }
                     constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
                     float* v_rgb_ptr = v_colors + static_cast<size_t>(vid) * kColorStride;
 #pragma unroll
@@ -2299,7 +2316,8 @@ namespace gsplat_lfs {
                             if (v_gro_sum.x != 0.f) gpuAtomicAdd(v_gro_ptr + 0, v_gro_sum.x);
                             if (v_gro_sum.y != 0.f) gpuAtomicAdd(v_gro_ptr + 1, v_gro_sum.y);
                             if (v_gro_sum.z != 0.f) gpuAtomicAdd(v_gro_ptr + 2, v_gro_sum.z);
-                        } else {
+                        } else if (compact_vjp.active_trainable_count == 0u ||
+                                   static_cast<uint32_t>(g) < compact_vjp.active_trainable_count) {
                             const vec3 v_mean = -(glm::transpose(Mt) * v_gro_sum);
                             const vec4 quat = quats[g];
                             vec3 scale_act = activated_scale(scales[g]);
@@ -2339,22 +2357,26 @@ namespace gsplat_lfs {
                     if (compact_vjp.enabled()) {
                         if (v_opacity != 0.f)
                             gpuAtomicAdd(compact_vjp.v_opac + vid, v_opacity);
-                    } else {
+                    } else if (compact_vjp.active_trainable_count == 0u ||
+                               static_cast<uint32_t>(g) < compact_vjp.active_trainable_count) {
                         if (compensations != nullptr)
                             v_opacity *= compensations[vid];
                         const float v_raw_opac = v_opacity * geosun::splat::core::sigmoid_derivative_from_logit(opacities[g]);
                         if (v_raw_opac != 0.f)
                             gpuAtomicAdd(v_opacities + g, v_raw_opac);
                     }
-                    if (do_dens) {
-                        if (densification_weight != nullptr && dens_w != 0.f)
-                            gpuAtomicAdd(densification_weight + g, dens_w);
-                        if (dens_e != 0.f)
-                            gpuAtomicAdd(densification_error + g, dens_e);
-                    }
-                    if constexpr (kEdgeScoring) {
-                        if (edge_score != 0.f)
-                            gpuAtomicAdd(edge_score_out + g, edge_score);
+                    if (compact_vjp.active_trainable_count == 0u ||
+                        static_cast<uint32_t>(g) < compact_vjp.active_trainable_count) {
+                        if (do_dens) {
+                            if (densification_weight != nullptr && dens_w != 0.f)
+                                gpuAtomicAdd(densification_weight + g, dens_w);
+                            if (dens_e != 0.f)
+                                gpuAtomicAdd(densification_error + g, dens_e);
+                        }
+                        if constexpr (kEdgeScoring) {
+                            if (edge_score != 0.f)
+                                gpuAtomicAdd(edge_score_out + g, edge_score);
+                        }
                     }
                     }
                 }
@@ -2469,7 +2491,8 @@ namespace gsplat_lfs {
         // require kGlobalShutter_dispatched == is_global_shutter_launch(rs_type, viewmats1).
         const bool gs_contract_ok = (gs_dispatched == global_shutter);
         const VisibleSplat* const safe_visible_splats = gs_contract_ok ? visible_splats : nullptr;
-        const CompactVjpGradBuf safe_compact_vjp = gs_contract_ok ? compact_vjp : CompactVjpGradBuf{};
+        CompactVjpGradBuf safe_compact_vjp = gs_contract_ok ? compact_vjp : CompactVjpGradBuf{};
+        safe_compact_vjp.active_trainable_count = compact_vjp.active_trainable_count;
         auto launch_splat = [&](auto kernel) {
             cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
@@ -2772,7 +2795,8 @@ namespace gsplat_lfs {
                 densification_error,
                 densification_error_map,
                 edge_weight_map,
-                edge_score_out, tiles, color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, vis_gids);
+                edge_score_out, tiles, color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, vis_gids,
+                compact_vjp.active_trainable_count);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd");
         };
 

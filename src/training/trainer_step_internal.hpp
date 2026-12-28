@@ -5,8 +5,10 @@
 #pragma once
 
 #include "trainer.hpp"
+#include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
+#include "components/global_appearance.hpp"
 #include "components/holdout_appearance.hpp"
 #include "components/ppisp.hpp"
 #include "components/rolling_shutter.hpp"

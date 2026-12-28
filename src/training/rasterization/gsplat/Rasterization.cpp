@@ -318,7 +318,8 @@ namespace gsplat_lfs {
         uint32_t nnz,
         const float ring_width,
         const bool allow_speculative,
-        const int64_t spec_cap_override) {
+        const int64_t spec_cap_override,
+        const uint32_t sb_active_count) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -444,7 +445,8 @@ namespace gsplat_lfs {
                     means, quats, scales, sh0, use_sb ? sb_params : nullptr,
                     use_sb ? sb_lobes : 0u, reference,
                     result.skip_projection ? nullptr : result.radii, active_vis_gids,
-                    active_n, channels, use_sb ? result.dirs : nullptr, result.colors, stream);
+                    active_n, channels, use_sb ? result.dirs : nullptr, result.colors, stream,
+                    sb_active_count);
             } else {
                 if (render_mode == 0 || render_mode >= 3) {
                     if (sh_degree > 0 || use_sb) {
@@ -456,7 +458,8 @@ namespace gsplat_lfs {
                     if (use_sb) {
                         launch_spherical_beta_add_fwd_kernel(
                             result.dirs, sb_params, result.radii,
-                            sb_lobes, C, active_n, color_stride, result.colors, stream, active_vis_gids);
+                            sb_lobes, C, active_n, color_stride, result.colors, stream, active_vis_gids,
+                            sb_active_count);
                     }
                 }
                 if (channels == 8) {
@@ -736,7 +739,8 @@ namespace gsplat_lfs {
         const bool tile_keys32_exact_4x8,
         const FusedScatterPostBwd* fused_post_bwd,
         bool* out_fused_applied,
-        const PersistentCompactAos* persistent_aos) {
+        const PersistentCompactAos* persistent_aos,
+        const uint32_t active_trainable_count) {
         if (out_fused_applied != nullptr) {
             *out_fused_applied = false;
         }
@@ -783,6 +787,7 @@ namespace gsplat_lfs {
             compact && nnz > 0u && active_visible_splats != nullptr && bwd_splat_eligible && has_work;
 
         CompactVjpGradBuf compact_vjp{};
+        compact_vjp.active_trainable_count = active_trainable_count;
         struct CompactVjpGuard {
             const IntersectArenaHooks* hooks = nullptr;
             bool used_arena = false;
@@ -1058,7 +1063,7 @@ namespace gsplat_lfs {
             if (channels == 8 && active_n > 0 && !compact_vjp.aos_enabled()) {
                 geometry_features_bwd(means, quats, scales, reference, v_colors, v_means, v_quats,
                                       active_n, C, channels, camera_model, stream, active_vis_gids,
-                                      v_scales, splat_normal_prior_ptr);
+                                      v_scales, splat_normal_prior_ptr, active_trainable_count);
             }
             // Rewind splat_normal_prior immediately after geometry_features_bwd, before any
             // subsequent arena allocation (e.g., gid_to_vis in on_sh_colors_ready).
@@ -1070,11 +1075,13 @@ namespace gsplat_lfs {
                     spherical_harmonics_streamed_bwd(
                         sh_degree, dirs, v_colors, C, active_n, v_color_stride,
                         v_sh0, v_shN, stream, active_vis_gids,
-                        (sh_degree == 0u && sb_lobes > 0u) ? sh0_clamp_ref : nullptr);
+                        (sh_degree == 0u && sb_lobes > 0u) ? sh0_clamp_ref : nullptr,
+                        active_trainable_count);
                     if (sb_lobes > 0 && sb_params != nullptr && v_sb_params != nullptr && dirs != nullptr) {
                         launch_spherical_beta_bwd_kernel(
                             dirs, sb_params, v_colors,
-                            sb_lobes, C, active_n, v_color_stride, v_sb_params, v_means, stream, active_vis_gids);
+                            sb_lobes, C, active_n, v_color_stride, v_sb_params, v_means, stream, active_vis_gids,
+                            active_trainable_count);
                     }
                 }
                 if (on_sh_colors_ready) {

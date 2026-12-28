@@ -32,8 +32,11 @@ namespace geosun::splat::training::joint_adam {
     struct DeviceCodec {
         static_assert(BITS == 8 || BITS == 16, "joint Adam codec supports 8 or 16 bits");
         static constexpr int kBits = BITS;
+        static constexpr bool kReserveZeroCode = (BITS == 8);
         static constexpr float kQMax = static_cast<float>((1 << BITS) - 1);
         static constexpr float kInvQMax = 1.0f / kQMax;
+        static constexpr float kSQMax = kReserveZeroCode ? static_cast<float>((1 << BITS) - 2) : kQMax;
+        static constexpr float kInvSQMax = 1.0f / kSQMax;
         static constexpr int kBytesPerCell = (BITS == 16) ? 4 : 2;
         using CellWord = std::conditional_t<BITS == 16, uint32_t, uint16_t>;
 
@@ -45,7 +48,7 @@ namespace geosun::splat::training::joint_adam {
         };
 
         __device__ static __forceinline__ DecodeScale make_decode_scale(const float4 mm) {
-            return {mm.x, (mm.y - mm.x) * kInvQMax, mm.z, (mm.w - mm.z) * kInvQMax};
+            return {mm.x, (mm.y - mm.x) * kInvQMax, mm.z, (mm.w - mm.z) * kInvSQMax};
         }
 
         // Guarded fast transcode: __logf/__expf for the bulk of the range;
@@ -99,16 +102,21 @@ namespace geosun::splat::training::joint_adam {
         }
 
         __device__ static __forceinline__ float2 decode_us_word(const CellWord word, const DecodeScale& ds) {
-            float u_q, s_q;
             if constexpr (BITS == 16) {
-                u_q = static_cast<float>(word & 0xffffu);
-                s_q = static_cast<float>(word >> 16);
+                const float u_q = static_cast<float>(word & 0xffffu);
+                const float s_q = static_cast<float>(word >> 16);
+                return make_float2(__fmaf_rn(u_q, ds.u_scale, ds.umin),
+                                   __fmaf_rn(s_q, ds.s_scale, ds.smin));
             } else {
-                u_q = static_cast<float>(word & 0xffu);
-                s_q = static_cast<float>(word >> 8);
+                const uint32_t s_qb = static_cast<uint32_t>(word >> 8);
+                if (s_qb == 0u) {
+                    return make_float2(0.0f, 0.0f);
+                }
+                const float u_q = static_cast<float>(word & 0xffu);
+                const float s_q = static_cast<float>(s_qb - 1u);
+                return make_float2(__fmaf_rn(u_q, ds.u_scale, ds.umin),
+                                   __fmaf_rn(s_q, ds.s_scale, ds.smin));
             }
-            return make_float2(__fmaf_rn(u_q, ds.u_scale, ds.umin),
-                               __fmaf_rn(s_q, ds.s_scale, ds.smin));
         }
 
         __device__ static __forceinline__ float2 decode_g1g2_word(const CellWord word, const DecodeScale& ds) {
@@ -117,8 +125,12 @@ namespace geosun::splat::training::joint_adam {
                 u_q = static_cast<float>(word & 0xffffu);
                 s_q = static_cast<float>(word >> 16);
             } else {
+                const uint32_t s_qb = static_cast<uint32_t>(word >> 8);
+                if (s_qb == 0u) {
+                    return make_float2(0.0f, 0.0f);
+                }
                 u_q = static_cast<float>(word & 0xffu);
-                s_q = static_cast<float>(word >> 8);
+                s_q = static_cast<float>(s_qb - 1u);
             }
             const float log_s = __fmaf_rn(s_q, ds.s_scale, ds.smin);
             if (log_s <= 0.0f) {
@@ -148,9 +160,18 @@ namespace geosun::splat::training::joint_adam {
                                                                          const float smin,
                                                                          const float q_inv_u,
                                                                          const float q_inv_s) {
+            if constexpr (kReserveZeroCode) {
+                if (!(log_s_val > 0.0f)) {
+                    return static_cast<CellWord>(0u);
+                }
+            }
             const float u_qf = fminf(fmaxf(roundf((u_val - umin) * q_inv_u), 0.0f), kQMax);
-            const float s_qf = fminf(fmaxf(roundf((log_s_val - smin) * q_inv_s), 0.0f), kQMax);
-            return pack_q(u_qf, s_qf);
+            const float s_qf = fminf(fmaxf(roundf((log_s_val - smin) * q_inv_s), 0.0f), kSQMax);
+            if constexpr (kReserveZeroCode) {
+                return pack_q(u_qf, s_qf + 1.0f);
+            } else {
+                return pack_q(u_qf, s_qf);
+            }
         }
 
         __device__ static __forceinline__ CellWord encode_us_sr_word_scaled(const int64_t idx,
@@ -164,13 +185,22 @@ namespace geosun::splat::training::joint_adam {
             if (sr_seed == 0u) {
                 return encode_us_word_scaled(u_val, log_s_val, umin, smin, q_inv_u, q_inv_s);
             }
+            if constexpr (kReserveZeroCode) {
+                if (!(log_s_val > 0.0f)) {
+                    return static_cast<CellWord>(0u);
+                }
+            }
             const float u_scaled = fminf(fmaxf((u_val - umin) * q_inv_u, 0.0f), kQMax);
-            const float s_scaled = fminf(fmaxf((log_s_val - smin) * q_inv_s, 0.0f), kQMax);
+            const float s_scaled = fminf(fmaxf((log_s_val - smin) * q_inv_s, 0.0f), kSQMax);
             const float ru = sr_uniform01(static_cast<uint64_t>(idx) << 1, sr_seed);
             const float rs = sr_uniform01((static_cast<uint64_t>(idx) << 1) | 1ull, sr_seed);
             const float u_qf = fminf(floorf(u_scaled + ru), kQMax);
-            const float s_qf = fminf(floorf(s_scaled + rs), kQMax);
-            return pack_q(u_qf, s_qf);
+            const float s_qf = fminf(floorf(s_scaled + rs), kSQMax);
+            if constexpr (kReserveZeroCode) {
+                return pack_q(u_qf, s_qf + 1.0f);
+            } else {
+                return pack_q(u_qf, s_qf);
+            }
         }
 
         __device__ static inline float2 decode_us(const uint8_t* __restrict__ packed,
@@ -205,7 +235,7 @@ namespace geosun::splat::training::joint_adam {
                                                 const float inv_u_range,
                                                 const float inv_s_range) {
             reinterpret_cast<CellWord*>(packed)[idx] = encode_us_word_scaled(
-                u_val, log_s_val, umin, smin, kQMax * inv_u_range, kQMax * inv_s_range);
+                u_val, log_s_val, umin, smin, kQMax * inv_u_range, kSQMax * inv_s_range);
         }
 
         __device__ static inline void encode_us(uint8_t* __restrict__ packed,
@@ -230,7 +260,7 @@ namespace geosun::splat::training::joint_adam {
                                                    const float inv_s_range,
                                                    const uint32_t sr_seed) {
             reinterpret_cast<CellWord*>(packed)[idx] = encode_us_sr_word_scaled(
-                idx, u_val, log_s_val, umin, smin, kQMax * inv_u_range, kQMax * inv_s_range, sr_seed);
+                idx, u_val, log_s_val, umin, smin, kQMax * inv_u_range, kSQMax * inv_s_range, sr_seed);
         }
 
         __device__ static __forceinline__ void encode_us_sr_scaled(uint8_t* __restrict__ packed,

@@ -129,6 +129,30 @@ namespace geosun::splat::mesh {
             return 25'000'000u;
         }
 
+        [[nodiscard]] bool lexico_less_dvec3(const glm::dvec3& a, const glm::dvec3& b) noexcept {
+            if (a.x != b.x) return a.x < b.x;
+            if (a.y != b.y) return a.y < b.y;
+            return a.z < b.z;
+        }
+
+        // Canonically orders a tetrahedron's 4 vertices strictly by world coordinates
+        // (independent of Geogram BRIO insertion permutation or tile-local vertex IDs)
+        // so MarchingTets always selects the identical quad diagonal across adjacent tiles.
+        inline void canonical_sort_tet_vertices(
+            std::uint32_t (&v)[4],
+            const std::span<const glm::dvec3> points) noexcept {
+            auto cmp_swap = [&](std::uint32_t& a, std::uint32_t& b) noexcept {
+                if (lexico_less_dvec3(points[b], points[a])) {
+                    std::swap(a, b);
+                }
+            };
+            cmp_swap(v[0], v[1]);
+            cmp_swap(v[2], v[3]);
+            cmp_swap(v[0], v[2]);
+            cmp_swap(v[1], v[3]);
+            cmp_swap(v[1], v[2]);
+        }
+
         [[nodiscard]] bool is_finite_dvec3(const glm::dvec3& p) noexcept {
             return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
         }
@@ -615,6 +639,7 @@ namespace geosun::splat::mesh {
                 }
             }
 
+            canonical_sort_tet_vertices(v, points);
             const GEO::Sign orient = GEO::PCK::orient_3d(
                 &points[v[0]].x, &points[v[1]].x, &points[v[2]].x, &points[v[3]].x);
             if (orient == GEO::ZERO) {
@@ -903,6 +928,7 @@ namespace geosun::splat::mesh {
                         continue;
                     }
                 }
+                canonical_sort_tet_vertices(v, points);
                 const GEO::Sign orient = GEO::PCK::orient_3d(
                     &points[v[0]].x, &points[v[1]].x, &points[v[2]].x, &points[v[3]].x);
                 if (orient == GEO::ZERO) {

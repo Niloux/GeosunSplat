@@ -967,11 +967,14 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ cam_pos,
             float* shares,
             size_t n,
-            const int32_t* __restrict__ vis_gids) {
+            const int32_t* __restrict__ vis_gids,
+            const size_t shares_limit) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n || radii[2 * i] <= 0 || radii[2 * i + 1] <= 0)
                 return;
             const size_t dst = vis_gids != nullptr ? static_cast<size_t>(vis_gids[i]) : i;
+            if (shares_limit > 0u && dst >= shares_limit)
+                return;
             const float share = geosun::splat::training::gaussian_screen_share(
                 means[dst * 3 + 0], means[dst * 3 + 1], means[dst * 3 + 2],
                 cam_pos[0], cam_pos[1], cam_pos[2],
@@ -992,12 +995,13 @@ namespace geosun::splat::training::kernels {
         float* shares,
         size_t n,
         cudaStream_t stream,
-        const int32_t* vis_gids) {
+        const int32_t* vis_gids,
+        const size_t shares_limit) {
         if (n == 0 || radii == nullptr || means == nullptr || log_scales == nullptr ||
             quats == nullptr || raw_opacities == nullptr || cam_pos == nullptr || shares == nullptr)
             return;
         accumulate_angular_screen_share_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-            radii, means, log_scales, quats, raw_opacities, cam_pos, shares, n, vis_gids);
+            radii, means, log_scales, quats, raw_opacities, cam_pos, shares, n, vis_gids, shares_limit);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accumulate_angular_screen_share");
     }
 
@@ -1328,12 +1332,17 @@ namespace geosun::splat::training::kernels {
             float* __restrict__ p3,
             int32_t* __restrict__ gid_to_vis,
             const int32_t gid_fill_val,
-            uint8_t* __restrict__ u8_buf) {
+            uint8_t* __restrict__ u8_buf,
+            const uint32_t row_limit) {
             const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= count)
                 return;
             const int32_t idx = indices[i];
             if (idx < 0)
+                return;
+            if (gid_to_vis)
+                gid_to_vis[idx] = gid_fill_val;
+            if (row_limit > 0u && static_cast<uint32_t>(idx) >= row_limit)
                 return;
             if (p0)
                 p0[idx] = 0.0f;
@@ -1343,10 +1352,44 @@ namespace geosun::splat::training::kernels {
                 p2[idx] = 0.0f;
             if (p3)
                 p3[idx] = 0.0f;
-            if (gid_to_vis)
-                gid_to_vis[idx] = gid_fill_val;
             if (u8_buf)
                 u8_buf[idx] = 0u;
+        }
+
+        __global__ void clamp_seam_band_log_scales_kernel(
+            const float* __restrict__ means,
+            float* __restrict__ log_scales,
+            const size_t n,
+            const float cmin_x, const float cmin_y, const float cmin_z,
+            const float cmax_x, const float cmax_y, const float cmax_z,
+            const float band_w,
+            const float max_log_scale,
+            const bool guard_z) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= n)
+                return;
+            const float mx = means[3 * i + 0];
+            const float my = means[3 * i + 1];
+            const float mz = means[3 * i + 2];
+            if (mx < cmin_x - band_w || mx > cmax_x + band_w ||
+                my < cmin_y - band_w || my > cmax_y + band_w) {
+                return;
+            }
+            if (guard_z && (mz < cmin_z - band_w || mz > cmax_z + band_w)) {
+                return;
+            }
+            float d_face = fminf(fminf(fabsf(mx - cmin_x), fabsf(mx - cmax_x)),
+                                 fminf(fabsf(my - cmin_y), fabsf(my - cmax_y)));
+            if (guard_z) {
+                d_face = fminf(d_face, fminf(fabsf(mz - cmin_z), fabsf(mz - cmax_z)));
+            }
+            if (d_face > band_w) {
+                return;
+            }
+            float* const s = log_scales + 3 * i;
+            if (s[0] > max_log_scale) s[0] = max_log_scale;
+            if (s[1] > max_log_scale) s[1] = max_log_scale;
+            if (s[2] > max_log_scale) s[2] = max_log_scale;
         }
     } // namespace
 
@@ -1390,7 +1433,8 @@ namespace geosun::splat::training::kernels {
         int32_t* gid_to_vis,
         const int32_t gid_fill_val,
         cudaStream_t stream,
-        uint8_t* u8_buf) {
+        uint8_t* u8_buf,
+        const uint32_t row_limit) {
         if (count == 0u || indices == nullptr)
             return;
         if (!p0 && !p1 && !p2 && !p3 && !gid_to_vis && !u8_buf)
@@ -1399,8 +1443,29 @@ namespace geosun::splat::training::kernels {
         constexpr uint32_t kBlock = 256u;
         const uint32_t blocks = (count + kBlock - 1u) / kBlock;
         zero_rows_at_indices_kernel<<<blocks, kBlock, 0, stream>>>(
-            indices, count, p0, p1, p2, p3, gid_to_vis, gid_fill_val, u8_buf);
+            indices, count, p0, p1, p2, p3, gid_to_vis, gid_fill_val, u8_buf, row_limit);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.zero_rows_at_indices");
+    }
+
+    void launch_clamp_seam_band_log_scales(
+        const float* means,
+        float* log_scales,
+        const size_t n,
+        const SeamScaleGuardConfig& cfg,
+        cudaStream_t stream) {
+        if (!cfg.enabled || n == 0u || !(cfg.band_width_m > 0.0f) ||
+            means == nullptr || log_scales == nullptr) {
+            return;
+        }
+        stream = geosun::splat::resolve_stream(stream);
+        constexpr int kBlock = 256;
+        const int blocks = static_cast<int>((n + kBlock - 1) / kBlock);
+        clamp_seam_band_log_scales_kernel<<<blocks, kBlock, 0, stream>>>(
+            means, log_scales, n,
+            cfg.core_min[0], cfg.core_min[1], cfg.core_min[2],
+            cfg.core_max[0], cfg.core_max[1], cfg.core_max[2],
+            cfg.band_width_m, cfg.max_log_scale, cfg.guard_z_faces);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.clamp_seam_band_log_scales");
     }
 
 } // namespace geosun::splat::training::kernels

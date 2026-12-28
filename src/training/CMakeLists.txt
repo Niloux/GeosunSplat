@@ -102,6 +102,7 @@ set(TRAINING_NEW_SOURCES
     components/calibration_correction.cpp
     components/corner_wedges.cpp
     components/background_sh.cpp
+    components/global_appearance.cpp
     components/host_camera_map_cache.cpp
     components/rolling_shutter.cpp
     metrics/eval_image_labels.cpp
@@ -118,6 +119,10 @@ set(TRAINING_NEW_SOURCES
         trainer_step_appearance.cpp
         trainer_step_loss.cpp
         trainer_step_densify.cpp
+        partition/scene_partitioner.cpp
+        partition/block_camera_assigner.cpp
+        partition/coarse_proxy_sampler.cpp
+        partition/partition_orchestrator.cpp
         las_prior_sidecar.cpp
         photometric_weights_sidecar.cpp
     training_setup.cpp

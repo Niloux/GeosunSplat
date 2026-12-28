@@ -1215,6 +1215,8 @@ namespace geosun::splat::training {
             };
 
             // Call raw pointer forward API
+            const uint32_t active_trainable_n = static_cast<uint32_t>(gaussian_model.active_trainable_count());
+            const uint32_t sb_active_count = sb_active ? active_trainable_n : 0u;
             gsplat_lfs::rasterize_from_world_with_sh_fwd(
                 means_ptr,
                 quats_ptr,
@@ -1263,7 +1265,8 @@ namespace geosun::splat::training {
                 nnz,
                 ring_width,
                 allow_speculative,
-                spec_cap_override);
+                spec_cap_override,
+                sb_active_count);
             if (result.speculative.active) {
                 const auto spec = result.speculative;
                 result.speculative = {};
@@ -1355,7 +1358,8 @@ namespace geosun::splat::training {
                         nnz,
                         ring_width,
                         /*allow_speculative=*/false,
-                        /*spec_cap_override=*/0);
+                        /*spec_cap_override=*/0,
+                        sb_active_count);
                 }
             }
             // isect_ids / flatten_ids live in the frame's phase_arena prefix and
@@ -1518,6 +1522,7 @@ namespace geosun::splat::training {
 
             // Save settings
             ctx.N = N;
+            ctx.active_trainable_n = active_trainable_n;
             ctx.nnz = nnz;
             ctx.vis_gids_ptr = vis_gids_ptr_out;
             ctx.K_sh = K;
@@ -1678,12 +1683,14 @@ namespace geosun::splat::training {
             }
 
             const uint32_t N = ctx.N;
+            const uint32_t N_active =
+                (ctx.active_trainable_n > 0u && ctx.active_trainable_n < N) ? ctx.active_trainable_n : N;
             const uint32_t H = ctx.image_height;
             const uint32_t W = ctx.image_width;
             const uint32_t channels = ctx.channels;
 
             // Pixel-error densification input ([H, W] or [1, H, W])
-            const auto densification_rows = gaussian_model.densification_rows(N);
+            const auto densification_rows = gaussian_model.densification_rows(N_active);
             const bool update_densification_info = densification_rows.error != nullptr;
             core::Tensor error_map_2d;
             if (update_densification_info && pixel_error_map.is_valid() && pixel_error_map.numel() > 0) {
@@ -1720,7 +1727,7 @@ namespace geosun::splat::training {
             // Means are staged only when the densification norm needs this
             // frame's gradient alone.
             const bool stage_means = densification_rows.weight != nullptr && pixel_error_map_ptr == nullptr;
-            size_t v_means_size = stage_means ? align(N * 3 * sizeof(float)) : 0;
+            size_t v_means_size = stage_means ? align(N_active * 3 * sizeof(float)) : 0;
 
             size_t total_bwd_size = v_render_colors_size + v_render_alphas_size + v_means_size;
 
@@ -1853,7 +1860,7 @@ namespace geosun::splat::training {
                 edge_score_out.device() == core::Device::CUDA &&
                 edge_score_out.dtype() == core::DataType::Float32 &&
                 edge_score_out.ndim() == 1 &&
-                edge_score_out.numel() == static_cast<size_t>(N);
+                edge_score_out.numel() == static_cast<size_t>(N_active);
             const bool edge_scoring = edge_weight_valid && (edge_out_valid || fused_edge_scoring);
             const void* const edge_weight_map_ptr =
                 edge_scoring ? edge_weight_map.data_ptr() : nullptr;
@@ -1937,7 +1944,7 @@ namespace geosun::splat::training {
             auto& shares = gaussian_model._max_screen_share;
             const bool want_screen_share =
                 optimizer.collect_projected_screen_share() &&
-                shares.is_valid() && shares.numel() == N && N > 0 &&
+                shares.is_valid() && shares.numel() == N_active && N_active > 0 &&
                 ctx.cam_position_ptr != nullptr && ctx.means.is_valid() &&
                 ctx.scales.is_valid() && ctx.quats.is_valid() && ctx.opacities.is_valid();
             const float ss_limit = want_screen_share ? optimizer.screen_share_limit() : 0.0f;
@@ -1954,6 +1961,7 @@ namespace geosun::splat::training {
                 has_rgb_render_mode;
 
             const bool can_chunk_cull_ss =
+                (N_active == N) &&
                 ctx.chunk_culling_enabled &&
                 N > 0 && ctx.means.is_valid() && ctx.scales.is_valid() &&
                 gaussian_model.means().is_valid() && gaussian_model.scaling_raw().is_valid() &&
@@ -1990,7 +1998,7 @@ namespace geosun::splat::training {
                     .buffer = persistent_gid_to_vis_ptr,
                     .size = N,
                     .dirty = &gsplat_thread_caches.gid_to_vis_dirty,
-                    .clear_fn = (coalesce_share_in_clear && !can_chunk_cull_ss)
+                    .clear_fn = (coalesce_share_in_clear && !can_chunk_cull_ss && N_active == N)
                                     ? +[](const int32_t*, uint32_t, int32_t*, cudaStream_t) {}
                                     : +[](const int32_t* vis_gids, uint32_t nnz, int32_t* gid_to_vis, cudaStream_t s) {
                                           kernels::launch_zero_rows_at_indices(
@@ -2105,7 +2113,7 @@ namespace geosun::splat::training {
                             ctx.camera_model != ::CameraModelType::PINHOLE &&
                             ctx.camera_model != ::CameraModelType::ORTHO;
                         uint8_t* ss_active_block =
-                            optimizer.prepare_ss_active_block(N, shares.ptr<float>(), ss_limit, exec_stream);
+                            optimizer.prepare_ss_active_block(N_active, shares.ptr<float>(), ss_limit, exec_stream);
                         core::Tensor ss_chunk_aabb_hold;
                         core::Tensor ss_chunk_max_ls_hold;
                         const float* ss_chunk_aabb = nullptr;
@@ -2131,6 +2139,7 @@ namespace geosun::splat::training {
                             }
                         }
                         const bool clear_in_scan =
+                            (N_active == N) &&
                             !use_compact_geom_grad &&
                             !(ss_chunk_aabb != nullptr && ss_chunk_max_log_scale != nullptr);
                         kernels::launch_accumulate_culled_front_screen_share(
@@ -2138,7 +2147,7 @@ namespace geosun::splat::training {
                             ctx.opacities.ptr<float>(), ctx.quats.ptr<float>(),
                             ctx.viewmat_ptr, ctx.cam_position_ptr,
                             is_wide, ctx.tan_half_fov_x, ctx.tan_half_fov_y,
-                            ss_limit, shares.ptr<float>(), N, exec_stream,
+                            ss_limit, shares.ptr<float>(), N_active, exec_stream,
                             persistent_gid_to_vis_ptr, ss_active_block,
                             ss_chunk_aabb, ss_chunk_max_log_scale, clear_in_scan);
                         shares.set_stream(exec_stream);
@@ -2292,8 +2301,8 @@ namespace geosun::splat::training {
                     local_fused.cam_pos = ctx.cam_position_ptr;
                     have_local_fused = true;
                 }
-                if (blend_peak_ptr != nullptr && N > 0) {
-                    local_fused.active_block_bp = optimizer.prepare_active_block_bp(N, blend_peak_ptr, stream);
+                if (blend_peak_ptr != nullptr && N_active > 0) {
+                    local_fused.active_block_bp = optimizer.prepare_active_block_bp(N_active, blend_peak_ptr, stream);
                     have_local_fused = true;
                 }
             }
@@ -2383,7 +2392,8 @@ namespace geosun::splat::training {
                 ctx.sub_tile_masks && ctx.tile_keys32_exact_4x8,
                 have_local_fused ? &local_fused : nullptr,
                 &scatter_fused_ran,
-                persistent_aos.aos != nullptr ? &persistent_aos : nullptr);
+                persistent_aos.aos != nullptr ? &persistent_aos : nullptr,
+                (N_active < N) ? N_active : 0u);
             if (!scatter_fused_ran) {
                 optimizer.clear_active_block_bp();
             }
@@ -2406,7 +2416,8 @@ namespace geosun::splat::training {
                 int32_t* const gid_ptr = persistent_gid_to_vis_ptr;
                 const int32_t* const vis_ptr = vis_hold.ptr<int32_t>();
                 const uint32_t bound_nnz = ctx.nnz;
-                const uint32_t bound_n = N;
+                const uint32_t bound_n = N_active;
+                const uint32_t bound_gid_n = N;
                 const std::thread::id owner_tid = std::this_thread::get_id();
                 const uint64_t bound_vis_gen = gsplat_thread_caches.vis_gids_generation;
                 optimizer.bind_compact_geom_grads(CompactGeomGradBinding{
@@ -2417,7 +2428,7 @@ namespace geosun::splat::training {
                     .model_n = bound_n,
                     .stream = stream,
                     .clear_and_release = [aos_hold, gid_hold, vis_hold, aos_ptr, gid_ptr, vis_ptr,
-                                          bound_nnz, bound_n, owner_tid, bound_vis_gen](const cudaStream_t clear_stream) mutable {
+                                          bound_nnz, bound_gid_n, owner_tid, bound_vis_gen](const cudaStream_t clear_stream) mutable {
                         const cudaStream_t eff_stream =
                             clear_stream ? clear_stream : core::getCurrentCUDAStream();
                         aos_hold.sync_to_stream(eff_stream);
@@ -2431,7 +2442,7 @@ namespace geosun::splat::training {
                         if (vis_still_valid) {
                             vis_hold.sync_to_stream(eff_stream);
                             gsplat_lfs::launch_clear_compact_geom_and_gid_to_vis(
-                                aos_ptr, vis_ptr, bound_nnz, gid_ptr, bound_n, eff_stream);
+                                aos_ptr, vis_ptr, bound_nnz, gid_ptr, bound_gid_n, eff_stream);
                             vis_hold.set_stream(eff_stream);
                         } else {
                             // A newer forward on this thread overwrote TLS vis_gids (or teardown ran
@@ -2441,7 +2452,7 @@ namespace geosun::splat::training {
                                 aos_ptr, nullptr, bound_nnz, nullptr, 0u, eff_stream);
                             LFS_CUDA_CHECK_MSG(
                                 cudaMemsetAsync(gid_ptr, 0xff,
-                                                static_cast<size_t>(bound_n) * sizeof(int32_t),
+                                                static_cast<size_t>(bound_gid_n) * sizeof(int32_t),
                                                 eff_stream),
                                 "gsplat compact fallback gid_to_vis fill -1");
                         }
@@ -2462,7 +2473,7 @@ namespace geosun::splat::training {
             }
 
             if (!use_compact_geom_grad) {
-                gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
+                gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N_active, flatten_weight, stream);
             }
 
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
@@ -2472,11 +2483,11 @@ namespace geosun::splat::training {
             }
             if (stage_means) {
                 LFS_ASSERT(means_grad_ref != nullptr);
-                kernels::launch_grad_accumulate(means_grad_ref->ptr<float>(), v_means_ptr, N * 3, stream);
+                kernels::launch_grad_accumulate(means_grad_ref->ptr<float>(), v_means_ptr, N_active * 3, stream);
                 kernels::launch_grad_norm_accumulate(
                     densification_rows.weight,
                     v_means_ptr,
-                    N,
+                    N_active,
                     stream);
             }
 
@@ -2487,12 +2498,12 @@ namespace geosun::splat::training {
                 optimizer.mark_ss_active_block_dirty();
                 if (!(scatter_fused_ran && local_fused.shares_out != nullptr)) {
                     shares.sync_to_stream(stream);
-                    const uint32_t share_n = ctx.vis_gids_ptr ? ctx.nnz : N;
+                    const uint32_t share_n = ctx.vis_gids_ptr ? ctx.nnz : N_active;
                     if (share_n > 0) {
                         kernels::launch_accumulate_angular_screen_share(
                             ctx.radii_ptr, ctx.means.ptr<float>(), ctx.scales.ptr<float>(),
                             ctx.quats.ptr<float>(), ctx.opacities.ptr<float>(), ctx.cam_position_ptr,
-                            shares.ptr<float>(), share_n, stream, ctx.vis_gids_ptr);
+                            shares.ptr<float>(), share_n, stream, ctx.vis_gids_ptr, N_active);
                     }
                 }
                 if (ss_limit > 0.0f && ss_limit < 1.0f &&
@@ -2529,7 +2540,7 @@ namespace geosun::splat::training {
                         ctx.opacities.ptr<float>(), ctx.quats.ptr<float>(),
                         ctx.viewmat_ptr, ctx.cam_position_ptr,
                         is_wide, ctx.tan_half_fov_x, ctx.tan_half_fov_y,
-                        ss_limit, shares.ptr<float>(), N, stream,
+                        ss_limit, shares.ptr<float>(), N_active, stream,
                         nullptr, nullptr, ss_chunk_aabb, ss_chunk_max_log_scale, false);
                 }
                 shares.set_stream(stream);

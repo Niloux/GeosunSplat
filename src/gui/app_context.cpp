@@ -32,7 +32,7 @@ namespace geosun::splat::gui {
 
         bool isSupportedStandaloneFile(const std::filesystem::path& p) {
             const std::string ext = lowerAsciiExt(p);
-            return ext == ".ply" || ext == ".sog" || ext == ".resume"
+            return ext == ".ply" || ext == ".sog" || ext == ".rad" || ext == ".resume"
 #ifdef GSPLAT_ENABLE_MESH
                    || ext == ".osgb"
 #endif
@@ -199,9 +199,9 @@ namespace geosun::splat::gui {
         }
         if (!isSupportedStandaloneFile(file)) {
 #ifdef GSPLAT_ENABLE_MESH
-            banner_error = "不支持的文件格式（仅支持 .ply / .sog / .osgb / .resume）";
+            banner_error = "不支持的文件格式（仅支持 .ply / .sog / .rad / .osgb / .resume）";
 #else
-            banner_error = "不支持的文件格式（仅支持 .ply / .sog / .resume）";
+            banner_error = "不支持的文件格式（仅支持 .ply / .sog / .rad / .resume）";
 #endif
             return;
         }

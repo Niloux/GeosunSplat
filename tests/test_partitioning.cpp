@@ -1,0 +1,864 @@
+/* SPDX-FileCopyrightText: 2026 Geosun
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "core/camera.hpp"
+#include "core/image_codecs.hpp"
+#include "core/native_fs.hpp"
+#include "core/path_utils.hpp"
+#include "io/init_shards_reader.hpp"
+#include "io/scene_bundle.hpp"
+#include "io/scene_policy.hpp"
+#include "io/tile_shard_format.hpp"
+#include "training/partition/block_camera_assigner.hpp"
+#include "training/partition/coarse_proxy_sampler.hpp"
+#include "training/partition/partition_orchestrator.hpp"
+#include "training/partition/scene_partitioner.hpp"
+
+#ifdef GSPLAT_ENABLE_MESH
+#include "mesh/io/tile_shard_store.hpp"
+#endif
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+    namespace core = geosun::splat::core;
+    namespace io = geosun::splat::io;
+    namespace part = geosun::splat::training::partition;
+    namespace fs = std::filesystem;
+
+    class ScopedTempDir {
+    public:
+        explicit ScopedTempDir(const std::string& tag) {
+            const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+            path_ = fs::temp_directory_path() /
+                    core::utf8_to_path("gsplat_m3_test_" + tag + "_" + std::to_string(ts));
+            std::error_code ec;
+            core::native_fs::create_directories(path_, ec);
+        }
+        ~ScopedTempDir() {
+            std::error_code ec;
+            fs::remove_all(path_, ec);
+        }
+        [[nodiscard]] const fs::path& path() const noexcept { return path_; }
+
+    private:
+        fs::path path_;
+    };
+
+    std::shared_ptr<core::Camera> make_fisheye_camera_at(
+        const glm::dvec3& center,
+        const glm::dvec3& look_dir,
+        const int uid) {
+        const glm::dvec3 fwd = glm::normalize(look_dir);
+        const glm::dvec3 up_ref = (std::abs(fwd.z) < 0.9) ? glm::dvec3(0.0, 0.0, 1.0) : glm::dvec3(0.0, 1.0, 0.0);
+        const glm::dvec3 right = glm::normalize(glm::cross(fwd, up_ref));
+        const glm::dvec3 down = glm::cross(fwd, right);
+        // World-to-camera R rows = [right; down; fwd], t = -R * center.
+        std::vector<float> r_vals = {
+            static_cast<float>(right.x), static_cast<float>(right.y), static_cast<float>(right.z),
+            static_cast<float>(down.x), static_cast<float>(down.y), static_cast<float>(down.z),
+            static_cast<float>(fwd.x), static_cast<float>(fwd.y), static_cast<float>(fwd.z),
+        };
+        std::vector<float> t_vals = {
+            static_cast<float>(-glm::dot(right, center)),
+            static_cast<float>(-glm::dot(down, center)),
+            static_cast<float>(-glm::dot(fwd, center)),
+        };
+        return std::make_shared<core::Camera>(
+            core::Tensor::from_vector(r_vals, {3, 3}, core::Device::CPU),
+            core::Tensor::from_vector(t_vals, {3}, core::Device::CPU),
+            600.0f, 600.0f, 512.0f, 512.0f,
+            core::Tensor{}, core::Tensor{},
+            core::CameraModelType::FISHEYE,
+            "L/frame_" + std::to_string(uid) + ".jpg",
+            fs::path{}, fs::path{},
+            1024, 1024,
+            uid, 1);
+    }
+
+    TEST(PartitioningTest, ContentAwarePartitionBalanceGridAlignmentZSplitAndDisjointOwnership) {
+        ScopedTempDir tmp("plan");
+
+        // 1. Skewed 2D scene: 300m x 200m with dense left half and sparse right half.
+        std::mt19937 rng(1234u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        std::vector<part::DensitySample> samples;
+        samples.reserve(4000);
+        for (int i = 0; i < 2800; ++i) {
+            samples.push_back({{u01(rng) * 100.0, u01(rng) * 200.0, u01(rng) * 8.0}, 1.0});
+        }
+        for (int i = 0; i < 1200; ++i) {
+            samples.push_back({{100.0 + u01(rng) * 200.0, u01(rng) * 200.0, u01(rng) * 8.0}, 1.0});
+        }
+
+        part::PartitionPlannerConfig cfg;
+        cfg.macro_tile_align_m = 50.0;
+        cfg.halo_m = 10.0;
+        cfg.target_block_splats = 4'000'000u;
+        cfg.max_block_splats = 5'000'000u;
+
+        auto plan_res = part::plan_scene_partition(
+            samples, {}, {0.0, 0.0, 0.0}, {300.0, 200.0, 8.0}, 16'000'000u, cfg);
+        ASSERT_TRUE(plan_res.has_value()) << plan_res.error();
+        const auto& plan = *plan_res;
+        EXPECT_GE(plan.blocks.size(), 4u);
+        EXPECT_FALSE(plan.has_z_split);
+
+        // Verify load balance: every block estimated splats stays close to budget.
+        std::size_t max_est = 0;
+        for (const auto& b : plan.blocks) {
+            max_est = std::max(max_est, b.estimated_splats);
+            EXPECT_GT(b.core_max.x, b.core_min.x);
+            EXPECT_GT(b.core_max.y, b.core_min.y);
+            EXPECT_LE(b.halo_min.x, b.core_min.x);
+            EXPECT_GE(b.halo_max.x, b.core_max.x);
+        }
+        EXPECT_LE(max_est, 6'000'000u);
+
+        // Verify exact disjoint Core ownership across random interior points AND exact cut-face coordinates.
+        std::vector<glm::dvec3> test_pts;
+        test_pts.reserve(2500);
+        for (int i = 0; i < 2000; ++i) {
+            test_pts.emplace_back(u01(rng) * 300.0, u01(rng) * 200.0, u01(rng) * 8.0);
+        }
+        // Explicitly test points right on every block's min/max faces and scene outer corners!
+        for (const auto& b : plan.blocks) {
+            const glm::dvec3 mid = 0.5 * (b.core_min + b.core_max);
+            test_pts.emplace_back(b.core_min.x, mid.y, mid.z);
+            test_pts.emplace_back(b.core_max.x, mid.y, mid.z);
+            test_pts.emplace_back(mid.x, b.core_min.y, mid.z);
+            test_pts.emplace_back(mid.x, b.core_max.y, mid.z);
+        }
+        test_pts.emplace_back(0.0, 0.0, 0.0);
+        test_pts.emplace_back(300.0, 200.0, 8.0);
+        for (const auto& p : test_pts) {
+            int owners = 0;
+            for (const auto& b : plan.blocks) {
+                if (b.owns_core_point(p)) {
+                    ++owners;
+                }
+            }
+            EXPECT_EQ(owners, 1) << "Point (" << p.x << "," << p.y << "," << p.z
+                                 << ") owned by " << owners << " blocks";
+        }
+        // Exterior points strictly outside [world_min, world_max] must have 0 owners.
+        for (const auto& outside_pt : std::array<glm::dvec3, 4>{
+                 glm::dvec3{-0.1, 100.0, 4.0},
+                 glm::dvec3{300.1, 100.0, 4.0},
+                 glm::dvec3{150.0, 200.1, 4.0},
+                 glm::dvec3{150.0, 100.0, 8.1},
+             }) {
+            int owners = 0;
+            for (const auto& b : plan.blocks) {
+                if (b.owns_core_point(outside_pt)) {
+                    ++owners;
+                }
+            }
+            EXPECT_EQ(owners, 0) << "Exterior point must not be owned by any block core";
+        }
+
+        // Atomic plan save / reload + tamper detection.
+        const fs::path plan_path = tmp.path() / "partition_plan.json";
+        ASSERT_TRUE(part::save_partition_plan_atomic(plan_path, plan).has_value());
+        const auto reloaded = part::load_partition_plan(plan_path);
+        ASSERT_TRUE(reloaded.has_value()) << reloaded.error();
+        EXPECT_EQ(reloaded->plan_hash, plan.plan_hash);
+        EXPECT_EQ(reloaded->blocks.size(), plan.blocks.size());
+
+        // Corrupt a coordinate in JSON -> hash verification must reject it.
+        {
+            std::ifstream ifs(plan_path);
+            std::string raw((std::istreambuf_iterator<char>(ifs)), {});
+            const auto p2 = raw.find("10.0");
+            ASSERT_NE(p2, std::string::npos);
+            raw.replace(p2, 4, "11.0");
+            std::ofstream ofs(plan_path, std::ios::binary | std::ios::trunc);
+            ofs << raw;
+        }
+        EXPECT_FALSE(part::load_partition_plan(plan_path).has_value());
+
+        // 2. Multi-floor dense column triggers 3D Z split cleanly when XY cannot split further.
+        std::vector<part::DensitySample> multifloor;
+        multifloor.reserve(2000);
+        for (int i = 0; i < 1000; ++i) {
+            multifloor.push_back({{u01(rng) * 25.0, u01(rng) * 25.0, u01(rng) * 3.0}, 1.0});
+            multifloor.push_back({{u01(rng) * 25.0, u01(rng) * 25.0, 15.0 + u01(rng) * 3.0}, 1.0});
+        }
+        part::PartitionPlannerConfig zcfg;
+        zcfg.halo_m = 2.0;
+        zcfg.min_block_extent_m = 20.0; // prevents XY split of 25x25m column
+        zcfg.max_block_splats = 4'000'000u;
+        zcfg.z_split_min_span_m = 12.0;
+        zcfg.z_split_trigger_ratio = 1.4;
+        auto zplan = part::plan_scene_partition(
+            multifloor, {}, {0.0, 0.0, 0.0}, {25.0, 25.0, 18.0}, 8'000'000u, zcfg);
+        ASSERT_TRUE(zplan.has_value()) << zplan.error();
+        EXPECT_TRUE(zplan->has_z_split);
+        EXPECT_EQ(zplan->blocks.size(), 2u);
+        EXPECT_GT(zplan->blocks[0].core_max.z, 3.0);
+        EXPECT_LT(zplan->blocks[0].core_max.z, 15.0);
+        // Exterior Z faces without a Z neighbor must not be halo-padded; interior Z halo is clamped.
+        EXPECT_DOUBLE_EQ(zplan->blocks[0].halo_min.z, 0.0);
+        EXPECT_DOUBLE_EQ(zplan->blocks[1].halo_max.z, 18.0);
+        EXPECT_LE(zplan->blocks[0].halo_max.z - zplan->blocks[0].core_max.z,
+                  0.25 * (zplan->blocks[0].core_max.z - zplan->blocks[0].core_min.z) + 1e-6);
+        EXPECT_LE(zplan->blocks[1].core_min.z - zplan->blocks[1].halo_min.z,
+                  0.25 * (zplan->blocks[1].core_max.z - zplan->blocks[1].core_min.z) + 1e-6);
+    }
+
+    TEST(PartitioningTest, O1CameraAssignmentBoundedMultiplicityAndNoStarvation) {
+        // 200m x 200m scene split into 16 blocks with 320 dual-fisheye cameras on a grid trajectory.
+        std::vector<part::DensitySample> samples;
+        std::vector<glm::dvec3> pts;
+        for (int iy = 0; iy < 40; ++iy) {
+            for (int ix = 0; ix < 40; ++ix) {
+                const glm::dvec3 p(ix * 5.0 + 2.5, iy * 5.0 + 2.5, 1.5);
+                samples.push_back({p, 1.0});
+                pts.push_back(p);
+            }
+        }
+        part::PartitionPlannerConfig pcfg;
+        pcfg.macro_tile_align_m = 50.0;
+        pcfg.halo_m = 8.0;
+        pcfg.force_block_count = 16u;
+        auto plan_res = part::plan_scene_partition(
+            samples, {}, {0.0, 0.0, 0.0}, {200.0, 200.0, 5.0}, 64'000'000u, pcfg);
+        ASSERT_TRUE(plan_res.has_value()) << plan_res.error();
+        ASSERT_EQ(plan_res->blocks.size(), 16u);
+
+        std::vector<std::shared_ptr<core::Camera>> cams;
+        cams.reserve(320);
+        int uid = 0;
+        for (int iy = 0; iy < 16; ++iy) {
+            for (int ix = 0; ix < 10; ++ix) {
+                const glm::dvec3 c(ix * 20.0 + 10.0, iy * 12.5 + 6.0, 1.7);
+                cams.push_back(make_fisheye_camera_at(c, {1.0, 0.0, 0.0}, uid++));
+                cams.push_back(make_fisheye_camera_at(c, {-1.0, 0.0, 0.0}, uid++));
+            }
+        }
+
+        part::BlockCameraAssignerConfig acfg;
+        acfg.max_range_m = 50.0;
+        acfg.tau_vis = 0.05;
+        acfg.max_blocks_per_camera = 4u;
+        acfg.min_cameras_per_block = 16u;
+
+        const auto summary = part::assign_cameras_to_blocks(*plan_res, cams, pts, acfg);
+        EXPECT_LE(summary.avg_blocks_per_camera, 4.0);
+        EXPECT_LE(summary.max_blocks_per_camera_observed, 4u);
+        EXPECT_GE(summary.min_cameras_in_any_block, 16u);
+        EXPECT_LT(summary.max_cameras_in_any_block, cams.size() / 2u)
+            << "O(1) local camera assignment must keep each block strictly local";
+    }
+
+    TEST(PartitioningTest, CoarseProxySamplingExcludesHaloStratifiesDistanceAndCompensatesScale) {
+        ScopedTempDir tmp("proxy");
+        const fs::path coarse_path = tmp.path() / "coarse.gshard";
+
+        // Populate 4 zones: Halo [0,10]^3 (2000), Near 15m (4000), Mid 50m (4000), Far 120m (4000).
+        std::vector<io::DiffuseSplatRecord> recs;
+        recs.reserve(14000);
+        auto push_zone = [&](const float x0, const float x1, const int n) {
+            for (int i = 0; i < n; ++i) {
+                io::DiffuseSplatRecord r{};
+                r.x = x0 + (x1 - x0) * (static_cast<float>(i) / static_cast<float>(std::max(1, n - 1)));
+                r.y = 5.0f;
+                r.z = 5.0f;
+                r.scale[0] = r.scale[1] = r.scale[2] = -3.0f;
+                r.rot[0] = 1.0f;
+                r.opacity = 1.0f;
+                recs.push_back(r);
+            }
+        };
+        push_zone(1.0f, 9.0f, 2000);     // Inside Halo -> MUST be excluded
+        push_zone(12.0f, 30.0f, 4000);   // Near band (2..20m outside Halo)
+        push_zone(40.0f, 80.0f, 4000);   // Mid band (30..70m outside Halo)
+        push_zone(110.0f, 180.0f, 4000); // Far band (100..170m outside Halo)
+        ASSERT_TRUE(io::write_gshard_atomic(coarse_path, recs).has_value());
+
+        part::CoarseProxyConfig pcfg;
+        pcfg.max_proxy_splats = 2000u;
+        pcfg.near_band_m = 25.0;
+        pcfg.mid_band_m = 80.0;
+        pcfg.near_quota_share = 0.50;
+        pcfg.mid_quota_share = 0.35;
+        pcfg.far_quota_share = 0.15;
+
+        const auto sampled = part::sample_coarse_exterior_records(
+            coarse_path, {0.0, 0.0, 0.0}, {10.0, 10.0, 10.0}, pcfg);
+        ASSERT_TRUE(sampled.has_value()) << sampled.error();
+        EXPECT_EQ(sampled->size(), 2000u);
+
+        int n_near = 0, n_mid = 0, n_far = 0;
+        for (const auto& r : *sampled) {
+            // Strictly outside Halo!
+            const bool inside_halo = (r.x >= 0.0f && r.x <= 10.0f &&
+                                      r.y >= 0.0f && r.y <= 10.0f &&
+                                      r.z >= 0.0f && r.z <= 10.0f);
+            EXPECT_FALSE(inside_halo);
+            // Thinned bands must have mild positive log-scale compensation (> -3.0f).
+            EXPECT_GT(r.scale[0], -3.0f);
+            if (r.x <= 35.0f) ++n_near;
+            else if (r.x <= 90.0f) ++n_mid;
+            else ++n_far;
+        }
+        EXPECT_NEAR(n_near, 1000, 5);
+        EXPECT_NEAR(n_mid, 700, 5);
+        EXPECT_NEAR(n_far, 300, 5);
+
+        // Non-finite records are skipped and equal shares with small cap never exceed max_proxy_splats.
+        recs.push_back(io::DiffuseSplatRecord{
+            .x = std::numeric_limits<float>::quiet_NaN(),
+            .y = 5.0f,
+            .z = 5.0f,
+        });
+        ASSERT_TRUE(io::write_gshard_atomic(coarse_path, recs).has_value());
+        part::CoarseProxyConfig tiny_cfg = pcfg;
+        tiny_cfg.max_proxy_splats = 2u;
+        tiny_cfg.near_quota_share = 1.0 / 3.0;
+        tiny_cfg.mid_quota_share = 1.0 / 3.0;
+        tiny_cfg.far_quota_share = 1.0 / 3.0;
+        const auto tiny_sampled = part::sample_coarse_exterior_records(
+            coarse_path, {0.0, 0.0, 0.0}, {10.0, 10.0, 10.0}, tiny_cfg);
+        ASSERT_TRUE(tiny_sampled.has_value()) << tiny_sampled.error();
+        EXPECT_LE(tiny_sampled->size(), 2u);
+        for (const auto& r : *tiny_sampled) {
+            EXPECT_TRUE(std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.z));
+        }
+    }
+
+    TEST(PartitioningTest, ScenePolicyAutoRoutingManifestStitchAndInitShardsRoundTrip) {
+        ScopedTempDir tmp("policy_and_io");
+
+        core::param::TrainingParameters params;
+        params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+
+        // 1. Auto-routing matrix across 8 GB and 24 GB VRAM tiers.
+        {
+            io::SceneBundle small_scene;
+            small_scene.registered_images = 296;
+            small_scene.geom_point_count = 800'000;
+            io::ScenePolicyOptions opts;
+            opts.vram_gb_override = 8.0;
+            const auto d = io::evaluate_partition_policy(params, small_scene, opts);
+            EXPECT_FALSE(d.use_partitioning);
+            EXPECT_EQ(d.single_gpu_max_cap, 12'100'000ULL);
+        }
+        {
+            io::SceneBundle park_scene;
+            park_scene.registered_images = 4308;
+            park_scene.geom_point_count = 8'500'000; // 3x = 25.5M > 12.1M on 8GB
+            io::ScenePolicyOptions opts8;
+            opts8.vram_gb_override = 8.0;
+            const auto d8 = io::evaluate_partition_policy(params, park_scene, opts8);
+            EXPECT_TRUE(d8.use_partitioning);
+            EXPECT_LE(d8.max_block_splats, 5'500'000ULL);
+
+            // On 24 GB GPU, a 22.5M scene fits natively on single-block fast path!
+            park_scene.geom_point_count = 7'500'000; // 3x = 22.5M <= 24M
+            io::ScenePolicyOptions opts24;
+            opts24.vram_gb_override = 24.0;
+            const auto d24 = io::evaluate_partition_policy(params, park_scene, opts24);
+            EXPECT_FALSE(d24.use_partitioning);
+
+            // Huge 1 km2 scene (60M) auto-partitions even on 24 GB GPU!
+            io::SceneBundle huge_scene;
+            huge_scene.registered_images = 10'000;
+            huge_scene.geom_point_count = 20'000'000;
+            const auto d24_huge = io::evaluate_partition_policy(params, huge_scene, opts24);
+            EXPECT_TRUE(d24_huge.use_partitioning);
+        }
+
+        // 2. Write 2 block GSHARD01 shards (Core prefix + Halo suffix), publish tiles_manifest.json,
+        //    stitch out-of-core to model.ply, and open directly in M1 TileShardStore!
+        std::vector<io::DiffuseSplatRecord> s0, s1;
+        for (int i = 0; i < 60; ++i) {
+            io::DiffuseSplatRecord r{};
+            r.x = (i < 40) ? (1.0f + 0.2f * i) : (10.5f + 0.1f * (i - 40)); // 40 core [0,10), 20 halo [10,12.5)
+            r.y = 2.0f;
+            r.z = 1.0f;
+            r.scale[0] = r.scale[1] = r.scale[2] = -3.0f;
+            r.rot[0] = 1.0f;
+            r.opacity = 2.0f;
+            s0.push_back(r);
+        }
+        for (int i = 0; i < 50; ++i) {
+            io::DiffuseSplatRecord r{};
+            r.x = (i < 35) ? (11.0f + 0.2f * i) : (8.5f + 0.05f * (i - 35)); // 35 core [10,20], 15 halo
+            r.y = 2.0f;
+            r.z = 1.0f;
+            r.scale[0] = r.scale[1] = r.scale[2] = -3.0f;
+            r.rot[0] = 1.0f;
+            r.opacity = 2.0f;
+            s1.push_back(r);
+        }
+
+        const fs::path p0 = tmp.path() / "shards" / "block_B0000.gshard";
+        const fs::path p1 = tmp.path() / "shards" / "block_B0001.gshard";
+        ASSERT_TRUE(io::write_gshard_atomic(p0, s0).has_value());
+        ASSERT_TRUE(io::write_gshard_atomic(p1, s1).has_value());
+
+        io::TileShardManifest manifest;
+        manifest.version = 1;
+        manifest.macro_tile_size_m = 10.0;
+        manifest.halo_m = 2.5;
+        manifest.scene_scale = 10.0f;
+        manifest.world_min = {0.0, 0.0, 0.0};
+        manifest.world_max = {20.0, 10.0, 5.0};
+        manifest.total_core_splats = 75u;
+        manifest.base_dir = tmp.path();
+        manifest.tiles.push_back({"B0000", 0, 0, {0, 0, 0}, {10, 10, 5}, 2.5, 60u, 40u, p0});
+        manifest.tiles.push_back({"B0001", 1, 0, {10, 0, 0}, {20, 10, 5}, 2.5, 50u, 35u, p1});
+
+        const fs::path manifest_path = tmp.path() / "tiles_manifest.json";
+        ASSERT_TRUE(io::write_tile_shard_manifest_v1_atomic(manifest_path, manifest).has_value());
+
+        const auto read_back = io::read_tile_shard_manifest_v1(manifest_path);
+        ASSERT_TRUE(read_back.has_value()) << read_back.error();
+        EXPECT_EQ(read_back->total_core_splats, 75u);
+        ASSERT_EQ(read_back->tiles.size(), 2u);
+
+        // Out-of-core streaming PLY stitch emits strictly 40 + 35 = 75 disjoint Core splats.
+        const fs::path ply_path = tmp.path() / "model.ply";
+        const auto stitched = io::stitch_manifest_cores_to_ply_atomic(*read_back, ply_path);
+        ASSERT_TRUE(stitched.has_value()) << stitched.error();
+        EXPECT_EQ(*stitched, 75u);
+
+#ifdef GSPLAT_ENABLE_MESH
+        // Verify direct M1 TileShardStore interoperability!
+        const auto m1_store = geosun::splat::mesh::TileShardStore::open_from_manifest(manifest_path);
+        ASSERT_TRUE(m1_store.has_value()) << m1_store.error();
+        EXPECT_EQ(m1_store->macro_tiles().size(), 2u);
+#endif
+    }
+
+    // Helper: serialize a GSIS0001 index.bin for unit tests.
+    void write_test_init_shard_index(
+        const fs::path& index_path,
+        const io::InitShardIndex& idx) {
+        std::vector<std::uint8_t> buf;
+        buf.insert(buf.end(), io::InitShardIndex::kMagic.begin(), io::InitShardIndex::kMagic.end());
+        io::detail::append_pod_le(buf, io::InitShardIndex::kVersion);
+        io::detail::append_pod_le(buf, idx.flags);
+        io::detail::append_pod_le(buf, idx.tile_size_m);
+        for (const double v : idx.world_min) io::detail::append_pod_le(buf, v);
+        for (const double v : idx.world_max) io::detail::append_pod_le(buf, v);
+        io::detail::append_pod_le(buf, idx.total_points);
+        const std::uint32_t tile_count = static_cast<std::uint32_t>(idx.tiles.size());
+        io::detail::append_pod_le(buf, tile_count);
+        for (const auto& t : idx.tiles) {
+            io::detail::append_pod_le(buf, t.gx);
+            io::detail::append_pod_le(buf, t.gy);
+            io::detail::append_pod_le(buf, t.z_min);
+            io::detail::append_pod_le(buf, t.z_max);
+            io::detail::append_pod_le(buf, t.point_count);
+        }
+        const std::uint64_t hash = io::detail::scene_bundle_fnv1a64(buf.data(), buf.size());
+        io::detail::append_pod_le(buf, hash);
+        std::error_code ec;
+        core::native_fs::create_directories(index_path.parent_path(), ec);
+        std::ofstream ofs;
+        ASSERT_TRUE(core::open_file_for_write(index_path, std::ios::binary | std::ios::trunc, ofs));
+        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        ASSERT_TRUE(ofs.good());
+    }
+
+    TEST(PartitioningTest, InitShardsRoundTripBoxFilterStraddlingDensityAndCorruption) {
+        ScopedTempDir tmp("gsis_reader");
+        const fs::path shards_dir = tmp.path() / "init_shards";
+        std::error_code ec;
+        core::native_fs::create_directories(shards_dir, ec);
+
+        // Build 4 tiles of 50m x 50m covering [-50, 50) x [-50, 50), each with 50x50 = 2500 uniform points.
+        io::InitShardIndex idx;
+        idx.tile_size_m = 50.0;
+        idx.world_min = {-50.0, -50.0, 0.0};
+        idx.world_max = {50.0, 50.0, 10.0};
+        idx.flags = io::InitShardIndex::kFlagDiffuseRecolored;
+        idx.total_points = 0;
+
+        for (std::int32_t gy = -1; gy <= 0; ++gy) {
+            for (std::int32_t gx = -1; gx <= 0; ++gx) {
+                std::vector<std::uint8_t> raw;
+                raw.reserve(2500u * io::kInitShardRecordBytes);
+                for (int iy = 0; iy < 50; ++iy) {
+                    for (int ix = 0; ix < 50; ++ix) {
+                        const float x = static_cast<float>(gx * 50.0 + ix + 0.5);
+                        const float y = static_cast<float>(gy * 50.0 + iy + 0.5);
+                        const float z = static_cast<float>((ix + iy) % 10) + 0.5f;
+                        const std::size_t off = raw.size();
+                        raw.resize(off + io::kInitShardRecordBytes);
+                        std::memcpy(raw.data() + off + 0u, &x, 4u);
+                        std::memcpy(raw.data() + off + 4u, &y, 4u);
+                        std::memcpy(raw.data() + off + 8u, &z, 4u);
+                        raw[off + 12u] = static_cast<std::uint8_t>((gx + 2) * 50);
+                        raw[off + 13u] = static_cast<std::uint8_t>((gy + 2) * 50);
+                        raw[off + 14u] = static_cast<std::uint8_t>((ix + iy) & 0xFF);
+                    }
+                }
+                const fs::path tile_path = shards_dir / io::init_shard_tile_filename(gx, gy);
+                std::ofstream ofs;
+                ASSERT_TRUE(core::open_file_for_write(tile_path, std::ios::binary | std::ios::trunc, ofs));
+                ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+                ASSERT_TRUE(ofs.good());
+
+                idx.tiles.push_back({gx, gy, 0.5f, 9.5f, 2500u});
+                idx.total_points += 2500u;
+            }
+        }
+        const fs::path index_path = shards_dir / "index.bin";
+        write_test_init_shard_index(index_path, idx);
+
+        // 1. Round-trip index read.
+        const auto parsed = io::read_init_shard_index(shards_dir);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_EQ(parsed->total_points, 10'000u);
+        EXPECT_EQ(parsed->tiles.size(), 4u);
+        EXPECT_DOUBLE_EQ(parsed->tile_size_m, 50.0);
+        EXPECT_EQ(parsed->flags, io::InitShardIndex::kFlagDiffuseRecolored);
+
+        // 2. Single-tile box filter returns exact interior points + RGB.
+        {
+            const auto pts = io::load_init_shard_points_in_box(
+                *parsed, {10.0, 10.0, 0.0}, {20.0, 20.0, 10.0}, 5000u);
+            ASSERT_TRUE(pts.has_value()) << pts.error();
+            EXPECT_EQ(pts->count(), 100u);
+            for (std::size_t i = 0; i < pts->count(); ++i) {
+                EXPECT_GE(pts->xyz[i * 3u + 0u], 10.0f);
+                EXPECT_LE(pts->xyz[i * 3u + 0u], 20.0f);
+                EXPECT_GE(pts->xyz[i * 3u + 1u], 10.0f);
+                EXPECT_LE(pts->xyz[i * 3u + 1u], 20.0f);
+                EXPECT_EQ(pts->rgb[i * 3u + 0u], 100u); // (0 + 2) * 50
+                EXPECT_EQ(pts->rgb[i * 3u + 1u], 100u); // (0 + 2) * 50
+            }
+        }
+
+        // 3. Straddling-4-tiles corner query: [-10, 10]^2 contains 400 true points across all 4 tiles
+        //    (only 4% of each 50x50m tile). Overlap-weighted stride must avoid 16x under-sampling!
+        {
+            const auto pts = io::load_init_shard_points_in_box(
+                *parsed, {-10.0, -10.0, 0.0}, {10.0, 10.0, 10.0}, 300u);
+            ASSERT_TRUE(pts.has_value()) << pts.error();
+            EXPECT_GE(pts->count(), 150u);
+            EXPECT_LE(pts->count(), 300u);
+            // Verify reservoir capping when max_points < actual corner points covers multiple quadrants.
+            const auto capped = io::load_init_shard_points_in_box(
+                *parsed, {-10.0, -10.0, 0.0}, {10.0, 10.0, 10.0}, 80u);
+            ASSERT_TRUE(capped.has_value()) << capped.error();
+            EXPECT_EQ(capped->count(), 80u);
+            bool saw_pos_quadrant = false;
+            bool saw_neg_quadrant = false;
+            for (std::size_t i = 0; i < capped->count(); ++i) {
+                if (capped->xyz[i * 3u + 0u] > 0.0f && capped->xyz[i * 3u + 1u] > 0.0f) saw_pos_quadrant = true;
+                if (capped->xyz[i * 3u + 0u] < 0.0f && capped->xyz[i * 3u + 1u] < 0.0f) saw_neg_quadrant = true;
+            }
+            EXPECT_TRUE(saw_pos_quadrant);
+            EXPECT_TRUE(saw_neg_quadrant);
+        }
+
+        // 4. Corruption, <92-byte truncation, duplicate (gx,gy), and tile truncation checks.
+        std::vector<std::uint8_t> orig_index;
+        {
+            std::ifstream ifs(index_path, std::ios::binary);
+            orig_index.assign(std::istreambuf_iterator<char>(ifs), {});
+        }
+        // Checksum flip
+        {
+            auto bad = orig_index;
+            bad[16] ^= 0xFFu;
+            std::ofstream ofs(index_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bad.data()), static_cast<std::streamsize>(bad.size()));
+            ofs.close();
+            EXPECT_FALSE(io::read_init_shard_index(shards_dir).has_value());
+        }
+        // Truncated < 92 bytes
+        {
+            std::ofstream ofs(index_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(orig_index.data()), 91);
+            ofs.close();
+            EXPECT_FALSE(io::read_init_shard_index(shards_dir).has_value());
+        }
+        // Duplicate (gx, gy) tile entries with valid checksum
+        {
+            io::InitShardIndex dup = idx;
+            dup.tiles = {{0, 0, 0.0f, 5.0f, 100u}, {0, 0, 0.0f, 5.0f, 100u}};
+            dup.total_points = 200u;
+            write_test_init_shard_index(index_path, dup);
+            EXPECT_FALSE(io::read_init_shard_index(shards_dir).has_value());
+        }
+        // Restore valid index, truncate one tile file -> load_init_shard_points_in_box fails
+        {
+            std::ofstream ofs(index_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(orig_index.data()),
+                      static_cast<std::streamsize>(orig_index.size()));
+            ofs.close();
+            const fs::path tile0 = shards_dir / io::init_shard_tile_filename(0, 0);
+            core::native_fs::resize_file(tile0, core::native_fs::file_size(tile0) - 5u);
+            const auto loaded = io::load_init_shard_points_in_box(
+                *parsed, {0.0, 0.0, 0.0}, {10.0, 10.0, 10.0}, 1000u);
+            EXPECT_FALSE(loaded.has_value());
+        }
+    }
+
+    TEST(PartitioningTest, StitchZeroCoreTileDoesNotEmitHaloAndMalformedJsonNeverThrows) {
+        ScopedTempDir tmp("stitch_and_json");
+
+        std::vector<io::DiffuseSplatRecord> halo_only(30);
+        for (auto& r : halo_only) {
+            r.rot[0] = 1.0f;
+            r.scale[0] = r.scale[1] = r.scale[2] = -3.0f;
+        }
+        std::vector<io::DiffuseSplatRecord> mixed(45);
+        for (auto& r : mixed) {
+            r.rot[0] = 1.0f;
+            r.scale[0] = r.scale[1] = r.scale[2] = -3.0f;
+        }
+        const fs::path p0 = tmp.path() / "shards" / "block_B0000.gshard";
+        const fs::path p1 = tmp.path() / "shards" / "block_B0001.gshard";
+        ASSERT_TRUE(io::write_gshard_atomic(p0, halo_only).has_value());
+        ASSERT_TRUE(io::write_gshard_atomic(p1, mixed).has_value());
+
+        io::TileShardManifest manifest;
+        manifest.version = 1;
+        manifest.macro_tile_size_m = 50.0;
+        manifest.halo_m = 5.0;
+        manifest.scene_scale = 10.0f;
+        manifest.world_min = {0.0, 0.0, 0.0};
+        manifest.world_max = {100.0, 50.0, 10.0};
+        manifest.total_core_splats = 25u;
+        manifest.base_dir = tmp.path();
+        // B0000 has core_splats == 0 and total_splats == 30 (all Halo) -> MUST emit 0 splats!
+        manifest.tiles.push_back({"B0000", 0, 0, {0, 0, 0}, {50, 50, 10}, 5.0, 30u, 0u, p0});
+        manifest.tiles.push_back({"B0001", 1, 0, {50, 0, 0}, {100, 50, 10}, 5.0, 45u, 25u, p1});
+
+        const fs::path ply_path = tmp.path() / "stitched.ply";
+        const auto stitched = io::stitch_manifest_cores_to_ply_atomic(manifest, ply_path);
+        ASSERT_TRUE(stitched.has_value()) << stitched.error();
+        EXPECT_EQ(*stitched, 25u);
+
+        // core_splats > probed must fail loudly (no silent clamp).
+        manifest.tiles[1].core_splats = 50u;
+        const auto bad_stitch = io::stitch_manifest_cores_to_ply_atomic(manifest, tmp.path() / "bad.ply");
+        EXPECT_FALSE(bad_stitch.has_value());
+
+        // Malformed tiles_manifest.json must return std::unexpected without throwing.
+        const std::array<std::string, 3> bad_manifests = {
+            R"({"version":1,"tiles":[{"id":"B0","core_min":[0,0,0],"core_max":[1,1,1],"file_path":"a.gshard"}]})",
+            R"({"version":1,"world_min":[0,0,0],"world_max":[1,1,1],"tiles":[{"id":"B0","gx":"bad","core_min":[0,0,0],"core_max":[1,1,1],"file_path":"a.gshard"}]})",
+            R"({"version":1,"world_min":[0,0,0],"world_max":[1,1,1],"tiles":[{"id":"B0","file_path":"a.gshard"}]})",
+        };
+        for (std::size_t i = 0; i < bad_manifests.size(); ++i) {
+            const fs::path mp = tmp.path() / ("bad_manifest_" + std::to_string(i) + ".json");
+            std::ofstream ofs(mp, std::ios::binary | std::ios::trunc);
+            ofs << bad_manifests[i];
+            ofs.close();
+            std::expected<io::TileShardManifest, std::string> res;
+            EXPECT_NO_THROW(res = io::read_tile_shard_manifest_v1(mp));
+            EXPECT_FALSE(res.has_value());
+        }
+
+        // Malformed partition_plan.json must return std::unexpected without throwing.
+        const std::array<std::string, 3> bad_plans = {
+            R"({"version":1,"plan_hash":123,"blocks":[{"id":"B0","core_min":[0,0,0],"core_max":[1,1,1],"halo_min":[0,0,0],"halo_max":[1,1,1]}]})",
+            R"({"version":1,"plan_hash":123,"halo_m":"bad","world_min":[0,0,0],"world_max":[1,1,1],"blocks":[{"id":"B0","core_min":[0,0,0],"core_max":[1,1,1],"halo_min":[0,0,0],"halo_max":[1,1,1]}]})",
+            R"({"version":1,"plan_hash":123,"world_min":[0,0,0],"world_max":[1,1,1],"blocks":[{"id":"B0","core_min":[0,0,0],"core_max":[1,1,1],"halo_min":[0,0,0],"halo_max":[1,1,1],"neighbors":["not_bool",false,false,false,false,false]}]})",
+        };
+        for (std::size_t i = 0; i < bad_plans.size(); ++i) {
+            const fs::path pp = tmp.path() / ("bad_plan_" + std::to_string(i) + ".json");
+            std::ofstream ofs(pp, std::ios::binary | std::ios::trunc);
+            ofs << bad_plans[i];
+            ofs.close();
+            std::expected<part::PartitionPlan, std::string> res;
+            EXPECT_NO_THROW(res = part::load_partition_plan(pp));
+            EXPECT_FALSE(res.has_value());
+        }
+    }
+
+    TEST(PartitioningTest, ExplicitMaxCapOverrideSogRejectionAndDatasetFingerprintResume) {
+        ScopedTempDir tmp("orch_contracts");
+
+        // 1. Explicit max_cap recorded in overrides.optimization_json (matching delivery CLI parser)
+        //    keeps evaluate_partition_policy on single-block fast path even on a huge scene.
+        {
+            core::param::TrainingParameters params;
+            params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+            io::SceneBundle huge;
+            huge.registered_images = 4308;
+            huge.geom_point_count = 8'500'000;
+            io::ScenePolicyOptions opts8;
+            opts8.vram_gb_override = 8.0;
+            EXPECT_TRUE(io::evaluate_partition_policy(params, huge, opts8).use_partitioning);
+
+            params.optimization.max_cap = 8'000'000;
+            core::param::merge_explicit_json_overlay(
+                params.overrides.optimization_json, R"({"max_cap":8000000})");
+            const auto d_override = io::evaluate_partition_policy(params, huge, opts8);
+            EXPECT_FALSE(d_override.use_partitioning);
+            EXPECT_EQ(d_override.reason, "explicit_max_cap_fits_single_gpu");
+        }
+
+        // 2. Fingerprints cleanly separate dataset, Stage-1, Plan, and Stage-2 config changes.
+        {
+            core::param::TrainingParameters params;
+            params.dataset.data_path = tmp.path() / "ds_a";
+            part::PartitionRunConfig cfg;
+            const std::vector<std::string> cams = {"L/0002.JPG", "L/0001.JPG"};
+            const auto fp_a = part::compute_partition_fingerprints(params, cfg, cams);
+
+            // Order-independent camera list produces identical fingerprints.
+            const std::vector<std::string> cams_reordered = {"L/0001.JPG", "L/0002.JPG"};
+            const auto fp_same = part::compute_partition_fingerprints(params, cfg, cams_reordered);
+            EXPECT_EQ(fp_a.dataset_fingerprint, fp_same.dataset_fingerprint);
+            EXPECT_EQ(fp_a.stage1_config_hash, fp_same.stage1_config_hash);
+            EXPECT_EQ(fp_a.plan_config_hash, fp_same.plan_config_hash);
+            EXPECT_EQ(fp_a.stage2_config_hash, fp_same.stage2_config_hash);
+
+            // Stage-2-only change preserves dataset, Stage-1, and Plan hashes.
+            part::PartitionRunConfig cfg_s2 = cfg;
+            cfg_s2.stage2_bilateral_mode = part::Stage2BilateralMode::ZeroDcOnly;
+            cfg_s2.enable_frozen_proxy = false;
+            const auto fp_s2 = part::compute_partition_fingerprints(params, cfg_s2, cams);
+            EXPECT_EQ(fp_s2.dataset_fingerprint, fp_a.dataset_fingerprint);
+            EXPECT_EQ(fp_s2.stage1_config_hash, fp_a.stage1_config_hash);
+            EXPECT_EQ(fp_s2.plan_config_hash, fp_a.plan_config_hash);
+            EXPECT_NE(fp_s2.stage2_config_hash, fp_a.stage2_config_hash);
+
+            // Plan-only change invalidates only plan_config_hash.
+            part::PartitionRunConfig cfg_plan = cfg;
+            cfg_plan.halo_m = 15.0;
+            const auto fp_plan = part::compute_partition_fingerprints(params, cfg_plan, cams);
+            EXPECT_EQ(fp_plan.dataset_fingerprint, fp_a.dataset_fingerprint);
+            EXPECT_EQ(fp_plan.stage1_config_hash, fp_a.stage1_config_hash);
+            EXPECT_NE(fp_plan.plan_config_hash, fp_a.plan_config_hash);
+            EXPECT_EQ(fp_plan.stage2_config_hash, fp_a.stage2_config_hash);
+
+            // Stage-1-only change invalidates only stage1_config_hash.
+            part::PartitionRunConfig cfg_s1 = cfg;
+            cfg_s1.stage1_iterations = 5000u;
+            const auto fp_s1 = part::compute_partition_fingerprints(params, cfg_s1, cams);
+            EXPECT_EQ(fp_s1.dataset_fingerprint, fp_a.dataset_fingerprint);
+            EXPECT_NE(fp_s1.stage1_config_hash, fp_a.stage1_config_hash);
+            EXPECT_EQ(fp_s1.plan_config_hash, fp_a.plan_config_hash);
+            EXPECT_EQ(fp_s1.stage2_config_hash, fp_a.stage2_config_hash);
+
+            // Different dataset path invalidates dataset_fingerprint and plan_config_hash.
+            core::param::TrainingParameters params_b = params;
+            params_b.dataset.data_path = tmp.path() / "ds_b";
+            const auto fp_b = part::compute_partition_fingerprints(params_b, cfg, cams);
+            EXPECT_NE(fp_b.dataset_fingerprint, fp_a.dataset_fingerprint);
+            EXPECT_NE(fp_b.plan_config_hash, fp_a.plan_config_hash);
+        }
+
+        // 3. Early SOG rejection in PartitionOrchestrator::run.
+        {
+            core::param::TrainingParameters sog_params;
+            sog_params.dataset.data_path = tmp.path() / "nonexistent_ds";
+            sog_params.dataset.output_path = tmp.path() / "sog_out";
+            sog_params.export_formats = {core::param::OutputFormat::SOG};
+            part::PartitionRunConfig cfg;
+            const auto res = part::PartitionOrchestrator::run(sog_params, cfg);
+            ASSERT_FALSE(res.has_value());
+            EXPECT_NE(res.error().find("SOG"), std::string::npos);
+        }
+
+        // 4. Dataset fingerprint mismatch rejection on resume via PartitionOrchestrator::run.
+        {
+            const fs::path ds_dir = tmp.path() / "mini_colmap";
+            const fs::path sparse_dir = ds_dir / "sparse" / "0";
+            const fs::path img_dir = ds_dir / "images";
+            std::error_code ec;
+            core::native_fs::create_directories(sparse_dir, ec);
+            core::native_fs::create_directories(img_dir, ec);
+
+            // Write 16x16 valid RGB JPEG.
+            std::vector<std::uint8_t> rgb(16u * 16u * 3u, 128u);
+            std::string img_err;
+            ASSERT_TRUE(core::image_codecs::write_jpeg(
+                img_dir / "0001.jpg", rgb.data(), 16, 16, 3, 90, std::nullopt, img_err))
+                << img_err;
+
+            auto write_pod = [](std::ofstream& ofs, const auto& v) {
+                ofs.write(reinterpret_cast<const char*>(&v), sizeof(v));
+            };
+            // cameras.bin: 1 PINHOLE camera (model_id = 1, 4 params: fx, fy, cx, cy)
+            {
+                std::ofstream ofs(sparse_dir / "cameras.bin", std::ios::binary);
+                write_pod(ofs, std::uint64_t{1});
+                write_pod(ofs, std::uint32_t{1});
+                write_pod(ofs, std::int32_t{1});
+                write_pod(ofs, std::uint64_t{16});
+                write_pod(ofs, std::uint64_t{16});
+                for (const double p : {16.0, 16.0, 8.0, 8.0}) write_pod(ofs, p);
+                ASSERT_TRUE(ofs.good());
+            }
+            // images.bin: 1 image with identity pose
+            {
+                std::ofstream ofs(sparse_dir / "images.bin", std::ios::binary);
+                write_pod(ofs, std::uint64_t{1});
+                write_pod(ofs, std::uint32_t{1});
+                for (const double q : {1.0, 0.0, 0.0, 0.0}) write_pod(ofs, q);
+                for (const double t : {0.0, 0.0, 0.0}) write_pod(ofs, t);
+                write_pod(ofs, std::uint32_t{1});
+                const char name[] = "0001.jpg";
+                ofs.write(name, sizeof(name)); // includes null terminator
+                write_pod(ofs, std::uint64_t{0});
+                ASSERT_TRUE(ofs.good());
+            }
+            // points3D.bin: 1 finite 3D point
+            {
+                std::ofstream ofs(sparse_dir / "points3D.bin", std::ios::binary);
+                write_pod(ofs, std::uint64_t{1});
+                write_pod(ofs, std::uint64_t{1});
+                for (const double xyz : {0.0, 0.0, 5.0}) write_pod(ofs, xyz);
+                for (const std::uint8_t c : {std::uint8_t{120}, std::uint8_t{130}, std::uint8_t{140}}) {
+                    write_pod(ofs, c);
+                }
+                write_pod(ofs, double{0.1});
+                write_pod(ofs, std::uint64_t{0});
+                ASSERT_TRUE(ofs.good());
+            }
+
+            // Pre-seed output directory with stage1_done.json from a DIFFERENT dataset_fingerprint.
+            const fs::path out_dir = tmp.path() / "mismatched_out";
+            const fs::path s1_done = out_dir / "partition_state" / "stage1" / "stage1_done.json";
+            core::native_fs::create_directories(s1_done.parent_path(), ec);
+            {
+                std::ofstream ofs(s1_done, std::ios::binary | std::ios::trunc);
+                ofs << R"({"version":2,"dataset_fingerprint":42,"stage1_config_hash":1,"coarse_splats":10,"scene_scale":1.0})";
+                ASSERT_TRUE(ofs.good());
+            }
+
+            core::param::TrainingParameters run_params;
+            run_params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+            run_params.optimization.mask_mode = core::param::MaskMode::None;
+            run_params.optimization.use_depth_loss = false;
+            run_params.optimization.use_normal_loss = false;
+            run_params.dataset.data_path = ds_dir;
+            run_params.dataset.output_path = out_dir;
+            run_params.dataset.resize_factor = 1;
+            part::PartitionRunConfig cfg;
+
+            const auto res = part::PartitionOrchestrator::run(run_params, cfg);
+            ASSERT_FALSE(res.has_value());
+            EXPECT_NE(res.error().find("different dataset"), std::string::npos) << res.error();
+            EXPECT_TRUE(core::native_fs::is_regular_file(s1_done));
+        }
+    }
+
+} // namespace

@@ -616,9 +616,24 @@ namespace geosun::splat::mesh {
             const TriangleMesh& mesh = node.mesh;
             const std::size_t nv = mesh.vertices.size();
             const std::size_t nf = mesh.faces.size();
-            const bool has_normals = !mesh.normals.empty() && mesh.normals.size() == nv;
-            const bool has_colors = !mesh.colors.empty() && mesh.colors.size() == nv;
-            const bool has_uvs = !mesh.uvs.empty() && mesh.uvs.size() == nv;
+            if (!mesh.normals.empty() && mesh.normals.size() != nv) {
+                return std::unexpected(std::format(
+                    "HLOD node '{}' has mismatched normals count ({} vs {} vertices)",
+                    node.id, mesh.normals.size(), nv));
+            }
+            if (!mesh.colors.empty() && mesh.colors.size() != nv) {
+                return std::unexpected(std::format(
+                    "HLOD node '{}' has mismatched colors count ({} vs {} vertices)",
+                    node.id, mesh.colors.size(), nv));
+            }
+            if (!mesh.uvs.empty() && mesh.uvs.size() != nv) {
+                return std::unexpected(std::format(
+                    "HLOD node '{}' has mismatched UVs count ({} vs {} vertices)",
+                    node.id, mesh.uvs.size(), nv));
+            }
+            const bool has_normals = !mesh.normals.empty();
+            const bool has_colors = !mesh.colors.empty();
+            const bool has_uvs = !mesh.uvs.empty();
             const bool has_face_page = !mesh.face_page.empty();
 
             if (has_face_page && mesh.face_page.size() != nf) {
@@ -1438,6 +1453,621 @@ namespace geosun::splat::mesh {
         const std::stop_token stop) {
         return write_osgb_hlod_atomic_with_page_offsets(
             output_dir, tree, page_store, {}, options, progress, stop);
+    }
+
+    namespace {
+
+        [[nodiscard]] bool is_safe_downward_rel_path(const std::string_view rel) noexcept {
+            if (rel.empty() || rel.front() == '/' || rel.front() == '\\') {
+                return false;
+            }
+            std::size_t pos = 0u;
+            while (pos < rel.size()) {
+                const std::size_t slash = rel.find_first_of("/\\", pos);
+                const std::string_view seg =
+                    (slash == std::string_view::npos) ? rel.substr(pos) : rel.substr(pos, slash - pos);
+                if (seg.empty() || seg == "." || seg == ".." || seg.find(':') != std::string_view::npos) {
+                    return false;
+                }
+                if (slash == std::string_view::npos) {
+                    break;
+                }
+                pos = slash + 1u;
+            }
+            return true;
+        }
+
+        [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> serialize_upper_pyramid_node_bytes(
+            const HlodNode& node,
+            const std::span<const std::string> child_data_rel_paths,
+            const std::size_t node_page_offset,
+            const PageStore& page_store) {
+            if (!is_safe_osgb_id(node.id)) {
+                return std::unexpected(std::format("Invalid upper pyramid OSGB node id '{}'", node.id));
+            }
+            if (!is_finite_dvec3(node.local_origin) ||
+                !is_finite_dvec3(node.sphere_center) ||
+                !std::isfinite(node.sphere_radius) || node.sphere_radius < 0.0) {
+                return std::unexpected(std::format(
+                    "Upper pyramid OSGB node '{}' has invalid origin or bounding sphere", node.id));
+            }
+            if (child_data_rel_paths.empty()) {
+                return std::unexpected(std::format(
+                    "Upper pyramid OSGB node '{}' must reference at least one child", node.id));
+            }
+            for (const std::string& rel : child_data_rel_paths) {
+                if (!is_safe_downward_rel_path(rel)) {
+                    return std::unexpected(std::format(
+                        "Upper pyramid OSGB node '{}' has unsafe child path '{}'", node.id, rel));
+                }
+            }
+            if (!std::isfinite(node.switch_px) || !(node.switch_px > 0.0f)) {
+                return std::unexpected(std::format(
+                    "Upper pyramid OSGB node '{}' has invalid switch_px {}", node.id, node.switch_px));
+            }
+            if (node.mesh.faces.empty()) {
+                return std::unexpected(std::format(
+                    "Upper pyramid OSGB node '{}' has empty mesh", node.id));
+            }
+            if (!node.mesh.normals.empty() && node.mesh.normals.size() != node.mesh.vertices.size()) {
+                return std::unexpected(std::format(
+                    "Upper pyramid OSGB node '{}' normals count mismatch ({} vs {} vertices)",
+                    node.id, node.mesh.normals.size(), node.mesh.vertices.size()));
+            }
+            if (!node.mesh.uvs.empty() && node.mesh.uvs.size() != node.mesh.vertices.size()) {
+                return std::unexpected(std::format(
+                    "Upper pyramid OSGB node '{}' UVs count mismatch ({} vs {} vertices)",
+                    node.id, node.mesh.uvs.size(), node.mesh.vertices.size()));
+            }
+            if (!node.mesh.colors.empty() && node.mesh.colors.size() != node.mesh.vertices.size()) {
+                return std::unexpected(std::format(
+                    "Upper pyramid OSGB node '{}' colors count mismatch ({} vs {} vertices)",
+                    node.id, node.mesh.colors.size(), node.mesh.vertices.size()));
+            }
+
+            auto groups_res = build_node_geometries(node);
+            if (!groups_res) {
+                return std::unexpected(groups_res.error());
+            }
+
+            OsgV91Writer w;
+            // osg::Group
+            w.write_object_header("osg::Group", w.alloc_object_id());
+            w.write_object_fields();
+            w.write_node_fields();
+            w.write_bool(true);
+            w.write_pod(std::uint32_t{1});
+
+            // osg::MatrixTransform
+            w.write_object_header("osg::MatrixTransform", w.alloc_object_id());
+            w.write_object_fields();
+            w.write_node_fields();
+            w.write_bool(true);
+            w.write_pod(std::uint32_t{1});
+
+            // osg::PagedLOD (inline Geode child 0 + external downward children relative to Data/)
+            w.write_object_header("osg::PagedLOD", w.alloc_object_id());
+            w.write_object_fields();
+            w.write_node_fields();
+            w.write_pod(kCenterModeUserDefined);
+            w.write_bool(true);
+            const glm::dvec3 local_center = node.sphere_center - node.local_origin;
+            w.write_pod(local_center.x);
+            w.write_pod(local_center.y);
+            w.write_pod(local_center.z);
+            w.write_pod(node.sphere_radius);
+            w.write_pod(kRangeModePixelSizeOnScreen);
+            w.write_bool(true);
+            const auto num_ranges = static_cast<std::uint32_t>(1u + child_data_rel_paths.size());
+            w.write_pod(num_ranges);
+            w.write_pod(0.0f);
+            w.write_pod(node.switch_px);
+            for (std::size_t ci = 0; ci < child_data_rel_paths.size(); ++ci) {
+                w.write_pod(node.switch_px);
+                w.write_pod(std::numeric_limits<float>::max());
+            }
+            w.write_bool(true);  // DatabasePath check
+            w.write_bool(false); // empty DatabasePath -> relative to Data/
+            w.write_pod(std::uint32_t{1}); // NumChildrenThatCannotBeExpired = 1 (inline child 0)
+            w.write_bool(false);           // DisableExternalChildrenPaging
+            w.write_bool(true);            // RangeDataList
+            w.write_pod(num_ranges);
+            w.write_string({});
+            for (const std::string& rel : child_data_rel_paths) {
+                w.write_string(rel);
+            }
+            w.write_pod(num_ranges);
+            for (std::uint32_t i = 0; i < num_ranges; ++i) {
+                w.write_pod(0.0f);
+                w.write_pod(1.0f);
+            }
+            w.write_bool(true);
+            w.write_pod(std::uint32_t{1});
+            if (auto gr = write_geode(w, node, node_page_offset, page_store, *groups_res); !gr) {
+                return std::unexpected(gr.error());
+            }
+
+            w.write_pod(kReferenceFrameRelative);
+            w.write_translation_matrix(node.local_origin);
+            return std::vector<std::uint8_t>(w.buffer());
+        }
+
+        [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> serialize_model_root_refs(
+            const std::span<const OsgbRootRef> roots) {
+            if (roots.empty()) {
+                return std::unexpected("Cannot serialize Model.osgb with zero top-level roots");
+            }
+            OsgV91Writer w;
+            w.write_object_header("osg::Group", w.alloc_object_id());
+            w.write_object_fields();
+            w.write_node_fields();
+            w.write_bool(true);
+            w.write_pod(static_cast<std::uint32_t>(roots.size()));
+
+            for (const OsgbRootRef& root : roots) {
+                if (!is_safe_downward_rel_path(root.data_rel_path)) {
+                    return std::unexpected(std::format(
+                        "Unsafe OSGB root relative path '{}'", root.data_rel_path));
+                }
+                if (!is_finite_dvec3(root.sphere_center) ||
+                    !std::isfinite(root.sphere_radius) || root.sphere_radius < 0.0) {
+                    return std::unexpected(std::format(
+                        "Invalid OSGB root bounding sphere for '{}'", root.id));
+                }
+                w.write_object_header("osg::PagedLOD", w.alloc_object_id());
+                w.write_object_fields();
+                w.write_node_fields();
+                w.write_pod(kCenterModeUserDefined);
+                w.write_bool(true);
+                w.write_pod(root.sphere_center.x);
+                w.write_pod(root.sphere_center.y);
+                w.write_pod(root.sphere_center.z);
+                w.write_pod(root.sphere_radius);
+                w.write_pod(kRangeModePixelSizeOnScreen);
+                w.write_bool(true);
+                w.write_pod(std::uint32_t{1});
+                w.write_pod(0.0f);
+                w.write_pod(std::numeric_limits<float>::max());
+                w.write_bool(true);
+                w.write_bool(false);
+                w.write_pod(std::uint32_t{0});
+                w.write_bool(false);
+                w.write_bool(true);
+                w.write_pod(std::uint32_t{1});
+                w.write_string("Data/" + root.data_rel_path);
+                w.write_pod(std::uint32_t{1});
+                w.write_pod(0.0f);
+                w.write_pod(1.0f);
+                w.write_bool(false);
+            }
+            return std::vector<std::uint8_t>(w.buffer());
+        }
+
+    } // namespace
+
+    OsgbStreamingWriter::~OsgbStreamingWriter() noexcept {
+        abort();
+    }
+
+    OsgbStreamingWriter::OsgbStreamingWriter(OsgbStreamingWriter&& other) noexcept
+        : output_dir_(std::move(other.output_dir_)),
+          pending_dir_(std::move(other.pending_dir_)),
+          pending_data_(std::move(other.pending_data_)),
+          options_(std::move(other.options_)),
+          active_(other.active_) {
+        other.active_ = false;
+    }
+
+    OsgbStreamingWriter& OsgbStreamingWriter::operator=(OsgbStreamingWriter&& other) noexcept {
+        if (this != &other) {
+            abort();
+            output_dir_ = std::move(other.output_dir_);
+            pending_dir_ = std::move(other.pending_dir_);
+            pending_data_ = std::move(other.pending_data_);
+            options_ = std::move(other.options_);
+            active_ = other.active_;
+            other.active_ = false;
+        }
+        return *this;
+    }
+
+    void OsgbStreamingWriter::abort() noexcept {
+        if (active_ && !pending_dir_.empty()) {
+            remove_all_best_effort(pending_dir_);
+        }
+        active_ = false;
+    }
+
+    std::expected<OsgbStreamingWriter, std::string> OsgbStreamingWriter::begin(
+        const std::filesystem::path& output_dir,
+        const OsgbWriteOptions& options) {
+        static_assert(std::endian::native == std::endian::little,
+                      "OsgbStreamingWriter assumes little-endian host");
+        if (output_dir.empty()) {
+            return std::unexpected("OSGB output directory is empty");
+        }
+        if (!is_finite_dvec3(options.srs_origin)) {
+            return std::unexpected("OSGB srs_origin contains non-finite values");
+        }
+
+        const auto out_exists = checked_exists(output_dir, "OSGB output path");
+        if (!out_exists) {
+            return std::unexpected(out_exists.error());
+        }
+        if (*out_exists) {
+            std::error_code ec;
+            const bool is_dir = core::native_fs::is_directory(output_dir, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed checking whether OSGB output path '{}' is a directory: {}",
+                    core::path_to_utf8(output_dir), ec.message()));
+            }
+            if (!is_dir) {
+                return std::unexpected(std::format(
+                    "OSGB output path '{}' exists and is not a directory",
+                    core::path_to_utf8(output_dir)));
+            }
+        } else {
+            std::error_code ec;
+            core::native_fs::create_directories(output_dir, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed to create OSGB output directory '{}': {}",
+                    core::path_to_utf8(output_dir), ec.message()));
+            }
+        }
+
+        const std::filesystem::path pending_dir = output_dir / ".osgb.pending";
+        const std::filesystem::path pending_data = pending_dir / "Data";
+        const std::filesystem::path final_data = output_dir / "Data";
+        const std::filesystem::path old_data = output_dir / ".osgb.old_data";
+        const std::filesystem::path final_model = output_dir / "Model.osgb";
+        const std::filesystem::path old_model = output_dir / ".osgb.old_model";
+        const std::filesystem::path final_meta = output_dir / "metadata.xml";
+        const std::filesystem::path old_meta = output_dir / ".osgb.old_meta";
+
+        auto clear_stale_backup = [](const std::filesystem::path& backup_path,
+                                     const std::filesystem::path& live_path,
+                                     const std::string_view label,
+                                     const bool is_dir) -> std::expected<void, std::string> {
+            const auto bk_exists = checked_exists(backup_path, label);
+            if (!bk_exists) {
+                return std::unexpected(bk_exists.error());
+            }
+            if (!*bk_exists) {
+                return {};
+            }
+            const auto live_exists = checked_exists(live_path, "live OSGB artifact");
+            if (!live_exists) {
+                return std::unexpected(live_exists.error());
+            }
+            if (!*live_exists) {
+                return std::unexpected(std::format(
+                    "Found interrupted publish backup '{}' without '{}'; recover before re-exporting",
+                    core::path_to_utf8(backup_path), core::path_to_utf8(live_path)));
+            }
+            return is_dir ? checked_remove_all(backup_path, label)
+                          : checked_remove_file(backup_path, label);
+        };
+
+        if (auto r = clear_stale_backup(old_data, final_data, "stale OSGB Data backup", true); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = clear_stale_backup(old_model, final_model, "stale Model.osgb backup", false); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = clear_stale_backup(old_meta, final_meta, "stale metadata.xml backup", false); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = checked_remove_all(pending_dir, "stale OSGB staging directory"); !r) {
+            return std::unexpected(r.error());
+        }
+
+        std::error_code ec;
+        core::native_fs::create_directories(pending_data, ec);
+        if (ec) {
+            return std::unexpected(std::format(
+                "Failed to create staging directory '{}': {}",
+                core::path_to_utf8(pending_data), ec.message()));
+        }
+
+        OsgbStreamingWriter writer;
+        writer.output_dir_ = output_dir;
+        writer.pending_dir_ = pending_dir;
+        writer.pending_data_ = pending_data;
+        writer.options_ = options;
+        writer.active_ = true;
+        return writer;
+    }
+
+    std::expected<void, std::string> OsgbStreamingWriter::write_macro_tile_subtree(
+        const HlodTree& tile_tree,
+        const PageStore& page_store,
+        const std::span<const std::size_t> node_page_offsets,
+        const std::stop_token stop) {
+        if (!active_) {
+            return std::unexpected("OsgbStreamingWriter is not active");
+        }
+        if (stop.stop_requested()) {
+            return std::unexpected("OSGB export cancelled");
+        }
+        auto plan_res = validate_tree_and_build_plan(tile_tree, page_store, node_page_offsets, options_);
+        if (!plan_res) {
+            return std::unexpected(plan_res.error());
+        }
+        const ValidatedTreePlan& plan = *plan_res;
+
+        {
+            std::unordered_set<std::string> created_dirs;
+            for (const int node_idx : plan.reachable_nodes) {
+                const std::string& dir_name = plan.node_macro_dir[static_cast<std::size_t>(node_idx)];
+                if (created_dirs.insert(dir_name).second) {
+                    const std::filesystem::path dir_path = pending_data_ / core::utf8_to_path(dir_name);
+                    std::error_code ec;
+                    core::native_fs::create_directories(dir_path, ec);
+                    if (ec) {
+                        return std::unexpected(std::format(
+                            "Failed to create OSGB tile directory '{}': {}",
+                            core::path_to_utf8(dir_path), ec.message()));
+                    }
+                }
+            }
+        }
+
+        std::atomic<bool> failed{false};
+        std::mutex err_mutex;
+        std::string first_error;
+
+        tbb::parallel_for(
+            tbb::blocked_range<std::size_t>(0u, plan.reachable_nodes.size(), 1u),
+            [&](const tbb::blocked_range<std::size_t>& range) {
+                for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                    if (failed.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    if (stop.stop_requested()) {
+                        std::lock_guard<std::mutex> lk(err_mutex);
+                        if (first_error.empty()) {
+                            first_error = "OSGB export cancelled";
+                        }
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    const int node_idx = plan.reachable_nodes[i];
+                    const auto node_u = static_cast<std::size_t>(node_idx);
+                    const HlodNode& node = tile_tree.nodes[node_u];
+
+                    auto bytes_res = serialize_hlod_node(
+                        tile_tree, node_idx, plan.page_offsets[node_u], page_store);
+                    if (!bytes_res) {
+                        std::lock_guard<std::mutex> lk(err_mutex);
+                        if (first_error.empty()) {
+                            first_error = bytes_res.error();
+                        }
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+
+                    const std::filesystem::path node_path =
+                        pending_data_ / core::utf8_to_path(plan.node_macro_dir[node_u]) /
+                        core::utf8_to_path(node.id + ".osgb");
+                    if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
+                        std::lock_guard<std::mutex> lk(err_mutex);
+                        if (first_error.empty()) {
+                            first_error = wr.error();
+                        }
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                }
+            });
+
+        if (failed.load(std::memory_order_acquire)) {
+            return std::unexpected(first_error.empty() ? "OSGB macro-tile write failed" : first_error);
+        }
+        return {};
+    }
+
+    std::expected<void, std::string> OsgbStreamingWriter::write_upper_pyramid_node(
+        const HlodNode& node,
+        const std::span<const std::string> child_data_rel_paths,
+        const PageStore& page_store,
+        const std::size_t node_page_offset,
+        const std::stop_token stop) {
+        if (!active_) {
+            return std::unexpected("OsgbStreamingWriter is not active");
+        }
+        if (stop.stop_requested()) {
+            return std::unexpected("OSGB export cancelled");
+        }
+        auto bytes_res = serialize_upper_pyramid_node_bytes(
+            node, child_data_rel_paths, node_page_offset, page_store);
+        if (!bytes_res) {
+            return std::unexpected(bytes_res.error());
+        }
+        const std::filesystem::path dst_path = pending_data_ / core::utf8_to_path(node.id + ".osgb");
+        return write_gzip_osgb_file(dst_path, *bytes_res);
+    }
+
+    std::expected<std::filesystem::path, std::string> OsgbStreamingWriter::publish_atomic(
+        const std::span<const OsgbRootRef> top_level_roots,
+        const std::stop_token stop) {
+        if (!active_) {
+            return std::unexpected("OsgbStreamingWriter is not active");
+        }
+        if (stop.stop_requested()) {
+            return std::unexpected("OSGB export cancelled");
+        }
+
+        const std::filesystem::path pending_model = pending_dir_ / "Model.osgb";
+        const std::filesystem::path pending_meta = pending_dir_ / "metadata.xml";
+        const std::filesystem::path final_data = output_dir_ / "Data";
+        const std::filesystem::path old_data = output_dir_ / ".osgb.old_data";
+        const std::filesystem::path final_model = output_dir_ / "Model.osgb";
+        const std::filesystem::path old_model = output_dir_ / ".osgb.old_model";
+        const std::filesystem::path final_meta = output_dir_ / "metadata.xml";
+        const std::filesystem::path old_meta = output_dir_ / ".osgb.old_meta";
+
+        auto model_bytes = serialize_model_root_refs(top_level_roots);
+        if (!model_bytes) {
+            return std::unexpected(model_bytes.error());
+        }
+        if (auto wr = write_gzip_osgb_file(pending_model, *model_bytes); !wr) {
+            return std::unexpected(wr.error());
+        }
+        if (options_.write_metadata) {
+            if (auto mr = write_metadata_xml(pending_meta, options_); !mr) {
+                return std::unexpected(mr.error());
+            }
+        }
+
+        const auto has_final_data = checked_exists(final_data, "previous OSGB Data directory");
+        if (!has_final_data) {
+            return std::unexpected(has_final_data.error());
+        }
+        const auto has_final_model = checked_exists(final_model, "previous Model.osgb");
+        if (!has_final_model) {
+            return std::unexpected(has_final_model.error());
+        }
+        const auto has_final_meta = checked_exists(final_meta, "previous metadata.xml");
+        if (!has_final_meta) {
+            return std::unexpected(has_final_meta.error());
+        }
+
+        bool moved_old_data = false;
+        bool moved_old_model = false;
+        bool moved_old_meta = false;
+        bool moved_new_data = false;
+        bool moved_new_model = false;
+        bool moved_new_meta = false;
+
+        auto rollback = [&]() noexcept {
+            std::error_code rb_ec;
+            if (moved_new_meta) {
+                rb_ec.clear();
+                core::native_fs::rename(final_meta, pending_meta, rb_ec);
+            }
+            if (moved_old_meta) {
+                rb_ec.clear();
+                core::native_fs::rename(old_meta, final_meta, rb_ec);
+            }
+            if (moved_new_model) {
+                rb_ec.clear();
+                core::native_fs::rename(final_model, pending_model, rb_ec);
+            }
+            if (moved_old_model) {
+                rb_ec.clear();
+                core::native_fs::rename(old_model, final_model, rb_ec);
+            }
+            if (moved_new_data) {
+                rb_ec.clear();
+                core::native_fs::rename(final_data, pending_data_, rb_ec);
+            }
+            if (moved_old_data) {
+                rb_ec.clear();
+                core::native_fs::rename(old_data, final_data, rb_ec);
+            }
+        };
+
+        std::error_code ec;
+        if (*has_final_data) {
+            core::native_fs::rename(final_data, old_data, ec);
+            if (ec) {
+                return std::unexpected(std::format(
+                    "Failed to stage previous Data directory '{}' aside: {}",
+                    core::path_to_utf8(final_data), ec.message()));
+            }
+            moved_old_data = true;
+        }
+        if (*has_final_model) {
+            core::native_fs::rename(final_model, old_model, ec);
+            if (ec) {
+                const std::string err_msg = ec.message();
+                rollback();
+                return std::unexpected(std::format(
+                    "Failed to stage previous Model.osgb '{}' aside: {}",
+                    core::path_to_utf8(final_model), err_msg));
+            }
+            moved_old_model = true;
+        }
+        if (*has_final_meta) {
+            core::native_fs::rename(final_meta, old_meta, ec);
+            if (ec) {
+                const std::string err_msg = ec.message();
+                rollback();
+                return std::unexpected(std::format(
+                    "Failed to stage previous metadata.xml '{}' aside: {}",
+                    core::path_to_utf8(final_meta), err_msg));
+            }
+            moved_old_meta = true;
+        }
+
+        core::native_fs::rename(pending_data_, final_data, ec);
+        if (ec) {
+            const std::string err_msg = ec.message();
+            rollback();
+            return std::unexpected(std::format(
+                "Failed to publish OSGB Data directory '{}': {}",
+                core::path_to_utf8(final_data), err_msg));
+        }
+        moved_new_data = true;
+
+        core::native_fs::rename(pending_model, final_model, ec);
+        if (ec) {
+            const std::string err_msg = ec.message();
+            rollback();
+            return std::unexpected(std::format(
+                "Failed to publish Model.osgb to '{}': {}",
+                core::path_to_utf8(final_model), err_msg));
+        }
+        moved_new_model = true;
+
+        if (options_.write_metadata) {
+            core::native_fs::rename(pending_meta, final_meta, ec);
+            if (ec) {
+                const std::string err_msg = ec.message();
+                rollback();
+                return std::unexpected(std::format(
+                    "Failed to publish metadata.xml to '{}': {}",
+                    core::path_to_utf8(final_meta), err_msg));
+            }
+            moved_new_meta = true;
+        } else if (moved_old_meta) {
+            if (auto rm = checked_remove_file(old_meta, "previous metadata.xml"); !rm) {
+                rollback();
+                return std::unexpected(rm.error());
+            }
+            moved_old_meta = false;
+        }
+
+        std::string cleanup_err;
+        if (moved_old_data) {
+            if (auto rm = checked_remove_all(old_data, "previous OSGB Data backup"); !rm) {
+                cleanup_err = rm.error();
+            }
+        }
+        if (moved_old_model) {
+            if (auto rm = checked_remove_file(old_model, "previous Model.osgb backup"); !rm) {
+                if (!cleanup_err.empty()) cleanup_err += "; ";
+                cleanup_err += rm.error();
+            }
+        }
+        if (moved_old_meta) {
+            if (auto rm = checked_remove_file(old_meta, "previous metadata.xml backup"); !rm) {
+                if (!cleanup_err.empty()) cleanup_err += "; ";
+                cleanup_err += rm.error();
+            }
+        }
+        active_ = false;
+        if (auto rm = checked_remove_all(pending_dir_, "OSGB staging directory"); !rm) {
+            if (!cleanup_err.empty()) cleanup_err += "; ";
+            cleanup_err += rm.error();
+        }
+        if (!cleanup_err.empty()) {
+            return std::unexpected(std::format(
+                "OSGB publish committed, but cleanup failed: {}", cleanup_err));
+        }
+        return final_model;
     }
 
 } // namespace geosun::splat::mesh
