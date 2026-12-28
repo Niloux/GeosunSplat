@@ -6,6 +6,7 @@
 
 #include "core/tensor.hpp"
 #include <iosfwd>
+#include <memory>
 #include <vector>
 
 namespace geosun::splat::training {
@@ -36,6 +37,13 @@ namespace geosun::splat::training {
         CameraVeilingGlare() = default;
         CameraVeilingGlare(int num_cameras, int total_steps, Config config = {});
 
+        /// Constructs a read-only frozen CameraVeilingGlare from a [N_cam, 3, H, W] CPU Float32 tensor,
+        /// allocating zero gradient / optimizer / regularization buffers.
+        [[nodiscard]] static std::unique_ptr<CameraVeilingGlare> create_frozen(
+            geosun::splat::core::Tensor grid_cpu_f32);
+
+        [[nodiscard]] bool is_frozen() const noexcept { return frozen_; }
+
         void apply_to(const geosun::splat::core::Tensor& rgb_chw, geosun::splat::core::Tensor& out_chw, int cam_slot) const;
         void apply_in_place(geosun::splat::core::Tensor& rgb_chw, int cam_slot) const;
         void backward(const geosun::splat::core::Tensor& grad_rgb_chw, int cam_slot);
@@ -45,7 +53,7 @@ namespace geosun::splat::training {
 
         void serialize(std::ostream& os) const;
         void deserialize(std::istream& is);
-        void adopt_checkpoint_state(CameraVeilingGlare& loaded) noexcept;
+        void adopt_checkpoint_state(CameraVeilingGlare& loaded);
         void reset();
 
         [[nodiscard]] int num_cameras() const noexcept { return num_cameras_; }
@@ -55,7 +63,7 @@ namespace geosun::splat::training {
         [[nodiscard]] const std::vector<int>& cam_steps() const noexcept { return cam_steps_; }
         [[nodiscard]] geosun::splat::core::Tensor& grid() noexcept { return grid_; }
         [[nodiscard]] const geosun::splat::core::Tensor& grid() const noexcept { return grid_; }
-        [[nodiscard]] geosun::splat::core::Tensor& grad() noexcept { return grad_; }
+        [[nodiscard]] geosun::splat::core::Tensor& grad();
         [[nodiscard]] const geosun::splat::core::Tensor& grad() const noexcept { return grad_; }
 
     private:
@@ -69,6 +77,7 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor exp_avg_sq_;
         geosun::splat::core::Tensor reg_loss_buf_;
         std::vector<int> cam_steps_;
+        bool frozen_ = false;
     };
 
 } // namespace geosun::splat::training

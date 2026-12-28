@@ -8,8 +8,10 @@
 #include <cmath>
 #include <cstdint>
 #include <istream>
+#include <memory>
 #include <optional>
 #include <ostream>
+#include <stdexcept>
 #include <vector>
 
 namespace geosun::splat::training {
@@ -50,6 +52,16 @@ namespace geosun::splat::training {
                       int total_iterations, Config config = {},
                       BilateralGridParameterization parameterization =
                           BilateralGridParameterization::ExposureChroma);
+
+        /// Constructs a read-only frozen BilateralGrid with zero optimizer moments, zero
+        /// gradient/TV buffers, and optional frozen per-frame modulation gates.
+        [[nodiscard]] static std::unique_ptr<BilateralGrid> create_frozen(
+            geosun::splat::core::Tensor grids_cpu_f32,
+            BilateralGridParameterization parameterization =
+                BilateralGridParameterization::ExposureChroma,
+            const geosun::splat::core::Tensor& frame_gates_cpu = {});
+
+        [[nodiscard]] bool is_frozen() const noexcept { return frozen_; }
 
         /// Forward pass: apply color correction
         geosun::splat::core::Tensor apply(const geosun::splat::core::Tensor& rgb, int image_idx,
@@ -135,10 +147,24 @@ namespace geosun::splat::training {
                                            geosun::splat::core::Tensor* grad_alpha_hw = nullptr,
                                            bool scale_grad_fg_by_obs = false);
 
+        /// Lightweight fused series-pair RGB-only backward (no grid or gate gradient accumulation).
+        static void backward_pair_rgb_only_in_place(BilateralGrid& first, int first_image_idx,
+                                                    const geosun::splat::core::Tensor& first_guidance,
+                                                    BilateralGrid& second, int second_image_idx,
+                                                    const geosun::splat::core::Tensor& second_guidance,
+                                                    const geosun::splat::core::Tensor& rgb,
+                                                    geosun::splat::core::Tensor& main_grad,
+                                                    const geosun::splat::core::Tensor& aux_grad = {},
+                                                    int first_modulation_frame_idx = -1,
+                                                    const geosun::splat::core::Tensor& bg_rgb = {},
+                                                    const geosun::splat::core::Tensor& obs_weight_hw = {},
+                                                    geosun::splat::core::Tensor* grad_alpha_hw = nullptr,
+                                                    bool scale_grad_fg_by_obs = false);
+
         /// Enable per-frame scalar modulation gate m_i in [0, 1] (used by shared CameraLightGrid).
         void enable_frame_modulation(int num_frames);
         void reset_frame_modulation();
-        void step_frame_gate(int frame_idx);
+        void step_frame_gate(int frame_idx, float min_lr_floor = 0.0f);
         [[nodiscard]] bool has_frame_modulation() const noexcept { return num_mod_frames_ > 0; }
         [[nodiscard]] int num_modulation_frames() const noexcept { return num_mod_frames_; }
         [[nodiscard]] geosun::splat::core::Tensor frame_gates_cpu() const;
@@ -204,6 +230,14 @@ namespace geosun::splat::training {
         int channels() const { return channels_; }
         BilateralGridParameterization parameterization() const { return parameterization_; }
         double get_lr() const { return current_lr_; }
+        double initial_lr() const noexcept { return initial_lr_; }
+        /// Single-step LR floor clamp; overridden by subsequent scheduler_step() calls
+        /// unless re-applied before each optimizer step.
+        void clamp_lr_floor(double min_lr) noexcept {
+            if (!frozen_ && std::isfinite(min_lr) && min_lr > current_lr_) {
+                current_lr_ = min_lr;
+            }
+        }
         int64_t get_step() const { return step_; }
         const Config& get_config() const { return config_; }
         /// Host-resident grids [N, C, L, H, W]. The mutable overload drops the device
@@ -211,6 +245,9 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor& grids();
         const geosun::splat::core::Tensor& grids() const;
         geosun::splat::core::Tensor& grad_slice() {
+            if (frozen_) {
+                throw std::logic_error("BilateralGrid::grad_slice: frozen grid has no mutable gradient buffer");
+            }
             slice_grad_zeroed_ = false;
             return slice_grad_;
         }
@@ -224,6 +261,9 @@ namespace geosun::splat::training {
         void adopt_checkpoint_state(BilateralGrid& loaded);
 
     private:
+        struct FrozenTag {};
+        explicit BilateralGrid(FrozenTag) noexcept {}
+
         void apply_into(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& output, int image_idx,
                         const geosun::splat::core::Tensor& guidance,
                         int modulation_frame_idx = -1,
@@ -254,6 +294,20 @@ namespace geosun::splat::training {
         [[nodiscard]] size_t slice_packed_bytes() const;
         [[nodiscard]] size_t slice_bounds_blocks() const;
         void allocate_resident_slots(bool zero_init_all = false);
+        static void backward_pair_impl(
+            BilateralGrid& first, int first_image_idx,
+            const geosun::splat::core::Tensor& first_guidance,
+            BilateralGrid& second, int second_image_idx,
+            const geosun::splat::core::Tensor& second_guidance,
+            const geosun::splat::core::Tensor& rgb,
+            geosun::splat::core::Tensor& main_grad,
+            const geosun::splat::core::Tensor& aux_grad,
+            int first_modulation_frame_idx,
+            const geosun::splat::core::Tensor& bg_rgb,
+            const geosun::splat::core::Tensor& obs_weight_hw,
+            geosun::splat::core::Tensor* grad_alpha_hw,
+            bool scale_grad_fg_by_obs,
+            bool accumulate_grid_grad);
         // Device slot holding image_idx, uploading its grid and quantized Adam moments on a miss.
         [[nodiscard]] int resident_slot(int image_idx);
         [[nodiscard]] float* device_slice(geosun::splat::core::Tensor& resident, int slot) const;
@@ -322,6 +376,7 @@ namespace geosun::splat::training {
         int grid_guidance_;
         int channels_ = 9;
         BilateralGridParameterization parameterization_ = BilateralGridParameterization::ExposureChroma;
+        bool frozen_ = false;
     };
 
 } // namespace geosun::splat::training

@@ -256,6 +256,14 @@ namespace geosun::splat::training {
         int num_cameras() const { return num_cameras_; }
         int num_frames() const { return num_frames_; }
         double get_lr() const { return current_lr_; }
+        double initial_lr() const noexcept { return initial_lr_; }
+        /// Single-step LR floor clamp; overridden by subsequent scheduler_step() calls
+        /// unless re-applied before each optimizer step.
+        void clamp_lr_floor(double min_lr) noexcept {
+            if (std::isfinite(min_lr) && min_lr > current_lr_) {
+                current_lr_ = min_lr;
+            }
+        }
         int64_t get_step() const { return step_; }
         const Config& get_config() const { return config_; }
         bool isFinalized() const { return finalized_; }

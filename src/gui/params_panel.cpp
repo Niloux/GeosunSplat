@@ -1211,22 +1211,6 @@ namespace geosun::splat::gui {
                                     },
                                     [&]() { ensure_override().max_proxy_splats = default_part_cfg.max_proxy_splats; });
                             }
-                            {
-                                const bool m = run_options.partition_config_override.has_value() &&
-                                               active_cfg.stage2_bilateral_mode != default_part_cfg.stage2_bilateral_mode;
-                                drawPropertyLabel("Stage 2 曝光网格", "默认禁用（仅用冻结 Stage 1 全局 PPISP 防块间色偏）", m, dpi_scale);
-                                drawPropertyControl(
-                                    "part_bilat", m, lock_training_params, true,
-                                    [&]() {
-                                        constexpr const char* kBModes[3] = {"ZeroDcOnly", "Disabled (推荐)", "Unconstrained"};
-                                        int idx = static_cast<int>(active_cfg.stage2_bilateral_mode);
-                                        if (theme::combo("##pbilat", &idx, kBModes, 3)) {
-                                            ensure_override().stage2_bilateral_mode =
-                                                static_cast<geosun::splat::training::partition::Stage2BilateralMode>(std::clamp(idx, 0, 2));
-                                        }
-                                    },
-                                    [&]() { ensure_override().stage2_bilateral_mode = default_part_cfg.stage2_bilateral_mode; });
-                            }
 
                             ImGui::EndTable();
                         }

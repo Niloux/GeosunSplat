@@ -607,15 +607,6 @@ namespace geosun::splat::training::partition {
         if (const auto v = env_size("GSPLAT_PARTITION_BLOCK_ITERS"); v && *v > 0u) {
             cfg.stage2_explicit_block_iters = *v;
         }
-        if (const auto mode = core::environment::value("GSPLAT_PARTITION_BILATERAL_MODE")) {
-            if (*mode == "off" || *mode == "disabled" || *mode == "0") {
-                cfg.stage2_bilateral_mode = Stage2BilateralMode::Disabled;
-            } else if (*mode == "free" || *mode == "unconstrained") {
-                cfg.stage2_bilateral_mode = Stage2BilateralMode::Unconstrained;
-            } else {
-                cfg.stage2_bilateral_mode = Stage2BilateralMode::ZeroDcOnly;
-            }
-        }
 #endif
         return cfg;
     }
@@ -697,6 +688,17 @@ namespace geosun::splat::training::partition {
             fnv1a_mix_pod(h, eval_all_b);
             fnv1a_mix_pod(h, enable_eval_b);
             fnv1a_mix_string(h, canonical_utf8_path(base_params.dataset.val_list_path));
+            const std::uint32_t app_bundle_ver = GlobalAppearanceBundle::kVersion;
+            const std::uint8_t use_exp_b = base_params.optimization.use_exposure_correction ? 1u : 0u;
+            const std::uint8_t bilat_active_b = base_params.optimization.bilateral_grid_active() ? 1u : 0u;
+            const std::int32_t bg_mode_i = static_cast<std::int32_t>(base_params.optimization.bg_mode);
+            fnv1a_mix_pod(h, app_bundle_ver);
+            fnv1a_mix_pod(h, use_exp_b);
+            fnv1a_mix_pod(h, bilat_active_b);
+            fnv1a_mix_pod(h, base_params.optimization.bilateral_grid_X);
+            fnv1a_mix_pod(h, base_params.optimization.bilateral_grid_Y);
+            fnv1a_mix_pod(h, base_params.optimization.bilateral_grid_W);
+            fnv1a_mix_pod(h, bg_mode_i);
             fp.stage1_config_hash = h;
         }
 
@@ -720,13 +722,19 @@ namespace geosun::splat::training::partition {
         // 4. stage2_config_hash
         {
             std::uint64_t h = kFnv1a64Offset;
-            const int bilat_mode = static_cast<int>(config.stage2_bilateral_mode);
+            const std::uint32_t app_bundle_ver = GlobalAppearanceBundle::kVersion;
+            const std::uint8_t use_exp_b = base_params.optimization.use_exposure_correction ? 1u : 0u;
+            const std::uint8_t bilat_active_b = base_params.optimization.bilateral_grid_active() ? 1u : 0u;
+            const std::int32_t bg_mode_i = static_cast<std::int32_t>(base_params.optimization.bg_mode);
             const std::uint8_t proxy_en = config.enable_frozen_proxy ? 1u : 0u;
             const std::uint64_t proxy_max = static_cast<std::uint64_t>(config.max_proxy_splats);
             const std::uint64_t s2_min = static_cast<std::uint64_t>(config.stage2_min_block_iters);
             const std::uint64_t s2_max = static_cast<std::uint64_t>(config.stage2_max_block_iters);
             const std::uint64_t s2_exp = static_cast<std::uint64_t>(config.stage2_explicit_block_iters);
-            fnv1a_mix_pod(h, bilat_mode);
+            fnv1a_mix_pod(h, app_bundle_ver);
+            fnv1a_mix_pod(h, use_exp_b);
+            fnv1a_mix_pod(h, bilat_active_b);
+            fnv1a_mix_pod(h, bg_mode_i);
             fnv1a_mix_pod(h, proxy_en);
             fnv1a_mix_pod(h, proxy_max);
             fnv1a_mix_float(h, config.seam_guard_band_m);
@@ -795,7 +803,7 @@ namespace geosun::splat::training::partition {
         const PartitionRunConfig& config,
         const bool holdout_eval_views) {
         nlohmann::json j;
-        j["version"] = 1;
+        j["version"] = 2;
         j["holdout_eval_views"] = holdout_eval_views;
         j["stage1_max_width"] = config.stage1_max_width;
         j["stage1_max_cap"] = static_cast<std::uint64_t>(config.stage1_max_cap);
@@ -812,7 +820,6 @@ namespace geosun::splat::training::partition {
         j["min_cameras_per_block"] = static_cast<std::uint64_t>(config.min_cameras_per_block);
         j["enable_frozen_proxy"] = config.enable_frozen_proxy;
         j["max_proxy_splats"] = static_cast<std::uint64_t>(config.max_proxy_splats);
-        j["stage2_bilateral_mode"] = static_cast<int>(config.stage2_bilateral_mode);
         j["seam_guard_band_m"] = config.seam_guard_band_m;
         j["seam_guard_max_sigma_m"] = config.seam_guard_max_sigma_m;
         j["stage2_iters_per_camera"] = config.stage2_iters_per_camera;
@@ -823,6 +830,48 @@ namespace geosun::splat::training::partition {
         return write_json_atomic(path, j);
     }
 
+    namespace {
+        [[nodiscard]] std::expected<SavedPartitionRunConfig, std::string> parse_partition_run_config_json(
+            const nlohmann::json& j) {
+            try {
+                if (!j.contains("version") || !j.at("version").is_number_integer() ||
+                    j.at("version").get<std::int64_t>() != 2) {
+                    return std::unexpected("Unsupported run_config.json version (expected 2)");
+                }
+                SavedPartitionRunConfig out;
+                if (j.contains("holdout_eval_views") && j.at("holdout_eval_views").is_boolean()) {
+                    out.holdout_eval_views = j.at("holdout_eval_views").get<bool>();
+                }
+                auto& c = out.config;
+                if (j.contains("stage1_max_width")) c.stage1_max_width = j.at("stage1_max_width").get<int>();
+                if (j.contains("stage1_max_cap")) c.stage1_max_cap = static_cast<std::size_t>(j.at("stage1_max_cap").get<std::uint64_t>());
+                if (j.contains("stage1_iterations")) c.stage1_iterations = static_cast<std::size_t>(j.at("stage1_iterations").get<std::uint64_t>());
+                if (j.contains("macro_tile_align_m")) c.macro_tile_align_m = j.at("macro_tile_align_m").get<double>();
+                if (j.contains("halo_m")) c.halo_m = j.at("halo_m").get<double>();
+                if (j.contains("min_block_extent_m")) c.min_block_extent_m = j.at("min_block_extent_m").get<double>();
+                if (j.contains("target_block_splats")) c.target_block_splats = static_cast<std::size_t>(j.at("target_block_splats").get<std::uint64_t>());
+                if (j.contains("max_block_splats")) c.max_block_splats = static_cast<std::size_t>(j.at("max_block_splats").get<std::uint64_t>());
+                if (j.contains("force_block_count")) c.force_block_count = static_cast<std::size_t>(j.at("force_block_count").get<std::uint64_t>());
+                if (j.contains("camera_max_range_m")) c.camera_max_range_m = j.at("camera_max_range_m").get<double>();
+                if (j.contains("camera_tau_vis")) c.camera_tau_vis = j.at("camera_tau_vis").get<double>();
+                if (j.contains("max_blocks_per_camera")) c.max_blocks_per_camera = static_cast<std::size_t>(j.at("max_blocks_per_camera").get<std::uint64_t>());
+                if (j.contains("min_cameras_per_block")) c.min_cameras_per_block = static_cast<std::size_t>(j.at("min_cameras_per_block").get<std::uint64_t>());
+                if (j.contains("enable_frozen_proxy")) c.enable_frozen_proxy = j.at("enable_frozen_proxy").get<bool>();
+                if (j.contains("max_proxy_splats")) c.max_proxy_splats = static_cast<std::size_t>(j.at("max_proxy_splats").get<std::uint64_t>());
+                if (j.contains("seam_guard_band_m")) c.seam_guard_band_m = j.at("seam_guard_band_m").get<float>();
+                if (j.contains("seam_guard_max_sigma_m")) c.seam_guard_max_sigma_m = j.at("seam_guard_max_sigma_m").get<float>();
+                if (j.contains("stage2_iters_per_camera")) c.stage2_iters_per_camera = j.at("stage2_iters_per_camera").get<double>();
+                if (j.contains("stage2_min_block_iters")) c.stage2_min_block_iters = static_cast<std::size_t>(j.at("stage2_min_block_iters").get<std::uint64_t>());
+                if (j.contains("stage2_max_block_iters")) c.stage2_max_block_iters = static_cast<std::size_t>(j.at("stage2_max_block_iters").get<std::uint64_t>());
+                if (j.contains("stage2_explicit_block_iters")) c.stage2_explicit_block_iters = static_cast<std::size_t>(j.at("stage2_explicit_block_iters").get<std::uint64_t>());
+                if (j.contains("stitch_ply")) c.stitch_ply = j.at("stitch_ply").get<bool>();
+                return out;
+            } catch (const std::exception& e) {
+                return std::unexpected(std::format("Invalid run_config.json field: {}", e.what()));
+            }
+        }
+    } // namespace
+
     std::expected<SavedPartitionRunConfig, std::string> load_partition_run_config(
         const std::filesystem::path& path) {
         const auto jr = try_read_json_strict(path);
@@ -832,48 +881,7 @@ namespace geosun::splat::training::partition {
         if (!jr.valid) {
             return std::unexpected(jr.error);
         }
-        const auto& j = jr.value;
-        try {
-            if (!j.contains("version") || !j.at("version").is_number_integer() || j.at("version").get<int>() != 1) {
-                return std::unexpected("Unsupported run_config.json version");
-            }
-            SavedPartitionRunConfig out;
-            if (j.contains("holdout_eval_views") && j.at("holdout_eval_views").is_boolean()) {
-                out.holdout_eval_views = j.at("holdout_eval_views").get<bool>();
-            }
-            auto& c = out.config;
-            if (j.contains("stage1_max_width")) c.stage1_max_width = j.at("stage1_max_width").get<int>();
-            if (j.contains("stage1_max_cap")) c.stage1_max_cap = static_cast<std::size_t>(j.at("stage1_max_cap").get<std::uint64_t>());
-            if (j.contains("stage1_iterations")) c.stage1_iterations = static_cast<std::size_t>(j.at("stage1_iterations").get<std::uint64_t>());
-            if (j.contains("macro_tile_align_m")) c.macro_tile_align_m = j.at("macro_tile_align_m").get<double>();
-            if (j.contains("halo_m")) c.halo_m = j.at("halo_m").get<double>();
-            if (j.contains("min_block_extent_m")) c.min_block_extent_m = j.at("min_block_extent_m").get<double>();
-            if (j.contains("target_block_splats")) c.target_block_splats = static_cast<std::size_t>(j.at("target_block_splats").get<std::uint64_t>());
-            if (j.contains("max_block_splats")) c.max_block_splats = static_cast<std::size_t>(j.at("max_block_splats").get<std::uint64_t>());
-            if (j.contains("force_block_count")) c.force_block_count = static_cast<std::size_t>(j.at("force_block_count").get<std::uint64_t>());
-            if (j.contains("camera_max_range_m")) c.camera_max_range_m = j.at("camera_max_range_m").get<double>();
-            if (j.contains("camera_tau_vis")) c.camera_tau_vis = j.at("camera_tau_vis").get<double>();
-            if (j.contains("max_blocks_per_camera")) c.max_blocks_per_camera = static_cast<std::size_t>(j.at("max_blocks_per_camera").get<std::uint64_t>());
-            if (j.contains("min_cameras_per_block")) c.min_cameras_per_block = static_cast<std::size_t>(j.at("min_cameras_per_block").get<std::uint64_t>());
-            if (j.contains("enable_frozen_proxy")) c.enable_frozen_proxy = j.at("enable_frozen_proxy").get<bool>();
-            if (j.contains("max_proxy_splats")) c.max_proxy_splats = static_cast<std::size_t>(j.at("max_proxy_splats").get<std::uint64_t>());
-            if (j.contains("stage2_bilateral_mode")) {
-                const int m = j.at("stage2_bilateral_mode").get<int>();
-                if (m >= 0 && m <= 2) {
-                    c.stage2_bilateral_mode = static_cast<Stage2BilateralMode>(m);
-                }
-            }
-            if (j.contains("seam_guard_band_m")) c.seam_guard_band_m = j.at("seam_guard_band_m").get<float>();
-            if (j.contains("seam_guard_max_sigma_m")) c.seam_guard_max_sigma_m = j.at("seam_guard_max_sigma_m").get<float>();
-            if (j.contains("stage2_iters_per_camera")) c.stage2_iters_per_camera = j.at("stage2_iters_per_camera").get<double>();
-            if (j.contains("stage2_min_block_iters")) c.stage2_min_block_iters = static_cast<std::size_t>(j.at("stage2_min_block_iters").get<std::uint64_t>());
-            if (j.contains("stage2_max_block_iters")) c.stage2_max_block_iters = static_cast<std::size_t>(j.at("stage2_max_block_iters").get<std::uint64_t>());
-            if (j.contains("stage2_explicit_block_iters")) c.stage2_explicit_block_iters = static_cast<std::size_t>(j.at("stage2_explicit_block_iters").get<std::uint64_t>());
-            if (j.contains("stitch_ply")) c.stitch_ply = j.at("stitch_ply").get<bool>();
-            return out;
-        } catch (const std::exception& e) {
-            return std::unexpected(std::format("Invalid run_config.json field: {}", e.what()));
-        }
+        return parse_partition_run_config_json(jr.value);
     }
 
     PartitionStateInspection inspect_partition_state_dir(
@@ -899,17 +907,29 @@ namespace geosun::splat::training::partition {
         }
         out.has_partition_state = true;
 
+        bool legacy_run_config_v1 = false;
         const std::filesystem::path run_cfg_path = state_dir / "run_config.json";
         if (core::native_fs::is_regular_file(run_cfg_path, ec)) {
-            const auto loaded_cfg = load_partition_run_config(run_cfg_path);
-            if (!loaded_cfg) {
+            const auto rc_jr = try_read_json_strict(run_cfg_path);
+            if (!rc_jr.valid) {
                 out.compat = PartitionResumeCompat::Corrupted;
-                out.status_detail = "分块配置文件损坏: " + loaded_cfg.error();
+                out.status_detail = "分块配置文件损坏: " + rc_jr.error;
                 return out;
             }
-            out.has_saved_run_config = true;
-            out.saved_run_config = loaded_cfg->config;
-            out.saved_holdout_eval_views = loaded_cfg->holdout_eval_views;
+            if (rc_jr.value.contains("version") && rc_jr.value.at("version").is_number_integer() &&
+                rc_jr.value.at("version").get<std::int64_t>() == 1) {
+                legacy_run_config_v1 = true;
+            } else {
+                const auto loaded_cfg = parse_partition_run_config_json(rc_jr.value);
+                if (!loaded_cfg) {
+                    out.compat = PartitionResumeCompat::Corrupted;
+                    out.status_detail = "分块配置文件损坏: " + loaded_cfg.error();
+                    return out;
+                }
+                out.has_saved_run_config = true;
+                out.saved_run_config = loaded_cfg->config;
+                out.saved_holdout_eval_views = loaded_cfg->holdout_eval_views;
+            }
         }
 
         const std::filesystem::path stage1_done_path = stage1_dir / "stage1_done.json";
@@ -1010,7 +1030,12 @@ namespace geosun::splat::training::partition {
         }
 
         if (!current_fps.has_value()) {
-            out.compat = PartitionResumeCompat::ExactResume;
+            if (legacy_run_config_v1) {
+                out.compat = PartitionResumeCompat::InvalidateAll;
+                out.status_detail = "检测到旧版分块缓存格式（v1），续训将从 Stage 1 起重新计算并清空已有分块";
+            } else {
+                out.compat = PartitionResumeCompat::ExactResume;
+            }
             return out;
         }
 
@@ -1018,6 +1043,12 @@ namespace geosun::splat::training::partition {
             (stored_plan_ds.has_value() && *stored_plan_ds != current_fps->dataset_fingerprint)) {
             out.compat = PartitionResumeCompat::DatasetMismatch;
             out.status_detail = "该目录的分块缓存属于另一数据集，禁止续训，请新建目录或选择覆盖";
+            return out;
+        }
+
+        if (legacy_run_config_v1) {
+            out.compat = PartitionResumeCompat::InvalidateAll;
+            out.status_detail = "检测到旧版分块缓存格式（v1），续训将从 Stage 1 起重新计算并清空已有分块";
             return out;
         }
 
@@ -1544,6 +1575,7 @@ namespace geosun::splat::training::partition {
             s1_trainer->set_write_training_config_on_start(false);
             s1_trainer->set_write_eval_summary_on_eval(false);
             s1_trainer->set_write_eval_report_on_finish(false);
+            s1_trainer->set_appearance_settlement_min_visits(3);
             if (const auto tr_init = s1_trainer->initialize(s1_params); !tr_init) {
                 s1_trainer->shutdown();
                 return fail("Stage-1 trainer initialize failed: " + tr_init.error());
@@ -2146,9 +2178,6 @@ namespace geosun::splat::training::partition {
         blk_params.optimization.save_steps.clear();
         blk_params.optimization.max_cap = static_cast<int>(blk_max_cap);
         blk_params.optimization.crop_to_cropbox = false;
-        if (config.stage2_bilateral_mode == Stage2BilateralMode::Disabled) {
-            blk_params.optimization.exposure_correction_grid_start_iter = -1;
-        }
         blk_params.optimization.resolve_mrnf_capacity_defaults();
         blk_params.cropbox = std::array<float, 6>{
             static_cast<float>(blk.halo_min.x), static_cast<float>(blk.halo_min.y), static_cast<float>(blk.halo_min.z),
@@ -2257,8 +2286,6 @@ namespace geosun::splat::training::partition {
         blk_trainer->set_write_eval_summary_on_eval(false);
         blk_trainer->set_write_eval_report_on_finish(false);
         blk_trainer->set_global_appearance_frozen_path(impl_->global_app_path);
-        blk_trainer->set_bilateral_zero_dc_only(
-            config.stage2_bilateral_mode == Stage2BilateralMode::ZeroDcOnly);
 
         if (config.seam_guard_band_m > 0.0f && config.seam_guard_max_sigma_m > 0.0f && plan.blocks.size() > 1u) {
             kernels::SeamScaleGuardConfig sgc;
@@ -2464,34 +2491,32 @@ namespace geosun::splat::training::partition {
             if ((base_params.optimization.export_background || base_params.export_background_variants) &&
                 impl_->manifest.total_core_splats > 0u &&
                 base_params.optimization.bg_mode == core::param::BackgroundMode::Skybox) {
-                if (const auto app = GlobalAppearanceBundle::load(impl_->global_app_path);
-                    app.has_value() && app->has_background_sh && !app->background_closed_black) {
-                    if (auto sky_res = app->instantiate_background_sh(); sky_res.has_value() && *sky_res) {
-                        const auto& sky = **sky_res;
-                        core::SkyboxSHSnapshot snap;
-                        snap.degree = sky.degree();
-                        snap.up_axis = sky.up_axis();
-                        snap.revision = 1;
-                        const auto coeffs = sky.coefficient_values();
-                        std::copy_n(coeffs.begin(), std::min(coeffs.size(), snap.coeffs.size()), snap.coeffs.begin());
-                        if (sky.cubemap_res() > 0) {
-                            snap.cubemap_res = sky.cubemap_res();
-                            snap.cubemap_residual = sky.cubemap_residual_values();
-                        }
-                        if (core::skybox_snapshot_is_non_black(snap)) {
-                            const glm::dvec3 c = 0.5 * (impl_->plan.world_min + impl_->plan.world_max);
-                            const double diag = glm::length(impl_->plan.world_max - impl_->plan.world_min);
-                            core::SkyboxShellOptions shell_opts;
-                            shell_opts.auto_center = false;
-                            shell_opts.center = {static_cast<float>(c.x), static_cast<float>(c.y), static_cast<float>(c.z)};
-                            shell_opts.radius = static_cast<float>(std::clamp(diag * 1.5, 100.0, 15000.0));
-                            shell_opts.max_sh_degree = 0;
-                            shell_opts.device = core::Device::CPU;
-                            if (auto shell = core::build_skybox_shell_splat_data(snap, nullptr, shell_opts)) {
-                                if (auto extracted = io::extract_diffuse_splat_records(*shell);
-                                    extracted.has_value() && !extracted->empty()) {
-                                    bg_recs = std::move(*extracted);
-                                }
+                if (const auto sky_res = GlobalAppearanceBundle::load_background_sh_only(impl_->global_app_path);
+                    sky_res.has_value() && *sky_res && !(*sky_res)->is_closed_black()) {
+                    const auto& sky = **sky_res;
+                    core::SkyboxSHSnapshot snap;
+                    snap.degree = sky.degree();
+                    snap.up_axis = sky.up_axis();
+                    snap.revision = 1;
+                    const auto coeffs = sky.coefficient_values();
+                    std::copy_n(coeffs.begin(), std::min(coeffs.size(), snap.coeffs.size()), snap.coeffs.begin());
+                    if (sky.cubemap_res() > 0) {
+                        snap.cubemap_res = sky.cubemap_res();
+                        snap.cubemap_residual = sky.cubemap_residual_values();
+                    }
+                    if (core::skybox_snapshot_is_non_black(snap)) {
+                        const glm::dvec3 c = 0.5 * (impl_->plan.world_min + impl_->plan.world_max);
+                        const double diag = glm::length(impl_->plan.world_max - impl_->plan.world_min);
+                        core::SkyboxShellOptions shell_opts;
+                        shell_opts.auto_center = false;
+                        shell_opts.center = {static_cast<float>(c.x), static_cast<float>(c.y), static_cast<float>(c.z)};
+                        shell_opts.radius = static_cast<float>(std::clamp(diag * 1.5, 100.0, 15000.0));
+                        shell_opts.max_sh_degree = 0;
+                        shell_opts.device = core::Device::CPU;
+                        if (auto shell = core::build_skybox_shell_splat_data(snap, nullptr, shell_opts)) {
+                            if (auto extracted = io::extract_diffuse_splat_records(*shell);
+                                extracted.has_value() && !extracted->empty()) {
+                                bg_recs = std::move(*extracted);
                             }
                         }
                     }

@@ -322,16 +322,18 @@ namespace geosun::splat::training {
         }
 
         // Stage-1 -> Stage-2 partitioned training appearance & boundary hooks.
-        // Set before initialize() to load a frozen GlobalAppearanceBundle (.gsb) remapped
-        // to this run's cameras by image_name. Frozen PPISP / BackgroundSH still apply in
-        // forward and propagate dL/drgb in backward, while skipping optimizer updates.
+        // Set before initialize() to load a frozen GlobalAppearanceBundle (.gsb v2) remapped
+        // to this run's cameras by image_name. Frozen PPISP / BackgroundSH / BilateralGrid /
+        // CameraLightGrid / CameraVeilingGlare all apply from iter 1 in forward and propagate
+        // dL/drgb in backward, while skipping optimizer updates.
         void set_global_appearance_frozen_path(std::filesystem::path path) {
             global_appearance_frozen_path_ = std::move(path);
         }
-        // When true, per-image bilateral grid steps project each slice to zero-DC mean
-        // after every update so local residual grids cannot drift exposure across block seams.
-        void set_bilateral_zero_dc_only(const bool enabled) noexcept {
-            bilateral_zero_dc_only_ = enabled;
+        // Optional Stage-1 end-of-training frozen-Gaussian appearance settlement:
+        // ensures every training frame reaches at least `min_visits` bilateral grid visits
+        // before Stage-1 exports GlobalAppearanceBundle (.gsb). Default 0 = disabled.
+        void set_appearance_settlement_min_visits(const int min_visits) noexcept {
+            appearance_settlement_min_visits_ = std::max(0, min_visits);
         }
         // Optional seam-band max-axis log-scale guard forwarded to MRNF after initialize().
         void set_seam_scale_guard(const kernels::SeamScaleGuardConfig& cfg) noexcept {
@@ -339,8 +341,19 @@ namespace geosun::splat::training {
         }
         [[nodiscard]] bool is_ppisp_frozen() const noexcept { return ppisp_frozen_; }
         [[nodiscard]] bool is_skybox_frozen() const noexcept { return skybox_frozen_; }
-        // Captures and atomically saves the current PPISP (with image_name mapping) and
-        // BackgroundSH state to a portable GlobalAppearanceBundle (.gsb) file.
+        [[nodiscard]] bool is_bilateral_grid_frozen() const noexcept { return bilateral_grid_frozen_; }
+        [[nodiscard]] bool is_camera_light_grid_frozen() const noexcept { return camera_light_grid_frozen_; }
+        [[nodiscard]] bool is_camera_veiling_glare_frozen() const noexcept { return camera_veiling_glare_frozen_; }
+        [[nodiscard]] bool is_global_depth_bounds_frozen() const noexcept { return global_depth_bounds_frozen_; }
+        [[nodiscard]] std::optional<std::array<float, 3>> global_depth_bounds() const noexcept {
+            if (!global_depth_bounds_ready_) {
+                return std::nullopt;
+            }
+            return std::array<float, 3>{global_depth_log_lo_, global_depth_log_hi_, global_depth_max_d_};
+        }
+        // Captures and atomically saves the full Stage-1 appearance stack (PPISP, BackgroundSH,
+        // BilateralGrid, CameraLightGrid + global depth bounds + frame gates, CameraVeilingGlare)
+        // to a portable GlobalAppearanceBundle v2 (.gsb) file.
         [[nodiscard]] std::expected<void, std::string> export_global_appearance(
             const std::filesystem::path& path) const;
 
@@ -720,9 +733,12 @@ namespace geosun::splat::training {
         void adopt_legacy_view_uids();
         geosun::splat::Status initialize_calibration_correction();
         std::expected<void, std::string> initialize_bilateral_grid();
+        [[nodiscard]] int bilateral_frame_slot_for(int uid) const;
         [[nodiscard]] int camera_light_slot_for(int camera_id) const;
         [[nodiscard]] int camera_veiling_glare_start_iter() const;
+        [[nodiscard]] std::array<float, 3> compute_global_depth_bounds() const;
         void resolve_global_depth_bounds();
+        [[nodiscard]] geosun::splat::Status run_appearance_settlement(std::stop_token stop_token);
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_rolling_shutter(
             const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
@@ -1248,11 +1264,17 @@ namespace geosun::splat::training {
         std::function<void(const EvalMetrics&)> evaluation_callback_;
         GTLoadConfigSnapshot gt_load_config_snapshot_;
 
-        // M2 Stage-2 frozen global appearance & seam guard controls.
+        // Stage-2 frozen full global appearance, Stage-1 settlement & seam guard controls.
         std::filesystem::path global_appearance_frozen_path_;
         bool ppisp_frozen_ = false;
         bool skybox_frozen_ = false;
-        bool bilateral_zero_dc_only_ = false;
+        bool bilateral_grid_frozen_ = false;
+        bool camera_light_grid_frozen_ = false;
+        bool camera_veiling_glare_frozen_ = false;
+        bool global_depth_bounds_frozen_ = false;
+        std::unordered_map<int, int> bilateral_frame_slot_map_;
+        int appearance_settlement_min_visits_ = 0;
+        bool appearance_settlement_active_ = false;
         kernels::SeamScaleGuardConfig seam_scale_guard_{};
     };
 

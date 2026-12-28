@@ -1042,7 +1042,7 @@ namespace geosun::splat::training {
                     loss_accumulator_.zero_();
                 }
                 LossBreakdownTensors loss_breakdown;
-                const bool capture_breakdown = is_loss_readback_iteration(iter);
+                const bool capture_breakdown = !appearance_settlement_active_ && is_loss_readback_iteration(iter);
                 [[maybe_unused]] const auto accum_term = [capture_breakdown](geosun::splat::core::Tensor& dst, const geosun::splat::core::Tensor& src) {
                     if (capture_breakdown && src.is_valid() && src.numel() > 0)
                         dst = dst.is_valid() ? (dst + src) : src;
@@ -1051,7 +1051,8 @@ namespace geosun::splat::training {
                 r_output.camera = cam;
                 r_output.target_image = gt_image;
                 r_output.stable_target_image = stable_gt;
-                auto* fit = calibration_correction_ && step_params.calibration_correction &&
+                auto* fit = !appearance_settlement_active_ && calibration_correction_ &&
+                                    step_params.calibration_correction &&
                                     iter >= step_params.calibration_correction_start_iteration()
                                 ? calibration_correction_.get()
                                 : nullptr;
@@ -1059,10 +1060,10 @@ namespace geosun::splat::training {
 
                 const bool known_ppisp_camera = ppisp_ && ppisp_->is_known_camera(cam->camera_id());
                 const int ppisp_cam_idx = known_ppisp_camera ? ppisp_->camera_index(cam->camera_id()) : -1;
-                const bool use_pixel_error_densification = step_params.use_error_map;
+                const bool use_pixel_error_densification = !appearance_settlement_active_ && step_params.use_error_map;
                 const bool use_ssim_error = use_pixel_error_densification;
                 select_blur_tolerant_ssim(step_params, gt_image);
-                const bool update_gaussians_this_iter = true;
+                const bool update_gaussians_this_iter = !appearance_settlement_active_;
                 auto* const learning_fit = fit;
                 // The sky follows the photos under the same rule (closed-black and frozen skyboxes are invariant).
                 const bool skybox_learns = update_gaussians_this_iter &&
@@ -1075,7 +1076,9 @@ namespace geosun::splat::training {
 
                 const bool normal_supervision_started = normal_supervision_active(iter);
                 const float normal_loss_weight_now =
-                    (normal_supervision_started && normal_prior_usable_) ? step_params.normal_loss_weight : 0.0f;
+                    (update_gaussians_this_iter && normal_supervision_started && normal_prior_usable_)
+                        ? step_params.normal_loss_weight
+                        : 0.0f;
                 bool skybox_grad_accumulated = false;
                 if (skybox_learns && skybox_)
                     skybox_->zero_grad();
@@ -1416,11 +1419,14 @@ namespace geosun::splat::training {
         };
                         const auto& opt = step_params;
                         const bool exposure_correction = opt.use_exposure_correction;
-                        const bool grid_on = bilateral_grid_ && opt.bilateral_grid_active();
+                        const bool grid_on =
+                            exposure_correction && bilateral_grid_ &&
+                            (bilateral_grid_frozen_ || opt.bilateral_grid_active());
                         const bool ppisp_on = ppisp_ && opt.ppisp_active();
                         const bool grid_active_this_iter =
                             grid_on &&
-                            (!exposure_correction ||
+                            (bilateral_grid_frozen_ || appearance_settlement_active_ ||
+                             !exposure_correction ||
                              iter >= opt.exposure_correction_grid_start_iter);
                         const int cam_light_slot =
                             exposure_correction ? camera_light_slot_for(cam->camera_id()) : -1;
@@ -1428,8 +1434,10 @@ namespace geosun::splat::training {
                             exposure_correction && camera_light_grid_ && cam_light_slot >= 0;
                         const bool glare_active =
                             exposure_correction && camera_veiling_glare_ && cam_light_slot >= 0 &&
-                            iter >= camera_veiling_glare_start_iter();
+                            (camera_veiling_glare_frozen_ || iter >= camera_veiling_glare_start_iter());
                         const bool any_spatial_grid = cam_light_active || grid_active_this_iter;
+                        const int bilat_frame_slot =
+                            (grid_on || cam_light_active) ? bilateral_frame_slot_for(cam->uid()) : cam->uid();
                         const bool bg_separate =
                             exposure_correction && any_spatial_grid &&
                             opt.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox &&
@@ -1690,10 +1698,11 @@ namespace geosun::splat::training {
                             };
 
                             const bool need_cold_init =
-                                grid_active_this_iter && !bilateral_zero_dc_only_ &&
-                                bilateral_grid_->image_step_count(cam->uid()) == 0;
+                                grid_active_this_iter && !bilateral_grid_frozen_ &&
+                                bilateral_grid_->image_step_count(bilat_frame_slot) == 0;
                             bilateral_pair_fused =
                                 cam_light_active && grid_active_this_iter &&
+                                (camera_light_grid_frozen_ == bilateral_grid_frozen_) &&
                                 BilateralGrid::can_fuse_pair(
                                     *camera_light_grid_, *bilateral_grid_,
                                     output.image, global_depth_guide, depth_guide);
@@ -1736,11 +1745,11 @@ namespace geosun::splat::training {
                                 geosun::splat::core::Tensor init_in = fg_base;
                                 if (cam_light_active) {
                                     camera_light_grid_->apply_to(
-                                        fg_base, cam_light_out_buf_, cam_light_slot, global_depth_guide, cam->uid());
+                                        fg_base, cam_light_out_buf_, cam_light_slot, global_depth_guide, bilat_frame_slot);
                                     init_in = cam_light_out_buf_;
                                 }
                                 bilateral_grid_->initialize_image_exposure_from_luminance(
-                                    cam->uid(), init_in, gt_tile, depth_guide, output.alpha,
+                                    bilat_frame_slot, init_in, gt_tile, depth_guide, output.alpha,
                                     use_mask ? mask_tile : geosun::splat::core::Tensor{},
                                     init_seg_ign, init_ign_only, ppisp_ev_ptr,
                                     bg_separate ? bg_tile_contig : geosun::splat::core::Tensor{});
@@ -1754,12 +1763,12 @@ namespace geosun::splat::training {
                                 const bool extract_fg_inline = !need_cold_init;
                                 BilateralGrid::apply_pair_to(
                                     *camera_light_grid_, cam_light_slot, global_depth_guide,
-                                    *bilateral_grid_, cam->uid(), depth_guide,
+                                    *bilateral_grid_, bilat_frame_slot, depth_guide,
                                     extract_fg_inline ? output.image : fg_base,
                                     scene_lit_buf_,
                                     glare_active ? camera_veiling_glare_->grid() : geosun::splat::core::Tensor{},
                                     glare_active ? cam_light_slot : -1,
-                                    cam->uid(), ppisp_ev_ptr, &obs_weight_map_,
+                                    bilat_frame_slot, ppisp_ev_ptr, &obs_weight_map_,
                                     bg_tile_contig, alpha_2d_contig,
                                     extract_fg_inline ? &fg_base_buf_ : nullptr);
                                 if (extract_fg_inline) {
@@ -1773,10 +1782,10 @@ namespace geosun::splat::training {
                                 nvtxRangePush("bilateral_grid_pair_glare_forward");
                                 BilateralGrid::apply_pair_to(
                                     *camera_light_grid_, cam_light_slot, global_depth_guide,
-                                    *bilateral_grid_, cam->uid(), depth_guide,
+                                    *bilateral_grid_, bilat_frame_slot, depth_guide,
                                     fg_base, scene_lit_buf_,
                                     camera_veiling_glare_->grid(), cam_light_slot,
-                                    cam->uid(), ppisp_ev_ptr, &obs_weight_map_);
+                                    bilat_frame_slot, ppisp_ev_ptr, &obs_weight_map_);
                                 scene_lit = scene_lit_buf_;
                                 glare_fused_in_pair = true;
                                 obs_weight_valid = true;
@@ -1785,10 +1794,10 @@ namespace geosun::splat::training {
                                 nvtxRangePush("bilateral_grid_pair_forward");
                                 BilateralGrid::apply_pair_to(
                                     *camera_light_grid_, cam_light_slot, global_depth_guide,
-                                    *bilateral_grid_, cam->uid(), depth_guide,
+                                    *bilateral_grid_, bilat_frame_slot, depth_guide,
                                     fg_base, bilat_out_buf_,
                                     {}, -1,
-                                    cam->uid(), ppisp_ev_ptr, &obs_weight_map_);
+                                    bilat_frame_slot, ppisp_ev_ptr, &obs_weight_map_);
                                 grid_out = bilat_out_buf_;
                                 obs_weight_valid = true;
                                 nvtxRangePop();
@@ -1797,7 +1806,7 @@ namespace geosun::splat::training {
                                     nvtxRangePush("camera_light_grid_forward");
                                     camera_light_grid_->apply_to(
                                         fg_base, cam_light_out_buf_, cam_light_slot, global_depth_guide,
-                                        cam->uid(),
+                                        bilat_frame_slot,
                                         grid_active_this_iter ? nullptr : ppisp_ev_ptr,
                                         grid_active_this_iter ? nullptr : &obs_weight_map_,
                                         nullptr,
@@ -1814,7 +1823,7 @@ namespace geosun::splat::training {
                                 if (grid_active_this_iter) {
                                     nvtxRangePush("bilateral_grid_forward");
                                     bilateral_grid_->apply_to(
-                                        grid_input_saved, bilat_out_buf_, cam->uid(), depth_guide,
+                                        grid_input_saved, bilat_out_buf_, bilat_frame_slot, depth_guide,
                                         -1, ppisp_ev_ptr, &obs_weight_map_,
                                         cam_light_active ? &obs_weight_map_ : nullptr);
                                     grid_out = bilat_out_buf_;
@@ -1893,7 +1902,7 @@ namespace geosun::splat::training {
                                 clamp_corrected();
                             }
 
-                            if (any_spatial_grid || glare_active) {
+                            if (!appearance_settlement_active_ && (any_spatial_grid || glare_active)) {
                                 // Spatially lit render with stop-grad on the appearance fields: drives SSIM-CS,
                                 // Sobel gradient residual, and MRNF tile_error_map without phantom dark-tunnel error.
                                 raw_loss_input = corrected_image;
@@ -2597,7 +2606,7 @@ namespace geosun::splat::training {
                             tile_free_space_weight = free_space_weight_;
                         }
 
-                        if (gsplat_ctx && normal_supervision_started &&
+                        if (run_gut_gaussian_backward && gsplat_ctx && normal_supervision_started &&
                             step_params.depth_distortion_weight > 0.0f &&
                             output.depth_sq.is_valid() && output.depth_sq.numel() > 0) {
                             gsplat_lfs::GutProfScope prof_dist(
@@ -3260,7 +3269,7 @@ namespace geosun::splat::training {
                                     scene_in_contig.ptr<float>(), raster_grad.ptr<float>(), raster_grad.numel(), mask_stream);
                                 raster_grad.set_stream(mask_stream);
                             }
-                            if (glare_active) {
+                            if (glare_active && !camera_veiling_glare_frozen_ && !appearance_settlement_active_) {
                                 nvtxRangePush("camera_veiling_glare_backward");
                                 camera_veiling_glare_->backward(raster_grad, cam_light_slot);
                                 nvtxRangePop();
@@ -3337,6 +3346,7 @@ namespace geosun::splat::training {
                             bool raw_grad_merged = false;
                             if (bilateral_pair_fused) {
                                 nvtxRangePush("bilateral_grid_pair_backward");
+                                const bool pair_frozen = camera_light_grid_frozen_ && bilateral_grid_frozen_;
                                 if (fuse_bg_bwd_in_pair) {
                                     const cudaStream_t grad_stream = geosun::splat::core::getCurrentCUDAStream()
                                                                          ? geosun::splat::core::getCurrentCUDAStream()
@@ -3347,53 +3357,91 @@ namespace geosun::splat::training {
                                     const float* const obs_w_ptr =
                                         prepare_grad_alpha_and_obs(grad_stream, rad_h, rad_w, obs_tensor);
                                     const bool scale_fg_inline = (obs_w_ptr != nullptr);
-                                    BilateralGrid::backward_pair_in_place(
-                                        *camera_light_grid_, cam_light_slot, global_depth_guide,
-                                        *bilateral_grid_, cam->uid(), depth_guide,
-                                        fg_base, raster_grad,
-                                        use_raw_grad ? raw_grad : geosun::splat::core::Tensor{},
-                                        cam->uid(),
-                                        bg_tile_contig, obs_tensor, &tile_grad_alpha, scale_fg_inline);
+                                    if (pair_frozen) {
+                                        BilateralGrid::backward_pair_rgb_only_in_place(
+                                            *camera_light_grid_, cam_light_slot, global_depth_guide,
+                                            *bilateral_grid_, bilat_frame_slot, depth_guide,
+                                            fg_base, raster_grad,
+                                            use_raw_grad ? raw_grad : geosun::splat::core::Tensor{},
+                                            bilat_frame_slot,
+                                            bg_tile_contig, obs_tensor, &tile_grad_alpha, scale_fg_inline);
+                                    } else {
+                                        BilateralGrid::backward_pair_in_place(
+                                            *camera_light_grid_, cam_light_slot, global_depth_guide,
+                                            *bilateral_grid_, bilat_frame_slot, depth_guide,
+                                            fg_base, raster_grad,
+                                            use_raw_grad ? raw_grad : geosun::splat::core::Tensor{},
+                                            bilat_frame_slot,
+                                            bg_tile_contig, obs_tensor, &tile_grad_alpha, scale_fg_inline);
+                                    }
                                     if (use_raw_grad)
                                         raw_grad_merged = true;
                                     if (scale_fg_inline)
                                         obs_weight_applied = true;
                                 } else if (use_raw_grad) {
-                                    BilateralGrid::backward_pair_in_place(
-                                        *camera_light_grid_, cam_light_slot, global_depth_guide,
-                                        *bilateral_grid_, cam->uid(), depth_guide,
-                                        fg_base, raster_grad, raw_grad, cam->uid());
+                                    if (pair_frozen) {
+                                        BilateralGrid::backward_pair_rgb_only_in_place(
+                                            *camera_light_grid_, cam_light_slot, global_depth_guide,
+                                            *bilateral_grid_, bilat_frame_slot, depth_guide,
+                                            fg_base, raster_grad, raw_grad, bilat_frame_slot);
+                                    } else {
+                                        BilateralGrid::backward_pair_in_place(
+                                            *camera_light_grid_, cam_light_slot, global_depth_guide,
+                                            *bilateral_grid_, bilat_frame_slot, depth_guide,
+                                            fg_base, raster_grad, raw_grad, bilat_frame_slot);
+                                    }
                                     raw_grad_merged = true;
                                 } else {
-                                    BilateralGrid::backward_pair_in_place(
-                                        *camera_light_grid_, cam_light_slot, global_depth_guide,
-                                        *bilateral_grid_, cam->uid(), depth_guide,
-                                        fg_base, raster_grad, {}, cam->uid());
+                                    if (pair_frozen) {
+                                        BilateralGrid::backward_pair_rgb_only_in_place(
+                                            *camera_light_grid_, cam_light_slot, global_depth_guide,
+                                            *bilateral_grid_, bilat_frame_slot, depth_guide,
+                                            fg_base, raster_grad, {}, bilat_frame_slot);
+                                    } else {
+                                        BilateralGrid::backward_pair_in_place(
+                                            *camera_light_grid_, cam_light_slot, global_depth_guide,
+                                            *bilateral_grid_, bilat_frame_slot, depth_guide,
+                                            fg_base, raster_grad, {}, bilat_frame_slot);
+                                    }
                                 }
                                 nvtxRangePop();
                             } else {
                                 if (grid_active_this_iter) {
                                     nvtxRangePush("bilateral_grid_backward");
-                                    if (use_raw_grad) {
+                                    if (bilateral_grid_frozen_) {
+                                        if (use_raw_grad) {
+                                            raster_grad.add_(raw_grad);
+                                            raw_grad_merged = true;
+                                        }
+                                        bilateral_grid_->backward_rgb_only_in_place(
+                                            grid_input_saved, raster_grad, bilat_frame_slot, depth_guide);
+                                    } else if (use_raw_grad) {
                                         const bool merge_here = !cam_light_active;
                                         bilateral_grid_->backward_dual_in_place(
-                                            grid_input_saved, raster_grad, raw_grad, cam->uid(), depth_guide, merge_here);
+                                            grid_input_saved, raster_grad, raw_grad, bilat_frame_slot, depth_guide, merge_here);
                                         if (merge_here)
                                             raw_grad_merged = true;
                                     } else {
-                                        bilateral_grid_->backward_in_place(grid_input_saved, raster_grad, cam->uid(), depth_guide);
+                                        bilateral_grid_->backward_in_place(grid_input_saved, raster_grad, bilat_frame_slot, depth_guide);
                                     }
                                     nvtxRangePop();
                                 }
                                 if (cam_light_active) {
                                     nvtxRangePush("camera_light_grid_backward");
-                                    if (use_raw_grad) {
+                                    if (camera_light_grid_frozen_) {
+                                        if (use_raw_grad && !raw_grad_merged) {
+                                            raster_grad.add_(raw_grad);
+                                            raw_grad_merged = true;
+                                        }
+                                        camera_light_grid_->backward_rgb_only_in_place(
+                                            fg_base, raster_grad, cam_light_slot, global_depth_guide, bilat_frame_slot);
+                                    } else if (use_raw_grad && !raw_grad_merged) {
                                         camera_light_grid_->backward_dual_in_place(
-                                            fg_base, raster_grad, raw_grad, cam_light_slot, global_depth_guide, true, cam->uid());
+                                            fg_base, raster_grad, raw_grad, cam_light_slot, global_depth_guide, true, bilat_frame_slot);
                                         raw_grad_merged = true;
                                     } else {
                                         camera_light_grid_->backward_in_place(
-                                            fg_base, raster_grad, cam_light_slot, global_depth_guide, cam->uid());
+                                            fg_base, raster_grad, cam_light_slot, global_depth_guide, bilat_frame_slot);
                                     }
                                     nvtxRangePop();
                                 }
@@ -3460,7 +3508,13 @@ namespace geosun::splat::training {
 
                             if (grid_on) {
                                 nvtxRangePush("bilateral_grid_backward");
-                                bilateral_grid_->backward_in_place(output.image, raster_grad, cam->uid());
+                                if (bilateral_grid_frozen_) {
+                                    bilateral_grid_->backward_rgb_only_in_place(
+                                        output.image, raster_grad, bilat_frame_slot);
+                                } else {
+                                    bilateral_grid_->backward_in_place(
+                                        output.image, raster_grad, bilat_frame_slot);
+                                }
                                 nvtxRangePop();
                             }
                         }
@@ -3550,7 +3604,7 @@ namespace geosun::splat::training {
                         record_timing_bwd_start();
                         nvtxRangePush("rasterize_backward");
                         {
-                            if (gsplat_ctx) {
+                            if (run_gut_gaussian_backward && gsplat_ctx) {
                                 auto grad_alpha = tile_grad_alpha.is_valid()
                                                       ? tile_grad_alpha
                                                       : geosun::splat::core::Tensor::zeros_like(output.alpha);

@@ -69,7 +69,7 @@ namespace geosun::splat::training {
         };
         // Both id schemes keep the order of the views and no view's id exceeds its earlier one, so the slot count
         // tells them apart: equal counts mean equal ids.
-        if (bilateral_grid_) {
+        if (bilateral_grid_ && !bilateral_grid_frozen_) {
             const auto slots = camera_slot_count();
             int legacy_slots = 0;
             for (const auto& camera : scene_->getAllCameras())
@@ -87,7 +87,7 @@ namespace geosun::splat::training {
             }
         }
         // PPISP numbers its frames in training order, which the ids do not change: renaming the frames maps them.
-        if (ppisp_) {
+        if (ppisp_ && !ppisp_frozen_) {
             const auto& cameras = train_dataset_->get_cameras();
             const auto known = [&](const auto& id) {
                 return std::ranges::all_of(cameras, [&](const auto& camera) { return ppisp_->is_known_frame(id(camera->uid())); });
@@ -236,8 +236,21 @@ namespace geosun::splat::training {
         }
     }
 
+    int Trainer::bilateral_frame_slot_for(const int uid) const {
+        if (bilateral_frame_slot_map_.empty()) {
+            return uid;
+        }
+        const auto it = bilateral_frame_slot_map_.find(uid);
+        if (it == bilateral_frame_slot_map_.end()) {
+            throw std::out_of_range(std::format(
+                "Trainer::bilateral_frame_slot_for: camera UID {} not found in frozen bilateral frame map",
+                uid));
+        }
+        return it->second;
+    }
+
     int Trainer::camera_light_slot_for(const int camera_id) const {
-        if (!camera_light_grid_) {
+        if (!camera_light_grid_ && !camera_veiling_glare_) {
             return -1;
         }
         const auto it = camera_light_slot_map_.find(camera_id);
@@ -249,10 +262,7 @@ namespace geosun::splat::training {
         return std::max(1, grid_start / 4);
     }
 
-    void Trainer::resolve_global_depth_bounds() {
-        if (global_depth_bounds_ready_) {
-            return;
-        }
+    std::array<float, 3> Trainer::compute_global_depth_bounds() const {
         std::vector<float> min_ds;
         std::vector<float> max_ds;
         if (depth_anchor_fit_attempted_) {
@@ -275,8 +285,7 @@ namespace geosun::splat::training {
         }
         float d_lo = 0.2f;
         float d_hi = 10.0f;
-        const bool used_metric = !min_ds.empty() && !max_ds.empty();
-        if (used_metric) {
+        if (!min_ds.empty() && !max_ds.empty()) {
             std::sort(min_ds.begin(), min_ds.end());
             std::sort(max_ds.begin(), max_ds.end());
             const float p05_min = min_ds[static_cast<size_t>(0.05 * static_cast<double>(min_ds.size() - 1))];
@@ -290,12 +299,20 @@ namespace geosun::splat::training {
             d_lo = std::max(0.05f, 0.05f * s);
             d_hi = std::max(d_lo * 4.0f, 3.0f * s);
         }
-        global_depth_log_lo_ = std::log(d_lo);
-        global_depth_log_hi_ = std::log(d_hi);
-        global_depth_max_d_ = d_hi;
+        return {std::log(d_lo), std::log(d_hi), d_hi};
+    }
+
+    void Trainer::resolve_global_depth_bounds() {
+        if (global_depth_bounds_ready_ || global_depth_bounds_frozen_) {
+            return;
+        }
+        const auto bounds = compute_global_depth_bounds();
+        global_depth_log_lo_ = bounds[0];
+        global_depth_log_hi_ = bounds[1];
+        global_depth_max_d_ = bounds[2];
         global_depth_bounds_ready_ = true;
-        LOG_INFO("Camera active-light global depth range: [{:.2f}m, {:.2f}m] ({})",
-                 d_lo, d_hi, used_metric ? "metric_anchors" : "scene_scale");
+        LOG_INFO("Camera active-light global depth range: [{:.2f}m, {:.2f}m]",
+                 std::exp(global_depth_log_lo_), std::exp(global_depth_log_hi_));
     }
 
     std::expected<void, std::string> attach_rolling_shutter_from_dataset(

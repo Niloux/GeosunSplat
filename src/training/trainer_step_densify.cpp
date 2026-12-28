@@ -386,7 +386,8 @@ namespace geosun::splat::training {
                     if (strategy_ && fuse_gut_shN)
                         install_cropbox_view_damping(strategy_->get_model(), gaussian_optimizer, *cam);
                     const bool roi_loss_weighting = cropbox_ && step_params.cropbox_loss_weight < 1.0f;
-                    const bool roi_loss_report = cropbox_ && is_loss_readback_iteration(iter);
+                    const bool roi_loss_report =
+                        !appearance_settlement_active_ && cropbox_ && is_loss_readback_iteration(iter);
                     const auto* const wedges = corner_wedges_of(*cam, source_gt);
                     const int wedge_x0 = gsplat_ctx ? gsplat_ctx->render_tile_x_offset : 0;
                     const int wedge_y0 = gsplat_ctx ? gsplat_ctx->render_tile_y_offset : 0;
@@ -643,14 +644,14 @@ namespace geosun::splat::training {
 
                 {
                     // Normal phase: regularization losses + optimizer steps for all components
-                    const bool need_loss_readback = is_loss_readback_iteration(iter);
+                    const bool need_loss_readback = !appearance_settlement_active_ && is_loss_readback_iteration(iter);
 
                     if (need_loss_readback && color_variance.loss.is_valid()) {
                         loss_tensor_gpu = loss_tensor_gpu + color_variance.loss;
                         accum_term(loss_breakdown.color_var, color_variance.loss);
                     }
 
-                    if (!gut_rendered_only && step_params.scale_reg_at(iter) > 0.0f) {
+                    if (update_gaussians_this_iter && !gut_rendered_only && step_params.scale_reg_at(iter) > 0.0f) {
                         nvtxRangePush("compute_scale_reg_loss");
                         auto scale_loss_result = compute_scale_reg_loss(strategy_->get_model(), gaussian_optimizer, step_params, iter);
                         if (!scale_loss_result) {
@@ -932,7 +933,7 @@ namespace geosun::splat::training {
                         }
                     }
 
-                    if (!gut_rendered_only && step_params.opacity_reg > 0.0f) {
+                    if (update_gaussians_this_iter && !gut_rendered_only && step_params.opacity_reg > 0.0f) {
                         nvtxRangePush("compute_opacity_reg_loss");
                         auto opacity_loss_result = compute_opacity_reg_loss(
                             strategy_->get_model(), gaussian_optimizer, step_params);
@@ -957,25 +958,36 @@ namespace geosun::splat::training {
                     {
                     gsplat_lfs::GutProfScope prof_appear(
                         gsplat_lfs::GutProfStage::OptAppear, geosun::splat::core::getCurrentCUDAStream());
-                    if (camera_light_grid_ && step_params.use_exposure_correction) {
+                    const int bilat_frame_slot =
+                        (bilateral_grid_ || camera_light_grid_) ? bilateral_frame_slot_for(cam->uid()) : cam->uid();
+                    if (camera_light_grid_ && !camera_light_grid_frozen_ && step_params.use_exposure_correction) {
                         const int cam_light_slot = camera_light_slot_for(cam->camera_id());
                         if (cam_light_slot >= 0) {
                             current_phase = StepPhase::OptimizerCommit;
-                            const float cam_tv_weight = 0.5f * step_params.tv_loss_weight;
-                            if (need_loss_readback) {
-                                auto cam_tv_loss = camera_light_grid_->tv_loss_gpu(cam_light_slot) * cam_tv_weight;
-                                loss_tensor_gpu = loss_tensor_gpu + cam_tv_loss;
-                                accum_term(loss_breakdown.tv_reg, cam_tv_loss);
+                            if (appearance_settlement_active_) {
+                                // Keep shared per-physical-camera slices immutable during settlement;
+                                // step only this under-visited frame's private modulation gate.
+                                constexpr float kSettlementGateMinLr = 0.25f * 0.25f; // 0.25 * kGateInitLr
+                                camera_light_grid_->step_frame_gate(bilat_frame_slot, kSettlementGateMinLr);
+                                camera_light_grid_->zero_grad();
+                            } else {
+                                const float cam_tv_weight = 0.5f * step_params.tv_loss_weight;
+                                if (need_loss_readback) {
+                                    auto cam_tv_loss = camera_light_grid_->tv_loss_gpu(cam_light_slot) * cam_tv_weight;
+                                    loss_tensor_gpu = loss_tensor_gpu + cam_tv_loss;
+                                    accum_term(loss_breakdown.tv_reg, cam_tv_loss);
+                                }
+                                camera_light_grid_->step_image(cam_light_slot, cam_tv_weight);
+                                camera_light_grid_->anchor_mid_depth_gauge(cam_light_slot);
+                                camera_light_grid_->step_frame_gate(bilat_frame_slot);
                             }
-                            camera_light_grid_->step_image(cam_light_slot, cam_tv_weight);
-                            camera_light_grid_->anchor_mid_depth_gauge(cam_light_slot);
-                            camera_light_grid_->step_frame_gate(cam->uid());
                             ++mutation_epoch_;
                             persistent_commit = true;
                         }
                     }
 
-                    if (camera_veiling_glare_ && step_params.use_exposure_correction &&
+                    if (camera_veiling_glare_ && !camera_veiling_glare_frozen_ && !appearance_settlement_active_ &&
+                        step_params.use_exposure_correction &&
                         iter >= camera_veiling_glare_start_iter()) {
                         const int cam_light_slot = camera_light_slot_for(cam->camera_id());
                         if (cam_light_slot >= 0) {
@@ -990,22 +1002,20 @@ namespace geosun::splat::training {
                         }
                     }
 
-                    if (bilateral_grid_ && step_params.bilateral_grid_active()) {
+                    if (bilateral_grid_ && !bilateral_grid_frozen_ && step_params.bilateral_grid_active()) {
                         const bool grid_active_this_iter =
+                            appearance_settlement_active_ ||
                             !step_params.use_exposure_correction ||
                             iter >= step_params.exposure_correction_grid_start_iter;
                         if (grid_active_this_iter) {
                             current_phase = StepPhase::OptimizerCommit;
                             const float tv_weight = step_params.tv_loss_weight;
                             if (need_loss_readback) {
-                                auto tv_loss = bilateral_grid_->tv_loss_gpu(cam->uid()) * tv_weight;
+                                auto tv_loss = bilateral_grid_->tv_loss_gpu(bilat_frame_slot) * tv_weight;
                                 loss_tensor_gpu = loss_tensor_gpu + tv_loss;
                                 accum_term(loss_breakdown.tv_reg, tv_loss);
                             }
-                            bilateral_grid_->step_image(cam->uid(), tv_weight);
-                            if (bilateral_zero_dc_only_) {
-                                bilateral_grid_->project_image_zero_dc(cam->uid());
-                            }
+                            bilateral_grid_->step_image(bilat_frame_slot, tv_weight);
                             ++mutation_epoch_;
                             persistent_commit = true;
                         }
@@ -1025,7 +1035,7 @@ namespace geosun::splat::training {
                             step_params.use_exposure_correction && ppisp_->can_skip_zero_grad_for_active(active_ppisp_uid);
                         ppisp_->reg_backward(active_ppisp_uid);
                         ppisp_->optimizer_step(active_ppisp_uid, /*zero_grad_after=*/skip_ppisp_zero_grad);
-                        if (step_params.use_exposure_correction) {
+                        if (step_params.use_exposure_correction && !appearance_settlement_active_) {
                             nvtxRangePush("ppisp_project_mean");
                             ppisp_->project_mean();
                             nvtxRangePop();
@@ -1035,7 +1045,9 @@ namespace geosun::splat::training {
                         if (!skip_ppisp_zero_grad) {
                             ppisp_->zero_grad();
                         }
-                        ppisp_->scheduler_step();
+                        if (!appearance_settlement_active_) {
+                            ppisp_->scheduler_step();
+                        }
                         ++mutation_epoch_;
                         persistent_commit = true;
 
@@ -1049,13 +1061,13 @@ namespace geosun::splat::training {
                 }
 
                 {
-                    {
+                    if (update_gaussians_this_iter) {
                         // Only block the render thread when topology actually changes this iteration.
                         // The optimizer step's in-place writes are ordered by reader events;
                         // the CPU write-lock is needed only for reallocation.
                         std::unique_lock<std::shared_mutex> lock(render_mutex_, std::defer_lock);
                         std::unique_lock<std::shared_mutex> model_write_lock(model_access_mutex_, std::defer_lock);
-                        const bool refining = update_gaussians_this_iter && strategy_->is_refining(iter);
+                        const bool refining = strategy_->is_refining(iter);
                         const bool morton_here = morton_due;
                         const bool need_exclusive = refining || morton_here;
                         if (need_exclusive) {
@@ -1075,57 +1087,50 @@ namespace geosun::splat::training {
                         auto& model = strategy_->get_model();
                         const size_t model_size_before = model.active_trainable_count();
 
-                        if (update_gaussians_this_iter) {
-                            current_phase = StepPhase::RefinementCommit;
-                            ++mutation_epoch_;
-                            persistent_commit = true;
-                            if (refining) {
-                                last_step_did_densify_ = true;
-                                sparse_row_reset_.invalidate();
-                                record_timing_densify_start();
-                            }
-                            {
-                                gsplat_lfs::GutProfScope prof_pbwd(
-                                    gsplat_lfs::GutProfStage::OptPostBwd, geosun::splat::core::getCurrentCUDAStream());
-                                post_backward_or_undo(iter, r_output, refine_undone);
-                            }
-                            if (refining) {
-                                record_timing_densify_end();
-                            }
+                        current_phase = StepPhase::RefinementCommit;
+                        ++mutation_epoch_;
+                        persistent_commit = true;
+                        if (refining) {
+                            last_step_did_densify_ = true;
+                            sparse_row_reset_.invalidate();
+                            record_timing_densify_start();
                         }
-                        const bool fuse_gut_shN_here =
-                            update_gaussians_this_iter && strategy_ &&
-                            !refining && !morton_due;
+                        {
+                            gsplat_lfs::GutProfScope prof_pbwd(
+                                gsplat_lfs::GutProfStage::OptPostBwd, geosun::splat::core::getCurrentCUDAStream());
+                            post_backward_or_undo(iter, r_output, refine_undone);
+                        }
+                        if (refining) {
+                            record_timing_densify_end();
+                        }
+
+                        const bool fuse_gut_shN_here = strategy_ && !refining && !morton_due;
                         if (!fuse_gut_shN_here) {
                             // Refine may have changed the rows since the forward pass.
                             install_cropbox_view_damping(model, strategy_->get_optimizer(), *cam);
                         }
 
-                        if (update_gaussians_this_iter) {
-                            current_phase = strategy_->is_refining(iter)
-                                                ? StepPhase::RefinementCommit
-                                                : StepPhase::OptimizerCommit;
-                            ++mutation_epoch_;
-                            persistent_commit = true;
-                            strategy_->step(iter);
-                            gaussian_optimizer.release_grad(ParamType::Means);
-                            gaussian_optimizer.release_grad(ParamType::Scaling);
-                            gaussian_optimizer.release_grad(ParamType::Rotation);
-                            gaussian_optimizer.release_grad(ParamType::Opacity);
-                            gaussian_optimizer.release_grad(ParamType::Sh0);
-                            gaussian_optimizer.release_grad(ParamType::SbParams);
-                            if (skybox_grad_accumulated && skybox_) {
-                                gsplat_lfs::GutProfScope prof_sky(
-                                    gsplat_lfs::GutProfStage::OptSkybox, geosun::splat::core::getCurrentCUDAStream());
-                                nvtxRangePush("skybox_step");
-                                skybox_->step();
-                                nvtxRangePop();
-                            }
+                        current_phase = strategy_->is_refining(iter)
+                                            ? StepPhase::RefinementCommit
+                                            : StepPhase::OptimizerCommit;
+                        ++mutation_epoch_;
+                        persistent_commit = true;
+                        strategy_->step(iter);
+                        gaussian_optimizer.release_grad(ParamType::Means);
+                        gaussian_optimizer.release_grad(ParamType::Scaling);
+                        gaussian_optimizer.release_grad(ParamType::Rotation);
+                        gaussian_optimizer.release_grad(ParamType::Opacity);
+                        gaussian_optimizer.release_grad(ParamType::Sh0);
+                        gaussian_optimizer.release_grad(ParamType::SbParams);
+                        if (skybox_grad_accumulated && skybox_) {
+                            gsplat_lfs::GutProfScope prof_sky(
+                                gsplat_lfs::GutProfStage::OptSkybox, geosun::splat::core::getCurrentCUDAStream());
+                            nvtxRangePush("skybox_step");
+                            skybox_->step();
+                            nvtxRangePop();
                         }
 
-                        if (update_gaussians_this_iter) {
-                            maybe_morton_reorder(iter, refining);
-                        }
+                        maybe_morton_reorder(iter, refining);
 
                         const bool topology_changed =
                             model.active_trainable_count() != model_size_before;
@@ -1151,7 +1156,7 @@ namespace geosun::splat::training {
                     // pinned ring after strategy_->step() so folded GUT regularizer
                     // scalars (scale/erank/opacity/dc) are populated without
                     // disabling lazy Adam or fused Sh0 on readback steps.
-                    if (is_loss_readback_iteration(iter)) {
+                    if (!appearance_settlement_active_ && is_loss_readback_iteration(iter)) {
                         gsplat_lfs::GutProfScope prof_rb(gsplat_lfs::GutProfStage::OptReadback, training_stream_);
                         if (gut_reg_folded_this_step) {
                             const cudaStream_t opt_stream = gaussian_optimizer.last_step_stream();
@@ -1202,7 +1207,8 @@ namespace geosun::splat::training {
                     }
 
                     // Clean evaluation - let the evaluator handle everything
-                    if (evaluator_->is_enabled() && evaluator_->should_evaluate(iter, get_total_iterations())) {
+                    if (!appearance_settlement_active_ &&
+                        evaluator_->is_enabled() && evaluator_->should_evaluate(iter, get_total_iterations())) {
                         last_step_evaluated_ = true;
                         evaluator_->print_evaluation_header(iter);
                         eval_ppisp_applied_.store(0);
@@ -1248,7 +1254,7 @@ namespace geosun::splat::training {
                         if (camera_veiling_glare_ && step_params.use_exposure_correction) {
                             camera_veiling_glare_->log_eval_diagnostics();
                         }
-                        if (bilateral_grid_ && step_params.bilateral_grid_active()) {
+                        if (bilateral_grid_ && (bilateral_grid_frozen_ || step_params.bilateral_grid_active())) {
                             bilateral_grid_->log_eval_diagnostics("BilateralGrid");
                         }
                         if (!metrics.cancelled) {

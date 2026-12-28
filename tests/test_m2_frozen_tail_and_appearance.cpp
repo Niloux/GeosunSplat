@@ -4,15 +4,19 @@
 #include <gtest/gtest.h>
 
 #include "core/camera.hpp"
+#include "core/image_io.hpp"
 #include "core/native_fs.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
+#include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "training/components/background_sh.hpp"
 #include "training/components/bilateral_grid.hpp"
+#include "training/components/camera_veiling_glare.hpp"
 #include "training/components/global_appearance.hpp"
 #include "training/components/ppisp.hpp"
+#include "training/trainer.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/gut_regularization.cuh"
 #include "training/losses/regularization.hpp"
@@ -33,6 +37,20 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+namespace geosun::splat::training {
+    struct TrainerBilateralGridTestAccess {
+        static geosun::splat::Status run_settlement(Trainer& trainer) {
+            return trainer.run_appearance_settlement({});
+        }
+        static void fit_depth_anchors(Trainer& trainer, const size_t cameras_with_depth) {
+            trainer.fitDepthAnchors(cameras_with_depth);
+        }
+        static void resolve_global_depth_bounds(Trainer& trainer) {
+            trainer.resolve_global_depth_bounds();
+        }
+    };
+} // namespace geosun::splat::training
 
 namespace {
 
@@ -1003,6 +1021,781 @@ namespace {
         };
         auto bad = bundle->instantiate_ppisp_for_cameras(500, conflicting_cams, /*allow_missing_frames=*/false);
         EXPECT_FALSE(bad.has_value());
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, FrozenBilateralGridAndGlareContract) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        constexpr int kN = 3, kL = 4, kH = 4, kW = 4;
+        constexpr int kImgH = 32, kImgW = 32;
+
+        std::mt19937 rng(707u);
+        std::uniform_real_distribution<float> gdist(-0.4f, 0.4f);
+        std::uniform_real_distribution<float> pdist(0.05f, 0.9f);
+
+        const size_t grid_elems = static_cast<size_t>(kN) * 9u * kL * kH * kW;
+        std::vector<float> grid_v(grid_elems);
+        for (float& v : grid_v) v = gdist(rng);
+        auto grids_cpu = core::Tensor::from_vector(
+            grid_v, {static_cast<size_t>(kN), 9u, static_cast<size_t>(kL), static_cast<size_t>(kH), static_cast<size_t>(kW)},
+            core::Device::CPU);
+        auto gates_cpu = core::Tensor::from_vector({0.15f, 0.85f, 0.50f, 0.95f, 0.05f}, {5u}, core::Device::CPU);
+
+        // Reference trainable grid with identical weights & gates.
+        training::BilateralGrid::Config cfg;
+        cfg.charbonnier_tv = true;
+        training::BilateralGrid trainable(kN, kW, kH, kL, 100, cfg);
+        trainable.grids().copy_from(grids_cpu);
+        trainable.enable_frame_modulation(5);
+        // Copy exact gates into trainable via CUDA upload through apply_to parity check without modulation first,
+        // and verify frozen modulation gates directly.
+        auto frozen = training::BilateralGrid::create_frozen(
+            grids_cpu, training::BilateralGridParameterization::ExposureChroma, gates_cpu);
+        ASSERT_NE(frozen, nullptr);
+        EXPECT_TRUE(frozen->is_frozen());
+        EXPECT_FALSE(std::as_const(*frozen).grad_slice().is_valid());
+        EXPECT_EQ(frozen->num_images(), kN);
+        EXPECT_EQ(frozen->num_modulation_frames(), 5);
+        EXPECT_LT(max_abs_diff(frozen->frame_gates_cpu(), gates_cpu), 1e-6f);
+
+        std::vector<float> img_v(3u * kImgH * kImgW);
+        std::vector<float> guide_v(static_cast<size_t>(kImgH * kImgW));
+        for (float& v : img_v) v = pdist(rng);
+        for (float& v : guide_v) v = pdist(rng);
+        auto rgb = core::Tensor::from_vector(img_v, {3u, static_cast<size_t>(kImgH), static_cast<size_t>(kImgW)}, core::Device::CUDA);
+        auto guide = core::Tensor::from_vector(guide_v, {static_cast<size_t>(kImgH), static_cast<size_t>(kImgW)}, core::Device::CUDA);
+
+        // Unmodulated forward parity vs trainable.
+        core::Tensor ref_out, frz_out;
+        trainable.apply_to(rgb, ref_out, 1, guide, -1);
+        frozen->apply_to(rgb, frz_out, 1, guide, -1);
+        EXPECT_LT(max_abs_diff(ref_out, frz_out), 1e-6f);
+
+        // Modulated forward (gate != 1.0) differs from unmodulated and succeeds without touching optimizer state.
+        core::Tensor frz_mod_out;
+        frozen->apply_to(rgb, frz_mod_out, 1, guide, 0);
+        EXPECT_GT(max_abs_diff(frz_out, frz_mod_out), 1e-3f);
+
+        // zero_grad is a safe no-op on frozen grid; mutating calls must throw std::logic_error.
+        EXPECT_NO_THROW(frozen->zero_grad());
+        auto dummy_grad = core::Tensor::full({3u, static_cast<size_t>(kImgH), static_cast<size_t>(kImgW)}, 0.1f, core::Device::CUDA);
+        auto dummy_aux = dummy_grad.clone();
+        EXPECT_THROW(frozen->step_image(0, 0.01f), std::logic_error);
+        EXPECT_THROW(frozen->optimizer_step(0), std::logic_error);
+        EXPECT_THROW(frozen->scheduler_step(), std::logic_error);
+        EXPECT_THROW(frozen->tv_backward(0.01f, 0), std::logic_error);
+        EXPECT_THROW((void)frozen->tv_loss_gpu(), std::logic_error);
+        EXPECT_THROW((void)frozen->tv_loss_gpu(0), std::logic_error);
+        EXPECT_THROW(frozen->project_image(0), std::logic_error);
+        EXPECT_THROW(frozen->project_image_zero_dc(0), std::logic_error);
+        EXPECT_THROW(frozen->project_mean(false), std::logic_error);
+        EXPECT_THROW(frozen->anchor_mid_depth_gauge(0), std::logic_error);
+        EXPECT_THROW(frozen->step_frame_gate(0), std::logic_error);
+        EXPECT_THROW(frozen->reset_frame_modulation(), std::logic_error);
+        EXPECT_THROW(frozen->enable_frame_modulation(2), std::logic_error);
+        EXPECT_THROW(frozen->backward_in_place(rgb, dummy_grad, 0, guide), std::logic_error);
+        EXPECT_THROW(frozen->backward_dual_in_place(rgb, dummy_grad, dummy_aux, 0, guide), std::logic_error);
+        EXPECT_THROW(frozen->initialize_image_exposure_from_luminance(0, rgb, rgb, guide), std::logic_error);
+        EXPECT_THROW((void)frozen->grids(), std::logic_error);
+        EXPECT_THROW((void)frozen->grad_slice(), std::logic_error);
+
+        // Frozen CameraVeilingGlare contract.
+        std::vector<float> glare_v(2u * 3u * 8u * 8u);
+        for (float& v : glare_v) v = std::abs(gdist(rng)) * 0.2f;
+        auto glare_cpu = core::Tensor::from_vector(glare_v, {2u, 3u, 8u, 8u}, core::Device::CPU);
+        auto frz_glare = training::CameraVeilingGlare::create_frozen(glare_cpu);
+        ASSERT_NE(frz_glare, nullptr);
+        EXPECT_TRUE(frz_glare->is_frozen());
+        EXPECT_FALSE(std::as_const(*frz_glare).grad().is_valid());
+        EXPECT_THROW((void)frz_glare->grad(), std::logic_error);
+        EXPECT_NO_THROW(frz_glare->zero_grad());
+        core::Tensor glare_out;
+        EXPECT_NO_THROW(frz_glare->apply_to(rgb, glare_out, 1));
+        EXPECT_GT(max_abs_diff(rgb, glare_out), 1e-4f);
+        EXPECT_THROW(frz_glare->backward(dummy_grad, 0), std::logic_error);
+        EXPECT_THROW((void)frz_glare->step_camera(0), std::logic_error);
+        EXPECT_THROW(frz_glare->reset(), std::logic_error);
+        training::CameraVeilingGlare trainable_glare(2, 10);
+        EXPECT_THROW(frz_glare->adopt_checkpoint_state(trainable_glare), std::logic_error);
+        EXPECT_THROW(trainable_glare.adopt_checkpoint_state(*frz_glare), std::logic_error);
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, FrozenPairBackwardRgbOnlyParityAllFourModes) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        constexpr int kL = 4, kH = 4, kW = 4;
+        constexpr int kImgH = 36, kImgW = 44;
+
+        std::mt19937 rng(808u);
+        std::uniform_real_distribution<float> gdist(-0.35f, 0.35f);
+        std::uniform_real_distribution<float> pdist(0.05f, 0.90f);
+        std::uniform_real_distribution<float> graddist(-0.5f, 0.5f);
+
+        const size_t slice_elems = 9u * kL * kH * kW;
+        std::vector<float> g1_v(slice_elems), g2_v(slice_elems);
+        for (float& v : g1_v) v = gdist(rng);
+        for (float& v : g2_v) v = gdist(rng);
+        auto g1_cpu = core::Tensor::from_vector(g1_v, {1u, 9u, static_cast<size_t>(kL), static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CPU);
+        auto g2_cpu = core::Tensor::from_vector(g2_v, {1u, 9u, static_cast<size_t>(kL), static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CPU);
+        auto gate_cpu = core::Tensor::from_vector({0.5f}, {1u}, core::Device::CPU);
+
+        training::BilateralGrid::Config cfg;
+        cfg.charbonnier_tv = true;
+        training::BilateralGrid train1(1, kW, kH, kL, 100, cfg);
+        training::BilateralGrid train2(1, kW, kH, kL, 100, cfg);
+        train1.grids().copy_from(g1_cpu);
+        train2.grids().copy_from(g2_cpu);
+        train1.enable_frame_modulation(1); // default gate = 0.5f
+
+        auto frz1 = training::BilateralGrid::create_frozen(g1_cpu, training::BilateralGridParameterization::ExposureChroma, gate_cpu);
+        auto frz2 = training::BilateralGrid::create_frozen(g2_cpu, training::BilateralGridParameterization::ExposureChroma);
+
+        std::vector<float> rgb_v(3u * kImgH * kImgW), bg_v(3u * kImgH * kImgW);
+        std::vector<float> g1m_v(static_cast<size_t>(kImgH * kImgW)), g2m_v(static_cast<size_t>(kImgH * kImgW));
+        std::vector<float> main_v(3u * kImgH * kImgW), aux_v(3u * kImgH * kImgW);
+        std::vector<float> obs_v(static_cast<size_t>(kImgH * kImgW)), alpha_v(static_cast<size_t>(kImgH * kImgW));
+        for (float& v : rgb_v) v = pdist(rng);
+        for (float& v : bg_v) v = pdist(rng);
+        for (float& v : g1m_v) v = pdist(rng);
+        for (float& v : g2m_v) v = pdist(rng);
+        for (float& v : main_v) v = graddist(rng);
+        for (float& v : aux_v) v = graddist(rng);
+        for (float& v : obs_v) v = pdist(rng);
+        for (float& v : alpha_v) v = graddist(rng);
+
+        const core::TensorShape img_shape{3u, static_cast<size_t>(kImgH), static_cast<size_t>(kImgW)};
+        const core::TensorShape hw_shape{static_cast<size_t>(kImgH), static_cast<size_t>(kImgW)};
+        auto rgb = core::Tensor::from_vector(rgb_v, img_shape, core::Device::CUDA);
+        auto bg = core::Tensor::from_vector(bg_v, img_shape, core::Device::CUDA);
+        auto guide1 = core::Tensor::from_vector(g1m_v, hw_shape, core::Device::CUDA);
+        auto guide2 = core::Tensor::from_vector(g2m_v, hw_shape, core::Device::CUDA);
+        auto obs = core::Tensor::from_vector(obs_v, hw_shape, core::Device::CUDA);
+
+        for (const bool dual : {false, true}) {
+            for (const bool bg_sep : {false, true}) {
+                auto ref_grad = core::Tensor::from_vector(main_v, img_shape, core::Device::CUDA);
+                auto frz_grad = ref_grad.clone();
+                auto aux = dual ? core::Tensor::from_vector(aux_v, img_shape, core::Device::CUDA) : core::Tensor{};
+                auto ref_ga = bg_sep ? core::Tensor::from_vector(alpha_v, hw_shape, core::Device::CUDA) : core::Tensor{};
+                auto frz_ga = bg_sep ? ref_ga.clone() : core::Tensor{};
+
+                train1.zero_grad();
+                train2.zero_grad();
+                training::BilateralGrid::backward_pair_in_place(
+                    train1, 0, guide1,
+                    train2, 0, guide2,
+                    rgb, ref_grad, aux, 0,
+                    bg_sep ? bg : core::Tensor{},
+                    bg_sep ? obs : core::Tensor{},
+                    bg_sep ? &ref_ga : nullptr,
+                    bg_sep);
+
+                training::BilateralGrid::backward_pair_rgb_only_in_place(
+                    *frz1, 0, guide1,
+                    *frz2, 0, guide2,
+                    rgb, frz_grad, aux, 0,
+                    bg_sep ? bg : core::Tensor{},
+                    bg_sep ? obs : core::Tensor{},
+                    bg_sep ? &frz_ga : nullptr,
+                    bg_sep);
+
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                EXPECT_LT(max_abs_diff(ref_grad, frz_grad), 1e-5f)
+                    << "grad_rgb mismatch for dual=" << dual << " bg_sep=" << bg_sep;
+                if (bg_sep) {
+                    EXPECT_LT(max_abs_diff(ref_ga, frz_ga), 1e-5f)
+                        << "grad_alpha mismatch for dual=" << dual << " bg_sep=" << bg_sep;
+                }
+            }
+        }
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, GlobalAppearanceBundleV2FullFiveComponentsStreamingSubsetAndErrors) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        ScopedTempDir tmp("gsb_v2_full");
+
+        // Build Stage-1 5-component appearance stack across 6 frames & 2 physical cameras.
+        const std::vector<training::GlobalAppearanceBundle::LocalCameraMapping> s1_cams = {
+            {.uid = 0, .camera_id = 1, .image_name = "L/f0.jpg"},
+            {.uid = 1, .camera_id = 1, .image_name = "L/f1.jpg"},
+            {.uid = 2, .camera_id = 1, .image_name = "L/f2.jpg"},
+            {.uid = 3, .camera_id = 2, .image_name = "R/f0.jpg"},
+            {.uid = 4, .camera_id = 2, .image_name = "R/f1.jpg"},
+            {.uid = 5, .camera_id = 2, .image_name = "R/f2.jpg"},
+        };
+
+        training::PPISP s1_ppisp(1000, training::PPISPConfig{});
+        for (const auto& c : s1_cams) s1_ppisp.register_frame(c.uid, c.camera_id);
+        s1_ppisp.finalize();
+        s1_ppisp.exposure_params().copy_from(
+            core::Tensor::from_vector({-0.5f, 0.2f, -0.1f, 0.4f, -0.3f, 0.15f}, {6u}, core::Device::CUDA));
+
+        training::BackgroundSH s1_sky;
+        std::vector<float> sky_v(static_cast<size_t>(s1_sky.num_coeffs()) * 3u, 0.25f);
+        s1_sky.set_coefficient_values(sky_v);
+
+        constexpr int kW = 4, kH = 4, kL = 4;
+        std::mt19937 rng(909u);
+        std::uniform_real_distribution<float> gdist(-1.5f, 1.5f);
+
+        training::BilateralGrid::Config bcfg;
+        bcfg.charbonnier_tv = false; // exercise non-zero shared_offset_ folding!
+        training::BilateralGrid s1_bilat(6, kW, kH, kL, 100, bcfg);
+        std::vector<float> bilat_v(6u * 9u * kL * kH * kW);
+        for (float& v : bilat_v) v = gdist(rng);
+        s1_bilat.grids().copy_from(
+            core::Tensor::from_vector(bilat_v, {6u, 9u, static_cast<size_t>(kL), static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CPU));
+        s1_bilat.project_mean(/*per_image=*/false); // populates non-zero shared_offset_
+
+        training::BilateralGrid::Config clcfg;
+        clcfg.charbonnier_tv = true;
+        training::BilateralGrid s1_cam_light(2, kW, kH, kL, 100, clcfg);
+        std::vector<float> cl_v(2u * 9u * kL * kH * kW);
+        for (float& v : cl_v) v = gdist(rng) * 0.5f;
+        s1_cam_light.grids().copy_from(
+            core::Tensor::from_vector(cl_v, {2u, 9u, static_cast<size_t>(kL), static_cast<size_t>(kH), static_cast<size_t>(kW)}, core::Device::CPU));
+        s1_cam_light.enable_frame_modulation(6);
+        const std::unordered_map<int, int> s1_slot_map = {{1, 0}, {2, 1}};
+        const training::GlobalDepthBounds s1_bounds{.log_lo = std::log(0.25f), .log_hi = std::log(18.5f), .max_d = 18.5f};
+
+        training::CameraVeilingGlare s1_glare(2, 100);
+        const size_t glare_elems = 2u * 3u * static_cast<size_t>(s1_glare.height()) * static_cast<size_t>(s1_glare.width());
+        std::vector<float> glare_v(glare_elems);
+        for (float& v : glare_v) v = std::abs(gdist(rng)) * 0.1f;
+        s1_glare.grid().copy_from(
+            core::Tensor::from_vector(glare_v, {2u, 3u, static_cast<size_t>(s1_glare.height()), static_cast<size_t>(s1_glare.width())}, core::Device::CUDA));
+
+        const fs::path gsb_path = tmp.path() / "full_v2.gsb";
+        auto saved = training::GlobalAppearanceBundle::capture_and_save_atomic(
+            gsb_path, &s1_ppisp, s1_cams, &s1_sky, &s1_bilat, &s1_cam_light, s1_slot_map, s1_bounds, &s1_glare);
+        ASSERT_TRUE(saved.has_value()) << saved.error();
+
+        // Stream-load a 2-camera subset with sparse UIDs {4001, 7500}, renumbered camera_ids {10, 20}, and backslash path.
+        const std::vector<training::GlobalAppearanceBundle::LocalCameraMapping> s2_cams = {
+            {.uid = 4001, .camera_id = 20, .image_name = "R\\f1.jpg"}, // Stage-1 uid 4, cam_id 2 (slot 1)
+            {.uid = 7500, .camera_id = 10, .image_name = "L/f2.jpg"},  // Stage-1 uid 2, cam_id 1 (slot 0)
+        };
+        auto loaded = training::GlobalAppearanceBundle::load_frozen_for_cameras(
+            gsb_path, s2_cams, 500, /*require_ppisp=*/true, /*require_bilateral=*/true, /*require_skybox=*/true);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        ASSERT_NE(loaded->ppisp, nullptr);
+        ASSERT_NE(loaded->background_sh, nullptr);
+        ASSERT_NE(loaded->bilateral_grid, nullptr);
+        ASSERT_NE(loaded->camera_light_grid, nullptr);
+        ASSERT_NE(loaded->camera_veiling_glare, nullptr);
+        ASSERT_TRUE(loaded->global_depth_bounds.has_value());
+
+        EXPECT_TRUE(loaded->bilateral_grid->is_frozen());
+        EXPECT_EQ(loaded->bilateral_grid->num_images(), 2); // compact [|C_b|], NOT 7501!
+        EXPECT_EQ(loaded->frame_uid_to_compact_slot.at(4001), 0);
+        EXPECT_EQ(loaded->frame_uid_to_compact_slot.at(7500), 1);
+
+        EXPECT_FLOAT_EQ(loaded->global_depth_bounds->log_lo, s1_bounds.log_lo);
+        EXPECT_FLOAT_EQ(loaded->global_depth_bounds->log_hi, s1_bounds.log_hi);
+        EXPECT_FLOAT_EQ(loaded->global_depth_bounds->max_d, s1_bounds.max_d);
+
+        // Verify folded FP16 BilateralGrid slice precision (< 2e-3) and forward parity.
+        const auto s1_off_cpu = s1_bilat.shared_offset().cpu().contiguous();
+        const float* off_p = s1_off_cpu.ptr<float>();
+        const auto s1_g_cpu = std::as_const(s1_bilat).grids().cpu().contiguous();
+        const auto s2_g_cpu = std::as_const(*loaded->bilateral_grid).grids().cpu().contiguous();
+        const size_t spatial = static_cast<size_t>(kL * kH * kW);
+        const size_t slice_elems = 9u * spatial;
+        const std::pair<int, int> s2_to_s1_slot[2] = {{0, 4}, {1, 2}};
+        for (const auto& [s2_slot, s1_uid] : s2_to_s1_slot) {
+            float max_err = 0.0f;
+            for (int c = 0; c < 9; ++c) {
+                for (size_t k = 0; k < spatial; ++k) {
+                    const float ref = s1_g_cpu.ptr<float>()[static_cast<size_t>(s1_uid) * slice_elems + c * spatial + k] + off_p[c];
+                    const float got = s2_g_cpu.ptr<float>()[static_cast<size_t>(s2_slot) * slice_elems + c * spatial + k];
+                    max_err = std::max(max_err, std::abs(ref - got));
+                }
+            }
+            EXPECT_LT(max_err, 2e-3f);
+        }
+
+        // Verify CameraLightGrid & CameraVeilingGlare remapped physical camera slices match Stage-1 exactly.
+        const int slot_cam10 = loaded->camera_light_slot_map.at(10); // Stage-1 cam_id 1 -> slot 0
+        const int slot_cam20 = loaded->camera_light_slot_map.at(20); // Stage-1 cam_id 2 -> slot 1
+        EXPECT_LT(max_abs_diff(
+                      std::as_const(s1_cam_light).grids().slice(0, 0, 1),
+                      std::as_const(*loaded->camera_light_grid).grids().slice(0, slot_cam10, slot_cam10 + 1)),
+                  1e-6f);
+        EXPECT_LT(max_abs_diff(
+                      std::as_const(s1_cam_light).grids().slice(0, 1, 2),
+                      std::as_const(*loaded->camera_light_grid).grids().slice(0, slot_cam20, slot_cam20 + 1)),
+                  1e-6f);
+        EXPECT_LT(max_abs_diff(
+                      s1_glare.grid().slice(0, 0, 1),
+                      loaded->camera_veiling_glare->grid().slice(0, slot_cam10, slot_cam10 + 1)),
+                  1e-6f);
+        EXPECT_LT(max_abs_diff(
+                      s1_glare.grid().slice(0, 1, 2),
+                      loaded->camera_veiling_glare->grid().slice(0, slot_cam20, slot_cam20 + 1)),
+                  1e-6f);
+        EXPECT_EQ(loaded->camera_light_grid->num_modulation_frames(), 2);
+
+        // Verify O(1)-RAM skybox-only loader matches Stage-1 BackgroundSH.
+        auto sky_only = training::GlobalAppearanceBundle::load_background_sh_only(gsb_path);
+        ASSERT_TRUE(sky_only.has_value()) << sky_only.error();
+        ASSERT_NE(*sky_only, nullptr);
+        EXPECT_LT(max_abs_diff(s1_sky.values(), (*sky_only)->values()), 1e-6f);
+
+        // Error path 1: inconsistent local camera_id mapping fails loudly.
+        const std::vector<training::GlobalAppearanceBundle::LocalCameraMapping> bad_cams = {
+            {.uid = 0, .camera_id = 99, .image_name = "L/f0.jpg"},
+            {.uid = 1, .camera_id = 99, .image_name = "R/f0.jpg"},
+        };
+        EXPECT_FALSE(training::GlobalAppearanceBundle::load_frozen_for_cameras(
+            gsb_path, bad_cams, 500, true, true, true).has_value());
+
+        // Error path 1b: empty local_cameras with require_bilateral=true fails loudly.
+        EXPECT_FALSE(training::GlobalAppearanceBundle::load_frozen_for_cameras(
+            gsb_path, {}, 500, false, /*require_bilateral=*/true, false).has_value());
+
+        // Error path 1c: allow_missing_frames=true cannot silently bind an unresolved physical camera_id
+        // via identity fallback when PPISP is present.
+        const std::vector<training::GlobalAppearanceBundle::LocalCameraMapping> unresolved_cam_id = {
+            {.uid = 0, .camera_id = 10, .image_name = "L/f0.jpg"},
+            {.uid = 1, .camera_id = 1, .image_name = "MISSING/f99.jpg"},
+        };
+        EXPECT_FALSE(training::GlobalAppearanceBundle::load_frozen_for_cameras(
+            gsb_path, unresolved_cam_id, 500, true, true, false, /*allow_missing_frames=*/true).has_value());
+
+        // Error path 1d: capture_and_save_atomic fails loudly on unregistered PPISP frame or missing slot map.
+        std::vector<training::GlobalAppearanceBundle::LocalCameraMapping> extra_unregistered = s1_cams;
+        extra_unregistered.push_back({.uid = 999, .camera_id = 1, .image_name = "L/extra.jpg"});
+        EXPECT_FALSE(training::GlobalAppearanceBundle::capture_and_save_atomic(
+            tmp.path() / "unreg.gsb", &s1_ppisp, extra_unregistered, &s1_sky).has_value());
+        const std::unordered_map<int, int> incomplete_slots = {{1, 0}}; // missing camera_id 2
+        EXPECT_FALSE(training::GlobalAppearanceBundle::capture_and_save_atomic(
+            tmp.path() / "bad_slots.gsb", &s1_ppisp, s1_cams, &s1_sky, &s1_bilat,
+            &s1_cam_light, incomplete_slots, s1_bounds, &s1_glare).has_value());
+
+        // Error path 2: PPISP-only v2 bundle rejected when require_bilateral=true, accepted when false.
+        const fs::path ppisp_only_path = tmp.path() / "ppisp_only_v2.gsb";
+        ASSERT_TRUE(training::GlobalAppearanceBundle::capture_and_save_atomic(
+            ppisp_only_path, &s1_ppisp, s1_cams, &s1_sky, nullptr).has_value());
+        EXPECT_FALSE(training::GlobalAppearanceBundle::load_frozen_for_cameras(
+            ppisp_only_path, s2_cams, 500, true, /*require_bilateral=*/true, true).has_value());
+        auto ok_ppisp_only = training::GlobalAppearanceBundle::load_frozen_for_cameras(
+            ppisp_only_path, s2_cams, 500, true, /*require_bilateral=*/false, true);
+        ASSERT_TRUE(ok_ppisp_only.has_value()) << ok_ppisp_only.error();
+        EXPECT_NE(ok_ppisp_only->ppisp, nullptr);
+        EXPECT_EQ(ok_ppisp_only->bilateral_grid, nullptr);
+
+        // Error path 3: legacy v1 magic rejected loudly.
+        const fs::path v1_path = tmp.path() / "legacy_v1.gsb";
+        {
+            std::ofstream out(core::native_fs::native_path(v1_path), std::ios::binary | std::ios::trunc);
+            const char v1_hdr[32] = "GSAP0001\x01\x00\x00\x00\x00\x00\x00\x00";
+            out.write(v1_hdr, sizeof(v1_hdr));
+        }
+        EXPECT_FALSE(training::GlobalAppearanceBundle::load(v1_path).has_value());
+        EXPECT_FALSE(training::GlobalAppearanceBundle::load_frozen_for_cameras(
+            v1_path, s2_cams, 500, true, true, false).has_value());
+
+        // Error path 4: flipped payload byte inside PPISP section fails FNV-1a checksum BEFORE PPISP::deserialize.
+        const fs::path corrupt_ppisp_path = tmp.path() / "corrupt_ppisp.gsb";
+        std::error_code copy_ec;
+        core::native_fs::copy_file(gsb_path, corrupt_ppisp_path, fs::copy_options::overwrite_existing, copy_ec);
+        ASSERT_FALSE(copy_ec);
+        {
+            std::fstream fs_corrupt(core::native_fs::native_path(corrupt_ppisp_path),
+                                    std::ios::in | std::ios::out | std::ios::binary);
+            ASSERT_TRUE(fs_corrupt.good());
+            // Flip a byte inside the PPISP serialized payload (after header + frame-name table).
+            fs_corrupt.seekg(120, std::ios::beg);
+            char b = 0;
+            fs_corrupt.read(&b, 1);
+            b ^= 0x5A;
+            fs_corrupt.seekp(120, std::ios::beg);
+            fs_corrupt.write(&b, 1);
+        }
+        auto corrupt_ppisp_res = training::GlobalAppearanceBundle::load_frozen_for_cameras(
+            corrupt_ppisp_path, s2_cams, 500, true, true, true);
+        ASSERT_FALSE(corrupt_ppisp_res.has_value());
+        EXPECT_NE(corrupt_ppisp_res.error().find("checksum"), std::string::npos) << corrupt_ppisp_res.error();
+        EXPECT_FALSE(training::GlobalAppearanceBundle::load_background_sh_only(corrupt_ppisp_path).has_value());
+
+        // Error path 4b: corrupted/adversarial oversized counts in tiny truncated files return clean errors
+        // without triggering std::bad_alloc.
+        auto write_le32 = [](std::vector<uint8_t>& buf, const uint32_t v) {
+            buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+            buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        };
+        auto write_le64 = [&](std::vector<uint8_t>& buf, const uint64_t v) {
+            write_le32(buf, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+            write_le32(buf, static_cast<uint32_t>(v >> 32));
+        };
+        {
+            // Tiny file claiming 10,000,000 BilateralGrid frames of 4096x4096x14x9.
+            std::vector<uint8_t> raw = {'G', 'S', 'A', 'P', '0', '0', '0', '2'};
+            write_le32(raw, training::GlobalAppearanceBundle::kVersion);
+            write_le32(raw, training::GlobalAppearanceBundle::kFlagHasBilateralGrid);
+            write_le64(raw, 0u);
+            write_le32(raw, 4096u);
+            write_le32(raw, 4096u);
+            write_le32(raw, 14u);
+            write_le32(raw, 9u);
+            write_le32(raw, 10'000'000u);
+            write_le64(raw, 0u); // dummy footer
+            const fs::path dos_path = tmp.path() / "oversized_bilat.gsb";
+            std::ofstream out(core::native_fs::native_path(dos_path), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            out.close();
+            EXPECT_FALSE(training::GlobalAppearanceBundle::load(dos_path).has_value());
+            EXPECT_FALSE(training::GlobalAppearanceBundle::load_frozen_for_cameras(
+                dos_path, s2_cams, 500, false, true, false).has_value());
+        }
+        {
+            // Tiny file claiming 10,000,000 PPISP frame names.
+            std::vector<uint8_t> raw = {'G', 'S', 'A', 'P', '0', '0', '0', '2'};
+            write_le32(raw, training::GlobalAppearanceBundle::kVersion);
+            write_le32(raw, training::GlobalAppearanceBundle::kFlagHasPpisp);
+            write_le64(raw, 0u);
+            write_le32(raw, 10'000'000u);
+            write_le64(raw, 0u);
+            const fs::path dos_path = tmp.path() / "oversized_ppisp.gsb";
+            std::ofstream out(core::native_fs::native_path(dos_path), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            out.close();
+            EXPECT_FALSE(training::GlobalAppearanceBundle::load(dos_path).has_value());
+            EXPECT_FALSE(training::GlobalAppearanceBundle::load_frozen_for_cameras(
+                dos_path, s2_cams, 500, true, false, false).has_value());
+        }
+        {
+            // Tiny file claiming 65,536 CameraVeilingGlare cameras of 4096x4096.
+            std::vector<uint8_t> raw = {'G', 'S', 'A', 'P', '0', '0', '0', '2'};
+            write_le32(raw, training::GlobalAppearanceBundle::kVersion);
+            write_le32(raw, training::GlobalAppearanceBundle::kFlagHasCameraVeilingGlare);
+            write_le64(raw, 0u);
+            write_le32(raw, 4096u);
+            write_le32(raw, 4096u);
+            write_le32(raw, 65'536u);
+            write_le64(raw, 0u);
+            const fs::path dos_path = tmp.path() / "oversized_glare.gsb";
+            std::ofstream out(core::native_fs::native_path(dos_path), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            out.close();
+            EXPECT_FALSE(training::GlobalAppearanceBundle::load(dos_path).has_value());
+            EXPECT_FALSE(training::GlobalAppearanceBundle::load_frozen_for_cameras(
+                dos_path, s2_cams, 500, false, false, false).has_value());
+        }
+
+        // Error path 5: non-finite bilateral grid element fails on save.
+        s1_bilat.grids().ptr<float>()[0] = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_FALSE(training::GlobalAppearanceBundle::capture_and_save_atomic(
+            tmp.path() / "nan.gsb", &s1_ppisp, s1_cams, &s1_sky, &s1_bilat).has_value());
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, TrainerStage1SettlementAndStage2FrozenFullStackE2E) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        ScopedTempDir tmp("trainer_frozen_app_e2e");
+        const fs::path img_dir = tmp.path() / "images";
+        std::error_code ec;
+        core::native_fs::create_directories(img_dir, ec);
+
+        constexpr int kW = 32, kH = 32;
+        constexpr int kNumViews = 8; // 2 physical cameras * 4 frames -> enables CameraLightGrid + CameraVeilingGlare!
+        std::vector<fs::path> img_paths;
+        for (int v = 0; v < kNumViews; ++v) {
+            std::vector<uint8_t> pix(static_cast<size_t>(kW * kH * 3));
+            const float gain = (v % 2 == 0) ? 0.55f : 1.15f;
+            for (int y = 0; y < kH; ++y) {
+                for (int x = 0; x < kW; ++x) {
+                    const size_t idx = static_cast<size_t>((y * kW + x) * 3);
+                    pix[idx + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>((50 + x * 4 + v * 11) * gain), 5, 250));
+                    pix[idx + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>((60 + y * 4 + v * 7) * gain), 5, 250));
+                    pix[idx + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>((40 + (x + y) * 2) * gain), 5, 250));
+                }
+            }
+            const fs::path p = img_dir / std::format("v{:02d}.png", v);
+            ASSERT_TRUE(core::save_png(p, pix.data(), kW, kH, 3, 8, 1));
+            img_paths.push_back(p);
+        }
+
+        auto make_view_cam = [&](const int uid, const int cam_id, const int v_idx) {
+            auto R = core::Tensor::eye(3, core::Device::CPU);
+            auto T = core::Tensor::from_vector({0.05f * static_cast<float>(v_idx - 4), 0.0f, 0.0f}, {3u}, core::Device::CPU);
+            return std::make_shared<core::Camera>(
+                R, T, 32.0f, 32.0f, 16.0f, 16.0f,
+                core::Tensor{}, core::Tensor{},
+                core::CameraModelType::PINHOLE,
+                std::format("cam{}/v{:02d}.png", v_idx / 4, v_idx),
+                img_paths[static_cast<size_t>(v_idx)],
+                fs::path{},
+                kW, kH, uid, cam_id);
+        };
+
+        auto make_base_params = [&](const fs::path& out_dir, const int iters, const int grid_start) {
+            core::param::TrainingParameters params;
+            params.dataset.data_path = tmp.path();
+            params.dataset.output_path = out_dir;
+            params.dataset.resize_factor = 1;
+            params.dataset.max_width = kW;
+            params.optimization.headless = true;
+            params.optimization.enable_eval = false;
+            params.optimization.iterations = iters;
+            params.optimization.max_cap = 256;
+            params.optimization.start_refine = iters + 100;
+            params.optimization.stop_refine = iters + 100;
+            params.optimization.use_exposure_correction = true;
+            params.optimization.exposure_correction_grid_start_iter = grid_start;
+            params.optimization.bilateral_grid_X = 4;
+            params.optimization.bilateral_grid_Y = 4;
+            params.optimization.bilateral_grid_W = 4;
+            params.optimization.bg_mode = core::param::BackgroundMode::Skybox;
+            params.optimization.use_depth_loss = false;
+            params.optimization.use_normal_loss = false;
+            params.optimization.calibration_correction = true;
+            params.optimization.sb_lobes = 0;
+            params.cropbox = std::array<float, 6>{-10.0f, -10.0f, -10.0f, 10.0f, 10.0f, 10.0f};
+            return params;
+        };
+
+        // 1. Stage-1 with 4 main iterations (min_visits=0 first so some frames have >=1 visit and others have 0),
+        //    then verify strict shared-parameter invariance during appearance settlement (Review Focus #3).
+        core::Scene s1_scene;
+        std::vector<std::shared_ptr<core::Camera>> s1_cams;
+        for (int v = 0; v < kNumViews; ++v) {
+            s1_cams.push_back(make_view_cam(v, (v < 4) ? 1 : 2, v));
+        }
+        s1_scene.setCameras(std::move(s1_cams));
+        s1_scene.setTrainingModel(std::make_unique<core::SplatData>(make_synthetic_splats(64, 2.0f, 4.0f, 111u, 0)));
+
+        const auto s1_params = make_base_params(tmp.path() / "s1_out", /*iters=*/4, /*grid_start=*/1);
+        training::Trainer s1_trainer(s1_scene);
+        s1_trainer.set_write_training_config_on_start(false);
+        s1_trainer.set_write_eval_summary_on_eval(false);
+        s1_trainer.set_write_eval_report_on_finish(false);
+        s1_trainer.set_appearance_settlement_min_visits(0);
+        ASSERT_TRUE(s1_trainer.initialize(s1_params).has_value());
+        ASSERT_NE(s1_trainer.getBilateralGrid(), nullptr);
+        ASSERT_NE(s1_trainer.getCameraLightGrid(), nullptr);
+        ASSERT_NE(s1_trainer.getCameraVeilingGlare(), nullptr);
+        ASSERT_NE(s1_trainer.getPPISP(), nullptr);
+        ASSERT_NE(s1_trainer.getSkybox(), nullptr);
+
+        const auto s1_status = s1_trainer.train();
+        ASSERT_TRUE(s1_status.has_value()) << s1_status.error().detail();
+        EXPECT_EQ(s1_trainer.get_current_iteration(), 4);
+
+        // Identify frames already visited (>=1) vs unvisited (0) after 4 main iterations on 8 views.
+        std::vector<int> already_visited;
+        int unvisited_count = 0;
+        for (int v = 0; v < kNumViews; ++v) {
+            if (s1_trainer.getBilateralGrid()->image_step_count(v) >= 1) {
+                already_visited.push_back(v);
+            } else {
+                ++unvisited_count;
+            }
+        }
+        ASSERT_GT(unvisited_count, 0);
+        ASSERT_FALSE(already_visited.empty());
+
+        const auto s1_means_pre = s1_scene.getTrainingModel()->means().clone();
+        const auto s1_sh0_pre = s1_scene.getTrainingModel()->sh0().clone();
+        const auto s1_sky_pre = s1_trainer.getSkybox()->values().clone();
+        const auto s1_cl_pre = s1_trainer.getCameraLightGrid()->grids().clone();
+        const auto s1_cl_gates_pre = s1_trainer.getCameraLightGrid()->frame_gates_cpu().clone();
+        const auto s1_glare_pre = s1_trainer.getCameraVeilingGlare()->grid().clone();
+        const auto s1_bilat_pre = s1_trainer.getBilateralGrid()->grids().clone();
+        const auto s1_ppisp_exp_pre = s1_trainer.getPPISP()->exposure_params().cpu().contiguous().clone();
+        const auto s1_ppisp_col_pre = s1_trainer.getPPISP()->color_params().cpu().contiguous().clone();
+
+        // Phase A: settle only 0-visit frames to >=1; already-visited frames & all shared fields must be 0.0f invariant.
+        s1_trainer.set_appearance_settlement_min_visits(1);
+        const auto settle1 = training::TrainerBilateralGridTestAccess::run_settlement(s1_trainer);
+        ASSERT_TRUE(settle1.has_value()) << settle1.error().detail();
+        EXPECT_EQ(s1_trainer.get_current_iteration(), 4);
+
+        for (int v = 0; v < kNumViews; ++v) {
+            EXPECT_GE(s1_trainer.getBilateralGrid()->image_step_count(v), 1);
+        }
+        EXPECT_EQ(max_abs_diff(s1_means_pre, s1_scene.getTrainingModel()->means()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s1_sh0_pre, s1_scene.getTrainingModel()->sh0()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s1_sky_pre, s1_trainer.getSkybox()->values()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s1_cl_pre, s1_trainer.getCameraLightGrid()->grids()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s1_glare_pre, s1_trainer.getCameraVeilingGlare()->grid()), 0.0f);
+        const auto s1_bilat_mid = s1_trainer.getBilateralGrid()->grids().clone();
+        const auto s1_cl_gates_mid = s1_trainer.getCameraLightGrid()->frame_gates_cpu().clone();
+        const auto s1_ppisp_exp_mid = s1_trainer.getPPISP()->exposure_params().cpu().contiguous().clone();
+        const auto s1_ppisp_col_mid = s1_trainer.getPPISP()->color_params().cpu().contiguous().clone();
+        for (const int v : already_visited) {
+            EXPECT_EQ(max_abs_diff(s1_bilat_pre.slice(0, v, v + 1), s1_bilat_mid.slice(0, v, v + 1)), 0.0f)
+                << "Already-visited frame " << v << " bilateral slice mutated during settlement";
+            EXPECT_FLOAT_EQ(s1_cl_gates_pre.ptr<float>()[v], s1_cl_gates_mid.ptr<float>()[v])
+                << "Already-visited frame " << v << " CameraLightGrid gate mutated during settlement";
+            EXPECT_FLOAT_EQ(s1_ppisp_exp_pre.ptr<float>()[v], s1_ppisp_exp_mid.ptr<float>()[v])
+                << "Already-visited frame " << v << " PPISP exposure mutated during settlement";
+            for (int c = 0; c < 8; ++c) {
+                EXPECT_FLOAT_EQ(s1_ppisp_col_pre.ptr<float>()[v * 8 + c], s1_ppisp_col_mid.ptr<float>()[v * 8 + c]);
+            }
+        }
+
+        // Phase B: settle all frames to >=3; all shared fields remain 0.0f invariant.
+        s1_trainer.set_appearance_settlement_min_visits(3);
+        const auto settle3 = training::TrainerBilateralGridTestAccess::run_settlement(s1_trainer);
+        ASSERT_TRUE(settle3.has_value()) << settle3.error().detail();
+        for (int v = 0; v < kNumViews; ++v) {
+            EXPECT_GE(s1_trainer.getBilateralGrid()->image_step_count(v), 3)
+                << "Stage-1 settlement must bring frame " << v << " to >= 3 visits";
+        }
+        EXPECT_EQ(max_abs_diff(s1_means_pre, s1_scene.getTrainingModel()->means()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s1_sh0_pre, s1_scene.getTrainingModel()->sh0()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s1_sky_pre, s1_trainer.getSkybox()->values()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s1_cl_pre, s1_trainer.getCameraLightGrid()->grids()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s1_glare_pre, s1_trainer.getCameraVeilingGlare()->grid()), 0.0f);
+
+        const fs::path gsb_path = tmp.path() / "stage1_full.gsb";
+        auto exp_res = s1_trainer.export_global_appearance(gsb_path);
+        ASSERT_TRUE(exp_res.has_value()) << exp_res.error();
+        const auto s1_bounds = s1_trainer.global_depth_bounds();
+        ASSERT_TRUE(s1_bounds.has_value());
+        s1_trainer.shutdown();
+
+        // 1b. Verify automatic in-train() settlement hook triggers directly inside Trainer::train()
+        //     with cropbox + calibration_correction active (bringing all 8 frames to >= 3 visits).
+        {
+            core::Scene s1_auto_scene;
+            std::vector<std::shared_ptr<core::Camera>> s1_auto_cams;
+            for (int v = 0; v < kNumViews; ++v) {
+                s1_auto_cams.push_back(make_view_cam(v, (v < 4) ? 1 : 2, v));
+            }
+            s1_auto_scene.setCameras(std::move(s1_auto_cams));
+            s1_auto_scene.setTrainingModel(
+                std::make_unique<core::SplatData>(make_synthetic_splats(64, 2.0f, 4.0f, 117u, 0)));
+            const auto s1_auto_params = make_base_params(tmp.path() / "s1_auto_out", /*iters=*/4, /*grid_start=*/1);
+            training::Trainer s1_auto_trainer(s1_auto_scene);
+            s1_auto_trainer.set_write_training_config_on_start(false);
+            s1_auto_trainer.set_write_eval_summary_on_eval(false);
+            s1_auto_trainer.set_write_eval_report_on_finish(false);
+            s1_auto_trainer.set_appearance_settlement_min_visits(3);
+            ASSERT_TRUE(s1_auto_trainer.initialize(s1_auto_params).has_value());
+            const auto auto_status = s1_auto_trainer.train();
+            ASSERT_TRUE(auto_status.has_value()) << auto_status.error().detail();
+            for (int v = 0; v < kNumViews; ++v) {
+                EXPECT_GE(s1_auto_trainer.getBilateralGrid()->image_step_count(v), 3);
+            }
+            s1_auto_trainer.shutdown();
+        }
+
+        // 2. Stage-2 on 4-camera subset with sparse UIDs {100, 105, 110, 115} and renumbered camera_ids {10, 20},
+        //    and grid_start=200 (>> iters=6) to verify frozen full stack activates from iter 1 and stays bit-identical.
+        core::Scene s2_scene;
+        std::vector<std::shared_ptr<core::Camera>> s2_cams = {
+            make_view_cam(100, 10, 0),
+            make_view_cam(105, 10, 2),
+            make_view_cam(110, 20, 4),
+            make_view_cam(115, 20, 7),
+        };
+        s2_scene.setCameras(std::move(s2_cams));
+        s2_scene.setTrainingModel(std::make_unique<core::SplatData>(make_synthetic_splats(64, 2.0f, 4.0f, 222u, 0)));
+
+        const auto s2_params = make_base_params(tmp.path() / "s2_out", /*iters=*/6, /*grid_start=*/200);
+        training::Trainer s2_trainer(s2_scene);
+        s2_trainer.set_write_training_config_on_start(false);
+        s2_trainer.set_write_eval_summary_on_eval(false);
+        s2_trainer.set_write_eval_report_on_finish(false);
+        s2_trainer.set_global_appearance_frozen_path(gsb_path);
+        auto s2_init = s2_trainer.initialize(s2_params);
+        ASSERT_TRUE(s2_init.has_value()) << s2_init.error();
+
+        EXPECT_TRUE(s2_trainer.is_ppisp_frozen());
+        EXPECT_TRUE(s2_trainer.is_skybox_frozen());
+        EXPECT_TRUE(s2_trainer.is_bilateral_grid_frozen());
+        EXPECT_TRUE(s2_trainer.is_camera_light_grid_frozen());
+        EXPECT_TRUE(s2_trainer.is_camera_veiling_glare_frozen());
+        EXPECT_TRUE(s2_trainer.is_global_depth_bounds_frozen());
+        EXPECT_EQ(s2_trainer.getBilateralGrid()->num_images(), 4);
+        ASSERT_TRUE(s2_trainer.global_depth_bounds().has_value());
+        EXPECT_EQ(*s2_trainer.global_depth_bounds(), *s1_bounds);
+
+        const auto s2_means_before = s2_scene.getTrainingModel()->means().clone();
+        const auto s2_ppisp_exp_before = s2_trainer.getPPISP()->exposure_params().clone();
+        const auto s2_sky_before = s2_trainer.getSkybox()->values().clone();
+        const auto s2_bilat_before = s2_trainer.getBilateralGrid()->grids().clone();
+        const auto s2_cl_before = s2_trainer.getCameraLightGrid()->grids().clone();
+        const auto s2_gates_before = s2_trainer.getCameraLightGrid()->frame_gates_cpu().clone();
+        const auto s2_glare_before = s2_trainer.getCameraVeilingGlare()->grid().clone();
+
+        const auto s2_status = s2_trainer.train();
+        ASSERT_TRUE(s2_status.has_value()) << s2_status.error().detail();
+
+        // Gaussians trained, while every frozen appearance tensor & depth bound remained bit-identical.
+        EXPECT_GT(max_abs_diff(s2_means_before, s2_scene.getTrainingModel()->means()), 1e-6f);
+        EXPECT_EQ(max_abs_diff(s2_ppisp_exp_before, s2_trainer.getPPISP()->exposure_params()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s2_sky_before, s2_trainer.getSkybox()->values()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s2_bilat_before, s2_trainer.getBilateralGrid()->grids()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s2_cl_before, s2_trainer.getCameraLightGrid()->grids()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s2_gates_before, s2_trainer.getCameraLightGrid()->frame_gates_cpu()), 0.0f);
+        EXPECT_EQ(max_abs_diff(s2_glare_before, s2_trainer.getCameraVeilingGlare()->grid()), 0.0f);
+
+        // Explicitly invoke fitDepthAnchors() + resolve_global_depth_bounds() against a conflicting
+        // supervision.json metric depth range (50m..100m) to verify frozen Stage-1 bounds cannot be overwritten.
+        {
+            std::ofstream sup_out(core::native_fs::native_path(tmp.path() / "supervision.json"),
+                                  std::ios::binary | std::ios::trunc);
+            sup_out << R"({"metric_aligned":true,"depth_ranges":{)"
+                    << R"("cam0/v00.png":{"min_distance_m":50.0,"max_distance_m":100.0},)"
+                    << R"("cam0/v02.png":{"min_distance_m":50.0,"max_distance_m":100.0},)"
+                    << R"("cam1/v04.png":{"min_distance_m":50.0,"max_distance_m":100.0},)"
+                    << R"("cam1/v07.png":{"min_distance_m":50.0,"max_distance_m":100.0}}})";
+        }
+        training::TrainerBilateralGridTestAccess::fit_depth_anchors(s2_trainer, 4);
+        training::TrainerBilateralGridTestAccess::resolve_global_depth_bounds(s2_trainer);
+        ASSERT_TRUE(s2_trainer.global_depth_bounds().has_value());
+        EXPECT_EQ(*s2_trainer.global_depth_bounds(), *s1_bounds);
+
+        // Exporting global appearance from a frozen remapped Stage-2 trainer must fail loudly.
+        EXPECT_FALSE(s2_trainer.export_global_appearance(tmp.path() / "should_fail_s2_export.gsb").has_value());
+        s2_trainer.shutdown();
+
+        // 3. Explicit PPISP-only user config (exposure_correction_grid_start_iter = -1) stays consistent Stage-1 -> Stage-2.
+        core::Scene s1_po_scene;
+        std::vector<std::shared_ptr<core::Camera>> s1_po_cams;
+        for (int v = 0; v < 4; ++v) s1_po_cams.push_back(make_view_cam(v, 1, v));
+        s1_po_scene.setCameras(std::move(s1_po_cams));
+        s1_po_scene.setTrainingModel(std::make_unique<core::SplatData>(make_synthetic_splats(32, 2.0f, 4.0f, 333u, 0)));
+        const auto s1_po_params = make_base_params(tmp.path() / "s1_po_out", /*iters=*/4, /*grid_start=*/-1);
+        training::Trainer s1_po_trainer(s1_po_scene);
+        s1_po_trainer.set_write_training_config_on_start(false);
+        s1_po_trainer.set_write_eval_summary_on_eval(false);
+        s1_po_trainer.set_write_eval_report_on_finish(false);
+        s1_po_trainer.set_appearance_settlement_min_visits(3);
+        ASSERT_TRUE(s1_po_trainer.initialize(s1_po_params).has_value());
+        EXPECT_EQ(s1_po_trainer.getBilateralGrid(), nullptr);
+        ASSERT_TRUE(s1_po_trainer.train().has_value());
+        const fs::path po_gsb_path = tmp.path() / "stage1_ppisp_only.gsb";
+        ASSERT_TRUE(s1_po_trainer.export_global_appearance(po_gsb_path).has_value());
+        s1_po_trainer.shutdown();
+
+        core::Scene s2_po_scene;
+        std::vector<std::shared_ptr<core::Camera>> s2_po_cams = {make_view_cam(50, 7, 0), make_view_cam(51, 7, 1)};
+        s2_po_scene.setCameras(std::move(s2_po_cams));
+        s2_po_scene.setTrainingModel(std::make_unique<core::SplatData>(make_synthetic_splats(32, 2.0f, 4.0f, 444u, 0)));
+        const auto s2_po_params = make_base_params(tmp.path() / "s2_po_out", /*iters=*/4, /*grid_start=*/-1);
+        training::Trainer s2_po_trainer(s2_po_scene);
+        s2_po_trainer.set_write_training_config_on_start(false);
+        s2_po_trainer.set_write_eval_summary_on_eval(false);
+        s2_po_trainer.set_write_eval_report_on_finish(false);
+        s2_po_trainer.set_global_appearance_frozen_path(po_gsb_path);
+        auto s2_po_init = s2_po_trainer.initialize(s2_po_params);
+        ASSERT_TRUE(s2_po_init.has_value()) << s2_po_init.error();
+        EXPECT_TRUE(s2_po_trainer.is_ppisp_frozen());
+        EXPECT_FALSE(s2_po_trainer.is_bilateral_grid_frozen());
+        EXPECT_EQ(s2_po_trainer.getBilateralGrid(), nullptr);
+        ASSERT_TRUE(s2_po_trainer.train().has_value());
+        s2_po_trainer.shutdown();
     }
 
 } // namespace

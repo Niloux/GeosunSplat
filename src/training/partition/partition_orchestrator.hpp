@@ -35,12 +35,6 @@ namespace geosun::splat::training {
 
 namespace geosun::splat::training::partition {
 
-    enum class Stage2BilateralMode : int {
-        ZeroDcOnly = 0, // Frozen global PPISP + zero-DC-projected bilateral grid
-        Disabled = 1,   // Frozen global PPISP only (no per-image bilateral grid)
-        Unconstrained = 2,
-    };
-
     enum class PartitionPhase : int {
         Idle = 0,
         Preparing,
@@ -91,13 +85,9 @@ namespace geosun::splat::training::partition {
         std::size_t max_blocks_per_camera = 4u;
         std::size_t min_cameras_per_block = 16u;
 
-        // Stage-2 per-block training controls
+        // Stage-2 per-block training controls (Stage-1 full appearance stack is frozen read-only)
         bool enable_frozen_proxy = true;
         std::size_t max_proxy_splats = 500'000u;
-        // Default to Disabled (Frozen global Stage-1 PPISP + Skybox only): empirical ablation on
-        // real dual-fisheye scenes proved per-block bilateral grids still leak +ΔEV/-ΔEV shifts
-        // across in-block vs exterior-proxy pixels (-1.34 dB on uncompensated PLY eval).
-        Stage2BilateralMode stage2_bilateral_mode = Stage2BilateralMode::Disabled;
         float seam_guard_band_m = 2.0f;
         float seam_guard_max_sigma_m = 0.25f;
         // Linear iteration budget per block: clamp(round(iters_per_cam * |C_b|), min, max)

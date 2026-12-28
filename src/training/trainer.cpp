@@ -4,6 +4,7 @@
 
 #include "trainer_step_internal.hpp"
 #include "core/cuda_device.hpp"
+#include "io/cuda/masked_image_fill.hpp"
 #if defined(__linux__)
 #include <sys/resource.h>
 #endif
@@ -872,13 +873,21 @@ namespace geosun::splat::training {
         camera_light_grid_.reset();
         camera_veiling_glare_.reset();
         camera_light_slot_map_.clear();
+        bilateral_frame_slot_map_.clear();
+        bilateral_grid_frozen_ = false;
+        camera_light_grid_frozen_ = false;
+        camera_veiling_glare_frozen_ = false;
         global_depth_bounds_ready_ = false;
+        global_depth_bounds_frozen_ = false;
+        appearance_settlement_active_ = false;
         release_step_scratch();
         ppisp_.reset();
+        ppisp_frozen_ = false;
         calibration_correction_.reset();
         photometric_weights_.clear();
         cached_dc_max_rgb_ = 1.0f;
         skybox_.reset();
+        skybox_frozen_ = false;
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
         legacy_solid_mask_ = {};
@@ -1253,7 +1262,9 @@ namespace geosun::splat::training {
 
         depth_anchors_.clear();
         depth_anchor_fit_attempted_ = false;
-        global_depth_bounds_ready_ = false;
+        if (!global_depth_bounds_frozen_) {
+            global_depth_bounds_ready_ = false;
+        }
         const auto configured_depth_prior = depth_prior_from_mode(params_.optimization.depth_loss_mode);
         resolved_depth_prior_ = configured_depth_prior;
         // Prefer a precomputed sidecar (written by `preprocess` or a prior run);
@@ -1533,7 +1544,9 @@ namespace geosun::splat::training {
             }
         } else {
             depth_anchors_.clear();
-            global_depth_bounds_ready_ = false;
+            if (!global_depth_bounds_frozen_) {
+                global_depth_bounds_ready_ = false;
+            }
         }
         merge_metric_anchors();
 
@@ -2100,7 +2113,7 @@ namespace geosun::splat::training {
         if (camera_veiling_glare_) {
             camera_veiling_glare_->log_eval_diagnostics();
         }
-        if (bilateral_grid_ && params_.optimization.bilateral_grid_active()) {
+        if (bilateral_grid_ && (bilateral_grid_frozen_ || params_.optimization.bilateral_grid_active())) {
             bilateral_grid_->log_eval_diagnostics("BilateralGrid");
         }
 
@@ -2458,30 +2471,23 @@ namespace geosun::splat::training {
             }
             skybox_.reset();
             clear_skybox_snapshot();
+            ppisp_.reset();
+            bilateral_grid_.reset();
+            camera_light_grid_.reset();
+            camera_veiling_glare_.reset();
+            camera_light_slot_map_.clear();
+            bilateral_frame_slot_map_.clear();
             ppisp_frozen_ = false;
             skybox_frozen_ = false;
-            if (auto result = initialize_bilateral_grid(); !result) {
-                return std::unexpected(result.error());
-            }
+            bilateral_grid_frozen_ = false;
+            camera_light_grid_frozen_ = false;
+            camera_veiling_glare_frozen_ = false;
+            global_depth_bounds_ready_ = false;
+            global_depth_bounds_frozen_ = false;
+            appearance_settlement_active_ = false;
 
-            std::optional<GlobalAppearanceBundle> frozen_bundle;
+            std::optional<FrozenAppearanceInstance> frozen_inst;
             if (!global_appearance_frozen_path_.empty()) {
-                auto loaded = GlobalAppearanceBundle::load(global_appearance_frozen_path_);
-                if (!loaded) {
-                    return std::unexpected(std::format(
-                        "Failed to load frozen global appearance bundle '{}': {}",
-                        geosun::splat::core::path_to_utf8(global_appearance_frozen_path_),
-                        loaded.error()));
-                }
-                frozen_bundle = std::move(*loaded);
-            }
-
-            // Initialize PPISP (either frozen from Stage-1 bundle or fresh)
-            if (frozen_bundle && params_.optimization.ppisp_active()) {
-                if (!frozen_bundle->has_ppisp) {
-                    return std::unexpected(
-                        "Frozen global appearance bundle does not contain PPISP state while PPISP is enabled");
-                }
                 std::vector<GlobalAppearanceBundle::LocalCameraMapping> local_cameras;
                 if (train_dataset_) {
                     local_cameras.reserve(train_dataset_->get_cameras().size());
@@ -2495,31 +2501,85 @@ namespace geosun::splat::training {
                         }
                     }
                 }
-                auto inst = frozen_bundle->instantiate_ppisp_for_cameras(
-                    get_total_iterations(), local_cameras, /*allow_missing_frames=*/false);
-                if (!inst) {
+                const bool require_ppisp = params_.optimization.ppisp_active();
+                const bool require_bilateral = params_.optimization.bilateral_grid_active();
+                const bool require_skybox =
+                    params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox;
+                auto loaded = GlobalAppearanceBundle::load_frozen_for_cameras(
+                    global_appearance_frozen_path_,
+                    local_cameras,
+                    get_total_iterations(),
+                    require_ppisp,
+                    require_bilateral,
+                    require_skybox,
+                    /*allow_missing_frames=*/false);
+                if (!loaded) {
                     return std::unexpected(std::format(
-                        "Failed to instantiate frozen PPISP from global appearance bundle: {}",
-                        inst.error()));
+                        "Failed to load frozen global appearance bundle '{}': {}",
+                        geosun::splat::core::path_to_utf8(global_appearance_frozen_path_),
+                        loaded.error()));
                 }
-                for (const auto& cam : local_cameras) {
-                    if (!(*inst)->is_known_frame(cam.uid)) {
-                        return std::unexpected(std::format(
-                            "Frozen PPISP is missing local training frame UID {} ('{}')",
-                            cam.uid, cam.image_name));
+                frozen_inst = std::move(*loaded);
+
+                if (frozen_inst->ppisp) {
+                    for (const auto& cam : local_cameras) {
+                        if (!frozen_inst->ppisp->is_known_frame(cam.uid)) {
+                            return std::unexpected(std::format(
+                                "Frozen PPISP is missing local training frame UID {} ('{}')",
+                                cam.uid, cam.image_name));
+                        }
+                        if (!frozen_inst->ppisp->is_known_camera(cam.camera_id)) {
+                            return std::unexpected(std::format(
+                                "Frozen PPISP is missing local training camera_id {} for frame UID {} ('{}')",
+                                cam.camera_id, cam.uid, cam.image_name));
+                        }
                     }
-                    if (!(*inst)->is_known_camera(cam.camera_id)) {
-                        return std::unexpected(std::format(
-                            "Frozen PPISP is missing local training camera_id {} for frame UID {} ('{}')",
-                            cam.camera_id, cam.uid, cam.image_name));
+                    ppisp_ = std::move(frozen_inst->ppisp);
+                    ppisp_frozen_ = true;
+                    refresh_dc_max_rgb();
+                }
+
+                if (frozen_inst->bilateral_grid) {
+                    bilateral_grid_ = std::move(frozen_inst->bilateral_grid);
+                    bilateral_grid_frozen_ = true;
+                    bilateral_frame_slot_map_ = std::move(frozen_inst->frame_uid_to_compact_slot);
+                }
+
+                if (frozen_inst->camera_light_grid) {
+                    camera_light_grid_ = std::move(frozen_inst->camera_light_grid);
+                    camera_light_slot_map_ = std::move(frozen_inst->camera_light_slot_map);
+                    camera_light_grid_frozen_ = true;
+                    if (frozen_inst->global_depth_bounds.has_value()) {
+                        global_depth_log_lo_ = frozen_inst->global_depth_bounds->log_lo;
+                        global_depth_log_hi_ = frozen_inst->global_depth_bounds->log_hi;
+                        global_depth_max_d_ = frozen_inst->global_depth_bounds->max_d;
+                        global_depth_bounds_ready_ = true;
+                        global_depth_bounds_frozen_ = true;
                     }
                 }
-                ppisp_ = std::move(*inst);
-                ppisp_frozen_ = true;
-                refresh_dc_max_rgb();
-                LOG_INFO("PPISP loaded frozen from global appearance bundle ({} local frames)",
-                         local_cameras.size());
+
+                if (frozen_inst->camera_veiling_glare) {
+                    camera_veiling_glare_ = std::move(frozen_inst->camera_veiling_glare);
+                    if (camera_light_slot_map_.empty()) {
+                        camera_light_slot_map_ = std::move(frozen_inst->camera_light_slot_map);
+                    }
+                    camera_veiling_glare_frozen_ = true;
+                }
+
+                LOG_INFO("Frozen global appearance loaded (frames={}, phys_cams={}, ppisp={}, bilat={}, cam_light={}, glare={}, skybox={}, depth_bounds=[{:.2f}m,{:.2f}m])",
+                         local_cameras.size(),
+                         camera_light_slot_map_.size(),
+                         ppisp_frozen_,
+                         bilateral_grid_frozen_,
+                         camera_light_grid_frozen_,
+                         camera_veiling_glare_frozen_,
+                         frozen_inst->background_sh != nullptr,
+                         global_depth_bounds_ready_ ? std::exp(global_depth_log_lo_) : 0.0f,
+                         global_depth_bounds_ready_ ? std::exp(global_depth_log_hi_) : 0.0f);
             } else {
+                if (auto result = initialize_bilateral_grid(); !result) {
+                    return std::unexpected(result.error());
+                }
                 if (auto result = initialize_ppisp(); !result) {
                     return std::unexpected(result.error());
                 }
@@ -2542,18 +2602,12 @@ namespace geosun::splat::training {
             }
 
             if (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
-                if (frozen_bundle) {
-                    if (!frozen_bundle->has_background_sh) {
+                if (frozen_inst) {
+                    if (!frozen_inst->background_sh) {
                         return std::unexpected(
                             "Frozen global appearance bundle does not contain BackgroundSH state while Skybox mode is enabled");
                     }
-                    auto inst_sky = frozen_bundle->instantiate_background_sh();
-                    if (!inst_sky) {
-                        return std::unexpected(std::format(
-                            "Failed to instantiate frozen BackgroundSH from global appearance bundle: {}",
-                            inst_sky.error()));
-                    }
-                    skybox_ = std::move(*inst_sky);
+                    skybox_ = std::move(frozen_inst->background_sh);
                     skybox_frozen_ = true;
                     publish_skybox_snapshot();
                     LOG_INFO("Skybox loaded frozen from global appearance bundle (closed_black={})",
@@ -2675,7 +2729,7 @@ namespace geosun::splat::training {
         if (camera_veiling_glare_) {
             camera_veiling_glare_->log_eval_diagnostics();
         }
-        if (bilateral_grid_ && params_.optimization.bilateral_grid_active()) {
+        if (bilateral_grid_ && (bilateral_grid_frozen_ || params_.optimization.bilateral_grid_active())) {
             bilateral_grid_->log_eval_diagnostics("BilateralGrid");
         }
 
@@ -3034,11 +3088,19 @@ namespace geosun::splat::training {
         camera_light_grid_.reset();
         camera_veiling_glare_.reset();
         camera_light_slot_map_.clear();
+        bilateral_frame_slot_map_.clear();
+        bilateral_grid_frozen_ = false;
+        camera_light_grid_frozen_ = false;
+        camera_veiling_glare_frozen_ = false;
         global_depth_bounds_ready_ = false;
+        global_depth_bounds_frozen_ = false;
+        appearance_settlement_active_ = false;
         release_step_scratch();
         ppisp_.reset();
+        ppisp_frozen_ = false;
         calibration_correction_.reset();
         skybox_.reset();
+        skybox_frozen_ = false;
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
         sky_target_buf_ = {};
@@ -3595,7 +3657,9 @@ namespace geosun::splat::training {
                     });
                 }
 
-                current_iteration_ = iter;
+                if (!appearance_settlement_active_) {
+                    current_iteration_ = iter;
+                }
                 last_step_paused_ = false;
                 last_step_evaluated_ = false;
                 last_step_did_densify_ = false;
@@ -3603,7 +3667,7 @@ namespace geosun::splat::training {
 
                 handle_control_requests(iter, stop_token);
 
-                if (on_iteration_start_)
+                if (!appearance_settlement_active_ && on_iteration_start_)
                     on_iteration_start_();
                 apply_pending_params_at_safe_point();
 
@@ -3619,7 +3683,7 @@ namespace geosun::splat::training {
                              params_.optimization.cropbox_loss_weight, params_.optimization.cropbox_lr_scale,
                              params_.optimization.cropbox_growth_inside);
                 }
-                if (strategy_) {
+                if (strategy_ && !appearance_settlement_active_) {
                     auto& optimizer = strategy_->get_optimizer();
                     if (strategy_->is_refining(iter)) {
                         install_cropbox_score_damping(strategy_->get_model(), optimizer);
@@ -3633,7 +3697,9 @@ namespace geosun::splat::training {
 
                 if (stop_requested_.load() || stop_token.stop_requested()) {
                     is_paused_ = false;
-                    current_iteration_ = std::max(0, iter - 1);
+                    if (!appearance_settlement_active_) {
+                        current_iteration_ = std::max(0, iter - 1);
+                    }
                     return StepDisposition::Stop;
                 }
 
@@ -3645,7 +3711,9 @@ namespace geosun::splat::training {
 
                 if (stop_requested_.load() || stop_token.stop_requested()) {
                     is_paused_ = false;
-                    current_iteration_ = std::max(0, iter - 1);
+                    if (!appearance_settlement_active_) {
+                        current_iteration_ = std::max(0, iter - 1);
+                    }
                     return StepDisposition::Stop;
                 }
 
@@ -3665,9 +3733,11 @@ namespace geosun::splat::training {
                 poll_step_timing_ring();
                 active_timing_slot_ = -1;
                 const bool eval_due_this_step =
+                    !appearance_settlement_active_ &&
                     evaluator_ && evaluator_->is_enabled() &&
                     evaluator_->should_evaluate(iter, get_total_iterations());
                 const bool should_sample_timing =
+                    !appearance_settlement_active_ &&
                     timing_events_ready_ && !eval_due_this_step && !last_step_paused_;
                 if (should_sample_timing) {
                     const size_t candidate = timing_slot_head_ % TIMING_RING;
@@ -3725,22 +3795,27 @@ namespace geosun::splat::training {
                     gsplat_lfs::GutProfScope prof_calib(gsplat_lfs::GutProfStage::OptCalib, training_stream_);
                     ctx.learning_fit->update();
                 }
-                if (calibration_correction_ && ctx.step_params().calibration_correction &&
+                if (!appearance_settlement_active_ && calibration_correction_ &&
+                    ctx.step_params().calibration_correction &&
                     CalibrationCorrection::report_due(iter, get_total_iterations(),
                                                       ctx.step_params().calibration_correction_start_iteration()))
                     calibration_correction_->report(iter);
                 if (ctx.tiles_processed == 0) {
                     last_step_skipped_ = true;
-                    if (auto degenerate = check_invisible_iteration(iter))
-                        return std::move(*degenerate);
+                    if (!appearance_settlement_active_) {
+                        if (auto degenerate = check_invisible_iteration(iter))
+                            return std::move(*degenerate);
+                    }
                     LOG_DEBUG("Skipping iteration {} - no visible primitives", iter);
                     return iter < get_total_iterations() && !stop_requested_.load() && !stop_token.stop_requested()
                                ? StepDisposition::Continue
                                : StepDisposition::Stop;
                 }
-                invisible_iteration_streak_ = 0;
+                if (!appearance_settlement_active_) {
+                    invisible_iteration_streak_ = 0;
+                }
 
-                if (ctx.tiles_processed > 0) {
+                if (ctx.tiles_processed > 0 && !appearance_settlement_active_) {
                     update_camera_loss_heatmap(*cam, loss_accumulator_);
                     maybe_publish_camera_loss_heatmap(iter);
                 }
@@ -4017,7 +4092,7 @@ namespace geosun::splat::training {
         if (camera_veiling_glare_) {
             camera_veiling_glare_->log_eval_diagnostics();
         }
-        if (bilateral_grid_ && params_.optimization.bilateral_grid_active()) {
+        if (bilateral_grid_ && (bilateral_grid_frozen_ || params_.optimization.bilateral_grid_active())) {
             bilateral_grid_->log_eval_diagnostics("BilateralGrid");
         }
 
@@ -4661,19 +4736,39 @@ namespace geosun::splat::training {
                 ++next_iter;
             }
 
+            // Release the background prefetch loader before settlement when terminal eval
+            // will not reuse it, freeing prefetch ring & staging memory on low-VRAM GPUs.
+            const bool terminal_eval_due = next_iter > get_total_iterations() &&
+                                           evaluator_->should_evaluate(current_iteration_.load(), get_total_iterations());
+            if (!terminal_eval_due) {
+                clearActiveImageLoader();
+                active_image_loader_guard.release();
+                train_dataloader.reset();
+            }
+
+            // Stage-1 optional per-frame appearance settlement for under-visited cameras
+            // (frozen Gaussians & shared fields; runs before terminal eval and crop).
+            if (!terminal_error && !stop_token.stop_requested() && !stop_requested_.load() &&
+                appearance_settlement_min_visits_ > 0) {
+                if (auto settled = run_appearance_settlement(stop_token); !settled) {
+                    append_terminal_error(std::move(settled).error());
+                }
+            }
+
             // A resume at the terminal iteration starts at max+1, so there is no
             // training step in which to service an evaluation scheduled at max.
             train_phase = StepPhase::Publish;
-            const bool terminal_eval_due = next_iter > get_total_iterations() &&
-                                           evaluator_->should_evaluate(current_iteration_.load(), get_total_iterations());
             if (!terminal_error && !stop_token.stop_requested() && !stop_requested_.load() &&
                 evaluator_->is_enabled() && terminal_eval_due) {
                 evaluate_at(current_iteration_.load(), stop_token);
             }
 
             train_phase = StepPhase::TerminalCleanup;
-            clearActiveImageLoader();
-            active_image_loader_guard.release();
+            if (train_dataloader) {
+                clearActiveImageLoader();
+                active_image_loader_guard.release();
+                train_dataloader.reset();
+            }
 
             maybe_publish_camera_loss_heatmap(current_iteration_.load(), true);
             flush_empty_ignore_mask_check();
@@ -4871,28 +4966,300 @@ namespace geosun::splat::training {
         return current;
     }
 
-    std::expected<void, std::string> Trainer::export_global_appearance(
-        const std::filesystem::path& path) const {
+    geosun::splat::Status Trainer::run_appearance_settlement(std::stop_token stop_token) {
+        if (appearance_settlement_min_visits_ <= 0 ||
+            !params_.optimization.use_exposure_correction ||
+            !bilateral_grid_ || bilateral_grid_frozen_ || !train_dataset_) {
+            return {};
+        }
+
+        const auto& all_cameras = train_dataset_->get_cameras();
+        std::vector<std::shared_ptr<geosun::splat::core::Camera>> under_visited;
+        under_visited.reserve(all_cameras.size());
+        for (const auto& cam : all_cameras) {
+            if (!cam) {
+                continue;
+            }
+            const int slot = bilateral_frame_slot_for(cam->uid());
+            if (bilateral_grid_->image_step_count(slot) < appearance_settlement_min_visits_) {
+                under_visited.push_back(cam);
+            }
+        }
+        if (under_visited.empty()) {
+            return {};
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        appearance_settlement_active_ = true;
+        auto settlement_guard = makeScopeGuard([this] {
+            appearance_settlement_active_ = false;
+            pipelined_mask_ = {};
+            pipelined_depth_ = {};
+            pipelined_normal_ = {};
+        });
+
+        const double bilat_lr_floor = 0.25 * bilateral_grid_->initial_lr();
+        const double ppisp_lr_floor = (ppisp_ && !ppisp_frozen_) ? (0.25 * ppisp_->initial_lr()) : 0.0;
+        const int settle_iter = std::max(
+            get_total_iterations(),
+            std::max(1, params_.optimization.exposure_correction_grid_start_iter));
+        const int resize_factor = params_.dataset.resize_factor;
+        const int max_width = params_.dataset.max_width;
+        const bool mask_enabled = params_.optimization.mask_mode != geosun::splat::core::param::MaskMode::None;
+        const bool is_seg_ignore =
+            params_.optimization.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
+        const bool invert_masks = is_seg_ignore ? false : params_.optimization.invert_masks;
+        const float mask_threshold = is_seg_ignore ? 0.0f : params_.optimization.mask_threshold;
+        constexpr unsigned kMaxConsecutiveSettlementOoms = 4u;
+        unsigned consecutive_ooms = 0;
+
+        size_t total_steps = 0;
+        for (int pass = 0; pass < appearance_settlement_min_visits_; ++pass) {
+            bool any_in_pass = false;
+            for (const auto& cam : under_visited) {
+                if (stop_token.stop_requested() || stop_requested_.load()) {
+                    return {};
+                }
+                const int slot = bilateral_frame_slot_for(cam->uid());
+                if (bilateral_grid_->image_step_count(slot) >= appearance_settlement_min_visits_) {
+                    continue;
+                }
+                any_in_pass = true;
+
+                bilateral_grid_->clamp_lr_floor(bilat_lr_floor);
+                if (ppisp_ && !ppisp_frozen_) {
+                    ppisp_->clamp_lr_floor(ppisp_lr_floor);
+                }
+
+                pipelined_mask_ = {};
+                pipelined_depth_ = {};
+                pipelined_normal_ = {};
+                pipelined_depth_own_size_ = false;
+                pipelined_normal_own_size_ = false;
+                const bool had_cached_mask = cam->has_cached_mask();
+                const bool has_explicit_mask = cam->has_in_memory_mask() || cam->has_mask();
+                const bool use_alpha_mask =
+                    !has_explicit_mask && params_.optimization.use_alpha_as_mask && cam->has_alpha() &&
+                    (mask_enabled || composite_target_alpha_);
+
+                geosun::splat::core::Tensor gt_image;
+                try {
+                    if (use_alpha_mask) {
+                        const geosun::splat::io::MaskedImageFill alpha_fill{
+                            .alpha = true,
+                            .invert = invert_masks,
+                            .threshold = mask_threshold,
+                            .keep_high_band = is_seg_ignore,
+                            .keep_segment_band = is_seg_ignore,
+                            .resize_factor = resize_factor,
+                            .max_width = max_width,
+                        };
+                        auto rgba = geosun::splat::io::load_rgba_image_cpu_decoded(
+                            cam->image_path(),
+                            resize_factor,
+                            max_width,
+                            training_stream_,
+                            /*exact_mask_alpha=*/!composite_target_alpha_,
+                            mask_enabled ? &alpha_fill : nullptr,
+                            /*nearest_alpha=*/is_seg_ignore);
+                        gt_image = rgba.slice(0, 0, 3).contiguous();
+                        auto alpha = rgba.slice(0, 3, 4).squeeze(0).contiguous();
+                        if (mask_enabled) {
+                            if (invert_masks) {
+                                alpha = geosun::splat::core::Tensor::full(
+                                            alpha.shape(), 1.0f, alpha.device(), alpha.dtype()) -
+                                        alpha;
+                            }
+                            if (mask_threshold > 0.0f) {
+                                alpha = (alpha >= mask_threshold).to(geosun::splat::core::DataType::Float32);
+                            }
+                        }
+                        if (gt_image.is_valid() && gt_image.ndim() == 3) {
+                            cam->set_image_dimensions(
+                                static_cast<int>(gt_image.shape()[2]),
+                                static_cast<int>(gt_image.shape()[1]));
+                        }
+                        pipelined_mask_ = std::move(alpha);
+                        pipelined_mask_.sync_to_stream(training_stream_);
+                        pipelined_mask_.set_stream(training_stream_);
+                    } else {
+                        std::optional<geosun::splat::io::MaskedImageFill> masked_fill;
+                        if (mask_enabled && has_explicit_mask) {
+                            geosun::splat::core::Tensor fill_mask;
+                            if (cam->has_in_memory_mask()) {
+                                fill_mask = cam->raw_mask_tensor();
+                            } else {
+                                geosun::splat::io::LoadParams mask_params{
+                                    .resize_factor = 1,
+                                    .max_width = 0,
+                                    .cuda_stream = training_stream_,
+                                    .skip_blob_cache = true,
+                                    .mask_grayscale = true,
+                                    .mask_nearest = is_seg_ignore,
+                                };
+                                fill_mask = geosun::splat::io::load_mask_image_cpu_decoded(
+                                                cam->mask_path(), mask_params)
+                                                .squeeze(0);
+                            }
+                            if (fill_mask.is_valid()) {
+                                masked_fill.emplace(geosun::splat::io::MaskedImageFill{
+                                    .mask = std::move(fill_mask),
+                                    .alpha = false,
+                                    .invert = invert_masks,
+                                    .threshold = mask_threshold,
+                                    .keep_high_band = is_seg_ignore,
+                                    .keep_segment_band = is_seg_ignore,
+                                    .resize_factor = resize_factor,
+                                    .max_width = max_width,
+                                });
+                            }
+                        }
+
+                        const auto settlement_image_loader =
+                            [&masked_fill](const geosun::splat::core::ImageLoadParams& p) {
+                                geosun::splat::io::LoadParams lp{
+                                    .resize_factor = p.resize_factor,
+                                    .max_width = p.max_width,
+                                    .cuda_stream = p.stream,
+                                    .output_uint8 = p.output_uint8,
+                                    .skip_blob_cache = true,
+                                    .mask_grayscale = p.mask_grayscale,
+                                    .mask_nearest = p.mask_nearest,
+                                    .masked_fill = (!p.mask_grayscale && masked_fill) ? &*masked_fill : nullptr,
+                                };
+                                if (lp.masked_fill != nullptr) {
+                                    return geosun::splat::io::load_rgb_image_cpu_decoded(p.path, lp);
+                                }
+                                return geosun::splat::io::CacheLoader::getInstance().load_cached_image(p.path, lp);
+                            };
+
+                        gt_image = cam->load_and_get_image(
+                            resize_factor, max_width, /*output_uint8=*/false, /*update_dimensions=*/true,
+                            settlement_image_loader);
+                    }
+                } catch (const std::exception& e) {
+                    return geosun::splat::Status::failure(geosun::splat::make_error(geosun::splat::ErrorInit{
+                        .code = geosun::splat::ErrorCode::Internal,
+                        .domain = geosun::splat::ErrorDomain::Training,
+                        .user_message = "Stage-1 appearance settlement failed to load training image.",
+                        .detail = std::format("Stage-1 appearance settlement failed loading '{}': {}",
+                                              cam->image_name(), e.what()),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                }
+                if (gt_image.is_valid()) {
+                    gt_image.sync_to_stream(training_stream_);
+                    gt_image.set_stream(training_stream_);
+                }
+
+                auto step_res = train_step(settle_iter, cam.get(), std::move(gt_image), stop_token);
+                if (!had_cached_mask) {
+                    cam->release_cached_mask();
+                }
+                cam->release_depth_cache();
+
+                if (!step_res) {
+                    const auto recovery = classify_step_oom(step_res.error(), failed_step_);
+                    if (recovery == StepOomRecovery::Fail ||
+                        ++consecutive_ooms > kMaxConsecutiveSettlementOoms) {
+                        return geosun::splat::Status::failure(std::move(step_res).error());
+                    }
+                    if (auto recovered = recover_from_oom(step_res.error()); !recovered) {
+                        return geosun::splat::Status::failure(std::move(recovered).error());
+                    }
+                    if (ppisp_) ppisp_->zero_grad();
+                    if (bilateral_grid_) bilateral_grid_->zero_grad();
+                    if (camera_light_grid_) camera_light_grid_->zero_grad();
+                    if (camera_veiling_glare_) camera_veiling_glare_->zero_grad();
+                    LOG_WARN("Stage-1 appearance settlement hit OOM on '{}' ({}/{}); skipping frame",
+                             cam->image_name(), consecutive_ooms, kMaxConsecutiveSettlementOoms);
+                    continue;
+                }
+                consecutive_ooms = 0;
+                if (!last_step_skipped_ && !stop_token.stop_requested() && !stop_requested_.load()) {
+                    ++total_steps;
+                }
+            }
+            if (!any_in_pass) {
+                break;
+            }
+        }
+
         if (training_stream_ != nullptr) {
             LFS_CUDA_CHECK(cudaStreamSynchronize(training_stream_));
         }
-        std::vector<std::pair<int, std::string>> uid_names;
-        if (ppisp_ && train_dataset_) {
-            uid_names.reserve(train_dataset_->get_cameras().size());
+        size_t remaining_under_visited = 0;
+        for (const auto& cam : under_visited) {
+            const int slot = bilateral_frame_slot_for(cam->uid());
+            if (bilateral_grid_->image_step_count(slot) < appearance_settlement_min_visits_) {
+                ++remaining_under_visited;
+            }
+        }
+        const double elapsed_s = std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count();
+        if (remaining_under_visited > 0) {
+            LOG_WARN("Stage-1 appearance settlement: {}/{} cameras remained below min_visits={} after {} steps ({:.1f}s)",
+                     remaining_under_visited, under_visited.size(), appearance_settlement_min_visits_,
+                     total_steps, elapsed_s);
+        } else {
+            LOG_INFO("Stage-1 appearance settlement: {} frames, {} steps ({:.1f}s)",
+                     under_visited.size(), total_steps, elapsed_s);
+        }
+        return {};
+    }
+
+    std::expected<void, std::string> Trainer::export_global_appearance(
+        const std::filesystem::path& path) const {
+        if (!bilateral_frame_slot_map_.empty()) {
+            return std::unexpected(
+                "Trainer::export_global_appearance: cannot export global appearance from a trainer with frozen remapped frame slots");
+        }
+        if (training_stream_ != nullptr) {
+            LFS_CUDA_CHECK(cudaStreamSynchronize(training_stream_));
+        }
+        std::vector<GlobalAppearanceBundle::LocalCameraMapping> stage1_cameras;
+        if (train_dataset_) {
+            stage1_cameras.reserve(train_dataset_->get_cameras().size());
             for (const auto& cam : train_dataset_->get_cameras()) {
-                if (cam && ppisp_->is_known_frame(cam->uid())) {
-                    uid_names.emplace_back(cam->uid(), cam->image_name());
+                if (cam) {
+                    stage1_cameras.push_back({
+                        .uid = cam->uid(),
+                        .camera_id = cam->camera_id(),
+                        .image_name = cam->image_name(),
+                    });
                 }
             }
         }
-        auto bundle = GlobalAppearanceBundle::capture(
-            (ppisp_ && ppisp_->isFinalized()) ? ppisp_.get() : nullptr,
-            uid_names,
-            skybox_.get());
-        if (!bundle) {
-            return std::unexpected(bundle.error());
+
+        std::optional<GlobalDepthBounds> depth_bounds;
+        if (camera_light_grid_) {
+            if (global_depth_bounds_ready_) {
+                depth_bounds = GlobalDepthBounds{
+                    .log_lo = global_depth_log_lo_,
+                    .log_hi = global_depth_log_hi_,
+                    .max_d = global_depth_max_d_,
+                };
+            } else {
+                const auto computed = compute_global_depth_bounds();
+                depth_bounds = GlobalDepthBounds{
+                    .log_lo = computed[0],
+                    .log_hi = computed[1],
+                    .max_d = computed[2],
+                };
+            }
         }
-        return bundle->save_atomic(path);
+
+        return GlobalAppearanceBundle::capture_and_save_atomic(
+            path,
+            (ppisp_ && ppisp_->isFinalized()) ? ppisp_.get() : nullptr,
+            stage1_cameras,
+            skybox_.get(),
+            bilateral_grid_.get(),
+            camera_light_grid_.get(),
+            camera_light_slot_map_,
+            depth_bounds,
+            camera_veiling_glare_.get());
     }
 
     std::expected<int, std::string> Trainer::load_checkpoint(
@@ -4961,12 +5328,15 @@ namespace geosun::splat::training {
         const bool preserve_frozen_appearance = !global_appearance_frozen_path_.empty();
         const bool preserve_frozen_ppisp = preserve_frozen_appearance && ppisp_frozen_ && ppisp_ != nullptr;
         const bool preserve_frozen_skybox = preserve_frozen_appearance && skybox_frozen_ && skybox_ != nullptr;
+        const bool preserve_frozen_bilateral = preserve_frozen_appearance && bilateral_grid_frozen_ && bilateral_grid_ != nullptr;
+        const bool preserve_frozen_cam_light = preserve_frozen_appearance && camera_light_grid_frozen_ && camera_light_grid_ != nullptr;
+        const bool preserve_frozen_glare = preserve_frozen_appearance && camera_veiling_glare_frozen_ && camera_veiling_glare_ != nullptr;
 
         const auto saved_opt_backup = params_.optimization;
         bool patched_appearance_for_load = false;
         bool rebuilt_bilateral_for_load = false;
         bool rebuilt_ppisp_for_load = false;
-        if (has_bilateral_block || has_ppisp_block) {
+        if (!preserve_frozen_appearance && (has_bilateral_block || has_ppisp_block)) {
             source.clear();
             source.seekg(0, std::ios::beg);
             if (auto peeked_params = core::load_checkpoint_params(source, source_bytes); peeked_params) {
@@ -4982,7 +5352,7 @@ namespace geosun::splat::training {
                         peeked_params->optimization.exposure_correction_grid_start_iter;
                     patched_appearance_for_load = true;
                 }
-                if (has_ppisp_block && !preserve_frozen_ppisp && !params_.optimization.ppisp_active() &&
+                if (has_ppisp_block && !params_.optimization.ppisp_active() &&
                     peeked_params->optimization.use_exposure_correction) {
                     params_.optimization.use_exposure_correction = true;
                     patched_appearance_for_load = true;
@@ -4993,7 +5363,7 @@ namespace geosun::splat::training {
             if (patched_appearance_for_load) {
                 params_.optimization = saved_opt_backup;
             }
-            if (rebuilt_bilateral_for_load) {
+            if (rebuilt_bilateral_for_load && !preserve_frozen_appearance) {
                 bilateral_grid_.reset();
                 camera_light_grid_.reset();
                 camera_veiling_glare_.reset();
@@ -5002,7 +5372,7 @@ namespace geosun::splat::training {
                     (void)initialize_bilateral_grid();
                 }
             }
-            if (rebuilt_ppisp_for_load && !preserve_frozen_ppisp) {
+            if (rebuilt_ppisp_for_load && !preserve_frozen_appearance) {
                 ppisp_.reset();
                 if (params_.optimization.ppisp_active()) {
                     (void)initialize_ppisp();
@@ -5011,7 +5381,8 @@ namespace geosun::splat::training {
         });
 
         // Create bilateral grid (and camera light/glare grids) before loading if needed
-        if ((params_.optimization.bilateral_grid_active() || has_bilateral_block) &&
+        if (!preserve_frozen_appearance &&
+            (params_.optimization.bilateral_grid_active() || has_bilateral_block) &&
             !bilateral_grid_) {
             rebuilt_bilateral_for_load = true;
             if (auto init_result = initialize_bilateral_grid(); !init_result) {
@@ -5020,7 +5391,7 @@ namespace geosun::splat::training {
         }
 
         // Create PPISP before loading if needed (skip when frozen from global appearance bundle)
-        if (!preserve_frozen_ppisp && (params_.optimization.ppisp_active() || has_ppisp_block) && !ppisp_) {
+        if (!preserve_frozen_appearance && (params_.optimization.ppisp_active() || has_ppisp_block) && !ppisp_) {
             rebuilt_ppisp_for_load = true;
             if (auto init_result = initialize_ppisp(); !init_result) {
                 LOG_WARN("Failed to init PPISP for resume: {}", init_result.error());
@@ -5038,24 +5409,36 @@ namespace geosun::splat::training {
         source.clear();
         source.seekg(0, std::ios::beg);
         // Only allocate CUDA skybox buffers when loading a skybox checkpoint or Skybox mode is active.
-        if (!preserve_frozen_skybox &&
+        if (!preserve_frozen_appearance &&
             (params_.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox || has_skybox_block)) {
             ensure_skybox();
         }
         auto result = geosun::splat::training::load_checkpoint(
             source, source_bytes, *strategy_, params_,
-            bilateral_grid_.get(),
-            preserve_frozen_ppisp ? nullptr : ppisp_.get(),
+            preserve_frozen_appearance ? nullptr : bilateral_grid_.get(),
+            preserve_frozen_appearance ? nullptr : ppisp_.get(),
             source_name, preloaded_model,
             calibration_correction_.get(),
-            preserve_frozen_skybox ? nullptr : skybox_.get(),
-            camera_light_grid_.get(), camera_veiling_glare_.get());
+            preserve_frozen_appearance ? nullptr : skybox_.get(),
+            preserve_frozen_appearance ? nullptr : camera_light_grid_.get(),
+            preserve_frozen_appearance ? nullptr : camera_veiling_glare_.get());
         if (!result) {
             return result;
         }
         patched_appearance_for_load = false;
         rebuilt_bilateral_for_load = false;
         rebuilt_ppisp_for_load = false;
+        if (preserve_frozen_appearance) {
+            // Preserve the frozen Stage-1 appearance & background mode switches so a loaded
+            // checkpoint cannot flip use_exposure_correction/bg_mode out of sync with frozen tensors.
+            params_.optimization.use_exposure_correction = saved_opt_backup.use_exposure_correction;
+            params_.optimization.exposure_correction_grid_start_iter =
+                saved_opt_backup.exposure_correction_grid_start_iter;
+            params_.optimization.bilateral_grid_X = saved_opt_backup.bilateral_grid_X;
+            params_.optimization.bilateral_grid_Y = saved_opt_backup.bilateral_grid_Y;
+            params_.optimization.bilateral_grid_W = saved_opt_backup.bilateral_grid_W;
+            params_.optimization.bg_mode = saved_opt_backup.bg_mode;
+        }
         // The checkpoint committed its PPISP weights, even if later model setup fails.
         reset_evaluation_appearance();
         {
@@ -5065,15 +5448,15 @@ namespace geosun::splat::training {
         adopt_legacy_view_uids();
         if (!params_.optimization.calibration_correction)
             calibration_correction_.reset();
-        if (!params_.optimization.bilateral_grid_active()) {
-            bilateral_grid_.reset();
-        } else if (!bilateral_grid_) {
-            if (auto init_result = initialize_bilateral_grid(); !init_result) {
-                return std::unexpected(std::format(
-                    "Failed to reconcile bilateral grid after checkpoint override: {}", init_result.error()));
+        if (!preserve_frozen_appearance) {
+            if (!params_.optimization.bilateral_grid_active()) {
+                bilateral_grid_.reset();
+            } else if (!bilateral_grid_) {
+                if (auto init_result = initialize_bilateral_grid(); !init_result) {
+                    return std::unexpected(std::format(
+                        "Failed to reconcile bilateral grid after checkpoint override: {}", init_result.error()));
+                }
             }
-        }
-        if (!preserve_frozen_ppisp) {
             if (!params_.optimization.ppisp_active()) {
                 ppisp_.reset();
             } else if (!ppisp_) {
@@ -5082,14 +5465,16 @@ namespace geosun::splat::training {
                         "Failed to initialize PPISP after checkpoint override: {}", init_result.error()));
                 }
             }
-        }
-        if (!params_.optimization.use_exposure_correction) {
-            camera_light_grid_.reset();
-            camera_veiling_glare_.reset();
-            camera_light_slot_map_.clear();
+            if (!params_.optimization.use_exposure_correction) {
+                camera_light_grid_.reset();
+                camera_veiling_glare_.reset();
+                camera_light_slot_map_.clear();
+            }
         }
         if (preserve_frozen_skybox) {
             publish_skybox_snapshot();
+        } else if (preserve_frozen_appearance) {
+            // Non-skybox frozen appearance run: keep skybox state unchanged.
         } else if (params_.optimization.bg_mode != geosun::splat::core::param::BackgroundMode::Skybox) {
             skybox_bg_buffer_ = {};
             legacy_solid_mask_ = {};

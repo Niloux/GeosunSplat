@@ -124,6 +124,24 @@ namespace geosun::splat::training::kernels {
         float* grad_alpha_hw = nullptr,
         bool scale_grad_fg_by_obs = false);
 
+    // Lightweight 2D fused series-pair CHW backward for frozen grids (RGB gradients only):
+    // Zero shared-memory histograms, zero atomics, zero homography parameter VJP.
+    // Recomputes rgb1 = grid1(rgb, guide1) in registers, chains VJP(grid2) -> VJP(grid1) on
+    // (grad_output + optional aux_grad_in), and optionally fuses bg_separate grad_alpha_hw
+    // correction and obs_weight_hw scaling of grad_rgb.
+    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_pair_rgb_only(
+        const float* grid1, const float* shared_offset1, const float* guidance_map1,
+        const float* grid2, const float* shared_offset2, const float* guidance_map2,
+        const float* rgb, const float* grad_output, float* grad_rgb,
+        const float* aux_grad_in,
+        int L, int H, int W, int h, int w,
+        cudaStream_t stream = nullptr,
+        const float* gate1_ptr = nullptr,
+        const float* bg_chw = nullptr,
+        const float* obs_weight_hw = nullptr,
+        float* grad_alpha_hw = nullptr,
+        bool scale_grad_fg_by_obs = false);
+
     // Radiometric observability weight helpers (Wiener SNR coupling for heavily attenuated pixels).
     void launch_fill_obs_weight_from_ppisp_ev(
         const float* ppisp_ev_ptr,

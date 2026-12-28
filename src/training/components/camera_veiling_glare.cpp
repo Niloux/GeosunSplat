@@ -109,6 +109,39 @@ namespace geosun::splat::training {
         reg_loss_buf_ = geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
     }
 
+    std::unique_ptr<CameraVeilingGlare> CameraVeilingGlare::create_frozen(
+        geosun::splat::core::Tensor grid_cpu_f32) {
+        if (!grid_cpu_f32.is_valid() ||
+            grid_cpu_f32.device() != geosun::splat::core::Device::CPU ||
+            grid_cpu_f32.dtype() != geosun::splat::core::DataType::Float32 ||
+            grid_cpu_f32.ndim() != 4) {
+            throw std::invalid_argument(
+                "CameraVeilingGlare::create_frozen: grid_cpu_f32 must be a 4D CPU Float32 tensor [N, 3, H, W]");
+        }
+        const auto& shape = grid_cpu_f32.shape();
+        if (shape[0] == 0 || shape[0] > 65536u ||
+            shape[1] != 3u ||
+            shape[2] == 0 || shape[2] > 4096u ||
+            shape[3] == 0 || shape[3] > 4096u) {
+            throw std::invalid_argument("CameraVeilingGlare::create_frozen: invalid grid dimensions");
+        }
+        const uint64_t total_elems = uint64_t{3} * static_cast<uint64_t>(shape[0]) *
+                                     static_cast<uint64_t>(shape[2]) * static_cast<uint64_t>(shape[3]);
+        if (total_elems > geosun::splat::core::MAX_SERIALIZED_TENSOR_BYTES / sizeof(float) ||
+            total_elems > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("CameraVeilingGlare::create_frozen: tensor size out of bounds");
+        }
+        auto glare = std::make_unique<CameraVeilingGlare>();
+        glare->frozen_ = true;
+        glare->num_cameras_ = static_cast<int>(shape[0]);
+        glare->total_steps_ = 1;
+        glare->config_.height = static_cast<int>(shape[2]);
+        glare->config_.width = static_cast<int>(shape[3]);
+        glare->slice_elems_ = 3 * glare->config_.height * glare->config_.width;
+        glare->grid_ = (grid_cpu_f32.is_contiguous() ? grid_cpu_f32 : grid_cpu_f32.contiguous()).cuda();
+        return glare;
+    }
+
     void CameraVeilingGlare::apply_to(const geosun::splat::core::Tensor& rgb_chw,
                                       geosun::splat::core::Tensor& out_chw,
                                       const int cam_slot) const {
@@ -156,6 +189,9 @@ namespace geosun::splat::training {
     }
 
     void CameraVeilingGlare::backward(const geosun::splat::core::Tensor& grad_rgb_chw, const int cam_slot) {
+        if (frozen_) {
+            throw std::logic_error("CameraVeilingGlare::backward: cannot accumulate gradients on frozen glare field");
+        }
         if (cam_slot < 0 || cam_slot >= num_cameras_)
             return;
         assert(grad_rgb_chw.is_valid() && grad_rgb_chw.ndim() == 3 && grad_rgb_chw.shape()[0] == 3);
@@ -168,6 +204,9 @@ namespace geosun::splat::training {
     }
 
     geosun::splat::core::Tensor CameraVeilingGlare::step_camera(const int cam_slot) {
+        if (frozen_) {
+            throw std::logic_error("CameraVeilingGlare::step_camera: cannot mutate frozen glare field");
+        }
         if (cam_slot < 0 || cam_slot >= num_cameras_)
             return geosun::splat::core::Tensor::zeros({1}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
 
@@ -226,6 +265,9 @@ namespace geosun::splat::training {
     }
 
     void CameraVeilingGlare::zero_grad() {
+        if (frozen_) {
+            return;
+        }
         if (grad_.is_valid())
             grad_.zero_();
     }
@@ -281,6 +323,9 @@ namespace geosun::splat::training {
     }
 
     void CameraVeilingGlare::serialize(std::ostream& os) const {
+        if (frozen_) {
+            throw std::logic_error("CameraVeilingGlare::serialize: frozen glare field has no checkpoint optimizer state");
+        }
         using config_serialization_detail::write_little_endian;
         write_little_endian(os, kGlareCheckpointMagic, "camera-veiling-glare magic");
         write_little_endian(os, kGlareCheckpointVersion, "camera-veiling-glare version");
@@ -297,6 +342,9 @@ namespace geosun::splat::training {
     }
 
     void CameraVeilingGlare::deserialize(std::istream& is) {
+        if (frozen_) {
+            throw std::logic_error("CameraVeilingGlare::deserialize: cannot overwrite frozen glare field");
+        }
         using config_serialization_detail::read_little_endian;
         const uint32_t magic = read_little_endian<uint32_t>(is, "camera-veiling-glare magic");
         const uint32_t version = read_little_endian<uint32_t>(is, "camera-veiling-glare version");
@@ -381,7 +429,18 @@ namespace geosun::splat::training {
         cam_steps_ = std::move(cam_steps);
     }
 
-    void CameraVeilingGlare::adopt_checkpoint_state(CameraVeilingGlare& loaded) noexcept {
+    geosun::splat::core::Tensor& CameraVeilingGlare::grad() {
+        if (frozen_) {
+            throw std::logic_error("CameraVeilingGlare::grad: frozen glare field has no mutable gradient buffer");
+        }
+        return grad_;
+    }
+
+    void CameraVeilingGlare::adopt_checkpoint_state(CameraVeilingGlare& loaded) {
+        if (frozen_ || loaded.frozen_) {
+            throw std::logic_error(
+                "CameraVeilingGlare::adopt_checkpoint_state: cannot adopt into or from frozen glare field");
+        }
         std::swap(num_cameras_, loaded.num_cameras_);
         std::swap(total_steps_, loaded.total_steps_);
         std::swap(slice_elems_, loaded.slice_elems_);
@@ -395,6 +454,9 @@ namespace geosun::splat::training {
     }
 
     void CameraVeilingGlare::reset() {
+        if (frozen_) {
+            throw std::logic_error("CameraVeilingGlare::reset: cannot reset frozen glare field");
+        }
         if (grid_.is_valid())
             grid_.zero_();
         if (grad_.is_valid())

@@ -598,18 +598,22 @@ namespace geosun::splat::training {
                                     *cam, model_for_fwd, bg,
                                     0, 0, 0, 0,
                                     1.0f,
-                                    (normal_loss_weight_now > 0.f ||
-                                     (normal_supervision_started &&
-                                      (step_params.depth_distortion_weight > 0.f ||
-                                       (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&
-                                        step_params.use_depth_loss && step_params.depth_loss_weight > 0.f))))
+                                    (ctx.update_gaussians_this_iter &&
+                                     (normal_loss_weight_now > 0.f ||
+                                      (normal_supervision_started &&
+                                       (step_params.depth_distortion_weight > 0.f ||
+                                        (las_prior_sidecar_ && las_prior_sidecar_->metric_aligned &&
+                                         step_params.use_depth_loss && step_params.depth_loss_weight > 0.f)))))
                                         ? GsplatRenderMode::RGB_D_N
-                                    : ((step_params.use_depth_loss && step_params.depth_loss_weight > 0.f) ||
-                                       roi_surface_weights ||
+                                    : ((ctx.update_gaussians_this_iter &&
+                                        ((step_params.use_depth_loss && step_params.depth_loss_weight > 0.f) ||
+                                         roi_surface_weights)) ||
                                        (step_params.use_exposure_correction &&
                                         (camera_light_grid_ ||
                                          (bilateral_grid_ &&
-                                          iter >= step_params.exposure_correction_grid_start_iter))))
+                                          (bilateral_grid_frozen_ ||
+                                           appearance_settlement_active_ ||
+                                           iter >= step_params.exposure_correction_grid_start_iter)))))
                                           ? GsplatRenderMode::RGB_D
                                           : GsplatRenderMode::RGB,
                                     true, bg_tile, cull_weights, nullptr, cull_margin, sb_active_this_iter,

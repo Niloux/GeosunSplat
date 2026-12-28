@@ -733,7 +733,6 @@ namespace {
 
             // Stage-2-only change preserves dataset, Stage-1, and Plan hashes.
             part::PartitionRunConfig cfg_s2 = cfg;
-            cfg_s2.stage2_bilateral_mode = part::Stage2BilateralMode::ZeroDcOnly;
             cfg_s2.enable_frozen_proxy = false;
             const auto fp_s2 = part::compute_partition_fingerprints(params, cfg_s2, cams);
             EXPECT_EQ(fp_s2.dataset_fingerprint, fp_a.dataset_fingerprint);
@@ -1326,6 +1325,118 @@ namespace {
             blk.halo_min.x = std::numeric_limits<double>::quiet_NaN();
             EXPECT_DOUBLE_EQ(part::compute_block_halo_cap_multiplier(blk), 1.0);
         }
+    }
+
+    TEST(PartitioningTest, RunConfigV2RoundTripAndLegacyV1ResumeClassification) {
+        ScopedTempDir tmp("run_config_v2");
+        const fs::path state_dir = tmp.path() / "partition_state";
+        const fs::path s1_dir = state_dir / "stage1";
+        std::error_code ec;
+        core::native_fs::create_directories(s1_dir, ec);
+
+        // 1. v2 save/load round-trip succeeds.
+        part::PartitionRunConfig cfg;
+        cfg.stage1_iterations = 12'345u;
+        cfg.max_proxy_splats = 420'000u;
+        cfg.seam_guard_band_m = 2.5f;
+        const fs::path rc_path = state_dir / "run_config.json";
+        ASSERT_TRUE(part::save_partition_run_config_atomic(rc_path, cfg, true).has_value());
+        const auto loaded = part::load_partition_run_config(rc_path);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_TRUE(loaded->holdout_eval_views);
+        EXPECT_EQ(loaded->config.stage1_iterations, 12'345u);
+        EXPECT_EQ(loaded->config.max_proxy_splats, 420'000u);
+        EXPECT_FLOAT_EQ(loaded->config.seam_guard_band_m, 2.5f);
+
+        // 2. Legacy v1 run_config.json is rejected by load_partition_run_config directly,
+        //    but classified uniformly as InvalidateAll (same dataset) / DatasetMismatch (different dataset)
+        //    by inspect_partition_state_dir.
+        core::param::TrainingParameters params;
+        params.dataset.data_path = tmp.path() / "ds_v1";
+        const std::vector<std::string> cams = {"L/0001.JPG", "R/0001.JPG"};
+        const auto fp_same = part::compute_partition_fingerprints(params, cfg, cams);
+
+        core::param::TrainingParameters params_other = params;
+        params_other.dataset.data_path = tmp.path() / "ds_other";
+        const auto fp_other = part::compute_partition_fingerprints(params_other, cfg, cams);
+
+        {
+            std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
+            out << R"({"version":1,"stage2_bilateral_mode":1,"stage1_iterations":10000})";
+        }
+        EXPECT_FALSE(part::load_partition_run_config(rc_path).has_value());
+
+        {
+            std::ofstream out(core::native_fs::native_path(s1_dir / "stage1_done.json"),
+                              std::ios::binary | std::ios::trunc);
+            out << "{\"dataset_fingerprint\":" << fp_same.dataset_fingerprint
+                << ",\"stage1_config_hash\":12345}";
+        }
+
+        const auto insp_same = part::inspect_partition_state_dir(tmp.path(), fp_same);
+        EXPECT_EQ(insp_same.compat, part::PartitionResumeCompat::InvalidateAll);
+        EXPECT_FALSE(insp_same.has_saved_run_config);
+        EXPECT_FALSE(insp_same.saved_run_config.has_value());
+
+        const auto insp_no_fp = part::inspect_partition_state_dir(tmp.path(), std::nullopt);
+        EXPECT_EQ(insp_no_fp.compat, part::PartitionResumeCompat::InvalidateAll);
+        EXPECT_FALSE(insp_no_fp.has_saved_run_config);
+
+        const auto insp_other = part::inspect_partition_state_dir(tmp.path(), fp_other);
+        EXPECT_EQ(insp_other.compat, part::PartitionResumeCompat::DatasetMismatch);
+
+        // 3. Unknown version (including 64-bit value wrapping to 1 in 32-bit) or malformed JSON returns Corrupted.
+        {
+            std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
+            out << R"({"version":99})";
+        }
+        EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
+                  part::PartitionResumeCompat::Corrupted);
+
+        {
+            std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
+            out << R"({"version":4294967297})"; // (1LL << 32) + 1 must not truncate to version 1
+        }
+        EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
+                  part::PartitionResumeCompat::Corrupted);
+
+        {
+            std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
+            out << "{not valid json";
+        }
+        EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
+                  part::PartitionResumeCompat::Corrupted);
+
+        // 4. Appearance and background switches invalidate Stage-1 and Stage-2 fingerprints so
+        //    switching between PPISP-only / full bilateral / SolidColor / Skybox cannot ExactResume.
+        core::param::TrainingParameters p_base = params;
+        p_base.optimization.use_exposure_correction = true;
+        p_base.optimization.exposure_correction_grid_start_iter = 200;
+        p_base.optimization.bg_mode = core::param::BackgroundMode::Skybox;
+        const auto fp_base = part::compute_partition_fingerprints(p_base, cfg, cams);
+
+        core::param::TrainingParameters p_ppisp_only = p_base;
+        p_ppisp_only.optimization.exposure_correction_grid_start_iter = -1;
+        const auto fp_ppisp_only = part::compute_partition_fingerprints(p_ppisp_only, cfg, cams);
+        EXPECT_NE(fp_ppisp_only.stage1_config_hash, fp_base.stage1_config_hash);
+        EXPECT_NE(fp_ppisp_only.stage2_config_hash, fp_base.stage2_config_hash);
+
+        core::param::TrainingParameters p_no_exp = p_base;
+        p_no_exp.optimization.use_exposure_correction = false;
+        const auto fp_no_exp = part::compute_partition_fingerprints(p_no_exp, cfg, cams);
+        EXPECT_NE(fp_no_exp.stage1_config_hash, fp_base.stage1_config_hash);
+        EXPECT_NE(fp_no_exp.stage2_config_hash, fp_base.stage2_config_hash);
+
+        core::param::TrainingParameters p_solid_bg = p_base;
+        p_solid_bg.optimization.bg_mode = core::param::BackgroundMode::SolidColor;
+        const auto fp_solid_bg = part::compute_partition_fingerprints(p_solid_bg, cfg, cams);
+        EXPECT_NE(fp_solid_bg.stage1_config_hash, fp_base.stage1_config_hash);
+        EXPECT_NE(fp_solid_bg.stage2_config_hash, fp_base.stage2_config_hash);
+
+        core::param::TrainingParameters p_grid_dim = p_base;
+        p_grid_dim.optimization.bilateral_grid_X = p_base.optimization.bilateral_grid_X + 2;
+        const auto fp_grid_dim = part::compute_partition_fingerprints(p_grid_dim, cfg, cams);
+        EXPECT_NE(fp_grid_dim.stage1_config_hash, fp_base.stage1_config_hash);
     }
 
 } // namespace
