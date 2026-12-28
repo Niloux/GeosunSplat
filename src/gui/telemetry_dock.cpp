@@ -1931,9 +1931,14 @@ namespace geosun::splat::gui {
             {
                 ImGui::PushFont(nullptr, theme::kFontSizeSmall);
                 const bool show_training_profiler =
-                    ctx.isDatasetScene() && (ctx.session.hasTrainer() || ps.timing_valid || st.iteration > 0);
+                    ctx.isDatasetScene() &&
+                    (ctx.session.hasTrainer() || ctx.session.isPartitionTrainingActive() || ps.timing_valid || st.iteration > 0);
 
                 if (show_training_profiler) {
+                    const double observed_wall_ms =
+                        (st.recent_iters_per_sec > 0.01 && std::isfinite(st.recent_iters_per_sec))
+                            ? (1000.0 / st.recent_iters_per_sec)
+                            : 0.0;
                     telemetry::StepTimingInput tin{};
                     tin.gpu_valid = ps.timing_valid;
                     tin.raster_fwd_ms = ps.raster_fwd_ms;
@@ -1943,19 +1948,21 @@ namespace geosun::splat::gui {
                     tin.densify_amortized_ms = ps.densify_amortized_ms;
                     tin.gpu_step_total_ms = ps.total_ms;
                     tin.prefetch_wait_ms = ps.prefetch_wait_ms;
-                    tin.wall_step_ms = (ps.wall_step_ms > 0.0)
-                                           ? ps.wall_step_ms
-                                           : (timing.effective_ips > 0.01 ? (1000.0 / timing.effective_ips) : 0.0);
+                    tin.wall_step_ms =
+                        (ps.wall_step_ms > 0.0)
+                            ? std::max(ps.wall_step_ms, observed_wall_ms)
+                            : ((observed_wall_ms > 0.0)
+                                   ? observed_wall_ms
+                                   : (timing.effective_ips > 0.01 ? (1000.0 / timing.effective_ips) : 0.0));
                     const telemetry::StepTimingSummary ts = telemetry::buildStepTimingSummary(tin);
 
                     ImGui::TextColored(theme::colors::kTextSecondary, "训练耗时剖析");
                     {
                         std::string hdr_r;
-                        if (timing.effective_ips > 0.01) {
-                            const double step_ms = (ts.total_ms > 0.01) ? ts.total_ms : (1000.0 / timing.effective_ips);
-                            hdr_r = std::format("{:.1f} it/s · {:.1f} ms/it", timing.effective_ips, step_ms);
-                        } else if (ts.valid) {
-                            hdr_r = std::format("{:.1f} ms/it", ts.total_ms);
+                        if (ts.valid && ts.total_ms > 0.01) {
+                            hdr_r = std::format("{:.1f} it/s · {:.1f} ms/it", ts.effective_ips, ts.total_ms);
+                        } else if (timing.effective_ips > 0.01) {
+                            hdr_r = std::format("{:.1f} it/s · {:.1f} ms/it", timing.effective_ips, 1000.0 / timing.effective_ips);
                         } else {
                             hdr_r = "采样中...";
                         }
@@ -2066,10 +2073,14 @@ namespace geosun::splat::gui {
                                 ? formatDuration(st.elapsed_seconds)
                                 : "—";
                         const std::string eta_s = timing.eta_seconds.has_value() ? formatDuration(*timing.eta_seconds) : "—";
-                        const std::string run_s = std::format("{} / 剩 {} · {:.2f}M/{:.2f}M",
-                                                              elapsed_s, eta_s,
-                                                              static_cast<double>(st.splat_count) * 1e-6,
-                                                              static_cast<double>(ctx.session.params().optimization.max_cap) * 1e-6);
+                        const std::string run_s =
+                            st.is_partitioned
+                                ? std::format("{} / 剩 {} · 当前 {:.2f}M",
+                                              elapsed_s, eta_s, static_cast<double>(st.splat_count) * 1e-6)
+                                : std::format("{} / 剩 {} · {:.2f}M/{:.2f}M",
+                                              elapsed_s, eta_s,
+                                              static_cast<double>(st.splat_count) * 1e-6,
+                                              static_cast<double>(ctx.session.params().optimization.max_cap) * 1e-6);
 
                         if (ctx.fonts.mono)
                             ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
@@ -2109,11 +2120,13 @@ namespace geosun::splat::gui {
                                        truncateUtf8ToWidth(vp_meta, ImGui::GetContentRegionAvail().x).c_str());
 
                     const std::string mdl_meta =
-                        ctx.isDatasetScene()
-                            ? std::format("初始点云 {} · 上限 {} · 开始训练后显示单步 GPU/CPU 阶段耗时剖析",
-                                          theme::formatCount(st.splat_count),
-                                          theme::formatCount(ctx.session.params().optimization.max_cap))
-                            : std::format("当前高斯 {} · 独立模型审片模式", theme::formatCount(st.splat_count));
+                        ctx.session.hasStreamingRadPreview()
+                            ? std::format("流式 .rad 活跃高斯 {} · 按视角分页 LoD 预览", theme::formatCount(st.splat_count))
+                            : (ctx.isDatasetScene()
+                                   ? std::format("初始点云 {} · 上限 {} · 开始训练后显示单步 GPU/CPU 阶段耗时剖析",
+                                                 theme::formatCount(st.splat_count),
+                                                 theme::formatCount(ctx.session.params().optimization.max_cap))
+                                   : std::format("当前高斯 {} · 独立模型审片模式", theme::formatCount(st.splat_count)));
                     ImGui::TextColored(theme::colors::kTextMuted, "%s",
                                        truncateUtf8ToWidth(mdl_meta, ImGui::GetContentRegionAvail().x).c_str());
                 }

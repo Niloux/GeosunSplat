@@ -842,5 +842,110 @@ namespace geosun::splat::io {
             EXPECT_TRUE(streamer.is_bound_to(rad_path));
         }
 
+        TEST(RadLodTest, StationaryViewMultiLevelTreeConvergesWithoutOscillation) {
+            TempDirGuard tmp("rad_stationary_no_osc");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            // 10 tiles * 8192 splats = 81,920 leaves with page_splats=1024 -> 3+ LoD levels (80+ leaf pages + L1/L2/L0),
+            // matching multi-block scenes where L2/L3 pages evict L1 ancestors from a bounded VRAM pool.
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.halo_m = 2.0;
+            manifest.scene_scale = 50.0f;
+            manifest.world_min = {0.0, 0.0, 0.0};
+            manifest.world_max = {100.0, 40.0, 6.0};
+            manifest.base_dir = tmp.dir;
+
+            constexpr std::size_t kPerTile = 8192u;
+            for (int gy = 0; gy < 2; ++gy) {
+                for (int gx = 0; gx < 5; ++gx) {
+                    const int idx = gy * 5 + gx;
+                    const glm::vec3 bmin(gx * 20.0f, gy * 20.0f, 0.0f);
+                    const glm::vec3 bmax(bmin.x + 20.0f, bmin.y + 20.0f, 6.0f);
+                    const auto recs = make_tile_splats(kPerTile, bmin, bmax, 900u + static_cast<std::uint32_t>(idx));
+                    const auto fp = shards_dir / ("B" + std::to_string(idx) + ".gshard");
+                    ASSERT_TRUE(write_gshard_atomic(fp, recs).has_value());
+                    TileShardEntry e;
+                    e.id = "B" + std::to_string(idx);
+                    e.gx = gx;
+                    e.gy = gy;
+                    e.core_min = {bmin.x, bmin.y, bmin.z};
+                    e.core_max = {bmax.x, bmax.y, bmax.z};
+                    e.halo_m = 2.0;
+                    e.core_splats = recs.size();
+                    e.total_splats = recs.size();
+                    e.file_path = fp;
+                    manifest.tiles.push_back(std::move(e));
+                    manifest.total_core_splats += recs.size();
+                }
+            }
+            const auto mp = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+            const auto rad_path = tmp.dir / "park_like.rad";
+            const auto built = build_rad_from_manifest(mp, rad_path, bcfg);
+            ASSERT_TRUE(built.has_value()) << built.error();
+            ASSERT_GE(built->max_lod_level, 2u);
+            ASSERT_GE(built->num_pages, 80u);
+
+            LoaderService service;
+            auto loaded = service.load(rad_path);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+            auto splat = std::get<std::shared_ptr<core::SplatData>>(std::move(loaded->data));
+            ASSERT_NE(splat, nullptr);
+
+            RadStreamerConfig scfg;
+            scfg.max_resident_pages = 18u;
+            scfg.max_uploads_per_frame = 4u;
+            scfg.target_pixel_error = 1.0f;
+            RadLodStreamer streamer(scfg);
+            ASSERT_TRUE(streamer.bind(rad_path).has_value());
+
+            const glm::dvec3 cam_pos(50.0, 20.0, 12.0);
+            const glm::dvec3 cam_fwd(0.0, 0.0, -1.0);
+            const float focal_px = 1200.0f;
+            const float cos_half_fov = 0.55f;
+
+            std::uint32_t prev_cut_pages = 0;
+            bool converged = false;
+            int converged_frame = -1;
+            for (int frame = 1; frame <= 40; ++frame) {
+                auto upd = streamer.update_for_view(*splat, cam_pos, cam_fwd, focal_px, cos_half_fov, nullptr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+                const auto st = streamer.stats();
+                EXPECT_LE(st.resident_pages, scfg.max_resident_pages);
+                // Stationary view must refine monotonically without collapsing back to coarse levels.
+                EXPECT_GE(st.active_cut_pages, prev_cut_pages)
+                    << "Cut collapsed on stationary frame " << frame
+                    << " (prev=" << prev_cut_pages << ", cur=" << st.active_cut_pages
+                    << ", splats=" << st.active_splats << ")";
+                prev_cut_pages = st.active_cut_pages;
+                if (!streamer.has_pending_uploads() && !(*upd)) {
+                    converged = true;
+                    converged_frame = frame;
+                    break;
+                }
+            }
+            EXPECT_TRUE(converged) << "Stationary .rad view failed to converge within 40 frames (oscillating/thrashing)";
+            EXPECT_GT(streamer.stats().active_cut_pages, 4u);
+
+            // Once converged, repeated frames on the exact same view must trigger 0 evictions and 0 cut rebuilds.
+            const std::uint64_t evictions_at_conv = streamer.stats().evictions;
+            const std::uint32_t cut_at_conv = streamer.stats().active_cut_pages;
+            for (int extra = 0; extra < 5; ++extra) {
+                auto upd = streamer.update_for_view(*splat, cam_pos, cam_fwd, focal_px, cos_half_fov, nullptr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+                EXPECT_FALSE(*upd) << "Unexpected cut change after convergence at frame " << converged_frame;
+                EXPECT_FALSE(streamer.has_pending_uploads());
+                EXPECT_EQ(streamer.stats().evictions, evictions_at_conv);
+                EXPECT_EQ(streamer.stats().active_cut_pages, cut_at_conv);
+            }
+        }
+
     } // namespace
 } // namespace geosun::splat::io

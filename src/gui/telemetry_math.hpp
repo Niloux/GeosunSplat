@@ -565,6 +565,7 @@ namespace geosun::splat::gui::telemetry {
         bool valid = false;
         double total_ms = 0.0;
         double gpu_total_ms = 0.0;
+        double effective_ips = 0.0;
         int bottleneck_index = -1;
         std::array<StepTimingStage, 7> stages{};
     };
@@ -603,6 +604,7 @@ namespace geosun::splat::gui::telemetry {
         }
 
         out.valid = true;
+        out.effective_ips = (out.total_ms > 1e-6) ? (1000.0 / out.total_ms) : 0.0;
         double max_ms = -1.0;
         int max_idx = -1;
         for (size_t i = 0; i < out.stages.size(); ++i) {

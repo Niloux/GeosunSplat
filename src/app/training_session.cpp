@@ -223,6 +223,21 @@ namespace geosun::splat::app {
 
     TrainingTimingMetrics computeTrainingTiming(const TrainingStats& stats) noexcept {
         TrainingTimingMetrics out{};
+        if (stats.is_partitioned) {
+            if (stats.recent_iters_per_sec > 0.01 && std::isfinite(stats.recent_iters_per_sec)) {
+                out.effective_ips = stats.recent_iters_per_sec;
+                out.avg_ips = stats.recent_iters_per_sec;
+            }
+            if (stats.partition_eta_seconds.has_value() && std::isfinite(*stats.partition_eta_seconds)) {
+                out.eta_seconds = *stats.partition_eta_seconds;
+            } else {
+                const int remaining = stats.total_iterations - stats.iteration;
+                if (remaining > 0 && out.effective_ips > 0.01) {
+                    out.eta_seconds = static_cast<double>(remaining) / out.effective_ips;
+                }
+            }
+            return out;
+        }
         const int session_iters = std::max(0, stats.iteration - stats.session_start_iter);
         if (stats.elapsed_seconds > 0.05 && session_iters > 0) {
             out.avg_ips = static_cast<double>(session_iters) / stats.elapsed_seconds;
@@ -2608,9 +2623,15 @@ namespace geosun::splat::app {
             }();
             runner) {
             const auto part_snap = runner->snapshot();
+            const double now = steady_now_sec();
             if (part_snap.stage_epoch != last_partition_stage_epoch_) {
                 last_partition_stage_epoch_ = part_snap.stage_epoch;
                 resetTelemetryBuffers();
+                {
+                    std::lock_guard<std::mutex> slk(state_mutex_);
+                    clock_tracker_.reset(0);
+                    clock_tracker_.start(now);
+                }
                 {
                     std::lock_guard<std::mutex> tlk(telemetry_mutex_);
                     telemetry_series_label_ = part_snap.stage_label;
@@ -2618,12 +2639,23 @@ namespace geosun::splat::app {
                 }
                 training_render_dirty_.store(true);
             }
+            bool had_trainer = false;
+            bool actively_stepping = false;
+            bool tr_paused = false;
+            int iter = 0;
+            drain_scratch_.clear();
             runner->with_active_trainer([&](geosun::splat::training::Trainer& tr) {
-                const bool actively_stepping = tr.is_running() && !tr.is_paused();
-                const int iter = tr.get_current_iteration();
+                had_trainer = true;
+                tr_paused = tr.is_paused();
+                actively_stepping = tr.is_running() && !tr_paused;
+                iter = tr.get_current_iteration();
+                tr.drain_loss_telemetry(drain_scratch_);
+            });
+            if (had_trainer) {
                 {
                     std::lock_guard<std::mutex> lk(state_mutex_);
-                    if (runner->is_paused() || tr.is_paused()) {
+                    clock_tracker_.sampleProgress(now, iter, actively_stepping);
+                    if (runner->is_paused() || tr_paused) {
                         if (state_ == SessionState::Training) {
                             state_ = SessionState::Paused;
                         }
@@ -2635,12 +2667,11 @@ namespace geosun::splat::app {
                     last_render_dirty_iter_ = iter;
                     training_render_dirty_.store(true);
                 }
-                tr.drain_loss_telemetry(drain_scratch_);
                 if (!drain_scratch_.empty()) {
                     std::lock_guard<std::mutex> tlk(telemetry_mutex_);
                     appendLossSamplesLocked(drain_scratch_);
                 }
-            });
+            }
             return;
         }
 

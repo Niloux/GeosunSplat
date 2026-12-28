@@ -525,7 +525,8 @@ namespace geosun::splat::gui {
 
                 size_t free_b = 0, total_b = 0;
                 bool cuda_ok = false;
-                if (session.hasTrainer() && ctx.perf_snapshot.cuda_total_bytes > 0) {
+                const bool has_active_trainer = session.hasTrainer() || session.isPartitionTrainingActive();
+                if (has_active_trainer && ctx.perf_snapshot.cuda_total_bytes > 0) {
                     // Reuse Trainer::perf_snapshot()'s cudaMemGetInfo instead of stalling
                     // the CUDA driver twice every 0.5 s during active training.
                     free_b = static_cast<size_t>(ctx.perf_snapshot.cuda_free_bytes);
@@ -566,7 +567,7 @@ namespace geosun::splat::gui {
                                                ? static_cast<size_t>(dxgi_vram.budget_bytes)
                                                : ctx.perf_snapshot.dxgi_budget_bytes;
 
-                if (session.hasTrainer()) {
+                if (has_active_trainer) {
                     vin.model_bytes = ctx.perf_snapshot.model_bytes;
                     vin.optimizer_bytes = ctx.perf_snapshot.optimizer_bytes;
                     vin.arena_mapped_bytes = ctx.perf_snapshot.arena_bytes;
@@ -588,8 +589,12 @@ namespace geosun::splat::gui {
                             tb(sm->sb_params_raw()) + tb(sm->deleted());
                         standalone_splat_count = static_cast<int64_t>(sm->size());
                     }
+                    const size_t rad_pool_extra =
+                        (vmem.rad_pool_bytes > standalone_model_bytes)
+                            ? (vmem.rad_pool_bytes - standalone_model_bytes)
+                            : 0u;
                     vin.model_bytes = standalone_model_bytes;
-                    vin.prefetcher_viewer_bytes = viewer_bytes;
+                    vin.prefetcher_viewer_bytes = viewer_bytes + rad_pool_extra;
                     vin.splat_count = standalone_splat_count;
                     vin.is_training_model = false;
                 }

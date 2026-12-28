@@ -446,6 +446,30 @@ namespace {
         EXPECT_DOUBLE_EQ(explicit_res.min_block_extent_m, 20.0);
     }
 
+    TEST(GuiPartitionSessionTest, PartitionTimingUsesPartitionEtaAndDoesNotMixTotalElapsedIntoBlockIps) {
+        // In Stage 2 Block 3, total elapsed_seconds includes all prior stages/blocks (600 s),
+        // while block iteration starts at 0 (e.g. 200/8000). Dividing 200/600 would yield a bogus 0.33 it/s.
+        app::TrainingStats st{};
+        st.is_partitioned = true;
+        st.iteration = 200;
+        st.total_iterations = 8000;
+        st.elapsed_seconds = 600.0;
+        st.recent_iters_per_sec = 0.0;
+        st.partition_eta_seconds = 523.0;
+
+        const auto t0 = app::computeTrainingTiming(st);
+        EXPECT_DOUBLE_EQ(t0.effective_ips, 0.0);
+        ASSERT_TRUE(t0.eta_seconds.has_value());
+        EXPECT_NEAR(*t0.eta_seconds, 523.0, 1e-6);
+
+        // Once recent_iters_per_sec is sampled for the active block, effective_ips uses it while ETA stays partition-wide.
+        st.recent_iters_per_sec = 128.0;
+        const auto t1 = app::computeTrainingTiming(st);
+        EXPECT_NEAR(t1.effective_ips, 128.0, 1e-6);
+        ASSERT_TRUE(t1.eta_seconds.has_value());
+        EXPECT_NEAR(*t1.eta_seconds, 523.0, 1e-6);
+    }
+
     TEST(GuiPartitionSessionTest, PartitionedStartRunBuildsRadAndPublishesManifestAtomically) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {

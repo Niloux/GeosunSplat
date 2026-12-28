@@ -486,6 +486,56 @@ namespace geosun::splat::io {
         // Reserve 1 slot for pinned Chunk 0 whenever pool_slots_ > 1 so the fallback root is never evicted.
         const std::size_t max_cut_pages = (pool_slots_ > 1u) ? (pool_slots_ - 1u) : 1u;
 
+        // Memoized per-frame visibility & subtree-renderability queries.
+        // A page whose own slot was evicted after its finer children arrived is STILL renderable
+        // via its resident descendants; recognizing this avoids collapsing the cut back to coarse
+        // levels and prevents LRU ping-pong oscillation on 3+-level .rad trees.
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> visible_children_cache;
+        auto get_visible_children = [&](const std::uint32_t pid) -> const std::vector<std::uint32_t>& {
+            auto [it, inserted] = visible_children_cache.try_emplace(pid);
+            if (inserted) {
+                const auto& p = dir_.pages[pid];
+                if (p.child_count > 0u && p.first_child_page != 0xFFFFFFFFu) {
+                    it->second.reserve(p.child_count);
+                    for (std::uint32_t k = 0; k < p.child_count; ++k) {
+                        const std::uint32_t child_id = p.first_child_page + k;
+                        if (child_id < dir_.pages.size() &&
+                            page_in_view_cone(cam_pos, cam_fwd, cos_half_fov, dir_.pages[child_id])) {
+                            it->second.push_back(child_id);
+                        }
+                    }
+                }
+            }
+            return it->second;
+        };
+
+        std::vector<std::int8_t> renderable_memo(dir_.pages.size(), -1);
+        auto is_subtree_renderable = [&](auto&& self, const std::uint32_t pid) -> bool {
+            if (pid >= dir_.pages.size()) {
+                return false;
+            }
+            if (renderable_memo[pid] >= 0) {
+                return renderable_memo[pid] != 0;
+            }
+            if (page_to_slot_.contains(pid)) {
+                renderable_memo[pid] = 1;
+                return true;
+            }
+            const auto& vis = get_visible_children(pid);
+            if (vis.empty()) {
+                renderable_memo[pid] = 0;
+                return false;
+            }
+            for (const std::uint32_t cid : vis) {
+                if (!self(self, cid)) {
+                    renderable_memo[pid] = 0;
+                    return false;
+                }
+            }
+            renderable_memo[pid] = 1;
+            return true;
+        };
+
         // Top-down view-dependent LoD cut selection (counting ONLY view-cone-visible children against budget).
         std::vector<std::uint32_t> desired_cut;
         desired_cut.reserve(max_cut_pages);
@@ -493,20 +543,20 @@ namespace geosun::splat::io {
 
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> expanded_children;
         std::unordered_set<std::uint32_t> frontier_ready;
-        if (page_to_slot_.contains(root_id)) {
+        if (is_subtree_renderable(is_subtree_renderable, root_id)) {
             frontier_ready.insert(root_id);
         }
         std::size_t pending_parent_pins = 0u;
-        std::vector<std::uint32_t> visible_scratch;
         std::vector<std::uint32_t> best_visible;
-        bool best_all_vis_resident = false;
+        bool best_all_vis_renderable = false;
         bool has_unexpanded_refinable = false;
 
         for (;;) {
             std::size_t best_idx = desired_cut.size();
+            int best_tier = 0; // 3 = unroll evicted ancestor of resident subtree, 2 = zero-IO resident refine, 1 = stream new children
             double best_err_px = static_cast<double>(cfg_.target_pixel_error);
             best_visible.clear();
-            best_all_vis_resident = false;
+            best_all_vis_renderable = false;
 
             for (std::size_t i = 0; i < desired_cut.size(); ++i) {
                 const std::uint32_t pid = desired_cut[i];
@@ -521,41 +571,39 @@ namespace geosun::splat::io {
                     continue;
                 }
 
-                visible_scratch.clear();
-                for (std::uint32_t k = 0; k < p.child_count; ++k) {
-                    const std::uint32_t child_id = p.first_child_page + k;
-                    if (child_id < dir_.pages.size() &&
-                        page_in_view_cone(cam_pos, cam_fwd, cos_half_fov, dir_.pages[child_id])) {
-                        visible_scratch.push_back(child_id);
-                    }
-                }
-                if (visible_scratch.empty()) {
+                const auto& vis = get_visible_children(pid);
+                if (vis.empty()) {
                     continue;
                 }
-                bool all_vis_resident = true;
-                for (const std::uint32_t cid : visible_scratch) {
-                    if (!page_to_slot_.contains(cid)) {
-                        all_vis_resident = false;
+                const bool pid_resident = page_to_slot_.contains(pid);
+                bool all_vis_renderable = true;
+                for (const std::uint32_t cid : vis) {
+                    if (!is_subtree_renderable(is_subtree_renderable, cid)) {
+                        all_vis_renderable = false;
                         break;
                     }
                 }
+                const bool is_unroll_evicted = (!pid_resident && all_vis_renderable);
+
                 // Account for ALL cumulative fallback pins held while non-resident child batches stream in,
                 // guaranteeing `desired_set U pinned_ancestors` always fits inside `pool_slots_`.
-                const std::size_t extra_pin = (!all_vis_resident && pid != root_id) ? 1u : 0u;
-                if (desired_cut.size() - 1u + visible_scratch.size() + pending_parent_pins + extra_pin > max_cut_pages) {
+                const std::size_t extra_pin = (!all_vis_renderable && pid != root_id) ? 1u : 0u;
+                if (desired_cut.size() - 1u + vis.size() + pending_parent_pins + extra_pin > max_cut_pages) {
                     continue;
                 }
-                // Progressive resident-frontier refinement: only expand past a page once it AND its
-                // sibling group have atomically arrived, preventing premature grandchild thrashing.
-                if (!frontier_ready.contains(pid)) {
+                // Progressive resident-frontier refinement: only expand past a page once it (or its
+                // already-resident descendant cut) and its sibling group have atomically arrived.
+                if (!is_unroll_evicted && !frontier_ready.contains(pid)) {
                     has_unexpanded_refinable = true;
                     continue;
                 }
-                if (err_px > best_err_px) {
+                const int cand_tier = is_unroll_evicted ? 3 : (all_vis_renderable ? 2 : 1);
+                if (cand_tier > best_tier || (cand_tier == best_tier && err_px > best_err_px)) {
+                    best_tier = cand_tier;
                     best_err_px = err_px;
                     best_idx = i;
-                    best_visible = visible_scratch;
-                    best_all_vis_resident = all_vis_resident;
+                    best_visible = vis;
+                    best_all_vis_renderable = all_vis_renderable;
                 }
             }
             if (best_idx >= desired_cut.size()) {
@@ -563,12 +611,12 @@ namespace geosun::splat::io {
             }
             const std::uint32_t parent_id = desired_cut[best_idx];
             desired_cut.erase(desired_cut.begin() + static_cast<std::ptrdiff_t>(best_idx));
-            if (!best_all_vis_resident && parent_id != root_id) {
+            if (!best_all_vis_renderable && parent_id != root_id) {
                 ++pending_parent_pins;
             }
             for (const std::uint32_t child_id : best_visible) {
                 desired_cut.push_back(child_id);
-                if (best_all_vis_resident) {
+                if (best_all_vis_renderable) {
                     frontier_ready.insert(child_id);
                 }
             }
@@ -580,7 +628,7 @@ namespace geosun::splat::io {
             slots_[slot].lru_it = lru_slots_.begin();
         };
 
-        // Pin Chunk 0 + all desired_cut pages + any resident fallback ancestors for missing cut pages.
+        // Pin Chunk 0 + all desired_cut pages + the nearest resident fallback ancestor for each missing cut page.
         std::unordered_set<std::uint32_t> desired_set(desired_cut.begin(), desired_cut.end());
         std::unordered_set<std::uint32_t> pinned_ancestors;
         pinned_ancestors.insert(root_id);
@@ -602,6 +650,7 @@ namespace geosun::splat::io {
                     if (const auto ait = page_to_slot_.find(anc); ait != page_to_slot_.end()) {
                         pinned_ancestors.insert(anc);
                         touch_slot(ait->second);
+                        break; // Only the nearest resident ancestor is used as fallback by emit_cut().
                     }
                     anc = dir_.pages[anc].parent_page;
                 }

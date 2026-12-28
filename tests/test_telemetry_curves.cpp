@@ -209,3 +209,26 @@ TEST(TelemetryCurvesTest, LoadLossHistoryParsesDeduplicatesAndFiltersByMaxIter) 
     EXPECT_NEAR(recs[1].photo, 0.39f, 1e-5f);
     EXPECT_EQ(recs[1].active_splats, 2100000);
 }
+
+TEST(TelemetryCurvesTest, StepTimingSummaryIpsAndMsPerItAreReciprocallyConsistent) {
+    using namespace geosun::splat::gui::telemetry;
+
+    StepTimingInput in{};
+    in.gpu_valid = true;
+    in.raster_fwd_ms = 2.4;
+    in.raster_bwd_ms = 2.7;
+    in.loss_ms = 1.3;
+    in.optim_ms = 0.9;
+    in.densify_amortized_ms = 0.5;
+    in.gpu_step_total_ms = 7.3;
+    in.prefetch_wait_ms = 0.1;
+    // Observed wall step (10.0 ms = 100 it/s) exceeds GPU+densify+prefetch (7.9 ms) by 2.1 ms -> attributed to scheduling/contention.
+    in.wall_step_ms = 10.0;
+
+    const StepTimingSummary s = buildStepTimingSummary(in);
+    ASSERT_TRUE(s.valid);
+    EXPECT_NEAR(s.total_ms, 10.0, 1e-6);
+    EXPECT_NEAR(s.effective_ips, 100.0, 1e-6);
+    EXPECT_NEAR(s.effective_ips * s.total_ms, 1000.0, 1e-6);
+    EXPECT_NEAR(s.stages[6].ms, 2.1, 1e-6);
+}
