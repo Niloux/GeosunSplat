@@ -475,9 +475,9 @@ namespace geosun::splat::app {
             partition_runner_.reset();
             last_partition_snapshot_.reset();
             pending_rad_preview_.reset();
+            active_tiles_manifest_path_.clear();
         }
         pending_rad_preview_attach_.store(false, std::memory_order_release);
-        active_tiles_manifest_path_.clear();
         last_partition_stage_epoch_ = 0;
         standalone_splat_.reset();
         standalone_path_.clear();
@@ -528,8 +528,8 @@ namespace geosun::splat::app {
             partition_runner_.reset();
             last_partition_snapshot_.reset();
             pending_rad_preview_.reset();
+            active_tiles_manifest_path_.clear();
         }
-        active_tiles_manifest_path_.clear();
         standalone_splat_.reset();
         initial_pc_.reset();
         standalone_cameras_.clear();
@@ -1363,22 +1363,51 @@ namespace geosun::splat::app {
         return evaluateEffectivePartitionPolicy(mode, policy_default_max_cap).use_partitioning;
     }
 
-    geosun::splat::training::partition::PartitionRunConfig TrainingSession::resolvePartitionRunConfig(
+    geosun::splat::training::partition::PartitionRunConfig TrainingSession::resolvePartitionRunConfigForExtent(
+        const geosun::splat::core::param::TrainingParameters& params,
+        const geosun::splat::io::PartitionPolicyDecision& decision,
+        const glm::dvec3& scene_extent_m,
         const RunOptions& options,
-        std::string* note_out) const {
-        const auto decision = evaluateEffectivePartitionPolicy(options.partition_mode);
+        std::string* note_out) {
+        const auto base_cfg = geosun::splat::training::partition::build_partition_run_config(params, decision);
         auto cfg = options.partition_config_override.has_value()
                        ? *options.partition_config_override
-                       : geosun::splat::training::partition::build_partition_run_config(params_, decision);
-        if (options.partition_mode == PartitionRunMode::ForcePartition &&
-            !options.partition_config_override.has_value()) {
-            cfg = geosun::splat::training::partition::resolve_force_partition_config(
-                cfg, decision.estimated_scene_cap, scene_extent_m_, /*force_partition=*/true, note_out);
+                       : base_cfg;
+        if (options.partition_mode == PartitionRunMode::ForcePartition) {
+            const bool custom_geometry =
+                options.partition_config_lock_geometry ||
+                (options.partition_config_override.has_value() &&
+                 (cfg.force_block_count != 0u ||
+                  std::abs(cfg.min_block_extent_m - base_cfg.min_block_extent_m) > 1e-4 ||
+                  std::abs(cfg.halo_m - base_cfg.halo_m) > 1e-4));
+            if (!custom_geometry) {
+                const bool custom_splat_caps =
+                    options.partition_config_override.has_value() &&
+                    (cfg.target_block_splats != base_cfg.target_block_splats ||
+                     cfg.max_block_splats != base_cfg.max_block_splats);
+                const std::size_t saved_target = cfg.target_block_splats;
+                const std::size_t saved_max = cfg.max_block_splats;
+                cfg = geosun::splat::training::partition::resolve_force_partition_config(
+                    cfg, decision.estimated_scene_cap, scene_extent_m, /*force_partition=*/true, note_out);
+                if (custom_splat_caps) {
+                    cfg.target_block_splats = saved_target;
+                    cfg.max_block_splats = saved_max;
+                }
+            } else if (note_out) {
+                note_out->clear();
+            }
         } else if (note_out) {
             note_out->clear();
         }
         cfg.stitch_ply = options.auto_export_partition_ply;
         return cfg;
+    }
+
+    geosun::splat::training::partition::PartitionRunConfig TrainingSession::resolvePartitionRunConfig(
+        const RunOptions& options,
+        std::string* note_out) const {
+        const auto decision = evaluateEffectivePartitionPolicy(options.partition_mode);
+        return resolvePartitionRunConfigForExtent(params_, decision, scene_extent_m_, options, note_out);
     }
 
     std::optional<geosun::splat::training::partition::PartitionFingerprints>
@@ -1465,12 +1494,12 @@ namespace geosun::splat::app {
             error_out = "加载 .rad 预览模型返回空数据";
             return false;
         }
-        standalone_splat_ = *splat_ptr;
-        active_tiles_manifest_path_ = manifest_path;
         {
             std::lock_guard<std::mutex> lk(partition_runner_mutex_);
+            active_tiles_manifest_path_ = manifest_path;
             last_partition_snapshot_ = final_snapshot;
         }
+        standalone_splat_ = *splat_ptr;
         pending_rad_preview_attach_.store(true, std::memory_order_release);
         return true;
     }
@@ -1492,13 +1521,13 @@ namespace geosun::splat::app {
         }
         standalone_splat_.reset();
         standalone_cameras_.clear();
-        active_tiles_manifest_path_.clear();
         last_partition_stage_epoch_ = 0;
         {
             std::lock_guard<std::mutex> lk(partition_runner_mutex_);
             partition_runner_.reset();
             last_partition_snapshot_.reset();
             pending_rad_preview_.reset();
+            active_tiles_manifest_path_.clear();
         }
         pending_rad_preview_attach_.store(false, std::memory_order_release);
         geosun::splat::core::Tensor::trim_memory_pool();
@@ -1563,27 +1592,27 @@ namespace geosun::splat::app {
                 ScopedRunLogFile log_guard;
                 std::vector<std::string> warnings;
 
-                if (opts.save_log && !out_dir_snap.empty()) {
-                    if (const auto attached = RunArtifacts::attach_run_log(out_dir_snap, opts.overwrite_output); attached) {
-                        log_guard.attached = true;
-                    } else {
-                        LOG_WARN("Failed attaching partition run log: {}", attached.error());
-                        warnings.push_back("日志文件挂接失败: " + attached.error());
-                    }
-                }
-                if (opts.save_config && !out_dir_snap.empty()) {
-                    if (const auto cfg_res = RunArtifacts::save_run_config(out_dir_snap, run_params_snap); !cfg_res) {
-                        LOG_WARN("Failed saving training_config.json: {}", cfg_res.error());
-                        warnings.push_back("参数配置保存失败: " + cfg_res.error());
-                    }
-                }
-
                 std::expected<geosun::splat::training::partition::PartitionRunSummary, std::string> run_res =
                     std::unexpected("Partition run did not execute");
                 do {
+                    // Validate dataset fingerprint & resume safety before writing train.log or training_config.json.
                     if (const auto r = runner->prepare(stop_tok); !r) {
                         run_res = std::unexpected(r.error());
                         break;
+                    }
+                    if (opts.save_log && !out_dir_snap.empty()) {
+                        if (const auto attached = RunArtifacts::attach_run_log(out_dir_snap, opts.overwrite_output); attached) {
+                            log_guard.attached = true;
+                        } else {
+                            LOG_WARN("Failed attaching partition run log: {}", attached.error());
+                            warnings.push_back("日志文件挂接失败: " + attached.error());
+                        }
+                    }
+                    if (opts.save_config && !out_dir_snap.empty()) {
+                        if (const auto cfg_res = RunArtifacts::save_run_config(out_dir_snap, run_params_snap); !cfg_res) {
+                            LOG_WARN("Failed saving training_config.json: {}", cfg_res.error());
+                            warnings.push_back("参数配置保存失败: " + cfg_res.error());
+                        }
                     }
                     if (const auto r = runner->run_stage1(stop_tok); !r) {
                         run_res = std::unexpected(r.error());
@@ -1611,6 +1640,7 @@ namespace geosun::splat::app {
                 const bool user_stopped = stop_tok.stop_requested();
                 bool succeeded = false;
                 bool rad_loaded = false;
+                std::shared_ptr<geosun::splat::core::SplatData> loaded_rad_splat;
                 std::filesystem::path manifest_path;
                 std::filesystem::path rad_path;
                 std::vector<std::filesystem::path> exported_files;
@@ -1654,8 +1684,7 @@ namespace geosun::splat::app {
                             if (auto loaded = rad_loader.load(rad_path); loaded.has_value()) {
                                 if (auto* sp = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded->data);
                                     sp && *sp && (*sp)->size() > 0) {
-                                    std::lock_guard<std::mutex> plk(partition_runner_mutex_);
-                                    pending_rad_preview_ = *sp;
+                                    loaded_rad_splat = *sp;
                                     rad_loaded = true;
                                 } else {
                                     warnings.push_back("已生成 .rad，但预览加载返回空模型");
@@ -1694,6 +1723,11 @@ namespace geosun::splat::app {
                     last_partition_snapshot_ = final_snap;
                     if (!manifest_path.empty()) {
                         active_tiles_manifest_path_ = manifest_path;
+                    }
+                    if (succeeded && loaded_rad_splat) {
+                        pending_rad_preview_ = std::move(loaded_rad_splat);
+                    } else {
+                        rad_loaded = false;
                     }
                     partition_runner_.reset();
                 }
@@ -1923,8 +1957,8 @@ namespace geosun::splat::app {
             partition_runner_.reset();
             last_partition_snapshot_.reset();
             pending_rad_preview_.reset();
+            active_tiles_manifest_path_.clear();
         }
-        active_tiles_manifest_path_.clear();
         standalone_splat_.reset();
         standalone_cameras_.clear();
 
@@ -2299,9 +2333,9 @@ namespace geosun::splat::app {
             partition_runner_.reset();
             last_partition_snapshot_.reset();
             pending_rad_preview_.reset();
+            active_tiles_manifest_path_.clear();
         }
         pending_rad_preview_attach_.store(false, std::memory_order_release);
-        active_tiles_manifest_path_.clear();
         last_partition_stage_epoch_ = 0;
         if (!params_.dataset.data_path.empty()) {
             standalone_splat_.reset();
@@ -2557,7 +2591,7 @@ namespace geosun::splat::app {
             std::shared_ptr<geosun::splat::core::SplatData> ready_rad;
             {
                 std::lock_guard<std::mutex> plk(partition_runner_mutex_);
-                if (pending_rad_preview_) {
+                if (!partition_runner_ && pending_rad_preview_) {
                     ready_rad = std::move(pending_rad_preview_);
                 }
             }

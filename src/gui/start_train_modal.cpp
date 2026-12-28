@@ -33,6 +33,7 @@ namespace geosun::splat::gui {
             ctx.run_options.partition_mode = st.options_backup.partition_mode;
             ctx.run_options.partition_holdout_eval_views = st.options_backup.partition_holdout_eval_views;
             ctx.run_options.partition_config_override = st.options_backup.partition_config_override;
+            ctx.run_options.partition_config_lock_geometry = st.options_backup.partition_config_lock_geometry;
             st.conflict_attached_partition_resume = false;
         }
 
@@ -144,6 +145,16 @@ namespace geosun::splat::gui {
             st.was_open = false;
         }
     } // namespace
+
+    void apply_start_train_partition_mode(GuiAppContext& ctx, const app::PartitionRunMode chosen_mode) {
+        auto& st = ctx.start_train_modal;
+        restore_partition_backup_if_attached(ctx);
+        ctx.run_options.partition_mode = chosen_mode;
+        if (st.conflict_action == 3) {
+            st.conflict_action = 0;
+        }
+        refresh_dir_inspection(ctx, false);
+    }
 
     void open_start_train_modal(
         GuiAppContext& ctx,
@@ -324,9 +335,8 @@ namespace geosun::splat::gui {
                 int pmode = static_cast<int>(ctx.run_options.partition_mode);
                 const float seg_w = std::min(ImGui::GetContentRegionAvail().x, 300.0f * dpi);
                 if (theme::segmentedToggle("##ModalPartMode", kPartModes, 3, &pmode, 0.0f, nullptr, nullptr, seg_w)) {
-                    ctx.run_options.partition_mode = static_cast<app::PartitionRunMode>(std::clamp(pmode, 0, 2));
-                    restore_partition_backup_if_attached(ctx);
-                    refresh_dir_inspection(ctx, false);
+                    apply_start_train_partition_mode(
+                        ctx, static_cast<app::PartitionRunMode>(std::clamp(pmode, 0, 2)));
                 }
                 ImGui::EndDisabled();
 
@@ -456,6 +466,7 @@ namespace geosun::splat::gui {
                             }
                             if (pi.saved_run_config.has_value()) {
                                 ctx.run_options.partition_config_override = *pi.saved_run_config;
+                                ctx.run_options.partition_config_lock_geometry = true;
                                 if (pi.saved_holdout_eval_views.has_value()) {
                                     ctx.run_options.partition_holdout_eval_views = *pi.saved_holdout_eval_views;
                                 }

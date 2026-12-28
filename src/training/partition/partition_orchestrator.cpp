@@ -1312,6 +1312,31 @@ namespace geosun::splat::training::partition {
                     "choose a new output directory or clear partition_state");
             }
         }
+        {
+            std::error_code ec;
+            if (core::native_fs::is_directory(impl_->blocks_state_dir, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(impl_->blocks_state_dir, ec)) {
+                    if (ec) {
+                        break;
+                    }
+                    if (!entry.is_regular_file(ec)) {
+                        continue;
+                    }
+                    const std::string fname = core::path_to_utf8(entry.path().filename());
+                    if (!fname.starts_with("block_") || !fname.ends_with(".done.json")) {
+                        continue;
+                    }
+                    if (const auto blk_done = try_read_json(entry.path()); blk_done.has_value()) {
+                        if (const auto stored_ds = json_u64_field(*blk_done, "dataset_fingerprint");
+                            stored_ds.has_value() && *stored_ds != impl_->fp.dataset_fingerprint) {
+                            return fail(
+                                "Output directory contains partition block state from a different dataset; "
+                                "choose a new output directory or clear partition_state");
+                        }
+                    }
+                }
+            }
+        }
 
         {
             std::error_code ec;

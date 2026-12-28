@@ -231,7 +231,7 @@ namespace geosun::splat::gui {
         // else use in-memory session splats if non-RAD, else switch to file picker mode.
         {
             std::error_code ec;
-            const auto& active_manifest = ctx.session.activeTilesManifestPath();
+            const auto active_manifest = ctx.session.activeTilesManifestPath();
             if (!active_manifest.empty() && core::native_fs::is_regular_file(active_manifest, ec)) {
                 st.use_model_file = true;
                 write_path_buf(st.model_source_buf, active_manifest);

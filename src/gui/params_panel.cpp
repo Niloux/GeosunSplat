@@ -1242,6 +1242,7 @@ namespace geosun::splat::gui {
                                 run_options.partition_mode = app::PartitionRunMode::Auto;
                                 run_options.partition_holdout_eval_views = false;
                                 run_options.partition_config_override.reset();
+                                run_options.partition_config_lock_geometry = false;
                             }
                             if (ImGui::IsItemHovered())
                                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);

@@ -117,7 +117,9 @@ namespace geosun::splat::gui {
         has_unexported_result = false;
         output_dir_confirmed_for_scene = false;
         run_options.output_dir.clear();
+        run_options.partition_holdout_eval_views = false;
         run_options.partition_config_override.reset();
+        run_options.partition_config_lock_geometry = false;
         outliner_list_tab = 0;
         selected_partition_block_idx = -1;
         hovered_partition_block_idx = -1;

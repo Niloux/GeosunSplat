@@ -339,7 +339,15 @@ namespace geosun::splat::gui {
     }
 
     void CudaViewportRenderer::releaseRadPool() noexcept {
+        if (viewer_stream_ != nullptr) {
+            (void)cudaStreamSynchronize(viewer_stream_);
+            (void)cudaGetLastError();
+        }
         rad_streamer_.reset();
+        try {
+            geosun::splat::core::Tensor::trim_memory_pool();
+        } catch (...) {
+        }
     }
 
     ViewerGpuMemory CudaViewportRenderer::gpuMemoryBreakdown() const noexcept {

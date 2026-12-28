@@ -86,6 +86,7 @@ namespace geosun::splat::app {
         bool auto_build_rad_preview = true;
         bool auto_export_partition_ply = true;
         std::optional<geosun::splat::training::partition::PartitionRunConfig> partition_config_override;
+        bool partition_config_lock_geometry = false;
     };
 
     struct RunCompletionSummary {
@@ -529,6 +530,12 @@ namespace geosun::splat::app {
         [[nodiscard]] bool willUsePartitioning(
             PartitionRunMode mode,
             int policy_default_max_cap = 0) const;
+        [[nodiscard]] static geosun::splat::training::partition::PartitionRunConfig resolvePartitionRunConfigForExtent(
+            const geosun::splat::core::param::TrainingParameters& params,
+            const geosun::splat::io::PartitionPolicyDecision& decision,
+            const glm::dvec3& scene_extent_m,
+            const RunOptions& options,
+            std::string* note_out = nullptr);
         [[nodiscard]] geosun::splat::training::partition::PartitionRunConfig resolvePartitionRunConfig(
             const RunOptions& options,
             std::string* note_out = nullptr) const;
@@ -537,7 +544,8 @@ namespace geosun::splat::app {
         [[nodiscard]] std::optional<geosun::splat::training::partition::PartitionRuntimeSnapshot>
         partitionSnapshot() const;
         [[nodiscard]] bool isPartitionTrainingActive() const noexcept;
-        [[nodiscard]] const std::filesystem::path& activeTilesManifestPath() const noexcept {
+        [[nodiscard]] std::filesystem::path activeTilesManifestPath() const {
+            std::lock_guard<std::mutex> lk(partition_runner_mutex_);
             return active_tiles_manifest_path_;
         }
         [[nodiscard]] bool hasStreamingRadPreview() const noexcept;

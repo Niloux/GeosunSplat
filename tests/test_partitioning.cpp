@@ -1151,4 +1151,84 @@ namespace {
         EXPECT_EQ(runner.snapshot().phase, part::PartitionPhase::Failed);
     }
 
+    TEST(PartitioningTest, PrepareRejectsOrphanedBlockDoneFromDifferentDataset) {
+        ScopedTempDir tmp("orphaned_block_mismatch");
+        const fs::path ds_dir = tmp.path() / "mini_colmap";
+        const fs::path sparse_dir = ds_dir / "sparse" / "0";
+        const fs::path img_dir = ds_dir / "images";
+        std::error_code ec;
+        core::native_fs::create_directories(sparse_dir, ec);
+        core::native_fs::create_directories(img_dir, ec);
+
+        std::vector<std::uint8_t> rgb(16u * 16u * 3u, 128u);
+        std::string img_err;
+        ASSERT_TRUE(core::image_codecs::write_jpeg(
+            img_dir / "0001.jpg", rgb.data(), 16, 16, 3, 90, std::nullopt, img_err))
+            << img_err;
+
+        auto write_pod = [](std::ofstream& ofs, const auto& v) {
+            ofs.write(reinterpret_cast<const char*>(&v), sizeof(v));
+        };
+        {
+            std::ofstream ofs(sparse_dir / "cameras.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{1});
+            write_pod(ofs, std::uint32_t{1});
+            write_pod(ofs, std::int32_t{1});
+            write_pod(ofs, std::uint64_t{16});
+            write_pod(ofs, std::uint64_t{16});
+            for (const double p : {16.0, 16.0, 8.0, 8.0}) write_pod(ofs, p);
+            ASSERT_TRUE(ofs.good());
+        }
+        {
+            std::ofstream ofs(sparse_dir / "images.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{1});
+            write_pod(ofs, std::uint32_t{1});
+            for (const double q : {1.0, 0.0, 0.0, 0.0}) write_pod(ofs, q);
+            for (const double t : {0.0, 0.0, 0.0}) write_pod(ofs, t);
+            write_pod(ofs, std::uint32_t{1});
+            const char name[] = "0001.jpg";
+            ofs.write(name, sizeof(name));
+            write_pod(ofs, std::uint64_t{0});
+            ASSERT_TRUE(ofs.good());
+        }
+        {
+            std::ofstream ofs(sparse_dir / "points3D.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{1});
+            write_pod(ofs, std::uint64_t{1});
+            for (const double xyz : {0.0, 0.0, 5.0}) write_pod(ofs, xyz);
+            for (const std::uint8_t c : {std::uint8_t{120}, std::uint8_t{130}, std::uint8_t{140}}) {
+                write_pod(ofs, c);
+            }
+            write_pod(ofs, double{0.1});
+            write_pod(ofs, std::uint64_t{0});
+            ASSERT_TRUE(ofs.good());
+        }
+
+        // Seed ONLY an orphaned blocks/block_B0000.done.json from another dataset (no stage1_done / plan_meta).
+        const fs::path out_dir = tmp.path() / "out_orphan";
+        const fs::path blk_done = out_dir / "partition_state" / "blocks" / "block_B0000.done.json";
+        core::native_fs::create_directories(blk_done.parent_path(), ec);
+        {
+            std::ofstream ofs(blk_done, std::ios::binary | std::ios::trunc);
+            ofs << R"({"plan_hash":99,"dataset_fingerprint":42,"stage2_config_hash":7,"block_id":"B0000","core_splats":2,"total_splats":4})";
+            ASSERT_TRUE(ofs.good());
+        }
+
+        core::param::TrainingParameters run_params;
+        run_params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+        run_params.optimization.mask_mode = core::param::MaskMode::None;
+        run_params.optimization.use_depth_loss = false;
+        run_params.optimization.use_normal_loss = false;
+        run_params.dataset.data_path = ds_dir;
+        run_params.dataset.output_path = out_dir;
+        run_params.dataset.resize_factor = 1;
+        part::PartitionRunConfig cfg;
+
+        part::PartitionRunner runner(run_params, cfg);
+        const auto res = runner.prepare();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_NE(res.error().find("different dataset"), std::string::npos) << res.error();
+        EXPECT_FALSE(core::native_fs::exists(out_dir / "partition_state" / "run_config.json", ec));
+    }
+
 } // namespace

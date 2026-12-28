@@ -3,7 +3,9 @@
 
 #include "app/run_artifacts.hpp"
 #include "app/training_session.hpp"
+#include "core/image_codecs.hpp"
 #include "core/native_fs.hpp"
+#include "core/tensor.hpp"
 #include "io/formats/rad_lod_builder.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/tile_shard_format.hpp"
@@ -11,13 +13,22 @@
 #ifdef GSPLAT_ENABLE_MESH
 #include "mesh/io/tile_shard_store.hpp"
 #endif
+#include <cuda_runtime.h>
+#ifdef GSPLAT_ENABLE_GUI
+#include "gui/app_context.hpp"
+#include "gui/cuda_renderer.hpp"
+#include "gui/start_train_modal.hpp"
+#endif
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -322,5 +333,429 @@ namespace {
         EXPECT_TRUE(session.activeTilesManifestPath().empty());
         EXPECT_FALSE(session.partitionSnapshot().has_value());
     }
+
+    TEST(GuiPartitionSessionTest, ActiveTilesManifestPathReturnsByValueThreadSafely) {
+        // Must return by value under mutex lock rather than exposing an unsynchronized reference.
+        using ReturnT = decltype(std::declval<const app::TrainingSession&>().activeTilesManifestPath());
+        EXPECT_FALSE(std::is_reference_v<ReturnT>);
+
+        ScopedTempDir tmp("manifest_path_race_extra_long_directory_name_beyond_sso");
+        const fs::path shards_dir = tmp.path() / "shards";
+        std::error_code ec;
+        core::native_fs::create_directories(shards_dir, ec);
+        std::vector<io::DiffuseSplatRecord> recs(16);
+        for (std::size_t i = 0; i < recs.size(); ++i) {
+            recs[i].x = static_cast<float>(i) * 0.25f;
+            recs[i].scale[0] = recs[i].scale[1] = recs[i].scale[2] = -2.0f;
+            recs[i].opacity = 1.0f;
+        }
+        const fs::path shard_p = shards_dir / "block_B0000.gshard";
+        ASSERT_TRUE(io::write_gshard_atomic(shard_p, recs).has_value());
+        io::TileShardManifest manifest;
+        manifest.version = 1;
+        manifest.macro_tile_size_m = 50.0;
+        manifest.halo_m = 10.0;
+        manifest.world_min = glm::dvec3(0.0, 0.0, -1.0);
+        manifest.world_max = glm::dvec3(4.0, 4.0, 1.0);
+        manifest.total_core_splats = recs.size();
+        manifest.base_dir = tmp.path();
+        manifest.tiles.push_back(io::TileShardEntry{
+            .id = "B0000",
+            .core_min = manifest.world_min,
+            .core_max = manifest.world_max,
+            .halo_m = 10.0,
+            .total_splats = recs.size(),
+            .core_splats = recs.size(),
+            .file_path = shard_p,
+        });
+        const fs::path manifest_path = tmp.path() / "very_long_tiles_manifest_filename_for_heap_alloc.json";
+        ASSERT_TRUE(io::write_tile_shard_manifest_v1_atomic(manifest_path, manifest).has_value());
+        const fs::path rad_path = tmp.path() / "model.rad";
+        ASSERT_TRUE(io::build_rad_from_manifest(manifest_path, rad_path).has_value());
+
+        app::TrainingSession session;
+        part::PartitionRuntimeSnapshot snap;
+        snap.phase = part::PartitionPhase::Completed;
+        snap.manifest_path = manifest_path;
+        snap.rad_path = rad_path;
+
+        std::atomic<bool> stop{false};
+        std::thread reader([&session, &manifest_path, &stop]() {
+            while (!stop.load(std::memory_order_relaxed)) {
+                const fs::path p = session.activeTilesManifestPath();
+                if (!p.empty()) {
+                    EXPECT_EQ(p, manifest_path);
+                }
+            }
+        });
+        std::string err;
+        for (int i = 0; i < 12; ++i) {
+            ASSERT_TRUE(session.attachPartitionRadPreview(rad_path, manifest_path, snap, err)) << err;
+            ASSERT_TRUE(session.resetTraining(err)) << err;
+        }
+        stop.store(true, std::memory_order_relaxed);
+        reader.join();
+    }
+
+    TEST(GuiPartitionSessionTest, LabNonGeometryOverridePreservesForcePartitionShrinking) {
+        app::TrainingSession session;
+        app::RunOptions base_opts;
+        base_opts.partition_mode = app::PartitionRunMode::Auto;
+        part::PartitionRunConfig tweaked = session.resolvePartitionRunConfig(base_opts);
+        // Simulate Lab user tweaking only a non-geometry Stage-1 field while in Auto, then switching to ForcePartition.
+        tweaked.stage1_iterations = 6000u;
+
+        app::RunOptions force_opts;
+        force_opts.partition_mode = app::PartitionRunMode::ForcePartition;
+        force_opts.partition_config_override = tweaked;
+
+        const auto resolved = session.resolvePartitionRunConfig(force_opts);
+        EXPECT_EQ(resolved.stage1_iterations, 6000u);
+        EXPECT_EQ(resolved.force_block_count, 4u);
+
+        // On a 20 m scene, non-geometry Lab override must still trigger small-extent shrinking.
+        io::PartitionPolicyDecision dec;
+        dec.use_partitioning = true;
+        dec.estimated_scene_cap = 1'200'000u;
+        dec.single_gpu_max_cap = 2'000'000u;
+        std::string note;
+        const auto shrunk = app::TrainingSession::resolvePartitionRunConfigForExtent(
+            session.params(), dec, glm::dvec3(20.0, 20.0, 5.0), force_opts, &note);
+        EXPECT_EQ(shrunk.stage1_iterations, 6000u);
+        EXPECT_EQ(shrunk.force_block_count, 4u);
+        EXPECT_LT(shrunk.min_block_extent_m, 20.0);
+        EXPECT_LT(shrunk.halo_m, 10.0);
+        EXPECT_FALSE(note.empty());
+
+        // Exact-resume lock_geometry preserves saved Auto config (force_block_count=0, 20m/10m) verbatim under ForcePartition.
+        auto exact_resume_opts = force_opts;
+        exact_resume_opts.partition_config_lock_geometry = true;
+        const auto locked = app::TrainingSession::resolvePartitionRunConfigForExtent(
+            session.params(), dec, glm::dvec3(20.0, 20.0, 5.0), exact_resume_opts, &note);
+        EXPECT_EQ(locked.force_block_count, 0u);
+        EXPECT_DOUBLE_EQ(locked.min_block_extent_m, 20.0);
+        EXPECT_DOUBLE_EQ(locked.halo_m, 10.0);
+        EXPECT_TRUE(note.empty());
+
+        // Explicit user geometry override (force_block_count=6) is preserved untouched.
+        auto explicit_geom_opts = force_opts;
+        explicit_geom_opts.partition_config_override->force_block_count = 6u;
+        const auto explicit_res = app::TrainingSession::resolvePartitionRunConfigForExtent(
+            session.params(), dec, glm::dvec3(20.0, 20.0, 5.0), explicit_geom_opts, &note);
+        EXPECT_EQ(explicit_res.force_block_count, 6u);
+        EXPECT_DOUBLE_EQ(explicit_res.min_block_extent_m, 20.0);
+    }
+
+    TEST(GuiPartitionSessionTest, PartitionedStartRunBuildsRadAndPublishesManifestAtomically) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+            GTEST_SKIP() << "No CUDA device available";
+        }
+        ScopedTempDir tmp("session_e2e_rad_atomic");
+        const fs::path ds_dir = tmp.path() / "mini_colmap";
+        const fs::path sparse_dir = ds_dir / "sparse" / "0";
+        const fs::path img_dir = ds_dir / "images";
+        std::error_code ec;
+        core::native_fs::create_directories(sparse_dir, ec);
+        core::native_fs::create_directories(img_dir, ec);
+
+        std::vector<std::uint8_t> rgb(32u * 32u * 3u, 140u);
+        std::string img_err;
+        for (int v = 0; v < 4; ++v) {
+            ASSERT_TRUE(core::image_codecs::write_jpeg(
+                img_dir / std::format("{:04d}.jpg", v), rgb.data(), 32, 32, 3, 90, std::nullopt, img_err))
+                << img_err;
+        }
+        auto write_pod = [](std::ofstream& ofs, const auto& v) {
+            ofs.write(reinterpret_cast<const char*>(&v), sizeof(v));
+        };
+        {
+            std::ofstream ofs(sparse_dir / "cameras.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{1});
+            write_pod(ofs, std::uint32_t{1});
+            write_pod(ofs, std::int32_t{1});
+            write_pod(ofs, std::uint64_t{32});
+            write_pod(ofs, std::uint64_t{32});
+            for (const double p : {32.0, 32.0, 16.0, 16.0}) write_pod(ofs, p);
+            ASSERT_TRUE(ofs.good());
+        }
+        {
+            std::ofstream ofs(sparse_dir / "images.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{4});
+            for (int v = 0; v < 4; ++v) {
+                write_pod(ofs, std::uint32_t(v + 1));
+                for (const double q : {1.0, 0.0, 0.0, 0.0}) write_pod(ofs, q);
+                for (const double t : {static_cast<double>(v) * 0.2 - 0.3, 0.0, 3.0}) write_pod(ofs, t);
+                write_pod(ofs, std::uint32_t{1});
+                const std::string name = std::format("{:04d}.jpg", v);
+                ofs.write(name.c_str(), static_cast<std::streamsize>(name.size() + 1));
+                write_pod(ofs, std::uint64_t{0});
+            }
+            ASSERT_TRUE(ofs.good());
+        }
+        {
+            std::ofstream ofs(sparse_dir / "points3D.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{16});
+            for (std::uint64_t p = 0; p < 16; ++p) {
+                write_pod(ofs, p + 1);
+                write_pod(ofs, (static_cast<double>(p % 4) - 1.5) * 0.25);
+                write_pod(ofs, (static_cast<double>(p / 4) - 1.5) * 0.25);
+                write_pod(ofs, 0.0);
+                for (const std::uint8_t c : {std::uint8_t{120}, std::uint8_t{140}, std::uint8_t{160}}) {
+                    write_pod(ofs, c);
+                }
+                write_pod(ofs, double{0.1});
+                write_pod(ofs, std::uint64_t{0});
+            }
+            ASSERT_TRUE(ofs.good());
+        }
+
+        app::TrainingSession session;
+        std::string err;
+        ASSERT_TRUE(session.loadDataset(ds_dir, err, /*auto_load_config=*/false)) << err;
+        session.params().optimization.mask_mode = core::param::MaskMode::None;
+        session.params().optimization.use_depth_loss = false;
+        session.params().optimization.use_normal_loss = false;
+        session.params().optimization.bg_mode = core::param::BackgroundMode::SolidColor;
+
+        part::PartitionRunConfig cfg;
+        cfg.stage1_iterations = 2;
+        cfg.stage1_max_cap = 2000;
+        cfg.stage2_explicit_block_iters = 2;
+        cfg.stage2_min_block_iters = 2;
+        cfg.stage2_max_block_iters = 2;
+        cfg.min_cameras_per_block = 1;
+        cfg.stitch_ply = false;
+
+        app::RunOptions opts;
+        opts.output_dir = tmp.path() / "out_ok";
+        opts.output_stem = "micro";
+        opts.partition_mode = app::PartitionRunMode::ForcePartition;
+        opts.auto_build_rad_preview = true;
+        opts.auto_export_partition_ply = false;
+        opts.save_log = true;
+        opts.save_config = true;
+        opts.partition_config_override = cfg;
+        opts.partition_config_lock_geometry = true;
+        ASSERT_TRUE(session.start_run(opts, err)) << err;
+
+        bool saw_rad_attach = false;
+        app::RunCompletionSummary comp;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+        while (std::chrono::steady_clock::now() < deadline) {
+            session.pollUpdates(0.016);
+            if (session.consumePendingRadPreviewAttach() || session.hasStreamingRadPreview()) {
+                saw_rad_attach = true;
+                // Atomic completion publish invariant: by the time .rad preview is visible,
+                // runner must be cleared, manifest published, and snapshot terminal.
+                EXPECT_FALSE(session.isPartitionTrainingActive());
+                EXPECT_FALSE(session.activeTilesManifestPath().empty());
+                ASSERT_TRUE(session.partitionSnapshot().has_value());
+                EXPECT_EQ(session.partitionSnapshot()->phase, part::PartitionPhase::Completed);
+            }
+            comp = session.consume_run_completion();
+            if (comp.completed) {
+                session.pollUpdates(0.016);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_TRUE(comp.completed);
+        ASSERT_TRUE(comp.succeeded) << comp.error;
+        EXPECT_TRUE(comp.was_partitioned);
+        EXPECT_TRUE(comp.rad_preview_loaded);
+        EXPECT_TRUE(saw_rad_attach || session.hasStreamingRadPreview());
+        EXPECT_TRUE(session.hasStreamingRadPreview());
+        EXPECT_EQ(session.activeTilesManifestPath(), comp.manifest_path);
+        EXPECT_FALSE(session.isPartitionTrainingActive());
+        EXPECT_FALSE(session.isImageCompareAllowed());
+        EXPECT_TRUE(core::native_fs::is_regular_file(opts.output_dir / app::RunArtifacts::kRunLogFileName, ec));
+        EXPECT_TRUE(core::native_fs::is_regular_file(opts.output_dir / app::RunArtifacts::kConfigFileName, ec));
+    }
+
+    TEST(GuiPartitionSessionTest, StartPartitionedRunDoesNotWriteLogOrConfigOnDatasetMismatch) {
+        ScopedTempDir tmp("session_mismatch_no_pollute");
+        const fs::path ds_dir = tmp.path() / "mini_colmap";
+        const fs::path sparse_dir = ds_dir / "sparse" / "0";
+        const fs::path img_dir = ds_dir / "images";
+        std::error_code ec;
+        core::native_fs::create_directories(sparse_dir, ec);
+        core::native_fs::create_directories(img_dir, ec);
+
+        std::vector<std::uint8_t> rgb(16u * 16u * 3u, 128u);
+        std::string img_err;
+        ASSERT_TRUE(core::image_codecs::write_jpeg(
+            img_dir / "0001.jpg", rgb.data(), 16, 16, 3, 90, std::nullopt, img_err))
+            << img_err;
+
+        auto write_pod = [](std::ofstream& ofs, const auto& v) {
+            ofs.write(reinterpret_cast<const char*>(&v), sizeof(v));
+        };
+        {
+            std::ofstream ofs(sparse_dir / "cameras.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{1});
+            write_pod(ofs, std::uint32_t{1});
+            write_pod(ofs, std::int32_t{1});
+            write_pod(ofs, std::uint64_t{16});
+            write_pod(ofs, std::uint64_t{16});
+            for (const double p : {16.0, 16.0, 8.0, 8.0}) write_pod(ofs, p);
+            ASSERT_TRUE(ofs.good());
+        }
+        {
+            std::ofstream ofs(sparse_dir / "images.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{1});
+            write_pod(ofs, std::uint32_t{1});
+            for (const double q : {1.0, 0.0, 0.0, 0.0}) write_pod(ofs, q);
+            for (const double t : {0.0, 0.0, 0.0}) write_pod(ofs, t);
+            write_pod(ofs, std::uint32_t{1});
+            const char name[] = "0001.jpg";
+            ofs.write(name, sizeof(name));
+            write_pod(ofs, std::uint64_t{0});
+            ASSERT_TRUE(ofs.good());
+        }
+        {
+            std::ofstream ofs(sparse_dir / "points3D.bin", std::ios::binary);
+            write_pod(ofs, std::uint64_t{1});
+            write_pod(ofs, std::uint64_t{1});
+            for (const double xyz : {0.0, 0.0, 5.0}) write_pod(ofs, xyz);
+            for (const std::uint8_t c : {std::uint8_t{120}, std::uint8_t{130}, std::uint8_t{140}}) {
+                write_pod(ofs, c);
+            }
+            write_pod(ofs, double{0.1});
+            write_pod(ofs, std::uint64_t{0});
+            ASSERT_TRUE(ofs.good());
+        }
+
+        const fs::path out_dir = tmp.path() / "foreign_out";
+        const fs::path s1_done = out_dir / "partition_state" / "stage1" / "stage1_done.json";
+        core::native_fs::create_directories(s1_done.parent_path(), ec);
+        {
+            std::ofstream ofs(s1_done, std::ios::binary | std::ios::trunc);
+            ofs << R"({"version":2,"dataset_fingerprint":42,"stage1_config_hash":1,"coarse_splats":10,"scene_scale":1.0})";
+            ASSERT_TRUE(ofs.good());
+        }
+
+        app::TrainingSession session;
+        std::string err;
+        ASSERT_TRUE(session.loadDataset(ds_dir, err, /*auto_load_config=*/false)) << err;
+        session.params().optimization.mask_mode = core::param::MaskMode::None;
+        session.params().optimization.use_depth_loss = false;
+        session.params().optimization.use_normal_loss = false;
+
+        app::RunOptions opts;
+        opts.output_dir = out_dir;
+        opts.output_stem = "splats";
+        opts.partition_mode = app::PartitionRunMode::ForcePartition;
+        opts.overwrite_output = false;
+        opts.save_log = true;
+        opts.save_config = true;
+        ASSERT_TRUE(session.start_run(opts, err)) << err;
+
+        app::RunCompletionSummary comp;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < deadline) {
+            session.pollUpdates(0.016);
+            comp = session.consume_run_completion();
+            if (comp.completed) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ASSERT_TRUE(comp.completed);
+        EXPECT_FALSE(comp.succeeded);
+        EXPECT_NE(comp.error.find("different dataset"), std::string::npos) << comp.error;
+        EXPECT_FALSE(core::native_fs::exists(out_dir / app::RunArtifacts::kRunLogFileName, ec));
+        EXPECT_FALSE(core::native_fs::exists(out_dir / app::RunArtifacts::kConfigFileName, ec));
+    }
+
+#ifdef GSPLAT_ENABLE_GUI
+    namespace gui = geosun::splat::gui;
+
+    struct TestGuiHarness {
+        app::TrainingSession session;
+        gui::ViewportBridge viewport_bridge;
+        gui::D3D11Host host;
+        gui::CudaViewportRenderer renderer;
+        gui::CudaD3D11Texture viewport_tex;
+        gui::NavCamera nav;
+        gui::RenderSettings render_settings;
+        gui::UiState ui_state;
+        gui::theme::Fonts fonts;
+        gui::ParamsPanel params_panel;
+        gui::ImageComparePanel compare_panel;
+        std::string gpu_label = "TestGPU";
+        gui::GuiAppContext ctx{
+            session, viewport_bridge, host, renderer, viewport_tex,
+            nav, render_settings, ui_state, fonts, params_panel, compare_panel, gpu_label};
+    };
+
+    TEST(GuiPartitionSessionTest, StartTrainModalModeSwitchDetachesPartitionResumeCleanly) {
+        TestGuiHarness h;
+        h.ctx.start_train_modal.options_backup.partition_mode = app::PartitionRunMode::Auto;
+        h.ctx.start_train_modal.options_backup.partition_holdout_eval_views = false;
+        h.ctx.start_train_modal.options_backup.partition_config_override.reset();
+
+        // Simulate user having selected conflict_action == 3 ("继续分块续训") which attached backup state.
+        h.ctx.start_train_modal.conflict_action = 3;
+        h.ctx.start_train_modal.conflict_attached_partition_resume = true;
+        h.ctx.run_options.partition_mode = app::PartitionRunMode::ForcePartition;
+        h.ctx.run_options.partition_holdout_eval_views = true;
+        h.ctx.run_options.partition_config_override = part::PartitionRunConfig{};
+
+        gui::apply_start_train_partition_mode(h.ctx, app::PartitionRunMode::ForceSingle);
+
+        EXPECT_EQ(h.ctx.run_options.partition_mode, app::PartitionRunMode::ForceSingle);
+        EXPECT_EQ(h.ctx.start_train_modal.conflict_action, 0);
+        EXPECT_FALSE(h.ctx.start_train_modal.conflict_attached_partition_resume);
+        EXPECT_FALSE(h.ctx.run_options.partition_holdout_eval_views);
+        EXPECT_FALSE(h.ctx.run_options.partition_config_override.has_value());
+    }
+
+    TEST(GuiPartitionSessionTest, SceneResetClearsPartitionHoldoutAndOverrides) {
+        TestGuiHarness h;
+        h.ctx.run_options.partition_holdout_eval_views = true;
+        h.ctx.run_options.partition_config_override = part::PartitionRunConfig{};
+
+        h.ctx.clearViewportStateOnSceneReset();
+
+        EXPECT_FALSE(h.ctx.run_options.partition_holdout_eval_views);
+        EXPECT_FALSE(h.ctx.run_options.partition_config_override.has_value());
+    }
+
+    TEST(GuiPartitionSessionTest, ReleaseRadPoolTrimsCudaMemoryPool) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+            GTEST_SKIP() << "No CUDA device available";
+        }
+        core::Tensor::trim_memory_pool();
+
+        constexpr std::size_t kAllocElems = 16u * 1024u * 1024u; // 64 MiB float32
+        {
+            auto tmp_gpu = core::Tensor::empty({kAllocElems}, core::Device::CUDA, core::DataType::Float32);
+            ASSERT_TRUE(tmp_gpu.is_valid());
+        }
+        int dev = 0;
+        ASSERT_EQ(cudaGetDevice(&dev), cudaSuccess);
+        cudaMemPool_t pool = nullptr;
+        ASSERT_EQ(cudaDeviceGetDefaultMemPool(&pool, dev), cudaSuccess);
+        uint64_t used_before = 0;
+        uint64_t reserved_before = 0;
+        ASSERT_EQ(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used_before), cudaSuccess);
+        ASSERT_EQ(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved_before), cudaSuccess);
+        const uint64_t unused_before = (reserved_before > used_before) ? (reserved_before - used_before) : 0u;
+        ASSERT_GE(unused_before, 32u * 1024u * 1024u) << "Expected cached pool allocation before releaseRadPool()";
+
+        gui::CudaViewportRenderer renderer;
+        renderer.releaseRadPool();
+
+        uint64_t used_after = 0;
+        uint64_t reserved_after = 0;
+        ASSERT_EQ(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used_after), cudaSuccess);
+        ASSERT_EQ(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved_after), cudaSuccess);
+        const uint64_t unused_after = (reserved_after > used_after) ? (reserved_after - used_after) : 0u;
+        EXPECT_LT(unused_after, 32u * 1024u * 1024u)
+            << "releaseRadPool() left " << (unused_after / (1024u * 1024u)) << " MiB parked in CUDA memory pool";
+    }
+#endif
 
 } // namespace
