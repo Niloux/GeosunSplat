@@ -29,6 +29,10 @@
 #include <utility>
 #include <vector>
 
+namespace geosun::splat::io {
+    struct InitShardIndex;
+}
+
 namespace geosun::splat::training {
     class Trainer;
 }
@@ -200,6 +204,27 @@ namespace geosun::splat::training::partition {
     [[nodiscard]] PartitionRunConfig build_partition_run_config(
         const core::param::TrainingParameters& base_params,
         const io::PartitionPolicyDecision& decision);
+
+    // Computes floater-clipped scene bounds using camera parallax baseline margins and per-axis
+    // p0.5/p99.5 coarse point quantiles, always enclosing all camera centers +-2 m.
+    [[nodiscard]] std::pair<glm::dvec3, glm::dvec3> compute_robust_scene_bounds(
+        std::span<const glm::dvec3> coarse_pts,
+        std::span<const glm::dvec3> camera_centers);
+
+    // Reweights coarse density samples using init_shards tile counts and inserts deterministic
+    // sub-grid samples for empty-coarse tiles preserving each tile's true point-count weight.
+    void reweight_density_samples_with_init_shards(
+        const io::InitShardIndex& init_shards,
+        std::vector<DensitySample>& density_samples,
+        std::vector<glm::dvec3>& scene_sample_pts);
+
+    // Estimates total partition scene splats with ROI fraction scaling (clamped to [0.05, 1.0]) on c_geom.
+    [[nodiscard]] std::size_t estimate_partition_scene_splats(
+        std::uint64_t geom_point_count,
+        std::uint64_t init_point_count,
+        std::size_t train_camera_count,
+        double roi_frac,
+        std::size_t fallback_cap) noexcept;
 
     // Estimates the active (Core + interior Halo) splat multiplier for a block so Stage-2
     // compensates for the Halo skirt sharing the block's max_cap while staying within GPU limits.

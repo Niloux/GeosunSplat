@@ -1837,18 +1837,117 @@ namespace {
         }
     }
 
-    TEST(PartitioningTest, RunConfigV2RoundTripAndLegacyV1ResumeClassification) {
-        ScopedTempDir tmp("run_config_v2");
+    TEST(PartitioningTest, RobustSceneBoundsClipsStrayFloatersUsingParallaxBaselineGuard) {
+        std::vector<glm::dvec3> cams;
+        cams.reserve(40);
+        for (int iy = 0; iy < 5; ++iy) {
+            for (int ix = 0; ix < 8; ++ix) {
+                cams.emplace_back(
+                    static_cast<double>(ix) * (20.0 / 7.0),
+                    static_cast<double>(iy) * 5.0,
+                    1.7);
+            }
+        }
+
+        std::mt19937 rng(2026u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        std::vector<glm::dvec3> coarse_pts;
+        coarse_pts.reserve(2005);
+        for (int i = 0; i < 2000; ++i) {
+            coarse_pts.emplace_back(-10.0 + 40.0 * u01(rng), -10.0 + 40.0 * u01(rng), 8.0 * u01(rng));
+        }
+        for (int i = 0; i < 5; ++i) {
+            coarse_pts.emplace_back(600.0 + i, -500.0 - i, 300.0 + i);
+        }
+
+        const auto [bmin, bmax] = part::compute_robust_scene_bounds(coarse_pts, cams);
+        for (const auto& c : cams) {
+            EXPECT_LE(bmin.x, c.x - 2.0 + 1e-9);
+            EXPECT_LE(bmin.y, c.y - 2.0 + 1e-9);
+            EXPECT_LE(bmin.z, c.z - 2.0 + 1e-9);
+            EXPECT_GE(bmax.x, c.x + 2.0 - 1e-9);
+            EXPECT_GE(bmax.y, c.y + 2.0 - 1e-9);
+            EXPECT_GE(bmax.z, c.z + 2.0 - 1e-9);
+        }
+        EXPECT_GT(bmin.y, -100.0);
+        EXPECT_LT(bmax.x, 100.0);
+        EXPECT_LT(bmax.z, 100.0);
+
+        // Edge case: < 2 cameras falls back to minimum margin (25m XY, 15m Z) and clips far floaters.
+        const std::vector<glm::dvec3> one_cam = {{0.0, 0.0, 2.0}};
+        const std::vector<glm::dvec3> wide_pts = {{-500.0, 0.0, 0.0}, {0.0, 0.0, 2.0}, {500.0, 0.0, 200.0}};
+        const auto [omin, omax] = part::compute_robust_scene_bounds(wide_pts, one_cam);
+        EXPECT_GE(omin.x, -25.0 - 1e-9);
+        EXPECT_LE(omax.x, 25.0 + 1e-9);
+        EXPECT_LE(omax.z, 17.0 + 1e-9);
+    }
+
+    TEST(PartitioningTest, EmptyCoarseInitShardTilePreservesTrueWeightAndRoiScalesGeomCap) {
+        // 1. Two 50m tiles: tile (0,0) has 500k pts and 100 coarse samples;
+        //    tile (1,0) has 500k pts and 0 coarse samples.
+        io::InitShardIndex idx;
+        idx.tile_size_m = 50.0;
+        idx.world_min = {0.0, 0.0, 0.0};
+        idx.world_max = {100.0, 50.0, 10.0};
+        idx.total_points = 1'000'000u;
+        idx.tiles.push_back({0, 0, 0.0f, 10.0f, 500'000u});
+        idx.tiles.push_back({1, 0, 0.0f, 10.0f, 500'000u});
+
+        std::vector<part::DensitySample> density_samples;
+        std::vector<glm::dvec3> scene_sample_pts;
+        for (int i = 0; i < 100; ++i) {
+            const glm::dvec3 p(0.5 + 0.45 * static_cast<double>(i), 25.0, 5.0);
+            density_samples.push_back({p, 1.0});
+            scene_sample_pts.push_back(p);
+        }
+
+        part::reweight_density_samples_with_init_shards(idx, density_samples, scene_sample_pts);
+        ASSERT_EQ(density_samples.size(), scene_sample_pts.size());
+
+        std::size_t tile0_cnt = 0;
+        std::size_t tile1_cnt = 0;
+        double tile0_w = 0.0;
+        double tile1_w = 0.0;
+        for (const auto& s : density_samples) {
+            if (s.pos.x >= 0.0 && s.pos.x < 50.0 && s.pos.y >= 0.0 && s.pos.y < 50.0) {
+                ++tile0_cnt;
+                tile0_w += s.weight;
+            } else if (s.pos.x >= 50.0 && s.pos.x < 100.0 && s.pos.y >= 0.0 && s.pos.y < 50.0) {
+                ++tile1_cnt;
+                tile1_w += s.weight;
+            }
+        }
+        EXPECT_EQ(tile0_cnt, 100u);
+        EXPECT_GE(tile1_cnt, 2u);
+        EXPECT_LE(tile1_cnt, 64u);
+        EXPECT_GT(tile0_w, 0.0);
+        EXPECT_NEAR(tile1_w, tile0_w, tile0_w * 0.05);
+
+        // 2. ROI estimation scaling with 0.05 floor.
+        EXPECT_EQ(part::estimate_partition_scene_splats(10'000'000ULL, 0ULL, 5'000u, 0.10, 1'500'000u),
+                  3'000'000u);
+        EXPECT_EQ(part::estimate_partition_scene_splats(10'000'000ULL, 0ULL, 5'000u, 0.0, 1'500'000u),
+                  1'500'000u);
+        EXPECT_EQ(part::estimate_partition_scene_splats(10'000'000ULL, 0ULL, 5'000u, 1.0, 1'500'000u),
+                  30'000'000u);
+    }
+
+    TEST(PartitioningTest, RunConfigV3RoundTripAndLegacyV1V2ResumeClassification) {
+        ScopedTempDir tmp("run_config_v3");
         const fs::path state_dir = tmp.path() / "partition_state";
         const fs::path s1_dir = state_dir / "stage1";
         std::error_code ec;
         core::native_fs::create_directories(s1_dir, ec);
 
-        // 1. v2 save/load round-trip succeeds.
+        // 1. v3 save/load round-trip succeeds and preserves Task 1 fields.
         part::PartitionRunConfig cfg;
         cfg.stage1_iterations = 12'345u;
         cfg.max_proxy_splats = 420'000u;
         cfg.seam_guard_band_m = 2.5f;
+        cfg.adaptive_halo = false;
+        cfg.assign_render_max_width = 512;
+        cfg.camera_cumulative_vis_stop = 0.90;
+        cfg.camera_max_range_m = 75.0;
         const fs::path rc_path = state_dir / "run_config.json";
         ASSERT_TRUE(part::save_partition_run_config_atomic(rc_path, cfg, true).has_value());
         const auto loaded = part::load_partition_run_config(rc_path);
@@ -1857,12 +1956,13 @@ namespace {
         EXPECT_EQ(loaded->config.stage1_iterations, 12'345u);
         EXPECT_EQ(loaded->config.max_proxy_splats, 420'000u);
         EXPECT_FLOAT_EQ(loaded->config.seam_guard_band_m, 2.5f);
+        EXPECT_FALSE(loaded->config.adaptive_halo);
+        EXPECT_EQ(loaded->config.assign_render_max_width, 512);
+        EXPECT_DOUBLE_EQ(loaded->config.camera_cumulative_vis_stop, 0.90);
+        EXPECT_DOUBLE_EQ(loaded->config.camera_max_range_m, 75.0);
 
-        // 2. Legacy v1 run_config.json is rejected by load_partition_run_config directly,
-        //    but classified uniformly as InvalidateAll (same dataset) / DatasetMismatch (different dataset)
-        //    by inspect_partition_state_dir.
         core::param::TrainingParameters params;
-        params.dataset.data_path = tmp.path() / "ds_v1";
+        params.dataset.data_path = tmp.path() / "ds_v3";
         const std::vector<std::string> cams = {"L/0001.JPG", "R/0001.JPG"};
         const auto fp_same = part::compute_partition_fingerprints(params, cfg, cams);
 
@@ -1870,6 +1970,8 @@ namespace {
         params_other.dataset.data_path = tmp.path() / "ds_other";
         const auto fp_other = part::compute_partition_fingerprints(params_other, cfg, cams);
 
+        // 2. Legacy v1 run_config.json is rejected by load_partition_run_config directly,
+        //    but classified uniformly as InvalidateAll (same dataset) / DatasetMismatch (different dataset).
         {
             std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
             out << R"({"version":1,"stage2_bilateral_mode":1,"stage1_iterations":10000})";
@@ -1883,33 +1985,100 @@ namespace {
                 << ",\"stage1_config_hash\":12345}";
         }
 
-        const auto insp_same = part::inspect_partition_state_dir(tmp.path(), fp_same);
-        EXPECT_EQ(insp_same.compat, part::PartitionResumeCompat::InvalidateAll);
-        EXPECT_FALSE(insp_same.has_saved_run_config);
-        EXPECT_FALSE(insp_same.saved_run_config.has_value());
+        const auto insp_v1_same = part::inspect_partition_state_dir(tmp.path(), fp_same);
+        EXPECT_EQ(insp_v1_same.compat, part::PartitionResumeCompat::InvalidateAll);
+        EXPECT_FALSE(insp_v1_same.has_saved_run_config);
+        EXPECT_FALSE(insp_v1_same.saved_run_config.has_value());
 
-        const auto insp_no_fp = part::inspect_partition_state_dir(tmp.path(), std::nullopt);
-        EXPECT_EQ(insp_no_fp.compat, part::PartitionResumeCompat::InvalidateAll);
-        EXPECT_FALSE(insp_no_fp.has_saved_run_config);
+        const auto insp_v1_no_fp = part::inspect_partition_state_dir(tmp.path(), std::nullopt);
+        EXPECT_EQ(insp_v1_no_fp.compat, part::PartitionResumeCompat::InvalidateAll);
+        EXPECT_FALSE(insp_v1_no_fp.has_saved_run_config);
 
-        const auto insp_other = part::inspect_partition_state_dir(tmp.path(), fp_other);
-        EXPECT_EQ(insp_other.compat, part::PartitionResumeCompat::DatasetMismatch);
+        EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_other).compat,
+                  part::PartitionResumeCompat::DatasetMismatch);
 
-        // 3. Unknown version (including 64-bit value wrapping to 1 in 32-bit) or malformed JSON returns Corrupted.
+        // 3. Review Focus #5 — Legacy v2 run_config.json (valid stage1_done + coarse_model +
+        //    global_appearance + plan):
         {
             std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
-            out << R"({"version":99})";
+            out << R"({"version":2,"stage1_iterations":10000,"halo_m":10.0})";
         }
-        EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
-                  part::PartitionResumeCompat::Corrupted);
+        EXPECT_FALSE(part::load_partition_run_config(rc_path).has_value());
 
+        // Without valid coarse_model/global_appearance (stage1_done == false), no-fp & same-fp -> InvalidateAll.
+        const auto insp_v2_no_s1 = part::inspect_partition_state_dir(tmp.path(), std::nullopt);
+        EXPECT_EQ(insp_v2_no_s1.compat, part::PartitionResumeCompat::InvalidateAll);
+        EXPECT_FALSE(insp_v2_no_s1.has_saved_run_config);
+
+        // Populate complete Stage-1 artifacts + partition plan.
+        const std::vector<io::DiffuseSplatRecord> dummy_recs(4);
+        ASSERT_TRUE(io::write_gshard_atomic(s1_dir / "coarse_model.gshard", dummy_recs).has_value());
         {
-            std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
-            out << R"({"version":4294967297})"; // (1LL << 32) + 1 must not truncate to version 1
+            std::ofstream out(core::native_fs::native_path(s1_dir / "global_appearance.gsb"),
+                              std::ios::binary | std::ios::trunc);
+            out << "GSAP";
         }
-        EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
-                  part::PartitionResumeCompat::Corrupted);
+        part::PartitionPlan plan;
+        plan.world_min = {0.0, 0.0, 0.0};
+        plan.world_max = {40.0, 20.0, 10.0};
+        plan.halo_m = 10.0;
+        part::PartitionBlock blk;
+        blk.id = "B0000";
+        blk.core_min = plan.world_min;
+        blk.core_max = plan.world_max;
+        blk.halo_min = plan.world_min;
+        blk.halo_max = plan.world_max;
+        blk.halo_m = 10.0;
+        plan.blocks.push_back(blk);
+        plan.plan_hash = part::compute_partition_plan_hash(plan);
+        ASSERT_TRUE(part::save_partition_plan_atomic(state_dir / "partition_plan.json", plan).has_value());
+        {
+            std::ofstream out(core::native_fs::native_path(state_dir / "partition_plan_meta.json"),
+                              std::ios::binary | std::ios::trunc);
+            out << R"({"version":1,"dataset_fingerprint":)" << fp_same.dataset_fingerprint
+                << R"(,"stage1_config_hash":)" << fp_same.stage1_config_hash
+                << R"(,"plan_config_hash":)" << fp_same.plan_config_hash
+                << R"(,"plan_hash":)" << plan.plan_hash << "}";
+        }
 
+        // Mismatched stage1_config_hash -> InvalidateAll, has_saved_run_config == false.
+        const auto insp_v2_s1_mismatch = part::inspect_partition_state_dir(tmp.path(), fp_same);
+        EXPECT_EQ(insp_v2_s1_mismatch.compat, part::PartitionResumeCompat::InvalidateAll);
+        EXPECT_FALSE(insp_v2_s1_mismatch.has_saved_run_config);
+        EXPECT_FALSE(insp_v2_s1_mismatch.saved_run_config.has_value());
+
+        // Matching stage1_config_hash -> PartialInvalidatePlan, has_saved_run_config == false
+        // (even if plan_config_hash happened to match).
+        {
+            std::ofstream out(core::native_fs::native_path(s1_dir / "stage1_done.json"),
+                              std::ios::binary | std::ios::trunc);
+            out << R"({"version":2,"dataset_fingerprint":)" << fp_same.dataset_fingerprint
+                << R"(,"stage1_config_hash":)" << fp_same.stage1_config_hash
+                << R"(,"coarse_splats":4,"scene_scale":1.0})";
+        }
+        const auto insp_v2_s1_match = part::inspect_partition_state_dir(tmp.path(), fp_same);
+        EXPECT_EQ(insp_v2_s1_match.compat, part::PartitionResumeCompat::PartialInvalidatePlan);
+        EXPECT_FALSE(insp_v2_s1_match.has_saved_run_config);
+        EXPECT_FALSE(insp_v2_s1_match.saved_run_config.has_value());
+
+        const auto insp_v2_no_fp_s1_done = part::inspect_partition_state_dir(tmp.path(), std::nullopt);
+        EXPECT_EQ(insp_v2_no_fp_s1_done.compat, part::PartitionResumeCompat::PartialInvalidatePlan);
+        EXPECT_FALSE(insp_v2_no_fp_s1_done.has_saved_run_config);
+
+        // Different dataset -> DatasetMismatch.
+        const auto insp_v2_other = part::inspect_partition_state_dir(tmp.path(), fp_other);
+        EXPECT_EQ(insp_v2_other.compat, part::PartitionResumeCompat::DatasetMismatch);
+        EXPECT_FALSE(insp_v2_other.has_saved_run_config);
+
+        // 4. Unknown / overflow versions and malformed JSON return Corrupted.
+        for (const std::string bad_ver : {"0", "4", "99", "4294967297", "4294967298", "-1"}) {
+            std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
+            out << R"({"version":)" << bad_ver << "}";
+            out.close();
+            EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
+                      part::PartitionResumeCompat::Corrupted)
+                << "version=" << bad_ver;
+        }
         {
             std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
             out << "{not valid json";
@@ -1917,7 +2086,37 @@ namespace {
         EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
                   part::PartitionResumeCompat::Corrupted);
 
-        // 4. Appearance and background switches invalidate Stage-1 and Stage-2 fingerprints so
+        // 5. New fingerprint fields isolate plan vs stage2 changes cleanly.
+        {
+            part::PartitionRunConfig c_base;
+            const auto fp0 = part::compute_partition_fingerprints(params, c_base, cams);
+
+            part::PartitionRunConfig c_ah = c_base;
+            c_ah.adaptive_halo = !c_base.adaptive_halo;
+            const auto fp_ah = part::compute_partition_fingerprints(params, c_ah, cams);
+            EXPECT_EQ(fp_ah.dataset_fingerprint, fp0.dataset_fingerprint);
+            EXPECT_EQ(fp_ah.stage1_config_hash, fp0.stage1_config_hash);
+            EXPECT_NE(fp_ah.plan_config_hash, fp0.plan_config_hash);
+            EXPECT_EQ(fp_ah.stage2_config_hash, fp0.stage2_config_hash);
+
+            auto check_s2_only = [&](auto mutate) {
+                part::PartitionRunConfig cm = c_base;
+                mutate(cm);
+                const auto fpm = part::compute_partition_fingerprints(params, cm, cams);
+                EXPECT_EQ(fpm.dataset_fingerprint, fp0.dataset_fingerprint);
+                EXPECT_EQ(fpm.stage1_config_hash, fp0.stage1_config_hash);
+                EXPECT_EQ(fpm.plan_config_hash, fp0.plan_config_hash);
+                EXPECT_NE(fpm.stage2_config_hash, fp0.stage2_config_hash);
+            };
+            check_s2_only([](part::PartitionRunConfig& c) { c.assign_render_max_width = 512; });
+            check_s2_only([](part::PartitionRunConfig& c) { c.camera_cumulative_vis_stop = 0.70; });
+            check_s2_only([](part::PartitionRunConfig& c) { c.camera_max_range_m = 60.0; });
+            check_s2_only([](part::PartitionRunConfig& c) { c.camera_tau_vis = 0.12; });
+            check_s2_only([](part::PartitionRunConfig& c) { c.max_blocks_per_camera = 6u; });
+            check_s2_only([](part::PartitionRunConfig& c) { c.min_cameras_per_block = 32u; });
+        }
+
+        // 6. Appearance and background switches invalidate Stage-1 and Stage-2 fingerprints so
         //    switching between PPISP-only / full bilateral / SolidColor / Skybox cannot ExactResume.
         core::param::TrainingParameters p_base = params;
         p_base.optimization.use_exposure_correction = true;
