@@ -20,6 +20,7 @@ namespace geosun::splat::io {
     struct PartitionPolicyDecision {
         bool use_partitioning = false;
         double vram_gb = 12.0;
+        uint64_t train_images = 0;
         uint64_t estimated_scene_cap = 0;
         uint64_t single_gpu_max_cap = 0;
         uint64_t target_block_splats = 4'000'000ULL;

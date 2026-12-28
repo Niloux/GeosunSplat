@@ -93,7 +93,7 @@ namespace geosun::splat::training::partition {
 
         // Stage-2 per-block training controls
         bool enable_frozen_proxy = true;
-        std::size_t max_proxy_splats = 350'000u;
+        std::size_t max_proxy_splats = 500'000u;
         // Default to Disabled (Frozen global Stage-1 PPISP + Skybox only): empirical ablation on
         // real dual-fisheye scenes proved per-block bilateral grids still leak +ΔEV/-ΔEV shifts
         // across in-block vs exterior-proxy pixels (-1.34 dB on uncompensated PLY eval).
@@ -101,9 +101,9 @@ namespace geosun::splat::training::partition {
         float seam_guard_band_m = 2.0f;
         float seam_guard_max_sigma_m = 0.25f;
         // Linear iteration budget per block: clamp(round(iters_per_cam * |C_b|), min, max)
-        double stage2_iters_per_camera = 18.0;
+        double stage2_iters_per_camera = 25.0;
         std::size_t stage2_min_block_iters = 8'000u;
-        std::size_t stage2_max_block_iters = 35'000u;
+        std::size_t stage2_max_block_iters = 60'000u;
         std::size_t stage2_explicit_block_iters = 0u; // 0 = adaptive linear
 
         // Optional output controls
@@ -207,6 +207,10 @@ namespace geosun::splat::training::partition {
     [[nodiscard]] PartitionRunConfig build_partition_run_config(
         const core::param::TrainingParameters& base_params,
         const io::PartitionPolicyDecision& decision);
+
+    // Estimates the active (Core + interior Halo) splat multiplier for a block so Stage-2
+    // compensates for the Halo skirt sharing the block's max_cap while staying within GPU limits.
+    [[nodiscard]] double compute_block_halo_cap_multiplier(const PartitionBlock& block) noexcept;
 
     // Adjusts config for explicit ForcePartition requests (never modifies Auto mode).
     // On small-extent scenes (< 2*max(20m, 2*halo)), shrinks min_block_extent_m/halo_m down to

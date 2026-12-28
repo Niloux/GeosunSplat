@@ -1231,4 +1231,101 @@ namespace {
         EXPECT_FALSE(core::native_fs::exists(out_dir / "partition_state" / "run_config.json", ec));
     }
 
+    TEST(PartitioningTest, QualityFirstVramTiersStageBudgetsAndHaloMultiplier) {
+        core::param::TrainingParameters params;
+        params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+
+        io::SceneBundle huge_bundle;
+        huge_bundle.registered_images = 15'000;
+        huge_bundle.geom_point_count = 30'000'000;
+
+        auto eval_tier = [&](const double vram_gb) {
+            io::ScenePolicyOptions opts;
+            opts.vram_gb_override = vram_gb;
+            return io::evaluate_partition_policy(params, huge_bundle, opts);
+        };
+
+        // 1. VRAM-tiered per-block splat capacities preserve 8 GB safety redline while relaxing >=12 GB.
+        const auto d8 = eval_tier(8.0);
+        EXPECT_TRUE(d8.use_partitioning);
+        EXPECT_EQ(d8.train_images, 15'000ULL);
+        EXPECT_EQ(d8.target_block_splats, 4'000'000ULL);
+        EXPECT_EQ(d8.max_block_splats, 5'000'000ULL);
+
+        const auto d12 = eval_tier(12.0);
+        EXPECT_EQ(d12.target_block_splats, 5'500'000ULL);
+        EXPECT_EQ(d12.max_block_splats, 6'900'000ULL);
+
+        const auto d16 = eval_tier(15.99); // real 16 GB GPUs report ~15.99 GiB via CUDA
+        EXPECT_EQ(d16.target_block_splats, 7'000'000ULL);
+        EXPECT_EQ(d16.max_block_splats, 8'800'000ULL);
+
+        const auto d24 = eval_tier(23.99);
+        EXPECT_EQ(d24.target_block_splats, 10'000'000ULL);
+        EXPECT_EQ(d24.max_block_splats, 12'500'000ULL);
+
+        // 2. Stage-1 & Stage-2 budgets scale cleanly by VRAM and image count.
+        {
+            core::param::TrainingParameters large_params = params;
+            large_params.optimization.iterations = 120'000;
+            const auto cfg8 = part::build_partition_run_config(large_params, d8);
+            EXPECT_EQ(cfg8.stage1_max_cap, 2'000'000u);
+            EXPECT_EQ(cfg8.stage1_iterations, 35'000u); // 2.5 * 15,000 = 37.5k -> clamped to 35k
+            EXPECT_EQ(cfg8.max_proxy_splats, 500'000u);
+            EXPECT_DOUBLE_EQ(cfg8.stage2_iters_per_camera, 25.0);
+            EXPECT_EQ(cfg8.stage2_min_block_iters, 8'000u);
+            EXPECT_EQ(cfg8.stage2_max_block_iters, 60'000u);
+
+            const auto cfg16 = part::build_partition_run_config(large_params, d16);
+            EXPECT_EQ(cfg16.stage1_max_cap, 3'500'000u);
+            EXPECT_EQ(cfg16.max_proxy_splats, 600'000u);
+
+            const auto cfg24 = part::build_partition_run_config(large_params, d24);
+            EXPECT_EQ(cfg24.stage1_max_cap, 4'000'000u);
+            EXPECT_EQ(cfg24.stage1_iterations, 35'000u);
+            EXPECT_EQ(cfg24.max_proxy_splats, 600'000u);
+        }
+        {
+            io::SceneBundle small_bundle;
+            small_bundle.registered_images = 300;
+            small_bundle.geom_point_count = 1'000'000;
+            io::ScenePolicyOptions opts;
+            opts.vram_gb_override = 8.0;
+            const auto ds = io::evaluate_partition_policy(params, small_bundle, opts);
+            core::param::TrainingParameters small_params = params;
+            small_params.optimization.iterations = 24'000;
+            const auto cfg_small = part::build_partition_run_config(small_params, ds);
+            EXPECT_EQ(cfg_small.stage1_iterations, 10'000u); // floor
+        }
+
+        // 3. Halo area budget multiplier only counts interior neighbor faces and clamps safely.
+        {
+            part::PartitionBlock blk;
+            blk.core_min = glm::dvec3(0.0, 0.0, 0.0);
+            blk.core_max = glm::dvec3(50.0, 50.0, 20.0);
+            blk.halo_min = glm::dvec3(-10.0, -10.0, -2.0);
+            blk.halo_max = glm::dvec3(60.0, 60.0, 22.0);
+            blk.halo_m = 10.0;
+            // Isolated single block (no neighbors) -> exact 1.0
+            EXPECT_DOUBLE_EQ(part::compute_block_halo_cap_multiplier(blk), 1.0);
+
+            // Corner block (2 interior XY neighbors on 50x50m, 10m halo) -> (60/50)^2 = 1.44
+            blk.has_neighbor_x_pos = true;
+            blk.has_neighbor_y_pos = true;
+            EXPECT_NEAR(part::compute_block_halo_cap_multiplier(blk), 1.44, 1e-9);
+
+            // Interior block (4 interior XY neighbors on 50x50m, 10m halo) -> (70/50)^2 = 1.96 -> clamped 1.65
+            blk.has_neighbor_x_neg = true;
+            blk.has_neighbor_y_neg = true;
+            EXPECT_DOUBLE_EQ(part::compute_block_halo_cap_multiplier(blk), 1.65);
+
+            // Zero halo or non-finite halo bounds -> safe fallback 1.0
+            blk.halo_m = 0.0;
+            EXPECT_DOUBLE_EQ(part::compute_block_halo_cap_multiplier(blk), 1.0);
+            blk.halo_m = 10.0;
+            blk.halo_min.x = std::numeric_limits<double>::quiet_NaN();
+            EXPECT_DOUBLE_EQ(part::compute_block_halo_cap_multiplier(blk), 1.0);
+        }
+    }
+
 } // namespace

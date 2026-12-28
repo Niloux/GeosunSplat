@@ -19,7 +19,7 @@
 namespace geosun::splat::training::partition {
 
     struct CoarseProxyConfig {
-        std::size_t max_proxy_splats = 350'000u;
+        std::size_t max_proxy_splats = 500'000u;
         double near_band_m = 25.0;
         double mid_band_m = 80.0;
         double near_quota_share = 0.50;

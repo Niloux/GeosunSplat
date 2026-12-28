@@ -497,6 +497,48 @@ namespace geosun::splat::training::partition {
 
     } // namespace
 
+    double compute_block_halo_cap_multiplier(const PartitionBlock& block) noexcept {
+        if (!(block.halo_m > 0.0) || !std::isfinite(block.halo_m)) {
+            return 1.0;
+        }
+        const double core_dx = block.core_max.x - block.core_min.x;
+        const double core_dy = block.core_max.y - block.core_min.y;
+        const double core_dz = block.core_max.z - block.core_min.z;
+        if (!(core_dx > 1e-3 && core_dy > 1e-3 && core_dz > 1e-3) ||
+            !std::isfinite(core_dx) || !std::isfinite(core_dy) || !std::isfinite(core_dz) ||
+            !std::isfinite(block.halo_min.x) || !std::isfinite(block.halo_max.x) ||
+            !std::isfinite(block.halo_min.y) || !std::isfinite(block.halo_max.y) ||
+            !std::isfinite(block.halo_min.z) || !std::isfinite(block.halo_max.z)) {
+            return 1.0;
+        }
+        const double x_pad_neg = block.has_neighbor_x_neg
+                                     ? std::clamp(block.core_min.x - block.halo_min.x, 0.0, block.halo_m)
+                                     : 0.0;
+        const double x_pad_pos = block.has_neighbor_x_pos
+                                     ? std::clamp(block.halo_max.x - block.core_max.x, 0.0, block.halo_m)
+                                     : 0.0;
+        const double y_pad_neg = block.has_neighbor_y_neg
+                                     ? std::clamp(block.core_min.y - block.halo_min.y, 0.0, block.halo_m)
+                                     : 0.0;
+        const double y_pad_pos = block.has_neighbor_y_pos
+                                     ? std::clamp(block.halo_max.y - block.core_max.y, 0.0, block.halo_m)
+                                     : 0.0;
+        const double z_pad_neg = block.has_neighbor_z_neg
+                                     ? std::clamp(block.core_min.z - block.halo_min.z, 0.0, block.halo_m)
+                                     : 0.0;
+        const double z_pad_pos = block.has_neighbor_z_pos
+                                     ? std::clamp(block.halo_max.z - block.core_max.z, 0.0, block.halo_m)
+                                     : 0.0;
+        const double rx = (core_dx + x_pad_neg + x_pad_pos) / core_dx;
+        const double ry = (core_dy + y_pad_neg + y_pad_pos) / core_dy;
+        const double rz = (core_dz + z_pad_neg + z_pad_pos) / core_dz;
+        const double mult = rx * ry * rz;
+        if (!std::isfinite(mult)) {
+            return 1.0;
+        }
+        return std::clamp(mult, 1.0, 1.65);
+    }
+
     PartitionRunConfig build_partition_run_config(
         const core::param::TrainingParameters& base_params,
         const io::PartitionPolicyDecision& decision) {
@@ -506,11 +548,32 @@ namespace geosun::splat::training::partition {
         cfg.max_block_splats = static_cast<std::size_t>(
             std::max<uint64_t>(cfg.target_block_splats + 500'000ULL, decision.max_block_splats));
 
-        // Keep Stage-1 fast and strictly inside 8 GB VRAM (<= 2.0M splats, 1024 px).
+        // Stage-1 coarse scaffold stays strictly safe on 8 GB (2.0M) while scaling up to 4.0M
+        // on 16-24 GB GPUs for sharper global geometry and PPISP/Skybox anchoring.
+        const uint64_t s1_from_block = static_cast<uint64_t>(
+            std::llround((static_cast<double>(cfg.target_block_splats) * 0.5) / 100'000.0) * 100'000LL);
+        const uint64_t s1_vram_guard =
+            decision.single_gpu_max_cap > 0u
+                ? std::max<uint64_t>(1'500'000ULL, decision.single_gpu_max_cap / 4u)
+                : 4'000'000ULL;
         cfg.stage1_max_cap = static_cast<std::size_t>(
-            std::clamp<uint64_t>(decision.single_gpu_max_cap / 5u, 1'500'000ULL, 2'500'000ULL));
-        cfg.stage1_iterations = std::clamp<std::size_t>(
-            base_params.optimization.iterations / 4u, 8'000u, 15'000u);
+            std::clamp<uint64_t>(std::min(s1_from_block, s1_vram_guard), 1'500'000ULL, 4'000'000ULL));
+
+        // Ensure Stage-1 covers at least ~2.5 epochs even on 10k-20k+ image scenes so per-frame
+        // PPISP parameters converge before freezing into Stage-2.
+        const std::size_t s1_from_base = base_params.optimization.iterations / 4u;
+        const std::size_t s1_from_epochs =
+            decision.train_images > 0u
+                ? static_cast<std::size_t>(std::llround(
+                      std::min(2.5 * static_cast<double>(decision.train_images), 35'000.0) / 1000.0)) *
+                      1000u
+                : 0u;
+        const std::size_t s1_raw = std::min<std::size_t>(std::max(s1_from_base, s1_from_epochs), 35'000u);
+        const std::size_t s1_rounded = ((s1_raw + 500u) / 1000u) * 1000u;
+        cfg.stage1_iterations = std::clamp<std::size_t>(s1_rounded, 10'000u, 35'000u);
+
+        // Use 15.5 GiB threshold because real 16 GB GPUs commonly report ~15.99 GiB via CUDA.
+        cfg.max_proxy_splats = (decision.vram_gb >= 15.5) ? 600'000u : 500'000u;
 
 #ifndef GSPLAT_DELIVERY_MODE
         if (const auto v = env_size("GSPLAT_PARTITION_TARGET_BLOCKS")) {
@@ -2059,10 +2122,18 @@ namespace geosun::splat::training::partition {
         }
 
         const std::size_t blk_iters = impl_->block_planned_iters[bi];
+        const std::size_t max_cap_hi = std::max<std::size_t>(100'000u, config.max_block_splats);
+        const std::size_t max_cap_lo = std::min<std::size_t>(500'000u, max_cap_hi);
+        const double halo_cap_mult = compute_block_halo_cap_multiplier(blk);
+        const double scaled_est = static_cast<double>(blk.estimated_splats) * halo_cap_mult;
+        const std::size_t halo_adjusted_est =
+            (std::isfinite(scaled_est) && scaled_est < static_cast<double>(max_cap_hi))
+                ? static_cast<std::size_t>(std::llround(scaled_est))
+                : max_cap_hi;
         const std::size_t blk_max_cap = std::clamp<std::size_t>(
-            std::max(blk.estimated_splats, config.target_block_splats / 2u),
-            500'000u,
-            config.max_block_splats);
+            std::max(halo_adjusted_est, config.target_block_splats / 2u),
+            max_cap_lo,
+            max_cap_hi);
 
         core::param::TrainingParameters blk_params = base_params;
         blk_params.dataset.output_path = impl_->state_dir / ("run_" + blk.id);
@@ -2087,7 +2158,7 @@ namespace geosun::splat::training::partition {
         blk_params.export_formats.clear();
         blk_params.overrides = {};
 
-        const std::size_t max_seed_pts = std::min<std::size_t>(blk_max_cap / 2u, 2'000'000u);
+        const std::size_t max_seed_pts = std::min<std::size_t>(blk_max_cap / 2u, 4'000'000u);
         auto blk_pc = build_block_init_point_cloud(
             impl_->init_shards, impl_->master_init_pc, impl_->coarse_gshard_path,
             blk.halo_min, blk.halo_max, max_seed_pts, stop);

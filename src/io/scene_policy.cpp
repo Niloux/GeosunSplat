@@ -322,9 +322,14 @@ namespace geosun::splat::io {
                 : query_training_gpu_vram_gib().value_or(12.0);
         d.single_gpu_max_cap = compute_single_gpu_max_cap(d.vram_gb);
 
-        // Per-block active splat budget scaled conservatively for 8 GB+ GPUs
-        // (8 GiB -> 4.0M target / 5.0M max; 12 GiB -> 5.0M / 6.0M; 24 GiB -> 6.0M / 7.5M).
-        const double target_raw = std::clamp((d.vram_gb - 2.5) * 720000.0, 3000000.0, 6000000.0);
+        // Quality-first per-block active splat budget scaled by GPU VRAM:
+        //   <= 8 GiB: keep proven safe 8 GB redline (8 GiB -> 4.0M target / 5.0M max);
+        //   > 8 GiB:  scale smoothly up to 24 GiB+ (12 GiB -> 5.5M / 6.9M; 16 GiB -> 7.0M / 8.8M;
+        //             24 GiB+ -> 10.0M / 12.5M) to reduce block count, seams, and Halo overhead.
+        const double target_raw =
+            (d.vram_gb <= 8.0)
+                ? std::clamp((d.vram_gb - 2.5) * 720000.0, 3000000.0, 4000000.0)
+                : std::clamp(4000000.0 + (d.vram_gb - 8.0) * 375000.0, 4000000.0, 10000000.0);
         d.target_block_splats = static_cast<uint64_t>(std::llround(target_raw / 100000.0) * 100000LL);
         d.max_block_splats = static_cast<uint64_t>(
             std::llround((static_cast<double>(d.target_block_splats) * 1.25) / 100000.0) * 100000LL);
@@ -337,6 +342,7 @@ namespace geosun::splat::io {
             const size_t step = static_cast<size_t>(params.dataset.test_every);
             train_images = std::max<size_t>(1, registered - (registered + step - 1) / step);
         }
+        d.train_images = static_cast<uint64_t>(train_images);
 
         const uint64_t cap_geom_coarse =
             bundle.geom_point_count > 0
