@@ -736,6 +736,7 @@ namespace geosun::splat::training::partition {
                     auto& ctx = fwd->second;
                     ArenaFrameGuard frame_guard(arena, ctx.frame_id, ctx.stream);
                     last_stream = ctx.stream;
+                    median_depth_buf.set_stream(ctx.stream);
                     cache_guard.mark_pending(ctx.stream);
 
                     if (!ctx.batches.empty() || (ctx.n_isects > 0 && ctx.flatten_ids_ptr == nullptr)) {
@@ -762,9 +763,10 @@ namespace geosun::splat::training::partition {
 
                     if (ctx.n_isects > 0 && ctx.median_ids_ptr != nullptr) {
                         splat_block_id_gpu.sync_to_stream(ctx.stream);
-                        block_weights_gpu.sync_to_stream(ctx.stream);
-                        block_hits_gpu.sync_to_stream(ctx.stream);
-                        valid_pixels_gpu.sync_to_stream(ctx.stream);
+                        // Rehome mutable histogram buffers so cross-stream writes stay ordered.
+                        block_weights_gpu.set_stream(ctx.stream);
+                        block_hits_gpu.set_stream(ctx.stream);
+                        valid_pixels_gpu.set_stream(ctx.stream);
                         launch_accumulate_block_visibility_histogram(
                             ctx.median_ids_ptr,
                             median_depth_buf.ptr<float>(),
@@ -787,6 +789,9 @@ namespace geosun::splat::training::partition {
                 }
             }
 
+            block_weights_gpu.sync_to_stream(last_stream);
+            block_hits_gpu.sync_to_stream(last_stream);
+            valid_pixels_gpu.sync_to_stream(last_stream);
             cudaError_t copy_err = cudaMemcpyAsync(
                 host_weights.data(), block_weights_gpu.ptr<float>(),
                 hist_elems * sizeof(float), cudaMemcpyDeviceToHost, last_stream);

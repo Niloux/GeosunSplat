@@ -245,18 +245,23 @@ namespace geosun::splat::training::partition {
         }
 
         // Computes the occupied Z span [p02, p98] via exact weighted quantile over the node's
-        // samples so empty sky air in a loose cropbox/world AABB cannot inflate Z eligibility
-        // or compress the 64-bin vertical density histogram.
+        // real geometry samples (idx < geom_sample_count, excluding camera-center weights) so
+        // empty sky air or hovering drone cameras cannot inflate Z eligibility or compress the
+        // 64-bin vertical density histogram.
         [[nodiscard]] std::optional<std::pair<double, double>> compute_occupied_z_bounds(
             const WorkNode& node,
-            std::span<const DensitySample> samples) {
-            if (node.sample_indices.empty()) {
+            std::span<const DensitySample> samples,
+            const std::size_t geom_sample_count) {
+            if (geom_sample_count == 0u || node.sample_indices.empty()) {
                 return std::nullopt;
             }
             std::vector<std::pair<double, double>> zw;
             zw.reserve(node.sample_indices.size());
             double total_w = 0.0;
             for (const std::size_t idx : node.sample_indices) {
+                if (idx >= geom_sample_count) {
+                    continue;
+                }
                 const auto& s = samples[idx];
                 if (std::isfinite(s.pos.z) && std::isfinite(s.weight) && s.weight > 0.0) {
                     zw.emplace_back(s.pos.z, s.weight);
@@ -301,6 +306,7 @@ namespace geosun::splat::training::partition {
         [[nodiscard]] std::optional<SplitCandidate> choose_z_split_candidate(
             const WorkNode& node,
             std::span<const DensitySample> samples,
+            const std::size_t geom_sample_count,
             const double z_occ_lo,
             const double z_occ_hi,
             const double min_span_m,
@@ -312,7 +318,8 @@ namespace geosun::splat::training::partition {
             const double lo = z_occ_lo;
             const double hi = z_occ_hi;
             const double span = hi - lo;
-            if (!std::isfinite(lo) || !std::isfinite(hi) || !std::isfinite(span) ||
+            if (geom_sample_count == 0u ||
+                !std::isfinite(lo) || !std::isfinite(hi) || !std::isfinite(span) ||
                 !std::isfinite(min_span_m) || !std::isfinite(min_floor_height_m) ||
                 !std::isfinite(valley_peak_ratio) || valley_peak_ratio < 0.0 ||
                 span < min_span_m || span < 2.0 * std::max(0.0, min_floor_height_m)) {
@@ -324,7 +331,7 @@ namespace geosun::splat::training::partition {
                     : 0u;
             std::vector<double> sorted_cam_z;
             if (require_multilevel_cameras) {
-                if (node_cam_indices.size() < 2u * min_side_cams) {
+                if (node_cam_indices.empty() || node_cam_indices.size() < 2u * min_side_cams) {
                     return std::nullopt;
                 }
                 sorted_cam_z.reserve(node_cam_indices.size());
@@ -340,9 +347,19 @@ namespace geosun::splat::training::partition {
             std::array<double, kHistBins> hist{};
             double total_w = 0.0;
             for (const std::size_t idx : node.sample_indices) {
+                if (idx >= geom_sample_count) {
+                    continue;
+                }
                 const auto& s = samples[idx];
+                // Skip samples outside the occupied [p02, p98] span so truncated tails cannot
+                // pile into bin 0 / bin 63 and manufacture spurious peaks.
+                if (!(s.pos.z >= lo && s.pos.z <= hi)) {
+                    continue;
+                }
                 const double t = (s.pos.z - lo) / span;
-                const int bin = std::clamp(static_cast<int>(t * kHistBins), 0, kHistBins - 1);
+                const int bin = (s.pos.z == hi)
+                                    ? (kHistBins - 1)
+                                    : std::clamp(static_cast<int>(t * kHistBins), 0, kHistBins - 1);
                 hist[static_cast<std::size_t>(bin)] += s.weight;
                 total_w += s.weight;
             }
@@ -508,6 +525,9 @@ namespace geosun::splat::training::partition {
                 sample_w_sum += s.weight;
             }
         }
+        // Prefix [0, geom_sample_count) holds real geometry samples used for Z occupancy and
+        // histogram gating; camera centers appended after it only influence XY weight balance.
+        const std::size_t geom_sample_count = combined.size();
         std::vector<glm::dvec3> valid_cameras;
         valid_cameras.reserve(camera_centers.size());
         for (const auto& c : camera_centers) {
@@ -529,8 +549,15 @@ namespace geosun::splat::training::partition {
         root.bmax = world_max;
         root.sample_indices.resize(combined.size());
         std::iota(root.sample_indices.begin(), root.sample_indices.end(), std::size_t{0});
-        root.cam_indices.resize(valid_cameras.size());
-        std::iota(root.cam_indices.begin(), root.cam_indices.end(), std::size_t{0});
+        root.cam_indices.reserve(valid_cameras.size());
+        for (std::size_t ci = 0; ci < valid_cameras.size(); ++ci) {
+            const auto& c = valid_cameras[ci];
+            if (c.x >= world_min.x && c.x <= world_max.x &&
+                c.y >= world_min.y && c.y <= world_max.y &&
+                c.z >= world_min.z && c.z <= world_max.z) {
+                root.cam_indices.push_back(ci);
+            }
+        }
         for (const auto& s : combined) {
             root.total_weight += s.weight;
         }
@@ -588,7 +615,7 @@ namespace geosun::splat::training::partition {
                 const double min_xy = std::min(span_x, span_y);
                 const bool can_xy = (span_x >= 2.0 * min_ext) || (span_y >= 2.0 * min_ext);
                 bool can_z = false;
-                if (!can_xy && !lf.sample_indices.empty()) {
+                if (!can_xy && geom_sample_count > 0u && !lf.sample_indices.empty()) {
                     const double floor_h = std::max(0.0, config.z_split_min_floor_height_m);
                     const bool raw_z_ok =
                         (span_z >= config.z_split_min_span_m) &&
@@ -596,7 +623,7 @@ namespace geosun::splat::training::partition {
                         (over_budget || want_more_by_count) &&
                         ((min_xy <= 2.5 * min_ext) || (span_z >= 0.45 * min_xy));
                     if (raw_z_ok) {
-                        if (const auto occ_z = compute_occupied_z_bounds(lf, combined);
+                        if (const auto occ_z = compute_occupied_z_bounds(lf, combined, geom_sample_count);
                             occ_z.has_value()) {
                             const double eff_span_z = occ_z->second - occ_z->first;
                             can_z =
@@ -669,8 +696,8 @@ namespace geosun::splat::training::partition {
                 (span_z >= 2.0 * floor_h) &&
                 (cur_over_budget || (want_more_by_count && !can_xy)) &&
                 ((min_xy <= 2.5 * min_ext) || (span_z >= 0.45 * min_xy));
-            if (raw_z_eligible && !cur.sample_indices.empty()) {
-                if (const auto occ_z = compute_occupied_z_bounds(cur, combined);
+            if (raw_z_eligible && geom_sample_count > 0u && !cur.sample_indices.empty()) {
+                if (const auto occ_z = compute_occupied_z_bounds(cur, combined, geom_sample_count);
                     occ_z.has_value()) {
                     const double eff_span_z = occ_z->second - occ_z->first;
                     const bool z_eligible =
@@ -678,9 +705,9 @@ namespace geosun::splat::training::partition {
                         (eff_span_z >= 2.0 * floor_h) &&
                         ((min_xy <= 2.5 * min_ext) || (eff_span_z >= 0.45 * min_xy));
                     if (z_eligible) {
-                        const bool require_multilevel_cameras = can_xy && !cur.cam_indices.empty();
+                        const bool require_multilevel_cameras = can_xy && !valid_cameras.empty();
                         const auto cand_z = choose_z_split_candidate(
-                            cur, combined,
+                            cur, combined, geom_sample_count,
                             occ_z->first, occ_z->second,
                             config.z_split_min_span_m,
                             config.z_split_min_floor_height_m,

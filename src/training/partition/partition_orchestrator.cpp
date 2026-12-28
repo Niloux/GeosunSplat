@@ -2230,7 +2230,7 @@ namespace geosun::splat::training::partition {
                     impl_->plan, impl_->all_train_cameras, *coarse_splats, cam_cfg, stop);
             }
             core::Tensor::trim_memory_pool();
-            (void)cudaDeviceSynchronize();
+            // assign_cameras_to_blocks_rendered synchronizes its stream via RasterCacheGuard before returning.
             if (!assigned) {
                 return stop.stop_requested()
                            ? cancel(assigned.error())

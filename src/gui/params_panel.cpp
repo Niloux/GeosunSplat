@@ -1084,7 +1084,7 @@ namespace geosun::splat::gui {
                             {
                                 const bool m = run_options.partition_config_override.has_value() &&
                                                active_cfg.target_block_splats != default_part_cfg.target_block_splats;
-                                drawPropertyLabel("单块目标点数 (M)", "内容感知切块目标高斯数（百万，默认随 GPU 显存自适应）", m, dpi_scale);
+                                drawPropertyLabel("单块目标点数 (M)", "驱动 Core 区域内容感知切块的目标高斯数（百万，默认随 GPU 显存自适应）", m, dpi_scale);
                                 drawPropertyControl(
                                     "part_tgt", m, lock_training_params, true,
                                     [&]() {
@@ -1100,7 +1100,7 @@ namespace geosun::splat::gui {
                             {
                                 const bool m = run_options.partition_config_override.has_value() &&
                                                active_cfg.max_block_splats != default_part_cfg.max_block_splats;
-                                drawPropertyLabel("单块硬上限 (M)", "超过该阈值触发继续拆分（百万，默认随 GPU 显存自适应）", m, dpi_scale);
+                                drawPropertyLabel("单块硬上限 (M)", "约束单块 Core+Halo 显存与切块拆分阈值的硬上限（百万，默认随 GPU 显存自适应）", m, dpi_scale);
                                 drawPropertyControl(
                                     "part_max", m, lock_training_params, true,
                                     [&]() {

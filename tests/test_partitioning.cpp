@@ -555,6 +555,184 @@ namespace {
         }
     }
 
+    TEST(PartitioningTest, UnimodalDecayingCanopyWithTopTwoPercentTailDoesNotZSplitWithoutXY) {
+        std::mt19937 rng(20261229u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+        part::PartitionPlannerConfig cfg;
+        cfg.macro_tile_align_m = 50.0;
+        cfg.halo_m = 10.0;
+        cfg.min_block_extent_m = 20.0;
+        cfg.target_block_splats = 4'000'000u;
+        cfg.max_block_splats = 5'800'000u;
+
+        // !can_xy (30m x 30m < 2 * min_ext = 40m), no cameras.
+        // 10,000 samples: 2% below p02 (0.5m), 69% dense lower canopy in [0.5, 3.5),
+        // 27% monotonically decaying upper canopy across [3.5, 32.5], and 2% sparse tail > 32.5m.
+        // Clamping the upper 2% tail into bin 63 manufactures a fake spike (~174 vs ~52 valley)
+        // that triggers a bogus Z split even though the true density strictly decreases with Z.
+        std::vector<part::DensitySample> samples;
+        samples.reserve(10000);
+        for (int i = 0; i < 200; ++i) {
+            samples.push_back({{u01(rng) * 30.0, u01(rng) * 30.0, 0.50 * (static_cast<double>(i) / 199.0)}, 1.0});
+        }
+        for (int i = 0; i < 6875; ++i) {
+            const double t = static_cast<double>(i) / 6874.0;
+            // Dense peak near z=0.5..3.5 tapering sharply into the upper canopy.
+            const double z = 0.5 + 2.99 * (t * t);
+            samples.push_back({{u01(rng) * 30.0, u01(rng) * 30.0, z}, 1.0});
+        }
+        // Monotonically non-increasing density across the 58 bins covering [3.5, 32.5]:
+        // 52 down to 41 samples per 0.5m bin (total = 2,725).
+        int upper_added = 0;
+        for (int k = 0; k < 58; ++k) {
+            const int cnt = 52 - (k * 11) / 57;
+            const double z0 = 3.5 + 0.5 * static_cast<double>(k);
+            for (int j = 0; j < cnt; ++j) {
+                const double z = z0 + 0.5 * (static_cast<double>(j) + 0.5) / static_cast<double>(cnt);
+                samples.push_back({{u01(rng) * 30.0, u01(rng) * 30.0, z}, 1.0});
+                ++upper_added;
+            }
+        }
+        ASSERT_EQ(upper_added, 2725);
+        for (int i = 0; i < 200; ++i) {
+            samples.push_back({{u01(rng) * 30.0, u01(rng) * 30.0, 32.6 + 3.4 * u01(rng)}, 1.0});
+        }
+        ASSERT_EQ(samples.size(), 10000u);
+
+        const auto plan = part::plan_scene_partition(
+            samples, {}, {0.0, 0.0, 0.0}, {30.0, 30.0, 36.0}, 8'000'000u, cfg);
+        ASSERT_TRUE(plan.has_value()) << plan.error();
+        EXPECT_FALSE(plan->has_z_split);
+        EXPECT_EQ(plan->blocks.size(), 1u);
+    }
+
+    TEST(PartitioningTest, TallTreeZeroCameraSubblockAndExteriorCamerasDoNotZSplitWhenXYPossible) {
+        std::mt19937 rng(20261230u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+        part::PartitionPlannerConfig cfg;
+        cfg.macro_tile_align_m = 50.0;
+        cfg.halo_m = 10.0;
+        cfg.min_block_extent_m = 20.0;
+        cfg.target_block_splats = 4'000'000u;
+        cfg.max_block_splats = 5'800'000u;
+
+        // Subcase A: scene has ground cameras in the west half (x in [5, 45]), while the east
+        // 50m x 50m tall-tree sub-block (x in [52, 100]) has 0 cameras and can_xy == true.
+        // The east sub-block must NOT bypass multilevel camera gating and slice tree trunks.
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(12350);
+            for (int i = 0; i < 4000; ++i) {
+                samples.push_back({{u01(rng) * 48.0, u01(rng) * 50.0, -1.0 + u01(rng) * 2.5}, 1.0});
+            }
+            for (int i = 0; i < 4000; ++i) {
+                samples.push_back({{52.0 + u01(rng) * 48.0, u01(rng) * 50.0, -1.0 + u01(rng) * 2.5}, 1.0});
+            }
+            for (int i = 0; i < 350; ++i) {
+                samples.push_back({{52.0 + u01(rng) * 48.0, u01(rng) * 50.0, 1.5 + u01(rng) * 3.5}, 1.0});
+            }
+            for (int i = 0; i < 4000; ++i) {
+                samples.push_back({{52.0 + u01(rng) * 48.0, u01(rng) * 50.0, 5.0 + u01(rng) * 8.0}, 1.0});
+            }
+            std::vector<glm::dvec3> cameras;
+            cameras.reserve(200);
+            for (int i = 0; i < 200; ++i) {
+                cameras.emplace_back(5.0 + u01(rng) * 40.0, 5.0 + u01(rng) * 40.0, 0.5 + u01(rng) * 1.3);
+            }
+
+            const auto plan = part::plan_scene_partition(
+                samples, cameras, {0.0, 0.0, -4.0}, {100.0, 50.0, 41.0}, 16'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_FALSE(plan->has_z_split);
+            EXPECT_GE(plan->blocks.size(), 3u);
+        }
+
+        // Subcase B: tall-tree block has 0 cameras inside [world_min, world_max], while high/low
+        // cameras lie outside the cropbox (x = 70.0 > world_max.x = 50.0). Out-of-bounds cameras
+        // must not populate root.cam_indices or authorize a Z split on the edge block.
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(8350);
+            for (int i = 0; i < 4000; ++i) {
+                samples.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, -1.0 + u01(rng) * 2.5}, 1.0});
+            }
+            for (int i = 0; i < 350; ++i) {
+                samples.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, 1.5 + u01(rng) * 3.5}, 1.0});
+            }
+            for (int i = 0; i < 4000; ++i) {
+                samples.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, 5.0 + u01(rng) * 8.0}, 1.0});
+            }
+            std::vector<glm::dvec3> exterior_cameras;
+            exterior_cameras.reserve(40);
+            for (int i = 0; i < 20; ++i) {
+                exterior_cameras.emplace_back(70.0, 25.0, 1.0);
+                exterior_cameras.emplace_back(70.0, 25.0, 11.0);
+            }
+
+            const auto plan = part::plan_scene_partition(
+                samples, exterior_cameras, {0.0, 0.0, -4.0}, {50.0, 50.0, 41.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_FALSE(plan->has_z_split);
+            EXPECT_GE(plan->blocks.size(), 2u);
+        }
+    }
+
+    TEST(PartitioningTest, HoveringDroneCamerasInEmptyAirDoNotTriggerZSplit) {
+        std::mt19937 rng(20261231u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+        part::PartitionPlannerConfig cfg;
+        cfg.macro_tile_align_m = 50.0;
+        cfg.halo_m = 10.0;
+        cfg.min_block_extent_m = 20.0;
+        cfg.target_block_splats = 4'000'000u;
+        cfg.max_block_splats = 5'800'000u;
+
+        // Subcase A: single-layer ground/low building (z in [0, 2.5]). West half is dense geometry,
+        // east half is sparse geometry plus 100 ground cameras (z=1.5) and 100 hovering drone
+        // cameras in empty air (z=20.0). Camera centers must NOT pollute occupied Z bounds or the
+        // Z histogram and trigger a bogus empty-air Z split.
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(8400);
+            for (int i = 0; i < 8000; ++i) {
+                samples.push_back({{u01(rng) * 48.0, u01(rng) * 50.0, u01(rng) * 2.5}, 1.0});
+            }
+            for (int i = 0; i < 400; ++i) {
+                samples.push_back({{52.0 + u01(rng) * 48.0, u01(rng) * 50.0, u01(rng) * 2.5}, 1.0});
+            }
+            std::vector<glm::dvec3> cameras;
+            cameras.reserve(200);
+            for (int i = 0; i < 100; ++i) {
+                cameras.emplace_back(55.0 + u01(rng) * 40.0, 5.0 + u01(rng) * 40.0, 1.5);
+                cameras.emplace_back(55.0 + u01(rng) * 40.0, 5.0 + u01(rng) * 40.0, 20.0);
+            }
+
+            const auto plan = part::plan_scene_partition(
+                samples, cameras, {0.0, 0.0, 0.0}, {100.0, 50.0, 25.0}, 28'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_FALSE(plan->has_z_split);
+        }
+
+        // Subcase B: zero geometry samples + two vertical camera layers must never Z-split.
+        {
+            std::vector<glm::dvec3> cameras;
+            cameras.reserve(40);
+            for (int i = 0; i < 20; ++i) {
+                cameras.emplace_back(15.0, 15.0, 1.5);
+                cameras.emplace_back(15.0, 15.0, 20.0);
+            }
+
+            const auto plan = part::plan_scene_partition(
+                {}, cameras, {0.0, 0.0, 0.0}, {30.0, 30.0, 25.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_FALSE(plan->has_z_split);
+            EXPECT_EQ(plan->blocks.size(), 1u);
+        }
+    }
+
     TEST(PartitioningTest, ClampedMedianFallbackNeverBeatsBalancedXYOrBimodalZ) {
         auto r2_point = [](const int i) -> std::pair<double, double> {
             constexpr double g1 = 0.7548776662466927;
@@ -2146,6 +2324,16 @@ namespace {
         const auto insp_v2_other = part::inspect_partition_state_dir(tmp.path(), fp_other);
         EXPECT_EQ(insp_v2_other.compat, part::PartitionResumeCompat::DatasetMismatch);
         EXPECT_FALSE(insp_v2_other.has_saved_run_config);
+
+        // 3b. Valid v3 run_config.json with matching Stage-1 & plan metadata -> ExactResume.
+        ASSERT_TRUE(part::save_partition_run_config_atomic(rc_path, cfg, true).has_value());
+        const auto insp_v3_exact = part::inspect_partition_state_dir(tmp.path(), fp_same);
+        EXPECT_EQ(insp_v3_exact.compat, part::PartitionResumeCompat::ExactResume);
+        EXPECT_TRUE(insp_v3_exact.has_saved_run_config);
+        ASSERT_TRUE(insp_v3_exact.saved_run_config.has_value());
+        EXPECT_TRUE(insp_v3_exact.saved_holdout_eval_views);
+        EXPECT_EQ(insp_v3_exact.saved_run_config->stage1_iterations, 12'345u);
+        EXPECT_EQ(insp_v3_exact.saved_run_config->max_proxy_splats, 420'000u);
 
         // 4. Unknown / overflow versions and malformed JSON return Corrupted.
         for (const std::string bad_ver : {"0", "4", "99", "4294967297", "4294967298", "-1"}) {

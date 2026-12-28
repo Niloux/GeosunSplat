@@ -86,11 +86,13 @@ namespace geosun::splat::training::partition {
                 std::log(static_cast<double>(std::max(opac, 1e-4f))) +
                 static_cast<double>(s1) + static_cast<double>(s2);
             const double norm = (log_score - kLogScoreMin) * kLogScoreInvWidth;
-            if (norm <= 0.0) {
+            if (!(norm > 0.0)) {
                 return 0u;
             }
-            const std::size_t bin = static_cast<std::size_t>(norm);
-            return std::min(bin, kScoreBins - 1u);
+            if (norm >= static_cast<double>(kScoreBins - 1u)) {
+                return kScoreBins - 1u;
+            }
+            return static_cast<std::size_t>(norm);
         }
 
     } // namespace
