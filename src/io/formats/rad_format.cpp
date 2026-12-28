@@ -68,6 +68,27 @@ namespace geosun::splat::io {
             return static_cast<std::uint8_t>(std::lround(t * 255.0f));
         }
 
+        struct RadDecodeLuts {
+            std::array<float, 256> sh0{};
+            std::array<float, 256> opacity{};
+            std::array<float, 256> quat_comp{};
+
+            RadDecodeLuts() noexcept {
+                constexpr float kInvU8 = 1.0f / 255.0f;
+                for (std::size_t i = 0; i < 256u; ++i) {
+                    const float u = static_cast<float>(i) * kInvU8;
+                    sh0[i] = (u - 0.5f) / kShC0;
+                    opacity[i] = logit_f(u);
+                    quat_comp[i] = u * 2.0f - 1.0f;
+                }
+            }
+        };
+
+        [[nodiscard]] const RadDecodeLuts& decode_luts() noexcept {
+            static const RadDecodeLuts kLuts;
+            return kLuts;
+        }
+
     } // namespace
 
     void quantize_rad_page(
@@ -386,6 +407,162 @@ namespace geosun::splat::io {
             }
         }
         return dir;
+    }
+
+    RadPageDecodeWorkspace::RadPageDecodeWorkspace() = default;
+
+    RadPageDecodeWorkspace::~RadPageDecodeWorkspace() {
+        if (zstd_dctx != nullptr) {
+            ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(zstd_dctx));
+            zstd_dctx = nullptr;
+        }
+    }
+
+    RadPageDecodeWorkspace::RadPageDecodeWorkspace(RadPageDecodeWorkspace&& other) noexcept
+        : compressed_buf(std::move(other.compressed_buf)),
+          quant_buf(std::move(other.quant_buf)),
+          zstd_dctx(other.zstd_dctx) {
+        other.zstd_dctx = nullptr;
+    }
+
+    RadPageDecodeWorkspace& RadPageDecodeWorkspace::operator=(RadPageDecodeWorkspace&& other) noexcept {
+        if (this != &other) {
+            if (zstd_dctx != nullptr) {
+                ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(zstd_dctx));
+            }
+            compressed_buf = std::move(other.compressed_buf);
+            quant_buf = std::move(other.quant_buf);
+            zstd_dctx = other.zstd_dctx;
+            other.zstd_dctx = nullptr;
+        }
+        return *this;
+    }
+
+    std::expected<std::uint32_t, std::string> decode_rad_page_to_soa(
+        const RadFileDirectory& dir,
+        const std::uint32_t page_index,
+        std::ifstream& open_stream,
+        RadPageDecodeWorkspace& ws,
+        const RadSoaPageView& out_soa) {
+        if (page_index >= dir.pages.size()) {
+            return std::unexpected("RAD page index out of bounds");
+        }
+        const auto& p = dir.pages[page_index];
+        if (p.splat_count == 0u) {
+            return 0u;
+        }
+        if (p.splat_count > dir.header.page_splats) {
+            return std::unexpected("RAD page splat_count exceeds directory page_splats");
+        }
+        if (p.splat_count > out_soa.capacity) {
+            return std::unexpected(std::format(
+                "RAD SoA output buffer capacity {} is smaller than page splat_count {}",
+                out_soa.capacity, p.splat_count));
+        }
+        if (out_soa.means == nullptr || out_soa.sh0 == nullptr || out_soa.scales == nullptr ||
+            out_soa.rots == nullptr || out_soa.opacs == nullptr) {
+            return std::unexpected("RAD SoA output buffer contains null slice pointer");
+        }
+        if (!open_stream.is_open()) {
+            return std::unexpected("RAD file stream is not open for page read");
+        }
+
+        const std::size_t comp_bytes = static_cast<std::size_t>(p.compressed_bytes);
+        ws.compressed_buf.resize(comp_bytes);
+        open_stream.clear();
+        open_stream.seekg(static_cast<std::streamoff>(p.compressed_offset), std::ios::beg);
+        if (!open_stream) {
+            return std::unexpected("Failed seeking RAD compressed page payload");
+        }
+        if (comp_bytes > 0u &&
+            !open_stream.read(reinterpret_cast<char*>(ws.compressed_buf.data()), static_cast<std::streamsize>(comp_bytes))) {
+            return std::unexpected("Failed reading RAD compressed page payload");
+        }
+
+        if (ws.zstd_dctx == nullptr) {
+            ws.zstd_dctx = ZSTD_createDCtx();
+            if (ws.zstd_dctx == nullptr) {
+                return std::unexpected("ZSTD_createDCtx failed");
+            }
+        }
+        const std::uint32_t n = p.splat_count;
+        const std::size_t raw_bytes = static_cast<std::size_t>(n) * sizeof(RadQuantSplat);
+        ws.quant_buf.resize(n);
+        const std::size_t res = ZSTD_decompressDCtx(
+            static_cast<ZSTD_DCtx*>(ws.zstd_dctx),
+            ws.quant_buf.data(),
+            raw_bytes,
+            ws.compressed_buf.data(),
+            comp_bytes);
+        if (ZSTD_isError(res)) {
+            return std::unexpected(std::format("ZSTD_decompressDCtx failed: {}", ZSTD_getErrorName(res)));
+        }
+        if (res != raw_bytes) {
+            return std::unexpected(std::format(
+                "RAD page decompressed size mismatch: got {}, expected {}", res, raw_bytes));
+        }
+
+        const auto& luts = decode_luts();
+        constexpr double kInvU16 = 1.0 / 65535.0;
+        constexpr float kInvU8 = 1.0f / 255.0f;
+        const float ls_min = p.log_scale_min;
+        const float ls_span = p.log_scale_max - p.log_scale_min;
+        std::array<float, 256> scale_lut{};
+        for (std::size_t i = 0; i < 256u; ++i) {
+            scale_lut[i] = ls_min + static_cast<float>(i) * kInvU8 * ls_span;
+        }
+
+        const double ox = p.origin[0];
+        const double oy = p.origin[1];
+        const double oz = p.origin[2];
+        const double ex = kInvU16 * static_cast<double>(p.extent[0]);
+        const double ey = kInvU16 * static_cast<double>(p.extent[1]);
+        const double ez = kInvU16 * static_cast<double>(p.extent[2]);
+
+        const RadQuantSplat* const src = ws.quant_buf.data();
+        float* const out_means = out_soa.means;
+        float* const out_sh0 = out_soa.sh0;
+        float* const out_scales = out_soa.scales;
+        float* const out_rots = out_soa.rots;
+        float* const out_opacs = out_soa.opacs;
+
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const RadQuantSplat& q = src[i];
+            const std::size_t i3 = static_cast<std::size_t>(i) * 3u;
+            const std::size_t i4 = static_cast<std::size_t>(i) * 4u;
+
+            out_means[i3 + 0u] = static_cast<float>(ox + static_cast<double>(q.px) * ex);
+            out_means[i3 + 1u] = static_cast<float>(oy + static_cast<double>(q.py) * ey);
+            out_means[i3 + 2u] = static_cast<float>(oz + static_cast<double>(q.pz) * ez);
+
+            out_sh0[i3 + 0u] = luts.sh0[q.r];
+            out_sh0[i3 + 1u] = luts.sh0[q.g];
+            out_sh0[i3 + 2u] = luts.sh0[q.b];
+
+            out_scales[i3 + 0u] = scale_lut[q.sx];
+            out_scales[i3 + 1u] = scale_lut[q.sy];
+            out_scales[i3 + 2u] = scale_lut[q.sz];
+
+            out_opacs[i] = luts.opacity[q.a];
+
+            const float qx = luts.quat_comp[q.qx];
+            const float qy = luts.quat_comp[q.qy];
+            const float qz = luts.quat_comp[q.qz];
+            const float xyz2 = qx * qx + qy * qy + qz * qz;
+            if (xyz2 <= 1.0f) {
+                out_rots[i4 + 0u] = std::sqrt(1.0f - xyz2);
+                out_rots[i4 + 1u] = qx;
+                out_rots[i4 + 2u] = qy;
+                out_rots[i4 + 3u] = qz;
+            } else {
+                const float inv_n = 1.0f / std::sqrt(xyz2);
+                out_rots[i4 + 0u] = 0.0f;
+                out_rots[i4 + 1u] = qx * inv_n;
+                out_rots[i4 + 2u] = qy * inv_n;
+                out_rots[i4 + 3u] = qz * inv_n;
+            }
+        }
+        return n;
     }
 
     std::expected<std::vector<DiffuseSplatRecord>, std::string> read_rad_page_records(

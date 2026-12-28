@@ -141,11 +141,46 @@ namespace geosun::splat::io {
         const RadFileDirectory& dir,
         std::uint32_t page_index);
 
+    // Reusable per-thread workspace for zero-allocation .rad page decompression & SoA decoding.
+    // Owns scratch buffers and a reusable ZSTD_DCtx instance.
+    struct RadPageDecodeWorkspace {
+        RadPageDecodeWorkspace();
+        ~RadPageDecodeWorkspace();
+
+        RadPageDecodeWorkspace(const RadPageDecodeWorkspace&) = delete;
+        RadPageDecodeWorkspace& operator=(const RadPageDecodeWorkspace&) = delete;
+        RadPageDecodeWorkspace(RadPageDecodeWorkspace&& other) noexcept;
+        RadPageDecodeWorkspace& operator=(RadPageDecodeWorkspace&& other) noexcept;
+
+        std::vector<std::uint8_t> compressed_buf;
+        std::vector<RadQuantSplat> quant_buf;
+        void* zstd_dctx = nullptr;
+    };
+
+    // Non-owning SoA float buffers receiving a directly dequantized .rad page.
+    struct RadSoaPageView {
+        float* means = nullptr;  // [capacity * 3]
+        float* sh0 = nullptr;    // [capacity * 3]
+        float* scales = nullptr; // [capacity * 3]
+        float* rots = nullptr;   // [capacity * 4]
+        float* opacs = nullptr;  // [capacity]
+        std::uint32_t capacity = 0;
+    };
+
     // Reads & decompresses a single page using an already-open binary stream to avoid per-frame reopens.
     [[nodiscard]] std::expected<std::vector<DiffuseSplatRecord>, std::string> read_rad_page_records(
         const RadFileDirectory& dir,
         std::uint32_t page_index,
         std::ifstream& open_stream);
+
+    // Reads, Zstd-decompresses, and directly dequantizes a single page into caller-owned SoA buffers
+    // (such as a pinned host DMA staging slot) using a reusable workspace.
+    [[nodiscard]] std::expected<std::uint32_t, std::string> decode_rad_page_to_soa(
+        const RadFileDirectory& dir,
+        std::uint32_t page_index,
+        std::ifstream& open_stream,
+        RadPageDecodeWorkspace& ws,
+        const RadSoaPageView& out_soa);
 
     // Memory-maps a .rad.meta sidecar into SplatLodTree::NodeMetaView (zero RAM copy).
     [[nodiscard]] std::expected<core::SplatLodTree::NodeMetaView, std::string> map_rad_meta_sidecar(

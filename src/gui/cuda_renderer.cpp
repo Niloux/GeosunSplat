@@ -576,6 +576,7 @@ namespace geosun::splat::gui {
                         rcfg.target_pixel_error = 1.5f;
                     }
                 }
+                rcfg.async_decode = true;
                 rad_streamer_.set_config(rcfg);
                 if (const auto b = rad_streamer_.bind(splat.lod_tree->rad_source.path); !b) {
                     LOG_WARN("RAD LoD streamer bind failed ({}); rendering Chunk 0 fallback", b.error());

@@ -23,6 +23,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace geosun::splat::io {
@@ -1049,6 +1050,222 @@ namespace geosun::splat::io {
                 ASSERT_TRUE(upd.has_value()) << upd.error();
                 EXPECT_GE(streamer.stats().active_cut_pages, 6u) << "Frustum cut collapsed at step " << step;
             }
+        }
+
+        TEST(RadLodTest, DecodeRadPageToSoaMatchesRecordDecode) {
+            TempDirGuard tmp("rad_soa_parity");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            const auto recs = make_tile_splats(2048u, glm::vec3(-10.0f, -5.0f, 0.0f), glm::vec3(15.0f, 25.0f, 8.0f), 4242u);
+            const auto fp = shards_dir / "S0.gshard";
+            ASSERT_TRUE(write_gshard_atomic(fp, recs).has_value());
+
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 30.0;
+            manifest.scene_scale = 30.0f;
+            manifest.base_dir = tmp.dir;
+            TileShardEntry e;
+            e.id = "S0";
+            e.file_path = fp;
+            e.core_splats = recs.size();
+            e.total_splats = recs.size();
+            manifest.tiles.push_back(std::move(e));
+            manifest.total_core_splats = recs.size();
+            const auto mp = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+            const auto rad_path = tmp.dir / "parity.rad";
+            ASSERT_TRUE(build_rad_from_manifest(mp, rad_path, bcfg).has_value());
+
+            const auto dir = read_rad_directory(rad_path);
+            ASSERT_TRUE(dir.has_value()) << dir.error();
+            ASSERT_GE(dir->pages.size(), 2u);
+
+            std::ifstream ifs;
+            ASSERT_TRUE(core::open_file_for_read(rad_path, std::ios::binary, ifs));
+            RadPageDecodeWorkspace ws;
+
+            const std::uint32_t cap = dir->header.page_splats;
+            std::vector<float> means(static_cast<std::size_t>(cap) * 3u);
+            std::vector<float> sh0(static_cast<std::size_t>(cap) * 3u);
+            std::vector<float> scales(static_cast<std::size_t>(cap) * 3u);
+            std::vector<float> rots(static_cast<std::size_t>(cap) * 4u);
+            std::vector<float> opacs(cap);
+            RadSoaPageView view{means.data(), sh0.data(), scales.data(), rots.data(), opacs.data(), cap};
+
+            for (std::uint32_t pid = 0; pid < dir->pages.size(); ++pid) {
+                const auto expected = read_rad_page_records(*dir, pid, ifs);
+                ASSERT_TRUE(expected.has_value()) << expected.error();
+                const auto got_n = decode_rad_page_to_soa(*dir, pid, ifs, ws, view);
+                ASSERT_TRUE(got_n.has_value()) << got_n.error();
+                ASSERT_EQ(*got_n, expected->size());
+                for (std::size_t i = 0; i < expected->size(); ++i) {
+                    const auto& r = (*expected)[i];
+                    EXPECT_NEAR(means[i * 3u + 0u], r.x, 1e-6f);
+                    EXPECT_NEAR(means[i * 3u + 1u], r.y, 1e-6f);
+                    EXPECT_NEAR(means[i * 3u + 2u], r.z, 1e-6f);
+                    EXPECT_NEAR(sh0[i * 3u + 0u], r.f_dc[0], 1e-6f);
+                    EXPECT_NEAR(sh0[i * 3u + 1u], r.f_dc[1], 1e-6f);
+                    EXPECT_NEAR(sh0[i * 3u + 2u], r.f_dc[2], 1e-6f);
+                    EXPECT_NEAR(scales[i * 3u + 0u], r.scale[0], 1e-5f);
+                    EXPECT_NEAR(scales[i * 3u + 1u], r.scale[1], 1e-5f);
+                    EXPECT_NEAR(scales[i * 3u + 2u], r.scale[2], 1e-5f);
+                    EXPECT_NEAR(rots[i * 4u + 0u], r.rot[0], 1e-5f);
+                    EXPECT_NEAR(rots[i * 4u + 1u], r.rot[1], 1e-5f);
+                    EXPECT_NEAR(rots[i * 4u + 2u], r.rot[2], 1e-5f);
+                    EXPECT_NEAR(rots[i * 4u + 3u], r.rot[3], 1e-5f);
+                    EXPECT_NEAR(opacs[i], r.opacity, 1e-6f);
+                }
+            }
+
+            // Capacity too small must fail explicitly rather than truncating.
+            RadSoaPageView tiny_view = view;
+            tiny_view.capacity = 1u;
+            EXPECT_FALSE(decode_rad_page_to_soa(*dir, 0u, ifs, ws, tiny_view).has_value());
+        }
+
+        TEST(RadLodTest, AsyncBackgroundStreamingConvergesNonBlockingAndReleasesFileHandles) {
+            TempDirGuard tmp("rad_async_stream");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.halo_m = 2.0;
+            manifest.scene_scale = 50.0f;
+            manifest.world_min = {0.0, 0.0, 0.0};
+            manifest.world_max = {100.0, 40.0, 6.0};
+            manifest.base_dir = tmp.dir;
+
+            constexpr std::size_t kPerTile = 8192u;
+            for (int gy = 0; gy < 2; ++gy) {
+                for (int gx = 0; gx < 5; ++gx) {
+                    const int idx = gy * 5 + gx;
+                    const glm::vec3 bmin(gx * 20.0f, gy * 20.0f, 0.0f);
+                    const glm::vec3 bmax(bmin.x + 20.0f, bmin.y + 20.0f, 6.0f);
+                    const auto recs = make_tile_splats(kPerTile, bmin, bmax, 1300u + static_cast<std::uint32_t>(idx));
+                    const auto fp = shards_dir / ("A" + std::to_string(idx) + ".gshard");
+                    ASSERT_TRUE(write_gshard_atomic(fp, recs).has_value());
+                    TileShardEntry e;
+                    e.id = "A" + std::to_string(idx);
+                    e.gx = gx;
+                    e.gy = gy;
+                    e.core_min = {bmin.x, bmin.y, bmin.z};
+                    e.core_max = {bmax.x, bmax.y, bmax.z};
+                    e.halo_m = 2.0;
+                    e.core_splats = recs.size();
+                    e.total_splats = recs.size();
+                    e.file_path = fp;
+                    manifest.tiles.push_back(std::move(e));
+                    manifest.total_core_splats += recs.size();
+                }
+            }
+            const auto mp = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+            const auto rad_path = tmp.dir / "async_scene.rad";
+            ASSERT_TRUE(build_rad_from_manifest(mp, rad_path, bcfg).has_value());
+
+            std::shared_ptr<core::SplatData> splat;
+            {
+                LoaderService service;
+                auto loaded = service.load(rad_path);
+                ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+                splat = std::get<std::shared_ptr<core::SplatData>>(std::move(loaded->data));
+                ASSERT_NE(splat, nullptr);
+            }
+
+            RadStreamerConfig scfg;
+            scfg.max_resident_pages = 18u;
+            scfg.max_uploads_per_frame = 4u;
+            scfg.target_pixel_error = 1.0f;
+            scfg.async_decode = true;
+            RadLodStreamer streamer(scfg);
+            ASSERT_TRUE(streamer.bind(rad_path).has_value());
+            EXPECT_LE(streamer.stats().pinned_dma_bytes, 64u * 1024u * 1024u);
+
+            const glm::dvec3 cam_pos(50.0, 20.0, 8.0);
+            const glm::dvec3 cam_fwd(0.0, 1.0, 0.0);
+            const float focal_px = 1200.0f;
+            const float cos_half_fov = 0.55f;
+
+            // Frame 1 in async mode must NOT synchronously block and upload pages on the render thread:
+            // it enqueues root page to background workers and preserves Chunk 0 already in `splat`.
+            const std::size_t initial_splats = splat->size();
+            auto upd0 = streamer.update_for_view(*splat, cam_pos, cam_fwd, focal_px, cos_half_fov, nullptr);
+            ASSERT_TRUE(upd0.has_value()) << upd0.error();
+            EXPECT_EQ(streamer.stats().resident_pages, 0u);
+            EXPECT_TRUE(streamer.has_pending_uploads());
+            EXPECT_EQ(splat->size(), initial_splats);
+
+            // Pump frames with short sleeps until async background workers decode and converge.
+            std::uint32_t prev_cut = 0;
+            bool converged = false;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                auto upd = streamer.update_for_view(*splat, cam_pos, cam_fwd, focal_px, cos_half_fov, nullptr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+                const auto st = streamer.stats();
+                EXPECT_LE(st.resident_pages, scfg.max_resident_pages);
+                EXPECT_GE(st.active_cut_pages, prev_cut);
+                prev_cut = st.active_cut_pages;
+                if (!streamer.has_pending_uploads() && !(*upd) && st.active_cut_pages > 8u) {
+                    converged = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(converged) << "Async .rad streamer did not converge within 10 s";
+            EXPECT_GT(splat->size(), initial_splats);
+
+            // Rotating camera under async decode must stay smooth without collapsing back to coarse root.
+            for (int step = 1; step <= 18; ++step) {
+                const double ang = static_cast<double>(step) * (10.0 * 3.14159265358979323846 / 180.0);
+                const glm::dvec3 fwd(std::sin(ang), std::cos(ang), 0.0);
+                auto upd = streamer.update_for_view(*splat, cam_pos, fwd, focal_px, cos_half_fov, nullptr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+                EXPECT_GE(streamer.stats().active_cut_pages, 6u);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+
+            // Wait until idle, then verify background workers released file handles cleanly so Windows
+            // can overwrite rad_path while streamer is still bound (without requiring explicit reset()).
+            const auto idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (streamer.has_pending_uploads() && std::chrono::steady_clock::now() < idle_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                ASSERT_TRUE(streamer.update_for_view(*splat, cam_pos, cam_fwd, focal_px, cos_half_fov, nullptr).has_value());
+            }
+            EXPECT_FALSE(streamer.has_pending_uploads());
+
+            // Release only the .rad.meta mmap in `splat`, keeping `streamer` bound and idle:
+            // overwriting `rad_path` must succeed if workers closed their ifstream on idle.
+            splat.reset();
+            ASSERT_TRUE(build_rad_from_manifest(mp, rad_path, bcfg).has_value());
+
+            // Reload splat and exercise rapid bind/reset lifecycle churn to verify clean worker shutdown
+            // and safe synchronization of any in-flight DMAs.
+            {
+                LoaderService service;
+                auto loaded = service.load(rad_path);
+                ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+                splat = std::get<std::shared_ptr<core::SplatData>>(std::move(loaded->data));
+                ASSERT_NE(splat, nullptr);
+            }
+            for (int c = 0; c < 4; ++c) {
+                streamer.reset();
+                ASSERT_TRUE(streamer.bind(rad_path).has_value());
+                ASSERT_TRUE(streamer.update_for_view(*splat, cam_pos, cam_fwd, focal_px, cos_half_fov, nullptr).has_value());
+            }
+            streamer.reset();
         }
 
     } // namespace
