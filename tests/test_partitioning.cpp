@@ -478,6 +478,83 @@ namespace {
         }
     }
 
+    TEST(PartitioningTest, BimodalOutdoorTallForestCanopyWithGroundCamerasAndEmptyAirDoesNotZSplit) {
+        std::mt19937 rng(20261228u);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+        part::PartitionPlannerConfig cfg;
+        cfg.macro_tile_align_m = 50.0;
+        cfg.halo_m = 10.0;
+        cfg.min_block_extent_m = 20.0;
+        cfg.target_block_splats = 4'000'000u;
+        cfg.max_block_splats = 5'800'000u;
+
+        // Subcase A: 90m x 120m outdoor park with 26m empty sky air above trees, genuine bimodal
+        // ground + thin trunks + dense canopy (valley/peak < 0.25), and 400 ground-only cameras.
+        // Must split in XY only and never slice tree trunks horizontally.
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(8350);
+            for (int i = 0; i < 4000; ++i) {
+                samples.push_back({{u01(rng) * 90.0, u01(rng) * 120.0, -1.0 + u01(rng) * 2.5}, 1.0});
+            }
+            for (int i = 0; i < 350; ++i) {
+                samples.push_back({{u01(rng) * 90.0, u01(rng) * 120.0, 1.5 + u01(rng) * 3.5}, 1.0});
+            }
+            for (int i = 0; i < 4000; ++i) {
+                samples.push_back({{u01(rng) * 90.0, u01(rng) * 120.0, 5.0 + u01(rng) * 8.0}, 1.0});
+            }
+            std::vector<glm::dvec3> cameras;
+            cameras.reserve(400);
+            for (int i = 0; i < 400; ++i) {
+                cameras.emplace_back(u01(rng) * 90.0, u01(rng) * 120.0, 0.5 + u01(rng) * 1.3);
+            }
+
+            const auto plan = part::plan_scene_partition(
+                samples, cameras, {0.0, 0.0, -4.0}, {90.0, 120.0, 41.0}, 16'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_FALSE(plan->has_z_split);
+            EXPECT_GE(plan->blocks.size(), 4u);
+        }
+
+        // Subcase B: real 2-floor 50m x 50m building with cameras on both floors and 20m empty air
+        // above the roof (eff_span_z ~ 15.5m still passes Gate 3 via min_xy <= 2.5 * min_ext).
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(4000);
+            for (int i = 0; i < 2000; ++i) {
+                samples.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, u01(rng) * 2.5}, 1.0});
+                samples.push_back({{u01(rng) * 50.0, u01(rng) * 50.0, 12.5 + u01(rng) * 3.0}, 1.0});
+            }
+            std::vector<glm::dvec3> cameras;
+            cameras.reserve(200);
+            for (int i = 0; i < 100; ++i) {
+                cameras.emplace_back(u01(rng) * 50.0, u01(rng) * 50.0, 1.5);
+                cameras.emplace_back(u01(rng) * 50.0, u01(rng) * 50.0, 13.5);
+            }
+
+            const auto plan = part::plan_scene_partition(
+                samples, cameras, {0.0, 0.0, 0.0}, {50.0, 50.0, 36.0}, 8'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            EXPECT_TRUE(plan->has_z_split);
+            ASSERT_EQ(plan->blocks.size(), 2u);
+            const double cut_z = plan->blocks[0].core_max.z;
+            EXPECT_GE(cut_z, 3.2);
+            EXPECT_LE(cut_z, 12.5);
+            std::size_t below = 0;
+            std::size_t above = 0;
+            for (const auto& c : cameras) {
+                if (c.z < cut_z) {
+                    ++below;
+                } else {
+                    ++above;
+                }
+            }
+            EXPECT_GT(below, 0u);
+            EXPECT_GT(above, 0u);
+        }
+    }
+
     TEST(PartitioningTest, ClampedMedianFallbackNeverBeatsBalancedXYOrBimodalZ) {
         auto r2_point = [](const int i) -> std::pair<double, double> {
             constexpr double g1 = 0.7548776662466927;

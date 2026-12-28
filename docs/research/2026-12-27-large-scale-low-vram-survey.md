@@ -309,3 +309,18 @@ flowchart TD
 ### 9.3 仍待物理真机补齐项
 
 - **物理 8 GB VRAM + 32 GB RAM 消费级显卡真机验证**（如 RTX 4060 / 3070 / 4070 Laptop）：上述 8 GB 预算验证在 24 GB RTX 4090 上通过 `GSPLAT_VRAM_BUDGET_GB=8` 与全链路显存/内存监控完成；WDDM 共享显存换页边界及真实 32 GB 物理内存压缩行为仍需在物理 8 GB 硬件上做一次最终确认。
+
+### 9.4 分块训练提速与提质优化实测（2026-12-28，Route A / v3）
+
+- **回归与 OEM 交付构建**：`windows-release` CTest **`408/408`** 100% 通过（`/W4` 零新增警告）；`windows-delivery`（`gs_train.exe`，SM `80-virtual;86/89/120-real`）洁净编译通过，改动文件零警告，`--version` 静默输出正常（exit `0`）。
+- **`日本-recolor-cuda-r2` A/B**（RTX 4090 24 GB，3 块，`-r 2`，`cropbox`，255 评估视角）：
+  - **耗时**：总耗时 `1,212.3 s` vs 基线 `2,800 s`（**2.31× 提速**；Stage-2 `987.0 s` vs `2,607 s`，**2.64× 提速**）。
+  - **3DGUT 渲染相机分配**：2,035 视角耗时 `10.3 s`；`avg_blocks/cam` `1.08` vs `2.83`；`block_cams` `[520, 971]` vs `[1910, 1941]`。
+  - **质量**（`--eval-only`，255 视角）：PSNR `15.3107` vs `15.2324 dB`（`+0.078 dB`；aligned `15.4527` vs `15.3684 dB`），SSIM `0.5240` vs `0.5059`（`+0.0181`；aligned `0.5311` vs `0.5126`），对齐误差中位数 `0.289` vs `0.303 px`，core splats `26.08M` vs `17.43M`（core 效率 `88.2%`），`.pending` 残留 `0`。
+  - **下游 OSGB 网格衔接**（`GeosunSplat mesh --model ab-japan-opt-v3`）：零全量显存加载直接读取 `tiles_manifest.json` → 产出 `Model.osgb`（`6` 宏块、`308` 节点、`2,104` 纹理页、`14.45M` 面，`.pending` 残留 `0`）。
+- **`公园` 24 GB 原生自动分块 A/B**（4,308 双鱼眼，59.36M LAS，零环境变量覆写）：
+  - 自动规划 `6` 块 vs 旧 v1 基线 `10` 块；总耗时 `2,596 s` vs `3,761 s`（**1.45× 提速**）；3DGUT 渲染相机分配 `14.8 s`；`avg_blocks/cam` `1.15` vs `3.39`（`block_cams` `[578, 1017]` vs `[1120, 2204]`）；core splats `54.36M` vs `30.17M`（core 效率 `82.8%`），`.pending` 残留 `0`。
+  - **质量**（`--eval-only`，539 视角）：SSIM `0.6287` vs `0.6003`（`+0.0284`；aligned `0.6446` vs `0.6149`，在 `421/539` 视角上提升），`giant(>1m)` `18,608` vs `30,920`。注：原始 PSNR（`16.887` vs `18.254 dB`）反映了外观栈升级差异（`GlobalAppearanceBundle` v2 于 `dfc5eb336` 合入，晚于 v1 基线；`--eval-photo-align` 显示 `MEAN |EV| = 0.1356` vs `0.0768`）。
+- **`公园` 8 GB 预算冒烟（`GSPLAT_VRAM_BUDGET_GB=8`）与室外树冠 Z 切分加固**：
+  - 验证 8 GB 分档路由（`single_gpu_cap = 12.1M`，`target = 4.0M`，`max = 5.8M`，`16` 块，峰值显存约 `4.6 GiB`，`.pending` 残留 `0`）；
+  - 实景发现并修复室外高树公园误触发 Z 切分问题：以节点样本 `p02–p98` 加权分位有效高度 `eff_span_z` 替代含空天空的 AABB 高度（并据此构建 64-bin Z 直方图），且在 `can_xy` 为真时要求切面上下两侧均存在足够相机（`max(1, n/50)`）。

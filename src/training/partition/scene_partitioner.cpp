@@ -30,6 +30,7 @@ namespace geosun::splat::training::partition {
             glm::dvec3 bmin{0.0};
             glm::dvec3 bmax{0.0};
             std::vector<std::size_t> sample_indices;
+            std::vector<std::size_t> cam_indices;
             double total_weight = 0.0;
             int depth = 0;
         };
@@ -243,23 +244,96 @@ namespace geosun::splat::training::partition {
             return SplitCandidate{axis, median_coord, f, score, /*is_fallback=*/true};
         }
 
-        // Detects a genuine bimodal/multimodal vertical floor gap on a 3-bin smoothed Z histogram.
-        // Rejects unimodal ground + continuous canopy/slope distributions and empty nodes.
+        // Computes the occupied Z span [p02, p98] via exact weighted quantile over the node's
+        // samples so empty sky air in a loose cropbox/world AABB cannot inflate Z eligibility
+        // or compress the 64-bin vertical density histogram.
+        [[nodiscard]] std::optional<std::pair<double, double>> compute_occupied_z_bounds(
+            const WorkNode& node,
+            std::span<const DensitySample> samples) {
+            if (node.sample_indices.empty()) {
+                return std::nullopt;
+            }
+            std::vector<std::pair<double, double>> zw;
+            zw.reserve(node.sample_indices.size());
+            double total_w = 0.0;
+            for (const std::size_t idx : node.sample_indices) {
+                const auto& s = samples[idx];
+                if (std::isfinite(s.pos.z) && std::isfinite(s.weight) && s.weight > 0.0) {
+                    zw.emplace_back(s.pos.z, s.weight);
+                    total_w += s.weight;
+                }
+            }
+            if (zw.empty() || total_w <= 0.0) {
+                return std::nullopt;
+            }
+            std::sort(zw.begin(), zw.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
+            const double target_lo = 0.02 * total_w;
+            const double target_hi = 0.98 * total_w;
+            double acc = 0.0;
+            double q_lo = zw.front().first;
+            double q_hi = zw.back().first;
+            bool found_lo = false;
+            for (const auto& [z, w] : zw) {
+                acc += w;
+                if (!found_lo && acc >= target_lo) {
+                    q_lo = z;
+                    found_lo = true;
+                }
+                if (acc >= target_hi) {
+                    q_hi = z;
+                    break;
+                }
+            }
+            q_lo = std::max(node.bmin.z, q_lo);
+            q_hi = std::min(node.bmax.z, q_hi);
+            if (!std::isfinite(q_lo) || !std::isfinite(q_hi) || !(q_hi > q_lo)) {
+                return std::nullopt;
+            }
+            return std::pair<double, double>{q_lo, q_hi};
+        }
+
+        // Detects a genuine bimodal/multimodal vertical floor gap on a 3-bin smoothed Z histogram
+        // built over the occupied [z_occ_lo, z_occ_hi] span. Rejects unimodal ground + continuous
+        // canopy/slope distributions, empty nodes, and (when require_multilevel_cameras is set)
+        // outdoor tall-tree canopies where cameras reside on only one vertical side of the cut.
         [[nodiscard]] std::optional<SplitCandidate> choose_z_split_candidate(
             const WorkNode& node,
             std::span<const DensitySample> samples,
+            const double z_occ_lo,
+            const double z_occ_hi,
             const double min_span_m,
             const double min_floor_height_m,
-            const double valley_peak_ratio) {
-            const double lo = node.bmin.z;
-            const double hi = node.bmax.z;
+            const double valley_peak_ratio,
+            std::span<const glm::dvec3> valid_cameras,
+            std::span<const std::size_t> node_cam_indices,
+            const bool require_multilevel_cameras) {
+            const double lo = z_occ_lo;
+            const double hi = z_occ_hi;
             const double span = hi - lo;
-            if (!std::isfinite(span) || !std::isfinite(min_span_m) ||
-                !std::isfinite(min_floor_height_m) || !std::isfinite(valley_peak_ratio) ||
-                valley_peak_ratio < 0.0 ||
+            if (!std::isfinite(lo) || !std::isfinite(hi) || !std::isfinite(span) ||
+                !std::isfinite(min_span_m) || !std::isfinite(min_floor_height_m) ||
+                !std::isfinite(valley_peak_ratio) || valley_peak_ratio < 0.0 ||
                 span < min_span_m || span < 2.0 * std::max(0.0, min_floor_height_m)) {
                 return std::nullopt;
             }
+            const std::size_t min_side_cams =
+                require_multilevel_cameras
+                    ? std::max<std::size_t>(1u, node_cam_indices.size() / 50u)
+                    : 0u;
+            std::vector<double> sorted_cam_z;
+            if (require_multilevel_cameras) {
+                if (node_cam_indices.size() < 2u * min_side_cams) {
+                    return std::nullopt;
+                }
+                sorted_cam_z.reserve(node_cam_indices.size());
+                for (const std::size_t ci : node_cam_indices) {
+                    sorted_cam_z.push_back(valid_cameras[ci].z);
+                }
+                std::sort(sorted_cam_z.begin(), sorted_cam_z.end());
+            }
+
             const double floor_h = std::max(0.0, min_floor_height_m);
             const double mid = 0.5 * (lo + hi);
 
@@ -298,8 +372,19 @@ namespace geosun::splat::training::partition {
             const double mean_density = total_w / static_cast<double>(kHistBins);
             const double denom = std::max(mean_density, 1e-9);
             std::optional<SplitCandidate> best;
+            std::size_t cam_cursor = 0;
             for (int b = 1; b < kHistBins; ++b) {
                 const double c = lo + (static_cast<double>(b) / static_cast<double>(kHistBins)) * span;
+                if (require_multilevel_cameras) {
+                    while (cam_cursor < sorted_cam_z.size() && sorted_cam_z[cam_cursor] < c) {
+                        ++cam_cursor;
+                    }
+                    const std::size_t cams_below = cam_cursor;
+                    const std::size_t cams_above = sorted_cam_z.size() - cam_cursor;
+                    if (cams_below < min_side_cams || cams_above < min_side_cams) {
+                        continue;
+                    }
+                }
                 if (c < lo + floor_h || c > hi - floor_h) {
                     continue;
                 }
@@ -423,13 +508,19 @@ namespace geosun::splat::training::partition {
                 sample_w_sum += s.weight;
             }
         }
-        if (!camera_centers.empty()) {
-            const double cam_total_w = (sample_w_sum > 0.0) ? (0.20 * sample_w_sum) : static_cast<double>(camera_centers.size());
-            const double per_cam_w = cam_total_w / static_cast<double>(camera_centers.size());
-            for (const auto& c : camera_centers) {
-                if (is_finite_dvec3(c)) {
-                    combined.push_back({c, per_cam_w});
-                }
+        std::vector<glm::dvec3> valid_cameras;
+        valid_cameras.reserve(camera_centers.size());
+        for (const auto& c : camera_centers) {
+            if (is_finite_dvec3(c)) {
+                valid_cameras.push_back(c);
+            }
+        }
+        if (!valid_cameras.empty()) {
+            const double cam_total_w =
+                (sample_w_sum > 0.0) ? (0.20 * sample_w_sum) : static_cast<double>(valid_cameras.size());
+            const double per_cam_w = cam_total_w / static_cast<double>(valid_cameras.size());
+            for (const auto& c : valid_cameras) {
+                combined.push_back({c, per_cam_w});
             }
         }
 
@@ -438,6 +529,8 @@ namespace geosun::splat::training::partition {
         root.bmax = world_max;
         root.sample_indices.resize(combined.size());
         std::iota(root.sample_indices.begin(), root.sample_indices.end(), std::size_t{0});
+        root.cam_indices.resize(valid_cameras.size());
+        std::iota(root.cam_indices.begin(), root.cam_indices.end(), std::size_t{0});
         for (const auto& s : combined) {
             root.total_weight += s.weight;
         }
@@ -494,11 +587,25 @@ namespace geosun::splat::training::partition {
                 const double span_z = lf.bmax.z - lf.bmin.z;
                 const double min_xy = std::min(span_x, span_y);
                 const bool can_xy = (span_x >= 2.0 * min_ext) || (span_y >= 2.0 * min_ext);
-                const bool can_z =
-                    (span_z >= config.z_split_min_span_m) &&
-                    (span_z >= 2.0 * std::max(0.0, config.z_split_min_floor_height_m)) &&
-                    (over_budget || (want_more_by_count && !can_xy)) &&
-                    ((min_xy <= 2.5 * min_ext) || (span_z >= 0.45 * min_xy));
+                bool can_z = false;
+                if (!can_xy && !lf.sample_indices.empty()) {
+                    const double floor_h = std::max(0.0, config.z_split_min_floor_height_m);
+                    const bool raw_z_ok =
+                        (span_z >= config.z_split_min_span_m) &&
+                        (span_z >= 2.0 * floor_h) &&
+                        (over_budget || want_more_by_count) &&
+                        ((min_xy <= 2.5 * min_ext) || (span_z >= 0.45 * min_xy));
+                    if (raw_z_ok) {
+                        if (const auto occ_z = compute_occupied_z_bounds(lf, combined);
+                            occ_z.has_value()) {
+                            const double eff_span_z = occ_z->second - occ_z->first;
+                            can_z =
+                                (eff_span_z >= config.z_split_min_span_m) &&
+                                (eff_span_z >= 2.0 * floor_h) &&
+                                ((min_xy <= 2.5 * min_ext) || (eff_span_z >= 0.45 * min_xy));
+                        }
+                    }
+                }
                 if (!can_xy && !can_z) {
                     continue;
                 }
@@ -556,19 +663,36 @@ namespace geosun::splat::training::partition {
                 }
             }
 
-            const bool z_eligible =
+            const double floor_h = std::max(0.0, config.z_split_min_floor_height_m);
+            const bool raw_z_eligible =
                 (span_z >= config.z_split_min_span_m) &&
+                (span_z >= 2.0 * floor_h) &&
                 (cur_over_budget || (want_more_by_count && !can_xy)) &&
                 ((min_xy <= 2.5 * min_ext) || (span_z >= 0.45 * min_xy));
-            if (z_eligible) {
-                const auto cand_z = choose_z_split_candidate(
-                    cur, combined,
-                    config.z_split_min_span_m,
-                    config.z_split_min_floor_height_m,
-                    config.z_split_valley_peak_ratio);
-                if (cand_z.has_value() &&
-                    (!chosen.has_value() || is_better_candidate(*cand_z, *chosen))) {
-                    chosen = cand_z;
+            if (raw_z_eligible && !cur.sample_indices.empty()) {
+                if (const auto occ_z = compute_occupied_z_bounds(cur, combined);
+                    occ_z.has_value()) {
+                    const double eff_span_z = occ_z->second - occ_z->first;
+                    const bool z_eligible =
+                        (eff_span_z >= config.z_split_min_span_m) &&
+                        (eff_span_z >= 2.0 * floor_h) &&
+                        ((min_xy <= 2.5 * min_ext) || (eff_span_z >= 0.45 * min_xy));
+                    if (z_eligible) {
+                        const bool require_multilevel_cameras = can_xy && !cur.cam_indices.empty();
+                        const auto cand_z = choose_z_split_candidate(
+                            cur, combined,
+                            occ_z->first, occ_z->second,
+                            config.z_split_min_span_m,
+                            config.z_split_min_floor_height_m,
+                            config.z_split_valley_peak_ratio,
+                            valid_cameras,
+                            cur.cam_indices,
+                            require_multilevel_cameras);
+                        if (cand_z.has_value() &&
+                            (!chosen.has_value() || is_better_candidate(*cand_z, *chosen))) {
+                            chosen = cand_z;
+                        }
+                    }
                 }
             }
 
@@ -605,6 +729,15 @@ namespace geosun::splat::training::partition {
                 } else {
                     right_node.sample_indices.push_back(idx);
                     right_node.total_weight += s.weight;
+                }
+            }
+            left_node.cam_indices.reserve(cur.cam_indices.size() / 2u + 1u);
+            right_node.cam_indices.reserve(cur.cam_indices.size() / 2u + 1u);
+            for (const std::size_t ci : cur.cam_indices) {
+                if (valid_cameras[ci][chosen_axis] < cut) {
+                    left_node.cam_indices.push_back(ci);
+                } else {
+                    right_node.cam_indices.push_back(ci);
                 }
             }
             leaves.push_back(std::move(left_node));
