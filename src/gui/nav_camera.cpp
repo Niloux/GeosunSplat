@@ -990,6 +990,295 @@ namespace geosun::splat::gui {
         dl->PopClipRect();
     }
 
+    int NavCamera::pickPartitionBlock(
+        const ImVec2 mouse_pos,
+        const ImVec2 rect_min,
+        const ImVec2 rect_max,
+        const std::span<const geosun::splat::training::partition::PartitionBlockRuntimeInfo> blocks,
+        const int selected_idx,
+        const float dpi_scale) const {
+        if (blocks.empty()) {
+            return -1;
+        }
+        if (mouse_pos.x < rect_min.x || mouse_pos.x > rect_max.x ||
+            mouse_pos.y < rect_min.y || mouse_pos.y > rect_max.y) {
+            return -1;
+        }
+        const float w = rect_max.x - rect_min.x;
+        const float h = rect_max.y - rect_min.y;
+        if (w <= 1.0f || h <= 1.0f) {
+            return -1;
+        }
+
+        const glm::mat3 r_w2c = glm::transpose(glm::mat3_cast(c2w_rot_));
+        const auto proj = intrinsicsForSize(static_cast<int>(w), static_cast<int>(h));
+        constexpr float kNearZ = 0.08f;
+
+        auto project_clipped_seg = [&](const glm::vec3& wa, const glm::vec3& wb, ImVec2& sa, ImVec2& sb) -> bool {
+            glm::vec3 ca = r_w2c * (wa - pos_);
+            glm::vec3 cb = r_w2c * (wb - pos_);
+            if (ca.z <= kNearZ && cb.z <= kNearZ) {
+                return false;
+            }
+            if (ca.z < kNearZ) {
+                const float t = (kNearZ - ca.z) / std::max(cb.z - ca.z, 1e-5f);
+                ca = ca + t * (cb - ca);
+            } else if (cb.z < kNearZ) {
+                const float t = (kNearZ - cb.z) / std::max(ca.z - cb.z, 1e-5f);
+                cb = cb + t * (ca - cb);
+            }
+            sa = ImVec2(rect_min.x + proj.fx * (ca.x / ca.z) + proj.cx,
+                        rect_min.y + proj.fy * (ca.y / ca.z) + proj.cy);
+            sb = ImVec2(rect_min.x + proj.fx * (cb.x / cb.z) + proj.cx,
+                        rect_min.y + proj.fy * (cb.y / cb.z) + proj.cy);
+            return true;
+        };
+
+        auto dist_point_seg_sq = [](const ImVec2 p, const ImVec2 a, const ImVec2 b) noexcept -> float {
+            const float vx = b.x - a.x;
+            const float vy = b.y - a.y;
+            const float wx = p.x - a.x;
+            const float wy = p.y - a.y;
+            const float len2 = vx * vx + vy * vy;
+            const float t = (len2 > 1e-6f) ? std::clamp((wx * vx + wy * vy) / len2, 0.0f, 1.0f) : 0.0f;
+            const float dx = p.x - (a.x + t * vx);
+            const float dy = p.y - (a.y + t * vy);
+            return dx * dx + dy * dy;
+        };
+
+        constexpr int kEdges[12][2] = {
+            {0, 1}, {1, 2}, {2, 3}, {3, 0},
+            {4, 5}, {5, 6}, {6, 7}, {7, 4},
+            {0, 4}, {1, 5}, {2, 6}, {3, 7},
+        };
+
+        const float pick_thresh_sq = std::pow(10.0f * dpi_scale, 2.0f);
+        float best_d2 = pick_thresh_sq;
+        int best_idx = -1;
+
+        for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+            const auto& blk = blocks[bi];
+            if (blk.status == geosun::splat::training::partition::PartitionBlockStatus::SkippedEmpty &&
+                static_cast<int>(bi) != selected_idx) {
+                continue;
+            }
+            const glm::vec3 mn(blk.core_min);
+            const glm::vec3 mx(blk.core_max);
+            const glm::vec3 corners[8] = {
+                {mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z},
+                {mx.x, mx.y, mn.z}, {mn.x, mx.y, mn.z},
+                {mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z},
+                {mx.x, mx.y, mx.z}, {mn.x, mx.y, mx.z},
+            };
+            float min_edge_d2 = best_d2;
+            for (const auto& e : kEdges) {
+                ImVec2 sa{}, sb{};
+                if (!project_clipped_seg(corners[e[0]], corners[e[1]], sa, sb)) {
+                    continue;
+                }
+                const float d2 = dist_point_seg_sq(mouse_pos, sa, sb);
+                if (d2 < min_edge_d2) {
+                    min_edge_d2 = d2;
+                }
+            }
+            // Also allow picking the projected top-center label point.
+            ImVec2 label_pt{};
+            if (projectWorldPoint(glm::vec3(0.5f * (mn.x + mx.x), 0.5f * (mn.y + mx.y), mx.z),
+                                  rect_min, rect_max, label_pt)) {
+                const float dx = mouse_pos.x - label_pt.x;
+                const float dy = mouse_pos.y - label_pt.y;
+                const float ld2 = dx * dx + dy * dy;
+                if (ld2 < min_edge_d2) {
+                    min_edge_d2 = ld2;
+                }
+            }
+            if (min_edge_d2 < best_d2) {
+                best_d2 = min_edge_d2;
+                best_idx = static_cast<int>(bi);
+            }
+        }
+        return best_idx;
+    }
+
+    void NavCamera::drawPartitionOverlays(
+        ImDrawList* dl,
+        const ImVec2 rect_min,
+        const ImVec2 rect_max,
+        const std::span<const geosun::splat::training::partition::PartitionBlockRuntimeInfo> blocks,
+        const int active_idx,
+        const int selected_idx,
+        const int hovered_idx,
+        const bool show_blocks,
+        const bool show_halo,
+        const float dpi_scale) const {
+        if (!dl || blocks.empty() || (!show_blocks && !show_halo)) {
+            return;
+        }
+        const float w = rect_max.x - rect_min.x;
+        const float h = rect_max.y - rect_min.y;
+        if (w <= 1.0f || h <= 1.0f) {
+            return;
+        }
+
+        const glm::mat3 r_w2c = glm::transpose(glm::mat3_cast(c2w_rot_));
+        const auto proj = intrinsicsForSize(static_cast<int>(w), static_cast<int>(h));
+        constexpr float kNearZ = 0.08f;
+
+        auto draw_clipped_edge = [&](const glm::vec3& wa, const glm::vec3& wb,
+                                     const ImU32 col, const float thickness, const bool dashed) {
+            glm::vec3 ca = r_w2c * (wa - pos_);
+            glm::vec3 cb = r_w2c * (wb - pos_);
+            if (ca.z <= kNearZ && cb.z <= kNearZ) {
+                return;
+            }
+            if (ca.z < kNearZ) {
+                const float t = (kNearZ - ca.z) / std::max(cb.z - ca.z, 1e-5f);
+                ca = ca + t * (cb - ca);
+            } else if (cb.z < kNearZ) {
+                const float t = (kNearZ - cb.z) / std::max(ca.z - cb.z, 1e-5f);
+                cb = cb + t * (ca - cb);
+            }
+            const ImVec2 sa(rect_min.x + proj.fx * (ca.x / ca.z) + proj.cx,
+                            rect_min.y + proj.fy * (ca.y / ca.z) + proj.cy);
+            const ImVec2 sb(rect_min.x + proj.fx * (cb.x / cb.z) + proj.cx,
+                            rect_min.y + proj.fy * (cb.y / cb.z) + proj.cy);
+            if (!dashed) {
+                dl->AddLine(sa, sb, col, thickness);
+                return;
+            }
+            const float dx = sb.x - sa.x;
+            const float dy = sb.y - sa.y;
+            const float len = std::hypot(dx, dy);
+            if (len < 1.0f) {
+                return;
+            }
+            const float dash = 7.0f * dpi_scale;
+            const float gap = 5.0f * dpi_scale;
+            const float step = dash + gap;
+            const float ux = dx / len;
+            const float uy = dy / len;
+            const int max_segs = std::min(160, static_cast<int>(std::ceil(len / step)));
+            for (int s = 0; s < max_segs; ++s) {
+                const float t0 = static_cast<float>(s) * step;
+                const float t1 = std::min(len, t0 + dash);
+                dl->AddLine(ImVec2(sa.x + ux * t0, sa.y + uy * t0),
+                            ImVec2(sa.x + ux * t1, sa.y + uy * t1), col, thickness);
+            }
+        };
+
+        auto draw_aabb = [&](const glm::dvec3& bmin_d, const glm::dvec3& bmax_d,
+                             const ImU32 col, const float thickness, const bool dashed) {
+            const glm::vec3 mn(bmin_d);
+            const glm::vec3 mx(bmax_d);
+            const glm::vec3 c[8] = {
+                {mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z},
+                {mx.x, mx.y, mn.z}, {mn.x, mx.y, mn.z},
+                {mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z},
+                {mx.x, mx.y, mx.z}, {mn.x, mx.y, mx.z},
+            };
+            constexpr int kEdges[12][2] = {
+                {0, 1}, {1, 2}, {2, 3}, {3, 0},
+                {4, 5}, {5, 6}, {6, 7}, {7, 4},
+                {0, 4}, {1, 5}, {2, 6}, {3, 7},
+            };
+            for (const auto& e : kEdges) {
+                draw_clipped_edge(c[e[0]], c[e[1]], col, thickness, dashed);
+            }
+        };
+
+        auto draw_block_pill = [&](const geosun::splat::training::partition::PartitionBlockRuntimeInfo& blk,
+                                   const ImU32 border_col, const ImU32 text_col) {
+            ImVec2 pt{};
+            const glm::vec3 anchor(
+                static_cast<float>(0.5 * (blk.core_min.x + blk.core_max.x)),
+                static_cast<float>(0.5 * (blk.core_min.y + blk.core_max.y)),
+                static_cast<float>(blk.core_max.z));
+            if (!projectWorldPoint(anchor, rect_min, rect_max, pt)) {
+                return;
+            }
+            if (pt.x < rect_min.x + 8.0f || pt.x > rect_max.x - 8.0f ||
+                pt.y < rect_min.y + 8.0f || pt.y > rect_max.y - 8.0f) {
+                return;
+            }
+            const ImVec2 tsz = ImGui::CalcTextSize(blk.id.c_str());
+            const float px = 6.0f * dpi_scale;
+            const float py = 2.0f * dpi_scale;
+            const ImVec2 pmin(pt.x - tsz.x * 0.5f - px, pt.y - tsz.y * 0.5f - py);
+            const ImVec2 pmax(pt.x + tsz.x * 0.5f + px, pt.y + tsz.y * 0.5f + py);
+            dl->AddRectFilled(pmin, pmax, IM_COL32(14, 17, 22, 215), 4.0f * dpi_scale);
+            dl->AddRect(pmin, pmax, border_col, 4.0f * dpi_scale, 0, 1.0f);
+            dl->AddText(ImVec2(pmin.x + px, pmin.y + py), text_col, blk.id.c_str());
+        };
+
+        dl->PushClipRect(rect_min, rect_max, true);
+
+        using BlockStatus = geosun::splat::training::partition::PartitionBlockStatus;
+        if (show_blocks) {
+            // Pass 1: Non-highlighted blocks first so active/selected/hovered render cleanly on top.
+            for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+                const int idx = static_cast<int>(bi);
+                if (idx == active_idx || idx == selected_idx || idx == hovered_idx) {
+                    continue;
+                }
+                const auto& blk = blocks[bi];
+                if (blk.status == BlockStatus::SkippedEmpty) {
+                    continue;
+                }
+                ImU32 col = IM_COL32(142, 152, 168, 95);
+                float thick = 1.0f * dpi_scale;
+                if (blk.status == BlockStatus::Completed || blk.status == BlockStatus::Resumed) {
+                    col = IM_COL32(62, 196, 128, 120);
+                    thick = 1.15f * dpi_scale;
+                } else if (blk.status == BlockStatus::Failed) {
+                    col = IM_COL32(239, 83, 80, 190);
+                    thick = 1.4f * dpi_scale;
+                } else if (blk.status == BlockStatus::Running) {
+                    col = theme::colors::u32(theme::colors::kAccent);
+                    thick = 2.0f * dpi_scale;
+                }
+                draw_aabb(blk.core_min, blk.core_max, col, thick, false);
+            }
+
+            // Pass 2: Hovered, selected, and active blocks on top with ID pill.
+            const std::array<int, 3> special = {hovered_idx, selected_idx, active_idx};
+            for (int k = 0; k < 3; ++k) {
+                const int idx = special[k];
+                if (idx < 0 || idx >= static_cast<int>(blocks.size())) {
+                    continue;
+                }
+                if ((k == 1 && idx == active_idx) || (k == 0 && (idx == selected_idx || idx == active_idx))) {
+                    continue;
+                }
+                const auto& blk = blocks[static_cast<std::size_t>(idx)];
+                const bool is_active = (idx == active_idx);
+                const bool is_skipped = (blk.status == BlockStatus::SkippedEmpty);
+                const ImU32 col = is_active
+                                      ? theme::colors::u32(theme::colors::kAccent)
+                                      : (idx == selected_idx
+                                             ? theme::colors::u32(theme::colors::kInfo)
+                                             : theme::colors::u32(theme::colors::kAccentHover));
+                const float thick = is_active ? (2.2f * dpi_scale) : (1.75f * dpi_scale);
+                draw_aabb(blk.core_min, blk.core_max, col, thick, is_skipped);
+                draw_block_pill(blk, col, theme::colors::u32(theme::colors::kTextPrimary));
+            }
+        }
+
+        // Halo dashed box: only for active and/or selected block to prevent 16+ overlapping halos.
+        if (show_halo) {
+            const ImU32 halo_col = IM_COL32(56, 189, 248, 170);
+            if (active_idx >= 0 && active_idx < static_cast<int>(blocks.size())) {
+                const auto& blk = blocks[static_cast<std::size_t>(active_idx)];
+                draw_aabb(blk.halo_min, blk.halo_max, halo_col, 1.3f * dpi_scale, true);
+            }
+            if (selected_idx >= 0 && selected_idx < static_cast<int>(blocks.size()) && selected_idx != active_idx) {
+                const auto& blk = blocks[static_cast<std::size_t>(selected_idx)];
+                draw_aabb(blk.halo_min, blk.halo_max, IM_COL32(148, 197, 255, 130), 1.15f * dpi_scale, true);
+            }
+        }
+
+        dl->PopClipRect();
+    }
+
     bool NavCamera::drawOrientationGizmo(
         ImDrawList* dl,
         const ImVec2 center,

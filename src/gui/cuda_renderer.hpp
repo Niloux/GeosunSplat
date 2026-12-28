@@ -70,6 +70,8 @@ namespace geosun::splat::gui {
         int point_radius = 1;
         bool show_frustums = true;
         bool show_cropbox = true;
+        bool show_partition_blocks = true;
+        bool show_partition_halo = false;
     };
 
     struct CompareCapture {

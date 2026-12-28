@@ -781,7 +781,10 @@ namespace geosun::splat::gui {
                         const float txt_off = std::floor((ctrl_h - small_lh) * 0.5f + 0.5f);
                         ImGui::PushFont(nullptr, theme::kFontSizeSmall);
                         ImGui::SetCursorPosY(row_y + txt_off);
-                        ImGui::TextColored(theme::colors::kTextSecondary, "Loss");
+                        const std::string loss_title = ctx.telemetry.series_label.empty()
+                                                           ? std::string("Loss")
+                                                           : std::format("Loss · {}", ctx.telemetry.series_label);
+                        ImGui::TextColored(theme::colors::kTextSecondary, "%s", loss_title.c_str());
                         ImGui::PopFont();
 
                         // Live readout right next to title
@@ -1507,7 +1510,10 @@ namespace geosun::splat::gui {
 
                         ImGui::PushFont(nullptr, theme::kFontSizeSmall);
                         ImGui::SetCursorPosY(row_y + txt_off);
-                        ImGui::TextColored(theme::colors::kTextSecondary, "%s", title_str);
+                        const std::string splat_title = ctx.telemetry.series_label.empty()
+                                                            ? std::string(title_str)
+                                                            : std::format("{} · {}", title_str, ctx.telemetry.series_label);
+                        ImGui::TextColored(theme::colors::kTextSecondary, "%s", splat_title.c_str());
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
                             ImGui::SetTooltip("活跃高斯 (MRNF): %s", sp_full.c_str());
                         }

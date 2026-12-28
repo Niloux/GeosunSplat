@@ -389,6 +389,10 @@ namespace geosun::splat::gui {
 #endif
             const float tb_pad_x = 6.0f * dpi_scale;
             const bool has_cb = ctx.session.cropboxGeom().has_value();
+            const auto part_snap = ctx.session.partitionSnapshot();
+            const bool has_part_blocks = part_snap.has_value() && !part_snap->blocks.empty();
+            const float part_box_w = std::max(icon_btn_sz * 1.45f, ImGui::CalcTextSize("分块").x + ui_style.FramePadding.x * 1.4f);
+            const float part_halo_w = std::max(icon_btn_sz * 1.45f, ImGui::CalcTextSize("Halo").x + ui_style.FramePadding.x * 1.4f);
             float tb_inner_w = 0.0f;
             auto add_tb_part = [&](float w) {
                 if (tb_inner_w > 0.0f)
@@ -409,6 +413,10 @@ namespace geosun::splat::gui {
                     add_tb_part(icon_btn_sz);
                 if (has_cb)
                     add_tb_part(icon_btn_sz);
+                if (has_part_blocks) {
+                    add_tb_part(part_box_w);
+                    add_tb_part(part_halo_w);
+                }
                 add_tb_part(icon_btn_sz);
                 add_tb_part(icon_btn_sz);
             } else
@@ -418,6 +426,10 @@ namespace geosun::splat::gui {
                 add_tb_part(icon_btn_sz);
                 if (has_cb)
                     add_tb_part(icon_btn_sz);
+                if (has_part_blocks) {
+                    add_tb_part(part_box_w);
+                    add_tb_part(part_halo_w);
+                }
                 add_tb_part(icon_btn_sz);
                 add_tb_part(icon_btn_sz);
             }
@@ -823,7 +835,57 @@ namespace geosun::splat::gui {
                     }
                 }
 
+                int hovered_part_block = -1;
+                if (!active_non_pinhole && has_any_content && has_part_blocks &&
+                    ctx.render_settings.show_partition_blocks && hovered_frustum < 0 &&
+                    vp_hovered && !over_gizmo && !over_overlay) {
+                    hovered_part_block = ctx.nav.pickPartitionBlock(
+                        mouse_pos, rect_min, rect_max, part_snap->blocks,
+                        ctx.selected_partition_block_idx, dpi_scale);
+                    if (hovered_part_block >= 0 &&
+                        hovered_part_block < static_cast<int>(part_snap->blocks.size())) {
+                        const auto& hb = part_snap->blocks[static_cast<std::size_t>(hovered_part_block)];
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        const char* st_zh = "待训练";
+                        using BStatus = geosun::splat::training::partition::PartitionBlockStatus;
+                        if (hb.status == BStatus::Running) st_zh = "训练中";
+                        else if (hb.status == BStatus::Completed) st_zh = "已完成";
+                        else if (hb.status == BStatus::Resumed) st_zh = "续训复用";
+                        else if (hb.status == BStatus::SkippedEmpty) st_zh = "空块跳过";
+                        else if (hb.status == BStatus::Failed) st_zh = "失败";
+                        const std::string tip = std::format(
+                            "{} · {}\n相机: {} · 预估: {} · 进度: {}/{}\n单击选中 · 双击聚焦",
+                            hb.id, st_zh, hb.assigned_cameras,
+                            theme::formatCount(static_cast<int64_t>(hb.estimated_splats)),
+                            hb.current_iter, std::max(1, hb.planned_iters));
+                        ImGui::SetTooltip("%s", tip.c_str());
+                        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                            ctx.selected_partition_block_idx = hovered_part_block;
+                            ctx.nav.frameBounds(glm::vec3(hb.core_min), glm::vec3(hb.core_max));
+                            ctx.nav.markDirty();
+                        } else if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                                   ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < 16.0f) {
+                            ctx.selected_partition_block_idx = hovered_part_block;
+                            ctx.nav.markDirty();
+                        }
+                    }
+                }
+                ctx.hovered_partition_block_idx = hovered_part_block;
+
                 if (!active_non_pinhole) {
+                    if (has_part_blocks) {
+                        ctx.nav.drawPartitionOverlays(
+                            dl,
+                            rect_min,
+                            rect_max,
+                            part_snap->blocks,
+                            part_snap->current_block_index,
+                            ctx.selected_partition_block_idx,
+                            hovered_part_block,
+                            ctx.render_settings.show_partition_blocks,
+                            ctx.render_settings.show_partition_halo,
+                            dpi_scale);
+                    }
                     ctx.nav.drawOverlays(
                         dl,
                         rect_min,
@@ -979,6 +1041,51 @@ namespace geosun::splat::gui {
                             ImGui::PopFont();
                     }
 
+                    // Active spatial partition stage pill at top-center of viewport
+                    if (!ctx.zen_mode && st.is_partitioned &&
+                        (st.state == app::SessionState::Training || st.state == app::SessionState::Paused)) {
+                        const int pct = std::clamp(
+                            static_cast<int>(std::lround(st.partition_overall_progress * 100.0f)), 0, 100);
+                        std::string pill_txt;
+                        if (st.partition_phase == geosun::splat::training::partition::PartitionPhase::BuildingRad) {
+                            pill_txt = "分块训练 · 正在构建 .rad 流式预览...";
+                        } else if (!st.partition_stage_label.empty()) {
+                            pill_txt = (st.total_iterations > 1)
+                                           ? std::format("分块 · {} · {}/{} ({}%)",
+                                                         st.partition_stage_label,
+                                                         st.iteration, st.total_iterations, pct)
+                                           : std::format("分块 · {} ({}%)", st.partition_stage_label, pct);
+                        } else {
+                            pill_txt = std::format("分块训练 · {}%", pct);
+                        }
+                        if (st.state == app::SessionState::Paused) {
+                            pill_txt += " · 已暂停";
+                        }
+
+                        if (ctx.fonts.mono)
+                            ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                        else
+                            ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                        const float p_pad_x = 11.0f * dpi_scale;
+                        const float p_pad_y = 5.0f * dpi_scale;
+                        const float max_pill_w = std::max(120.0f * dpi_scale, avail.x - 40.0f * dpi_scale);
+                        const std::string disp_pill = truncateUtf8ToWidth(pill_txt, max_pill_w - p_pad_x * 2.0f);
+                        const ImVec2 ptsz = ImGui::CalcTextSize(disp_pill.c_str());
+                        const float pw = ptsz.x + p_pad_x * 2.0f;
+                        const float ph = ptsz.y + p_pad_y * 2.0f;
+                        const float py = rect_min.y + tb_h + 18.0f * dpi_scale;
+                        const ImVec2 pmin(rect_min.x + std::max(12.0f * dpi_scale, (avail.x - pw) * 0.5f), py);
+                        const ImVec2 pmax(pmin.x + pw, pmin.y + ph);
+                        const ImVec4 accent_c = (st.state == app::SessionState::Paused)
+                                                    ? theme::colors::kWarning
+                                                    : theme::colors::kAccent;
+                        dl->AddRectFilled(pmin, pmax, IM_COL32(14, 17, 22, 224), 7.0f * dpi_scale);
+                        dl->AddRect(pmin, pmax, theme::colors::u32(accent_c), 7.0f * dpi_scale, 0, 1.0f);
+                        dl->AddText(ImVec2(pmin.x + p_pad_x, pmin.y + p_pad_y),
+                                    theme::colors::u32(theme::colors::kTextPrimary), disp_pill.c_str());
+                        ImGui::PopFont();
+                    }
+
                     if (show_toolbar) {
                         theme::drawFloatingShadow(
                             dl, tb_pos,
@@ -1076,6 +1183,34 @@ namespace geosun::splat::gui {
                                     ctx.render_settings.show_cropbox = !ctx.render_settings.show_cropbox;
                                     ctx.nav.markDirty();
                                 }
+                            }
+                            if (has_part_blocks) {
+                                auto draw_tb_toggle = [&](const char* lbl, const char* tip, bool& flag, float btn_w) {
+                                    ImGui::SameLine();
+                                    const bool on = flag;
+                                    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, on ? 1.0f : 0.0f);
+                                    ImGui::PushStyleColor(ImGuiCol_Button,
+                                                          on ? theme::colors::kAccentMuted : ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+                                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::colors::kBgInteractive);
+                                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::colors::kBgInteractiveHover);
+                                    ImGui::PushStyleColor(ImGuiCol_Border, theme::colors::kAccentBorder);
+                                    ImGui::PushStyleColor(ImGuiCol_Text,
+                                                          on ? theme::colors::kAccentHover : theme::colors::kTextSecondary);
+                                    if (ImGui::Button(lbl, ImVec2(btn_w, icon_btn_sz))) {
+                                        flag = !on;
+                                        ctx.nav.markDirty();
+                                    }
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                                        ImGui::SetTooltip("%s", tip);
+                                    }
+                                    ImGui::PopStyleColor(5);
+                                    ImGui::PopStyleVar();
+                                };
+                                draw_tb_toggle("分块##VpPartBox", "显示/隐藏 3D 分块 Core 边界框",
+                                               ctx.render_settings.show_partition_blocks, part_box_w);
+                                draw_tb_toggle("Halo##VpPartHalo", "显示/隐藏当前块/选中块的 Halo 缓冲虚框",
+                                               ctx.render_settings.show_partition_halo, part_halo_w);
                             }
                             ImGui::SameLine();
                             const bool qp_open = ImGui::IsPopupOpen("##VpQuickPop");

@@ -75,6 +75,10 @@ namespace geosun::splat::gui {
             const float avail_w = ImGui::GetContentRegionAvail().x;
             const auto& crop = ctx.session.cropboxGeom();
             const auto& sidecar = ctx.session.lasPriorSidecar();
+            const auto part_snap = ctx.session.partitionSnapshot();
+            const bool has_part_blocks = part_snap.has_value() && !part_snap->blocks.empty();
+            const auto part_decision = ctx.session.evaluateEffectivePartitionPolicy(
+                ctx.run_options.partition_mode, ctx.policy_defaults.optimization.max_cap);
 
             std::error_code ec;
             const bool has_bundle = !ds.data_path.empty() &&
@@ -117,6 +121,26 @@ namespace geosun::splat::gui {
                     "天空盒", is_skybox ? "Skybox" : "纯色/其他",
                     is_skybox ? theme::colors::kInfo : theme::colors::kTextSecondary,
                     ctx.fonts.mono);
+                {
+                    const char* route_val =
+                        part_decision.use_partitioning
+                            ? (ctx.run_options.partition_mode == app::PartitionRunMode::ForcePartition ? "强制分块" : "自动分块")
+                            : (ctx.run_options.partition_mode == app::PartitionRunMode::ForceSingle ? "强制单块" : "单块");
+                    const std::string cap_val = theme::formatCount(static_cast<int64_t>(part_decision.estimated_scene_cap));
+                    drawPolicyBadgeRow(
+                        "##PolRow3",
+                        "路由", route_val,
+                        part_decision.use_partitioning ? theme::colors::kAccent : theme::colors::kSuccess,
+                        "预估", cap_val.c_str(),
+                        theme::colors::kTextSecondary,
+                        ctx.fonts.mono);
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("显存 %.1f GB · 预估容量 %s · 单卡上限 %s",
+                                          part_decision.vram_gb,
+                                          cap_val.c_str(),
+                                          theme::formatCount(static_cast<int64_t>(part_decision.single_gpu_max_cap)).c_str());
+                    }
+                }
 
                 if (crop.has_value()) {
                     if (ctx.fonts.mono)
@@ -178,6 +202,10 @@ namespace geosun::splat::gui {
                 if (crop.has_value()) {
                     layer_toggle("ROI 裁切盒", "##OutCrop", &ctx.render_settings.show_cropbox, true);
                 }
+                if (has_part_blocks) {
+                    layer_toggle("分块边界框", "##OutPartBoxes", &ctx.render_settings.show_partition_blocks, true);
+                    layer_toggle("当前块 Halo 框", "##OutPartHalo", &ctx.render_settings.show_partition_halo, true);
+                }
                 layer_toggle("3D 坐标导航球", "##OutGizmo", &ctx.show_gizmo, false);
                 layer_toggle("性能 HUD", "##OutHud", &ctx.show_hud, false);
             }
@@ -186,17 +214,119 @@ namespace geosun::splat::gui {
             ImGui::Separator();
             ImGui::Spacing();
 
-            // 3. Camera Outliner List
+            // 3. Camera / Partition Blocks Outliner List
             {
                 const int total_cams = static_cast<int>(cams.size());
                 const int val_cams = ctx.session.valCameraCount();
 
-                if (ctx.fonts.ui_semibold)
-                    ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
-                ImGui::AlignTextToFramePadding();
-                ImGui::Text("相机 (%d)", total_cams);
-                if (ctx.fonts.ui_semibold)
-                    ImGui::PopFont();
+                if (!has_part_blocks) {
+                    ctx.outliner_list_tab = 0;
+                } else {
+                    const std::string tab_cam = std::format("相机 ({})", total_cams);
+                    const std::string tab_blk = std::format("分块 ({})", part_snap->blocks.size());
+                    const char* kListTabs[2] = {tab_cam.c_str(), tab_blk.c_str()};
+                    theme::segmentedToggle("##OutListTab", kListTabs, 2, &ctx.outliner_list_tab, 0.0f, nullptr, nullptr, avail_w);
+                    ImGui::Spacing();
+                }
+
+                if (has_part_blocks && ctx.outliner_list_tab == 1) {
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
+                    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
+                    ImGui::BeginChild("##OutPartList", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders);
+                    {
+                        using BlockStatus = geosun::splat::training::partition::PartitionBlockStatus;
+                        for (std::size_t bi = 0; bi < part_snap->blocks.size(); ++bi) {
+                            const auto& blk = part_snap->blocks[bi];
+                            const int idx = static_cast<int>(bi);
+                            const bool sel = (idx == ctx.selected_partition_block_idx);
+                            const bool is_active = (idx == part_snap->current_block_index);
+                            ImGui::PushID(idx);
+                            if (sel) {
+                                ImGui::PushStyleColor(ImGuiCol_Header, theme::colors::kAccentMuted);
+                                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, theme::colors::kAccentMuted);
+                            }
+                            ImVec4 dot_col = theme::colors::kTextMuted;
+                            const char* status_zh = "待训练";
+                            std::string right_s;
+                            switch (blk.status) {
+                            case BlockStatus::Running:
+                                dot_col = theme::colors::kAccent;
+                                status_zh = "训练中";
+                                right_s = std::format("{}/{}", theme::formatCount(blk.current_iter),
+                                                      theme::formatCount(std::max(1, blk.planned_iters)));
+                                break;
+                            case BlockStatus::Completed:
+                                dot_col = theme::colors::kSuccess;
+                                status_zh = "已完成";
+                                right_s = theme::formatCount(static_cast<int64_t>(blk.core_splats_written));
+                                break;
+                            case BlockStatus::Resumed:
+                                dot_col = theme::colors::kSuccess;
+                                status_zh = "续训复用";
+                                right_s = theme::formatCount(static_cast<int64_t>(blk.core_splats_written));
+                                break;
+                            case BlockStatus::SkippedEmpty:
+                                dot_col = theme::colors::kTextMuted;
+                                status_zh = "空块跳过";
+                                right_s = "跳过";
+                                break;
+                            case BlockStatus::Failed:
+                                dot_col = theme::colors::kDanger;
+                                status_zh = "失败";
+                                right_s = "失败";
+                                break;
+                            default:
+                                right_s = std::format("{} 视角", blk.assigned_cameras);
+                                break;
+                            }
+                            const std::string row_lbl = std::format("   {}{}", blk.id, is_active ? " ●" : "");
+                            if (ImGui::Selectable(row_lbl.c_str(), sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                                ctx.selected_partition_block_idx = idx;
+                                ctx.nav.frameBounds(glm::vec3(blk.core_min), glm::vec3(blk.core_max));
+                                ctx.nav.markDirty();
+                            }
+                            if (sel)
+                                ImGui::PopStyleColor(2);
+                            const ImVec2 rmin = ImGui::GetItemRectMin();
+                            const ImVec2 rmax = ImGui::GetItemRectMax();
+                            const float cy = std::floor((rmin.y + rmax.y) * 0.5f + 0.5f);
+                            ImGui::GetWindowDrawList()->AddCircleFilled(
+                                ImVec2(rmin.x + 6.0f * dpi, cy), 3.0f * dpi, theme::colors::u32(dot_col), 10);
+                            if (!right_s.empty()) {
+                                if (ctx.fonts.mono)
+                                    ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                                else
+                                    ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                                const ImVec2 tsz = ImGui::CalcTextSize(right_s.c_str());
+                                ImGui::GetWindowDrawList()->AddText(
+                                    ImVec2(rmax.x - tsz.x - 4.0f * dpi, std::floor((rmin.y + rmax.y - tsz.y) * 0.5f + 0.5f)),
+                                    theme::colors::u32(is_active ? theme::colors::kAccentHover : theme::colors::kTextMuted),
+                                    right_s.c_str());
+                                ImGui::PopFont();
+                            }
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                                const glm::dvec3 ext = blk.core_max - blk.core_min;
+                                ImGui::SetTooltip(
+                                    "%s · %s\n尺寸: %.1f × %.1f × %.1f m\n分配相机: %zu · 预估点数: %s\n点击聚焦该块",
+                                    blk.id.c_str(), status_zh, ext.x, ext.y, ext.z,
+                                    blk.assigned_cameras,
+                                    theme::formatCount(static_cast<int64_t>(blk.estimated_splats)).c_str());
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
+                } else {
+                    if (!has_part_blocks) {
+                        if (ctx.fonts.ui_semibold)
+                            ImGui::PushFont(ctx.fonts.ui_semibold, theme::kFontSizeBody);
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::Text("相机 (%d)", total_cams);
+                        if (ctx.fonts.ui_semibold)
+                            ImGui::PopFont();
+                    }
 
                 if (val_cams > 0) {
                     const std::string val_lbl = ctx.outliner_only_val
@@ -300,6 +430,7 @@ namespace geosun::splat::gui {
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor();
+                }
             }
         }
         ImGui::GetWindowDrawList()->AddLine(

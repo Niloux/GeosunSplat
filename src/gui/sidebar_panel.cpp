@@ -685,12 +685,13 @@ namespace geosun::splat::gui {
 
             const float row1_h = std::max(body_lh, has_progress ? pct_lh : mono_small_lh);
             const float bar_h = 5.5f * dpi + 5.0f * dpi;
+            const float part_sub_bar_h = st.is_partitioned ? (4.0f * dpi + 3.5f * dpi + 4.0f * dpi + mono_small_lh) : 0.0f;
             const float kv_row_h = std::max(small_lh, mono_small_lh);
             const float kv_row_gap = 6.0f * dpi;
             const float kv_grid_h = kv_row_h * 2.0f + kv_row_gap;
             const float divider_band_h = 17.0f * dpi;
 
-            float footer_h = footer_pad_top + row1_h + 7.0f * dpi + bar_h + 11.0f * dpi + frame_h + footer_pad_bot + 2.0f * dpi;
+            float footer_h = footer_pad_top + row1_h + 7.0f * dpi + bar_h + part_sub_bar_h + 11.0f * dpi + frame_h + footer_pad_bot + 2.0f * dpi;
             if (has_progress)
                 footer_h += 4.0f * dpi + mono_small_lh + divider_band_h + kv_grid_h;
             if (show_finalizing)
@@ -1022,6 +1023,99 @@ namespace geosun::splat::gui {
                     }
                 }
                 ImGui::EndDisabled();
+                // Compact collapsible Spatial Partition Block List in Studio mode (Lab shows full tab in Outliner)
+                if (const auto part_snap = ctx.session.partitionSnapshot();
+                    part_snap.has_value() && !part_snap->blocks.empty()) {
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    const std::string hdr = std::format(
+                        "分块列表 ({}/{})", part_snap->blocks_done, part_snap->blocks_total);
+                    ImGui::SetNextItemOpen(!ctx.partition_blocks_collapsed_studio, ImGuiCond_Once);
+                    const bool open = ImGui::CollapsingHeader((hdr + "##StudioPartBlocks").c_str());
+                    ctx.partition_blocks_collapsed_studio = !open;
+                    if (open) {
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextColored(theme::colors::kTextSecondary, "切块时自动跟随当前块");
+                        const float sw_w = std::max(16.0f, ImGui::GetFrameHeight() * 0.68f) * 1.85f;
+                        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - sw_w));
+                        theme::toggleSwitch("##StudioFollowBlk", &ctx.follow_active_partition_block);
+                        ImGui::Spacing();
+
+                        const float list_h = std::min(168.0f * dpi, std::max(72.0f * dpi,
+                                                                             static_cast<float>(part_snap->blocks.size()) * (ImGui::GetTextLineHeightWithSpacing() + 3.0f * dpi) + 10.0f * dpi));
+                        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::colors::kBgCanvas);
+                        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f * dpi);
+                        ImGui::BeginChild("##StudioPartList", ImVec2(-1.0f, list_h), ImGuiChildFlags_Borders);
+                        {
+                            using BStatus = geosun::splat::training::partition::PartitionBlockStatus;
+                            for (std::size_t bi = 0; bi < part_snap->blocks.size(); ++bi) {
+                                const auto& blk = part_snap->blocks[bi];
+                                const int idx = static_cast<int>(bi);
+                                const bool sel = (idx == ctx.selected_partition_block_idx);
+                                const bool is_active = (idx == part_snap->current_block_index);
+                                ImGui::PushID(idx);
+                                ImVec4 dot_col = theme::colors::kTextMuted;
+                                std::string r_txt;
+                                switch (blk.status) {
+                                case BStatus::Running:
+                                    dot_col = theme::colors::kAccent;
+                                    r_txt = std::format("{}/{}", theme::formatCount(blk.current_iter),
+                                                        theme::formatCount(std::max(1, blk.planned_iters)));
+                                    break;
+                                case BStatus::Completed:
+                                case BStatus::Resumed:
+                                    dot_col = theme::colors::kSuccess;
+                                    r_txt = theme::formatCount(static_cast<int64_t>(blk.core_splats_written));
+                                    break;
+                                case BStatus::SkippedEmpty:
+                                    r_txt = "跳过";
+                                    break;
+                                case BStatus::Failed:
+                                    dot_col = theme::colors::kDanger;
+                                    r_txt = "失败";
+                                    break;
+                                default:
+                                    r_txt = std::format("{} 图", blk.assigned_cameras);
+                                    break;
+                                }
+                                if (sel) {
+                                    ImGui::PushStyleColor(ImGuiCol_Header, theme::colors::kAccentMuted);
+                                    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, theme::colors::kAccentMuted);
+                                }
+                                const std::string row_s = std::format("   {}{}", blk.id, is_active ? " ●" : "");
+                                if (ImGui::Selectable(row_s.c_str(), sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                                    ctx.selected_partition_block_idx = idx;
+                                    ctx.nav.frameBounds(glm::vec3(blk.core_min), glm::vec3(blk.core_max));
+                                    ctx.nav.markDirty();
+                                }
+                                if (sel)
+                                    ImGui::PopStyleColor(2);
+                                const ImVec2 rmin = ImGui::GetItemRectMin();
+                                const ImVec2 rmax = ImGui::GetItemRectMax();
+                                const float cy = std::floor((rmin.y + rmax.y) * 0.5f + 0.5f);
+                                ImGui::GetWindowDrawList()->AddCircleFilled(
+                                    ImVec2(rmin.x + 6.0f * dpi, cy), 2.8f * dpi, theme::colors::u32(dot_col), 10);
+                                if (!r_txt.empty()) {
+                                    if (ctx.fonts.mono)
+                                        ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                                    else
+                                        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                                    const ImVec2 tsz = ImGui::CalcTextSize(r_txt.c_str());
+                                    ImGui::GetWindowDrawList()->AddText(
+                                        ImVec2(rmax.x - tsz.x - 4.0f * dpi, std::floor((rmin.y + rmax.y - tsz.y) * 0.5f + 0.5f)),
+                                        theme::colors::u32(is_active ? theme::colors::kAccentHover : theme::colors::kTextMuted),
+                                        r_txt.c_str());
+                                    ImGui::PopFont();
+                                }
+                                ImGui::PopID();
+                            }
+                        }
+                        ImGui::EndChild();
+                        ImGui::PopStyleVar();
+                        ImGui::PopStyleColor();
+                    }
+                }
 #ifdef GSPLAT_ENABLE_MESH
                 ImGui::Spacing();
                 drawCoexistingMeshSection(ctx, "StudioDs");
@@ -1049,9 +1143,9 @@ namespace geosun::splat::gui {
 
                 const float card_w = ImGui::GetContentRegionAvail().x;
                 const int total_it = std::max(1, st.total_iterations > 0 ? st.total_iterations : static_cast<int>(opt.iterations));
-                const int pct = std::clamp(
-                    static_cast<int>((static_cast<long long>(st.iteration) * 100LL) / static_cast<long long>(total_it)),
-                    0, 100);
+                const int pct = st.is_partitioned
+                                    ? std::clamp(static_cast<int>(std::lround(st.partition_overall_progress * 100.0f)), 0, 100)
+                                    : std::clamp(static_cast<int>((static_cast<long long>(st.iteration) * 100LL) / static_cast<long long>(total_it)), 0, 100);
 
                 {
                     const float r1_y = ImGui::GetCursorPosY();
@@ -1090,7 +1184,24 @@ namespace geosun::splat::gui {
                 }
 
                 ImGui::Dummy(ImVec2(0.0f, 7.0f * dpi));
-                {
+                if (st.is_partitioned) {
+                    theme::slimProgressBar(std::clamp(st.partition_overall_progress, 0.0f, 1.0f), 5.5f * dpi, running);
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f * dpi));
+                    const float sub_prog =
+                        (st.total_iterations > 0)
+                            ? std::clamp(static_cast<float>(st.iteration) / static_cast<float>(st.total_iterations), 0.0f, 1.0f)
+                            : 0.0f;
+                    theme::slimProgressBar(sub_prog, 3.5f * dpi, running);
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f * dpi));
+                    if (ctx.fonts.mono)
+                        ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
+                    else
+                        ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+                    const std::string stage_disp =
+                        truncateUtf8ToWidth(st.partition_stage_label.empty() ? "空间分块训练" : st.partition_stage_label, card_w);
+                    ImGui::TextColored(theme::colors::kAccentHover, "%s", stage_disp.c_str());
+                    ImGui::PopFont();
+                } else {
                     const float progress = std::clamp(static_cast<float>(st.iteration) / static_cast<float>(total_it), 0.0f, 1.0f);
                     std::vector<theme::MilestoneTick> ticks;
                     std::vector<std::string> tick_labels;
@@ -1148,15 +1259,19 @@ namespace geosun::splat::gui {
                                     ImVec2(mid_x, grid_min.y + kv_grid_h - 1.0f * dpi),
                                     theme::colors::u32(theme::colors::kBorderSubtle), 1.0f);
 
-                        const std::string psnr_val = st.last_eval.has_value()
-                                                         ? std::format("{:.2f} dB", st.last_eval->psnr)
-                                                         : "—";
+                        const std::string top_left_val =
+                            st.is_partitioned
+                                ? (st.partition_blocks_total > 0
+                                       ? std::format("{}/{} 块", st.partition_blocks_done, st.partition_blocks_total)
+                                       : std::string("规划中"))
+                                : (st.last_eval.has_value() ? std::format("{:.2f} dB", st.last_eval->psnr) : "—");
                         const std::string loss_val = (st.iteration > 0 && std::isfinite(st.loss))
                                                          ? std::format("{:.4f}", st.loss)
                                                          : "—";
                         const std::string elapsed_val = formatDuration(st.elapsed_seconds);
-                        const std::string eta_val = timing.eta_seconds.has_value()
-                                                        ? formatDuration(*timing.eta_seconds)
+                        const auto eff_eta = st.is_partitioned ? st.partition_eta_seconds : timing.eta_seconds;
+                        const std::string eta_val = eff_eta.has_value()
+                                                        ? formatDuration(*eff_eta)
                                                         : "—";
 
                         auto drawKvCell = [&](float x0, float x1, float y, const char* lbl, const char* short_lbl,
@@ -1193,13 +1308,16 @@ namespace geosun::splat::gui {
                             ImGui::PopFont();
                         };
 
-                        drawKvCell(left_x0, left_x1, row0_y, "Eval PSNR", "PSNR", psnr_val,
-                                   st.last_eval.has_value() ? theme::colors::kInfo : theme::colors::kTextMuted);
+                        drawKvCell(left_x0, left_x1, row0_y,
+                                   st.is_partitioned ? "分块进度" : "Eval PSNR",
+                                   st.is_partitioned ? "分块" : "PSNR",
+                                   top_left_val,
+                                   (st.is_partitioned || st.last_eval.has_value()) ? theme::colors::kInfo : theme::colors::kTextMuted);
                         drawKvCell(left_x0, left_x1, row1_y, "当前 Loss", "Loss", loss_val,
                                    (st.iteration > 0 && std::isfinite(st.loss)) ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
                         drawKvCell(right_x0, right_x1, row0_y, "已运行", nullptr, elapsed_val, theme::colors::kTextPrimary);
                         drawKvCell(right_x0, right_x1, row1_y, "预计剩余", "剩余", eta_val,
-                                   (running && timing.eta_seconds.has_value()) ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
+                                   (running && eff_eta.has_value()) ? theme::colors::kTextPrimary : theme::colors::kTextMuted);
 
                         ImGui::Dummy(ImVec2(card_w, kv_grid_h));
                         if (st.last_eval.has_value() && ImGui::IsItemHovered()) {
@@ -1566,23 +1684,36 @@ namespace geosun::splat::gui {
                                 ImVec2(p0.x + dot_r + 1.0f, p0.y + lh * 0.5f),
                                 dot_r, theme::colors::u32(stateColor(st.state)), 10);
                             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + dot_r * 2.0f + 6.0f * dpi);
-                            const std::string step_s = std::format("{} / {}", theme::formatCount(st.iteration), theme::formatCount(total_it));
-                            ImGui::TextColored(theme::colors::kTextPrimary, "%s", step_s.c_str());
+                            const std::string step_s =
+                                st.is_partitioned
+                                    ? (st.partition_blocks_total > 0
+                                           ? std::format("{} ({}/{})",
+                                                         st.partition_stage_label.empty() ? "分块" : st.partition_stage_label,
+                                                         st.partition_blocks_done, st.partition_blocks_total)
+                                           : (st.partition_stage_label.empty() ? "分块训练" : st.partition_stage_label))
+                                    : std::format("{} / {}", theme::formatCount(st.iteration), theme::formatCount(total_it));
+                            ImGui::TextColored(theme::colors::kTextPrimary, "%s",
+                                               truncateUtf8ToWidth(step_s, row_w * 0.54f).c_str());
 
-                            const std::string time_s = timing.eta_seconds.has_value()
+                            const auto lab_eta = st.is_partitioned ? st.partition_eta_seconds : timing.eta_seconds;
+                            const std::string time_s = lab_eta.has_value()
                                                            ? std::format("已运行 {} · 剩余 {}", formatDuration(st.elapsed_seconds),
-                                                                         formatDuration(*timing.eta_seconds))
+                                                                         formatDuration(*lab_eta))
                                                            : std::format("已运行 {}", formatDuration(st.elapsed_seconds));
                             const float tw = ImGui::CalcTextSize(time_s.c_str()).x;
                             ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - tw));
                             ImGui::TextColored(theme::colors::kTextSecondary, "%s", time_s.c_str());
                             ImGui::PopFont();
 
-                            const float progress = std::clamp(static_cast<float>(st.iteration) / static_cast<float>(total_it), 0.0f, 1.0f);
-                            std::vector<theme::MilestoneTick> ticks;
-                            std::vector<std::string> tick_labels;
-                            buildMilestoneTicks(opt, st.iteration, total_it, ticks, tick_labels);
-                            theme::milestoneProgressBar(progress, 3.5f * dpi, running, ticks.data(), static_cast<int>(ticks.size()), dpi);
+                            if (st.is_partitioned) {
+                                theme::slimProgressBar(std::clamp(st.partition_overall_progress, 0.0f, 1.0f), 3.5f * dpi, running);
+                            } else {
+                                const float progress = std::clamp(static_cast<float>(st.iteration) / static_cast<float>(total_it), 0.0f, 1.0f);
+                                std::vector<theme::MilestoneTick> ticks;
+                                std::vector<std::string> tick_labels;
+                                buildMilestoneTicks(opt, st.iteration, total_it, ticks, tick_labels);
+                                theme::milestoneProgressBar(progress, 3.5f * dpi, running, ticks.data(), static_cast<int>(ticks.size()), dpi);
+                            }
                         }
                         ImGui::EndGroup();
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {

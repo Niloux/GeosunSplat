@@ -367,6 +367,30 @@ namespace geosun::splat::gui {
             ctx.export_status = session.exportStatus();
             ctx.loading_status = session.loadingStatus();
 
+            if (session.consumePendingRadPreviewAttach()) {
+                renderer.releaseRadPool();
+                ctx.nav_render_pending = true;
+                nav.markDirty();
+            }
+
+            if (ctx.main_tab == 1 && !session.isImageCompareAllowed()) {
+                ctx.main_tab = 0;
+            }
+
+            if (const auto part_snap = session.partitionSnapshot(); part_snap.has_value()) {
+                if (part_snap->stage_epoch != ctx.last_seen_partition_stage_epoch) {
+                    ctx.last_seen_partition_stage_epoch = part_snap->stage_epoch;
+                    if (ctx.follow_active_partition_block &&
+                        part_snap->current_block_index >= 0 &&
+                        part_snap->current_block_index < static_cast<int>(part_snap->blocks.size())) {
+                        const auto& ab = part_snap->blocks[static_cast<std::size_t>(part_snap->current_block_index)];
+                        nav.frameBounds(glm::vec3(ab.core_min), glm::vec3(ab.core_max));
+                        ctx.nav_render_pending = true;
+                        nav.markDirty();
+                    }
+                }
+            }
+
             const double now_sec = ImGui::GetTime();
             if (const auto run_done = session.consume_run_completion(); run_done.completed) {
                 if (run_done.final_iteration > 0 && run_done.exported_files.empty()) {
@@ -374,7 +398,22 @@ namespace geosun::splat::gui {
                 }
                 std::string msg;
                 ToastLevel lvl = run_done.warnings.empty() ? ToastLevel::Success : ToastLevel::Warning;
-                if (run_done.succeeded) {
+                if (run_done.was_partitioned) {
+                    if (run_done.succeeded) {
+                        msg = std::format("分块训练完成（用时 {}）", formatDuration(run_done.elapsed_seconds));
+                        if (run_done.rad_preview_loaded) {
+                            msg += " · 已载入 .rad 流式预览";
+                        } else if (!run_done.manifest_path.empty()) {
+                            msg += " · 已生成 tiles_manifest.json";
+                        }
+                    } else if (run_done.stopped) {
+                        msg = "分块训练已停止 · 已保留已完成分块断点，下次同目录可继续续训";
+                        lvl = run_done.warnings.empty() ? ToastLevel::Info : ToastLevel::Warning;
+                    } else {
+                        msg = "分块训练失败: " + (run_done.error.empty() ? std::string("未知错误") : run_done.error);
+                        lvl = ToastLevel::Error;
+                    }
+                } else if (run_done.succeeded) {
                     msg = std::format("训练完成 (Iter {})", run_done.final_iteration);
                     if (!run_done.exported_files.empty()) {
                         msg += std::format(" · 已自动导出 {} 个模型文件", run_done.exported_files.size());
@@ -642,9 +681,13 @@ namespace geosun::splat::gui {
                     }
                     if (no_mods_or_shift && !ctx.zen_mode && ImGui::IsKeyPressed(ImGuiKey_Tab) &&
                         !viewport_bridge.cameras().empty()) {
+                        std::string cmp_reason;
                         if (ctx.main_tab == 0 && ctx.isMeshing()) {
                             ctx.showToast("正在生成 Mesh / OSGB，已临时禁用图像对比视图",
                                           ImGui::GetTime(), ToastLevel::Warning);
+                        } else if (ctx.main_tab == 0 && !session.isImageCompareAllowed(&cmp_reason)) {
+                            ctx.showToast(cmp_reason.empty() ? "当前模式暂不支持图像对比视图" : cmp_reason,
+                                          ImGui::GetTime(), ToastLevel::Info);
                         } else {
                             ctx.main_tab = (ctx.main_tab == 0) ? 1 : 0;
                         }

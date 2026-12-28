@@ -191,7 +191,36 @@ namespace geosun::splat::gui {
         }
 
         if (const auto* splat = session.standaloneSplatPtr(); splat != nullptr && splat->size() > 0) {
-            frameSplatModel(*splat, nav);
+            if (session.hasStreamingRadPreview()) {
+                if (const auto ps = session.partitionSnapshot();
+                    ps.has_value() && ps->world_max.x > ps->world_min.x && ps->world_max.y > ps->world_min.y) {
+                    nav.frameBounds(glm::vec3(ps->world_min), glm::vec3(ps->world_max));
+                } else if (!cameras_.empty()) {
+                    nav.frameCameras(cameras_);
+                } else {
+                    frameSplatModel(*splat, nav);
+                }
+            } else {
+                frameSplatModel(*splat, nav);
+            }
+        } else if (session.isPartitionTrainingActive()) {
+            bool framed = false;
+            (void)session.withActivePartitionTrainer([&](const geosun::splat::training::Trainer& trainer) {
+                std::shared_lock<std::shared_mutex> render_lock(trainer.getRenderMutex());
+                std::shared_lock<std::shared_mutex> access_lock(trainer.getModelAccessMutex());
+                const auto& mdl = trainer.get_strategy().get_model();
+                if (mdl.size() > 0) {
+                    frameSplatModel(mdl, nav);
+                    framed = true;
+                }
+            });
+            if (!framed) {
+                if (const auto* pc = session.initialPointCloudPtr(); pc != nullptr && pc->size() > 0) {
+                    nav.framePointCloud(*pc);
+                } else {
+                    nav.frameCameras(cameras_);
+                }
+            }
         } else if (const auto* trainer = session.trainerPtr()) {
             std::shared_lock<std::shared_mutex> render_lock(trainer->getRenderMutex());
             std::shared_lock<std::shared_mutex> access_lock(trainer->getModelAccessMutex());
@@ -237,6 +266,24 @@ namespace geosun::splat::gui {
         if (want_initial_pc) {
             return renderer.renderPointCloud(
                 d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
+        }
+
+        if (session.isPartitionTrainingActive()) {
+            bool rendered = false;
+            bool ok = false;
+            (void)session.withActivePartitionTrainer([&](geosun::splat::training::Trainer& trainer) {
+                rendered = true;
+                ok = renderer.renderTrainer(
+                    d3d_device, target, trainer, nav, locked_cam, width, height, settings, error_out);
+            });
+            if (rendered && ok) {
+                return true;
+            }
+            if (pc && pc->size() > 0) {
+                return renderer.renderPointCloud(
+                    d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
+            }
+            return ok;
         }
 
         if (auto* trainer = session.trainerPtr()) {

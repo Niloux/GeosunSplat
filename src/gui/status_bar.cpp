@@ -150,6 +150,27 @@ void draw_status_bar(GuiAppContext& ctx, float status_bar_y, float status_bar_h)
     }
     ImGui::PopFont();
 
+    if (ctx.stats.is_partitioned &&
+        (ctx.stats.state == app::SessionState::Training || ctx.stats.state == app::SessionState::Paused)) {
+      const int pct = std::clamp(
+          static_cast<int>(std::lround(ctx.stats.partition_overall_progress * 100.0f)), 0, 100);
+      const std::string part_msg =
+          ctx.stats.partition_stage_label.empty()
+              ? std::format("分块 · {}%", pct)
+              : std::format("分块 · {} · {}%", ctx.stats.partition_stage_label, pct);
+      ImGui::SameLine(0.0f, 14.0f * dpi);
+      ImGui::SetCursorPosY(text_y);
+      ImGui::PushFont(nullptr, theme::kFontSizeSmall);
+      const float avail_w = std::max(0.0f, right_start_x - ImGui::GetCursorPosX() - 12.0f * dpi);
+      const std::string clipped = truncateUtf8ToWidth(part_msg, avail_w);
+      if (!clipped.empty()) {
+        ImGui::TextColored(
+            ctx.stats.state == app::SessionState::Paused ? theme::colors::kWarning : theme::colors::kAccent,
+            "%s", clipped.c_str());
+      }
+      ImGui::PopFont();
+    }
+
     if (ctx.export_status.active) {
       ImGui::SameLine(0.0f, 16.0f * dpi);
       ImGui::SetCursorPosY(text_y);
