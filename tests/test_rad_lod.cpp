@@ -947,5 +947,109 @@ namespace geosun::splat::io {
             }
         }
 
+        TEST(RadLodTest, RotatingCameraMultiLevelTreeNeverCollapsesToCoarseRoot) {
+            TempDirGuard tmp("rad_rotating_no_collapse");
+            const auto shards_dir = tmp.dir / "shards";
+            std::filesystem::create_directories(shards_dir);
+
+            // 10 tiles * 8192 splats -> 4-level hierarchy (root -> 2 upper -> 10 tile roots -> 80 leaves).
+            TileShardManifest manifest;
+            manifest.macro_tile_size_m = 20.0;
+            manifest.halo_m = 2.0;
+            manifest.scene_scale = 50.0f;
+            manifest.world_min = {0.0, 0.0, 0.0};
+            manifest.world_max = {100.0, 40.0, 6.0};
+            manifest.base_dir = tmp.dir;
+
+            constexpr std::size_t kPerTile = 8192u;
+            for (int gy = 0; gy < 2; ++gy) {
+                for (int gx = 0; gx < 5; ++gx) {
+                    const int idx = gy * 5 + gx;
+                    const glm::vec3 bmin(gx * 20.0f, gy * 20.0f, 0.0f);
+                    const glm::vec3 bmax(bmin.x + 20.0f, bmin.y + 20.0f, 6.0f);
+                    const auto recs = make_tile_splats(kPerTile, bmin, bmax, 1100u + static_cast<std::uint32_t>(idx));
+                    const auto fp = shards_dir / ("B" + std::to_string(idx) + ".gshard");
+                    ASSERT_TRUE(write_gshard_atomic(fp, recs).has_value());
+                    TileShardEntry e;
+                    e.id = "B" + std::to_string(idx);
+                    e.gx = gx;
+                    e.gy = gy;
+                    e.core_min = {bmin.x, bmin.y, bmin.z};
+                    e.core_max = {bmax.x, bmax.y, bmax.z};
+                    e.halo_m = 2.0;
+                    e.core_splats = recs.size();
+                    e.total_splats = recs.size();
+                    e.file_path = fp;
+                    manifest.tiles.push_back(std::move(e));
+                    manifest.total_core_splats += recs.size();
+                }
+            }
+            const auto mp = tmp.dir / "tiles_manifest.json";
+            ASSERT_TRUE(write_tile_shard_manifest_v1_atomic(mp, manifest).has_value());
+
+            RadBuildConfig bcfg;
+            bcfg.page_splats = 1024u;
+            bcfg.cluster_ratio = 4u;
+            bcfg.zstd_level = 1;
+            const auto rad_path = tmp.dir / "park_rotate.rad";
+            ASSERT_TRUE(build_rad_from_manifest(mp, rad_path, bcfg).has_value());
+
+            LoaderService service;
+            auto loaded = service.load(rad_path);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+            auto splat = std::get<std::shared_ptr<core::SplatData>>(std::move(loaded->data));
+            ASSERT_NE(splat, nullptr);
+
+            RadStreamerConfig scfg;
+            scfg.max_resident_pages = 18u;
+            scfg.max_uploads_per_frame = 4u;
+            scfg.target_pixel_error = 1.0f;
+            RadLodStreamer streamer(scfg);
+            ASSERT_TRUE(streamer.bind(rad_path).has_value());
+
+            const glm::dvec3 cam_pos(50.0, 20.0, 4.0);
+            const float focal_px = 1200.0f;
+            const float cos_half_fov = 0.65f;
+
+            // Warm up stationary view at yaw=0 until refined.
+            for (int f = 0; f < 20; ++f) {
+                auto upd = streamer.update_for_view(
+                    *splat, cam_pos, glm::dvec3(0.0, 1.0, 0.0), focal_px, cos_half_fov, nullptr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+            }
+            ASSERT_GE(streamer.stats().active_cut_pages, 10u);
+
+            // Rotate camera continuously 6 deg/frame: active cut must NEVER collapse to coarse root (< 6 pages).
+            std::uint32_t min_cut = 1000u;
+            for (int step = 1; step <= 45; ++step) {
+                const double ang = static_cast<double>(step) * (6.0 * 3.14159265358979323846 / 180.0);
+                const glm::dvec3 fwd(std::sin(ang), std::cos(ang), 0.0);
+                auto upd = streamer.update_for_view(*splat, cam_pos, fwd, focal_px, cos_half_fov, nullptr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+                const auto st = streamer.stats();
+                EXPECT_LE(st.resident_pages, scfg.max_resident_pages);
+                min_cut = std::min(min_cut, st.active_cut_pages);
+                EXPECT_GE(st.active_cut_pages, 6u)
+                    << "Cut collapsed during camera rotation at step " << step
+                    << " (yaw=" << (step * 6) << " deg, cut=" << st.active_cut_pages
+                    << ", splats=" << st.active_splats << ")";
+            }
+            EXPECT_GE(min_cut, 6u);
+
+            // Exact 5-plane RadViewFrustum must keep forward pages sharp without collapsing while rotating.
+            RadViewFrustum fr{};
+            fr.tan_half_fov_x = 1.0f;
+            fr.tan_half_fov_y = 0.58f;
+            for (int step = 1; step <= 20; ++step) {
+                const double ang = static_cast<double>(step) * (10.0 * 3.14159265358979323846 / 180.0);
+                const glm::dvec3 fwd(std::sin(ang), std::cos(ang), 0.0);
+                fr.cam_right = glm::dvec3(std::cos(ang), -std::sin(ang), 0.0);
+                fr.cam_up = glm::dvec3(0.0, 0.0, 1.0);
+                auto upd = streamer.update_for_view(*splat, cam_pos, fwd, focal_px, cos_half_fov, nullptr, &fr);
+                ASSERT_TRUE(upd.has_value()) << upd.error();
+                EXPECT_GE(streamer.stats().active_cut_pages, 6u) << "Frustum cut collapsed at step " << step;
+            }
+        }
+
     } // namespace
 } // namespace geosun::splat::io

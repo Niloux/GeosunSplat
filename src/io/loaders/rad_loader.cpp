@@ -51,6 +51,18 @@ namespace geosun::splat::io {
             if (cos_half_fov <= -0.99f) {
                 return true;
             }
+            const double fwd_len = glm::length(cam_fwd);
+            if (!(fwd_len > 1e-9)) {
+                return true;
+            }
+            const glm::dvec3 fwd = cam_fwd / fwd_len;
+            // Exact near-plane cull: reject AABBs completely behind the camera even when their bounding sphere touches cam_pos.
+            const double px = (fwd.x >= 0.0) ? (hdr.origin[0] + hdr.extent[0]) : hdr.origin[0];
+            const double py = (fwd.y >= 0.0) ? (hdr.origin[1] + hdr.extent[1]) : hdr.origin[1];
+            const double pz = (fwd.z >= 0.0) ? (hdr.origin[2] + hdr.extent[2]) : hdr.origin[2];
+            if ((px - cam_pos.x) * fwd.x + (py - cam_pos.y) * fwd.y + (pz - cam_pos.z) * fwd.z < -0.25) {
+                return false;
+            }
             const glm::dvec3 center(
                 hdr.origin[0] + 0.5 * hdr.extent[0],
                 hdr.origin[1] + 0.5 * hdr.extent[1],
@@ -61,11 +73,7 @@ namespace geosun::splat::io {
                 static_cast<double>(hdr.extent[2]) * hdr.extent[2]);
             const glm::dvec3 v = center - cam_pos;
             const double d = glm::length(v);
-            if (d <= radius * 1.25 + 1.0) {
-                return true;
-            }
-            const double fwd_len = glm::length(cam_fwd);
-            if (!(fwd_len > 1e-9)) {
+            if (d <= radius * 1.15 + 1.0) {
                 return true;
             }
             // Exact conservative sphere-cone intersection: angle(v, fwd) <= half_fov + asin(radius / d)
@@ -77,8 +85,74 @@ namespace geosun::splat::io {
                 return true;
             }
             const double cos_beta = std::sqrt(std::max(0.0, 1.0 - sin_beta * sin_beta));
-            const double cos_a = glm::dot(v, cam_fwd) / (d * fwd_len);
+            const double cos_a = glm::dot(v, fwd) / d;
             return cos_a >= cos_fov * cos_beta - sin_fov * sin_beta;
+        }
+
+        [[nodiscard]] bool page_in_frustum(
+            const glm::dvec3& cam_pos,
+            const glm::dvec3& cam_fwd,
+            const RadViewFrustum& fr,
+            const RadPageHeader& hdr) noexcept {
+            const double fwd_len = glm::length(cam_fwd);
+            const double right_len = glm::length(fr.cam_right);
+            const double up_len = glm::length(fr.cam_up);
+            if (!(fwd_len > 1e-9) || !(right_len > 1e-9) || !(up_len > 1e-9) ||
+                !(fr.tan_half_fov_x > 1e-4f) || !(fr.tan_half_fov_y > 1e-4f)) {
+                return true;
+            }
+            const glm::dvec3 fwd = cam_fwd / fwd_len;
+            const glm::dvec3 right = fr.cam_right / right_len;
+            const glm::dvec3 up = fr.cam_up / up_len;
+            // Slight 8% conservative margin pre-warms pages right before they enter the viewport edge.
+            const double tx = static_cast<double>(fr.tan_half_fov_x) * 1.08;
+            const double ty = static_cast<double>(fr.tan_half_fov_y) * 1.08;
+
+            const double bmin[3] = {hdr.origin[0], hdr.origin[1], hdr.origin[2]};
+            const double bmax[3] = {
+                hdr.origin[0] + static_cast<double>(hdr.extent[0]),
+                hdr.origin[1] + static_cast<double>(hdr.extent[1]),
+                hdr.origin[2] + static_cast<double>(hdr.extent[2]),
+            };
+            const glm::dvec3 planes[5] = {
+                fwd,
+                fwd * tx + right,
+                fwd * tx - right,
+                fwd * ty + up,
+                fwd * ty - up,
+            };
+            constexpr double thresholds[5] = {-0.25, 0.0, 0.0, 0.0, 0.0};
+            for (int i = 0; i < 5; ++i) {
+                const glm::dvec3& n = planes[i];
+                const double px = (n.x >= 0.0) ? bmax[0] : bmin[0];
+                const double py = (n.y >= 0.0) ? bmax[1] : bmin[1];
+                const double pz = (n.z >= 0.0) ? bmax[2] : bmin[2];
+                if ((px - cam_pos.x) * n.x + (py - cam_pos.y) * n.y + (pz - cam_pos.z) * n.z < thresholds[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [[nodiscard]] double center_priority_boost(
+            const glm::dvec3& cam_pos,
+            const glm::dvec3& cam_fwd,
+            const RadPageHeader& hdr) noexcept {
+            const double fwd_len = glm::length(cam_fwd);
+            if (!(fwd_len > 1e-9)) {
+                return 1.0;
+            }
+            const glm::dvec3 center(
+                hdr.origin[0] + 0.5 * hdr.extent[0],
+                hdr.origin[1] + 0.5 * hdr.extent[1],
+                hdr.origin[2] + 0.5 * hdr.extent[2]);
+            const glm::dvec3 v = center - cam_pos;
+            const double d = glm::length(v);
+            if (!(d > 1e-6)) {
+                return 1.5;
+            }
+            const double cos_a = std::max(0.0, glm::dot(v, cam_fwd) / (d * fwd_len));
+            return 1.0 + 0.75 * cos_a * cos_a;
         }
 
     } // namespace
@@ -152,9 +226,20 @@ namespace geosun::splat::io {
 
     RadLodStreamer::RadLodStreamer(RadStreamerConfig config)
         : cfg_(config) {
-        cfg_.max_resident_pages = std::clamp<std::uint32_t>(cfg_.max_resident_pages, 4u, 128u);
+        cfg_.max_resident_pages = std::clamp<std::uint32_t>(cfg_.max_resident_pages, 4u, 256u);
         cfg_.max_uploads_per_frame = std::max<std::uint32_t>(1u, cfg_.max_uploads_per_frame);
         cfg_.target_pixel_error = std::max(0.5f, cfg_.target_pixel_error);
+    }
+
+    void RadLodStreamer::set_config(RadStreamerConfig config) {
+        config.max_resident_pages = std::clamp<std::uint32_t>(config.max_resident_pages, 4u, 256u);
+        config.max_uploads_per_frame = std::max<std::uint32_t>(1u, config.max_uploads_per_frame);
+        config.target_pixel_error = std::max(0.5f, config.target_pixel_error);
+        const bool pool_changed = (config.max_resident_pages != cfg_.max_resident_pages);
+        cfg_ = config;
+        if (pool_changed && bound_) {
+            reset();
+        }
     }
 
     RadLodStreamer::~RadLodStreamer() {
@@ -475,7 +560,8 @@ namespace geosun::splat::io {
         const glm::dvec3& cam_fwd,
         const float focal_px,
         const float cos_half_fov,
-        const cudaStream_t stream) {
+        const cudaStream_t stream,
+        const RadViewFrustum* const frustum) {
         has_pending_uploads_ = false;
         if (!bound_ || dir_.pages.empty()) {
             return false;
@@ -486,10 +572,18 @@ namespace geosun::splat::io {
         // Reserve 1 slot for pinned Chunk 0 whenever pool_slots_ > 1 so the fallback root is never evicted.
         const std::size_t max_cut_pages = (pool_slots_ > 1u) ? (pool_slots_ - 1u) : 1u;
 
-        // Memoized per-frame visibility & subtree-renderability queries.
-        // A page whose own slot was evicted after its finer children arrived is STILL renderable
-        // via its resident descendants; recognizing this avoids collapsing the cut back to coarse
-        // levels and prevents LRU ping-pong oscillation on 3+-level .rad trees.
+        auto page_visible = [&](const RadPageHeader& hdr) noexcept -> bool {
+            if (frustum != nullptr) {
+                return page_in_frustum(cam_pos, cam_fwd, *frustum, hdr);
+            }
+            return page_in_view_cone(cam_pos, cam_fwd, cos_half_fov, hdr);
+        };
+
+        // Memoized per-frame visibility & subtree-residency queries.
+        // - `is_all_renderable(pid)`: `pid` itself is resident, OR all of its visible children are recursively renderable.
+        // - `has_any_res_desc(pid)`: at least one visible descendant of `pid` is currently resident in VRAM.
+        // Recognizing evicted ancestors of already-resident subtrees avoids collapsing sharp regions back to coarse
+        // fog when either refining deeper (stationary) or bringing 1 new peripheral sibling into view (moving).
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> visible_children_cache;
         auto get_visible_children = [&](const std::uint32_t pid) -> const std::vector<std::uint32_t>& {
             auto [it, inserted] = visible_children_cache.try_emplace(pid);
@@ -499,8 +593,7 @@ namespace geosun::splat::io {
                     it->second.reserve(p.child_count);
                     for (std::uint32_t k = 0; k < p.child_count; ++k) {
                         const std::uint32_t child_id = p.first_child_page + k;
-                        if (child_id < dir_.pages.size() &&
-                            page_in_view_cone(cam_pos, cam_fwd, cos_half_fov, dir_.pages[child_id])) {
+                        if (child_id < dir_.pages.size() && page_visible(dir_.pages[child_id])) {
                             it->second.push_back(child_id);
                         }
                     }
@@ -509,54 +602,74 @@ namespace geosun::splat::io {
             return it->second;
         };
 
-        std::vector<std::int8_t> renderable_memo(dir_.pages.size(), -1);
-        auto is_subtree_renderable = [&](auto&& self, const std::uint32_t pid) -> bool {
+        std::vector<std::int8_t> all_rend_memo(dir_.pages.size(), -1);
+        auto is_all_renderable = [&](auto&& self, const std::uint32_t pid) -> bool {
             if (pid >= dir_.pages.size()) {
                 return false;
             }
-            if (renderable_memo[pid] >= 0) {
-                return renderable_memo[pid] != 0;
+            if (all_rend_memo[pid] >= 0) {
+                return all_rend_memo[pid] != 0;
             }
             if (page_to_slot_.contains(pid)) {
-                renderable_memo[pid] = 1;
+                all_rend_memo[pid] = 1;
                 return true;
             }
             const auto& vis = get_visible_children(pid);
             if (vis.empty()) {
-                renderable_memo[pid] = 0;
+                all_rend_memo[pid] = 0;
                 return false;
             }
             for (const std::uint32_t cid : vis) {
                 if (!self(self, cid)) {
-                    renderable_memo[pid] = 0;
+                    all_rend_memo[pid] = 0;
                     return false;
                 }
             }
-            renderable_memo[pid] = 1;
+            all_rend_memo[pid] = 1;
             return true;
         };
 
-        // Top-down view-dependent LoD cut selection (counting ONLY view-cone-visible children against budget).
+        std::vector<std::int8_t> any_desc_memo(dir_.pages.size(), -1);
+        auto has_any_res_desc = [&](auto&& self, const std::uint32_t pid) -> bool {
+            if (pid >= dir_.pages.size()) {
+                return false;
+            }
+            if (any_desc_memo[pid] >= 0) {
+                return any_desc_memo[pid] != 0;
+            }
+            const auto& vis = get_visible_children(pid);
+            for (const std::uint32_t cid : vis) {
+                if (page_to_slot_.contains(cid) || self(self, cid)) {
+                    any_desc_memo[pid] = 1;
+                    return true;
+                }
+            }
+            any_desc_memo[pid] = 0;
+            return false;
+        };
+
+        // Top-down view-dependent LoD cut selection (counting ONLY frustum-visible children against budget).
         std::vector<std::uint32_t> desired_cut;
         desired_cut.reserve(max_cut_pages);
         desired_cut.push_back(root_id);
 
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> expanded_children;
         std::unordered_set<std::uint32_t> frontier_ready;
-        if (is_subtree_renderable(is_subtree_renderable, root_id)) {
+        if (page_to_slot_.contains(root_id) || has_any_res_desc(has_any_res_desc, root_id)) {
             frontier_ready.insert(root_id);
         }
         std::size_t pending_parent_pins = 0u;
         std::vector<std::uint32_t> best_visible;
         bool best_all_vis_renderable = false;
+        bool best_cull_empty = false;
         bool has_unexpanded_refinable = false;
 
         for (;;) {
             std::size_t best_idx = desired_cut.size();
-            int best_tier = 0; // 3 = unroll evicted ancestor of resident subtree, 2 = zero-IO resident refine, 1 = stream new children
-            double best_err_px = static_cast<double>(cfg_.target_pixel_error);
+            double best_score = static_cast<double>(cfg_.target_pixel_error);
             best_visible.clear();
             best_all_vis_renderable = false;
+            best_cull_empty = false;
 
             for (std::size_t i = 0; i < desired_cut.size(); ++i) {
                 const std::uint32_t pid = desired_cut[i];
@@ -564,6 +677,19 @@ namespace geosun::splat::io {
                 if (p.child_count == 0u || p.first_child_page == 0xFFFFFFFFu) {
                     continue;
                 }
+                const auto& vis = get_visible_children(pid);
+                if (vis.empty()) {
+                    // Internal node whose union AABB clipped the frustum only in dead space between children:
+                    // drop it from desired_cut so giant coarse upper pages never leak into the render cut.
+                    if (pid != root_id && desired_cut.size() > 1u) {
+                        best_idx = i;
+                        best_visible.clear();
+                        best_cull_empty = true;
+                        break;
+                    }
+                    continue;
+                }
+
                 const double dist = std::max(0.25, dist_to_page_box(cam_pos, p));
                 const double err_px =
                     (static_cast<double>(p.geometric_error_m) * static_cast<double>(focal_px)) / dist;
@@ -571,36 +697,34 @@ namespace geosun::splat::io {
                     continue;
                 }
 
-                const auto& vis = get_visible_children(pid);
-                if (vis.empty()) {
-                    continue;
-                }
                 const bool pid_resident = page_to_slot_.contains(pid);
                 bool all_vis_renderable = true;
                 for (const std::uint32_t cid : vis) {
-                    if (!is_subtree_renderable(is_subtree_renderable, cid)) {
+                    if (!is_all_renderable(is_all_renderable, cid)) {
                         all_vis_renderable = false;
                         break;
                     }
                 }
-                const bool is_unroll_evicted = (!pid_resident && all_vis_renderable);
+                const bool any_res_desc = has_any_res_desc(has_any_res_desc, pid);
+                const bool is_unroll_evicted = (!pid_resident && (all_vis_renderable || any_res_desc));
 
-                // Account for ALL cumulative fallback pins held while non-resident child batches stream in,
+                // Account for fallback pins held on resident parents while non-resident child batches stream in,
                 // guaranteeing `desired_set U pinned_ancestors` always fits inside `pool_slots_`.
-                const std::size_t extra_pin = (!all_vis_renderable && pid != root_id) ? 1u : 0u;
+                const std::size_t extra_pin = (pid_resident && !all_vis_renderable && pid != root_id) ? 1u : 0u;
                 if (desired_cut.size() - 1u + vis.size() + pending_parent_pins + extra_pin > max_cut_pages) {
                     continue;
                 }
-                // Progressive resident-frontier refinement: only expand past a page once it (or its
-                // already-resident descendant cut) and its sibling group have atomically arrived.
                 if (!is_unroll_evicted && !frontier_ready.contains(pid)) {
                     has_unexpanded_refinable = true;
                     continue;
                 }
-                const int cand_tier = is_unroll_evicted ? 3 : (all_vis_renderable ? 2 : 1);
-                if (cand_tier > best_tier || (cand_tier == best_tier && err_px > best_err_px)) {
-                    best_tier = cand_tier;
-                    best_err_px = err_px;
+
+                // Pure screen-space error priority with foveated center-of-screen weighting and a mild 15%
+                // resident hysteresis so fine peripheral leaves never starve coarse/center pages.
+                const double score =
+                    err_px * center_priority_boost(cam_pos, cam_fwd, p) * (all_vis_renderable ? 1.15 : 1.0);
+                if (score > best_score) {
+                    best_score = score;
                     best_idx = i;
                     best_visible = vis;
                     best_all_vis_renderable = all_vis_renderable;
@@ -611,12 +735,19 @@ namespace geosun::splat::io {
             }
             const std::uint32_t parent_id = desired_cut[best_idx];
             desired_cut.erase(desired_cut.begin() + static_cast<std::ptrdiff_t>(best_idx));
-            if (!best_all_vis_renderable && parent_id != root_id) {
+            if (best_cull_empty) {
+                expanded_children.emplace(parent_id, std::vector<std::uint32_t>{});
+                continue;
+            }
+            if (page_to_slot_.contains(parent_id) && !best_all_vis_renderable && parent_id != root_id) {
                 ++pending_parent_pins;
             }
             for (const std::uint32_t child_id : best_visible) {
                 desired_cut.push_back(child_id);
-                if (best_all_vis_renderable) {
+                // Independent per-child frontier readiness: never let 1 newly-visible peripheral sibling
+                // freeze already-resident siblings elsewhere in the scene.
+                if (is_all_renderable(is_all_renderable, child_id) ||
+                    has_any_res_desc(has_any_res_desc, child_id)) {
                     frontier_ready.insert(child_id);
                 }
             }
@@ -657,16 +788,20 @@ namespace geosun::splat::io {
             }
         }
 
-        // Order missing uploads: Chunk 0 first (if not yet resident), then parents with fewest missing siblings.
-        std::unordered_map<std::uint32_t, std::uint32_t> parent_missing_cnt;
-        for (const std::uint32_t pid : missing_cut) {
-            ++parent_missing_cnt[dir_.pages[pid].parent_page];
-        }
+        // Order missing uploads: Chunk 0 first (if not yet resident), then highest screen-space error / center priority.
         std::sort(missing_cut.begin(), missing_cut.end(), [&](const std::uint32_t a, const std::uint32_t b) {
-            const std::uint32_t ca = parent_missing_cnt[dir_.pages[a].parent_page];
-            const std::uint32_t cb = parent_missing_cnt[dir_.pages[b].parent_page];
-            if (ca != cb) {
-                return ca < cb;
+            const auto& pa = dir_.pages[a];
+            const auto& pb = dir_.pages[b];
+            const double sa =
+                (static_cast<double>(pa.geometric_error_m) * static_cast<double>(focal_px) /
+                 std::max(0.25, dist_to_page_box(cam_pos, pa))) *
+                center_priority_boost(cam_pos, cam_fwd, pa);
+            const double sb =
+                (static_cast<double>(pb.geometric_error_m) * static_cast<double>(focal_px) /
+                 std::max(0.25, dist_to_page_box(cam_pos, pb))) *
+                center_priority_boost(cam_pos, cam_fwd, pb);
+            if (sa != sb) {
+                return sa > sb;
             }
             return a < b;
         });
@@ -762,32 +897,51 @@ namespace geosun::splat::io {
             touch_slot(slot0);
         }
 
-        // Atomic top-down parent->child cut switching: only expand a node into its desired visible
-        // children if ALL desired visible child subtrees are resident/renderable; otherwise emit the
-        // node itself (zero double-rendering and zero black-hole dropouts).
-        std::unordered_map<std::uint32_t, bool> expand_ready;
+        // Top-down render cut emission (zero double-rendering):
+        // - If `node` itself is resident: atomic parent->children switch (expand only when ALL visible children
+        //   are renderable, otherwise emit `node` coarse so cold-start transitions have zero holes).
+        // - If `node` was evicted because its finer children were already resident: preserve all renderable
+        //   children directly instead of collapsing the entire scene back to a coarse root while 1 new edge
+        //   sibling finishes streaming in.
+        std::unordered_map<std::uint32_t, bool> expand_mode;
         auto can_render = [&](auto&& self, const std::uint32_t node) -> bool {
             const auto it = expanded_children.find(node);
             if (it == expanded_children.end()) {
                 return page_to_slot_.contains(node);
             }
-            bool all_children_ready = true;
+            if (it->second.empty()) {
+                // Culled empty dead-space internal node: render nothing and report ready to parent.
+                expand_mode[node] = true;
+                return true;
+            }
+            std::size_t ready_cnt = 0u;
             for (const std::uint32_t cid : it->second) {
-                if (!self(self, cid)) {
-                    all_children_ready = false;
-                    break;
+                if (self(self, cid)) {
+                    ++ready_cnt;
                 }
             }
-            expand_ready[node] = all_children_ready;
-            return all_children_ready || page_to_slot_.contains(node);
+            if (ready_cnt == it->second.size()) {
+                expand_mode[node] = true;
+                return true;
+            }
+            if (page_to_slot_.contains(node)) {
+                expand_mode[node] = false;
+                return true;
+            }
+            if (ready_cnt > 0u) {
+                expand_mode[node] = true;
+                return true;
+            }
+            expand_mode[node] = false;
+            return false;
         };
         (void)can_render(can_render, root_id);
 
         std::vector<std::uint32_t> render_cut;
         render_cut.reserve(desired_cut.size());
         auto emit_cut = [&](auto&& self, const std::uint32_t node) -> void {
-            const auto exp_it = expand_ready.find(node);
-            if (exp_it != expand_ready.end() && exp_it->second) {
+            const auto exp_it = expand_mode.find(node);
+            if (exp_it != expand_mode.end() && exp_it->second) {
                 for (const std::uint32_t cid : expanded_children.at(node)) {
                     self(self, cid);
                 }

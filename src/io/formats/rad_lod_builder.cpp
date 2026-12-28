@@ -618,14 +618,8 @@ namespace geosun::splat::io {
                                     cur_roots[ci].summary_splats.end());
                             }
                             morton_sort_records(group_splats);
-                            if (group_splats.size() > cfg.page_splats) {
-                                while (group_splats.size() > cfg.page_splats) {
-                                    group_splats = moment_match_cluster(group_splats, cluster_step);
-                                }
-                            } else if ((g1 - g0) > 1u && group_splats.size() >= 64u) {
-                                const auto red_ratio = std::clamp<std::uint32_t>(
-                                    static_cast<std::uint32_t>(g1 - g0), 2u, cluster_step);
-                                group_splats = moment_match_cluster(group_splats, red_ratio);
+                            while (group_splats.size() > cfg.page_splats) {
+                                group_splats = moment_match_cluster(group_splats, cluster_step);
                             }
                             auto pid = append_page(group_splats, max_child_lod + 1u, std::move(kids));
                             if (!pid) {

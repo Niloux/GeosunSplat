@@ -19,7 +19,7 @@ namespace geosun::splat::io {
         std::uint32_t page_splats = kRadDefaultPageSplats; // 65,536 splats/page
         std::uint32_t cluster_ratio = 8u;                  // 8:1 moment-matched reduction per LoD level
         int zstd_level = 3;
-        std::size_t max_tile_root_splats = 4096u;          // compact coarse root retained per tile
+        std::size_t max_tile_root_splats = 16'384u;        // coarse summary retained per tile for rich upper-tree pages
     };
 
     struct RadBuildSummary {

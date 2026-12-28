@@ -42,9 +42,16 @@ namespace geosun::splat::io {
     };
 
     struct RadStreamerConfig {
-        std::uint32_t max_resident_pages = 64u;   // 64 * 64K = 4.19M splats (< 250 MB splat VRAM)
-        std::uint32_t max_uploads_per_frame = 4u; // bounded NVMe -> pinned DMA uploads per frame
+        std::uint32_t max_resident_pages = 64u;   // 64 * 64K = 4.19M splats (< 460 MB pool+active VRAM)
+        std::uint32_t max_uploads_per_frame = 6u; // bounded NVMe -> pinned DMA uploads per frame
         float target_pixel_error = 2.5f;          // screen-space refinement threshold (px)
+    };
+
+    struct RadViewFrustum {
+        glm::dvec3 cam_right{1.0, 0.0, 0.0};
+        glm::dvec3 cam_up{0.0, 1.0, 0.0};
+        float tan_half_fov_x = 1.0f;
+        float tan_half_fov_y = 1.0f;
     };
 
     struct RadStreamerStats {
@@ -71,6 +78,7 @@ namespace geosun::splat::io {
 
         // Opens / binds a .rad file directory and allocates the fixed VRAM page pool + pinned DMA slot.
         [[nodiscard]] std::expected<void, std::string> bind(const std::filesystem::path& rad_path);
+        void set_config(RadStreamerConfig config);
         void reset();
 
         [[nodiscard]] bool is_bound_to(const std::filesystem::path& rad_path) const noexcept;
@@ -85,7 +93,8 @@ namespace geosun::splat::io {
             const glm::dvec3& cam_fwd,
             float focal_px,
             float cos_half_fov,
-            cudaStream_t stream = nullptr);
+            cudaStream_t stream = nullptr,
+            const RadViewFrustum* frustum = nullptr);
 
     private:
         struct PoolSlot {

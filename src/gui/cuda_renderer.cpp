@@ -549,10 +549,30 @@ namespace geosun::splat::gui {
             return false;
         }
 
-        // View-dependent streaming LoD update for out-of-core `.rad` models (fixed VRAM pool + LRU eviction).
+        // View-dependent streaming LoD update for out-of-core `.rad` models (VRAM-adaptive page pool + LRU eviction).
         if (splat.lod_tree && splat.lod_tree->rad_source.valid()) {
             geosun::splat::core::CUDAStreamGuard guard(viewer_stream_);
             if (!rad_streamer_.is_bound_to(splat.lod_tree->rad_source.path)) {
+                geosun::splat::io::RadStreamerConfig rcfg{};
+                size_t free_b = 0;
+                size_t total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+                    const double total_gib = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
+                    if (total_gib > 20.0) {
+                        rcfg.max_resident_pages = 192u; // ~1.35 GiB pool+active on 24 GB+ GPUs
+                        rcfg.max_uploads_per_frame = 8u;
+                    } else if (total_gib > 14.0) {
+                        rcfg.max_resident_pages = 128u; // ~0.90 GiB pool+active on 16 GB GPUs
+                        rcfg.max_uploads_per_frame = 8u;
+                    } else if (total_gib > 9.5) {
+                        rcfg.max_resident_pages = 96u;  // ~0.68 GiB pool+active on 12 GB GPUs
+                        rcfg.max_uploads_per_frame = 6u;
+                    } else {
+                        rcfg.max_resident_pages = 64u;  // ~0.45 GiB pool+active on 8 GB GPUs
+                        rcfg.max_uploads_per_frame = 6u;
+                    }
+                }
+                rad_streamer_.set_config(rcfg);
                 if (const auto b = rad_streamer_.bind(splat.lod_tree->rad_source.path); !b) {
                     LOG_WARN("RAD LoD streamer bind failed ({}); rendering Chunk 0 fallback", b.error());
                 }
@@ -561,15 +581,24 @@ namespace geosun::splat::gui {
                 const ViewportProjection vp = computeViewportProjection(nav, locked_cam, width, height, settings);
                 const auto w2c = nav.worldToCameraMatrix3x3();
                 const glm::dvec3 cam_pos(nav.position());
+                const glm::dvec3 cam_right(w2c[0], w2c[1], w2c[2]);
+                const glm::dvec3 cam_up(-w2c[3], -w2c[4], -w2c[5]);
                 const glm::dvec3 cam_fwd(w2c[6], w2c[7], w2c[8]);
                 const float focal_px = std::max(1.0f, std::max(vp.fx, vp.fy));
                 float cos_half_fov = -1.0f;
-                if (vp.model_type == geosun::splat::core::CameraModelType::PINHOLE && vp.fy > 1.0f) {
+                geosun::splat::io::RadViewFrustum frustum{};
+                const geosun::splat::io::RadViewFrustum* frustum_ptr = nullptr;
+                if (vp.model_type == geosun::splat::core::CameraModelType::PINHOLE && vp.fx > 1.0f && vp.fy > 1.0f) {
                     const double half_diag = 0.5 * std::hypot(static_cast<double>(width), static_cast<double>(height));
                     cos_half_fov = static_cast<float>(std::cos(std::atan2(half_diag, static_cast<double>(vp.fy))));
+                    frustum.cam_right = cam_right;
+                    frustum.cam_up = cam_up;
+                    frustum.tan_half_fov_x = 0.5f * static_cast<float>(width) / vp.fx;
+                    frustum.tan_half_fov_y = 0.5f * static_cast<float>(height) / vp.fy;
+                    frustum_ptr = &frustum;
                 }
                 if (const auto upd = rad_streamer_.update_for_view(
-                        splat, cam_pos, cam_fwd, focal_px, cos_half_fov, viewer_stream_);
+                        splat, cam_pos, cam_fwd, focal_px, cos_half_fov, viewer_stream_, frustum_ptr);
                     !upd) {
                     LOG_WARN("RAD LoD streamer update failed: {}", upd.error());
                 }
