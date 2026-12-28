@@ -481,6 +481,7 @@ namespace geosun::splat::training {
             ParamType::Means, ParamType::Sh0, ParamType::Scaling,
             ParamType::Rotation, ParamType::Opacity};
         const size_t active_n = splat_data_.active_trainable_count();
+        const size_t chunk_n = static_cast<size_t>(splat_data_.size());
         const bool has_frozen_tail = splat_data_.has_frozen_tail();
         const bool use_compact_geom = has_compact_geom_grads(active_n);
         const auto compact_geom_offset = [](const ParamType type) -> int {
@@ -577,9 +578,9 @@ namespace geosun::splat::training {
             if (type == ParamType::Means) {
                 static_assert(geosun::splat::core::SplatData::kChunkAabbBlockSize % joint_adam::kBlockSize == 0,
                               "SplatData::kChunkAabbBlockSize must be a multiple of joint_adam::kBlockSize");
-                if (!has_frozen_tail && splat_data_.has_valid_chunk_aabb(param_size)) {
+                if (splat_data_.has_valid_chunk_aabb(chunk_n)) {
                     splat_data_.chunk_aabb_tensor().sync_to_stream(batch_stream);
-                    e.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(param_size);
+                    e.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(chunk_n);
                     splat_data_.chunk_aabb_tensor().set_stream(batch_stream);
                 }
                 if (per_splat_mean_step_) {
@@ -594,9 +595,9 @@ namespace geosun::splat::training {
             }
             if (type == ParamType::Scaling) {
                 e.apply_gut_scale_reg = 1;
-                if (!has_frozen_tail && splat_data_.has_valid_chunk_max_log_scale(param_size)) {
+                if (splat_data_.has_valid_chunk_max_log_scale(chunk_n)) {
                     splat_data_.chunk_max_log_scale_tensor().sync_to_stream(batch_stream);
-                    e.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(param_size);
+                    e.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(chunk_n);
                     splat_data_.chunk_max_log_scale_tensor().set_stream(batch_stream);
                 }
                 if (screen_share_max_ != nullptr &&
@@ -710,14 +711,14 @@ namespace geosun::splat::training {
                     ray_depth.mean_step_median_extent = mean_step_median_extent_;
                 }
                 ray_depth.active_block_bp = ray_depth_sparse ? active_bp : nullptr;
-                if (!has_frozen_tail && splat_data_.has_valid_chunk_aabb(n)) {
+                if (splat_data_.has_valid_chunk_aabb(chunk_n)) {
                     splat_data_.chunk_aabb_tensor().sync_to_stream(batch_stream);
-                    ray_depth.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(n);
+                    ray_depth.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(chunk_n);
                     splat_data_.chunk_aabb_tensor().set_stream(batch_stream);
                 }
-                if (!has_frozen_tail && splat_data_.has_valid_chunk_max_log_scale(n)) {
+                if (splat_data_.has_valid_chunk_max_log_scale(chunk_n)) {
                     splat_data_.chunk_max_log_scale_tensor().sync_to_stream(batch_stream);
-                    ray_depth.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(n);
+                    ray_depth.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(chunk_n);
                     splat_data_.chunk_max_log_scale_tensor().set_stream(batch_stream);
                 }
                 {
@@ -788,10 +789,6 @@ namespace geosun::splat::training {
                     mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
                     batch_screen_share_max, batch_screen_share_n, screen_share_limit_, screen_share_penalty_,
                     gut_reg);
-            }
-            if (has_frozen_tail) {
-                splat_data_.invalidate_chunk_aabb();
-                splat_data_.invalidate_chunk_max_log_scale();
             }
             if (batch_screen_share_max != nullptr) {
                 splat_data_._max_screen_share.set_stream(batch_stream);
@@ -934,6 +931,7 @@ namespace geosun::splat::training {
         bool flushed_sh0 = false;
 
         const size_t active_n = splat_data_.active_trainable_count();
+        const size_t chunk_n = static_cast<size_t>(splat_data_.size());
         const bool has_frozen_tail = splat_data_.has_frozen_tail();
         for (const auto type : contiguous) {
             auto& param_live = get_param(type);
@@ -985,9 +983,9 @@ namespace geosun::splat::training {
             if (type == ParamType::Means) {
                 static_assert(geosun::splat::core::SplatData::kChunkAabbBlockSize % joint_adam::kBlockSize == 0,
                               "SplatData::kChunkAabbBlockSize must be a multiple of joint_adam::kBlockSize");
-                if (!has_frozen_tail && splat_data_.has_valid_chunk_aabb(param_size)) {
+                if (splat_data_.has_valid_chunk_aabb(chunk_n)) {
                     splat_data_.chunk_aabb_tensor().sync_to_stream(batch_stream);
-                    e.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(param_size);
+                    e.chunk_aabb = splat_data_.chunk_aabb_ptr_if_valid(chunk_n);
                     splat_data_.chunk_aabb_tensor().set_stream(batch_stream);
                 }
                 if (per_splat_mean_step_) {
@@ -1012,9 +1010,9 @@ namespace geosun::splat::training {
             state.lazy_step.set_stream(batch_stream);
             if (type == ParamType::Scaling) {
                 e.apply_gut_scale_reg = 1;
-                if (!has_frozen_tail && splat_data_.has_valid_chunk_max_log_scale(param_size)) {
+                if (splat_data_.has_valid_chunk_max_log_scale(chunk_n)) {
                     splat_data_.chunk_max_log_scale_tensor().sync_to_stream(batch_stream);
-                    e.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(param_size);
+                    e.chunk_max_log_scale = splat_data_.chunk_max_log_scale_ptr_if_valid(chunk_n);
                     splat_data_.chunk_max_log_scale_tensor().set_stream(batch_stream);
                 }
                 if (screen_share_max_ != nullptr &&
@@ -1036,10 +1034,6 @@ namespace geosun::splat::training {
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
             }
-            if (has_frozen_tail) {
-                splat_data_.invalidate_chunk_aabb();
-                splat_data_.invalidate_chunk_max_log_scale();
-            }
             if (flush_screen_share_max != nullptr) {
                 geosun::splat::core::waitForCUDAStream(batch_stream, splat_data_._max_screen_share.stream());
             }
@@ -1056,10 +1050,6 @@ namespace geosun::splat::training {
                 mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
                 flush_screen_share_max, flush_screen_share_n, 0.0f, 0.0f,
                 flush_gut_reg, /*flush_only=*/true);
-            if (has_frozen_tail) {
-                splat_data_.invalidate_chunk_aabb();
-                splat_data_.invalidate_chunk_max_log_scale();
-            }
             if (flush_screen_share_max != nullptr) {
                 splat_data_._max_screen_share.set_stream(batch_stream);
             }

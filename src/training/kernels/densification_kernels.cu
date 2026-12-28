@@ -1364,7 +1364,8 @@ namespace geosun::splat::training::kernels {
             const float cmax_x, const float cmax_y, const float cmax_z,
             const float band_w,
             const float max_log_scale,
-            const bool guard_z) {
+            const bool guard_z,
+            const uint8_t neighbor_face_mask) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n)
                 return;
@@ -1378,10 +1379,14 @@ namespace geosun::splat::training::kernels {
             if (guard_z && (mz < cmin_z - band_w || mz > cmax_z + band_w)) {
                 return;
             }
-            float d_face = fminf(fminf(fabsf(mx - cmin_x), fabsf(mx - cmax_x)),
-                                 fminf(fabsf(my - cmin_y), fabsf(my - cmax_y)));
+            float d_face = INFINITY;
+            if (neighbor_face_mask & 1u) d_face = fminf(d_face, fabsf(mx - cmin_x));
+            if (neighbor_face_mask & 2u) d_face = fminf(d_face, fabsf(mx - cmax_x));
+            if (neighbor_face_mask & 4u) d_face = fminf(d_face, fabsf(my - cmin_y));
+            if (neighbor_face_mask & 8u) d_face = fminf(d_face, fabsf(my - cmax_y));
             if (guard_z) {
-                d_face = fminf(d_face, fminf(fabsf(mz - cmin_z), fabsf(mz - cmax_z)));
+                if (neighbor_face_mask & 16u) d_face = fminf(d_face, fabsf(mz - cmin_z));
+                if (neighbor_face_mask & 32u) d_face = fminf(d_face, fabsf(mz - cmax_z));
             }
             if (d_face > band_w) {
                 return;
@@ -1453,8 +1458,10 @@ namespace geosun::splat::training::kernels {
         const size_t n,
         const SeamScaleGuardConfig& cfg,
         cudaStream_t stream) {
+        const uint8_t effective_mask =
+            static_cast<uint8_t>(cfg.neighbor_face_mask & (cfg.guard_z_faces ? 0x3Fu : 0x0Fu));
         if (!cfg.enabled || n == 0u || !(cfg.band_width_m > 0.0f) ||
-            means == nullptr || log_scales == nullptr) {
+            effective_mask == 0u || means == nullptr || log_scales == nullptr) {
             return;
         }
         stream = geosun::splat::resolve_stream(stream);
@@ -1464,7 +1471,7 @@ namespace geosun::splat::training::kernels {
             means, log_scales, n,
             cfg.core_min[0], cfg.core_min[1], cfg.core_min[2],
             cfg.core_max[0], cfg.core_max[1], cfg.core_max[2],
-            cfg.band_width_m, cfg.max_log_scale, cfg.guard_z_faces);
+            cfg.band_width_m, cfg.max_log_scale, cfg.guard_z_faces, effective_mask);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.clamp_seam_band_log_scales");
     }
 

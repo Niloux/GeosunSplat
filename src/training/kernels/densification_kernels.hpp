@@ -280,6 +280,7 @@ namespace geosun::splat::training::kernels {
         float band_width_m = 0.0f;
         float max_log_scale = 0.0f;
         bool guard_z_faces = false;
+        uint8_t neighbor_face_mask = 0x3Fu; // bits 0..5 = x_neg, x_pos, y_neg, y_pos, z_neg, z_pos
     };
 
     /// Clamps log-scales of active splats within +/-band_width_m of any core boundary face

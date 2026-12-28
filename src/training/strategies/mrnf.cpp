@@ -2874,9 +2874,8 @@ namespace geosun::splat::training {
         }
         _splat_data->means().sync_to_stream(noise_stream);
         _splat_data->opacity_raw().sync_to_stream(noise_stream);
-        const bool has_frozen_tail = _splat_data->has_frozen_tail();
-        geosun::splat::core::Tensor chunk_aabb_hold =
-            has_frozen_tail ? geosun::splat::core::Tensor{} : _splat_data->snapshot_valid_chunk_aabb(n);
+        const size_t chunk_n = static_cast<size_t>(_splat_data->size());
+        geosun::splat::core::Tensor chunk_aabb_hold = _splat_data->snapshot_valid_chunk_aabb(chunk_n);
         float* chunk_aabb_ptr = nullptr;
         if (chunk_aabb_hold.is_valid()) {
             chunk_aabb_hold.sync_to_stream(noise_stream);
@@ -2893,9 +2892,6 @@ namespace geosun::splat::training {
                 _params->means_noise_weight * amplitude_scale,
                 _bounds.median_size,
                 n, seed, noise_stream, chunk_aabb_ptr);
-        }
-        if (has_frozen_tail) {
-            _splat_data->invalidate_chunk_aabb();
         }
         _splat_data->means().set_stream(noise_stream);
     }
@@ -3410,7 +3406,6 @@ namespace geosun::splat::training {
                     _seam_scale_guard,
                     guard_stream);
                 _splat_data->scaling_raw().set_stream(guard_stream);
-                _splat_data->invalidate_chunk_max_log_scale();
             }
             {
                 const cudaStream_t post_stream = geosun::splat::core::getCurrentCUDAStream();

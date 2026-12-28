@@ -641,8 +641,11 @@ namespace {
                                       r.y >= 0.0f && r.y <= 10.0f &&
                                       r.z >= 0.0f && r.z <= 10.0f);
             EXPECT_FALSE(inside_halo);
-            // Thinned bands must have mild positive log-scale compensation (> -3.0f).
+            // Thinned bands boost the 2 largest axes (> -3.0f) while deterministic tie-break
+            // keeps axis 2 untouched (-3.0f) when all 3 scales are equal.
             EXPECT_GT(r.scale[0], -3.0f);
+            EXPECT_GT(r.scale[1], -3.0f);
+            EXPECT_FLOAT_EQ(r.scale[2], -3.0f);
             if (r.x <= 35.0f) ++n_near;
             else if (r.x <= 90.0f) ++n_mid;
             else ++n_far;
@@ -650,6 +653,37 @@ namespace {
         EXPECT_NEAR(n_near, 1000, 5);
         EXPECT_NEAR(n_mid, 700, 5);
         EXPECT_NEAR(n_far, 300, 5);
+
+        // Flat surfels (-2.0, -2.0, -4.5) must preserve smallest axis (-4.5) while boosting 2 largest axes (> -2.0).
+        {
+            const fs::path flat_path = tmp.path() / "coarse_flat.gshard";
+            std::vector<io::DiffuseSplatRecord> flat_recs;
+            flat_recs.reserve(2000);
+            for (int i = 0; i < 2000; ++i) {
+                io::DiffuseSplatRecord r{};
+                r.x = 12.0f + 10.0f * (static_cast<float>(i) / 1999.0f);
+                r.y = 5.0f;
+                r.z = 5.0f;
+                r.scale[0] = -2.0f;
+                r.scale[1] = -2.0f;
+                r.scale[2] = -4.5f;
+                r.rot[0] = 1.0f;
+                r.opacity = 1.0f;
+                flat_recs.push_back(r);
+            }
+            ASSERT_TRUE(io::write_gshard_atomic(flat_path, flat_recs).has_value());
+            part::CoarseProxyConfig flat_cfg = pcfg;
+            flat_cfg.max_proxy_splats = 400u;
+            const auto flat_sampled = part::sample_coarse_exterior_records(
+                flat_path, {0.0, 0.0, 0.0}, {10.0, 10.0, 10.0}, flat_cfg);
+            ASSERT_TRUE(flat_sampled.has_value()) << flat_sampled.error();
+            ASSERT_EQ(flat_sampled->size(), 400u);
+            for (const auto& r : *flat_sampled) {
+                EXPECT_GT(r.scale[0], -2.0f);
+                EXPECT_GT(r.scale[1], -2.0f);
+                EXPECT_FLOAT_EQ(r.scale[2], -4.5f);
+            }
+        }
 
         // Non-finite records are skipped and equal shares with small cap never exceed max_proxy_splats.
         recs.push_back(io::DiffuseSplatRecord{
@@ -670,6 +704,72 @@ namespace {
         for (const auto& r : *tiny_sampled) {
             EXPECT_TRUE(std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.z));
         }
+    }
+
+    TEST(PartitioningTest, CoarseProxyFiltersLowOpacityNoiseAndPreservesTopImportanceSurfels) {
+        ScopedTempDir tmp("proxy_importance");
+        const fs::path coarse_path = tmp.path() / "coarse_imp.gshard";
+
+        std::vector<io::DiffuseSplatRecord> recs;
+        recs.reserve(4500);
+        // 2000 invisible noise splats (opacity logit -5.0 -> sigmoid ~ 0.0067 < 0.05) with HUGE scale.
+        for (int i = 0; i < 2000; ++i) {
+            io::DiffuseSplatRecord r{};
+            r.x = 12.0f + 8.0f * (static_cast<float>(i) / 1999.0f);
+            r.y = 5.0f;
+            r.z = 5.0f;
+            r.scale[0] = r.scale[1] = r.scale[2] = 0.0f;
+            r.rot[0] = 1.0f;
+            r.opacity = -5.0f;
+            recs.push_back(r);
+        }
+        // 2000 tiny weak splats (sigmoid(-1.0) ~ 0.27 >= 0.05, tiny scale -5.0).
+        for (int i = 0; i < 2000; ++i) {
+            io::DiffuseSplatRecord r{};
+            r.x = 12.0f + 8.0f * (static_cast<float>(i) / 1999.0f);
+            r.y = 6.0f;
+            r.z = 5.0f;
+            r.scale[0] = r.scale[1] = r.scale[2] = -5.0f;
+            r.rot[0] = 1.0f;
+            r.opacity = -1.0f;
+            recs.push_back(r);
+        }
+        // 500 large opaque structural surfels (sigmoid(1.5) ~ 0.82, flat surfel scale (-1, -1, -3.5)).
+        for (int i = 0; i < 500; ++i) {
+            io::DiffuseSplatRecord r{};
+            r.x = 12.0f + 8.0f * (static_cast<float>(i) / 499.0f);
+            r.y = 7.0f;
+            r.z = 5.0f;
+            r.scale[0] = -1.0f;
+            r.scale[1] = -1.0f;
+            r.scale[2] = -3.5f;
+            r.rot[0] = 1.0f;
+            r.opacity = 1.5f;
+            recs.push_back(r);
+        }
+        ASSERT_TRUE(io::write_gshard_atomic(coarse_path, recs).has_value());
+
+        part::CoarseProxyConfig pcfg;
+        pcfg.max_proxy_splats = 600u;
+        pcfg.near_band_m = 25.0;
+        pcfg.mid_band_m = 80.0;
+        const auto sampled = part::sample_coarse_exterior_records(
+            coarse_path, {0.0, 0.0, 0.0}, {10.0, 10.0, 10.0}, pcfg);
+        ASSERT_TRUE(sampled.has_value()) << sampled.error();
+        ASSERT_EQ(sampled->size(), 600u);
+
+        int n_noise = 0;
+        int n_structural = 0;
+        for (const auto& r : *sampled) {
+            if (r.opacity < 0.0f && r.y < 5.5f) {
+                ++n_noise;
+            }
+            if (r.y > 6.5f) {
+                ++n_structural;
+            }
+        }
+        EXPECT_EQ(n_noise, 0);
+        EXPECT_GE(n_structural, 475); // >= 95% of 500 high-importance structural surfels retained
     }
 
     TEST(PartitioningTest, ScenePolicyAutoRoutingManifestStitchAndInitShardsRoundTrip) {

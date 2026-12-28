@@ -21,6 +21,7 @@
 #include "training/kernels/gut_regularization.cuh"
 #include "training/losses/regularization.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
+#include "training/rasterization/gsplat/Projection.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 #include "training/strategies/mrnf.hpp"
 
@@ -603,6 +604,288 @@ namespace {
         EXPECT_FLOAT_EQ(p[4 * 3 + 0], small);
         // 5: far outside -> untouched
         EXPECT_FLOAT_EQ(p[5 * 3 + 0], big);
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, FrozenTailPreservesIncrementalChunkAabbAcrossStraddlingChunk) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        constexpr size_t kActive = 300; // 300 % 256 == 44 -> chunk 1 straddles [256..299] active & [300..511] tail
+        constexpr size_t kFrozen = 300;
+        constexpr size_t kTotal = kActive + kFrozen;
+        constexpr size_t kChunks = (kTotal + 255u) / 256u; // 3 chunks
+
+        auto active = make_synthetic_splats(kActive, 2.0f, 4.0f, 1101u, /*sb_lobes=*/0);
+        auto proxy = make_synthetic_splats(kFrozen, 2.0f, 4.0f, 1202u, /*sb_lobes=*/0);
+
+        // Start active splat #260 (straddling chunk 1) near origin with small log-scale.
+        {
+            auto am = active.means().cpu().contiguous();
+            auto as = active.scaling_raw().cpu().contiguous();
+            auto ao = active.opacity_raw().cpu().contiguous();
+            am.ptr<float>()[260 * 3 + 0] = 0.0f;
+            am.ptr<float>()[260 * 3 + 1] = 0.0f;
+            am.ptr<float>()[260 * 3 + 2] = 3.0f;
+            as.ptr<float>()[260 * 3 + 0] = -2.5f;
+            as.ptr<float>()[260 * 3 + 1] = -2.5f;
+            as.ptr<float>()[260 * 3 + 2] = -2.5f;
+            // Splat #261 sits near the x_pos seam face so SeamScaleGuard clamps it downward.
+            am.ptr<float>()[261 * 3 + 0] = 9.8f;
+            am.ptr<float>()[261 * 3 + 1] = 5.0f;
+            am.ptr<float>()[261 * 3 + 2] = 5.0f;
+            as.ptr<float>()[261 * 3 + 0] = 0.5f;
+            as.ptr<float>()[261 * 3 + 1] = 0.4f;
+            as.ptr<float>()[261 * 3 + 2] = -1.0f;
+            ao.ptr<float>()[260] = 0.0f;
+            ao.ptr<float>()[261] = 0.0f;
+            active.means().copy_from(am.cuda());
+            active.scaling_raw().copy_from(as.cuda());
+            active.opacity_raw().copy_from(ao.cuda());
+        }
+
+        // Place frozen tail splat #310 (proxy row 10, straddling chunk 1) far at (+40, -30, +25)
+        // with log_scale = 0.2f, and tail splat #550 (proxy row 250, pure tail chunk 2) at (-12, +18, +33).
+        {
+            auto pm = proxy.means().cpu().contiguous();
+            auto ps = proxy.scaling_raw().cpu().contiguous();
+            pm.ptr<float>()[10 * 3 + 0] = 40.0f;
+            pm.ptr<float>()[10 * 3 + 1] = -30.0f;
+            pm.ptr<float>()[10 * 3 + 2] = 25.0f;
+            ps.ptr<float>()[10 * 3 + 0] = 0.2f;
+            ps.ptr<float>()[10 * 3 + 1] = -0.5f;
+            ps.ptr<float>()[10 * 3 + 2] = -0.8f;
+
+            pm.ptr<float>()[250 * 3 + 0] = -12.0f;
+            pm.ptr<float>()[250 * 3 + 1] = 18.0f;
+            pm.ptr<float>()[250 * 3 + 2] = 33.0f;
+            ps.ptr<float>()[250 * 3 + 0] = 0.1f;
+            ps.ptr<float>()[250 * 3 + 1] = -0.2f;
+            ps.ptr<float>()[250 * 3 + 2] = -0.4f;
+            proxy.means().copy_from(pm.cuda());
+            proxy.scaling_raw().copy_from(ps.cuda());
+        }
+
+        auto model = active.clone();
+        model.append_frozen_tail(proxy);
+        ASSERT_TRUE(model.has_frozen_tail());
+        ASSERT_EQ(model.active_trainable_count(), kActive);
+        ASSERT_EQ(static_cast<size_t>(model.size()), kTotal);
+
+        core::param::OptimizationParameters mrnf_params;
+        mrnf_params.iterations = 200;
+        mrnf_params.start_refine = 100;
+        mrnf_params.stop_refine = 200;
+        mrnf_params.refine_every = 50;
+        mrnf_params.max_cap = 1024;
+        mrnf_params.means_noise_weight = 50.0f;
+        mrnf_params.use_error_map = false;
+        mrnf_params.use_edge_map = false;
+        mrnf_params.sb_lobes = 0;
+
+        training::MRNF mrnf(model);
+        mrnf.initialize(mrnf_params);
+        ASSERT_TRUE(model.has_frozen_tail());
+        ASSERT_EQ(static_cast<size_t>(model.size()), kTotal);
+
+        // Configure SeamScaleGuard covering x_pos face of [0, 10]^3.
+        training::kernels::SeamScaleGuardConfig guard_cfg;
+        guard_cfg.enabled = true;
+        guard_cfg.core_min[0] = 0.0f;
+        guard_cfg.core_min[1] = 0.0f;
+        guard_cfg.core_min[2] = 0.0f;
+        guard_cfg.core_max[0] = 10.0f;
+        guard_cfg.core_max[1] = 10.0f;
+        guard_cfg.core_max[2] = 10.0f;
+        guard_cfg.band_width_m = 1.0f;
+        guard_cfg.max_log_scale = -1.0f;
+        guard_cfg.guard_z_faces = false;
+        mrnf.set_seam_scale_guard(guard_cfg);
+
+        // Build initial chunk_aabb + chunk_max_log_scale over all total_n = 600 splats.
+        auto build_caches = [&]() {
+            const cudaStream_t stream = model.means().stream();
+            float* const aabb = model.ensure_chunk_aabb(kTotal, stream);
+            gsplat_lfs::launch_build_chunk_aabb(model.means().ptr<float>(), kTotal, aabb, stream);
+            model.mark_chunk_aabb_valid(kTotal, stream);
+            float* const max_s = model.ensure_chunk_max_log_scale(kTotal, stream);
+            training::kernels::launch_build_chunk_max_log_scale(
+                model.scaling_raw().ptr<float>(), kTotal, max_s, stream);
+            model.mark_chunk_max_log_scale_valid(kTotal, stream);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        };
+        build_caches();
+        ASSERT_TRUE(model.has_valid_chunk_aabb(kTotal));
+        ASSERT_TRUE(model.has_valid_chunk_max_log_scale(kTotal));
+
+        // 1. Run AdamOptimizer step with large gradient pushing active splat #260 to (-50, +45, -20)
+        //    and growing its scale, while preserving chunk_aabb and chunk_max_log_scale.
+        auto& opt = mrnf.get_optimizer();
+        const double saved_means_lr = opt.get_param_lr(training::ParamType::Means);
+        const double saved_scale_lr = opt.get_param_lr(training::ParamType::Scaling);
+        opt.set_param_lr(training::ParamType::Means, 50.0);
+        opt.set_param_lr(training::ParamType::Scaling, 3.0);
+        {
+            auto mg = core::Tensor::zeros({kActive, 3}, core::Device::CPU);
+            // Positive gradient => negative step in Adam => move (-50, +45, -20) by setting sign (+, -, +).
+            mg.ptr<float>()[260 * 3 + 0] = 100.0f;
+            mg.ptr<float>()[260 * 3 + 1] = -90.0f;
+            mg.ptr<float>()[260 * 3 + 2] = 46.0f;
+            opt.get_grad(training::ParamType::Means).copy_from(mg.cuda());
+
+            auto sg = core::Tensor::zeros({kActive, 3}, core::Device::CPU);
+            sg.ptr<float>()[260 * 3 + 0] = -100.0f;
+            sg.ptr<float>()[260 * 3 + 1] = -50.0f;
+            sg.ptr<float>()[260 * 3 + 2] = -20.0f;
+            opt.get_grad(training::ParamType::Scaling).copy_from(sg.cuda());
+        }
+        opt.step(1);
+        opt.zero_grad(1);
+        opt.set_param_lr(training::ParamType::Means, saved_means_lr);
+        opt.set_param_lr(training::ParamType::Scaling, saved_scale_lr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // Verify splat #260 actually moved far in -X/+Y/-Z and grew its log-scale above tail's 0.2f.
+        {
+            auto mc = model.means().cpu().contiguous();
+            auto sc = model.scaling_raw().cpu().contiguous();
+            EXPECT_LT(mc.ptr<float>()[260 * 3 + 0], -40.0f);
+            EXPECT_GT(mc.ptr<float>()[260 * 3 + 1], 40.0f);
+            EXPECT_LT(mc.ptr<float>()[260 * 3 + 2], -15.0f);
+            EXPECT_GT(sc.ptr<float>()[260 * 3 + 0], 0.25f);
+        }
+
+        // 2. Trigger MRNF noise injection on active splats via post_backward (vis > 0 on row 2).
+        ASSERT_TRUE(model._densification_info.is_valid());
+        ASSERT_GE(model._densification_info.shape()[0], 3u);
+        model._densification_info.slice(0, 2, 3).fill_(1.0f);
+        training::RenderOutput dummy_out{};
+        mrnf.post_backward(1, dummy_out);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // 3. Trigger MRNF::step (runs Adam step + SeamScaleGuard clamping on active splats).
+        mrnf.step(2);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // SeamScaleGuard must have clamped splat #261 down to <= -1.0f.
+        {
+            auto sc = model.scaling_raw().cpu().contiguous();
+            EXPECT_LE(sc.ptr<float>()[261 * 3 + 0], -1.0f + 1e-5f);
+            EXPECT_LE(sc.ptr<float>()[261 * 3 + 1], -1.0f + 1e-5f);
+        }
+
+        // 1. Both caches MUST remain valid (NOT invalidated under frozen_tail!).
+        EXPECT_TRUE(model.has_valid_chunk_aabb(kTotal));
+        EXPECT_TRUE(model.has_valid_chunk_max_log_scale(kTotal));
+
+        // 2. Every chunk b in [0..2] must conservatively enclose ALL splats (active + frozen tail).
+        auto aabb_cpu = model.chunk_aabb_tensor().cpu().contiguous();
+        auto max_s_cpu = model.chunk_max_log_scale_tensor().cpu().contiguous();
+        auto means_cpu = model.means().cpu().contiguous();
+        auto scales_cpu = model.scaling_raw().cpu().contiguous();
+        const float* aabb_p = aabb_cpu.ptr<float>();
+        const float* max_s_p = max_s_cpu.ptr<float>();
+        const float* m_p = means_cpu.ptr<float>();
+        const float* s_p = scales_cpu.ptr<float>();
+
+        for (size_t b = 0; b < kChunks; ++b) {
+            const float* box = aabb_p + b * 8u;
+            const size_t begin = b * 256u;
+            const size_t end = std::min(begin + 256u, kTotal);
+            for (size_t i = begin; i < end; ++i) {
+                for (int d = 0; d < 3; ++d) {
+                    EXPECT_LE(box[d], m_p[i * 3 + d] + 1e-5f)
+                        << "chunk " << b << " min[" << d << "] misses splat " << i;
+                    EXPECT_GE(box[4 + d], m_p[i * 3 + d] - 1e-5f)
+                        << "chunk " << b << " max[" << d << "] misses splat " << i;
+                    EXPECT_LE(s_p[i * 3 + d], max_s_p[b] + 1e-5f)
+                        << "chunk " << b << " max_log_scale misses splat " << i << " axis " << d;
+                }
+            }
+        }
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, SeamBandScaleGuardRespectsNeighborFaceMask) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        const float big = std::log(0.50f);
+        const float cap = std::log(0.05f);
+
+        const std::vector<float> means_v = {
+            0.2f, 5.0f, 5.0f, // 0: x_neg
+            9.8f, 5.0f, 5.0f, // 1: x_pos
+            5.0f, 0.2f, 5.0f, // 2: y_neg
+            5.0f, 9.8f, 5.0f, // 3: y_pos
+            5.0f, 5.0f, 0.2f, // 4: z_neg
+            5.0f, 5.0f, 9.8f, // 5: z_pos
+        };
+        const std::vector<float> init_scales_v(6u * 3u, big);
+        auto means = core::Tensor::from_vector(means_v, {6, 3}, core::Device::CUDA);
+
+        training::kernels::SeamScaleGuardConfig cfg;
+        cfg.enabled = true;
+        cfg.core_min[0] = 0.0f;
+        cfg.core_min[1] = 0.0f;
+        cfg.core_min[2] = 0.0f;
+        cfg.core_max[0] = 10.0f;
+        cfg.core_max[1] = 10.0f;
+        cfg.core_max[2] = 10.0f;
+        cfg.band_width_m = 1.0f;
+        cfg.max_log_scale = cap;
+        cfg.guard_z_faces = false;
+        cfg.neighbor_face_mask = static_cast<uint8_t>(1u << 1); // ONLY x_pos
+
+        // 1. Only x_pos face clamped; all other faces untouched.
+        {
+            auto scales = core::Tensor::from_vector(init_scales_v, {6, 3}, core::Device::CUDA);
+            training::kernels::launch_clamp_seam_band_log_scales(
+                means.ptr<float>(), scales.ptr<float>(), 6u, cfg);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            auto out = scales.cpu().contiguous();
+            const float* p = out.ptr<float>();
+            for (size_t i = 0; i < 6u; ++i) {
+                const float expected = (i == 1u) ? cap : big;
+                for (int d = 0; d < 3; ++d) {
+                    EXPECT_FLOAT_EQ(p[i * 3 + d], expected) << "splat " << i << " axis " << d;
+                }
+            }
+        }
+
+        // 2. neighbor_face_mask = 0u clamps nothing (with or without guard_z_faces).
+        {
+            auto scales = core::Tensor::from_vector(init_scales_v, {6, 3}, core::Device::CUDA);
+            cfg.neighbor_face_mask = 0u;
+            cfg.guard_z_faces = false;
+            training::kernels::launch_clamp_seam_band_log_scales(
+                means.ptr<float>(), scales.ptr<float>(), 6u, cfg);
+            cfg.guard_z_faces = true;
+            training::kernels::launch_clamp_seam_band_log_scales(
+                means.ptr<float>(), scales.ptr<float>(), 6u, cfg);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            auto out = scales.cpu().contiguous();
+            const float* p = out.ptr<float>();
+            for (size_t i = 0; i < 18u; ++i) {
+                EXPECT_FLOAT_EQ(p[i], big);
+            }
+        }
+
+        // 3. guard_z_faces = true with only z_neg bit clamps ONLY z_neg (index 4).
+        {
+            auto scales = core::Tensor::from_vector(init_scales_v, {6, 3}, core::Device::CUDA);
+            cfg.guard_z_faces = true;
+            cfg.neighbor_face_mask = static_cast<uint8_t>(1u << 4); // ONLY z_neg
+            training::kernels::launch_clamp_seam_band_log_scales(
+                means.ptr<float>(), scales.ptr<float>(), 6u, cfg);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            auto out = scales.cpu().contiguous();
+            const float* p = out.ptr<float>();
+            for (size_t i = 0; i < 6u; ++i) {
+                const float expected = (i == 4u) ? cap : big;
+                for (int d = 0; d < 3; ++d) {
+                    EXPECT_FLOAT_EQ(p[i * 3 + d], expected) << "splat " << i << " axis " << d;
+                }
+            }
+        }
     }
 
     TEST(M2FrozenTailAndAppearanceTest, DistortedPinholeNonAosFrozenTailBackwardAndSafetyInvariants) {

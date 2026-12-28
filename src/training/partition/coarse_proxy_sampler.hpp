@@ -25,6 +25,7 @@ namespace geosun::splat::training::partition {
         double near_quota_share = 0.50;
         double mid_quota_share = 0.35;
         double far_quota_share = 0.15;
+        float min_opacity = 0.05f;
     };
 
     // Streams Stage-1 coarse SH0 splats from `coarse_gshard_path`, drops everything inside
