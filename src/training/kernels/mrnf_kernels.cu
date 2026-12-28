@@ -498,21 +498,24 @@ namespace geosun::splat::training::mrnf_strategy {
         float scale_decay,
         float train_t,
         size_t N,
-        const __half* __restrict__ rendered_count) {
+        const __half* __restrict__ rendered_count,
+        const bool* __restrict__ free_mask) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
+        if (free_mask != nullptr && free_mask[idx])
+            return;
 
+        const bool rendered = !RenderedOnly || __half2float(rendered_count[idx]) > 0.0f;
         const float t_scale = 1.0f - train_t;
         const float opacity_delta = opacity_decay * t_scale;
         // A sigmoid/logit round trip loses finite saturated logits even when
         // decay is disabled. Still repair infinities from older checkpoints.
-        if ((!RenderedOnly || __half2float(rendered_count[idx]) > 0.0f) &&
-            (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
-            raw_opacities[idx] = d_logit(d_sigmoid(raw_opacities[idx]) - opacity_delta);
+        if ((rendered && opacity_delta != 0.0f) || isinf(raw_opacities[idx])) {
+            raw_opacities[idx] = d_logit(d_sigmoid(raw_opacities[idx]) - (rendered ? opacity_delta : 0.0f));
         }
-        if (scale_decay != 0.0f && t_scale > 0.0f) {
+        if (rendered && scale_decay != 0.0f && t_scale > 0.0f) {
             constexpr float kSurfelDecayMinRatio = 0.04f;  // 25:1, matches NormalFlatness floor
             constexpr float kSurfelHardMinRatio = 0.025f;  // 40:1, prevents paper-thin side-view evasion
             const float decay_factor = 1.0f - scale_decay * t_scale;
@@ -542,7 +545,8 @@ namespace geosun::splat::training::mrnf_strategy {
         float train_t,
         size_t N,
         void* stream,
-        const __half* rendered_count) {
+        const __half* rendered_count,
+        const bool* free_mask) {
 
         if (N == 0)
             return;
@@ -554,12 +558,12 @@ namespace geosun::splat::training::mrnf_strategy {
         if (rendered_count != nullptr) {
             mrnf_decay_kernel<true><<<blocks, threads, 0, s>>>(
                 raw_opacities, log_scales,
-                opacity_decay, scale_decay, train_t, N, rendered_count);
+                opacity_decay, scale_decay, train_t, N, rendered_count, free_mask);
             LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
         } else {
             mrnf_decay_kernel<false><<<blocks, threads, 0, s>>>(
                 raw_opacities, log_scales,
-                opacity_decay, scale_decay, train_t, N, nullptr);
+                opacity_decay, scale_decay, train_t, N, nullptr, free_mask);
             LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
         }
     }

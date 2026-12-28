@@ -899,6 +899,7 @@ namespace geosun::splat::training {
         core::Tensor normal_loss_grad_;
         core::Tensor normal_loss_grad_alpha_;
         core::Tensor normal_prior_;
+        core::Tensor normal_derotated_buf_;
         core::Tensor normal_loss_partials_;
         core::Tensor depth_distortion_grad_;
         core::Tensor depth_distortion_s1_grad_;

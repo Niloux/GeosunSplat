@@ -788,6 +788,72 @@ namespace {
         }
     }
 
+    TEST(M2FrozenTailAndAppearanceTest, SphericalBetaFusedLazyAndPostStepSafeWithFrozenTail) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        constexpr size_t kActive = 32;
+        constexpr size_t kFrozen = 24;
+        constexpr int kSbLobes = 2;
+
+        auto active = make_synthetic_splats(kActive, 2.0f, 5.5f, 901u, kSbLobes);
+        auto proxy = make_synthetic_splats(kFrozen, 2.5f, 4.5f, 902u, /*sb_lobes=*/0);
+        auto ft_model = active.clone();
+        ft_model.append_frozen_tail(proxy);
+        ASSERT_TRUE(ft_model.has_frozen_tail());
+        ASSERT_EQ(ft_model.active_trainable_count(), kActive);
+        ASSERT_EQ(ft_model.size(), kActive + kFrozen);
+        ASSERT_EQ(ft_model.sb_params().shape()[0], kActive);
+
+        const auto tail_means_before = ft_model.means().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_sh0_before = ft_model.sh0().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_scales_before = ft_model.scaling_raw().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_rots_before = ft_model.rotation_raw().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_opacs_before = ft_model.opacity_raw().slice(0, kActive, kActive + kFrozen).clone();
+
+        training::AdamConfig opt_cfg;
+        opt_cfg.lr = 1e-2f;
+        training::AdamOptimizer opt(ft_model, opt_cfg);
+        opt.set_sb_constraints(0, 1.0f, 0.01f, 0.01f);
+        opt.allocate_gradients();
+
+        // Prepare dense active-prefix inputs for fused SB steps across step_count > 100
+        // (exercising both eager and lazy SB updates + flush_lazy_steps + launch_gut_sb_post_step).
+        auto v_colors = core::Tensor::full({kActive, 3}, 0.05f, core::Device::CUDA);
+        auto dirs = core::Tensor::zeros({kActive, 3}, core::Device::CUDA);
+        dirs.slice(1, 2, 3).fill_(1.0f);
+        auto v_means = core::Tensor::zeros({kActive, 3}, core::Device::CUDA);
+        auto blend_peak = core::Tensor::full({kActive}, 0.5f, core::Device::CUDA);
+
+        const auto sb_before = ft_model.sb_params().to(core::DataType::Float32).clone();
+        for (int iter = 1; iter <= 105; ++iter) {
+            if (iter == 104) {
+                blend_peak.zero_(); // leave warp lazy on step 104-105
+            }
+            const bool fused_ok = opt.step_gut_fused_sb(
+                iter,
+                v_colors.ptr<float>(),
+                dirs.ptr<float>(),
+                v_means.ptr<float>(),
+                3,
+                blend_peak.ptr<float>(),
+                nullptr);
+            ASSERT_TRUE(fused_ok) << "step_gut_fused_sb failed at iter " << iter;
+        }
+        opt.step(106); // exercises launch_gut_sb_post_step with sb_color_reg / sb_chroma_reg
+        opt.flush_lazy_steps();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto sb_after = ft_model.sb_params().to(core::DataType::Float32);
+        EXPECT_GT(max_abs_diff(sb_before, sb_after), 1e-4f);
+        EXPECT_EQ(ft_model.sb_params().shape()[0], kActive);
+        EXPECT_EQ(max_abs_diff(tail_means_before, ft_model.means().slice(0, kActive, kActive + kFrozen)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_sh0_before, ft_model.sh0().slice(0, kActive, kActive + kFrozen)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_scales_before, ft_model.scaling_raw().slice(0, kActive, kActive + kFrozen)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_rots_before, ft_model.rotation_raw().slice(0, kActive, kActive + kFrozen)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_opacs_before, ft_model.opacity_raw().slice(0, kActive, kActive + kFrozen)), 0.0f);
+    }
+
     TEST(M2FrozenTailAndAppearanceTest, BilateralGridProjectImageZeroDcPreservesZeroSharedOffset) {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";

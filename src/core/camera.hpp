@@ -304,10 +304,11 @@ namespace geosun::splat::core {
         const std::optional<RollingShutterMotion>& rolling_shutter() const noexcept { return _rolling_shutter; }
         void set_rolling_shutter(std::optional<RollingShutterMotion> motion) noexcept {
             _rolling_shutter = motion;
-            ++_pose_version;
+            _pose_version = next_pose_version();
         }
 
     private:
+        static std::uint64_t next_pose_version() noexcept;
         // IDs
         float _FoVx = 0.f;
         float _FoVy = 0.f;

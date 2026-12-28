@@ -248,25 +248,6 @@ namespace geosun::splat::training {
             return lerp_color(BEST, WORST, std::clamp(t, 0.0f, 1.0f));
         }
 
-        [[nodiscard]] inline float inv_weight_piecewise(const int step, const int max_steps) {
-            const float phase = std::max(0.f, std::min(1.f, step / float(std::max(1, max_steps))));
-            const float limit_hi = 1.0f / 4.0f;
-            const float limit_mid = 2.0f / 4.0f;
-            const float limit_lo = 3.0f / 4.0f;
-            const float weight_hi = 1.0f;
-            const float weight_mid = 0.5f;
-            const float weight_lo = 0.0f;
-            if (phase < limit_hi) {
-                return weight_hi;
-            } else if (phase < limit_mid) {
-                const float t = (phase - limit_hi) / (limit_mid - limit_hi);
-                return weight_hi + (weight_mid - weight_hi) * t;
-            } else {
-                const float t = (phase - limit_mid) / (limit_lo - limit_mid);
-                return weight_mid + (weight_lo - weight_mid) * t;
-            }
-        }
-
     } // namespace trainer_detail
 
     struct Trainer::TrainStepContext {

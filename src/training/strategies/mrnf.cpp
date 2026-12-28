@@ -12,6 +12,7 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "kernels/densification_kernels.hpp"
+#include "kernels/morton_reorder_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
 #include "rasterization/gsplat/GutProfile.h"
 #include "rasterization/gsplat/Ops.h"
@@ -983,10 +984,10 @@ namespace geosun::splat::training {
                     _exchange_window_views.dtype() != DataType::Float16)
                     _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float16);
                 if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n ||
-                    _exchange_window_peak_sum.dtype() != DataType::Float16)
-                    _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float16);
+                    _exchange_window_peak_sum.dtype() != DataType::Float32)
+                    _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float32);
                 args.coverage_views = _exchange_window_views.ptr<__half>();
-                args.coverage_peak_sum = _exchange_window_peak_sum.ptr<__half>();
+                args.coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
                 if (_params->use_error_map) {
                     if (!_exchange_window_cov_sq.is_valid() || _exchange_window_cov_sq.numel() != n)
                         _exchange_window_cov_sq = Tensor::zeros({n}, _splat_data->means().device());
@@ -1132,13 +1133,13 @@ namespace geosun::splat::training {
                 _exchange_window_views = geosun::splat::core::Tensor::zeros(
                     {n}, _splat_data->means().device(), geosun::splat::core::DataType::Float16);
             if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n ||
-                _exchange_window_peak_sum.dtype() != geosun::splat::core::DataType::Float16)
+                _exchange_window_peak_sum.dtype() != geosun::splat::core::DataType::Float32)
                 _exchange_window_peak_sum = geosun::splat::core::Tensor::zeros(
-                    {n}, _splat_data->means().device(), geosun::splat::core::DataType::Float16);
+                    {n}, _splat_data->means().device(), geosun::splat::core::DataType::Float32);
             _exchange_window_views.sync_to_stream(cur_stream);
             _exchange_window_peak_sum.sync_to_stream(cur_stream);
             out.coverage_views = _exchange_window_views.ptr<__half>();
-            out.coverage_peak_sum = _exchange_window_peak_sum.ptr<__half>();
+            out.coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
             if (_params->use_error_map) {
                 if (!_exchange_window_cov_sq.is_valid() || _exchange_window_cov_sq.numel() != n)
                     _exchange_window_cov_sq = geosun::splat::core::Tensor::zeros({n}, _splat_data->means().device());
@@ -1598,9 +1599,19 @@ namespace geosun::splat::training {
                 rows->index_put_(indices, Tensor::zeros({static_cast<size_t>(indices.numel())}, rows->device(), rows->dtype()));
         }
 
-        // Zero quaternion so deleted rows exit early in preprocessing.
+        // Zero quaternion so deleted rows exit early in preprocessing, and zero sh0
+        // so out-of-bounds DC regularization does not accumulate moments on dead slots.
         auto zero_rotation = Tensor::zeros({static_cast<size_t>(indices.numel()), 4}, _splat_data->rotation_raw().device());
         _splat_data->rotation_raw().index_put_(indices, zero_rotation);
+        if (_splat_data->sh0().is_valid() && _splat_data->sh0().numel() > 0) {
+            auto sh0_dims = _splat_data->sh0().shape().dims();
+            sh0_dims[0] = static_cast<size_t>(indices.numel());
+            auto zero_sh0 = Tensor::zeros(TensorShape(sh0_dims), _splat_data->sh0().device(), _splat_data->sh0().dtype());
+            _splat_data->sh0().index_put_(indices, zero_sh0);
+            if (_optimizer != nullptr) {
+                _optimizer->mark_sh0_oob_dirty();
+            }
+        }
 
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Means, indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Sh0, indices);
@@ -2576,14 +2587,60 @@ namespace geosun::splat::training {
             if (!state)
                 continue;
             if (state->is_joint()) {
-                // Compact packed rows + rebuild zero bounds → free-zero moments
-                // (decode under zero bounds is (m,v)=(0,0) regardless of codes).
-                compact(state->exp_avg);
+                // Re-encode surviving joint-Adam moments under freshly reduced destination
+                // block bounds so compaction preserves (m, v) continuity instead of wiping
+                // the optimizer state.
+                const int bpc = joint_adam::bytes_per_cell(state->joint_bits);
+                const size_t src_rows = state->exp_avg.is_valid() ? state->exp_avg.size(0) : 0;
+                const int n_attr = (bpc > 0 && state->exp_avg.is_valid() && state->exp_avg.ndim() == 2)
+                                       ? static_cast<int>(state->exp_avg.size(1)) / bpc
+                                       : 0;
+                const bool can_transcode =
+                    new_size > 0 && src_rows > 0 && n_attr > 0 &&
+                    state->exp_avg.is_valid() && state->exp_avg.numel() > 0 &&
+                    state->joint_bounds.is_valid() &&
+                    state->joint_bounds.size(0) >= joint_adam::n_bounds_for_prims(src_rows);
+                const size_t dest_cap = cap > 0 ? cap : new_size;
+                if (can_transcode) {
+                    Tensor dest_packed = Tensor::zeros_direct(
+                        TensorShape({new_size, state->exp_avg.size(1)}),
+                        dest_cap, state->exp_avg.device(), state->exp_avg.dtype());
+                    Tensor dest_bounds;
+                    ensure_joint_bounds_capacity(dest_bounds, new_size, cap,
+                                                 state->exp_avg.device(), /*zero_all=*/true);
+                    const cudaStream_t stream = state->exp_avg.stream() != nullptr
+                                                    ? state->exp_avg.stream()
+                                                    : getCurrentCUDAStream();
+                    state->exp_avg.sync_to_stream(stream);
+                    state->joint_bounds.sync_to_stream(stream);
+                    valid_indices.sync_to_stream(stream);
+                    dest_packed.sync_to_stream(stream);
+                    dest_bounds.sync_to_stream(stream);
+                    dest_packed.set_stream(stream);
+                    dest_bounds.set_stream(stream);
+                    kernels::launch_joint_permute_contiguous(
+                        state->exp_avg.ptr<uint8_t>(),
+                        state->joint_bounds.ptr<float>(),
+                        dest_packed.ptr<uint8_t>(),
+                        dest_bounds.ptr<float>(),
+                        valid_indices.ptr<int64_t>(),
+                        static_cast<int>(new_size),
+                        n_attr,
+                        state->joint_bits,
+                        stream,
+                        static_cast<int>(src_rows));
+                    state->exp_avg = std::move(dest_packed);
+                    state->joint_bounds = std::move(dest_bounds);
+                } else {
+                    compact(state->exp_avg);
+                    ensure_joint_bounds_capacity(state->joint_bounds, new_size, cap,
+                                                 Device::CUDA, /*zero_all=*/true);
+                }
                 state->size = new_size;
-                state->capacity = cap > 0 ? cap : new_size;
-                // grow-only zero bounds (free-zero moments after compact).
-                ensure_joint_bounds_capacity(state->joint_bounds, new_size, cap,
-                                             Device::CUDA, /*zero_all=*/true);
+                state->capacity = dest_cap;
+                if (pt == ParamType::Sh0) {
+                    _optimizer->mark_sh0_oob_dirty();
+                }
                 if (state->lazy_step.is_valid()) {
                     ensure_lazy_step_capacity(state->lazy_step, new_size, cap, Device::CUDA,
                                               static_cast<int32_t>(state->step_count), /*reset_all=*/true);
@@ -2859,6 +2916,9 @@ namespace geosun::splat::training {
         const float train_t = static_cast<float>(iter) / static_cast<float>(_params->iterations);
 
         assert(!_params->opacity_decay_rendered_only || _rendered_count.numel() == n);
+        assert(!_free_mask.is_valid() || _free_mask.is_contiguous());
+        const bool* free_mask_ptr =
+            (_free_mask.is_valid() && _free_mask.numel() >= n) ? _free_mask.ptr<bool>() : nullptr;
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),
@@ -2866,7 +2926,8 @@ namespace geosun::splat::training {
             _params->scale_decay,
             train_t,
             n, nullptr,
-            _params->opacity_decay_rendered_only ? _rendered_count.ptr<__half>() : nullptr);
+            _params->opacity_decay_rendered_only ? _rendered_count.ptr<__half>() : nullptr,
+            free_mask_ptr);
         _splat_data->invalidate_chunk_max_log_scale();
     }
 
@@ -2987,9 +3048,8 @@ namespace geosun::splat::training {
         const int64_t slots_to_fill = std::min(count, num_free);
         auto target_indices = free_indices.slice(0, 0, slots_to_fill);
 
-        // one fused kernel writes all attrs + zeros Adam scales + clears free mask.
-        float* adam_ptrs[12] = {};
-        const int n_adam = collect_adam_scale_ptrs(*_optimizer, adam_ptrs);
+        // One fused kernel writes all attrs + clears free mask; joint-Adam
+        // moments on reused free slots are reset explicitly below.
         const int opacity_dim = (_splat_data->opacity_raw().ndim() == 2) ? 1 : 0;
         auto pos_slice = positions.slice(0, 0, slots_to_fill);
         auto rot_slice = rotations.slice(0, 0, slots_to_fill);
@@ -3011,10 +3071,15 @@ namespace geosun::splat::training {
             _splat_data->sh0().ptr<float>(),
             _splat_data->opacity_raw().ptr<float>(),
             opacity_dim,
-            adam_ptrs,
-            n_adam,
+            nullptr,
+            0,
             _free_mask.ptr<bool>(),
             current_size);
+
+        for (const auto pt : {ParamType::Means, ParamType::Sh0, ParamType::Scaling,
+                              ParamType::Rotation, ParamType::Opacity}) {
+            reset_optimizer_state_at_indices(*_optimizer, pt, target_indices);
+        }
 
         const auto layout_rest = static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest());
         if (layout_rest > 0 && shN.is_valid() && shN.numel() > 0 &&

@@ -327,10 +327,10 @@ namespace geosun::splat::training {
                     "gsplat_rasterize_forward: scaling_modifier must be finite and positive (got {})",
                     scaling_modifier));
             }
-            auto scales = ensure_contiguous(gaussian_model.scaling_raw());
-            if (scaling_modifier != 1.0f) {
-                scales = scales.add(std::log(scaling_modifier));
-            }
+            auto raw_scales = ensure_contiguous(gaussian_model.scaling_raw());
+            const float chunk_log_scale_offset =
+                (scaling_modifier != 1.0f) ? std::log(scaling_modifier) : 0.0f;
+            auto scales = (scaling_modifier != 1.0f) ? raw_scales.add(chunk_log_scale_offset) : raw_scales;
             auto quats = ensure_contiguous(gaussian_model.rotation_raw());
             auto sh0 = is_band ? core::Tensor{} : ensure_contiguous(gaussian_model.sh0());
             auto shN = (!is_band && gaussian_model.shN().is_valid())
@@ -351,7 +351,7 @@ namespace geosun::splat::training {
                 }
             }
 
-            core::pin_operands({&means, &opacities, &scales, &quats, &sh0, &shN, &sb_params});
+            core::pin_operands({&means, &opacities, &raw_scales, &scales, &quats, &sh0, &shN, &sb_params});
 
             // Current-stream-first (the caller's guard), tensor stream as
             // fallback — matches the lib-wide rule and the begin_frame stream,
@@ -859,9 +859,9 @@ namespace geosun::splat::training {
                             chunk_max_ls_hold.sync_to_stream(fwd_stream);
                             chunk_max_ls_ptr = chunk_max_ls_hold.ptr<float>();
                         } else if (effective_chunk_cull_mode == ChunkCullMode::BuildIfMissing) {
-                            scales.sync_to_stream(fwd_stream);
+                            raw_scales.sync_to_stream(fwd_stream);
                             float* const built_max_s = gaussian_model.ensure_chunk_max_log_scale(N, fwd_stream);
-                            kernels::launch_build_chunk_max_log_scale(scales_ptr, N, built_max_s, fwd_stream);
+                            kernels::launch_build_chunk_max_log_scale(raw_scales.ptr<float>(), N, built_max_s, fwd_stream);
                             gaussian_model.mark_chunk_max_log_scale_valid(N, fwd_stream);
                             chunk_max_ls_hold = gaussian_model.snapshot_valid_chunk_max_log_scale(N);
                             chunk_max_ls_ptr = chunk_max_ls_hold.is_valid() ? chunk_max_ls_hold.ptr<float>() : built_max_s;
@@ -961,7 +961,7 @@ namespace geosun::splat::training {
                             visible_splats_ptr_out, d_nnz_ptr, fwd_stream,
                             chunk_aabb_ptr, d_culled_ptr, precomp_fisheye_max_angle,
                             tile_sub_masks_ptr, tile_size, num_tiles_x, num_tiles_y,
-                            chunk_max_ls_ptr, d_active_max_r_px_ptr);
+                            chunk_max_ls_ptr, d_active_max_r_px_ptr, chunk_log_scale_offset);
                     }
 
                     gsplat_thread_caches.h_nnz_pinned[0] = std::numeric_limits<uint32_t>::max();

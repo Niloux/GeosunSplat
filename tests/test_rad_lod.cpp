@@ -1504,5 +1504,148 @@ namespace geosun::splat::io {
             streamer.reset();
         }
 
+        TEST(RadLodTest, SmallestThreeQuaternionPreserves180DegreeOrientation) {
+            // Build records covering:
+            //   - exact identity & 90/180 deg axis rotations
+            //   - near-180 deg rotations (qw -> 0) where dropping qw caused up to 13.4 deg error
+            //   - 256 pseudo-random rotations across all of SO(3)
+            std::vector<DiffuseSplatRecord> records;
+            auto push_quat = [&](float w, float x, float y, float z) {
+                const float inv_n = 1.0f / std::sqrt(w * w + x * x + y * y + z * z);
+                DiffuseSplatRecord r{};
+                r.x = 1.0f;
+                r.y = 2.0f;
+                r.z = 3.0f;
+                r.scale[0] = -2.0f;
+                r.scale[1] = -2.0f;
+                r.scale[2] = -4.0f;
+                r.rot[0] = w * inv_n;
+                r.rot[1] = x * inv_n;
+                r.rot[2] = y * inv_n;
+                r.rot[3] = z * inv_n;
+                records.push_back(r);
+            };
+            push_quat(1.0f, 0.0f, 0.0f, 0.0f);       // identity
+            push_quat(0.0f, 1.0f, 0.0f, 0.0f);       // exact 180 deg X
+            push_quat(0.0f, 0.0f, 1.0f, 0.0f);       // exact 180 deg Y
+            push_quat(0.0f, 0.0f, 0.0f, 1.0f);       // exact 180 deg Z
+            push_quat(0.002f, 0.7071f, 0.7071f, 0.0f);
+            push_quat(0.001f, 0.57735f, 0.57735f, 0.57735f);
+            push_quat(0.004f, -0.8f, 0.6f, 0.0f);
+            push_quat(0.0f, 0.6f, -0.8f, 0.0f);
+            std::mt19937 rng(12345u);
+            std::normal_distribution<float> norm(0.0f, 1.0f);
+            for (int i = 0; i < 256; ++i) {
+                push_quat(norm(rng), norm(rng), norm(rng), norm(rng));
+            }
+
+            RadPageHeader hdr{};
+            std::vector<RadQuantSplat> quant;
+            quantize_rad_page(records, hdr, quant);
+            ASSERT_EQ(quant.size(), records.size());
+
+            std::vector<DiffuseSplatRecord> decoded;
+            dequantize_rad_page(hdr, quant, decoded);
+            ASSERT_EQ(decoded.size(), records.size());
+
+            auto angle_err_deg = [](const float a[4], const float b[4]) -> double {
+                const double na = std::sqrt(static_cast<double>(a[0]) * a[0] + static_cast<double>(a[1]) * a[1] +
+                                            static_cast<double>(a[2]) * a[2] + static_cast<double>(a[3]) * a[3]);
+                const double nb = std::sqrt(static_cast<double>(b[0]) * b[0] + static_cast<double>(b[1]) * b[1] +
+                                            static_cast<double>(b[2]) * b[2] + static_cast<double>(b[3]) * b[3]);
+                const double dot = std::clamp(
+                    std::abs(static_cast<double>(a[0]) * b[0] + static_cast<double>(a[1]) * b[1] +
+                             static_cast<double>(a[2]) * b[2] + static_cast<double>(a[3]) * b[3]) /
+                        (na * nb),
+                    0.0, 1.0);
+                return 2.0 * std::acos(dot) * (180.0 / 3.14159265358979323846);
+            };
+
+            double max_err = 0.0;
+            double sum_sq_err = 0.0;
+            for (std::size_t i = 0; i < records.size(); ++i) {
+                const double err = angle_err_deg(records[i].rot, decoded[i].rot);
+                max_err = std::max(max_err, err);
+                sum_sq_err += err * err;
+                EXPECT_LT(err, 1.8) << "dequantize_rad_page rotation error " << err << " deg at idx=" << i;
+            }
+            const double rms_err = std::sqrt(sum_sq_err / static_cast<double>(records.size()));
+            EXPECT_LT(rms_err, 0.70) << "dequantize_rad_page RMS rotation error too high";
+            // Exact identity and 180-deg axis rotations must decode with near-zero error.
+            for (std::size_t i = 0; i < 4; ++i) {
+                EXPECT_LT(angle_err_deg(records[i].rot, decoded[i].rot), 1e-4) << "axis rotation idx=" << i;
+            }
+
+            // Also verify decode_rad_page_to_soa matches dequantize_rad_page identically via a 1-page .rad file.
+            TempDirGuard tmp("rad_s3_quat");
+            const auto rad_path = tmp.dir / "quat.rad";
+            const auto comp_res = compress_rad_page(quant, 3);
+            ASSERT_TRUE(comp_res.has_value()) << comp_res.error();
+            RadFileHeader file_hdr{};
+            file_hdr.num_pages = 1u;
+            file_hdr.page_splats = 512u;
+            file_hdr.total_nodes = 1u;
+            file_hdr.total_leaves = 1u;
+            file_hdr.page_table_offset = sizeof(RadFileHeader);
+            hdr.compressed_offset = sizeof(RadFileHeader) + sizeof(RadPageHeader);
+            hdr.compressed_bytes = comp_res->size();
+            {
+                std::ofstream out(rad_path, std::ios::binary);
+                ASSERT_TRUE(out.is_open());
+                out.write(reinterpret_cast<const char*>(&file_hdr), sizeof(file_hdr));
+                out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+                out.write(reinterpret_cast<const char*>(comp_res->data()),
+                          static_cast<std::streamsize>(comp_res->size()));
+            }
+            const auto dir_res = read_rad_directory(rad_path);
+            ASSERT_TRUE(dir_res.has_value()) << dir_res.error();
+            std::ifstream in(rad_path, std::ios::binary);
+            ASSERT_TRUE(in.is_open());
+            RadPageDecodeWorkspace ws;
+            const std::uint32_t cnt = dir_res->pages[0].splat_count;
+            std::vector<float> means(cnt * 3u), sh0(cnt * 3u), scales(cnt * 3u), rots(cnt * 4u), opacs(cnt);
+            RadSoaPageView soa{means.data(), sh0.data(), scales.data(), rots.data(), opacs.data(), cnt};
+            const auto soa_res = decode_rad_page_to_soa(*dir_res, 0u, in, ws, soa);
+            ASSERT_TRUE(soa_res.has_value()) << soa_res.error();
+            ASSERT_EQ(*soa_res, cnt);
+            for (std::uint32_t j = 0; j < cnt; ++j) {
+                for (int k = 0; k < 4; ++k) {
+                    EXPECT_FLOAT_EQ(decoded[j].rot[k], rots[j * 4u + static_cast<std::uint32_t>(k)])
+                        << "SoA decode diverged from dequantize_rad_page on splat " << j << " comp " << k;
+                }
+            }
+
+            // Corrupt 0xFF/0xFF/0xFF quaternion bytes must still decode safely to a finite unit quaternion.
+            RadQuantSplat corrupt_q{};
+            corrupt_q.q0 = 0xFFu;
+            corrupt_q.q1 = 0xFFu;
+            corrupt_q.q2 = 0xFFu;
+            std::vector<RadQuantSplat> corrupt_vec{corrupt_q};
+            std::vector<DiffuseSplatRecord> corrupt_dec;
+            dequantize_rad_page(hdr, corrupt_vec, corrupt_dec);
+            ASSERT_EQ(corrupt_dec.size(), 1u);
+            const float cn = std::sqrt(
+                corrupt_dec[0].rot[0] * corrupt_dec[0].rot[0] +
+                corrupt_dec[0].rot[1] * corrupt_dec[0].rot[1] +
+                corrupt_dec[0].rot[2] * corrupt_dec[0].rot[2] +
+                corrupt_dec[0].rot[3] * corrupt_dec[0].rot[3]);
+            EXPECT_TRUE(std::isfinite(cn));
+            EXPECT_NEAR(cn, 1.0f, 1e-5f);
+
+            // Stale v1 .rad header must be rejected loudly by read_rad_directory.
+            const auto v1_path = tmp.dir / "stale_v1.rad";
+            RadFileHeader v1_hdr = file_hdr;
+            v1_hdr.version = 1u;
+            {
+                std::ofstream out_v1(v1_path, std::ios::binary);
+                ASSERT_TRUE(out_v1.is_open());
+                out_v1.write(reinterpret_cast<const char*>(&v1_hdr), sizeof(v1_hdr));
+                out_v1.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+                out_v1.write(reinterpret_cast<const char*>(comp_res->data()),
+                             static_cast<std::streamsize>(comp_res->size()));
+            }
+            EXPECT_FALSE(read_rad_directory(v1_path).has_value());
+        }
+
     } // namespace
 } // namespace geosun::splat::io

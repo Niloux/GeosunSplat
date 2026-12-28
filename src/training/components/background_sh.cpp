@@ -275,7 +275,10 @@ namespace geosun::splat::training {
                 return summary;
 
             const bool is_fisheye = (model == sky::kModelFisheye || model == sky::kModelThinPrismFisheye);
-            const double fisheye_max_theta = 0.49 * kPi;
+            // Rely on camera_ray's monotonic fisheye domain check (ray_valid) so >180 deg
+            // dual-fisheye lenses keep peripheral horizon/sky pixels, guarding only against
+            // antipodal wrap near pi (including raw equidistant radius when undistorted).
+            constexpr double kFisheyeMaxTheta = 0.99 * kPi;
             constexpr double kSmoothGradThreshSq = 0.022 * 0.022;
 
             std::array<int, kParallaxBins> cnt{};
@@ -296,8 +299,12 @@ namespace geosun::splat::training {
                     if (is_fisheye) {
                         if (!ray_valid)
                             continue;
-                        const double theta = std::acos(std::clamp(cam_dir[2], -1.0, 1.0));
-                        if (theta >= fisheye_max_theta)
+                        const double theta =
+                            dist.has_distortion
+                                ? std::acos(std::clamp(cam_dir[2], -1.0, 1.0))
+                                : std::hypot((static_cast<double>(x) + 0.5 - cx) / fx,
+                                             (static_cast<double>(y) + 0.5 - cy) / fy);
+                        if (theta >= kFisheyeMaxTheta)
                             continue;
                     }
                     if (has_rolling_shutter && model != sky::kModelEquirectangular) {
@@ -924,6 +931,7 @@ namespace geosun::splat::training {
             cubemap_grad_ = Tensor::zeros({6, r, r, 3}, Device::CUDA, DataType::Float32);
         }
         sky_obs_count_ = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        device_step_ = Tensor::zeros({1}, Device::CUDA, DataType::Int64);
     }
 
     ParallaxFitSummary BackgroundSH::fit_parallax_prior_from_views(
@@ -1366,12 +1374,20 @@ namespace geosun::splat::training {
             use_cube ? cubemap_res_ : 0, erode_radius, sky_obs_count_.ptr<int>());
     }
 
+    std::int64_t BackgroundSH::step_count() const {
+        if (device_step_.is_valid() && device_step_.numel() == 1 &&
+            device_step_.device() == Device::CUDA && device_step_.dtype() == DataType::Int64) {
+            std::int64_t host_step = 0;
+            const cudaStream_t s = device_step_.stream();
+            LFS_CUDA_CHECK(cudaMemcpyAsync(&host_step, device_step_.ptr<std::int64_t>(),
+                                           sizeof(std::int64_t), cudaMemcpyDeviceToHost, s));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(s));
+            return host_step;
+        }
+        return step_;
+    }
+
     void BackgroundSH::step() {
-        ++step_;
-        const double bc1 = 1.0 - std::pow(static_cast<double>(config_.beta1), static_cast<double>(step_));
-        const double bc2 = 1.0 - std::pow(static_cast<double>(config_.beta2), static_cast<double>(step_));
-        const float bc1_rcp = static_cast<float>(1.0 / bc1);
-        const float bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(bc2));
         const float obs_total = (has_sky_obs_gate_ && sky_obs_total_pixels_ > 0)
                                     ? static_cast<float>(sky_obs_total_pixels_)
                                     : 0.0f;
@@ -1381,8 +1397,8 @@ namespace geosun::splat::training {
             .beta1 = config_.beta1,
             .beta2 = config_.beta2,
             .eps = config_.eps,
-            .bias_correction1_rcp = bc1_rcp,
-            .bias_correction2_sqrt_rcp = bc2_sqrt_rcp,
+            .bias_correction1_rcp = 1.0f,
+            .bias_correction2_sqrt_rcp = 1.0f,
             .lambda_anc = config_.lambda_anc,
             .lambda_lap = config_.lambda_lap,
             .lambda_floor = closed_black_ ? 0.0f : config_.lambda_floor,
@@ -1393,6 +1409,15 @@ namespace geosun::splat::training {
         const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
         make_home(values_, stream);
         make_home(grad_, stream);
+        if (!device_step_.is_valid() || device_step_.numel() != 1 ||
+            device_step_.device() != Device::CUDA || device_step_.dtype() != DataType::Int64) {
+            device_step_ = Tensor::zeros({1}, Device::CUDA, DataType::Int64);
+            if (step_ != 0) {
+                LFS_CUDA_CHECK(cudaMemcpy(device_step_.ptr<std::int64_t>(), &step_,
+                                          sizeof(std::int64_t), cudaMemcpyHostToDevice));
+            }
+        }
+        make_home(device_step_, stream);
         if (c_init_.is_valid())
             c_init_.sync_to_stream(stream);
         if (y_sphere_.is_valid())
@@ -1405,7 +1430,8 @@ namespace geosun::splat::training {
         kernels::launch_background_sh_adam(values_.ptr<float>(), grad_.ptr<float>(),
                                            c_init_.is_valid() ? c_init_.ptr<float>() : nullptr,
                                            y_sphere_.is_valid() ? y_sphere_.ptr<float>() : nullptr,
-                                           num_coeffs(), adam, stream, active_count);
+                                           num_coeffs(), adam, stream, active_count,
+                                           device_step_.ptr<std::int64_t>());
         if (cubemap_res_ > 0 && !closed_black_ && cubemap_values_.is_valid() && cubemap_grad_.is_valid()) {
             make_home(cubemap_values_, stream);
             make_home(cubemap_grad_, stream);
@@ -1414,8 +1440,8 @@ namespace geosun::splat::training {
                 .beta1 = config_.beta1,
                 .beta2 = config_.beta2,
                 .eps = config_.eps,
-                .bias_correction1_rcp = bc1_rcp,
-                .bias_correction2_sqrt_rcp = bc2_sqrt_rcp,
+                .bias_correction1_rcp = 1.0f,
+                .bias_correction2_sqrt_rcp = 1.0f,
                 .lambda_l2 = config_.lambda_cube_l2,
                 .lambda_lap = config_.lambda_cube_lap,
                 .min_val = -1.0f,
@@ -1423,7 +1449,7 @@ namespace geosun::splat::training {
                 .sky_obs_total_pixels = obs_total};
             kernels::launch_background_cubemap_adam(
                 cubemap_values_.ptr<float>(), cubemap_grad_.ptr<float>(), cubemap_res_,
-                cube_adam, stream, active_count);
+                cube_adam, stream, active_count, device_step_.ptr<std::int64_t>());
         }
         sky_obs_total_pixels_ = 0;
         has_sky_obs_gate_ = false;
@@ -1462,6 +1488,10 @@ namespace geosun::splat::training {
         y_sphere_ = build_sphere_floor_basis(degree_, up_axis_);
         sky_support_ = {};
         step_ = 0;
+        if (device_step_.is_valid())
+            device_step_.zero_();
+        else
+            device_step_ = Tensor::zeros({1}, Device::CUDA, DataType::Int64);
         closed_black_ = false;
     }
 
@@ -1545,7 +1575,7 @@ namespace geosun::splat::training {
     void BackgroundSH::serialize(std::ostream& os) const {
         write_value(os, kFormatVersion);
         write_value(os, static_cast<std::int32_t>(degree_));
-        write_value(os, static_cast<std::int64_t>(step_));
+        write_value(os, static_cast<std::int64_t>(step_count()));
         os << values_;
         os << c_init_;
         write_value(os, up_axis_[0]);
@@ -1709,7 +1739,7 @@ namespace geosun::splat::training {
         return state_from_record(deserialize_record(is));
     }
 
-    void BackgroundSH::adopt(State&& state) noexcept {
+    void BackgroundSH::adopt(State&& state) {
         degree_ = state.degree;
         step_ = state.step;
         values_ = std::move(state.values);
@@ -1748,6 +1778,13 @@ namespace geosun::splat::training {
             sky_obs_count_.zero_();
         else
             sky_obs_count_ = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        if (!device_step_.is_valid() || device_step_.numel() != 1 ||
+            device_step_.device() != Device::CUDA || device_step_.dtype() != DataType::Int64) {
+            device_step_ = Tensor::zeros({1}, Device::CUDA, DataType::Int64);
+        }
+        LFS_CUDA_CHECK(cudaStreamSynchronize(device_step_.stream()));
+        LFS_CUDA_CHECK(cudaMemcpy(device_step_.ptr<std::int64_t>(), &step_,
+                                  sizeof(std::int64_t), cudaMemcpyHostToDevice));
         sky_obs_total_pixels_ = 0;
         has_sky_obs_gate_ = false;
     }

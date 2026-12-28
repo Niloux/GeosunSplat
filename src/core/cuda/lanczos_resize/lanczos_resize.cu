@@ -54,11 +54,17 @@ namespace {
         const size_t nearest = static_cast<size_t>(static_cast<int>(sy + 0.5f)) * sw + static_cast<int>(sx + 0.5f);
         float value[Channels] = {}, weight = 0.0f;
         if (prior_valid<Channels>(src, nearest, sp)) {
+            const float d_ref = (Channels == 1) ? src[nearest] : 0.0f;
             for (int j = 0; j < 2; ++j) {
                 for (int i = 0; i < 2; ++i) {
                     const size_t index = static_cast<size_t>(min(y0 + j, sh - 1)) * sw + min(x0 + i, sw - 1);
                     if (!prior_valid<Channels>(src, index, sp))
                         continue;
+                    if constexpr (Channels == 1) {
+                        const float d_nbr = src[index];
+                        if (fabsf(d_nbr - d_ref) > 0.05f * fminf(d_nbr, d_ref))
+                            continue;
+                    }
                     const float w = (i ? sx - x0 : 1.0f - (sx - x0)) * (j ? sy - y0 : 1.0f - (sy - y0));
                     weight += w;
                     for (int c = 0; c < Channels; ++c)
@@ -157,8 +163,9 @@ namespace {
             return std::nullopt;
         }
 
-        const long double support =
-            2.0L * static_cast<long double>(kernel_size) * input_size / output_size;
+        const long double filter_scale =
+            std::max(1.0L, static_cast<long double>(input_size) / static_cast<long double>(output_size));
+        const long double support = 2.0L * static_cast<long double>(kernel_size) * filter_scale;
         const long double stride_value = std::ceil(support) + 1.0L;
         if (!std::isfinite(stride_value) || stride_value > std::numeric_limits<uint32_t>::max()) {
             return std::nullopt;
@@ -227,8 +234,9 @@ namespace geosun::splat::core {
         __device__ __forceinline__ int2 lanczos_support(const int output_idx, const int input_size,
                                                         const int output_size, const int kernel_size) {
             const float scale = __fdiv_rn(static_cast<float>(input_size), static_cast<float>(output_size));
+            const float filter_scale = fmaxf(scale, 1.0f);
             const float center = __fmul_rn(__fadd_rn(static_cast<float>(output_idx), 0.5f), scale);
-            const float reach = __fmul_rn(static_cast<float>(kernel_size), scale);
+            const float reach = __fmul_rn(static_cast<float>(kernel_size), filter_scale);
             return {max(static_cast<int>(__fadd_rn(__fsub_rn(center, reach), 0.5f)), 0),
                     min(static_cast<int>(__fadd_rn(__fadd_rn(center, reach), 0.5f)), input_size)};
         }
@@ -244,13 +252,14 @@ namespace geosun::splat::core {
             const uint32_t thread_idx = block.thread_index().x;
             const uint32_t output_idx = block.group_index().x * BLOCK_X * BLOCK_Y + thread_idx;
             const float output_ax = (float)output_idx;
-            const float scale = 1.0f * input_size / output_size;
+            const float scale = __fdiv_rn(static_cast<float>(input_size), static_cast<float>(output_size));
+            const float filter_scale = fmaxf(scale, 1.0f);
             const bool inside = output_idx < output_size;
 
             if (!inside)
                 return;
 
-            const float center = (output_ax + 0.5f) * scale;
+            const float center = __fmul_rn(__fadd_rn(output_ax, 0.5f), scale);
             const int2 box = lanczos_support(output_idx, input_size, output_size, kernel_size);
             LFS_DEBUG_ASSERT_MSG(box.y > box.x && static_cast<uint32_t>(box.y - box.x) <= coefficient_stride,
                                  "Lanczos support must be non-empty and fit the coefficient stride");
@@ -258,7 +267,7 @@ namespace geosun::splat::core {
             const uint32_t offset = output_idx * coefficient_stride;
             float norm = 0.0f;
             for (int i = box.x; i < box.y; i++) {
-                float value = lanczos_kernel((i + 0.5f - center) / scale, kernel_size);
+                float value = lanczos_kernel((i + 0.5f - center) / filter_scale, kernel_size);
                 kernel_values[offset + i - box.x] = value;
                 norm += value;
             }

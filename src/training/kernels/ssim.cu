@@ -279,9 +279,10 @@ namespace {
                     float mu1_sq = mu1 * mu1;
                     float mu2_sq = mu2 * mu2;
 
-                    float sigma1_sq = out1 - mu1_sq;
-                    float sigma2_sq = out3 - mu2_sq;
-                    float sigma12 = out4 - mu1 * mu2;
+                    float sigma1_sq = fmaxf(0.0f, out1 - mu1_sq);
+                    float sigma2_sq = fmaxf(0.0f, out3 - mu2_sq);
+                    const float max_cov = sqrtf(sigma1_sq * sigma2_sq);
+                    float sigma12 = fminf(max_cov, fmaxf(-max_cov, out4 - mu1 * mu2));
 
                     float A = mu1_sq + mu2_sq + C1;
                     float B = sigma1_sq + sigma2_sq + C2;
@@ -631,9 +632,10 @@ namespace {
                     float mu1_sq = mu1 * mu1;
                     float mu2_sq = mu2 * mu2;
 
-                    float sigma1_sq = out1 - mu1_sq;
-                    float sigma2_sq = out3 - mu2_sq;
-                    float sigma12 = out4 - mu1 * mu2;
+                    float sigma1_sq = fmaxf(0.0f, out1 - mu1_sq);
+                    float sigma2_sq = fmaxf(0.0f, out3 - mu2_sq);
+                    const float max_cov = sqrtf(sigma1_sq * sigma2_sq);
+                    float sigma12 = fminf(max_cov, fmaxf(-max_cov, out4 - mu1 * mu2));
 
                     float A = mu1_sq + mu2_sq + C1;
                     float B = sigma1_sq + sigma2_sq + C2;
@@ -1127,9 +1129,10 @@ namespace {
                     float mu1_sq = mu1 * mu1;
                     float mu2_sq = mu2 * mu2;
 
-                    float sigma1_sq = out1 * inv_window - mu1_sq;
-                    float sigma2_sq = out3 * inv_window - mu2_sq;
-                    float sigma12 = out4 * inv_window - mu1 * mu2;
+                    float sigma1_sq = fmaxf(0.0f, out1 * inv_window - mu1_sq);
+                    float sigma2_sq = fmaxf(0.0f, out3 * inv_window - mu2_sq);
+                    const float max_cov = sqrtf(sigma1_sq * sigma2_sq);
+                    float sigma12 = fminf(max_cov, fmaxf(-max_cov, out4 * inv_window - mu1 * mu2));
 
                     float A = mu1_sq + mu2_sq + C1;
                     float B = sigma1_sq + sigma2_sq + C2;
@@ -1148,7 +1151,10 @@ namespace {
                         float d_m_dsigma1_sq = (-C_ * D_) / (A * B * B);
                         float d_m_dsigma12 = (2.f * C_) / (A * B);
 
-                        dm_dmu1[global_idx] = static_cast<__half>(d_m_dmu1 * derivative_weight);
+                        // Scale dm_dmu1 by 1/16 to match maskedDecoupledFusedL1SSIMForwardCUDA and prevent
+                        // FP16 overflow when isolated pixels amplify derivative_weight (= center/mass ~ 14..16);
+                        // masked_fused_l1_ssim_backward restores the exact factor of 16 in float.
+                        dm_dmu1[global_idx] = static_cast<__half>(d_m_dmu1 * (derivative_weight * (1.0f / 16.0f)));
                         dm_dsigma1_sq[global_idx] = static_cast<__half>(d_m_dsigma1_sq * derivative_weight);
                         dm_dsigma12[global_idx] = static_cast<__half>(d_m_dsigma12 * derivative_weight);
                     }
@@ -1402,9 +1408,10 @@ namespace {
                     const float mu_raw_sq = mu_raw * mu_raw;
                     const float mu_gt_sq = mu_gt * mu_gt;
 
-                    const float sigma_raw_sq = raw_sq_conv * inv_window - mu_raw_sq;
-                    const float sigma_gt_sq = gt_sq_conv * inv_window - mu_gt_sq;
-                    const float sigma12 = raw_gt_conv * inv_window - mu_raw * mu_gt;
+                    const float sigma_raw_sq = fmaxf(0.0f, raw_sq_conv * inv_window - mu_raw_sq);
+                    const float sigma_gt_sq = fmaxf(0.0f, gt_sq_conv * inv_window - mu_gt_sq);
+                    const float max_cov = sqrtf(sigma_raw_sq * sigma_gt_sq);
+                    const float sigma12 = fminf(max_cov, fmaxf(-max_cov, raw_gt_conv * inv_window - mu_raw * mu_gt));
 
                     const float A_app = mu_corrected_sq + mu_gt_sq + C1;
                     const float C_app = 2.f * mu_corrected * mu_gt + C1;
@@ -1821,9 +1828,10 @@ namespace {
                     const float mu_raw_sq = mu_raw * mu_raw;
                     const float mu_gt_sq = mu_gt * mu_gt;
 
-                    const float sigma_raw_sq = raw_sq_conv - mu_raw_sq;
-                    const float sigma_gt_sq = gt_sq_conv - mu_gt_sq;
-                    const float sigma12 = raw_gt_conv - mu_raw * mu_gt;
+                    const float sigma_raw_sq = fmaxf(0.0f, raw_sq_conv - mu_raw_sq);
+                    const float sigma_gt_sq = fmaxf(0.0f, gt_sq_conv - mu_gt_sq);
+                    const float max_cov = sqrtf(sigma_raw_sq * sigma_gt_sq);
+                    const float sigma12 = fminf(max_cov, fmaxf(-max_cov, raw_gt_conv - mu_raw * mu_gt));
 
                     const float A_app = mu_corrected_sq + mu_gt_sq + C1;
                     const float C_app = 2.f * mu_corrected * mu_gt + C1;
@@ -1980,8 +1988,9 @@ namespace {
             if (px < W && py < H) {
                 const float mx = moments[0], my = moments[2];
                 const float xx = mx * mx, yy = my * my;
-                const float vx = moments[1] - xx, vy = moments[3] - yy;
-                const float xy = moments[4] - mx * my;
+                const float vx = fmaxf(0.0f, moments[1] - xx), vy = fmaxf(0.0f, moments[3] - yy);
+                const float max_cov = sqrtf(vx * vy);
+                const float xy = fminf(max_cov, fmaxf(-max_cov, moments[4] - mx * my));
                 constexpr float C1 = 0.01f * 0.01f, C2 = 0.03f * 0.03f;
                 const float A = xx + yy + C1, B = vx + vy + C2;
                 const float C = __fmaf_rn(2.0f * mx, my, C1), D = 2.0f * xy + C2;
@@ -3085,7 +3094,7 @@ namespace geosun::splat::training::kernels {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
             dispatch_mask_ptr(mask, [&](auto* mask_ptr) {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
-                maskedFusedL1SSIMBackwardCUDA<TargetT, MaskT, /*HasSigmaPartials=*/true>
+                maskedFusedL1SSIMBackwardCUDA<TargetT, MaskT, /*HasSigmaPartials=*/true, /*Accumulate=*/false, /*ScaledMeanPartial=*/true>
                     <<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
                         ctx.ssim_weight, inv_mask_sum, mask_sum_device, ctx.H, ctx.W, static_cast<int>(C), C1, C2,
                         ctx.img1.ptr<float>(), img2_ptr, mask_ptr,
@@ -3574,8 +3583,12 @@ namespace geosun::splat::training::kernels {
             const float A = mc * mc + my * my + C1;
             const float Cn = 2.f * mc * my + C1;
             const float lum = Cn / A;
-            const float B = (mrr - mr * mr) + (myy - my * my) + C2;
-            const float D = 2.f * (mry - mr * my) + C2;
+            const float vr = fmaxf(0.0f, mrr - mr * mr);
+            const float vy = fmaxf(0.0f, myy - my * my);
+            const float max_cov = sqrtf(vr * vy);
+            const float cov = fminf(max_cov, fmaxf(-max_cov, mry - mr * my));
+            const float B = vr + vy + C2;
+            const float D = 2.f * cov + C2;
             cs = D / B;
             const float ds1 = ssim_weight * (-(lum * D) / (B * B));
             const float ds12 = ssim_weight * ((2.f * lum) / B);

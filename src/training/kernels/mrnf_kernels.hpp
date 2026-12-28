@@ -107,7 +107,8 @@ namespace geosun::splat::training::mrnf_strategy {
         float train_t,
         size_t N,
         void* stream = nullptr,
-        const __half* rendered_count = nullptr);
+        const __half* rendered_count = nullptr,
+        const bool* free_mask = nullptr);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -212,7 +213,7 @@ namespace geosun::splat::training::mrnf_strategy {
         __half* coverage_views = nullptr,
         void* stream = nullptr,
         const float* step_blend_peak = nullptr,
-        __half* coverage_peak_sum = nullptr,
+        float* coverage_peak_sum = nullptr,
         float* coverage_sq_sum = nullptr);
 
     void launch_fold_densification_error_view_sum_and_zero_sparse(
@@ -224,7 +225,7 @@ namespace geosun::splat::training::mrnf_strategy {
         __half* coverage_views = nullptr,
         void* stream = nullptr,
         const float* step_blend_peak = nullptr,
-        __half* coverage_peak_sum = nullptr,
+        float* coverage_peak_sum = nullptr,
         float* coverage_sq_sum = nullptr);
 
     // Fused per-step sparse MRNF post-backward over a single vis_gids pass:
@@ -239,7 +240,7 @@ namespace geosun::splat::training::mrnf_strategy {
         float* refine_weight = nullptr;
         float* densification_info = nullptr;
         __half* coverage_views = nullptr;
-        __half* coverage_peak_sum = nullptr;
+        float* coverage_peak_sum = nullptr;
         float* coverage_sq_sum = nullptr;
 
         // Group 2: blend peak update
@@ -302,7 +303,7 @@ namespace geosun::splat::training::mrnf_strategy {
         __half* view_count,
         const __half* window_views,
         __half* peak_sum,
-        const __half* window_peak_sum,
+        const float* window_peak_sum,
         float keep_imp,
         float keep_views,
         float keep_peak,

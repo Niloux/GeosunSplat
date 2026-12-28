@@ -46,6 +46,7 @@ namespace geosun::splat::training {
 
         void apply_to(const geosun::splat::core::Tensor& rgb_chw, geosun::splat::core::Tensor& out_chw, int cam_slot) const;
         void apply_in_place(geosun::splat::core::Tensor& rgb_chw, int cam_slot) const;
+        void subtract_in_place(geosun::splat::core::Tensor& rgb_chw, int cam_slot) const;
         void backward(const geosun::splat::core::Tensor& grad_rgb_chw, int cam_slot);
         geosun::splat::core::Tensor step_camera(int cam_slot);
         void zero_grad();

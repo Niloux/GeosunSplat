@@ -64,4 +64,9 @@ namespace geosun::splat::training {
         const std::array<float, 3>& translation,
         int full_extent, int offset, int extent);
 
+    // Exact SO(3) Rodrigues rotation exp([rot_vec]x) * v in double precision.
+    [[nodiscard]] std::array<float, 3> rolling_shutter_rotate_vector(
+        const std::array<float, 3>& rot_vec,
+        const std::array<float, 3>& v);
+
 } // namespace geosun::splat::training

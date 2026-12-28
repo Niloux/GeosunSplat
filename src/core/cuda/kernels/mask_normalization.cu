@@ -38,7 +38,7 @@ namespace geosun::splat::core::cuda {
                 output[i] = normalize_mask_u16_value(input[i]);
         }
         __device__ __forceinline__ std::uint8_t mask_grid_byte(const float value) {
-            return static_cast<std::uint8_t>(fminf(fmaxf(__fmul_rn(value, 255.f), 0.f), 255.f));
+            return static_cast<std::uint8_t>(__float2uint_rn(fminf(fmaxf(__fmul_rn(value, 255.f), 0.f), 255.f)));
         }
         template <bool KeepBytes>
         __global__ void quantize_mask_grid_kernel(float* values, std::uint8_t* bytes, size_t count) {

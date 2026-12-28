@@ -895,10 +895,6 @@ namespace geosun::splat::training {
         }
     }
 
-    int collect_adam_scale_ptrs(AdamOptimizer& /*optimizer*/, float* /*out_ptrs*/[12]) {
-        return 0;
-    }
-
     void zero_adam_grads_at_indices(
         AdamOptimizer& optimizer,
         const geosun::splat::core::Tensor& indices,

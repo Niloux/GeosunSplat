@@ -50,7 +50,11 @@ namespace gsplat_lfs {
             const auto pv = camera_model.camera_ray_to_image_point(cam_v, margin);
             if (!pu.valid_flag || !pv.valid_flag)
                 return glm::fmat2(0.f);
-            return glm::fmat2((pu.imagePoint - p0_pt) / h, (pv.imagePoint - p0_pt) / h);
+            const glm::fvec2 du = camera_image_diff(camera_model, pu.imagePoint, p0_pt);
+            const glm::fvec2 dv = camera_image_diff(camera_model, pv.imagePoint, p0_pt);
+            if (is_equirectangular_polar_jump(camera_model, du) || is_equirectangular_polar_jump(camera_model, dv))
+                return glm::fmat2(0.f);
+            return glm::fmat2(du / h, dv / h);
         } else {
             glm::fvec2 p0_pt{};
             if (precomputed_p0 != nullptr) {
@@ -72,7 +76,10 @@ namespace gsplat_lfs {
                     mean + h * (R_mid_t * axis_c), frs_params, margin, &cam_k, 0.5f);
                 if (!pk.valid_flag)
                     return glm::fmat2(0.f);
-                dp[k] = (pk.imagePoint - p0_pt) / h;
+                const glm::fvec2 dk = camera_image_diff(camera_model, pk.imagePoint, p0_pt);
+                if (is_equirectangular_polar_jump(camera_model, dk))
+                    return glm::fmat2(0.f);
+                dp[k] = dk / h;
             }
             return glm::fmat2(dp[0], dp[1]);
         }
@@ -120,6 +127,20 @@ namespace gsplat_lfs {
     struct UtCameraModelSelector<UtCameraTag::THIN_PRISM_FISHEYE> {
         using Type = ThinPrismFisheyeCameraModel<>;
     };
+
+    // Exact near-tip projective footprint dilation for unfiltered 3DGUT:
+    // for a splat with depth-axis spread rho = extend * sigma_d / depth, the near tip
+    // sits at depth * (1 - rho), dilating linear image-plane extent by 1 / (1 - rho)
+    // (variance by 1 / (1 - rho)^2) relative to local UT linearization. Clamped at
+    // kMaxRho = 0.65 (max 8.49x variance / 2.91x radius including 1.04x base margin)
+    // to bound tile fan-out for camera-straddling splats.
+    __device__ __forceinline__ float unfiltered_ut_rel_scale(const float rho) {
+        constexpr float kBaseRelScale = 1.04f;
+        constexpr float kMaxRho = 0.65f;
+        const float r = fminf(fmaxf(rho, 0.0f), kMaxRho);
+        const float inv = 1.0f / (1.0f - r);
+        return kBaseRelScale * inv * inv;
+    }
 
     // Compute conservative tight fisheye cone angle (radians) from the active tile mask radius
     // and this chunk's maximum Gaussian scale. Kept __noinline__ so its polynomial arrays and
@@ -235,10 +256,13 @@ namespace gsplat_lfs {
         }
 
         const float cov_term = ut_sqrt_sum_w * d_px;
-        constexpr float kMaxExtendRel = 3.33f * 1.0198039f; // 3.33 * sqrt(1.04)
+        // Match unfiltered_ut_rel_scale(rho_eff) conservatively: sigma_d <= chunk_max_scale,
+        // eff_depth >= d_lo, extend <= 3.33, and unfiltered_ut_rel_scale is monotone in rho.
+        const float chunk_rho = 3.33f * chunk_max_scale / fmaxf(d_lo, 1e-6f);
+        const float max_extend_rel = 3.33f * sqrtf(unfiltered_ut_rel_scale(chunk_rho));
         const float pad_px =
             mean_term +
-            kMaxExtendRel * sqrtf(cov_term * cov_term + ut_w_delta * mean_term * mean_term) +
+            max_extend_rel * sqrtf(cov_term * cov_term + ut_w_delta * mean_term * mean_term) +
             1.5f;
         const float r_cull_norm = (active_r_px + pad_px) / min_focal;
         if (!(r_cull_norm > 0.0f && r_cull_norm < max_norm_dist)) {
@@ -490,7 +514,8 @@ namespace gsplat_lfs {
         const uint32_t num_tiles_x = 0u,
         const uint32_t num_tiles_y = 0u,
         const float* __restrict__ chunk_max_log_scale = nullptr,
-        const uint32_t* __restrict__ d_active_max_r_px_bits = nullptr
+        const uint32_t* __restrict__ d_active_max_r_px_bits = nullptr,
+        const float chunk_log_scale_offset = 0.0f
     ) {
         using CameraModelT = typename UtCameraModelSelector<kCamTag>::Type;
 
@@ -596,7 +621,7 @@ namespace gsplat_lfs {
                                   kCamTag == UtCameraTag::FISHEYE) {
                         if (d_active_max_r_px_bits != nullptr && chunk_max_log_scale != nullptr) {
                             active_r = __uint_as_float(__ldg(d_active_max_r_px_bits));
-                            chunk_max_ls = chunk_max_log_scale[blockIdx.x];
+                            chunk_max_ls = chunk_max_log_scale[blockIdx.x] + chunk_log_scale_offset;
                         }
                     }
                     float block_min_cos = s_fisheye_min_cos;
@@ -797,9 +822,17 @@ namespace gsplat_lfs {
             const size_t m_base = static_cast<size_t>(gid) * 3u;
             mean = glm::fvec3(means[m_base + 0], means[m_base + 1], means[m_base + 2]);
             mean_c = R_mid * (mean - shutter_pose.c);
-            cull_depth = kIsPinhole ? mean_c.z : glm::length(mean_c);
-            if (!(cull_depth >= near_plane && cull_depth <= far_plane)) {
-                return false;
+            // Enforce radial far_plane bound for all camera models so sort_depth = ||mean_c||
+            // always lies in [near_plane, far_plane] and never collides in depth_order_keys_u24.
+            cull_depth = glm::length(mean_c);
+            if constexpr (kIsPinhole) {
+                if (!(mean_c.z >= near_plane && cull_depth <= far_plane)) {
+                    return false;
+                }
+            } else {
+                if (!(cull_depth >= near_plane && cull_depth <= far_plane)) {
+                    return false;
+                }
             }
 
             typename CameraModelT::ImagePointReturn p0_proj{{0.f, 0.f}, false};
@@ -905,12 +938,32 @@ namespace gsplat_lfs {
                     extend = min(extend, sqrtf(2.0f * __logf(opac_act / ALPHA_THRESHOLD)));
                 }
 
-                // Unfiltered 3DGUT evaluates raw 3D rays at pixel centers without 2D blur; keep only
-                // a small lens-curvature & rounding safety margin instead of eps2d = 0.3f dilation.
-                constexpr float kUnfilteredRelScale = 1.04f;
+                // Unfiltered 3DGUT evaluates raw 3D rays at pixel centers without 2D blur; account for
+                // perspective nonlinearity along the camera depth axis (near tip at depth * (1 - rho))
+                // plus a small rounding margin instead of eps2d = 0.3f dilation.
                 constexpr float kUnfilteredMarginPx = 0.08f;
                 constexpr float kUnfilteredMarginVar = kUnfilteredMarginPx * kUnfilteredMarginPx;
-                const float e2 = extend * extend * kUnfilteredRelScale;
+                glm::fmat3 R_eff = R_mid;
+                vec3 mean_c_eff = mean_c;
+                if constexpr (kRollingShutter && kRequireAllSigma) {
+                    const auto qc_p0 = interpolate_shutter_qc_fast(mean_relative_time, frs_params);
+                    R_eff = glm::mat3_cast(qc_p0.q);
+                    mean_c_eff = R_eff * (mean - qc_p0.c);
+                }
+                const float eff_depth = kIsPinhole ? mean_c_eff.z : glm::length(mean_c_eff);
+                const glm::fvec3 depth_axis_w =
+                    kIsPinhole
+                        ? glm::fvec3(R_eff[0].z, R_eff[1].z, R_eff[2].z)
+                        : (glm::transpose(R_eff) * (mean_c_eff * rsqrtf(fmaxf(glm::dot(mean_c_eff, mean_c_eff), 1e-12f))));
+                const glm::fvec3 a_local = glm::conjugate(quat) * depth_axis_w;
+                const float sx_d = a_local.x * scale.x;
+                const float sy_d = a_local.y * scale.y;
+                const float sz_d = a_local.z * scale.z;
+                const float sigma_d = sqrtf(sx_d * sx_d + sy_d * sy_d + sz_d * sz_d);
+                const float rho_eff = (eff_depth > 1e-6f && isfinite(eff_depth))
+                                          ? (isfinite(sigma_d) ? (extend * sigma_d / eff_depth) : 1.0f)
+                                          : 0.0f;
+                const float e2 = extend * extend * unfiltered_ut_rel_scale(rho_eff);
                 foot_xx = e2 * raw_xx + kUnfilteredMarginVar;
                 foot_xy = e2 * raw_xy;
                 foot_yy = e2 * raw_yy + kUnfilteredMarginVar;
@@ -987,8 +1040,7 @@ namespace gsplat_lfs {
             radii[slot * 2 + 1] = static_cast<int32_t>(radius_y);
             means2d[slot * 2] = mean2d.x;
             means2d[slot * 2 + 1] = mean2d.y;
-            const float sort_depth = kIsPinhole ? glm::length(mean_c) : cull_depth;
-            depths[slot] = sort_depth;
+            depths[slot] = cull_depth;
             conics[slot * 3] = foot_xx;
             conics[slot * 3 + 1] = foot_xy;
             conics[slot * 3 + 2] = foot_yy;
@@ -1038,8 +1090,7 @@ namespace gsplat_lfs {
             means2d[idx * 2 + 1] = mean2d.y;
             // Rotation-invariant radial distance to the camera center: eliminates
             // view-rotation depth-sorting popping at wide FOV and unifies Pinhole/Fisheye order.
-            const float sort_depth = kIsPinhole ? glm::length(mean_c) : cull_depth;
-            depths[idx] = sort_depth;
+            depths[idx] = cull_depth;
             conics[idx * 3] = foot_xx;
             conics[idx * 3 + 1] = foot_xy;
             conics[idx * 3 + 2] = foot_yy;
@@ -1099,7 +1150,8 @@ namespace gsplat_lfs {
             uint32_t num_tiles_x = 0u,
             uint32_t num_tiles_y = 0u,
             const float* chunk_max_log_scale = nullptr,
-            const uint32_t* d_active_max_r_px_bits = nullptr) {
+            const uint32_t* d_active_max_r_px_bits = nullptr,
+            float chunk_log_scale_offset = 0.0f) {
             if (count == 0 || C == 0) {
                 return;
             }
@@ -1134,7 +1186,8 @@ namespace gsplat_lfs {
                             num_tiles_x,
                             num_tiles_y,
                             chunk_max_log_scale,
-                            d_active_max_r_px_bits);
+                            d_active_max_r_px_bits,
+                            chunk_log_scale_offset);
                 };
                 auto run = [&]<bool kMip, bool kReqAll>() {
                     if constexpr (kCompact) {
@@ -1394,7 +1447,8 @@ namespace gsplat_lfs {
         uint32_t num_tiles_x,
         uint32_t num_tiles_y,
         const float* chunk_max_log_scale,
-        const uint32_t* d_active_max_r_px_bits) {
+        const uint32_t* d_active_max_r_px_bits,
+        float chunk_log_scale_offset) {
         if (d_culled_blocks_out == d_nnz_out + 1) {
             LFS_CUDA_CHECK_MSG(
                 cudaMemsetAsync(d_nnz_out, 0, 2u * sizeof(uint32_t), stream),
@@ -1425,7 +1479,7 @@ namespace gsplat_lfs {
             max_vis_cap, vis_gids_out, visible_splats_out, d_nnz_out,
             chunk_aabb, d_culled_blocks_out, precomputed_fisheye_max_angle,
             tile_sub_masks, tile_size, num_tiles_x, num_tiles_y,
-            chunk_max_log_scale, d_active_max_r_px_bits);
+            chunk_max_log_scale, d_active_max_r_px_bits, chunk_log_scale_offset);
     }
 
     void launch_scatter_gid_to_vis(

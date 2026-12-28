@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <atomic>
 #include <cmath>
 #include <cuda_runtime.h>
 #include <format>
@@ -79,6 +80,11 @@ namespace geosun::splat::core {
         return result;
     }
 
+    std::uint64_t Camera::next_pose_version() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
     Camera::Camera(const Tensor& R,
                    const Tensor& T,
                    float focal_x, float focal_y,
@@ -113,7 +119,8 @@ namespace geosun::splat::core {
           _camera_width(camera_width),
           _camera_height(camera_height),
           _image_width(camera_width),
-          _image_height(camera_height) {
+          _image_height(camera_height),
+          _pose_version(next_pose_version()) {
 
         // Validate inputs
         if (!R.is_valid() || R.numel() == 0) {
@@ -367,6 +374,23 @@ namespace geosun::splat::core {
           _FoVx(other._FoVx),
           _FoVy(other._FoVy) {
         _world_view_transform = transform;
+        _pose_version = next_pose_version();
+        if (!_world_view_transform.is_valid() || _world_view_transform.numel() != 16) {
+            throw std::invalid_argument("Camera(other, transform) requires a valid 16-element world-to-view transform");
+        }
+        auto w2v_cpu = _world_view_transform.reshape({4, 4}).cpu().contiguous();
+        auto w2v_acc = w2v_cpu.accessor<float, 2>();
+        std::vector<float> rot_data(9);
+        for (size_t i = 0; i < 3; ++i) {
+            for (size_t j = 0; j < 3; ++j) {
+                rot_data[i * 3 + j] = w2v_acc(i, j);
+            }
+        }
+        const std::vector<float> t_data = {w2v_acc(0, 3), w2v_acc(1, 3), w2v_acc(2, 3)};
+        _R = Tensor::from_vector(rot_data, TensorShape({3, 3}), Device::CPU);
+        _T = Tensor::from_vector(t_data, TensorShape({3}), Device::CPU);
+        auto cam_pos = _R.transpose(0, 1).matmul(_T.unsqueeze(1)).squeeze(1).neg();
+        _cam_position = cam_pos.to(Device::CUDA).contiguous();
         {
             const std::lock_guard lock(other._mask_mutex);
             _mask_asset_uuid = other._mask_asset_uuid;
@@ -1073,7 +1097,7 @@ namespace geosun::splat::core {
             observation.y += t_acc(1);
             observation.z += t_acc(2);
         }
-        ++_pose_version;
+        _pose_version = next_pose_version();
     }
 
     void Camera::set_pose(const Tensor& R, const Tensor& T, cudaStream_t stream) {
@@ -1104,7 +1128,7 @@ namespace geosun::splat::core {
         LFS_CUDA_TRY(cudaStreamSynchronize(stream), stream, "camera pose upload sync");
         _R = R_cpu.reshape({3, 3});
         _T = T_cpu.reshape({3});
-        ++_pose_version;
+        _pose_version = next_pose_version();
     }
 
     void Camera::set_device_pose(const float* w2c, const float* cam_position, cudaStream_t stream) {
@@ -1116,7 +1140,7 @@ namespace geosun::splat::core {
                      stream, "camera device position");
         _world_view_transform.set_stream(stream);
         _cam_position.set_stream(stream);
-        ++_pose_version;
+        _pose_version = next_pose_version();
     }
 
     void Camera::sync_pose_to_stream(cudaStream_t stream) {

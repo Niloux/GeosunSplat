@@ -642,16 +642,6 @@ namespace geosun::splat::training::kernels {
                 return out;
             }
 
-            // Robust residual scale from the median absolute deviation.
-            std::vector<float> abs_res(n);
-            for (size_t i = 0; i < n; ++i) {
-                abs_res[i] = std::fabs(static_cast<float>(ys[i] - (initial.a * ts[i] + initial.b)));
-            }
-            std::nth_element(abs_res.begin(), abs_res.begin() + n / 2, abs_res.end());
-            const double mad_sigma = 1.4826 * abs_res[n / 2];
-            const double eps = std::max(3.0 * mad_sigma, 1.0e-6 + 1.0e-4 * std::fabs(initial.b));
-
-            const size_t score_stride = std::max<size_t>(1, n / kRansacScoreSubset);
             uint32_t state = seed | 1u;
             const auto next_rand = [&state]() {
                 state ^= state << 13;
@@ -660,12 +650,79 @@ namespace geosun::splat::training::kernels {
                 return state;
             };
 
-            double best_a = initial.a;
-            double best_b = initial.b;
+            // Stage 1: 50%-breakdown LMedS scale seed over a bounded stride subset so extreme
+            // far SfM outliers cannot inflate the RANSAC inlier tolerance via 0%-breakdown OLS.
+            constexpr size_t kLmedsSubset = 512;
+            const size_t lmeds_stride = std::max<size_t>(1, n / kLmedsSubset);
+            const size_t lmeds_count = (n + lmeds_stride - 1) / lmeds_stride;
+            std::vector<double> sub_res(lmeds_count);
+            auto eval_subset_median = [&](const double a, const double b) {
+                size_t k = 0;
+                for (size_t i = 0; i < n; i += lmeds_stride) {
+                    const double r = std::fabs(static_cast<double>(ys[i]) - (a * static_cast<double>(ts[i]) + b));
+                    if (std::isfinite(r)) {
+                        sub_res[k++] = r;
+                    }
+                }
+                if (k == 0) {
+                    return std::numeric_limits<double>::infinity();
+                }
+                std::nth_element(sub_res.begin(), sub_res.begin() + k / 2, sub_res.begin() + k);
+                return sub_res[k / 2];
+            };
+
+            double seed_a = initial.a;
+            double seed_b = initial.b;
+            double best_med_res = eval_subset_median(seed_a, seed_b);
+            for (int it = 0; it < kRansacIterations; ++it) {
+                const size_t i0 = next_rand() % n;
+                const size_t i1 = next_rand() % n;
+                const double dt = static_cast<double>(ts[i1]) - ts[i0];
+                if (std::fabs(dt) < 1.0e-12) {
+                    continue;
+                }
+                const double a = (static_cast<double>(ys[i1]) - ys[i0]) / dt;
+                const double b = ys[i0] - a * ts[i0];
+                const double med_res = eval_subset_median(a, b);
+                if (std::isfinite(med_res) && med_res < best_med_res) {
+                    best_med_res = med_res;
+                    seed_a = a;
+                    seed_b = b;
+                }
+            }
+
+            // Robust residual scale from the LMedS seed MAD and median(|y|) floor.
+            std::vector<double> abs_res(n);
+            std::vector<double> abs_y(n);
+            for (size_t i = 0; i < n; ++i) {
+                abs_res[i] = std::fabs(static_cast<double>(ys[i]) - (seed_a * static_cast<double>(ts[i]) + seed_b));
+                abs_y[i] = std::fabs(static_cast<double>(ys[i]));
+            }
+            std::nth_element(abs_res.begin(), abs_res.begin() + n / 2, abs_res.end());
+            std::nth_element(abs_y.begin(), abs_y.begin() + n / 2, abs_y.end());
+            const double mad_sigma = 1.4826 * abs_res[n / 2];
+            const double eps = std::max(3.0 * mad_sigma, 1.0e-6 + 1.0e-4 * abs_y[n / 2]);
+
+            const size_t score_stride = std::max<size_t>(1, n / kRansacScoreSubset);
+            double best_a = seed_a;
+            double best_b = seed_b;
             size_t best_score = 0;
             for (size_t i = 0; i < n; i += score_stride) {
-                if (std::fabs(ys[i] - (initial.a * ts[i] + initial.b)) <= eps) {
+                if (std::fabs(ys[i] - (seed_a * ts[i] + seed_b)) <= eps) {
                     ++best_score;
+                }
+            }
+            {
+                size_t init_score = 0;
+                for (size_t i = 0; i < n; i += score_stride) {
+                    if (std::fabs(ys[i] - (initial.a * ts[i] + initial.b)) <= eps) {
+                        ++init_score;
+                    }
+                }
+                if (init_score > best_score) {
+                    best_score = init_score;
+                    best_a = initial.a;
+                    best_b = initial.b;
                 }
             }
 

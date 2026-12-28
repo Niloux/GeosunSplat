@@ -145,7 +145,9 @@ namespace geosun::splat::training::kernels {
     // One Adam step on state [3, K, 3] (coefficients, first and second moments) from grad [K, 3], which it clears.
     // Adds exact gradients of the convex anchor, Dirichlet l(l+1) smoothness, and 4pi positive-floor hinge regularizers
     // before moment updates. The DC row learns at lr_dc, higher degrees (l >= 1) at lr_rest.
-    // When active_count != nullptr and *active_count == 0 on device, leaves state and moments untouched.
+    // When active_count != nullptr and *active_count == 0 on device, leaves state, moments, and device_step untouched.
+    // When device_step != nullptr, increments *device_step on device (when active) and computes Adam bias corrections
+    // in double precision from *device_step.
     void launch_background_sh_adam(
         float* state,
         float* grad,
@@ -154,16 +156,20 @@ namespace geosun::splat::training::kernels {
         int num_coeffs,
         const BackgroundShAdam& adam,
         cudaStream_t stream = nullptr,
-        const int* active_count = nullptr);
+        const int* active_count = nullptr,
+        std::int64_t* device_step = nullptr);
 
     // One Adam step on residual cubemap state [3, 6, res, res, 3] from grad [6, res, res, 3], which it clears.
     // Applies weak L2 zero-anchor and cross-face spherical Laplacian smoothness before moment updates.
+    // When device_step != nullptr, computes Adam bias corrections in double precision from *device_step
+    // (expected to have been incremented by launch_background_sh_adam on the same stream).
     void launch_background_cubemap_adam(
         float* state,
         float* grad,
         int res,
         const BackgroundCubemapAdam& adam,
         cudaStream_t stream = nullptr,
-        const int* active_count = nullptr);
+        const int* active_count = nullptr,
+        const std::int64_t* device_step = nullptr);
 
 } // namespace geosun::splat::training::kernels

@@ -31,7 +31,7 @@ namespace geosun::splat::training {
         float* __restrict__ dens_cov_sum,
         float* __restrict__ dens_err_weight,
         __half* __restrict__ coverage_views,
-        __half* __restrict__ coverage_peak_sum,
+        float* __restrict__ coverage_peak_sum,
         float* __restrict__ coverage_sq_sum) {
         const bool cov_valid = (coverage > 0.0f && isfinite(coverage));
         if (cov_valid) {
@@ -40,8 +40,7 @@ namespace geosun::splat::training {
                 coverage_views[idx] = __float2half_rn(next_v);
             }
             if (coverage_peak_sum != nullptr && step_peak > 0.0f && isfinite(step_peak)) {
-                const float next_p = fminf(__half2float(coverage_peak_sum[idx]) + coverage * step_peak, kMrnfFp16Max);
-                coverage_peak_sum[idx] = __float2half_rn(next_p);
+                coverage_peak_sum[idx] += coverage * step_peak;
             }
             if (coverage_sq_sum != nullptr) {
                 const float c = fminf(coverage, kMrnfMaxExchangeCovForSq);

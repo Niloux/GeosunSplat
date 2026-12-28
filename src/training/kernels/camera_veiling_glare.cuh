@@ -70,6 +70,17 @@ namespace geosun::splat::training::kernels {
         int w,
         cudaStream_t stream = nullptr);
 
+    // Non-negative bilinear veiling-glare subtraction (in-place on rgb_chw [3, h, w]):
+    //   rgb[c, y, x] = max(0, rgb[c, y, x] - max(0, bilinear(grid_cam[c], y, x)))
+    void launch_veiling_glare_subtract_chw(
+        const float* grid_cam,
+        float* rgb_chw,
+        int H_g,
+        int W_g,
+        int h,
+        int w,
+        cudaStream_t stream = nullptr);
+
     // Deterministic gather reduction for veiling-glare backward:
     // accumulates dL/d(grid_cam) into grad_grid_cam [3, H_g, W_g].
     void launch_veiling_glare_backward_chw(

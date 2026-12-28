@@ -376,7 +376,7 @@ namespace gsplat_lfs {
         float* dens_cov_sum = nullptr; // densification_info + 2 * N
         float* dens_err_cnt = nullptr; // densification_info + 3 * N
         __half* coverage_views = nullptr;
-        __half* coverage_peak_sum = nullptr;
+        float* coverage_peak_sum = nullptr;
         float* coverage_sq_sum = nullptr;
         __half* blend_peak = nullptr;
         __half* renders = nullptr;
@@ -466,7 +466,8 @@ namespace gsplat_lfs {
         uint32_t num_tiles_x = 0u,
         uint32_t num_tiles_y = 0u,
         const float* chunk_max_log_scale = nullptr,
-        const uint32_t* d_active_max_r_px_bits = nullptr);
+        const uint32_t* d_active_max_r_px_bits = nullptr,
+        float chunk_log_scale_offset = 0.0f);
 
     struct PersistentGidToVis {
         int32_t* buffer = nullptr;

@@ -966,17 +966,35 @@ namespace geosun::splat::mesh {
             const double iso_d = static_cast<double>(options.iso_level);
 
             if (do_bisect && ne > 0u) {
-                auto edge_init_t = [&](const std::uint32_t a, const std::uint32_t b) noexcept -> float {
-                    const double fa = static_cast<double>(occ[a]);
-                    const double fb = static_cast<double>(occ[b]);
-                    const double df = fb - fa;
-                    return (std::abs(df) > 1e-12)
-                               ? static_cast<float>(std::clamp((iso_d - fa) / df, 0.05, 0.95))
-                               : 0.5f;
-                };
-
                 std::vector<float> t_lo(ne, 0.0f);
                 std::vector<float> t_hi(ne, 1.0f);
+                std::vector<float> f_lo(ne);
+                std::vector<float> f_hi(ne);
+                tbb::parallel_for(
+                    tbb::blocked_range<std::size_t>(0u, ne, 16384u),
+                    [&](const tbb::blocked_range<std::size_t>& range) {
+                        for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                            const auto [a, b] = edge_endpoints[i];
+                            f_lo[i] = occ[a];
+                            f_hi[i] = occ[b];
+                        }
+                    });
+
+                auto probe_t = [&](const std::size_t i, const int iter) noexcept -> double {
+                    const double lo = static_cast<double>(t_lo[i]);
+                    const double hi = static_cast<double>(t_hi[i]);
+                    if (iter == 0) {
+                        const double fa = static_cast<double>(f_lo[i]);
+                        const double fb = static_cast<double>(f_hi[i]);
+                        const double df = fb - fa;
+                        if (std::isfinite(fa) && std::isfinite(fb) && std::abs(df) > 1e-12) {
+                            const double u = std::clamp((iso_d - fa) / df, 0.05, 0.95);
+                            return lo + (hi - lo) * u;
+                        }
+                    }
+                    return 0.5 * (lo + hi);
+                };
+
                 std::vector<glm::vec3> queries(ne);
                 std::vector<float> eval_occ;
 
@@ -993,9 +1011,7 @@ namespace geosun::splat::mesh {
                         [&](const tbb::blocked_range<std::size_t>& range) {
                             for (std::size_t i = range.begin(); i < range.end(); ++i) {
                                 const auto [a, b] = edge_endpoints[i];
-                                const double t = (iter == 0)
-                                                     ? static_cast<double>(edge_init_t(a, b))
-                                                     : 0.5 * (static_cast<double>(t_lo[i]) + static_cast<double>(t_hi[i]));
+                                const double t = probe_t(i, iter);
                                 const glm::dvec3 p = points[a] * (1.0 - t) + points[b] * t;
                                 queries[i] = glm::vec3(p);
                             }
@@ -1017,16 +1033,15 @@ namespace geosun::splat::mesh {
                                 if (!std::isfinite(fm)) {
                                     continue;
                                 }
-                                const auto [a, b] = edge_endpoints[i];
-                                const float t = (iter == 0)
-                                                    ? edge_init_t(a, b)
-                                                    : 0.5f * (t_lo[i] + t_hi[i]);
-                                const bool lo_solid = (occ[a] >= options.iso_level);
+                                const float t = static_cast<float>(probe_t(i, iter));
+                                const bool lo_solid = (f_lo[i] >= options.iso_level);
                                 const bool mid_solid = (fm >= options.iso_level);
                                 if (mid_solid == lo_solid) {
                                     t_lo[i] = t;
+                                    f_lo[i] = fm;
                                 } else {
                                     t_hi[i] = t;
+                                    f_hi[i] = fm;
                                 }
                             }
                         });
@@ -1036,7 +1051,16 @@ namespace geosun::splat::mesh {
                     tbb::blocked_range<std::size_t>(0u, ne, 16384u),
                     [&](const tbb::blocked_range<std::size_t>& range) {
                         for (std::size_t i = range.begin(); i < range.end(); ++i) {
-                            const double t = 0.5 * (static_cast<double>(t_lo[i]) + static_cast<double>(t_hi[i]));
+                            const double lo = static_cast<double>(t_lo[i]);
+                            const double hi = static_cast<double>(t_hi[i]);
+                            const double fa = static_cast<double>(f_lo[i]);
+                            const double fb = static_cast<double>(f_hi[i]);
+                            const double df = fb - fa;
+                            double t = 0.5 * (lo + hi);
+                            if (std::isfinite(fa) && std::isfinite(fb) && std::abs(df) > 1e-12) {
+                                const double u = std::clamp((iso_d - fa) / df, 0.0, 1.0);
+                                t = lo + (hi - lo) * u;
+                            }
                             const auto [a, b] = edge_endpoints[i];
                             batch_mesh.vertices[i] = glm::vec3(points[a] * (1.0 - t) + points[b] * t);
                         }

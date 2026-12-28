@@ -2416,6 +2416,47 @@ namespace geosun::splat::training {
                                     if (!target_normal.is_contiguous()) {
                                         target_normal = target_normal.contiguous();
                                     }
+                                    if (!normal_prior_world_space_ && cam->rolling_shutter().has_value()) {
+                                        const auto& rs = *cam->rolling_shutter();
+                                        const float rs_rot_sq =
+                                            rs.rotation[0] * rs.rotation[0] +
+                                            rs.rotation[1] * rs.rotation[1] +
+                                            rs.rotation[2] * rs.rotation[2];
+                                        if (rs_rot_sq > 1.0e-12f) {
+                                            if (!normal_derotated_buf_.is_valid() ||
+                                                normal_derotated_buf_.shape() != target_normal.shape() ||
+                                                normal_derotated_buf_.dtype() != geosun::splat::core::DataType::Float32 ||
+                                                normal_derotated_buf_.device() != geosun::splat::core::Device::CUDA) {
+                                                normal_derotated_buf_ = geosun::splat::core::Tensor::empty(
+                                                    target_normal.shape(), geosun::splat::core::Device::CUDA,
+                                                    geosun::splat::core::DataType::Float32);
+                                            }
+                                            target_normal.sync_to_stream(normal_stream);
+                                            normal_derotated_buf_.set_stream(normal_stream);
+                                            const int full_extent = rs.readout_rows
+                                                                        ? std::max(render_h, cam->image_height())
+                                                                        : std::max(render_w, cam->image_width());
+                                            const int tile_offset =
+                                                gsplat_ctx
+                                                    ? (rs.readout_rows ? gsplat_ctx->render_tile_y_offset
+                                                                       : gsplat_ctx->render_tile_x_offset)
+                                                    : 0;
+                                            geosun::splat::core::pin_operands({&target_normal, &normal_derotated_buf_});
+                                            geosun::splat::training::kernels::launch_derotate_rolling_shutter_normals(
+                                                target_normal.ptr<float>(),
+                                                normal_derotated_buf_.ptr<float>(),
+                                                render_w,
+                                                render_h,
+                                                rs.rotation[0],
+                                                rs.rotation[1],
+                                                rs.rotation[2],
+                                                rs.readout_rows,
+                                                full_extent,
+                                                tile_offset,
+                                                normal_stream);
+                                            target_normal = normal_derotated_buf_;
+                                        }
+                                    }
                                     adapted_target_normal = target_normal;
                                     const size_t num_normal_pixels =
                                         static_cast<size_t>(render_h) * static_cast<size_t>(render_w);
@@ -3214,7 +3255,7 @@ namespace geosun::splat::training {
                                 if (raw_loss_input.is_valid()) {
                                     if (ppisp_on && !ppisp_frozen_) {
                                         // raw_loss_input == clamped ppisp_forward(scene_lit): mask raw_grad where
-                                        // rgb_after_color >= 1.0f directly inside ppisp_backward_dual_in_place.
+                                        // rgb_after_color is outside (0, 1) directly inside ppisp_backward_dual_in_place.
                                         fuse_mask_raw_in_ppisp = true;
                                         raw_loss_input = {};
                                     } else {
@@ -3225,7 +3266,7 @@ namespace geosun::splat::training {
                                         raw_in_contig.sync_to_stream(mask_stream);
                                         raw_grad.sync_to_stream(mask_stream);
                                         LFS_ASSERT(raw_grad.is_contiguous() && raw_in_contig.numel() == raw_grad.numel());
-                                        kernels::launch_mask_grad_lt_one_inplace(
+                                        kernels::launch_mask_grad_open_unit_interval_inplace(
                                             raw_in_contig.ptr<float>(), raw_grad.ptr<float>(), raw_grad.numel(), mask_stream);
                                         raw_grad.set_stream(mask_stream);
                                         raw_loss_input = {};
@@ -3558,6 +3599,26 @@ namespace geosun::splat::training {
                                     const cudaStream_t sky_stream = geosun::splat::core::getCurrentCUDAStream();
                                     ppisp_->invert_to(gt_tile, sky_target_buf_, cam->camera_id(), cam->uid(),
                                                       sky_stream, mask_tile);
+                                    sky_target = sky_target_buf_;
+                                }
+                                if (glare_active) {
+                                    // Forward image formation is I_obs = PPISP(scene + glare), so after
+                                    // inverting PPISP, subtract camera veiling glare before supervising
+                                    // the radiance-domain skybox (never mutate gt_tile in place).
+                                    if (sky_target.data_ptr() == gt_tile.data_ptr()) {
+                                        if (gt_tile.dtype() == geosun::splat::core::DataType::UInt8) {
+                                            sky_target_buf_ =
+                                                gt_tile.to(geosun::splat::core::DataType::Float32)
+                                                    .mul(1.0f / 255.0f)
+                                                    .contiguous();
+                                        } else {
+                                            sky_target_buf_ = gt_tile.clone();
+                                            if (!sky_target_buf_.is_contiguous()) {
+                                                sky_target_buf_ = sky_target_buf_.contiguous();
+                                            }
+                                        }
+                                    }
+                                    camera_veiling_glare_->subtract_in_place(sky_target_buf_, cam_light_slot);
                                     sky_target = sky_target_buf_;
                                 }
                                 const bool is_seg_ignore =

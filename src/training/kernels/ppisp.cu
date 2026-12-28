@@ -533,11 +533,11 @@ namespace geosun::splat::training::kernels {
             if constexpr (DualAux) {
                 if (aux_nz) {
                     if (mask_aux_lt_one) {
-                        if (rgb_after_color.x >= 1.0f)
+                        if (rgb_after_color.x <= 0.0f || rgb_after_color.x >= 1.0f)
                             aux_grad.x = 0.0f;
-                        if (rgb_after_color.y >= 1.0f)
+                        if (rgb_after_color.y <= 0.0f || rgb_after_color.y >= 1.0f)
                             aux_grad.y = 0.0f;
-                        if (rgb_after_color.z >= 1.0f)
+                        if (rgb_after_color.z <= 0.0f || rgb_after_color.z >= 1.0f)
                             aux_grad.z = 0.0f;
                     }
                     if constexpr (ClampAux) {

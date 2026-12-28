@@ -34,6 +34,7 @@
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <numeric>
 #include <optional>
 #include <string_view>
 #include <tbb/parallel_for.h>
@@ -1535,7 +1536,12 @@ namespace geosun::splat::io {
                 // Quantile initialization prevents extreme outliers (thin-axis tail or skybox shells)
                 // from stranding uniform bins in empty intervals and concentrates centroids on dense data.
                 constexpr size_t kMaxQuantileSamples = 65536;
-                const size_t stride = std::max<size_t>(1, total_points / kMaxQuantileSamples);
+                size_t stride = std::max<size_t>(1, total_points / kMaxQuantileSamples);
+                if (num_columns > 1) {
+                    while (std::gcd(stride, static_cast<size_t>(num_columns)) != 1u) {
+                        ++stride;
+                    }
+                }
                 std::vector<float> samples;
                 samples.reserve(std::min(total_points, kMaxQuantileSamples));
                 for (size_t linear = 0; linear < total_points; linear += stride) {

@@ -77,6 +77,7 @@ namespace geosun::splat::training::kernels {
             grad_alpha_hw[idx] += weight * corr;
         }
 
+        template <bool Subtract>
         __global__ void veiling_glare_forward_chw_kernel(
             const float* __restrict__ grid_cam,
             const float* rgb_in_chw,
@@ -116,7 +117,11 @@ namespace geosun::splat::training::kernels {
                 const float c1 = g[i10] * (1.0f - fx) + g[i11] * fx;
                 const float glare = fmaxf(0.0f, c0 * (1.0f - fy) + c1 * fy);
                 const int off = c * hw + idx;
-                rgb_out_chw[off] = rgb_in_chw[off] + glare;
+                if constexpr (Subtract) {
+                    rgb_out_chw[off] = fmaxf(0.0f, rgb_in_chw[off] - glare);
+                } else {
+                    rgb_out_chw[off] = rgb_in_chw[off] + glare;
+                }
             }
         }
 
@@ -305,16 +310,23 @@ namespace geosun::splat::training::kernels {
                 return;
 
             const float g = grad_cam[i];
+            if (!isfinite(g)) {
+                grad_cam[i] = 0.0f;
+                return;
+            }
             const float m = beta1 * m_cam[i] + (1.0f - beta1) * g;
             const float v = beta2 * v_cam[i] + (1.0f - beta2) * (g * g);
-            v_cam[i] = v;
-
             const float m_hat = m * bias_corr1_inv;
             const float v_hat = v * bias_corr2_inv;
-            const float val_new = grid_cam[i] - lr * m_hat / (sqrtf(v_hat) + eps);
+            const float val_new = grid_cam[i] - lr * m_hat / (sqrtf(fmaxf(v_hat, 0.0f)) + eps);
+            if (!isfinite(m) || !isfinite(v) || !isfinite(val_new)) {
+                grad_cam[i] = 0.0f;
+                return;
+            }
 
             m_cam[i] = m;
-            if (!(val_new > 0.0f)) {
+            v_cam[i] = v;
+            if (val_new <= 0.0f) {
                 grid_cam[i] = 0.0f;
             } else if (val_new > max_val) {
                 grid_cam[i] = max_val;
@@ -402,7 +414,7 @@ namespace geosun::splat::training::kernels {
         stream = resolve_stream(stream);
         const int hw = h * w;
         const int blocks = (hw + kBlockSize - 1) / kBlockSize;
-        veiling_glare_forward_chw_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        veiling_glare_forward_chw_kernel<false><<<blocks, kBlockSize, 0, stream>>>(
             grid_cam, rgb_in_chw, rgb_out_chw, H_g, W_g, h, w);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.veiling_glare.forward");
     }
@@ -416,6 +428,23 @@ namespace geosun::splat::training::kernels {
         const int w,
         cudaStream_t stream) {
         launch_veiling_glare_forward_to_chw(grid_cam, rgb_chw, rgb_chw, H_g, W_g, h, w, stream);
+    }
+
+    void launch_veiling_glare_subtract_chw(
+        const float* grid_cam,
+        float* rgb_chw,
+        const int H_g,
+        const int W_g,
+        const int h,
+        const int w,
+        cudaStream_t stream) {
+        assert(H_g > 0 && W_g > 0 && h > 0 && w > 0);
+        stream = resolve_stream(stream);
+        const int hw = h * w;
+        const int blocks = (hw + kBlockSize - 1) / kBlockSize;
+        veiling_glare_forward_chw_kernel<true><<<blocks, kBlockSize, 0, stream>>>(
+            grid_cam, rgb_chw, rgb_chw, H_g, W_g, h, w);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.veiling_glare.subtract");
     }
 
     void launch_veiling_glare_backward_chw(

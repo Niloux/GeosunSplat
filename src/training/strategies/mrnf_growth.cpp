@@ -52,7 +52,7 @@ namespace geosun::splat::training {
         const size_t n = _splat_data->active_trainable_count();
         const size_t total_n = static_cast<size_t>(_splat_data->size());
         __half* coverage_views = nullptr;
-        __half* coverage_peak_sum = nullptr;
+        float* coverage_peak_sum = nullptr;
         float* coverage_sq_sum = nullptr;
         const float* step_blend_peak = nullptr;
         if (growth_exchange_active(iter)) {
@@ -60,10 +60,10 @@ namespace geosun::splat::training {
                 _exchange_window_views.dtype() != DataType::Float16)
                 _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float16);
             if (!_exchange_window_peak_sum.is_valid() || _exchange_window_peak_sum.numel() != n ||
-                _exchange_window_peak_sum.dtype() != DataType::Float16)
-                _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float16);
+                _exchange_window_peak_sum.dtype() != DataType::Float32)
+                _exchange_window_peak_sum = Tensor::zeros({n}, _splat_data->means().device(), DataType::Float32);
             coverage_views = _exchange_window_views.ptr<__half>();
-            coverage_peak_sum = _exchange_window_peak_sum.ptr<__half>();
+            coverage_peak_sum = _exchange_window_peak_sum.ptr<float>();
             if (_params->use_error_map) {
                 if (!_exchange_window_cov_sq.is_valid() || _exchange_window_cov_sq.numel() != n)
                     _exchange_window_cov_sq = Tensor::zeros({n}, _splat_data->means().device());
@@ -221,7 +221,7 @@ namespace geosun::splat::training {
                 : Tensor();
         const Tensor window_peak_sum =
             (_exchange_window_peak_sum.is_valid() && _exchange_window_peak_sum.numel() == n &&
-             _exchange_window_peak_sum.dtype() == DataType::Float16)
+             _exchange_window_peak_sum.dtype() == DataType::Float32)
                 ? _exchange_window_peak_sum
                 : Tensor();
         const bool track_cov_sq = _params && _params->use_error_map;
@@ -296,7 +296,7 @@ namespace geosun::splat::training {
                     _exchange_view_count.ptr<__half>(),
                     window_views.is_valid() ? window_views.ptr<__half>() : nullptr,
                     _exchange_peak_sum.ptr<__half>(),
-                    window_peak_sum.is_valid() ? window_peak_sum.ptr<__half>() : nullptr,
+                    window_peak_sum.is_valid() ? window_peak_sum.ptr<float>() : nullptr,
                     keep_imp,
                     keep_views,
                     keep_peak,
@@ -311,13 +311,10 @@ namespace geosun::splat::training {
                 auto* peak_p = _exchange_peak_sum.ptr<__half>();
                 const float* wc_p = window_coverage.ptr<float>();
                 const __half* wv_p = window_views.is_valid() ? window_views.ptr<__half>() : nullptr;
-                const __half* wp_p = window_peak_sum.is_valid() ? window_peak_sum.ptr<__half>() : nullptr;
+                const float* wp_p = window_peak_sum.is_valid() ? window_peak_sum.ptr<float>() : nullptr;
                 for (size_t i = 0; i < n; ++i) {
-                    float wc = wc_p[i];
-                    const float wp = wp_p ? __half2float(wp_p[i]) : 0.0f;
-                    if (std::isfinite(wp) && wp >= 65504.0f && std::isfinite(wc) && wc > 65504.0f) {
-                        wc = 65504.0f;
-                    }
+                    const float wc = wc_p[i];
+                    const float wp = wp_p ? wp_p[i] : 0.0f;
                     float new_imp = (keep_imp > 0.0f ? __half2float(imp_p[i]) * keep_imp : 0.0f) + wc;
                     float new_ps = (keep_peak > 0.0f ? __half2float(peak_p[i]) * keep_peak : 0.0f) + wp;
                     if (std::isfinite(new_imp) && new_imp > 65504.0f) {

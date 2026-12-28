@@ -224,7 +224,8 @@ namespace geosun::splat::training::kernels {
 
         const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
         const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
-        const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
+        const float g_raw = kC2G_r * sr + kC2G_g * sg + kC2G_b * sb;
+        const float guidance = fminf(1.0f, fmaxf(0.0f, g_raw));
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
@@ -278,7 +279,7 @@ namespace geosun::splat::training::kernels {
             gz_grad += dfdz * (L - 1) * trilerp;
         }
 
-        gz_grad *= static_cast<float>(z0 != z && z1 != z);
+        gz_grad *= static_cast<float>(g_raw > 0.0f && g_raw < 1.0f && z0 < z1);
         grad_rgb[rgb_offset + 0] = grad_rgb_in.x + kC2G_r * gz_grad;
         grad_rgb[rgb_offset + 1] = grad_rgb_in.y + kC2G_g * gz_grad;
         grad_rgb[rgb_offset + 2] = grad_rgb_in.z + kC2G_b * gz_grad;
@@ -327,7 +328,8 @@ namespace geosun::splat::training::kernels {
 
         const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
         const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
-        const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
+        const float g_raw = kC2G_r * sr + kC2G_g * sg + kC2G_b * sb;
+        const float guidance = fminf(1.0f, fmaxf(0.0f, g_raw));
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
@@ -382,7 +384,7 @@ namespace geosun::splat::training::kernels {
             }
         }
 
-        gz_grad *= static_cast<float>(z0 != z && z1 != z);
+        gz_grad *= static_cast<float>(g_raw > 0.0f && g_raw < 1.0f && z0 < z1);
         grad_rgb[0 * hw + idx] = grad_rgb_in.x + kC2G_r * gz_grad;
         grad_rgb[1 * hw + idx] = grad_rgb_in.y + kC2G_g * gz_grad;
         grad_rgb[2 * hw + idx] = grad_rgb_in.z + kC2G_b * gz_grad;
@@ -815,12 +817,14 @@ namespace geosun::splat::training::kernels {
 
         const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
         const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        float g_raw = 0.5f;
         float guidance;
         if constexpr (kHasGuidance) {
             const float g = guidance_map[pixel_idx];
             guidance = isfinite(g) ? fminf(1.0f, fmaxf(0.0f, g)) : 0.5f;
         } else {
-            guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
+            g_raw = kC2G_r * sr + kC2G_g * sg + kC2G_b * sb;
+            guidance = fminf(1.0f, fmaxf(0.0f, g_raw));
         }
         const float z = guidance * (L - 1);
 
@@ -879,7 +883,7 @@ namespace geosun::splat::training::kernels {
                 }
             }
 
-            gz_grad *= static_cast<float>(z0 != z && z1 != z);
+            gz_grad *= static_cast<float>(g_raw > 0.0f && g_raw < 1.0f && z0 < z1);
             vr += kC2G_r * gz_grad;
             vg += kC2G_g * gz_grad;
             vb += kC2G_b * gz_grad;

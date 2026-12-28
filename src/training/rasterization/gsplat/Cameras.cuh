@@ -24,6 +24,7 @@
 
 #include "Cameras.h"
 #include "core/fisheye_model.hpp"
+#include "core/pinhole_distortion.hpp"
 
 template <typename T, std::size_t N>
 __device__ std::array<T, N> make_array(const T* ptr) {
@@ -680,7 +681,25 @@ struct PerfectPinholeCameraModel : BaseCameraModel<PerfectPinholeCameraModel> {
     }
 };
 
-template <size_t N_MAX_UNDISTORTION_ITERATIONS = 5>
+// Keep the rare device-side pinhole domain solver out-of-line so FP64 Rolle loops never
+// bloat hot projection kernels or perturb NVCC inlining budgets.
+#ifdef __CUDACC__
+__device__ __noinline__ static float compute_pinhole_max_r2_device(
+    float k1, float k2, float k3, float k4, float k5, float k6) {
+    return geosun::splat::core::pinhole::compute_pinhole_max_r2<float>(k1, k2, k3, k4, k5, k6);
+}
+#endif
+
+inline __host__ __device__ float compute_pinhole_max_r2_helper(
+    float k1, float k2, float k3, float k4, float k5, float k6) {
+#ifdef __CUDA_ARCH__
+    return compute_pinhole_max_r2_device(k1, k2, k3, k4, k5, k6);
+#else
+    return geosun::splat::core::pinhole::compute_pinhole_max_r2<float>(k1, k2, k3, k4, k5, k6);
+#endif
+}
+
+template <size_t N_MAX_UNDISTORTION_ITERATIONS = 15>
 struct OpenCVPinholeCameraModel
     : BaseCameraModel<OpenCVPinholeCameraModel<N_MAX_UNDISTORTION_ITERATIONS>> {
     // OpenCV-compatible pinhole camera model
@@ -700,16 +719,47 @@ struct OpenCVPinholeCameraModel
         Parameters const& parameters,
         float stop_undistortion_square_error_px2 = 1e-12)
         : parameters(parameters),
-          undistortion_stop_square_error_px2(stop_undistortion_square_error_px2) {}
+          undistortion_stop_square_error_px2(stop_undistortion_square_error_px2) {
+        auto const& k = parameters.radial_coeffs;
+        if (k[0] == 0.f && k[1] == 0.f && k[2] == 0.f &&
+            k[3] == 0.f && k[4] == 0.f && k[5] == 0.f) {
+            max_r2 = 100.f;
+        } else {
+            max_r2 = compute_pinhole_max_r2_helper(k[0], k[1], k[2], k[3], k[4], k[5]);
+        }
+    }
 
     Parameters parameters;
     float undistortion_stop_square_error_px2;
+    float max_r2;
 
     struct DistortionReturn {
         float icD;
         glm::fvec2 delta;
         float r2;
+        bool valid_radial;
     };
+
+    inline __device__ bool is_radial_monotonic_at(float r2) const {
+        if (!(r2 >= 0.f && r2 < max_r2) || !isfinite(r2)) {
+            return false;
+        }
+        auto const& k = parameters.radial_coeffs;
+        const float alpha = 1.f + r2 * (k[0] + r2 * (k[1] + r2 * k[2]));
+        const float beta = 1.f + r2 * (k[3] + r2 * (k[4] + r2 * k[5]));
+        if (!(beta > 1e-4f) || !isfinite(alpha) || !isfinite(beta)) {
+            return false;
+        }
+        const float d = alpha / beta;
+        if (!(d > 1e-3f) || !isfinite(d)) {
+            return false;
+        }
+        const float alpha_r = k[0] + r2 * (2.f * k[1] + r2 * (3.f * k[2]));
+        const float beta_r = k[3] + r2 * (2.f * k[4] + r2 * (3.f * k[5]));
+        const float d_r = (alpha_r * beta - alpha * beta_r) / (beta * beta);
+        const float dr_d_dr = d + 2.f * r2 * d_r;
+        return (dr_d_dr > 1e-3f) && isfinite(dr_d_dr);
+    }
 
     inline __device__ auto compute_distortion(glm::fvec2 const& uv) const -> DistortionReturn {
         // Computes the radial, tangential, and thin-prism distortion given the
@@ -739,7 +789,9 @@ struct OpenCVPinholeCameraModel
                              r2 * (parameters.thin_prism_coeffs[2] +
                                    r2 * parameters.thin_prism_coeffs[3]);
 
-        return {icD, glm::fvec2{delta_x, delta_y}, r2};
+        const bool valid_radial = is_radial_monotonic_at(r2);
+
+        return {icD, glm::fvec2{delta_x, delta_y}, r2, valid_radial};
     }
 
     inline __device__ auto camera_ray_to_image_point(
@@ -756,19 +808,11 @@ struct OpenCVPinholeCameraModel
         auto const distortion = compute_distortion(uv_normalized);
         auto const icD = distortion.icD;
         auto const& delta = distortion.delta;
-        auto const r2 = distortion.r2;
 
-        // auto constexpr k_min_radial_dist = 0.8f, k_max_radial_dist = 1.2f;
-        // auto const valid_radial;
-        //     (icD > k_min_radial_dist) && (icD < k_max_radial_dist);
-
-        // Note(ruilong): Negative icD means the distortion makes point flipped
-        // across the image center. This cannot be produced by real lenses. We
-        // use a threshold larger than zero here because we want to skip those
-        // rays that are **close** to be flipped. This is important for
-        // unscented transform on Gaussians as part of the Gaussian might across
-        // the flip boundary.
-        auto const valid_radial = icD > 0.8f;
+        // Require positive denominator, positive radial scale, and strictly positive
+        // radial derivative dr_d/dr > 0 so forward projection matches the monotonic domain
+        // of unprojection without clipping strong physical barrel lenses at icD = 0.8.
+        auto const valid_radial = distortion.valid_radial;
 
         // Project using ideal pinhole model (apply radial / tangential /
         // thin-prism distortions) in case radial distortion is within limits
@@ -809,40 +853,6 @@ struct OpenCVPinholeCameraModel
         return {image_point, valid};
     }
 
-    inline __device__ glm::fvec2
-    compute_undistortion_iterative(glm::fvec2 const& image_point) const {
-        // Iteratively undistorts the image point using the inverse distortion
-        // model
-
-        // Initial guess for the undistorted point
-        auto const uv_0 =
-            (image_point -
-             glm::fvec2{
-                 parameters.principal_point[0], parameters.principal_point[1]}) /
-            glm::fvec2{parameters.focal_length[0], parameters.focal_length[1]};
-
-        auto uv = uv_0;
-        for (auto j = 0; j < N_MAX_UNDISTORTION_ITERATIONS; ++j) {
-            // Compute the distortion for the current estimate
-            auto const distortion = compute_distortion(uv);
-            auto const icD = distortion.icD;
-            auto const& delta = distortion.delta;
-
-            // Update the estimate using the inverse distortion model
-            auto const uv_next = (uv_0 - delta) / icD;
-
-            // Check for convergence
-            if (auto const residual_vec = uv - uv_next;
-                glm::dot(residual_vec, residual_vec) <
-                undistortion_stop_square_error_px2)
-                break;
-
-            uv = uv_next;
-        }
-
-        return uv;
-    }
-
     struct JacobianReturn {
         float fx, fy, fx_x, fx_y, fy_x, fy_y, valid_flag;
     };
@@ -870,99 +880,119 @@ struct OpenCVPinholeCameraModel
         //     y)^3; beta(x, y) = 1 + k4 * r(x, y) + k5 * r(x, y) ^2 + k6 * r(x,
         //     y)^3; d(x, y) = alpha(x, y) / beta(x, y);
         const float r = x * x + y * y;
+        if (!(r >= 0.f && r < max_r2) || !isfinite(r)) {
+            return {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, false};
+        }
         const float r2 = r * r;
         const float alpha = 1.0f + r * (k1 + r * (k2 + r * k3));
         const float beta = 1.0f + r * (k4 + r * (k5 + r * k6));
+        if (!(beta > 1e-4f) || !isfinite(alpha) || !isfinite(beta)) {
+            return {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, false};
+        }
         const float d = alpha / beta; // icD
 
-        // Negative icD means the distortion makes point flipped across the
-        // image center. This cannot be produced by real lenses.
-        if (d <= 0.f) {
+        // Reject flipped or non-monotonic radial distortion matching camera_ray_to_image_point.
+        if (!(d > 1e-3f) || !isfinite(d)) {
             return {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, false};
         }
 
-        // The perfect projection is:
-        // xd = x * d(x, y) + 2 * p1 * x * y + p2 * (r(x, y) + 2 * x^2) + s1 * r
-        // + s2 * r2; yd = y * d(x, y) + 2 * p2 * x * y + p1 * (r(x, y) + 2 *
-        // y^2) + s3 * r + s4 * r2;
-
-        // Let's define
-        // fx(x, y) = x * d(x, y) + 2 * p1 * x * y + p2 * (r(x, y) + 2 * x^2) +
-        // s1 * r + s2 * r2 - xd; fy(x, y) = y * d(x, y) + 2 * p2 * x * y + p1 *
-        // (r(x, y) + 2 * y^2) + s3 * r + s4 * r2 - yd;
-
-        // We are looking for a solution that satisfies
-        // fx(x, y) = fy(x, y) = 0;
-        float fx = d * x + 2 * p1 * x * y + p2 * (r + 2 * x * x) + s1 * r +
-                   s2 * r2 - xd;
-        float fy = d * y + 2 * p2 * x * y + p1 * (r + 2 * y * y) + s3 * r +
-                   s4 * r2 - yd;
-
         // Compute derivative of alpha, beta over r.
-        const float alpha_r = k1 + r * (2.0 * k2 + r * (3.0 * k3));
-        const float beta_r = k4 + r * (2.0 * k5 + r * (3.0 * k6));
+        const float alpha_r = k1 + r * (2.0f * k2 + r * (3.0f * k3));
+        const float beta_r = k4 + r * (2.0f * k5 + r * (3.0f * k6));
 
         // Compute derivative of d over [x, y]
         const float d_r = (alpha_r * beta - alpha * beta_r) / (beta * beta);
-        const float d_x = 2.0 * x * d_r;
-        const float d_y = 2.0 * y * d_r;
+        const float dr_d_dr = d + 2.0f * r * d_r;
+        if (!(dr_d_dr > 1e-3f) || !isfinite(dr_d_dr)) {
+            return {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, false};
+        }
+
+        // We are looking for a solution that satisfies fx(x, y) = fy(x, y) = 0.
+        float fx = d * x + 2.0f * p1 * x * y + p2 * (r + 2.0f * x * x) + s1 * r +
+                   s2 * r2 - xd;
+        float fy = d * y + 2.0f * p2 * x * y + p1 * (r + 2.0f * y * y) + s3 * r +
+                   s4 * r2 - yd;
+
+        const float d_x = 2.0f * x * d_r;
+        const float d_y = 2.0f * y * d_r;
 
         // Compute derivative of fx over x and y.
-        float fx_x = d + d_x * x + 2.0 * p1 * y + 6.0 * p2 * x;
-        fx_x += 2.0 * x * (s1 + 2.0 * s2 * r);
-        float fx_y = d_y * x + 2.0 * p1 * x + 2.0 * p2 * y;
-        fx_y += 2.0 * y * (s1 + 2.0 * s2 * r);
+        float fx_x = d + d_x * x + 2.0f * p1 * y + 6.0f * p2 * x;
+        fx_x += 2.0f * x * (s1 + 2.0f * s2 * r);
+        float fx_y = d_y * x + 2.0f * p1 * x + 2.0f * p2 * y;
+        fx_y += 2.0f * y * (s1 + 2.0f * s2 * r);
 
         // Compute derivative of fy over x and y.
-        float fy_x = d_x * y + 2.0 * p2 * y + 2.0 * p1 * x;
-        fy_x += 2.0 * x * (s3 + 2.0 * s4 * r);
-        float fy_y = d + d_y * y + 2.0 * p2 * x + 6.0 * p1 * y;
-        fy_y += 2.0 * y * (s3 + 2.0 * s4 * r);
+        float fy_x = d_x * y + 2.0f * p2 * y + 2.0f * p1 * x;
+        fy_x += 2.0f * x * (s3 + 2.0f * s4 * r);
+        float fy_y = d + d_y * y + 2.0f * p2 * x + 6.0f * p1 * y;
+        fy_y += 2.0f * y * (s3 + 2.0f * s4 * r);
 
         return {fx, fy, fx_x, fx_y, fy_x, fy_y, true};
     }
 
     inline __device__ glm::fvec2 compute_undistortion_newton(
         glm::fvec2 const& image_point, bool& converged) const {
-        // Iteratively undistorts the image point using the newton method
-
-        // Initial guess for the undistorted point
+        // Iteratively undistorts the image point using damped backtracking Newton
+        // so wide-angle barrel/pincushion corners converge monotonically without
+        // overshooting into radial foldback regions.
         auto const uv_0 =
             (image_point -
              glm::fvec2{
                  parameters.principal_point[0], parameters.principal_point[1]}) /
             glm::fvec2{parameters.focal_length[0], parameters.focal_length[1]};
 
-        auto xd = uv_0.x, yd = uv_0.y;
-        auto x = xd, y = yd;
-        constexpr auto eps = 1e-6f;
+        const float xd = uv_0.x, yd = uv_0.y;
+        float x = xd, y = yd;
+        constexpr float eps = 1e-6f;
+        constexpr float res2_tol = 1e-11f;
         converged = false;
-        int iter = 0;
-        while (iter < N_MAX_UNDISTORTION_ITERATIONS) {
-            iter++;
-            auto const residual = compute_residual_and_jacobian(x, y, xd, yd);
-            if (!residual.valid_flag) {
+        auto residual = compute_residual_and_jacobian(x, y, xd, yd);
+        if (!residual.valid_flag) {
+            x = 0.f;
+            y = 0.f;
+            residual = compute_residual_and_jacobian(x, y, xd, yd);
+        }
+        for (size_t iter = 0; iter < N_MAX_UNDISTORTION_ITERATIONS && residual.valid_flag; ++iter) {
+            const float res2 = residual.fx * residual.fx + residual.fy * residual.fy;
+            if (res2 <= res2_tol) {
+                converged = true;
                 break;
             }
-
-            // Compute the Jacobian.
-            auto const det = residual.fx_y * residual.fy_x -
-                             residual.fx_x * residual.fy_y;
-            if (fabsf(det) < eps)
+            // det = fx_y * fy_x - fx_x * fy_y = -det(J); require orientation-preserving det(J) > eps.
+            const float det = residual.fx_y * residual.fy_x - residual.fx_x * residual.fy_y;
+            if (!(-det > eps) || !isfinite(det)) {
                 break;
-
-            // Update
-            auto const dx = (residual.fx * residual.fy_y -
-                             residual.fy * residual.fx_y) /
-                            det;
-            auto const dy = (residual.fy * residual.fx_x -
-                             residual.fx * residual.fy_x) /
-                            det;
-            x += dx;
-            y += dy;
-
-            // Check for convergence.
-            if (fabs(dx) < eps && fabs(dy) < eps) {
+            }
+            const float dx = (residual.fx * residual.fy_y - residual.fy * residual.fx_y) / det;
+            const float dy = (residual.fy * residual.fx_x - residual.fx * residual.fy_x) / det;
+            if (!isfinite(dx) || !isfinite(dy)) {
+                break;
+            }
+            float step = 1.0f;
+            bool accepted = false;
+            for (int ls = 0; ls < 6; ++ls) {
+                const float nx = x + step * dx;
+                const float ny = y + step * dy;
+                const auto next_res = compute_residual_and_jacobian(nx, ny, xd, yd);
+                if (next_res.valid_flag) {
+                    const float next_res2 = next_res.fx * next_res.fx + next_res.fy * next_res.fy;
+                    if (next_res2 < res2 || next_res2 <= res2_tol) {
+                        x = nx;
+                        y = ny;
+                        residual = next_res;
+                        accepted = true;
+                        break;
+                    }
+                }
+                step *= 0.5f;
+            }
+            if (!accepted) {
+                break;
+            }
+            const float next_res2 = residual.fx * residual.fx + residual.fy * residual.fy;
+            if ((fabsf(step * dx) < eps && fabsf(step * dy) < eps && next_res2 < 1e-8f) ||
+                next_res2 <= res2_tol) {
                 converged = true;
                 break;
             }
@@ -971,9 +1001,6 @@ struct OpenCVPinholeCameraModel
     }
 
     inline __device__ CameraRay image_point_to_camera_ray(glm::fvec2 image_point) const {
-        // Undistort the image point to uv coordinate. Newton method is more
-        // accurate than iterative method, but slower.
-        // auto uv = compute_undistortion_iterative(image_point);
         bool valid;
         auto uv = compute_undistortion_newton(image_point, valid);
 
@@ -1458,6 +1485,73 @@ inline __device__ auto world_gaussian_sigma_points(
     return ret;
 }
 
+template <class CameraModel>
+inline __device__ glm::fvec2 camera_image_diff(
+    CameraModel const& camera_model,
+    glm::fvec2 const& p,
+    glm::fvec2 const& p0) {
+    glm::fvec2 d = p - p0;
+    if constexpr (std::is_same_v<CameraModel, EquirectangularCameraModel>) {
+        const float w = static_cast<float>(camera_model.parameters.resolution[0]);
+        if (w > 0.f) {
+            d.x -= w * rintf(d.x / w);
+        }
+    }
+    return d;
+}
+
+template <class CameraModel>
+inline __device__ glm::fvec2 wrap_camera_image_point(
+    CameraModel const& camera_model,
+    glm::fvec2 p) {
+    if constexpr (std::is_same_v<CameraModel, EquirectangularCameraModel>) {
+        const float w = static_cast<float>(camera_model.parameters.resolution[0]);
+        if (w > 0.f) {
+            p.x -= w * floorf(p.x / w);
+            if (p.x >= w) {
+                p.x = 0.f;
+            }
+        }
+    }
+    return p;
+}
+
+template <class CameraModel>
+inline __device__ bool is_equirectangular_polar_jump(
+    CameraModel const& camera_model,
+    glm::fvec2 const& d) {
+    if constexpr (std::is_same_v<CameraModel, EquirectangularCameraModel>) {
+        const float w = static_cast<float>(camera_model.parameters.resolution[0]);
+        return w > 0.f && fabsf(d.x) > 0.25f * w;
+    } else {
+        return false;
+    }
+}
+
+template <class CameraModel>
+inline __device__ void apply_equirectangular_polar_cap(
+    CameraModel const& camera_model,
+    float ref_y,
+    float raw_cov_yy,
+    glm::fvec2& image_mean,
+    glm::fmat2& image_covariance) {
+    if constexpr (std::is_same_v<CameraModel, EquirectangularCameraModel>) {
+        const float w = static_cast<float>(camera_model.parameters.resolution[0]);
+        if (w > 0.f) {
+            // Sigma points straddling zenith/nadir span all azimuths [0, W) with a +-pi jump,
+            // while elevation has a cone cusp whose UT 2nd-order delta_mean blows up as O(1/alpha).
+            // Center horizontally across [0, W) and retain the alpha-invariant vertical variance.
+            const float sigma_x = (0.5f * w) / 3.33f;
+            image_mean.x = 0.5f * w;
+            image_mean.y = ref_y;
+            image_covariance[0][0] = sigma_x * sigma_x;
+            image_covariance[0][1] = 0.f;
+            image_covariance[1][0] = 0.f;
+            image_covariance[1][1] = raw_cov_yy;
+        }
+    }
+}
+
 struct ImageGaussianReturn {
     glm::fvec2 mean;
     glm::fmat2 covariance;
@@ -1483,7 +1577,8 @@ world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
     // Transform sigma points / compute approximation of output distribution via
     // p_0-centered relative differences so weights_mean[0] / weights_covariance[0]
     // cannot cancel against large image coordinates.
-    bool valid = unscented_transform_parameters.require_all_sigma_points_valid;
+    bool point_valid_flags[2 * 3 + 1] = {};
+    uint32_t valid_count = 0u;
     auto image_points = std::array<glm::fvec2, 2 * 3 + 1>{};
     float mean_relative_time = -1.f;
 #pragma unroll
@@ -1499,49 +1594,137 @@ world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
         auto const point_valid = projection.valid_flag;
 
         if (unscented_transform_parameters.require_all_sigma_points_valid) {
-            valid &= point_valid; // all have to be valid
             if (!point_valid) {
-                // Early exit if invalid
                 return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
             }
-        } else {
-            valid |= point_valid; // any valid is sufficient
         }
-        image_points[i] = {image_point.x, image_point.y};
+        point_valid_flags[i] = point_valid;
+        if (point_valid) {
+            ++valid_count;
+            image_points[i] = {image_point.x, image_point.y};
+        }
     }
 
-    if (!valid) {
-        // Early exit if invalid
+    if (valid_count == 0u) {
         return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
     }
 
-    const glm::fvec2 p0 = image_points[0];
-    glm::fvec2 d[7];
-    d[0] = glm::fvec2{0.f};
-#pragma unroll
-    for (auto i = 1u; i < std::size(image_points); ++i) {
-        d[i] = image_points[i] - p0;
-    }
-
     const float w = sigma_points.weights_mean[1];
-    const glm::fvec2 sum_pairs = (d[1] + d[4]) + (d[2] + d[5]) + (d[3] + d[6]);
-    const glm::fvec2 delta_mean = w * sum_pairs;
-    const glm::fvec2 image_mean = p0 + delta_mean;
-
-    glm::fmat2 image_covariance{0.f};
-#pragma unroll
-    for (auto i = 1u; i < std::size(image_points); ++i) {
-        image_covariance += w * glm::outerProduct(d[i], d[i]);
-    }
     const float w_delta =
         unscented_transform_parameters.beta -
         unscented_transform_parameters.alpha * unscented_transform_parameters.alpha;
-    image_covariance += w_delta * glm::outerProduct(delta_mean, delta_mean);
+
+    glm::fvec2 image_mean{0.f};
+    glm::fmat2 image_covariance{0.f};
+
+    if (valid_count == std::size(image_points)) {
+        const glm::fvec2 p0 = image_points[0];
+        glm::fvec2 d[7];
+        d[0] = glm::fvec2{0.f};
+        bool polar_jump = false;
+#pragma unroll
+        for (auto i = 1u; i < std::size(image_points); ++i) {
+            d[i] = camera_image_diff(camera_model, image_points[i], p0);
+            polar_jump |= is_equirectangular_polar_jump(camera_model, d[i]);
+        }
+        const glm::fvec2 sum_pairs = (d[1] + d[4]) + (d[2] + d[5]) + (d[3] + d[6]);
+        const glm::fvec2 delta_mean = w * sum_pairs;
+        image_mean = wrap_camera_image_point(camera_model, p0 + delta_mean);
+#pragma unroll
+        for (auto i = 1u; i < std::size(image_points); ++i) {
+            image_covariance += w * glm::outerProduct(d[i], d[i]);
+        }
+        const float raw_cov_yy = image_covariance[1][1];
+        image_covariance += w_delta * glm::outerProduct(delta_mean, delta_mean);
+        if (polar_jump) {
+            apply_equirectangular_polar_cap(camera_model, p0.y, raw_cov_yy, image_mean, image_covariance);
+        }
+    } else if (point_valid_flags[0]) {
+        // Partial validity with valid center: symmetrically reflect half-valid axes across p0
+        // and never read invalid {0, 0} projections.
+        const glm::fvec2 p0 = image_points[0];
+        glm::fvec2 sum_pairs{0.f};
+        uint32_t valid_axes = 0u;
+        bool polar_jump = false;
+#pragma unroll
+        for (auto k = 0u; k < 3u; ++k) {
+            const uint32_t ip = 1u + k;
+            const uint32_t in = 4u + k;
+            if (point_valid_flags[ip] && point_valid_flags[in]) {
+                const glm::fvec2 dp = camera_image_diff(camera_model, image_points[ip], p0);
+                const glm::fvec2 dn = camera_image_diff(camera_model, image_points[in], p0);
+                polar_jump |= is_equirectangular_polar_jump(camera_model, dp) ||
+                              is_equirectangular_polar_jump(camera_model, dn);
+                sum_pairs += (dp + dn);
+                image_covariance += w * (glm::outerProduct(dp, dp) + glm::outerProduct(dn, dn));
+                ++valid_axes;
+            } else if (point_valid_flags[ip]) {
+                const glm::fvec2 dp = camera_image_diff(camera_model, image_points[ip], p0);
+                polar_jump |= is_equirectangular_polar_jump(camera_model, dp);
+                image_covariance += (2.f * w) * glm::outerProduct(dp, dp);
+                ++valid_axes;
+            } else if (point_valid_flags[in]) {
+                const glm::fvec2 dn = camera_image_diff(camera_model, image_points[in], p0);
+                polar_jump |= is_equirectangular_polar_jump(camera_model, dn);
+                image_covariance += (2.f * w) * glm::outerProduct(dn, dn);
+                ++valid_axes;
+            }
+        }
+        if (valid_axes == 0u) {
+            return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
+        }
+        const glm::fvec2 delta_mean = w * sum_pairs;
+        image_mean = wrap_camera_image_point(camera_model, p0 + delta_mean);
+        const float raw_cov_yy = image_covariance[1][1];
+        image_covariance += w_delta * glm::outerProduct(delta_mean, delta_mean);
+        if (polar_jump) {
+            apply_equirectangular_polar_cap(camera_model, p0.y, raw_cov_yy, image_mean, image_covariance);
+        }
+    } else {
+        // Partial validity with invalid center: require >= 2 valid sigma points so covariance
+        // is well-defined; unwrap relative to the first valid point and ignore invalid entries.
+        if (valid_count < 2u) {
+            return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
+        }
+        glm::fvec2 p_ref{0.f};
+        bool has_ref = false;
+        glm::fvec2 rel[7];
+        glm::fvec2 sum_rel{0.f};
+        bool polar_jump = false;
+#pragma unroll
+        for (auto i = 1u; i < std::size(image_points); ++i) {
+            if (!point_valid_flags[i]) {
+                continue;
+            }
+            if (!has_ref) {
+                p_ref = image_points[i];
+                has_ref = true;
+            }
+            rel[i] = camera_image_diff(camera_model, image_points[i], p_ref);
+            polar_jump |= is_equirectangular_polar_jump(camera_model, rel[i]);
+            sum_rel += rel[i];
+        }
+        const glm::fvec2 mean_rel = sum_rel / static_cast<float>(valid_count);
+        image_mean = wrap_camera_image_point(camera_model, p_ref + mean_rel);
+#pragma unroll
+        for (auto i = 1u; i < std::size(image_points); ++i) {
+            if (!point_valid_flags[i]) {
+                continue;
+            }
+            const glm::fvec2 di = rel[i] - mean_rel;
+            image_covariance += w * glm::outerProduct(di, di);
+        }
+        if (polar_jump) {
+            apply_equirectangular_polar_cap(
+                camera_model, image_mean.y, image_covariance[1][1], image_mean, image_covariance);
+        }
+    }
+
     const float cov_xy = 0.5f * (image_covariance[0][1] + image_covariance[1][0]);
     image_covariance[0][1] = cov_xy;
     image_covariance[1][0] = cov_xy;
 
-    return {image_mean, image_covariance, valid};
+    return {image_mean, image_covariance, true};
 }
 
 template <class CameraModel, bool kCompileRollingShutter = true, bool kUseFastRs = false>
@@ -1614,6 +1797,7 @@ world_gaussian_to_image_gaussian_unscented_transform_from_p0(
     float cov_xx = 0.f;
     float cov_xy = 0.f;
     float cov_yy = 0.f;
+    bool polar_jump = false;
 
     if constexpr (!kCompileRollingShutter) {
 #pragma unroll
@@ -1625,14 +1809,16 @@ world_gaussian_to_image_gaussian_unscented_transform_from_p0(
             if (!proj_pos.valid_flag) {
                 return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
             }
-            const glm::fvec2 d_pos = proj_pos.imagePoint - p0;
+            const glm::fvec2 d_pos = camera_image_diff(camera_model, proj_pos.imagePoint, p0);
 
             auto const proj_neg = project_sigma(gaussian_world_mean - delta, c0 - dc);
             if (!proj_neg.valid_flag) {
                 return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
             }
-            const glm::fvec2 d_neg = proj_neg.imagePoint - p0;
+            const glm::fvec2 d_neg = camera_image_diff(camera_model, proj_neg.imagePoint, p0);
 
+            polar_jump |= is_equirectangular_polar_jump(camera_model, d_pos) ||
+                          is_equirectangular_polar_jump(camera_model, d_neg);
             sum_pairs += (d_pos + d_neg);
             cov_xx += d_pos.x * d_pos.x + d_neg.x * d_neg.x;
             cov_xy += d_pos.x * d_pos.y + d_neg.x * d_neg.y;
@@ -1650,7 +1836,8 @@ world_gaussian_to_image_gaussian_unscented_transform_from_p0(
             if (!proj.valid_flag) {
                 return {glm::fvec2{0.f}, glm::fmat2{0.f}, false};
             }
-            const glm::fvec2 d = proj.imagePoint - p0;
+            const glm::fvec2 d = camera_image_diff(camera_model, proj.imagePoint, p0);
+            polar_jump |= is_equirectangular_polar_jump(camera_model, d);
             sum_pairs += d;
             cov_xx += d.x * d.x;
             cov_xy += d.x * d.y;
@@ -1660,7 +1847,7 @@ world_gaussian_to_image_gaussian_unscented_transform_from_p0(
 
     const float w = 1.f / (2.f * (D + lambda));
     const glm::fvec2 delta_mean = w * sum_pairs;
-    const glm::fvec2 image_mean = p0 + delta_mean;
+    glm::fvec2 image_mean = wrap_camera_image_point(camera_model, p0 + delta_mean);
 
     const float w_delta =
         unscented_transform_parameters.beta -
@@ -1668,7 +1855,10 @@ world_gaussian_to_image_gaussian_unscented_transform_from_p0(
     const float final_xx = w * cov_xx + w_delta * delta_mean.x * delta_mean.x;
     const float final_xy = w * cov_xy + w_delta * delta_mean.x * delta_mean.y;
     const float final_yy = w * cov_yy + w_delta * delta_mean.y * delta_mean.y;
-    glm::fmat2 const image_covariance(final_xx, final_xy, final_xy, final_yy);
+    glm::fmat2 image_covariance(final_xx, final_xy, final_xy, final_yy);
+    if (polar_jump) {
+        apply_equirectangular_polar_cap(camera_model, p0.y, w * cov_yy, image_mean, image_covariance);
+    }
 
     return {image_mean, image_covariance, true};
 }

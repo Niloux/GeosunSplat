@@ -2057,4 +2057,94 @@ namespace {
         }
     }
 
+    TEST(DelaunaySurfaceTest, BisectionOneStepExactOnLinearField) {
+        // Linear occupancy field f(z) = 1.0 - z across z in [0, 1], with iso_level = 0.90
+        // so the exact planar isosurface lies at z = 0.10 (t* = 0.10 along vertical edges).
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+        for (int ix = 0; ix < 4; ++ix) {
+            for (int iy = 0; iy < 4; ++iy) {
+                for (const double z : {0.0, 1.0}) {
+                    const double jx = 0.013 * static_cast<double>((ix * 3 + iy * 7 + (z > 0.5 ? 1 : 0)) % 5);
+                    const double jy = 0.011 * static_cast<double>((ix * 5 + iy * 2 + (z > 0.5 ? 2 : 0)) % 5);
+                    pts.emplace_back(static_cast<double>(ix) + jx, static_cast<double>(iy) + jy, z);
+                    occ.push_back(static_cast<float>(1.0 - z));
+                }
+            }
+        }
+
+        mesh::DelaunaySurfaceOptions opts;
+        opts.iso_level = 0.90f;
+        opts.bisect_iters = 1;
+        opts.spacing_floor = 0.5f;
+        opts.edge_local_factor = 100.0f;
+        opts.edge_ceiling_factor = 100.0f;
+        opts.edge_occupancy_eval = [](const std::vector<glm::vec3>& queries,
+                                      std::vector<float>& out_occ,
+                                      std::string& /*err*/) -> bool {
+            out_occ.resize(queries.size());
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                out_occ[i] = 1.0f - queries[i].z;
+            }
+            return true;
+        };
+
+        auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+        ASSERT_TRUE(res.has_value()) << (res ? "" : res.error());
+        ASSERT_GT(res->mesh.vertices.size(), 0u);
+        ASSERT_GT(res->mesh.faces.size(), 0u);
+
+        float max_err = 0.0f;
+        for (const auto& v : res->mesh.vertices) {
+            max_err = std::max(max_err, std::abs(v.z - 0.10f));
+        }
+        EXPECT_LT(max_err, 1.0e-4f) << "1-step bisection on exact linear field must not teleport root away from z=0.10";
+    }
+
+    TEST(DelaunaySurfaceTest, BisectionHandlesNonFiniteAndFlatBrackets) {
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+        for (int ix = 0; ix < 3; ++ix) {
+            for (int iy = 0; iy < 3; ++iy) {
+                for (const double z : {0.0, 1.0}) {
+                    const double jx = 0.017 * static_cast<double>((ix * 3 + iy * 5 + (z > 0.5 ? 1 : 0)) % 5);
+                    const double jy = 0.013 * static_cast<double>((ix * 2 + iy * 7 + (z > 0.5 ? 2 : 0)) % 5);
+                    pts.emplace_back(static_cast<double>(ix) + jx, static_cast<double>(iy) + jy, z);
+                    occ.push_back(z < 0.5 ? 0.9f : 0.1f);
+                }
+            }
+        }
+
+        mesh::DelaunaySurfaceOptions opts;
+        opts.iso_level = 0.5f;
+        opts.bisect_iters = 2;
+        opts.spacing_floor = 0.5f;
+        opts.edge_local_factor = 100.0f;
+        opts.edge_ceiling_factor = 100.0f;
+        opts.edge_occupancy_eval = [](const std::vector<glm::vec3>& queries,
+                                      std::vector<float>& out_occ,
+                                      std::string& /*err*/) -> bool {
+            out_occ.resize(queries.size());
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                if ((i % 3u) == 0u) {
+                    out_occ[i] = std::numeric_limits<float>::quiet_NaN();
+                } else if ((i % 3u) == 1u) {
+                    out_occ[i] = 0.5f; // exact plateau at iso_level
+                } else {
+                    out_occ[i] = 0.9f - 0.8f * queries[i].z;
+                }
+            }
+            return true;
+        };
+
+        auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+        ASSERT_TRUE(res.has_value()) << (res ? "" : res.error());
+        ASSERT_GT(res->mesh.vertices.size(), 0u);
+        for (const auto& v : res->mesh.vertices) {
+            EXPECT_TRUE(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z));
+            EXPECT_GE(v.z, -1.0e-5f);
+            EXPECT_LE(v.z, 1.0f + 1.0e-5f);
+        }
+    }
+
 } // namespace

@@ -9,6 +9,7 @@
 // coefficients give a neutral grey. Host and device share these functions, so tests evaluate the same model in double.
 
 #include "core/fisheye_model.hpp"
+#include "core/pinhole_distortion.hpp"
 #include "core/skybox_sh_snapshot.hpp"
 
 #include <algorithm>
@@ -274,37 +275,96 @@ namespace geosun::splat::training::background_sh {
             const T k6 = dist.radial[5];
             const T p1 = dist.tangential[0];
             const T p2 = dist.tangential[1];
-            T x = u;
-            T y = v;
-            bool converged = false;
-            for (int iter = 0; iter < 5; ++iter) {
-                const T r = x * x + y * y;
+            const T max_r2 = geosun::splat::core::pinhole::compute_pinhole_max_r2<T>(k1, k2, k3, k4, k5, k6);
+            auto radial_monotonic = [&](const T r_val) -> bool {
+                if (!(r_val >= T(0) && r_val < max_r2))
+                    return false;
+                const T a = T(1) + r_val * (k1 + r_val * (k2 + r_val * k3));
+                const T b = T(1) + r_val * (k4 + r_val * (k5 + r_val * k6));
+                if (!(b > T(1e-4)) || !detail::is_finite(a) || !detail::is_finite(b))
+                    return false;
+                const T dd = a / b;
+                if (!(dd > T(1e-3)) || !detail::is_finite(dd))
+                    return false;
+                const T ar = k1 + r_val * (T(2) * k2 + r_val * (T(3) * k3));
+                const T br = k4 + r_val * (T(2) * k5 + r_val * (T(3) * k6));
+                const T dr = (ar * b - a * br) / (b * b);
+                const T dr_d_dr = dd + T(2) * r_val * dr;
+                return (dr_d_dr > T(1e-3)) && detail::is_finite(dr_d_dr);
+            };
+            auto eval_res_jac = [&](const T px_v, const T py_v,
+                                    T& fx_o, T& fy_o, T& fxx_o, T& fxy_o, T& fyx_o, T& fyy_o) -> bool {
+                const T r = px_v * px_v + py_v * py_v;
+                if (!radial_monotonic(r))
+                    return false;
                 const T alpha = T(1) + r * (k1 + r * (k2 + r * k3));
                 const T beta = T(1) + r * (k4 + r * (k5 + r * k6));
-                if (beta == T(0))
-                    break;
                 const T d = alpha / beta;
-                if (d <= T(0))
-                    break;
-                const T f_x = d * x + T(2) * p1 * x * y + p2 * (r + T(2) * x * x) - u;
-                const T f_y = d * y + T(2) * p2 * x * y + p1 * (r + T(2) * y * y) - v;
+                fx_o = d * px_v + T(2) * p1 * px_v * py_v + p2 * (r + T(2) * px_v * px_v) - u;
+                fy_o = d * py_v + T(2) * p2 * px_v * py_v + p1 * (r + T(2) * py_v * py_v) - v;
                 const T alpha_r = k1 + r * (T(2) * k2 + r * (T(3) * k3));
                 const T beta_r = k4 + r * (T(2) * k5 + r * (T(3) * k6));
                 const T d_r = (alpha_r * beta - alpha * beta_r) / (beta * beta);
-                const T d_x = T(2) * x * d_r;
-                const T d_y = T(2) * y * d_r;
-                const T fx_x = d + d_x * x + T(2) * p1 * y + T(6) * p2 * x;
-                const T fx_y = d_y * x + T(2) * p1 * x + T(2) * p2 * y;
-                const T fy_x = d_x * y + T(2) * p2 * y + T(2) * p1 * x;
-                const T fy_y = d + d_y * y + T(2) * p2 * x + T(6) * p1 * y;
+                const T d_x = T(2) * px_v * d_r;
+                const T d_y = T(2) * py_v * d_r;
+                fxx_o = d + d_x * px_v + T(2) * p1 * py_v + T(6) * p2 * px_v;
+                fxy_o = d_y * px_v + T(2) * p1 * px_v + T(2) * p2 * py_v;
+                fyx_o = d_x * py_v + T(2) * p2 * py_v + T(2) * p1 * px_v;
+                fyy_o = d + d_y * py_v + T(2) * p2 * px_v + T(6) * p1 * py_v;
+                return true;
+            };
+            T x = u;
+            T y = v;
+            T f_x = T(0), f_y = T(0), fx_x = T(0), fx_y = T(0), fy_x = T(0), fy_y = T(0);
+            bool ok = eval_res_jac(x, y, f_x, f_y, fx_x, fx_y, fy_x, fy_y);
+            if (!ok) {
+                x = T(0);
+                y = T(0);
+                ok = eval_res_jac(x, y, f_x, f_y, fx_x, fx_y, fy_x, fy_y);
+            }
+            bool converged = false;
+            constexpr T kRes2Tol = T(1e-11);
+            for (int iter = 0; iter < 15 && ok; ++iter) {
+                const T res2 = f_x * f_x + f_y * f_y;
+                if (res2 <= kRes2Tol) {
+                    converged = true;
+                    break;
+                }
                 const T det = fx_y * fy_x - fx_x * fy_y;
-                if (std::abs(det) < T(1e-6))
+                if (!(-det > T(1e-6)) || !detail::is_finite(det))
                     break;
                 const T dx = (f_x * fy_y - f_y * fx_y) / det;
                 const T dy = (f_y * fx_x - f_x * fy_x) / det;
-                x += dx;
-                y += dy;
-                if (std::abs(dx) < T(1e-6) && std::abs(dy) < T(1e-6)) {
+                if (!detail::is_finite(dx) || !detail::is_finite(dy))
+                    break;
+                T step = T(1);
+                bool accepted = false;
+                for (int ls = 0; ls < 6; ++ls) {
+                    const T nx = x + step * dx;
+                    const T ny = y + step * dy;
+                    T nfx = T(0), nfy = T(0), nfxx = T(0), nfxy = T(0), nfyx = T(0), nfyy = T(0);
+                    if (eval_res_jac(nx, ny, nfx, nfy, nfxx, nfxy, nfyx, nfyy)) {
+                        const T next_res2 = nfx * nfx + nfy * nfy;
+                        if (next_res2 < res2 || next_res2 <= kRes2Tol) {
+                            x = nx;
+                            y = ny;
+                            f_x = nfx;
+                            f_y = nfy;
+                            fx_x = nfxx;
+                            fx_y = nfxy;
+                            fy_x = nfyx;
+                            fy_y = nfyy;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    step *= T(0.5);
+                }
+                if (!accepted)
+                    break;
+                const T next_res2 = f_x * f_x + f_y * f_y;
+                if ((std::abs(step * dx) < T(1e-6) && std::abs(step * dy) < T(1e-6) && next_res2 < T(1e-8)) ||
+                    next_res2 <= kRes2Tol) {
                     converged = true;
                     break;
                 }

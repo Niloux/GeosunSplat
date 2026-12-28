@@ -66,4 +66,20 @@ namespace geosun::splat::training::kernels {
         float* grad_alpha_out = nullptr,     // [H*W] optional exact quotient-rule -(grad_normal . n_bar)
         bool accumulate_grad_alpha = false); // when true, adds into grad_alpha_out instead of overwriting
 
+    // De-rotates camera-space rolling-shutter normal priors from each scanline's instantaneous
+    // readout frame exp(+s * [rot]x) * R_ref back to the static mid-frame reference camera frame
+    // R_ref via exp(-s * [rot]x). Preserves (0, 0, 0) invalid sentinels identically; safe in-place.
+    void launch_derotate_rolling_shutter_normals(
+        const float* src_normal_chw, // [3*H*W] CHW
+        float* dst_normal_chw,       // [3*H*W] CHW (may alias src_normal_chw)
+        int width,
+        int height,
+        float rot_x,
+        float rot_y,
+        float rot_z,
+        bool readout_rows,
+        int full_extent,
+        int tile_offset,
+        cudaStream_t stream = nullptr);
+
 } // namespace geosun::splat::training::kernels

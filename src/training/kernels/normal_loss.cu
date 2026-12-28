@@ -465,4 +465,102 @@ namespace geosun::splat::training::kernels {
         }
     }
 
+    namespace {
+        __global__ void derotate_rolling_shutter_normals_kernel(
+            const float* __restrict__ src_chw,
+            float* __restrict__ dst_chw,
+            const int width,
+            const int height,
+            const float rot_x,
+            const float rot_y,
+            const float rot_z,
+            const bool readout_rows,
+            const int full_extent,
+            const int tile_offset) {
+            const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= num_pixels) {
+                return;
+            }
+            const int y = static_cast<int>(idx / static_cast<size_t>(width));
+            const int x = static_cast<int>(idx - static_cast<size_t>(y) * static_cast<size_t>(width));
+
+            const float nx = src_chw[idx];
+            const float ny = src_chw[num_pixels + idx];
+            const float nz = src_chw[2u * num_pixels + idx];
+            if ((nx == 0.0f && ny == 0.0f && nz == 0.0f) ||
+                !isfinite(nx) || !isfinite(ny) || !isfinite(nz)) {
+                dst_chw[idx] = nx;
+                dst_chw[num_pixels + idx] = ny;
+                dst_chw[2u * num_pixels + idx] = nz;
+                return;
+            }
+
+            const float coord = static_cast<float>((readout_rows ? y : x) + tile_offset) + 0.5f;
+            const float inv_ext = 1.0f / static_cast<float>(max(1, full_extent));
+            const float s = fminf(0.5f, fmaxf(-0.5f, coord * inv_ext - 0.5f));
+            const float ax = -s * rot_x;
+            const float ay = -s * rot_y;
+            const float az = -s * rot_z;
+            const float theta2 = ax * ax + ay * ay + az * az;
+            float c1 = 1.0f;
+            float c2 = 0.5f;
+            if (theta2 < 1.0e-8f) {
+                c1 = 1.0f - theta2 * (1.0f / 6.0f);
+                c2 = 0.5f - theta2 * (1.0f / 24.0f);
+            } else {
+                const float theta = sqrtf(theta2);
+                float sn = 0.0f;
+                float cs = 1.0f;
+                sincosf(theta, &sn, &cs);
+                c1 = sn / theta;
+                c2 = (1.0f - cs) / theta2;
+            }
+            // k1 = a x n, k2 = a x k1
+            const float k1x = ay * nz - az * ny;
+            const float k1y = az * nx - ax * nz;
+            const float k1z = ax * ny - ay * nx;
+            const float k2x = ay * k1z - az * k1y;
+            const float k2y = az * k1x - ax * k1z;
+            const float k2z = ax * k1y - ay * k1x;
+
+            dst_chw[idx] = nx + c1 * k1x + c2 * k2x;
+            dst_chw[num_pixels + idx] = ny + c1 * k1y + c2 * k2y;
+            dst_chw[2u * num_pixels + idx] = nz + c1 * k1z + c2 * k2z;
+        }
+    } // namespace
+
+    void launch_derotate_rolling_shutter_normals(
+        const float* src_normal_chw,
+        float* dst_normal_chw,
+        const int width,
+        const int height,
+        const float rot_x,
+        const float rot_y,
+        const float rot_z,
+        const bool readout_rows,
+        const int full_extent,
+        const int tile_offset,
+        cudaStream_t stream) {
+        if (!src_normal_chw || !dst_normal_chw || width <= 0 || height <= 0) {
+            return;
+        }
+        stream = resolve_stream(stream);
+        const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const int blocks = static_cast<int>((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
+        const int eff_extent = full_extent > 0 ? full_extent : (readout_rows ? height : width);
+        derotate_rolling_shutter_normals_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
+            src_normal_chw,
+            dst_normal_chw,
+            width,
+            height,
+            rot_x,
+            rot_y,
+            rot_z,
+            readout_rows,
+            eff_extent,
+            tile_offset);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_loss.derotate_rolling_shutter");
+    }
+
 } // namespace geosun::splat::training::kernels

@@ -11,7 +11,11 @@
 #endif
 namespace geosun::splat::io::detail {
     inline double edgeRatio(unsigned long long edges, int w, int h) {
-        return static_cast<double>(edges) * 100.0 / static_cast<double>(static_cast<long long>(w) * h);
+        if (w <= 2 || h <= 2) {
+            return 0.0;
+        }
+        const long long interior = static_cast<long long>(w - 2) * static_cast<long long>(h - 2);
+        return static_cast<double>(edges) * 100.0 / static_cast<double>(interior);
     }
 
     LFS_SHARPNESS_HD inline int magnitude(int value) { return value < 0 ? -value : value; }

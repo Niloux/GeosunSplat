@@ -68,10 +68,14 @@ namespace geosun::splat::io {
             return static_cast<std::uint8_t>(std::lround(t * 255.0f));
         }
 
+        constexpr std::uint32_t kRadQuatS3Base = 161u;
+        constexpr std::uint32_t kRadQuatS3Half = 80u;
+        constexpr float kRadQuatInvSqrt2 = 0.70710678118654752440f;
+
         struct RadDecodeLuts {
             std::array<float, 256> sh0{};
             std::array<float, 256> opacity{};
-            std::array<float, 256> quat_comp{};
+            std::array<float, kRadQuatS3Base> quat_s3{};
 
             RadDecodeLuts() noexcept {
                 constexpr float kInvU8 = 1.0f / 255.0f;
@@ -79,7 +83,10 @@ namespace geosun::splat::io {
                     const float u = static_cast<float>(i) * kInvU8;
                     sh0[i] = (u - 0.5f) / kShC0;
                     opacity[i] = logit_f(u);
-                    quat_comp[i] = u * 2.0f - 1.0f;
+                }
+                constexpr float kStep = kRadQuatInvSqrt2 / static_cast<float>(kRadQuatS3Half);
+                for (std::size_t i = 0; i < kRadQuatS3Base; ++i) {
+                    quat_s3[i] = (static_cast<float>(i) - static_cast<float>(kRadQuatS3Half)) * kStep;
                 }
             }
         };
@@ -87,6 +94,94 @@ namespace geosun::splat::io {
         [[nodiscard]] const RadDecodeLuts& decode_luts() noexcept {
             static const RadDecodeLuts kLuts;
             return kLuts;
+        }
+
+        inline void encode_smallest3_quat(
+            const float rot[4],
+            std::uint8_t& out_q0,
+            std::uint8_t& out_q1,
+            std::uint8_t& out_q2) noexcept {
+            float q[4] = {rot[0], rot[1], rot[2], rot[3]};
+            const bool rot_finite =
+                std::isfinite(q[0]) && std::isfinite(q[1]) && std::isfinite(q[2]) && std::isfinite(q[3]);
+            const float n = rot_finite
+                                ? std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+                                : 0.0f;
+            if (n > 1e-8f && std::isfinite(n)) {
+                const float inv = 1.0f / n;
+                for (int k = 0; k < 4; ++k) {
+                    q[k] *= inv;
+                }
+            } else {
+                q[0] = 1.0f;
+                q[1] = 0.0f;
+                q[2] = 0.0f;
+                q[3] = 0.0f;
+            }
+            std::uint32_t max_idx = 0u;
+            float max_abs = std::abs(q[0]);
+            for (std::uint32_t k = 1u; k < 4u; ++k) {
+                const float a = std::abs(q[k]);
+                if (a > max_abs) {
+                    max_abs = a;
+                    max_idx = k;
+                }
+            }
+            if (q[max_idx] < 0.0f) {
+                for (int k = 0; k < 4; ++k) {
+                    q[k] = -q[k];
+                }
+            }
+            constexpr float kScale = static_cast<float>(kRadQuatS3Half) / kRadQuatInvSqrt2;
+            std::uint32_t c[3]{};
+            int dst = 0;
+            for (std::uint32_t k = 0u; k < 4u; ++k) {
+                if (k == max_idx) {
+                    continue;
+                }
+                const float v = std::clamp(q[k], -kRadQuatInvSqrt2, kRadQuatInvSqrt2);
+                const long idx = std::lround(v * kScale + static_cast<float>(kRadQuatS3Half));
+                c[dst++] = static_cast<std::uint32_t>(
+                    std::clamp<long>(idx, 0L, static_cast<long>(kRadQuatS3Base - 1u)));
+            }
+            const std::uint32_t packed =
+                (max_idx << 22u) | (c[0] + kRadQuatS3Base * (c[1] + kRadQuatS3Base * c[2]));
+            out_q0 = static_cast<std::uint8_t>(packed & 0xFFu);
+            out_q1 = static_cast<std::uint8_t>((packed >> 8u) & 0xFFu);
+            out_q2 = static_cast<std::uint8_t>((packed >> 16u) & 0xFFu);
+        }
+
+        inline void decode_smallest3_quat(
+            const std::uint8_t q0,
+            const std::uint8_t q1,
+            const std::uint8_t q2,
+            const RadDecodeLuts& luts,
+            float out_rot[4]) noexcept {
+            const std::uint32_t packed =
+                static_cast<std::uint32_t>(q0) |
+                (static_cast<std::uint32_t>(q1) << 8u) |
+                (static_cast<std::uint32_t>(q2) << 16u);
+            const std::uint32_t max_idx = packed >> 22u;
+            const std::uint32_t rem = packed & 0x3FFFFFu;
+            const std::uint32_t c0 = rem % kRadQuatS3Base;
+            const std::uint32_t t1 = rem / kRadQuatS3Base;
+            const std::uint32_t c1 = t1 % kRadQuatS3Base;
+            const std::uint32_t c2 = std::min<std::uint32_t>(t1 / kRadQuatS3Base, kRadQuatS3Base - 1u);
+            float comp[3] = {luts.quat_s3[c0], luts.quat_s3[c1], luts.quat_s3[c2]};
+            const float sum2 = comp[0] * comp[0] + comp[1] * comp[1] + comp[2] * comp[2];
+            float largest = 0.0f;
+            if (sum2 <= 1.0f) {
+                largest = std::sqrt(1.0f - sum2);
+            } else {
+                const float inv_n = 1.0f / std::sqrt(sum2);
+                comp[0] *= inv_n;
+                comp[1] *= inv_n;
+                comp[2] *= inv_n;
+            }
+            int src = 0;
+            for (std::uint32_t k = 0u; k < 4u; ++k) {
+                out_rot[k] = (k == max_idx) ? largest : comp[src++];
+            }
         }
 
     } // namespace
@@ -185,22 +280,7 @@ namespace geosun::splat::io {
             q.b = static_cast<std::uint8_t>(std::lround(std::clamp(0.5f + kShC0 * finite_or(s.f_dc[2], 0.0f), 0.0f, 1.0f) * 255.0f));
             q.a = static_cast<std::uint8_t>(std::lround(std::clamp(sigmoid_f(finite_or(s.opacity, -10.0f)), 0.0f, 1.0f) * 255.0f));
 
-            // Canonicalize quaternion (w, x, y, z) to unit length with w >= 0.
-            float qw = s.rot[0], qx = s.rot[1], qy = s.rot[2], qz = s.rot[3];
-            const bool rot_finite =
-                std::isfinite(qw) && std::isfinite(qx) && std::isfinite(qy) && std::isfinite(qz);
-            const float n = rot_finite ? std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz) : 0.0f;
-            if (n > 1e-8f && std::isfinite(n)) {
-                const float inv = (qw < 0.0f) ? (-1.0f / n) : (1.0f / n);
-                qx *= inv;
-                qy *= inv;
-                qz *= inv;
-            } else {
-                qx = qy = qz = 0.0f;
-            }
-            q.qx = quant_u8(qx, -1.0f, 1.0f);
-            q.qy = quant_u8(qy, -1.0f, 1.0f);
-            q.qz = quant_u8(qz, -1.0f, 1.0f);
+            encode_smallest3_quat(s.rot, q.q0, q.q1, q.q2);
         }
     }
 
@@ -212,6 +292,7 @@ namespace geosun::splat::io {
         constexpr double kInvU16 = 1.0 / 65535.0;
         constexpr float kInvU8 = 1.0f / 255.0f;
         const float ls_span = page_hdr.log_scale_max - page_hdr.log_scale_min;
+        const auto& luts = decode_luts();
 
         for (std::size_t i = 0; i < src.size(); ++i) {
             const auto& q = src[i];
@@ -227,16 +308,7 @@ namespace geosun::splat::io {
             d.f_dc[2] = (static_cast<float>(q.b) * kInvU8 - 0.5f) / kShC0;
             d.opacity = logit_f(static_cast<float>(q.a) * kInvU8);
 
-            const float qx = static_cast<float>(q.qx) * kInvU8 * 2.0f - 1.0f;
-            const float qy = static_cast<float>(q.qy) * kInvU8 * 2.0f - 1.0f;
-            const float qz = static_cast<float>(q.qz) * kInvU8 * 2.0f - 1.0f;
-            const float w2 = std::max(0.0f, 1.0f - qx * qx - qy * qy - qz * qz);
-            const float qw = std::sqrt(w2);
-            const float inv_n = 1.0f / std::max(1e-6f, std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz));
-            d.rot[0] = qw * inv_n;
-            d.rot[1] = qx * inv_n;
-            d.rot[2] = qy * inv_n;
-            d.rot[3] = qz * inv_n;
+            decode_smallest3_quat(q.q0, q.q1, q.q2, luts, d.rot);
         }
     }
 
@@ -551,22 +623,7 @@ namespace geosun::splat::io {
 
             out_opacs[i] = luts.opacity[q.a];
 
-            const float qx = luts.quat_comp[q.qx];
-            const float qy = luts.quat_comp[q.qy];
-            const float qz = luts.quat_comp[q.qz];
-            const float xyz2 = qx * qx + qy * qy + qz * qz;
-            if (xyz2 <= 1.0f) {
-                out_rots[i4 + 0u] = std::sqrt(1.0f - xyz2);
-                out_rots[i4 + 1u] = qx;
-                out_rots[i4 + 2u] = qy;
-                out_rots[i4 + 3u] = qz;
-            } else {
-                const float inv_n = 1.0f / std::sqrt(xyz2);
-                out_rots[i4 + 0u] = 0.0f;
-                out_rots[i4 + 1u] = qx * inv_n;
-                out_rots[i4 + 2u] = qy * inv_n;
-                out_rots[i4 + 3u] = qz * inv_n;
-            }
+            decode_smallest3_quat(q.q0, q.q1, q.q2, luts, &out_rots[i4]);
         }
         return n;
     }

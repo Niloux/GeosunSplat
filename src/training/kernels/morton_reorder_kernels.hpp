@@ -23,8 +23,10 @@ namespace geosun::splat::training::kernels {
         void* scratch = nullptr,
         std::size_t scratch_bytes = 0);
 
-    /// Decode joint packed rows under source 256-splat bounds, write dest packed
+    /// Decode joint packed rows under source block bounds, write dest packed
     /// with freshly reduced dest-block bounds. src/dst packed must not alias.
+    /// `n_prims` is the destination row count; `src_n_prims` defaults to
+    /// `n_prims` (square permutation) and can be larger for compaction gathers.
     void launch_joint_permute_contiguous(
         const std::uint8_t* src_packed,
         const float* src_bounds,
@@ -34,7 +36,8 @@ namespace geosun::splat::training::kernels {
         int n_prims,
         int n_attr,
         int bits,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        int src_n_prims = -1);
 
     /// Same for float4-swizzled SH moment cells (8-bit joint).
     void launch_joint_permute_shN(

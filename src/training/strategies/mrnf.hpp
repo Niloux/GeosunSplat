@@ -58,6 +58,10 @@ class MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Te
 class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
 class MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
 class MRNFStrategyTest_CheckpointRoundTripPreservesDensificationCycleStatsAndRenderedOnlyDecay_Test;
+class MRNFStrategyTest_CompactSplatsPreservesJointAdamMomentsForTailSurvivors_Test;
+class MRNFStrategyTest_FillFreeSlotsResetsReusedJointAdamMomentsAfterDcReg_Test;
+class MRNFStrategyTest_ExchangeWindowPeakSumFp32PreventsSaturationBiasAndUlpStagnation_Test;
+class MRNFStrategyTest_ScaleDecayRespectsRenderedOnlyAndFreeMask_Test;
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
@@ -220,6 +224,10 @@ namespace geosun::splat::training {
         friend class ::MRNFStrategyTest_NoiseStride4FlushesAndScalesAmplitude_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelope_Test;
         friend class ::Phase1PhotometricTest_MrnfCameraFreeSpaceEnvelopeTightSpotDoesNotCrushWideCorridor_Test;
+        friend class ::MRNFStrategyTest_CompactSplatsPreservesJointAdamMomentsForTailSurvivors_Test;
+        friend class ::MRNFStrategyTest_FillFreeSlotsResetsReusedJointAdamMomentsAfterDcReg_Test;
+        friend class ::MRNFStrategyTest_ExchangeWindowPeakSumFp32PreventsSaturationBiasAndUlpStagnation_Test;
+        friend class ::MRNFStrategyTest_ScaleDecayRespectsRenderedOnlyAndFreeMask_Test;
 
         void clear_rendered_support(const geosun::splat::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
@@ -380,7 +388,7 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor _exchange_view_count;         // [N] Float16 faded count of covering views
         geosun::splat::core::Tensor _exchange_window_views;       // [N] Float16 window count of covering views (sat 2048)
         geosun::splat::core::Tensor _exchange_peak_sum;           // [N] Float16 faded summed (coverage * step_peak) over about one pass
-        geosun::splat::core::Tensor _exchange_window_peak_sum;    // [N] Float16 window sum of (coverage * step_peak)
+        geosun::splat::core::Tensor _exchange_window_peak_sum;    // [N] Float32 window sum of (coverage * step_peak)
         geosun::splat::core::Tensor _exchange_cov_sq_sum;         // [N] Float32 faded summed coverage^2 for contraharmonic effective area
         geosun::splat::core::Tensor _exchange_window_cov_sq;      // [N] Float32 window sum of coverage^2
         geosun::splat::core::Tensor _exchange_free_before_growth; // free slots right before growth

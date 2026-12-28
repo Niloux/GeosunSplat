@@ -39,7 +39,7 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t N,
         __half* __restrict__ coverage_views,
         const float* __restrict__ step_blend_peak,
-        __half* __restrict__ coverage_peak_sum,
+        float* __restrict__ coverage_peak_sum,
         float* __restrict__ coverage_sq_sum) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
@@ -69,7 +69,7 @@ namespace geosun::splat::training::mrnf_strategy {
         __half* coverage_views,
         void* stream,
         const float* step_blend_peak,
-        __half* coverage_peak_sum,
+        float* coverage_peak_sum,
         float* coverage_sq_sum) {
         if (N == 0)
             return;
@@ -90,7 +90,7 @@ namespace geosun::splat::training::mrnf_strategy {
         size_t vis_count,
         __half* __restrict__ coverage_views,
         const float* __restrict__ step_blend_peak,
-        __half* __restrict__ coverage_peak_sum,
+        float* __restrict__ coverage_peak_sum,
         float* __restrict__ coverage_sq_sum) {
 
         const size_t tid = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
@@ -125,7 +125,7 @@ namespace geosun::splat::training::mrnf_strategy {
         __half* coverage_views,
         void* stream,
         const float* step_blend_peak,
-        __half* coverage_peak_sum,
+        float* coverage_peak_sum,
         float* coverage_sq_sum) {
         if (N == 0 || vis_count == 0 || vis_gids == nullptr)
             return;
@@ -208,7 +208,7 @@ namespace geosun::splat::training::mrnf_strategy {
         __half* __restrict__ view_count,
         const __half* __restrict__ window_views,
         __half* __restrict__ peak_sum,
-        const __half* __restrict__ window_peak_sum,
+        const float* __restrict__ window_peak_sum,
         const float keep_imp,
         const float keep_views,
         const float keep_peak,
@@ -220,11 +220,8 @@ namespace geosun::splat::training::mrnf_strategy {
         const float prev_imp = (keep_imp > 0.0f && importance_sum != nullptr)
                                    ? __half2float(importance_sum[i]) * keep_imp
                                    : 0.0f;
-        float wc = (window_coverage != nullptr) ? window_coverage[i] : 0.0f;
-        const float wp = (window_peak_sum != nullptr) ? __half2float(window_peak_sum[i]) : 0.0f;
-        if (isfinite(wp) && wp >= kMrnfFp16Max && isfinite(wc) && wc > kMrnfFp16Max) {
-            wc = kMrnfFp16Max;
-        }
+        const float wc = (window_coverage != nullptr) ? window_coverage[i] : 0.0f;
+        const float wp = (window_peak_sum != nullptr) ? window_peak_sum[i] : 0.0f;
         float new_imp = prev_imp + wc;
 
         const float prev_ps = (keep_peak > 0.0f && peak_sum != nullptr)
@@ -266,7 +263,7 @@ namespace geosun::splat::training::mrnf_strategy {
         __half* view_count,
         const __half* window_views,
         __half* peak_sum,
-        const __half* window_peak_sum,
+        const float* window_peak_sum,
         const float keep_imp,
         const float keep_views,
         const float keep_peak,

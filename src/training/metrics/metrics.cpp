@@ -5,6 +5,7 @@
 #include "metrics.hpp"
 #include "../kernels/depth_loss.hpp"
 #include "../components/corner_wedges.hpp"
+#include "../components/rolling_shutter.hpp"
 #include "../kernels/normal_loss.hpp"
 #include "../rasterization/gsplat_rasterizer.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
@@ -1201,6 +1202,7 @@ namespace geosun::splat::training {
             {"evaluated_cameras", metrics.evaluated_cameras},
             {"rolling_shutter_cameras", metrics.rolling_shutter_cameras},
             {"lpips_skipped_views", metrics.lpips_skipped_views},
+            {"lpips_input_scaling", "identity_01"},
             {"psnr", metrics.psnr},
             {"ssim", metrics.ssim},
             {"lpips", json_metric(metrics.lpips)},
@@ -1657,7 +1659,7 @@ namespace geosun::splat::training {
                                  _lpips_metric->tile_size_for(image_height, image_width), required,
                                  free_bytes, shortfall);
                     } else if (lpips_preflight_ok && size_changed) {
-                        LOG_DEBUG("Eval: LPIPS preflight passed; tile={} required={} free={} bytes",
+                        LOG_DEBUG("Eval: LPIPS preflight passed (input_scaling=identity_01); tile={} required={} free={} bytes",
                                   _lpips_metric->tile_size_for(image_height, image_width), required, free_bytes);
                     }
                     if (!lpips_preflight_ok)
@@ -2159,8 +2161,40 @@ namespace geosun::splat::training {
                             const int render_w = static_cast<int>(r_output.normal.shape()[2]);
                             if (static_cast<int>(prior.shape()[1]) != render_h ||
                                 static_cast<int>(prior.shape()[2]) != render_w) {
-                                prior = geosun::splat::core::lanczos_resize_float_chw(
-                                    prior, render_h, render_w, 2, r_output.normal.stream());
+                                prior = geosun::splat::core::resize_normal_prior(
+                                    prior, render_h, render_w, r_output.normal.stream());
+                            }
+                            if (!_normal_prior_decode.world_space &&
+                                prepared->rolling_shutter_active &&
+                                cam->rolling_shutter().has_value()) {
+                                const auto& rs = *cam->rolling_shutter();
+                                const float rs_rot_sq =
+                                    rs.rotation[0] * rs.rotation[0] +
+                                    rs.rotation[1] * rs.rotation[1] +
+                                    rs.rotation[2] * rs.rotation[2];
+                                if (rs_rot_sq > 1.0e-12f) {
+                                    if (prior.device() != geosun::splat::core::Device::CUDA) {
+                                        prior = prior.cuda();
+                                    }
+                                    if (!prior.is_contiguous()) {
+                                        prior = prior.contiguous();
+                                    }
+                                    const cudaStream_t norm_stream = r_output.normal.stream();
+                                    prior.sync_to_stream(norm_stream);
+                                    geosun::splat::training::kernels::launch_derotate_rolling_shutter_normals(
+                                        prior.ptr<float>(),
+                                        prior.ptr<float>(),
+                                        render_w,
+                                        render_h,
+                                        rs.rotation[0],
+                                        rs.rotation[1],
+                                        rs.rotation[2],
+                                        rs.readout_rows,
+                                        rs.readout_rows ? render_h : render_w,
+                                        0,
+                                        norm_stream);
+                                    prior.set_stream(norm_stream);
+                                }
                             }
                             if (const auto nm = compute_normal_metrics(
                                     r_output.normal, prior, r_output.alpha, headline_pixels)) {
@@ -2220,15 +2254,22 @@ namespace geosun::splat::training {
                         const auto& shutter_motion = cam->rolling_shutter();
                         const bool apply_rs = prepared->rolling_shutter_active && shutter_motion.has_value();
                         for (const auto& observation : observations) {
-                            const float z0 = R[6] * observation.x + R[7] * observation.y +
-                                             R[8] * observation.z + T[2];
-                            if (!std::isfinite(z0) || z0 <= 1.0e-6f) {
-                                continue;
-                            }
                             const float x0 = R[0] * observation.x + R[1] * observation.y +
                                              R[2] * observation.z + T[0];
                             const float y0 = R[3] * observation.x + R[4] * observation.y +
                                              R[5] * observation.z + T[1];
+                            const float z0 = R[6] * observation.x + R[7] * observation.y +
+                                             R[8] * observation.z + T[2];
+                            if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(z0)) {
+                                continue;
+                            }
+                            if (radial_depth) {
+                                if (x0 * x0 + y0 * y0 + z0 * z0 <= 1.0e-12f) {
+                                    continue;
+                                }
+                            } else if (z0 <= 1.0e-6f) {
+                                continue;
+                            }
                             float x = x0;
                             float y = y0;
                             float z = z0;
@@ -2239,13 +2280,23 @@ namespace geosun::splat::training {
                                 const float dx = x0 - s * shutter_motion->displacement[0];
                                 const float dy = y0 - s * shutter_motion->displacement[1];
                                 const float dz = z0 - s * shutter_motion->displacement[2];
-                                const float rx = s * shutter_motion->rotation[0];
-                                const float ry = s * shutter_motion->rotation[1];
-                                const float rz = s * shutter_motion->rotation[2];
-                                x = dx + (ry * dz - rz * dy);
-                                y = dy + (rz * dx - rx * dz);
-                                z = dz + (rx * dy - ry * dx);
-                                if (!std::isfinite(z) || z <= 1.0e-6f) {
+                                const std::array<float, 3> rot_vec = {
+                                    s * shutter_motion->rotation[0],
+                                    s * shutter_motion->rotation[1],
+                                    s * shutter_motion->rotation[2],
+                                };
+                                const auto rotated = rolling_shutter_rotate_vector(rot_vec, {dx, dy, dz});
+                                x = rotated[0];
+                                y = rotated[1];
+                                z = rotated[2];
+                                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                                    continue;
+                                }
+                                if (radial_depth) {
+                                    if (x * x + y * y + z * z <= 1.0e-12f) {
+                                        continue;
+                                    }
+                                } else if (z <= 1.0e-6f) {
                                     continue;
                                 }
                             }

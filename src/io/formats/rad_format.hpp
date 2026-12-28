@@ -26,10 +26,12 @@ namespace geosun::splat::io {
     inline constexpr std::uint32_t kRadDefaultPageSplats = 65'536u;
     inline constexpr std::array<char, 8> kRadFileMagic = {'G', 'S', 'R', 'A', 'D', '0', '0', '1'};
     inline constexpr std::array<char, 8> kRadMetaMagic = {'G', 'S', 'R', 'M', '0', '0', '0', '1'};
-    inline constexpr std::uint32_t kRadFormatVersion = 1u;
+    inline constexpr std::uint32_t kRadFormatVersion = 2u;
 
     // 16-byte quantized Gaussian splat record stored inside Zstd-compressed 64K-splat pages.
     // Positions are quantized relative to each page's double3 `origin` (sub-cm precision at km scale).
+    // Rotations use 24-bit smallest-3 packing (2-bit largest-component index + three base-161
+    // components in [-1/sqrt(2), +1/sqrt(2)] with exact zero at 80; worst-case error <= 1.78 deg).
     struct RadQuantSplat {
         std::uint16_t px = 0;
         std::uint16_t py = 0;
@@ -41,9 +43,9 @@ namespace geosun::splat::io {
         std::uint8_t g = 0;
         std::uint8_t b = 0;
         std::uint8_t a = 0;
-        std::uint8_t qx = 128;
-        std::uint8_t qy = 128;
-        std::uint8_t qz = 128;
+        std::uint8_t q0 = 0xF0u; // Identity (1,0,0,0): max_idx=0, c={80,80,80} -> 0x1FD6F0
+        std::uint8_t q1 = 0xD6u;
+        std::uint8_t q2 = 0x1Fu;
     };
     static_assert(sizeof(RadQuantSplat) == 16u);
     static_assert(std::is_trivially_copyable_v<RadQuantSplat>);

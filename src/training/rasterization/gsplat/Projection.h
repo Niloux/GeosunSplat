@@ -128,7 +128,8 @@ namespace gsplat_lfs {
         uint32_t num_tiles_x,
         uint32_t num_tiles_y,
         const float* chunk_max_log_scale,
-        const uint32_t* d_active_max_r_px_bits);
+        const uint32_t* d_active_max_r_px_bits,
+        float chunk_log_scale_offset);
 
     void launch_scatter_gid_to_vis(
         const int32_t* vis_gids,

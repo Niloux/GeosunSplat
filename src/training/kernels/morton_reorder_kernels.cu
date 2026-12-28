@@ -126,6 +126,7 @@ namespace geosun::splat::training::kernels {
             float* __restrict__ dst_bounds,
             const std::int64_t* __restrict__ perm,
             int n_prims,
+            int src_n_prims,
             int n_attr) {
             using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             constexpr int kJointBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
@@ -140,7 +141,7 @@ namespace geosun::splat::training::kernels {
             float u_min = kInf, u_max = -kInf, s_min = kInf, s_max = -kInf;
             if (in_range) {
                 const std::int64_t src = perm[prim];
-                if (src >= 0 && src < n_prims) {
+                if (src >= 0 && src < src_n_prims) {
                     const float4 src_mm =
                         *reinterpret_cast<const float4*>(src_bounds + 4 * static_cast<int>(src / kJointBS));
                     for (int a = 0; a < n_attr; ++a) {
@@ -169,6 +170,7 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ dst_bounds,
             const std::int64_t* __restrict__ perm,
             int n_prims,
+            int src_n_prims,
             int n_attr) {
             using C = geosun::splat::training::joint_adam::DeviceCodec<BITS>;
             constexpr int kJointBS = geosun::splat::training::joint_adam::kBlockSizeDevice;
@@ -177,7 +179,7 @@ namespace geosun::splat::training::kernels {
                 return;
             }
             const std::int64_t src = perm[prim];
-            if (src < 0 || src >= n_prims) {
+            if (src < 0 || src >= src_n_prims) {
                 return;
             }
             const float4 src_mm =
@@ -443,26 +445,28 @@ namespace geosun::splat::training::kernels {
         int n_prims,
         int n_attr,
         int bits,
-        cudaStream_t stream) {
-        if (n_prims <= 0 || n_attr <= 0 || src_packed == nullptr || dst_packed == nullptr ||
-            src_bounds == nullptr || dst_bounds == nullptr || perm == nullptr) {
+        cudaStream_t stream,
+        int src_n_prims) {
+        const int eff_src_n = (src_n_prims >= 0) ? src_n_prims : n_prims;
+        if (n_prims <= 0 || eff_src_n <= 0 || n_attr <= 0 || src_packed == nullptr ||
+            dst_packed == nullptr || src_bounds == nullptr || dst_bounds == nullptr || perm == nullptr) {
             return;
         }
         stream = resolve_stream(stream);
         const int grid = grid_for_prims(n_prims);
         if (bits == 16) {
             joint_permute_contiguous_bounds_cu<16><<<grid, kThreads, 0, stream>>>(
-                src_packed, src_bounds, dst_bounds, perm, n_prims, n_attr);
+                src_packed, src_bounds, dst_bounds, perm, n_prims, eff_src_n, n_attr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.morton.joint_contig_bounds16");
             joint_permute_contiguous_encode_cu<16><<<grid, kThreads, 0, stream>>>(
-                src_packed, src_bounds, dst_packed, dst_bounds, perm, n_prims, n_attr);
+                src_packed, src_bounds, dst_packed, dst_bounds, perm, n_prims, eff_src_n, n_attr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.morton.joint_contig_encode16");
         } else if (bits == 8) {
             joint_permute_contiguous_bounds_cu<8><<<grid, kThreads, 0, stream>>>(
-                src_packed, src_bounds, dst_bounds, perm, n_prims, n_attr);
+                src_packed, src_bounds, dst_bounds, perm, n_prims, eff_src_n, n_attr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.morton.joint_contig_bounds8");
             joint_permute_contiguous_encode_cu<8><<<grid, kThreads, 0, stream>>>(
-                src_packed, src_bounds, dst_packed, dst_bounds, perm, n_prims, n_attr);
+                src_packed, src_bounds, dst_packed, dst_bounds, perm, n_prims, eff_src_n, n_attr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.morton.joint_contig_encode8");
         } else {
             throw std::runtime_error("joint permute contiguous: bits must be 8 or 16");

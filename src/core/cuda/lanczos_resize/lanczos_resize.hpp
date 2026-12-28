@@ -76,8 +76,10 @@ namespace geosun::splat::core {
         cudaStream_t cuda_stream = nullptr);
 
     // Bilinear prior resampling excludes invalid neighbors and carries validity
-    // with nearest sampling. Depth <= 0/nonfinite and normal norms < 0.5 are
-    // invalid; outputs use zero sentinels and valid normals have unit length.
+    // with nearest sampling; depth resampling also excludes neighbors across >5%
+    // relative depth jumps from the nearest sample to prevent phantom mid-air depths.
+    // Depth <= 0/nonfinite and normal norms < 0.5 are invalid; outputs use zero
+    // sentinels and valid normals have unit length.
     LFS_CORE_API Tensor resize_depth_prior(const Tensor& input, int output_h, int output_w,
                                            cudaStream_t cuda_stream = nullptr);
     LFS_CORE_API Tensor resize_normal_prior(const Tensor& input, int output_h, int output_w,

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <sstream>
 #include <vector>
 
 namespace {
@@ -528,6 +529,188 @@ namespace {
         const auto sum5 = sky_disallowed.fit_parallax_prior_from_views(make_views(true, 255u), false);
         EXPECT_FALSE(sum5.closed_scene);
         EXPECT_FALSE(sky_disallowed.is_closed_black());
+    }
+
+    TEST(SkyboxBoundaryTest, ZeroSkyViewsDoNotAdvanceStepOrInflateFirstActiveStep) {
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training;
+
+        constexpr int kW = 16;
+        constexpr int kH = 16;
+        auto cam = make_pinhole_camera(kW, kH, 16.0f);
+        const auto gt_sky = Tensor::full({3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, 0.85f, Device::CUDA);
+        const auto mask_fg = tensor_from_u8(std::vector<uint8_t>(static_cast<size_t>(kH * kW), 255u), {kH, kW});
+        const auto mask_sky = tensor_from_u8(std::vector<uint8_t>(static_cast<size_t>(kH * kW), 128u), {kH, kW});
+
+        BackgroundSHConfig cfg{};
+        cfg.cubemap_res = 8;
+        BackgroundSH sky_gated(3, cfg);
+        BackgroundSH sky_fresh(3, cfg);
+
+        for (int i = 0; i < 200; ++i) {
+            sky_gated.zero_grad();
+            sky_gated.backward_segment_and_ignore(cam, gt_sky, mask_fg, 1.0f, 0, true);
+            sky_gated.step();
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(sky_gated.step_count(), 0)
+            << "Zero-sky views must not advance BackgroundSH Adam step counter";
+
+        sky_gated.zero_grad();
+        sky_gated.backward_segment_and_ignore(cam, gt_sky, mask_sky, 1.0f, 0, true);
+        sky_gated.step();
+
+        sky_fresh.zero_grad();
+        sky_fresh.backward_segment_and_ignore(cam, gt_sky, mask_sky, 1.0f, 0, true);
+        sky_fresh.step();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        EXPECT_EQ(sky_gated.step_count(), 1);
+        EXPECT_EQ(sky_fresh.step_count(), 1);
+
+        const auto coeffs_gated = sky_gated.coefficient_values();
+        const auto coeffs_fresh = sky_fresh.coefficient_values();
+        ASSERT_EQ(coeffs_gated.size(), coeffs_fresh.size());
+        for (size_t i = 0; i < coeffs_gated.size(); ++i) {
+            EXPECT_NEAR(coeffs_gated[i], coeffs_fresh[i], 1.0e-5f)
+                << "SH coeff " << i << " diverged after 200 zero-sky steps";
+        }
+        const auto cube_gated = sky_gated.cubemap_residual_values();
+        const auto cube_fresh = sky_fresh.cubemap_residual_values();
+        ASSERT_EQ(cube_gated.size(), cube_fresh.size());
+        for (size_t i = 0; i < cube_gated.size(); ++i) {
+            EXPECT_NEAR(cube_gated[i], cube_fresh[i], 1.0e-5f)
+                << "Cubemap texel " << i << " diverged after 200 zero-sky steps";
+        }
+
+        std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+        sky_gated.serialize(ss);
+        ss.seekg(0);
+        BackgroundSH sky_loaded(3, cfg);
+        sky_loaded.adopt(BackgroundSH::deserialize(ss));
+        EXPECT_EQ(sky_loaded.step_count(), 1);
+        const auto coeffs_loaded = sky_loaded.coefficient_values();
+        ASSERT_EQ(coeffs_loaded.size(), coeffs_gated.size());
+        for (size_t i = 0; i < coeffs_loaded.size(); ++i) {
+            EXPECT_NEAR(coeffs_loaded[i], coeffs_gated[i], 1.0e-6f);
+        }
+
+        // Adopting a checkpoint with step=50 must upload device_step_=50, stay at 50 across
+        // zero-sky steps, advance to 51 on the next active sky view, and serialize 51.
+        ss.clear();
+        ss.seekg(0);
+        auto resumed_state = BackgroundSH::deserialize(ss);
+        resumed_state.step = 50;
+        BackgroundSH sky_resumed(3, cfg);
+        sky_resumed.adopt(std::move(resumed_state));
+        EXPECT_EQ(sky_resumed.step_count(), 50);
+        for (int i = 0; i < 10; ++i) {
+            sky_resumed.zero_grad();
+            sky_resumed.backward_segment_and_ignore(cam, gt_sky, mask_fg, 1.0f, 0, true);
+            sky_resumed.step();
+        }
+        EXPECT_EQ(sky_resumed.step_count(), 50);
+        sky_resumed.zero_grad();
+        sky_resumed.backward_segment_and_ignore(cam, gt_sky, mask_sky, 1.0f, 0, true);
+        sky_resumed.step();
+        EXPECT_EQ(sky_resumed.step_count(), 51);
+        std::stringstream ss2(std::ios::in | std::ios::out | std::ios::binary);
+        sky_resumed.serialize(ss2);
+        ss2.seekg(0);
+        BackgroundSH sky_resumed_loaded(3, cfg);
+        sky_resumed_loaded.adopt(BackgroundSH::deserialize(ss2));
+        EXPECT_EQ(sky_resumed_loaded.step_count(), 51);
+    }
+
+    TEST(SkyboxBoundaryTest, ParallaxInitRetainsWideFisheyeSkyPast180Degrees) {
+        constexpr int kW = 64;
+        constexpr int kH = 64;
+        constexpr int kViews = 6;
+        constexpr double kPi = 3.14159265358979323846;
+        constexpr double kF = 12.0;
+        constexpr double kCx = 32.0;
+        constexpr double kCy = 32.0;
+
+        auto make_fisheye_views = [&](const bool distorted, const bool only_wrapped_corner) {
+            std::vector<geosun::splat::training::ParallaxViewInput> views;
+            views.reserve(kViews);
+            for (int v = 0; v < kViews; ++v) {
+                const double a = 2.0 * kPi * static_cast<double>(v) / static_cast<double>(kViews);
+                geosun::splat::training::ParallaxViewInput view;
+                view.rotation_w2c = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+                view.cam_center = {2.0 * std::cos(a), 0.0, 2.0 * std::sin(a)};
+                view.fx = kF;
+                view.fy = kF;
+                view.cx = kCx;
+                view.cy = kCy;
+                view.model = static_cast<int>(geosun::splat::core::CameraModelType::FISHEYE);
+                view.has_distortion = distorted;
+                if (distorted) {
+                    view.radial[0] = -0.02;
+                    view.radial[1] = 0.002;
+                }
+                view.width = kW;
+                view.height = kH;
+                view.rgb_hwc.resize(static_cast<size_t>(kW * kH * 3), 0.2f);
+                view.mask_u8.assign(static_cast<size_t>(kW * kH), 255u);
+                for (int y = 0; y < kH; ++y) {
+                    for (int x = 0; x < kW; ++x) {
+                        const double u = (static_cast<double>(x) + 0.5 - kCx) / kF;
+                        const double vv = (static_cast<double>(y) + 0.5 - kCy) / kF;
+                        const double r_norm = std::hypot(u, vv);
+                        const size_t idx = static_cast<size_t>(y * kW + x);
+                        const size_t base = idx * 3u;
+                        bool is_sky = false;
+                        if (only_wrapped_corner) {
+                            // Strictly beyond pi (>180 deg half-angle): must be rejected to prevent antipodal wrap.
+                            is_sky = (r_norm > kPi + 0.10);
+                        } else {
+                            // Upper-hemisphere peripheral ring in [92 deg, 108 deg] (~184-216 deg FOV):
+                            // strictly above old 0.49*pi (88.2 deg) cutoff, well inside a real >180 deg fisheye.
+                            const double r_lo = 92.0 * kPi / 180.0;
+                            const double r_hi = 108.0 * kPi / 180.0;
+                            is_sky = (vv < -0.2 && r_norm >= r_lo && r_norm <= r_hi);
+                        }
+                        if (is_sky) {
+                            view.mask_u8[idx] = 128u;
+                            view.rgb_hwc[base + 0] = 0.85f;
+                            view.rgb_hwc[base + 1] = 0.90f;
+                            view.rgb_hwc[base + 2] = 0.98f;
+                        } else if (r_norm > 110.0 * kPi / 180.0) {
+                            view.mask_u8[idx] = 0u;
+                        }
+                    }
+                }
+                views.push_back(std::move(view));
+            }
+            return views;
+        };
+
+        geosun::splat::training::BackgroundSHConfig cfg{};
+        cfg.cubemap_res = 0;
+
+        // 1) Distorted >180 deg fisheye retains peripheral sky ring past 88.2 deg.
+        geosun::splat::training::BackgroundSH sky_dist(3, cfg);
+        const auto sum_dist = sky_dist.fit_parallax_prior_from_views(make_fisheye_views(true, false));
+        EXPECT_FALSE(sum_dist.closed_scene)
+            << "Distorted >180 deg fisheye peripheral sky ring was discarded by 0.49*pi cutoff";
+        EXPECT_FALSE(sky_dist.is_closed_black());
+        EXPECT_GT(sum_dist.stage2_bins, 0);
+
+        // 2) Undistorted equidistant >180 deg fisheye retains peripheral sky ring past 88.2 deg.
+        geosun::splat::training::BackgroundSH sky_eq(3, cfg);
+        const auto sum_eq = sky_eq.fit_parallax_prior_from_views(make_fisheye_views(false, false));
+        EXPECT_FALSE(sum_eq.closed_scene)
+            << "Undistorted equidistant >180 deg fisheye peripheral sky ring was discarded";
+        EXPECT_FALSE(sky_eq.is_closed_black());
+        EXPECT_GT(sum_eq.stage2_bins, 0);
+
+        // 3) Undistorted equidistant corners beyond pi (antipodal wrap) remain rejected.
+        geosun::splat::training::BackgroundSH sky_wrap(3, cfg);
+        const auto sum_wrap = sky_wrap.fit_parallax_prior_from_views(make_fisheye_views(false, true));
+        EXPECT_TRUE(sum_wrap.closed_scene)
+            << "Undistorted equidistant pixels past pi wrapped around antipode and leaked into sky bins";
+        EXPECT_TRUE(sky_wrap.is_closed_black());
     }
 
 } // namespace

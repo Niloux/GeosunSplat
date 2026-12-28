@@ -188,6 +188,25 @@ namespace geosun::splat::training {
             grid_ptr, rgb_chw.ptr<float>(), config_.height, config_.width, h, w, stream);
     }
 
+    void CameraVeilingGlare::subtract_in_place(geosun::splat::core::Tensor& rgb_chw, const int cam_slot) const {
+        if (cam_slot < 0 || cam_slot >= num_cameras_)
+            return;
+        assert(rgb_chw.is_valid() && rgb_chw.ndim() == 3 && rgb_chw.shape()[0] == 3 &&
+               rgb_chw.is_contiguous() &&
+               rgb_chw.device() == geosun::splat::core::Device::CUDA &&
+               rgb_chw.dtype() == geosun::splat::core::DataType::Float32);
+        const int h = static_cast<int>(rgb_chw.shape()[1]);
+        const int w = static_cast<int>(rgb_chw.shape()[2]);
+        const cudaStream_t cur = geosun::splat::core::getCurrentCUDAStream();
+        const cudaStream_t stream = cur ? cur : rgb_chw.stream();
+        rgb_chw.sync_to_stream(stream);
+        grid_.sync_to_stream(stream);
+        const float* grid_ptr = grid_.ptr<float>() + static_cast<size_t>(cam_slot) * slice_elems_;
+        kernels::launch_veiling_glare_subtract_chw(
+            grid_ptr, rgb_chw.ptr<float>(), config_.height, config_.width, h, w, stream);
+        rgb_chw.set_stream(stream);
+    }
+
     void CameraVeilingGlare::backward(const geosun::splat::core::Tensor& grad_rgb_chw, const int cam_slot) {
         if (frozen_) {
             throw std::logic_error("CameraVeilingGlare::backward: cannot accumulate gradients on frozen glare field");

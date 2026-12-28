@@ -20,6 +20,7 @@
 #include "training/kernels/mask_preprocess.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
 #include "training/kernels/normal_loss.hpp"
+#include "training/kernels/ssim.cuh"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/gsplat/GeometryFeatures.h"
 #include "training/rasterization/gsplat/Ops.h"
@@ -4469,5 +4470,107 @@ TEST(Phase1PhotometricTest, PpispSaturatedHighlightSteAllowsCourtyardLiftAndDark
         }
         const double mean_l1 = l1_sum / static_cast<double>(out_v.size());
         EXPECT_LT(mean_l1, 0.02) << "Bright white wall drifted or blew out (L1=" << mean_l1 << ")";
+    }
+}
+
+TEST(Phase1PhotometricTest, MaskedFusedSSIMBrightIsolatedPixelFiniteAndMatchesFD) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
+
+    constexpr int kH = 16;
+    constexpr int kW = 16;
+    std::vector<float> mask_h(static_cast<size_t>(kH * kW), 0.0f);
+    mask_h[8 * kW + 8] = 1.0f; // single isolated kept pixel -> inv_window ~= 15.26
+    const Tensor mask = Tensor::from_vector(mask_h, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+
+    // 1) Bright unclamped isolated pixel: previously overflowed FP16 dm_dmu1 (> 65504 -> Inf/NaN),
+    //    and high constant brightness (e.g. 250.7f / 1024.3f) suffered FP32 covariance cancellation
+    //    violating Cauchy-Schwarz and overflowing FP16 dm_dsigma1_sq to +/-Inf.
+    {
+        MaskedFusedL1SSIMWorkspace ws;
+        const std::array<std::pair<float, float>, 4> bright_pairs = {{
+            {8.0f, 1.5f},
+            {60.0f, 1.0f},
+            {250.7f, 250.7f},
+            {1024.3f, 1024.3f},
+        }};
+        for (const auto& [p_val, g_val] : bright_pairs) {
+            const Tensor pred = Tensor::full({1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, p_val, Device::CUDA);
+            const Tensor gt = Tensor::full({1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, g_val, Device::CUDA);
+            auto [loss, ctx] = masked_fused_l1_ssim_forward(pred, gt, mask, 0.2f, ws);
+            const Tensor grad = masked_fused_l1_ssim_backward(ctx, ws);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            const float loss_val = loss.cpu().item<float>();
+            EXPECT_TRUE(std::isfinite(loss_val)) << "Non-finite loss at p=" << p_val << " g=" << g_val;
+            if (p_val == g_val) {
+                EXPECT_NEAR(loss_val, 0.0f, 1.0e-3f) << "Identical bright isolated pixel loss drifted at v=" << p_val;
+            }
+            for (float g : grad.cpu().contiguous().to_vector()) {
+                ASSERT_TRUE(std::isfinite(g))
+                    << "Masked fused L1+SSIM backward produced non-finite gradient at p=" << p_val << " g=" << g_val;
+            }
+        }
+    }
+
+    // 2) Finite-difference parity on textured small masked patch (verifies 1/16 forward & *16 backward parity).
+    {
+        MaskedFusedL1SSIMWorkspace ws;
+        std::vector<float> mask2_h(static_cast<size_t>(kH * kW), 0.0f);
+        mask2_h[8 * kW + 8] = 1.0f;
+        mask2_h[8 * kW + 9] = 1.0f;
+        const Tensor mask2 = Tensor::from_vector(mask2_h, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+
+        std::vector<float> p_base(3u * kH * kW, 0.4f);
+        std::vector<float> g_base(3u * kH * kW, 0.3f);
+        p_base[8 * kW + 8] = 1.6f;
+        p_base[8 * kW + 9] = 0.5f;
+        g_base[8 * kW + 8] = 0.9f;
+        g_base[8 * kW + 9] = 0.2f;
+        const Tensor pred = Tensor::from_vector(p_base, {1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+        const Tensor gt = Tensor::from_vector(g_base, {1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+        auto [loss0, ctx0] = masked_fused_l1_ssim_forward(pred, gt, mask2, 0.2f, ws);
+        const Tensor grad = masked_fused_l1_ssim_backward(ctx0, ws);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto grad_v = grad.cpu().contiguous().to_vector();
+        const float analytic = grad_v[8 * kW + 8];
+        EXPECT_TRUE(std::isfinite(analytic));
+
+        constexpr float kEps = 1.0e-3f;
+        std::vector<float> p_plus = p_base;
+        std::vector<float> p_minus = p_base;
+        p_plus[8 * kW + 8] += kEps;
+        p_minus[8 * kW + 8] -= kEps;
+        auto [lp, ctxp] = masked_fused_l1_ssim_forward(
+            Tensor::from_vector(p_plus, {1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA),
+            gt, mask2, 0.2f, ws);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float lp_val = lp.cpu().item<float>();
+        auto [lm, ctxm] = masked_fused_l1_ssim_forward(
+            Tensor::from_vector(p_minus, {1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA),
+            gt, mask2, 0.2f, ws);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float lm_val = lm.cpu().item<float>();
+        const float fd = (lp_val - lm_val) / (2.0f * kEps);
+        EXPECT_NEAR(analytic, fd, 2.0e-3f) << "Masked fused SSIM gradient must match finite difference";
+    }
+
+    // 3) Constant bright field: FP32 out1 - mu1^2 cancellation must not make variance negative.
+    {
+        MaskedFusedL1SSIMWorkspace ws;
+        const Tensor all_ones = Tensor::ones({static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+        for (const float bright : {64.1f, 250.7f, 1024.3f}) {
+            const Tensor pred = Tensor::full({1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, bright, Device::CUDA);
+            auto [loss, ctx] = masked_fused_l1_ssim_forward(pred, pred, all_ones, 0.2f, ws);
+            const Tensor grad = masked_fused_l1_ssim_backward(ctx, ws);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float loss_val = loss.cpu().item<float>();
+            EXPECT_TRUE(std::isfinite(loss_val));
+            EXPECT_GE(loss_val, -1.0e-3f);
+            EXPECT_LE(loss_val, 1.0e-2f) << "Identical bright constant fields must have ~0 loss at v=" << bright;
+            for (float g : grad.cpu().contiguous().to_vector()) {
+                EXPECT_TRUE(std::isfinite(g));
+            }
+        }
     }
 }

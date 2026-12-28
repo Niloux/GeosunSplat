@@ -8,6 +8,7 @@
 #include "core/tensor.hpp"
 #include "adam_api.h"
 #include "training/dataset.hpp"
+#include "training/joint_adam_codec.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/gut_regularization.cuh"
 #include "training/kernels/mrnf_kernels.hpp"
@@ -2356,7 +2357,8 @@ TEST(MRNFStrategyTest, Fp16ResidentStatsCompactionSaturationOverflowGuardAndLega
     // 3) Scale-invariant overflow guard in update_exchange_importance() AND single-window
     //    window_peak_sum saturation at 65504:
     //    - Row 0: imp = 100000 (> FP16 max 65504), w_peak = 0.25 (peak_sum = 25000) -> rescale to imp=65504, ps/imp=0.25.
-    //    - Row 2: single-window peak_sum = 80000 * 1.0 (> 65504) -> clamped safely to 65504 with zero Inf and valid w_peak.
+    //    - Row 2: single-window peak_sum = 80000 * 1.0 (> 65504) -> preserved exactly in FP32
+    //      _exchange_window_peak_sum and safely rescaled when archived into FP16 _exchange_peak_sum.
     std::vector<float> info(4 * N, 0.0f);
     info[0] = 50000.0f; // view 1 coverage
     info[1] = 10.0f;
@@ -2365,10 +2367,10 @@ TEST(MRNFStrategyTest, Fp16ResidentStatsCompactionSaturationOverflowGuardAndLega
     mrnf._step_blend_peak.copy_from(Tensor::from_vector({0.25f, 0.80f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f}, {N}, Device::CUDA));
     mrnf.fold_step_error(1);
     EXPECT_EQ(mrnf._exchange_window_views.dtype(), DataType::Float16);
-    EXPECT_EQ(mrnf._exchange_window_peak_sum.dtype(), DataType::Float16);
+    EXPECT_EQ(mrnf._exchange_window_peak_sum.dtype(), DataType::Float32);
     const auto wps_h = mrnf._exchange_window_peak_sum.cpu().to_vector();
     EXPECT_TRUE(std::isfinite(wps_h[2]));
-    EXPECT_FLOAT_EQ(wps_h[2], 65504.0f);
+    EXPECT_FLOAT_EQ(wps_h[2], 80000.0f);
     // Add a second view with another 50000 coverage and peak 0.25 -> total window coverage = 100000, peak_sum = 25000.
     auto info2 = splats._densification_info.cpu().to_vector();
     info2[0] = 50000.0f;
@@ -2543,4 +2545,326 @@ TEST(MRNFStrategyTest, NoiseStride4FlushesAndScalesAmplitude) {
     mrnf.maybe_inject_noise(/*iter=*/20, 300000u, /*refining_this_iter=*/false);
     EXPECT_EQ(mrnf._pending_noise_steps, 0);
     EXPECT_EQ(splats.means().cpu().to_vector(), before_zero);
+}
+
+TEST(MRNFStrategyTest, CompactSplatsPreservesJointAdamMomentsForTailSurvivors) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t kN = 64;
+    auto splats = make_test_splats(kN);
+    MRNF mrnf(splats);
+
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 128;
+    opt.iterations = 1000;
+    opt.sb_lobes = 0;
+    opt.dc_reg = 0.0f;
+    mrnf.initialize(opt);
+    ASSERT_NE(mrnf._optimizer, nullptr);
+
+    auto decode_row0_cell = [&](const ParamType pt, const size_t row) -> std::pair<float, float> {
+        const auto* st = mrnf._optimizer->get_state(pt);
+        EXPECT_NE(st, nullptr);
+        if (!st || !st->is_joint() || !st->exp_avg.is_valid() || !st->joint_bounds.is_valid()) {
+            return {0.0f, 0.0f};
+        }
+        const int bpc = joint_adam::bytes_per_cell(st->joint_bits);
+        const int n_attr = static_cast<int>(st->exp_avg.size(1)) / bpc;
+        const Tensor packed_cpu = st->exp_avg.cpu().contiguous();
+        const Tensor bounds_cpu = st->joint_bounds.cpu().contiguous();
+        const auto* packed = packed_cpu.ptr<uint8_t>();
+        const auto* bounds = bounds_cpu.ptr<float>();
+        const size_t blk = row / static_cast<size_t>(joint_adam::kBlockSize);
+        const float umin = bounds[4 * blk + 0];
+        const float umax = bounds[4 * blk + 1];
+        const float smin = bounds[4 * blk + 2];
+        const float smax = bounds[4 * blk + 3];
+        float g1 = 0.0f, g2 = 0.0f;
+        const size_t cell = row * static_cast<size_t>(n_attr);
+        if (st->joint_bits == 16) {
+            joint_adam::Codec<16>::decode_g1g2(packed, cell, umin, umax, smin, smax, g1, g2);
+        } else {
+            joint_adam::Codec<8>::decode_g1g2(packed, cell, umin, umax, smin, smax, g1, g2);
+        }
+        return {g1, g2};
+    };
+
+    static constexpr ParamType kJointParams[] = {
+        ParamType::Means, ParamType::Sh0, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity};
+
+    mrnf._optimizer->allocate_gradients(kN);
+    for (int step = 1; step <= 12; ++step) {
+        for (const auto pt : kJointParams) {
+            mrnf._optimizer->get_grad(pt).fill_(0.05f);
+        }
+        mrnf._optimizer->step(step);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    constexpr size_t kOldRow = 40; // tail survivor with index >= new_size (32)
+    constexpr size_t kNewRow = kOldRow - 32;
+    std::array<std::pair<float, float>, 5> before_mv{};
+    for (size_t i = 0; i < 5; ++i) {
+        before_mv[i] = decode_row0_cell(kJointParams[i], kOldRow);
+        ASSERT_GT(before_mv[i].first, 1.0e-4f) << "param " << i << " must have non-zero m before compact";
+        ASSERT_GT(before_mv[i].second, 1.0e-6f) << "param " << i << " must have non-zero v before compact";
+    }
+
+    // Also exercise cross-stream joint_bounds handoff so compact_splats records stream use safely.
+    cudaStream_t s_exp = nullptr;
+    cudaStream_t s_bnd = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&s_exp, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&s_bnd, cudaStreamNonBlocking), cudaSuccess);
+    for (const auto pt : kJointParams) {
+        if (auto* st = mrnf._optimizer->get_state_mutable(pt)) {
+            st->exp_avg.set_stream(s_exp);
+            st->joint_bounds.set_stream(s_bnd);
+        }
+    }
+
+    std::vector<bool> keep(kN, false);
+    for (size_t i = 32; i < kN; ++i) {
+        keep[i] = true;
+    }
+    Tensor keep_t = Tensor::from_vector(keep, {kN}, Device::CUDA);
+    keep_t.set_stream(s_bnd);
+    mrnf.compact_splats(keep_t);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(s_exp), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(s_bnd), cudaSuccess);
+    ASSERT_EQ(splats.size(), 32);
+
+    for (size_t i = 0; i < 5; ++i) {
+        const auto after_mv = decode_row0_cell(kJointParams[i], kNewRow);
+        EXPECT_NEAR(after_mv.first, before_mv[i].first, std::max(1.0e-4f, 0.05f * std::fabs(before_mv[i].first)))
+            << "compact_splats wiped first moment m for param " << i;
+        EXPECT_NEAR(after_mv.second, before_mv[i].second, std::max(1.0e-6f, 0.08f * std::fabs(before_mv[i].second)))
+            << "compact_splats wiped second moment v for param " << i;
+    }
+}
+
+TEST(MRNFStrategyTest, FillFreeSlotsResetsReusedJointAdamMomentsAfterDcReg) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t kN = 8;
+    auto splats = make_test_splats(kN);
+    // Out-of-bounds SH0 on row 0 so dc_reg will generate non-zero gradients unless soft_delete_rows zeroes it.
+    std::vector<float> sh0_init(kN * 3, 0.0f);
+    sh0_init[0] = 20.0f;
+    sh0_init[1] = 20.0f;
+    sh0_init[2] = 20.0f;
+    splats.sh0().copy_from(Tensor::from_vector(sh0_init, {kN, 1, 3}, Device::CUDA));
+
+    MRNF mrnf(splats);
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 32;
+    opt.iterations = 1000;
+    opt.sb_lobes = 0;
+    opt.dc_reg = 0.05f;
+    mrnf.initialize(opt);
+    ASSERT_NE(mrnf._optimizer, nullptr);
+
+    auto decode_row_v = [&](const ParamType pt, const size_t row) -> float {
+        const auto* st = mrnf._optimizer->get_state(pt);
+        if (!st || !st->is_joint() || !st->exp_avg.is_valid() || !st->joint_bounds.is_valid()) {
+            return -1.0f;
+        }
+        const int bpc = joint_adam::bytes_per_cell(st->joint_bits);
+        const int n_attr = static_cast<int>(st->exp_avg.size(1)) / bpc;
+        const Tensor packed_cpu = st->exp_avg.cpu().contiguous();
+        const Tensor bounds_cpu = st->joint_bounds.cpu().contiguous();
+        const auto* packed = packed_cpu.ptr<uint8_t>();
+        const auto* bounds = bounds_cpu.ptr<float>();
+        const size_t blk = row / static_cast<size_t>(joint_adam::kBlockSize);
+        float max_v = 0.0f;
+        for (int a = 0; a < n_attr; ++a) {
+            float g1 = 0.0f, g2 = 0.0f;
+            const size_t cell = row * static_cast<size_t>(n_attr) + static_cast<size_t>(a);
+            if (st->joint_bits == 16) {
+                joint_adam::Codec<16>::decode_g1g2(
+                    packed, cell, bounds[4 * blk + 0], bounds[4 * blk + 1],
+                    bounds[4 * blk + 2], bounds[4 * blk + 3], g1, g2);
+            } else {
+                joint_adam::Codec<8>::decode_g1g2(
+                    packed, cell, bounds[4 * blk + 0], bounds[4 * blk + 1],
+                    bounds[4 * blk + 2], bounds[4 * blk + 3], g1, g2);
+            }
+            max_v = std::max(max_v, g2);
+        }
+        return max_v;
+    };
+
+    const Tensor del_idx = Tensor::zeros({1}, Device::CUDA, DataType::Int64);
+    mrnf.soft_delete_rows(del_idx);
+
+    // Run optimizer steps with dc_reg active + also inject stale gradients on row 0 to simulate
+    // dense regularizer accumulation while slot 0 sits in _free_mask.
+    mrnf._optimizer->allocate_gradients(kN);
+    for (int step = 1; step <= 4; ++step) {
+        mrnf._optimizer->set_gut_regularization(GutRegularizationConfig{
+            .dc_weight = 0.05f,
+            .dc_max_rgb = 1.0f,
+        });
+        mrnf._optimizer->get_grad(ParamType::Means).fill_(0.05f);
+        mrnf._optimizer->get_grad(ParamType::Sh0).zero_();
+        mrnf._optimizer->get_grad(ParamType::Scaling).fill_(0.05f);
+        mrnf._optimizer->get_grad(ParamType::Rotation).fill_(0.05f);
+        mrnf._optimizer->get_grad(ParamType::Opacity).fill_(0.05f);
+        mrnf._optimizer->step(step);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    // Dead slot 0's sh0 must have been zeroed on soft_delete_rows so dc_reg never dirtied Sh0 moments.
+    EXPECT_FLOAT_EQ(decode_row_v(ParamType::Sh0, 0), 0.0f)
+        << "soft_delete_rows must zero sh0 so dc_reg does not accumulate moments on dead slots";
+
+    // Now reuse free slot 0 for a newborn child: ALL 5 joint-Adam states must reset to zero on slot 0.
+    const Tensor pos = Tensor::zeros({1, 3}, Device::CUDA);
+    const Tensor rot = Tensor::from_vector(std::vector<float>{1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA);
+    const Tensor scl = Tensor::full({1, 3}, -3.0f, Device::CUDA);
+    const Tensor sh0 = Tensor::zeros({1, 1, 3}, Device::CUDA);
+    const Tensor shN = Tensor::empty({1, 0, 3}, Device::CUDA);
+    const Tensor opa = Tensor::zeros({1, 1}, Device::CUDA);
+    const auto [filled_idx, remaining] = mrnf.fill_free_slots_with_data(pos, rot, scl, sh0, shN, opa, 1);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(remaining, 0);
+    ASSERT_EQ(filled_idx.numel(), 1);
+
+    for (const auto pt : {ParamType::Means, ParamType::Sh0, ParamType::Scaling,
+                          ParamType::Rotation, ParamType::Opacity}) {
+        EXPECT_FLOAT_EQ(decode_row_v(pt, 0), 0.0f)
+            << "fill_free_slots_with_data must reset joint-Adam state for reused free slot";
+    }
+}
+
+TEST(MRNFStrategyTest, ExchangeWindowPeakSumFp32PreventsSaturationBiasAndUlpStagnation) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t kN = 4;
+    auto splats = make_test_splats(kN);
+    MRNF mrnf(splats);
+
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 16;
+    opt.iterations = 2000;
+    opt.start_refine = 0;
+    opt.stop_refine = 1500;
+    opt.grow_until_iter = 1200;
+    opt.refine_every = 100;
+    opt.growth_exchange = true;
+    opt.use_error_map = true;
+    mrnf.initialize(opt);
+    mrnf.ensure_peak_rows();
+    mrnf.ensure_densification_info_shape();
+
+    // Case 1 (row 0): 100 views * 3000 px coverage * 0.25 peak -> W_c=300000, W_p=75000, true w_peak=0.25.
+    //   Old FP16 accumulator saturated W_p at 65504 and clamped W_c to 65504, biasing w_peak to 1.0 (4x!).
+    // Case 2 (row 1): 1 view * 40000 px * 0.80 peak (=32000) + 100 views * 5 px * 0.80 peak (+4.0 each = +400).
+    //   Old FP16 accumulator had ULP=32 at 32000 so every +4.0 rounded to 0 (stagnated at 32000).
+    {
+        std::vector<float> info(4 * kN, 0.0f);
+        info[0] = 3000.0f;
+        info[1] = 40000.0f;
+        splats._densification_info.copy_from(Tensor::from_vector(info, {4, kN}, Device::CUDA));
+        mrnf._step_blend_peak.copy_from(Tensor::from_vector({0.25f, 0.80f, 0.0f, 0.0f}, {kN}, Device::CUDA));
+        mrnf.fold_step_error(1);
+    }
+    for (int step = 2; step <= 101; ++step) {
+        auto info = splats._densification_info.cpu().to_vector();
+        info[0] = (step <= 100) ? 3000.0f : 0.0f;
+        info[1] = 5.0f;
+        splats._densification_info.copy_from(Tensor::from_vector(info, {4, kN}, Device::CUDA));
+        mrnf.fold_step_error(step);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_EQ(mrnf._exchange_window_peak_sum.dtype(), DataType::Float32);
+    const auto wps_h = mrnf._exchange_window_peak_sum.cpu().to_vector();
+    EXPECT_NEAR(wps_h[0], 75000.0f, 1.0f)
+        << "Window peak_sum saturated in FP16 instead of accumulating exact 75000";
+    EXPECT_NEAR(wps_h[1], 32400.0f, 1.0f)
+        << "Window peak_sum suffered FP16 ULP stagnation on small-view increments";
+
+    mrnf.update_exchange_importance();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto imp_h = mrnf._exchange_importance_sum.cpu().to_vector();
+    const auto ps_h = mrnf._exchange_peak_sum.cpu().to_vector();
+    EXPECT_FLOAT_EQ(imp_h[0], 65504.0f);
+    EXPECT_NEAR(ps_h[0] / imp_h[0], 0.25f, 2.0e-3f)
+        << "Large semi-occluded floater w_peak was biased above true 0.25";
+    EXPECT_NEAR(ps_h[1] / imp_h[1], 0.80f, 2.0e-3f);
+}
+
+TEST(MRNFStrategyTest, ScaleDecayRespectsRenderedOnlyAndFreeMask) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr size_t kN = 4;
+    auto splats = make_test_splats(kN);
+    splats.opacity_raw().fill_(0.5f);
+    splats.scaling_raw().fill_(-2.0f);
+    MRNF mrnf(splats);
+
+    auto opt = param::OptimizationParameters::mrnf_defaults();
+    opt.max_cap = 16;
+    opt.iterations = 1000;
+    opt.opacity_decay = 0.05f;
+    opt.scale_decay = 0.10f;
+    opt.opacity_decay_rendered_only = true;
+    mrnf.initialize(opt);
+
+    // Soft-delete row 2, then give row 0 and row 2 positive rendered_count while row 1 and row 3 are unrendered.
+    mrnf.soft_delete_rows(Tensor::full({1}, 2.0f, Device::CUDA).to(DataType::Int64));
+    mrnf._rendered_count.copy_from(
+        Tensor::from_vector({2.0f, 0.0f, 5.0f, 0.0f}, {kN}, Device::CUDA).to(DataType::Float16));
+
+    const auto op_before = splats.opacity_raw().cpu().to_vector();
+    const auto sc_before = splats.scaling_raw().cpu().to_vector();
+
+    // 1) opacity_decay_rendered_only = true: only live rendered row 0 decays (both opacity and scale).
+    mrnf.apply_decay(/*iter=*/0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto op_after1 = splats.opacity_raw().cpu().to_vector();
+    const auto sc_after1 = splats.scaling_raw().cpu().to_vector();
+
+    // Row 0 (live, rendered): both opacity and scale decay.
+    EXPECT_LT(op_after1[0], op_before[0] - 0.1f);
+    for (int d = 0; d < 3; ++d) {
+        EXPECT_NEAR(sc_after1[0 * 3 + d], -2.0f + std::log(0.9f), 1e-4f);
+    }
+    // Row 1 (live, unrendered): neither opacity nor scale may decay.
+    EXPECT_FLOAT_EQ(op_after1[1], op_before[1]);
+    for (int d = 0; d < 3; ++d) {
+        EXPECT_FLOAT_EQ(sc_after1[1 * 3 + d], sc_before[1 * 3 + d])
+            << "Unrendered row 1 scale decayed under opacity_decay_rendered_only=true";
+    }
+    // Row 2 (soft-deleted free slot, even with stale rendered_count=5): neither opacity nor scale may decay.
+    EXPECT_FLOAT_EQ(op_after1[2], op_before[2])
+        << "Soft-deleted row 2 opacity was mutated by apply_decay";
+    for (int d = 0; d < 3; ++d) {
+        EXPECT_FLOAT_EQ(sc_after1[2 * 3 + d], sc_before[2 * 3 + d])
+            << "Soft-deleted row 2 scale was mutated by apply_decay";
+    }
+
+    // 2) opacity_decay_rendered_only = false: live unrendered row 3 decays, soft-deleted row 2 stays untouched.
+    opt.opacity_decay_rendered_only = false;
+    mrnf.set_optimization_params(opt);
+    mrnf.apply_decay(/*iter=*/0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto op_after2 = splats.opacity_raw().cpu().to_vector();
+    const auto sc_after2 = splats.scaling_raw().cpu().to_vector();
+    EXPECT_LT(op_after2[3], op_after1[3] - 0.1f);
+    for (int d = 0; d < 3; ++d) {
+        EXPECT_NEAR(sc_after2[3 * 3 + d], -2.0f + std::log(0.9f), 1e-4f);
+    }
+    EXPECT_FLOAT_EQ(op_after2[2], op_before[2])
+        << "Soft-deleted row 2 opacity was mutated when opacity_decay_rendered_only=false";
+    for (int d = 0; d < 3; ++d) {
+        EXPECT_FLOAT_EQ(sc_after2[2 * 3 + d], sc_before[2 * 3 + d])
+            << "Soft-deleted row 2 scale was mutated when opacity_decay_rendered_only=false";
+    }
 }

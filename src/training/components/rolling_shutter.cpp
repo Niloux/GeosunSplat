@@ -326,4 +326,22 @@ namespace geosun::splat::training {
                 readout_pose(motion, rotation, translation, s_of(last_line))};
     }
 
+    std::array<float, 3> rolling_shutter_rotate_vector(
+        const std::array<float, 3>& rot_vec,
+        const std::array<float, 3>& v) {
+        const Mat3 Q = rotation_from_vector({
+            static_cast<double>(rot_vec[0]),
+            static_cast<double>(rot_vec[1]),
+            static_cast<double>(rot_vec[2]),
+        });
+        const double vx = static_cast<double>(v[0]);
+        const double vy = static_cast<double>(v[1]);
+        const double vz = static_cast<double>(v[2]);
+        return {
+            static_cast<float>(Q[0] * vx + Q[1] * vy + Q[2] * vz),
+            static_cast<float>(Q[3] * vx + Q[4] * vy + Q[5] * vz),
+            static_cast<float>(Q[6] * vx + Q[7] * vy + Q[8] * vz),
+        };
+    }
+
 } // namespace geosun::splat::training

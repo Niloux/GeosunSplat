@@ -155,7 +155,7 @@ namespace geosun::splat::training {
 
         [[nodiscard]] int degree() const noexcept { return degree_; }
         [[nodiscard]] int num_coeffs() const noexcept { return (degree_ + 1) * (degree_ + 1); }
-        [[nodiscard]] std::int64_t step_count() const noexcept { return step_; }
+        [[nodiscard]] std::int64_t step_count() const;
         [[nodiscard]] const BackgroundSHConfig& config() const noexcept { return config_; }
         [[nodiscard]] const geosun::splat::core::Tensor& values() const noexcept { return values_; }
         [[nodiscard]] const geosun::splat::core::Tensor& grad() const noexcept { return grad_; }
@@ -181,7 +181,7 @@ namespace geosun::splat::training {
         [[nodiscard]] static DecodedRecord deserialize_record(std::istream& is);
         [[nodiscard]] static State state_from_record(DecodedRecord&& record);
         [[nodiscard]] static State deserialize(std::istream& is);
-        void adopt(State&& state) noexcept;
+        void adopt(State&& state);
 
     private:
         int degree_ = kMaxDegree;
@@ -198,6 +198,7 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor cubemap_grad_;
         geosun::splat::core::Tensor sky_support_;
         geosun::splat::core::Tensor sky_obs_count_;
+        geosun::splat::core::Tensor device_step_;
         std::uint64_t sky_obs_total_pixels_ = 0;
         bool has_sky_obs_gate_ = false;
     };
