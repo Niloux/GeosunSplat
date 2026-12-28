@@ -129,10 +129,11 @@ namespace geosun::splat::io {
         }
         // With 8-bit non-Means joint Adam (22 B/splat saved) and compact AoS geometry grads,
         // safe single-GPU capacity scales at ~2.2M splats per usable GiB above the 2.5 GiB
-        // WDDM/CUDA/rasterizer baseline (8 GiB -> 12.1M, 12 GiB -> 20.9M, >=16 GiB -> 24M cap).
+        // WDDM/CUDA/rasterizer baseline (8 GiB -> 12.1M, 12 GiB -> 20.9M, 16 GiB -> 29.7M,
+        // 24 GiB -> 47.3M, >=32 GiB -> 64M cap).
         return static_cast<uint64_t>(
-            std::llround(std::clamp((vram_gb - 2.5) * 2200000.0, 4000000.0, 24000000.0) / 100000.0) *
-            100000LL);
+            std::llround(std::clamp((vram_gb - 2.5) * 2'200'000.0, 4'000'000.0, 64'000'000.0) / 100'000.0) *
+            100'000LL);
     }
 
     std::expected<void, std::string> apply_scene_bundle_policy(
@@ -322,17 +323,20 @@ namespace geosun::splat::io {
                 : query_training_gpu_vram_gib().value_or(12.0);
         d.single_gpu_max_cap = compute_single_gpu_max_cap(d.vram_gb);
 
-        // Quality-first per-block active splat budget scaled by GPU VRAM:
-        //   <= 8 GiB: keep proven safe 8 GB redline (8 GiB -> 4.0M target / 5.0M max);
-        //   > 8 GiB:  scale smoothly up to 24 GiB+ (12 GiB -> 5.5M / 6.9M; 16 GiB -> 7.0M / 8.8M;
-        //             24 GiB+ -> 10.0M / 12.5M) to reduce block count, seams, and Halo overhead.
+        // Elastic hardware-adaptive per-block active splat budget scaled by GPU VRAM:
+        //   <= 8 GiB: keep proven safe 8 GB redline (8 GiB -> 4.0M target / 5.8M max);
+        //   > 8 GiB:  scale smoothly up to 48+ GiB (12 GiB -> 5.8M / 8.4M; 16 GiB -> 7.6M / 11.0M;
+        //             24 GiB -> 11.2M / 16.2M; 32 GiB -> 14.8M / 21.5M; 48 GiB+ -> 16.0M / 23.2M).
         const double target_raw =
             (d.vram_gb <= 8.0)
-                ? std::clamp((d.vram_gb - 2.5) * 720000.0, 3000000.0, 4000000.0)
-                : std::clamp(4000000.0 + (d.vram_gb - 8.0) * 375000.0, 4000000.0, 10000000.0);
-        d.target_block_splats = static_cast<uint64_t>(std::llround(target_raw / 100000.0) * 100000LL);
-        d.max_block_splats = static_cast<uint64_t>(
-            std::llround((static_cast<double>(d.target_block_splats) * 1.25) / 100000.0) * 100000LL);
+                ? std::clamp((d.vram_gb - 2.5) * 720'000.0, 3'000'000.0, 4'000'000.0)
+                : std::clamp(4'000'000.0 + (d.vram_gb - 8.0) * 450'000.0, 4'000'000.0, 16'000'000.0);
+        d.target_block_splats = static_cast<uint64_t>(std::llround(target_raw / 100'000.0) * 100'000LL);
+        const double max_raw = std::min(static_cast<double>(d.target_block_splats) * 1.45,
+                                        static_cast<double>(d.single_gpu_max_cap) * 0.65);
+        d.max_block_splats = std::max<uint64_t>(
+            static_cast<uint64_t>(std::llround(max_raw / 100'000.0) * 100'000LL),
+            d.target_block_splats + 1'000'000ULL);
 
         const size_t registered =
             bundle.registered_images > 0 ? static_cast<size_t>(bundle.registered_images) : bundle.images.size();

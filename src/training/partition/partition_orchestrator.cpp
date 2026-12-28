@@ -548,16 +548,17 @@ namespace geosun::splat::training::partition {
         cfg.max_block_splats = static_cast<std::size_t>(
             std::max<uint64_t>(cfg.target_block_splats + 500'000ULL, decision.max_block_splats));
 
-        // Stage-1 coarse scaffold stays strictly safe on 8 GB (2.0M) while scaling up to 4.0M
-        // on 16-24 GB GPUs for sharper global geometry and PPISP/Skybox anchoring.
-        const uint64_t s1_from_block = static_cast<uint64_t>(
-            std::llround((static_cast<double>(cfg.target_block_splats) * 0.5) / 100'000.0) * 100'000LL);
-        const uint64_t s1_vram_guard =
-            decision.single_gpu_max_cap > 0u
-                ? std::max<uint64_t>(1'500'000ULL, decision.single_gpu_max_cap / 4u)
-                : 4'000'000ULL;
+        // Stage-1 coarse scaffold scales elastically with GPU VRAM (2.2M on 8 GiB up to 8.0M
+        // on 32+ GiB) for sharper global geometry and PPISP/Skybox anchoring.
+        const uint64_t s1_vram_ref =
+            decision.single_gpu_max_cap > 0u ? decision.single_gpu_max_cap : 32'000'000ULL;
+        const uint64_t s1_cap_raw = static_cast<uint64_t>(
+            std::llround(std::min(static_cast<double>(cfg.target_block_splats) * 0.55,
+                                  static_cast<double>(s1_vram_ref) * 0.25) /
+                         100'000.0) *
+            100'000LL);
         cfg.stage1_max_cap = static_cast<std::size_t>(
-            std::clamp<uint64_t>(std::min(s1_from_block, s1_vram_guard), 1'500'000ULL, 4'000'000ULL));
+            std::clamp<uint64_t>(s1_cap_raw, 1'500'000ULL, 8'000'000ULL));
 
         // Ensure Stage-1 covers at least ~2.5 epochs even on 10k-20k+ image scenes so per-frame
         // PPISP parameters converge before freezing into Stage-2.
@@ -572,8 +573,13 @@ namespace geosun::splat::training::partition {
         const std::size_t s1_rounded = ((s1_raw + 500u) / 1000u) * 1000u;
         cfg.stage1_iterations = std::clamp<std::size_t>(s1_rounded, 10'000u, 35'000u);
 
-        // Use 15.5 GiB threshold because real 16 GB GPUs commonly report ~15.99 GiB via CUDA.
-        cfg.max_proxy_splats = (decision.vram_gb >= 15.5) ? 600'000u : 500'000u;
+        // Frozen Stage-1 proxy splats scale continuously with GPU VRAM (400k at 8 GiB -> 1.5M at 30+ GiB).
+        const double safe_vram_gb =
+            (std::isfinite(decision.vram_gb) && decision.vram_gb > 0.0) ? decision.vram_gb : 0.0;
+        const uint64_t proxy_rounded = static_cast<uint64_t>(
+            std::llround((safe_vram_gb * 50'000.0) / 50'000.0) * 50'000LL);
+        cfg.max_proxy_splats = static_cast<std::size_t>(
+            std::clamp<uint64_t>(proxy_rounded, 400'000ULL, 1'500'000ULL));
 
 #ifndef GSPLAT_DELIVERY_MODE
         if (const auto v = env_size("GSPLAT_PARTITION_TARGET_BLOCKS")) {
@@ -583,8 +589,24 @@ namespace geosun::splat::training::partition {
             cfg.max_block_splats = *v;
             cfg.target_block_splats = std::min(cfg.target_block_splats, *v);
         }
+        bool halo_m_env_set = false;
         if (const auto v = env_double("GSPLAT_PARTITION_HALO_M"); v && *v >= 0.0) {
             cfg.halo_m = *v;
+            halo_m_env_set = true;
+        }
+        const auto adaptive_halo_env = core::environment::value("GSPLAT_PARTITION_ADAPTIVE_HALO");
+        if (adaptive_halo_env && !adaptive_halo_env->empty()) {
+            cfg.adaptive_halo = core::environment::flag("GSPLAT_PARTITION_ADAPTIVE_HALO", cfg.adaptive_halo);
+        } else if (halo_m_env_set) {
+            cfg.adaptive_halo = false;
+        }
+        if (const auto v = env_size("GSPLAT_PARTITION_ASSIGN_MAX_WIDTH");
+            v && *v >= 64u && *v <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            cfg.assign_render_max_width = static_cast<int>(*v);
+        }
+        if (const auto v = env_double("GSPLAT_PARTITION_CUMULATIVE_VIS_STOP");
+            v && *v > 0.1 && *v <= 1.0) {
+            cfg.camera_cumulative_vis_stop = *v;
         }
         if (const auto v = env_double("GSPLAT_PARTITION_ALIGN_M"); v && *v >= 0.0) {
             cfg.macro_tile_align_m = *v;
@@ -1954,7 +1976,7 @@ namespace geosun::splat::training::partition {
         }
 
         BlockCameraAssignerConfig cam_cfg;
-        cam_cfg.max_range_m = config.camera_max_range_m;
+        cam_cfg.max_range_m = (config.camera_max_range_m > 0.0) ? config.camera_max_range_m : 50.0;
         cam_cfg.tau_vis = config.camera_tau_vis;
         cam_cfg.max_blocks_per_camera = config.max_blocks_per_camera;
         cam_cfg.min_cameras_per_block = config.min_cameras_per_block;

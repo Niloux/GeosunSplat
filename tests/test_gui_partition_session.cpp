@@ -444,6 +444,17 @@ namespace {
             session.params(), dec, glm::dvec3(20.0, 20.0, 5.0), explicit_geom_opts, &note);
         EXPECT_EQ(explicit_res.force_block_count, 6u);
         EXPECT_DOUBLE_EQ(explicit_res.min_block_extent_m, 20.0);
+
+        // Toggling adaptive_halo=false is treated as custom_geometry under ForcePartition (no shrinking).
+        auto adaptive_halo_opts = force_opts;
+        adaptive_halo_opts.partition_config_override->adaptive_halo = false;
+        const auto adaptive_res = app::TrainingSession::resolvePartitionRunConfigForExtent(
+            session.params(), dec, glm::dvec3(20.0, 20.0, 5.0), adaptive_halo_opts, &note);
+        EXPECT_FALSE(adaptive_res.adaptive_halo);
+        EXPECT_EQ(adaptive_res.force_block_count, 0u);
+        EXPECT_DOUBLE_EQ(adaptive_res.min_block_extent_m, 20.0);
+        EXPECT_DOUBLE_EQ(adaptive_res.halo_m, 10.0);
+        EXPECT_TRUE(note.empty());
     }
 
     TEST(GuiPartitionSessionTest, PartitionTimingUsesPartitionEtaAndDoesNotMixTotalElapsedIntoBlockIps) {

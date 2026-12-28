@@ -73,15 +73,18 @@ namespace geosun::splat::training::partition {
         std::size_t stage1_max_cap = 2'000'000u;
         std::size_t stage1_iterations = 10'000u;
 
-        // Partition geometry & O(1) camera assignment settings
+        // Partition geometry & camera assignment settings
         double macro_tile_align_m = 50.0;
         double halo_m = 10.0;
+        bool adaptive_halo = true;
         double min_block_extent_m = 20.0;
         std::size_t target_block_splats = 4'000'000u;
         std::size_t max_block_splats = 5'000'000u;
         std::size_t force_block_count = 0u;
-        double camera_max_range_m = 50.0;
-        double camera_tau_vis = 0.05;
+        int assign_render_max_width = 384;
+        double camera_cumulative_vis_stop = 0.85;
+        double camera_max_range_m = 0.0; // 0 = auto from block size
+        double camera_tau_vis = 0.06;
         std::size_t max_blocks_per_camera = 4u;
         std::size_t min_cameras_per_block = 16u;
 

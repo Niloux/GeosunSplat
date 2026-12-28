@@ -1394,7 +1394,8 @@ namespace geosun::splat::app {
                 (options.partition_config_override.has_value() &&
                  (cfg.force_block_count != 0u ||
                   std::abs(cfg.min_block_extent_m - base_cfg.min_block_extent_m) > 1e-4 ||
-                  std::abs(cfg.halo_m - base_cfg.halo_m) > 1e-4));
+                  std::abs(cfg.halo_m - base_cfg.halo_m) > 1e-4 ||
+                  cfg.adaptive_halo != base_cfg.adaptive_halo));
             if (!custom_geometry) {
                 const bool custom_splat_caps =
                     options.partition_config_override.has_value() &&

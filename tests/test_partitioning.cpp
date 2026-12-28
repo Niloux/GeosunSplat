@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/environment.hpp"
 #include "core/image_codecs.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
@@ -370,10 +371,10 @@ namespace {
             opts8.vram_gb_override = 8.0;
             const auto d8 = io::evaluate_partition_policy(params, park_scene, opts8);
             EXPECT_TRUE(d8.use_partitioning);
-            EXPECT_LE(d8.max_block_splats, 5'500'000ULL);
+            EXPECT_LE(d8.max_block_splats, 6'000'000ULL);
 
             // On 24 GB GPU, a 22.5M scene fits natively on single-block fast path!
-            park_scene.geom_point_count = 7'500'000; // 3x = 22.5M <= 24M
+            park_scene.geom_point_count = 7'500'000; // 3x = 22.5M <= 47.3M
             io::ScenePolicyOptions opts24;
             opts24.vram_gb_override = 24.0;
             const auto d24 = io::evaluate_partition_policy(params, park_scene, opts24);
@@ -385,6 +386,16 @@ namespace {
             huge_scene.geom_point_count = 20'000'000;
             const auto d24_huge = io::evaluate_partition_policy(params, huge_scene, opts24);
             EXPECT_TRUE(d24_huge.use_partitioning);
+
+            // Extra-large scene (70M+ est) auto-partitions even on 32 GB GPU (64M cap).
+            io::SceneBundle mega_scene;
+            mega_scene.registered_images = 10'000;
+            mega_scene.geom_point_count = 23'400'000; // 3x = 70.2M > 64M
+            io::ScenePolicyOptions opts32;
+            opts32.vram_gb_override = 32.0;
+            const auto d32_huge = io::evaluate_partition_policy(params, mega_scene, opts32);
+            EXPECT_EQ(d32_huge.single_gpu_max_cap, 64'000'000ULL);
+            EXPECT_TRUE(d32_huge.use_partitioning);
         }
 
         // 2. Write 2 block GSHARD01 shards (Core prefix + Halo suffix), publish tiles_manifest.json,
@@ -1244,45 +1255,118 @@ namespace {
             return io::evaluate_partition_policy(params, huge_bundle, opts);
         };
 
-        // 1. VRAM-tiered per-block splat capacities preserve 8 GB safety redline while relaxing >=12 GB.
+        // 1. Elastic VRAM-tiered per-block splat capacities (8-48+ GiB).
         const auto d8 = eval_tier(8.0);
         EXPECT_TRUE(d8.use_partitioning);
         EXPECT_EQ(d8.train_images, 15'000ULL);
         EXPECT_EQ(d8.target_block_splats, 4'000'000ULL);
-        EXPECT_EQ(d8.max_block_splats, 5'000'000ULL);
+        EXPECT_EQ(d8.max_block_splats, 5'800'000ULL);
+        EXPECT_LT(d8.target_block_splats, d8.max_block_splats);
+        EXPECT_LT(d8.max_block_splats, d8.single_gpu_max_cap);
 
         const auto d12 = eval_tier(12.0);
-        EXPECT_EQ(d12.target_block_splats, 5'500'000ULL);
-        EXPECT_EQ(d12.max_block_splats, 6'900'000ULL);
+        EXPECT_EQ(d12.target_block_splats, 5'800'000ULL);
+        EXPECT_EQ(d12.max_block_splats, 8'400'000ULL);
+        EXPECT_LT(d12.target_block_splats, d12.max_block_splats);
+        EXPECT_LT(d12.max_block_splats, d12.single_gpu_max_cap);
 
         const auto d16 = eval_tier(15.99); // real 16 GB GPUs report ~15.99 GiB via CUDA
-        EXPECT_EQ(d16.target_block_splats, 7'000'000ULL);
-        EXPECT_EQ(d16.max_block_splats, 8'800'000ULL);
+        EXPECT_EQ(d16.target_block_splats, 7'600'000ULL);
+        EXPECT_EQ(d16.max_block_splats, 11'000'000ULL);
+        EXPECT_LT(d16.target_block_splats, d16.max_block_splats);
+        EXPECT_LT(d16.max_block_splats, d16.single_gpu_max_cap);
 
         const auto d24 = eval_tier(23.99);
-        EXPECT_EQ(d24.target_block_splats, 10'000'000ULL);
-        EXPECT_EQ(d24.max_block_splats, 12'500'000ULL);
+        EXPECT_EQ(d24.target_block_splats, 11'200'000ULL);
+        EXPECT_EQ(d24.max_block_splats, 16'200'000ULL);
+        EXPECT_LT(d24.target_block_splats, d24.max_block_splats);
+        EXPECT_LT(d24.max_block_splats, d24.single_gpu_max_cap);
 
-        // 2. Stage-1 & Stage-2 budgets scale cleanly by VRAM and image count.
+        const auto d32 = eval_tier(32.0);
+        EXPECT_EQ(d32.target_block_splats, 14'800'000ULL);
+        EXPECT_EQ(d32.max_block_splats, 21'500'000ULL);
+        EXPECT_LT(d32.target_block_splats, d32.max_block_splats);
+        EXPECT_LT(d32.max_block_splats, d32.single_gpu_max_cap);
+
+        const auto d48 = eval_tier(48.0);
+        EXPECT_EQ(d48.target_block_splats, 16'000'000ULL);
+        EXPECT_EQ(d48.max_block_splats, 23'200'000ULL);
+        EXPECT_LT(d48.target_block_splats, d48.max_block_splats);
+        EXPECT_LT(d48.max_block_splats, d48.single_gpu_max_cap);
+
+        // 2. Stage-1 & Stage-2 budgets and new PartitionRunConfig defaults scale cleanly by VRAM and image count.
         {
             core::param::TrainingParameters large_params = params;
             large_params.optimization.iterations = 120'000;
             const auto cfg8 = part::build_partition_run_config(large_params, d8);
-            EXPECT_EQ(cfg8.stage1_max_cap, 2'000'000u);
+            EXPECT_EQ(cfg8.stage1_max_cap, 2'200'000u);
             EXPECT_EQ(cfg8.stage1_iterations, 35'000u); // 2.5 * 15,000 = 37.5k -> clamped to 35k
-            EXPECT_EQ(cfg8.max_proxy_splats, 500'000u);
+            EXPECT_EQ(cfg8.max_proxy_splats, 400'000u);
             EXPECT_DOUBLE_EQ(cfg8.stage2_iters_per_camera, 25.0);
             EXPECT_EQ(cfg8.stage2_min_block_iters, 8'000u);
             EXPECT_EQ(cfg8.stage2_max_block_iters, 60'000u);
+            EXPECT_TRUE(cfg8.adaptive_halo);
+            EXPECT_EQ(cfg8.assign_render_max_width, 384);
+            EXPECT_DOUBLE_EQ(cfg8.camera_cumulative_vis_stop, 0.85);
+            EXPECT_DOUBLE_EQ(cfg8.camera_max_range_m, 0.0);
+            EXPECT_DOUBLE_EQ(cfg8.camera_tau_vis, 0.06);
+
+            const auto cfg12 = part::build_partition_run_config(large_params, d12);
+            EXPECT_EQ(cfg12.stage1_max_cap, 3'200'000u);
+            EXPECT_EQ(cfg12.max_proxy_splats, 600'000u);
 
             const auto cfg16 = part::build_partition_run_config(large_params, d16);
-            EXPECT_EQ(cfg16.stage1_max_cap, 3'500'000u);
-            EXPECT_EQ(cfg16.max_proxy_splats, 600'000u);
+            EXPECT_EQ(cfg16.stage1_max_cap, 4'200'000u);
+            EXPECT_EQ(cfg16.max_proxy_splats, 800'000u);
 
             const auto cfg24 = part::build_partition_run_config(large_params, d24);
-            EXPECT_EQ(cfg24.stage1_max_cap, 4'000'000u);
+            EXPECT_EQ(cfg24.stage1_max_cap, 6'200'000u);
             EXPECT_EQ(cfg24.stage1_iterations, 35'000u);
-            EXPECT_EQ(cfg24.max_proxy_splats, 600'000u);
+            EXPECT_EQ(cfg24.max_proxy_splats, 1'200'000u);
+
+            const auto cfg32 = part::build_partition_run_config(large_params, d32);
+            EXPECT_EQ(cfg32.stage1_max_cap, 8'000'000u);
+            EXPECT_EQ(cfg32.max_proxy_splats, 1'500'000u);
+
+            const auto cfg48 = part::build_partition_run_config(large_params, d48);
+            EXPECT_EQ(cfg48.stage1_max_cap, 8'000'000u);
+            EXPECT_EQ(cfg48.max_proxy_splats, 1'500'000u);
+
+#ifndef GSPLAT_DELIVERY_MODE
+            struct ScopedEnvVar {
+                std::string name;
+                std::optional<std::string> prev;
+                ScopedEnvVar(std::string n, std::optional<std::string> val)
+                    : name(std::move(n)), prev(core::environment::value(name.c_str())) {
+                    (void)core::environment::set_value(name, val.value_or(""));
+                }
+                ~ScopedEnvVar() {
+                    (void)core::environment::set_value(name, prev.value_or(""));
+                }
+            };
+
+            // Setting GSPLAT_PARTITION_HALO_M alone disables adaptive_halo.
+            {
+                ScopedEnvVar g_halo("GSPLAT_PARTITION_HALO_M", "8.0");
+                ScopedEnvVar g_ahalo("GSPLAT_PARTITION_ADAPTIVE_HALO", std::nullopt);
+                const auto cfg_env = part::build_partition_run_config(large_params, d8);
+                EXPECT_DOUBLE_EQ(cfg_env.halo_m, 8.0);
+                EXPECT_FALSE(cfg_env.adaptive_halo);
+            }
+
+            // Setting GSPLAT_PARTITION_HALO_M + GSPLAT_PARTITION_ADAPTIVE_HALO=1 keeps adaptive_halo true.
+            {
+                ScopedEnvVar g_halo("GSPLAT_PARTITION_HALO_M", "8.0");
+                ScopedEnvVar g_ahalo("GSPLAT_PARTITION_ADAPTIVE_HALO", "1");
+                ScopedEnvVar g_w("GSPLAT_PARTITION_ASSIGN_MAX_WIDTH", "512");
+                ScopedEnvVar g_stop("GSPLAT_PARTITION_CUMULATIVE_VIS_STOP", "0.9");
+                const auto cfg_env = part::build_partition_run_config(large_params, d8);
+                EXPECT_DOUBLE_EQ(cfg_env.halo_m, 8.0);
+                EXPECT_TRUE(cfg_env.adaptive_halo);
+                EXPECT_EQ(cfg_env.assign_render_max_width, 512);
+                EXPECT_DOUBLE_EQ(cfg_env.camera_cumulative_vis_stop, 0.9);
+            }
+#endif
         }
         {
             io::SceneBundle small_bundle;

@@ -406,7 +406,10 @@ namespace {
             EXPECT_EQ(params.optimization.max_cap, 12100000);
             EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(8.0), 12100000ULL);
             EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(12.0), 20900000ULL);
-            EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(24.0), 24000000ULL);
+            EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(16.0), 29700000ULL);
+            EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(24.0), 47300000ULL);
+            EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(32.0), 64000000ULL);
+            EXPECT_EQ(geosun::splat::io::compute_single_gpu_max_cap(48.0), 64000000ULL);
             EXPECT_EQ(params.optimization.iterations, 48000u);
             EXPECT_GT(params.optimization.stop_refine, 25000u);
             EXPECT_FALSE(params.optimization.eval_steps.empty());

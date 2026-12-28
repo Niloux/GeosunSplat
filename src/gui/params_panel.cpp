@@ -1084,14 +1084,14 @@ namespace geosun::splat::gui {
                             {
                                 const bool m = run_options.partition_config_override.has_value() &&
                                                active_cfg.target_block_splats != default_part_cfg.target_block_splats;
-                                drawPropertyLabel("单块目标点数 (M)", "内容感知切块目标高斯数（百万）", m, dpi_scale);
+                                drawPropertyLabel("单块目标点数 (M)", "内容感知切块目标高斯数（百万，默认随 GPU 显存自适应）", m, dpi_scale);
                                 drawPropertyControl(
                                     "part_tgt", m, lock_training_params, true,
                                     [&]() {
                                         float vm = static_cast<float>(active_cfg.target_block_splats) * 1.0e-6f;
-                                        if (ImGui::DragFloat("##ptgt", &vm, 0.1f, 0.25f, 12.0f, "%.2f M")) {
+                                        if (ImGui::DragFloat("##ptgt", &vm, 0.1f, 0.25f, 24.0f, "%.2f M")) {
                                             auto& ov = ensure_override();
-                                            ov.target_block_splats = static_cast<std::size_t>(std::llround(std::clamp(vm, 0.25f, 12.0f) * 1.0e6));
+                                            ov.target_block_splats = static_cast<std::size_t>(std::llround(std::clamp(vm, 0.25f, 24.0f) * 1.0e6));
                                             ov.max_block_splats = std::max(ov.max_block_splats, ov.target_block_splats);
                                         }
                                     },
@@ -1100,14 +1100,14 @@ namespace geosun::splat::gui {
                             {
                                 const bool m = run_options.partition_config_override.has_value() &&
                                                active_cfg.max_block_splats != default_part_cfg.max_block_splats;
-                                drawPropertyLabel("单块硬上限 (M)", "超过该阈值触发继续拆分（百万）", m, dpi_scale);
+                                drawPropertyLabel("单块硬上限 (M)", "超过该阈值触发继续拆分（百万，默认随 GPU 显存自适应）", m, dpi_scale);
                                 drawPropertyControl(
                                     "part_max", m, lock_training_params, true,
                                     [&]() {
                                         float vm = static_cast<float>(active_cfg.max_block_splats) * 1.0e-6f;
-                                        if (ImGui::DragFloat("##pmax", &vm, 0.1f, 0.25f, 16.0f, "%.2f M")) {
+                                        if (ImGui::DragFloat("##pmax", &vm, 0.1f, 0.25f, 36.0f, "%.2f M")) {
                                             auto& ov = ensure_override();
-                                            ov.max_block_splats = static_cast<std::size_t>(std::llround(std::clamp(vm, 0.25f, 16.0f) * 1.0e6));
+                                            ov.max_block_splats = static_cast<std::size_t>(std::llround(std::clamp(vm, 0.25f, 36.0f) * 1.0e6));
                                             ov.target_block_splats = std::min(ov.target_block_splats, ov.max_block_splats);
                                         }
                                     },
@@ -1140,6 +1140,20 @@ namespace geosun::splat::gui {
                                         }
                                     },
                                     [&]() { ensure_override().halo_m = default_part_cfg.halo_m; });
+                            }
+                            {
+                                const bool m = run_options.partition_config_override.has_value() &&
+                                               active_cfg.adaptive_halo != default_part_cfg.adaptive_halo;
+                                drawPropertyLabel("自适应 Halo", "开启时按块几何尺寸自适应调整 Halo 宽度；关闭时固定使用 Halo 缓冲宽", m, dpi_scale);
+                                drawPropertyControl(
+                                    "part_ahalo", m, lock_training_params, false,
+                                    [&]() {
+                                        bool v = active_cfg.adaptive_halo;
+                                        if (theme::toggleSwitch("##pahalo", &v)) {
+                                            ensure_override().adaptive_halo = v;
+                                        }
+                                    },
+                                    [&]() { ensure_override().adaptive_halo = default_part_cfg.adaptive_halo; });
                             }
                             {
                                 const bool m = run_options.partition_config_override.has_value() &&
@@ -1205,8 +1219,8 @@ namespace geosun::splat::gui {
                                     "part_proxy", m, lock_training_params, true,
                                     [&]() {
                                         int v = static_cast<int>(active_cfg.max_proxy_splats);
-                                        if (ImGui::DragInt("##pproxy", &v, 10000.0f, 0, 1000000)) {
-                                            ensure_override().max_proxy_splats = static_cast<std::size_t>(std::clamp(v, 0, 1000000));
+                                        if (ImGui::DragInt("##pproxy", &v, 10000.0f, 0, 2'000'000)) {
+                                            ensure_override().max_proxy_splats = static_cast<std::size_t>(std::clamp(v, 0, 2'000'000));
                                         }
                                     },
                                     [&]() { ensure_override().max_proxy_splats = default_part_cfg.max_proxy_splats; });
