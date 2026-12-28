@@ -356,14 +356,18 @@ namespace geosun::splat::gui {
                     ImGui::SetTooltip("%s", kRadExportBlockedTip);
                 }
 #ifdef GSPLAT_ENABLE_MESH
-                const bool can_mesh_entry = meshing || can_splat;
+                const bool has_manifest = !ctx.session.activeTilesManifestPath().empty();
+                const bool can_mesh_entry =
+                    meshing || can_splat ||
+                    (has_manifest && !ctx.export_status.active && !ctx.loading_status.active &&
+                     !trainer_busy && !ctx.session.is_evaluating());
                 if (ImGui::MenuItem(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
                                     ".osgb / .ply", false, can_mesh_entry)) {
                     open_mesh_modal(ctx);
                 }
-                if (is_streaming_rad && !meshing &&
+                if (is_streaming_rad && !has_manifest && !meshing &&
                     ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
-                    ImGui::SetTooltip("%s", kRadExportBlockedTip);
+                    ImGui::SetTooltip("%s（也可按 Ctrl+K 手动选择 tiles_manifest.json 生成网格）", kRadExportBlockedTip);
                 }
 #endif
                 if (ImGui::MenuItem("保存 Checkpoint", ".resume", false, can_ckpt)) {

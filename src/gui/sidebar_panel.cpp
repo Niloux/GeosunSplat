@@ -86,13 +86,16 @@ namespace geosun::splat::gui {
             };
             std::vector<PostBtn> btns;
             btns.reserve(5);
+            const bool is_streaming_rad = isStreamingRadModel(ctx);
+            const bool has_manifest = !ctx.session.activeTilesManifestPath().empty();
             if (has_dir)
                 btns.push_back({0, "输出目录", "目录", "##PostOpenOut", theme::IconType::Folder, false});
             btns.push_back({1, "导出", "导出", "##PostExport", theme::IconType::Export,
-                            !ctx.session.hasSplats() || exporting || evaluating || meshing});
+                            !ctx.session.hasSplats() || is_streaming_rad || exporting || evaluating || meshing});
 #ifdef GSPLAT_ENABLE_MESH
             btns.push_back({4, meshing ? "进度" : "Mesh", meshing ? "进度" : "Mesh", "##PostMesh",
-                            theme::IconType::Layers, !meshing && (!ctx.session.hasSplats() || exporting || evaluating)});
+                            theme::IconType::Layers,
+                            !meshing && ((!ctx.session.hasSplats() || is_streaming_rad) && !has_manifest || exporting || evaluating)});
 #endif
             if (has_ckpt)
                 btns.push_back({2, "续训", "续训", "##PostResume", theme::IconType::Play, exporting || evaluating || meshing});
@@ -1447,14 +1450,15 @@ namespace geosun::splat::gui {
             ImGui::EndDisabled();
 #ifdef GSPLAT_ENABLE_MESH
             ImGui::Spacing();
-            ImGui::BeginDisabled(!meshing && (!ctx.session.hasSplats() || is_streaming_rad || exp_st.active));
+            const bool has_manifest = !ctx.session.activeTilesManifestPath().empty();
+            ImGui::BeginDisabled(!meshing && (((!ctx.session.hasSplats() || is_streaming_rad) && !has_manifest) || exp_st.active));
             if (theme::iconTextButton(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
                                       theme::IconType::Layers, ImVec2(avail_w, 0.0f))) {
                 open_mesh_modal(ctx);
             }
-            if (is_streaming_rad && !meshing &&
+            if (is_streaming_rad && !has_manifest && !meshing &&
                 ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
-                ImGui::SetTooltip("%s", kRadExportBlockedTip);
+                ImGui::SetTooltip("%s（也可在命令面板手动选择 tiles_manifest.json 生成网格）", kRadExportBlockedTip);
             }
             ImGui::EndDisabled();
 #endif
@@ -1789,14 +1793,15 @@ namespace geosun::splat::gui {
                     }
                     ImGui::EndDisabled();
 #ifdef GSPLAT_ENABLE_MESH
-                    ImGui::BeginDisabled(!meshing && (!ctx.session.hasSplats() || is_streaming_rad || ctx.export_status.active));
+                    const bool has_manifest = !ctx.session.activeTilesManifestPath().empty();
+                    ImGui::BeginDisabled(!meshing && (((!ctx.session.hasSplats() || is_streaming_rad) && !has_manifest) || ctx.export_status.active));
                     if (theme::iconTextButton(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
                                               theme::IconType::Layers, ImVec2(row_w, 0.0f))) {
                         open_mesh_modal(ctx);
                     }
-                    if (is_streaming_rad && !meshing &&
+                    if (is_streaming_rad && !has_manifest && !meshing &&
                         ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
-                        ImGui::SetTooltip("%s", kRadExportBlockedTip);
+                        ImGui::SetTooltip("%s（也可在命令面板手动选择 tiles_manifest.json 生成网格）", kRadExportBlockedTip);
                     }
                     ImGui::EndDisabled();
 #endif

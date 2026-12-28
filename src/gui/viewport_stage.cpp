@@ -761,6 +761,24 @@ namespace geosun::splat::gui {
                 } else
 #endif
                 {
+                    const bool rad_paused_for_mesh =
+                        ctx.rad_suspended_for_mesh && ctx.isMeshing() && ctx.session.hasStreamingRadPreview();
+                    if (rad_paused_for_mesh) {
+                        drawEmptyViewportBackdrop(dl, rect_min, rect_max, dpi_scale);
+                        const char* suspend_msg = "网格生成中，已暂时释放 .rad 显存池以保障 8 GB 低显存稳定";
+                        ImGui::PushFont(nullptr, theme::kFontSizeBody);
+                        const ImVec2 tsz = ImGui::CalcTextSize(suspend_msg);
+                        const float pad_x = 16.0f * dpi_scale;
+                        const float pad_y = 10.0f * dpi_scale;
+                        const ImVec2 bmin(rect_min.x + (avail.x - tsz.x) * 0.5f - pad_x,
+                                          rect_min.y + (avail.y - tsz.y) * 0.5f - pad_y);
+                        const ImVec2 bmax(bmin.x + tsz.x + pad_x * 2.0f, bmin.y + tsz.y + pad_y * 2.0f);
+                        dl->AddRectFilled(bmin, bmax, IM_COL32(14, 17, 22, 220), 8.0f * dpi_scale);
+                        dl->AddRect(bmin, bmax, theme::colors::u32(theme::colors::kBorderStrong), 8.0f * dpi_scale, 0, 1.0f);
+                        dl->AddText(ImVec2(bmin.x + pad_x, bmin.y + pad_y),
+                                    theme::colors::u32(theme::colors::kTextSecondary), suspend_msg);
+                        ImGui::PopFont();
+                    } else {
                     if (!minimized && !err_backoff && ctx.session.hasRenderableContent() &&
                         (interact_render_due || train_render_due || !ctx.viewport_tex.valid())) {
                         const auto t0 = std::chrono::steady_clock::now();
@@ -806,6 +824,7 @@ namespace geosun::splat::gui {
                             ImVec2(ctx.viewport_tex.uvMaxX(), ctx.viewport_tex.uvMaxY()));
                     } else {
                         drawEmptyViewportBackdrop(dl, rect_min, rect_max, dpi_scale);
+                    }
                     }
                 }
 

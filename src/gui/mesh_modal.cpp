@@ -12,6 +12,7 @@
 #include "gui/gui_helpers.hpp"
 #include "gui/mesh_flow.hpp"
 #include "gui/theme.hpp"
+#include "mesh/io/tile_shard_store.hpp"
 #include "mesh/mesh_settings.hpp"
 
 #include <imgui.h>
@@ -226,6 +227,22 @@ namespace geosun::splat::gui {
             st.initialized = true;
         }
 
+        // Prefill model source: prefer active partition tiles_manifest.json (streaming low-VRAM),
+        // else use in-memory session splats if non-RAD, else switch to file picker mode.
+        {
+            std::error_code ec;
+            const auto& active_manifest = ctx.session.activeTilesManifestPath();
+            if (!active_manifest.empty() && core::native_fs::is_regular_file(active_manifest, ec)) {
+                st.use_model_file = true;
+                write_path_buf(st.model_source_buf, active_manifest);
+            } else if (ctx.session.hasSplats() && !ctx.session.hasStreamingRadPreview()) {
+                st.use_model_file = false;
+                st.model_source_buf[0] = '\0';
+            } else {
+                st.use_model_file = true;
+            }
+        }
+
         // Prefill dataset path from active session (keep user's previous choice when standalone has none).
         const auto session_data = ctx.session.params().dataset.data_path;
         if (!session_data.empty()) {
@@ -422,8 +439,12 @@ namespace geosun::splat::gui {
         const bool is_ply_only = (st.format_idx == 1);
         const float kpi_gap = style.ItemSpacing.x;
         const float tile_w = (avail_w - kpi_gap * 2.0f) / 3.0f;
-        const std::string cnt_s = theme::formatCount(ms.splat_count);
-        const char* src_s = ctx.isDatasetScene() ? "当前数据集" : "独立模型";
+        const std::string cnt_s = st.use_model_file
+                                      ? std::string("流式分片")
+                                      : theme::formatCount(ms.splat_count);
+        const char* src_s = st.use_model_file
+                                ? "分块清单 / 文件"
+                                : (ctx.isDatasetScene() ? "当前数据集" : "独立模型");
         const std::string tex_s = is_ply_only ? "仅顶点色" : std::format("{} px", st.texture_size);
 
         theme::kpiTile("活跃高斯", cnt_s.c_str(), ctx.fonts.mono, theme::colors::kTextPrimary, tile_w);
@@ -517,6 +538,63 @@ namespace geosun::splat::gui {
         if (ImGui::BeginTable("##TblMeshModalMain", 2, ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, label_col_w);
             ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch);
+
+            // Model source row (supports session memory model OR tiles_manifest.json / .ply file)
+            {
+                const bool has_mem_splats = ctx.session.hasSplats() && !ctx.session.hasStreamingRadPreview();
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(theme::colors::kTextSecondary, "模型来源");
+                ImGui::TableSetColumnIndex(1);
+                if (st.use_model_file) {
+                    const float reset_w = has_mem_splats
+                                              ? (std::max(84.0f * dpi, ImGui::CalcTextSize("用当前模型").x + style.FramePadding.x * 1.8f) + style.ItemSpacing.x)
+                                              : 0.0f;
+                    ImGui::SetNextItemWidth(std::max(100.0f * dpi, ImGui::GetContentRegionAvail().x - browse_w - style.ItemSpacing.x - reset_w));
+                    if (ImGui::InputTextWithHint("##MeshModelFile", "选择 tiles_manifest.json 或 .ply 模型",
+                                                 st.model_source_buf, sizeof(st.model_source_buf))) {
+                        st.inline_error.clear();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("浏览##MeshPickModel", ImVec2(browse_w, 0.0f))) {
+                        if (auto picked = D3D11Host::pickOpenFile(
+                                ctx.host.hwnd(),
+                                L"选择分块清单 (tiles_manifest.json) 或 3DGS 模型 (.ply)",
+                                L"分块清单 / 3DGS 模型 (*.json;*.ply)",
+                                L"*.json;*.ply");
+                            !picked.empty()) {
+                            write_path_buf(st.model_source_buf, picked);
+                            st.inline_error.clear();
+                        }
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    if (has_mem_splats) {
+                        ImGui::SameLine();
+                        if (ImGui::Button("用当前模型##MeshUseMem", ImVec2(reset_w - style.ItemSpacing.x, 0.0f))) {
+                            st.use_model_file = false;
+                            st.inline_error.clear();
+                        }
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    }
+                } else {
+                    const float pick_file_w = std::max(118.0f * dpi, ImGui::CalcTextSize("改选清单/文件").x + style.FramePadding.x * 1.8f);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(theme::colors::kTextPrimary, "当前会话内存高斯 (%s)", theme::formatCount(ms.splat_count).c_str());
+                    ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowContentRegionMax().x - pick_file_w));
+                    if (ImGui::Button("改选清单/文件##MeshSwitchFile", ImVec2(pick_file_w, 0.0f))) {
+                        st.use_model_file = true;
+                        if (st.model_source_buf[0] == '\0' && !ctx.session.activeTilesManifestPath().empty()) {
+                            write_path_buf(st.model_source_buf, ctx.session.activeTilesManifestPath());
+                        }
+                        st.inline_error.clear();
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                }
+            }
 
             // Quality Preset
             ImGui::TableNextRow();
@@ -751,14 +829,22 @@ namespace geosun::splat::gui {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
         ImGui::SameLine();
-        const bool can_start = ctx.session.hasSplats() && !busy_other;
+        const bool has_valid_source =
+            st.use_model_file
+                ? (st.model_source_buf[0] != '\0')
+                : (ctx.session.hasSplats() && !ctx.session.hasStreamingRadPreview());
+        const bool can_start = has_valid_source && !busy_other;
         ImGui::BeginDisabled(!can_start);
         theme::pushPrimaryButtonColors();
         if (ImGui::Button("开始生成##MeshStart", ImVec2(btn_w, 0.0f))) {
             const std::filesystem::path data_path = core::utf8_to_path(st.dataset_buf);
             const std::filesystem::path out_path = core::utf8_to_path(st.output_buf);
+            const std::filesystem::path src_file_path = core::utf8_to_path(st.model_source_buf);
             std::error_code ec;
-            if (data_path.empty() || !core::native_fs::is_directory(data_path, ec)) {
+            if (st.use_model_file &&
+                (src_file_path.empty() || !core::native_fs::is_regular_file(src_file_path, ec))) {
+                st.inline_error = "请选择有效的 tiles_manifest.json 分块清单或 .ply 模型文件";
+            } else if (data_path.empty() || !core::native_fs::is_directory(data_path, ec)) {
                 st.inline_error = "请填写或选择有效的原始数据集目录";
             } else if (out_path.empty()) {
                 st.inline_error = "请填写或选择输出路径";
@@ -784,6 +870,43 @@ namespace geosun::splat::gui {
 
                     if (const auto valid = settings.validate(); !valid) {
                         st.inline_error = valid.error();
+                    } else if (st.use_model_file) {
+                        const std::string ext = to_lower_ascii(core::path_to_utf8(src_file_path.extension()));
+                        bool source_ok = true;
+                        if (ext == ".json") {
+                            if (const auto probe = mesh::read_tile_shard_manifest(src_file_path); !probe) {
+                                st.inline_error = "无法解析分块清单: " + probe.error();
+                                source_ok = false;
+                            }
+                        }
+                        if (source_ok) {
+                            MeshJobRequest req{
+                                .model_path = src_file_path,
+                                .data_path = data_path,
+                                .output_path = out_path,
+                                .settings = std::move(settings),
+                                .model_snapshot = nullptr,
+                                .use_model_file = true,
+                            };
+                            std::string start_err;
+                            ctx.unloadMeshViewer();
+                            const bool suspend_rad = ctx.session.hasStreamingRadPreview();
+                            if (suspend_rad) {
+                                ctx.renderer.releaseRadPool();
+                                ctx.rad_suspended_for_mesh = true;
+                            }
+                            if (ctx.mesh_flow.start(std::move(req), start_err)) {
+                                st.inline_error.clear();
+                                st.has_completion = false;
+                                st.completed_preview_path.clear();
+                                st.completed_action_dir.clear();
+                                st.completed_summary.clear();
+                                st.minimized = false;
+                            } else {
+                                ctx.rad_suspended_for_mesh = false;
+                                st.inline_error = start_err;
+                            }
+                        }
                     } else {
                         auto snap_res = snapshot_session_splats_for_mesh(ctx.session);
                         if (!snap_res) {

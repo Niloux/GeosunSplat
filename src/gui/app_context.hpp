@@ -210,6 +210,8 @@ namespace geosun::splat::gui {
             std::string completed_summary;
             int format_idx = 0; // 0 = OSGB, 1 = PLY, 2 = Both
             int preset_idx = 1; // 0 = Fast, 1 = Balanced, 2 = High
+            bool use_model_file = false;
+            char model_source_buf[1024]{};
             char dataset_buf[1024]{};
             char output_buf[1024]{};
             bool show_advanced = false;

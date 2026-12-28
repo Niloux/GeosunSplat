@@ -466,6 +466,11 @@ namespace geosun::splat::gui {
 #ifdef GSPLAT_ENABLE_MESH
             ctx.mesh_flow.tick(now_sec);
             if (const auto mesh_done = ctx.mesh_flow.consumeCompletion(); mesh_done.has_value()) {
+                if (ctx.rad_suspended_for_mesh) {
+                    ctx.rad_suspended_for_mesh = false;
+                    ctx.nav_render_pending = true;
+                    nav.markDirty();
+                }
                 if (mesh_done->succeeded) {
                     std::string msg = std::format("Mesh 生成完成（用时 {}）", formatDuration(mesh_done->elapsed_seconds));
                     if (!mesh_done->osgb_path.empty() && !mesh_done->ply_path.empty()) {

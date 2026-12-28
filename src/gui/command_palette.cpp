@@ -301,10 +301,10 @@ namespace geosun::splat::gui {
             all.push_back({"导出压缩 SOG 模型 (.sog)...", "导出", "", [&]() { open_export_modal(ctx, 1); }});
         }
 #ifdef GSPLAT_ENABLE_MESH
-        if (meshing || (ctx.session.hasSplats() && !is_streaming_rad && !ctx.export_status.active &&
-                        !ctx.loading_status.active && !ctx.session.is_evaluating())) {
+        if (meshing || (!ctx.export_status.active && !ctx.loading_status.active && !ctx.session.is_evaluating() &&
+                        !ctx.session.isTrainerBusyForModelOps())) {
             all.push_back({
-                meshing ? "查看 Mesh / OSGB 进度…" : "Generate Mesh / OSGB…",
+                meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB (支持 tiles_manifest.json)…",
                 "导出", "",
                 [&ctx]() { open_mesh_modal(ctx); }});
         }
