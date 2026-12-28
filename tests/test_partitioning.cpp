@@ -2217,7 +2217,10 @@ namespace {
             };
             const auto saved_dims = snapshot_cam_dims(cams);
 
+            // Explicit max_range_m > 128m ensures cam 1's pixels are NOT discarded by the auto 50m cutoff
+            // (so the test genuinely exercises min_cov_share rather than depth truncation).
             part::BlockCameraAssignerConfig cfg;
+            cfg.max_range_m = 200.0;
             cfg.min_cameras_per_block = 1u;
             cfg.tau_vis = 0.06;
             cfg.min_cov_share = 0.01;
@@ -2233,6 +2236,17 @@ namespace {
                 << "Exterior camera must not be dropped from ROI Block 1 by bid==-1 dilution";
             EXPECT_EQ(count_blocks_for_cam(*res, 1u), 1u)
                 << "Far camera hitting < 1% ROI pixels must not be added to non-core candidates";
+
+            // Control assertion: with min_cov_share = 0.0, the exact same in-range far camera
+            // sees both ROI blocks (~50% vis_share each) and binds to BOTH blocks, proving the
+            // rejection above came from min_cov_share and not max_range_m truncation.
+            part::BlockCameraAssignerConfig cfg_no_cov = cfg;
+            cfg_no_cov.min_cov_share = 0.0;
+            const auto res_no_cov = part::assign_cameras_to_blocks_rendered(plan, cams, model, cfg_no_cov);
+            ASSERT_TRUE(res_no_cov.has_value()) << res_no_cov.error();
+            expect_cam_dims_restored(cams, saved_dims);
+            EXPECT_EQ(count_blocks_for_cam(*res_no_cov, 1u), 2u)
+                << "Control check failed: far camera must see both ROI blocks when min_cov_share=0.0";
         }
 
         // 2. Review Focus #2: Tile-batching retry under tight GSPLAT_PAIR_BUDGET.

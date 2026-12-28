@@ -189,14 +189,20 @@ namespace geosun::splat::training::partition {
                 cleanup();
             }
 
-            void track_stream(cudaStream_t stream) noexcept {
+            void mark_pending(cudaStream_t stream) noexcept {
                 last_stream_ = stream;
+                has_pending_work_ = true;
+            }
+
+            void mark_synced() noexcept {
+                has_pending_work_ = false;
             }
 
             void cleanup() noexcept {
                 if (!cleaned_) {
-                    if (last_stream_ != nullptr) {
+                    if (has_pending_work_) {
                         (void)cudaStreamSynchronize(last_stream_);
+                        has_pending_work_ = false;
                     }
                     (void)release_gsplat_rasterizer_thread_local_caches();
                     cleaned_ = true;
@@ -208,6 +214,7 @@ namespace geosun::splat::training::partition {
 
         private:
             cudaStream_t last_stream_ = nullptr;
+            bool has_pending_work_ = false;
             bool cleaned_ = false;
         };
 
@@ -674,16 +681,15 @@ namespace geosun::splat::training::partition {
             valid_pixels_gpu.set_stream(init_stream);
             median_depth_buf.set_stream(init_stream);
             bg_color.set_stream(init_stream);
+            auto& arena = core::GlobalArenaManager::instance().get_arena();
+            RasterCacheGuard cache_guard;
+            cache_guard.mark_pending(init_stream);
             if (cudaMemsetAsync(block_weights_gpu.ptr<float>(), 0, hist_elems * sizeof(float), init_stream) != cudaSuccess ||
                 cudaMemsetAsync(block_hits_gpu.data_ptr(), 0, hist_elems * sizeof(uint32_t), init_stream) != cudaSuccess ||
                 cudaMemsetAsync(valid_pixels_gpu.data_ptr(), 0, num_cams * sizeof(uint32_t), init_stream) != cudaSuccess) {
                 return std::unexpected(
                     "assign_cameras_to_blocks_rendered: failed to zero GPU visibility histogram buffers");
             }
-
-            auto& arena = core::GlobalArenaManager::instance().get_arena();
-            RasterCacheGuard cache_guard;
-            cache_guard.track_stream(init_stream);
 
             bool first_render = true;
             bool warned_tile_batch_retry = false;
@@ -730,7 +736,7 @@ namespace geosun::splat::training::partition {
                     auto& ctx = fwd->second;
                     ArenaFrameGuard frame_guard(arena, ctx.frame_id, ctx.stream);
                     last_stream = ctx.stream;
-                    cache_guard.track_stream(ctx.stream);
+                    cache_guard.mark_pending(ctx.stream);
 
                     if (!ctx.batches.empty() || (ctx.n_isects > 0 && ctx.flatten_ids_ptr == nullptr)) {
                         frame_guard.release();
@@ -796,6 +802,7 @@ namespace geosun::splat::training::partition {
             }
             if (copy_err == cudaSuccess) {
                 copy_err = cudaStreamSynchronize(last_stream);
+                cache_guard.mark_synced();
             }
             cache_guard.cleanup();
             if (copy_err != cudaSuccess) {
