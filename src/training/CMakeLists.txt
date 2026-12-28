@@ -39,6 +39,7 @@ set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/mask_preprocess.cu
     kernels/calibration_correction.cu
     kernels/background_sh.cu
+    partition/visibility_histogram.cu
 )
 
 # Create CUDA kernels library

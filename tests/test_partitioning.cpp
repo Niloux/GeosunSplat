@@ -6,6 +6,7 @@
 #include "core/image_codecs.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/splat_data.hpp"
 #include "io/init_shards_reader.hpp"
 #include "io/scene_bundle.hpp"
 #include "io/scene_policy.hpp"
@@ -14,6 +15,8 @@
 #include "training/partition/coarse_proxy_sampler.hpp"
 #include "training/partition/partition_orchestrator.hpp"
 #include "training/partition/scene_partitioner.hpp"
+
+#include <cuda_runtime.h>
 
 #ifdef GSPLAT_ENABLE_MESH
 #include "mesh/io/tile_shard_store.hpp"
@@ -1844,6 +1847,456 @@ namespace {
         p_grid_dim.optimization.bilateral_grid_X = p_base.optimization.bilateral_grid_X + 2;
         const auto fp_grid_dim = part::compute_partition_fingerprints(p_grid_dim, cfg, cams);
         EXPECT_NE(fp_grid_dim.stage1_config_hash, fp_base.stage1_config_hash);
+    }
+
+    namespace {
+
+        bool has_cuda_device() {
+            int count = 0;
+            return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+        }
+
+        class ScopedEnvGuard {
+        public:
+            ScopedEnvGuard(std::string name, std::optional<std::string> value)
+                : name_(std::move(name)), prev_(core::environment::value(name_.c_str())) {
+                (void)core::environment::set_value(name_, value.value_or(""));
+            }
+            ~ScopedEnvGuard() {
+                (void)core::environment::set_value(name_, prev_.value_or(""));
+            }
+
+            ScopedEnvGuard(const ScopedEnvGuard&) = delete;
+            ScopedEnvGuard& operator=(const ScopedEnvGuard&) = delete;
+
+        private:
+            std::string name_;
+            std::optional<std::string> prev_;
+        };
+
+        std::shared_ptr<core::Camera> make_pinhole_camera_at(
+            const glm::dvec3& center,
+            const glm::dvec3& look_dir,
+            const float focal,
+            const int width,
+            const int height,
+            const int uid) {
+            const glm::dvec3 fwd = glm::normalize(look_dir);
+            const glm::dvec3 up_ref = (std::abs(fwd.z) < 0.9) ? glm::dvec3(0.0, 0.0, 1.0) : glm::dvec3(0.0, 1.0, 0.0);
+            const glm::dvec3 right = glm::normalize(glm::cross(fwd, up_ref));
+            const glm::dvec3 down = glm::cross(fwd, right);
+            std::vector<float> r_vals = {
+                static_cast<float>(right.x), static_cast<float>(right.y), static_cast<float>(right.z),
+                static_cast<float>(down.x), static_cast<float>(down.y), static_cast<float>(down.z),
+                static_cast<float>(fwd.x), static_cast<float>(fwd.y), static_cast<float>(fwd.z),
+            };
+            std::vector<float> t_vals = {
+                static_cast<float>(-glm::dot(right, center)),
+                static_cast<float>(-glm::dot(down, center)),
+                static_cast<float>(-glm::dot(fwd, center)),
+            };
+            return std::make_shared<core::Camera>(
+                core::Tensor::from_vector(r_vals, {3, 3}, core::Device::CPU),
+                core::Tensor::from_vector(t_vals, {3}, core::Device::CPU),
+                focal, focal, 0.5f * static_cast<float>(width), 0.5f * static_cast<float>(height),
+                core::Tensor{}, core::Tensor{},
+                core::CameraModelType::PINHOLE,
+                "pinhole_" + std::to_string(uid) + ".jpg",
+                fs::path{}, fs::path{},
+                width, height,
+                uid, 1);
+        }
+
+        struct SplatBuilder {
+            std::vector<float> pos;
+            std::vector<float> scales;
+            std::vector<float> rots;
+            std::vector<float> opac;
+
+            void add(const float x, const float y, const float z,
+                     const float sx, const float sy, const float sz,
+                     const float logit_opac = 6.0f) {
+                pos.push_back(x);
+                pos.push_back(y);
+                pos.push_back(z);
+                scales.push_back(std::log(sx));
+                scales.push_back(std::log(sy));
+                scales.push_back(std::log(sz));
+                rots.push_back(1.0f);
+                rots.push_back(0.0f);
+                rots.push_back(0.0f);
+                rots.push_back(0.0f);
+                opac.push_back(logit_opac);
+            }
+
+            void add_wall_x(const float x, const float y0, const float y1,
+                            const float z0, const float z1, const float step,
+                            const float thickness = 0.08f, const float radius = 1.0f) {
+                for (float y = y0; y <= y1 + 1e-4f; y += step) {
+                    for (float z = z0; z <= z1 + 1e-4f; z += step) {
+                        add(x, y, z, thickness, radius, radius);
+                    }
+                }
+            }
+
+            void add_wall_y(const float y, const float x0, const float x1,
+                            const float z0, const float z1, const float step,
+                            const float thickness = 0.08f, const float radius = 1.0f,
+                            const float skip_x0 = 1e9f, const float skip_x1 = -1e9f,
+                            const float skip_z0 = 1e9f, const float skip_z1 = -1e9f) {
+                for (float x = x0; x <= x1 + 1e-4f; x += step) {
+                    for (float z = z0; z <= z1 + 1e-4f; z += step) {
+                        if (x >= skip_x0 && x <= skip_x1 && z >= skip_z0 && z <= skip_z1) {
+                            continue;
+                        }
+                        add(x, y, z, radius, thickness, radius);
+                    }
+                }
+            }
+
+            void add_plane_z(const float z, const float x0, const float x1,
+                             const float y0, const float y1, const float step,
+                             const float thickness = 0.08f, const float radius = 1.0f) {
+                for (float x = x0; x <= x1 + 1e-4f; x += step) {
+                    for (float y = y0; y <= y1 + 1e-4f; y += step) {
+                        add(x, y, z, radius, radius, thickness);
+                    }
+                }
+            }
+
+            [[nodiscard]] core::SplatData build(const float scene_scale = 20.0f) const {
+                const std::size_t n = opac.size();
+                std::vector<float> sh0(n * 3u, 0.25f);
+                return core::SplatData(
+                    0,
+                    core::Tensor::from_vector(pos, {n, 3}, core::Device::CUDA),
+                    core::Tensor::from_vector(sh0, {n, 1, 3}, core::Device::CUDA),
+                    core::Tensor::empty({n, 0, 3}, core::Device::CUDA),
+                    core::Tensor::from_vector(scales, {n, 3}, core::Device::CUDA),
+                    core::Tensor::from_vector(rots, {n, 4}, core::Device::CUDA),
+                    core::Tensor::from_vector(opac, {n, 1}, core::Device::CUDA),
+                    scene_scale);
+            }
+        };
+
+        bool block_contains_cam(const part::CameraAssignmentSummary& summary,
+                                const std::size_t block_idx,
+                                const std::size_t cam_idx) {
+            const auto& v = summary.block_camera_indices.at(block_idx);
+            return std::find(v.begin(), v.end(), cam_idx) != v.end();
+        }
+
+        std::size_t count_blocks_for_cam(const part::CameraAssignmentSummary& summary,
+                                         const std::size_t cam_idx) {
+            std::size_t count = 0;
+            for (const auto& v : summary.block_camera_indices) {
+                if (std::find(v.begin(), v.end(), cam_idx) != v.end()) {
+                    ++count;
+                }
+            }
+            return count;
+        }
+
+        struct SavedCamDims {
+            int w = 0;
+            int h = 0;
+            bool loaded = false;
+        };
+
+        std::vector<SavedCamDims> snapshot_cam_dims(
+            const std::vector<std::shared_ptr<core::Camera>>& cams) {
+            std::vector<SavedCamDims> out;
+            out.reserve(cams.size());
+            for (const auto& c : cams) {
+                out.push_back({c->image_width(), c->image_height(), c->image_size_loaded()});
+            }
+            return out;
+        }
+
+        void expect_cam_dims_restored(
+            const std::vector<std::shared_ptr<core::Camera>>& cams,
+            const std::vector<SavedCamDims>& saved) {
+            ASSERT_EQ(cams.size(), saved.size());
+            for (std::size_t i = 0; i < cams.size(); ++i) {
+                EXPECT_EQ(cams[i]->image_width(), saved[i].w) << "cam " << i;
+                EXPECT_EQ(cams[i]->image_height(), saved[i].h) << "cam " << i;
+                EXPECT_EQ(cams[i]->image_size_loaded(), saved[i].loaded) << "cam " << i;
+            }
+        }
+
+    } // namespace
+
+    TEST(PartitioningTest, RenderedCameraAssignmentRespectsOcclusionCumulativeStopAndRestoresCameraDims) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "No CUDA device available";
+        }
+
+        // 1. Two-room opaque wall test: Block 0 x in [0, 20], Block 1 x in [20, 40], halo 10m.
+        //    Room 0 camera sits at x=15 (inside Block 1's 10m Halo!) looking toward the solid wall at x=19.5.
+        //    Room 1 camera sits at x=25 (inside Block 0's 10m Halo!) looking toward the solid wall at x=20.5.
+        {
+            part::PartitionPlan plan;
+            plan.world_min = {0.0, 0.0, 0.0};
+            plan.world_max = {40.0, 20.0, 10.0};
+            plan.halo_m = 10.0;
+            part::PartitionBlock b0;
+            b0.id = "B0000";
+            b0.gx = 0;
+            b0.core_min = {0.0, 0.0, 0.0};
+            b0.core_max = {20.0, 20.0, 10.0};
+            b0.halo_min = {-2.0, -2.0, -2.0};
+            b0.halo_max = {30.0, 22.0, 12.0};
+            b0.halo_m = 10.0;
+            b0.has_neighbor_x_pos = true;
+            part::PartitionBlock b1;
+            b1.id = "B0001";
+            b1.gx = 1;
+            b1.core_min = {20.0, 0.0, 0.0};
+            b1.core_max = {40.0, 20.0, 10.0};
+            b1.halo_min = {10.0, -2.0, -2.0};
+            b1.halo_max = {42.0, 22.0, 12.0};
+            b1.halo_m = 10.0;
+            b1.has_neighbor_x_neg = true;
+            plan.blocks = {b0, b1};
+
+            SplatBuilder sb;
+            // Opaque separating walls owned by Block 0 (x=19.5) and Block 1 (x=20.5),
+            // extended beyond the rooms so wide fisheye rays cannot leak around the wall.
+            sb.add_wall_x(19.5f, -4.0f, 24.0f, -4.0f, 14.0f, 1.0f, 0.08f, 1.2f);
+            sb.add_wall_x(20.5f, -4.0f, 24.0f, -4.0f, 14.0f, 1.0f, 0.08f, 1.2f);
+            // Textured floor & ceiling in both rooms.
+            sb.add_plane_z(0.5f, 1.0f, 19.0f, 1.0f, 19.0f, 1.5f, 0.08f, 1.2f);
+            sb.add_plane_z(9.5f, 1.0f, 19.0f, 1.0f, 19.0f, 1.5f, 0.08f, 1.2f);
+            sb.add_plane_z(0.5f, 21.0f, 39.0f, 1.0f, 19.0f, 1.5f, 0.08f, 1.2f);
+            sb.add_plane_z(9.5f, 21.0f, 39.0f, 1.0f, 19.0f, 1.5f, 0.08f, 1.2f);
+            auto model = sb.build(20.0f);
+
+            std::vector<std::shared_ptr<core::Camera>> cams = {
+                make_fisheye_camera_at({15.0, 10.0, 5.0}, {1.0, 0.0, 0.0}, 0),
+                make_fisheye_camera_at({25.0, 10.0, 5.0}, {-1.0, 0.0, 0.0}, 1),
+            };
+            cams[1]->set_image_dimensions(800, 800);
+            const auto saved_dims = snapshot_cam_dims(cams);
+
+            part::BlockCameraAssignerConfig cfg;
+            cfg.min_cameras_per_block = 1u;
+            cfg.assign_render_max_width = 256;
+            const auto res = part::assign_cameras_to_blocks_rendered(plan, cams, model, cfg);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            expect_cam_dims_restored(cams, saved_dims);
+
+            EXPECT_TRUE(block_contains_cam(*res, 0u, 0u));
+            EXPECT_FALSE(block_contains_cam(*res, 1u, 0u))
+                << "Opaque wall must prevent Room 0 camera from binding to Block 1 despite being inside Block 1's halo";
+            EXPECT_TRUE(block_contains_cam(*res, 1u, 1u));
+            EXPECT_FALSE(block_contains_cam(*res, 0u, 1u))
+                << "Opaque wall must prevent Room 1 camera from binding to Block 0 despite being inside Block 0's halo";
+        }
+
+        // 2. Compact 4-block cumulative stop: 4 blocks in [0, 40] x [0, 40] with enclosed cubicle in B0
+        //    and open central plaza at (20, 20, 5) viewing all 4 blocks equally.
+        {
+            part::PartitionPlan plan;
+            plan.world_min = {0.0, 0.0, 0.0};
+            plan.world_max = {40.0, 40.0, 10.0};
+            plan.halo_m = 6.0;
+            for (int gy = 0; gy < 2; ++gy) {
+                for (int gx = 0; gx < 2; ++gx) {
+                    part::PartitionBlock b;
+                    b.id = "B000" + std::to_string(gy * 2 + gx);
+                    b.gx = gx;
+                    b.gy = gy;
+                    b.core_min = {gx * 20.0, gy * 20.0, 0.0};
+                    b.core_max = {(gx + 1) * 20.0, (gy + 1) * 20.0, 10.0};
+                    b.halo_min = {b.core_min.x - (gx > 0 ? 6.0 : 2.0),
+                                  b.core_min.y - (gy > 0 ? 6.0 : 2.0), -2.0};
+                    b.halo_max = {b.core_max.x + (gx == 0 ? 6.0 : 2.0),
+                                  b.core_max.y + (gy == 0 ? 6.0 : 2.0), 12.0};
+                    b.halo_m = 6.0;
+                    b.has_neighbor_x_neg = (gx > 0);
+                    b.has_neighbor_x_pos = (gx == 0);
+                    b.has_neighbor_y_neg = (gy > 0);
+                    b.has_neighbor_y_pos = (gy == 0);
+                    plan.blocks.push_back(b);
+                }
+            }
+
+            SplatBuilder sb;
+            // Fully enclosed cubicle deep inside Block 0: [2, 10] x [2, 10] x [0.5, 9.5].
+            sb.add_wall_x(2.0f, 2.0f, 10.0f, 0.5f, 9.5f, 1.0f, 0.08f, 1.0f);
+            sb.add_wall_x(10.0f, 2.0f, 10.0f, 0.5f, 9.5f, 1.0f, 0.08f, 1.0f);
+            sb.add_wall_y(2.0f, 2.0f, 10.0f, 0.5f, 9.5f, 1.0f, 0.08f, 1.0f);
+            sb.add_wall_y(10.0f, 2.0f, 10.0f, 0.5f, 9.5f, 1.0f, 0.08f, 1.0f);
+            sb.add_plane_z(0.5f, 2.0f, 10.0f, 2.0f, 10.0f, 1.0f, 0.08f, 1.0f);
+            sb.add_plane_z(9.5f, 2.0f, 10.0f, 2.0f, 10.0f, 1.0f, 0.08f, 1.0f);
+            // Open central plaza floor spanning all 4 blocks cleanly (no occlusion around x=20, y=20).
+            sb.add_plane_z(0.5f, 11.0f, 38.0f, 1.0f, 38.0f, 1.5f, 0.08f, 1.3f);
+            sb.add_plane_z(0.5f, 1.0f, 10.5f, 11.0f, 38.0f, 1.5f, 0.08f, 1.3f);
+            auto model = sb.build(20.0f);
+
+            std::vector<std::shared_ptr<core::Camera>> cams = {
+                make_fisheye_camera_at({6.0, 6.0, 5.0}, {-1.0, -1.0, 0.0}, 10),
+                make_fisheye_camera_at({20.0, 20.0, 6.0}, {0.0, 0.0, -1.0}, 11),
+            };
+            const auto saved_dims = snapshot_cam_dims(cams);
+
+            part::BlockCameraAssignerConfig cfg;
+            cfg.min_cameras_per_block = 1u;
+            cfg.cumulative_vis_stop = 0.85;
+            cfg.tau_vis = 0.06;
+            cfg.min_cov_share = 0.01;
+            cfg.max_blocks_per_camera = 4u;
+            cfg.assign_render_max_width = 256;
+            const auto res = part::assign_cameras_to_blocks_rendered(plan, cams, model, cfg);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            expect_cam_dims_restored(cams, saved_dims);
+
+            EXPECT_EQ(count_blocks_for_cam(*res, 0u), 1u);
+            EXPECT_TRUE(block_contains_cam(*res, 0u, 0u));
+            const std::size_t plaza_blocks = count_blocks_for_cam(*res, 1u);
+            EXPECT_GE(plaza_blocks, 2u);
+            EXPECT_LE(plaza_blocks, 4u);
+        }
+    }
+
+    TEST(PartitioningTest, RenderedCameraAssignmentSmallRoiExteriorAndTileBatchRetry) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "No CUDA device available";
+        }
+
+        // 1. Review Focus #3: 2-block ROI [0, 20] x [0, 10] x [0, 10] surrounded by dense exterior
+        //    coarse splats (bid == -1) covering > 40% of an exterior camera's view while ROI blocks
+        //    cover ~18-25% each. Verify exterior camera binds to BOTH ROI blocks, while a far
+        //    camera hitting < 1% foreground ROI pixels is NOT assigned to both as non-core candidates.
+        {
+            part::PartitionPlan plan;
+            plan.world_min = {0.0, 0.0, 0.0};
+            plan.world_max = {20.0, 10.0, 10.0};
+            plan.halo_m = 4.0;
+            part::PartitionBlock b0;
+            b0.id = "B0000";
+            b0.gx = 0;
+            b0.core_min = {0.0, 0.0, 0.0};
+            b0.core_max = {10.0, 10.0, 10.0};
+            b0.halo_min = {-2.0, -2.0, -2.0};
+            b0.halo_max = {14.0, 12.0, 12.0};
+            b0.halo_m = 4.0;
+            b0.has_neighbor_x_pos = true;
+            part::PartitionBlock b1;
+            b1.id = "B0001";
+            b1.gx = 1;
+            b1.core_min = {10.0, 0.0, 0.0};
+            b1.core_max = {20.0, 10.0, 10.0};
+            b1.halo_min = {6.0, -2.0, -2.0};
+            b1.halo_max = {22.0, 12.0, 12.0};
+            b1.halo_m = 4.0;
+            b1.has_neighbor_x_neg = true;
+            plan.blocks = {b0, b1};
+
+            SplatBuilder sb;
+            // ROI solid panels inside B0 (x in [0.5, 9.5]) and B1 (x in [10.5, 19.5]) at y=8.
+            sb.add_wall_y(8.0f, 0.5f, 9.5f, 0.5f, 9.5f, 0.75f, 0.08f, 0.9f);
+            sb.add_wall_y(8.0f, 10.5f, 19.5f, 0.5f, 9.5f, 0.75f, 0.08f, 0.9f);
+            // Surrounding exterior coarse wall (bid == -1) framing the ROI tightly so
+            // exterior camera sees >40% exterior and ~18-22% of each ROI block, and far camera
+            // sees >99% exterior and <1% of each ROI block.
+            sb.add_wall_y(8.0f, -20.0f, 40.0f, -15.0f, 25.0f, 1.5f, 0.08f, 1.3f,
+                          -0.2f, 20.2f, -0.2f, 10.2f);
+            sb.add_wall_y(8.0f, -180.0f, 200.0f, -140.0f, 150.0f, 8.0f, 0.2f, 6.5f,
+                          -22.0f, 42.0f, -17.0f, 27.0f);
+            auto model = sb.build(20.0f);
+
+            // cam 0: exterior camera framed on ROI + surrounding exterior wall
+            // cam 1: far camera at dy=128m where each ROI block is ~0.15% (< 1%) of valid pixels
+            // cam 2, cam 3: core cameras inside B0 and B1 to satisfy min_cameras_per_block=1
+            std::vector<std::shared_ptr<core::Camera>> cams = {
+                make_pinhole_camera_at({10.0, -2.0, 5.0}, {0.0, 1.0, 0.0}, 480.0f, 1024, 1024, 0),
+                make_pinhole_camera_at({10.0, -120.0, 5.0}, {0.0, 1.0, 0.0}, 512.0f, 1024, 1024, 1),
+                make_pinhole_camera_at({5.0, 2.0, 5.0}, {0.0, 1.0, 0.0}, 512.0f, 1024, 1024, 2),
+                make_pinhole_camera_at({15.0, 2.0, 5.0}, {0.0, 1.0, 0.0}, 512.0f, 1024, 1024, 3),
+            };
+            const auto saved_dims = snapshot_cam_dims(cams);
+
+            part::BlockCameraAssignerConfig cfg;
+            cfg.min_cameras_per_block = 1u;
+            cfg.tau_vis = 0.06;
+            cfg.min_cov_share = 0.01;
+            cfg.cumulative_vis_stop = 0.85;
+            cfg.assign_render_max_width = 256;
+            const auto res = part::assign_cameras_to_blocks_rendered(plan, cams, model, cfg);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            expect_cam_dims_restored(cams, saved_dims);
+
+            EXPECT_TRUE(block_contains_cam(*res, 0u, 0u))
+                << "Exterior camera must not be dropped from ROI Block 0 by bid==-1 dilution";
+            EXPECT_TRUE(block_contains_cam(*res, 1u, 0u))
+                << "Exterior camera must not be dropped from ROI Block 1 by bid==-1 dilution";
+            EXPECT_EQ(count_blocks_for_cam(*res, 1u), 1u)
+                << "Far camera hitting < 1% ROI pixels must not be added to non-core candidates";
+        }
+
+        // 2. Review Focus #2: Tile-batching retry under tight GSPLAT_PAIR_BUDGET.
+        {
+            part::PartitionPlan plan;
+            plan.world_min = {0.0, 0.0, 0.0};
+            plan.world_max = {20.0, 20.0, 10.0};
+            plan.halo_m = 4.0;
+            part::PartitionBlock b0;
+            b0.id = "B0000";
+            b0.core_min = {0.0, 0.0, 0.0};
+            b0.core_max = {10.0, 20.0, 10.0};
+            b0.halo_min = {-2.0, -2.0, -2.0};
+            b0.halo_max = {14.0, 22.0, 12.0};
+            b0.halo_m = 4.0;
+            b0.has_neighbor_x_pos = true;
+            part::PartitionBlock b1;
+            b1.id = "B0001";
+            b1.gx = 1;
+            b1.core_min = {10.0, 0.0, 0.0};
+            b1.core_max = {20.0, 20.0, 10.0};
+            b1.halo_min = {6.0, -2.0, -2.0};
+            b1.halo_max = {22.0, 22.0, 12.0};
+            b1.halo_m = 4.0;
+            b1.has_neighbor_x_neg = true;
+            plan.blocks = {b0, b1};
+
+            SplatBuilder sb;
+            // 1500 large overlapping splats filling every tile of the camera view:
+            // ~864K pairs at 384px, ~216K at 192px, ~54K at 96px, ~24K at 64px.
+            for (int i = 0; i < 1500; ++i) {
+                const float x = (i % 2 == 0) ? 5.0f : 15.0f;
+                const float y = 10.0f + 0.002f * static_cast<float>(i);
+                const float z = 5.0f;
+                sb.add(x, y, z, 20.0f, 1.0f, 20.0f, 0.5f);
+            }
+            auto model = sb.build(20.0f);
+
+            std::vector<std::shared_ptr<core::Camera>> cams = {
+                make_pinhole_camera_at({10.0, -2.0, 5.0}, {0.0, 1.0, 0.0}, 400.0f, 1024, 1024, 20),
+            };
+            const auto saved_dims = snapshot_cam_dims(cams);
+
+            part::BlockCameraAssignerConfig cfg;
+            cfg.min_cameras_per_block = 1u;
+            cfg.assign_render_max_width = 384;
+
+            // Budget forces tile-batching at 384px (and 192px), succeeds via halved resolution (<= 96px).
+            {
+                ScopedEnvGuard env_budget("GSPLAT_PAIR_BUDGET", "100000");
+                const auto res = part::assign_cameras_to_blocks_rendered(plan, cams, model, cfg);
+                ASSERT_TRUE(res.has_value()) << res.error();
+                expect_cam_dims_restored(cams, saved_dims);
+            }
+
+            // Budget=1 forces tile-batching even at 64px -> must fail explicitly without crashing.
+            {
+                ScopedEnvGuard env_budget("GSPLAT_PAIR_BUDGET", "1");
+                const auto res = part::assign_cameras_to_blocks_rendered(plan, cams, model, cfg);
+                ASSERT_FALSE(res.has_value());
+                EXPECT_NE(res.error().find("64px"), std::string::npos) << res.error();
+                expect_cam_dims_restored(cams, saved_dims);
+            }
+        }
     }
 
 } // namespace
