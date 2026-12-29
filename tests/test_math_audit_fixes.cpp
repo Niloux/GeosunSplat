@@ -2384,3 +2384,85 @@ TEST(MathAuditFixes, BilateralGridLuminanceInternalKnotGradientMatchesFD) {
     // At z = L-1, EV = 0.8 => scale = exp2(0.8) = 1.7411011, and gz_grad = 0 => dL/dr = exp2(0.8).
     EXPECT_NEAR(gc[0], std::exp2(0.8f), 1.0e-3f);
 }
+
+TEST(MathAuditFixes, RingsModeEndToEndHighlightsBoundaryAndFaintFloater) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device required";
+    }
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr int kW = 64;
+    constexpr int kH = 64;
+    const Tensor R = Tensor::eye(3, Device::CPU);
+    const Tensor T = Tensor::zeros({3}, Device::CPU);
+    Camera cam(R, T, 60.0f, 60.0f, 32.0f, 32.0f, Tensor{}, Tensor{},
+               geosun::splat::core::CameraModelType::PINHOLE, "rings_cam", fs::path{}, fs::path{},
+               kW, kH, 950, 0);
+    Tensor bg = Tensor::zeros({3}, Device::CUDA);
+
+    // 1. Opaque splat: interior remains unchanged, outer rim gets boosted to alpha=0.8,
+    //    and a wider ring_width increases the number of highlighted rim pixels.
+    SplatData opaque_model = make_simple_splat(
+        {0.0f, 0.0f, 5.0f},
+        {std::log(0.4f), std::log(0.4f), std::log(0.4f)},
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {4.0f},
+        {1.77f, 1.77f, 1.77f});
+
+    auto render_copy = [&](SplatData& mdl, float ring_width) {
+        auto out = gsplat_rasterize(
+            cam, mdl, bg, 1.0f, GsplatRenderMode::RGB, true, true, {}, ring_width, ChunkCullMode::BuildIfMissing);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return std::pair<std::vector<float>, std::vector<float>>{
+            out.image.cpu().contiguous().to_vector(),
+            out.alpha.cpu().contiguous().to_vector()};
+    };
+
+    const auto [img_rgb, a_rgb] = render_copy(opaque_model, 0.0f);
+    const auto [img_thin, a_thin] = render_copy(opaque_model, 0.05f);
+    const auto [img_thick, a_thick] = render_copy(opaque_model, 0.25f);
+    (void)img_rgb;
+    (void)img_thick;
+    ASSERT_EQ(a_rgb.size(), static_cast<size_t>(kW * kH));
+    ASSERT_EQ(a_thin.size(), a_rgb.size());
+    ASSERT_EQ(a_thick.size(), a_rgb.size());
+    for (float v : img_thin) {
+        EXPECT_TRUE(std::isfinite(v));
+    }
+
+    const size_t center_idx = static_cast<size_t>((kH / 2) * kW + (kW / 2));
+    EXPECT_GT(a_rgb[center_idx], 0.95f);
+    EXPECT_NEAR(a_thin[center_idx], a_rgb[center_idx], 1e-4f)
+        << "Rings mode must leave opaque splat center intact";
+
+    int boosted_thin = 0;
+    int boosted_thick = 0;
+    for (size_t i = 0; i < a_rgb.size(); ++i) {
+        if (a_thin[i] > a_rgb[i] + 0.5f) {
+            ++boosted_thin;
+        }
+        if (a_thick[i] > a_rgb[i] + 0.5f) {
+            ++boosted_thick;
+        }
+    }
+    EXPECT_GT(boosted_thin, 0) << "Rings mode (ring_width=0.05) should highlight outer boundary pixels";
+    EXPECT_GT(boosted_thick, boosted_thin)
+        << "Larger ring_width (0.25) should highlight strictly more rim pixels than 0.05";
+
+    // 2. Faint semi-transparent floater (sigmoid(-4.5) ~= 0.011 > 1/255, < ring_outer(0.15) ~= 0.0157):
+    //    barely visible in RGB, clearly surfaced at alpha~=0.8 in Rings mode.
+    SplatData floater_model = make_simple_splat(
+        {0.0f, 0.0f, 5.0f},
+        {std::log(0.4f), std::log(0.4f), std::log(0.4f)},
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {-4.5f},
+        {1.77f, 1.77f, 1.77f});
+
+    const auto [fi_rgb, fa_rgb] = render_copy(floater_model, 0.0f);
+    const auto [fi_ring, fa_ring] = render_copy(floater_model, 0.15f);
+    EXPECT_LT(fa_rgb[center_idx], 0.02f);
+    EXPECT_NEAR(fa_ring[center_idx], 0.8f, 0.05f);
+    EXPECT_LT(fi_rgb[center_idx], 0.03f);
+    EXPECT_GT(fi_ring[center_idx], 0.5f);
+}

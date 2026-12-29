@@ -380,7 +380,15 @@ namespace geosun::splat::gui {
             const float tb_pad_y = 5.0f * dpi_scale;
             const float tb_h = icon_btn_sz + tb_pad_y * 2.0f;
             const float item_gap = ui_style.ItemSpacing.x * 0.6f;
-            constexpr const char* kVpModes[] = {"RGB", "深度", "法线", "Alpha", "点云"};
+            constexpr const char* kVpModes[] = {"RGB", "深度", "法线", "Alpha", "点云", "环"};
+            static_assert(static_cast<int>(DisplayMode::RGB) == 0 &&
+                              static_cast<int>(DisplayMode::Depth) == 1 &&
+                              static_cast<int>(DisplayMode::Normal) == 2 &&
+                              static_cast<int>(DisplayMode::Alpha) == 3 &&
+                              static_cast<int>(DisplayMode::PointCloud) == 4 &&
+                              static_cast<int>(DisplayMode::Rings) == 5 &&
+                              IM_ARRAYSIZE(kVpModes) == 6,
+                          "kVpModes must match DisplayMode enum order");
 #ifdef GSPLAT_ENABLE_MESH
             constexpr const char* kSrcModes[] = {"高斯", "网格"};
             constexpr const char* kMeshModes3[] = {"纹理", "白模", "法线"};
@@ -422,7 +430,7 @@ namespace geosun::splat::gui {
             } else
 #endif
             {
-                add_tb_part(theme::segmentedToggleWidth(kVpModes, 5, icon_btn_sz));
+                add_tb_part(theme::segmentedToggleWidth(kVpModes, IM_ARRAYSIZE(kVpModes), icon_btn_sz));
                 add_tb_part(icon_btn_sz);
                 if (has_cb)
                     add_tb_part(icon_btn_sz);
@@ -994,7 +1002,7 @@ namespace geosun::splat::gui {
                                 mode_lbl = "Alpha";
                                 break;
                             case DisplayMode::Rings:
-                                mode_lbl = "Rings";
+                                mode_lbl = "椭圆环";
                                 break;
                             case DisplayMode::PointCloud: {
                                 const bool use_gaussian_pc =
@@ -1191,10 +1199,8 @@ namespace geosun::splat::gui {
                             } else
 #endif
                             {
-                                int dm = static_cast<int>(ctx.render_settings.display_mode);
-                                if (dm > 4)
-                                    dm = -1;
-                                if (theme::segmentedToggle("##VpDispSeg", kVpModes, 5, &dm, icon_btn_sz) && dm >= 0) {
+                                int dm = std::clamp(static_cast<int>(ctx.render_settings.display_mode), 0, IM_ARRAYSIZE(kVpModes) - 1);
+                                if (theme::segmentedToggle("##VpDispSeg", kVpModes, IM_ARRAYSIZE(kVpModes), &dm, icon_btn_sz)) {
                                     ctx.render_settings.display_mode = static_cast<DisplayMode>(dm);
                                     ctx.nav.markDirty();
                                 }
@@ -1338,7 +1344,11 @@ namespace geosun::splat::gui {
                                             ctx.viewport_bridge.setStandaloneWorldUp(kUpDirections[axis], ctx.nav);
                                         }
                                     }
-                                    if (ctx.render_settings.display_mode == DisplayMode::PointCloud) {
+                                    if (ctx.render_settings.display_mode == DisplayMode::Rings) {
+                                        ImGui::SetNextItemWidth(ctrl_w);
+                                        if (ImGui::SliderFloat("环宽度", &ctx.render_settings.ring_width, 0.01f, 0.30f, "%.2f"))
+                                            ctx.nav.markDirty();
+                                    } else if (ctx.render_settings.display_mode == DisplayMode::PointCloud) {
                                         if (ctx.session.hasSplats() && ctx.session.hasPointCloud()) {
                                             constexpr const char* kPcSources[] = {"高斯中心", "初始点云 (SfM/LAS)"};
                                             int pc_src = static_cast<int>(ctx.render_settings.point_cloud_source);

@@ -331,7 +331,7 @@ void draw_shortcuts_modal(GuiAppContext& ctx) {
       row("Z", "进入 / 退出纯净审片模式（全屏无 UI）");
       row("Space", "开始 / 暂停 / 继续训练");
       row("Tab", "切换 3D 视口 / GT 图像对比");
-      row("1 ~ 5", "3D 视口切换 RGB / 深度 / 法线 / Alpha / 点云");
+      row("1 ~ 6", "3D 视口切换 RGB / 深度 / 法线 / Alpha / 点云 / 环");
       row("[  /  ]", "上一张 / 下一张相机视角");
       row("H  /  F", "平滑归位到全景视角");
       row("左键拖拽", "围绕目标旋转视角（拖拽时浮层自动微淡化）");
