@@ -86,7 +86,9 @@ namespace geosun::splat::training::kernels {
                                       static_cast<size_t>(px);
                 const bool sky_px = pixel_is_semantic_sky(inputs, px_idx);
                 const bool solid_px = pixel_is_solid_keep(inputs, px_idx);
-                eligible = sky_px || (outside_cropbox && !solid_px);
+                eligible = (inputs.mask_segment_and_ignore && inputs.mask_solid_band_authored)
+                               ? sky_px
+                               : (sky_px || (outside_cropbox && !solid_px));
             } else {
                 eligible = true;
                 if (inputs.has_cropbox && !outside_cropbox) {

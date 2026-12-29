@@ -680,4 +680,64 @@ namespace {
         EXPECT_TRUE(sky_wrap.is_closed_black());
     }
 
+    TEST(SkyboxBoundaryTest, SkyNullspaceEligibilityProtectsAuthoredTransitionExterior) {
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training::kernels;
+
+        // 3 splats all outside cropbox [-10, 10]^3 projecting to mask bands [128 (sky), 192 (transition), 255 (solid)].
+        const auto radii = Tensor::from_vector(std::vector<int32_t>{4, 4, 4, 4, 4, 4}, {3, 2}, Device::CUDA);
+        const auto means2d = Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 1.5f, 0.5f, 2.5f, 0.5f}, {3, 2}, Device::CUDA);
+        const auto means = Tensor::from_vector(std::vector<float>{
+                                                   50.0f, 0.0f, 0.0f,
+                                                   60.0f, 0.0f, 0.0f,
+                                                   70.0f, 0.0f, 0.0f},
+                                               {3, 3}, Device::CUDA);
+        const auto mask_u8 = tensor_from_u8({128u, 192u, 255u}, {1, 3});
+
+        GutSkyEligibilityInputs inputs{};
+        inputs.means = means.ptr<float>();
+        inputs.width = 3;
+        inputs.height = 1;
+        inputs.mask_u8 = mask_u8.ptr<uint8_t>();
+        inputs.mask_segment_and_ignore = true;
+        inputs.has_cropbox = true;
+        inputs.model_to_cropbox_rows[0] = 1.0f;
+        inputs.model_to_cropbox_rows[5] = 1.0f;
+        inputs.model_to_cropbox_rows[10] = 1.0f;
+        inputs.crop_min[0] = -10.0f;
+        inputs.crop_min[1] = -10.0f;
+        inputs.crop_min[2] = -10.0f;
+        inputs.crop_max[0] = 10.0f;
+        inputs.crop_max[1] = 10.0f;
+        inputs.crop_max[2] = 10.0f;
+
+        // 1. Authored 4-band outdoor mask: only 128 sky is eligible; 192 out-of-box terrain is protected.
+        {
+            inputs.mask_solid_band_authored = true;
+            auto eligible = Tensor::zeros({3}, Device::CUDA, DataType::UInt8);
+            capture_gut_sky_nullspace_eligibility(
+                radii.ptr<int32_t>(), means2d.ptr<float>(), inputs, eligible.ptr<uint8_t>(), 3u, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto host = eligible.cpu().contiguous();
+            const auto* p = host.ptr<uint8_t>();
+            EXPECT_EQ(p[0], 1u);
+            EXPECT_EQ(p[1], 0u);
+            EXPECT_EQ(p[2], 0u);
+        }
+
+        // 2. Legacy unauthored mask: preserves sky_px || (outside_cropbox && !solid_px).
+        {
+            inputs.mask_solid_band_authored = false;
+            auto eligible = Tensor::zeros({3}, Device::CUDA, DataType::UInt8);
+            capture_gut_sky_nullspace_eligibility(
+                radii.ptr<int32_t>(), means2d.ptr<float>(), inputs, eligible.ptr<uint8_t>(), 3u, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto host = eligible.cpu().contiguous();
+            const auto* p = host.ptr<uint8_t>();
+            EXPECT_EQ(p[0], 1u);
+            EXPECT_EQ(p[1], 1u);
+            EXPECT_EQ(p[2], 1u);
+        }
+    }
+
 } // namespace
