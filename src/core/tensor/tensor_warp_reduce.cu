@@ -1559,26 +1559,6 @@ namespace geosun::splat::core::tensor_ops {
     // Beats permute+contiguous for many large-inner shapes by avoiding the
     // full-tensor transpose copy bandwidth.
 
-    namespace {
-        thread_local ReducePathForTesting g_reduce_path_override =
-            ReducePathForTesting::None;
-        thread_local ReducePathForTesting g_reduce_last_path =
-            ReducePathForTesting::Default;
-    } // namespace
-
-    void set_reduce_path_override_for_testing(ReducePathForTesting path) noexcept {
-        g_reduce_path_override = path;
-    }
-    ReducePathForTesting reduce_path_override_for_testing() noexcept {
-        return g_reduce_path_override;
-    }
-    ReducePathForTesting reduce_last_path_for_testing() noexcept {
-        return g_reduce_last_path;
-    }
-    void set_reduce_last_path_for_testing(ReducePathForTesting path) noexcept {
-        g_reduce_last_path = path;
-    }
-
     bool should_prefer_strided_over_transpose(
         size_t outer_size, size_t reduce_size, size_t inner_size) noexcept {
         // Measured argmin on RTX 4080 (microbench, µs):

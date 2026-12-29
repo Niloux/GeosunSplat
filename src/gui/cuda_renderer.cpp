@@ -730,7 +730,6 @@ namespace geosun::splat::gui {
             }
 
             const bool use_sb = settings.enable_sb && model.has_spherical_beta();
-            const bool use_gut = settings.use_gut || (cam.camera_model_type() != geosun::splat::core::CameraModelType::PINHOLE);
             const float ring_width =
                 (settings.display_mode == DisplayMode::Rings) ? std::max(settings.ring_width, 1e-4f) : 0.0f;
 
@@ -747,7 +746,7 @@ namespace geosun::splat::gui {
                 bg_color_,
                 settings.scaling_modifier,
                 mode,
-                use_gut,
+                true,
                 use_sb,
                 sky_bg,
                 ring_width,
@@ -1455,7 +1454,6 @@ namespace geosun::splat::gui {
                 }
 
                 const bool use_sb = settings.enable_sb && mdl.has_spherical_beta();
-                const bool use_gut = settings.use_gut || (render_cam.camera_model_type() != geosun::splat::core::CameraModelType::PINHOLE);
 
                 geosun::splat::training::RenderOutput rout = geosun::splat::training::gsplat_rasterize(
                     render_cam,
@@ -1463,7 +1461,7 @@ namespace geosun::splat::gui {
                     bg_color_,
                     settings.scaling_modifier,
                     geosun::splat::training::GsplatRenderMode::RGB_D_N,
-                    use_gut,
+                    true,
                     use_sb,
                     sky_bg);
 

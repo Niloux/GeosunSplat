@@ -31,7 +31,6 @@ namespace geosun::splat::app {
 
     struct ParsedCli {
         AppMode mode = AppMode::Gui;
-        bool invoked_as_headless_alias = false;
         std::string help_text;
         std::unique_ptr<geosun::splat::core::param::TrainingParameters> params;
         std::filesystem::path data_path;

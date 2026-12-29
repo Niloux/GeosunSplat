@@ -12,24 +12,10 @@ namespace geosun::splat::core::nn::kernels {
     // Activation integers match geosun::splat::core::nn::Activation.
     // Coord/resize integers match CoordTransform / ResizeMode.
 
-    // trans_c stores C as [N, M] (column-major / NCHW) instead of [M, N].
-    // Bias is always along N (added to every M row of a given column).
-    // residual, if non-null, is [M, N] row-major added after scale.
-    // scale, if non-null, is [N] multiplied after bias/activation.
-    // scatter_h > 0 selects a 2x2 stride-2 conv-transpose store: M = Nimg*H*W,
-    // N = Cout*4, C is NCHW [Cout, 2H, 2W].
-    void gemm(const void* a, const void* b, void* c, int m, int n, int k,
-              long long stride_a, long long stride_b, long long stride_c, int batch,
-              bool trans_a, bool trans_b, const void* bias, int activation,
-              DataType dtype, cudaStream_t stream, bool trans_c = false,
-              const void* residual = nullptr, const void* scale = nullptr,
-              int scatter_h = 0, int scatter_w = 0);
-
-    // Implicit GEMM conv: A is gathered from NCHW input (never materialised).
+    // Implicit GEMM 3x3 fp16 conv: A is gathered from NCHW input (never materialised).
     // Output is NCHW. Weight is OIHW. Bias, if non-null, is [C_out]. The
-    // tensor-core path needs a tap-major weight copy: either a prebuilt
-    // weight_taps, or weight_scratch of conv2d_weight_scratch_bytes() to build
-    // one per call. With neither the WMMA path runs.
+    // tensor-core path uses prebuilt tap-major weight_taps on sm_80+;
+    // without weight_taps (or on sm_75) the WMMA/SIMT path runs.
     void conv2d_implicit(const void* input, const void* weight, const void* weight_taps,
                          const void* bias, void* output, void* weight_scratch, int n, int cin,
                          int h, int w, int cout, int kh, int kw, int out_h, int out_w,
@@ -65,32 +51,13 @@ namespace geosun::splat::core::nn::kernels {
                            float inv_count, const float* weights, int weights_width,
                            int weights_y0, int weights_x0, cudaStream_t stream);
 
-    void im2col(const void* input, void* col, int n, int c, int h, int w, int k_h, int k_w,
-                int out_h, int out_w, int stride_h, int stride_w, int pad_h, int pad_w,
-                int dil_h, int dil_w, int c_start, int c_count, int pad_mode, DataType dtype,
-                cudaStream_t stream);
-
-    // fp32 convolution with one input and one output channel per group; weight [C, 1, k_h, k_w], NCHW in and out.
-    void depthwise_conv2d(const float* input, const float* weight, const float* bias, float* output, int n, int c,
-                          int h, int w, int k_h, int k_w, int out_h, int out_w, int stride_h, int stride_w, int pad_h,
-                          int pad_w, int dil_h, int dil_w, int pad_mode, cudaStream_t stream);
-
     void resize2d(const void* input, void* output, int n, int c, int in_h, int in_w,
                   int out_h, int out_w, int mode, int coord, DataType dtype,
                   cudaStream_t stream);
-
-    void max_pool2d(const void* input, void* output, int n, int c, int in_h, int in_w,
-                    int out_h, int out_w, int k_h, int k_w, int stride_h, int stride_w,
-                    int pad_h, int pad_w, DataType dtype, cudaStream_t stream);
 
     void avg_pool2d(const void* input, void* output, int n, int c, int in_h, int in_w,
                     int out_h, int out_w, int k_h, int k_w, int stride_h, int stride_w,
                     int pad_h, int pad_w, bool count_include_pad, DataType dtype,
                     cudaStream_t stream);
-
-    void relu(const void* x, void* y, std::size_t n, DataType dtype, cudaStream_t stream);
-
-    void channel_bias(void* nchw, const void* bias, int n, int c, int spatial, DataType dtype,
-                      cudaStream_t stream);
 
 } // namespace geosun::splat::core::nn::kernels

@@ -186,10 +186,6 @@ namespace geosun::splat::core {
         }
     }
 
-    bool should_capture_stack_for_testing(const ErrorCode code) noexcept {
-        return capture_stack_policy(code);
-    }
-
     std::uint64_t error_fingerprint(const Error& error) noexcept {
         try {
             // fingerprint_site already folds detection source + native code +

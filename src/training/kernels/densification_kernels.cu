@@ -267,63 +267,6 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.long_axis_split_inplace");
     }
 
-    // Adam scale rows a launch zeroes, passed by value: no device table, no H2D copy.
-    // Longer lists are zeroed in further launches of this many rows each.
-    constexpr int kAdamScaleTableSize = 16;
-    struct AdamScalePtrTable {
-        float* ptrs[kAdamScaleTableSize];
-    };
-
-    namespace {
-        // Rows [first, first + count) of the host list, count <= kAdamScaleTableSize.
-        AdamScalePtrTable adam_scale_table(float* const* ptrs, const int first, const int count) {
-            AdamScalePtrTable table{};
-            for (int a = 0; a < count; ++a) {
-                table.ptrs[a] = ptrs[first + a];
-            }
-            return table;
-        }
-    } // namespace
-
-    __global__ void zero_adam_scales_kernel(
-        const int64_t* __restrict__ indices,
-        size_t n_indices,
-        const AdamScalePtrTable adam_scales,
-        int n_adam_scales,
-        size_t N) {
-
-        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-        if (i >= n_indices)
-            return;
-        const int64_t t = indices[i];
-        if (t < 0 || static_cast<size_t>(t) >= N)
-            return;
-        const size_t dst = static_cast<size_t>(t);
-        // Fixed trip count: constant indices read the table from the parameter bank.
-#pragma unroll
-        for (int a = 0; a < kAdamScaleTableSize; ++a) {
-            float* scales = adam_scales.ptrs[a];
-            if (a < n_adam_scales && scales != nullptr) {
-                scales[dst] = 0.0f;
-            }
-        }
-    }
-
-    namespace {
-        // Zeroes Adam scale rows [first, n_adam_scales) at the indices, one launch per table.
-        void zero_adam_scales_from(const int64_t* indices, const size_t n_indices, float* const* adam_scale_ptrs,
-                                   const int first, const int n_adam_scales, const size_t N, cudaStream_t stream) {
-            const int block = 256;
-            const int grid = static_cast<int>((n_indices + block - 1) / block);
-            for (int begin = first; begin < n_adam_scales; begin += kAdamScaleTableSize) {
-                const int count = std::min(kAdamScaleTableSize, n_adam_scales - begin);
-                zero_adam_scales_kernel<<<grid, block, 0, stream>>>(
-                    indices, n_indices, adam_scale_table(adam_scale_ptrs, begin, count), count, N);
-                LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.zero_adam_scales");
-            }
-        }
-    } // namespace
-
     __global__ void fill_free_slots_fused_kernel(
         const int64_t* __restrict__ target_indices,
         size_t n_fill,
@@ -337,9 +280,6 @@ namespace geosun::splat::training::kernels {
         float* __restrict__ dst_scales,
         float* __restrict__ dst_sh0,
         float* __restrict__ dst_opacities,
-        int opacity_dim,
-        const AdamScalePtrTable adam_scales,
-        int n_adam_scales,
         bool* __restrict__ free_mask,
         size_t N) {
 
@@ -370,20 +310,7 @@ namespace geosun::splat::training::kernels {
         dst_sh0[dst * 3 + 1] = src_sh0[i * 3 + 1];
         dst_sh0[dst * 3 + 2] = src_sh0[i * 3 + 2];
 
-        if (opacity_dim == 1) {
-            dst_opacities[dst] = src_opacities[i]; // [N,1] still one float per row when col=1
-        } else {
-            dst_opacities[dst] = src_opacities[i];
-        }
-
-        // Fixed trip count: constant indices read the table from the parameter bank.
-#pragma unroll
-        for (int a = 0; a < kAdamScaleTableSize; ++a) {
-            float* scales = adam_scales.ptrs[a];
-            if (a < n_adam_scales && scales != nullptr) {
-                scales[dst] = 0.0f;
-            }
-        }
+        dst_opacities[dst] = src_opacities[i];
 
         if (free_mask != nullptr) {
             free_mask[dst] = false;
@@ -403,9 +330,6 @@ namespace geosun::splat::training::kernels {
         float* dst_scales,
         float* dst_sh0,
         float* dst_opacities,
-        int opacity_dim,
-        float* const* adam_scale_ptrs,
-        int n_adam_scales,
         bool* free_mask,
         size_t N,
         cudaStream_t stream) {
@@ -414,31 +338,14 @@ namespace geosun::splat::training::kernels {
         if (n_fill == 0)
             return;
 
-        const int n_scales = adam_scale_ptrs != nullptr ? std::max(n_adam_scales, 0) : 0;
-        const int n_table = std::min(n_scales, kAdamScaleTableSize);
         const int block = 256;
         const int grid = static_cast<int>((n_fill + block - 1) / block);
         fill_free_slots_fused_kernel<<<grid, block, 0, stream>>>(
             target_indices, n_fill,
             src_means, src_rotations, src_scales, src_sh0, src_opacities,
             dst_means, dst_rotations, dst_scales, dst_sh0, dst_opacities,
-            opacity_dim, adam_scale_table(adam_scale_ptrs, 0, n_table), n_table, free_mask, N);
+            free_mask, N);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.fill_free_slots_fused");
-        zero_adam_scales_from(target_indices, n_fill, adam_scale_ptrs, n_table, n_scales, N, stream);
-    }
-
-    void launch_zero_adam_scales_at_indices(
-        const int64_t* indices,
-        size_t n_indices,
-        float* const* adam_scale_ptrs,
-        int n_adam_scales,
-        size_t N,
-        cudaStream_t stream) {
-
-        stream = resolve_stream(stream);
-        if (n_indices == 0 || n_adam_scales <= 0)
-            return;
-        zero_adam_scales_from(indices, n_indices, adam_scale_ptrs, 0, n_adam_scales, N, stream);
     }
 
     __global__ void packed_refine_counts_kernel(
@@ -924,37 +831,6 @@ namespace geosun::splat::training::kernels {
         accum_div_by_positive_median_sparse_kernel<<<grid, block, 0, stream>>>(
             compact_scores, vis_gids, nnz, workspace.state, score_sum, n_total, compact_weights);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accum_div_by_median_sparse");
-    }
-
-    namespace {
-        __global__ void accumulate_projected_screen_share_kernel(
-            const int32_t* __restrict__ radii, const float* __restrict__ means2d,
-            float* shares, size_t n, uint32_t width, uint32_t height,
-            const int32_t* __restrict__ vis_gids) {
-            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (i >= n || radii[2 * i] <= 0 || radii[2 * i + 1] <= 0)
-                return;
-            const size_t dst = vis_gids != nullptr ? static_cast<size_t>(vis_gids[i]) : i;
-            const float x = means2d[2 * i], y = means2d[2 * i + 1];
-            const float rx = radii[2 * i], ry = radii[2 * i + 1];
-            const float dx = fmaxf(0.f, fminf(float(width), x + rx) - fmaxf(0.f, x - rx));
-            const float dy = fmaxf(0.f, fminf(float(height), y + ry) - fmaxf(0.f, y - ry));
-            const float share = (dx / float(width)) * (dy / float(height));
-            // One writer per splat, once per frame on the training stream.
-            // Retain the maximum across views until the strategy resets it.
-            shares[dst] = fmaxf(shares[dst], share);
-        }
-    } // namespace
-
-    void launch_accumulate_projected_screen_share(
-        const int32_t* radii, const float* means2d,
-        float* shares, size_t n, uint32_t width, uint32_t height, cudaStream_t stream,
-        const int32_t* vis_gids) {
-        if (n == 0 || width == 0 || height == 0)
-            return;
-        accumulate_projected_screen_share_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-            radii, means2d, shares, n, width, height, vis_gids);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.accumulate_projected_screen_share");
     }
 
     namespace {

@@ -22,10 +22,6 @@
 #include <format>
 #include <utility>
 
-#ifdef __GLIBC__
-#include <malloc.h>
-#endif
-
 namespace geosun::splat::app {
 
     std::string GpuPreflightResult::display_label() const {
@@ -35,18 +31,9 @@ namespace geosun::splat::app {
     }
 
     void apply_process_tuning() {
-#ifdef _WIN32
         if (!geosun::splat::core::environment::value("CUDA_MODULE_LOADING")) {
             _putenv_s("CUDA_MODULE_LOADING", "LAZY");
         }
-#else
-        setenv("CUDA_MODULE_LOADING", "LAZY", /*overwrite=*/0);
-#endif
-#ifdef __GLIBC__
-        if (std::getenv("MALLOC_ARENA_MAX") == nullptr) {
-            (void)mallopt(M_ARENA_MAX, 4);
-        }
-#endif
     }
 
     void initialize_process_diagnostics() {
@@ -115,17 +102,11 @@ namespace geosun::splat::app {
         });
     }
 
-    void initialize_training_runtime() {
-    }
-
     std::optional<std::filesystem::path> lpips_weights_from_environment() {
-        if (const auto path = geosun::splat::core::environment::value("GEOSUN_LPIPS_WEIGHTS")) {
-            return geosun::splat::core::utf8_to_path(*path);
-        }
         if (const auto path = geosun::splat::core::environment::value("GSPLAT_LPIPS_WEIGHTS")) {
             return geosun::splat::core::utf8_to_path(*path);
         }
-        LOG_WARN("LPIPS unavailable: set GSPLAT_LPIPS_WEIGHTS or GEOSUN_LPIPS_WEIGHTS to the weights file");
+        LOG_WARN("LPIPS unavailable: set GSPLAT_LPIPS_WEIGHTS to the weights file");
         return std::nullopt;
     }
 
@@ -170,12 +151,10 @@ namespace geosun::splat::app {
             return std::unexpected(err);
         }
         params.cli_iterations_set = false;
-        params.cli_step_values_set = false;
         return {};
     }
 
-    [[noreturn]] void teardown_and_exit(const int exit_code, const bool clean_exit) {
-        (void)clean_exit;
+    [[noreturn]] void teardown_and_exit(const int exit_code) {
         geosun::splat::core::teardown_gpu_before_exit();
         geosun::splat::core::Logger::get().flush();
         geosun::splat::core::flush_and_exit(exit_code);

@@ -77,14 +77,11 @@ namespace geosun::splat::training::kernels {
      * fused free-slot write.
      *
      * For each i in [0, n_fill): writes child row i into param row target_indices[i]
-     * (means/rot/scale/sh0/opacity), zeros up to 12 Adam per-primitive scale buffers
-     * at that index, and sets free_mask[target]=false.
+     * (means/rot/scale/sh0/opacity) and sets free_mask[target]=false.
      *
      * sh0 layout: source is always 3 floats per row (flat). Destination is either
      * [N,3] (sh0_dst_stride3=true) or [N,1,3] contiguous (false → write 3 floats at
      * index*3 still works for [N,1,3] since middle dim is 1).
-     * opacity_dim: 0 → [N], 1 → [N,1].
-     * adam_scale_ptrs: nullable array of length n_adam_scales; each is [N] float.
      */
     void launch_fill_free_slots_fused(
         const int64_t* target_indices,
@@ -99,22 +96,7 @@ namespace geosun::splat::training::kernels {
         float* dst_scales,
         float* dst_sh0,
         float* dst_opacities,
-        int opacity_dim,
-        float* const* adam_scale_ptrs,
-        int n_adam_scales,
         bool* free_mask,
-        size_t N,
-        cudaStream_t stream = nullptr);
-
-    /**
-     * Zero Adam per-primitive scales at indices (quantized moments dequant to 0).
-     * Used for parent-split reset without a full free-slot write.
-     */
-    void launch_zero_adam_scales_at_indices(
-        const int64_t* indices,
-        size_t n_indices,
-        float* const* adam_scale_ptrs,
-        int n_adam_scales,
         size_t N,
         cudaStream_t stream = nullptr);
 
@@ -165,14 +147,6 @@ namespace geosun::splat::training::kernels {
     /// The median launch_normalize_by_positive_median divides by, without
     /// touching the values: 0 when none is positive. Synchronizes the stream.
     [[nodiscard]] float launch_select_positive_median(const float* values, size_t n, cudaStream_t stream);
-
-    /// Accumulate the image-clipped projected bounding rectangle area / image area.
-    /// radii and means2d are [N, 2]; zero radii exclude culled splats. Call once
-    /// per completed training frame, independently of tile batching.
-    void launch_accumulate_projected_screen_share(
-        const int32_t* radii, const float* means2d,
-        float* shares, size_t n, uint32_t width, uint32_t height, cudaStream_t stream,
-        const int32_t* vis_gids = nullptr);
 
     /// Accumulate the exact 3D anisotropic angular screen-share metric
     /// (gaussian_screen_share) for visible splats on the GUT path.

@@ -12,70 +12,12 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdio>
-#include <cstdlib>
 #include <cuda_runtime.h>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace gsplat_lfs {
-
-    // The micro-tile forward drops the pairs that blend no pixel of a sub-tile from the
-    // keys the backward walks; GSPLAT_GUT_PRUNE=0 keeps every pair.
-    static bool use_contributor_pruning() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("GSPLAT_GUT_PRUNE");
-            return value == nullptr || value[0] != '0';
-        }();
-        return enabled;
-    }
-
-    static bool use_micro_forward_enabled() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("GSPLAT_GUT_MICRO_FWD");
-            return value == nullptr || value[0] != '0';
-        }();
-        return enabled;
-    }
-
-    // Heavy-tile Split-K forward is opt-in (GSPLAT_GUT_SPLITK=1): during training,
-    // speculative chunk mapping weakens tile_keys32 contributor pruning and adds
-    // backward work that outweighs the forward savings once UT culling + 32-bit LPT
-    // ordering are active.
-    static bool use_splitk_forward_enabled() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("GSPLAT_GUT_SPLITK");
-            return value != nullptr && value[0] == '1';
-        }();
-        return enabled;
-    }
-
-    static size_t splitk_scratch_budget_cap_bytes() {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            return 0;
-        }
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
-            return 0;
-        }
-        constexpr size_t kGiB = size_t{1} << 30;
-        if (prop.totalGlobalMem >= 10ULL * kGiB) {
-            return size_t{16} << 20;
-        }
-        if (prop.totalGlobalMem >= 6ULL * kGiB) {
-            return size_t{6} << 20;
-        }
-        return 0;
-    }
-
-    bool use_splat_backward_env() noexcept {
-        static const bool enabled = [] {
-            const char* value = std::getenv("GSPLAT_GUT_SPLAT_BWD");
-            return value == nullptr || value[0] != '0';
-        }();
-        return enabled;
-    }
 
     static size_t align256_bytes(const size_t n) {
         return (n + size_t{255}) & ~size_t{255};
@@ -155,8 +97,9 @@ namespace gsplat_lfs {
             __LAUNCH_KERNEL__(4)
             __LAUNCH_KERNEL__(8)
         default:
-            fprintf(stderr, "GSPLAT ERROR: Unsupported number of channels: %u\n", channels);
-            assert(false && "Unsupported number of channels");
+            throw std::invalid_argument(
+                "rasterize_to_pixels_from_world_3dgs_fwd: unsupported number of channels: " +
+                std::to_string(channels));
         }
 #undef __LAUNCH_KERNEL__
     }
@@ -255,13 +198,13 @@ namespace gsplat_lfs {
         break;
 
         switch (channels) {
-            __LAUNCH_KERNEL__(1)
             __LAUNCH_KERNEL__(3)
             __LAUNCH_KERNEL__(4)
             __LAUNCH_KERNEL__(8)
         default:
-            fprintf(stderr, "GSPLAT ERROR: Unsupported number of channels: %u\n", channels);
-            assert(false && "Unsupported number of channels");
+            throw std::invalid_argument(
+                "rasterize_to_pixels_from_world_3dgs_bwd: unsupported number of channels: " +
+                std::to_string(channels));
         }
 #undef __LAUNCH_KERNEL__
     }
@@ -339,13 +282,27 @@ namespace gsplat_lfs {
 
         // Determine output channels based on render mode
         // render_mode: 0=RGB, 1=D, 2=ED, 3=RGB_D, 4=RGB_ED, 5=RGB_D_N, 6=BAND (3-ch: m0, c0, c1)
-        uint32_t channels = 3; // Default RGB (also BAND outputs [3, H, W])
-        if (render_mode == 1 || render_mode == 2) {
-            channels = 1; // Depth only
-        } else if (render_mode == 3 || render_mode == 4) {
-            channels = 4; // RGB + Depth
-        } else if (render_mode == 5) {
+        uint32_t channels = 0;
+        switch (render_mode) {
+        case 0:
+        case kRenderModeBand:
+            channels = 3;
+            break;
+        case 1:
+        case 2:
+            channels = 1;
+            break;
+        case 3:
+        case 4:
+            channels = 4;
+            break;
+        case 5:
             channels = 8;
+            break;
+        default:
+            throw std::invalid_argument(
+                "rasterize_from_world_with_sh_fwd: unsupported render_mode: " +
+                std::to_string(render_mode));
         }
 
         // Use scales directly (scaling_modifier should be applied by caller if needed)
@@ -473,10 +430,9 @@ namespace gsplat_lfs {
         auto render = [&](const IntersectTileResult& batch, TileRange tiles) {
             GutProfScope prof_rfwd(GutProfStage::RasterFwd, stream);
             const bool use_keys32 = batch.isect_keys32 != nullptr;
-            const bool prune = !is_band && batch.sub_tile_masks && tiles.end == UINT32_MAX && use_contributor_pruning();
+            const bool prune = !is_band && batch.sub_tile_masks && tiles.end == UINT32_MAX;
             const bool micro_ok = tiles.end == UINT32_MAX && C == 1 &&
-                                  tile_size % kCullSubTile == 0 && channels <= 8 &&
-                                  use_micro_forward_enabled();
+                                  tile_size % kCullSubTile == 0 && channels <= 8;
             result.isect_ids = batch.isect_ids;
             result.isect_keys32 = batch.isect_keys32;
             result.flatten_ids = batch.flatten_ids;
@@ -509,31 +465,6 @@ namespace gsplat_lfs {
                 return;
             }
 #endif
-            void* splitk_scratch = nullptr;
-            size_t splitk_scratch_bytes = 0;
-            if (micro_ok && arena_hooks != nullptr && tile_size == 16u &&
-                raster_n_isects > 4096u && use_splitk_forward_enabled()) {
-                const size_t cap_bytes = splitk_scratch_budget_cap_bytes();
-                if (cap_bytes > 0) {
-                    const size_t n_tiles = static_cast<size_t>(tile_width) * tile_height;
-                    const size_t est_chunks = std::clamp<size_t>(
-                        raster_n_isects / 2048u + 16u, size_t{32}, size_t{1536});
-                    const size_t per_chunk =
-                        4u * 64u * (static_cast<size_t>(channels) + 3u) * sizeof(float) + 128u;
-                    const size_t want_bytes = std::min(
-                        cap_bytes,
-                        n_tiles + est_chunks * per_chunk + size_t{64 << 10});
-                    try {
-                        splitk_scratch = arena_hooks->allocate(want_bytes);
-                        if (splitk_scratch != nullptr) {
-                            splitk_scratch_bytes = want_bytes;
-                        }
-                    } catch (...) {
-                        splitk_scratch = nullptr;
-                        splitk_scratch_bytes = 0;
-                    }
-                }
-            }
             rasterize_to_pixels_from_world_3dgs_fwd(
                 means, quats, scaled_scales, result.colors, opacities,
                 render_backgrounds, render_bg_images, masks, result.compensations, result.dilations,
@@ -553,34 +484,30 @@ namespace gsplat_lfs {
                                 .tile_sub_masks = tile_sub_masks,
                                 .unit_rays = cached_unit_rays,
                                 .tile_order = micro_ok ? batch.tile_order : nullptr,
-                                .splitk_scratch = splitk_scratch,
-                                .splitk_scratch_bytes = splitk_scratch_bytes,
                                 .tile_keys32_exact_4x8_out = &result.tile_keys32_exact_4x8},
                 median_ids, median_deltas, active_vis_gids, ring_width, result.visible_splats);
         };
 
         // Step 3: Tile intersection.
-        auto intersect = [&](TileRange tiles, const IntersectQueuedFn& before_count_wait = {},
-                             const IntersectArenaHooks* hooks = nullptr,
+        if (arena_hooks == nullptr) {
+            throw std::invalid_argument("rasterize_from_world_with_sh_fwd: arena_hooks is required");
+        }
+        auto intersect = [&](TileRange tiles,
+                             const IntersectArenaHooks* hooks,
                              const bool use_speculative = false,
                              const int64_t cap_override = 0) {
             return intersect_tile(result.means2d, result.radii, result.depths,
                                   nullptr, nullptr, C, active_n, tile_size, tile_width, tile_height,
                                   true, result.tiles_per_gauss, stream, result.tile_offsets, tiles,
-                                  result.conics, tile_sub_masks, before_count_wait, hooks,
+                                  result.conics, tile_sub_masks, hooks,
                                   use_speculative, cap_override, near_plane, far_plane);
         };
         // When using the phase arena on a single-camera whole-image frame, speculative
         // intersect queues count + async D2H + bounded fill/sort/offsets without stalling,
         // overlapping fwd rasterization with the count readback before caller checks overflow.
-        const size_t spec_rewind_mark = arena_hooks != nullptr ? arena_hooks->mark() : 0;
-        IntersectTileResult speculative{};
+        const size_t spec_rewind_mark = arena_hooks->mark();
         const auto whole = intersect(
             {},
-            [&](const IntersectTileResult& queued) {
-                speculative = queued;
-                render(queued, {});
-            },
             arena_hooks,
             allow_speculative,
             spec_cap_override);
@@ -591,43 +518,29 @@ namespace gsplat_lfs {
         }
         result.batches.clear();
         if (whole.speculative.active || whole.n_isects == 0 || whole.n_sort > 0) {
-            const bool rendered = (speculative.isect_ids != nullptr || speculative.isect_keys32 != nullptr) &&
-                                  speculative.isect_ids == whole.isect_ids &&
-                                  speculative.isect_keys32 == whole.isect_keys32 &&
-                                  speculative.n_sort == whole.n_sort;
-            if (!rendered) {
-                if (whole.speculative.active) {
-                    try {
-                        render(whole, {});
-                    } catch (...) {
-                        if (whole.speculative.count_event != nullptr) {
-                            (void)cudaEventSynchronize(whole.speculative.count_event);
-                        }
-                        throw;
-                    }
-                } else {
+            if (whole.speculative.active) {
+                try {
                     render(whole, {});
+                } catch (...) {
+                    if (whole.speculative.count_event != nullptr) {
+                        (void)cudaEventSynchronize(whole.speculative.count_event);
+                    }
+                    throw;
                 }
+            } else {
+                render(whole, {});
             }
             return;
         }
         // Only the exceptional path counts additional ranges. Recursion depth
         // is at most 31; every successful leaf fits the bounded pair budget.
-        IntersectArenaHooks batch_hooks{};
-        const IntersectArenaHooks* batch_hooks_ptr = nullptr;
-        size_t batch_mark = 0;
-        if (arena_hooks != nullptr) {
-            batch_hooks = *arena_hooks;
-            batch_hooks.retain_outputs = false;
-            batch_hooks.retain_current = {};
-            batch_hooks_ptr = &batch_hooks;
-            batch_mark = batch_hooks.mark();
-        }
+        IntersectArenaHooks batch_hooks = *arena_hooks;
+        batch_hooks.retain_outputs = false;
+        batch_hooks.retain_current = {};
+        const size_t batch_mark = batch_hooks.mark();
         auto visit = [&](auto&& self, TileRange tiles) -> void {
-            if (batch_hooks_ptr != nullptr) {
-                batch_hooks.rewind(batch_mark);
-            }
-            const auto batch = intersect(tiles, {}, batch_hooks_ptr);
+            batch_hooks.rewind(batch_mark);
+            const auto batch = intersect(tiles, &batch_hooks);
             if (batch.n_isects > 0 && batch.n_sort == 0) {
                 LFS_ASSERT(tiles.end - tiles.begin > 1);
                 const uint32_t mid = tiles.begin + (tiles.end - tiles.begin) / 2;
@@ -747,18 +660,30 @@ namespace gsplat_lfs {
         if (render_mode == kRenderModeBand) {
             throw std::invalid_argument("rasterize_from_world_with_sh_bwd: BAND render mode is forward-only");
         }
-        // Determine output channels
-        uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
-            channels = 1;
-        } else if (render_mode == 3 || render_mode == 4) {
+            throw std::invalid_argument("rasterize_from_world_with_sh_bwd: depth-only (D/ED) render modes are forward-only");
+        }
+        // Determine output channels
+        uint32_t channels = 0;
+        switch (render_mode) {
+        case 0:
+            channels = 3;
+            break;
+        case 3:
+        case 4:
             channels = 4;
-        } else if (render_mode == 5) {
+            break;
+        case 5:
             channels = 8;
+            break;
+        default:
+            throw std::invalid_argument(
+                "rasterize_from_world_with_sh_bwd: unsupported render_mode: " +
+                std::to_string(render_mode));
         }
 
-        const float* render_backgrounds = (render_mode == 1 || render_mode == 2) ? nullptr : backgrounds;
-        const float* render_bg_images = (render_mode == 1 || render_mode == 2) ? nullptr : bg_images;
+        const float* render_backgrounds = backgrounds;
+        const float* render_bg_images = bg_images;
         const float* const reference = reference_viewmats ? reference_viewmats : viewmats0;
         const bool compact = (vis_gids != nullptr && C == 1);
         const uint32_t active_n = compact ? nnz : N;
@@ -780,8 +705,7 @@ namespace gsplat_lfs {
             (camera_model != CameraModelType::ORTHO) &&
             (means2d != nullptr && conics != nullptr && radii != nullptr) &&
             !(channels == 8u && extra_depth.enabled() && !extra_depth.value_only_median_alpha) &&
-            gs_contract_ok &&
-            use_splat_backward_env();
+            gs_contract_ok;
         const bool has_work = (n_isects > 0u || !batches.empty());
         const bool use_compact_vjp =
             compact && nnz > 0u && active_visible_splats != nullptr && bwd_splat_eligible && has_work;
@@ -986,19 +910,24 @@ namespace gsplat_lfs {
             if (batches.empty()) {
                 render_backward({});
             } else {
+                if (arena_hooks == nullptr) {
+                    throw std::invalid_argument(
+                        "rasterize_from_world_with_sh_bwd: arena_hooks is required for tile-batch replay");
+                }
                 const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
                 const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
-                const size_t batch_mark = arena_hooks != nullptr ? arena_hooks->mark() : 0;
+                IntersectArenaHooks batch_hooks = *arena_hooks;
+                batch_hooks.retain_outputs = false;
+                batch_hooks.retain_current = {};
+                const size_t batch_mark = batch_hooks.mark();
                 for (const auto& saved : batches) {
                     if (saved.count == 0)
                         continue;
-                    if (arena_hooks != nullptr) {
-                        arena_hooks->rewind(batch_mark);
-                    }
+                    batch_hooks.rewind(batch_mark);
                     const auto batch = intersect_tile(means2d, radii, depths, nullptr, nullptr,
                                                       C, active_n, tile_size, tile_width, tile_height, true,
                                                       tiles_per_gauss, stream, const_cast<int32_t*>(tile_offsets), saved.tiles,
-                                                      conics, tile_sub_masks, {}, arena_hooks,
+                                                      conics, tile_sub_masks, &batch_hooks,
                                                       false, 0, near_plane, far_plane);
                     LFS_ASSERT(batch.n_isects == saved.count && batch.n_sort > 0);
                     flatten_ids = batch.flatten_ids;
@@ -1007,9 +936,7 @@ namespace gsplat_lfs {
                     n_isects = static_cast<uint32_t>(batch.n_sort);
                     render_backward(saved.tiles);
                 }
-                if (arena_hooks != nullptr) {
-                    arena_hooks->rewind(batch_mark);
-                }
+                batch_hooks.rewind(batch_mark);
             }
             const bool skip_untouched_v_colors =
                 v_colors_rgb_only && blend_peak_out != nullptr && fused_colors_trust_blend_peak;

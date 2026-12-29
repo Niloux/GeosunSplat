@@ -47,9 +47,6 @@ target_compile_definitions(gsplat_io_cuda PRIVATE
 )
 
 add_library(gsplat_io STATIC
-    sharpness_score.hpp
-    sharpness_score.cpp
-    sharpness_edge.hpp
         # Implementation file only (header is in include/io/)
         loader.cpp
 
@@ -157,7 +154,6 @@ target_link_libraries(gsplat_io
         PUBLIC
         gsplat_core            # Link to modular core library for SplatData, Camera, etc.
         PRIVATE
-        gsplat_geometry
         TBB::tbb
         spdlog::spdlog
         nlohmann_json::nlohmann_json
@@ -170,7 +166,6 @@ target_link_libraries(gsplat_io
         ${GSPLAT_ZSTD_TARGET}  # Zstd compression for .rad paged LoD streams
         gsplat_io_cuda         # IO-specific CUDA kernels (morton, nvJPEG)
 )
-target_compile_definitions(gsplat_io PRIVATE nsel_CONFIG_SELECT_EXPECTED=1)
 
 # Set C++ standard
 target_compile_features(gsplat_io PUBLIC cxx_std_23)

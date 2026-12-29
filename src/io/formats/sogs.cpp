@@ -970,8 +970,7 @@ namespace geosun::splat::io {
         }
 
         std::expected<SplatData, std::string> read_sog_bundle(
-            const std::filesystem::path& path,
-            std::optional<std::vector<uint8_t>>* license_bytes) {
+            const std::filesystem::path& path) {
 
             LOG_INFO("Reading SOG bundle: {}", geosun::splat::core::path_to_utf8(path));
 
@@ -1082,9 +1081,7 @@ namespace geosun::splat::io {
                                           filename == "sh0.webp" ||
                                           filename == "shN_centroids.webp" ||
                                           filename == "shN_labels.webp";
-                    const bool is_license = license_bytes && !license_bytes->has_value() &&
-                                            is_sog_license_member(filename) && size <= 64 * 1024;
-                    if (!is_metadata && !is_image && !is_license) {
+                    if (!is_metadata && !is_image) {
                         if (archive_read_data_skip(a) != ARCHIVE_OK) {
                             const char* detail = archive_error_string(a);
                             return std::unexpected(std::format(
@@ -1121,10 +1118,6 @@ namespace geosun::splat::io {
 
                     if (is_metadata) {
                         metadata_json.assign(reinterpret_cast<const char*>(data.get()), size);
-                    } else if (is_license) {
-                        license_bytes->emplace();
-                        if (size)
-                            license_bytes->value().assign(data.get(), data.get() + size);
                     } else {
                         encoded_images.emplace(
                             filename, EncodedImage{std::move(data), size});
@@ -1240,30 +1233,7 @@ namespace geosun::splat::io {
         }
     }
 
-    static Result<SplatData> read_sog_directory(
-        const std::filesystem::path& path,
-        std::optional<std::vector<uint8_t>>* license_bytes) {
-        if (license_bytes) {
-            std::vector<std::filesystem::path> candidates;
-            for (const auto& entry : geosun::splat::core::native_fs::directory_iterator(path)) {
-                if (is_sog_license_member(core::path_to_utf8(entry.path().filename())) &&
-                    geosun::splat::core::native_fs::is_regular_file(geosun::splat::core::native_fs::entry_symlink_status(path, entry)))
-                    candidates.push_back(geosun::splat::core::native_fs::entry_path(path, entry.path()));
-            }
-            std::sort(candidates.begin(), candidates.end());
-            for (const auto& candidate : candidates) {
-                const auto size = geosun::splat::core::native_fs::file_size(candidate);
-                if (size > 64 * 1024)
-                    continue;
-                std::vector<uint8_t> bytes(static_cast<size_t>(size));
-                std::ifstream file(geosun::splat::core::native_fs::native_path(candidate), std::ios::binary);
-                if (size && !file.read(reinterpret_cast<char*>(bytes.data()),
-                                       static_cast<std::streamsize>(size)))
-                    return make_error(ErrorCode::READ_FAILURE, "Cannot read complete SOG license", candidate);
-                *license_bytes = std::move(bytes);
-                break;
-            }
-        }
+    static Result<SplatData> read_sog_directory(const std::filesystem::path& path) {
         auto ready = prepare_sog_entries([&](const std::string& name, size_t limit) -> Result<std::vector<uint8_t>> {
             const auto file_path = path / core::utf8_to_path(name);
             std::error_code ec;
@@ -1284,23 +1254,20 @@ namespace geosun::splat::io {
         return (*ready)();
     }
 
-    Result<SplatData> load_sog(const std::filesystem::path& path,
-                               std::optional<std::vector<uint8_t>>* license_bytes) {
+    Result<SplatData> load_sog(const std::filesystem::path& path) {
         try {
-            if (license_bytes)
-                license_bytes->reset();
             if (!geosun::splat::core::native_fs::exists(path))
                 return make_error(ErrorCode::PATH_NOT_FOUND, "SOG file/directory does not exist", path);
             if (core::has_extension(path, ".sog") && !geosun::splat::core::native_fs::is_directory(path)) {
-                auto result = read_sog_bundle(path, license_bytes);
+                auto result = read_sog_bundle(path);
                 if (!result)
                     return make_error(ErrorCode::DECODING_FAILED, result.error(), path);
                 return std::move(*result);
             }
             if (path.filename() == "meta.json")
-                return read_sog_directory(path.parent_path(), license_bytes);
+                return read_sog_directory(path.parent_path());
             if (geosun::splat::core::native_fs::is_directory(path))
-                return read_sog_directory(path, license_bytes);
+                return read_sog_directory(path);
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, "Unknown SOG format", path);
         } catch (const std::bad_alloc&) {
             return make_error(ErrorCode::RESOURCE_EXHAUSTED, "SOG input exceeds available memory", path);
@@ -2309,30 +2276,6 @@ namespace geosun::splat::io {
             return output.commit();
         } catch (const std::exception& e) {
             return make_error(ErrorCode::ENCODING_FAILED, e.what(), options.output_path);
-        }
-    }
-
-    Result<void> encode_sog_directory(const SplatData& data, const SogEncodeOptions& options) {
-        class DirectorySink final : public SogSink {
-            std::filesystem::path directory_;
-
-        public:
-            explicit DirectorySink(std::filesystem::path directory) : directory_(std::move(directory)) {}
-            Result<void> add_file(const std::string& name, const void* bytes, size_t size) override {
-                std::ofstream file(geosun::splat::core::native_fs::native_path(directory_ / name), std::ios::binary | std::ios::trunc);
-                file.write(static_cast<const char*>(bytes), static_cast<std::streamsize>(size));
-                file.close();
-                if (!file)
-                    return make_error(ErrorCode::WRITE_FAILURE, "Failed to write SOG unit file", directory_ / name);
-                return {};
-            }
-        };
-        try {
-            geosun::splat::core::native_fs::create_directories(options.output_path);
-            DirectorySink sink(options.output_path);
-            return encode_sog(data, options, sink);
-        } catch (const std::exception& e) {
-            return make_error(ErrorCode::WRITE_FAILURE, e.what(), options.output_path);
         }
     }
 

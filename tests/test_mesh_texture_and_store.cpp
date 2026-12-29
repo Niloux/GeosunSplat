@@ -718,17 +718,14 @@ namespace {
         auto queries_d = core::Tensor::from_vector(queries, {kNumQueries, 3}, core::Device::CUDA);
         auto out_d = core::Tensor::zeros({kNumQueries}, core::Device::CUDA, core::DataType::Float32);
 
-        const auto ok = mesh::cuda::adaptive_eval_static_lbvh(
-            means_d.ptr<float>(),
-            scales_d.ptr<float>(),
-            quats_d.ptr<float>(),
-            op_d.ptr<float>(),
-            kNumSplats,
-            queries_d.ptr<float>(),
-            kNumQueries,
-            out_d.ptr<float>(),
-            nullptr);
-        ASSERT_TRUE(ok.has_value()) << ok.error();
+        mesh::cuda::StaticSplatLbvh lbvh;
+        std::string lerr;
+        ASSERT_TRUE(lbvh.build(
+            means_d.ptr<float>(), scales_d.ptr<float>(), quats_d.ptr<float>(), op_d.ptr<float>(),
+            nullptr, kNumSplats, &lerr, nullptr))
+            << lerr;
+        ASSERT_TRUE(lbvh.eval(queries_d.ptr<float>(), kNumQueries, out_d.ptr<float>(), &lerr, nullptr))
+            << lerr;
         const auto got = out_d.cpu().to_vector();
 
         size_t nonzero_count = 0;
@@ -769,20 +766,27 @@ namespace {
         EXPECT_GT(nonzero_count, 10u);
 
         // Edge cases: 0 and 1 splat.
-        const auto zero_ok = mesh::cuda::adaptive_eval_static_lbvh(
-            nullptr, nullptr, nullptr, nullptr, 0,
-            queries_d.ptr<float>(), kNumQueries, out_d.ptr<float>(), nullptr);
-        ASSERT_TRUE(zero_ok.has_value()) << zero_ok.error();
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        for (const float v : out_d.cpu().to_vector()) {
-            EXPECT_EQ(v, 0.0f);
+        {
+            mesh::cuda::StaticSplatLbvh zero_lbvh;
+            std::string zerr;
+            ASSERT_TRUE(zero_lbvh.build(nullptr, nullptr, nullptr, nullptr, nullptr, 0, &zerr, nullptr)) << zerr;
+            ASSERT_TRUE(zero_lbvh.eval(queries_d.ptr<float>(), kNumQueries, out_d.ptr<float>(), &zerr, nullptr)) << zerr;
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            for (const float v : out_d.cpu().to_vector()) {
+                EXPECT_EQ(v, 0.0f);
+            }
         }
-        const auto one_ok = mesh::cuda::adaptive_eval_static_lbvh(
-            means_d.ptr<float>(), scales_d.ptr<float>(), quats_d.ptr<float>(), op_d.ptr<float>(), 1,
-            queries_d.ptr<float>(), 1, out_d.ptr<float>(), nullptr);
-        ASSERT_TRUE(one_ok.has_value()) << one_ok.error();
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        EXPECT_GT(out_d.cpu().to_vector()[0], 0.0f);
+        {
+            mesh::cuda::StaticSplatLbvh one_lbvh;
+            std::string oerr;
+            ASSERT_TRUE(one_lbvh.build(
+                means_d.ptr<float>(), scales_d.ptr<float>(), quats_d.ptr<float>(), op_d.ptr<float>(),
+                nullptr, 1, &oerr, nullptr))
+                << oerr;
+            ASSERT_TRUE(one_lbvh.eval(queries_d.ptr<float>(), 1, out_d.ptr<float>(), &oerr, nullptr)) << oerr;
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_GT(out_d.cpu().to_vector()[0], 0.0f);
+        }
 
         // Persistent StaticSplatLbvh: build once, evaluate multiple times with tight per-splat cutoff_q.
         mesh::cuda::StaticSplatLbvh persistent;
@@ -1534,19 +1538,20 @@ namespace {
         auto d_depth = core::Tensor::from_vector(median_depth, {kH, kW}, core::Device::CUDA);
         auto d_mask = core::Tensor::empty({kH, kW}, core::Device::CUDA, core::DataType::UInt8);
         ASSERT_EQ(cudaMemcpy(d_mask.ptr<uint8_t>(), mask.data(), mask.size(), cudaMemcpyHostToDevice), cudaSuccess);
-        auto d_tmp = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_photo = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_splat = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
         auto d_photo_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
         auto d_splat_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
 
         mesh::cuda::BilateralLowPassParams lp;
         lp.radius = 12;
         lp.sigma_spatial = 6.0f;
-        mesh::cuda::bilateral_low_pass_masked_gpu(
-            d_photo.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
-            kW, kH, lp, d_tmp.ptr<float>(), d_photo_low.ptr<float>(), nullptr);
-        mesh::cuda::bilateral_low_pass_masked_gpu(
-            d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
-            kW, kH, lp, d_tmp.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
+        mesh::cuda::bilateral_low_pass_dual_downsampled_gpu(
+            d_photo.ptr<float>(), d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
+            kW, kH, /*low_scale=*/1, lp,
+            nullptr, nullptr, nullptr, nullptr,
+            d_tmp_photo.ptr<float>(), d_tmp_splat.ptr<float>(),
+            d_photo_low.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
 
         mesh::cuda::BakeTexelSample* d_samples = nullptr;
         ASSERT_EQ(cudaMalloc(&d_samples, samples.size() * sizeof(mesh::cuda::BakeTexelSample)), cudaSuccess);
@@ -1647,15 +1652,13 @@ namespace {
         auto d_mask = core::Tensor::empty({kH, kW}, core::Device::CUDA, core::DataType::UInt8);
         ASSERT_EQ(cudaMemcpy(d_mask.ptr<uint8_t>(), mask.data(), mask.size(), cudaMemcpyHostToDevice), cudaSuccess);
         auto d_splat = core::Tensor::from_vector(splat_lin, {3u, kH, kW}, core::Device::CUDA);
-        auto d_tmp = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_photo = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_splat = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
         auto d_splat_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
 
         mesh::cuda::BilateralLowPassParams lp;
         lp.radius = 12;
         lp.sigma_spatial = 6.0f;
-        mesh::cuda::bilateral_low_pass_masked_gpu(
-            d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
-            kW, kH, lp, d_tmp.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
 
         mesh::cuda::BakeTexelSample* d_samples = nullptr;
         ASSERT_EQ(cudaMalloc(&d_samples, samples.size() * sizeof(mesh::cuda::BakeTexelSample)), cudaSuccess);
@@ -1664,9 +1667,12 @@ namespace {
         auto bake_view = [&](const std::vector<float>& photo_vec) {
             auto d_photo = core::Tensor::from_vector(photo_vec, {3u, kH, kW}, core::Device::CUDA);
             auto d_photo_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
-            mesh::cuda::bilateral_low_pass_masked_gpu(
-                d_photo.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
-                kW, kH, lp, d_tmp.ptr<float>(), d_photo_low.ptr<float>(), nullptr);
+            mesh::cuda::bilateral_low_pass_dual_downsampled_gpu(
+                d_photo.ptr<float>(), d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
+                kW, kH, /*low_scale=*/1, lp,
+                nullptr, nullptr, nullptr, nullptr,
+                d_tmp_photo.ptr<float>(), d_tmp_splat.ptr<float>(),
+                d_photo_low.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
             auto d_acc = core::Tensor::zeros({samples.size(), 3u}, core::Device::CUDA, core::DataType::Float32);
             auto d_w = core::Tensor::zeros({samples.size()}, core::Device::CUDA, core::DataType::Float32);
             auto d_fb_acc = core::Tensor::zeros({samples.size(), 3u}, core::Device::CUDA, core::DataType::Float32);
@@ -1789,19 +1795,20 @@ namespace {
         auto d_depth = core::Tensor::from_vector(median_depth, {kH, kW}, core::Device::CUDA);
         auto d_mask = core::Tensor::empty({kH, kW}, core::Device::CUDA, core::DataType::UInt8);
         ASSERT_EQ(cudaMemcpy(d_mask.ptr<uint8_t>(), mask.data(), mask.size(), cudaMemcpyHostToDevice), cudaSuccess);
-        auto d_tmp = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_photo = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_splat = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
         auto d_photo_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
         auto d_splat_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
 
         mesh::cuda::BilateralLowPassParams lp;
         lp.radius = 16;
         lp.sigma_spatial = 8.0f;
-        mesh::cuda::bilateral_low_pass_masked_gpu(
-            d_photo.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
-            kW, kH, lp, d_tmp.ptr<float>(), d_photo_low.ptr<float>(), nullptr);
-        mesh::cuda::bilateral_low_pass_masked_gpu(
-            d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
-            kW, kH, lp, d_tmp.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
+        mesh::cuda::bilateral_low_pass_dual_downsampled_gpu(
+            d_photo.ptr<float>(), d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
+            kW, kH, /*low_scale=*/1, lp,
+            nullptr, nullptr, nullptr, nullptr,
+            d_tmp_photo.ptr<float>(), d_tmp_splat.ptr<float>(),
+            d_photo_low.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         const auto h_photo_low = d_photo_low.cpu().to_vector();
@@ -2289,19 +2296,20 @@ namespace {
         auto d_depth = core::Tensor::from_vector(median_depth, {kH, kW}, core::Device::CUDA);
         auto d_mask = core::Tensor::empty({kH, kW}, core::Device::CUDA, core::DataType::UInt8);
         ASSERT_EQ(cudaMemcpy(d_mask.ptr<uint8_t>(), mask.data(), mask.size(), cudaMemcpyHostToDevice), cudaSuccess);
-        auto d_tmp = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_photo = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
+        auto d_tmp_splat = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
         auto d_photo_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
         auto d_splat_low = core::Tensor::zeros({3u, kH, kW}, core::Device::CUDA, core::DataType::Float32);
 
         mesh::cuda::BilateralLowPassParams lp;
         lp.radius = 16;
         lp.sigma_spatial = 8.0f;
-        mesh::cuda::bilateral_low_pass_masked_gpu(
-            d_photo.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
-            kW, kH, lp, d_tmp.ptr<float>(), d_photo_low.ptr<float>(), nullptr);
-        mesh::cuda::bilateral_low_pass_masked_gpu(
-            d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
-            kW, kH, lp, d_tmp.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
+        mesh::cuda::bilateral_low_pass_dual_downsampled_gpu(
+            d_photo.ptr<float>(), d_splat.ptr<float>(), d_depth.ptr<float>(), d_mask.ptr<uint8_t>(),
+            kW, kH, /*low_scale=*/1, lp,
+            nullptr, nullptr, nullptr, nullptr,
+            d_tmp_photo.ptr<float>(), d_tmp_splat.ptr<float>(),
+            d_photo_low.ptr<float>(), d_splat_low.ptr<float>(), nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         const auto h_photo_low = d_photo_low.cpu().to_vector();

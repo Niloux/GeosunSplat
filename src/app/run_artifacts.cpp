@@ -626,51 +626,6 @@ namespace geosun::splat::app {
         return out;
     }
 
-    std::expected<void, std::string> RunArtifacts::append_metrics_csv(
-        const std::filesystem::path& output_dir,
-        const geosun::splat::training::EvalMetrics& metrics,
-        const bool include_aligned_columns) {
-        if (output_dir.empty()) {
-            return std::unexpected("Output directory is empty");
-        }
-        std::error_code ec;
-        fs::create_directories(output_dir, ec);
-        if (ec) {
-            return std::unexpected("Failed to create output directory: " +
-                                   geosun::splat::core::path_to_utf8(output_dir));
-        }
-        const auto csv_path = output_dir / kMetricsCsvFileName;
-        bool write_header = !fs::exists(csv_path, ec);
-        bool aligned = include_aligned_columns;
-        if (!write_header) {
-            std::ifstream ifs;
-            std::string header;
-            if (geosun::splat::core::open_file_for_read(csv_path, std::ios::in | std::ios::binary, ifs) &&
-                std::getline(ifs, header)) {
-                if (!header.empty() && header.back() == '\r') {
-                    header.pop_back();
-                }
-                aligned = (header == geosun::splat::training::EvalMetrics::to_csv_header(true));
-            }
-        }
-        std::ofstream ofs;
-        if (!geosun::splat::core::open_file_for_write(
-                csv_path, std::ios::out | std::ios::app | std::ios::binary, ofs)) {
-            return std::unexpected("Failed to open metrics.csv for append: " +
-                                   geosun::splat::core::path_to_utf8(csv_path));
-        }
-        if (write_header) {
-            ofs << geosun::splat::training::EvalMetrics::to_csv_header(aligned) << '\n';
-        }
-        ofs << metrics.to_csv_row(aligned) << '\n';
-        ofs.flush();
-        if (!ofs) {
-            return std::unexpected("Failed writing metrics.csv: " +
-                                   geosun::splat::core::path_to_utf8(csv_path));
-        }
-        return {};
-    }
-
     std::expected<std::filesystem::path, std::string> RunArtifacts::attach_run_log(
         const std::filesystem::path& output_dir,
         const bool truncate) {

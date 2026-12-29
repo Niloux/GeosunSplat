@@ -44,9 +44,4 @@ namespace geosun::splat::mesh {
         const MeshProgressCallback& progress = {},
         std::stop_token stop = {});
 
-    // Estimates the point-weighted median 3D spatial spacing from flat XYZ coordinates.
-    [[nodiscard]] std::expected<float, std::string> estimate_spatial_spacing_xyz(
-        const std::vector<float>& means_xyz,
-        std::size_t num_splats);
-
 } // namespace geosun::splat::mesh

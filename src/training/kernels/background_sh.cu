@@ -261,32 +261,6 @@ namespace geosun::splat::training::kernels {
             }
         }
 
-        __global__ void __launch_bounds__(kThreads) background_sh_lower_hemisphere_solid_mask_kernel(
-            const BackgroundShCamera camera,
-            const BackgroundShMask mask,
-            const float up_x,
-            const float up_y,
-            const float up_z,
-            const float max_elevation_sin,
-            uint8_t* __restrict__ out_u8) {
-            __shared__ float shared_w2c[12];
-            for (int i = threadIdx.x; i < 12; i += blockDim.x)
-                shared_w2c[i] = camera.world_to_camera[i];
-            __syncthreads();
-
-            const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
-            const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
-                float world_dir[3];
-                const bool kept = kept_share(mask, idx) > 0.5f;
-                const bool ray_valid = kept && pixel_unit_world_dir(camera, shared_w2c, idx, world_dir);
-                const float el = ray_valid
-                                     ? (world_dir[0] * up_x + world_dir[1] * up_y + world_dir[2] * up_z)
-                                     : 1.0f;
-                out_u8[idx] = (kept && ray_valid && el < max_elevation_sin) ? 1u : 0u;
-            }
-        }
-
         template <int Degree>
         __global__ void __launch_bounds__(kThreads) background_sh_backward_kernel(
             const float* __restrict__ coeffs,
@@ -719,25 +693,6 @@ namespace geosun::splat::training::kernels {
         kForwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(
             coeffs, camera, mask, kept_background, out, cubemap, cubemap_res);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.forward");
-    }
-
-    void launch_background_sh_lower_hemisphere_solid_mask(
-        const BackgroundShCamera& camera,
-        const BackgroundShMask& mask,
-        const float up_x,
-        const float up_y,
-        const float up_z,
-        const float max_elevation_sin,
-        uint8_t* out_u8,
-        cudaStream_t stream) {
-        LFS_ASSERT_MSG(camera.world_to_camera != nullptr, "sky world-to-camera pointer must not be null");
-        LFS_ASSERT_MSG(camera.width > 0 && camera.height > 0, "sky render dimensions must be positive");
-        LFS_ASSERT_MSG(out_u8 != nullptr, "lower hemisphere solid mask output must not be null");
-        stream = resolve_stream(stream);
-        const int blocks = blocks_for(camera, kMaxForwardBlocks);
-        background_sh_lower_hemisphere_solid_mask_kernel<<<blocks, kThreads, 0, stream>>>(
-            camera, mask, up_x, up_y, up_z, max_elevation_sin, out_u8);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.lower_hemisphere_solid_mask");
     }
 
     void launch_background_sh_backward(

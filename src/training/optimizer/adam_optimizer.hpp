@@ -304,22 +304,9 @@ namespace geosun::splat::training {
         void deserialize(std::istream& is);
         void adopt_checkpoint_state(AdamOptimizer& loaded) noexcept;
         void reserve_capacity(size_t capacity);
-        // A finished run keeps its moments for a later project save, but nothing reads them on the device until
-        // then: the moments move and come back byte for byte, and the transient gradients are dropped. Returns the
-        // bytes moved. A failure part way leaves each moment whole on one device or the other.
-        size_t move_moments_to(geosun::splat::core::Device device);
-        [[nodiscard]] bool moments_on_host() const noexcept;
-        // Makes the next moves to `to` fail after this many moments, as an allocation that fails there would.
-        static void fail_moment_moves_for_testing(geosun::splat::core::Device to, std::optional<size_t> after_moments);
 
         // Control notifications for external mutations
-        void reset_state(ParamType type);
         void mark_sh0_oob_dirty();
-
-        /// Telemetry: times the capacity=0 / no-headroom slow grow path has fired
-        /// (process-wide). Loud LOG_WARN is emitted at each site; tests assert this counter.
-        [[nodiscard]] static uint64_t slow_path_grow_count() noexcept;
-        static void reset_slow_path_grow_count() noexcept;
 
     private:
         static void note_slow_path_grow(const char* site, const std::string& name);

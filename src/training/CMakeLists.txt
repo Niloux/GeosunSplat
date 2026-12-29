@@ -8,14 +8,12 @@ add_subdirectory(optimizer/cuda)
 # LibTorch-free CUDA kernels
 set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/loss_tensor_contract.cpp
-    kernels/camera_loss_heatmap.cu
     kernels/thin_structure.cu
     kernels/gradient_residual.cu
     kernels/ssim.cu
     kernels/l1_loss.cu
     kernels/ssim_reduction.cu
     kernels/regularization.cu
-    kernels/effective_rank_regularization.cu
     kernels/gut_regularization.cu
     kernels/bilateral_grid_forward.cu
     kernels/bilateral_grid_backward.cu
@@ -33,7 +31,6 @@ set(GSPLAT_TRAINING_KERNEL_SOURCES
     kernels/normal_loss.cu
     kernels/depth_distortion_loss.cu
     kernels/roi_weight_map.cu
-    kernels/photometric_robust_weight.cu
     kernels/corner_wedges.cu
     kernels/image_kernels.cu
     kernels/mask_preprocess.cu
@@ -86,11 +83,9 @@ set(TRAINING_NEW_SOURCES
     live_model_mutation_guard.cpp
     optimizer/scheduler.cpp
     losses/regularization.cpp
-    losses/effective_rank_regularization.cpp
     losses/photometric_loss.cpp
     losses/mask_loss.cpp
     strategies/strategy_utils.cpp
-    strategies/postprocess_compaction.cpp
     strategies/mrnf.cpp
     strategies/mrnf_growth.cpp
     strategies/mrnf_retire.cpp

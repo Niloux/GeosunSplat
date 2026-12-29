@@ -427,14 +427,8 @@ namespace geosun::splat::training {
         auto& skybox = ensure_skybox();
         if (mask && mask->segment_and_ignore) {
             skybox.render(camera, skybox_bg_buffer_);
-            if (!mask_solid_band_authored_ && !skybox.is_closed_black()) {
-                skybox.build_lower_hemisphere_solid_mask(camera, *mask, legacy_solid_mask_, -0.05f);
-            } else {
-                legacy_solid_mask_ = {};
-            }
             return skybox_bg_buffer_;
         }
-        legacy_solid_mask_ = {};
         skybox.render(camera, skybox_bg_buffer_, mask);
         return skybox_bg_buffer_;
     }
@@ -473,7 +467,6 @@ namespace geosun::splat::training {
                 geosun::splat::core::Tensor bg_image;
                 std::optional<BackgroundSHMask> skybox_mask;
                 bool closed_black_skybox = false;
-                legacy_solid_mask_ = {};
                 if (step_params.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox) {
                     // RGBA targets composited over solid background match held-out eval and avoid sky self-feedback.
                     if (!rgba_solid_composite) {
@@ -485,7 +478,6 @@ namespace geosun::splat::training {
                             // (which inflates dark cavity splats and outside-cropbox seals) and avoid
                             // allocating and rendering a full-resolution [3, H, W] sky buffer.
                             skybox_bg_buffer_ = {};
-                            legacy_solid_mask_ = {};
                             if (!skybox_black_bg_.is_valid()) {
                                 skybox_black_bg_ = geosun::splat::core::Tensor::zeros(
                                     {3}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
@@ -557,14 +549,9 @@ namespace geosun::splat::training {
                     {
                         current_phase = StepPhase::Forward;
                         // Ignored pixels carry no loss, so GUT skips the sub-tiles that have
-                        // no kept pixel nearby. GSPLAT_GUT_MASK_CULL=0 renders the whole frame.
-                        static const bool mask_cull_enabled = [] {
-                            const char* value = std::getenv("GSPLAT_GUT_MASK_CULL");
-                            return value == nullptr || value[0] != '0';
-                        }();
+                        // no kept pixel nearby.
                         geosun::splat::core::Tensor cull_weights;
-                        if (mask_cull_enabled &&
-                            (step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore ||
+                        if ((step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore ||
                              step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore) &&
                             !composite_target_alpha_ && pipelined_mask_.is_valid() &&
                             pipelined_mask_.dtype() == geosun::splat::core::DataType::Float32 &&

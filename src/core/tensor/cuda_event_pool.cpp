@@ -13,8 +13,6 @@
 namespace geosun::splat::core {
 
     namespace {
-        std::atomic<bool> g_force_event_acquire_failure_for_testing{false};
-
         void warn_bridge_skipped_once(cudaStream_t from, cudaStream_t to, const char* reason) {
             static std::atomic<bool> warned{false};
             if (!warned.exchange(true, std::memory_order_relaxed)) {
@@ -46,9 +44,6 @@ namespace geosun::splat::core {
     }
 
     cudaEvent_t CudaEventPool::acquire() {
-        if (g_force_event_acquire_failure_for_testing.load(std::memory_order_acquire)) {
-            return nullptr;
-        }
         if (!shutdown_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!pool_.empty()) {
@@ -113,10 +108,6 @@ namespace geosun::splat::core {
 
     CudaEventPool::~CudaEventPool() {
         shutdown();
-    }
-
-    void set_cuda_event_acquire_failure_for_testing(const bool enabled) noexcept {
-        g_force_event_acquire_failure_for_testing.store(enabled, std::memory_order_release);
     }
 
     void bridgeStreams(cudaStream_t from, cudaStream_t to) {

@@ -75,7 +75,6 @@ namespace geosun::splat::core {
 
         constexpr std::string_view kModeTokenCudaSync = "cuda-sync";
         constexpr std::string_view kModeTokenDeviceTrap = "device-trap";
-        constexpr std::string_view kModeTokenVkFatal = "vk-fatal";
 
         [[nodiscard]] std::string_view trim_ascii_whitespace(std::string_view value) noexcept {
             const auto is_space = [](const char ch) noexcept {
@@ -124,8 +123,6 @@ namespace geosun::splat::core {
                         result.modes |= static_cast<unsigned>(DiagnosticMode::CudaSync);
                     } else if (equals_ignore_ascii_case(token, kModeTokenDeviceTrap)) {
                         result.modes |= static_cast<unsigned>(DiagnosticMode::DeviceTrap);
-                    } else if (equals_ignore_ascii_case(token, kModeTokenVkFatal)) {
-                        result.modes |= static_cast<unsigned>(DiagnosticMode::VkFatal);
                     } else {
                         result.unknown_tokens.push_back(token);
                     }
@@ -484,13 +481,6 @@ namespace geosun::splat::core {
         return result;
     }
 
-    void clear_cuda_breadcrumbs_for_testing() noexcept {
-        g_breadcrumb_sequence.store(0, std::memory_order_release);
-        for (auto& slot : g_breadcrumbs) {
-            slot.sequence.store(0, std::memory_order_relaxed);
-        }
-    }
-
     void register_cuda_address_range(const void* base,
                                      const std::size_t bytes,
                                      std::string label) {
@@ -544,8 +534,7 @@ namespace geosun::splat::core {
     }
 
     ParsedDiagnosticModes parse_diagnostic_modes(
-        const std::optional<std::string_view> sync_debug_value,
-        const std::optional<std::string_view> vk_validation_fatal_value) noexcept {
+        const std::optional<std::string_view> sync_debug_value) noexcept {
         ParsedDiagnosticModes result;
         try {
             if (sync_debug_value) {
@@ -570,15 +559,6 @@ namespace geosun::splat::core {
                     }
                 }
             }
-            if (vk_validation_fatal_value) {
-                const std::string_view trimmed = trim_ascii_whitespace(*vk_validation_fatal_value);
-                if (!trimmed.empty()) {
-                    result.legacy_alias_present = true;
-                    if (const auto legacy = parse_legacy_bool_token(trimmed); legacy && *legacy) {
-                        result.modes |= static_cast<unsigned>(DiagnosticMode::VkFatal);
-                    }
-                }
-            }
         } catch (...) {
             // LFS-CENSUS-OK(empty-catch): parsing must never turn a startup env-var read
             // into a crash; fall back to whatever modes were resolved before the failure.
@@ -589,23 +569,14 @@ namespace geosun::splat::core {
     unsigned diagnostic_modes() noexcept {
         static const unsigned modes = [] {
             const auto sync_debug_value = environment::value("GSPLAT_CUDA_SYNC_DEBUG");
-            const auto vk_validation_fatal_value = environment::value("GSPLAT_VK_VALIDATION_FATAL");
             const ParsedDiagnosticModes parsed = parse_diagnostic_modes(
-                sync_debug_value ? std::optional<std::string_view>{*sync_debug_value} : std::nullopt,
-                vk_validation_fatal_value ? std::optional<std::string_view>{*vk_validation_fatal_value}
-                                          : std::nullopt);
+                sync_debug_value ? std::optional<std::string_view>{*sync_debug_value} : std::nullopt);
             try {
-                if (parsed.legacy_alias_present) {
-                    std::fprintf(
-                        stderr,
-                        "GSPLAT_VK_VALIDATION_FATAL is deprecated; set GSPLAT_CUDA_SYNC_DEBUG=vk-fatal "
-                        "(or add vk-fatal to its mode list) instead.\n");
-                }
                 if (parsed.unknown_tokens_present) {
                     std::fprintf(
                         stderr,
                         "GSPLAT_CUDA_SYNC_DEBUG: ignoring unknown mode token(s) [%s]; valid modes are "
-                        "cuda-sync, device-trap, vk-fatal.\n",
+                        "cuda-sync, device-trap.\n",
                         parsed.unknown_tokens.c_str());
                 }
             } catch (...) {
@@ -678,27 +649,6 @@ namespace geosun::splat::core {
             // logging failure must not mask the original driver condition.
         }
         return true;
-    }
-
-    void reset_cuda_diagnostics_for_testing() noexcept {
-        g_cuda_unavailable.store(false, std::memory_order_relaxed);
-        g_last_cuda_check_failure.store(cudaSuccess, std::memory_order_relaxed);
-        g_lfs_launch_watermark = 0;
-        try {
-            std::scoped_lock lock(g_cuda_address_ranges_mutex);
-            g_live_cuda_address_ranges.clear();
-            for (auto& range : g_dead_cuda_address_ranges) {
-                range.reset();
-            }
-            g_next_dead_cuda_address_range = 0;
-            g_dead_cuda_address_range_count = 0;
-        } catch (...) {
-            // LFS-CENSUS-OK(empty-catch): test-only forensic-table reset must never
-            // propagate; a partial reset is still a usable baseline.
-        }
-        reset_failure_report_dedup_for_testing();
-        // Spec §0.3 / §1.6: device-fault host registry joins the testing reset.
-        reset_device_fault_registry_for_testing();
     }
 
     uint64_t current_cuda_breadcrumb_sequence() noexcept {

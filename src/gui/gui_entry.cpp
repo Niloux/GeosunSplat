@@ -60,7 +60,7 @@ namespace geosun::splat::gui {
                 geosun::splat::core::utf8_to_wstring("CUDA / GPU 初始化失败:\n\n" + gpu_preflight.error).c_str(),
                 L"Geosun Splat",
                 MB_OK | MB_ICONERROR);
-            app::teardown_and_exit(1, false);
+            app::teardown_and_exit(1);
         }
 
         UiState ui_state = loadUiState();
@@ -79,7 +79,7 @@ namespace geosun::splat::gui {
                 L"创建 D3D11 窗口失败。",
                 L"Geosun Splat",
                 MB_OK | MB_ICONERROR);
-            app::teardown_and_exit(1, false);
+            app::teardown_and_exit(1);
         }
 
         theme::applyGraphiteStyle();
@@ -99,11 +99,7 @@ namespace geosun::splat::gui {
         };
         sync_dpi_scale(host.dpiScale() * ui_state.ui_scale_multiplier);
 
-        std::string err;
         app::TrainingSession session;
-        if (!session.initializeRuntime(err)) {
-            LOG_ERROR("Runtime initialization warning: {}", err);
-        }
         const bool has_cli_params = static_cast<bool>(options.initial_params);
         if (has_cli_params) {
             session.params() = *options.initial_params;

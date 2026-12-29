@@ -33,7 +33,6 @@
 #include <vector>
 
 #include "cuda_stream_context.hpp"
-#include "lazy_config.hpp"
 #include "lazy_executor.hpp"
 #include "lazy_ir.hpp"
 #include "tensor_broadcast.hpp"
@@ -532,8 +531,6 @@ namespace geosun::splat::core {
             };
             StreamHandle stream;
 
-            // Debug tracking - when true, operations on this tensor are logged
-            bool tracked = false;
             std::string name; // Optional name for identification in traces
 
             std::shared_ptr<LazyExprState> lazy;
@@ -560,7 +557,6 @@ namespace geosun::splat::core {
 
         enum class StorageAccountingKind : uint8_t {
             CudaDirect,
-            VulkanExternal,
         };
 
         std::shared_ptr<StorageMeta> storage_meta_;
@@ -569,7 +565,6 @@ namespace geosun::splat::core {
         mutable size_t id_ = 0;
         mutable bool lazy_ir_registered_ = false;
         static std::atomic<size_t> next_id_;
-        static inline bool profiling_enabled_ = false;
 
         void materialize_deferred_slow();
         void materialize_if_deferred() {
@@ -1038,18 +1033,12 @@ namespace geosun::splat::core {
             // float32 binaries (or whenever LHS is already a deferred fusion node).
             // Single non-deferred ops below the size threshold remain eager.
             //
-            // Use the raw byte threshold here, not
-            // lazy_size_heuristic_should_defer(). That helper treats the test
-            // override "size heuristic off" as "always defer" so small unaries
-            // still form chains in IR tests — applying it to binaries would
-            // regress (tiny a.add(b) would become deferred).
             const bool lhs_deferred = is_deferred();
             const size_t nbytes = numel() * sizeof(float);
             const bool size_wants_defer =
-                nbytes >= internal::lazy_executor_size_heuristic_threshold();
+                nbytes >= internal::kLazySizeHeuristicThreshold;
             if (fusion_kind.has_value() &&
                 same_shape_contig_f32 &&
-                internal::lazy_executor_pointwise_fusion_enabled() &&
                 (lhs_deferred || size_wants_defer)) {
                 Tensor lhs_source = *this;
                 Tensor rhs_operand = other;
@@ -1086,7 +1075,6 @@ namespace geosun::splat::core {
                             tensor_ops::launch_float_binary_with_numeric_policy(
                                 std::as_const(lhs_source).ptr<float>(), std::as_const(rhs_operand).ptr<float>(),
                                 out.ptr<float>(), out.numel(), op, out.stream());
-                            tensor_ops::record_tensor_kernel_launch(1);
                         } else {
                             apply_binary_cpu(std::as_const(lhs_source).ptr<float>(),
                                              std::as_const(rhs_operand).ptr<float>(),
@@ -1145,7 +1133,6 @@ namespace geosun::splat::core {
                             tensor_ops::launch_float_binary_with_numeric_policy(
                                 ptr<float>(), other.ptr<float>(), result.ptr<float>(),
                                 result.numel(), op, result.stream());
-                            tensor_ops::record_tensor_kernel_launch(1);
                             break;
                         case DataType::Float16:
                             tensor_ops::launch_binary_op_generic(
@@ -1204,7 +1191,6 @@ namespace geosun::splat::core {
                         }
                     }
                 }
-                internal::lazy_ir_record_binary(*this, other, result, "binary");
                 return result;
             }
 
@@ -1219,9 +1205,7 @@ namespace geosun::splat::core {
             auto expr = BinaryExpr<TensorLeaf, TensorLeaf, Op>(
                 TensorLeaf(lhs), TensorLeaf(rhs), op,
                 broadcast_shape, lhs.device(), result_dtype);
-            Tensor result = expr.eval();
-            internal::lazy_ir_record_binary(lhs, rhs, result, "binary");
-            return result;
+            return expr.eval();
         }
 
         // Helper for comparison operations with automatic type promotion
@@ -1244,9 +1228,7 @@ namespace geosun::splat::core {
             auto expr = BinaryExpr<TensorLeaf, TensorLeaf, Op>(
                 TensorLeaf(lhs), TensorLeaf(rhs), op,
                 broadcast_shape, lhs.device(), DataType::Bool);
-            Tensor result = expr.eval();
-            internal::lazy_ir_record_binary(lhs, rhs, result, "comparison");
-            return result;
+            return expr.eval();
         }
 
         void validate_unary_op() const {
@@ -1363,7 +1345,7 @@ namespace geosun::splat::core {
             view.device_ = device_;
             view.dtype_ = dtype_;
             view.is_view_ = true;
-            view.id_ = profiling_enabled_ ? next_id_++ : 0;
+            view.id_ = 0;
 
             size_t expected_stride = 1;
             view.is_contiguous_ = true;
@@ -1405,7 +1387,7 @@ namespace geosun::splat::core {
             view.device_ = device_;
             view.dtype_ = dtype_;
             view.is_view_ = true;
-            view.id_ = profiling_enabled_ ? next_id_++ : 0;
+            view.id_ = 0;
 
             size_t expected_stride = 1;
             view.is_contiguous_ = true;
@@ -1698,23 +1680,11 @@ namespace geosun::splat::core {
             RandomGenerator::instance().manual_seed(seed);
         }
 
-        static void enable_profiling(bool enable) { profiling_enabled_ = enable; }
-        static LazyTelemetrySnapshot lazy_telemetry_snapshot() {
-            return internal::lazy_telemetry_snapshot();
-        }
-        static void reset_lazy_telemetry() {
-            internal::reset_lazy_telemetry();
-        }
-        static void clear_lazy_ir_for_testing() {
-            internal::clear_lazy_ir_for_testing();
-        }
-
         static void trim_memory_pool();
         static void trim_memory_pool_if_reserved_unused_exceeds(size_t threshold_bytes);
         // CUDA device pool only; leaves the pinned host cache intact.
         static void trim_device_memory_pool();
         static void shutdown_memory_pool();
-        static void set_memory_pool_iteration(int iteration);
 
         void set_bool(std::initializer_list<size_t> indices, bool value);
         bool get_bool(std::initializer_list<size_t> indices) const;
@@ -1821,12 +1791,6 @@ namespace geosun::splat::core {
             return state_ && state_->lazy && data_ == nullptr && !data_owner_ && !is_view_;
         }
         uint64_t lazy_expr_id() const;
-        std::optional<internal::LazyExprDebugInfo> lazy_expr_info() const {
-            if (const uint64_t node_id = lazy_expr_id(); node_id != 0) {
-                return internal::lazy_ir_node_info(node_id);
-            }
-            return std::nullopt;
-        }
         size_t debug_id() const { return id_; }
 
         bool is_valid() const {
@@ -1867,18 +1831,7 @@ namespace geosun::splat::core {
         // the use. The standard prologue for consuming a tensor on another stream.
         void sync_to_stream(cudaStream_t execution_stream) const;
 
-        // Debug tracking - mark tensor to trace all operations it's involved in
-        bool is_tracked() const { return state_ && state_->tracked; }
-        Tensor& set_tracked(bool tracked = true) {
-            ensure_state();
-            state_->tracked = tracked;
-            return *this;
-        }
-        Tensor& track() { return set_tracked(true); } // Convenience alias
-        Tensor& untrack() { return set_tracked(false); }
-
-        // Optional name for identifying tensors in traces. Also forwarded to the
-        // VRAM profiler so the underlying allocation is labelled with this name.
+        // Optional name for identifying tensors in diagnostics.
         const std::string& name() const {
             static const std::string kEmpty;
             return state_ ? state_->name : kEmpty;
@@ -1886,14 +1839,9 @@ namespace geosun::splat::core {
         Tensor& set_name(std::string name) {
             ensure_state();
             state_->name = std::move(name);
-            relabel_allocation_for_profiler();
             return *this;
         }
 
-    private:
-        void relabel_allocation_for_profiler();
-
-    public:
         size_t size(size_t dim) const {
             LFS_ASSERT_MSG(is_valid(),
                            "size() called on an invalid tensor");
@@ -3032,20 +2980,6 @@ namespace geosun::splat::core {
             return func(*this);
         }
 
-        template <typename Func>
-        Tensor timed(const std::string& name, Func&& func) const {
-            auto start = std::chrono::high_resolution_clock::now();
-            auto result = func(*this);
-            auto end = std::chrono::high_resolution_clock::now();
-            if (profiling_enabled_) {
-                auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-                // Note: logging moved to .cpp - use profile_callback_ if set
-                (void)name;
-                (void)duration;
-            }
-            return result;
-        }
-
         // Validation & assertions
         Tensor& assert_shape(TensorShape expected);
         Tensor& assert_shape(TensorShape expected, const std::string& msg);
@@ -3128,7 +3062,7 @@ namespace geosun::splat::core {
         if (is_deferred() && state_->lazy->node_id != 0) {
             return state_->lazy->node_id;
         }
-        return internal::tensor_lazy_expr_id(*this);
+        return 0;
     }
 
     // ============= TensorRowProxy for operator[] =============

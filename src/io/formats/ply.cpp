@@ -15,7 +15,6 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "io/atomic_output_path.hpp"
 #include "io/error.hpp"
-#include "io/ply_export_internal.hpp"
 #include "ply_property_order.hpp"
 #include "tinyply.hpp"
 #include <algorithm>
@@ -240,12 +239,6 @@ namespace geosun::splat::io {
             });
         }
 
-        bool is_reserved_ply_vertex_property_name(const std::string_view name) {
-            using namespace ply_constants;
-
-            return name == POS_X || name == POS_Y || name == POS_Z || name == "nx" || name == "ny" || name == "nz" || name == "red" || name == "green" || name == "blue" || name == OPACITY || name.starts_with(DC_PREFIX) || name.starts_with(REST_PREFIX) || name.starts_with(SCALE_PREFIX) || name.starts_with(ROT_PREFIX) || name.starts_with(SB_PREFIX);
-        }
-
         [[nodiscard]] std::string_view trim_ascii_whitespace(std::string_view value) {
             while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
                 value.remove_prefix(1);
@@ -397,37 +390,6 @@ namespace geosun::splat::io {
         }
 
     } // namespace
-
-    std::vector<std::string> make_ply_extra_attribute_names(const std::string_view base_name,
-                                                            const size_t count) {
-        std::vector<std::string> names;
-        names.reserve(count);
-        if (count == 1) {
-            names.emplace_back(base_name);
-            return names;
-        }
-
-        for (size_t i = 0; i < count; ++i) {
-            names.emplace_back(std::format("{}_{}", base_name, i));
-        }
-        return names;
-    }
-
-    Result<void> validate_reserved_ply_extra_attribute_names(const std::span<const std::string> names,
-                                                             const std::filesystem::path& output_path) {
-        for (const auto& name : names) {
-            if (is_reserved_ply_vertex_property_name(name)) {
-                return make_error(
-                    ErrorCode::INTERNAL_ERROR,
-                    std::format(
-                        "Extra PLY attribute name '{}' is reserved by the exporter; choose a different name",
-                        name),
-                    output_path);
-            }
-        }
-
-        return {};
-    }
 
     struct FastPropertyLayout {
         size_t vertex_count = 0;
@@ -2708,56 +2670,17 @@ namespace geosun::splat::io {
             return names;
         }
 
-        Result<void> validate_extra_attribute_tensor(const Tensor& values,
-                                                     const std::filesystem::path& output_path) {
-            if (!values.is_valid()) {
-                return make_error(ErrorCode::INTERNAL_ERROR,
-                                  "Extra PLY attribute tensor must be valid (valid=false)",
-                                  output_path);
-            }
-            if (values.numel() == 0) {
-                return make_error(ErrorCode::INTERNAL_ERROR,
-                                  std::format("Extra PLY attribute tensor must not be empty "
-                                              "(shape={}, dtype={})",
-                                              values.shape().str(), dtype_name(values.dtype())),
-                                  output_path);
-            }
-
-            if (values.ndim() != 1 && values.ndim() != 2) {
-                return make_error(ErrorCode::INTERNAL_ERROR,
-                                  "Extra PLY attribute tensors must be shaped [N] or [N,C]",
-                                  output_path);
-            }
-            if (values.dtype() == DataType::Bool) {
-                return make_error(ErrorCode::INTERNAL_ERROR,
-                                  "Extra PLY attribute tensors must have a numeric dtype",
-                                  output_path);
-            }
-
-            return {};
-        }
-
         Result<void> validate_vertex_property_schema(const std::span<const TensorWithNames> float_blocks,
-                                                     const size_t extra_block_offset,
                                                      const bool has_colors,
                                                      const std::filesystem::path& output_path) {
             std::unordered_set<std::string> seen;
 
-            auto register_name = [&](const std::string_view name, const bool is_extra_attribute) -> Result<void> {
+            auto register_name = [&](const std::string_view name) -> Result<void> {
                 if (!is_valid_ply_property_name_token(name)) {
                     return make_error(
                         ErrorCode::INTERNAL_ERROR,
                         std::format(
                             "PLY property name '{}' is invalid; names must be non-empty tokens without whitespace or control characters",
-                            name),
-                        output_path);
-                }
-
-                if (is_extra_attribute && is_reserved_ply_vertex_property_name(name)) {
-                    return make_error(
-                        ErrorCode::INTERNAL_ERROR,
-                        std::format(
-                            "Extra PLY attribute name '{}' is reserved by the exporter; choose a different name",
                             name),
                         output_path);
                 }
@@ -2774,112 +2697,21 @@ namespace geosun::splat::io {
 
             if (has_colors) {
                 for (const auto color_name : {std::string_view{"red"}, std::string_view{"green"}, std::string_view{"blue"}}) {
-                    if (auto result = register_name(color_name, false); !result) {
+                    if (auto result = register_name(color_name); !result) {
                         return result;
                     }
                 }
             }
 
-            for (size_t block_index = 0; block_index < float_blocks.size(); ++block_index) {
-                const bool is_extra_attribute = block_index >= extra_block_offset;
-                const auto& names = float_blocks[block_index].second;
-                for (const auto& name : names) {
-                    if (auto result = register_name(name, is_extra_attribute); !result) {
+            for (const auto& block : float_blocks) {
+                for (const auto& name : block.second) {
+                    if (auto result = register_name(name); !result) {
                         return result;
                     }
                 }
             }
 
             return {};
-        }
-
-        Result<TensorWithNames> prepare_extra_attribute_block(const PlyAttributeBlock& block,
-                                                              const size_t expected_rows,
-                                                              const std::filesystem::path& output_path) {
-            if (auto result = validate_extra_attribute_tensor(block.values, output_path); !result) {
-                return std::unexpected(result.error());
-            }
-
-            if (static_cast<size_t>(block.values.size(0)) != expected_rows) {
-                return make_error(ErrorCode::INTERNAL_ERROR,
-                                  std::format("Extra PLY attribute row count {} does not match point count {}",
-                                              block.values.size(0), expected_rows),
-                                  output_path);
-            }
-
-            Tensor prepared = block.values;
-            size_t cols = 1;
-            if (prepared.ndim() == 1) {
-                prepared = prepared.unsqueeze(1);
-            } else {
-                cols = static_cast<size_t>(prepared.size(1));
-            }
-
-            if (cols == 0 || block.names.size() != cols) {
-                return make_error(ErrorCode::INTERNAL_ERROR,
-                                  std::format("Extra PLY attribute names count {} does not match tensor columns {}",
-                                              block.names.size(), cols),
-                                  output_path);
-            }
-
-            prepared = pageable_host_copy(prepared.to(DataType::Float32));
-            {
-                LOG_TIMER_DEBUG("PLY validate: finite scan");
-                LOG_DEBUG("PLY validate: finite scan total floats={}", prepared.numel());
-                if (const auto invalid = find_non_finite_float_value_parallel(prepared)) {
-                    return make_error(
-                        ErrorCode::INTERNAL_ERROR,
-                        std::format("Extra PLY attribute tensor contains a non-finite value "
-                                    "(flat_index={}, value={}, shape={})",
-                                    invalid->index, invalid->value, prepared.shape().str()),
-                        output_path);
-                }
-            }
-            return TensorWithNames{std::move(prepared), block.names};
-        }
-
-        Result<std::vector<PlyAttributeBlock>> filter_extra_attributes_for_splat_export(
-            const SplatData& splat_data,
-            const std::vector<PlyAttributeBlock>& extra_attributes,
-            const std::filesystem::path& output_path) {
-            if (extra_attributes.empty() || !splat_data.has_deleted_mask()) {
-                return extra_attributes;
-            }
-
-            const auto keep_mask = splat_data.deleted().logical_not();
-            const auto raw_count = static_cast<size_t>(splat_data.size());
-            const auto visible_count = static_cast<size_t>(splat_data.visible_count());
-
-            std::vector<PlyAttributeBlock> filtered;
-            filtered.reserve(extra_attributes.size());
-
-            for (const auto& block : extra_attributes) {
-                if (auto result = validate_extra_attribute_tensor(block.values, output_path); !result) {
-                    return std::unexpected(result.error());
-                }
-
-                const auto rows = static_cast<size_t>(block.values.size(0));
-                if (rows == visible_count) {
-                    filtered.push_back(block);
-                    continue;
-                }
-
-                if (rows != raw_count) {
-                    return make_error(ErrorCode::INTERNAL_ERROR,
-                                      std::format("Extra PLY attribute row count {} must match either raw point count {} or visible point count {}",
-                                                  rows, raw_count, visible_count),
-                                      output_path);
-                }
-
-                auto mask = keep_mask.device() == block.values.device() ? keep_mask : keep_mask.to(block.values.device());
-
-                PlyAttributeBlock filtered_block;
-                filtered_block.values = block.values.index_select(0, mask);
-                filtered_block.names = block.names;
-                filtered.push_back(std::move(filtered_block));
-            }
-
-            return filtered;
         }
 
         class ProgressReportingStreamBuf final : public std::streambuf {
@@ -3182,7 +3014,6 @@ namespace geosun::splat::io {
 
         Result<void> write_ply_binary(const PointCloud& pc, const std::filesystem::path& output_path,
                                       bool binary = true,
-                                      std::span<const PlyAttributeBlock> extra_attributes = {},
                                       ExportProgressCallback progress_callback = nullptr,
                                       const std::optional<core::ProvenanceStamp>& provenance = {}) {
             // Write using tinyply
@@ -3191,12 +3022,11 @@ namespace geosun::splat::io {
 
             std::vector<TensorWithNames> float_blocks;
             std::vector<unsigned char> zero_blocks;
-            size_t extra_block_offset = 0;
             Tensor colors_u8;
             {
                 LOG_TIMER_DEBUG("PLY export: block prep");
-                float_blocks.reserve(8 + extra_attributes.size());
-                zero_blocks.reserve(8 + extra_attributes.size());
+                float_blocks.reserve(8);
+                zero_blocks.reserve(8);
                 size_t attr_off = 0;
 
                 auto append_builtin_block = [&](Tensor tensor,
@@ -3267,15 +3097,6 @@ namespace geosun::splat::io {
                     const auto cols = static_cast<size_t>(t.size(1));
                     append_builtin_block(std::move(t), make_indexed_names("sb_params_", cols));
                 }
-                extra_block_offset = float_blocks.size();
-                for (const auto& extra_attribute : extra_attributes) {
-                    auto prepared = prepare_extra_attribute_block(extra_attribute, N, output_path);
-                    if (!prepared) {
-                        return std::unexpected(prepared.error());
-                    }
-                    float_blocks.emplace_back(std::move(*prepared));
-                    zero_blocks.push_back(0u);
-                }
 
                 // Optional colors: normalize to uchar red/green/blue before schema validation.
                 if (pc.colors.is_valid() && pc.colors.numel() > 0) {
@@ -3294,7 +3115,7 @@ namespace geosun::splat::io {
                 }
             }
 
-            if (auto result = validate_vertex_property_schema(float_blocks, extra_block_offset, colors_u8.is_valid(), output_path);
+            if (auto result = validate_vertex_property_schema(float_blocks, colors_u8.is_valid(), output_path);
                 !result) {
                 return std::unexpected(result.error());
             }
@@ -3998,16 +3819,6 @@ namespace geosun::splat::io {
         if (!report_export_progress(options.progress_callback, 0.0f, "Preparing PLY"))
             return make_error(ErrorCode::CANCELLED, "Export cancelled by user", options.output_path);
 
-        Result<std::vector<PlyAttributeBlock>> filtered_extra_attributes;
-        {
-            LOG_TIMER_DEBUG("PLY export: extra attribute filter");
-            filtered_extra_attributes = filter_extra_attributes_for_splat_export(
-                splat_data, options.extra_attributes, options.output_path);
-        }
-        if (!filtered_extra_attributes) {
-            return std::unexpected(filtered_extra_attributes.error());
-        }
-
         Result<PointCloud> pc;
         {
             LOG_TIMER_DEBUG("PLY export: point cloud build total");
@@ -4020,7 +3831,6 @@ namespace geosun::splat::io {
             return std::unexpected(pc.error());
 
         auto filtered_options = options;
-        filtered_options.extra_attributes = std::move(*filtered_extra_attributes);
         filtered_options.progress_callback = scale_export_progress(options.progress_callback, 0.80f, 1.0f);
         return save_ply(*pc, filtered_options);
     }
@@ -4074,15 +3884,6 @@ namespace geosun::splat::io {
                 floats_per_vertex += 4;
             if (prepared_point_cloud.sb_params.is_valid())
                 floats_per_vertex += static_cast<size_t>(prepared_point_cloud.sb_params.size(1));
-            for (const auto& extra_attribute : options.extra_attributes) {
-                if (!extra_attribute.values.is_valid() || extra_attribute.values.numel() == 0)
-                    continue;
-                if (extra_attribute.values.ndim() == 1) {
-                    floats_per_vertex += 1;
-                } else if (extra_attribute.values.ndim() == 2) {
-                    floats_per_vertex += static_cast<size_t>(extra_attribute.values.size(1));
-                }
-            }
 
             estimated_size = 1024 + vertex_count * floats_per_vertex * sizeof(float);
             if (prepared_point_cloud.colors.is_valid() && prepared_point_cloud.colors.numel() > 0) {
@@ -4126,7 +3927,7 @@ namespace geosun::splat::io {
                     LOG_TIMER_DEBUG("PLY export: write total");
                     auto write_progress_callback = scale_export_progress(opts.progress_callback, 0.5f, 1.0f);
                     if (const auto result = write_ply_binary(
-                            pc, opts.output_path, opts.binary, opts.extra_attributes,
+                            pc, opts.output_path, opts.binary,
                             write_progress_callback, opts.provenance);
                         !result) {
                         LOG_ERROR("PLY save failed: {}", result.error().format());
@@ -4140,7 +3941,7 @@ namespace geosun::splat::io {
             {
                 LOG_TIMER_DEBUG("PLY export: write total");
                 if (const auto result = write_ply_binary(
-                        prepared_point_cloud, options.output_path, options.binary, options.extra_attributes,
+                        prepared_point_cloud, options.output_path, options.binary,
                         write_progress_callback, options.provenance);
                     !result) {
                     return std::unexpected(result.error());

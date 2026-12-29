@@ -37,7 +37,6 @@ namespace image_codecs = geosun::splat::core::image_codecs;
 namespace {
 
     constexpr int DEFAULT_JPEG_QUALITY = 95;
-    std::atomic<std::uint64_t> image_info_full_decode_count{0};
 
     // Equals static_cast<T>(std::lround(value)) for value in [0, max of T], without a libm call per sample.
     template <typename T>
@@ -432,16 +431,11 @@ namespace geosun::splat::core {
         std::string error;
         if (!image_codecs::probe(p, probe, error)) {
             image_codecs::Image decoded;
-            image_info_full_decode_count.fetch_add(1, std::memory_order_relaxed);
             if (!image_codecs::decode(p, decoded, error))
                 throw std::runtime_error("Image probe failed: " + geosun::splat::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
             return {decoded.width, decoded.height, decoded.channels};
         }
         return {probe.width, probe.height, probe.channels};
-    }
-
-    std::uint64_t image_info_full_decode_count_for_testing() noexcept {
-        return image_info_full_decode_count.load(std::memory_order_relaxed);
     }
 
     bool probe_image_header_bounded(const std::filesystem::path& p, std::string& error) {
@@ -902,10 +896,6 @@ namespace geosun::splat::core::image_io {
 
     void BatchImageSaver::queue_save(const std::filesystem::path& path, geosun::splat::core::Tensor image,
                                      const std::optional<std::string>& metadata_comment) {
-        if (!enabled_) {
-            geosun::splat::core::save_image(path, image, metadata_comment);
-            return;
-        }
         SaveTask t;
         t.path = path;
         t.images.push_back(prepare_image_for_write(std::move(image)));
@@ -918,10 +908,6 @@ namespace geosun::splat::core::image_io {
                                               bool horizontal,
                                               int separator_width,
                                               const std::optional<std::string>& metadata_comment) {
-        if (!enabled_) {
-            geosun::splat::core::save_image(path, images, horizontal, separator_width, metadata_comment);
-            return;
-        }
         SaveTask t;
         t.path = path;
         t.images.push_back(prepare_image_grid_for_write(images, horizontal, separator_width));

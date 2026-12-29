@@ -8,11 +8,10 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/sogs.hpp"
 #include "io/loader.hpp"
-#include "io/sharpness_edge.hpp"
-#include "io/sharpness_score.hpp"
 #include "training/components/background_sh.hpp"
 #include "training/components/bilateral_grid.hpp"
 #include "training/components/camera_veiling_glare.hpp"
@@ -23,7 +22,6 @@
 #include "training/kernels/depth_loss.hpp"
 #include "training/kernels/gut_regularization.cuh"
 #include "training/kernels/normal_loss.hpp"
-#include "training/losses/effective_rank_regularization.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/optimizer/scheduler.hpp"
 #include "training/rasterization/gsplat/GeometryFeatures.h"
@@ -32,7 +30,6 @@
 #include "training/rasterization/gsplat/Rasterization.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 #include "training/strategies/mrnf.hpp"
-#include "training/strategies/postprocess_compaction.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -437,7 +434,6 @@ TEST(MathAuditFixes, EffectiveRankNeedleSymmetryAndScaleInvariance) {
     }
     using namespace geosun::splat::core;
     using namespace geosun::splat::training::kernels;
-    using namespace geosun::splat::training::losses;
 
     // 1. Active kernel (effective_rank.cuh via launch_gut_param_regularization):
     //    Row 0: symmetric needle (0, -9, -9) -> g[1] == g[2] and g[0]+g[1]+g[2] == 0
@@ -499,74 +495,6 @@ TEST(MathAuditFixes, EffectiveRankNeedleSymmetryAndScaleInvariance) {
             EXPECT_TRUE(std::isfinite(v));
         }
     }
-
-    // 3. EffectiveRankRegularization::forward (effective_rank_regularization.cu):
-    //    Isotropic spheres at small (-12), huge (+400), and extreme (+800 where exp(800)=+inf)
-    //    with thin_scale_weight == 0.0f must NOT produce 0 * +inf = NaN; loss and grads must be 0.
-    {
-        const Tensor iso = Tensor::from_vector(
-            {-12.0f, -12.0f, -12.0f,
-             400.0f, 400.0f, 400.0f,
-             800.0f, 800.0f, 800.0f},
-            {3, 3}, Device::CUDA);
-        Tensor iso_grad = Tensor::zeros({3, 3}, Device::CUDA);
-        EffectiveRankRegularization::Params p{.erank_weight = 1.0f, .thin_scale_weight = 0.0f, .epsilon = 1e-7f};
-        auto res = EffectiveRankRegularization::forward(iso, iso_grad, p);
-        ASSERT_TRUE(res.has_value()) << res.error().detail();
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        const float loss_val = res->cpu().to_vector()[0];
-        EXPECT_FLOAT_EQ(loss_val, 0.0f);
-        for (float v : iso_grad.cpu().to_vector()) {
-            EXPECT_TRUE(std::isfinite(v));
-            EXPECT_FLOAT_EQ(v, 0.0f);
-        }
-    }
-}
-
-TEST(MathAuditFixes, PostprocessCompactionPreservesSphericalBeta) {
-    if (!has_cuda_device()) {
-        GTEST_SKIP() << "CUDA device required";
-    }
-    using namespace geosun::splat::core;
-    using namespace geosun::splat::training;
-
-    constexpr size_t kN = 8;
-    std::vector<float> means(kN * 3, 0.0f), scales(kN * 3, -2.0f), rots(kN * 4, 0.0f),
-        opac(kN, 1.0f), sh0(kN * 3, 0.3f);
-    for (size_t i = 0; i < kN; ++i) {
-        means[i * 3 + 0] = static_cast<float>(i);
-        rots[i * 4 + 0] = 1.0f;
-    }
-    auto model = make_simple_splat(means, scales, rots, opac, sh0);
-    std::vector<float> sb_vals(kN * 12);
-    for (size_t i = 0; i < sb_vals.size(); ++i) {
-        sb_vals[i] = 0.1f * static_cast<float>(i + 1);
-    }
-    model.set_sb_params(Tensor::from_vector(sb_vals, {kN, 12}, Device::CUDA), 2);
-
-    MRNF mrnf(model);
-    auto opt = param::OptimizationParameters::mrnf_defaults();
-    opt.max_cap = 16;
-    opt.sb_lobes = 2;
-    mrnf.initialize(opt);
-
-    const Tensor keep = Tensor::from_vector(std::vector<int>{1, 4, 6}, {3}, Device::CUDA).to(DataType::Int64);
-    const auto status = compact_gaussians_for_postprocess(mrnf, opt, keep);
-    ASSERT_TRUE(status.has_value()) << status.error().detail();
-
-    const auto& compacted = mrnf.get_model();
-    ASSERT_EQ(compacted.size(), 3u);
-    ASSERT_TRUE(compacted.has_spherical_beta());
-    EXPECT_EQ(compacted.get_sb_lobes(), 2);
-    const auto got_sb = compacted.sb_params().cpu().contiguous().to_vector();
-    ASSERT_EQ(got_sb.size(), 3u * 12u);
-    const std::array<size_t, 3> kept = {1, 4, 6};
-    for (size_t r = 0; r < 3; ++r) {
-        for (size_t c = 0; c < 12; ++c) {
-            const float expected = sb_vals[kept[r] * 12 + c];
-            EXPECT_NEAR(got_sb[r * 12 + c], expected, std::max(1e-3f, 1e-3f * std::fabs(expected)));
-        }
-    }
 }
 
 TEST(MathAuditFixes, PPISPOverrideResetDeserializeAndGammaMultiplier) {
@@ -597,7 +525,42 @@ TEST(MathAuditFixes, PPISPOverrideResetDeserializeAndGammaMultiplier) {
         reset_diff = std::max(reset_diff, std::abs(neutral_after[i] - neutral_before[i]));
     }
     EXPECT_GT(tint_diff, 1e-2f);
-    EXPECT_LT(reset_diff, 1e-6f) << "override_color_ leaked into subsequent apply_with_exposure";
+    EXPECT_LT(reset_diff, 1e-6f) << "color override leaked into subsequent apply_with_exposure";
+
+    // Concurrent-style non-blocking stream isolation: back-to-back calls on distinct
+    // cudaStreamNonBlocking streams must not race on shared mutable override buffers.
+    {
+        cudaStream_t s1 = nullptr;
+        cudaStream_t s2 = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking), cudaSuccess);
+        ASSERT_EQ(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), cudaSuccess);
+        std::vector<float> v1, v2;
+        {
+            Tensor out_s1, out_s2;
+            {
+                geosun::splat::core::CUDAStreamGuard guard1(s1);
+                out_s1 = ppisp.apply_with_exposure_and_overrides(rgb, 0, 0.0f, ov);
+            }
+            {
+                geosun::splat::core::CUDAStreamGuard guard2(s2);
+                out_s2 = ppisp.apply_with_exposure(rgb, 0, 0.0f);
+            }
+            ASSERT_EQ(cudaStreamSynchronize(s1), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(s2), cudaSuccess);
+            v1 = out_s1.cpu().contiguous().to_vector();
+            v2 = out_s2.cpu().contiguous().to_vector();
+        }
+        ASSERT_EQ(cudaStreamSynchronize(s1), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(s2), cudaSuccess);
+        ASSERT_EQ(cudaStreamDestroy(s1), cudaSuccess);
+        ASSERT_EQ(cudaStreamDestroy(s2), cudaSuccess);
+        ASSERT_EQ(v1.size(), tinted.size());
+        ASSERT_EQ(v2.size(), neutral_before.size());
+        for (size_t i = 0; i < v1.size(); ++i) {
+            EXPECT_NEAR(v1[i], tinted[i], 1e-6f);
+            EXPECT_NEAR(v2[i], neutral_before[i], 1e-6f);
+        }
+    }
 
     // Full serialize/deserialize & inference serialize/deserialize must allocate override_* buffers.
     {
@@ -1364,25 +1327,15 @@ TEST(MathAuditFixes, LanczosUpsample6xPreservesConstantField) {
 
     // 6x upsampling (8x8 -> 48x48) with kernel_size=2: un-clamped scale=1/6 gives reach=1/3 < 0.5,
     // leaving empty support windows (box.x == box.y) and NaN/zero stripes unless filter_scale >= 1.
-    const Tensor in_chw = Tensor::full({3, 8, 8}, 0.75f, Device::CUDA, DataType::Float32);
-    const Tensor out_chw = lanczos_resize_float_chw(in_chw, 48, 48, 2);
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    ASSERT_EQ(out_chw.shape(), (TensorShape{3, 48, 48}));
-    const auto out_v = out_chw.cpu().contiguous().to_vector();
-    for (size_t i = 0; i < out_v.size(); ++i) {
-        ASSERT_TRUE(std::isfinite(out_v[i])) << "Lanczos 6x upsample produced non-finite pixel at " << i;
-        ASSERT_NEAR(out_v[i], 0.75f, 1.0e-4f) << "Lanczos 6x upsample distorted constant field at " << i;
-    }
-
-    // Also verify UInt8 [H, W, C] lanczos_resize 6x upsampling.
     const Tensor in_hwc = Tensor::full({8, 8, 3}, 191.0f, Device::CUDA, DataType::Float32).to(DataType::UInt8);
     const Tensor out_u8 = lanczos_resize(in_hwc, 48, 48, 2);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(out_u8.shape(), (TensorShape{3, 48, 48}));
     const auto out_u8_v = out_u8.cpu().contiguous().to_vector();
     const float expected_u8 = 191.0f / 255.0f;
     for (size_t i = 0; i < out_u8_v.size(); ++i) {
-        ASSERT_TRUE(std::isfinite(out_u8_v[i]));
-        ASSERT_NEAR(out_u8_v[i], expected_u8, 1.0e-4f);
+        ASSERT_TRUE(std::isfinite(out_u8_v[i])) << "Lanczos 6x upsample produced non-finite pixel at " << i;
+        ASSERT_NEAR(out_u8_v[i], expected_u8, 1.0e-4f) << "Lanczos 6x upsample distorted constant field at " << i;
     }
 }
 
@@ -2430,26 +2383,4 @@ TEST(MathAuditFixes, BilateralGridLuminanceInternalKnotGradientMatchesFD) {
     const auto gc = grad_clamped.cpu().contiguous().to_vector();
     // At z = L-1, EV = 0.8 => scale = exp2(0.8) = 1.7411011, and gz_grad = 0 => dL/dr = exp2(0.8).
     EXPECT_NEAR(gc[0], std::exp2(0.8f), 1.0e-3f);
-}
-
-TEST(MathAuditFixes, SharpnessEdgeRatioDividesByInteriorPixels) {
-    using namespace geosun::splat::io;
-
-    // Sharpness score edgeRatio must divide by traversed interior pixels (w-2)*(h-2),
-    // so a 100%-edge checkerboard reaches 100.0% rather than (w-2)*(h-2)/(w*h) * 100%.
-    constexpr int kW = 10;
-    constexpr int kH = 10;
-    std::vector<uint8_t> checker(static_cast<size_t>(kW * kH * 3), 0u);
-    for (int y = 0; y < kH; ++y) {
-        for (int x = 0; x < kW; ++x) {
-            const uint8_t v = ((x + y) & 1) ? 255u : 0u;
-            const size_t base = static_cast<size_t>(y * kW + x) * 3u;
-            checker[base + 0] = v;
-            checker[base + 1] = v;
-            checker[base + 2] = v;
-        }
-    }
-    const double score = computeSharpnessScore(checker.data(), kW, kH, SharpnessAlgorithm::LAPLACIAN);
-    EXPECT_NEAR(score, 100.0, 1e-6)
-        << "edgeRatio denominator used w*h instead of traversed (w-2)*(h-2)";
 }

@@ -215,9 +215,7 @@ namespace geosun::splat::core {
             std::unordered_map<void*, bool> reclaimed_bases;
             reclaimed_bases.reserve(candidates.size());
             for (const auto& slab : candidates) {
-                const cudaError_t free_status = reclaim_free_fn_
-                                                    ? reclaim_free_fn_(slab.base)
-                                                    : cudaFree(slab.base);
+                const cudaError_t free_status = cudaFree(slab.base);
                 if (free_status != cudaSuccess) {
                     ensure_cuda_success(
                         free_status, "cudaFree(GPU slab reclaim)",
@@ -254,7 +252,6 @@ namespace geosun::splat::core {
                 } else {
                     stats_.total_slab_memory = 0;
                 }
-                publish_reserved_bytes();
                 LOG_DEBUG("GPUSlabAllocator: reclaimed {} bytes of fully-empty slabs "
                           "({:.2f} MB still reserved)",
                           reclaimed_bytes, stats_.total_slab_memory / (1024.0 * 1024.0));
@@ -321,12 +318,6 @@ namespace geosun::splat::core {
         }
 
         const Stats& stats() const { return stats_; }
-
-        using ReclaimFreeFn = cudaError_t (*)(void*);
-        void set_reclaim_free_fn_for_testing(ReclaimFreeFn fn) {
-            std::lock_guard<std::mutex> lock(expand_mutex_);
-            reclaim_free_fn_ = fn;
-        }
 
         GPUSlabAllocator(const GPUSlabAllocator&) = delete;
         GPUSlabAllocator& operator=(const GPUSlabAllocator&) = delete;
@@ -407,7 +398,6 @@ namespace geosun::splat::core {
 
             stats_.total_slab_memory += slab_size;
             stats_.blocks_per_class[size_class] += num_blocks;
-            publish_reserved_bytes();
 
             return true;
         }
@@ -436,7 +426,6 @@ namespace geosun::splat::core {
             }
             slabs_.clear();
             stats_.total_slab_memory = 0;
-            publish_reserved_bytes();
         }
 
         void* pop_block(size_t size_class, cudaStream_t stream) {
@@ -498,12 +487,9 @@ namespace geosun::splat::core {
         mutable std::mutex slabs_mutex_;
         // Serializes expand_slab / reclaim_empty_slabs / cleanup growth-shrink.
         std::mutex expand_mutex_;
-        ReclaimFreeFn reclaim_free_fn_ = nullptr;
         Stats stats_;
         std::atomic<bool> enabled_{false};
         std::atomic<bool> shutdown_{false};
-
-        void publish_reserved_bytes() const {}
     };
 
 } // namespace geosun::splat::core

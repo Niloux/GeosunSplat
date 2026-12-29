@@ -3,12 +3,10 @@
 
 #include "core/cuda_error.hpp"
 #include "internal/gpu_config.hpp"
-#include "internal/lazy_config.hpp"
 #include "internal/lazy_executor.hpp"
 #include "internal/tensor_impl.hpp"
 #include "internal/tensor_ops.hpp"
 #include "internal/warp_reduce.cuh"
-#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <cuda_runtime.h>
@@ -26,22 +24,7 @@ namespace geosun::splat::core::tensor_ops {
 
         constexpr int BLOCK_SIZE = 256;
 
-        std::atomic<uint64_t> g_tensor_kernel_launch_count{0};
-
     } // namespace
-
-    void reset_tensor_kernel_launch_count() noexcept {
-        g_tensor_kernel_launch_count.store(0, std::memory_order_relaxed);
-    }
-
-    uint64_t tensor_kernel_launch_count() noexcept {
-        return g_tensor_kernel_launch_count.load(std::memory_order_relaxed);
-    }
-
-    void record_tensor_kernel_launch(uint64_t n) noexcept {
-        g_tensor_kernel_launch_count.fetch_add(n, std::memory_order_relaxed);
-        internal::telemetry_record_kernel_launch(n);
-    }
 
     namespace {
 
@@ -201,7 +184,6 @@ namespace geosun::splat::core::tensor_ops {
             pointwise_chain_scalar_kernel<<<grid, BLOCK_SIZE, 0, stream>>>(input, output, n, chain);
             LFS_CUDA_LAUNCH_CHECK(stream, "tensor.fused_pointwise.chain_scalar");
         }
-        record_tensor_kernel_launch(1);
     }
 
     // ============= Fused Transform-Reduce Kernels =============
@@ -366,12 +348,10 @@ namespace geosun::splat::core::tensor_ops {
         fused_reduce_stage2_kernel<<<1, BLOCK_SIZE, 0, stream>>>(
             partial, output, grid_size, reduce_op_int);
         LFS_CUDA_LAUNCH_CHECK(stream, "tensor.fused_pointwise.transform_reduce_stage2");
-        record_tensor_kernel_launch(2);
 
         if (reduce_op == ReduceOp::Mean) {
             const float scale = 1.0f / static_cast<float>(n);
             launch_fused_affine_transform(output, output, 1, scale, 0.0f, stream);
-            record_tensor_kernel_launch(1);
         }
 
         LFS_CUDA_CHECK_MSG(cudaFreeAsync(partial, stream),
@@ -493,7 +473,6 @@ namespace geosun::splat::core::tensor_ops {
                 input, output, num_segments, segment_size, chain, reduce_op_int);
             LFS_CUDA_LAUNCH_CHECK(stream, "tensor.fused_pointwise.segmented_transform_reduce");
         }
-        record_tensor_kernel_launch(1);
     }
 
 } // namespace geosun::splat::core::tensor_ops

@@ -1066,13 +1066,6 @@ namespace geosun::splat::io {
                     static_cast<double>(total_ram) * 0.55);
             }
         }
-        if (const auto env_mb =
-                geosun::splat::core::environment::unsigned_integer<unsigned long long>(
-                    "GSPLAT_IMAGE_CACHE_MAX_MB");
-            env_mb && *env_mb >= 64ull &&
-            *env_mb <= std::numeric_limits<size_t>::max() / (1024ull * 1024ull)) {
-            config_.max_cache_bytes = static_cast<size_t>(*env_mb) * 1024ull * 1024ull;
-        }
         raw_cache_budget_bytes_ = std::min(
             config_.max_cache_bytes,
             static_cast<size_t>(static_cast<double>(get_total_physical_memory()) *
@@ -1161,24 +1154,6 @@ namespace geosun::splat::io {
 
     PipelinedImageLoader::~PipelinedImageLoader() {
         shutdown();
-    }
-
-    ImageDecoderWarmup::ImageDecoderWarmup(const size_t decoder_pool_size)
-        : decoder_pool_size_(decoder_pool_size) {
-        if (!is_gpu_jpeg_decoder_available())
-            return;
-        retain_jpeg_decoder_cache(decoder_pool_size_);
-        retained_ = true;
-        try {
-            acquire_jpeg_decoder(decoder_pool_size_, true);
-        } catch (const std::exception& error) {
-            LOG_WARN("[PipelinedImageLoader] Image decoder warm-up failed: {}", error.what());
-        }
-    }
-
-    ImageDecoderWarmup::~ImageDecoderWarmup() {
-        if (retained_)
-            release_jpeg_decoder_cache(decoder_pool_size_);
     }
 
     void PipelinedImageLoader::shutdown() {

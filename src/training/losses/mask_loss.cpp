@@ -198,8 +198,7 @@ namespace geosun::splat::training::losses {
         const float scale,
         const bool segment_and_ignore,
         const bool log_barrier,
-        const float solid_scale,
-        const geosun::splat::core::Tensor& solid_override_mask) {
+        const float solid_scale) {
         LFS_ASSERT_MSG(alpha.is_valid() && mask_raw.is_valid(), "opacity penalty inputs");
         LFS_ASSERT_MSG(alpha.dtype() == geosun::splat::core::DataType::Float32, "alpha must be Float32");
         LFS_ASSERT_MSG(alpha.ndim() == 2 && mask_raw.ndim() == 2, "opacity penalty expects 2D");
@@ -214,17 +213,6 @@ namespace geosun::splat::training::losses {
                 roi_weight.dtype() == geosun::splat::core::DataType::Float32 &&
                     roi_weight.shape() == alpha.shape(),
                 "ROI must match alpha");
-        }
-        const uint8_t* solid_ptr = nullptr;
-        if (solid_override_mask.is_valid() && solid_override_mask.numel() > 0) {
-            LFS_ASSERT_MSG(
-                solid_override_mask.device() == geosun::splat::core::Device::CUDA &&
-                    solid_override_mask.dtype() == geosun::splat::core::DataType::UInt8 &&
-                    solid_override_mask.ndim() == 2 &&
-                    solid_override_mask.shape() == alpha.shape() &&
-                    solid_override_mask.is_contiguous(),
-                "solid_override_mask must be contiguous CUDA UInt8 [H,W]");
-            solid_ptr = solid_override_mask.ptr<uint8_t>();
         }
 
         ws.ensure_size(H, W);
@@ -248,8 +236,7 @@ namespace geosun::splat::training::losses {
                 mode,
                 nullptr,
                 log_barrier,
-                solid_scale,
-                solid_ptr);
+                solid_scale);
         } else {
             LFS_ASSERT_MSG(
                 mask_raw.dtype() == geosun::splat::core::DataType::UInt8 ||
@@ -269,8 +256,7 @@ namespace geosun::splat::training::losses {
                 mode,
                 nullptr,
                 log_barrier,
-                solid_scale,
-                solid_ptr);
+                solid_scale);
         }
 
         return MaskOpacityPenalty{

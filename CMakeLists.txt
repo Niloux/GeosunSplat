@@ -188,15 +188,6 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/DeveloperOptions.cmake")
 # PTX-only: smaller binary (~66MB vs ~750MB), JIT compiles at runtime
 option(BUILD_CUDA_PTX_ONLY "Build PTX-only (JIT at runtime, ~5-15s first startup)" OFF)
 
-# Portable: PTX-only + bundled libs, no tests
-option(BUILD_PORTABLE "Build portable distribution" OFF)
-if(BUILD_PORTABLE)
-    set(BUILD_CUDA_PTX_ONLY ON CACHE BOOL "" FORCE)
-    set(GSPLAT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    add_compile_definitions(GSPLAT_BUILD_PORTABLE=1)
-    message(STATUS "Portable: PTX-only, tests disabled")
-endif()
-
 if(MSVC)
     foreach(_gsplat_language IN ITEMS C CXX CUDA)
         set(CMAKE_${_gsplat_language}_COMPILER_LAUNCHER
@@ -518,7 +509,6 @@ add_subdirectory(src/training/rasterization/gsplat)
 add_subdirectory(src/core)        # Core module (geosun::splat::core namespace)
 add_subdirectory(src/training)    # Training module (geosun::splat::training namespace)
 add_subdirectory(src/io)          # I/O module (geosun::splat::io namespace)
-add_subdirectory(src/geometry)    # Geometry utilities
 if(GSPLAT_ENABLE_MESH)
     add_subdirectory(src/mesh)    # Splat-to-Mesh and OSGB exporter
 endif()
@@ -603,7 +593,6 @@ message(STATUS "  Build Type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  C++ Standard: ${CMAKE_CXX_STANDARD}")
 message(STATUS "  CUDA Standard: ${CMAKE_CUDA_STANDARD}")
 message(STATUS "  Tests: ${GSPLAT_BUILD_TESTS}")
-message(STATUS "  Portable Build: ${BUILD_PORTABLE}")
 message(STATUS "  GUI Enabled: ${GSPLAT_ENABLE_GUI}")
 message(STATUS "  Mesh Enabled: ${GSPLAT_ENABLE_MESH}")
 message(STATUS "===========================================")

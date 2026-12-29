@@ -81,9 +81,4 @@ namespace geosun::splat::training {
             }
         }
     };
-
-    inline std::optional<HoldoutAppearanceSelection> select_holdout_appearance(
-        const std::vector<HoldoutAppearanceFrame>& capture, const geosun::splat::core::Camera& query) {
-        return HoldoutAppearanceIndex(capture).lookup(query.uid());
-    }
 } // namespace geosun::splat::training

@@ -38,6 +38,7 @@ namespace {
     namespace fs = std::filesystem;
     using namespace geosun::splat::mesh;
     namespace core = geosun::splat::core;
+    namespace io = geosun::splat::io;
 
     class ScopedTempDir {
     public:
@@ -219,8 +220,8 @@ TEST(MeshTiledStreamingTest, BinaryPlyShardingAndManifestDisjointOwnershipRoundT
     }
     const fs::path left_path = manifest_dir / "tile_0_0.gshard";
     const fs::path right_path = manifest_dir / "tile_1_0.gshard";
-    ASSERT_TRUE(write_gshard_file(left_path, left_shard).has_value());
-    ASSERT_TRUE(write_gshard_file(right_path, right_shard).has_value());
+    ASSERT_TRUE(io::write_gshard_atomic(left_path, left_shard).has_value());
+    ASSERT_TRUE(io::write_gshard_atomic(right_path, right_shard).has_value());
 
     TileShardManifest man;
     man.version = 1;
@@ -234,7 +235,7 @@ TEST(MeshTiledStreamingTest, BinaryPlyShardingAndManifestDisjointOwnershipRoundT
         TileShardEntry{"Tile_+001_+000", 1, 0, {10.0, 0.0, -1.0}, {20.0, 20.0, 1.0}, 2.0, right_shard.size(), 0u, right_path},
     };
     const fs::path manifest_path = manifest_dir / "tiles_manifest.json";
-    ASSERT_TRUE(write_tile_shard_manifest_atomic(manifest_path, man).has_value());
+    ASSERT_TRUE(io::write_tile_shard_manifest_v1_atomic(manifest_path, man).has_value());
 
     auto resolved = resolve_tile_manifest_path(manifest_dir);
     ASSERT_TRUE(resolved.has_value());
@@ -707,7 +708,7 @@ TEST(MeshTiledStreamingTest, DoubleSidedThinWallNormalRestorationAndManifestFrom
     rec.rot[0] = 1.0f;
     rec.opacity = 2.0f;
     const fs::path shard_path = manifest_dir / "tile_0_0.gshard";
-    ASSERT_TRUE(write_gshard_file(shard_path, std::span<const DiffuseSplatRecord>(&rec, 1u)).has_value());
+    ASSERT_TRUE(io::write_gshard_atomic(shard_path, std::span<const DiffuseSplatRecord>(&rec, 1u)).has_value());
 
     TileShardManifest man;
     man.version = 1;
@@ -720,7 +721,7 @@ TEST(MeshTiledStreamingTest, DoubleSidedThinWallNormalRestorationAndManifestFrom
         TileShardEntry{"Tile_+000_+000", 0, 0, {0.0, 0.0, 0.0}, {10.0, 10.0, 2.0}, 0.0, 1u, 1u, shard_path},
     };
     const fs::path manifest_path = manifest_dir / "tiles_manifest.json";
-    ASSERT_TRUE(write_tile_shard_manifest_atomic(manifest_path, man).has_value());
+    ASSERT_TRUE(io::write_tile_shard_manifest_v1_atomic(manifest_path, man).has_value());
 
     const fs::path dummy_mesh = tmp.path() / "input_mesh.ply";
     {

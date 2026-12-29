@@ -126,11 +126,6 @@ namespace geosun::splat::training::kernels {
         SSIMWorkspace& workspace,
         float grad_loss);
 
-    // Per-pixel gradient version for masked SSIM (d(loss)/d(ssim_map) per pixel)
-    geosun::splat::core::Tensor ssim_backward_with_grad_map(
-        const SSIMContext& ctx,
-        const geosun::splat::core::Tensor& dL_dmap); // [N, C, H, W] per-pixel gradient
-
     // ============================================================================
     // Fused L1+SSIM Loss
     // ============================================================================

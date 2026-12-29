@@ -247,19 +247,6 @@ namespace geosun::splat::training {
             return preview;
         }
 
-        glm::vec3 centralizedDatasetOrigin(const std::optional<geosun::splat::io::ImportGeoreference>& georeference) {
-            if (!georeference) {
-                return glm::vec3{0.0f};
-            }
-            using Provenance = geosun::splat::io::ImportWorldOriginProvenance;
-            if (georeference->world_origin_provenance != Provenance::CentralizeByCameras &&
-                georeference->world_origin_provenance != Provenance::CentralizeByPointCloud) {
-                return glm::vec3{0.0f};
-            }
-            const auto& origin = georeference->world_origin;
-            return {static_cast<float>(origin[0]), static_cast<float>(origin[1]), static_cast<float>(origin[2])};
-        }
-
         void centerInitializationMeans(geosun::splat::core::Tensor& means, const glm::vec3& origin) {
             if (origin == glm::vec3{0.0f}) {
                 return;
@@ -348,7 +335,6 @@ namespace geosun::splat::training {
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization) ||
                             params.optimization.enable_eval,
-            .centralize = geosun::splat::io::CentralizeDataset::Off,
             .progress = [](float percentage, const std::string& message) {
                 LOG_DEBUG("[{:5.1f}%] {}", percentage, message);
             }};
@@ -378,7 +364,7 @@ namespace geosun::splat::training {
 
             } else if constexpr (std::is_same_v<T, geosun::splat::io::LoadedScene>) {
                 scene.setSceneCenter(load_result->scene_center);
-                scene.setTrainingDataOrigin(centralizedDatasetOrigin(load_result->georeference));
+                scene.setTrainingDataOrigin(glm::vec3{0.0f});
                 scene.setImagesHaveAlpha(load_result->images_have_alpha);
 
                 std::string dataset_name = geosun::splat::core::path_to_utf8(params.dataset.data_path.filename());
@@ -446,8 +432,7 @@ namespace geosun::splat::training {
             .resize_factor = params.dataset.resize_factor,
             .max_width = params.dataset.max_width,
             .images_folder = params.dataset.images,
-            .min_track_length = effectiveMinTrackLengthForLoad(params),
-            .centralize = geosun::splat::io::CentralizeDataset::Off};
+            .min_track_length = effectiveMinTrackLengthForLoad(params)};
         const auto data_path = geosun::splat::core::path_to_utf8(params.dataset.data_path);
         auto load_result = geosun::splat::io::Loader::create()->load(params.dataset.data_path, load_options);
         if (!load_result)
@@ -640,7 +625,7 @@ namespace geosun::splat::training {
 
             } else if constexpr (std::is_same_v<T, geosun::splat::io::LoadedScene>) {
                 scene.setSceneCenter(load_result.scene_center);
-                scene.setTrainingDataOrigin(centralizedDatasetOrigin(load_result.georeference));
+                scene.setTrainingDataOrigin(glm::vec3{0.0f});
                 scene.setImagesHaveAlpha(load_result.images_have_alpha);
 
                 std::string dataset_name = geosun::splat::core::path_to_utf8(params.dataset.data_path.filename());

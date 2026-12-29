@@ -81,10 +81,6 @@ namespace gsplat_lfs {
         IntersectSpeculativePending speculative{};
     };
 
-    // Called with a pair list that is sorted and has tile offsets but whose count the host has
-    // not checked yet; work queued here overlaps that check.
-    using IntersectQueuedFn = std::function<void(const IntersectTileResult&)>;
-
     struct IntersectArenaHooks {
         std::function<char*(size_t)> allocate;
         std::function<size_t()> mark;
@@ -97,9 +93,7 @@ namespace gsplat_lfs {
 
     // An over-budget result has n_isects > 0 and n_sort == 0: subdivide whole
     // tiles before rendering. No partial list may be accepted.
-    // isect_ids / flatten_ids point into a thread-local grow-only cache.
-    // Do NOT cudaFree them; release via release_intersect_thread_local_cache()
-    // only at thread/training shutdown.
+    // All output buffers are carved from the caller-supplied arena_hooks.
     IntersectTileResult intersect_tile(
         const float* means2d,        // [C, N, 2]
         const int32_t* radii,        // [C, N, 2]
@@ -117,7 +111,6 @@ namespace gsplat_lfs {
         int32_t* isect_offsets = nullptr, TileRange tiles = {}, // [C * tile_h * tile_w + 1]
         const float* conics = nullptr,                          // [C, N, 3] optional: cull missed tiles
         const uint32_t* tile_sub_masks = nullptr,               // [C, tile_h, tile_w] optional: live sub-tiles
-        const IntersectQueuedFn& before_count_wait = {},
         const IntersectArenaHooks* arena_hooks = nullptr,
         bool allow_speculative = false,
         int64_t spec_cap_override = 0,
@@ -133,19 +126,6 @@ namespace gsplat_lfs {
 
     void finalize_speculative_intersect_count(int64_t n_isects);
 
-    struct IntersectCacheStats {
-        size_t total_committed_bytes = 0;
-        size_t cum_tiles_bytes = 0;
-        size_t isect_ids_bytes = 0;
-        size_t isect_values_bytes = 0;
-        size_t sort_ids_bytes = 0;
-        size_t sort_values_bytes = 0;
-        size_t depth_order_bytes = 0;
-        size_t tile_order_bytes = 0;
-    };
-
-    IntersectCacheStats intersect_thread_local_cache_stats() noexcept;
-
     bool release_intersect_thread_local_cache() noexcept;
 
     void intersect_offset(
@@ -155,26 +135,6 @@ namespace gsplat_lfs {
         uint32_t tile_width,
         uint32_t tile_height,
         int32_t* isect_offsets, // [C, tile_height, tile_width] output
-        cudaStream_t stream = nullptr);
-
-    //=========================================================================
-    // Quaternion to Rotation Matrix
-    //=========================================================================
-
-    void quats_to_rotmats(
-        const float* quats, // [N, 4]
-        int64_t N,
-        float* rotmats, // [N, 3, 3] output
-        cudaStream_t stream = nullptr);
-
-    void add_noise(
-        float* raw_opacities, // [N] - modified in-place
-        float* raw_scales,    // [N, 3] - modified in-place
-        float* raw_quats,     // [N, 4] - modified in-place
-        const float* noise,   // [N, 3]
-        float* means,         // [N, 3] - modified in-place
-        int64_t N,
-        float current_lr,
         cudaStream_t stream = nullptr);
 
     //=========================================================================
@@ -351,9 +311,6 @@ namespace gsplat_lfs {
                                  camera_model != ::CameraModelType::ORTHO;
         return global_shutter && (perfect_pinhole || cached_rays);
     }
-
-    // Matches GSPLAT_GUT_SPLAT_BWD environment override used by Rasterization.cpp.
-    bool use_splat_backward_env() noexcept;
 
     void launch_visible_splat_vjp_scatter_kernel(
         const VisibleSplat* visible_splats,
@@ -702,7 +659,7 @@ namespace gsplat_lfs {
         VisibleSplat* visible_splats = nullptr;
         bool skip_projection = false;
         bool profile_fwd_started = false;
-        // Borrowed from TLS high-water isect cache — do NOT cudaFree.
+        // Borrowed from caller-provided phase arena — do NOT cudaFree.
         int64_t* isect_ids;                  // [n_isects]
         uint32_t* isect_keys32 = nullptr;    // [n_sort] optional 32-bit packed keys
         int32_t* flatten_ids;                // [n_sort]

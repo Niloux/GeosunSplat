@@ -53,7 +53,6 @@ namespace geosun::splat::gui {
           height_(std::exchange(other.height_, 0)),
           tex_width_(std::exchange(other.tex_width_, 0)),
           tex_height_(std::exchange(other.tex_height_, 0)),
-          alloc_count_(std::exchange(other.alloc_count_, 0)),
           texture_(std::move(other.texture_)),
           srv_(std::move(other.srv_)),
           d3d_ctx_(std::move(other.d3d_ctx_)),
@@ -68,7 +67,6 @@ namespace geosun::splat::gui {
             height_ = std::exchange(other.height_, 0);
             tex_width_ = std::exchange(other.tex_width_, 0);
             tex_height_ = std::exchange(other.tex_height_, 0);
-            alloc_count_ = std::exchange(other.alloc_count_, 0);
             texture_ = std::move(other.texture_);
             srv_ = std::move(other.srv_);
             d3d_ctx_ = std::move(other.d3d_ctx_);
@@ -112,7 +110,6 @@ namespace geosun::splat::gui {
         const int alloc_w = std::max(bucket128(width), tex_width_);
         const int alloc_h = std::max(bucket128(height), tex_height_);
         reset();
-        ++alloc_count_;
 
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(alloc_w);
@@ -196,64 +193,6 @@ namespace geosun::splat::gui {
             for (int y = 0; y < height_; ++y) {
                 std::memcpy(dst + static_cast<size_t>(y) * mapped.RowPitch,
                             src + static_cast<size_t>(y) * row_bytes,
-                            row_bytes);
-            }
-        }
-        d3d_ctx_->Unmap(texture_.Get(), 0);
-        return true;
-    }
-
-    bool CudaD3D11Texture::uploadHostRgba8(ID3D11Device* device, const int width, const int height, const uint8_t* rgba) {
-        if (!device || !rgba || width <= 0 || height <= 0)
-            return false;
-
-        if (width > tex_width_ || height > tex_height_ || !texture_ || !srv_ || !d3d_ctx_) {
-            const int alloc_w = std::max(width, tex_width_);
-            const int alloc_h = std::max(height, tex_height_);
-            reset();
-            ++alloc_count_;
-            D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = static_cast<UINT>(alloc_w);
-            desc.Height = static_cast<UINT>(alloc_h);
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_DYNAMIC;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
-                reset();
-                return false;
-            }
-            D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
-            srv_desc.Format = desc.Format;
-            srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            srv_desc.Texture2D.MipLevels = 1;
-            if (FAILED(device->CreateShaderResourceView(texture_.Get(), &srv_desc, &srv_))) {
-                reset();
-                return false;
-            }
-            device->GetImmediateContext(&d3d_ctx_);
-            tex_width_ = alloc_w;
-            tex_height_ = alloc_h;
-        }
-
-        width_ = width;
-        height_ = height;
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(d3d_ctx_->Map(texture_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
-            return false;
-        }
-        const size_t row_bytes = static_cast<size_t>(width) * 4u;
-        auto* dst = static_cast<uint8_t*>(mapped.pData);
-        if (mapped.RowPitch == row_bytes) {
-            std::memcpy(dst, rgba, row_bytes * static_cast<size_t>(height));
-        } else {
-            for (int y = 0; y < height; ++y) {
-                std::memcpy(dst + static_cast<size_t>(y) * mapped.RowPitch,
-                            rgba + static_cast<size_t>(y) * row_bytes,
                             row_bytes);
             }
         }

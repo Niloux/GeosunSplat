@@ -45,9 +45,6 @@
 namespace geosun::splat::core::tensor_ops {
 
     namespace {
-        std::atomic_bool force_cub_workspace_failure{false};
-        std::atomic_bool force_nan_check_host_allocation_failure{false};
-
         template <typename Operation>
         float direct_reduce_scalar(const float* data,
                                    const size_t n,
@@ -74,18 +71,6 @@ namespace geosun::splat::core::tensor_ops {
             return result;
         }
     } // namespace
-
-    bool cub_workspace_failure_is_forced() {
-        return force_cub_workspace_failure.load(std::memory_order_acquire);
-    }
-
-    void set_cub_workspace_failure_for_testing(const bool fail) {
-        force_cub_workspace_failure.store(fail, std::memory_order_release);
-    }
-
-    void set_nan_check_host_allocation_failure_for_testing(const bool fail) {
-        force_nan_check_host_allocation_failure.store(fail, std::memory_order_release);
-    }
 
     float direct_sum_scalar(const float* data, const size_t n, const cudaStream_t stream) {
         return direct_reduce_scalar(
@@ -3146,10 +3131,6 @@ namespace geosun::splat::core::tensor_ops {
                     // Publish the TLS cache only after both allocations succeed.
                     // A checked CUDA call can throw even after assigning its output.
                     try {
-                        LFS_ASSERT_MSG(
-                            !force_nan_check_host_allocation_failure.load(
-                                std::memory_order_acquire),
-                            "NaN check pinned allocation failure injected");
                         LFS_CUDA_CHECK(cudaMallocHost(&next_host_result, sizeof(int)));
                     } catch (...) {
                         if (next_host_result) {

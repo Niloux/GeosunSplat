@@ -123,7 +123,7 @@ namespace geosun::splat::training::kernels {
     /// C1 clamped convex barrier `-log(1 - alpha)` (clamped at 1 - 0.05, max slope 20).
     /// When `solid_scale > 0` in SegmentAndIgnore mode, also applies a C1 clamped
     /// deficit-only hinge barrier `-log(alpha) + 5.0 * max(0, 0.98 - alpha)^2`
-    /// (linearly clamped at 0.05) on solid keep pixels (`> 224` or `solid_override_mask[i] != 0`).
+    /// (linearly clamped at 0.05) on solid keep pixels (`> 224`).
     /// Writes grad_alpha[i] and loss_out[0] (sum of sky + solid terms over n pixels).
     /// Uses two-stage block reduce via `reduce_temp` (≥ min(num_blocks, 1024) floats).
     void launch_fuse_mask_opacity_penalty_u8(
@@ -140,8 +140,7 @@ namespace geosun::splat::training::kernels {
         MaskOpacityMode mode,
         cudaStream_t stream = nullptr,
         bool log_barrier = false,
-        float solid_scale = 0.0f,
-        const uint8_t* solid_override_mask = nullptr);
+        float solid_scale = 0.0f);
 
     void launch_fuse_mask_opacity_penalty_f32(
         const float* alpha,
@@ -157,15 +156,13 @@ namespace geosun::splat::training::kernels {
         MaskOpacityMode mode,
         cudaStream_t stream = nullptr,
         bool log_barrier = false,
-        float solid_scale = 0.0f,
-        const uint8_t* solid_override_mask = nullptr);
+        float solid_scale = 0.0f);
 
     /// Add `boost * max(1 - alpha, solid 5x5 rim-diffused hole deficit)` onto `error_map` for
-    /// solid keep pixels (`> 224` or `solid_override_mask[i] != 0`) so alpha holes trigger MRNF densification.
+    /// solid keep pixels (`> 224`) so alpha holes trigger MRNF densification.
     void launch_add_solid_alpha_error_u8(
         const float* alpha,
         const uint8_t* mask,
-        const uint8_t* solid_override_mask, // nullable
         float* error_map,
         int H,
         int W,
@@ -175,7 +172,6 @@ namespace geosun::splat::training::kernels {
     void launch_add_solid_alpha_error_f32(
         const float* alpha,
         const float* mask,
-        const uint8_t* solid_override_mask, // nullable
         float* error_map,
         int H,
         int W,
@@ -220,9 +216,7 @@ namespace geosun::splat::training::kernels {
         bool mask_segment_and_ignore = false;
         bool mask_ignore = false;
         const float* alpha = nullptr;             // [H, W] optional (triggers 5x5 solid-alpha boost when solid_boost > 0)
-        const uint8_t* solid_override = nullptr;  // [H, W] optional
         float solid_boost = 0.0f;
-        const float* photo_weight = nullptr;      // [H, W] optional photometric weight (applied before solid-alpha hole boost)
         const float* obs_weight = nullptr;        // [H, W] optional radiometric observability weight (applied before solid-alpha hole boost)
         const float* roi_weight = nullptr;        // [H, W] optional
         const float* structure_f32 = nullptr;     // [H, W] optional

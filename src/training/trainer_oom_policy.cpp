@@ -64,9 +64,8 @@ namespace geosun::splat::training {
             geosun::splat::core::log_arena_failure_vram_snapshot(
                 "trainer.recover_from_oom", 0, 0);
         }
-        const auto synchronize = [this] {
-            return recovery_sync_for_testing_ ? recovery_sync_for_testing_()
-                                              : cudaDeviceSynchronize();
+        const auto synchronize = [] {
+            return cudaDeviceSynchronize();
         };
         const auto cuda_recovery_error = [&cause](const cudaError_t status,
                                                   const std::string_view operation) {

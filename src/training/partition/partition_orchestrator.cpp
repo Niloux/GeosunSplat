@@ -29,7 +29,6 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <limits>
@@ -128,24 +127,6 @@ namespace geosun::splat::training::partition {
                 return std::nullopt;
             }
             return v.get<std::uint64_t>();
-        }
-
-        [[nodiscard]] std::optional<double> env_double(const char* name) {
-#ifdef GSPLAT_DELIVERY_MODE
-            (void)name;
-            return std::nullopt;
-#else
-            const auto v = core::environment::value(name);
-            if (!v || v->empty()) {
-                return std::nullopt;
-            }
-            char* end = nullptr;
-            const double d = std::strtod(v->c_str(), &end);
-            if (end == v->c_str() || !std::isfinite(d)) {
-                return std::nullopt;
-            }
-            return d;
-#endif
         }
 
         [[nodiscard]] std::optional<std::size_t> env_size(const char* name) {
@@ -589,39 +570,11 @@ namespace geosun::splat::training::partition {
             cfg.max_block_splats = *v;
             cfg.target_block_splats = std::min(cfg.target_block_splats, *v);
         }
-        bool halo_m_env_set = false;
-        if (const auto v = env_double("GSPLAT_PARTITION_HALO_M"); v && *v >= 0.0) {
-            cfg.halo_m = *v;
-            halo_m_env_set = true;
-        }
-        const auto adaptive_halo_env = core::environment::value("GSPLAT_PARTITION_ADAPTIVE_HALO");
-        if (adaptive_halo_env && !adaptive_halo_env->empty()) {
-            cfg.adaptive_halo = core::environment::flag("GSPLAT_PARTITION_ADAPTIVE_HALO", cfg.adaptive_halo);
-        } else if (halo_m_env_set) {
-            cfg.adaptive_halo = false;
-        }
-        if (const auto v = env_size("GSPLAT_PARTITION_ASSIGN_MAX_WIDTH");
-            v && *v >= 64u && *v <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            cfg.assign_render_max_width = static_cast<int>(*v);
-        }
-        if (const auto v = env_double("GSPLAT_PARTITION_CUMULATIVE_VIS_STOP");
-            v && *v > 0.1 && *v <= 1.0) {
-            cfg.camera_cumulative_vis_stop = *v;
-        }
-        if (const auto v = env_double("GSPLAT_PARTITION_ALIGN_M"); v && *v >= 0.0) {
-            cfg.macro_tile_align_m = *v;
-        }
         if (const auto v = env_size("GSPLAT_PARTITION_PROXY_SPLATS")) {
             cfg.max_proxy_splats = *v;
         }
-        if (core::environment::flag("GSPLAT_PARTITION_DISABLE_PROXY", false)) {
-            cfg.enable_frozen_proxy = false;
-        }
         if (const auto v = env_size("GSPLAT_PARTITION_STAGE1_ITERS"); v && *v > 0u) {
             cfg.stage1_iterations = *v;
-        }
-        if (const auto v = env_size("GSPLAT_PARTITION_STAGE1_MAX_WIDTH"); v && *v >= 256u) {
-            cfg.stage1_max_width = static_cast<int>(*v);
         }
         if (const auto v = env_size("GSPLAT_PARTITION_STAGE1_MAX_CAP"); v && *v >= 50'000u) {
             cfg.stage1_max_cap = *v;
@@ -760,8 +713,7 @@ namespace geosun::splat::training::partition {
 
     void reweight_density_samples_with_init_shards(
         const io::InitShardIndex& init_shards,
-        std::vector<DensitySample>& density_samples,
-        std::vector<glm::dvec3>& scene_sample_pts) {
+        std::vector<DensitySample>& density_samples) {
         const double ts = init_shards.tile_size_m;
         if (!std::isfinite(ts) || ts <= 0.0 || init_shards.total_points == 0u) {
             return;
@@ -827,7 +779,6 @@ namespace geosun::splat::training::partition {
                         ts,
                     z_mid);
                 density_samples.push_back({p, each_w});
-                scene_sample_pts.push_back(p);
             }
         }
     }
@@ -976,7 +927,6 @@ namespace geosun::splat::training::partition {
             const std::uint8_t use_exp_b = base_params.optimization.use_exposure_correction ? 1u : 0u;
             const std::uint8_t bilat_active_b = base_params.optimization.bilateral_grid_active() ? 1u : 0u;
             const std::int32_t bg_mode_i = static_cast<std::int32_t>(base_params.optimization.bg_mode);
-            const std::uint8_t proxy_en = config.enable_frozen_proxy ? 1u : 0u;
             const std::uint64_t proxy_max = static_cast<std::uint64_t>(config.max_proxy_splats);
             const std::uint64_t s2_min = static_cast<std::uint64_t>(config.stage2_min_block_iters);
             const std::uint64_t s2_max = static_cast<std::uint64_t>(config.stage2_max_block_iters);
@@ -993,7 +943,6 @@ namespace geosun::splat::training::partition {
             fnv1a_mix_double(h, config.camera_tau_vis);
             fnv1a_mix_pod(h, max_blk_cam);
             fnv1a_mix_pod(h, min_cam_blk);
-            fnv1a_mix_pod(h, proxy_en);
             fnv1a_mix_pod(h, proxy_max);
             fnv1a_mix_float(h, config.seam_guard_band_m);
             fnv1a_mix_float(h, config.seam_guard_max_sigma_m);
@@ -1079,7 +1028,6 @@ namespace geosun::splat::training::partition {
         j["camera_tau_vis"] = config.camera_tau_vis;
         j["max_blocks_per_camera"] = static_cast<std::uint64_t>(config.max_blocks_per_camera);
         j["min_cameras_per_block"] = static_cast<std::uint64_t>(config.min_cameras_per_block);
-        j["enable_frozen_proxy"] = config.enable_frozen_proxy;
         j["max_proxy_splats"] = static_cast<std::uint64_t>(config.max_proxy_splats);
         j["seam_guard_band_m"] = config.seam_guard_band_m;
         j["seam_guard_max_sigma_m"] = config.seam_guard_max_sigma_m;
@@ -1120,7 +1068,6 @@ namespace geosun::splat::training::partition {
                 if (j.contains("camera_tau_vis")) c.camera_tau_vis = j.at("camera_tau_vis").get<double>();
                 if (j.contains("max_blocks_per_camera")) c.max_blocks_per_camera = static_cast<std::size_t>(j.at("max_blocks_per_camera").get<std::uint64_t>());
                 if (j.contains("min_cameras_per_block")) c.min_cameras_per_block = static_cast<std::size_t>(j.at("min_cameras_per_block").get<std::uint64_t>());
-                if (j.contains("enable_frozen_proxy")) c.enable_frozen_proxy = j.at("enable_frozen_proxy").get<bool>();
                 if (j.contains("max_proxy_splats")) c.max_proxy_splats = static_cast<std::size_t>(j.at("max_proxy_splats").get<std::uint64_t>());
                 if (j.contains("seam_guard_band_m")) c.seam_guard_band_m = j.at("seam_guard_band_m").get<float>();
                 if (j.contains("seam_guard_max_sigma_m")) c.seam_guard_max_sigma_m = j.at("seam_guard_max_sigma_m").get<float>();
@@ -1171,8 +1118,6 @@ namespace geosun::splat::training::partition {
         }
         out.has_partition_state = true;
 
-        bool legacy_run_config_v1 = false;
-        bool legacy_run_config_v2 = false;
         const std::filesystem::path run_cfg_path = state_dir / "run_config.json";
         if (core::native_fs::is_regular_file(run_cfg_path, ec)) {
             const auto rc_jr = try_read_json_strict(run_cfg_path);
@@ -1181,22 +1126,15 @@ namespace geosun::splat::training::partition {
                 out.status_detail = "分块配置文件损坏: " + rc_jr.error;
                 return out;
             }
-            const auto ver = json_u64_field(rc_jr.value, "version");
-            if (ver.has_value() && *ver == 1u) {
-                legacy_run_config_v1 = true;
-            } else if (ver.has_value() && *ver == 2u) {
-                legacy_run_config_v2 = true;
-            } else {
-                const auto loaded_cfg = parse_partition_run_config_json(rc_jr.value);
-                if (!loaded_cfg) {
-                    out.compat = PartitionResumeCompat::Corrupted;
-                    out.status_detail = "分块配置文件损坏: " + loaded_cfg.error();
-                    return out;
-                }
-                out.has_saved_run_config = true;
-                out.saved_run_config = loaded_cfg->config;
-                out.saved_holdout_eval_views = loaded_cfg->holdout_eval_views;
+            const auto loaded_cfg = parse_partition_run_config_json(rc_jr.value);
+            if (!loaded_cfg) {
+                out.compat = PartitionResumeCompat::Corrupted;
+                out.status_detail = "分块配置文件损坏: " + loaded_cfg.error();
+                return out;
             }
+            out.has_saved_run_config = true;
+            out.saved_run_config = loaded_cfg->config;
+            out.saved_holdout_eval_views = loaded_cfg->holdout_eval_views;
         }
 
         const std::filesystem::path stage1_done_path = stage1_dir / "stage1_done.json";
@@ -1297,20 +1235,7 @@ namespace geosun::splat::training::partition {
         }
 
         if (!current_fps.has_value()) {
-            if (legacy_run_config_v1) {
-                out.compat = PartitionResumeCompat::InvalidateAll;
-                out.status_detail = "检测到旧版分块缓存格式（v1），续训将从 Stage 1 起重新计算并清空已有分块";
-            } else if (legacy_run_config_v2) {
-                if (out.stage1_done) {
-                    out.compat = PartitionResumeCompat::PartialInvalidatePlan;
-                    out.status_detail = "检测到旧版分块缓存格式（v2），将沿用 Stage 1，但会重新切块并重训各块";
-                } else {
-                    out.compat = PartitionResumeCompat::InvalidateAll;
-                    out.status_detail = "检测到旧版分块缓存格式（v2），续训将从 Stage 1 起重新计算并清空已有分块";
-                }
-            } else {
-                out.compat = PartitionResumeCompat::ExactResume;
-            }
+            out.compat = PartitionResumeCompat::ExactResume;
             return out;
         }
 
@@ -1321,26 +1246,9 @@ namespace geosun::splat::training::partition {
             return out;
         }
 
-        if (legacy_run_config_v1) {
-            out.compat = PartitionResumeCompat::InvalidateAll;
-            out.status_detail = "检测到旧版分块缓存格式（v1），续训将从 Stage 1 起重新计算并清空已有分块";
-            return out;
-        }
-
         if (out.stage1_done && (!stored_s1.has_value() || *stored_s1 != current_fps->stage1_config_hash)) {
             out.compat = PartitionResumeCompat::InvalidateAll;
             out.status_detail = "Stage 1 配置与缓存不一致，续训将从 Stage 1 起重新计算并清空已有分块";
-            return out;
-        }
-
-        if (legacy_run_config_v2) {
-            if (out.stage1_done) {
-                out.compat = PartitionResumeCompat::PartialInvalidatePlan;
-                out.status_detail = "检测到旧版分块缓存格式（v2），将沿用 Stage 1，但会重新切块并重训各块";
-            } else {
-                out.compat = PartitionResumeCompat::InvalidateAll;
-                out.status_detail = "检测到旧版分块缓存格式（v2），续训将从 Stage 1 起重新计算并清空已有分块";
-            }
             return out;
         }
 
@@ -1831,7 +1739,6 @@ namespace geosun::splat::training::partition {
             s1_params.optimization.enable_eval = false;
             s1_params.optimization.eval_all = false;
             s1_params.optimization.eval_steps.clear();
-            s1_params.optimization.save_steps.clear();
             s1_params.optimization.max_cap = static_cast<int>(config.stage1_max_cap);
             s1_params.optimization.resolve_mrnf_capacity_defaults();
             s1_params.export_formats.clear();
@@ -2014,7 +1921,6 @@ namespace geosun::splat::training::partition {
         }
 
         std::vector<DensitySample> density_samples;
-        std::vector<glm::dvec3> scene_sample_pts;
         glm::dvec3 world_min(std::numeric_limits<double>::infinity());
         glm::dvec3 world_max(-std::numeric_limits<double>::infinity());
         std::uint64_t total_coarse_valid = 0u;
@@ -2025,7 +1931,6 @@ namespace geosun::splat::training::partition {
             const std::uint64_t total_c = probed.value_or(0u);
             const std::uint64_t stride = std::max<std::uint64_t>(1u, total_c / 65536u);
             density_samples.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(total_c, 65536u)));
-            scene_sample_pts.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(total_c, 65536u)));
             std::uint64_t idx = 0;
             const auto st = io::stream_gshard_records(
                 impl_->coarse_gshard_path,
@@ -2044,7 +1949,6 @@ namespace geosun::splat::training::partition {
                         if ((idx++ % stride) == 0u) {
                             const glm::dvec3 p(r.x, r.y, r.z);
                             density_samples.push_back({p, 1.0});
-                            scene_sample_pts.push_back(p);
                         }
                     }
                     return true;
@@ -2059,8 +1963,13 @@ namespace geosun::splat::training::partition {
             const auto& init_shards = *impl_->init_shards;
             world_min = glm::dvec3(init_shards.world_min[0], init_shards.world_min[1], init_shards.world_min[2]);
             world_max = glm::dvec3(init_shards.world_max[0], init_shards.world_max[1], init_shards.world_max[2]);
-            reweight_density_samples_with_init_shards(init_shards, density_samples, scene_sample_pts);
+            reweight_density_samples_with_init_shards(init_shards, density_samples);
         } else if (!impl_->global_roi.active) {
+            std::vector<glm::dvec3> scene_sample_pts;
+            scene_sample_pts.reserve(density_samples.size());
+            for (const auto& s : density_samples) {
+                scene_sample_pts.push_back(s.pos);
+            }
             const auto [rmin, rmax] = compute_robust_scene_bounds(scene_sample_pts, cam_centers);
             world_min = rmin;
             world_max = rmax;
@@ -2122,7 +2031,6 @@ namespace geosun::splat::training::partition {
                 return true;
             };
             std::erase_if(density_samples, [&](const DensitySample& s) { return !in_plan_bounds(s.pos); });
-            std::erase_if(scene_sample_pts, [&](const glm::dvec3& p) { return !in_plan_bounds(p); });
         }
 
         bool plan_reused = false;
@@ -2238,8 +2146,8 @@ namespace geosun::splat::training::partition {
             }
             impl_->cam_assign = std::move(*assigned);
         } else {
-            impl_->cam_assign = assign_cameras_to_blocks(
-                impl_->plan, impl_->all_train_cameras, scene_sample_pts, cam_cfg);
+            impl_->cam_assign = make_single_block_camera_assignment(
+                impl_->plan.blocks.size(), impl_->all_train_cameras.size());
         }
         impl_->summary.blocks_total = impl_->plan.blocks.size();
         impl_->summary.avg_blocks_per_camera = impl_->cam_assign.avg_blocks_per_camera;
@@ -2457,7 +2365,6 @@ namespace geosun::splat::training::partition {
         blk_params.optimization.enable_eval = false;
         blk_params.optimization.eval_all = false;
         blk_params.optimization.eval_steps.clear();
-        blk_params.optimization.save_steps.clear();
         blk_params.optimization.max_cap = static_cast<int>(blk_max_cap);
         blk_params.optimization.crop_to_cropbox = false;
         blk_params.optimization.resolve_mrnf_capacity_defaults();
@@ -2541,7 +2448,7 @@ namespace geosun::splat::training::partition {
         blk_model->set_scene_scale(impl_->scene_scale);
 
         std::size_t proxy_count = 0;
-        if (config.enable_frozen_proxy && config.max_proxy_splats > 0u && plan.blocks.size() > 1u) {
+        if (config.max_proxy_splats > 0u && plan.blocks.size() > 1u) {
             CoarseProxyConfig pcfg;
             pcfg.max_proxy_splats = config.max_proxy_splats;
             const double max_xy = std::max(blk.core_max.x - blk.core_min.x, blk.core_max.y - blk.core_min.y);

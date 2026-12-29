@@ -87,8 +87,7 @@ namespace geosun::splat::core {
             return std::unexpected("Invalid checkpoint: file exceeds byte budget");
         if (header.magic != CHECKPOINT_MAGIC)
             return std::unexpected("Invalid checkpoint: wrong magic");
-        if (header.version < CHECKPOINT_MIN_SUPPORTED_VERSION ||
-            header.version > CHECKPOINT_VERSION)
+        if (header.version != CHECKPOINT_VERSION)
             return std::unexpected("Unsupported version: " + std::to_string(header.version));
         if (header.iteration < 0)
             return std::unexpected("Invalid checkpoint: iteration must be nonnegative");
@@ -97,10 +96,8 @@ namespace geosun::splat::core {
         if (header.sh_degree < 0 || header.sh_degree > 3)
             return std::unexpected("Invalid checkpoint: unsupported SH degree");
 
-        auto known_flags = static_cast<uint32_t>(CheckpointFlags::HAS_BILATERAL_GRID) |
-                           static_cast<uint32_t>(CheckpointFlags::HAS_PPISP);
-        if (header.version >= CHECKPOINT_VERSION_FIELDWISE_CONFIGS)
-            known_flags |= static_cast<uint32_t>(CheckpointFlags::HAS_CALIBRATION_CORRECTION);
+        const auto known_flags = static_cast<uint32_t>(CheckpointFlags::HAS_BILATERAL_GRID) |
+                                 static_cast<uint32_t>(CheckpointFlags::HAS_PPISP);
         if ((static_cast<uint32_t>(header.flags) & ~known_flags) != 0)
             return std::unexpected("Invalid checkpoint: unknown feature flags");
 
@@ -276,9 +273,8 @@ namespace geosun::splat::core {
                 throw std::runtime_error("Invalid checkpoint parameters: depth_anchor_seed_v1 must be unsigned");
             base_params.depth_anchor_seed_v1 = seed->get<std::uint64_t>();
         }
-        if (!params_json.contains("optimization")) {
-            base_params.optimization = param::OptimizationParameters::from_json(params_json);
-            return base_params;
+        if (!params_json.is_object() || !params_json.contains("optimization")) {
+            throw std::runtime_error("Invalid checkpoint parameters: missing optimization object");
         }
 
         base_params.optimization = param::OptimizationParameters::from_json(params_json["optimization"]);
@@ -334,17 +330,6 @@ namespace geosun::splat::core {
             base_params.disabled_camera_uids = params_json["disabled_camera_uids"].get<std::vector<int>>();
         }
 
-        const auto utf8_to_paths = [](const nlohmann::json& array) {
-            std::vector<std::filesystem::path> paths;
-            paths.reserve(array.size());
-            for (const auto& entry : array) {
-                paths.push_back(utf8_to_path(entry.get<std::string>()));
-            }
-            return paths;
-        };
-        if (params_json.contains("view_paths")) {
-            base_params.view_paths = utf8_to_paths(params_json["view_paths"]);
-        }
         return base_params;
     }
 

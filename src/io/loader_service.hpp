@@ -36,16 +36,6 @@ namespace geosun::splat::io {
             const std::filesystem::path& path,
             const LoadOptions& options = {});
 
-        /**
-         * @brief Get information about available loaders
-         */
-        std::vector<std::string> getAvailableLoaders() const;
-
-        /**
-         * @brief Get supported extensions
-         */
-        std::vector<std::string> getSupportedExtensions() const;
-
     private:
         std::unique_ptr<DataLoaderRegistry> registry_;
     };

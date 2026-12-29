@@ -4,6 +4,7 @@
 #pragma once
 
 #include "core/splat_data.hpp"
+#include "io/tile_shard_format.hpp"
 
 #include <glm/glm.hpp>
 
@@ -15,46 +16,13 @@
 #include <span>
 #include <stop_token>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 namespace geosun::splat::mesh {
 
-    struct DiffuseSplatRecord {
-        float x = 0.0f;
-        float y = 0.0f;
-        float z = 0.0f;
-        float f_dc[3] = {0.0f, 0.0f, 0.0f};
-        float scale[3] = {0.0f, 0.0f, 0.0f};
-        float rot[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-        float opacity = 0.0f;
-    };
-    static_assert(sizeof(DiffuseSplatRecord) == 56u);
-    static_assert(std::is_trivially_copyable_v<DiffuseSplatRecord>);
-
-    struct TileShardEntry {
-        std::string id;
-        std::int32_t gx = 0;
-        std::int32_t gy = 0;
-        glm::dvec3 core_min{0.0};
-        glm::dvec3 core_max{0.0};
-        double halo_m = 0.0;
-        std::size_t total_splats = 0;
-        std::size_t core_splats = 0;
-        std::filesystem::path file_path;
-    };
-
-    struct TileShardManifest {
-        int version = 1;
-        double macro_tile_size_m = 0.0;
-        double halo_m = 0.0;
-        float scene_scale = 1.0f;
-        glm::dvec3 world_min{0.0};
-        glm::dvec3 world_max{0.0};
-        std::size_t total_core_splats = 0;
-        std::filesystem::path base_dir;
-        std::vector<TileShardEntry> tiles;
-    };
+    using DiffuseSplatRecord = io::DiffuseSplatRecord;
+    using TileShardEntry = io::TileShardEntry;
+    using TileShardManifest = io::TileShardManifest;
 
     // Fast header-only scan (up to 1 MiB) extracting `element vertex <N>` after validating
     // `ply` magic and `end_header`.
@@ -71,18 +39,6 @@ namespace geosun::splat::mesh {
     // and resolves each entry's `file_path` relative to `manifest_path.parent_path()`.
     [[nodiscard]] std::expected<TileShardManifest, std::string> read_tile_shard_manifest(
         const std::filesystem::path& manifest_path);
-
-    // Validates and atomically writes `manifest` via temp-file + rename, storing shard paths
-    // relative to `manifest_path.parent_path()` whenever possible.
-    [[nodiscard]] std::expected<void, std::string> write_tile_shard_manifest_atomic(
-        const std::filesystem::path& manifest_path,
-        const TileShardManifest& manifest);
-
-    // Writes a binary GSHARD01 file (16-byte header: 8-byte magic "GSHARD01" + uint64_t count,
-    // followed by `count * 56` raw DiffuseSplatRecord bytes) atomically via temp-file + rename.
-    [[nodiscard]] std::expected<void, std::string> write_gshard_file(
-        const std::filesystem::path& path,
-        std::span<const DiffuseSplatRecord> records);
 
     // Reads and validates a binary GSHARD01 file into a flat vector of DiffuseSplatRecord.
     [[nodiscard]] std::expected<std::vector<DiffuseSplatRecord>, std::string> read_gshard_file(

@@ -156,7 +156,6 @@ namespace geosun::splat::training::kernels {
             const float power,
             const float sky_scale,
             const float solid_scale,
-            const uint8_t* __restrict__ solid_override_mask,
             const float inv_n,
             const MaskOpacityMode mode,
             const bool log_barrier) {
@@ -194,10 +193,7 @@ namespace geosun::splat::training::kernels {
                 }
 
                 if (mode == MaskOpacityMode::SegmentAndIgnore && solid_scale > 0.0f) {
-                    const bool solid = solid_override_mask != nullptr
-                                           ? (solid_override_mask[idx] != 0u)
-                                           : is_solid_pixel(mask, idx);
-                    if (solid) {
+                    if (is_solid_pixel(mask, idx)) {
                         constexpr float kEps = 0.05f;
                         constexpr float kMaxSlope = 1.0f / kEps;
                         constexpr float kHingeAlpha = 0.98f;
@@ -256,11 +252,10 @@ namespace geosun::splat::training::kernels {
             }
 
             auto is_solid_at = [&](const int idx) -> bool {
-                if (p.solid_override != nullptr)
-                    return p.solid_override[idx] != 0u;
                 if constexpr (!std::is_same_v<MaskT, void>) {
                     return mask_ptr != nullptr ? is_solid_pixel(mask_ptr, idx) : false;
                 } else {
+                    (void)idx;
                     return false;
                 }
             };
@@ -354,18 +349,9 @@ namespace geosun::splat::training::kernels {
                                                   : (static_cast<float>(mv) > kMaskKeepMin);
                             if (!keep)
                                 err = 0.0f;
-                        } else if (p.mask_ignore && p.photo_weight == nullptr) {
+                        } else if (p.mask_ignore) {
                             err *= static_cast<float>(mv);
                         }
-                    }
-                }
-
-                if (p.photo_weight != nullptr) {
-                    if (p.roi_weight != nullptr) {
-                        const float rw = p.roi_weight[idx];
-                        err *= (rw > 0.0f) ? (p.photo_weight[idx] / rw) : 0.0f;
-                    } else {
-                        err *= p.photo_weight[idx];
                     }
                 }
 
@@ -408,7 +394,6 @@ namespace geosun::splat::training::kernels {
         __global__ void add_solid_alpha_error_kernel(
             const float* __restrict__ alpha,
             const MaskT* __restrict__ mask,
-            const uint8_t* __restrict__ solid_override_mask,
             float* __restrict__ error_map,
             const int H,
             const int W,
@@ -417,12 +402,7 @@ namespace geosun::splat::training::kernels {
             const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= n)
                 return;
-            const auto is_solid = [&](const int p) -> bool {
-                return solid_override_mask != nullptr
-                           ? (solid_override_mask[p] != 0u)
-                           : is_solid_pixel(mask, p);
-            };
-            if (!is_solid(idx))
+            if (!is_solid_pixel(mask, idx))
                 return;
             float eff_def = fmaxf(0.0f, 1.0f - alpha[idx]);
             const int y = idx / W;
@@ -438,7 +418,7 @@ namespace geosun::splat::training::kernels {
                     if (nx < 0 || nx >= W)
                         continue;
                     const int nidx = ny * W + nx;
-                    if (!is_solid(nidx))
+                    if (!is_solid_pixel(mask, nidx))
                         continue;
                     const float ndef = fmaxf(0.0f, 1.0f - alpha[nidx]);
                     if (ndef > 0.15f) {
@@ -550,8 +530,7 @@ namespace geosun::splat::training::kernels {
             const MaskOpacityMode mode,
             cudaStream_t stream,
             const bool log_barrier,
-            const float solid_scale,
-            const uint8_t* solid_override_mask) {
+            const float solid_scale) {
             stream = resolve_stream(stream);
             const int n = H * W;
             if (n <= 0) {
@@ -568,7 +547,7 @@ namespace geosun::splat::training::kernels {
             const float inv_n = 1.0f / static_cast<float>(n);
             fuse_mask_opacity_penalty_kernel<MaskT><<<blocks, kBlock, 0, stream>>>(
                 alpha, mask, roi, grad_alpha, reduce_temp, n, power, scale, eff_solid,
-                solid_override_mask, inv_n, mode, log_barrier);
+                inv_n, mode, log_barrier);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.opacity_penalty");
             final_mean_scale_reduce_kernel<<<1, kBlock, 0, stream>>>(
                 reduce_temp, loss_out, blocks, 1.0f, n);
@@ -579,7 +558,6 @@ namespace geosun::splat::training::kernels {
         void launch_solid_error(
             const float* alpha,
             const MaskT* mask,
-            const uint8_t* solid_override_mask,
             float* error_map,
             const int H,
             const int W,
@@ -590,7 +568,7 @@ namespace geosun::splat::training::kernels {
             if (n <= 0 || boost <= 0.0f)
                 return;
             add_solid_alpha_error_kernel<MaskT><<<num_blocks_1d(n), kBlock, 0, stream>>>(
-                alpha, mask, solid_override_mask, error_map, H, W, boost);
+                alpha, mask, error_map, H, W, boost);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.solid_alpha_error");
         }
 
@@ -678,10 +656,9 @@ namespace geosun::splat::training::kernels {
         const MaskOpacityMode mode,
         cudaStream_t stream,
         const bool log_barrier,
-        const float solid_scale,
-        const uint8_t* solid_override_mask) {
+        const float solid_scale) {
         launch_opacity(alpha, mask, roi_weight, grad_alpha, reduce_temp, loss_out,
-                       H, W, power, scale, mode, stream, log_barrier, solid_scale, solid_override_mask);
+                       H, W, power, scale, mode, stream, log_barrier, solid_scale);
     }
 
     void launch_fuse_mask_opacity_penalty_f32(
@@ -698,34 +675,31 @@ namespace geosun::splat::training::kernels {
         const MaskOpacityMode mode,
         cudaStream_t stream,
         const bool log_barrier,
-        const float solid_scale,
-        const uint8_t* solid_override_mask) {
+        const float solid_scale) {
         launch_opacity(alpha, mask, roi_weight, grad_alpha, reduce_temp, loss_out,
-                       H, W, power, scale, mode, stream, log_barrier, solid_scale, solid_override_mask);
+                       H, W, power, scale, mode, stream, log_barrier, solid_scale);
     }
 
     void launch_add_solid_alpha_error_u8(
         const float* alpha,
         const uint8_t* mask,
-        const uint8_t* solid_override_mask,
         float* error_map,
         const int H,
         const int W,
         const float boost,
         cudaStream_t stream) {
-        launch_solid_error(alpha, mask, solid_override_mask, error_map, H, W, boost, stream);
+        launch_solid_error(alpha, mask, error_map, H, W, boost, stream);
     }
 
     void launch_add_solid_alpha_error_f32(
         const float* alpha,
         const float* mask,
-        const uint8_t* solid_override_mask,
         float* error_map,
         const int H,
         const int W,
         const float boost,
         cudaStream_t stream) {
-        launch_solid_error(alpha, mask, solid_override_mask, error_map, H, W, boost, stream);
+        launch_solid_error(alpha, mask, error_map, H, W, boost, stream);
     }
 
     void launch_fuse_alpha_consistent_u8(
@@ -780,11 +754,7 @@ namespace geosun::splat::training::kernels {
                 build_densification_error_map_kernel<uint8_t, false><<<grid, block, 0, stream>>>(params);
             }
         } else {
-            if (has_solid) {
-                build_densification_error_map_kernel<void, true><<<grid, block, 0, stream>>>(params);
-            } else {
-                build_densification_error_map_kernel<void, false><<<grid, block, 0, stream>>>(params);
-            }
+            build_densification_error_map_kernel<void, false><<<grid, block, 0, stream>>>(params);
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.mask.build_densification_error_map");
     }

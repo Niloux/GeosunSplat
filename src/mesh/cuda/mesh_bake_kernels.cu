@@ -212,82 +212,6 @@ namespace geosun::splat::mesh::cuda {
             dst_chw_lin[2u * plane + pix] = srgb_to_linear_channel(src_chw_srgb[2u * plane + pix]);
         }
 
-        template <bool kHorizontal>
-        __global__ void bilateral_low_pass_1d_kernel(
-            const float* __restrict__ src_chw,
-            const float* __restrict__ median_depth_hw,
-            const std::uint8_t* __restrict__ mask_hw,
-            const int width,
-            const int height,
-            const int radius,
-            const float inv_2_sigma_s2,
-            const float depth_rel_sigma,
-            const float min_depth_sigma,
-            const float depth_hard_cutoff_sigmas,
-            float* __restrict__ dst_chw) {
-            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
-            if (x >= width || y >= height) {
-                return;
-            }
-            const std::size_t w = static_cast<std::size_t>(width);
-            const std::size_t plane = w * static_cast<std::size_t>(height);
-            const std::size_t p = static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x);
-
-            if (!is_keep_pixel(mask_hw, p)) {
-                write_chw_rgb(dst_chw, plane, p, glm::fvec3(0.0f));
-                return;
-            }
-            const float d_p = (median_depth_hw != nullptr) ? median_depth_hw[p] : 1.0f;
-            if (!(d_p > 0.0f) || !isfinite(d_p)) {
-                write_chw_rgb(dst_chw, plane, p, glm::fvec3(0.0f));
-                return;
-            }
-
-            if (radius <= 0) {
-                write_chw_rgb(dst_chw, plane, p, read_chw_rgb(src_chw, plane, p));
-                return;
-            }
-
-            const float sigma_d = fmaxf(depth_rel_sigma * d_p, min_depth_sigma);
-            const float inv_2_sigma_d2 = 0.5f / (sigma_d * sigma_d);
-            const float max_dd = depth_hard_cutoff_sigmas * sigma_d;
-
-            glm::fvec3 sum_rgb(0.0f);
-            float sum_w = 0.0f;
-
-            for (int offset = -radius; offset <= radius; ++offset) {
-                const int qx = kHorizontal ? (x + offset) : x;
-                const int qy = kHorizontal ? y : (y + offset);
-                if (qx < 0 || qx >= width || qy < 0 || qy >= height) {
-                    continue;
-                }
-                const std::size_t q =
-                    static_cast<std::size_t>(qy) * w + static_cast<std::size_t>(qx);
-                if (!is_keep_pixel(mask_hw, q)) {
-                    continue;
-                }
-                const float d_q = (median_depth_hw != nullptr) ? median_depth_hw[q] : 1.0f;
-                if (!(d_q > 0.0f) || !isfinite(d_q)) {
-                    continue;
-                }
-                const float dd = fabsf(d_q - d_p);
-                if (dd > max_dd) {
-                    continue;
-                }
-                const float dist2 = static_cast<float>(offset * offset);
-                const float wt = expf(-dist2 * inv_2_sigma_s2 - (dd * dd) * inv_2_sigma_d2);
-                sum_rgb += wt * read_chw_rgb(src_chw, plane, q);
-                sum_w += wt;
-            }
-
-            if (sum_w > 0.0f) {
-                write_chw_rgb(dst_chw, plane, p, sum_rgb * (1.0f / sum_w));
-            } else {
-                write_chw_rgb(dst_chw, plane, p, glm::fvec3(0.0f));
-            }
-        }
-
         // Depth-consistent integer block downsample (scale in [2, 4]) producing coarse photo/splat
         // linear RGB, depth, and Keep mask without mixing across foreground/background depth jumps.
         __global__ void downsample_dual_depth_consistent_kernel(
@@ -869,45 +793,6 @@ namespace geosun::splat::mesh::cuda {
         rgb_f32_chw_srgb_to_linear_chw_kernel<<<div_up_u32(num_pixels, kBlock1D), kBlock1D, 0, stream>>>(
             src_chw_srgb, num_pixels, dst_chw_lin);
         LFS_CUDA_LAUNCH_CHECK(stream, "rgb_f32_chw_srgb_to_linear_chw_kernel");
-    }
-
-    void bilateral_low_pass_masked_gpu(
-        const float* src_chw_lin,
-        const float* median_depth_hw,
-        const std::uint8_t* mask_hw,
-        const int width,
-        const int height,
-        const BilateralLowPassParams& params,
-        float* tmp_chw,
-        float* dst_chw_low,
-        const cudaStream_t stream) {
-        if (width <= 0 || height <= 0) {
-            return;
-        }
-        if (src_chw_lin == nullptr || tmp_chw == nullptr || dst_chw_low == nullptr) {
-            throw std::invalid_argument("bilateral_low_pass_masked_gpu received null buffer pointer");
-        }
-        const int radius = (params.radius > 0) ? params.radius : 0;
-        const float sigma_s = (params.sigma_spatial > 1e-4f) ? params.sigma_spatial : 1.0f;
-        const float inv_2_sigma_s2 = 0.5f / (sigma_s * sigma_s);
-        const float depth_rel = (params.depth_rel_sigma > 1e-5f) ? params.depth_rel_sigma : 0.05f;
-        const float min_depth_s = (params.min_depth_sigma > 1e-5f) ? params.min_depth_sigma : 0.05f;
-        const float cutoff = (params.depth_hard_cutoff_sigmas > 0.0f) ? params.depth_hard_cutoff_sigmas : 3.0f;
-
-        const dim3 block(16u, 16u);
-        const dim3 grid(
-            div_up_u32(static_cast<std::uint64_t>(width), block.x),
-            div_up_u32(static_cast<std::uint64_t>(height), block.y));
-
-        bilateral_low_pass_1d_kernel<true><<<grid, block, 0, stream>>>(
-            src_chw_lin, median_depth_hw, mask_hw,
-            width, height, radius, inv_2_sigma_s2, depth_rel, min_depth_s, cutoff, tmp_chw);
-        LFS_CUDA_LAUNCH_CHECK(stream, "bilateral_low_pass_h_kernel");
-
-        bilateral_low_pass_1d_kernel<false><<<grid, block, 0, stream>>>(
-            tmp_chw, median_depth_hw, mask_hw,
-            width, height, radius, inv_2_sigma_s2, depth_rel, min_depth_s, cutoff, dst_chw_low);
-        LFS_CUDA_LAUNCH_CHECK(stream, "bilateral_low_pass_v_kernel");
     }
 
     void bilateral_low_pass_dual_downsampled_gpu(

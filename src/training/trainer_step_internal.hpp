@@ -60,7 +60,6 @@
 #include "strategies/mrnf.hpp"
 #include "strategies/strategy_utils.hpp"
 #include "training/kernels/background_sh.hpp"
-#include "training/kernels/camera_loss_heatmap.cuh"
 #include "training/kernels/depth_distortion_loss.hpp"
 #include "training/kernels/depth_loss.hpp"
 #include "training/kernels/grad_alpha.hpp"
@@ -110,8 +109,6 @@ namespace geosun::splat::training {
 
         inline constexpr size_t kOomRecoveryReserveBytes = size_t{256} << 20;
         inline constexpr int kMaxStepOomBackoffMs = 2000;
-        inline constexpr float CAMERA_LOSS_EMA_ALPHA = 0.2f;
-        inline constexpr int CAMERA_LOSS_PUBLISH_INTERVAL = 16;
         inline constexpr int INVISIBLE_ITERATION_LIMIT = 1000;
         inline constexpr float kDepthLossFinalScale = 0.02f;
         inline constexpr float kDepthLossGradientTermWeight = 1.0f;
@@ -222,30 +219,12 @@ namespace geosun::splat::training {
             if (release_all) {
                 (void)release_gsplat_rasterizer_thread_local_caches();
                 (void)gsplat_lfs::release_intersect_thread_local_cache();
-                if (arena->using_external_backing()) {
-                    geosun::splat::core::GlobalArenaManager::instance().clear_external_backing();
-                }
             }
         }
 
         inline size_t reported_gaussian_count(const geosun::splat::core::SplatData& model) {
             const size_t count = model.size();
             return count - std::min(count, model.deleted_count());
-        }
-
-        [[nodiscard]] inline std::array<float, 3> lerp_color(const std::array<float, 3>& a,
-                                                             const std::array<float, 3>& b,
-                                                             const float t) {
-            return {
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t};
-        }
-
-        [[nodiscard]] inline std::array<float, 3> camera_loss_color(const float t) {
-            constexpr std::array<float, 3> BEST{0.10f, 0.84f, 0.24f};
-            constexpr std::array<float, 3> WORST{0.90f, 0.16f, 0.16f};
-            return lerp_color(BEST, WORST, std::clamp(t, 0.0f, 1.0f));
         }
 
     } // namespace trainer_detail

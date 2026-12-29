@@ -2234,105 +2234,6 @@ namespace {
         ASSERT_EQ(cudaStreamDestroy(train_stream), cudaSuccess);
     }
 
-    TEST(Phase2PerfTest, FusedSaturationAndStructureWeightMatchesReference) {
-        if (!has_cuda_device()) {
-            GTEST_SKIP() << "CUDA device required";
-        }
-        using namespace geosun::splat::core;
-        using namespace geosun::splat::training;
-
-        constexpr int kH = 32;
-        constexpr int kW = 48;
-        constexpr int kHW = kH * kW;
-        std::vector<float> pred_h(3 * kHW), gt_f32_h(3 * kHW), base_h(kHW), struct_f32_h(kHW);
-        std::vector<uint8_t> gt_u8_h(3 * kHW), struct_u8_h(kHW);
-        for (int i = 0; i < kHW; ++i) {
-            base_h[i] = (i % 7 == 0) ? 0.0f : (0.25f + 0.75f * static_cast<float>(i % 5) / 4.0f);
-            struct_u8_h[i] = static_cast<uint8_t>((i * 19) % 256);
-            if (i == 3) {
-                struct_f32_h[i] = -1.5f; // out-of-range low clamp test
-            } else if (i == 4) {
-                struct_f32_h[i] = 6.0f; // out-of-range high clamp test
-            } else {
-                struct_f32_h[i] = static_cast<float>(struct_u8_h[i]) * (4.0f / 255.0f);
-            }
-            const bool both_sat = (i % 11 == 0);
-            const bool partial_sat = (!both_sat && i % 13 == 0); // 2 of 3 channels saturated: must NOT mask
-            for (int c = 0; c < 3; ++c) {
-                const int off = c * kHW + i;
-                const bool ch_sat = both_sat || (partial_sat && c < 2);
-                const uint8_t gv = ch_sat ? 254 : static_cast<uint8_t>((i * 13 + c * 53) % 240);
-                gt_u8_h[off] = gv;
-                gt_f32_h[off] = static_cast<float>(gv) / 255.0f;
-                pred_h[off] = ch_sat ? 0.99f : (0.1f + 0.75f * static_cast<float>((i + c * 17) % 100) / 100.0f);
-            }
-        }
-        const Tensor pred = Tensor::from_vector(pred_h, {3, kH, kW}, Device::CUDA);
-        const Tensor gt_f32 = Tensor::from_vector(gt_f32_h, {3, kH, kW}, Device::CUDA);
-        Tensor gt_u8 = Tensor::empty({3, kH, kW}, Device::CUDA, DataType::UInt8);
-        ASSERT_EQ(cudaMemcpy(gt_u8.ptr<uint8_t>(), gt_u8_h.data(), gt_u8_h.size(), cudaMemcpyHostToDevice),
-                  cudaSuccess);
-        const Tensor base = Tensor::from_vector(base_h, {kH, kW}, Device::CUDA);
-        Tensor struct_u8 = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
-        ASSERT_EQ(cudaMemcpy(struct_u8.ptr<uint8_t>(), struct_u8_h.data(), struct_u8_h.size(), cudaMemcpyHostToDevice),
-                  cudaSuccess);
-        const Tensor struct_f32 = Tensor::from_vector(struct_f32_h, {kH, kW}, Device::CUDA);
-
-        constexpr float kThresh = 0.98f;
-        constexpr float kGain = 0.5f;
-
-        for (const bool u8_gt : {false, true}) {
-            for (const bool u8_struct : {false, true}) {
-                for (const bool use_base : {true, false}) {
-                    for (const bool valid_padding : {false, true}) {
-                        const float* const base_ptr = use_base ? base.ptr<float>() : nullptr;
-                        Tensor sat_ref = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float32);
-                        if (u8_gt) {
-                            kernels::launch_apply_saturation_mask_u8(
-                                pred.ptr<float>(), gt_u8.ptr<uint8_t>(), base_ptr, sat_ref.ptr<float>(),
-                                kH, kW, kThresh);
-                        } else {
-                            kernels::launch_apply_saturation_mask(
-                                pred.ptr<float>(), gt_f32.ptr<float>(), base_ptr, sat_ref.ptr<float>(),
-                                kH, kW, kThresh);
-                        }
-                        Tensor sw_ref;
-                        kernels::structure_photometric_weight(
-                            u8_struct ? struct_u8 : struct_f32, sat_ref, sw_ref, kGain, valid_padding);
-
-                        Tensor sat_opt = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float32);
-                        Tensor sw_opt = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float32);
-                        const void* const s_ptr = u8_struct ? static_cast<const void*>(struct_u8.ptr<uint8_t>())
-                                                            : static_cast<const void*>(struct_f32.ptr<float>());
-                        if (u8_gt) {
-                            kernels::launch_apply_saturation_and_structure_weight_u8(
-                                pred.ptr<float>(), gt_u8.ptr<uint8_t>(), base_ptr, s_ptr, u8_struct,
-                                sat_opt.ptr<float>(), sw_opt.ptr<float>(), kH, kW, kThresh, kGain, valid_padding);
-                        } else {
-                            kernels::launch_apply_saturation_and_structure_weight(
-                                pred.ptr<float>(), gt_f32.ptr<float>(), base_ptr, s_ptr, u8_struct,
-                                sat_opt.ptr<float>(), sw_opt.ptr<float>(), kH, kW, kThresh, kGain, valid_padding);
-                        }
-                        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-                        const auto sr = sat_ref.cpu().to_vector();
-                        const auto so = sat_opt.cpu().to_vector();
-                        const auto wr = sw_ref.cpu().to_vector();
-                        const auto wo = sw_opt.cpu().to_vector();
-                        for (size_t i = 0; i < sr.size(); ++i) {
-                            EXPECT_FLOAT_EQ(so[i], sr[i])
-                                << "u8_gt=" << u8_gt << " u8_struct=" << u8_struct
-                                << " use_base=" << use_base << " pad=" << valid_padding << " i=" << i;
-                            EXPECT_NEAR(wo[i], wr[i], 1e-6f)
-                                << "u8_gt=" << u8_gt << " u8_struct=" << u8_struct
-                                << " use_base=" << use_base << " pad=" << valid_padding << " i=" << i;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     TEST(Phase2PerfTest, PpispInvertU8AndApplyToMatchReference) {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";
@@ -3356,127 +3257,17 @@ namespace {
             EXPECT_NEAR(m_fast[i], m_ref[i], 2e-3f) << "flushed warp-lazy mismatch at " << i;
         }
 
-        // Part B: Backward-compatible v3 (256-splat bounds) -> v4 (32-splat bounds) lossless upgrade.
-        SplatData splat_v3 = make_splats();
-        AdamOptimizer opt_v3_src(splat_v3, cfg);
-        opt_v3_src.allocate_gradients();
-        opt_v3_src.get_grad(ParamType::Means).copy_from(t_seed);
-        opt_v3_src.step(1);
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-        // Craft a v3 binary AdamOptimizer stream where each 256-splat chunk has 1 bounds row
-        // and packed bytes encode exact values under those coarse chunk bounds.
-        std::vector<float> coarse_bounds_h = {
-            -1.0f, 1.0f, 0.0f, 20.0f,
-            -0.5f, 0.8f, 0.0f, 15.0f,
-        };
-        Tensor coarse_bounds_cpu = Tensor::from_vector(coarse_bounds_h, {2, 4}, Device::CPU);
-        std::vector<uint8_t> packed_bytes_h(kN * 3u * 4u, 0u);
-        for (size_t p = 0; p < kN; ++p) {
-            const size_t cb = p / 256u;
-            const float* mm = coarse_bounds_h.data() + cb * 4u;
-            for (size_t c = 0; c < 3u; ++c) {
-                const float u = (cb == 0u ? 0.25f : -0.15f) + 0.01f * static_cast<float>(c);
-                const float ls = 8.0f + 0.5f * static_cast<float>(c);
-                joint_adam::Codec16::encode_us(
-                    packed_bytes_h.data(), p * 3u + c, u, ls, mm[0], mm[1], mm[2], mm[3]);
-            }
-        }
-        Tensor packed_cpu = Tensor::empty({kN, 12}, Device::CPU, DataType::UInt8);
-        std::memcpy(packed_cpu.data_ptr(), packed_bytes_h.data(), packed_bytes_h.size());
-
+        // Part B: Retired v3 (256-splat bounds) checkpoint is rejected explicitly.
         std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
         const uint32_t magic = 0x4C464144u;
         const uint32_t v3_ver = 3u;
         ss.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
         ss.write(reinterpret_cast<const char*>(&v3_ver), sizeof(v3_ver));
-        ss.write(reinterpret_cast<const char*>(&cfg.lr), sizeof(cfg.lr));
-        ss.write(reinterpret_cast<const char*>(&cfg.beta1), sizeof(cfg.beta1));
-        ss.write(reinterpret_cast<const char*>(&cfg.beta2), sizeof(cfg.beta2));
-        ss.write(reinterpret_cast<const char*>(&cfg.eps), sizeof(cfg.eps));
-        ss.write(reinterpret_cast<const char*>(&cfg.growth_factor), sizeof(cfg.growth_factor));
-        ss.write(reinterpret_cast<const char*>(&cfg.initial_capacity), sizeof(cfg.initial_capacity));
-        const uint32_t num_lrs = 0u;
-        ss.write(reinterpret_cast<const char*>(&num_lrs), sizeof(num_lrs));
-        const uint32_t num_states = 1u;
-        ss.write(reinterpret_cast<const char*>(&num_states), sizeof(num_states));
-        const std::string sname = "means";
-        const uint32_t name_len = static_cast<uint32_t>(sname.size());
-        const int64_t step_cnt = 1;
-        const size_t cap = kN;
-        const size_t sz = kN;
-        const int32_t jbits = 16;
-        ss.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
-        ss.write(sname.data(), name_len);
-        ss.write(reinterpret_cast<const char*>(&step_cnt), sizeof(step_cnt));
-        ss.write(reinterpret_cast<const char*>(&cap), sizeof(cap));
-        ss.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
-        ss.write(reinterpret_cast<const char*>(&jbits), sizeof(jbits));
-        ss << packed_cpu << coarse_bounds_cpu;
 
         SplatData splat_loaded = make_splats();
         AdamOptimizer opt_loaded(splat_loaded, cfg);
         ss.seekg(0);
-        ASSERT_NO_THROW(opt_loaded.deserialize(ss));
-
-        const auto* st_loaded = opt_loaded.get_state(ParamType::Means);
-        ASSERT_NE(st_loaded, nullptr);
-        ASSERT_EQ(st_loaded->joint_bounds.shape()[0], 16u);
-        const auto exp_bounds = st_loaded->joint_bounds.cpu().to_vector();
-        for (size_t w = 0; w < 16u; ++w) {
-            const size_t cb = w / 8u;
-            for (size_t d = 0; d < 4u; ++d) {
-                EXPECT_FLOAT_EQ(exp_bounds[w * 4u + d], coarse_bounds_h[cb * 4u + d]);
-            }
-        }
-
-        // Also test non-multiple-of-32/256 N = 257 (v3 has 2 coarse blocks -> v4 expands to 9 warp blocks).
-        constexpr size_t kOddN = 257;
-        SplatData odd_splats(
-            0,
-            Tensor::zeros({kOddN, 3}, Device::CUDA),
-            Tensor::zeros({kOddN, 1, 3}, Device::CUDA),
-            Tensor::empty({kOddN, 0, 3}, Device::CUDA),
-            Tensor::full({kOddN, 3}, -2.0f, Device::CUDA),
-            Tensor::zeros({kOddN, 4}, Device::CUDA),
-            Tensor::zeros({kOddN, 1}, Device::CUDA),
-            1.0f);
-        Tensor odd_packed = Tensor::zeros({kOddN, 12}, Device::CPU, DataType::UInt8);
-        std::vector<float> odd_coarse = {-0.75f, 0.75f, -5.0f, 1.5f, -0.25f, 0.5f, -4.0f, 2.5f};
-        Tensor odd_bounds = Tensor::from_vector(odd_coarse, {2, 4}, Device::CPU);
-        std::stringstream ss_odd;
-        ss_odd.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-        ss_odd.write(reinterpret_cast<const char*>(&v3_ver), sizeof(v3_ver));
-        ss_odd.write(reinterpret_cast<const char*>(&cfg.lr), sizeof(cfg.lr));
-        ss_odd.write(reinterpret_cast<const char*>(&cfg.beta1), sizeof(cfg.beta1));
-        ss_odd.write(reinterpret_cast<const char*>(&cfg.beta2), sizeof(cfg.beta2));
-        ss_odd.write(reinterpret_cast<const char*>(&cfg.eps), sizeof(cfg.eps));
-        ss_odd.write(reinterpret_cast<const char*>(&cfg.growth_factor), sizeof(cfg.growth_factor));
-        ss_odd.write(reinterpret_cast<const char*>(&cfg.initial_capacity), sizeof(cfg.initial_capacity));
-        ss_odd.write(reinterpret_cast<const char*>(&num_lrs), sizeof(num_lrs));
-        ss_odd.write(reinterpret_cast<const char*>(&num_states), sizeof(num_states));
-        const size_t odd_sz = kOddN;
-        ss_odd.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
-        ss_odd.write(sname.data(), name_len);
-        ss_odd.write(reinterpret_cast<const char*>(&step_cnt), sizeof(step_cnt));
-        ss_odd.write(reinterpret_cast<const char*>(&odd_sz), sizeof(odd_sz));
-        ss_odd.write(reinterpret_cast<const char*>(&odd_sz), sizeof(odd_sz));
-        ss_odd.write(reinterpret_cast<const char*>(&jbits), sizeof(jbits));
-        ss_odd << odd_packed << odd_bounds;
-
-        AdamOptimizer opt_odd(odd_splats, cfg);
-        ss_odd.seekg(0);
-        ASSERT_NO_THROW(opt_odd.deserialize(ss_odd));
-        const auto* st_odd = opt_odd.get_state(ParamType::Means);
-        ASSERT_NE(st_odd, nullptr);
-        ASSERT_EQ(st_odd->joint_bounds.shape()[0], 9u);
-        const auto odd_exp = st_odd->joint_bounds.cpu().to_vector();
-        for (size_t w = 0; w < 9u; ++w) {
-            const size_t cb = w / 8u;
-            for (size_t d = 0; d < 4u; ++d) {
-                EXPECT_FLOAT_EQ(odd_exp[w * 4u + d], odd_coarse[cb * 4u + d]);
-            }
-        }
+        EXPECT_THROW(opt_loaded.deserialize(ss), std::runtime_error);
     }
 
     TEST(Phase2PerfTest, PpispInvertToSkyMaskMatchesFullInvertOnSkyPixels) {
@@ -3651,12 +3442,12 @@ namespace {
         // Image 0 ch0 EV moved negative under positive dL/dRGB.
         EXPECT_LT(tail_vals[0], -1e-3f);
 
-        // Round-trip v6 checkpoint on the tail-dimension grid and verify zero-grad momentum parity.
-        std::stringstream v6_ss(std::ios::in | std::ios::out | std::ios::binary);
-        tail_grid.serialize(v6_ss);
-        v6_ss.seekg(0);
+        // Round-trip v8 checkpoint on the tail-dimension grid and verify zero-grad momentum parity.
+        std::stringstream v8_ss(std::ios::in | std::ios::out | std::ios::binary);
+        tail_grid.serialize(v8_ss);
+        v8_ss.seekg(0);
         BilateralGrid tail_loaded(1, 1, 1, 1, 10, lazy_cfg);
-        ASSERT_NO_THROW(tail_loaded.deserialize(v6_ss));
+        ASSERT_NO_THROW(tail_loaded.deserialize(v8_ss));
         EXPECT_EQ(tail_loaded.grids().cpu().to_vector(), tail_vals);
 
         tail_grid.zero_grad();
@@ -3665,24 +3456,24 @@ namespace {
         tail_loaded.step_image(0, 0.0f);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto after_orig_zero = tail_grid.grids().cpu().to_vector();
-        const auto after_v6_zero = tail_loaded.grids().cpu().to_vector();
-        EXPECT_EQ(after_v6_zero, after_orig_zero);
-        EXPECT_LT(after_v6_zero[0], tail_vals[0] - 1e-4f);
+        const auto after_v8_zero = tail_loaded.grids().cpu().to_vector();
+        EXPECT_EQ(after_v8_zero, after_orig_zero);
+        EXPECT_LT(after_v8_zero[0], tail_vals[0] - 1e-4f);
 
-        // Corrupt v6 checkpoint with inverted moment_bounds must fail loudly.
+        // Corrupt v8 checkpoint with inverted moment_bounds must fail loudly.
         {
-            std::stringstream bad_v6(std::ios::in | std::ios::out | std::ios::binary);
+            std::stringstream bad_v8(std::ios::in | std::ios::out | std::ios::binary);
             auto write_u = [&](const auto& val) {
-                bad_v6.write(reinterpret_cast<const char*>(&val), sizeof(val));
+                bad_v8.write(reinterpret_cast<const char*>(&val), sizeof(val));
             };
             write_u(uint32_t{0x4C464247u});
-            write_u(uint32_t{6u});
+            write_u(uint32_t{8u});
             write_u(int32_t{1});
             write_u(int32_t{1});
             write_u(int32_t{1});
             write_u(int32_t{1});
-            write_u(uint32_t{4});
-            write_u(uint32_t{72});
+            write_u(uint32_t{5});
+            write_u(uint32_t{68});
             write_u(double{0.05});
             write_u(double{0.9});
             write_u(double{0.99});
@@ -3691,7 +3482,6 @@ namespace {
             write_u(double{0.01});
             write_u(double{0.01});
             write_u(int32_t{1});
-            write_u(int32_t{0});
             write_u(int32_t{1});
             write_u(int32_t{1});
             write_u(float{0.0f});
@@ -3702,139 +3492,25 @@ namespace {
             const Tensor z_g = Tensor::zeros({1, 9, 1, 1, 1}, Device::CPU, DataType::Float32);
             const Tensor z_p = Tensor::zeros({1, 18}, Device::CPU, DataType::UInt8);
             const Tensor bad_b = Tensor::from_vector({1.0f, -1.0f, 0.0f, 0.0f}, {1, 1, 4}, Device::CPU);
-            bad_v6 << z_g << z_p << bad_b;
+            bad_v8 << z_g << z_p << bad_b;
             const int64_t z64 = 0;
             write_u(z64);
             write_u(z64);
             write_u(int32_t{0});
-            bad_v6.seekg(0);
+            bad_v8.seekg(0);
             BilateralGrid bad_loader(1, 1, 1, 1, 10, lazy_cfg);
-            EXPECT_THROW(bad_loader.deserialize(bad_v6), std::runtime_error);
+            EXPECT_THROW(bad_loader.deserialize(bad_v8), std::runtime_error);
         }
 
-        // 2) Authentic legacy v5 FP32 checkpoint deserializes cleanly into Codec8 moments.
-        constexpr int kN = 2;
-        constexpr int kW = 2;
-        constexpr int kH = 2;
-        constexpr int kL = 2;
-        constexpr int kC = 9;
-        const size_t slice_elems = static_cast<size_t>(kC * kL * kH * kW);
-        std::vector<float> h_grids(static_cast<size_t>(kN) * slice_elems, 0.0f);
-        std::vector<float> h_avg(static_cast<size_t>(kN) * slice_elems, 0.0f);
-        std::vector<float> h_avg_sq(static_cast<size_t>(kN) * slice_elems, 0.0f);
-        for (size_t i = 0; i < h_grids.size(); ++i) {
-            h_grids[i] = 0.02f * std::sin(static_cast<float>(i) * 0.37f);
-            h_avg[i] = (i % 2u == 0u ? 1.0f : -1.0f) * (1e-3f + 2e-4f * static_cast<float>(i % 7u));
-            h_avg_sq[i] = 1e-5f * static_cast<float>(1u + (i % 11u));
-        }
-        const TensorShape grid_shape{static_cast<size_t>(kN), static_cast<size_t>(kC),
-                                     static_cast<size_t>(kL), static_cast<size_t>(kH), static_cast<size_t>(kW)};
-        const Tensor t_grids = Tensor::from_vector(h_grids, grid_shape, Device::CPU);
-        const Tensor t_avg = Tensor::from_vector(h_avg, grid_shape, Device::CPU);
-        const Tensor t_avg_sq = Tensor::from_vector(h_avg_sq, grid_shape, Device::CPU);
-
-        std::stringstream v5_ss(std::ios::in | std::ios::out | std::ios::binary);
-        auto write_le = [&](const auto& val) {
-            v5_ss.write(reinterpret_cast<const char*>(&val), sizeof(val));
-        };
-        const uint32_t magic = 0x4C464247u;
-        const uint32_t v5_ver = 5u;
-        write_le(magic);
-        write_le(v5_ver);
-        write_le(static_cast<int32_t>(kN));
-        write_le(static_cast<int32_t>(kW));
-        write_le(static_cast<int32_t>(kH));
-        write_le(static_cast<int32_t>(kL));
-        // Config schema v4 (72 bytes)
-        write_le(uint32_t{4});
-        write_le(uint32_t{72});
-        write_le(double{0.05});   // lr
-        write_le(double{0.8});    // beta1
-        write_le(double{0.95});   // beta2
-        write_le(double{1e-8});   // eps
-        write_le(int32_t{0});     // warmup_steps
-        write_le(double{0.01});   // warmup_start_factor
-        write_le(double{0.05});   // final_lr_factor
-        write_le(int32_t{1});     // ExposureChroma
-        write_le(int32_t{0});     // reserved
-        write_le(int32_t{1});     // per_image_adam
-        write_le(int32_t{1});     // charbonnier_tv
-        write_le(float{0.002f});  // zero_prior_weight
-        // Optimizer metadata
-        write_le(int64_t{42});    // step
-        write_le(double{0.04});   // current_lr
-        write_le(double{0.05});   // initial_lr
-        write_le(int32_t{1000});  // total_iterations
-        v5_ss << t_grids << t_avg << t_avg_sq;
-        const std::array<int64_t, 2> last_steps = {40, 41};
-        const std::array<int64_t, 2> img_steps = {10, 12};
-        v5_ss.write(reinterpret_cast<const char*>(last_steps.data()), sizeof(last_steps));
-        v5_ss.write(reinterpret_cast<const char*>(img_steps.data()), sizeof(img_steps));
-        write_le(int32_t{0});     // num_mod_frames
-
-        v5_ss.seekg(0);
-        BilateralGrid upgraded(1, 1, 1, 1, 10, lazy_cfg);
-        ASSERT_NO_THROW(upgraded.deserialize(v5_ss));
-        EXPECT_EQ(upgraded.grids().cpu().to_vector(), h_grids);
-
-        // Step upgraded v5 grid with ZERO gradient & ZERO TV to prove Codec8 transcoded moments
-        // drive the analytic Adam momentum update within 8-bit quantization accuracy.
-        upgraded.zero_grad();
-        upgraded.step_image(0, 0.0f);
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        const auto after_step = upgraded.grids().cpu().to_vector();
-        const double bc1_rcp = 1.0 / (1.0 - std::pow(0.8, 11.0));
-        const double bc2_sqrt_rcp = 1.0 / std::sqrt(1.0 - std::pow(0.95, 11.0));
-        for (size_t i = 0; i < slice_elems; ++i) {
-            ASSERT_TRUE(std::isfinite(after_step[i]));
-            const double m_new = 0.8 * static_cast<double>(h_avg[i]);
-            const double v_new = 0.95 * static_cast<double>(h_avg_sq[i]);
-            const double expected_delta =
-                -0.04 * (m_new * bc1_rcp) / (std::sqrt(v_new) * bc2_sqrt_rcp + 1e-8);
-            const double actual_delta = static_cast<double>(after_step[i]) - static_cast<double>(h_grids[i]);
-            EXPECT_NEAR(actual_delta, expected_delta, 1.5e-3) << "v5 zero-grad momentum cell " << i;
-        }
-
-        // Legacy v5 checkpoint with NaN moment must fail loudly instead of UB.
-        {
-            std::vector<float> bad_avg = h_avg;
-            bad_avg[3] = std::numeric_limits<float>::quiet_NaN();
-            const Tensor t_bad_avg = Tensor::from_vector(bad_avg, grid_shape, Device::CPU);
-            std::stringstream bad_v5(std::ios::in | std::ios::out | std::ios::binary);
-            auto write_b = [&](const auto& val) {
-                bad_v5.write(reinterpret_cast<const char*>(&val), sizeof(val));
-            };
-            write_b(magic);
-            write_b(v5_ver);
-            write_b(static_cast<int32_t>(kN));
-            write_b(static_cast<int32_t>(kW));
-            write_b(static_cast<int32_t>(kH));
-            write_b(static_cast<int32_t>(kL));
-            write_b(uint32_t{4});
-            write_b(uint32_t{72});
-            write_b(double{0.05});
-            write_b(double{0.8});
-            write_b(double{0.95});
-            write_b(double{1e-8});
-            write_b(int32_t{0});
-            write_b(double{0.01});
-            write_b(double{0.05});
-            write_b(int32_t{1});
-            write_b(int32_t{0});
-            write_b(int32_t{1});
-            write_b(int32_t{1});
-            write_b(float{0.002f});
-            write_b(int64_t{42});
-            write_b(double{0.04});
-            write_b(double{0.05});
-            write_b(int32_t{1000});
-            bad_v5 << t_grids << t_bad_avg << t_avg_sq;
-            bad_v5.write(reinterpret_cast<const char*>(last_steps.data()), sizeof(last_steps));
-            bad_v5.write(reinterpret_cast<const char*>(img_steps.data()), sizeof(img_steps));
-            write_b(int32_t{0});
-            bad_v5.seekg(0);
-            BilateralGrid bad_v5_loader(1, 1, 1, 1, 10, lazy_cfg);
-            EXPECT_THROW(bad_v5_loader.deserialize(bad_v5), std::runtime_error);
+        // 2) Retired v5, v6, and v7 BilateralGrid checkpoints fail loudly as unsupported versions.
+        for (const uint32_t legacy_ver : {5u, 6u, 7u}) {
+            std::stringstream legacy_ss(std::ios::in | std::ios::out | std::ios::binary);
+            const uint32_t magic = 0x4C464247u;
+            legacy_ss.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            legacy_ss.write(reinterpret_cast<const char*>(&legacy_ver), sizeof(legacy_ver));
+            legacy_ss.seekg(0);
+            BilateralGrid loader(1, 1, 1, 1, 10, lazy_cfg);
+            EXPECT_THROW(loader.deserialize(legacy_ss), geosun::splat::Exception);
         }
     }
 
@@ -4624,22 +4300,20 @@ namespace {
                 }
             }
 
-            // D (channels=1) forward+backward smoke test.
+            // D (channels=1) forward-only smoke test (used by rendered partition camera assignment).
             SplatData s_d = make_splats();
-            AdamOptimizer opt_d(s_d, cfg);
-            opt_d.allocate_gradients();
-            opt_d.zero_grad(0);
             auto fwd_d = gsplat_rasterize_forward(cam, s_d, bg, 0, 0, 0, 0, 1.0f, GsplatRenderMode::D, false);
             ASSERT_TRUE(fwd_d.has_value()) << fwd_d.error();
-            gsplat_rasterize_backward(fwd_d->second, Tensor{}, g_alp4, s_d, opt_d, {}, {}, {}, g_dep4);
+            auto& arena = GlobalArenaManager::instance().get_arena();
+            arena.end_frame(fwd_d->second.frame_id, fwd_d->second.stream);
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-            const auto gm_d = opt_d.get_grad(ParamType::Means).cpu().to_vector();
-            float peak_gm = 0.0f;
-            for (float v : gm_d) {
+            const auto depth_d = fwd_d->first.depth.cpu().to_vector();
+            float peak_d = 0.0f;
+            for (float v : depth_d) {
                 ASSERT_TRUE(std::isfinite(v));
-                peak_gm = std::max(peak_gm, std::fabs(v));
+                peak_d = std::max(peak_d, v);
             }
-            EXPECT_GT(peak_gm, 1e-4f);
+            EXPECT_GT(peak_d, 0.0f);
         }
     }
 
@@ -5008,207 +4682,6 @@ namespace {
         EXPECT_EQ(loaded.get_state(ParamType::Scaling)->joint_bits, 8);
         EXPECT_EQ(loaded.get_state(ParamType::Rotation)->joint_bits, 8);
         EXPECT_EQ(loaded.get_state(ParamType::Opacity)->joint_bits, 8);
-    }
-
-    TEST(Phase2PerfTest, ZeroReservedJoint8LegacyCheckpointTranscode) {
-        if (!has_cuda_device()) {
-            GTEST_SKIP() << "CUDA device required";
-        }
-        using namespace geosun::splat::core;
-        using namespace geosun::splat::training;
-
-        auto encode_legacy_linear_8bit = [](uint8_t* dst, const size_t idx,
-                                            const float u, const float ls,
-                                            const float umin, const float umax,
-                                            const float smin, const float smax) {
-            constexpr float kEps = joint_adam::kEps;
-            const float inv_u = 1.0f / std::max(umax - umin, kEps);
-            const float inv_s = 1.0f / std::max(smax - smin, kEps);
-            const float uq = std::min(std::max(std::round(255.0f * (u - umin) * inv_u), 0.0f), 255.0f);
-            const float sq = std::min(std::max(std::round(255.0f * (ls - smin) * inv_s), 0.0f), 255.0f);
-            dst[idx * 2u + 0u] = static_cast<uint8_t>(uq);
-            dst[idx * 2u + 1u] = static_cast<uint8_t>(sq);
-        };
-
-        // 1) Legacy AdamOptimizer v5 linear-8bit (no reserved zero) transcodes cleanly into v6 zero-reserved 8-bit.
-        constexpr size_t kN = 64;
-        Tensor rots = Tensor::zeros({kN, 4}, Device::CUDA);
-        rots.slice(1, 0, 1).fill_(1.0f);
-        SplatData splat(
-            0,
-            Tensor::zeros({kN, 3}, Device::CUDA),
-            Tensor::zeros({kN, 1, 3}, Device::CUDA),
-            Tensor::empty({kN, 0, 3}, Device::CUDA),
-            Tensor::full({kN, 3}, -2.0f, Device::CUDA),
-            std::move(rots),
-            Tensor::zeros({kN, 1}, Device::CUDA),
-            1.0f);
-
-        AdamConfig cfg;
-        cfg.lr = 1e-3f;
-        const size_t nb = joint_adam::n_bounds_for_prims(kN);
-        Tensor legacy_packed = Tensor::zeros({kN, 6}, Device::CPU, DataType::UInt8);
-        Tensor legacy_bounds = Tensor::zeros({nb, 4}, Device::CPU, DataType::Float32);
-        float* bp = legacy_bounds.ptr<float>();
-        uint8_t* pp = legacy_packed.ptr<uint8_t>();
-        for (size_t b = 0; b < nb; ++b) {
-            bp[b * 4u + 0u] = -0.8f;
-            bp[b * 4u + 1u] = 0.8f;
-            bp[b * 4u + 2u] = 0.0f;
-            bp[b * 4u + 3u] = 30.0f;
-        }
-        std::vector<float> expected_m(kN * 3u, 0.0f);
-        std::vector<float> expected_v(kN * 3u, 0.0f);
-        auto decode_legacy_linear_8bit = [](const uint8_t* src, const size_t idx,
-                                            const float umin, const float umax,
-                                            const float smin, const float smax,
-                                            float& g1, float& g2) {
-            constexpr float kInv255 = 1.0f / 255.0f;
-            const float u = umin + (umax - umin) * (static_cast<float>(src[idx * 2u + 0u]) * kInv255);
-            const float ls = smin + (smax - smin) * (static_cast<float>(src[idx * 2u + 1u]) * kInv255);
-            joint_adam::Codec8::us_to_g1g2(u, ls > 0.0f ? ls : 0.0f, g1, g2);
-        };
-        for (size_t p = 0; p < kN; ++p) {
-            for (size_t c = 0; c < 3u; ++c) {
-                const size_t idx = p * 3u + c;
-                if (p % 2u == 0u) {
-                    encode_legacy_linear_8bit(pp, idx, 0.0f, 0.0f, -0.8f, 0.8f, 0.0f, 30.0f);
-                } else {
-                    const float m = (c == 0u ? 2e-4f : -1.5e-4f);
-                    const float v = 1e-6f * static_cast<float>(c + 1u);
-                    float u = 0.0f, ls = 0.0f;
-                    joint_adam::Codec8::g1g2_to_us(m, v, u, ls);
-                    encode_legacy_linear_8bit(pp, idx, u, ls, -0.8f, 0.8f, 0.0f, 30.0f);
-                    decode_legacy_linear_8bit(pp, idx, -0.8f, 0.8f, 0.0f, 30.0f, expected_m[idx], expected_v[idx]);
-                }
-            }
-        }
-
-        std::stringstream adam_v5(std::ios::in | std::ios::out | std::ios::binary);
-        auto write_a = [&](const auto& val) {
-            adam_v5.write(reinterpret_cast<const char*>(&val), sizeof(val));
-        };
-        write_a(uint32_t{0x4C464144u});
-        write_a(uint32_t{5u});
-        write_a(uint32_t{32u});
-        write_a(cfg.lr);
-        write_a(cfg.beta1);
-        write_a(cfg.beta2);
-        write_a(cfg.eps);
-        write_a(cfg.growth_factor);
-        write_a(cfg.initial_capacity);
-        write_a(uint32_t{0u});
-        write_a(uint32_t{1u});
-        const std::string sname = "sh0";
-        write_a(static_cast<uint32_t>(sname.size()));
-        adam_v5.write(sname.data(), static_cast<std::streamsize>(sname.size()));
-        write_a(int64_t{10});
-        write_a(kN);
-        write_a(kN);
-        write_a(int32_t{8});
-        adam_v5 << legacy_packed << legacy_bounds;
-
-        adam_v5.seekg(0);
-        AdamOptimizer loaded_opt(splat, cfg);
-        ASSERT_NO_THROW(loaded_opt.deserialize(adam_v5));
-        const auto* st = loaded_opt.get_state(ParamType::Sh0);
-        ASSERT_NE(st, nullptr);
-        ASSERT_EQ(st->joint_bits, 8);
-        const auto new_p = st->exp_avg.cpu().contiguous();
-        const auto new_b = st->joint_bounds.cpu().contiguous();
-        const uint8_t* np = new_p.ptr<uint8_t>();
-        const float* nbp = new_b.ptr<float>();
-        for (size_t p = 0; p < kN; ++p) {
-            const size_t b = p / 32u;
-            for (size_t c = 0; c < 3u; ++c) {
-                const size_t idx = p * 3u + c;
-                float g1 = 0.0f, g2 = 0.0f;
-                joint_adam::Codec8::decode_g1g2(
-                    np, idx, nbp[b * 4u + 0u], nbp[b * 4u + 1u],
-                    nbp[b * 4u + 2u], nbp[b * 4u + 3u], g1, g2);
-                if (p % 2u == 0u) {
-                    EXPECT_EQ(np[idx * 2u + 1u], 0u);
-                    EXPECT_EQ(g1, 0.0f);
-                    EXPECT_EQ(g2, 0.0f);
-                } else {
-                    EXPECT_GT(np[idx * 2u + 1u], 0u);
-                    EXPECT_NEAR(g1, expected_m[idx], 4e-5f);
-                    EXPECT_NEAR(g2, expected_v[idx], 3e-7f);
-                }
-            }
-        }
-
-        // 2) Legacy BilateralGrid v6 linear-8bit transcodes cleanly into v7 zero-reserved 8-bit.
-        constexpr size_t kSliceElems = 9u;
-        Tensor bg_grids = Tensor::zeros({1, 9, 1, 1, 1}, Device::CPU, DataType::Float32);
-        Tensor bg_packed = Tensor::zeros({1, kSliceElems * 2u}, Device::CPU, DataType::UInt8);
-        Tensor bg_bounds = Tensor::from_vector({-0.9f, 0.9f, 0.0f, 30.0f}, {1, 1, 4}, Device::CPU);
-        uint8_t* bgp = bg_packed.ptr<uint8_t>();
-        std::vector<float> bg_m(kSliceElems, 0.0f);
-        std::vector<float> bg_v(kSliceElems, 0.0f);
-        for (size_t i = 0; i < kSliceElems; ++i) {
-            if (i % 2u == 0u) {
-                encode_legacy_linear_8bit(bgp, i, 0.0f, 0.0f, -0.9f, 0.9f, 0.0f, 30.0f);
-            } else {
-                bg_m[i] = (i == 1u ? 5e-4f : -3e-4f);
-                bg_v[i] = 2e-6f * static_cast<float>(i);
-                float u = 0.0f, ls = 0.0f;
-                joint_adam::Codec8::g1g2_to_us(bg_m[i], bg_v[i], u, ls);
-                encode_legacy_linear_8bit(bgp, i, u, ls, -0.9f, 0.9f, 0.0f, 30.0f);
-            }
-        }
-        std::stringstream bg_v6(std::ios::in | std::ios::out | std::ios::binary);
-        auto write_g = [&](const auto& val) {
-            bg_v6.write(reinterpret_cast<const char*>(&val), sizeof(val));
-        };
-        write_g(uint32_t{0x4C464247u});
-        write_g(uint32_t{6u});
-        write_g(int32_t{1});
-        write_g(int32_t{1});
-        write_g(int32_t{1});
-        write_g(int32_t{1});
-        write_g(uint32_t{4});
-        write_g(uint32_t{72});
-        write_g(double{0.05});
-        write_g(double{0.8});
-        write_g(double{0.95});
-        write_g(double{1e-8});
-        write_g(int32_t{0});
-        write_g(double{0.01});
-        write_g(double{0.05});
-        write_g(int32_t{1});
-        write_g(int32_t{0});
-        write_g(int32_t{1});
-        write_g(int32_t{1});
-        write_g(float{0.0f});
-        write_g(int64_t{10});
-        write_g(double{0.05});
-        write_g(double{0.05});
-        write_g(int32_t{100});
-        bg_v6 << bg_grids << bg_packed << bg_bounds;
-        write_g(int64_t{9});
-        write_g(int64_t{5});
-        write_g(int32_t{0});
-
-        bg_v6.seekg(0);
-        BilateralGrid loaded_bg(1, 1, 1, 1, 10);
-        ASSERT_NO_THROW(loaded_bg.deserialize(bg_v6));
-        loaded_bg.zero_grad();
-        loaded_bg.step_image(0, 0.0f);
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        const auto after_bg = loaded_bg.grids().cpu().to_vector();
-        const double bc1_rcp = 1.0 / (1.0 - std::pow(0.8, 6.0));
-        const double bc2_sqrt_rcp = 1.0 / std::sqrt(1.0 - std::pow(0.95, 6.0));
-        for (size_t i = 0; i < kSliceElems; ++i) {
-            if (i % 2u == 0u) {
-                EXPECT_EQ(after_bg[i], 0.0f) << "zero cell drifted at i=" << i;
-            } else {
-                const double m_new = 0.8 * static_cast<double>(bg_m[i]);
-                const double v_new = 0.95 * static_cast<double>(bg_v[i]);
-                const double expected = -0.05 * (m_new * bc1_rcp) / (std::sqrt(v_new) * bc2_sqrt_rcp + 1e-8);
-                EXPECT_NEAR(static_cast<double>(after_bg[i]), expected, 3e-3) << "v6 transcode cell " << i;
-            }
-        }
     }
 
 } // namespace

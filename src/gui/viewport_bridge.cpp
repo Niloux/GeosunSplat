@@ -146,7 +146,6 @@ namespace geosun::splat::gui {
     void ViewportBridge::syncRenderSettingsFromParams(
         const geosun::splat::core::param::TrainingParameters& params,
         RenderSettings& settings) const {
-        settings.use_gut = true;
         settings.show_skybox = (params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox);
         settings.enable_sb = (params.optimization.sb_lobes > 0);
         settings.apply_ppisp = params.optimization.ppisp_active();

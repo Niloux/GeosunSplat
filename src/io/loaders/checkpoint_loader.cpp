@@ -98,8 +98,7 @@ namespace geosun::splat::io {
             .scene_center = Tensor::zeros({3}, Device::CPU),
             .loader_used = name(),
             .load_time = load_time,
-            .warnings = {std::format("Checkpoint from iteration {}", iteration)},
-            .georeference = std::nullopt};
+            .warnings = {std::format("Checkpoint from iteration {}", iteration)}};
 
         LOG_INFO("Checkpoint loaded successfully in {}ms ({} Gaussians from iteration {})",
                  load_time.count(), num_gaussians, iteration);
@@ -148,15 +147,6 @@ namespace geosun::splat::io {
     std::expected<geosun::splat::core::CheckpointHeader, std::string> CheckpointLoader::loadHeader(
         const std::filesystem::path& path) {
         return geosun::splat::core::load_checkpoint_header(path);
-    }
-
-    std::expected<int, std::string> CheckpointLoader::getIteration(
-        const std::filesystem::path& path) {
-        auto header = loadHeader(path);
-        if (!header) {
-            return std::unexpected(header.error());
-        }
-        return header->iteration;
     }
 
 } // namespace geosun::splat::io

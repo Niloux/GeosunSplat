@@ -14,10 +14,10 @@
 
 namespace geosun::splat {
 
-    // Stable, cross-module failure category. Meanings must survive GUI,
-    // Python, MCP, TCP, and log translation. Do not encode every native
-    // CUDA/Vulkan/errno value here; that detail belongs in NativeError
-    // (core/error.hpp), keyed off ErrorDomain plus a native numeric code.
+    // Stable, cross-module failure category. Meanings must survive GUI
+    // and log translation. Do not encode every native CUDA/errno value here;
+    // that detail belongs in NativeError (core/error.hpp), keyed off
+    // ErrorDomain plus a native numeric code.
     enum class ErrorCode : std::uint16_t {
         Cancelled,
         InvalidArgument,
@@ -43,11 +43,7 @@ namespace geosun::splat {
         IO,
         Training,
         Rendering,
-        Vulkan,
         CUDA,
-        Python,
-        MCP,
-        TCP,
         Preprocess,
         Sequencer,
         App,
@@ -81,11 +77,7 @@ namespace geosun::splat {
         case ErrorDomain::IO: return "IO";
         case ErrorDomain::Training: return "Training";
         case ErrorDomain::Rendering: return "Rendering";
-        case ErrorDomain::Vulkan: return "Vulkan";
         case ErrorDomain::CUDA: return "CUDA";
-        case ErrorDomain::Python: return "Python";
-        case ErrorDomain::MCP: return "MCP";
-        case ErrorDomain::TCP: return "TCP";
         case ErrorDomain::Preprocess: return "Preprocess";
         case ErrorDomain::Sequencer: return "Sequencer";
         case ErrorDomain::App: return "App";

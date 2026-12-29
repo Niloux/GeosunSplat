@@ -54,8 +54,6 @@ namespace geosun::splat::mesh {
 
     struct MeshBuildStats {
         std::size_t input_splats = 0;
-        std::size_t filtered_splats = 0;
-        std::size_t sample_points = 0;
         std::size_t extracted_vertices = 0;
         std::size_t extracted_faces = 0;
         std::size_t final_vertices = 0;

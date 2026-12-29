@@ -15,16 +15,11 @@
 #include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
 #include "core/parameters.hpp"
-#include "core/skybox_sh_snapshot.hpp"
 #include <cstdint>
 #include <expected>
-#include <filesystem>
 #include <iosfwd>
-#include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 
 namespace geosun::splat::training {
 
@@ -34,15 +29,6 @@ namespace geosun::splat::training {
     class PPISP;
     class CalibrationCorrection;
     class BackgroundSH;
-
-    struct CheckpointAppearance {
-        std::unique_ptr<PPISP> ppisp;
-    };
-
-    // Read appearance from an existing CKPT stream without restoring the model,
-    // optimizer or live trainer. No checkpoint bytes are changed.
-    [[nodiscard]] geosun::splat::Result<CheckpointAppearance> load_checkpoint_appearance(
-        std::istream& source, std::uint64_t source_bytes);
 
     struct CheckpointStreamResult {
         geosun::splat::core::CheckpointHeader header;
@@ -71,28 +57,7 @@ namespace geosun::splat::training {
     [[nodiscard]] bool checkpoint_has_skybox(
         std::istream& source, std::uint64_t source_bytes, const geosun::splat::core::CheckpointHeader& header);
 
-    /// Reads the learned skybox coefficients from a checkpoint stream without loading the model or optimizer.
-    /// Returns std::nullopt when the checkpoint has no skybox block or the block is damaged.
-    [[nodiscard]] std::optional<geosun::splat::core::SkyboxSHSnapshot> load_checkpoint_skybox(
-        std::istream& source, std::uint64_t source_bytes, const geosun::splat::core::CheckpointHeader& header);
-
-    /// Import a standalone legacy checkpoint.
-    std::expected<int, std::string> load_checkpoint(
-        const std::filesystem::path& path,
-        IStrategy& strategy,
-        geosun::splat::core::param::TrainingParameters& params,
-        BilateralGrid* bilateral_grid,
-        PPISP* ppisp,
-        CalibrationCorrection* calibration_correction = nullptr,
-        BackgroundSH* skybox = nullptr,
-        BilateralGrid* camera_light_grid = nullptr,
-        CameraVeilingGlare* camera_veiling_glare = nullptr);
-    using CheckpointLoadResult = decltype(load_checkpoint(
-        std::filesystem::path{},
-        std::declval<IStrategy&>(),
-        std::declval<
-            geosun::splat::core::param::TrainingParameters&>(),
-        nullptr, nullptr));
+    using CheckpointLoadResult = std::expected<int, std::string>;
 
     /// Load a complete checkpoint from a bounded, seekable CKPT stream.
     /// When `preloaded_model` is non-null it must already match the CKPT splat

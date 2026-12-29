@@ -37,7 +37,6 @@ target_link_libraries(gsplat_app
         gsplat_training
         gsplat_io
         gsplat_core
-        gsplat_geometry
         $<$<BOOL:${GSPLAT_ENABLE_MESH}>:gsplat_mesh>
         CUDA::cudart
         spdlog::spdlog

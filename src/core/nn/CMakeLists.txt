@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 set(GSPLAT_NN_CUDA_SOURCES
-    gemm.cu
     conv.cu
     conv3x3_mma.cu
     lpips_kernels.cu

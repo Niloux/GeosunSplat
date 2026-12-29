@@ -9,19 +9,13 @@ if(NOT TARGET CUDA::cudart)
     message(FATAL_ERROR "CUDA::cudart not found - ensure parent CMakeLists.txt sets up CUDA properly")
 endif()
 
-if(NOT TARGET CUDA::curand)
-    message(FATAL_ERROR "CUDA::curand not found - ensure parent CMakeLists.txt sets up CUDA properly")
-endif()
-
 # All gsplat sources together
 set(GSPLAT_SOURCES
         # C++ files
         Common.cpp
         Intersect.cpp
         Projection.cpp
-        QuatToRotmat.cpp
         Rasterization.cpp
-        SphericalHarmonics.cpp
 
         # CUDA files (heavy Bwd/Fwd kernels split per-CDIM for parallel nvcc compilation)
         RasterizeToPixelsFromWorld3DGSBwdCdim8.cu
@@ -29,7 +23,6 @@ set(GSPLAT_SOURCES
         RasterizeToPixelsFromWorld3DGSBwdCdim4.cu
         RasterizeToPixelsFromWorld3DGSBwdCdim4Extra.cu
         RasterizeToPixelsFromWorld3DGSBwdCdim3.cu
-        RasterizeToPixelsFromWorld3DGSBwdCdim1.cu
         RasterizeToPixelsFromWorld3DGSFwdCdim8.cu
         RasterizeToPixelsFromWorld3DGSFwdCdim4.cu
         RasterizeToPixelsFromWorld3DGSFwdCdim3.cu
@@ -37,7 +30,6 @@ set(GSPLAT_SOURCES
         ProjectionUT3DGSFused.cu
         IntersectTile.cu
         GeometryFeatures.cu
-        QuatToRotmatCUDA.cu
         PopScores.cu
         SphericalBetaCUDA.cu
         SphericalHarmonicsCUDA.cu
@@ -74,7 +66,6 @@ target_include_directories(gsplat_raster_backend
 target_link_libraries(gsplat_raster_backend
         PUBLIC
         CUDA::cudart
-        CUDA::curand
         glm::glm
 )
 
@@ -98,9 +89,6 @@ if(GSPLAT_ENABLE_MESH)
         GSPLAT_ENABLE_MESH=1
     )
 endif()
-
-target_compile_definitions(gsplat_raster_backend PUBLIC
-    LFS_CUDA_FAILURE_INJECTION_ENABLED=$<BOOL:${GSPLAT_ENABLE_CUDA_FAILURE_INJECTION}>)
 
 # Print debug info
 message(STATUS "gsplat_raster_backend configuration:")

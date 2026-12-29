@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/logger.hpp"
-#include "core/tensor_trace.hpp"
 #include "internal/cuda_stream_context.hpp"
 #include "internal/tensor_impl.hpp"
 #include "internal/tensor_ops.hpp"
@@ -133,9 +132,6 @@ namespace geosun::splat::core {
     }
 
     Tensor Tensor::matmul(const Tensor& other) const {
-        debug::OpTraceGuard trace(
-            "matmul", *this, other, LFS_SOURCE_SITE_CURRENT());
-
         LFS_ASSERT_MSG(is_valid() && other.is_valid(),
                        "matmul requires valid tensors");
         LFS_ASSERT_MSG(dtype_ == DataType::Float32 && other.dtype_ == DataType::Float32,

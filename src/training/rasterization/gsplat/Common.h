@@ -25,10 +25,6 @@
 
 #include <glm/gtc/type_ptr.hpp>
 
-#ifndef LFS_CUDA_FAILURE_INJECTION_ENABLED
-#define LFS_CUDA_FAILURE_INJECTION_ENABLED 0
-#endif
-
 //
 // Camera Types (at global scope for compatibility with Cameras.cuh)
 //
@@ -93,22 +89,6 @@ namespace gsplat_lfs {
         return geosun::splat::core::checked_product(count, element_size, allocation);
     }
 
-#if LFS_CUDA_FAILURE_INJECTION_ENABLED
-    void set_cuda_allocation_failure_for_testing(bool fail);
-    bool cuda_allocation_failure_is_forced();
-
-    inline void maybe_inject_cuda_allocation_failure(const std::string_view label) {
-        if (cuda_allocation_failure_is_forced()) [[unlikely]] {
-            LFS_ASSERT_MSG(
-                false,
-                geosun::splat::core::detail::format_cuda_safe(
-                    "CUDA allocation for '{}' failed (injected)", label));
-        }
-    }
-#else
-    inline void maybe_inject_cuda_allocation_failure(std::string_view) noexcept {}
-#endif
-
     // Exact, stream-ordered ownership for gsplat's retained workspaces. The
     // exact tier bypasses bucket rounding while the pool still records every
     // allocation in the VRAM ledger and routes release through the serving
@@ -151,7 +131,6 @@ namespace gsplat_lfs {
             LFS_ASSERT_MSG(ptr_ == nullptr && bytes_ == 0,
                            "gsplat exact workspace must be empty before allocation");
             LFS_ASSERT_MSG(bytes > 0, "gsplat exact workspace cannot allocate zero bytes");
-            maybe_inject_cuda_allocation_failure(label_);
             ptr_ = allocate_exact_async_storage(bytes, stream, label_);
             LFS_ASSERT_MSG(ptr_ != nullptr, "gsplat exact workspace allocation returned null");
             bytes_ = bytes;

@@ -5,7 +5,6 @@
 #pragma once
 
 #include <cooperative_groups.h>
-#include <cstdlib>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -607,8 +606,7 @@ namespace gsplat_lfs {
 
     template <uint32_t CDIM>
     constexpr uint32_t bwd_splat_color_count() {
-        if constexpr (CDIM == 1)
-            return 0u;
+        static_assert(CDIM == 3u || CDIM == 4u || CDIM == 8u, "Unsupported backward CDIM");
         if constexpr (CDIM == 4)
             return 3u;
         if constexpr (CDIM == 8)
@@ -631,9 +629,6 @@ namespace gsplat_lfs {
                        : 0.0f;
         }
         const size_t pixels = static_cast<size_t>(H) * W;
-        if constexpr (CDIM == 1u) {
-            return gp.v_depth ? gp.v_depth[cid * pixels + pix] : 0.0f;
-        }
         if (k < 3u) {
             return gp.v_rgb ? gp.v_rgb[(cid * 3u + k) * pixels + pix] : 0.0f;
         }
@@ -760,8 +755,8 @@ namespace gsplat_lfs {
         const vec3 ray_o = ray.ray_org;
         const float depth_scale =
             (camera_model_type == CameraModelType::PINHOLE) ? ray.cam_ray_z : 1.0f;
-        constexpr bool kHasRayDepth = (CDIM == 1 || CDIM == 4 || CDIM == 8);
-        constexpr uint32_t kDepthChannel = (CDIM == 1) ? 0u : 3u;
+        constexpr bool kHasRayDepth = (CDIM == 4 || CDIM == 8);
+        constexpr uint32_t kDepthChannel = 3u;
         constexpr bool kHasDepthSq = (CDIM == 8);
         constexpr uint32_t kDepthSqChannel = 7u;
         constexpr uint32_t kUsed = CDIM;
@@ -963,9 +958,7 @@ namespace gsplat_lfs {
                     scale_batch[tr] = dilated_scale(scale_act, dilations[vid]);
                     mt_batch[tr] = glm::transpose(R * inverse_scale_matrix(scale_batch[tr]));
                 }
-                if constexpr (CDIM == 1) {
-                    rgbs_batch[tr] = 0.f;
-                } else {
+                {
                     constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
                     const float* const c_src = colors + static_cast<size_t>(vid) * kColorStride;
                     if constexpr (CDIM == 8) {
@@ -1443,8 +1436,8 @@ namespace gsplat_lfs {
             (CDIM == 8 && kValueOnlyGeom) ? 3u : (kSplatColors > 0u ? kSplatColors : 1u);
         constexpr uint32_t kLoadColors = (CDIM == 8 && kValueOnlyGeom) ? 3u : kSplatColors;
         constexpr uint32_t kVRegColors = kSplatColors > 0u ? kSplatColors : 1u;
-        constexpr bool kHasRayDepth = (CDIM == 1 || CDIM == 4 || CDIM == 8);
-        constexpr uint32_t kDepthChannel = (CDIM == 1) ? 0u : 3u;
+        constexpr bool kHasRayDepth = (CDIM == 4 || CDIM == 8);
+        constexpr uint32_t kDepthChannel = 3u;
         constexpr bool kHasDepthSq = (CDIM == 8);
         constexpr uint32_t kDepthSqChannel = 7u;
 
@@ -2413,16 +2406,6 @@ namespace gsplat_lfs {
 
 #include "RasterizeToPixelsFromWorld3DGSBwdMicro.cuh"
 
-    // The per-splat backward is the default; GSPLAT_GUT_SPLAT_BWD=0 falls back to the
-    // per-pixel kernels.
-    inline bool use_splat_backward() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("GSPLAT_GUT_SPLAT_BWD");
-            return value == nullptr || value[0] != '0';
-        }();
-        return enabled;
-    }
-
     ////////////////////////////////////////////////////////////////
     // Launch Function
     ////////////////////////////////////////////////////////////////
@@ -2521,11 +2504,7 @@ namespace gsplat_lfs {
             (edge_score_out != nullptr || safe_compact_vjp.aos_enabled());
         const bool cached_rays = !perfect_pinhole && footprint.unit_rays != nullptr &&
                                  camera_model != CameraModelType::PINHOLE;
-        static const bool prefer_micro_bwd = [] {
-            const char* v = std::getenv("GSPLAT_GUT_BWD_MICRO");
-            return v == nullptr || v[0] != '0';
-        }();
-        if (prefer_micro_bwd && C == 1u &&
+        if (C == 1u &&
             tile_size >= kSplatBwdSub && (tile_size % kSplatBwdSub) == 0u &&
             safe_visible_splats != nullptr && safe_compact_vjp.aos_enabled()) {
             const uint32_t subs = tile_size / kSplatBwdSub;
@@ -2801,7 +2780,7 @@ namespace gsplat_lfs {
         };
 
         if constexpr (CDIM <= 8) {
-            if (use_splat_backward() && footprint.valid() && tile_size % kSplatBwdSub == 0 &&
+            if (footprint.valid() && tile_size % kSplatBwdSub == 0 &&
                 camera_model != CameraModelType::ORTHO) {
                 const uint32_t subs = tile_size / kSplatBwdSub;
                 const dim3 threads = {32, 1, 1};
@@ -2844,22 +2823,6 @@ namespace gsplat_lfs {
                         // Non-value-only CDIM=8 Extra falls through to the per-pixel backward kernel.
                     } else {
                         launch_bwd_splat_for_extra<CDIM, false>(
-                            grid, threads, global_shutter, perfect_pinhole,
-                            means, quats, scales, colors, opacities, backgrounds, bg_images, masks,
-                            compensations, dilations, C, N, image_width, image_height, tile_size,
-                            tile_width, tile_height, viewmats0, viewmats1, Ks, camera_model, rs_type,
-                            radial_coeffs, tangential_coeffs, thin_prism_coeffs, tile_offsets, flatten_ids,
-                            render_alphas, last_ids, v_render_colors, v_render_alphas,
-                            v_means, v_quats, v_scales, v_colors, v_opacities,
-                            densification_weight, densification_error, densification_error_map,
-                            edge_weight_map, edge_score_out, stream, tiles, footprint,
-                            color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
-                            extra_depth, vis_gids, visible_splats, compact_vjp);
-                        return;
-                    }
-                } else if constexpr (CDIM == 1) {
-                    if (extra_depth.enabled()) {
-                        launch_bwd_splat_for_extra<1, true>(
                             grid, threads, global_shutter, perfect_pinhole,
                             means, quats, scales, colors, opacities, backgrounds, bg_images, masks,
                             compensations, dilations, C, N, image_width, image_height, tile_size,

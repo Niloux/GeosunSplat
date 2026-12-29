@@ -10,7 +10,6 @@ namespace geosun::splat::core {
         switch (domain) {
         case MemoryDomain::CudaDevice: return "cuda-device";
         case MemoryDomain::CudaVmm: return "cuda-vmm";
-        case MemoryDomain::VulkanDevice: return "vulkan-device";
         case MemoryDomain::PinnedHost: return "pinned-host";
         case MemoryDomain::PageableHost: return "pageable-host";
         }
@@ -19,8 +18,7 @@ namespace geosun::splat::core {
 
     bool is_device_heap(const MemoryDomain domain) noexcept {
         return domain == MemoryDomain::CudaDevice ||
-               domain == MemoryDomain::CudaVmm ||
-               domain == MemoryDomain::VulkanDevice;
+               domain == MemoryDomain::CudaVmm;
     }
 
 } // namespace geosun::splat::core

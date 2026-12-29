@@ -77,13 +77,6 @@ namespace geosun::splat::core {
         const FailureReport& report,
         FailureReportSeverity severity = FailureReportSeverity::Error);
 
-    LFS_CORE_API void reset_failure_report_dedup_for_testing() noexcept;
-    LFS_CORE_API bool decide_failure_report_for_testing(
-        std::string_view family,
-        long long code,
-        std::string_view site,
-        uint64_t& out_count);
-
     namespace detail {
 
         [[noreturn]] LFS_CORE_API void assertion_failed(

@@ -727,16 +727,6 @@ namespace geosun::splat::training::kernels {
         }
     }
 
-    // Adam update kernel
-    __global__ void ppisp_adam_update_kernel(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
-                                             int num_elements, float lr, float beta1, float beta2, float bc1_rcp,
-                                             float bc2_sqrt_rcp, float eps) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= num_elements)
-            return;
-        ppisp_adam_one(params, exp_avg, exp_avg_sq, grad, idx, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps);
-    }
-
     __global__ void ppisp_adam_update_batched_kernel(PPISPAdamGroup g0, PPISPAdamGroup g1, PPISPAdamGroup g2,
                                                      PPISPAdamGroup g3, float lr, float beta1, float beta2,
                                                      float bc1_rcp, float bc2_sqrt_rcp, float eps,
@@ -949,16 +939,6 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP inverse u8 kernel launch failed");
     }
 
-    void launch_ppisp_forward_chw(const float* exposure_params, const float* vignetting_params,
-                                  const float* color_params, const float* crf_params, const float* rgb_in,
-                                  float* rgb_out, int height, int width, int num_cameras, int num_frames,
-                                  int camera_idx, int frame_idx, cudaStream_t stream, bool apply_crf,
-                                  bool clamp_without_crf) {
-        launch_ppisp_forward_chw_region(exposure_params, vignetting_params, color_params, crf_params, rgb_in, rgb_out,
-                                        height, width, 0, height, num_cameras, num_frames, camera_idx, frame_idx,
-                                        stream, apply_crf, clamp_without_crf);
-    }
-
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
                                    const float* color_params, const float* rgb_in,
                                    const float* grad_rgb_out, float* grad_exposure_params,
@@ -1054,19 +1034,6 @@ namespace geosun::splat::training::kernels {
         }
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP dual backward kernel launch failed");
-    }
-
-    void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,
-                                  float lr, float beta1, float beta2, float bc1_rcp, float bc2_sqrt_rcp, float eps,
-                                  cudaStream_t stream) {
-        stream = resolve_stream(stream);
-        int threads = PPISP_BLOCK_SIZE;
-        int blocks = divUp(num_elements, threads);
-
-        ppisp_adam_update_kernel<<<blocks, threads, 0, stream>>>(params, exp_avg, exp_avg_sq, grad, num_elements, lr,
-                                                                 beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps);
-
-        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP Adam update kernel launch failed");
     }
 
     void launch_ppisp_adam_update_batched(PPISPAdamGroup exposure, PPISPAdamGroup vignetting, PPISPAdamGroup color,

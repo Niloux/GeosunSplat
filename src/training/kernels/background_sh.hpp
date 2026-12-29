@@ -91,18 +91,6 @@ namespace geosun::splat::training::kernels {
         const float* cubemap = nullptr,
         int cubemap_res = 0);
 
-    // Marks kept pixels (>0.5 kept_share) whose camera ray lies below `max_elevation_sin`
-    // in world up coordinates as 1 in `out_u8` [H, W] (legacy 3-band solid fallback).
-    void launch_background_sh_lower_hemisphere_solid_mask(
-        const BackgroundShCamera& camera,
-        const BackgroundShMask& mask,
-        float up_x,
-        float up_y,
-        float up_z,
-        float max_elevation_sin,
-        uint8_t* out_u8,
-        cudaStream_t stream = nullptr);
-
     // Adds dL/d(coeffs) [K, 3] (and optionally dL/d(cubemap)) for a render composited as
     // image = colour + (1 - alpha) * background, from grad_image [3, H, W] = dL/d(image) and alpha [H, W].
     // Each block adds its sum once per coefficient. When allow_negative_recovery is true, clamped channels (raw <= 0)

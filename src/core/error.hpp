@@ -115,8 +115,7 @@ namespace geosun::splat {
     };
 
     // Native status preserved alongside the stable ErrorCode, e.g.
-    // {ErrorDomain::CUDA, cudaErrorMemoryAllocation, "cudaErrorMemoryAllocation"}
-    // or {ErrorDomain::Vulkan, VK_ERROR_OUT_OF_DEVICE_MEMORY, "VK_ERROR_..."}.
+    // {ErrorDomain::CUDA, cudaErrorMemoryAllocation, "cudaErrorMemoryAllocation"}.
     // `name` is constructed only on the failure branch.
     struct NativeError {
         ErrorDomain domain;
@@ -202,7 +201,6 @@ namespace geosun::splat {
     // not the first declarations MSVC sees — attaching dllexport/dllimport
     // only on a later redeclaration is C2375 (redefinition; different linkage).
     [[nodiscard]] LFS_CORE_API Error make_error(ErrorInit init) noexcept;
-    [[nodiscard]] LFS_CORE_API Error make_immortal_error_for_testing(bool unknown_seed) noexcept;
 
     // One-pointer immutable COW error handle. See the file-level comment for
     // the ownership/COW contract. Public surface matches Section 5.2/7.2
@@ -255,7 +253,6 @@ namespace geosun::splat {
         template <class>
         friend class Result;
         friend LFS_CORE_API Error make_error(ErrorInit init) noexcept;
-        friend LFS_CORE_API Error make_immortal_error_for_testing(bool unknown_seed) noexcept;
     };
 
     static_assert(sizeof(Error) == sizeof(void*));
@@ -265,18 +262,6 @@ namespace geosun::splat {
     // error.cpp for where that seed lives and how it stays allocation-free
     // on the failing path).
     [[nodiscard]] LFS_CORE_API Error make_error(ErrorInit init) noexcept;
-
-    // Test-only fault injection for the OOM-during-construction path. While
-    // armed, the next (and only the next) make_error() call behaves as if
-    // its payload allocation threw, exercising the exact catch branch a real
-    // allocator failure would take without requiring a real OOM.
-    LFS_CORE_API void force_next_error_allocation_to_fail_for_testing(bool should_fail) noexcept;
-
-    // Returns one of the two immortal seeds directly, for identity/bench
-    // tests that want to reference them without forcing an allocation
-    // failure. `unknown_seed` selects the "unknown terminal failure" seed
-    // instead of the default diagnostic-OOM seed.
-    [[nodiscard]] LFS_CORE_API Error make_immortal_error_for_testing(bool unknown_seed = false) noexcept;
 
     namespace detail {
 

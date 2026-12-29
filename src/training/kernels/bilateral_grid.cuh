@@ -228,21 +228,6 @@ namespace geosun::splat::training::kernels {
         int h, int w,
         cudaStream_t stream = nullptr);
 
-    // Pre-privatisation scatter kernels, compiled for equivalence tests only.
-    void launch_bilateral_grid_slice_backward_exposure_chroma_reference(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr);
-
-    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr);
-
     // TV loss kernels. norm_n is the divisor for the (C * N) normalisation;
     // pass 0 to use N (the number of images in this launch).
 
@@ -284,10 +269,6 @@ namespace geosun::splat::training::kernels {
         float* channel_sum, float* shared_offset,
         const float* identity, const float* mean_old, const float* mean_new,
         int C, float spatial, float inv_n_spatial,
-        cudaStream_t stream = nullptr);
-
-    void launch_bilateral_grid_accumulate_grad(
-        float* dst, const float* src, int num_elements,
         cudaStream_t stream = nullptr);
 
     void launch_bilateral_grid_adam_joint8_update(

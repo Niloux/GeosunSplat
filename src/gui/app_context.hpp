@@ -220,8 +220,8 @@ namespace geosun::splat::gui {
             float tile_size = 0.0f;
             float texel_size = 0.0f;
             int texture_size = 2048;
-            int extract_max_width = 1600;
-            int texture_max_width = 0;
+            int extract_max_width = 1280;
+            int texture_max_width = 2048;
             bool respect_roi_cropbox = true;
             bool osgb_write_metadata = true;
             char osgb_srs_buf[128] = "ENU:0,0";
@@ -357,7 +357,6 @@ namespace geosun::splat::gui {
         void setUiScale(float multiplier);
         void stepUiScale(int delta);
         void resetUiScale();
-        void cycleUiScale();
         void showToast(
             const std::string& message,
             double now_sec,

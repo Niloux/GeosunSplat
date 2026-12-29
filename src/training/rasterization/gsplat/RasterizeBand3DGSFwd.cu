@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include <cooperative_groups.h>
-#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include "Cameras.cuh"
@@ -31,14 +30,6 @@ namespace gsplat_lfs {
         inline constexpr uint32_t kBandMicroThreads = kBandMicroSub * kBandMicroSub; // 64
         inline constexpr uint32_t kBandMicroStage = kBandMicroThreads + kBandMicroThreads / 2u;
         inline constexpr uint32_t kBandVsStage64 = 64u;
-
-        inline bool use_band_micro_forward() {
-            static const bool enabled = [] {
-                const char* value = std::getenv("GSPLAT_GUT_MICRO_FWD");
-                return value == nullptr || value[0] != '0';
-            }();
-            return enabled;
-        }
 
         struct BandPixelState {
             float T = 1.0f;
@@ -243,142 +234,6 @@ namespace gsplat_lfs {
                 ray_o = ray.ray_org;
                 depth_scale = (camera_model_type == CameraModelType::PINHOLE) ? ray.cam_ray_z : 1.0f;
                 valid_ray = ray.valid_flag;
-            }
-        }
-
-        //=====================================================================
-        // Fallback tile kernel (zero rgbs_batch shared memory)
-        //=====================================================================
-        template <bool kPerfectPinhole, bool kMipFilter>
-        __global__ void rasterize_band_from_world_3dgs_fwd_kernel(
-            const uint32_t C,
-            const uint32_t N,
-            const uint32_t n_isects,
-            const vec3* __restrict__ means,
-            const vec4* __restrict__ quats,
-            const vec3* __restrict__ scales,
-            const float* __restrict__ opacities,
-            const bool* __restrict__ masks,
-            const float* __restrict__ compensations,
-            const float* __restrict__ dilations,
-            const uint32_t image_width,
-            const uint32_t image_height,
-            const uint32_t tile_size,
-            const uint32_t tile_width,
-            const uint32_t tile_height,
-            const float* __restrict__ viewmats0,
-            const float* __restrict__ viewmats1,
-            const float* __restrict__ Ks,
-            const CameraModelType camera_model_type,
-            const ShutterType rs_type,
-            const float* __restrict__ radial_coeffs,
-            const float* __restrict__ tangential_coeffs,
-            const float* __restrict__ thin_prism_coeffs,
-            const int32_t* __restrict__ tile_offsets,
-            const int32_t* __restrict__ flatten_ids,
-            float* __restrict__ render_colors,
-            float* __restrict__ render_alphas,
-            int32_t* __restrict__ last_ids,
-            const TileRange tiles,
-            const int32_t* __restrict__ vis_gids) {
-            (void)N;
-            (void)n_isects;
-            auto block = cg::this_thread_block();
-            const uint32_t cid = block.group_index().x;
-            const uint32_t tile_id = block.group_index().y * tile_width + block.group_index().z;
-            if (tiles.end != UINT32_MAX && (tile_id < tiles.begin || tile_id >= tiles.end)) {
-                return;
-            }
-            const uint32_t i = block.group_index().y * tile_size + block.thread_index().y;
-            const uint32_t j = block.group_index().z * tile_size + block.thread_index().x;
-
-            tile_offsets += static_cast<size_t>(cid) * tile_height * tile_width;
-            render_colors += static_cast<size_t>(cid) * image_height * image_width * 3u;
-            render_alphas += static_cast<size_t>(cid) * image_height * image_width;
-            last_ids += static_cast<size_t>(cid) * image_height * image_width;
-            if (masks != nullptr) {
-                masks += static_cast<size_t>(cid) * tile_height * tile_width;
-            }
-
-            const int32_t pix_id = static_cast<int32_t>(i * image_width + j);
-            const bool inside = (i < image_height && j < image_width);
-            if (masks != nullptr && !masks[tile_id]) {
-                if (inside) {
-                    write_band_empty_pixel(image_width, image_height, pix_id,
-                                           render_colors, render_alphas, last_ids);
-                }
-                return;
-            }
-
-            const WorldRay ray = from_world_pixel_ray<kPerfectPinhole>(
-                camera_model_type, rs_type, image_width, image_height,
-                static_cast<float>(j) + 0.5f, static_cast<float>(i) + 0.5f,
-                viewmats0, viewmats1, Ks, cid,
-                radial_coeffs, tangential_coeffs, thin_prism_coeffs);
-            const vec3 ray_d = ray.ray_dir;
-            const vec3 ray_o = ray.ray_org;
-            const float depth_scale =
-                (camera_model_type == CameraModelType::PINHOLE) ? ray.cam_ray_z : 1.0f;
-
-            bool done = (!inside) || (!ray.valid_flag);
-
-            const int32_t range_start = tile_offsets[tile_id];
-            const int32_t range_end = tile_offsets[tile_id + 1];
-            const uint32_t block_size = block.size();
-            const uint32_t num_batches =
-                static_cast<uint32_t>((range_end - range_start + static_cast<int32_t>(block_size) - 1) /
-                                      static_cast<int32_t>(block_size));
-
-            extern __shared__ int s[];
-            vec4* xyz_opacity_batch = reinterpret_cast<vec4*>(s);
-            mat3* iscl_rot_batch = reinterpret_cast<mat3*>(&xyz_opacity_batch[block_size]);
-
-            BandPixelState state{};
-            const uint32_t tr = block.thread_rank();
-            for (uint32_t b = 0u; b < num_batches; ++b) {
-                if (__syncthreads_count(done) >= static_cast<int>(block_size)) {
-                    break;
-                }
-                const uint32_t batch_start = static_cast<uint32_t>(range_start) + block_size * b;
-                const uint32_t idx = batch_start + tr;
-                if (idx < static_cast<uint32_t>(range_end)) {
-                    const int32_t vid = flatten_ids[idx];
-                    const int32_t g = (vis_gids != nullptr) ? vis_gids[vid] : vid;
-                    const float3 xyz_f = load_float3(reinterpret_cast<const float*>(&means[g]));
-                    float opac = activated_opacity(opacities[g]);
-                    if constexpr (kMipFilter) {
-                        opac *= compensations[vid];
-                    }
-                    xyz_opacity_batch[tr] = {xyz_f.x, xyz_f.y, xyz_f.z, opac};
-                    const vec4 quat = quats[g];
-                    vec3 scale = activated_scale(scales[g]);
-                    if constexpr (kMipFilter) {
-                        scale = dilated_scale(scale, dilations[vid]);
-                    }
-                    iscl_rot_batch[tr] = inverse_scale_matrix(scale) * glm::transpose(quat_to_rotmat(quat));
-                }
-                block.sync();
-
-                const uint32_t batch_size = min(block_size, static_cast<uint32_t>(range_end) - batch_start);
-                for (uint32_t t = 0u; (t < batch_size) && !done; ++t) {
-                    const float4 xyz_opac = load_float4(reinterpret_cast<const float*>(&xyz_opacity_batch[t]));
-                    const mat3 iscl_rot = iscl_rot_batch[t];
-                    const vec3 gro = iscl_rot * (ray_o - vec3{xyz_opac.x, xyz_opac.y, xyz_opac.z});
-                    vec3 grd_n;
-                    vec3 gcrod;
-                    float inv_grd_len = 0.0f;
-                    float grayDist = 0.0f;
-                    ray_gaussian_power(gro, iscl_rot * ray_d, grd_n, gcrod, inv_grd_len, grayDist);
-                    const float raw_alpha = xyz_opac.w * __expf(-0.5f * grayDist);
-                    if (state.integrate(raw_alpha, gro, grd_n, inv_grd_len, depth_scale, batch_start + t)) {
-                        done = true;
-                        break;
-                    }
-                }
-            }
-
-            if (inside) {
-                state.write(image_width, image_height, pix_id, render_colors, render_alphas, last_ids);
             }
         }
 
@@ -952,6 +807,7 @@ namespace gsplat_lfs {
         const ScreenFootprint& footprint,
         const int32_t* vis_gids,
         const VisibleSplat* visible_splats) {
+        (void)N;
         (void)ut_params;
         const uint32_t tile_width = (image_width + tile_size - 1u) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1u) / tile_size;
@@ -975,87 +831,26 @@ namespace gsplat_lfs {
             camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs);
         const bool batched = (tiles.end != UINT32_MAX);
 
+        LFS_ASSERT_MSG(footprint.valid() && (tile_size % kBandMicroSub == 0u),
+                       "gsplat band forward requires valid ScreenFootprint and tile_size multiple of 8");
+
         auto dispatch = [&]<bool kMipFilter>() {
-            if (use_band_micro_forward() && footprint.valid() && (tile_size % kBandMicroSub == 0u)) {
-                const uint32_t subs = tile_size / kBandMicroSub;
-                const dim3 micro_grid =
-                    (footprint.tile_order != nullptr && C == 1u && !batched)
-                        ? dim3{tile_height * tile_width * subs * subs, 1u, 1u}
-                        : dim3{C, tile_height * subs, tile_width * subs};
+            const uint32_t subs = tile_size / kBandMicroSub;
+            const dim3 micro_grid =
+                (footprint.tile_order != nullptr && C == 1u && !batched)
+                    ? dim3{tile_height * tile_width * subs * subs, 1u, 1u}
+                    : dim3{C, tile_height * subs, tile_width * subs};
 
-                const bool gs_dispatched = fwd_micro_dispatches_global_shutter(
-                    global_shutter, perfect_pinhole, camera_model, footprint.unit_rays);
-                const VisibleSplat* const safe_visible_splats =
-                    (gs_dispatched == global_shutter) ? visible_splats : nullptr;
+            const bool gs_dispatched = fwd_micro_dispatches_global_shutter(
+                global_shutter, perfect_pinhole, camera_model, footprint.unit_rays);
+            const VisibleSplat* const safe_visible_splats =
+                (gs_dispatched == global_shutter) ? visible_splats : nullptr;
 
-                auto launch_micro = [&](auto kernel) {
-                    cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                         cudaSharedmemCarveoutMaxShared);
-                    kernel<<<micro_grid, kBandMicroThreads, 0, stream>>>(
-                        C,
-                        reinterpret_cast<const vec3*>(means),
-                        reinterpret_cast<const vec4*>(quats),
-                        reinterpret_cast<const vec3*>(scales),
-                        opacities, masks, compensations, dilations,
-                        image_width, image_height, tile_size, tile_width, tile_height,
-                        viewmats0, viewmats1, Ks, camera_model, rs_type,
-                        radial_coeffs, tangential_coeffs, thin_prism_coeffs,
-                        tile_offsets, flatten_ids, renders, alphas, last_ids,
-                        tiles, footprint, vis_gids);
-                    LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_band_fwd_micro");
-                };
-
-                auto dispatch_micro_vs = [&]<bool kPerfectPin, bool kCached, bool kGlobalS>() {
-                    const bool use_fwd_vs =
-                        (safe_visible_splats != nullptr) &&
-                        (C == 1u) &&
-                        !batched &&
-                        (tile_size == 16u);
-                    if (use_fwd_vs) {
-                        const dim3 micro_vs_grid{tile_height * tile_width * subs * subs, 1u, 1u};
-                        auto kernel = rasterize_band_from_world_3dgs_fwd_micro_vs_kernel<
-                            kPerfectPin, kCached, kGlobalS>;
-                        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                             cudaSharedmemCarveoutMaxShared);
-                        kernel<<<micro_vs_grid, kBandMicroThreads, 0, stream>>>(
-                            masks, image_width, image_height, tile_size, tile_width,
-                            viewmats0, viewmats1, Ks, camera_model, rs_type,
-                            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
-                            tile_offsets, flatten_ids, renders, alphas, last_ids,
-                            footprint, safe_visible_splats);
-                        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_band_fwd_micro_vs");
-                        return;
-                    }
-                    launch_micro(rasterize_band_from_world_3dgs_fwd_micro_kernel<
-                                 kPerfectPin, kMipFilter, kCached, kGlobalS>);
-                };
-
-                if (global_shutter && perfect_pinhole) {
-                    dispatch_micro_vs.template operator()<true, false, true>();
-                } else if (!perfect_pinhole && footprint.unit_rays != nullptr &&
-                           camera_model != CameraModelType::PINHOLE &&
-                           camera_model != CameraModelType::ORTHO) {
-                    if (global_shutter) {
-                        dispatch_micro_vs.template operator()<false, true, true>();
-                    } else {
-                        dispatch_micro_vs.template operator()<false, true, false>();
-                    }
-                } else {
-                    dispatch_micro_vs.template operator()<false, false, false>();
-                }
-                return;
-            }
-
-            const dim3 threads{tile_size, tile_size, 1u};
-            const dim3 grid{C, tile_height, tile_width};
-            const int64_t shmem_size =
-                static_cast<int64_t>(tile_size * tile_size) *
-                static_cast<int64_t>(sizeof(vec4) + sizeof(mat3));
-            auto launch_tile = [&](auto kernel) {
-                set_kernel_max_dynamic_smem(
-                    kernel, static_cast<int>(shmem_size), "gsplat band forward");
-                kernel<<<grid, threads, static_cast<size_t>(shmem_size), stream>>>(
-                    C, N, n_isects,
+            auto launch_micro = [&](auto kernel) {
+                cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                kernel<<<micro_grid, kBandMicroThreads, 0, stream>>>(
+                    C,
                     reinterpret_cast<const vec3*>(means),
                     reinterpret_cast<const vec4*>(quats),
                     reinterpret_cast<const vec3*>(scales),
@@ -1064,13 +859,47 @@ namespace gsplat_lfs {
                     viewmats0, viewmats1, Ks, camera_model, rs_type,
                     radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                     tile_offsets, flatten_ids, renders, alphas, last_ids,
-                    tiles, vis_gids);
-                LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_band_fwd");
+                    tiles, footprint, vis_gids);
+                LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_band_fwd_micro");
             };
+
+            auto dispatch_micro_vs = [&]<bool kPerfectPin, bool kCached, bool kGlobalS>() {
+                const bool use_fwd_vs =
+                    (safe_visible_splats != nullptr) &&
+                    (C == 1u) &&
+                    !batched &&
+                    (tile_size == 16u);
+                if (use_fwd_vs) {
+                    const dim3 micro_vs_grid{tile_height * tile_width * subs * subs, 1u, 1u};
+                    auto kernel = rasterize_band_from_world_3dgs_fwd_micro_vs_kernel<
+                        kPerfectPin, kCached, kGlobalS>;
+                    cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared);
+                    kernel<<<micro_vs_grid, kBandMicroThreads, 0, stream>>>(
+                        masks, image_width, image_height, tile_size, tile_width,
+                        viewmats0, viewmats1, Ks, camera_model, rs_type,
+                        radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                        tile_offsets, flatten_ids, renders, alphas, last_ids,
+                        footprint, safe_visible_splats);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_band_fwd_micro_vs");
+                    return;
+                }
+                launch_micro(rasterize_band_from_world_3dgs_fwd_micro_kernel<
+                             kPerfectPin, kMipFilter, kCached, kGlobalS>);
+            };
+
             if (global_shutter && perfect_pinhole) {
-                launch_tile(rasterize_band_from_world_3dgs_fwd_kernel<true, kMipFilter>);
+                dispatch_micro_vs.template operator()<true, false, true>();
+            } else if (!perfect_pinhole && footprint.unit_rays != nullptr &&
+                       camera_model != CameraModelType::PINHOLE &&
+                       camera_model != CameraModelType::ORTHO) {
+                if (global_shutter) {
+                    dispatch_micro_vs.template operator()<false, true, true>();
+                } else {
+                    dispatch_micro_vs.template operator()<false, true, false>();
+                }
             } else {
-                launch_tile(rasterize_band_from_world_3dgs_fwd_kernel<false, kMipFilter>);
+                dispatch_micro_vs.template operator()<false, false, false>();
             }
         };
 

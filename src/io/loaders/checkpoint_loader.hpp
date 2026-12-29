@@ -40,12 +40,6 @@ namespace geosun::splat::io {
          */
         static std::expected<geosun::splat::core::CheckpointHeader, std::string> loadHeader(
             const std::filesystem::path& path);
-
-        /**
-         * @brief Get iteration number from checkpoint without loading data
-         */
-        static std::expected<int, std::string> getIteration(
-            const std::filesystem::path& path);
     };
 
 } // namespace geosun::splat::io

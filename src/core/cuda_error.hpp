@@ -101,34 +101,29 @@ namespace geosun::splat::core {
                                                  uint64_t a1 = 0,
                                                  uint64_t a2 = 0) noexcept;
     LFS_CORE_API std::vector<CudaBreadcrumb> cuda_breadcrumbs_most_recent_first();
-    LFS_CORE_API void clear_cuda_breadcrumbs_for_testing() noexcept;
 
     LFS_CORE_API void register_cuda_address_range(
         const void* base, std::size_t bytes, std::string label);
     LFS_CORE_API void unregister_cuda_address_range(const void* base);
 
     // The single runtime diagnostics control, generalized from the boolean
-    // LFS_CUDA_SYNC_DEBUG into a comma-separated mode list. See
+    // GSPLAT_CUDA_SYNC_DEBUG into a comma-separated mode list. See
     // parse_diagnostic_modes() for the parsing contract.
     enum class DiagnosticMode : unsigned {
         CudaSync = 1u << 0,
         DeviceTrap = 1u << 1,
-        VkFatal = 1u << 2,
     };
 
     struct LFS_CORE_API ParsedDiagnosticModes {
         unsigned modes = 0;
         bool unknown_tokens_present = false;
         std::string unknown_tokens;
-        bool legacy_alias_present = false;
     };
 
     // Pure string -> bitmask parser: no getenv, no caching, no logging.
-    // sync_debug_value/vk_validation_fatal_value are the raw LFS_CUDA_SYNC_DEBUG
-    // and deprecated LFS_VK_VALIDATION_FATAL values (nullopt when unset).
+    // sync_debug_value is the raw GSPLAT_CUDA_SYNC_DEBUG value (nullopt when unset).
     [[nodiscard]] LFS_CORE_API ParsedDiagnosticModes parse_diagnostic_modes(
-        std::optional<std::string_view> sync_debug_value,
-        std::optional<std::string_view> vk_validation_fatal_value) noexcept;
+        std::optional<std::string_view> sync_debug_value) noexcept;
 
     // Reads and parses the environment exactly once into an immutable bitmask,
     // logging any deprecation/unknown-token warnings on first use.
@@ -143,10 +138,6 @@ namespace geosun::splat::core {
     LFS_CORE_API bool cuda_is_unavailable() noexcept;
     LFS_CORE_API bool latch_cuda_unavailable(cudaError_t error) noexcept;
 
-    // Resets the unavailable latch, launch/await attribution state, address-range
-    // registry, and failure-report deduplication state. Breadcrumb storage is reset separately.
-    LFS_CORE_API void reset_cuda_diagnostics_for_testing() noexcept;
-
     // Current breadcrumb sequence counter without recording a new entry.
     // CUDA-safe, allocation-free, one relaxed atomic load.
     [[nodiscard]] LFS_CORE_API uint64_t current_cuda_breadcrumb_sequence() noexcept;
@@ -154,9 +145,8 @@ namespace geosun::splat::core {
     // Most-recent-overwrite (not first-wins) process-wide latch of the last
     // native status observed by any LFS_CUDA_LAUNCH_CHECK/LFS_CUDA_AWAIT cold
     // path. Returns the value that was recorded before this call (cudaSuccess
-    // if none since the last reset_cuda_diagnostics_for_testing()), then
-    // stores `native`. Called only from the two cold paths below — never on
-    // any fast/success path.
+    // initially), then stores `native`. Called only from the two cold paths
+    // below — never on any fast/success path.
     LFS_CORE_API cudaError_t exchange_last_cuda_check_failure(cudaError_t native) noexcept;
 
     // Opens a submitted-range ticket for a later LFS_CUDA_AWAIT. Does not
@@ -363,7 +353,7 @@ namespace geosun::splat::core {
 // Every public launcher or logical phase performs this immediately after its
 // kernel<<<...>>>() launch, on the actual stream: ONE cudaPeekAtLastError,
 // no sync, no allocation, no formatting on the success path (Section 5.12).
-// `tag` must be a static string literal. Under LFS_CUDA_SYNC_DEBUG=cuda-sync
+// `tag` must be a static string literal. Under GSPLAT_CUDA_SYNC_DEBUG=cuda-sync
 // the slow path additionally synchronizes to catch async faults early —
 // production behavior does not change.
 #define LFS_CUDA_LAUNCH_CHECK(stream, tag)                                          \

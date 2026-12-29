@@ -14,35 +14,6 @@
 namespace geosun::splat::core::nn::kernels {
     namespace {
 
-        __global__ void unary_kernel(const void* __restrict__ x, void* __restrict__ y,
-                                     std::size_t n, int kind, bool is_half) {
-            for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-                 i < n; i += static_cast<std::size_t>(blockDim.x) * gridDim.x) {
-                const float v = device::ld_strided(x, static_cast<long long>(i), is_half);
-                float o = v;
-                switch (kind) {
-                case 0:
-                    o = device::gelu_erf(v);
-                    break;
-                case 1:
-                    o = device::gelu_tanh(v);
-                    break;
-                case 2:
-                    o = device::silu(v);
-                    break;
-                case 3:
-                    o = fmaxf(v, 0.0f);
-                    break;
-                case 6:
-                    o = 1.0f / (1.0f + expf(-v));
-                    break;
-                default:
-                    break;
-                }
-                device::st_strided(y, static_cast<long long>(i), o, is_half);
-            }
-        }
-
         __device__ __forceinline__ float sample_nchw(const void* input, int n, int c, int h, int w,
                                                      int ni, int ch, float y, float x, int mode,
                                                      bool is_half) {
@@ -148,50 +119,7 @@ namespace geosun::splat::core::nn::kernels {
             }
         }
 
-        int unary_grid(const std::size_t n) {
-            const int block = 256;
-            const int max_blocks = 2048;
-            const int blocks = static_cast<int>((n + static_cast<std::size_t>(block) - 1) /
-                                                static_cast<std::size_t>(block));
-            return std::min(max_blocks, std::max(blocks, 1));
-        }
-
     } // namespace
-
-    void relu(const void* x, void* y, std::size_t n, DataType dtype, cudaStream_t stream) {
-        NvtxRange nvtx("nn.op/relu");
-        if (n == 0) {
-            return;
-        }
-        unary_kernel<<<unary_grid(n), 256, 0, stream>>>(x, y, n, 3, dtype == DataType::Float16);
-        LFS_CUDA_LAUNCH_CHECK(stream, "nn.act.relu");
-    }
-
-    __global__ void channel_bias_kernel(void* __restrict__ nchw, const void* __restrict__ bias,
-                                        int n, int c, int spatial, bool is_half) {
-        const int total = n * c * spatial;
-        for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < total;
-             idx += static_cast<int>(blockDim.x * gridDim.x)) {
-            const int ch = (idx / spatial) % c;
-            const float v = device::ld_strided(nchw, idx, is_half) +
-                            device::ld_strided(bias, ch, is_half);
-            device::st_strided(nchw, idx, v, is_half);
-        }
-    }
-
-    void channel_bias(void* nchw, const void* bias, int n, int c, int spatial, DataType dtype,
-                      cudaStream_t stream) {
-        NvtxRange nvtx("nn.op/channel_bias");
-        const int total = n * c * spatial;
-        if (total <= 0) {
-            return;
-        }
-        const int block = 256;
-        const int grid = std::min(2048, (total + block - 1) / block);
-        channel_bias_kernel<<<grid, block, 0, stream>>>(nchw, bias, n, c, spatial,
-                                                        dtype == DataType::Float16);
-        LFS_CUDA_LAUNCH_CHECK(stream, "nn.bias.channel");
-    }
 
     void resize2d(const void* input, void* output, int n, int c, int in_h, int in_w, int out_h,
                   int out_w, int mode, int coord, DataType dtype, cudaStream_t stream) {

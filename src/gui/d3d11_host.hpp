@@ -45,15 +45,12 @@ class CudaD3D11Texture {
 
   uchar4* deviceStagingPtr() const noexcept { return d_staging_; }
   bool uploadFromStaging(cudaStream_t stream);
-  bool uploadHostRgba8(ID3D11Device* device, int width, int height, const uint8_t* rgba);
   bool readbackRgba8(std::vector<uint8_t>& out_rgba, int& out_w, int& out_h) const;
 
   ID3D11ShaderResourceView* srv() const noexcept { return srv_.Get(); }
   void* imguiTexId() const noexcept { return reinterpret_cast<void*>(srv_.Get()); }
   int width() const noexcept { return width_; }
   int height() const noexcept { return height_; }
-  int textureWidth() const noexcept { return tex_width_; }
-  int textureHeight() const noexcept { return tex_height_; }
   float uvMaxX() const noexcept {
     if (tex_width_ <= 0) return 1.0f;
     if (width_ < tex_width_ && width_ > 1) {
@@ -68,7 +65,6 @@ class CudaD3D11Texture {
     }
     return static_cast<float>(height_) / static_cast<float>(tex_height_);
   }
-  uint64_t allocationCount() const noexcept { return alloc_count_; }
   bool valid() const noexcept { return srv_ != nullptr && width_ > 0 && height_ > 0; }
   size_t cudaStagingBytes() const noexcept {
     return d_staging_ != nullptr ? (staging_pixels_ * sizeof(uchar4)) : 0u;
@@ -84,7 +80,6 @@ class CudaD3D11Texture {
   int height_ = 0;
   int tex_width_ = 0;
   int tex_height_ = 0;
-  uint64_t alloc_count_ = 0;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx_;
@@ -136,7 +131,6 @@ class D3D11Host {
   ProcessVramInfo queryProcessVram() const noexcept;
   float dpiScale() const noexcept { return dpi_scale_; }
   bool vsync() const noexcept { return vsync_; }
-  void setVsync(bool enabled) noexcept { vsync_ = enabled; }
 
   static std::filesystem::path pickFolder(HWND owner, const wchar_t* title);
   static std::filesystem::path pickOpenFile(HWND owner, const wchar_t* title,

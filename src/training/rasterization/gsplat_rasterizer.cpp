@@ -195,14 +195,6 @@ namespace geosun::splat::training {
             }
         };
 
-        bool use_deterministic_projection() {
-            static const bool enabled = []() {
-                const char* v = std::getenv("GSPLAT_DETERMINISTIC");
-                return v != nullptr && v[0] != '\0' && v[0] != '0';
-            }();
-            return enabled;
-        }
-
         struct GsplatThreadLocalCaches {
             PinnedDeviceFloats staging;
             core::Tensor K;
@@ -772,8 +764,7 @@ namespace geosun::splat::training {
             };
 
             auto phase_arena = std::make_shared<RasterizerPhaseArena>(
-                arena.get_allocator(frame_id, "gsplat.phase_arena"), fwd_stream,
-                std::getenv("GSPLAT_PHASE_POISON") != nullptr);
+                arena.get_allocator(frame_id, "gsplat.phase_arena"));
             phase_arena->begin_phase(RasterizerPhaseArena::Phase::Forward, 0);
             auto make_fwd_oom_error = [](const size_t bytes) {
                 return geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
@@ -811,7 +802,7 @@ namespace geosun::splat::training {
             bool skip_projection = false;
             bool vis_gids_direct_in_cache = false;
             bool profile_fwd_started = false;
-            const bool use_compact_proj = (C == 1 && N > 0 && !use_deterministic_projection());
+            const bool use_compact_proj = (C == 1 && N > 0);
 
             float precomp_fisheye_max_angle = -1.0f;
             if (dist_on_host &&
@@ -1012,56 +1003,6 @@ namespace geosun::splat::training {
                 gsplat_thread_caches.vis_nnz_peak.observe(nnz);
                 buf_n = std::max<uint32_t>(nnz, 1u);
                 skip_projection = true;
-            } else if (C == 1 && N > 0) {
-                gsplat_lfs::GutSubstageProfiler::instance().begin_fwd(N, fwd_stream);
-                profile_fwd_started = true;
-                vis_gids_ptr_out = reinterpret_cast<int32_t*>(
-                    phase_alloc_fwd(static_cast<size_t>(N) * sizeof(int32_t)));
-                auto* vis_mask_ptr = reinterpret_cast<uint8_t*>(
-                    phase_alloc_fwd(static_cast<size_t>(N) * sizeof(uint8_t)));
-                auto* d_nnz_ptr = reinterpret_cast<uint32_t*>(
-                    phase_alloc_fwd(sizeof(uint32_t)));
-                const size_t cub_ws_bytes = gsplat_lfs::query_vis_select_workspace_bytes(N, fwd_stream);
-                void* cub_ws_ptr = phase_alloc_fwd(std::max<size_t>(cub_ws_bytes, size_t{1}));
-
-                {
-                    gsplat_lfs::GutProfScope prof_proj(gsplat_lfs::GutProfStage::ProjUT, fwd_stream);
-                    gsplat_lfs::projection_ut_3dgs_cull_and_select(
-                        means_ptr, quats_ptr, scales_ptr, opacities_ptr,
-                        shutter_viewmats_ptr ? shutter_viewmats_ptr : viewmat_ptr,
-                        shutter_viewmats_ptr ? shutter_viewmats_ptr + 16 : nullptr,
-                        K_ptr, N, image_width, image_height,
-                        eps2d, near_plane, far_plane, radius_clip, calc_compensations,
-                        camera_model, ut_params, shutter_type,
-                        radial_ptr, tangential_ptr, thin_prism_ptr,
-                        vis_mask_ptr, vis_gids_ptr_out, d_nnz_ptr,
-                        cub_ws_ptr, cub_ws_bytes, fwd_stream);
-                }
-
-                if (!gsplat_thread_caches.h_nnz_pinned) {
-                    LFS_CUDA_CHECK(cudaMallocHost(&gsplat_thread_caches.h_nnz_pinned, 2u * sizeof(uint32_t)));
-                }
-                if (!gsplat_thread_caches.nnz_event) {
-                    LFS_CUDA_CHECK(cudaEventCreateWithFlags(&gsplat_thread_caches.nnz_event, cudaEventDisableTiming));
-                }
-                *gsplat_thread_caches.h_nnz_pinned = std::numeric_limits<uint32_t>::max();
-                LFS_CUDA_CHECK_MSG(
-                    cudaMemcpyAsync(gsplat_thread_caches.h_nnz_pinned, d_nnz_ptr, sizeof(uint32_t),
-                                    cudaMemcpyDeviceToHost, fwd_stream),
-                    "gsplat forward vis count D2H");
-                LFS_CUDA_CHECK_MSG(
-                    cudaEventRecord(gsplat_thread_caches.nnz_event, fwd_stream),
-                    "gsplat forward vis count event");
-                launch_deferred_aux();
-                nnz = wait_pinned_scalar_with_event<uint32_t>(
-                    gsplat_thread_caches.h_nnz_pinned,
-                    std::numeric_limits<uint32_t>::max(),
-                    gsplat_thread_caches.nnz_event,
-                    "gsplat forward vis count sync");
-                LFS_ASSERT(nnz <= N);
-
-                buf_n = std::max<uint32_t>(nnz, 1u);
-                phase_arena->rewind(align256(static_cast<size_t>(buf_n) * sizeof(int32_t)));
             }
             launch_deferred_aux();
 
@@ -1368,24 +1309,9 @@ namespace geosun::splat::training {
             const bool track_vis_gids = (C == 1 && N > 0 && tile_width == 0 && tile_height == 0 && vis_gids_ptr_out != nullptr);
             core::Tensor step_vis_gids;
             if (track_vis_gids && nnz > 0) {
+                LFS_ASSERT_MSG(vis_gids_direct_in_cache,
+                               "gsplat forward compact projection must write vis_gids directly into cache");
                 auto& cached_vis = gsplat_thread_caches.vis_gids;
-                if (!vis_gids_direct_in_cache) {
-                    if (!cached_vis.is_valid() || cached_vis.numel() < nnz) {
-                        const size_t new_cap = std::max<size_t>(
-                            nnz, cached_vis.is_valid() ? (cached_vis.numel() * 5) / 4 : 0);
-                        cached_vis = core::Tensor::empty({new_cap}, core::Device::CUDA, core::DataType::Int32);
-                    }
-                    cached_vis.sync_to_stream(fwd_stream);
-                    if (cached_vis.stream() != fwd_stream) {
-                        cached_vis.set_stream(fwd_stream);
-                    }
-                    LFS_CUDA_CHECK_MSG(
-                        cudaMemcpyAsync(cached_vis.ptr<int32_t>(), vis_gids_ptr_out,
-                                        static_cast<size_t>(nnz) * sizeof(int32_t),
-                                        cudaMemcpyDeviceToDevice, fwd_stream),
-                        "gsplat forward copy vis_gids");
-                    ++gsplat_thread_caches.vis_gids_generation;
-                }
                 step_vis_gids = cached_vis.slice(0, 0, nnz);
                 step_vis_gids.set_stream(fwd_stream);
             }
@@ -1580,7 +1506,7 @@ namespace geosun::splat::training {
         if (!ctx.phase_arena) {
             auto& arena = core::GlobalArenaManager::instance().get_arena();
             ctx.phase_arena = std::make_shared<RasterizerPhaseArena>(
-                arena.get_allocator(ctx.frame_id, "gsplat.loss_backward"), ctx.stream);
+                arena.get_allocator(ctx.frame_id, "gsplat.loss_backward"));
         }
         ctx.phase_arena->begin_phase(RasterizerPhaseArena::Phase::Loss, 0);
         return ctx.phase_arena->allocator(RasterizerPhaseArena::Phase::Loss);
@@ -1611,7 +1537,11 @@ namespace geosun::splat::training {
         if (gs_dispatched != global_shutter) {
             return false;
         }
-        if (ctx.channels > 8u || (ctx.tile_size % 8u) != 0u ||
+        if (ctx.render_mode == GsplatRenderMode::BAND ||
+            ctx.render_mode == GsplatRenderMode::D ||
+            ctx.render_mode == GsplatRenderMode::ED ||
+            (ctx.channels != 3u && ctx.channels != 4u && ctx.channels != 8u) ||
+            (ctx.tile_size % 8u) != 0u ||
             ctx.camera_model == CameraModelType::ORTHO ||
             ctx.means2d_ptr == nullptr || ctx.conics_ptr == nullptr || ctx.radii_ptr == nullptr) {
             return false;
@@ -1619,7 +1549,7 @@ namespace geosun::splat::training {
         if (ctx.channels == 8u && has_extra_depth && !value_only_geometry_grad) {
             return false;
         }
-        return gsplat_lfs::use_splat_backward_env();
+        return true;
     }
 
     void gsplat_rasterize_backward(
@@ -1650,9 +1580,6 @@ namespace geosun::splat::training {
         if (out_mrnf_fused_applied != nullptr) {
             *out_mrnf_fused_applied = false;
         }
-        if (ctx.render_mode == GsplatRenderMode::BAND) {
-            throw std::invalid_argument("gsplat_rasterize_backward: BAND render mode is forward-only");
-        }
 
         // Get arena for temporary allocations
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -1665,6 +1592,15 @@ namespace geosun::splat::training {
                                         : (core::getCurrentCUDAStream()
                                                ? core::getCurrentCUDAStream()
                                                : ctx.means.stream());
+        if (ctx.render_mode == GsplatRenderMode::BAND ||
+            ctx.render_mode == GsplatRenderMode::D ||
+            ctx.render_mode == GsplatRenderMode::ED) {
+            arena.end_frame(ctx.frame_id, stream);
+            throw std::invalid_argument(
+                ctx.render_mode == GsplatRenderMode::BAND
+                    ? "gsplat_rasterize_backward: BAND render mode is forward-only"
+                    : "gsplat_rasterize_backward: depth-only (D/ED) render modes are forward-only");
+        }
         try {
             auto arena_allocator = arena.get_allocator(ctx.frame_id, "gsplat.backward");
             if (ctx.phase_arena) {
@@ -2546,8 +2482,7 @@ namespace geosun::splat::training {
                 shares.set_stream(stream);
             }
 
-            // Isect/flatten ids stay in the TLS VMM cache for the next forward.
-            // Arena still ends with the frame.
+            // Release the frame's arena allocations (including retained isect/flatten prefixes).
             arena.end_frame(ctx.frame_id, stream);
         } catch (...) {
             arena.end_frame(ctx.frame_id, stream);

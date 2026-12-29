@@ -38,9 +38,6 @@ namespace gsplat_lfs {
         const float* unit_rays = nullptr;
         // Optional LPT work-order array (C == 1).
         const int32_t* tile_order = nullptr;
-        // Optional bounded arena scratch for Split-K heavy-tile forward (C == 1).
-        void* splitk_scratch = nullptr;
-        size_t splitk_scratch_bytes = 0;
         // True when tile_keys32 bits 24..31 hold exact 8-bit 4x8 hit masks
         // (bit 24 + 2*sub_bit + half_y) written by 1-warp forward pruning.
         bool tile_keys32_exact_4x8 = false;

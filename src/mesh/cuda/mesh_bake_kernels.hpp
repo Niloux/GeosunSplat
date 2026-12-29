@@ -106,20 +106,6 @@ namespace geosun::splat::mesh::cuda {
         float* dst_chw_lin,
         cudaStream_t stream = nullptr);
 
-    // Applies two-pass separable depth-aware bilateral low-pass filter on planar CHW [3, H, W] linear RGB.
-    // Strictly excludes non-Keep pixels (Sky & Ignore) and stops across |d_q - d_p| > cutoff * sigma_d.
-    // `tmp_chw` must hold at least 3 * width * height floats.
-    void bilateral_low_pass_masked_gpu(
-        const float* src_chw_lin,
-        const float* median_depth_hw,
-        const std::uint8_t* mask_hw,
-        int width,
-        int height,
-        const BilateralLowPassParams& params,
-        float* tmp_chw,
-        float* dst_chw_low,
-        cudaStream_t stream = nullptr);
-
     // Computes depth-aware bilateral low-pass simultaneously for BOTH photo and splat linear RGB
     // at integer downscale factor `low_scale` (>= 1). Output/scratch grids have shape
     // `low_w = (width + low_scale - 1) / low_scale`, `low_h = (height + low_scale - 1) / low_scale`.

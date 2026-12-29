@@ -106,7 +106,6 @@ namespace geosun::splat::gui {
         [[nodiscard]] bool isOsgb() const noexcept { return active_kind_ == MeshAssetKind::Osgb; }
         [[nodiscard]] bool isOverlayLayer() const noexcept { return is_overlay_layer_; }
         [[nodiscard]] glm::dvec3 sceneOrigin() const noexcept { return scene_origin_; }
-        [[nodiscard]] float sceneDiag() const noexcept { return scene_diag_; }
         [[nodiscard]] MeshAssetInfo info() const;
         [[nodiscard]] const D3D11MeshRenderer& renderer() const noexcept { return renderer_; }
         [[nodiscard]] std::size_t gpuMemoryBytes() const noexcept { return renderer_.total_gpu_bytes(); }

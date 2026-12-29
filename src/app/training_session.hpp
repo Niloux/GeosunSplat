@@ -482,7 +482,6 @@ namespace geosun::splat::app {
         TrainingSession(const TrainingSession&) = delete;
         TrainingSession& operator=(const TrainingSession&) = delete;
 
-        bool initializeRuntime(std::string& error_out);
         void shutdown();
 
         bool loadConfigJson(const std::filesystem::path& path, std::string& error_out);
@@ -590,7 +589,6 @@ namespace geosun::splat::app {
         bool startTraining(std::string& error_out);
         void pauseTraining();
         void requestStopTraining();
-        void stopTraining();
         bool resetTraining(std::string& error_out);
         bool clearScene(std::string& error_out);
         [[nodiscard]] bool isStopping() const noexcept { return stop_in_progress_.load(std::memory_order_acquire); }
@@ -618,8 +616,6 @@ namespace geosun::splat::app {
         std::shared_ptr<geosun::splat::core::Camera> getCoreCameraByUid(int uid);
 
         bool startExport(const ExportRequest& request, std::string& error_out);
-        bool startExportPly(const std::filesystem::path& path, std::string& error_out);
-        bool startExportSog(const std::filesystem::path& path, std::string& error_out);
         bool saveCheckpoint(const std::filesystem::path& path, std::string& error_out);
         static constexpr size_t kAsyncCkptMinFreeRamBytes = 1ULL << 30;
         static constexpr size_t kAsyncCkptChunkSlackBytes = 128ULL << 20;
@@ -736,7 +732,6 @@ namespace geosun::splat::app {
             const geosun::splat::core::PointCloud* pc,
             const geosun::splat::core::Scene* scene);
 
-        bool runtime_ready_ = false;
         geosun::splat::core::param::TrainingParameters params_;
         std::unique_ptr<geosun::splat::core::Scene> scene_;
         std::unique_ptr<geosun::splat::training::Trainer> trainer_;

@@ -25,9 +25,6 @@
 
 namespace geosun::splat::io {
 
-    inline constexpr std::array<std::string_view, 2> TRANSFORMS_DATASET_MARKERS = {
-        "transforms.json", "transforms_train.json"};
-
     namespace detail {
         inline constexpr size_t CANCEL_POLL_INTERVAL = 64;
 
@@ -161,58 +158,6 @@ namespace geosun::splat::io {
     inline bool safe_is_regular_file(const std::filesystem::path& path) {
         std::error_code ec;
         return geosun::splat::core::native_fs::is_regular_file(path, ec);
-    }
-
-    struct OpfProjectLookup {
-        std::filesystem::path path;
-        size_t match_count = 0;
-
-        [[nodiscard]] bool found() const noexcept { return !path.empty() && match_count == 1; }
-        [[nodiscard]] bool ambiguous() const noexcept { return match_count > 1; }
-    };
-
-    namespace detail {
-        [[nodiscard]] inline bool has_opf_extension(const std::filesystem::path& path) {
-            return normalize_lookup_key(path.extension()) == ".opf";
-        }
-
-        [[nodiscard]] inline OpfProjectLookup scan_direct_opf_files(const std::filesystem::path& dir) {
-            OpfProjectLookup result;
-            if (!safe_is_directory(dir))
-                return result;
-
-            std::error_code ec;
-            for (std::filesystem::directory_iterator it(geosun::splat::core::native_fs::traversal_path(dir), ec), end;
-                 !ec && it != end; it.increment(ec)) {
-                std::error_code file_ec;
-                if (!it->is_regular_file(file_ec) || file_ec)
-                    continue;
-                const auto entry = geosun::splat::core::native_fs::entry_path(dir, it->path());
-                const auto filename = geosun::splat::core::path_to_utf8(entry.filename());
-                if (filename.starts_with("._"))
-                    continue;
-                if (has_opf_extension(entry)) {
-                    ++result.match_count;
-                    if (result.match_count == 1) {
-                        result.path = entry;
-                    } else {
-                        result.path.clear();
-                    }
-                }
-            }
-            return result;
-        }
-    } // namespace detail
-
-    // Locate an OPF project file from a direct .opf file path or a directory containing a .opf file.
-    [[nodiscard]] inline OpfProjectLookup find_opf_project_file(const std::filesystem::path& path) {
-        if (safe_is_regular_file(path)) {
-            if (detail::has_opf_extension(path)) {
-                return OpfProjectLookup{.path = path, .match_count = 1};
-            }
-            return {};
-        }
-        return detail::scan_direct_opf_files(path);
     }
 
     // Case-insensitive file finding
@@ -445,14 +390,6 @@ namespace geosun::splat::io {
         detail::ascii_lower_inplace(ext);
 
         return std::find(image_extensions.begin(), image_extensions.end(), ext) != image_extensions.end();
-    }
-
-    inline std::string strip_extension(const std::string& filename) {
-        auto last_dot = filename.find_last_of('.');
-        if (last_dot == std::string::npos) {
-            return filename; // No extension found
-        }
-        return filename.substr(0, last_dot);
     }
 
     // Pre-scanned directory cache for fast case-insensitive mask lookups.
@@ -763,134 +700,16 @@ namespace geosun::splat::io {
                 return {};
             return rel;
         }
-
-        [[nodiscard]] inline std::filesystem::path external_sidecar_relative_path(
-            const std::filesystem::path& norm_image) {
-            std::filesystem::path external("_external");
-            if (norm_image.has_root_name()) {
-                std::string component;
-                for (const char ch : geosun::splat::core::path_to_generic_utf8(norm_image.root_name())) {
-                    if (ch == '/' || ch == '\\') {
-                        if (!component.empty()) {
-                            external /= geosun::splat::core::utf8_to_path(component);
-                            component.clear();
-                        }
-                    } else if (ch != ':' && ch != '?' && ch != '*') {
-                        component.push_back(ch);
-                    }
-                }
-                if (!component.empty())
-                    external /= geosun::splat::core::utf8_to_path(component);
-            }
-            if (norm_image.has_relative_path())
-                external /= norm_image.relative_path();
-            else if (!norm_image.filename().empty())
-                external /= norm_image.filename();
-            return external;
-        }
     } // namespace detail
 
-    // Canonical relative path shared by prior/sidecar generation and lookup, taking
-    // pre-normalized absolute directory roots (see normalize_absolute_dir_path):
-    // 1) relative to norm_images_dir when inside it,
-    // 2) relative to norm_dataset_root when inside the dataset outside norm_images_dir,
-    // 3) under "_external/<absolute path>" when outside norm_dataset_root so distinct files never collide.
-    // Because "_external/" keys on the resolved absolute source path, moving external photos to a
-    // different location changes their key and causes priors to be regenerated under the new path
-    // unless moved to match (unique basenames still fall back to the existing sidecar).
-    [[nodiscard]] inline std::filesystem::path sidecar_relative_path_normalized(
-        const std::filesystem::path& image_path,
-        const std::filesystem::path& norm_dataset_root,
-        const std::filesystem::path& norm_images_dir = {}) {
-        if (image_path.empty())
-            return {};
-
-        const auto norm_image = detail::normalize_absolute_file_path(image_path);
-        if (auto rel = detail::strictly_relative_to(norm_image, norm_images_dir); !rel.empty())
-            return rel;
-        if (auto rel = detail::strictly_relative_to(norm_image, norm_dataset_root); !rel.empty())
-            return rel;
-        return detail::external_sidecar_relative_path(norm_image);
-    }
-
-    [[nodiscard]] inline std::filesystem::path sidecar_relative_path(
-        const std::filesystem::path& image_path,
-        const std::filesystem::path& dataset_root,
-        const std::filesystem::path& images_dir = {}) {
-        return sidecar_relative_path_normalized(
-            image_path,
-            normalize_absolute_dir_path(dataset_root),
-            normalize_absolute_dir_path(images_dir));
-    }
-
-    // Resolves a sidecar using pre-normalized directory roots: checks exact matches along
-    // the shared canonical relative path (and suffix subpaths below leading dataset folders)
-    // before falling back to image_name.
-    [[nodiscard]] inline FileLookupResult lookup_sidecar_normalized(
-        const SidecarDirCache& cache,
-        const std::filesystem::path& image_path,
-        const std::string& image_name,
-        const std::filesystem::path& norm_dataset_root,
-        const std::filesystem::path& norm_images_dir = {}) {
-        if (!cache.has_dirs())
-            return {};
-
-        if (!image_path.empty()) {
-            auto relative = sidecar_relative_path_normalized(
-                image_path, norm_dataset_root, norm_images_dir);
-            if (!relative.empty()) {
-                if (auto result = cache.lookup_exact(geosun::splat::core::path_to_utf8(relative)); result.found())
-                    return result;
-
-                static const std::filesystem::path kExternal("_external");
-                if (*relative.begin() != kExternal) {
-                    // Sidecars can mirror either the dataset root or a suffix below leading image folders.
-                    while (std::distance(relative.begin(), relative.end()) > 2) {
-                        relative = relative.lexically_relative(*relative.begin());
-                        if (relative.empty())
-                            break;
-                        if (auto result = cache.lookup_exact(geosun::splat::core::path_to_utf8(relative)); result.found())
-                            return result;
-                    }
-                }
-            }
-        }
-
-        return cache.lookup(image_name);
-    }
-
-    [[nodiscard]] inline FileLookupResult lookup_sidecar(
-        const SidecarDirCache& cache,
-        const std::filesystem::path& image_path,
-        const std::string& image_name,
-        const std::filesystem::path& dataset_root,
-        const std::filesystem::path& images_dir = {}) {
-        if (!cache.has_dirs())
-            return {};
-        return lookup_sidecar_normalized(
-            cache,
-            image_path,
-            image_name,
-            normalize_absolute_dir_path(dataset_root),
-            normalize_absolute_dir_path(images_dir));
-    }
-
-    // Returns true for existing regular dataset manifest files (transforms.json, project.opf, etc.).
-    [[nodiscard]] inline bool is_dataset_manifest_file(const std::filesystem::path& path) {
-        if (!safe_is_regular_file(path))
-            return false;
-        const auto ext = detail::normalize_lookup_key(path.extension());
-        return ext == ".json" || ext == ".opf";
-    }
-
-    // Resolves a dataset directory or manifest file (such as transforms.json or project.opf) to its root directory.
+    // Resolves a dataset directory or file path to its root directory.
     [[nodiscard]] inline std::filesystem::path resolve_dataset_root(const std::filesystem::path& data_path) {
         if (data_path.empty())
             return {};
         auto root = normalize_absolute_dir_path(data_path);
         const auto ext = detail::normalize_lookup_key(root.extension());
         if (safe_is_regular_file(root) ||
-            (!safe_is_directory(root) && (ext == ".json" || ext == ".opf"))) {
+            (!safe_is_directory(root) && ext == ".json")) {
             root = normalize_dir_path(root.parent_path());
         }
         return root;
@@ -1065,12 +884,7 @@ namespace geosun::splat::io {
                                            const std::filesystem::path& images_path = {}) {
         static constexpr const char* const IMAGE_FOLDERS[] = {"images", "images_4", "images_2", "images_8", "input", "rgb"};
 
-        std::filesystem::path search_root = base_path;
-        if (safe_is_regular_file(base_path) && detail::has_opf_extension(base_path)) {
-            search_root = base_path.parent_path();
-            if (search_root.empty())
-                search_root = ".";
-        }
+        const std::filesystem::path search_root = base_path;
 
         DatasetInfo info;
         info.base_path = search_root;

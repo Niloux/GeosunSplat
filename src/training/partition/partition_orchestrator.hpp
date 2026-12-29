@@ -93,7 +93,6 @@ namespace geosun::splat::training::partition {
         std::size_t min_cameras_per_block = 16u;
 
         // Stage-2 per-block training controls (Stage-1 full appearance stack is frozen read-only)
-        bool enable_frozen_proxy = true;
         std::size_t max_proxy_splats = 500'000u;
         float seam_guard_band_m = 2.0f;
         float seam_guard_max_sigma_m = 0.25f;
@@ -215,8 +214,7 @@ namespace geosun::splat::training::partition {
     // sub-grid samples for empty-coarse tiles preserving each tile's true point-count weight.
     void reweight_density_samples_with_init_shards(
         const io::InitShardIndex& init_shards,
-        std::vector<DensitySample>& density_samples,
-        std::vector<glm::dvec3>& scene_sample_pts);
+        std::vector<DensitySample>& density_samples);
 
     // Estimates total partition scene splats with ROI fraction scaling (clamped to [0.05, 1.0]) on c_geom.
     [[nodiscard]] std::size_t estimate_partition_scene_splats(

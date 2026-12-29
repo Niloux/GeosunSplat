@@ -620,7 +620,6 @@ namespace geosun::splat::training::partition {
                     const bool raw_z_ok =
                         (span_z >= config.z_split_min_span_m) &&
                         (span_z >= 2.0 * floor_h) &&
-                        (over_budget || want_more_by_count) &&
                         ((min_xy <= 2.5 * min_ext) || (span_z >= 0.45 * min_xy));
                     if (raw_z_ok) {
                         if (const auto occ_z = compute_occupied_z_bounds(lf, combined, geom_sample_count);
@@ -981,7 +980,6 @@ namespace geosun::splat::training::partition {
                 return std::unexpected("Invalid world bounds in partition plan");
             }
 
-            bool any_missing_neighbors = false;
             for (const auto& bj : root.at("blocks")) {
                 if (!bj.is_object() ||
                     !bj.contains("id") || !bj.at("id").is_string() ||
@@ -1041,29 +1039,25 @@ namespace geosun::splat::training::partition {
                       b.halo_min.z <= b.halo_max.z)) {
                     return std::unexpected("Invalid block entry in partition plan");
                 }
-                if (bj.contains("neighbors")) {
-                    const auto& nj = bj.at("neighbors");
-                    if (!nj.is_array() || nj.size() != 6u) {
-                        return std::unexpected("Invalid block neighbors in partition plan");
-                    }
-                    for (std::size_t k = 0; k < 6u; ++k) {
-                        if (!nj[k].is_boolean()) {
-                            return std::unexpected("Invalid block neighbor flag type in partition plan");
-                        }
-                    }
-                    b.has_neighbor_x_neg = nj[0].get<bool>();
-                    b.has_neighbor_x_pos = nj[1].get<bool>();
-                    b.has_neighbor_y_neg = nj[2].get<bool>();
-                    b.has_neighbor_y_pos = nj[3].get<bool>();
-                    b.has_neighbor_z_neg = nj[4].get<bool>();
-                    b.has_neighbor_z_pos = nj[5].get<bool>();
-                } else {
-                    any_missing_neighbors = true;
+                if (!bj.contains("neighbors")) {
+                    return std::unexpected("Missing block neighbors in partition plan");
                 }
+                const auto& nj = bj.at("neighbors");
+                if (!nj.is_array() || nj.size() != 6u) {
+                    return std::unexpected("Invalid block neighbors in partition plan");
+                }
+                for (std::size_t k = 0; k < 6u; ++k) {
+                    if (!nj[k].is_boolean()) {
+                        return std::unexpected("Invalid block neighbor flag type in partition plan");
+                    }
+                }
+                b.has_neighbor_x_neg = nj[0].get<bool>();
+                b.has_neighbor_x_pos = nj[1].get<bool>();
+                b.has_neighbor_y_neg = nj[2].get<bool>();
+                b.has_neighbor_y_pos = nj[3].get<bool>();
+                b.has_neighbor_z_neg = nj[4].get<bool>();
+                b.has_neighbor_z_pos = nj[5].get<bool>();
                 plan.blocks.push_back(std::move(b));
-            }
-            if (any_missing_neighbors) {
-                populate_neighbor_flags(plan.blocks);
             }
             const std::uint64_t expected = compute_partition_plan_hash(plan);
             if (plan.plan_hash != expected) {

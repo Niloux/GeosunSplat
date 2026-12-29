@@ -20,33 +20,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 
 namespace geosun::splat::training::joint_adam {
 
     inline constexpr int kBlockSize = 32;
-    inline constexpr int kLegacyBlockSizeV3 = 256;
     inline constexpr float kEps = 1e-15f;
-
-    [[nodiscard]] inline bool stochastic_rounding_enabled() noexcept {
-        static const bool enabled = [] {
-#ifdef _WIN32
-            char* raw = nullptr;
-            std::size_t len = 0;
-            if (_dupenv_s(&raw, &len, "GSPLAT_ADAM_SR") != 0 || raw == nullptr) {
-                return true;
-            }
-            const bool result = (raw[0] != '0');
-            std::free(raw);
-            return result;
-#else
-            const char* v = std::getenv("GSPLAT_ADAM_SR");
-            return v == nullptr || v[0] != '0';
-#endif
-        }();
-        return enabled;
-    }
 
     // Host mirror of sr_uniform01 in joint_adam_codec.cuh.
     [[nodiscard]] inline float host_sr_uniform01(const std::uint64_t key, const std::uint32_t seed) noexcept {
@@ -260,13 +239,6 @@ namespace geosun::splat::training::joint_adam {
 
     using Codec16 = Codec<16>;
     using Codec8 = Codec<8>;
-
-    /// Hand-computed optimizer B/splat for SH3 joint codec (large-N limit, no pad waste):
-    /// non-SH 14 cells × 4 B = 56; SH 48 swizzled cells × 2 B = 96; bounds ≪ 1 → ~152.
-    /// (Unpadded K×3=45 SH cells would be ~146.)
-    inline constexpr std::size_t kOptimBpsJointSh3 = 152;
-    /// Legacy uint8 + per-primitive scales.
-    inline constexpr std::size_t kOptimBpsLegacySh3 = 172;
 
 } // namespace geosun::splat::training::joint_adam
 

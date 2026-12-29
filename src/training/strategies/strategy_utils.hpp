@@ -43,9 +43,6 @@ namespace geosun::splat::training {
         geosun::splat::core::SplatData* splat_;
     };
 
-    // Initialize Gaussians (move to GPU, pre-allocate capacity, etc.)
-    void initialize_gaussians(geosun::splat::core::SplatData& splat_data, int max_cap = 0);
-
     // Create optimizer for splat data
     std::unique_ptr<AdamOptimizer> create_optimizer(
         geosun::splat::core::SplatData& splat_data,
@@ -135,8 +132,6 @@ namespace geosun::splat::training {
     [[nodiscard]] size_t tensor_pool_reserved_high_bytes();
     // Same for the pool's peak use, which frame probes restart.
     [[nodiscard]] size_t tensor_pool_used_high_bytes();
-    // Starts both peaks over from what the pool holds now, so the next run reports its own.
-    void restart_tensor_pool_high_marks();
 
     // Logs (once per 1% of model growth) that VRAM granted fewer new
     // Gaussians than the strategy requested.
@@ -182,13 +177,6 @@ namespace geosun::splat::training {
     [[nodiscard]] geosun::splat::core::Tensor roi_share_sampling_weights(
         const AdamOptimizer& optimizer,
         const geosun::splat::core::Tensor& weights);
-
-    // Returns the fused MCMC-style dead mask:
-    // opacity <= min_opacity OR ||rotation||^2 < 1e-8.
-    geosun::splat::core::Tensor compute_dead_mask_from_opacity_and_rotation(
-        const geosun::splat::core::Tensor& opacities,
-        const geosun::splat::core::Tensor& rotations,
-        float min_opacity);
 
     // Returns a mask for rows whose quaternion magnitude is near zero:
     // ||rotation||^2 < 1e-8.

@@ -37,8 +37,6 @@ namespace geosun::splat::training {
         using geosun::splat::core::Tensor;
         namespace sky = geosun::splat::training::background_sh;
 
-        constexpr std::uint32_t kLegacyFormatVersion = 1;
-        constexpr std::uint32_t kFormatVersionV2 = 2;
         constexpr std::uint32_t kFormatVersion = 3;
         constexpr int kMaxCubemapRes = 256;
         constexpr double kPi = 3.14159265358979323846;
@@ -1273,29 +1271,6 @@ namespace geosun::splat::training {
                                               use_cube ? cubemap_res_ : 0);
     }
 
-    void BackgroundSH::build_lower_hemisphere_solid_mask(
-        const geosun::splat::core::Camera& camera,
-        const BackgroundSHMask& mask,
-        Tensor& out,
-        const float max_el_sin) const {
-        const auto view = sky_camera(camera);
-        const auto height = static_cast<size_t>(view.height);
-        const auto width = static_cast<size_t>(view.width);
-        const geosun::splat::core::TensorShape shape{height, width};
-        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-        if (!out.is_valid() || out.device() != Device::CUDA || out.shape() != shape ||
-            out.dtype() != DataType::UInt8 || !out.is_contiguous()) {
-            out = Tensor::empty(shape, Device::CUDA, DataType::UInt8);
-        }
-        make_home(out, stream);
-        camera.world_view_transform().sync_to_stream(stream);
-        Tensor mask_storage;
-        const auto kernel_mask = sky_mask(&mask, height, width, mask_storage, stream);
-        kernels::launch_background_sh_lower_hemisphere_solid_mask(
-            view, kernel_mask, up_axis_[0], up_axis_[1], up_axis_[2], max_el_sin,
-            out.ptr<uint8_t>(), stream);
-    }
-
     void BackgroundSH::backward(const geosun::splat::core::Camera& camera, const Tensor& grad_image, const Tensor& alpha,
                                 const BackgroundSHMask* mask) {
         const auto view = sky_camera(camera);
@@ -1505,14 +1480,6 @@ namespace geosun::splat::training {
         return {static_cast<float>(frame.e2.x), static_cast<float>(frame.e2.y), static_cast<float>(frame.e2.z)};
     }
 
-    void BackgroundSH::set_sky_support_mask(const std::vector<uint8_t>& grid) {
-        LFS_ASSERT_MSG(grid.size() == static_cast<size_t>(kParallaxBins),
-                       "sky support mask must be [32, 64]");
-        sky_support_ = u8_cuda_tensor(
-            grid,
-            {static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)});
-    }
-
     std::vector<float> BackgroundSH::coefficient_values() const {
         auto all = values_.to_vector();
         all.resize(static_cast<size_t>(3 * num_coeffs()));
@@ -1560,18 +1527,6 @@ namespace geosun::splat::training {
         return all;
     }
 
-    void BackgroundSH::set_cubemap_residual_values(const std::vector<float>& residuals) {
-        LFS_ASSERT_MSG(cubemap_res_ > 0, "sky cubemap is disabled");
-        const auto r = static_cast<size_t>(cubemap_res_);
-        const size_t n = 6 * r * r * 3;
-        LFS_ASSERT_MSG(residuals.size() == n, "sky cubemap residuals must be [6, R, R, 3]");
-        std::vector<float> all(3 * n, 0.0f);
-        std::copy(residuals.begin(), residuals.end(), all.begin());
-        cubemap_values_ = Tensor::from_vector(all, {3, 6, r, r, 3}, Device::CUDA);
-        if (!cubemap_grad_.is_valid() || cubemap_grad_.shape() != geosun::splat::core::TensorShape{6, r, r, 3})
-            cubemap_grad_ = Tensor::zeros({6, r, r, 3}, Device::CUDA, DataType::Float32);
-    }
-
     void BackgroundSH::serialize(std::ostream& os) const {
         write_value(os, kFormatVersion);
         write_value(os, static_cast<std::int32_t>(degree_));
@@ -1597,7 +1552,7 @@ namespace geosun::splat::training {
 
     BackgroundSH::DecodedRecord BackgroundSH::deserialize_record(std::istream& is) {
         const auto version = read_value<std::uint32_t>(is, "sky format version");
-        if (version != kLegacyFormatVersion && version != kFormatVersionV2 && version != kFormatVersion)
+        if (version != kFormatVersion)
             throw std::runtime_error("unsupported sky format version " + std::to_string(version));
         const auto degree = read_value<std::int32_t>(is, "sky degree");
         if (degree < 0 || degree > kMaxDegree)
@@ -1652,49 +1607,45 @@ namespace geosun::splat::training {
         int cubemap_res = 0;
         Tensor cubemap_values_cpu;
         Tensor sky_support_cpu;
-        if (version >= kFormatVersionV2) {
-            cubemap_res = read_value<std::int32_t>(is, "sky cubemap resolution");
-            if (cubemap_res < 0 || cubemap_res > kMaxCubemapRes)
-                throw std::runtime_error("sky cubemap resolution is out of range");
-            if (cubemap_res > 0) {
-                Tensor cube_values;
-                is >> cube_values;
-                if (!is)
-                    throw std::runtime_error("sky cubemap values are cut short");
-                const auto r = static_cast<size_t>(cubemap_res);
-                if (cube_values.dtype() != DataType::Float32 ||
-                    cube_values.shape() != geosun::splat::core::TensorShape{3, 6, r, r, 3}) {
-                    throw std::runtime_error("sky cubemap values do not match resolution");
-                }
-                cubemap_values_cpu = cube_values.cpu().contiguous();
-                const float* const cvals = cubemap_values_cpu.ptr<float>();
-                const size_t cube_slice = 6 * r * r * 3;
-                for (size_t i = 0; i < 3 * cube_slice; ++i) {
-                    if (!std::isfinite(cvals[i]))
-                        throw std::runtime_error("sky cubemap contains non-finite values");
-                }
-                for (size_t i = 0; i < cube_slice; ++i) {
-                    if (cvals[2 * cube_slice + i] < 0.0f)
-                        throw std::runtime_error("sky cubemap second moment contains negative values");
-                }
+        cubemap_res = read_value<std::int32_t>(is, "sky cubemap resolution");
+        if (cubemap_res < 0 || cubemap_res > kMaxCubemapRes)
+            throw std::runtime_error("sky cubemap resolution is out of range");
+        if (cubemap_res > 0) {
+            Tensor cube_values;
+            is >> cube_values;
+            if (!is)
+                throw std::runtime_error("sky cubemap values are cut short");
+            const auto r = static_cast<size_t>(cubemap_res);
+            if (cube_values.dtype() != DataType::Float32 ||
+                cube_values.shape() != geosun::splat::core::TensorShape{3, 6, r, r, 3}) {
+                throw std::runtime_error("sky cubemap values do not match resolution");
+            }
+            cubemap_values_cpu = cube_values.cpu().contiguous();
+            const float* const cvals = cubemap_values_cpu.ptr<float>();
+            const size_t cube_slice = 6 * r * r * 3;
+            for (size_t i = 0; i < 3 * cube_slice; ++i) {
+                if (!std::isfinite(cvals[i]))
+                    throw std::runtime_error("sky cubemap contains non-finite values");
+            }
+            for (size_t i = 0; i < cube_slice; ++i) {
+                if (cvals[2 * cube_slice + i] < 0.0f)
+                    throw std::runtime_error("sky cubemap second moment contains negative values");
             }
         }
-        if (version >= kFormatVersion) {
-            const auto has_support = read_value<std::uint8_t>(is, "sky support flag");
-            if (has_support > 1u)
-                throw std::runtime_error("sky support flag is invalid");
-            if (has_support == 1u) {
-                Tensor support_values;
-                is >> support_values;
-                if (!is)
-                    throw std::runtime_error("sky support mask is cut short");
-                if (support_values.dtype() != DataType::UInt8 ||
-                    support_values.shape() !=
-                        geosun::splat::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)}) {
-                    throw std::runtime_error("sky support mask has invalid shape or dtype");
-                }
-                sky_support_cpu = support_values.cpu().contiguous();
+        const auto has_support = read_value<std::uint8_t>(is, "sky support flag");
+        if (has_support > 1u)
+            throw std::runtime_error("sky support flag is invalid");
+        if (has_support == 1u) {
+            Tensor support_values;
+            is >> support_values;
+            if (!is)
+                throw std::runtime_error("sky support mask is cut short");
+            if (support_values.dtype() != DataType::UInt8 ||
+                support_values.shape() !=
+                    geosun::splat::core::TensorShape{static_cast<size_t>(kParallaxElBins), static_cast<size_t>(kParallaxAzBins)}) {
+                throw std::runtime_error("sky support mask has invalid shape or dtype");
             }
+            sky_support_cpu = support_values.cpu().contiguous();
         }
 
         return {.degree = degree,

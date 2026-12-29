@@ -423,11 +423,6 @@ namespace geosun::splat::training {
         const geosun::splat::core::Tensor& rendered_alpha,
         const geosun::splat::core::Tensor& eval_mask = {});
 
-    [[nodiscard]] std::optional<float> mean_normal_angle_deg(
-        const geosun::splat::core::Tensor& rendered_normal,
-        const geosun::splat::core::Tensor& prior_normal,
-        const geosun::splat::core::Tensor& rendered_alpha);
-
     struct DepthAbsRelSample {
         float u = 0.0f;
         float v = 0.0f;

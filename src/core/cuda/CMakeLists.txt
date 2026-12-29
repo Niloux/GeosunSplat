@@ -3,7 +3,7 @@
 
 # ============================================================================
 # gsplat_core_cuda - Unified CUDA library for core module
-# Contains: Memory Arena, Lanczos Resize, Core Kernels (kmeans, morton)
+# Contains: Memory Arena, Lanczos Resize, Core Kernels
 # This library is PRIVATE to the core module
 # ============================================================================
 
@@ -20,7 +20,6 @@ add_library(gsplat_core_cuda STATIC ${GSPLAT_CORE_CUDA_SOURCES})
 
 target_include_directories(gsplat_core_cuda
     PUBLIC
-        ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_BINARY_DIR}/include
         ${CUDAToolkit_INCLUDE_DIRS}

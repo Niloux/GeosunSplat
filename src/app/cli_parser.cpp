@@ -10,28 +10,16 @@
 #include "core/path_utils.hpp"
 #include "product_identity.hpp"
 
-#ifdef GSPLAT_ENABLE_MESH
-#include "mesh/mesh_settings.hpp"
-#ifndef GSPLAT_DELIVERY_MODE
-#include "core/environment.hpp"
-#endif
-
-#include <glm/glm.hpp>
-
 #include <algorithm>
 #include <cctype>
-#include <charconv>
-#include <cmath>
 #include <format>
-#include <optional>
 #include <string>
 #include <string_view>
 
 namespace geosun::splat::app {
-
     namespace {
 
-        [[nodiscard]] std::string mesh_to_lower_ascii(std::string_view text) {
+        [[nodiscard]] std::string to_lower_ascii(std::string_view text) {
             std::string out(text);
             for (char& ch : out) {
                 ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -39,7 +27,7 @@ namespace geosun::splat::app {
             return out;
         }
 
-        [[nodiscard]] std::string_view mesh_trim_view(std::string_view text) {
+        [[nodiscard]] std::string_view trim_view(std::string_view text) {
             while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
                 text.remove_prefix(1);
             }
@@ -49,43 +37,12 @@ namespace geosun::splat::app {
             return text;
         }
 
-        [[nodiscard]] bool mesh_has_ply_extension(const std::filesystem::path& path) {
-            return mesh_to_lower_ascii(core::path_to_utf8(path.extension())) == ".ply";
-        }
-
-        [[nodiscard]] std::expected<int, std::string> mesh_parse_nonnegative_int(
-            const std::string_view flag,
-            const std::string_view raw) {
-            int val = 0;
-            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val);
-            if (raw.empty() || ec != std::errc{} || ptr != raw.data() + raw.size() || val < 0) {
-                return std::unexpected(std::format("Invalid non-negative integer for {}", flag));
-            }
-            return val;
-        }
-
 #ifndef GSPLAT_DELIVERY_MODE
-        [[nodiscard]] std::expected<float, std::string> mesh_parse_nonnegative_float(
-            const std::string_view flag,
-            std::string_view raw) {
-            raw = mesh_trim_view(raw);
-            if (raw.starts_with('+')) {
-                raw.remove_prefix(1);
-            }
-            float val = 0.0f;
-            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val);
-            if (raw.empty() || ec != std::errc{} || ptr != raw.data() + raw.size() ||
-                !std::isfinite(val) || val < 0.0f) {
-                return std::unexpected(std::format("Invalid non-negative number for {}", flag));
-            }
-            return val;
-        }
-
-        [[nodiscard]] bool mesh_parse_log_level(
+        [[nodiscard]] bool parse_log_level(
             const std::string_view level_str,
             core::LogLevel& level,
             std::string& error) {
-            const std::string normalized = mesh_to_lower_ascii(level_str);
+            const std::string normalized = to_lower_ascii(level_str);
             if (normalized == "trace")
                 level = core::LogLevel::Trace;
             else if (normalized == "debug")
@@ -112,9 +69,61 @@ namespace geosun::splat::app {
         }
 #endif
 
+    } // namespace
+} // namespace geosun::splat::app
+
+#ifdef GSPLAT_ENABLE_MESH
+#include "mesh/mesh_settings.hpp"
+#ifndef GSPLAT_DELIVERY_MODE
+#include "core/environment.hpp"
+#endif
+
+#include <glm/glm.hpp>
+
+#include <charconv>
+#include <cmath>
+#include <optional>
+
+namespace geosun::splat::app {
+
+    namespace {
+
+        [[nodiscard]] bool mesh_has_ply_extension(const std::filesystem::path& path) {
+            return to_lower_ascii(core::path_to_utf8(path.extension())) == ".ply";
+        }
+
+        [[nodiscard]] std::expected<int, std::string> mesh_parse_nonnegative_int(
+            const std::string_view flag,
+            const std::string_view raw) {
+            int val = 0;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val);
+            if (raw.empty() || ec != std::errc{} || ptr != raw.data() + raw.size() || val < 0) {
+                return std::unexpected(std::format("Invalid non-negative integer for {}", flag));
+            }
+            return val;
+        }
+
+#ifndef GSPLAT_DELIVERY_MODE
+        [[nodiscard]] std::expected<float, std::string> mesh_parse_nonnegative_float(
+            const std::string_view flag,
+            std::string_view raw) {
+            raw = trim_view(raw);
+            if (raw.starts_with('+')) {
+                raw.remove_prefix(1);
+            }
+            float val = 0.0f;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val);
+            if (raw.empty() || ec != std::errc{} || ptr != raw.data() + raw.size() ||
+                !std::isfinite(val) || val < 0.0f) {
+                return std::unexpected(std::format("Invalid non-negative number for {}", flag));
+            }
+            return val;
+        }
+#endif
+
         [[nodiscard]] std::expected<mesh::MeshOutputFormat, std::string> mesh_parse_format(
             const std::string_view raw) {
-            const std::string lower = mesh_to_lower_ascii(mesh_trim_view(raw));
+            const std::string lower = to_lower_ascii(trim_view(raw));
             if (lower == "osgb") {
                 return mesh::MeshOutputFormat::Osgb;
             }
@@ -129,7 +138,7 @@ namespace geosun::splat::app {
 
         [[nodiscard]] std::expected<mesh::MeshQualityPreset, std::string> mesh_parse_quality(
             const std::string_view raw) {
-            const std::string lower = mesh_to_lower_ascii(mesh_trim_view(raw));
+            const std::string lower = to_lower_ascii(trim_view(raw));
             if (lower == "fast") {
                 return mesh::MeshQualityPreset::Fast;
             }
@@ -155,7 +164,7 @@ namespace geosun::splat::app {
                     return std::unexpected(std::format(
                         "Invalid --osgb-origin '{}'. Expected x,y,z", raw));
                 }
-                std::string_view token = mesh_trim_view(rest.substr(0, comma));
+                std::string_view token = trim_view(rest.substr(0, comma));
                 if (token.starts_with('+')) {
                     token.remove_prefix(1);
                 }
@@ -480,19 +489,15 @@ namespace geosun::splat::app {
 #ifndef GSPLAT_DELIVERY_MODE
             {
                 auto level = core::LogLevel::Info;
-                auto env_level = core::environment::value("GSPLAT_LOG_LEVEL");
-                if (const auto geosun_level = core::environment::value("GEOSUN_LOG_LEVEL")) {
-                    env_level = geosun_level;
-                }
-                if (env_level) {
+                if (const auto env_level = core::environment::value("GSPLAT_LOG_LEVEL")) {
                     std::string err;
-                    if (!mesh_parse_log_level(*env_level, level, err)) {
+                    if (!parse_log_level(*env_level, level, err)) {
                         return std::unexpected(err);
                     }
                 }
                 if (opt_log_level.has_value()) {
                     std::string err;
-                    if (!mesh_parse_log_level(*opt_log_level, level, err)) {
+                    if (!parse_log_level(*opt_log_level, level, err)) {
                         return std::unexpected(err);
                     }
                 }
@@ -588,24 +593,6 @@ namespace geosun::splat::app {
 namespace geosun::splat::app {
 
     namespace {
-
-        [[nodiscard]] std::string to_lower_ascii(std::string_view text) {
-            std::string out(text);
-            for (char& ch : out) {
-                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            }
-            return out;
-        }
-
-        [[nodiscard]] std::string_view trim_view(std::string_view text) {
-            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-                text.remove_prefix(1);
-            }
-            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-                text.remove_suffix(1);
-            }
-            return text;
-        }
 
         [[nodiscard]] std::filesystem::path absolute_input_path(const std::string& raw) {
             std::error_code ec;
@@ -907,7 +894,6 @@ namespace geosun::splat::app {
         if (cli_iter) {
             policy_opts.explicit_iterations = static_cast<size_t>(*cli_iter);
             params->cli_iterations_set = true;
-            params->cli_step_values_set = true;
         }
         if (cli_max_cap) {
             policy_opts.explicit_max_cap = *cli_max_cap;
@@ -1045,7 +1031,6 @@ namespace geosun::splat::app {
             OptimizationCliBinding{"--no-exposure-correction", "Combine a per-photo exposure/white-balance model with a local residual grid", &default_bool<&OptParams::use_exposure_correction>, true},
             OptimizationCliBinding{"--no-calibration-correction", "Fits a small, smooth warp to every training photo that absorbs what the calibration missed (rolling shutter, stabilization, focus breathing, a slightly wrong pose)", &default_bool<&OptParams::calibration_correction>, true},
             OptimizationCliBinding{"--eval", "Run evaluation at specified steps", &default_bool<&OptParams::enable_eval>},
-            OptimizationCliBinding{"--keep-all-checkpoints", "Keep every saved training checkpoint. By default, each new checkpoint replaces the previous one.", &default_bool<&OptParams::keep_all_checkpoints>},
             OptimizationCliBinding{"--eval-all", "Train on every image and evaluate all of them; no image is held out", &default_bool<&OptParams::eval_all>},
             OptimizationCliBinding{"--eval-flip", "Also compute FLIP per evaluated image and save its error map next to the evaluation images", &default_bool<&OptParams::eval_flip>},
             OptimizationCliBinding{"--eval-mask", "Scores only part of each evaluated image using a mask folder (masks:<folder>); training is not affected", &default_string<&OptParams::eval_mask>, false, ". Sources: masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); none clears a mask stored in a resumed checkpoint"},
@@ -1065,37 +1050,11 @@ namespace geosun::splat::app {
                                binding->default_display(defaults));
         }
 
-        std::string to_lower_ascii(std::string s) {
-            std::ranges::transform(s, s.begin(), [](const unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            return s;
-        }
-
-        bool detect_headless_alias(const char* const argv0) {
-            if (argv0 == nullptr || argv0[0] == '\0') {
-                return false;
-            }
-            const auto stem = to_lower_ascii(
-                geosun::splat::core::path_to_utf8(geosun::splat::core::utf8_to_path(argv0).stem()));
-            return stem == "geosun_3dgs_train" || stem == "geosunsplat_headless" || stem == "lfs_train";
-        }
-
         std::filesystem::path absolute_input_path(const std::string& value) {
             const auto path = geosun::splat::core::utf8_to_path(value);
             std::error_code error;
             auto absolute = std::filesystem::absolute(path, error);
             return error ? path : absolute.lexically_normal();
-        }
-
-        std::string_view trim_view(std::string_view value) {
-            constexpr std::string_view whitespace = " \t\n\r\v\f";
-            const auto first = value.find_first_not_of(whitespace);
-            if (first == std::string_view::npos) {
-                return {};
-            }
-            const auto last = value.find_last_not_of(whitespace);
-            return value.substr(first, last - first + 1);
         }
 
         std::expected<std::vector<size_t>, std::string> parse_iteration_list(
@@ -1229,33 +1188,6 @@ namespace geosun::splat::app {
             return parse_bg_rgb_color(trimmed);
         }
 
-        bool parse_log_level(const std::string& level_str, geosun::splat::core::LogLevel& level, std::string& error) {
-            const std::string normalized = to_lower_ascii(level_str);
-            if (normalized == "trace")
-                level = geosun::splat::core::LogLevel::Trace;
-            else if (normalized == "debug")
-                level = geosun::splat::core::LogLevel::Debug;
-            else if (normalized == "info")
-                level = geosun::splat::core::LogLevel::Info;
-            else if (normalized == "perf" || normalized == "performance")
-                level = geosun::splat::core::LogLevel::Performance;
-            else if (normalized == "warn" || normalized == "warning")
-                level = geosun::splat::core::LogLevel::Warn;
-            else if (normalized == "error")
-                level = geosun::splat::core::LogLevel::Error;
-            else if (normalized == "critical")
-                level = geosun::splat::core::LogLevel::Critical;
-            else if (normalized == "off")
-                level = geosun::splat::core::LogLevel::Off;
-            else {
-                error = std::format(
-                    "Invalid log level '{}'. Use: trace, debug, info, perf, warn, error, critical, off",
-                    level_str);
-                return false;
-            }
-            return true;
-        }
-
         std::optional<geosun::splat::core::param::OutputFormat> parse_export_format(const std::string& str) {
             using geosun::splat::core::param::OutputFormat;
             const std::string lower = to_lower_ascii(str);
@@ -1362,11 +1294,9 @@ namespace geosun::splat::app {
             }
 
             ParsedCli out;
-            out.invoked_as_headless_alias = detect_headless_alias(args.front().c_str());
 
-            const std::string description = out.invoked_as_headless_alias
-                                                ? GSPLAT_PRODUCT_NAME " (headless trainer) — CUDA training for 3D Gaussian Splatting.\n"
-                                                : GSPLAT_PRODUCT_NAME " — CUDA 3D Gaussian Splatting trainer & viewer.\n";
+            const std::string description =
+                GSPLAT_PRODUCT_NAME " — CUDA 3D Gaussian Splatting trainer & viewer.\n";
             const std::string epilog =
                 "\nEXAMPLES:\n"
                 "  GeosunSplat\n"
@@ -1377,9 +1307,9 @@ namespace geosun::splat::app {
                 "\nNOTE:\n"
                 "  Granular training hyperparameters are configured via --config <json> or the GUI panel.\n"
                 "\nENVIRONMENT:\n"
-                "  GSPLAT_LOG_LEVEL / GEOSUN_LOG_LEVEL        Set log level (trace/debug/info/perf/warn/error)\n"
-                "  GSPLAT_LOG_DIR                             Override directory for session and crash logs\n"
-                "  GSPLAT_LPIPS_WEIGHTS / GEOSUN_LPIPS_WEIGHTS  Path to LPIPS weights (.lfw)\n";
+                "  GSPLAT_LOG_LEVEL        Set log level (trace/debug/info/perf/warn/error)\n"
+                "  GSPLAT_LOG_DIR          Override directory for session and crash logs\n"
+                "  GSPLAT_LPIPS_WEIGHTS    Path to LPIPS weights (.lfw)\n";
 
             ::args::ArgumentParser parser(description, epilog);
             parser.helpParams.width = 240;
@@ -1570,9 +1500,6 @@ namespace geosun::splat::app {
             ::args::Flag no_save_eval_images(
                 eval_group, "no_save_eval_images",
                 "Disable saving of evaluation comparison images (default: enabled)", {"no-save-eval-images"});
-            ::args::Flag keep_all_checkpoints(
-                eval_group, "enabled",
-                optimization_cli_help("--keep-all-checkpoints"), {"keep-all-checkpoints"});
             ::args::ValueFlag<std::string> profile_window(
                 eval_group, "START:STOP",
                 "cudaProfilerStart/Stop window [START, STOP); enables per-iter NVTX ranges", {"profile-window"});
@@ -1658,13 +1585,9 @@ namespace geosun::splat::app {
             // Resolve logger configuration (applied by the executable after early exits and output_path resolution)
             {
                 auto level = geosun::splat::core::LogLevel::Info;
-                auto env_level = geosun::splat::core::environment::value("GSPLAT_LOG_LEVEL");
-                if (const auto geosun_level = geosun::splat::core::environment::value("GEOSUN_LOG_LEVEL")) {
-                    env_level = geosun_level;
-                }
-                if (env_level) {
+                if (const auto env_level = geosun::splat::core::environment::value("GSPLAT_LOG_LEVEL")) {
                     std::string err;
-                    if (!parse_log_level(std::string(*env_level), level, err)) {
+                    if (!parse_log_level(*env_level, level, err)) {
                         return std::unexpected(err);
                     }
                 }
@@ -1791,9 +1714,6 @@ namespace geosun::splat::app {
                 }
                 resolved_view_path = std::move(*view_res);
             }
-            if (!resolved_view_path.empty()) {
-                params->view_paths.push_back(resolved_view_path);
-            }
 
             const bool has_output_flag = output_path && !::args::get(output_path).empty();
             std::filesystem::path resolved_output_path;
@@ -1802,8 +1722,7 @@ namespace geosun::splat::app {
             }
 
             const bool is_eval_only = eval_only_model && !::args::get(eval_only_model).empty();
-            const bool is_headless =
-                !gui_available || out.invoked_as_headless_alias || bool(headless) || is_eval_only;
+            const bool is_headless = !gui_available || bool(headless) || is_eval_only;
             if (is_headless && !resolved_view_path.empty()) {
                 return std::unexpected("--view cannot be used in headless mode");
             }
@@ -2012,7 +1931,6 @@ namespace geosun::splat::app {
                 const bool steps_scaler_present = cli_option_present({"--steps-scaler"});
                 if (steps_scaler_present) {
                     opt.steps_scaler = ::args::get(steps_scaler);
-                    opt.image_count_scaler = 1.0f;
                 }
                 opt.apply_step_scaling();
 
@@ -2020,8 +1938,6 @@ namespace geosun::splat::app {
                 const std::optional<size_t> cli_iterations_val =
                     iterations_present ? std::optional<size_t>(::args::get(iterations)) : std::nullopt;
                 params->cli_iterations_set = iterations_present;
-                params->cli_step_values_set =
-                    iterations_present || (eval_steps_val && !eval_steps_val->empty());
 
                 if (resize_factor) {
                     ds.resize_factor = ::args::get(resize_factor);
@@ -2078,7 +1994,6 @@ namespace geosun::splat::app {
                 }
                 opt.headless = is_headless;
                 if (no_save_eval_images) opt.enable_save_eval_images = false;
-                if (keep_all_checkpoints) opt.keep_all_checkpoints = true;
                 if (parsed_bg_mode) opt.bg_mode = *parsed_bg_mode;
                 if (parsed_bg_color) {
                     opt.bg_color = *parsed_bg_color;
@@ -2149,7 +2064,6 @@ namespace geosun::splat::app {
                             try {
                                 opt.steps_scaler = 1.0f;
                                 opt = opt.scaled_to_iterations(*cli_iterations_val);
-                                opt.image_count_scaler = 1.0f;
                             } catch (const std::exception& e) {
                                 return std::unexpected(std::format("Invalid iteration schedule: {}", e.what()));
                             }
@@ -2171,8 +2085,6 @@ namespace geosun::splat::app {
                 note_opt("steps_scaler", steps_scaler_present);
                 note_opt("export_background", bool(export_background) || bool(no_export_background));
                 note_opt("crop_to_cropbox", bool(crop));
-                note_opt("profile_start_iter", parsed_profile_start.has_value());
-                note_opt("profile_stop_iter", parsed_profile_stop.has_value());
                 note_opt("use_exposure_correction", bool(no_exposure_correction));
                 note_opt("calibration_correction", bool(no_calibration_correction));
                 note_opt("enable_eval", bool(enable_eval) || bool(eval_all) || is_eval_only);
@@ -2187,7 +2099,6 @@ namespace geosun::splat::app {
                          eval_mask_report_val.has_value() || (eval_mask_val && eval_mask_val->empty()));
                 note_opt("headless", bool(headless));
                 note_opt("enable_save_eval_images", bool(no_save_eval_images));
-                note_opt("keep_all_checkpoints", bool(keep_all_checkpoints));
                 note_opt("bg_mode", parsed_bg_mode.has_value());
                 note_opt("bg_color", parsed_bg_color.has_value());
                 note_opt("eval_steps", eval_steps_val && !eval_steps_val->empty());

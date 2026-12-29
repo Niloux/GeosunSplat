@@ -128,18 +128,14 @@ namespace {
         EXPECT_FLOAT_EQ(ga[2], 0.0f); // Transition Keep (192): no opacity barrier
         EXPECT_NEAR(ga[3], -(solid_scale / 4.0f) * (1.0f / 0.25f + 10.0f * (0.98f - 0.25f)), 1e-5f); // Solid Keep (255): pushes alpha -> 1
 
-        // Check clamping at alpha <= 0.05 (max slope -20 minus hinge term) and solid_override_mask path.
+        // Check clamping at alpha <= 0.05 (max slope -20 minus hinge term).
         const auto alpha_low = Tensor::from_vector({0.01f, 0.01f, 0.01f, 0.01f}, {H, W}, Device::CUDA);
-        const std::vector<uint8_t> legacy_mask_host{0, 128, 255, 255};
-        const std::vector<uint8_t> override_host{0, 0, 0, 1};
-        const auto legacy_mask = tensor_from_u8(legacy_mask_host, {H, W});
-        const auto override_mask = tensor_from_u8(override_host, {H, W});
-        const auto pen_ov = geosun::splat::training::losses::fuse_mask_opacity_penalty(
-            ws, alpha_low, legacy_mask, Tensor{}, 1.0f, sky_scale, true, true, solid_scale, override_mask);
+        const auto pen_low = geosun::splat::training::losses::fuse_mask_opacity_penalty(
+            ws, alpha_low, mask_u8, Tensor{}, 1.0f, sky_scale, true, true, solid_scale);
         cudaDeviceSynchronize();
-        const auto ga_ov = pen_ov.grad_alpha.cpu().to_vector();
-        EXPECT_FLOAT_EQ(ga_ov[2], 0.0f);
-        EXPECT_NEAR(ga_ov[3], -(solid_scale / 4.0f) * (20.0f + 10.0f * (0.98f - 0.01f)), 1e-5f);
+        const auto ga_low = pen_low.grad_alpha.cpu().to_vector();
+        EXPECT_FLOAT_EQ(ga_low[2], 0.0f);
+        EXPECT_NEAR(ga_low[3], -(solid_scale / 4.0f) * (20.0f + 10.0f * (0.98f - 0.01f)), 1e-5f);
 
         // At alpha=0.99 (>= 0.98), hinge term is zero: pure -log(a) loss & -1/a gradient.
         {
@@ -185,7 +181,7 @@ namespace {
         auto error_map = Tensor::full({H, W}, 0.25f, Device::CUDA);
 
         geosun::splat::training::kernels::launch_add_solid_alpha_error_u8(
-            alpha.ptr<float>(), mask_u8.ptr<uint8_t>(), nullptr,
+            alpha.ptr<float>(), mask_u8.ptr<uint8_t>(),
             error_map.ptr<float>(), H, W, 0.5f, nullptr);
         cudaDeviceSynchronize();
 
@@ -220,7 +216,7 @@ namespace {
         auto error_map = Tensor::zeros({H, W}, Device::CUDA);
 
         geosun::splat::training::kernels::launch_add_solid_alpha_error_u8(
-            alpha.ptr<float>(), mask_u8.ptr<uint8_t>(), nullptr,
+            alpha.ptr<float>(), mask_u8.ptr<uint8_t>(),
             error_map.ptr<float>(), H, W, 0.5f, nullptr);
         cudaDeviceSynchronize();
 
@@ -260,35 +256,6 @@ namespace {
         EXPECT_FLOAT_EQ(w[1], 0.05f); // Sky
         EXPECT_FLOAT_EQ(w[2], 0.05f); // Transition Keep
         EXPECT_FLOAT_EQ(w[3], 1.0f);  // Solid Keep keeps full ROI weight on unrendered hole
-    }
-
-    TEST(SkyboxBoundaryTest, BuildLowerHemisphereSolidMaskMarksGroundKeepOnly) {
-        using namespace geosun::splat::core;
-        constexpr int W = 16;
-        constexpr int H = 16;
-        auto cam = make_pinhole_camera(W, H, 8.0f);
-
-        geosun::splat::training::BackgroundSHConfig cfg{};
-        cfg.cubemap_res = 0;
-        geosun::splat::training::BackgroundSH sky(0, cfg);
-        sky.set_prior_anchor({0.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f});
-
-        std::vector<uint8_t> mask_host(static_cast<size_t>(H * W), 255);
-        mask_host[2 * W + 8] = 128;  // upper hemisphere sky
-        mask_host[14 * W + 4] = 128; // lower hemisphere sky (e.g. reflection)
-        const auto mask_cuda = tensor_from_u8(mask_host, {static_cast<size_t>(H), static_cast<size_t>(W)});
-        geosun::splat::training::BackgroundSHMask bg_mask{.mask = mask_cuda, .segment_and_ignore = true};
-
-        Tensor solid_out;
-        sky.build_lower_hemisphere_solid_mask(cam, bg_mask, solid_out, -0.05f);
-        cudaDeviceSynchronize();
-
-        const auto solid_vec = solid_out.cpu().to_vector_uint8();
-        ASSERT_EQ(solid_vec.size(), static_cast<size_t>(H * W));
-        EXPECT_EQ(solid_vec[2 * W + 8], 0u);  // upper sky -> 0
-        EXPECT_EQ(solid_vec[4 * W + 8], 0u);  // upper keep -> 0
-        EXPECT_EQ(solid_vec[14 * W + 4], 0u); // lower sky -> 0
-        EXPECT_EQ(solid_vec[14 * W + 8], 1u); // lower keep -> 1
     }
 
     TEST(SkyboxBoundaryTest, FillMaskedImagePrefersForegroundOverCloserSkyForIgnorePixels) {

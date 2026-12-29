@@ -648,64 +648,6 @@ namespace gsplat_lfs {
         LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.gather_band_counts");
     }
 
-    __global__ void fill_isect_sentinels_kernel(
-        int64_t* __restrict__ isect_ids,
-        int32_t* __restrict__ flatten_ids,
-        const int64_t n,
-        const int64_t sentinel_key) {
-        const int64_t idx = static_cast<int64_t>(cg::this_grid().thread_rank());
-        if (idx >= n) {
-            return;
-        }
-        isect_ids[idx] = sentinel_key;
-        flatten_ids[idx] = -1;
-    }
-
-    void launch_fill_isect_sentinels_kernel(
-        int64_t* isect_ids,
-        int32_t* flatten_ids,
-        int64_t n,
-        int64_t sentinel_key,
-        cudaStream_t stream) {
-        if (n <= 0) {
-            return;
-        }
-        dim3 threads(256);
-        dim3 grid(static_cast<unsigned>((n + 255) / 256));
-        fill_isect_sentinels_kernel<<<grid, threads, 0, stream>>>(
-            isect_ids, flatten_ids, n, sentinel_key);
-        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.fill_isect_sentinels");
-    }
-
-    __global__ void fill_isect_sentinels_u32_kernel(
-        uint32_t* __restrict__ isect_keys32,
-        int32_t* __restrict__ flatten_ids,
-        const int64_t n,
-        const uint32_t sentinel_key) {
-        const int64_t idx = static_cast<int64_t>(cg::this_grid().thread_rank());
-        if (idx >= n) {
-            return;
-        }
-        isect_keys32[idx] = sentinel_key;
-        flatten_ids[idx] = -1;
-    }
-
-    void launch_fill_isect_sentinels_u32_kernel(
-        uint32_t* isect_keys32,
-        int32_t* flatten_ids,
-        int64_t n,
-        uint32_t sentinel_key,
-        cudaStream_t stream) {
-        if (n <= 0) {
-            return;
-        }
-        dim3 threads(256);
-        dim3 grid(static_cast<unsigned>((n + 255) / 256));
-        fill_isect_sentinels_u32_kernel<<<grid, threads, 0, stream>>>(
-            isect_keys32, flatten_ids, n, sentinel_key);
-        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.fill_isect_sentinels_u32");
-    }
-
     __global__ void fill_isect_sentinels_tail_kernel(
         const int64_t* __restrict__ d_n_isects,
         int64_t* __restrict__ isect_ids,

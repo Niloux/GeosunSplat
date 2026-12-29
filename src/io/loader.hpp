@@ -39,21 +39,6 @@ namespace geosun::splat::io {
     using ProgressCallback = std::function<void(float percentage, const std::string& message)>;
     using CancelCallback = std::function<bool()>;
 
-    // Dataset type enum
-    enum class DatasetType {
-        Unknown,
-        COLMAP,
-        Transforms,
-        OPF
-    };
-
-    // Centralize dataset enum
-    enum class CentralizeDataset {
-        Off,
-        ByPointCloud,
-        ByCameras
-    };
-
     // Public types that clients need
     struct LoadOptions {
         int resize_factor = -1;
@@ -69,7 +54,6 @@ namespace geosun::splat::io {
         // Export needs every splat, including the leaves of a streamed RAD.
         // Other formats already load their complete payload.
         bool full_detail = false;
-        CentralizeDataset centralize = CentralizeDataset::Off;
         ProgressCallback progress = nullptr;
         CancelCallback cancel_requested = nullptr;
     };
@@ -95,22 +79,6 @@ namespace geosun::splat::io {
         std::shared_ptr<PointCloud> point_cloud;
     };
 
-    enum class ImportWorldOriginProvenance : std::uint8_t {
-        None,
-        CentralizeByPointCloud,
-        CentralizeByCameras,
-        User,
-        Import,
-    };
-
-    struct ImportGeoreference {
-        std::optional<std::string> crs;
-        std::array<double, 3> world_origin{};
-        double world_unit_scale = 1.0;
-        ImportWorldOriginProvenance world_origin_provenance =
-            ImportWorldOriginProvenance::None;
-    };
-
     struct LoadResult {
         std::variant<std::shared_ptr<SplatData>, LoadedScene> data;
         Tensor scene_center;
@@ -118,10 +86,6 @@ namespace geosun::splat::io {
         std::string loader_used;
         std::chrono::milliseconds load_time{0};
         std::vector<std::string> warnings;
-        std::optional<ImportGeoreference> georeference;
-        std::optional<std::vector<std::uint8_t>> license_bytes;
-        // Keep legacy editable SplatData storage; comparisons draw these as points.
-        bool point_cloud_source = false;
     };
 
     /**
@@ -138,30 +102,6 @@ namespace geosun::splat::io {
         static std::unique_ptr<Loader> create();
 
         /**
-         * @brief Quick check if path contains a dataset (vs single file like PLY)
-         * @param path Directory or file to check
-         * @return true if dataset, false if single file or not loadable
-         */
-        static bool isDatasetPath(const std::filesystem::path& path);
-
-        /**
-         * @brief Check if path is a COLMAP sparse reconstruction folder
-         * @param path Directory to check
-         * @return true if directory contains cameras.bin/txt and images.bin/txt
-         *
-         * This can detect sparse COLMAP folders for camera-only imports
-         * (where images folder may not exist).
-         */
-        static bool isColmapSparsePath(const std::filesystem::path& path);
-
-        /**
-         * @brief Determine the type of dataset at the given path
-         * @param path Directory or file to check
-         * @return DatasetType enum value
-         */
-        static DatasetType getDatasetType(const std::filesystem::path& path);
-
-        /**
          * @brief Load data from any supported format
          * @param path File or directory to load
          * @param options Loading options
@@ -170,25 +110,6 @@ namespace geosun::splat::io {
         [[nodiscard]] virtual Result<LoadResult> load(
             const std::filesystem::path& path,
             const LoadOptions& options = {}) = 0;
-
-        /**
-         * @brief Check if a path can be loaded
-         * @param path File or directory to check
-         * @return true if the path can be loaded
-         */
-        virtual bool canLoad(const std::filesystem::path& path) const = 0;
-
-        /**
-         * @brief Get list of supported formats
-         * @return Human-readable list of supported formats
-         */
-        virtual std::vector<std::string> getSupportedFormats() const = 0;
-
-        /**
-         * @brief Get list of supported file extensions
-         * @return List of extensions (e.g., ".ply", ".json")
-         */
-        virtual std::vector<std::string> getSupportedExtensions() const = 0;
 
         virtual ~Loader() = default;
     };

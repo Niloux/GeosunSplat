@@ -38,7 +38,6 @@ namespace geosun::splat::app {
         int min_sm,
         std::optional<int> requested_device = std::nullopt);
     void install_image_loader(bool use_cpu_memory);
-    void initialize_training_runtime();
     [[nodiscard]] std::optional<std::filesystem::path> lpips_weights_from_environment();
     [[nodiscard]] std::function<std::optional<geosun::splat::core::nn::WeightFile>()> make_lpips_weights_preparer();
     void configure_lpips_preparer(geosun::splat::training::Trainer& trainer,
@@ -47,6 +46,6 @@ namespace geosun::splat::app {
     [[nodiscard]] std::expected<void, std::string> normalize_loaded_training_parameters(
         geosun::splat::core::param::TrainingParameters& params,
         bool apply_step_scaling = true);
-    [[noreturn]] void teardown_and_exit(int exit_code, bool clean_exit);
+    [[noreturn]] void teardown_and_exit(int exit_code);
 
 } // namespace geosun::splat::app

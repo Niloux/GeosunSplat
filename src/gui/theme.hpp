@@ -60,10 +60,10 @@ inline ImU32 u32(const ImVec4& c) { return ImGui::ColorConvertFloat4ToU32(c); }
 
 enum class IconType {
   Folder, File, Play, Pause, Stop, Reset, Camera, Prev, Next, Home, Export,
-  Check, Terminal, SplitView, SidebarLeft, SidebarRight, Save, Search, Eye, WinMinimize, WinMaximize,
+  Terminal, SidebarRight, Save, Search, Eye, WinMinimize, WinMaximize,
   WinRestore, WinClose, ChevronDown, ChevronRight, Sliders, Layers, Box, Copy,
-  Trash, Keyboard, CompareSplit, CompareGrid, CompareBlend, Info, Close, Locate,
-  Sun, Sparkles, Chart, Shield, Command, Zen, Cpu,
+  Trash, Keyboard, Close, Locate,
+  Sun, Sparkles, Chart, Shield, Zen, Cpu,
 };
 
 struct MilestoneTick {
@@ -145,8 +145,6 @@ bool segmentedToggle(
     const bool* enabled_flags = nullptr,
     const char* const* disabled_tooltips = nullptr,
     float total_width = 0.0f);
-float segmentedToggle2Width(const char* label_a, const char* label_b);
-bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx);
 
 bool searchInput(
     const char* id,
@@ -171,7 +169,6 @@ void milestoneProgressBar(
 void kpiTile(const char* label, const char* value, ImFont* mono_font, const ImVec4& value_col, float width);
 std::string formatCount(int64_t n);
 
-void sectionLabel(const char* text);
 void statusBadge(const char* label, const ImVec4& color);
 
 std::string_view cameraBasename(std::string_view name) noexcept;

@@ -53,7 +53,6 @@ namespace {
             auto res = geosun::splat::app::parse_cli(2, argv, true);
             ASSERT_TRUE(res.has_value());
             EXPECT_EQ(res->mode, geosun::splat::app::AppMode::Version);
-            EXPECT_FALSE(res->invoked_as_headless_alias);
             EXPECT_FALSE(geosun::splat::core::Logger::get().is_ready());
         }
 
@@ -86,7 +85,6 @@ namespace {
             auto res = geosun::splat::app::parse_cli(1, argv, true);
             ASSERT_TRUE(res.has_value());
             EXPECT_EQ(res->mode, geosun::splat::app::AppMode::Gui);
-            EXPECT_FALSE(res->invoked_as_headless_alias);
         }
 
         {
@@ -203,7 +201,6 @@ namespace {
                 {"iterations", 12000},
                 {"use_depth_loss", false},
                 {"color_variance_weight", 0.09},
-                {"vis_opacity_entropy_reg", 0.55},
                 {"gut_vis_opacity_entropy_reg", 0.25},
                 {"sky_nullspace_reg", 0.075},
             };
@@ -228,7 +225,6 @@ namespace {
             EXPECT_FALSE(res->params->optimization.use_depth_loss);
             EXPECT_TRUE(res->params->optimization.use_normal_loss);
             EXPECT_FLOAT_EQ(res->params->optimization.color_variance_weight, 0.09f);
-            EXPECT_FLOAT_EQ(res->params->optimization.vis_opacity_entropy_reg, 0.55f);
             EXPECT_FLOAT_EQ(res->params->optimization.gut_vis_opacity_entropy_reg, 0.25f);
             EXPECT_FLOAT_EQ(res->params->optimization.sky_nullspace_reg, 0.075f);
             EXPECT_EQ(res->params->optimization.max_cap, 2'600'000);
@@ -745,15 +741,12 @@ namespace {
         // Regularization fields remain configurable and round-trip via JSON.
         {
             auto opt = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
-            opt.vis_opacity_entropy_reg = 0.42f;
             opt.gut_vis_opacity_entropy_reg = 0.17f;
             opt.sky_nullspace_reg = 0.08f;
             const auto serialized = opt.to_json();
-            EXPECT_FLOAT_EQ(serialized.at("vis_opacity_entropy_reg").get<float>(), 0.42f);
             EXPECT_FLOAT_EQ(serialized.at("gut_vis_opacity_entropy_reg").get<float>(), 0.17f);
             EXPECT_FLOAT_EQ(serialized.at("sky_nullspace_reg").get<float>(), 0.08f);
             const auto loaded = geosun::splat::core::param::OptimizationParameters::from_json(serialized);
-            EXPECT_FLOAT_EQ(loaded.vis_opacity_entropy_reg, 0.42f);
             EXPECT_FLOAT_EQ(loaded.gut_vis_opacity_entropy_reg, 0.17f);
             EXPECT_FLOAT_EQ(loaded.sky_nullspace_reg, 0.08f);
         }
@@ -768,7 +761,8 @@ namespace {
                                 "mip_filter", "bg_image_path", "bg_match_luminance",
                                 "use_bilateral_grid", "bilateral_grid_lr", "bilateral_grid_adagrad_lr",
                                 "use_ppisp", "ppisp_lr", "ppisp_adagrad_lr", "ppisp_reg_weight",
-                                "ppisp_warmup_steps", "random", "init_num_pts", "init_extent"}) {
+                                "ppisp_warmup_steps", "random", "init_num_pts", "init_extent",
+                                "vis_opacity_entropy_reg", "loss_saturation_threshold"}) {
             EXPECT_FALSE(json.contains(key)) << "Removed JSON key still present: " << key;
         }
 
@@ -867,6 +861,33 @@ namespace {
         }
         auto bad_enum = geosun::splat::core::param::read_optim_params_from_json(bad_enum_cfg);
         EXPECT_FALSE(bad_enum.has_value());
+        EXPECT_THROW(
+            (void)geosun::splat::core::param::OptimizationParameters::from_json(
+                nlohmann::json{{"mask_mode", "not_a_mode"}}),
+            std::runtime_error);
+
+        const auto bad_strategy_cfg = root.path / "bad_strategy.json";
+        {
+            nlohmann::json cfg = {
+                {"optimization", {{"strategy", "mcmc"}}},
+            };
+            std::ofstream ofs(bad_strategy_cfg, std::ios::binary);
+            ofs << cfg.dump(2);
+        }
+        auto bad_strategy = geosun::splat::core::param::read_optim_params_from_json(bad_strategy_cfg);
+        EXPECT_FALSE(bad_strategy.has_value());
+        EXPECT_THROW(
+            (void)geosun::splat::core::param::OptimizationParameters::from_json(
+                nlohmann::json{{"strategy", "mcmc"}}),
+            std::runtime_error);
+
+        // Omitting calibration_correction uses the current MRNF preset default (true), not a legacy false fallback.
+        {
+            auto no_cc = geosun::splat::core::param::OptimizationParameters::mrnf_defaults().to_json();
+            no_cc.erase("calibration_correction");
+            const auto parsed = geosun::splat::core::param::OptimizationParameters::from_json(no_cc);
+            EXPECT_TRUE(parsed.calibration_correction);
+        }
     }
 
     TEST(CliAndParamsTest, NormalLossAndDepthDistortionWeightsRejectNegativeAndNonFinite) {

@@ -172,8 +172,6 @@ namespace geosun::splat::core {
             // of every export. A stopped run keeps them so it can resume.
             bool crop_to_cropbox = false;
             float lambda_dssim = 0.2f;
-            // 0 disables; masks pixels where both render and target max-channel >= threshold
-            float loss_saturation_threshold = 0.0f;
             // SteadySplats Eq. 7: weighted RGB squared distance to each pixel's expected render color.
             float color_variance_weight = 0.0f;
             size_t color_variance_warmup_iters = 0;
@@ -201,7 +199,6 @@ namespace geosun::splat::core {
             int sb_start_iter = 300;
             bool sb_strip_on_export = false;
             bool export_background = true; // Merge non-black skybox shell into exported splat
-            float vis_opacity_entropy_reg = 0.0f;
             float gut_vis_opacity_entropy_reg = 0.0f;
             float sky_nullspace_reg = 0.0f;
             float thin_structure_weight = 0.0f;
@@ -209,12 +206,9 @@ namespace geosun::splat::core {
             bool opacity_decay_rendered_only = false;
             float densify_structure_weight = 0.0f;
             float init_opacity = 0.5f;
-            float init_scaling = 0.1f;
             int max_cap = 1000000;
 
             std::vector<size_t> eval_steps = {7'000, 30'000}; // Steps to evaluate the model
-            std::vector<size_t> save_steps = {7'000, 30'000}; // Steps at which to save checkpoints/exports
-            bool keep_all_checkpoints = false;
             bool enable_eval = false;                          // Only evaluate when explicitly enabled
             bool eval_all = false;                             // Train on every image and evaluate all of them
             bool eval_flip = false;                            // Also compute FLIP and save its error maps
@@ -281,8 +275,7 @@ namespace geosun::splat::core {
             PPISPHoldoutAppearance ppisp_holdout_appearance = PPISPHoldoutAppearance::Nearest;
 
             // Step scaling controls
-            float steps_scaler = 1.f;       // Scales training step counts; values <= 0 disable scaling
-            float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
+            float steps_scaler = 1.f; // Scales training step counts; values <= 0 disable scaling
 
             // MRNF strategy specific parameters
             float grow_fraction = 0.07f;
@@ -320,8 +313,7 @@ namespace geosun::splat::core {
             [[nodiscard]] bool holds_out_eval_images() const { return enable_eval && !eval_all; }
 
             nlohmann::json to_json() const;
-            // Reads stored parameters: a key left out takes the strategy's default, except that calibration
-            // correction stays off, since such parameters were saved before the option existed.
+            // Reads stored parameters; omitted keys take the MRNF preset default.
             static OptimizationParameters from_json(const nlohmann::json& j);
 
             [[nodiscard]] std::string validate() const;
@@ -415,9 +407,6 @@ namespace geosun::splat::core {
             std::optional<int> gpu_device = std::nullopt;
             std::filesystem::path eval_only_model_path = {};
 
-            // Viewer mode: splat files to load (.ply, .sog, .resume)
-            std::vector<std::filesystem::path> view_paths;
-
             // Optional splat file for initialization (.ply, .sog, .resume)
             std::optional<std::string> init_path = std::nullopt;
 
@@ -451,9 +440,6 @@ namespace geosun::splat::core {
             // True when -i/--iter was provided. Resume adapters use this to
             // distinguish an explicit continuation target from the default.
             bool cli_iterations_set = false;
-            // True when the command line set any absolute step value; the GUI
-            // image-count auto-scale then leaves that strategy untouched.
-            bool cli_step_values_set = false;
 
             ExplicitTrainingOverrides overrides;
 

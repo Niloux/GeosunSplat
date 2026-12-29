@@ -1145,29 +1145,6 @@ namespace geosun::splat::mesh::cuda {
         return true;
     }
 
-    bool adaptive_eval_static_lbvh_impl(
-        const float* splat_means,
-        const float* splat_scales,
-        const float* splat_quats,
-        const float* splat_opacities,
-        const std::size_t num_splats,
-        const float* query_points,
-        const std::size_t num_queries,
-        float* out_static_occupancy,
-        std::string* error_out,
-        const cudaStream_t stream) {
-        if (num_queries == 0u) {
-            return true;
-        }
-        StaticSplatLbvh lbvh;
-        if (!lbvh.build(
-                splat_means, splat_scales, splat_quats, splat_opacities,
-                nullptr, num_splats, error_out, stream)) {
-            return false;
-        }
-        return lbvh.eval(query_points, num_queries, out_static_occupancy, error_out, stream);
-    }
-
     void filter_splats_mask_gpu(
         const float* means,
         const float* log_scales,

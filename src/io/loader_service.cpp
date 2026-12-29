@@ -79,16 +79,4 @@ namespace geosun::splat::io {
         return loader->load(path, options);
     }
 
-    std::vector<std::string> LoaderService::getAvailableLoaders() const {
-        std::vector<std::string> names;
-        for (const auto& info : registry_->getLoaderInfo()) {
-            names.push_back(info.name);
-        }
-        return names;
-    }
-
-    std::vector<std::string> LoaderService::getSupportedExtensions() const {
-        return registry_->getAllSupportedExtensions();
-    }
-
 } // namespace geosun::splat::io

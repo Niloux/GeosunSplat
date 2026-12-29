@@ -97,8 +97,7 @@ namespace geosun::splat::core {
 
         // Test-only: returns the Logger singleton to its pre-init() state
         // (is_ready() == false) without touching registered log handlers or
-        // the global level. Mirrors force_next_error_allocation_to_fail_for_testing
-        // and reset_failure_report_dedup_for_testing elsewhere in core.
+        // the global level.
         void reset_for_testing() noexcept;
 
         LogHandlerToken add_log_handler(LogHandler handler);

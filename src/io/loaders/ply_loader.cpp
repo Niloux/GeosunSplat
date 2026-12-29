@@ -179,10 +179,8 @@ namespace geosun::splat::io {
             .scene_center = Tensor::zeros({3}, Device::CPU),
             .loader_used = name(),
             .load_time = load_time,
-            .warnings = std::move(warnings),
-            .georeference = std::nullopt};
+            .warnings = std::move(warnings)};
 
-        result.point_cloud_source = !is_gaussian;
         LOG_INFO("PLY loaded successfully in {}ms", load_time.count());
 
         return result;

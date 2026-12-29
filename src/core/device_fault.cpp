@@ -217,12 +217,6 @@ namespace geosun::splat::core {
         drain_all_slots_locked();
     }
 
-    void reset_device_fault_registry_for_testing() noexcept {
-        std::lock_guard<std::mutex> lock(g_registry_mu);
-        drain_all_slots_locked();
-        g_registry_torn_down.store(false, std::memory_order_release);
-    }
-
     bool device_fault_trap_after_record_for_launch() noexcept {
         // Ruling 1: host queries the mode; kernels receive only this bool.
         return diagnostic_mode_enabled(DiagnosticMode::DeviceTrap);

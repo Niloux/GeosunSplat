@@ -239,11 +239,12 @@ namespace geosun::splat::core {
                     [](OptimizationParameters& p, const nlohmann::json& value, const std::string_view k) {
                         const auto wire_value = value.get<std::string>();
                         const auto it = std::ranges::find(Items, wire_value, &EnumWireItem<Enum>::wire);
-                        if (it != Items.end()) {
-                            p.*Member = it->value;
-                        } else {
-                            LOG_WARN("Invalid value '{}' for optimization.{}; keeping default", wire_value, k);
+                        if (it == Items.end()) {
+                            throw std::runtime_error(std::format(
+                                "Invalid value '{}' for optimization.{}; accepted values: {}",
+                                wire_value, k, format_enum_values(Items)));
                         }
+                        p.*Member = it->value;
                     },
                 };
             }
@@ -274,7 +275,6 @@ namespace geosun::splat::core {
                 float_field<&OptimizationParameters::cropbox_growth_inside>("cropbox_growth_inside"),
                 // Loss parameters
                 float_field<&OptimizationParameters::lambda_dssim>("lambda_dssim"),
-                float_field<&OptimizationParameters::loss_saturation_threshold>("loss_saturation_threshold"),
                 float_field<&OptimizationParameters::color_variance_weight>("color_variance_weight"),
                 size_field<&OptimizationParameters::color_variance_warmup_iters>("color_variance_warmup_iters"),
                 float_field<&OptimizationParameters::opacity_reg>("opacity_reg"),
@@ -284,7 +284,6 @@ namespace geosun::splat::core {
                 float_field<&OptimizationParameters::dc_reg>("dc_reg"),
                 float_field<&OptimizationParameters::sb_color_reg>("sb_color_reg"),
                 float_field<&OptimizationParameters::sb_chroma_reg>("sb_chroma_reg"),
-                float_field<&OptimizationParameters::vis_opacity_entropy_reg>("vis_opacity_entropy_reg"),
                 float_field<&OptimizationParameters::gut_vis_opacity_entropy_reg>("gut_vis_opacity_entropy_reg"),
                 float_field<&OptimizationParameters::sky_nullspace_reg>("sky_nullspace_reg"),
                 float_field<&OptimizationParameters::thin_structure_weight>("thin_structure_weight"),
@@ -298,7 +297,6 @@ namespace geosun::splat::core {
                 size_field<&OptimizationParameters::morton_reorder_interval>("morton_reorder_interval"),
                 float_field<&OptimizationParameters::min_opacity>("min_opacity"),
                 float_field<&OptimizationParameters::init_opacity>("init_opacity"),
-                float_field<&OptimizationParameters::init_scaling>("init_scaling"),
                 // Mask, depth, and normal parameters
                 enum_field<MaskMode, &OptimizationParameters::mask_mode, kMaskModeItems>("mask_mode"),
                 bool_field<&OptimizationParameters::invert_masks>("invert_masks"),
@@ -341,20 +339,17 @@ namespace geosun::splat::core {
                 enum_field<PPISPHoldoutAppearance, &OptimizationParameters::ppisp_holdout_appearance, kPpispHoldoutAppearanceItems>("ppisp_holdout_appearance"),
                 bool_field<&OptimizationParameters::headless>("headless"),
                 bool_field<&OptimizationParameters::enable_eval>("enable_eval"),
-                bool_field<&OptimizationParameters::keep_all_checkpoints>("keep_all_checkpoints"),
                 bool_field<&OptimizationParameters::eval_all>("eval_all"),
                 bool_field<&OptimizationParameters::eval_flip>("eval_flip"),
                 string_field<&OptimizationParameters::eval_mask>("eval_mask"),
                 string_field<&OptimizationParameters::eval_mask_report>("eval_mask_report"),
                 float_field<&OptimizationParameters::steps_scaler>("steps_scaler"),
-                float_field<&OptimizationParameters::image_count_scaler>("image_count_scaler"),
                 enum_field<BackgroundMode, &OptimizationParameters::bg_mode, kBackgroundModeItems>("bg_mode"),
             };
 
-            constexpr std::array<std::string_view, 9> kExtraOptimizationKeys{{
+            constexpr std::array<std::string_view, 8> kExtraOptimizationKeys{{
                 "strategy",
                 "eval_steps",
-                "save_steps",
                 "enable_save_eval_images",
                 "bg_color",
                 "seed",
@@ -441,6 +436,14 @@ namespace geosun::splat::core {
                 };
                 if (auto error = check("strategy", "string", [](const auto& value) { return value.is_string(); }))
                     return error;
+                if (json.contains("strategy")) {
+                    const auto strategy = json.at("strategy").get<std::string>();
+                    if (!is_mrnf_strategy(strategy)) {
+                        return std::format(
+                            "Invalid value '{}' for optimization.strategy; only '{}' is supported",
+                            strategy, kStrategyMRNF);
+                    }
+                }
                 if (auto error = check("enable_save_eval_images", "boolean", [](const auto& value) { return value.is_boolean(); }))
                     return error;
                 if (auto error = check("seed", "non-negative integer", is_json_size_t))
@@ -458,14 +461,10 @@ namespace geosun::splat::core {
                         return err;
                 }
 
-                for (const auto& key : {"eval_steps", "save_steps"}) {
-                    if (!json.contains(key))
-                        continue;
-                    const auto& value = json.at(key);
+                if (json.contains("eval_steps")) {
+                    const auto& value = json.at("eval_steps");
                     if (!value.is_array() || !std::ranges::all_of(value, is_json_size_t)) {
-                        return std::format(
-                            "Invalid type for optimization.{}; expected array of non-negative integers",
-                            key);
+                        return "Invalid type for optimization.eval_steps; expected array of non-negative integers";
                     }
                 }
                 if (json.contains("bg_color")) {
@@ -569,11 +568,12 @@ namespace geosun::splat::core {
                 const nlohmann::json& json) {
                 if (json.contains("strategy")) {
                     const auto strategy = json.at("strategy").get<std::string>();
-                    if (is_mrnf_strategy(strategy)) {
-                        params.strategy = std::string(kStrategyMRNF);
-                    } else {
-                        LOG_WARN("Invalid strategy '{}' in JSON, using mrnf", strategy);
+                    if (!is_mrnf_strategy(strategy)) {
+                        throw std::runtime_error(std::format(
+                            "Invalid strategy '{}' in JSON; only '{}' is supported",
+                            strategy, kStrategyMRNF));
                     }
+                    params.strategy = std::string(kStrategyMRNF);
                 }
                 read_optimization_fields(json, params);
 
@@ -581,11 +581,6 @@ namespace geosun::splat::core {
                     params.eval_steps.clear();
                     for (const auto& step : json.at("eval_steps"))
                         params.eval_steps.push_back(step.get<size_t>());
-                }
-                if (json.contains("save_steps")) {
-                    params.save_steps.clear();
-                    for (const auto& step : json.at("save_steps"))
-                        params.save_steps.push_back(step.get<size_t>());
                 }
                 if (json.contains("enable_save_eval_images"))
                     params.enable_save_eval_images = json.at("enable_save_eval_images");
@@ -604,16 +599,6 @@ namespace geosun::splat::core {
                     params.eval_photo_align = json.at("eval_photo_align").get<bool>();
                 if (json.contains("full_budget_schedule"))
                     params.full_budget_schedule = json.at("full_budget_schedule").get<bool>();
-
-                if (json.contains("depth_loss_mode") &&
-                    (params.depth_loss_mode == "pearson" ||
-                     params.depth_loss_mode == "adaptive-warped-l1")) {
-                    LOG_WARN(
-                        "Migrating legacy depth loss mode '{}' to 'ssi'; the current depth "
-                        "pipeline auto-detects whether the prior stores depth or disparity",
-                        params.depth_loss_mode);
-                    params.depth_loss_mode = "ssi";
-                }
             }
 
             void apply_dataset_json_overlay(DatasetConfig& dataset, const nlohmann::json& j) {
@@ -703,13 +688,13 @@ namespace geosun::splat::core {
                 p.color_variance_warmup_iters = scale(p.color_variance_warmup_iters);
                 scale_nonnegative_int(p.sb_start_iter);
                 scale_nonnegative_int(p.exposure_correction_grid_start_iter);
-                for (auto* steps : {&p.eval_steps, &p.save_steps}) {
+                {
                     std::set<size_t> unique;
-                    for (const size_t step : *steps) {
+                    for (const size_t step : p.eval_steps) {
                         if (const size_t scaled = scale(step); scaled > 0)
                             unique.insert(scaled);
                     }
-                    steps->assign(unique.begin(), unique.end());
+                    p.eval_steps.assign(unique.begin(), unique.end());
                 }
             }
         } // namespace
@@ -739,7 +724,6 @@ namespace geosun::splat::core {
             const uint64_t last_reachable = ((limit + 1) * iterations - 1 - half) / target;
             const auto unreachable = [&](size_t step) { return step > last_reachable; };
             std::erase_if(scaled.eval_steps, unreachable);
-            std::erase_if(scaled.save_steps, unreachable);
             scale_schedule(scaled, [&](const size_t step) {
                 if (unreachable(step))
                     throw std::invalid_argument("Scaled step exceeds the trainer limit");
@@ -934,7 +918,6 @@ namespace geosun::splat::core {
 
             opt_json["strategy"] = std::string(kStrategyMRNF);
             opt_json["eval_steps"] = eval_steps;
-            opt_json["save_steps"] = save_steps;
             opt_json["enable_save_eval_images"] = enable_save_eval_images;
             opt_json["bg_color"] = {bg_color[0], bg_color[1], bg_color[2]};
             if (seed.has_value())
@@ -980,10 +963,8 @@ namespace geosun::splat::core {
             }
             if (iterations == 0 || iterations > MAX_ITERATION_VALUE)
                 return std::format("iterations must be within [1, {}] (got {})", MAX_ITERATION_VALUE, iterations);
-            for (const auto* steps : {&eval_steps, &save_steps}) {
-                if (std::ranges::find(*steps, std::numeric_limits<size_t>::max()) != steps->end())
-                    return "Evaluation and save steps must fit the supported step range";
-            }
+            if (std::ranges::find(eval_steps, std::numeric_limits<size_t>::max()) != eval_steps.end())
+                return "Evaluation steps must fit the supported step range";
             if (refine_every == 0 || refine_every > MAX_ITERATION_VALUE)
                 return std::format("refine_every must be within [1, {}] (got {})", MAX_ITERATION_VALUE, refine_every);
             if (morton_reorder_interval > MAX_ITERATION_VALUE)
@@ -998,8 +979,6 @@ namespace geosun::splat::core {
                 return std::format("max_cap must be nonnegative (got {})", max_cap);
             if (sb_lobes < 0 || sb_lobes > 8)
                 return std::format("sb_lobes must be within [0, 8] (got {})", sb_lobes);
-            if (sb_lobes > 0 && !is_mrnf_strategy(strategy))
-                return "sb_lobes requires the mrnf strategy";
             if (!std::isfinite(sb_params_lr) || sb_params_lr < 0.0f)
                 return std::format("sb_params_lr must be finite and nonnegative (got {})", sb_params_lr);
             if (!std::isfinite(sb_min_beta) || sb_min_beta < -4.0f || sb_min_beta > 4.0f)
@@ -1009,14 +988,10 @@ namespace geosun::splat::core {
             if (exposure_correction_grid_start_iter < -1)
                 return std::format("exposure_correction_grid_start_iter must be >= -1 (got {})",
                                    exposure_correction_grid_start_iter);
-            if (!std::isfinite(init_scaling) || init_scaling <= 0.0f)
-                return std::format("init_scaling must be finite and positive (got {})", init_scaling);
             if (!std::isfinite(init_opacity) || init_opacity <= 0.0f || init_opacity >= 1.0f)
                 return std::format("init_opacity must be finite and within (0, 1) (got {})", init_opacity);
             if (!std::isfinite(mask_opacity_penalty_power) || mask_opacity_penalty_power <= 0.0f)
                 return std::format("mask_opacity_penalty_power must be finite and positive (got {})", mask_opacity_penalty_power);
-            if (!std::isfinite(image_count_scaler) || image_count_scaler <= 0.f)
-                return std::format("image_count_scaler must be finite and positive (got {})", image_count_scaler);
             if (!std::isfinite(steps_scaler))
                 return std::format("steps_scaler must be finite (got {})", steps_scaler);
             if (!std::isfinite(max_screen_share))
@@ -1057,7 +1032,6 @@ namespace geosun::splat::core {
                 std::pair{"dc_reg", dc_reg},
                 std::pair{"sb_color_reg", sb_color_reg},
                 std::pair{"sb_chroma_reg", sb_chroma_reg},
-                std::pair{"vis_opacity_entropy_reg", vis_opacity_entropy_reg},
                 std::pair{"gut_vis_opacity_entropy_reg", gut_vis_opacity_entropy_reg},
                 std::pair{"sky_nullspace_reg", sky_nullspace_reg},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
@@ -1078,7 +1052,6 @@ namespace geosun::splat::core {
 
             const std::array probability_fields{
                 std::pair{"lambda_dssim", lambda_dssim},
-                std::pair{"loss_saturation_threshold", loss_saturation_threshold},
                 std::pair{"min_opacity", min_opacity},
                 std::pair{"cropbox_lr_scale", cropbox_lr_scale},
                 std::pair{"cropbox_loss_weight", cropbox_loss_weight},
@@ -1209,7 +1182,6 @@ namespace geosun::splat::core {
             p.start_refine = 0;
             p.stop_refine = 28'500;
             p.grow_until_iter = 27'500;
-            p.max_cap = 5'000'000;
             p.grow_fraction = -1.0f;
             p.shs_lr = -1.0f;
             p.thin_structure_weight = 0.5f;
@@ -1237,7 +1209,6 @@ namespace geosun::splat::core {
             p.sb_color_reg = 0.25f;
             p.sb_chroma_reg = 0.8f;
             p.sb_min_beta = 1.0f;
-            p.vis_opacity_entropy_reg = 0.9f;
             p.gut_vis_opacity_entropy_reg = 0.9f;
             p.sky_nullspace_reg = 0.025f;
             p.use_error_map = true;
@@ -1269,8 +1240,6 @@ namespace geosun::splat::core {
                 OptimizationParameters params = OptimizationParameters::mrnf_defaults();
                 apply_optimization_json_overlay(params, json);
                 params.eval_mask = normalize_eval_mask(params.eval_mask);
-                if (!json.contains("image_count_scaler"))
-                    params.image_count_scaler = params.steps_scaler > 0.f ? params.steps_scaler : 1.f;
                 return params;
             }
 
@@ -1334,12 +1303,7 @@ namespace geosun::splat::core {
         } // namespace
 
         OptimizationParameters OptimizationParameters::from_json(const nlohmann::json& json) {
-            auto params = optimization_from_json(json);
-            // Parameters stored without this key were saved by a build that had no calibration correction, so the run
-            // they belong to trained without it and keeps it off when resumed.
-            if (!json.contains("calibration_correction"))
-                params.calibration_correction = false;
-            return params;
+            return optimization_from_json(json);
         }
 
         bool ExplicitTrainingOverrides::has_optimization_key(const std::string_view key) const {

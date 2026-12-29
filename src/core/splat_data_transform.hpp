@@ -14,10 +14,6 @@
 #include <span>
 #include <string>
 
-namespace geosun::splat::geometry {
-    class BoundingBox;
-}
-
 namespace geosun::splat::core {
 
     // Forward declarations
@@ -37,31 +33,6 @@ namespace geosun::splat::core {
                                              const glm::vec3& crop_min,
                                              const glm::vec3& crop_max,
                                              const glm::mat4& points_to_cropbox);
-
-    /**
-     * @brief Crop SplatData by a bounding box (creates new filtered copy)
-     * @param splat_data The splat data to crop
-     * @param bounding_box The bounding box to crop by
-     * @param inverse If true, keep points outside the box instead of inside
-     * @return New SplatData containing the selected points
-     */
-    LFS_CORE_API SplatData crop_by_cropbox(const SplatData& splat_data,
-                                           const geosun::splat::geometry::BoundingBox& bounding_box,
-                                           bool inverse = false);
-
-    // Soft crop: mark gaussians as deleted in-place (for undo/redo support)
-    // Returns the applied deletion mask
-    LFS_CORE_API Tensor soft_crop_by_cropbox(SplatData& splat_data,
-                                             const geosun::splat::geometry::BoundingBox& bounding_box,
-                                             bool inverse = false);
-
-    // Soft crop by ellipsoid: mark gaussians as deleted if outside ellipsoid
-    // transform: world-to-ellipsoid-local transform (combined with node world transform)
-    // radii: ellipsoid semi-axes
-    LFS_CORE_API Tensor soft_crop_by_ellipsoid(SplatData& splat_data,
-                                               const glm::mat4& transform,
-                                               const glm::vec3& radii,
-                                               bool inverse = false);
 
     /**
      * @brief Randomly select a subset of splats

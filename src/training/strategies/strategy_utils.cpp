@@ -206,39 +206,6 @@ namespace geosun::splat::training {
                         pool_attribute(default_device_pool(), cudaMemPoolAttrUsedMemHigh));
     }
 
-    void restart_tensor_pool_high_marks() {
-        g_pool_reserved_high_closed.store(0, std::memory_order_relaxed);
-        g_pool_used_high_closed.store(0, std::memory_order_relaxed);
-        const cudaMemPool_t pool = default_device_pool();
-        if (!pool) {
-            return;
-        }
-        for (const auto attr : {cudaMemPoolAttrReservedMemHigh, cudaMemPoolAttrUsedMemHigh}) {
-            std::uint64_t reset = 0;
-            if (cudaMemPoolSetAttribute(pool, attr, &reset) != cudaSuccess) {
-                (void)cudaGetLastError();
-            }
-        }
-    }
-
-    void initialize_gaussians(geosun::splat::core::SplatData& splat_data, int max_cap) {
-        g_frame_transient.store(0, std::memory_order_relaxed);
-        geosun::splat::core::set_measured_frame_headroom_bytes(0);
-        g_vram_limit_logged_n.store(0, std::memory_order_relaxed);
-        g_refine_transient_per_gaussian.store(kDefaultRefineTransientBytesPerGaussian, std::memory_order_relaxed);
-        // Tensors are already on GPU in the new framework (created with Device::CUDA by default)
-        // Gradients are now owned by AdamOptimizer, not SplatData
-
-        // Pre-allocate tensor capacity to avoid reallocations during MCMC operations
-        // This eliminates memory fragmentation from varying tensor sizes
-        if (max_cap > 0) {
-            const size_t capacity = static_cast<size_t>(max_cap);
-            LOG_INFO("Pre-allocating tensor capacity for {} Gaussians (parameters)", capacity);
-
-            splat_data.reserve_capacity(capacity);
-        }
-    }
-
     std::unique_ptr<AdamOptimizer> create_optimizer(
         geosun::splat::core::SplatData& splat_data,
         const geosun::splat::core::param::OptimizationParameters& params) {
@@ -584,32 +551,6 @@ namespace geosun::splat::training {
         const float roi_scale = roi_sum > 0.0f ? (rest_sum > 0.0f ? share / roi_sum : (share > 0.0f ? 1.0f : 0.0f)) : 0.0f;
         const float rest_scale = rest_sum > 0.0f ? (roi_sum > 0.0f ? (1.0f - share) / rest_sum : (share < 1.0f ? 1.0f : 0.0f)) : 0.0f;
         return geosun::splat::core::Tensor::where(in_roi, weights * roi_scale, weights * rest_scale);
-    }
-
-    geosun::splat::core::Tensor compute_dead_mask_from_opacity_and_rotation(
-        const geosun::splat::core::Tensor& opacities,
-        const geosun::splat::core::Tensor& rotations,
-        const float min_opacity) {
-        using namespace geosun::splat::core;
-
-        Tensor flat_opacities = opacities;
-        if (flat_opacities.ndim() == 2 && flat_opacities.shape()[1] == 1) {
-            flat_opacities = flat_opacities.squeeze(-1);
-        }
-
-        const size_t n = flat_opacities.numel();
-        assert(flat_opacities.ndim() == 1);
-        assert(rotations.ndim() == 2 && rotations.shape()[1] == 4);
-        assert(rotations.shape()[0] == n);
-
-        auto dead_mask = Tensor::empty({n}, Device::CUDA, DataType::Bool);
-        pruning::launch_compute_dead_mask(
-            flat_opacities.ptr<float>(),
-            rotations.ptr<float>(),
-            dead_mask.ptr<uint8_t>(),
-            n,
-            min_opacity);
-        return dead_mask;
     }
 
     geosun::splat::core::Tensor compute_near_zero_rotation_mask(

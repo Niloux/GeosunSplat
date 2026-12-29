@@ -57,13 +57,6 @@ namespace geosun::splat::core {
         ErrorReporter() = default;
     };
 
-    // Test-only exposure of the Section 5.4 stack-capture policy matrix
-    // (always for ContractViolation/Internal/DeviceLost; optional/debug for
-    // NotFound/Cancelled, gated on Logger's active debug level; never for
-    // every other anticipated code) so it can be asserted directly instead
-    // of by scraping captured stack-trace text.
-    [[nodiscard]] LFS_CORE_API bool should_capture_stack_for_testing(ErrorCode code) noexcept;
-
     // Stable 64-bit dedup key over the Section 5.2 fingerprint dimensions
     // (code + native code + detection source + top context-frame operation).
     // Reuses ErrorReporter's existing fingerprint_site() algorithm rather than

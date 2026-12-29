@@ -123,19 +123,6 @@ namespace geosun::splat::core::tensor_ops {
     [[nodiscard]] LFS_CORE_API bool should_prefer_strided_over_transpose(
         size_t outer_size, size_t reduce_size, size_t inner_size) noexcept;
 
-    // Test/debug hooks for path selection
-    enum class ReducePathForTesting : int {
-        None = 0,
-        StridedFast,
-        Transpose,
-        Column,
-        Default,
-    };
-    LFS_CORE_API void set_reduce_path_override_for_testing(ReducePathForTesting path) noexcept;
-    [[nodiscard]] LFS_CORE_API ReducePathForTesting reduce_path_override_for_testing() noexcept;
-    [[nodiscard]] LFS_CORE_API ReducePathForTesting reduce_last_path_for_testing() noexcept;
-    LFS_CORE_API void set_reduce_last_path_for_testing(ReducePathForTesting path) noexcept;
-
     // ============= Direct Scalar Reductions (Fast Path) =============
     LFS_CORE_API float direct_sum_scalar(const float* data, size_t n, cudaStream_t stream);
     LFS_CORE_API float direct_mean_scalar(const float* data, size_t n, cudaStream_t stream);
@@ -624,7 +611,6 @@ namespace geosun::splat::core::tensor_ops {
     LFS_CORE_API bool has_nan_gpu(const __half* data, size_t n, cudaStream_t stream = nullptr);
     LFS_CORE_API bool has_inf_gpu(const __half* data, size_t n, cudaStream_t stream = nullptr);
     LFS_CORE_API bool release_nan_check_thread_buffers() noexcept;
-    LFS_CORE_API void set_nan_check_host_allocation_failure_for_testing(bool fail);
 
     // ============= Fused Affine Transform =============
     LFS_CORE_API void launch_fused_affine_transform(const float* input, float* output,
@@ -645,11 +631,6 @@ namespace geosun::splat::core::tensor_ops {
         FusedPointwiseOp ops[FUSED_POINTWISE_MAX_OPS];
         int num_ops = 0;
     };
-
-    // Optional test/diagnostic counter of tensor-lib kernel launches (fused + binary).
-    LFS_CORE_API void reset_tensor_kernel_launch_count() noexcept;
-    LFS_CORE_API uint64_t tensor_kernel_launch_count() noexcept;
-    LFS_CORE_API void record_tensor_kernel_launch(uint64_t n = 1) noexcept;
 
     LFS_CORE_API void launch_fused_pointwise_chain(const float* input, float* output,
                                                    size_t n, const FusedPointwiseOpChain& chain,

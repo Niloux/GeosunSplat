@@ -806,51 +806,6 @@ namespace {
         }
     }
 
-    TEST(PartitioningTest, O1CameraAssignmentBoundedMultiplicityAndNoStarvation) {
-        // 200m x 200m scene split into 16 blocks with 320 dual-fisheye cameras on a grid trajectory.
-        std::vector<part::DensitySample> samples;
-        std::vector<glm::dvec3> pts;
-        for (int iy = 0; iy < 40; ++iy) {
-            for (int ix = 0; ix < 40; ++ix) {
-                const glm::dvec3 p(ix * 5.0 + 2.5, iy * 5.0 + 2.5, 1.5);
-                samples.push_back({p, 1.0});
-                pts.push_back(p);
-            }
-        }
-        part::PartitionPlannerConfig pcfg;
-        pcfg.macro_tile_align_m = 50.0;
-        pcfg.halo_m = 8.0;
-        pcfg.force_block_count = 16u;
-        auto plan_res = part::plan_scene_partition(
-            samples, {}, {0.0, 0.0, 0.0}, {200.0, 200.0, 5.0}, 64'000'000u, pcfg);
-        ASSERT_TRUE(plan_res.has_value()) << plan_res.error();
-        ASSERT_EQ(plan_res->blocks.size(), 16u);
-
-        std::vector<std::shared_ptr<core::Camera>> cams;
-        cams.reserve(320);
-        int uid = 0;
-        for (int iy = 0; iy < 16; ++iy) {
-            for (int ix = 0; ix < 10; ++ix) {
-                const glm::dvec3 c(ix * 20.0 + 10.0, iy * 12.5 + 6.0, 1.7);
-                cams.push_back(make_fisheye_camera_at(c, {1.0, 0.0, 0.0}, uid++));
-                cams.push_back(make_fisheye_camera_at(c, {-1.0, 0.0, 0.0}, uid++));
-            }
-        }
-
-        part::BlockCameraAssignerConfig acfg;
-        acfg.max_range_m = 50.0;
-        acfg.tau_vis = 0.05;
-        acfg.max_blocks_per_camera = 4u;
-        acfg.min_cameras_per_block = 16u;
-
-        const auto summary = part::assign_cameras_to_blocks(*plan_res, cams, pts, acfg);
-        EXPECT_LE(summary.avg_blocks_per_camera, 4.0);
-        EXPECT_LE(summary.max_blocks_per_camera_observed, 4u);
-        EXPECT_GE(summary.min_cameras_in_any_block, 16u);
-        EXPECT_LT(summary.max_cameras_in_any_block, cams.size() / 2u)
-            << "O(1) local camera assignment must keep each block strictly local";
-    }
-
     TEST(PartitioningTest, CoarseProxySamplingExcludesHaloStratifiesDistanceAndCompensatesScale) {
         ScopedTempDir tmp("proxy");
         const fs::path coarse_path = tmp.path() / "coarse.gshard";
@@ -1368,10 +1323,11 @@ namespace {
         }
 
         // Malformed partition_plan.json must return std::unexpected without throwing.
-        const std::array<std::string, 3> bad_plans = {
+        const std::array<std::string, 4> bad_plans = {
             R"({"version":1,"plan_hash":123,"blocks":[{"id":"B0","core_min":[0,0,0],"core_max":[1,1,1],"halo_min":[0,0,0],"halo_max":[1,1,1]}]})",
             R"({"version":1,"plan_hash":123,"halo_m":"bad","world_min":[0,0,0],"world_max":[1,1,1],"blocks":[{"id":"B0","core_min":[0,0,0],"core_max":[1,1,1],"halo_min":[0,0,0],"halo_max":[1,1,1]}]})",
             R"({"version":1,"plan_hash":123,"world_min":[0,0,0],"world_max":[1,1,1],"blocks":[{"id":"B0","core_min":[0,0,0],"core_max":[1,1,1],"halo_min":[0,0,0],"halo_max":[1,1,1],"neighbors":["not_bool",false,false,false,false,false]}]})",
+            R"({"version":1,"plan_hash":123,"world_min":[0,0,0],"world_max":[1,1,1],"blocks":[{"id":"B0","core_min":[0,0,0],"core_max":[1,1,1],"halo_min":[0,0,0],"halo_max":[1,1,1]}]})",
         };
         for (std::size_t i = 0; i < bad_plans.size(); ++i) {
             const fs::path pp = tmp.path() / ("bad_plan_" + std::to_string(i) + ".json");
@@ -1425,7 +1381,7 @@ namespace {
 
             // Stage-2-only change preserves dataset, Stage-1, and Plan hashes.
             part::PartitionRunConfig cfg_s2 = cfg;
-            cfg_s2.enable_frozen_proxy = false;
+            cfg_s2.max_proxy_splats = 0u;
             const auto fp_s2 = part::compute_partition_fingerprints(params, cfg_s2, cams);
             EXPECT_EQ(fp_s2.dataset_fingerprint, fp_a.dataset_fingerprint);
             EXPECT_EQ(fp_s2.stage1_config_hash, fp_a.stage1_config_hash);
@@ -2026,26 +1982,15 @@ namespace {
                 }
             };
 
-            // Setting GSPLAT_PARTITION_HALO_M alone disables adaptive_halo.
+            // Kept QA smoke env overrides apply cleanly in non-delivery builds.
             {
-                ScopedEnvVar g_halo("GSPLAT_PARTITION_HALO_M", "8.0");
-                ScopedEnvVar g_ahalo("GSPLAT_PARTITION_ADAPTIVE_HALO", std::nullopt);
+                ScopedEnvVar g_blocks("GSPLAT_PARTITION_TARGET_BLOCKS", "4");
+                ScopedEnvVar g_proxy("GSPLAT_PARTITION_PROXY_SPLATS", "123456");
+                ScopedEnvVar g_iters("GSPLAT_PARTITION_BLOCK_ITERS", "500");
                 const auto cfg_env = part::build_partition_run_config(large_params, d8);
-                EXPECT_DOUBLE_EQ(cfg_env.halo_m, 8.0);
-                EXPECT_FALSE(cfg_env.adaptive_halo);
-            }
-
-            // Setting GSPLAT_PARTITION_HALO_M + GSPLAT_PARTITION_ADAPTIVE_HALO=1 keeps adaptive_halo true.
-            {
-                ScopedEnvVar g_halo("GSPLAT_PARTITION_HALO_M", "8.0");
-                ScopedEnvVar g_ahalo("GSPLAT_PARTITION_ADAPTIVE_HALO", "1");
-                ScopedEnvVar g_w("GSPLAT_PARTITION_ASSIGN_MAX_WIDTH", "512");
-                ScopedEnvVar g_stop("GSPLAT_PARTITION_CUMULATIVE_VIS_STOP", "0.9");
-                const auto cfg_env = part::build_partition_run_config(large_params, d8);
-                EXPECT_DOUBLE_EQ(cfg_env.halo_m, 8.0);
-                EXPECT_TRUE(cfg_env.adaptive_halo);
-                EXPECT_EQ(cfg_env.assign_render_max_width, 512);
-                EXPECT_DOUBLE_EQ(cfg_env.camera_cumulative_vis_stop, 0.9);
+                EXPECT_EQ(cfg_env.force_block_count, 4u);
+                EXPECT_EQ(cfg_env.max_proxy_splats, 123456u);
+                EXPECT_EQ(cfg_env.stage2_explicit_block_iters, 500u);
             }
 #endif
         }
@@ -2149,15 +2094,12 @@ namespace {
         idx.tiles.push_back({1, 0, 0.0f, 10.0f, 500'000u});
 
         std::vector<part::DensitySample> density_samples;
-        std::vector<glm::dvec3> scene_sample_pts;
         for (int i = 0; i < 100; ++i) {
             const glm::dvec3 p(0.5 + 0.45 * static_cast<double>(i), 25.0, 5.0);
             density_samples.push_back({p, 1.0});
-            scene_sample_pts.push_back(p);
         }
 
-        part::reweight_density_samples_with_init_shards(idx, density_samples, scene_sample_pts);
-        ASSERT_EQ(density_samples.size(), scene_sample_pts.size());
+        part::reweight_density_samples_with_init_shards(idx, density_samples);
 
         std::size_t tile0_cnt = 0;
         std::size_t tile1_cnt = 0;
@@ -2187,7 +2129,7 @@ namespace {
                   30'000'000u);
     }
 
-    TEST(PartitioningTest, RunConfigV3RoundTripAndLegacyV1V2ResumeClassification) {
+    TEST(PartitioningTest, RunConfigV3RoundTripAndInvalidVersionRejection) {
         ScopedTempDir tmp("run_config_v3");
         const fs::path state_dir = tmp.path() / "partition_state";
         const fs::path s1_dir = state_dir / "stage1";
@@ -2225,47 +2167,7 @@ namespace {
         params_other.dataset.data_path = tmp.path() / "ds_other";
         const auto fp_other = part::compute_partition_fingerprints(params_other, cfg, cams);
 
-        // 2. Legacy v1 run_config.json is rejected by load_partition_run_config directly,
-        //    but classified uniformly as InvalidateAll (same dataset) / DatasetMismatch (different dataset).
-        {
-            std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
-            out << R"({"version":1,"stage2_bilateral_mode":1,"stage1_iterations":10000})";
-        }
-        EXPECT_FALSE(part::load_partition_run_config(rc_path).has_value());
-
-        {
-            std::ofstream out(core::native_fs::native_path(s1_dir / "stage1_done.json"),
-                              std::ios::binary | std::ios::trunc);
-            out << "{\"dataset_fingerprint\":" << fp_same.dataset_fingerprint
-                << ",\"stage1_config_hash\":12345}";
-        }
-
-        const auto insp_v1_same = part::inspect_partition_state_dir(tmp.path(), fp_same);
-        EXPECT_EQ(insp_v1_same.compat, part::PartitionResumeCompat::InvalidateAll);
-        EXPECT_FALSE(insp_v1_same.has_saved_run_config);
-        EXPECT_FALSE(insp_v1_same.saved_run_config.has_value());
-
-        const auto insp_v1_no_fp = part::inspect_partition_state_dir(tmp.path(), std::nullopt);
-        EXPECT_EQ(insp_v1_no_fp.compat, part::PartitionResumeCompat::InvalidateAll);
-        EXPECT_FALSE(insp_v1_no_fp.has_saved_run_config);
-
-        EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_other).compat,
-                  part::PartitionResumeCompat::DatasetMismatch);
-
-        // 3. Review Focus #5 — Legacy v2 run_config.json (valid stage1_done + coarse_model +
-        //    global_appearance + plan):
-        {
-            std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
-            out << R"({"version":2,"stage1_iterations":10000,"halo_m":10.0})";
-        }
-        EXPECT_FALSE(part::load_partition_run_config(rc_path).has_value());
-
-        // Without valid coarse_model/global_appearance (stage1_done == false), no-fp & same-fp -> InvalidateAll.
-        const auto insp_v2_no_s1 = part::inspect_partition_state_dir(tmp.path(), std::nullopt);
-        EXPECT_EQ(insp_v2_no_s1.compat, part::PartitionResumeCompat::InvalidateAll);
-        EXPECT_FALSE(insp_v2_no_s1.has_saved_run_config);
-
-        // Populate complete Stage-1 artifacts + partition plan.
+        // 2. Complete Stage-1 artifacts + partition plan + valid v3 run_config.json -> ExactResume.
         const std::vector<io::DiffuseSplatRecord> dummy_recs(4);
         ASSERT_TRUE(io::write_gshard_atomic(s1_dir / "coarse_model.gshard", dummy_recs).has_value());
         {
@@ -2295,15 +2197,6 @@ namespace {
                 << R"(,"plan_config_hash":)" << fp_same.plan_config_hash
                 << R"(,"plan_hash":)" << plan.plan_hash << "}";
         }
-
-        // Mismatched stage1_config_hash -> InvalidateAll, has_saved_run_config == false.
-        const auto insp_v2_s1_mismatch = part::inspect_partition_state_dir(tmp.path(), fp_same);
-        EXPECT_EQ(insp_v2_s1_mismatch.compat, part::PartitionResumeCompat::InvalidateAll);
-        EXPECT_FALSE(insp_v2_s1_mismatch.has_saved_run_config);
-        EXPECT_FALSE(insp_v2_s1_mismatch.saved_run_config.has_value());
-
-        // Matching stage1_config_hash -> PartialInvalidatePlan, has_saved_run_config == false
-        // (even if plan_config_hash happened to match).
         {
             std::ofstream out(core::native_fs::native_path(s1_dir / "stage1_done.json"),
                               std::ios::binary | std::ios::trunc);
@@ -2311,21 +2204,7 @@ namespace {
                 << R"(,"stage1_config_hash":)" << fp_same.stage1_config_hash
                 << R"(,"coarse_splats":4,"scene_scale":1.0})";
         }
-        const auto insp_v2_s1_match = part::inspect_partition_state_dir(tmp.path(), fp_same);
-        EXPECT_EQ(insp_v2_s1_match.compat, part::PartitionResumeCompat::PartialInvalidatePlan);
-        EXPECT_FALSE(insp_v2_s1_match.has_saved_run_config);
-        EXPECT_FALSE(insp_v2_s1_match.saved_run_config.has_value());
 
-        const auto insp_v2_no_fp_s1_done = part::inspect_partition_state_dir(tmp.path(), std::nullopt);
-        EXPECT_EQ(insp_v2_no_fp_s1_done.compat, part::PartitionResumeCompat::PartialInvalidatePlan);
-        EXPECT_FALSE(insp_v2_no_fp_s1_done.has_saved_run_config);
-
-        // Different dataset -> DatasetMismatch.
-        const auto insp_v2_other = part::inspect_partition_state_dir(tmp.path(), fp_other);
-        EXPECT_EQ(insp_v2_other.compat, part::PartitionResumeCompat::DatasetMismatch);
-        EXPECT_FALSE(insp_v2_other.has_saved_run_config);
-
-        // 3b. Valid v3 run_config.json with matching Stage-1 & plan metadata -> ExactResume.
         ASSERT_TRUE(part::save_partition_run_config_atomic(rc_path, cfg, true).has_value());
         const auto insp_v3_exact = part::inspect_partition_state_dir(tmp.path(), fp_same);
         EXPECT_EQ(insp_v3_exact.compat, part::PartitionResumeCompat::ExactResume);
@@ -2335,11 +2214,15 @@ namespace {
         EXPECT_EQ(insp_v3_exact.saved_run_config->stage1_iterations, 12'345u);
         EXPECT_EQ(insp_v3_exact.saved_run_config->max_proxy_splats, 420'000u);
 
-        // 4. Unknown / overflow versions and malformed JSON return Corrupted.
-        for (const std::string bad_ver : {"0", "4", "99", "4294967297", "4294967298", "-1"}) {
+        EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_other).compat,
+                  part::PartitionResumeCompat::DatasetMismatch);
+
+        // 3. Unsupported versions (including retired v1/v2), overflow versions, and malformed JSON return Corrupted.
+        for (const std::string bad_ver : {"0", "1", "2", "4", "99", "4294967297", "4294967298", "-1"}) {
             std::ofstream out(core::native_fs::native_path(rc_path), std::ios::binary | std::ios::trunc);
             out << R"({"version":)" << bad_ver << "}";
             out.close();
+            EXPECT_FALSE(part::load_partition_run_config(rc_path).has_value());
             EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
                       part::PartitionResumeCompat::Corrupted)
                 << "version=" << bad_ver;
@@ -2351,7 +2234,7 @@ namespace {
         EXPECT_EQ(part::inspect_partition_state_dir(tmp.path(), fp_same).compat,
                   part::PartitionResumeCompat::Corrupted);
 
-        // 5. New fingerprint fields isolate plan vs stage2 changes cleanly.
+        // 4. New fingerprint fields isolate plan vs stage2 changes cleanly.
         {
             part::PartitionRunConfig c_base;
             const auto fp0 = part::compute_partition_fingerprints(params, c_base, cams);
@@ -2655,6 +2538,20 @@ namespace {
             EXPECT_TRUE(block_contains_cam(*res, 1u, 1u));
             EXPECT_FALSE(block_contains_cam(*res, 0u, 1u))
                 << "Opaque wall must prevent Room 1 camera from binding to Block 0 despite being inside Block 0's halo";
+
+            // 1b. Starvation top-up: raising min_cameras_per_block=2 on the same 2-camera scene
+            //     must backfill both blocks via finalize_and_summarize_assignments.
+            part::BlockCameraAssignerConfig cfg_starve = cfg;
+            cfg_starve.min_cameras_per_block = 2u;
+            const auto res_starve = part::assign_cameras_to_blocks_rendered(plan, cams, model, cfg_starve);
+            ASSERT_TRUE(res_starve.has_value()) << res_starve.error();
+            expect_cam_dims_restored(cams, saved_dims);
+            EXPECT_EQ(res_starve->min_cameras_in_any_block, 2u);
+            EXPECT_EQ(res_starve->max_cameras_in_any_block, 2u);
+            EXPECT_TRUE(block_contains_cam(*res_starve, 0u, 0u));
+            EXPECT_TRUE(block_contains_cam(*res_starve, 0u, 1u));
+            EXPECT_TRUE(block_contains_cam(*res_starve, 1u, 0u));
+            EXPECT_TRUE(block_contains_cam(*res_starve, 1u, 1u));
         }
 
         // 2. Compact 4-block cumulative stop: 4 blocks in [0, 40] x [0, 40] with enclosed cubicle in B0
@@ -2718,9 +2615,44 @@ namespace {
             EXPECT_EQ(count_blocks_for_cam(*res, 0u), 1u);
             EXPECT_TRUE(block_contains_cam(*res, 0u, 0u));
             const std::size_t plaza_blocks = count_blocks_for_cam(*res, 1u);
-            EXPECT_GE(plaza_blocks, 2u);
+            EXPECT_GE(plaza_blocks, 3u);
             EXPECT_LE(plaza_blocks, 4u);
+
+            // 2b. Binding max_blocks_per_camera cap: restrict the open-plaza camera to <= 2 blocks
+            //     (with min_cameras_per_block=0 so starvation top-up does not mask the cap).
+            part::BlockCameraAssignerConfig cfg_cap = cfg;
+            cfg_cap.min_cameras_per_block = 0u;
+            cfg_cap.max_blocks_per_camera = 2u;
+            const auto res_cap = part::assign_cameras_to_blocks_rendered(plan, cams, model, cfg_cap);
+            ASSERT_TRUE(res_cap.has_value()) << res_cap.error();
+            expect_cam_dims_restored(cams, saved_dims);
+            EXPECT_EQ(count_blocks_for_cam(*res_cap, 0u), 1u);
+            EXPECT_EQ(count_blocks_for_cam(*res_cap, 1u), 2u);
+            EXPECT_LE(res_cap->max_blocks_per_camera_observed, 2u);
         }
+    }
+
+    TEST(PartitioningTest, SingleBlockCameraAssignmentSummary) {
+        const auto zero_blocks = part::make_single_block_camera_assignment(0u, 5u);
+        EXPECT_TRUE(zero_blocks.block_camera_indices.empty());
+        EXPECT_EQ(zero_blocks.min_cameras_in_any_block, 0u);
+        EXPECT_EQ(zero_blocks.max_cameras_in_any_block, 0u);
+
+        const auto zero_cams = part::make_single_block_camera_assignment(1u, 0u);
+        ASSERT_EQ(zero_cams.block_camera_indices.size(), 1u);
+        EXPECT_TRUE(zero_cams.block_camera_indices[0].empty());
+        EXPECT_EQ(zero_cams.min_cameras_in_any_block, 0u);
+        EXPECT_EQ(zero_cams.max_cameras_in_any_block, 0u);
+
+        const auto single = part::make_single_block_camera_assignment(1u, 5u);
+        ASSERT_EQ(single.block_camera_indices.size(), 1u);
+        EXPECT_EQ(single.block_camera_indices[0], (std::vector<std::size_t>{0u, 1u, 2u, 3u, 4u}));
+        EXPECT_DOUBLE_EQ(single.avg_blocks_per_camera, 1.0);
+        EXPECT_EQ(single.max_blocks_per_camera_observed, 1u);
+        EXPECT_EQ(single.min_cameras_in_any_block, 5u);
+        EXPECT_EQ(single.max_cameras_in_any_block, 5u);
+
+        EXPECT_THROW((void)part::make_single_block_camera_assignment(2u, 5u), std::invalid_argument);
     }
 
     TEST(PartitioningTest, RenderedCameraAssignmentSmallRoiExteriorAndTileBatchRetry) {

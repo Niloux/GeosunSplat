@@ -356,17 +356,6 @@ namespace geosun::splat::gui::theme {
             dl->AddPolyline(tray, 4, col, 0, t);
             break;
         }
-        case IconType::Check: {
-            dl->AddPolyline(
-                std::array<ImVec2, 3>{
-                    ImVec2(c.x - r * 0.68f, c.y + r * 0.04f),
-                    ImVec2(c.x - r * 0.14f, c.y + r * 0.58f),
-                    ImVec2(c.x + r * 0.74f, c.y - r * 0.54f),
-                }
-                    .data(),
-                3, col, 0, t);
-            break;
-        }
         case IconType::Terminal: {
             dl->AddRect(ImVec2(c.x - r, c.y - r * 0.74f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
             dl->AddPolyline(
@@ -378,17 +367,6 @@ namespace geosun::splat::gui::theme {
                     .data(),
                 3, col, 0, t);
             dl->AddLine(ImVec2(c.x + r * 0.05f, c.y + r * 0.36f), ImVec2(c.x + r * 0.54f, c.y + r * 0.36f), col, t);
-            break;
-        }
-        case IconType::SplitView:
-        case IconType::CompareSplit: {
-            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.74f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
-            dl->AddLine(ImVec2(c.x, c.y - r * 0.74f), ImVec2(c.x, c.y + r * 0.74f), col, t);
-            break;
-        }
-        case IconType::SidebarLeft: {
-            dl->AddRect(ImVec2(c.x - r, c.y - r * 0.74f), ImVec2(c.x + r, c.y + r * 0.74f), col, 2.5f, 0, t);
-            dl->AddLine(ImVec2(c.x - r * 0.32f, c.y - r * 0.74f), ImVec2(c.x - r * 0.32f, c.y + r * 0.74f), col, t);
             break;
         }
         case IconType::SidebarRight: {
@@ -559,25 +537,6 @@ namespace geosun::splat::gui::theme {
             dl->AddLine(ImVec2(c.x - r * 0.40f, c.y + r * 0.24f), ImVec2(c.x + r * 0.40f, c.y + r * 0.24f), col, t);
             break;
         }
-        case IconType::CompareGrid: {
-            const float g = r * 0.18f;
-            dl->AddRect(ImVec2(c.x - r * 0.85f, c.y - r * 0.85f), ImVec2(c.x - g, c.y - g), col, 1.5f, 0, t);
-            dl->AddRect(ImVec2(c.x + g, c.y - r * 0.85f), ImVec2(c.x + r * 0.85f, c.y - g), col, 1.5f, 0, t);
-            dl->AddRect(ImVec2(c.x - r * 0.85f, c.y + g), ImVec2(c.x - g, c.y + r * 0.85f), col, 1.5f, 0, t);
-            dl->AddRect(ImVec2(c.x + g, c.y + g), ImVec2(c.x + r * 0.85f, c.y + r * 0.85f), col, 1.5f, 0, t);
-            break;
-        }
-        case IconType::CompareBlend: {
-            dl->AddCircle(ImVec2(c.x - r * 0.30f, c.y), r * 0.58f, col, 16, t);
-            dl->AddCircle(ImVec2(c.x + r * 0.30f, c.y), r * 0.58f, col, 16, t);
-            break;
-        }
-        case IconType::Info: {
-            dl->AddCircle(c, r * 0.88f, col, 20, t);
-            dl->AddCircleFilled(ImVec2(c.x, c.y - r * 0.36f), t * 0.6f, col, 8);
-            dl->AddLine(ImVec2(c.x, c.y - r * 0.08f), ImVec2(c.x, c.y + r * 0.44f), col, t);
-            break;
-        }
         case IconType::Close: {
             dl->AddLine(ImVec2(c.x - r * 0.58f, c.y - r * 0.58f), ImVec2(c.x + r * 0.58f, c.y + r * 0.58f), col, t);
             dl->AddLine(ImVec2(c.x - r * 0.58f, c.y + r * 0.58f), ImVec2(c.x + r * 0.58f, c.y - r * 0.58f), col, t);
@@ -630,16 +589,6 @@ namespace geosun::splat::gui::theme {
             };
             dl->AddPolyline(hex, 6, col, ImDrawFlags_Closed, t);
             dl->AddLine(ImVec2(c.x, c.y), ImVec2(c.x, c.y + r * 0.88f), col, t);
-            break;
-        }
-        case IconType::Command: {
-            const float d = r * 0.34f;
-            const float cr = r * 0.26f;
-            dl->AddRect(ImVec2(c.x - d, c.y - d), ImVec2(c.x + d, c.y + d), col, 0.0f, 0, t);
-            dl->AddCircle(ImVec2(c.x - d - cr * 0.6f, c.y - d - cr * 0.6f), cr, col, 12, t);
-            dl->AddCircle(ImVec2(c.x + d + cr * 0.6f, c.y - d - cr * 0.6f), cr, col, 12, t);
-            dl->AddCircle(ImVec2(c.x - d - cr * 0.6f, c.y + d + cr * 0.6f), cr, col, 12, t);
-            dl->AddCircle(ImVec2(c.x + d + cr * 0.6f, c.y + d + cr * 0.6f), cr, col, 12, t);
             break;
         }
         case IconType::Zen: {
@@ -1257,16 +1206,6 @@ namespace geosun::splat::gui::theme {
         return changed;
     }
 
-    float segmentedToggle2Width(const char* label_a, const char* label_b) {
-        const char* labels[2] = {label_a, label_b};
-        return segmentedToggleWidth(labels, 2, 0.0f);
-    }
-
-    bool segmentedToggle2(const char* id, const char* label_a, const char* label_b, int* current_idx) {
-        const char* labels[2] = {label_a, label_b};
-        return segmentedToggle(id, labels, 2, current_idx, 0.0f);
-    }
-
     bool searchInput(
         const char* id,
         const char* hint,
@@ -1632,12 +1571,6 @@ namespace geosun::splat::gui::theme {
         if (neg)
             out.insert(out.begin(), '-');
         return out;
-    }
-
-    void sectionLabel(const char* text) {
-        ImGui::Spacing();
-        ImGui::TextColored(colors::kTextSecondary, "%s", text);
-        ImGui::Separator();
     }
 
     void statusBadge(const char* label, const ImVec4& color) {

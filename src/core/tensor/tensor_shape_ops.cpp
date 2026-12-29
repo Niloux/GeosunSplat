@@ -119,7 +119,7 @@ namespace geosun::splat::core {
         view.device_ = device_;
         view.dtype_ = dtype_;
         view.is_view_ = true;
-        view.id_ = profiling_enabled_ ? next_id_++ : 0; // Only increment ID when profiling
+        view.id_ = 0;
         view.storage_offset_ = storage_offset_;
 
         view.shape_ = TensorShape(new_dims);
@@ -240,7 +240,7 @@ namespace geosun::splat::core {
         view.device_ = device_;
         view.dtype_ = dtype_;
         view.is_view_ = true;
-        view.id_ = profiling_enabled_ ? next_id_++ : 0;
+        view.id_ = 0;
 
         size_t expected_stride = 1;
         view.is_contiguous_ = true;
@@ -297,7 +297,7 @@ namespace geosun::splat::core {
         view.device_ = device_;
         view.dtype_ = dtype_;
         view.is_view_ = true;
-        view.id_ = profiling_enabled_ ? next_id_++ : 0; // Only increment ID when profiling
+        view.id_ = 0;
 
         // Adjust shape for the sliced dimension
         view.shape_ = TensorShape(new_dims);
@@ -353,7 +353,7 @@ namespace geosun::splat::core {
         view.device_ = base.device_;
         view.dtype_ = base.dtype_;
         view.is_view_ = true;
-        view.id_ = profiling_enabled_ ? next_id_++ : 0;
+        view.id_ = 0;
 
         size_t expected_stride = 1;
         view.is_contiguous_ = true;

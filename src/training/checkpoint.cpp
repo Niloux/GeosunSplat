@@ -9,20 +9,16 @@
 #include "components/ppisp.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
-#include "core/native_fs.hpp"
 #include "core/parameters.hpp"
-#include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "strategies/istrategy.hpp"
 #include "strategies/mrnf.hpp"
-#include "training_setup.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -171,27 +167,6 @@ namespace geosun::splat::training {
             return BackgroundSH::state_from_record(read_skybox_record_block(file, file_size));
         }
 
-        geosun::splat::core::SkyboxSHSnapshot read_skybox_snapshot_block(std::istream& file, const uint64_t file_size) {
-            const auto record = read_skybox_record_block(file, file_size);
-            const auto k = static_cast<size_t>((record.degree + 1) * (record.degree + 1));
-            const float* const src = record.values_cpu.ptr<float>();
-            geosun::splat::core::SkyboxSHSnapshot snapshot{};
-            snapshot.degree = record.degree;
-            snapshot.revision = static_cast<std::uint64_t>(record.step) + 1;
-            std::copy_n(src, 3 * k, snapshot.coeffs.begin());
-            snapshot.up_axis = record.up_axis;
-            if (record.cubemap_res > 0 && record.cubemap_values_cpu.is_valid()) {
-                const auto r = static_cast<size_t>(record.cubemap_res);
-                const size_t cube_elems = size_t{6} * r * r * 3;
-                if (record.cubemap_values_cpu.numel() >= cube_elems) {
-                    const float* const cube_src = record.cubemap_values_cpu.ptr<float>();
-                    snapshot.cubemap_res = record.cubemap_res;
-                    snapshot.cubemap_residual.assign(cube_src, cube_src + cube_elems);
-                }
-            }
-            return snapshot;
-        }
-
         template <typename Component, typename MakeEmpty>
         std::unique_ptr<Component> read_trailing_component_block(
             std::istream& file,
@@ -220,208 +195,12 @@ namespace geosun::splat::training {
 
     bool checkpoint_has_calibration_correction(std::istream& source, const uint64_t source_bytes,
                                                const CheckpointHeader& header) {
-        return has_flag(header.flags, CheckpointFlags::HAS_CALIBRATION_CORRECTION) ||
-               seek_calibration_correction_block(source, header, source_bytes);
+        return seek_calibration_correction_block(source, header, source_bytes);
     }
 
     bool checkpoint_has_skybox(std::istream& source, const uint64_t source_bytes,
                                const CheckpointHeader& header) {
         return seek_trailing_block(source, header, source_bytes, SKYBOX_BACKGROUND_TAG);
-    }
-
-    std::optional<geosun::splat::core::SkyboxSHSnapshot> load_checkpoint_skybox(
-        std::istream& source,
-        const std::uint64_t source_bytes,
-        const CheckpointHeader& header) {
-        if (!seek_trailing_block(source, header, source_bytes, SKYBOX_BACKGROUND_TAG))
-            return std::nullopt;
-        try {
-            return read_skybox_snapshot_block(source, source_bytes);
-        } catch (const std::exception& error) {
-            LOG_WARN("Sky background checkpoint block is damaged ({}); ignoring skybox snapshot", error.what());
-            return std::nullopt;
-        }
-    }
-
-    namespace {
-        // This cursor visits existing checkpoint sections without materializing the
-        // Gaussian model or its optimizer. The ordinary resume reader is unchanged.
-        template <typename T>
-        T appearance_read(std::istream& source) {
-            T value{};
-            geosun::splat::core::serialization_detail::read_exact(source, &value, sizeof(value), "appearance checkpoint cursor");
-            return value;
-        }
-
-        void appearance_skip(std::istream& source, const uint64_t bytes) {
-            geosun::splat::core::serialization_detail::require_remaining_bytes(source, bytes, "appearance checkpoint cursor");
-            source.seekg(static_cast<std::streamoff>(bytes), std::ios::cur);
-            if (!source)
-                throw std::runtime_error("Cannot seek in appearance checkpoint");
-        }
-
-        void appearance_skip_name(std::istream& source) {
-            const auto bytes = appearance_read<uint32_t>(source);
-            if (bytes > geosun::splat::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
-                throw std::runtime_error("Appearance checkpoint name is too long");
-            appearance_skip(source, bytes);
-        }
-
-        void appearance_skip_optimizer(std::istream& source) {
-            if (appearance_read<uint32_t>(source) != 0x4C464144)
-                throw std::runtime_error("Invalid appearance checkpoint optimizer");
-            const auto version = appearance_read<uint32_t>(source);
-            if (version < 1 || version > 6)
-                throw std::runtime_error("Unsupported appearance checkpoint optimizer version");
-            if (version >= 4) {
-                const auto joint_block_size = appearance_read<uint32_t>(source);
-                if (joint_block_size != 32u && joint_block_size != 64u &&
-                    joint_block_size != 128u && joint_block_size != 256u) {
-                    throw std::runtime_error("Invalid appearance checkpoint optimizer block size");
-                }
-            }
-            appearance_skip(source, sizeof(float) * 2 + sizeof(double) * 3 + sizeof(size_t));
-            const auto lr_count = appearance_read<uint32_t>(source);
-            if (lr_count > AdamOptimizer::all_param_types().size())
-                throw std::runtime_error("Invalid appearance checkpoint learning-rate count");
-            for (uint32_t i = 0; i < lr_count; ++i) {
-                appearance_skip_name(source);
-                appearance_skip(source, sizeof(double));
-            }
-            const auto states = appearance_read<uint32_t>(source);
-            if (states > AdamOptimizer::all_param_types().size())
-                throw std::runtime_error("Invalid appearance checkpoint optimizer state count");
-            for (uint32_t i = 0; i < states; ++i) {
-                appearance_skip_name(source);
-                appearance_skip(source, sizeof(int64_t) + sizeof(size_t) * 2);
-                const auto bits = version >= 3 ? appearance_read<int32_t>(source) : 0;
-                if (bits != 0 && bits != AdamParamState::kJointBitsSbShrank && bits != 8 && bits != 16)
-                    throw std::runtime_error("Invalid appearance checkpoint moment codec");
-                if (bits == AdamParamState::kJointBitsSbShrank && version < 5)
-                    throw std::runtime_error("Invalid appearance checkpoint SB SHrank version");
-                const int tensors = (bits == AdamParamState::kJointBitsSbShrank)
-                                        ? 1
-                                        : ((version == 1 || bits != 0) ? 2 : 4);
-                for (int j = 0; j < tensors; ++j)
-                    geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
-            }
-        }
-
-        void appearance_skip_strategy(std::istream& source, const std::string_view strategy) {
-            const auto magic = appearance_read<uint32_t>(source);
-            const auto version = appearance_read<uint32_t>(source);
-            if (!(strategy == "mrnf" && magic == 0x4C464252 && version >= 1 && version <= 4))
-                throw std::runtime_error("Unsupported appearance checkpoint strategy");
-            if (appearance_read<uint8_t>(source))
-                appearance_skip_optimizer(source);
-            if (appearance_read<uint8_t>(source)) {
-                if (appearance_read<uint32_t>(source) != 0x4C465345 || appearance_read<uint32_t>(source) != 1)
-                    throw std::runtime_error("Unsupported appearance checkpoint scheduler");
-                appearance_skip(source, sizeof(double));
-                const auto count = appearance_read<uint32_t>(source);
-                if (count > AdamOptimizer::all_param_types().size())
-                    throw std::runtime_error("Invalid appearance checkpoint scheduler parameter count");
-                appearance_skip(source, count);
-            }
-            if (version >= 2) {
-                if (appearance_read<uint8_t>(source))
-                    geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
-            }
-            if (version >= 3)
-                appearance_skip(source, sizeof(double) * 2);
-            if (version >= 4) {
-                appearance_skip(source, sizeof(int32_t));
-                if (appearance_read<uint8_t>(source)) {
-                    geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
-                    geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
-                }
-            }
-        }
-
-        void appearance_skip_grid(std::istream& source) {
-            if (appearance_read<uint32_t>(source) != 0x4C464247)
-                throw std::runtime_error("Invalid appearance checkpoint grid");
-            const auto version = appearance_read<uint32_t>(source);
-            if (version < 1 || version > 7)
-                throw std::runtime_error("Unsupported appearance checkpoint grid version");
-            const auto images = appearance_read<int>(source);
-            if (images <= 0)
-                throw std::runtime_error("Invalid appearance checkpoint grid image count");
-            appearance_skip(source, sizeof(int) * 3);
-            if (version == 1) {
-                struct LegacyConfig {
-                    double lr, beta1, beta2, eps;
-                    int warmup_steps;
-                    double warmup_start_factor, final_lr_factor;
-                };
-                appearance_skip(source, sizeof(LegacyConfig));
-            } else {
-                (void)appearance_read<uint32_t>(source);
-                const auto bytes = appearance_read<uint32_t>(source);
-                appearance_skip(source, bytes);
-            }
-            appearance_skip(source, sizeof(int64_t) + sizeof(double) * 2 + sizeof(int));
-            for (int i = 0; i < 3; ++i)
-                geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
-            if (version >= 3)
-                appearance_skip(source, uint64_t{static_cast<uint32_t>(images)} * sizeof(int64_t));
-            if (version >= 4)
-                appearance_skip(source, uint64_t{static_cast<uint32_t>(images)} * sizeof(int64_t));
-            if (version >= 5) {
-                const auto mod_frames = appearance_read<int32_t>(source);
-                if (mod_frames < 0 || mod_frames > 10'000'000)
-                    throw std::runtime_error("Invalid appearance checkpoint grid modulation count");
-                if (mod_frames > 0) {
-                    for (int i = 0; i < 3; ++i)
-                        geosun::splat::core::serialization_detail::skip_serialized_tensor(source);
-                    appearance_skip(source, uint64_t{static_cast<uint32_t>(mod_frames)} * sizeof(int64_t));
-                }
-            }
-        }
-    } // namespace
-
-    geosun::splat::Result<CheckpointAppearance> load_checkpoint_appearance(
-        std::istream& source, const uint64_t source_bytes) {
-        const auto failure = [](std::string detail) {
-            return geosun::splat::make_error(geosun::splat::ErrorInit{
-                .code = geosun::splat::ErrorCode::DataLoss,
-                .domain = geosun::splat::ErrorDomain::Training,
-                .user_message = "Could not restore appearance correction.",
-                .detail = std::move(detail),
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-            });
-        };
-        try {
-            auto header = geosun::splat::core::load_checkpoint_header(source, source_bytes);
-            if (!header)
-                return failure(header.error());
-            CheckpointAppearance result;
-            if (!has_flag(header->flags, CheckpointFlags::HAS_PPISP))
-                return result;
-            source.seekg(sizeof(CheckpointHeader));
-            const auto name_bytes = appearance_read<uint32_t>(source);
-            if (name_bytes == 0 || name_bytes > geosun::splat::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
-                return failure("Invalid appearance checkpoint strategy name");
-            std::string strategy(name_bytes, '\0');
-            geosun::splat::core::serialization_detail::read_exact(source, strategy.data(), name_bytes, "appearance strategy name");
-            geosun::splat::core::SplatData::skip_serialized(source);
-            appearance_skip_strategy(source, strategy);
-            if (has_flag(header->flags, CheckpointFlags::HAS_BILATERAL_GRID))
-                appearance_skip_grid(source);
-            result.ppisp = std::make_unique<PPISP>(1);
-            result.ppisp->deserialize(source);
-            // Publish the restored tensors to the viewport thread only after upload.
-            LFS_CUDA_CHECK(cudaDeviceSynchronize());
-            return result;
-        } catch (const std::exception& error) {
-            return geosun::splat::make_error(geosun::splat::ErrorInit{
-                .code = geosun::splat::ErrorCode::DataLoss,
-                .domain = geosun::splat::ErrorDomain::Training,
-                .user_message = "Could not restore appearance correction.",
-                .detail = error.what(),
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-            });
-        }
     }
 
     geosun::splat::Result<CheckpointStreamResult>
@@ -474,7 +253,7 @@ namespace geosun::splat::training {
                     header.flags | CheckpointFlags::HAS_PPISP;
 
             const auto header_pos = destination.tellp();
-            header.version = geosun::splat::core::CHECKPOINT_VERSION_FIELDWISE_CONFIGS;
+            header.version = geosun::splat::core::CHECKPOINT_VERSION;
             if (header_pos == std::streampos(-1)) {
                 return checkpoint_stream_error(
                     geosun::splat::ErrorCode::FailedPrecondition,
@@ -544,19 +323,6 @@ namespace geosun::splat::training {
             if (!params.disabled_camera_uids.empty()) {
                 params_json["disabled_camera_uids"] =
                     params.disabled_camera_uids;
-            }
-            const auto paths_to_utf8 =
-                [](const std::vector<std::filesystem::path>& paths) {
-                    auto array = nlohmann::json::array();
-                    for (const auto& path : paths) {
-                        array.push_back(
-                            geosun::splat::core::path_to_utf8(path));
-                    }
-                    return array;
-                };
-            if (!params.view_paths.empty()) {
-                params_json["view_paths"] =
-                    paths_to_utf8(params.view_paths);
             }
 
             const std::string params_text = params_json.dump();
@@ -632,40 +398,6 @@ namespace geosun::splat::training {
                     error.what(),
                 LFS_SOURCE_SITE_CURRENT());
         }
-    }
-
-    std::expected<int, std::string> load_checkpoint(
-        const std::filesystem::path& path,
-        IStrategy& strategy,
-        geosun::splat::core::param::TrainingParameters& params,
-        BilateralGrid* bilateral_grid,
-        PPISP* ppisp,
-        CalibrationCorrection* calibration_correction,
-        BackgroundSH* skybox,
-        BilateralGrid* camera_light_grid,
-        CameraVeilingGlare* camera_veiling_glare) {
-        std::ifstream file;
-        if (!geosun::splat::core::open_file_for_read(
-                path, std::ios::binary, file)) {
-            return std::unexpected(
-                "Failed to open: " +
-                geosun::splat::core::path_to_utf8(path));
-        }
-
-        std::error_code size_error;
-        const auto file_size =
-            geosun::splat::core::native_fs::file_size(path, size_error);
-        if (size_error) {
-            return std::unexpected(
-                "Failed to inspect checkpoint size: " +
-                size_error.message());
-        }
-        return load_checkpoint(
-            file, file_size, strategy, params, bilateral_grid,
-            ppisp,
-            geosun::splat::core::path_to_utf8(path), nullptr,
-            calibration_correction, skybox,
-            camera_light_grid, camera_veiling_glare);
     }
 
     CheckpointLoadResult load_checkpoint(
@@ -869,15 +601,6 @@ namespace geosun::splat::training {
                 LOG_WARN("PPISP requested but not in checkpoint - using fresh state");
             }
 
-            // Files with the flag carry the field as a bare tensor in front of the parameter JSON.
-            core::Tensor loaded_correction;
-            if (has_flag(header.flags, CheckpointFlags::HAS_CALIBRATION_CORRECTION)) {
-                if (calibration_correction)
-                    file >> loaded_correction;
-                else
-                    core::serialization_detail::skip_serialized_tensor(file);
-            }
-
             // Reserve capacity for densification after the checkpoint params are resolved.
             if (header.params_json_size > 0) {
                 const auto serialized_state_end = file.tellg();
@@ -891,7 +614,8 @@ namespace geosun::splat::training {
             }
 
             // The field only continues a fit, so a damaged block costs the field and nothing else.
-            if (calibration_correction && !has_flag(header.flags, CheckpointFlags::HAS_CALIBRATION_CORRECTION) &&
+            core::Tensor loaded_correction;
+            if (calibration_correction &&
                 seek_calibration_correction_block(file, header, file_size)) {
                 try {
                     loaded_correction = read_calibration_correction_block(file, file_size);

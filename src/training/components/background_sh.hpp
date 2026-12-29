@@ -137,11 +137,6 @@ namespace geosun::splat::training {
                     const BackgroundSHMask* mask = nullptr,
                     const geosun::splat::core::Tensor& kept_background = {}) const;
 
-        void build_lower_hemisphere_solid_mask(const geosun::splat::core::Camera& camera,
-                                               const BackgroundSHMask& mask,
-                                               geosun::splat::core::Tensor& out,
-                                               float max_el_sin = -0.05f) const;
-
         void backward(const geosun::splat::core::Camera& camera, const geosun::splat::core::Tensor& grad_image,
                       const geosun::splat::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
 
@@ -169,13 +164,11 @@ namespace geosun::splat::training {
         [[nodiscard]] const geosun::splat::core::Tensor& sky_support() const noexcept { return sky_support_; }
         [[nodiscard]] std::array<float, 3> sky_frame_e1() const noexcept;
         [[nodiscard]] std::array<float, 3> sky_frame_e2() const noexcept;
-        void set_sky_support_mask(const std::vector<uint8_t>& grid);
 
         [[nodiscard]] std::vector<float> coefficient_values() const;
         void set_coefficient_values(const std::vector<float>& coefficients);
         void set_prior_anchor(const std::vector<float>& c_init, const std::array<float, 3>& up_axis);
         [[nodiscard]] std::vector<float> cubemap_residual_values() const;
-        void set_cubemap_residual_values(const std::vector<float>& residuals);
 
         void serialize(std::ostream& os) const;
         [[nodiscard]] static DecodedRecord deserialize_record(std::istream& is);

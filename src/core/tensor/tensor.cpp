@@ -7,7 +7,6 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/pinned_memory_allocator.hpp"
-#include "core/tensor_trace.hpp"
 #include "internal/cuda_event_pool.hpp"
 #include "internal/cuda_memory_guard.hpp"
 #include "internal/cuda_stream_context.hpp"
@@ -74,7 +73,6 @@ namespace geosun::splat::core {
 
         struct StorageAccountingState {
             StorageAccountingCounter cuda_direct;
-            StorageAccountingCounter vulkan_external;
         };
 
         StorageAccountingState& storage_accounting_state() {
@@ -289,9 +287,6 @@ namespace geosun::splat::core {
         case StorageAccountingKind::CudaDirect:
             add_counter(state.cuda_direct, bytes);
             break;
-        case StorageAccountingKind::VulkanExternal:
-            add_counter(state.vulkan_external, bytes);
-            break;
         }
     }
 
@@ -301,9 +296,6 @@ namespace geosun::splat::core {
         switch (kind) {
         case StorageAccountingKind::CudaDirect:
             subtract_counter(state.cuda_direct, bytes);
-            break;
-        case StorageAccountingKind::VulkanExternal:
-            subtract_counter(state.vulkan_external, bytes);
             break;
         }
     }
@@ -467,10 +459,9 @@ namespace geosun::splat::core {
         deferred.id_ = next_id_++;
         deferred.compute_alignment();
 
-        // Always allocate a fusion/materializer node id for deferred tensors.
-        // Eager IR recording remains gated by lazy_ir_active() elsewhere.
+        // Allocate a fusion/materializer node id for deferred tensors.
         deferred.state_->lazy->node_id =
-            internal::lazy_ir_record_deferred(deferred, "deferred_expr", lazy_input_ids);
+            internal::lazy_ir_record_deferred(deferred, lazy_input_ids);
         if (deferred.state_->lazy->node_id != 0) {
             internal::lazy_executor_register_deferred_materializer(
                 deferred.state_->lazy->node_id,
@@ -577,7 +568,6 @@ namespace geosun::splat::core {
         // Sibling handles share TensorState; publish its fields under the gate their materializations share.
         std::unique_lock<std::mutex> publish_lock(lazy->gate);
         ensure_state();
-        const bool preserved_tracked = state_->tracked;
         const std::string preserved_name = state_->name;
         const cudaStream_t preserved_stream = state_->stream;
 
@@ -598,7 +588,6 @@ namespace geosun::splat::core {
         if (published.state_) {
             state_->capacity = published.state_->capacity;
             state_->logical_size = published.state_->logical_size;
-            state_->tracked = published.state_->tracked || preserved_tracked;
             if (preserved_name.empty()) {
                 state_->name = published.state_->name;
             } else {
@@ -607,7 +596,6 @@ namespace geosun::splat::core {
             const cudaStream_t materialized_stream = published.state_->stream;
             state_->stream = materialized_stream != nullptr ? materialized_stream : preserved_stream;
         } else {
-            state_->tracked = preserved_tracked;
             state_->name = preserved_name;
             state_->stream = preserved_stream;
         }
@@ -676,11 +664,6 @@ namespace geosun::splat::core {
         state_->stream = home_stream;
         init_storage_meta();
         compute_alignment();
-
-        if (profiling_enabled_) {
-            LOG_DEBUG("Created tensor #{} (non-owning view): shape={}, device={}, dtype={}",
-                      id_, shape_.str(), device_name(device_), dtype_name(dtype_));
-        }
     }
 
     // ============= Copy Constructor - SHALLOW COPY (LibTorch behavior) =============
@@ -700,14 +683,7 @@ namespace geosun::splat::core {
           view_generation_snapshot_(other.view_generation_snapshot_),
 #endif
           id_(next_id_++),
-          lazy_ir_registered_(false) {
-
-        if (profiling_enabled_) {
-            LOG_DEBUG("Shallow copy: tensor #{} from #{}: shape={}, device={}, dtype={}, refcount={}",
-                      id_, other.id_, shape_.str(), device_name(device_), dtype_name(dtype_),
-                      data_owner_ ? data_owner_.use_count() : 0);
-        }
-    }
+          lazy_ir_registered_(false) {}
 
     // ============= Copy Assignment - Shallow Handle Copy =============
     Tensor& Tensor::operator=(const Tensor& other) {
@@ -745,12 +721,6 @@ namespace geosun::splat::core {
         state_ = other.state_;
         id_ = next_id_++;
 
-        if (profiling_enabled_) {
-            LOG_DEBUG("Shallow assign: tensor #{} from #{}: shape={}, device={}, dtype={}, refcount={}",
-                      id_, other.id_, shape_.str(), device_name(device_), dtype_name(dtype_),
-                      data_owner_ ? data_owner_.use_count() : 0);
-        }
-
         return *this;
     }
 
@@ -778,9 +748,6 @@ namespace geosun::splat::core {
         other.shape_ = TensorShape{};
         other.strides_.clear();
         // moved-from stays empty (null state) — no heap TensorState.
-        if (profiling_enabled_) {
-            LOG_DEBUG("Move constructed: tensor #{} (moved-from is now invalid)", id_);
-        }
     }
 
     // ============= Move Assignment =============
@@ -809,10 +776,6 @@ namespace geosun::splat::core {
             other.shape_ = TensorShape{};
             other.strides_.clear();
             // moved-from stays empty (null state) — no heap TensorState.
-
-            if (profiling_enabled_) {
-                LOG_DEBUG("Move assigned: tensor #{} (moved-from is now invalid)", id_);
-            }
         }
         return *this;
     }
@@ -947,8 +910,6 @@ namespace geosun::splat::core {
         record_stream(execution_stream);
     }
 
-    void Tensor::relabel_allocation_for_profiler() {}
-
     void Tensor::trim_memory_pool() {
         // Like shutdown_memory_pool(), never initialize CUDA just to trim:
         // a pool that no allocation has built holds nothing to release.
@@ -981,16 +942,8 @@ namespace geosun::splat::core {
         }
     }
 
-    void Tensor::set_memory_pool_iteration(int iteration) {
-        CudaMemoryPool::instance().set_iteration(iteration);
-    }
-
     // ============= Destructor =============
     Tensor::~Tensor() {
-        if (data_owner_ && profiling_enabled_) {
-            LOG_DEBUG("Destroying tensor #{}: shape={}, device={}, refcount={}",
-                      id_, shape_.str(), device_name(device_), data_owner_.use_count());
-        }
         if (lazy_ir_registered_) {
             internal::lazy_ir_unregister_tensor(id_);
         }
@@ -1000,7 +953,6 @@ namespace geosun::splat::core {
     // ============= Deep Copy (explicit) =============
     Tensor Tensor::clone() const {
         LFS_CUDA_BREADCRUMB_STREAM("tensor.clone", stream());
-        debug::OpTraceGuard trace("clone", *this, LFS_SOURCE_SITE_CURRENT());
 
         LFS_ASSERT_MSG(is_valid(),
                        "clone requires a valid tensor");
@@ -1042,11 +994,6 @@ namespace geosun::splat::core {
 #endif
         } else {
             std::memcpy(destination, source, num_bytes);
-        }
-
-        if (profiling_enabled_) {
-            LOG_DEBUG("Deep clone: tensor #{} from #{}: copied {} bytes",
-                      result.id_, id_, num_bytes);
         }
 
         return result;
@@ -1359,8 +1306,6 @@ namespace geosun::splat::core {
     // ============= Device Transfer =============
     Tensor Tensor::to(Device device, cudaStream_t stream) const {
         materialize_if_deferred();
-        const char* op_name = (device == Device::CUDA) ? "to_cuda" : "to_cpu";
-        debug::OpTraceGuard trace(op_name, *this, LFS_SOURCE_SITE_CURRENT());
 
         LFS_ASSERT_MSG(is_valid(),
                        "device transfer requires a valid tensor");
@@ -3666,7 +3611,6 @@ namespace geosun::splat::core {
         t.adopt_storage(ptr, [stream](void* p) { safe_cuda_pool_deallocate(p, stream); });
         t.data_ = t.data_owner_.get();
         t.compute_alignment();
-        CudaMemoryPool::instance().record_tensor(t.data_, t.shape().dims(), bytes, dtype_name(t.dtype_));
         return t;
     }
 

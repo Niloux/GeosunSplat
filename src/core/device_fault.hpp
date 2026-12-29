@@ -162,9 +162,6 @@ namespace geosun::splat::core {
     // Called from teardown_gpu_before_exit() before pool shutdown.
     LFS_CORE_API void device_fault_registry_teardown() noexcept;
 
-    // Free all slots and allow re-acquire (unit tests). No-throw.
-    LFS_CORE_API void reset_device_fault_registry_for_testing() noexcept;
-
     // Host-side launch-prep consumer for DiagnosticMode::DeviceTrap (spec §1.8,
     // phase-6c §9 Ruling 1). Call ONCE per checked launch site; pass the returned
     // bool into kernels as `trap_after_record`. Device code never parses mode

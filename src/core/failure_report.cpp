@@ -264,20 +264,6 @@ namespace geosun::splat::core {
         }
     }
 
-    void reset_failure_report_dedup_for_testing() noexcept {
-        std::lock_guard lock(g_dedup_mutex);
-        g_dedup_entries.clear();
-    }
-
-    bool decide_failure_report_for_testing(const std::string_view family,
-                                           const long long code,
-                                           const std::string_view site,
-                                           uint64_t& out_count) {
-        const DedupDecision decision = decide_failure_report(family, code, site);
-        out_count = decision.count;
-        return decision.emit_full;
-    }
-
     namespace detail {
 
         [[noreturn]] void assertion_failed(

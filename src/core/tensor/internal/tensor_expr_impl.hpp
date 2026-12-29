@@ -9,7 +9,6 @@
 // It should be included at the END of tensor.hpp, after Tensor class is fully defined
 
 #include "cuda_stream_context.hpp"
-#include "lazy_config.hpp"
 #include "lazy_executor.hpp"
 #include "lazy_ir.hpp"
 #include "tensor_expr.hpp"
@@ -17,7 +16,6 @@
 #include <cuda_fp16.h>
 #include <limits>
 #include <optional>
-#include <typeinfo>
 
 namespace geosun::splat::core {
 
@@ -169,9 +167,6 @@ namespace geosun::splat::core {
                     }
                 }
 
-                if (internal::lazy_ir_active()) {
-                    internal::lazy_ir_record_unary(input_tensor, result, typeid(UnaryOp).name());
-                }
                 return result;
             }
         };
@@ -258,9 +253,6 @@ namespace geosun::splat::core {
                     }
                 }
 
-                if (internal::lazy_ir_active()) {
-                    internal::lazy_ir_record_unary(input_tensor, result, typeid(UnaryOp).name());
-                }
                 return result;
             }
         };
@@ -313,9 +305,6 @@ namespace geosun::splat::core {
             }
         }
 
-        if (internal::lazy_ir_active()) {
-            internal::lazy_ir_record_unary(base, result, typeid(OuterOp).name());
-        }
         return result;
     }
 
@@ -617,9 +606,6 @@ namespace geosun::splat::core {
                     }
                 }
 
-                if (internal::lazy_ir_active()) {
-                    internal::lazy_ir_record_binary(left_tensor, right_tensor, result, typeid(BinaryOp).name());
-                }
                 return result;
             }
         };
@@ -1000,9 +986,6 @@ namespace geosun::splat::core {
                     }
                 }
 
-                if (internal::lazy_ir_active()) {
-                    internal::lazy_ir_record_binary(left_tensor, right_tensor, result, typeid(BinaryOp).name());
-                }
                 return result;
             }
         };
@@ -1045,9 +1028,6 @@ namespace geosun::splat::core {
             }
         }
 
-        if (internal::lazy_ir_active()) {
-            internal::lazy_ir_record_scalar_unary(input_tensor, result, typeid(ScalarUnaryOp).name());
-        }
         return result;
     }
 
@@ -1067,11 +1047,7 @@ namespace geosun::splat::core {
         }
 
         // Use existing take() implementation (already optimized with thrust::gather)
-        Tensor result = input_tensor.flatten().take(indices_tensor).reshape(shape_);
-        if (internal::lazy_ir_active()) {
-            internal::lazy_ir_record_permutation(input_tensor, indices_tensor, result, "permutation");
-        }
-        return result;
+        return input_tensor.flatten().take(indices_tensor).reshape(shape_);
     }
 
     // ============================================================================
@@ -1128,11 +1104,7 @@ namespace geosun::splat::core {
             }
         }
 
-        Tensor reshaped = result.reshape(shape_);
-        if (internal::lazy_ir_active()) {
-            internal::lazy_ir_record_permutation(input_tensor, indices_tensor, reshaped, typeid(UnaryOp).name());
-        }
-        return reshaped;
+        return result.reshape(shape_);
     }
 
 } // namespace geosun::splat::core

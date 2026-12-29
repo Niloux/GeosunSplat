@@ -65,19 +65,6 @@ namespace geosun::splat {
 
     namespace {
 
-        // Test-only OOM injection: while armed, the next make_error() payload
-        // allocation is forced to throw instead of actually attempting `new`,
-        // exercising the identical catch branch a real allocator failure
-        // would take.
-        std::atomic<bool>& forced_allocation_failure_flag() noexcept {
-            static std::atomic<bool> flag{false};
-            return flag;
-        }
-
-        bool consume_forced_allocation_failure() noexcept {
-            return forced_allocation_failure_flag().exchange(false, std::memory_order_acq_rel);
-        }
-
         // Immortal, preallocated seeds for "allocation failed while
         // constructing diagnostics" and "unknown terminal failure" (Section
         // 5.2's OOM-safe seed). Magic statics: constructed once, on first
@@ -364,9 +351,6 @@ namespace geosun::splat {
 
     Error make_error(ErrorInit init) noexcept {
         try {
-            if (consume_forced_allocation_failure()) {
-                throw std::bad_alloc();
-            }
             auto* payload = new ErrorPayload(
                 init.code, init.domain, init.severity, init.retryability, init.operation_id,
                 truncate_utf8_safe(std::move(init.user_message), kMaxDeveloperStringBytes),
@@ -386,14 +370,6 @@ namespace geosun::splat {
             // LFS-CENSUS-OK(empty-catch): make_error is noexcept; failure falls back to the immortal seed.
             return Error{&immortal_payload(false)};
         }
-    }
-
-    void force_next_error_allocation_to_fail_for_testing(const bool should_fail) noexcept {
-        forced_allocation_failure_flag().store(should_fail, std::memory_order_release);
-    }
-
-    Error make_immortal_error_for_testing(const bool unknown_seed) noexcept {
-        return Error{&immortal_payload(unknown_seed)};
     }
 
     const char* Exception::what() const noexcept {
@@ -502,8 +478,6 @@ namespace geosun::splat::core {
             case MemoryDomain::CudaDevice:
             case MemoryDomain::CudaVmm:
                 return ErrorDomain::CUDA;
-            case MemoryDomain::VulkanDevice:
-                return ErrorDomain::Vulkan;
             case MemoryDomain::PinnedHost:
             case MemoryDomain::PageableHost:
                 return ErrorDomain::Core;

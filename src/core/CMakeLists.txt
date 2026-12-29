@@ -27,7 +27,6 @@ set(TENSOR_SOURCES
         tensor/stream_lifetime.cpp
         tensor/gpu_slab_allocator.cpp
         tensor/size_bucketed_pool.cpp
-        tensor/lazy_config.cpp
         tensor/lazy_device_storage.cpp
         tensor/lazy_ir.cpp
         tensor/lazy_executor.cpp
@@ -49,7 +48,6 @@ set(TENSOR_SOURCES
         nn/ops.cpp
         nn/weight_file.cpp
         nn/weight_file_open.cpp
-        nn/activation_arena.cpp
         nn/models/lpips.cpp
 )
 
@@ -83,7 +81,6 @@ set(CORE_SOURCES
         uuid.cpp
         splat_data.cpp
         splat_data_transform.cpp
-        system_info.cpp
 )
 
 add_library(gsplat_core STATIC ${CORE_SOURCES} ${TENSOR_SOURCES})
@@ -106,7 +103,6 @@ target_include_directories(gsplat_core SYSTEM PRIVATE
 target_link_libraries(gsplat_core
     PUBLIC
         gsplat_logger
-        gsplat_geometry
         TBB::tbb
         nlohmann_json::nlohmann_json
         glm::glm
@@ -159,10 +155,6 @@ set_target_properties(gsplat_core PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
-
-# Allocation profiling
-target_compile_definitions(gsplat_core PUBLIC
-    LFS_ALLOCATION_PROFILING_ENABLED=$<BOOL:${GSPLAT_ENABLE_ALLOCATION_PROFILING}>)
 
 message(STATUS "+------------------------------------------------------------------+")
 message(STATUS "|  gsplat_core - Core + Tensor Library (STATIC)                    |")

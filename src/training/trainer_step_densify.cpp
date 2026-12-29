@@ -71,17 +71,7 @@ namespace geosun::splat::training {
         }
     }
 
-    void Trainer::setCropBoxSnapshot(std::optional<TrainingCropBoxGeometry> geometry) {
-        std::lock_guard lock(cropbox_publish_mutex_);
-        cropbox_published_ = std::move(geometry);
-        cropbox_published_mode_.store(true, std::memory_order_release);
-    }
-
     std::optional<TrainingCropBoxGeometry> Trainer::current_cropbox() const {
-        if (cropbox_published_mode_.load(std::memory_order_acquire)) {
-            std::lock_guard lock(cropbox_publish_mutex_);
-            return cropbox_published_;
-        }
         return scene_ ? resolve_training_cropbox_geom(*scene_) : std::nullopt;
     }
 
@@ -461,14 +451,6 @@ namespace geosun::splat::training {
                                         solid_mask_is_band = true;
                                     }
                                 }
-                            } else if (!mask_solid_band_authored_ && legacy_solid_mask_.is_valid() &&
-                                       legacy_solid_mask_.device() == geosun::splat::core::Device::CUDA &&
-                                       legacy_solid_mask_.dtype() == geosun::splat::core::DataType::UInt8 &&
-                                       legacy_solid_mask_.is_contiguous() &&
-                                       legacy_solid_mask_.shape() == roi_shape) {
-                                legacy_solid_mask_.sync_to_stream(roi_stream);
-                                unrendered_solid_u8 = legacy_solid_mask_.ptr<uint8_t>();
-                                solid_mask_is_band = false;
                             }
                         }
                         const auto launch_roi_map = [&](const float outside_weight,

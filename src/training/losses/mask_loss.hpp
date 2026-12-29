@@ -64,8 +64,7 @@ namespace geosun::splat::training::losses {
         float scale,
         bool segment_and_ignore,
         bool log_barrier = false,
-        float solid_scale = 0.0f,
-        const geosun::splat::core::Tensor& solid_override_mask = {});
+        float solid_scale = 0.0f);
 
     /// Fuse AlphaConsistent abs/sign + mean + grad (weight typically 10.0f).
     [[nodiscard]] MaskOpacityPenalty fuse_alpha_consistent(

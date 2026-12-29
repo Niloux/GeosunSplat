@@ -60,9 +60,8 @@ namespace geosun::splat::training {
         float* dilations_ptr = nullptr;      // [C, N] or nullptr
         const gsplat_lfs::VisibleSplat* visible_splats_ptr = nullptr; // [nnz] compacted AoS or nullptr
 
-        // Borrowed from the gsplat TLS VMM intersection cache (do NOT free).
-        // Valid from forward through backward on this thread; released by the
-        // cache release hook or at thread shutdown.
+        // Borrowed from the frame's phase_arena retained prefix (do NOT free).
+        // Valid from forward through backward; released when end_frame runs.
         int64_t* isect_ids_ptr = nullptr;
         uint32_t* isect_keys32_ptr = nullptr;
         bool sub_tile_masks = false; // isect_ids/isect_keys32 hold sub-tile masks in place of depths

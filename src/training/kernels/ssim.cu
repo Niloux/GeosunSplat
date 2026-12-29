@@ -2356,40 +2356,6 @@ namespace geosun::splat::training::kernels {
         return dL_dimg1;
     }
 
-    geosun::splat::core::Tensor ssim_backward_with_grad_map(
-        const SSIMContext& ctx,
-        const geosun::splat::core::Tensor& dL_dmap) {
-
-        validate_ssim_context(ctx);
-        auto gradient_map = prepare_loss_prediction(dL_dmap, "SSIM gradient map");
-        LFS_ASSERT_MSG(gradient_map.shape() == ctx.img1.shape(),
-                       geosun::splat::core::detail::format_cuda_safe(
-                           "SSIM gradient map must match the context image (gradient={}, image={})",
-                           gradient_map.shape().str(), ctx.img1.shape().str()));
-
-        constexpr float C1 = 0.01f * 0.01f;
-        constexpr float C2 = 0.03f * 0.03f;
-        const size_t N = ctx.img1.shape()[0];
-        const size_t C = ctx.img1.shape()[1];
-
-        auto dL_dimg1 = geosun::splat::core::Tensor::zeros(ctx.img1.shape(), geosun::splat::core::Device::CUDA);
-        const dim3 grid((ctx.original_w + BLOCK_X - 1) / BLOCK_X,
-                        (ctx.original_h + BLOCK_Y - 1) / BLOCK_Y, N);
-        const dim3 block(BLOCK_X, BLOCK_Y);
-
-        dispatch_target_ptr(ctx.img2, [&](auto* img2_ptr) {
-            using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
-            fusedssim_backwardCUDA<TargetT><<<grid, block, 0, geosun::splat::core::getCurrentCUDAStream()>>>(
-                ctx.original_h, ctx.original_w, static_cast<int>(C), C1, C2,
-                ctx.img1.ptr<float>(), img2_ptr, gradient_map.ptr<float>(),
-                dL_dimg1.ptr<float>(), ctx.dm_dmu1.ptr<__half>(),
-                ctx.dm_dsigma1_sq.ptr<__half>(), ctx.dm_dsigma12.ptr<__half>());
-            LFS_CUDA_LAUNCH_CHECK(geosun::splat::core::getCurrentCUDAStream(), "training.ssim.backward_grad_map");
-        });
-
-        return dL_dimg1;
-    }
-
     // Version with pre-allocated workspace
     std::pair<geosun::splat::core::Tensor, SSIMContext> ssim_forward(
         const geosun::splat::core::Tensor& img1_input,

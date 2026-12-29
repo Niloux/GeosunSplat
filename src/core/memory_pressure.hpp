@@ -20,13 +20,12 @@ namespace geosun::splat {
 
 namespace geosun::splat::core {
 
-    // Physical backing of an allocation. CudaDevice, CudaVmm, and VulkanDevice
-    // all draw from the same physical VRAM heap and must never be summed; the
+    // Physical backing of an allocation. CudaDevice and CudaVmm
+    // draw from the same physical VRAM heap and must never be summed; the
     // two host domains are separate system RAM.
     enum class MemoryDomain : uint8_t {
         CudaDevice,
         CudaVmm,
-        VulkanDevice,
         PinnedHost,
         PageableHost,
     };
@@ -159,7 +158,7 @@ namespace geosun::splat::core {
         PreflightResult preflight(const OperationMemoryPlan& plan,
                                   MemoryDomain domain = MemoryDomain::CudaDevice) const;
 
-        // LFS_VRAM_RESERVE_MB, default 512 MiB, clamped to [128 MiB, device VRAM/4].
+        // GSPLAT_VRAM_RESERVE_MB, default 512 MiB, clamped to [128 MiB, device VRAM/4].
         size_t reserve_bytes() const noexcept;
 
         // Preview pressure lease: set only by a device allocation failure at the
@@ -176,17 +175,6 @@ namespace geosun::splat::core {
 
         // Human-readable summary of the last episode, for a GUI status surface.
         std::string last_status() const;
-
-        // Test-only deterministic injection. `probe` returning true simulates a
-        // native OOM at a checked allocation site for the given domain/bytes.
-        void set_allocation_probe(std::function<bool(MemoryDomain, size_t)> probe);
-        bool probe_should_fail(MemoryDomain domain, size_t bytes) const;
-
-        // Test-only override of the free-memory query, so episode logic can be
-        // exercised without real device pressure.
-        void set_free_memory_probe(std::function<size_t(MemoryDomain)> probe);
-
-        void reset_for_testing();
 
         MemoryPressureCoordinator(const MemoryPressureCoordinator&) = delete;
         MemoryPressureCoordinator& operator=(const MemoryPressureCoordinator&) = delete;

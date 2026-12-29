@@ -14,11 +14,5 @@ endif()
 option(GSPLAT_ENABLE_CUDA_DEVICE_DEBUG
     "Compile Debug CUDA device code with -G"
     ${_gsplat_cuda_device_debug_default})
-option(GSPLAT_ENABLE_CUDA_FAILURE_INJECTION
-    "Compile the CUDA allocation-failure injection API used by tests"
-    OFF)
-option(GSPLAT_ENABLE_ALLOCATION_PROFILING
-    "Compile tensor allocation stack profiling"
-    OFF)
 
 unset(_gsplat_cuda_device_debug_default)

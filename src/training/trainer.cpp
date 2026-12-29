@@ -621,14 +621,19 @@ namespace geosun::splat::training {
             const bool have_vram_info =
                 vram_status == cudaSuccess && free_bytes > 0 && total_bytes > 0;
 
+            bool cache_overridden_by_env = false;
+#ifndef GSPLAT_DELIVERY_MODE
             if (const auto env_mb =
                     geosun::splat::core::environment::unsigned_integer<unsigned long long>(
                         "GSPLAT_IMAGE_CACHE_MAX_MB");
                 env_mb && *env_mb >= 64ull &&
                 *env_mb <= std::numeric_limits<size_t>::max() / (1024ull * 1024ull)) {
                 config.max_cache_bytes = static_cast<size_t>(*env_mb) * 1024ull * 1024ull;
+                cache_overridden_by_env = true;
                 LOG_INFO("Overriding image host cache budget via GSPLAT_IMAGE_CACHE_MAX_MB={} MiB", *env_mb);
-            } else if (config.max_cache_bytes == 0) {
+            }
+#endif
+            if (!cache_overridden_by_env && config.max_cache_bytes == 0) {
                 const size_t total_host = geosun::splat::io::get_total_physical_memory();
                 const size_t avail_host = geosun::splat::io::get_available_physical_memory();
                 const size_t default_cap = static_cast<size_t>(static_cast<double>(total_host) * 0.55);
@@ -748,10 +753,8 @@ namespace geosun::splat::training {
     void Trainer::release_training_transient_state_at_boundary() {
         // These tensors are recreated lazily by train_step. Keep the model,
         // optimizer, and evaluator for resume.
-        sat_mask_buffer_ = {};
         skybox_bg_buffer_ = {};
         sky_target_buf_ = {};
-        legacy_solid_mask_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
         pipelined_mask_ = {};
@@ -835,25 +838,6 @@ namespace geosun::splat::training {
         return std::nullopt;
     }
 
-    Trainer::CameraLossHeatmapState::~CameraLossHeatmapState() {
-        if (copy_stream) {
-            LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(copy_stream), copy_stream,
-                                  "heatmap state teardown: sync copy stream");
-        }
-        if (done_event) {
-            LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(done_event), nullptr,
-                                  "heatmap state teardown: destroy done event");
-        }
-        if (ready_event) {
-            LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(ready_event), nullptr,
-                                  "heatmap state teardown: destroy ready event");
-        }
-        if (copy_stream) {
-            geosun::splat::core::CudaMemoryPool::instance().release_stream(copy_stream);
-            LFS_CUDA_LOG_STREAM_DESTROY(copy_stream, "heatmap state teardown: destroy copy stream");
-        }
-    }
-
     void Trainer::cleanup() {
         LOG_DEBUG("Cleaning up trainer for re-initialization");
 
@@ -890,7 +874,6 @@ namespace geosun::splat::training {
         skybox_frozen_ = false;
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
-        legacy_solid_mask_ = {};
         mask_solid_band_authored_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
@@ -915,13 +898,11 @@ namespace geosun::splat::training {
             is_running_ = false;
         }
         training_complete_ = false;
-        ready_to_start_ = false;
         current_iteration_ = 0;
         current_loss_ = 0.0f;
         train_dataset_size_ = 0;
         last_morton_size_ = 0;
         last_morton_iter_ = 0;
-        setCameraLossHeatmap(nullptr);
         geosun::splat::core::SizeBucketedPool::instance().set_training_active(false);
 
         LOG_DEBUG("Trainer cleanup complete");
@@ -1574,204 +1555,6 @@ namespace geosun::splat::training {
         }
     }
 
-    bool Trainer::fillCameraLossColors(
-        const std::vector<std::shared_ptr<const geosun::splat::core::Camera>>& cameras,
-        std::vector<std::array<float, 3>>& colors) const {
-        constexpr std::array<float, 3> UNSEEN{1.0f, 1.0f, 1.0f};
-        colors.assign(cameras.size(), UNSEEN);
-
-        const auto heatmap = getCameraLossHeatmap();
-        if (!heatmap) {
-            return true;
-        }
-
-        std::shared_lock lock(heatmap->snapshot_mutex);
-        if (heatmap->published_colors.empty() || heatmap->published_valid.empty()) {
-            return true;
-        }
-
-        for (size_t i = 0; i < cameras.size(); ++i) {
-            const auto& camera = cameras[i];
-            if (!camera) {
-                continue;
-            }
-
-            const auto it = heatmap->photograph_to_entry.find(camera->uid());
-            if (it == heatmap->photograph_to_entry.end()) {
-                continue;
-            }
-
-            const size_t entry = it->second;
-            if (entry >= heatmap->published_colors.size() ||
-                entry >= heatmap->published_valid.size() ||
-                !heatmap->published_valid[entry]) {
-                continue;
-            }
-
-            colors[i] = heatmap->published_colors[entry];
-        }
-
-        return true;
-    }
-
-    std::uint64_t Trainer::cameraLossColorGeneration() const {
-        const auto heatmap = getCameraLossHeatmap();
-        if (!heatmap) {
-            return 0;
-        }
-        std::shared_lock lock(heatmap->snapshot_mutex);
-        return heatmap->published_generation;
-    }
-
-    std::expected<void, std::string> Trainer::initialize_camera_loss_heatmap(
-        const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras) {
-        setCameraLossHeatmap(nullptr);
-
-        auto heatmap = std::make_shared<CameraLossHeatmapState>();
-        heatmap->camera_uids.reserve(cameras.size());
-        heatmap->uid_to_slot.reserve(cameras.size());
-
-        for (const auto& camera : cameras) {
-            if (!camera) {
-                continue;
-            }
-
-            const int uid = camera->uid();
-            if (heatmap->uid_to_slot.contains(uid)) {
-                continue;
-            }
-
-            const size_t slot = heatmap->camera_uids.size();
-            heatmap->camera_uids.push_back(uid);
-            heatmap->uid_to_slot.emplace(uid, slot);
-            const auto entry = heatmap->photograph_to_entry.try_emplace(
-                camera->uid(), heatmap->photograph_to_entry.size());
-            heatmap->slot_entry.push_back(entry.first->second);
-        }
-
-        if (heatmap->camera_uids.empty()) {
-            return std::unexpected("No cameras available for loss heatmap");
-        }
-
-        const geosun::splat::core::TensorShape shape{heatmap->camera_uids.size()};
-        heatmap->latest_loss_gpu = geosun::splat::core::Tensor::full(shape, -1.0f, geosun::splat::core::Device::CUDA);
-        heatmap->ema_loss_gpu = geosun::splat::core::Tensor::full(shape, -1.0f, geosun::splat::core::Device::CUDA);
-        heatmap->ema_loss_stage_cpu = geosun::splat::core::Tensor::full(shape, -1.0f, geosun::splat::core::Device::CPU);
-        heatmap->published_colors.resize(heatmap->photograph_to_entry.size());
-        heatmap->published_valid.assign(heatmap->photograph_to_entry.size(), 0u);
-
-        if (const cudaError_t err = cudaStreamCreateWithFlags(&heatmap->copy_stream, cudaStreamNonBlocking);
-            err != cudaSuccess) {
-            return std::unexpected(std::format("Failed to create camera-loss copy stream: {}",
-                                               cudaGetErrorString(err)));
-        }
-
-        if (const cudaError_t err = cudaEventCreateWithFlags(&heatmap->ready_event, cudaEventDisableTiming);
-            err != cudaSuccess) {
-            return std::unexpected(std::format("Failed to create camera-loss ready event: {}",
-                                               cudaGetErrorString(err)));
-        }
-
-        if (const cudaError_t err = cudaEventCreateWithFlags(&heatmap->done_event, cudaEventDisableTiming);
-            err != cudaSuccess) {
-            return std::unexpected(std::format("Failed to create camera-loss done event: {}",
-                                               cudaGetErrorString(err)));
-        }
-
-        setCameraLossHeatmap(std::move(heatmap));
-        return {};
-    }
-
-    void Trainer::update_camera_loss_heatmap(const geosun::splat::core::Camera& camera,
-                                             const geosun::splat::core::Tensor& image_loss) {
-        const auto heatmap = getCameraLossHeatmap();
-        if (!heatmap || !image_loss.is_valid() || image_loss.numel() != 1 ||
-            image_loss.device() != geosun::splat::core::Device::CUDA) {
-            return;
-        }
-
-        const auto it = heatmap->uid_to_slot.find(camera.uid());
-        if (it == heatmap->uid_to_slot.end()) {
-            return;
-        }
-
-        const cudaStream_t stream = image_loss.stream();
-        kernels::launch_update_camera_loss_heatmap(
-            image_loss.ptr<float>(),
-            static_cast<int>(it->second),
-            CAMERA_LOSS_EMA_ALPHA,
-            heatmap->latest_loss_gpu.ptr<float>(),
-            heatmap->ema_loss_gpu.ptr<float>(),
-            heatmap->camera_uids.size(),
-            stream);
-
-        heatmap->producer_stream = stream;
-        heatmap->dirty = true;
-    }
-
-    void Trainer::publish_camera_loss_heatmap_snapshot() {
-        const auto heatmap = getCameraLossHeatmap();
-        if (!heatmap || !heatmap->ema_loss_stage_cpu.is_valid()) {
-            return;
-        }
-
-        const float* ema_ptr = heatmap->ema_loss_stage_cpu.ptr<float>();
-        // An entry's loss is the mean running loss of its slots that have one. The views of a photograph cover it
-        // about evenly, so their mean stands for the whole photograph; any other camera keeps its own loss.
-        const size_t count = heatmap->photograph_to_entry.size();
-        std::vector<double> sums(count, 0.0);
-        std::vector<int> terms(count, 0);
-        for (size_t slot = 0; slot < heatmap->camera_uids.size(); ++slot) {
-            const float loss = ema_ptr[slot];
-            if (!std::isfinite(loss) || loss < 0.0f)
-                continue;
-            sums[heatmap->slot_entry[slot]] += loss;
-            ++terms[heatmap->slot_entry[slot]];
-        }
-        std::vector<float> losses(count, -1.0f);
-        for (size_t i = 0; i < count; ++i)
-            if (terms[i] > 0)
-                losses[i] = static_cast<float>(sums[i] / terms[i]);
-
-        float min_loss = std::numeric_limits<float>::infinity();
-        float max_loss = -std::numeric_limits<float>::infinity();
-        size_t seen_count = 0;
-
-        for (size_t i = 0; i < count; ++i) {
-            const float loss = losses[i];
-            if (!std::isfinite(loss) || loss < 0.0f) {
-                continue;
-            }
-            min_loss = std::min(min_loss, loss);
-            max_loss = std::max(max_loss, loss);
-            ++seen_count;
-        }
-
-        std::vector<std::array<float, 3>> colors(count);
-        std::vector<uint8_t> valid(count, 0u);
-
-        if (seen_count > 0) {
-            const bool degenerate_span = (max_loss - min_loss) < 1e-6f;
-            const float inv_span = degenerate_span ? 0.0f : 1.0f / (max_loss - min_loss);
-
-            for (size_t i = 0; i < count; ++i) {
-                const float loss = losses[i];
-                if (!std::isfinite(loss) || loss < 0.0f) {
-                    continue;
-                }
-
-                const float t = degenerate_span ? 0.0f : std::clamp((loss - min_loss) * inv_span, 0.0f, 1.0f);
-                colors[i] = camera_loss_color(t);
-                valid[i] = 1u;
-            }
-        }
-
-        std::unique_lock lock(heatmap->snapshot_mutex);
-        heatmap->published_colors = std::move(colors);
-        heatmap->published_valid = std::move(valid);
-        ++heatmap->published_generation;
-    }
-
 #ifndef GSPLAT_DELIVERY_MODE
     void write_splat_model_health(
         const geosun::splat::core::SplatData& model,
@@ -2064,6 +1847,7 @@ namespace geosun::splat::training {
     }
 
     void Trainer::write_training_diagnostics_reports(const int terminal_iteration, const bool user_stopped) const {
+        (void)terminal_iteration;
         (void)user_stopped;
         std::unordered_map<int, std::string> uid_to_name;
         if (train_dataset_) {
@@ -2073,7 +1857,6 @@ namespace geosun::splat::training {
             }
         }
 
-        std::unordered_map<int, float> uid_to_ev;
         if (ppisp_ && ppisp_->isFinalized()) {
             ppisp_->log_eval_diagnostics();
             const auto exposures = ppisp_->frame_exposures_by_uid();
@@ -2081,7 +1864,6 @@ namespace geosun::splat::training {
                 std::vector<std::pair<float, int>> ev_with_uid;
                 ev_with_uid.reserve(exposures.size());
                 for (const auto& [uid, ev] : exposures) {
-                    uid_to_ev.emplace(uid, ev);
                     if (std::isfinite(ev))
                         ev_with_uid.emplace_back(ev, uid);
                 }
@@ -2115,182 +1897,6 @@ namespace geosun::splat::training {
         }
         if (bilateral_grid_ && (bilateral_grid_frozen_ || params_.optimization.bilateral_grid_active())) {
             bilateral_grid_->log_eval_diagnostics("BilateralGrid");
-        }
-
-#ifndef GSPLAT_DELIVERY_MODE
-        const auto heatmap = getCameraLossHeatmap();
-        if (heatmap && train_dataset_ && !params_.dataset.output_path.empty()) {
-            try {
-                std::vector<float> ema_cpu;
-                std::vector<float> latest_cpu;
-                if (heatmap->ema_loss_gpu.is_valid())
-                    ema_cpu = heatmap->ema_loss_gpu.cpu().to_vector();
-                if (heatmap->latest_loss_gpu.is_valid())
-                    latest_cpu = heatmap->latest_loss_gpu.cpu().to_vector();
-
-                struct CamLossRow {
-                    int uid = -1;
-                    int camera_id = -1;
-                    std::string image_name;
-                    float ema_loss = -1.0f;
-                    float latest_loss = -1.0f;
-                    std::optional<float> exposure_ev;
-                };
-                std::vector<CamLossRow> rows;
-                std::vector<float> valid_ema;
-                for (const auto& cam : train_dataset_->get_cameras()) {
-                    if (!cam)
-                        continue;
-                    const auto slot_it = heatmap->uid_to_slot.find(cam->uid());
-                    if (slot_it == heatmap->uid_to_slot.end())
-                        continue;
-                    const size_t slot = slot_it->second;
-                    const float ema = slot < ema_cpu.size() ? ema_cpu[slot] : -1.0f;
-                    const float lat = slot < latest_cpu.size() ? latest_cpu[slot] : -1.0f;
-                    std::optional<float> ev;
-                    if (const auto ev_it = uid_to_ev.find(cam->uid()); ev_it != uid_to_ev.end())
-                        ev = ev_it->second;
-                    rows.push_back({cam->uid(), cam->camera_id(), cam->image_name(), ema, lat, ev});
-                    if (std::isfinite(ema) && ema >= 0.0f)
-                        valid_ema.push_back(ema);
-                }
-                std::sort(rows.begin(), rows.end(), [](const CamLossRow& a, const CamLossRow& b) {
-                    return a.ema_loss > b.ema_loss;
-                });
-                std::sort(valid_ema.begin(), valid_ema.end());
-
-                nlohmann::json cameras_json = nlohmann::json::array();
-                for (const auto& r : rows) {
-                    nlohmann::json item = {
-                        {"uid", r.uid},
-                        {"camera_id", r.camera_id},
-                        {"image_name", r.image_name},
-                        {"ema_loss", r.ema_loss},
-                        {"latest_loss", r.latest_loss},
-                    };
-                    if (r.exposure_ev)
-                        item["exposure_ev"] = *r.exposure_ev;
-                    cameras_json.push_back(std::move(item));
-                }
-
-                nlohmann::json out_doc = {
-                    {"iteration", terminal_iteration},
-                    {"camera_count", rows.size()},
-                    {"valid_count", valid_ema.size()},
-                    {"cameras", std::move(cameras_json)},
-                };
-                if (!valid_ema.empty()) {
-                    const size_t vn = valid_ema.size();
-                    out_doc["summary"] = {
-                        {"min", valid_ema.front()},
-                        {"p50", valid_ema[(vn - 1) / 2]},
-                        {"p90", valid_ema[static_cast<size_t>(0.90 * static_cast<double>(vn - 1))]},
-                        {"p95", valid_ema[static_cast<size_t>(0.95 * static_cast<double>(vn - 1))]},
-                        {"max", valid_ema.back()},
-                    };
-                    std::string top_str;
-                    const size_t top_n = std::min<size_t>(5, rows.size());
-                    for (size_t i = 0; i < top_n; ++i) {
-                        if (rows[i].ema_loss < 0.0f)
-                            break;
-                        if (!top_str.empty())
-                            top_str += ", ";
-                        top_str += std::format("{}={:.4f}", rows[i].image_name, rows[i].ema_loss);
-                    }
-                    LOG_INFO("Train camera EMA loss (n={}): min={:.4f} p50={:.4f} p90={:.4f} p95={:.4f} max={:.4f} | worst5: {}",
-                             vn,
-                             valid_ema.front(),
-                             valid_ema[(vn - 1) / 2],
-                             valid_ema[static_cast<size_t>(0.90 * static_cast<double>(vn - 1))],
-                             valid_ema[static_cast<size_t>(0.95 * static_cast<double>(vn - 1))],
-                             valid_ema.back(),
-                             top_str);
-                }
-
-                std::error_code ec;
-                geosun::splat::core::native_fs::create_directories(params_.dataset.output_path, ec);
-                std::ofstream out;
-                if (geosun::splat::core::open_file_for_write(params_.dataset.output_path / "train_camera_loss.json", out)) {
-                    out << out_doc.dump(2) << '\n';
-                }
-            } catch (const std::exception& e) {
-                LOG_WARN("Failed to write train_camera_loss.json: {}", e.what());
-            }
-        }
-#else
-        (void)terminal_iteration;
-#endif
-    }
-
-    void Trainer::maybe_publish_camera_loss_heatmap(const int iter, const bool force) {
-        const auto heatmap = getCameraLossHeatmap();
-        if (!heatmap) {
-            return;
-        }
-
-        if (heatmap->copy_in_flight) {
-            cudaError_t status = force
-                                     ? cudaEventSynchronize(heatmap->done_event)
-                                     : cudaEventQuery(heatmap->done_event);
-            if (status == cudaSuccess) {
-                publish_camera_loss_heatmap_snapshot();
-                heatmap->copy_in_flight = false;
-            } else if (status != cudaErrorNotReady) {
-                LOG_WARN("Camera-loss snapshot query failed: {}", cudaGetErrorString(status));
-                heatmap->copy_in_flight = false;
-                heatmap->dirty = true;
-            }
-        }
-
-        // `nullptr` is a valid CUDA default stream, so only gate on actual work state here.
-        if (!heatmap->dirty || heatmap->copy_in_flight) {
-            return;
-        }
-
-        if (!force && (iter % CAMERA_LOSS_PUBLISH_INTERVAL) != 0) {
-            return;
-        }
-
-        const size_t bytes = heatmap->camera_uids.size() * sizeof(float);
-
-        if (const cudaError_t err = cudaEventRecord(heatmap->ready_event, heatmap->producer_stream);
-            err != cudaSuccess) {
-            LOG_WARN("Camera-loss ready event failed: {}", cudaGetErrorString(err));
-            return;
-        }
-        if (const cudaError_t err = cudaStreamWaitEvent(heatmap->copy_stream, heatmap->ready_event, 0);
-            err != cudaSuccess) {
-            LOG_WARN("Camera-loss stream wait failed: {}", cudaGetErrorString(err));
-            return;
-        }
-        if (const cudaError_t err = cudaMemcpyAsync(
-                heatmap->ema_loss_stage_cpu.ptr<float>(),
-                heatmap->ema_loss_gpu.ptr<float>(),
-                bytes,
-                cudaMemcpyDeviceToHost,
-                heatmap->copy_stream);
-            err != cudaSuccess) {
-            LOG_WARN("Camera-loss async copy failed: {}", cudaGetErrorString(err));
-            return;
-        }
-        if (const cudaError_t err = cudaEventRecord(heatmap->done_event, heatmap->copy_stream);
-            err != cudaSuccess) {
-            LOG_WARN("Camera-loss done event failed: {}", cudaGetErrorString(err));
-            return;
-        }
-
-        heatmap->copy_in_flight = true;
-        heatmap->dirty = false;
-
-        if (force) {
-            const cudaError_t status = cudaEventSynchronize(heatmap->done_event);
-            if (status == cudaSuccess) {
-                publish_camera_loss_heatmap_snapshot();
-                heatmap->copy_in_flight = false;
-            } else {
-                LOG_WARN("Camera-loss snapshot sync failed: {}", cudaGetErrorString(status));
-                heatmap->dirty = true;
-            }
         }
     }
 
@@ -2367,7 +1973,6 @@ namespace geosun::splat::training {
                 }
 
                 train_frame_scale_ = camera_derived_frame_scale(source_cameras);
-                legacy_view_uids_.clear();
 
                 if (params.optimization.holds_out_eval_images()) {
                     for (const auto& camera : source_cameras) {
@@ -2387,10 +1992,6 @@ namespace geosun::splat::training {
                 }
             } else {
                 return std::unexpected("No camera source available");
-            }
-
-            if (auto result = initialize_camera_loss_heatmap(source_cameras); !result) {
-                return std::unexpected(result.error());
             }
 
             // Handle dataset split based on evaluation flag
@@ -2766,23 +2367,6 @@ namespace geosun::splat::training {
         geosun::splat::core::SizeBucketedPool::instance().set_training_active(false);
     }
 
-    void Trainer::prewarm_image_decoders() {
-        if (image_decoder_warmup_.valid() || !scene_)
-            return;
-        const auto cameras = scene_->getActiveCameras();
-        const bool uses_sidecars =
-            params_.optimization.use_depth_loss ||
-            params_.optimization.use_normal_loss ||
-            params_.optimization.mask_mode != geosun::splat::core::param::MaskMode::None ||
-            (params_.optimization.use_alpha_as_mask && scene_->imagesHaveAlpha());
-        if (non_jpeg_ratio(cameras) > NON_JPEG_THRESHOLD ||
-            !dataset_wants_gpu_jpeg_decode(cameras, uses_sidecars))
-            return;
-        image_decoder_warmup_ = std::async(std::launch::async, [] {
-            return std::make_unique<geosun::splat::io::ImageDecoderWarmup>(JPEG_HOT_DECODER_POOL_SIZE);
-        });
-    }
-
     std::shared_ptr<geosun::splat::io::PipelinedImageLoader> Trainer::getActiveImageLoader() const {
         std::lock_guard<std::mutex> lock(active_image_loader_mutex_);
         return active_image_loader_;
@@ -2791,16 +2375,6 @@ namespace geosun::splat::training {
     Trainer::GTLoadConfigSnapshot Trainer::getGTLoadConfigSnapshot() const {
         std::lock_guard<std::mutex> lock(gt_load_config_mutex_);
         return gt_load_config_snapshot_;
-    }
-
-    std::shared_ptr<Trainer::CameraLossHeatmapState> Trainer::getCameraLossHeatmap() const {
-        std::lock_guard<std::mutex> lock(camera_loss_heatmap_mutex_);
-        return camera_loss_heatmap_;
-    }
-
-    void Trainer::setCameraLossHeatmap(std::shared_ptr<CameraLossHeatmapState> heatmap) {
-        std::lock_guard<std::mutex> lock(camera_loss_heatmap_mutex_);
-        camera_loss_heatmap_ = std::move(heatmap);
     }
 
     std::expected<Trainer::CameraMetricsSnapshot, std::string> Trainer::computeCameraMetrics(
@@ -3052,7 +2626,6 @@ namespace geosun::splat::training {
             strategy_->set_image_loader(nullptr);
         }
         background_ = {};
-        sat_mask_buffer_ = {};
         pipelined_mask_ = {};
         pipelined_depth_ = {};
         pipelined_normal_ = {};
@@ -3104,7 +2677,6 @@ namespace geosun::splat::training {
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
         sky_target_buf_ = {};
-        legacy_solid_mask_ = {};
         mask_solid_band_authored_ = false;
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
@@ -3120,7 +2692,6 @@ namespace geosun::splat::training {
         progress_.reset();
         train_dataset_.reset();
         val_dataset_.reset();
-        setCameraLossHeatmap(nullptr);
         setActiveImageLoader(nullptr);
 
         if (callback_stream_) {
@@ -3257,7 +2828,6 @@ namespace geosun::splat::training {
             publish_skybox_snapshot();
         } else {
             skybox_bg_buffer_ = {};
-            legacy_solid_mask_ = {};
             eval_skybox_bg_buffer_ = {};
         }
 
@@ -3301,9 +2871,6 @@ namespace geosun::splat::training {
             is_paused_ = true;
             if (progress_) {
                 progress_->pause();
-            }
-            if (on_paused_) {
-                on_paused_(get_progress_iteration());
             }
             // B3: the previous step is complete; release the production loss arena.
             photometric_loss_.arena().reset();
@@ -3666,9 +3233,6 @@ namespace geosun::splat::training {
                 last_step_skipped_ = false;
 
                 handle_control_requests(iter, stop_token);
-
-                if (!appearance_settlement_active_ && on_iteration_start_)
-                    on_iteration_start_();
                 apply_pending_params_at_safe_point();
 
                 waitForModelReaders();
@@ -3813,11 +3377,6 @@ namespace geosun::splat::training {
                 }
                 if (!appearance_settlement_active_) {
                     invisible_iteration_streak_ = 0;
-                }
-
-                if (ctx.tiles_processed > 0 && !appearance_settlement_active_) {
-                    update_camera_loss_heatmap(*cam, loss_accumulator_);
-                    maybe_publish_camera_loss_heatmap(iter);
                 }
 
                 if (auto commit_res = execute_step_regularize_and_commit(ctx); !commit_res) {
@@ -4066,21 +3625,6 @@ namespace geosun::splat::training {
         if (const auto warning = params_.mrnf_iteration_warning())
             LOG_WARN("{}", *warning);
 
-        // Session colors park a finished run's moments on the host, and a failed return leaves them there.
-        if (auto& optimizer = strategy_->get_optimizer(); optimizer.moments_on_host()) {
-            try {
-                optimizer.move_moments_to(geosun::splat::core::Device::CUDA);
-            } catch (const std::exception& e) {
-                return geosun::splat::Status::failure(attach_train_stamp(geosun::splat::make_error(geosun::splat::ErrorInit{
-                    .code = geosun::splat::ErrorCode::ResourceExhausted,
-                    .domain = geosun::splat::ErrorDomain::Training,
-                    .user_message = "The optimizer's moments are on the host and could not return to the device.",
-                    .detail = e.what(),
-                    .detection = LFS_SOURCE_SITE_CURRENT(),
-                })));
-            }
-        }
-
         training_complete_ = false;
         empty_ignore_mask_warned_ = false;
         loss_diag_window_ = {};
@@ -4107,10 +3651,6 @@ namespace geosun::splat::training {
             }
         }
 #endif
-        ready_to_start_ = false; // Reset the flag
-
-        ready_to_start_ = true; // Skip GUI wait for now
-
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             is_running_ = true; // Active setParams() calls queue from this point onward.
@@ -4426,10 +3966,6 @@ namespace geosun::splat::training {
                 uses_sidecars, estimated_remaining_model_bytes,
                 host_camera_map_cache_.budget_bytes(),
                 params_.dataset.output_path);
-            // Decoders warmed for another pool size (or unused on CPU-decode runs) would only hold VRAM.
-            if (!pipelined_config.use_gpu_jpeg_decode ||
-                pipelined_config.decoder_pool_size != JPEG_HOT_DECODER_POOL_SIZE)
-                image_decoder_warmup_ = {};
 
             // Keep the camera stream stable across checkpoint resume.  The
             // loader is intentionally rebuilt after the checkpoint is loaded;
@@ -4446,7 +3982,6 @@ namespace geosun::splat::training {
             auto active_image_loader_guard = makeScopeGuard([this]() {
                 clearActiveImageLoader();
             });
-            image_decoder_warmup_ = {};
             updateGTLoadConfigSnapshot();
             setActiveImageLoader(train_dataloader->get_loader_shared());
             strategy_->set_image_loader(train_dataloader->get_loader());
@@ -4464,7 +3999,6 @@ namespace geosun::splat::training {
                 if (stop_token.stop_requested() || stop_requested_.load())
                     break;
                 const int iter = static_cast<int>(next_iter);
-                geosun::splat::core::Tensor::set_memory_pool_iteration(iter);
                 if (callback_busy_.load(std::memory_order_acquire)) {
                     const cudaError_t callback_status = cudaStreamQuery(callback_stream_);
                     if (callback_status == cudaSuccess) {
@@ -4770,7 +4304,6 @@ namespace geosun::splat::training {
                 train_dataloader.reset();
             }
 
-            maybe_publish_camera_loss_heatmap(current_iteration_.load(), true);
             flush_empty_ignore_mask_check();
 
             if (auto harvested = harvestLossReadbacks(true); !harvested) {
@@ -5445,7 +4978,6 @@ namespace geosun::splat::training {
             std::lock_guard lock(params_mutex_);
             depth_anchor_seed_ = params_.depth_anchor_seed_v1;
         }
-        adopt_legacy_view_uids();
         if (!params_.optimization.calibration_correction)
             calibration_correction_.reset();
         if (!preserve_frozen_appearance) {
@@ -5477,7 +5009,6 @@ namespace geosun::splat::training {
             // Non-skybox frozen appearance run: keep skybox state unchanged.
         } else if (params_.optimization.bg_mode != geosun::splat::core::param::BackgroundMode::Skybox) {
             skybox_bg_buffer_ = {};
-            legacy_solid_mask_ = {};
             eval_skybox_bg_buffer_ = {};
             if (skybox_ && skybox_->step_count() > 0) {
                 publish_skybox_snapshot();

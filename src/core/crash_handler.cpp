@@ -5,18 +5,14 @@
 #include "product_identity.hpp"
 #include "core/native_fs.hpp"
 
-#ifndef LFS_UNICODE_TEST_STANDALONE
 #include "core/cuda/memory_arena.hpp"
 #include "core/device_fault.hpp"
-#endif
 #include "core/environment.hpp"
 #include "core/failure_report.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
-#ifndef LFS_UNICODE_TEST_STANDALONE
 #include "core/pinned_memory_allocator.hpp"
 #include "core/tensor.hpp"
-#endif
 #include "core/runtime_paths.hpp"
 
 #include <algorithm>
@@ -45,7 +41,6 @@
 
 namespace geosun::splat::core {
 
-#ifndef LFS_UNICODE_TEST_STANDALONE
     namespace {
         constexpr int kMaxGpuPreShutdownHooks = 32;
         std::array<GpuPreShutdownHook, kMaxGpuPreShutdownHooks> g_gpu_pre_shutdown_hooks{};
@@ -96,7 +91,6 @@ namespace geosun::splat::core {
     bool gpu_process_teardown_started() noexcept {
         return g_gpu_process_teardown_started.load(std::memory_order_acquire);
     }
-#endif
 
     void flush_diagnostics_noexcept() noexcept {
         try {
@@ -105,7 +99,6 @@ namespace geosun::splat::core {
         }
     }
 
-#ifndef LFS_UNICODE_TEST_STANDALONE
     void teardown_gpu_before_exit() noexcept {
         try {
             // release every registered long-lived CUDA holder
@@ -130,7 +123,6 @@ namespace geosun::splat::core {
             // failures internally; none may escape this sanctioned pre-exit step.
         }
     }
-#endif
 
     [[noreturn]] void flush_and_exit(const int code) noexcept {
         flush_diagnostics_noexcept();

@@ -8,47 +8,8 @@
 
 namespace geosun::splat::core::nn::device {
 
-    __device__ __forceinline__ float gelu_erf(const float x) {
-        return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
-    }
-
-    __device__ __forceinline__ float gelu_tanh(const float x) {
-        const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-        return 0.5f * x * (1.0f + tanhf(inner));
-    }
-
-    __device__ __forceinline__ float silu(const float x) {
-        return x / (1.0f + expf(-x));
-    }
-
     __device__ __forceinline__ float apply_activation(const float x, const int act) {
-        switch (act) {
-        case 1:
-            return fmaxf(x, 0.0f);
-        case 2:
-            return gelu_tanh(x);
-        case 3:
-            return gelu_erf(x);
-        case 4:
-            return silu(x);
-        default:
-            return x;
-        }
-    }
-
-    __device__ __forceinline__ float ld_f32(const void* ptr, const bool is_half) {
-        if (is_half) {
-            return __half2float(*static_cast<const __half*>(ptr));
-        }
-        return *static_cast<const float*>(ptr);
-    }
-
-    __device__ __forceinline__ void st_f32(void* ptr, const float value, const bool is_half) {
-        if (is_half) {
-            *static_cast<__half*>(ptr) = __float2half_rn(value);
-        } else {
-            *static_cast<float*>(ptr) = value;
-        }
+        return act == 1 ? fmaxf(x, 0.0f) : x;
     }
 
     __device__ __forceinline__ float ld_strided(const void* base, const long long index,

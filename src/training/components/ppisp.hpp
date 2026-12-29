@@ -57,12 +57,7 @@ namespace geosun::splat::training {
 
         // Regularization weights (matching Python PPISP)
         float exposure_mean = 1.0f; // Encourage exposure mean ~ 0 (resolve SH ambiguity)
-        float vig_center = 0.02f;   // Encourage vignetting optical center near image center
-        float vig_channel = 0.1f;   // Encourage similar vignetting across RGB channels
-        float vig_non_pos = 0.01f;  // Penalize positive vignetting alpha coefficients
         float color_mean = 1.0f;    // Encourage color correction mean ~ 0
-        float crf_channel = 0.1f;   // Preserved for checkpoint config compatibility
-        float vig_alpha_l2 = 0.0f;   // Preserved for checkpoint config compatibility
         float color_l2 = 0.0f;       // Per-frame L2 penalty on ZCA color latents
         bool direct_frame_lr = false; // When true, per-frame Adam uses current_lr_ directly without the 0.02 cap
     };
@@ -160,22 +155,6 @@ namespace geosun::splat::training {
                                                             const PPISPRenderOverrides& overrides,
                                                             const PPISPRegion& region = {});
 
-        /// Apply ISP with controller-predicted params (for novel view synthesis)
-        /// @param rgb input image [C,H,W]
-        /// @param controller_params [1,9] = [exposure, color_params[0:8]]
-        /// @param camera_idx camera index for vignetting/CRF (use 0 or averaged if unknown)
-        geosun::splat::core::Tensor apply_with_controller_params(const geosun::splat::core::Tensor& rgb,
-                                                       const geosun::splat::core::Tensor& controller_params,
-                                                       int camera_idx = 0,
-                                                       const PPISPRegion& region = {});
-
-        /// Apply ISP with controller-predicted params + user overrides (for novel view with adjustments)
-        geosun::splat::core::Tensor apply_with_controller_params_and_overrides(const geosun::splat::core::Tensor& rgb,
-                                                                     const geosun::splat::core::Tensor& controller_params,
-                                                                     int camera_idx,
-                                                                     const PPISPRenderOverrides& overrides,
-                                                                     const PPISPRegion& region = {});
-
         /// Apply ISP with user-controlled overrides (for viewport preview)
         /// Full control over all PPISP parameters as described in paper Section 4 and Supplementary D
         /// @param camera_id Original COLMAP camera_id (translated internally)
@@ -205,18 +184,6 @@ namespace geosun::splat::training {
                                     bool clamp_aux = false,
                                     bool accum_vignetting = true,
                                     bool mask_aux_lt_one = false);
-
-        /// Backward pass through ISP using controller-predicted params.
-        /// Returns gradient w.r.t. controller_params [1,9] for controller backward.
-        /// Does NOT accumulate into base PPISP gradients (base params frozen during controller phase).
-        /// @param rgb input image [C,H,W] (same as forward)
-        /// @param grad_output gradient from photometric loss [C,H,W]
-        /// @param controller_params [1,9] = [exposure, color_params[0:8]]
-        /// @param camera_idx contiguous camera index for vignetting/CRF
-        geosun::splat::core::Tensor backward_with_controller_params(const geosun::splat::core::Tensor& rgb,
-                                                          const geosun::splat::core::Tensor& grad_output,
-                                                          const geosun::splat::core::Tensor& controller_params,
-                                                          int camera_idx);
 
         /// Compute regularization loss (returns GPU tensor for async accumulation)
         geosun::splat::core::Tensor reg_loss_gpu();
@@ -330,8 +297,6 @@ namespace geosun::splat::training {
         // Vignetting: [num_cameras, 3, 5] - per-camera per-channel vignetting
         // 5 params: cx, cy, alpha0, alpha1, alpha2
         geosun::splat::core::Tensor vignetting_params_;
-        geosun::splat::core::Tensor vignetting_exp_avg_;
-        geosun::splat::core::Tensor vignetting_exp_avg_sq_;
         geosun::splat::core::Tensor vignetting_grad_;
 
         // Color: [num_frames, 8] - per-frame color latent offsets
@@ -344,29 +309,8 @@ namespace geosun::splat::training {
         // CRF: [num_cameras, 3, 4] - per-camera per-channel CRF
         // 4 params: toe, shoulder, gamma, center
         geosun::splat::core::Tensor crf_params_;
-        geosun::splat::core::Tensor crf_exp_avg_;
-        geosun::splat::core::Tensor crf_exp_avg_sq_;
-        geosun::splat::core::Tensor crf_grad_;
 
-        // Scratch for apply_with_exposure: 1-element exposure + identity colour.
-        geosun::splat::core::Tensor override_exposure_;
-        geosun::splat::core::Tensor override_color_;
-
-        // Scratch buffers for backward_with_controller_params (preallocated)
-        geosun::splat::core::Tensor ctrl_bwd_exposure_;
-        geosun::splat::core::Tensor ctrl_bwd_color_;
-        geosun::splat::core::Tensor ctrl_bwd_vignetting_;
-        geosun::splat::core::Tensor ctrl_bwd_rgb_;
-        geosun::splat::core::Tensor ctrl_bwd_output_;
-        size_t ctrl_bwd_rgb_h_ = 0;
-        size_t ctrl_bwd_rgb_w_ = 0;
-
-        // Throwaway parameter-grad scratch for backward_rgb_only_in_place
-        geosun::splat::core::Tensor rgb_only_bwd_exposure_;
-        geosun::splat::core::Tensor rgb_only_bwd_color_;
-        geosun::splat::core::Tensor rgb_only_bwd_vignetting_;
-
-        // Persistent GPU scalar for the fused vignetting regulariser (EC path).
+        // Persistent GPU scalar for the fused regulariser.
         geosun::splat::core::Tensor vig_reg_loss_;
 
         Config config_;

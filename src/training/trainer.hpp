@@ -62,9 +62,6 @@ namespace geosun::splat::core {
 namespace geosun::splat::training {
     class AdamOptimizer;
     struct TrainerBilateralGridTestAccess;
-    struct TrainerHoldoutAppearanceTestAccess;
-    struct TrainerRetryTestAccess;
-    struct TrainerCropboxMaskTestAccess;
 
     struct LossTelemetrySample {
         int iter = 0;
@@ -280,9 +277,6 @@ namespace geosun::splat::training {
         // Initialize trainer - must be called before training
         std::expected<void, std::string> initialize(const geosun::splat::core::param::TrainingParameters& params);
 
-        // Check if trainer is initialized
-        bool isInitialized() const { return initialized_.load(); }
-
         // Main training method with stop token support
         [[nodiscard]] geosun::splat::Status train(std::stop_token stop_token = {});
 
@@ -304,7 +298,6 @@ namespace geosun::splat::training {
         bool is_evaluating() const noexcept { return evaluation_active_.load(std::memory_order_acquire); }
         bool is_training_complete() const { return training_complete_.load(); }
         bool has_stopped() const { return stop_requested_.load(); }
-        bool is_saving_model() const { return saving_model_.load(std::memory_order_acquire); }
         bool is_roi_cropped() const noexcept { return roi_cropped_.load(std::memory_order_acquire); }
         [[nodiscard]] size_t eval_view_count() const noexcept { return val_dataset_ ? val_dataset_->size() : 0; }
         [[nodiscard]] bool can_manual_eval() const noexcept {
@@ -377,11 +370,7 @@ namespace geosun::splat::training {
             return is_running() ? completed_iteration_for_progress() : get_current_iteration();
         }
         int get_total_iterations() const;
-        std::filesystem::path get_output_path() const { return getParams().dataset.output_path; }
         float get_current_loss() const { return current_loss_.load(); }
-        bool fillCameraLossColors(const std::vector<std::shared_ptr<const geosun::splat::core::Camera>>& cameras,
-                                  std::vector<std::array<float, 3>>& colors) const;
-        [[nodiscard]] std::uint64_t cameraLossColorGeneration() const;
 
         // just for viewer to get model
         const IStrategy& get_strategy() const { return *strategy_; }
@@ -422,23 +411,14 @@ namespace geosun::splat::training {
         }
         void setParams(const geosun::splat::core::param::TrainingParameters& params);
 
-        // The viewer publishes the training crop box from the thread that owns the scene, so the
-        // training thread never reads scene nodes while they are being edited. Without a
-        // publisher (headless) the trainer reads the scene itself at each step.
-        void setCropBoxSnapshot(std::optional<TrainingCropBoxGeometry> geometry);
         // With crop_to_cropbox on, the training crop box that exports of the trained model are cropped to.
         [[nodiscard]] std::optional<TrainingCropBoxGeometry> export_cropbox() const;
         void set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer);
 
-        void setOnIterationStart(std::function<void()> cb) { on_iteration_start_ = std::move(cb); }
-        void setOnPaused(std::function<void(int)> cb) { on_paused_ = std::move(cb); }
         void set_progress_callback(std::function<void(int, int)> cb) { progress_callback_ = std::move(cb); }
         void set_evaluation_callback(std::function<void(const EvalMetrics&)> cb) { evaluation_callback_ = std::move(cb); }
 
-        geosun::splat::core::Scene* getScene() const { return scene_; }
         std::shared_ptr<geosun::splat::io::PipelinedImageLoader> getActiveImageLoader() const;
-        // Builds the GPU image decoders in the background so the first training batch skips their setup.
-        void prewarm_image_decoders();
         GTLoadConfigSnapshot getGTLoadConfigSnapshot() const;
         std::expected<CameraMetricsSnapshot, std::string> computeCameraMetrics(
             geosun::splat::core::Camera& camera,
@@ -479,11 +459,7 @@ namespace geosun::splat::training {
         // Fresh snapshot captured directly from live skybox_ (caller must hold render/model locks and sync training stream).
         [[nodiscard]] std::shared_ptr<const geosun::splat::core::SkyboxSHSnapshot> capture_skybox_snapshot_locked() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
-        std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
 
-        void restore_current_loss(const float loss) {
-            current_loss_.store(loss);
-        }
         std::expected<int, std::string> load_checkpoint(const std::filesystem::path& checkpoint_path);
         CheckpointLoadResult load_checkpoint(
             std::istream& source,
@@ -496,14 +472,6 @@ namespace geosun::splat::training {
 
     private:
         friend struct TrainerBilateralGridTestAccess;
-        friend struct TrainerHoldoutAppearanceTestAccess;
-        friend struct TrainerRetryTestAccess;
-        friend struct TrainerCameraErrorTestAccess;
-        friend struct TrainerCropboxMaskTestAccess;
-        friend struct TrainerPausedProgressTestAccess;
-        friend struct TrainerCameraLossTestAccess;
-        friend struct TrainerDepthAnchorTestAccess;
-        friend struct TrainerViewIdTestAccess;
 
         // Frozen: .codex_tmp/error-architecture-analysis.md Section 7.3.
         enum class StepDisposition : std::uint8_t { Continue,
@@ -547,10 +515,6 @@ namespace geosun::splat::training {
         core::Tensor get_thin_structure_map(int camera_uid, const core::Tensor& image, float weight,
                                             const core::Tensor& photometric_mask = {});
         void clear_thin_structure_cache();
-        friend struct TrainerThinStructureTestAccess;
-        friend struct TrainerGradientResidualTestAccess;
-        friend struct TrainerMaskSupervisionTestAccess;
-        friend struct TrainerBlurTolerantSsimTestAccess;
         friend struct TrainerOomPolicyTestAccess;
 
         // Release GPU state that is only needed while a train step is active.
@@ -602,12 +566,6 @@ namespace geosun::splat::training {
         int get_regular_iterations() const;
         geosun::splat::core::param::OptimizationParameters get_runtime_optimization_params() const;
         void sync_strategy_optimization_params();
-        std::expected<void, std::string> initialize_camera_loss_heatmap(
-            const std::vector<std::shared_ptr<geosun::splat::core::Camera>>& cameras);
-        void update_camera_loss_heatmap(const geosun::splat::core::Camera& camera,
-                                        const geosun::splat::core::Tensor& image_loss);
-        void maybe_publish_camera_loss_heatmap(int iter, bool force = false);
-        void publish_camera_loss_heatmap_snapshot();
 
         // The gradient residual on the raw render. It is added into the render gradient after the appearance
         // backward, so it needs no image-sized gradient of its own.
@@ -728,9 +686,6 @@ namespace geosun::splat::training {
         void cleanup();
 
         geosun::splat::Result<int> camera_slot_count() const;
-        // After a checkpoint load: per-camera state that indexes views by the ids of earlier versions is renamed
-        // (PPISP) or restarted with a warning (bilateral grid).
-        void adopt_legacy_view_uids();
         geosun::splat::Status initialize_calibration_correction();
         std::expected<void, std::string> initialize_bilateral_grid();
         [[nodiscard]] int bilateral_frame_slot_for(int uid) const;
@@ -747,8 +702,6 @@ namespace geosun::splat::training {
         void reset_evaluation_appearance();
         geosun::splat::core::Tensor applyPPISPForEval(const geosun::splat::core::Tensor& rgb, const geosun::splat::core::Camera& cam,
                                             HoldoutAppearanceCache* cache = nullptr) const;
-        // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
-        [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
         void log_eval_appearance() const;
         void write_training_diagnostics_reports(int terminal_iteration, bool user_stopped) const;
         void log_and_save_model_health(const std::filesystem::path& out_path, int iteration, const char* stage_label) const;
@@ -769,38 +722,10 @@ namespace geosun::splat::training {
         void updateGTLoadConfigSnapshot();
         void clearActiveImageLoader();
 
-        struct CameraLossHeatmapState {
-            std::vector<int> camera_uids;
-            std::unordered_map<int, std::size_t> uid_to_slot;
-            // Colours are per photograph: the views of one share its entry, any other camera has its own.
-            std::vector<std::size_t> slot_entry;
-            std::unordered_map<int, std::size_t> photograph_to_entry;
-            geosun::splat::core::Tensor latest_loss_gpu;
-            geosun::splat::core::Tensor ema_loss_gpu;
-            geosun::splat::core::Tensor ema_loss_stage_cpu;
-            std::vector<std::array<float, 3>> published_colors;
-            std::vector<uint8_t> published_valid;
-            std::uint64_t published_generation = 0;
-            mutable std::shared_mutex snapshot_mutex;
-            cudaStream_t copy_stream = nullptr;
-            cudaEvent_t ready_event = nullptr;
-            cudaEvent_t done_event = nullptr;
-            cudaStream_t producer_stream = nullptr;
-            bool copy_in_flight = false;
-            bool dirty = false;
-
-            ~CameraLossHeatmapState();
-        };
-
-        std::shared_ptr<CameraLossHeatmapState> getCameraLossHeatmap() const;
-        void setCameraLossHeatmap(std::shared_ptr<CameraLossHeatmapState> heatmap);
-
         geosun::splat::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
         std::shared_ptr<CameraDataset> val_dataset_;
         std::shared_ptr<geosun::splat::io::PipelinedImageLoader> active_image_loader_;
-        // Released once train() has built its loader, which then holds the decoders.
-        std::future<std::unique_ptr<geosun::splat::io::ImageDecoderWarmup>> image_decoder_warmup_;
         std::unique_ptr<IStrategy> strategy_;
         // Hot-loop reads use params_ without locking. Active updates therefore
         // coalesce here and are installed only by the worker at safe boundaries.
@@ -810,12 +735,10 @@ namespace geosun::splat::training {
         geosun::splat::io::MaskDiscoveryCache mask_discovery_cache_;
 
         geosun::splat::core::Tensor background_{};
-        geosun::splat::core::Tensor sat_mask_buffer_{};  // Reusable [H, W] buffer for mutual saturation weight mask
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         geosun::splat::core::Tensor skybox_bg_buffer_{};
         geosun::splat::core::Tensor sky_target_buf_{};
-        geosun::splat::core::Tensor legacy_solid_mask_{};
         bool mask_solid_band_authored_ = false;
         geosun::splat::core::Tensor eval_skybox_bg_buffer_{};
         geosun::splat::core::Tensor skybox_black_bg_{};
@@ -824,7 +747,6 @@ namespace geosun::splat::training {
         std::uint64_t skybox_snapshot_revision_ = 0;
         std::unique_ptr<TrainingProgress> progress_;
         size_t train_dataset_size_ = 0;
-        std::shared_ptr<CameraLossHeatmapState> camera_loss_heatmap_;
 
         // Pre-loaded mask from pipelined dataloader (used in train_step)
         // Sidecars are not ring-backed; if that changes, carry their ring lease here too.
@@ -877,11 +799,8 @@ namespace geosun::splat::training {
         core::Tensor fused_opacity_reg_loss_;
         core::Tensor color_variance_loss_;
         float train_frame_scale_ = 1.0f;
-        // Crop box (ROI) state: the snapshot for this step, the published one, and per-step masks.
+        // Crop box (ROI) state: the snapshot for this step and per-step masks.
         std::optional<TrainingCropBoxGeometry> cropbox_;
-        mutable std::mutex cropbox_publish_mutex_;
-        std::optional<TrainingCropBoxGeometry> cropbox_published_;
-        std::atomic<bool> cropbox_published_mode_{false};
         core::Tensor cropbox_view_reject_;
         core::Tensor cropbox_score_reject_;
         core::Tensor cropbox_roi_rows_;
@@ -951,8 +870,6 @@ namespace geosun::splat::training {
         std::unordered_map<int, geosun::splat::training::kernels::DepthAnchor> depth_anchors_;
         std::optional<LasPriorSidecar> las_prior_sidecar_;
         std::optional<std::uint64_t> depth_anchor_seed_;
-        // View uid -> the uid earlier versions gave that view, for views whose uid changed.
-        std::unordered_map<int, int> legacy_view_uids_;
         bool depth_anchor_fit_attempted_ = false;
         geosun::splat::training::kernels::DepthPriorType resolved_depth_prior_ =
             geosun::splat::training::kernels::DepthPriorType::Auto;
@@ -1040,7 +957,6 @@ namespace geosun::splat::training {
         // Mutex for initialization to ensure thread safety
         mutable std::mutex init_mutex_;
         mutable std::mutex active_image_loader_mutex_;
-        mutable std::mutex camera_loss_heatmap_mutex_;
         mutable std::mutex gt_load_config_mutex_;
         mutable std::mutex camera_metrics_input_cache_mutex_;
         std::list<CameraMetricsInputCacheEntry> camera_metrics_input_cache_;
@@ -1053,9 +969,7 @@ namespace geosun::splat::training {
         std::atomic<bool> is_running_{false};
         std::atomic<bool> evaluation_active_{false};
         std::atomic<bool> training_complete_{false};
-        std::atomic<bool> saving_model_{false};
         std::atomic<bool> roi_cropped_{false};
-        std::atomic<bool> ready_to_start_{false};
         std::atomic<bool> initialized_{false};
         std::atomic<bool> shutdown_complete_{false};
 
@@ -1231,11 +1145,6 @@ namespace geosun::splat::training {
         void update_perf_memory_cache(bool force = false);
         void reset_perf_state() noexcept;
 
-        // Always-compiled fault-injection seam used only by the OOM
-        // recovery tests. Empty in production, where cudaDeviceSynchronize is
-        // called directly.
-        std::function<cudaError_t()> recovery_sync_for_testing_;
-
         // `region_weight` is the pixel weight behind a crop box loss; a sample whose view
         // misses the box is not reported.
         core::Tensor report_region_image_loss(const core::Tensor& corrected, const core::Tensor& raw,
@@ -1259,8 +1168,6 @@ namespace geosun::splat::training {
         int invisible_iteration_streak_ = 0;
         [[nodiscard]] std::optional<geosun::splat::Error> check_invisible_iteration(int iter);
 
-        std::function<void()> on_iteration_start_;
-        std::function<void(int)> on_paused_;
         std::function<void(int, int)> progress_callback_;
         std::function<void(const EvalMetrics&)> evaluation_callback_;
         GTLoadConfigSnapshot gt_load_config_snapshot_;
@@ -1279,26 +1186,6 @@ namespace geosun::splat::training {
         kernels::SeamScaleGuardConfig seam_scale_guard_{};
     };
 
-    // Test hooks for the crop box damping masks.
-    struct TrainerCropboxMaskTestAccess {
-        static void refresh(Trainer& t) { t.refresh_cropbox_snapshot(); }
-        static void install_view(Trainer& t, core::SplatData& model, AdamOptimizer& optimizer,
-                                 const core::Camera& camera) {
-            t.install_cropbox_view_damping(model, optimizer, camera);
-        }
-        static void install_score(Trainer& t, core::SplatData& model, AdamOptimizer& optimizer) {
-            t.install_cropbox_score_damping(model, optimizer);
-        }
-        static void set_cropbox_lr_scale(Trainer& t, float scale) {
-            t.params_.optimization.cropbox_lr_scale = scale;
-        }
-        [[nodiscard]] static bool contains_camera(const Trainer& t, const core::Camera& camera) {
-            return t.cropbox_contains_camera(camera);
-        }
-        [[nodiscard]] static const std::optional<TrainingCropBoxGeometry>& snapshot(const Trainer& t) {
-            return t.cropbox_;
-        }
-    };
     struct TrainerOomPolicyTestAccess {
         using StepPhase = Trainer::StepPhase;
         using RetryDecision = Trainer::RetryDecision;

@@ -100,8 +100,7 @@ namespace geosun::splat::io {
         }
 
         LOG_INFO("Loading SOG file: {}", geosun::splat::core::path_to_utf8(path));
-        std::optional<std::vector<uint8_t>> license_bytes;
-        auto splat_result = load_sog(path, &license_bytes);
+        auto splat_result = load_sog(path);
         if (!splat_result) {
             return std::unexpected(splat_result.error());
         }
@@ -119,9 +118,7 @@ namespace geosun::splat::io {
             .scene_center = Tensor::zeros({3}, Device::CPU),
             .loader_used = name(),
             .load_time = load_time,
-            .warnings = {},
-            .georeference = std::nullopt,
-            .license_bytes = std::move(license_bytes)};
+            .warnings = {}};
 
         LOG_INFO("SOG loaded successfully in {}ms", load_time.count());
 

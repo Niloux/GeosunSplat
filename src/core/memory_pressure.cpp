@@ -165,23 +165,12 @@ namespace geosun::splat::core {
         mutable std::mutex status_mutex;
         std::string last_status;
 
-        std::mutex probe_mutex;
-        std::atomic<bool> probe_armed{false};
-        std::function<bool(MemoryDomain, size_t)> alloc_probe;
-        std::function<size_t(MemoryDomain)> free_probe;
-
         std::once_flag reserve_once;
         size_t reserve_bytes = 0;
 
         static thread_local bool in_episode;
 
         size_t query_free(MemoryDomain domain) {
-            {
-                std::lock_guard<std::mutex> lock(probe_mutex);
-                if (free_probe) {
-                    return free_probe(domain);
-                }
-            }
             if (is_device_heap(domain)) {
                 return query_device_free_bytes();
             }
@@ -237,9 +226,6 @@ namespace geosun::splat::core {
         auto& coordinator = MemoryPressureCoordinator::instance();
         const auto try_allocate = [&](void** const ptr) {
             *ptr = nullptr;
-            if (bytes > 0 && coordinator.probe_should_fail(MemoryDomain::CudaDevice, bytes)) {
-                return cudaErrorMemoryAllocation;
-            }
             return stream_ordered ? cudaMallocAsync(ptr, bytes, stream) : cudaMalloc(ptr, bytes);
         };
         void* ptr = nullptr;
@@ -334,10 +320,6 @@ namespace geosun::splat::core {
         auto& coordinator = MemoryPressureCoordinator::instance();
         const auto try_allocate = [&](cudaError_t* const failure_status) -> void* {
             *failure_status = cudaSuccess;
-            if (coordinator.probe_should_fail(MemoryDomain::CudaDevice, bytes)) {
-                *failure_status = cudaErrorMemoryAllocation;
-                return nullptr;
-            }
             if (mode == CudaStorageMode::Direct) {
                 return try_allocate_direct_cuda_storage(bytes, failure_status);
             }
@@ -615,50 +597,6 @@ namespace geosun::splat::core {
     std::string MemoryPressureCoordinator::last_status() const {
         std::lock_guard<std::mutex> lock(impl_->status_mutex);
         return impl_->last_status;
-    }
-
-    void MemoryPressureCoordinator::set_allocation_probe(std::function<bool(MemoryDomain, size_t)> probe) {
-        std::lock_guard<std::mutex> lock(impl_->probe_mutex);
-        impl_->probe_armed.store(static_cast<bool>(probe), std::memory_order_release);
-        impl_->alloc_probe = std::move(probe);
-    }
-
-    bool MemoryPressureCoordinator::probe_should_fail(MemoryDomain domain, size_t bytes) const {
-        if (!impl_->probe_armed.load(std::memory_order_relaxed)) {
-            return false;
-        }
-        std::function<bool(MemoryDomain, size_t)> probe;
-        {
-            std::lock_guard<std::mutex> lock(impl_->probe_mutex);
-            probe = impl_->alloc_probe;
-        }
-        return probe ? probe(domain, bytes) : false;
-    }
-
-    void MemoryPressureCoordinator::set_free_memory_probe(std::function<size_t(MemoryDomain)> probe) {
-        std::lock_guard<std::mutex> lock(impl_->probe_mutex);
-        impl_->free_probe = std::move(probe);
-    }
-
-    void MemoryPressureCoordinator::reset_for_testing() {
-        {
-            std::lock_guard<std::mutex> lock(impl_->registry_mutex);
-            impl_->clients.clear();
-        }
-        {
-            std::lock_guard<std::mutex> lock(impl_->probe_mutex);
-            impl_->probe_armed.store(false, std::memory_order_release);
-            impl_->alloc_probe = nullptr;
-            impl_->free_probe = nullptr;
-        }
-        impl_->episode_counter.store(0);
-        impl_->pressure_active.store(false);
-        impl_->last_target_free.store(0);
-        impl_->last_recover_check = {};
-        {
-            std::lock_guard<std::mutex> lock(impl_->status_mutex);
-            impl_->last_status.clear();
-        }
     }
 
 } // namespace geosun::splat::core

@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include "allocation_profiler.hpp"
 #include "core/cuda_error.hpp"
 #include "core/export.hpp"
 #include "core/logger.hpp"
@@ -177,10 +176,6 @@ namespace geosun::splat::core {
                     stats_.slab_allocs.fetch_add(1, std::memory_order_relaxed);
                     stats_.slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
                     track_allocation(ptr, bytes, AllocMethod::Slab, stream);
-
-                    if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                        AllocationProfiler::instance().record_allocation(bytes, 3);
-                    }
                     return ptr;
                 }
             }
@@ -191,9 +186,6 @@ namespace geosun::splat::core {
                     stats_.bucket_cache_hits.fetch_add(1, std::memory_order_relaxed);
                     stats_.bucket_bytes.fetch_add(bytes, std::memory_order_relaxed);
                     track_allocation(ptr, bytes, AllocMethod::Bucketed, stream);
-                    if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                        AllocationProfiler::instance().record_allocation(bytes, 3);
-                    }
                     return ptr;
                 }
 
@@ -208,9 +200,6 @@ namespace geosun::splat::core {
                     stats_.bucket_bytes.fetch_add(bytes, std::memory_order_relaxed);
                     stats_.bucket_waste.fetch_add(bucket_size - bytes, std::memory_order_relaxed);
                     track_allocation(ptr, bytes, AllocMethod::Bucketed, stream);
-                    if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                        AllocationProfiler::instance().record_allocation(bytes, 3);
-                    }
                     log_stats_periodically();
                     return ptr;
                 }
@@ -229,9 +218,6 @@ namespace geosun::splat::core {
                     stats_.bucket_cache_hits.fetch_add(1, std::memory_order_relaxed);
                     stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
                     track_allocation(ptr, bytes, AllocMethod::ExactCached, stream);
-                    if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                        AllocationProfiler::instance().record_allocation(bytes, 3);
-                    }
                     return ptr;
                 }
             }
@@ -248,9 +234,6 @@ namespace geosun::splat::core {
                     stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
                     track_allocation(
                         ptr, bytes, exact_cacheable ? AllocMethod::ExactCached : AllocMethod::Async, stream);
-                    if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                        AllocationProfiler::instance().record_allocation(bytes, 3);
-                    }
                     return ptr;
                 }
                 ensure_cuda_success(err, pre_call_state, "cudaMallocAsync(direct async tier)",
@@ -300,9 +283,6 @@ namespace geosun::splat::core {
                 stats_.async_allocs.fetch_add(1, std::memory_order_relaxed);
                 stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
                 track_allocation(ptr, bytes, AllocMethod::Async, stream);
-                if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                    AllocationProfiler::instance().record_allocation(bytes, 3);
-                }
                 return ptr;
             }
             if (failure_status) {
@@ -444,10 +424,6 @@ namespace geosun::splat::core {
                 return;
             }
 
-            if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                AllocationProfiler::instance().record_deallocation(ptr);
-            }
-
             AllocationInfo info;
             if (take_allocation(ptr, info)) {
                 free_routed(ptr, info);
@@ -469,18 +445,6 @@ namespace geosun::splat::core {
 
         void deallocate(void* ptr, size_t /*bytes*/, cudaStream_t stream = nullptr) {
             deallocate(ptr, stream);
-        }
-
-        void set_iteration(int iteration) {
-            if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                AllocationProfiler::instance().set_iteration(iteration);
-            }
-        }
-
-        void record_tensor(void* ptr, const std::vector<size_t>& shape, size_t bytes, const std::string& dtype) {
-            if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                AllocationProfiler::instance().record_tensor_allocation(ptr, shape, bytes, dtype, 3);
-            }
         }
 
         void configure() {
@@ -694,10 +658,6 @@ namespace geosun::splat::core {
 
             track_allocation(ptr, bytes, AllocMethod::Direct);
 
-            if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                AllocationProfiler::instance().record_allocation(bytes, 3);
-            }
-
             return ptr;
         }
 
@@ -770,12 +730,6 @@ namespace geosun::splat::core {
         void log_stats_periodically() {
             static std::atomic<int> log_counter{0};
             if (++log_counter % 2000 == 0) {
-                if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
-                    AllocationProfiler::instance().print_top_allocators(30);
-                    AllocationProfiler::instance().print_active_allocations(30);
-                    AllocationProfiler::instance().print_tensor_allocations(30);
-                }
-
 #if CUDART_VERSION >= 12080
                 int device = -1;
                 cudaMemPool_t pool = nullptr;

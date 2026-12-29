@@ -836,16 +836,17 @@ TEST(SphericalBetaTest, Fp16StochasticRoundingSubUlpAccumulationAngleWrapAndChec
         EXPECT_FLOAT_EQ(load_v[i], orig_v[i]);
     }
 
-    // 3) Legacy Float32 SplatData::deserialize & set_sb_params(Float32) compatibility.
+    // 3) set_sb_params(Float32) converts external Float32 PLY imports to Float16, while
+    //    SplatData::deserialize strictly requires v6 Float16 sb_params (rejecting retired v5 & Float32).
     {
-        std::vector<float> legacy_sb_vals(16u * 12u, 0.0f);
-        for (size_t i = 0; i < legacy_sb_vals.size(); ++i) {
-            legacy_sb_vals[i] = -0.5f + 0.01f * static_cast<float>(i % 100u);
+        std::vector<float> sb_f32_vals(16u * 12u, 0.0f);
+        for (size_t i = 0; i < sb_f32_vals.size(); ++i) {
+            sb_f32_vals[i] = -0.5f + 0.01f * static_cast<float>(i % 100u);
         }
-        const Tensor legacy_sb_f32_cpu = Tensor::from_vector(legacy_sb_vals, {16, 12}, Device::CPU);
-        const Tensor legacy_sb_f32_gpu = legacy_sb_f32_cpu.to(Device::CUDA);
+        const Tensor sb_f32_cpu = Tensor::from_vector(sb_f32_vals, {16, 12}, Device::CPU);
+        const Tensor sb_f32_gpu = sb_f32_cpu.to(Device::CUDA);
 
-        // set_sb_params must accept legacy Float32 and store Float16 on CUDA.
+        // set_sb_params must accept Float32 (used by PLY import) and store Float16 on CUDA.
         SplatData s_set(
             0,
             Tensor::zeros({16, 3}, Device::CUDA),
@@ -855,52 +856,42 @@ TEST(SphericalBetaTest, Fp16StochasticRoundingSubUlpAccumulationAngleWrapAndChec
             Tensor::full({16, 4}, 1.0f, Device::CUDA),
             Tensor::zeros({16, 1}, Device::CUDA),
             1.0f);
-        s_set.set_sb_params(legacy_sb_f32_gpu, 2);
+        s_set.set_sb_params(sb_f32_gpu, 2);
         EXPECT_EQ(s_set.sb_params().dtype(), DataType::Float16);
         EXPECT_EQ(s_set.sb_params().device(), Device::CUDA);
         const auto set_v = s_set.sb_params().cpu().to_vector();
-        ASSERT_EQ(set_v.size(), legacy_sb_vals.size());
-        for (size_t i = 0; i < legacy_sb_vals.size(); ++i) {
-            EXPECT_NEAR(set_v[i], legacy_sb_vals[i], 1e-3f);
+        ASSERT_EQ(set_v.size(), sb_f32_vals.size());
+        for (size_t i = 0; i < sb_f32_vals.size(); ++i) {
+            EXPECT_NEAR(set_v[i], sb_f32_vals[i], 1e-3f);
         }
 
-        // Authentic legacy v5 SplatData binary stream with Float32 sb_params tensor.
-        std::stringstream legacy_ss(std::ios::in | std::ios::out | std::ios::binary);
-        const uint32_t magic = 0x4C465350u;
-        const uint32_t version = 5u;
-        const int32_t active_sh = 0;
-        const int32_t max_sh = 0;
-        const float scene_scale = 1.0f;
-        const uint8_t has_deleted = 0;
-        const uint8_t has_densification = 0;
-        const uint8_t has_frozen = 0;
-        const int32_t sb_lobes = 2;
-        legacy_ss.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-        legacy_ss.write(reinterpret_cast<const char*>(&version), sizeof(version));
-        legacy_ss.write(reinterpret_cast<const char*>(&active_sh), sizeof(active_sh));
-        legacy_ss.write(reinterpret_cast<const char*>(&max_sh), sizeof(max_sh));
-        legacy_ss.write(reinterpret_cast<const char*>(&scene_scale), sizeof(scene_scale));
-        legacy_ss << Tensor::zeros({16, 3}, Device::CPU)
-                  << Tensor::zeros({16, 1, 3}, Device::CPU)
-                  << Tensor::full({16, 3}, -2.0f, Device::CPU)
-                  << Tensor::full({16, 4}, 1.0f, Device::CPU)
-                  << Tensor::zeros({16, 1}, Device::CPU);
-        legacy_ss.write(reinterpret_cast<const char*>(&has_deleted), sizeof(has_deleted));
-        legacy_ss.write(reinterpret_cast<const char*>(&has_densification), sizeof(has_densification));
-        legacy_ss.write(reinterpret_cast<const char*>(&has_frozen), sizeof(has_frozen));
-        legacy_ss.write(reinterpret_cast<const char*>(&sb_lobes), sizeof(sb_lobes));
-        legacy_ss << legacy_sb_f32_cpu;
-
-        legacy_ss.seekg(0);
-        SplatData legacy_loaded;
-        ASSERT_NO_THROW(legacy_loaded.deserialize(legacy_ss));
-        ASSERT_TRUE(legacy_loaded.has_spherical_beta());
-        EXPECT_EQ(legacy_loaded.get_sb_lobes(), 2);
-        EXPECT_EQ(legacy_loaded.sb_params().dtype(), DataType::Float16);
-        const auto leg_v = legacy_loaded.sb_params().cpu().to_vector();
-        ASSERT_EQ(leg_v.size(), legacy_sb_vals.size());
-        for (size_t i = 0; i < legacy_sb_vals.size(); ++i) {
-            EXPECT_NEAR(leg_v[i], legacy_sb_vals[i], 1e-3f);
+        // Retired v5 stream and v6 stream carrying Float32 sb_params must both be rejected.
+        for (const uint32_t bad_ver : {5u, 6u}) {
+            std::stringstream bad_ss(std::ios::in | std::ios::out | std::ios::binary);
+            const uint32_t magic = 0x4C465350u;
+            const int32_t active_sh = 0;
+            const int32_t max_sh = 0;
+            const float scene_scale = 1.0f;
+            const uint8_t has_deleted = 0;
+            const uint8_t has_densification = 0;
+            const int32_t sb_lobes = 2;
+            bad_ss.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            bad_ss.write(reinterpret_cast<const char*>(&bad_ver), sizeof(bad_ver));
+            bad_ss.write(reinterpret_cast<const char*>(&active_sh), sizeof(active_sh));
+            bad_ss.write(reinterpret_cast<const char*>(&max_sh), sizeof(max_sh));
+            bad_ss.write(reinterpret_cast<const char*>(&scene_scale), sizeof(scene_scale));
+            bad_ss << Tensor::zeros({16, 3}, Device::CPU)
+                   << Tensor::zeros({16, 1, 3}, Device::CPU)
+                   << Tensor::full({16, 3}, -2.0f, Device::CPU)
+                   << Tensor::full({16, 4}, 1.0f, Device::CPU)
+                   << Tensor::zeros({16, 1}, Device::CPU);
+            bad_ss.write(reinterpret_cast<const char*>(&has_deleted), sizeof(has_deleted));
+            bad_ss.write(reinterpret_cast<const char*>(&has_densification), sizeof(has_densification));
+            bad_ss.write(reinterpret_cast<const char*>(&sb_lobes), sizeof(sb_lobes));
+            bad_ss << sb_f32_cpu;
+            bad_ss.seekg(0);
+            SplatData rejected;
+            EXPECT_THROW(rejected.deserialize(bad_ss), std::runtime_error);
         }
     }
 
@@ -963,7 +954,7 @@ TEST(SphericalBetaTest, Fp16StochasticRoundingSubUlpAccumulationAngleWrapAndChec
     }
 }
 
-TEST(SphericalBetaTest, SbShrankCheckpointV5RoundTripLegacyV4TranscodeAndNanGuard) {
+TEST(SphericalBetaTest, SbShrankCheckpointV6RoundTripLegacyRejectionAndNanGuard) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
         GTEST_SKIP() << "CUDA device required";
@@ -1010,7 +1001,7 @@ TEST(SphericalBetaTest, SbShrankCheckpointV5RoundTripLegacyV4TranscodeAndNanGuar
         EXPECT_FALSE(s.sb_params().has_nan());
         EXPECT_FALSE(s.sb_params().has_inf());
 
-        // 2) v5 serialize -> deserialize round-trip preserves exact uint16 SHrank state.
+        // 2) v6 serialize -> deserialize round-trip preserves exact uint16 SHrank state.
         std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
         opt.serialize(ss);
         ss.seekg(0);
@@ -1025,150 +1016,17 @@ TEST(SphericalBetaTest, SbShrankCheckpointV5RoundTripLegacyV4TranscodeAndNanGuar
         EXPECT_EQ(lstate->exp_avg.cpu().to_vector(), sb_state->exp_avg.cpu().to_vector());
     }
 
-    // 3) Authentic legacy v4 8-bit SB joint checkpoint transcodes cleanly to SHrank;
-    //    corrupt inverted legacy bounds fail loudly.
+    // 3) Retired v4 AdamOptimizer checkpoint version is rejected explicitly.
     {
         auto s = make_model();
-        auto write_legacy_v4 = [&](std::ostream& os, const bool corrupt_bounds) {
-            const uint32_t magic = 0x4C464144u;
-            const uint32_t version = 4u;
-            const uint32_t bs = 32u;
-            const float lr = 1e-3f;
-            const double b1 = 0.9, b2 = 0.999, eps = 1e-15;
-            const float gf = 1.5f;
-            const size_t init_cap = 0;
-            const uint32_t num_lrs = 0;
-            const uint32_t num_states = 1;
-            os.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-            os.write(reinterpret_cast<const char*>(&version), sizeof(version));
-            os.write(reinterpret_cast<const char*>(&bs), sizeof(bs));
-            os.write(reinterpret_cast<const char*>(&lr), sizeof(lr));
-            os.write(reinterpret_cast<const char*>(&b1), sizeof(b1));
-            os.write(reinterpret_cast<const char*>(&b2), sizeof(b2));
-            os.write(reinterpret_cast<const char*>(&eps), sizeof(eps));
-            os.write(reinterpret_cast<const char*>(&gf), sizeof(gf));
-            os.write(reinterpret_cast<const char*>(&init_cap), sizeof(init_cap));
-            os.write(reinterpret_cast<const char*>(&num_lrs), sizeof(num_lrs));
-            os.write(reinterpret_cast<const char*>(&num_states), sizeof(num_states));
-
-            const std::string name = "sb_params";
-            const uint32_t name_len = static_cast<uint32_t>(name.size());
-            const int64_t step_count = 1000;
-            const size_t cap = kN;
-            const size_t sz = kN;
-            const int32_t jbits = 8;
-            os.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
-            os.write(name.data(), name_len);
-            os.write(reinterpret_cast<const char*>(&step_count), sizeof(step_count));
-            os.write(reinterpret_cast<const char*>(&cap), sizeof(cap));
-            os.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
-            os.write(reinterpret_cast<const char*>(&jbits), sizeof(jbits));
-
-            const size_t nb = (kN + bs - 1) / bs;
-            Tensor bounds = Tensor::zeros({nb, 4}, Device::CPU, DataType::Float32);
-            float* bp = bounds.ptr<float>();
-            for (size_t b = 0; b < nb; ++b) {
-                bp[b * 4 + 0] = corrupt_bounds ? 1.0f : -1.0f;
-                bp[b * 4 + 1] = corrupt_bounds ? -1.0f : 1.0f;
-                bp[b * 4 + 2] = 0.0f;
-                bp[b * 4 + 3] = 30.0f;
-            }
-            Tensor packed = Tensor::zeros({kN, 24}, Device::CPU, DataType::UInt8);
-            uint8_t* pp = packed.ptr<uint8_t>();
-            for (size_t i = 0; i < kN * 12u; ++i) {
-                joint_adam::Codec8::encode_g1g2(pp, i, 1e-4f, 1e-6f, -1.0f, 1.0f, 0.0f, 30.0f);
-            }
-            os << packed << bounds;
-        };
-
-        std::stringstream good_ss(std::ios::in | std::ios::out | std::ios::binary);
-        write_legacy_v4(good_ss, false);
-        good_ss.seekg(0);
+        std::stringstream legacy_ss(std::ios::in | std::ios::out | std::ios::binary);
+        const uint32_t magic = 0x4C464144u;
+        const uint32_t version = 4u;
+        legacy_ss.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+        legacy_ss.write(reinterpret_cast<const char*>(&version), sizeof(version));
+        legacy_ss.seekg(0);
         AdamOptimizer loaded(s, AdamConfig{});
-        ASSERT_NO_THROW(loaded.deserialize(good_ss));
-        const auto* st = loaded.get_state(ParamType::SbParams);
-        ASSERT_NE(st, nullptr);
-        EXPECT_TRUE(st->is_sb_shrank());
-        EXPECT_FALSE(st->joint_bounds.is_valid());
-        const auto v_cpu = st->exp_avg.cpu().contiguous();
-        const auto* v_u16 = reinterpret_cast<const uint16_t*>(v_cpu.ptr<uint8_t>());
-        EXPECT_NEAR(sb_shrank::decode_v(v_u16[0]), 1e-6f, 2e-7f);
-        EXPECT_NEAR(sb_shrank::decode_v(v_u16[1]), 1e-6f, 2e-7f);
-
-        std::stringstream bad_ss(std::ios::in | std::ios::out | std::ios::binary);
-        write_legacy_v4(bad_ss, true);
-        bad_ss.seekg(0);
-        AdamOptimizer bad_loaded(s, AdamConfig{});
-        EXPECT_THROW(bad_loaded.deserialize(bad_ss), std::runtime_error);
-
-        // Negative smin, overflow smax (>80), and joint_bits=2 on version < 5 must all fail loudly.
-        auto write_custom_v4 = [&](std::ostream& os, const float smin_val, const float smax_val, const int32_t jbits_val) {
-            const uint32_t magic = 0x4C464144u;
-            const uint32_t version = 4u;
-            const uint32_t bs = 32u;
-            const float lr = 1e-3f;
-            const double b1 = 0.9, b2 = 0.999, eps = 1e-15;
-            const float gf = 1.5f;
-            const size_t init_cap = 0;
-            const uint32_t num_lrs = 0;
-            const uint32_t num_states = 1;
-            os.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-            os.write(reinterpret_cast<const char*>(&version), sizeof(version));
-            os.write(reinterpret_cast<const char*>(&bs), sizeof(bs));
-            os.write(reinterpret_cast<const char*>(&lr), sizeof(lr));
-            os.write(reinterpret_cast<const char*>(&b1), sizeof(b1));
-            os.write(reinterpret_cast<const char*>(&b2), sizeof(b2));
-            os.write(reinterpret_cast<const char*>(&eps), sizeof(eps));
-            os.write(reinterpret_cast<const char*>(&gf), sizeof(gf));
-            os.write(reinterpret_cast<const char*>(&init_cap), sizeof(init_cap));
-            os.write(reinterpret_cast<const char*>(&num_lrs), sizeof(num_lrs));
-            os.write(reinterpret_cast<const char*>(&num_states), sizeof(num_states));
-
-            const std::string name = "sb_params";
-            const uint32_t name_len = static_cast<uint32_t>(name.size());
-            const int64_t step_count = 1000;
-            const size_t cap = kN;
-            const size_t sz = kN;
-            os.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
-            os.write(name.data(), name_len);
-            os.write(reinterpret_cast<const char*>(&step_count), sizeof(step_count));
-            os.write(reinterpret_cast<const char*>(&cap), sizeof(cap));
-            os.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
-            os.write(reinterpret_cast<const char*>(&jbits_val), sizeof(jbits_val));
-
-            const size_t nb = (kN + bs - 1) / bs;
-            Tensor bounds = Tensor::zeros({nb, 4}, Device::CPU, DataType::Float32);
-            float* bp = bounds.ptr<float>();
-            for (size_t b = 0; b < nb; ++b) {
-                bp[b * 4 + 0] = -1.0f;
-                bp[b * 4 + 1] = 1.0f;
-                bp[b * 4 + 2] = smin_val;
-                bp[b * 4 + 3] = smax_val;
-            }
-            Tensor packed = Tensor::zeros({kN, 24}, Device::CPU, DataType::UInt8);
-            os << packed << bounds;
-        };
-        {
-            std::stringstream ss_neg(std::ios::in | std::ios::out | std::ios::binary);
-            write_custom_v4(ss_neg, -1.0f, 30.0f, 8);
-            ss_neg.seekg(0);
-            AdamOptimizer o(s, AdamConfig{});
-            EXPECT_THROW(o.deserialize(ss_neg), std::runtime_error);
-        }
-        {
-            std::stringstream ss_ovf(std::ios::in | std::ios::out | std::ios::binary);
-            write_custom_v4(ss_ovf, 0.0f, 200.0f, 8);
-            ss_ovf.seekg(0);
-            AdamOptimizer o(s, AdamConfig{});
-            EXPECT_THROW(o.deserialize(ss_ovf), std::runtime_error);
-        }
-        {
-            std::stringstream ss_v4_shrank(std::ios::in | std::ios::out | std::ios::binary);
-            write_custom_v4(ss_v4_shrank, 0.0f, 30.0f, sb_shrank::kCodecBits);
-            ss_v4_shrank.seekg(0);
-            AdamOptimizer o(s, AdamConfig{});
-            EXPECT_THROW(o.deserialize(ss_v4_shrank), std::runtime_error);
-        }
+        EXPECT_THROW(loaded.deserialize(legacy_ss), std::runtime_error);
     }
 
     // 4) Codec dynamic range (-110..+20) eliminates tiny-gradient deadband and saturates +Inf to 65535.

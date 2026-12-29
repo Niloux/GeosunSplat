@@ -520,7 +520,11 @@ namespace geosun::splat::mesh {
         }
 
         // 2. Large monolithic .ply streaming probe: avoid loading huge splat files into VRAM upfront.
+#ifndef GSPLAT_DELIVERY_MODE
         const bool env_force_stream = core::environment::flag("GSPLAT_MESH_TILED_STREAMING", false);
+#else
+        constexpr bool env_force_stream = false;
+#endif
         const bool stream_allowed =
             settings.from_mesh_path.empty() &&
             settings.tiled_streaming != MeshTiledStreamingMode::Disabled;

@@ -7,41 +7,21 @@
 #include "GutProfile.h"
 #include "IntersectionCount.h"
 #include "Ops.h"
-#include "core/cuda/vmm_device_buffer.hpp"
 #include "core/environment.hpp"
 #include "core/error.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cuda_runtime.h>
 #include <format>
 #include <limits>
-#include <optional>
 #include <string_view>
 #include <utility>
 
 namespace gsplat_lfs {
 
     namespace {
-        bool use_packed_keys32() {
-            static const bool enabled = [] {
-                const char* v = std::getenv("GSPLAT_GUT_KEYS32");
-                return v == nullptr || v[0] != '0';
-            }();
-            return enabled;
-        }
-
-        bool use_lpt_tile_order() {
-            static const bool enabled = [] {
-                const char* v = std::getenv("GSPLAT_GUT_LPT");
-                return v == nullptr || v[0] != '0';
-            }();
-            return enabled;
-        }
-
         struct IntersectBufferCache {
             struct RollingPeak {
                 static constexpr size_t kBucketCalls = 256;
@@ -72,50 +52,16 @@ namespace gsplat_lfs {
                 }
             };
 
-            static constexpr size_t kTrimWindowCalls = 512;
-            static constexpr size_t kTrimHysteresisBytes = 64u * 1024u * 1024u;
-
-            geosun::splat::core::VmmDeviceBuffer cum_tiles;
-            // Separate regions keep both addresses stable as the count grows.
-            std::optional<geosun::splat::core::VmmDeviceBuffer> isect_ids_storage;
-            std::optional<geosun::splat::core::VmmDeviceBuffer> isect_values_storage;
-            std::optional<geosun::splat::core::VmmDeviceBuffer> sort_ids_storage;
-            std::optional<geosun::splat::core::VmmDeviceBuffer> sort_values_storage;
-            // Depth sort of the elements: keys, keys_alt, values, values_alt.
-            std::optional<geosun::splat::core::VmmDeviceBuffer> depth_order_storage;
-            // Persistent LPT scheduling buffer (4 * n_tiles u32/i32).
-            std::optional<geosun::splat::core::VmmDeviceBuffer> tile_order_storage;
-            size_t cum_tiles_capacity = 0;
-            size_t isect_capacity = 0;
-            size_t isect_ids_bytes_cap = 0;
-            size_t isect_vals_cap = 0;
-            size_t sort_capacity = 0;
-            size_t sort_ids_bytes_cap = 0;
-            size_t sort_vals_cap = 0;
-            size_t tile_order_capacity = 0;
-            size_t last_key_bytes = sizeof(int64_t);
             size_t pair_budget = 0;
             size_t raw_pair_budget = 0;
-            cudaEvent_t sort_reuse_event = nullptr;
-            bool sort_reuse_event_recorded = false;
             int64_t* h_n_isects_pinned = nullptr;
             bool h_n_isects_is_pinned = false;
             static constexpr size_t kPinnedRowCountCap = 1024;
             uint64_t* h_row_counts_pinned = nullptr;
             bool h_row_counts_is_pinned = false;
             cudaEvent_t n_isects_ready_event = nullptr;
-            size_t cub_sort_ws_bytes = 0;
-            int64_t cub_sort_n = 0;
-            uint32_t cub_sort_end_bit = 0;
-            RollingPeak cum_tiles_peak;
             RollingPeak isect_peak;
-            double mean_intersection_count = 0.0;
-            double dev_intersection_count = 0.0;
-            double spec_headroom = 1.0;
             size_t call_count = 0;
-            bool trim_used_in_window = false;
-            cudaStream_t bound_stream = nullptr;
-            bool has_bound_stream = false;
 
             IntersectBufferCache() {
 #if CUDART_VERSION >= 11020
@@ -149,411 +95,22 @@ namespace gsplat_lfs {
                 }
             }
 
-            [[nodiscard]] size_t granularity_bytes() const noexcept {
-                if (cum_tiles) {
-                    return cum_tiles.granularity_bytes();
-                }
-                if (isect_ids_storage) {
-                    return isect_ids_storage->granularity_bytes();
-                }
-                if (isect_values_storage) {
-                    return isect_values_storage->granularity_bytes();
-                }
-                if (sort_ids_storage) {
-                    return sort_ids_storage->granularity_bytes();
-                }
-                if (sort_values_storage) {
-                    return sort_values_storage->granularity_bytes();
-                }
-                return geosun::splat::core::VmmDeviceBuffer::kGranularityBytes;
-            }
-
-            [[nodiscard]] size_t pair_committed_bytes() const noexcept {
-                size_t bytes = 0;
-                for (const auto* storage : {&isect_ids_storage, &isect_values_storage,
-                                            &sort_ids_storage, &sort_values_storage}) {
-                    if (*storage) {
-                        bytes += (*storage)->committed_bytes();
-                    }
-                }
-                return bytes;
-            }
-
-            size_t pair_reservation_bytes(const size_t element_bytes) const {
-                constexpr size_t kMaxIntersectionCount =
-                    static_cast<size_t>(std::numeric_limits<int32_t>::max());
-                constexpr size_t kPairBytes =
-                    kMaxIntersectionCount * (sizeof(int64_t) + sizeof(int32_t));
-
-                size_t free_bytes = 0;
-                size_t total_bytes = 0;
-                LFS_CUDA_CHECK_MSG(cudaMemGetInfo(&free_bytes, &total_bytes),
-                                   "gsplat VMM intersection reservation sizing");
-                (void)free_bytes;
-                const size_t granularity = granularity_bytes();
-                const size_t pair_budget = std::max(
-                    granularity, (std::min(total_bytes, kPairBytes) / granularity) * granularity);
-                const size_t element_budget = pair_budget / (sizeof(int64_t) + sizeof(int32_t));
-                return std::max(
-                    granularity,
-                    ((element_budget * element_bytes + granularity - 1) / granularity) *
-                        granularity);
-            }
-
-            static geosun::splat::core::VmmDeviceBuffer create_vmm_buffer(
-                const size_t reservation_bytes, const char* label) {
-                auto result = geosun::splat::core::VmmDeviceBuffer::create(reservation_bytes, label);
-                if (!result) {
-                    throw geosun::splat::Exception(std::move(result).error());
-                }
-                return std::move(*result);
-            }
-
-            static void commit_vmm_buffer(geosun::splat::core::VmmDeviceBuffer& buffer,
-                                          const size_t bytes) {
-                auto result = buffer.commit(bytes);
-                if (!result) {
-                    throw geosun::splat::Exception(std::move(result).error());
-                }
-            }
-
-            static void decommit_vmm_buffer(geosun::splat::core::VmmDeviceBuffer& buffer,
-                                            const size_t bytes) {
-                auto result = buffer.decommit_tail(bytes);
-                if (!result) {
-                    throw geosun::splat::Exception(std::move(result).error());
-                }
-            }
-
-            static bool exceeds_hysteresis(const geosun::splat::core::VmmDeviceBuffer& buffer,
-                                           const size_t required_bytes) {
-                return buffer && buffer.committed_bytes() > required_bytes &&
-                       buffer.committed_bytes() - required_bytes >= kTrimHysteresisBytes;
-            }
-
-            void update_capacities() {
-                cum_tiles_capacity = cum_tiles
-                                         ? cum_tiles.committed_bytes() / sizeof(int64_t)
-                                         : 0;
-                isect_ids_bytes_cap = isect_ids_storage ? isect_ids_storage->committed_bytes() : 0;
-                isect_vals_cap = isect_values_storage
-                                     ? isect_values_storage->committed_bytes() / sizeof(int32_t)
-                                     : 0;
-                isect_capacity = std::min(isect_ids_bytes_cap / sizeof(int64_t), isect_vals_cap);
-                sort_ids_bytes_cap = sort_ids_storage ? sort_ids_storage->committed_bytes() : 0;
-                sort_vals_cap = sort_values_storage
-                                    ? sort_values_storage->committed_bytes() / sizeof(int32_t)
-                                    : 0;
-                sort_capacity = std::min(sort_ids_bytes_cap / sizeof(int64_t), sort_vals_cap);
-            }
-
-            void trim_to_recent_peak() {
-                if (trim_used_in_window || !has_bound_stream) {
-                    return;
-                }
-
-                const size_t cum_need = cum_tiles_peak.has_samples()
-                                            ? checked_bytes(cum_tiles_peak.peak(), sizeof(int64_t),
-                                                            "gsplat cumulative tile trim")
-                                            : 0;
-                const size_t isect_need = isect_peak.has_samples()
-                                              ? checked_bytes(isect_peak.peak(), last_key_bytes,
-                                                              "gsplat intersection trim")
-                                              : 0;
-                const size_t value_need = isect_peak.has_samples()
-                                              ? checked_bytes(isect_peak.peak(), sizeof(int32_t),
-                                                              "gsplat flatten-id trim")
-                                              : 0;
-                const size_t depth_order_need = cum_tiles_peak.has_samples()
-                                                    ? checked_bytes(cum_tiles_peak.peak(), 4 * sizeof(uint32_t),
-                                                                    "gsplat depth order trim")
-                                                    : 0;
-                const bool should_trim =
-                    exceeds_hysteresis(cum_tiles, cum_need) ||
-                    (isect_ids_storage && exceeds_hysteresis(*isect_ids_storage, isect_need)) ||
-                    (isect_values_storage &&
-                     exceeds_hysteresis(*isect_values_storage, value_need)) ||
-                    (sort_ids_storage && exceeds_hysteresis(*sort_ids_storage, isect_need)) ||
-                    (sort_values_storage &&
-                     exceeds_hysteresis(*sort_values_storage, value_need)) ||
-                    (depth_order_storage &&
-                     exceeds_hysteresis(*depth_order_storage, depth_order_need));
-                if (!should_trim) {
-                    return;
-                }
-
-                if (sort_reuse_event && sort_reuse_event_recorded) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaEventSynchronize(sort_reuse_event),
-                        "gsplat sort-cache trim event wait");
-                }
-                if (n_isects_ready_event) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaEventSynchronize(n_isects_ready_event),
-                        "gsplat intersection-count trim event wait");
-                }
-                LFS_CUDA_CHECK_MSG(
-                    cudaStreamSynchronize(bound_stream),
-                    "gsplat intersection-cache trim stream wait");
-
-                if (cum_tiles) {
-                    decommit_vmm_buffer(cum_tiles, cum_need);
-                }
-                if (isect_ids_storage) {
-                    decommit_vmm_buffer(*isect_ids_storage, isect_need);
-                }
-                if (isect_values_storage) {
-                    decommit_vmm_buffer(*isect_values_storage, value_need);
-                }
-                if (sort_ids_storage) {
-                    decommit_vmm_buffer(*sort_ids_storage, isect_need);
-                }
-                if (sort_values_storage) {
-                    decommit_vmm_buffer(*sort_values_storage, value_need);
-                }
-                if (depth_order_storage) {
-                    decommit_vmm_buffer(*depth_order_storage, depth_order_need);
-                }
-                update_capacities();
-                cub_sort_ws_bytes = 0;
-                cub_sort_n = 0;
-                trim_used_in_window = true;
-            }
-
-            void begin_call(const size_t n_elements, cudaStream_t stream) {
-                ++call_count;
-                if (call_count > 1 && (call_count - 1) % kTrimWindowCalls == 0) {
-                    trim_used_in_window = false;
-                }
-                cum_tiles_peak.observe(n_elements);
-                if (has_bound_stream && bound_stream != stream) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaStreamSynchronize(bound_stream),
-                        "gsplat intersection-cache stream handoff");
-                }
-                trim_to_recent_peak();
-                bound_stream = stream;
-                has_bound_stream = true;
-            }
-
             void finish_call(const int64_t n_isects) {
                 if (n_isects >= 0) {
                     isect_peak.observe(static_cast<size_t>(n_isects));
-                    const double count = static_cast<double>(n_isects);
-                    if (isect_peak.samples == 1) {
-                        mean_intersection_count = count;
-                        dev_intersection_count = 0.0;
-                    } else {
-                        const double err = std::abs(count - mean_intersection_count);
-                        mean_intersection_count = 0.9 * mean_intersection_count + 0.1 * count;
-                        dev_intersection_count = 0.9 * dev_intersection_count + 0.1 * err;
-                    }
                 }
-            }
-
-            int64_t* isect_ids() const {
-                return isect_ids_storage ? isect_ids_storage->as<int64_t>() : nullptr;
-            }
-
-            uint32_t* isect_keys32() const {
-                return isect_ids_storage ? isect_ids_storage->as<uint32_t>() : nullptr;
-            }
-
-            int32_t* flatten_ids() const {
-                return isect_values_storage ? isect_values_storage->as<int32_t>() : nullptr;
-            }
-
-            int64_t* sorted_isect_ids() const {
-                return sort_ids_storage ? sort_ids_storage->as<int64_t>() : nullptr;
-            }
-
-            uint32_t* sorted_isect_keys32() const {
-                return sort_ids_storage ? sort_ids_storage->as<uint32_t>() : nullptr;
-            }
-
-            int32_t* sorted_flatten_ids() const {
-                return sort_values_storage ? sort_values_storage->as<int32_t>() : nullptr;
-            }
-
-            uint32_t* tile_order_buffers(const size_t n_tiles) {
-                const size_t bytes = checked_bytes(n_tiles, 4 * sizeof(uint32_t), "gsplat LPT tile order");
-                if (!tile_order_storage) {
-                    tile_order_storage = create_vmm_buffer(
-                        pair_reservation_bytes(sizeof(int32_t)), "rasterizer.gsplat.lpt_tile_order");
-                }
-                if (tile_order_storage->committed_bytes() < bytes) {
-                    commit_vmm_buffer(*tile_order_storage, bytes);
-                    tile_order_capacity = tile_order_storage->committed_bytes() / (4 * sizeof(uint32_t));
-                }
-                return tile_order_storage->as<uint32_t>();
-            }
-
-            void ensure_cum_tiles(size_t n_elements) {
-                if (n_elements <= cum_tiles_capacity && cum_tiles) {
-                    return;
-                }
-                if (n_elements > cum_tiles_capacity) {
-                    if (!cum_tiles) {
-                        cum_tiles = create_vmm_buffer(
-                            pair_reservation_bytes(sizeof(int64_t)),
-                            "rasterizer.gsplat.cumulative_tiles");
-                    }
-                    commit_vmm_buffer(
-                        cum_tiles,
-                        checked_bytes(n_elements, sizeof(int64_t),
-                                      "gsplat cumulative tiles"));
-                    cum_tiles_capacity = cum_tiles.committed_bytes() / sizeof(int64_t);
-                }
-            }
-
-            uint32_t* depth_order_buffers(const size_t n_elements) {
-                const size_t bytes = checked_bytes(n_elements, 4 * sizeof(uint32_t), "gsplat depth order");
-                if (!depth_order_storage) {
-                    depth_order_storage = create_vmm_buffer(
-                        pair_reservation_bytes(sizeof(int32_t)), "rasterizer.gsplat.depth_order");
-                }
-                if (depth_order_storage->committed_bytes() < bytes) {
-                    commit_vmm_buffer(*depth_order_storage, bytes);
-                }
-                return depth_order_storage->as<uint32_t>();
-            }
-
-            void ensure_isect_buffers(size_t n_isects, size_t key_bytes = sizeof(int64_t)) {
-                if (n_isects == 0) {
-                    return;
-                }
-                const size_t need_key_bytes =
-                    checked_bytes(n_isects, key_bytes, "gsplat intersection ids");
-                const size_t need_val_bytes =
-                    checked_bytes(n_isects, sizeof(int32_t), "gsplat intersection flatten ids");
-                if (need_key_bytes <= isect_ids_bytes_cap && n_isects <= isect_vals_cap) {
-                    return;
-                }
-                if (!isect_ids_storage) {
-                    isect_ids_storage = create_vmm_buffer(
-                        pair_reservation_bytes(sizeof(int64_t)),
-                        "rasterizer.gsplat.intersection_ids");
-                }
-                if (!isect_values_storage) {
-                    isect_values_storage = create_vmm_buffer(
-                        pair_reservation_bytes(sizeof(int32_t)),
-                        "rasterizer.gsplat.intersection_flatten_ids");
-                }
-                commit_vmm_buffer(*isect_ids_storage, need_key_bytes);
-                commit_vmm_buffer(*isect_values_storage, need_val_bytes);
-                isect_ids_bytes_cap = isect_ids_storage->committed_bytes();
-                isect_vals_cap = isect_values_storage->committed_bytes() / sizeof(int32_t);
-                isect_capacity = std::min(isect_ids_bytes_cap / sizeof(int64_t), isect_vals_cap);
-                cub_sort_ws_bytes = 0;
-                cub_sort_n = 0;
-            }
-
-            void ensure_sort_buffers(size_t n_isects, cudaStream_t stream,
-                                     size_t key_bytes = sizeof(int64_t)) {
-                if (!sort_reuse_event) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaEventCreateWithFlags(&sort_reuse_event, cudaEventDisableTiming),
-                        "gsplat sort-cache event creation");
-                }
-                if (sort_reuse_event_recorded) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaStreamWaitEvent(stream, sort_reuse_event, 0),
-                        "gsplat sort-cache stream handoff");
-                }
-                const size_t need_key_bytes =
-                    checked_bytes(n_isects, key_bytes, "gsplat sorted intersection ids");
-                const size_t need_val_bytes =
-                    checked_bytes(n_isects, sizeof(int32_t), "gsplat sorted intersection flatten ids");
-                if (need_key_bytes > sort_ids_bytes_cap || n_isects > sort_vals_cap) {
-                    if (!sort_ids_storage) {
-                        sort_ids_storage = create_vmm_buffer(
-                            pair_reservation_bytes(sizeof(int64_t)),
-                            "rasterizer.gsplat.sorted_intersection_ids");
-                    }
-                    if (!sort_values_storage) {
-                        sort_values_storage = create_vmm_buffer(
-                            pair_reservation_bytes(sizeof(int32_t)),
-                            "rasterizer.gsplat.sorted_intersection_flatten_ids");
-                    }
-                    commit_vmm_buffer(*sort_ids_storage, need_key_bytes);
-                    commit_vmm_buffer(*sort_values_storage, need_val_bytes);
-                    sort_ids_bytes_cap = sort_ids_storage->committed_bytes();
-                    sort_vals_cap = sort_values_storage->committed_bytes() / sizeof(int32_t);
-                    sort_capacity = std::min(sort_ids_bytes_cap / sizeof(int64_t), sort_vals_cap);
-                    cub_sort_ws_bytes = 0;
-                    cub_sort_n = 0;
-                }
-            }
-
-            void record_sort_use(cudaStream_t stream) {
-                LFS_ASSERT(sort_reuse_event != nullptr);
-                const cudaError_t status = cudaEventRecord(sort_reuse_event, stream);
-                if (status != cudaSuccess) {
-                    // Without an event, the only safe recovery is to drain the
-                    // stream before allowing another caller to reuse the cache.
-                    sort_reuse_event_recorded = false;
-                    const cudaError_t sync_status = cudaStreamSynchronize(stream);
-                    if (sync_status != cudaSuccess) {
-                        geosun::splat::core::ensure_cuda_success(
-                            sync_status, "cudaStreamSynchronize(gsplat sort-cache fallback)", {},
-                            LFS_SOURCE_SITE_CURRENT(),
-                            geosun::splat::core::CudaFailureDisposition::LogOnly);
-                    }
-                    LFS_ENSURE_CUDA_SUCCESS_MSG(
-                        status, "cudaEventRecord(gsplat sort cache)",
-                        "fallback=stream synchronization");
-                }
-                sort_reuse_event_recorded = true;
             }
 
             bool release() noexcept {
-                cum_tiles.release();
-                isect_ids_storage.reset();
-                isect_values_storage.reset();
-                sort_ids_storage.reset();
-                sort_values_storage.reset();
-                depth_order_storage.reset();
-                tile_order_storage.reset();
-                cum_tiles_capacity = 0;
-                isect_capacity = 0;
-                isect_ids_bytes_cap = 0;
-                isect_vals_cap = 0;
-                sort_capacity = 0;
-                sort_ids_bytes_cap = 0;
-                sort_vals_cap = 0;
-                tile_order_capacity = 0;
-                last_key_bytes = sizeof(int64_t);
                 pair_budget = 0;
-                cum_tiles_peak = {};
+                raw_pair_budget = 0;
                 isect_peak = {};
-                mean_intersection_count = 0.0;
                 call_count = 0;
-                trim_used_in_window = false;
-                bound_stream = nullptr;
-                has_bound_stream = false;
-                cub_sort_ws_bytes = 0;
-                cub_sort_n = 0;
-                cub_sort_end_bit = 0;
-                cudaEvent_t event = std::exchange(sort_reuse_event, nullptr);
-                sort_reuse_event_recorded = false;
-                if (event) {
-                    const cudaError_t status = cudaEventDestroy(event);
-                    if (status != cudaSuccess) {
-                        geosun::splat::core::ensure_cuda_success(
-                            status, "cudaEventDestroy(gsplat sort cache)", {},
-                            LFS_SOURCE_SITE_CURRENT(),
-                            geosun::splat::core::CudaFailureDisposition::LogOnlyNoLatch);
-                    }
-                }
                 // Pinned n_isects slot + event stay for the TLS lifetime so a
                 // mid-process release does not break a later forward on this thread.
                 const bool cub_released = release_gsplat_cub_workspace();
                 const bool color_grad_released = release_gsplat_color_grad_workspace();
-                return !cum_tiles && !isect_ids_storage && !isect_values_storage &&
-                       !sort_ids_storage && !sort_values_storage && !depth_order_storage &&
-                       !tile_order_storage &&
-                       sort_reuse_event == nullptr && cub_released &&
-                       color_grad_released;
+                return cub_released && color_grad_released;
             }
 
             ~IntersectBufferCache() {
@@ -591,26 +148,6 @@ namespace gsplat_lfs {
         return get_cache().release();
     }
 
-    IntersectCacheStats intersect_thread_local_cache_stats() noexcept {
-        const auto& cache = get_cache();
-        IntersectCacheStats stats{};
-        auto buf_bytes = [](const auto& opt_buf) -> size_t {
-            return opt_buf ? opt_buf->committed_bytes() : 0;
-        };
-        stats.cum_tiles_bytes = cache.cum_tiles ? cache.cum_tiles.committed_bytes() : 0;
-        stats.isect_ids_bytes = buf_bytes(cache.isect_ids_storage);
-        stats.isect_values_bytes = buf_bytes(cache.isect_values_storage);
-        stats.sort_ids_bytes = buf_bytes(cache.sort_ids_storage);
-        stats.sort_values_bytes = buf_bytes(cache.sort_values_storage);
-        stats.depth_order_bytes = buf_bytes(cache.depth_order_storage);
-        stats.tile_order_bytes = buf_bytes(cache.tile_order_storage);
-        stats.total_committed_bytes =
-            stats.cum_tiles_bytes + stats.isect_ids_bytes + stats.isect_values_bytes +
-            stats.sort_ids_bytes + stats.sort_values_bytes + stats.depth_order_bytes +
-            stats.tile_order_bytes;
-        return stats;
-    }
-
     void finalize_speculative_intersect_count(const int64_t n_isects) {
         if (auto status = validate_intersection_count(n_isects); !status) {
             throw geosun::splat::Exception(std::move(status).error());
@@ -633,7 +170,7 @@ namespace gsplat_lfs {
         int32_t* tiles_per_gauss_out,
         cudaStream_t stream,
         int32_t* isect_offsets, TileRange tiles, const float* conics,
-        const uint32_t* tile_sub_masks, const IntersectQueuedFn& before_count_wait,
+        const uint32_t* tile_sub_masks,
         const IntersectArenaHooks* arena_hooks,
         bool allow_speculative,
         int64_t spec_cap_override,
@@ -689,10 +226,11 @@ namespace gsplat_lfs {
             compute_depth_u24_key_params(
                 near_plane, far_plane, depth_u24_min_bits, depth_u24_max_bits, depth_u24_shift);
 
-        if (arena_hooks != nullptr) {
-            LFS_ASSERT_MSG(arena_hooks->allocate && arena_hooks->mark && arena_hooks->rewind,
-                           "gsplat arena hooks missing required callbacks");
-            // Update pair budget cleanly without triggering TLS VMM cache allocations.
+        LFS_ASSERT_MSG(arena_hooks != nullptr, "gsplat intersect_tile requires arena_hooks");
+        LFS_ASSERT_MSG(arena_hooks->allocate && arena_hooks->mark && arena_hooks->rewind,
+                       "gsplat arena hooks missing required callbacks");
+        {
+            // Update pair budget cleanly using arena headroom.
             const size_t calls_seen = cache.call_count;
             if (cache.raw_pair_budget == 0 || (calls_seen & 31u) == 0) {
                 size_t free_bytes = 0, total_bytes = 0;
@@ -724,7 +262,7 @@ namespace gsplat_lfs {
             const uint32_t mask_bits = subs * subs;
             const bool want_sub_masks = (sort && !packed) && conics != nullptr &&
                                         tile_keys_fit_sub_masks(tile_size);
-            const bool use_keys32 = want_sub_masks && use_packed_keys32() && mask_bits > 0u &&
+            const bool use_keys32 = want_sub_masks && mask_bits > 0u &&
                                     (mask_bits + tile_n_bits + cam_n_bits <= 32u);
             const size_t key_bytes = use_keys32 ? sizeof(uint32_t) : sizeof(int64_t);
             result.sub_tile_masks = want_sub_masks;
@@ -874,7 +412,7 @@ namespace gsplat_lfs {
 
             if (spec_cap > 0) {
                 const bool emit_tile_order =
-                    use_lpt_tile_order() && isect_offsets != nullptr && n_tiles > 1;
+                    isect_offsets != nullptr && n_tiles > 1;
                 const size_t out_vals_bytes =
                     checked_bytes(static_cast<size_t>(spec_cap), sizeof(int32_t), "gsplat spec flatten ids");
                 const size_t out_keys_bytes =
@@ -1269,7 +807,7 @@ namespace gsplat_lfs {
             }
 
             const bool emit_tile_order =
-                use_lpt_tile_order() && isect_offsets != nullptr && C == 1 &&
+                isect_offsets != nullptr && C == 1 &&
                 tiles.end == UINT32_MAX && n_tiles > 1 && n_isects > 0;
 
             const size_t out_vals_bytes = checked_bytes(static_cast<size_t>(n_isects), sizeof(int32_t), "gsplat flatten ids");
@@ -1459,239 +997,6 @@ namespace gsplat_lfs {
             cache.finish_call(n_isects);
             return result;
         }
-
-        cache.begin_call(n_elements, stream);
-        if (cache.raw_pair_budget == 0 || ((cache.call_count - 1) & 31u) == 0) {
-            // Training state grows in place as the model densifies, so the
-            // budget follows current free VRAM (plus the pair buffers this
-            // cache already holds) instead of the first call's.
-            size_t free_bytes = 0, total_bytes = 0;
-            LFS_CUDA_CHECK_MSG(cudaMemGetInfo(&free_bytes, &total_bytes), "gsplat pair budget");
-            // 24 bytes/pair for the two key/value sets; reserve additional
-            // space for CUB, forward/backward tensors and the optimizer.
-            cache.raw_pair_budget = std::max<size_t>(
-                1, std::min<size_t>(INT32_MAX, (free_bytes + cache.pair_committed_bytes()) / 64));
-        }
-        cache.pair_budget = cache.raw_pair_budget;
-        if (const auto value = geosun::splat::core::environment::value("LFS_GSPLAT_PAIR_BUDGET")) {
-            const auto requested = geosun::splat::core::environment::unsigned_integer<size_t>(*value);
-            if (requested && *requested > 0) {
-                cache.pair_budget = std::min(cache.pair_budget, *requested);
-            }
-        }
-        // A whole tile is indivisible and has at most C*N pairs. Only a
-        // one-tile leaf may exceed the target, so tiny test budgets still
-        // exercise every split even when most Gaussians are invisible.
-        const bool single_tile = n_tiles == 1 || (tiles.end != UINT32_MAX && tiles.end - tiles.begin == 1);
-        const size_t budget = std::min<size_t>(INT32_MAX, single_tile
-                                                              ? std::max<size_t>(n_elements, cache.pair_budget)
-                                                              : cache.pair_budget);
-
-        // Two-stage sort: order the elements by depth once, emit their pairs
-        // in that order, then sort the pairs by camera and tile only. The
-        // radix sort is stable, so each tile keeps the depth order the full key
-        // would give.
-        const int32_t* depth_order = nullptr;
-        if (sort && !packed) {
-            GutProfScope prof_depth(GutProfStage::IsectDepthSort, stream);
-            uint32_t* buffers = cache.depth_order_buffers(n_elements);
-            depth_order =
-                use_depth_u24
-                    ? sort_by_depth_u24(
-                          depths, n_elements, buffers, buffers + n_elements,
-                          reinterpret_cast<int32_t*>(buffers + 2 * size_t{n_elements}),
-                          reinterpret_cast<int32_t*>(buffers + 3 * size_t{n_elements}),
-                          depth_u24_min_bits, depth_u24_max_bits, depth_u24_shift,
-                          stream, radii)
-                    : sort_by_depth(
-                          depths, n_elements, buffers, buffers + n_elements,
-                          reinterpret_cast<int32_t*>(buffers + 2 * size_t{n_elements}),
-                          reinterpret_cast<int32_t*>(buffers + 3 * size_t{n_elements}), stream,
-                          radii);
-        }
-
-        int64_t* d_cum_tiles = nullptr;
-        {
-            GutProfScope prof_count(GutProfStage::IsectCountScan, stream);
-            launch_intersect_tile_kernel(
-                means2d, radii, depths,
-                nullptr, nullptr,
-                C, N, nnz, packed,
-                tile_size, tile_width, tile_height,
-                nullptr,
-                tiles_per_gauss_out,
-                nullptr, nullptr,
-                stream, -1, tiles, depth_order, conics, tile_sub_masks);
-
-            cache.ensure_cum_tiles(n_elements);
-            d_cum_tiles = cache.cum_tiles.as<int64_t>();
-            compute_cumsum_gpu(tiles_per_gauss_out, d_cum_tiles, n_elements, stream);
-        }
-
-        LFS_ASSERT_MSG(cache.h_n_isects_pinned != nullptr,
-                       "gsplat intersection cache missing pinned n_isects slot");
-
-        (void)before_count_wait;
-        const uint32_t subs =
-            (tile_size % kCullSubTile == 0) ? (tile_size / kCullSubTile) : 0u;
-        const uint32_t mask_bits = subs * subs;
-        const bool want_sub_masks = depth_order != nullptr && conics != nullptr &&
-                                    tile_keys_fit_sub_masks(tile_size);
-        const bool use_keys32 = want_sub_masks && use_packed_keys32() && mask_bits > 0u &&
-                                (mask_bits + tile_n_bits + cam_n_bits <= 32u);
-        const size_t key_bytes = use_keys32 ? sizeof(uint32_t) : sizeof(int64_t);
-        cache.last_key_bytes = key_bytes;
-
-        auto drain_count = [&]() {
-            if (cache.n_isects_ready_event) {
-                LFS_CUDA_CHECK_MSG(
-                    cudaEventSynchronize(cache.n_isects_ready_event),
-                    "gsplat n_isects event wait");
-            } else {
-                LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream),
-                                   "gsplat intersection-count stream sync");
-            }
-            const int64_t n = *cache.h_n_isects_pinned;
-            if (auto status = validate_intersection_count(n); !status) {
-                throw geosun::splat::Exception(std::move(status).error());
-            }
-            return n;
-        };
-
-        LFS_CUDA_CHECK_MSG(
-            cudaMemcpyAsync(cache.h_n_isects_pinned, d_cum_tiles + n_elements - 1,
-                            sizeof(int64_t), cudaMemcpyDeviceToHost, stream),
-            "gsplat intersection-count readback");
-        if (cache.n_isects_ready_event) {
-            LFS_CUDA_CHECK_MSG(
-                cudaEventRecord(cache.n_isects_ready_event, stream),
-                "gsplat n_isects event record");
-        }
-
-        auto fill_and_sort_capacity = [&](const size_t sort_n) {
-            cache.ensure_isect_buffers(sort_n, key_bytes);
-            cache.ensure_sort_buffers(sort_n, stream, key_bytes);
-            launch_intersect_tile_kernel(
-                means2d, radii, depths,
-                nullptr, nullptr,
-                C, N, nnz, packed,
-                tile_size, tile_width, tile_height,
-                d_cum_tiles,
-                nullptr,
-                use_keys32 ? nullptr : cache.isect_ids(),
-                cache.flatten_ids(),
-                stream, static_cast<int64_t>(sort_n), tiles, depth_order, conics,
-                tile_sub_masks,
-                use_keys32 ? cache.isect_keys32() : nullptr,
-                mask_bits);
-
-            if (use_keys32) {
-                uint32_t* keys32_out = cache.isect_keys32();
-                int32_t* vals_out = cache.flatten_ids();
-                if (sort && sort_n > 0) {
-                    try {
-                        radix_sort_double_buffer_u32(
-                            static_cast<int64_t>(sort_n), tile_n_bits, cam_n_bits, mask_bits,
-                            cache.isect_keys32(), cache.flatten_ids(),
-                            cache.sorted_isect_keys32(), cache.sorted_flatten_ids(),
-                            &keys32_out, &vals_out,
-                            cache.cub_sort_ws_bytes, cache.cub_sort_n, cache.cub_sort_end_bit,
-                            stream);
-                    } catch (...) {
-                        cache.record_sort_use(stream);
-                        throw;
-                    }
-                    cache.record_sort_use(stream);
-                }
-                result.isect_keys32 = keys32_out;
-                result.isect_ids = nullptr;
-                result.flatten_ids = vals_out;
-                result.n_sort = static_cast<int32_t>(sort_n);
-                result.sub_tile_masks = true;
-                return;
-            }
-
-            int64_t* keys_out = cache.isect_ids();
-            int32_t* vals_out = cache.flatten_ids();
-            if (sort && sort_n > 0) {
-                try {
-                    radix_sort_double_buffer(
-                        static_cast<int64_t>(sort_n), tile_n_bits, cam_n_bits,
-                        depth_order != nullptr ? 32u : 0u,
-                        cache.isect_ids(), cache.flatten_ids(),
-                        cache.sorted_isect_ids(), cache.sorted_flatten_ids(),
-                        &keys_out, &vals_out,
-                        cache.cub_sort_ws_bytes, cache.cub_sort_n, cache.cub_sort_end_bit,
-                        stream);
-                } catch (...) {
-                    cache.record_sort_use(stream);
-                    throw;
-                }
-                cache.record_sort_use(stream);
-            }
-            result.isect_keys32 = nullptr;
-            result.isect_ids = keys_out;
-            result.flatten_ids = vals_out;
-            result.n_sort = static_cast<int32_t>(sort_n);
-            // Mirrors the intersect kernel's choice of what the low key bits hold.
-            result.sub_tile_masks = depth_order != nullptr && conics != nullptr &&
-                                    tile_keys_fit_sub_masks(tile_size);
-        };
-
-        auto launch_offsets = [&]() {
-            result.tile_order = nullptr;
-            if (!isect_offsets) {
-                return;
-            }
-            if (result.isect_keys32 != nullptr) {
-                launch_intersect_offset_u32_kernel(
-                    result.isect_keys32,
-                    result.n_sort < 0 ? 0u : static_cast<uint32_t>(result.n_sort),
-                    C, tile_width, tile_height, mask_bits,
-                    isect_offsets, stream);
-            } else {
-                intersect_offset(
-                    result.isect_ids, result.n_sort,
-                    C, tile_width, tile_height,
-                    isect_offsets, stream);
-            }
-            if (use_lpt_tile_order() && C == 1 && tiles.end == UINT32_MAX &&
-                n_tiles > 1 && result.n_sort > 0) {
-                uint32_t* t_buf = cache.tile_order_buffers(n_tiles);
-                result.tile_order = sort_tiles_by_count_descending(
-                    isect_offsets, n_tiles,
-                    t_buf, t_buf + n_tiles,
-                    reinterpret_cast<int32_t*>(t_buf + 2 * size_t{n_tiles}),
-                    reinterpret_cast<int32_t*>(t_buf + 3 * size_t{n_tiles}),
-                    stream);
-            }
-        };
-
-        const int64_t n_isects = drain_count();
-        result.n_isects = n_isects;
-        if (n_isects > static_cast<int64_t>(budget)) {
-            // The caller subdivides whole tiles. Never accept a truncated
-            // speculative fill or allocate the full-frame pair list.
-            result.isect_ids = nullptr;
-            result.isect_keys32 = nullptr;
-            result.flatten_ids = nullptr;
-            result.n_sort = 0;
-            result.tile_order = nullptr;
-            return result;
-        }
-        if (n_isects == 0) {
-            cache.finish_call(n_isects);
-            launch_offsets();
-            return result;
-        }
-        {
-            GutProfScope prof_fill(GutProfStage::IsectFillSort, stream);
-            fill_and_sort_capacity(static_cast<size_t>(n_isects));
-            launch_offsets();
-        }
-        GutSubstageProfiler::instance().sample_tiles(isect_offsets, n_tiles, n_isects, stream);
-        cache.finish_call(n_isects);
-        return result;
     }
 
     void intersect_offset(

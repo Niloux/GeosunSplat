@@ -13,7 +13,6 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "core/tensor_serialization_sink.hpp"
-#include "nanoflann.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,97 +33,9 @@
 #include <tbb/parallel_for.h>
 #include <vector>
 
-#ifdef __linux__
-#include <sys/mman.h>
-#endif
-
 namespace {
     constexpr int MAX_SUPPORTED_SH_DEGREE = 3;
     constexpr size_t SH_CHANNELS = 3;
-
-    // Point cloud adaptor for nanoflann
-    struct PointCloudAdaptor {
-        const float* points;
-        size_t num_points;
-
-        PointCloudAdaptor(const float* pts, size_t n)
-            : points(pts),
-              num_points(n) {}
-
-        inline size_t kdtree_get_point_count() const { return num_points; }
-
-        inline float kdtree_get_pt(const size_t idx, const size_t dim) const {
-            return points[idx * 3 + dim];
-        }
-
-        template <class BBOX>
-        bool kdtree_get_bbox(BBOX& /* bb */) const { return false; }
-    };
-
-    using KDTree = nanoflann::KDTreeSingleIndexAdaptor<
-        nanoflann::L2_Simple_Adaptor<float, PointCloudAdaptor>,
-        PointCloudAdaptor,
-        3>;
-
-    /**
-     * @brief Compute mean distance to 3 nearest neighbors for each point
-     */
-    geosun::splat::core::Tensor compute_mean_neighbor_distances(const geosun::splat::core::Tensor& points) {
-        auto cpu_points = points.cpu();
-        const int num_points = cpu_points.size(0);
-
-        if (cpu_points.ndim() != 2 || cpu_points.size(1) != 3) {
-            LOG_ERROR("Input points must have shape [N, 3], got {}", cpu_points.shape().str());
-            return geosun::splat::core::Tensor();
-        }
-
-        if (cpu_points.dtype() != geosun::splat::core::DataType::Float32) {
-            LOG_ERROR("Input points must be float32");
-            return geosun::splat::core::Tensor();
-        }
-
-        if (num_points <= 1) {
-            return geosun::splat::core::Tensor::full({static_cast<size_t>(num_points)}, 0.01f, points.device());
-        }
-
-        const float* data = cpu_points.ptr<float>();
-
-        PointCloudAdaptor cloud(data, num_points);
-        KDTree index(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
-
-        auto result = geosun::splat::core::Tensor::zeros({static_cast<size_t>(num_points)}, geosun::splat::core::Device::CPU);
-        float* result_data = result.ptr<float>();
-
-#pragma omp parallel for if (num_points > 1000)
-        for (int i = 0; i < num_points; i++) {
-            const float query_pt[3] = {
-                data[i * 3 + 0],
-                data[i * 3 + 1],
-                data[i * 3 + 2]};
-
-            const size_t num_results = std::min(4, num_points);
-            std::vector<size_t> ret_indices(num_results);
-            std::vector<float> out_dists_sqr(num_results);
-
-            nanoflann::KNNResultSet<float> resultSet(num_results);
-            resultSet.init(&ret_indices[0], &out_dists_sqr[0]);
-            index.findNeighbors(resultSet, &query_pt[0], nanoflann::SearchParameters(10));
-
-            float sum_dist = 0.0f;
-            int valid_neighbors = 0;
-
-            for (size_t j = 0; j < num_results && valid_neighbors < 3; j++) {
-                if (out_dists_sqr[j] > 1e-8f) {
-                    sum_dist += std::sqrt(out_dists_sqr[j]);
-                    valid_neighbors++;
-                }
-            }
-
-            result_data[i] = (valid_neighbors > 0) ? (sum_dist / valid_neighbors) : 0.01f;
-        }
-
-        return result.to(points.device());
-    }
 
     geosun::splat::core::Tensor allocate_param_tensor(const geosun::splat::core::TensorShape& shape,
                                             size_t capacity,
@@ -1446,12 +1357,9 @@ namespace geosun::splat::core {
 
     namespace {
         constexpr uint32_t SPLAT_DATA_MAGIC = 0x4C465350; // "LFSP"
-        // v4: legacy 1-byte frozen-ranges flag (always written as 0; nonzero rejected on load).
-        // v5: Spherical Beta lobes (written only when present, so models without lobes keep the v4 byte layout).
-        constexpr uint32_t SPLAT_DATA_VERSION = 5;
-        constexpr uint32_t SPLAT_DATA_VERSION_NO_SPHERICAL_BETA = 4;
-        constexpr uint32_t SPLAT_DATA_MIN_VERSION_FROZEN_RANGES = 4;
-        constexpr uint32_t SPLAT_DATA_MIN_VERSION_SPHERICAL_BETA = 5;
+        // v6: canonical single-version layout (no legacy frozen-ranges byte; always writes sb_lobes
+        //     followed by Float16 sb_params when sb_lobes > 0).
+        constexpr uint32_t SPLAT_DATA_VERSION = 6;
     } // namespace
 
     void SplatData::serialize(std::ostream& os) const {
@@ -1460,9 +1368,7 @@ namespace geosun::splat::core {
                 "SplatData::serialize: cannot serialize model while frozen proxy tail is attached; "
                 "detach or strip frozen tail first");
         }
-        const bool write_spherical_beta = has_spherical_beta();
-        const uint32_t version =
-            write_spherical_beta ? SPLAT_DATA_VERSION : SPLAT_DATA_VERSION_NO_SPHERICAL_BETA;
+        const uint32_t version = SPLAT_DATA_VERSION;
         os.write(reinterpret_cast<const char*>(&SPLAT_DATA_MAGIC), sizeof(SPLAT_DATA_MAGIC));
         os.write(reinterpret_cast<const char*>(&version), sizeof(version));
         os.write(reinterpret_cast<const char*>(&_active_sh_degree), sizeof(_active_sh_degree));
@@ -1504,12 +1410,9 @@ namespace geosun::splat::core {
         if (has_densification)
             os << _densification_info;
 
-        const uint8_t has_frozen_ranges = 0;
-        os.write(reinterpret_cast<const char*>(&has_frozen_ranges), sizeof(has_frozen_ranges));
-
-        if (write_spherical_beta) {
-            const int32_t sb_lobes = _sb_lobes;
-            os.write(reinterpret_cast<const char*>(&sb_lobes), sizeof(sb_lobes));
+        const int32_t sb_lobes = has_spherical_beta() ? _sb_lobes : 0;
+        os.write(reinterpret_cast<const char*>(&sb_lobes), sizeof(sb_lobes));
+        if (sb_lobes > 0) {
             os << _sb_params;
         }
 
@@ -1526,7 +1429,7 @@ namespace geosun::splat::core {
         if (magic != SPLAT_DATA_MAGIC) {
             throw std::runtime_error("Invalid SplatData: wrong magic");
         }
-        if (version < 3 || version > SPLAT_DATA_VERSION) {
+        if (version != SPLAT_DATA_VERSION) {
             throw std::runtime_error("Unsupported SplatData version: " + std::to_string(version));
         }
 
@@ -1584,27 +1487,14 @@ namespace geosun::splat::core {
         if (has_densification)
             is >> densification;
 
-        if (version >= SPLAT_DATA_MIN_VERSION_FROZEN_RANGES) {
-            uint8_t has_frozen_ranges = 0;
-            serialization_detail::read_exact(
-                is, &has_frozen_ranges, sizeof(has_frozen_ranges), "SplatData frozen-ranges flag");
-            if (has_frozen_ranges > 1)
-                throw std::runtime_error("Invalid SplatData: frozen-ranges flag must be boolean");
-            if (has_frozen_ranges != 0)
-                throw std::runtime_error(
-                    "Unsupported SplatData: legacy frozen ranges are no longer supported");
-        }
-
         int32_t sb_lobes = 0;
         Tensor sb_params;
-        if (version >= SPLAT_DATA_MIN_VERSION_SPHERICAL_BETA) {
-            serialization_detail::read_exact(is, &sb_lobes, sizeof(sb_lobes), "SplatData Spherical Beta lobes");
-            if (sb_lobes < 0 || sb_lobes > MAX_SB_LOBES)
-                throw std::runtime_error("Invalid SplatData: Spherical Beta lobe count is out of range");
-            if (sb_lobes > 0)
-                serialization_detail::read_serialized_tensor_device_from_span_or_host(
-                    is, sb_params, upload_stream);
-        }
+        serialization_detail::read_exact(is, &sb_lobes, sizeof(sb_lobes), "SplatData Spherical Beta lobes");
+        if (sb_lobes < 0 || sb_lobes > MAX_SB_LOBES)
+            throw std::runtime_error("Invalid SplatData: Spherical Beta lobe count is out of range");
+        if (sb_lobes > 0)
+            serialization_detail::read_serialized_tensor_device_from_span_or_host(
+                is, sb_params, upload_stream);
 
         const auto require_shape = [](const Tensor& value,
                                       const DataType dtype,
@@ -1654,7 +1544,7 @@ namespace geosun::splat::core {
             const std::vector<size_t> expected_sb_shape = {
                 n, static_cast<size_t>(sb_lobes * SB_PARAMS_PER_LOBE)};
             if (!sb_params.is_valid() ||
-                (sb_params.dtype() != DataType::Float16 && sb_params.dtype() != DataType::Float32) ||
+                sb_params.dtype() != DataType::Float16 ||
                 sb_params.shape().dims() != expected_sb_shape) {
                 throw std::runtime_error(std::format(
                     "Invalid SplatData: sb_params must have dtype float16 or float32 and shape {}",
@@ -1737,16 +1627,6 @@ namespace geosun::splat::core {
             upload_stream,
             "while completing SplatData GPU upload");
 
-        // Convert legacy Float32 Spherical Beta checkpoints to Float16 after the async
-        // upload stream completes so there is no cross-stream read hazard.
-        if (sb_lobes > 0 && loaded_sb_params.is_valid() && loaded_sb_params.dtype() != DataType::Float16) {
-            loaded_sb_params = loaded_sb_params.to(DataType::Float16);
-            if (!loaded_sb_params.is_contiguous()) {
-                loaded_sb_params = loaded_sb_params.contiguous();
-            }
-            loaded_sb_params.set_name("SplatData.sb_params");
-        }
-
         const auto gpu_upload_finished =
             std::chrono::steady_clock::now();
 
@@ -1796,7 +1676,7 @@ namespace geosun::splat::core {
         if (magic != SPLAT_DATA_MAGIC) {
             throw std::runtime_error("Invalid SplatData: wrong magic");
         }
-        if (version < 3 || version > SPLAT_DATA_VERSION) {
+        if (version != SPLAT_DATA_VERSION) {
             throw std::runtime_error("Unsupported SplatData version: " + std::to_string(version));
         }
 
@@ -1837,25 +1717,13 @@ namespace geosun::splat::core {
         if (has_densification)
             serialization_detail::skip_serialized_tensor(is);
 
-        if (version >= SPLAT_DATA_MIN_VERSION_FROZEN_RANGES) {
-            uint8_t has_frozen_ranges = 0;
-            serialization_detail::read_exact(
-                is, &has_frozen_ranges, sizeof(has_frozen_ranges), "SplatData frozen-ranges flag");
-            if (has_frozen_ranges > 1)
-                throw std::runtime_error("Invalid SplatData: frozen-ranges flag must be boolean");
-            if (has_frozen_ranges != 0)
-                throw std::runtime_error(
-                    "Unsupported SplatData: legacy frozen ranges are no longer supported");
-        }
-        if (version >= SPLAT_DATA_MIN_VERSION_SPHERICAL_BETA) {
-            int32_t sb_lobes = 0;
-            serialization_detail::read_exact(
-                is, &sb_lobes, sizeof(sb_lobes), "SplatData Spherical Beta lobes");
-            if (sb_lobes < 0 || sb_lobes > MAX_SB_LOBES)
-                throw std::runtime_error("Invalid SplatData: Spherical Beta lobe count is out of range");
-            if (sb_lobes > 0)
-                serialization_detail::skip_serialized_tensor(is);
-        }
+        int32_t sb_lobes = 0;
+        serialization_detail::read_exact(
+            is, &sb_lobes, sizeof(sb_lobes), "SplatData Spherical Beta lobes");
+        if (sb_lobes < 0 || sb_lobes > MAX_SB_LOBES)
+            throw std::runtime_error("Invalid SplatData: Spherical Beta lobe count is out of range");
+        if (sb_lobes > 0)
+            serialization_detail::skip_serialized_tensor(is);
 
         const auto skip_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - skip_started)
@@ -2111,21 +1979,10 @@ namespace geosun::splat::core {
                 // Fill the preallocated parameters in place so the pool sees no full-size temporaries.
                 means_.copy_from(positions);
 
-                if (geosun::splat::core::param::is_mrnf_strategy(params.optimization.strategy)) {
-                    if (num_points >= 3)
-                        cuda::mrnf_knn_log_scales(means_, scaling_);
-                    else
-                        scaling_.zero_();
-                } else {
-                    auto nn_dist = compute_mean_neighbor_distances(means_).clamp_min(1e-7f);
-                    std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
-                    scaling_.copy_from(nn_dist
-                                           .mul(params.optimization.init_scaling)
-                                           .log()
-                                           .unsqueeze(-1)
-                                           .expand(std::span<const int>(scale_expand_shape))
-                                           .contiguous());
-                }
+                if (num_points >= 3)
+                    cuda::mrnf_knn_log_scales(means_, scaling_);
+                else
+                    scaling_.zero_();
 
                 rotation_.zero_();
                 rotation_.slice(1, 0, 1).fill_(1.0f);
@@ -2139,21 +1996,9 @@ namespace geosun::splat::core {
                 // No capacity specified - use pool
                 Tensor means_temp = positions.cuda();
 
-                Tensor scaling_temp;
-                if (geosun::splat::core::param::is_mrnf_strategy(params.optimization.strategy)) {
-                    scaling_temp = Tensor::zeros({num_points, 3}, Device::CUDA);
-                    if (num_points >= 3)
-                        cuda::mrnf_knn_log_scales(means_temp, scaling_temp);
-                } else {
-                    auto nn_dist = compute_mean_neighbor_distances(means_temp).clamp_min(1e-7f);
-                    std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
-                    scaling_temp = nn_dist
-                                       .mul(params.optimization.init_scaling)
-                                       .log()
-                                       .unsqueeze(-1)
-                                       .expand(std::span<const int>(scale_expand_shape))
-                                       .cuda();
-                }
+                Tensor scaling_temp = Tensor::zeros({num_points, 3}, Device::CUDA);
+                if (num_points >= 3)
+                    cuda::mrnf_knn_log_scales(means_temp, scaling_temp);
 
                 auto ones_col = Tensor::ones({num_points, 1}, Device::CUDA);
                 auto zeros_cols = Tensor::zeros({num_points, 3}, Device::CUDA);

@@ -130,11 +130,6 @@ namespace geosun::splat::app {
             std::jthread thread_;
         };
 
-        struct MeshExitOutcome {
-            int code = 1;
-            bool clean = false;
-        };
-
     } // namespace
 
     int run_headless_mesh(const ParsedCli& cli, const int min_sm) {
@@ -144,7 +139,7 @@ namespace geosun::splat::app {
             return 1;
         }
 
-        MeshExitOutcome outcome{};
+        int exit_code = 1;
         {
             ProgressReporter progress(cli.mesh_progress_file);
             std::atomic<mesh::MeshStage> last_stage{mesh::MeshStage::Loading};
@@ -157,7 +152,7 @@ namespace geosun::splat::app {
             apply_process_tuning();
             if (const auto gpu = preflight_gpu(min_sm, cli.mesh_gpu_device); !gpu.ok) {
                 progress.emit_failed("loading", gpu.error);
-                outcome = {1, false};
+                exit_code = 1;
             } else {
                 install_image_loader(core::param::LoadingParams{}.use_cpu_memory);
 
@@ -183,7 +178,7 @@ namespace geosun::splat::app {
                             const std::string err_msg = format_mesh_error("Failed to prepare output", detail);
                             LOG_ERROR("{}", err_msg);
                             progress.emit_failed("loading", err_msg);
-                            outcome = {1, false};
+                            exit_code = 1;
                             output_ready = false;
                         }
                     }
@@ -212,13 +207,13 @@ namespace geosun::splat::app {
                                 LOG_INFO("Mesh generation cancelled during loading");
 #endif
                                 progress.emit_cancelled("loading");
-                                outcome = {coordinator.interrupted_exit_code(), true};
+                                exit_code = coordinator.interrupted_exit_code();
                             } else {
                                 const std::string err_msg =
                                     format_mesh_error("Failed to load mesh input", scene_res.error());
                                 LOG_ERROR("{}", err_msg);
                                 progress.emit_failed("loading", err_msg);
-                                outcome = {1, false};
+                                exit_code = 1;
                             }
                         } else if (coordinator.interrupted()) {
 #ifdef GSPLAT_DELIVERY_MODE
@@ -227,7 +222,7 @@ namespace geosun::splat::app {
                             LOG_INFO("Mesh generation cancelled during loading");
 #endif
                             progress.emit_cancelled("loading");
-                            outcome = {coordinator.interrupted_exit_code(), true};
+                            exit_code = coordinator.interrupted_exit_code();
                         } else {
                             std::mutex cb_mutex;
                             mesh::MeshStage emitted_stage = mesh::MeshStage::Loading;
@@ -255,13 +250,13 @@ namespace geosun::splat::app {
                                     LOG_INFO("Mesh generation cancelled during {}", cur_stage);
 #endif
                                     progress.emit_cancelled(cur_stage);
-                                    outcome = {coordinator.interrupted_exit_code(), true};
+                                    exit_code = coordinator.interrupted_exit_code();
                                 } else {
                                     const std::string err_msg =
                                         format_mesh_error("Mesh generation failed", build_res.error());
                                     LOG_ERROR("{}", err_msg);
                                     progress.emit_failed(cur_stage, err_msg);
-                                    outcome = {1, false};
+                                    exit_code = 1;
                                 }
                             } else if (coordinator.interrupted()) {
 #ifdef GSPLAT_DELIVERY_MODE
@@ -270,7 +265,7 @@ namespace geosun::splat::app {
                                 LOG_INFO("Mesh generation cancelled during {}", cur_stage);
 #endif
                                 progress.emit_cancelled(cur_stage);
-                                outcome = {coordinator.interrupted_exit_code(), true};
+                                exit_code = coordinator.interrupted_exit_code();
                             } else {
                                 progress.emit_completed(
                                     build_res->osgb_path, build_res->osgb_dir, build_res->ply_path);
@@ -283,7 +278,7 @@ namespace geosun::splat::app {
                                          build_res->stats.hlod_node_count,
                                          build_res->stats.texture_page_count);
 #endif
-                                outcome = {0, true};
+                                exit_code = 0;
                             }
                         }
                     }
@@ -293,19 +288,19 @@ namespace geosun::splat::app {
                     const std::string err_msg = format_mesh_error("Mesh generation failed", e.what());
                     LOG_ERROR("{}", err_msg);
                     progress.emit_failed(cur_stage, err_msg);
-                    outcome = {1, false};
+                    exit_code = 1;
                 } catch (...) {
                     const std::string_view cur_stage =
                         mesh_stage_name(last_stage.load(std::memory_order_acquire));
                     const std::string err_msg = "Mesh generation failed (unexpected error)";
                     LOG_ERROR("{}", err_msg);
                     progress.emit_failed(cur_stage, err_msg);
-                    outcome = {1, false};
+                    exit_code = 1;
                 }
             }
         }
 
-        teardown_and_exit(outcome.code, outcome.clean);
+        teardown_and_exit(exit_code);
     }
 
 } // namespace geosun::splat::app

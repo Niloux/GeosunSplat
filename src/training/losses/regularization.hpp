@@ -36,10 +36,6 @@ namespace geosun::splat::training::losses {
             const geosun::splat::core::Tensor& scaling_raw,
             geosun::splat::core::Tensor& scaling_raw_grad,
             const Params& params);
-
-        static std::expected<geosun::splat::core::Tensor, std::string> forward_loss_only(
-            const geosun::splat::core::Tensor& scaling_raw,
-            const Params& params);
     };
 
     /**
@@ -67,10 +63,6 @@ namespace geosun::splat::training::losses {
         static std::expected<geosun::splat::core::Tensor, std::string> forward(
             const geosun::splat::core::Tensor& opacity_raw,
             geosun::splat::core::Tensor& opacity_raw_grad,
-            const Params& params);
-
-        static std::expected<geosun::splat::core::Tensor, std::string> forward_loss_only(
-            const geosun::splat::core::Tensor& opacity_raw,
             const Params& params);
     };
 

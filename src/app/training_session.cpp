@@ -330,20 +330,6 @@ namespace geosun::splat::app {
         shutdown();
     }
 
-    bool TrainingSession::initializeRuntime(std::string& error_out) {
-        if (runtime_ready_) {
-            return true;
-        }
-        try {
-            initialize_training_runtime();
-            runtime_ready_ = true;
-            return true;
-        } catch (const std::exception& ex) {
-            error_out = ex.what();
-            return false;
-        }
-    }
-
     void TrainingSession::joinWorker() {
         joinEvalWorker();
         if (train_thread_.joinable()) {
@@ -701,11 +687,6 @@ namespace geosun::splat::app {
             error_out = "数据集目录为空";
             return false;
         }
-        std::string rt_err;
-        if (!initializeRuntime(rt_err)) {
-            error_out = rt_err;
-            return false;
-        }
 
         const auto previous_data_path = params_.dataset.data_path;
         joinLoadWorker();
@@ -763,11 +744,6 @@ namespace geosun::splat::app {
     bool TrainingSession::loadStandaloneFile(const std::filesystem::path& file, std::string& error_out) {
         if (file.empty()) {
             error_out = "文件路径为空";
-            return false;
-        }
-        std::string rt_err;
-        if (!initializeRuntime(rt_err)) {
-            error_out = rt_err;
             return false;
         }
 
@@ -848,11 +824,6 @@ namespace geosun::splat::app {
         }
         if (is_evaluating()) {
             error_out = "请等待或取消当前评估后再加载数据集";
-            return false;
-        }
-        std::string rt_err;
-        if (!initializeRuntime(rt_err)) {
-            error_out = rt_err;
             return false;
         }
 
@@ -942,11 +913,6 @@ namespace geosun::splat::app {
         }
         if (is_evaluating()) {
             error_out = "请等待或取消当前评估后再打开文件";
-            return false;
-        }
-        std::string rt_err;
-        if (!initializeRuntime(rt_err)) {
-            error_out = rt_err;
             return false;
         }
 
@@ -1876,12 +1842,6 @@ namespace geosun::splat::app {
             resume_iter = peek.iteration;
         }
 
-        std::string rt_err;
-        if (!initializeRuntime(rt_err)) {
-            error_out = rt_err;
-            return false;
-        }
-
         RunOptions opts = options;
         opts.output_stem = RunArtifacts::sanitize_output_stem(opts.output_stem);
         if (opts.output_dir.empty()) {
@@ -2339,11 +2299,6 @@ namespace geosun::splat::app {
             }
         }
         return false;
-    }
-
-    void TrainingSession::stopTraining() {
-        requestStopTraining();
-        joinWorker();
     }
 
     bool TrainingSession::resetTraining(std::string& error_out) {
@@ -3195,34 +3150,6 @@ namespace geosun::splat::app {
             }
         });
         return true;
-    }
-
-    bool TrainingSession::startExportPly(const std::filesystem::path& path, std::string& error_out) {
-        return startExport(
-            ExportRequest{
-                .format = geosun::splat::core::param::OutputFormat::PLY,
-                .path = path,
-                .options = {
-                    .include_sb = !params_.optimization.sb_strip_on_export,
-                    .include_background = params_.optimization.export_background,
-                },
-                .sog_iterations = params_.sog_iterations,
-            },
-            error_out);
-    }
-
-    bool TrainingSession::startExportSog(const std::filesystem::path& path, std::string& error_out) {
-        return startExport(
-            ExportRequest{
-                .format = geosun::splat::core::param::OutputFormat::SOG,
-                .path = path,
-                .options = {
-                    .include_sb = false,
-                    .include_background = params_.optimization.export_background,
-                },
-                .sog_iterations = params_.sog_iterations,
-            },
-            error_out);
     }
 
     bool TrainingSession::saveCheckpointAtomicLocked(

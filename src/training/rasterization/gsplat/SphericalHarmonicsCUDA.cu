@@ -6,7 +6,6 @@
 
 #include "Common.h"
 #include "Ops.h"
-#include "SphericalHarmonics.h"
 #include "Utils.cuh"
 
 #include <stdexcept>

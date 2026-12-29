@@ -10,7 +10,6 @@
 #include "internal/stream_lifetime.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <limits>
 
@@ -177,10 +176,7 @@ namespace geosun::splat::core {
             return nullptr;
         }
 
-        const bool use_pinned =
-            enabled_.load(std::memory_order_acquire) &&
-            !force_fallback_for_testing_.load(std::memory_order_acquire) &&
-            !cuda_is_unavailable();
+        const bool use_pinned = !cuda_is_unavailable();
         const size_t allocation_size = use_pinned ? round_size(bytes) : bytes;
 
         std::unique_lock lock(mutex_);
@@ -472,7 +468,6 @@ namespace geosun::splat::core {
 
         const bool cache_block =
             allocation.backend == Backend::CudaHost &&
-            enabled_.load(std::memory_order_acquire) &&
             !shutdown_.load(std::memory_order_acquire);
         if (!cache_block) {
             std::vector<Block> released;
@@ -485,8 +480,7 @@ namespace geosun::splat::core {
         bool count_as_evictions = true;
         {
             std::lock_guard lock(mutex_);
-            if (shutdown_.load(std::memory_order_acquire) ||
-                !enabled_.load(std::memory_order_acquire)) {
+            if (shutdown_.load(std::memory_order_acquire)) {
                 evicted.push_back(std::move(block));
                 count_as_evictions = false;
             } else {
@@ -593,53 +587,9 @@ namespace geosun::splat::core {
         stats_.peak_total_bytes = allocated + cached;
     }
 
-    void PinnedMemoryAllocator::set_cache_limit_for_testing(const size_t bytes) {
-        std::vector<Block> evicted;
-        {
-            std::lock_guard lock(mutex_);
-            cache_limit_bytes_ = bytes;
-            evicted = take_evictions_locked();
-        }
-        release_blocks(std::move(evicted), true);
-    }
-
     size_t PinnedMemoryAllocator::cache_limit_bytes() const {
         std::lock_guard lock(mutex_);
         return cache_limit_bytes_;
-    }
-
-    void PinnedMemoryAllocator::prewarm() {
-        LOG_INFO("Pre-warming pinned memory cache with common sizes...");
-
-        const std::vector<size_t> common_sizes = {
-            540 * 540 * 3 * 4,
-            720 * 820 * 3 * 4,
-            1080 * 1920 * 3 * 4,
-            1088 * 1920 * 3 * 4,
-            2160 * 3840 * 3 * 4,
-            1 * MIB,
-            10 * MIB,
-            50 * MIB,
-            128 * MIB,
-        };
-
-        const auto start_time = std::chrono::steady_clock::now();
-        for (const size_t size : common_sizes) {
-            if (void* ptr = allocate(size)) {
-                deallocate(ptr);
-            }
-        }
-        const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - start_time);
-        const Stats stats = get_stats();
-
-        LOG_INFO("Pre-warming complete: {:.2f} MiB cached in {} size requests ({} ms, "
-                 "limit {:.2f} MiB)",
-                 stats.cached_bytes / static_cast<double>(MIB),
-                 common_sizes.size(),
-                 duration.count(),
-                 cache_limit_bytes() / static_cast<double>(MIB));
-        LOG_DEBUG("Pinned cache hits: {}, misses: {}", stats.cache_hits, stats.cache_misses);
     }
 
 } // namespace geosun::splat::core

@@ -426,8 +426,7 @@ namespace {
         ctx.shutter_type = ::ShutterType::GLOBAL;
         ctx.camera_model = ::CameraModelType::PINHOLE;
 
-        const bool splat_bwd_on = gsplat_lfs::use_splat_backward_env();
-        EXPECT_EQ(gsplat_backward_will_use_fused_aos(ctx, false, true, false), splat_bwd_on);
+        EXPECT_TRUE(gsplat_backward_will_use_fused_aos(ctx, false, true, false));
 
         // Global-shutter distorted pinhole (OPENCV) is NOT eligible (must fall back to dense scratch).
         ctx.radial_ptr = &dummy_f;
@@ -438,7 +437,7 @@ namespace {
         ctx.camera_model = ::CameraModelType::FISHEYE;
         ctx.shutter_type = ::ShutterType::ROLLING_LEFT_TO_RIGHT;
         ctx.shutter_viewmats_ptr = &dummy_f;
-        EXPECT_EQ(gsplat_backward_will_use_fused_aos(ctx, true, true, false), splat_bwd_on);
+        EXPECT_TRUE(gsplat_backward_will_use_fused_aos(ctx, true, true, false));
 
         // Non-value-only extra depth at CDIM=8, stage_means=true, ORTHO, and n_isects==0 must reject.
         EXPECT_FALSE(gsplat_backward_will_use_fused_aos(ctx, true, false, false));

@@ -410,7 +410,10 @@ TEST(RunArtifactsTest, AsyncCheckpointJoinOrderAndLowRamSyncFallback) {
     MRNF mrnf_dst(s_dst);
     param::TrainingParameters params_dst = params;
     mrnf_dst.initialize(params_dst.optimization);
-    const auto loaded = load_checkpoint(vec_path, mrnf_dst, params_dst, nullptr, nullptr);
+    std::ifstream vec_is(vec_path, std::ios::binary);
+    ASSERT_TRUE(vec_is.is_open());
+    const auto vec_size = static_cast<std::uint64_t>(std::filesystem::file_size(vec_path));
+    const auto loaded = load_checkpoint(vec_is, vec_size, mrnf_dst, params_dst, nullptr, nullptr, "vec_ckpt");
     ASSERT_TRUE(loaded.has_value()) << loaded.error();
     EXPECT_EQ(*loaded, kSavedIter);
     EXPECT_EQ(mrnf_dst.get_model().size(), 4);

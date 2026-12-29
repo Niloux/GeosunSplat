@@ -262,7 +262,6 @@ namespace geosun::splat::gui {
             return;
         try {
             auto candidate = opt.scaled_to_iterations(new_iters);
-            candidate.image_count_scaler = 1.0f;
             if (candidate.validate().empty()) {
                 opt = std::move(candidate);
                 return;
@@ -283,9 +282,7 @@ namespace geosun::splat::gui {
         opt.exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
         opt.color_variance_warmup_iters = defaults.color_variance_warmup_iters;
         opt.eval_steps = defaults.eval_steps;
-        opt.save_steps = defaults.save_steps;
         opt.steps_scaler = defaults.steps_scaler;
-        opt.image_count_scaler = defaults.image_count_scaler;
     }
 
     int ParamsPanel::countModifiedOnPage(
@@ -327,9 +324,7 @@ namespace geosun::splat::gui {
                    (opt.eval_align != def_opt.eval_align) +
                    (opt.eval_photo_align != def_opt.eval_photo_align) +
                    (opt.eval_mask != def_opt.eval_mask) +
-                   (opt.eval_mask_report != def_opt.eval_mask_report) +
-                   (opt.save_steps != def_opt.save_steps) +
-                   (opt.keep_all_checkpoints != def_opt.keep_all_checkpoints);
+                   (opt.eval_mask_report != def_opt.eval_mask_report);
         }
 
         case LabParamPage::Supervision:
@@ -349,7 +344,6 @@ namespace geosun::splat::gui {
                    floatDiff(opt.normal_end_fraction, def_opt.normal_end_fraction) +
                    floatDiff(opt.depth_distortion_weight, def_opt.depth_distortion_weight) +
                    (opt.value_only_geometry_grad != def_opt.value_only_geometry_grad) +
-                   floatDiff(opt.vis_opacity_entropy_reg, def_opt.vis_opacity_entropy_reg) +
                    floatDiff(opt.gut_vis_opacity_entropy_reg, def_opt.gut_vis_opacity_entropy_reg);
 
         case LabParamPage::Appearance:
@@ -381,7 +375,6 @@ namespace geosun::splat::gui {
                    floatDiff(opt.grow_fraction, def_opt.grow_fraction) +
                    floatDiff(opt.min_opacity, def_opt.min_opacity) +
                    floatDiff(opt.init_opacity, def_opt.init_opacity) +
-                   floatDiff(opt.init_scaling, def_opt.init_scaling) +
                    (opt.morton_reorder_interval != def_opt.morton_reorder_interval) +
                    floatDiff(opt.opacity_decay, def_opt.opacity_decay) +
                    (opt.opacity_decay_rendered_only != def_opt.opacity_decay_rendered_only) +
@@ -400,7 +393,6 @@ namespace geosun::splat::gui {
 
         case LabParamPage::LossOptim:
             return floatDiff(opt.lambda_dssim, def_opt.lambda_dssim) +
-                   floatDiff(opt.loss_saturation_threshold, def_opt.loss_saturation_threshold) +
                    floatDiff(opt.gradient_loss_weight, def_opt.gradient_loss_weight) +
                    floatDiff(opt.thin_structure_weight, def_opt.thin_structure_weight) +
                    floatDiff(opt.color_variance_weight, def_opt.color_variance_weight) +
@@ -468,16 +460,10 @@ namespace geosun::splat::gui {
         const auto& def_ds = defaults.dataset;
 
         const size_t eh = hashSteps(opt.eval_steps);
-        const size_t sh_hash = hashSteps(opt.save_steps);
         if (!steps_synced_ || eh != last_eval_hash_) {
             const auto s = formatStepList(opt.eval_steps);
             std::snprintf(eval_steps_buf_, sizeof(eval_steps_buf_), "%s", s.c_str());
             last_eval_hash_ = eh;
-        }
-        if (!steps_synced_ || sh_hash != last_save_hash_) {
-            const auto s = formatStepList(opt.save_steps);
-            std::snprintf(save_steps_buf_, sizeof(save_steps_buf_), "%s", s.c_str());
-            last_save_hash_ = sh_hash;
         }
         steps_synced_ = true;
         if (lock_training_params) {
@@ -753,7 +739,6 @@ namespace geosun::splat::gui {
             auto candidate = opt;
             candidate.scale_steps(clamped / old_scaler);
             candidate.steps_scaler = clamped;
-            candidate.image_count_scaler = 1.0f;
             if (candidate.validate().empty()) {
                 opt = std::move(candidate);
                 steps_synced_ = false;
@@ -988,27 +973,6 @@ namespace geosun::splat::gui {
                         }
                     }
                 }
-                {
-                    const bool mod = (opt.save_steps != def_opt.save_steps);
-                    if (matchFilter("保存节点步数", "save_steps", query, only_modified_, mod)) {
-                        any_rendered = true;
-                        drawPropertyLabel("保存节点步数", "逗号分隔的自动导出快照迭代步数列表", mod, dpi_scale);
-                        drawPropertyControl(
-                            "save_steps", mod, lock_training_params, true,
-                            [&]() {
-                                if (ImGui::InputText("##ctrl", save_steps_buf_, sizeof(save_steps_buf_))) {
-                                    opt.save_steps = parseStepList(save_steps_buf_);
-                                    last_save_hash_ = hashSteps(opt.save_steps);
-                                }
-                            },
-                            [&]() {
-                                opt.save_steps = def_opt.save_steps;
-                                steps_synced_ = false;
-                            });
-                    }
-                }
-                bool_row("保留全部快照", "keep_all_checkpoints", opt.keep_all_checkpoints, def_opt.keep_all_checkpoints,
-                         "保留所有保存步数的检查点而非仅保留最新");
                 ImGui::EndTable();
             }
 
@@ -1382,9 +1346,6 @@ namespace geosun::splat::gui {
                 bool_row("几何先验仅更新位置/旋转", "value_only_geometry_grad",
                          opt.value_only_geometry_grad, def_opt.value_only_geometry_grad,
                          "阻断外部深度/法向梯度进入不透明度以抑制雾化");
-                float_row("可见透明熵惩罚", "vis_opacity_entropy_reg",
-                          opt.vis_opacity_entropy_reg, def_opt.vis_opacity_entropy_reg,
-                          0.001f, 0.0f, 10.0f, "%.4f", "通用可见不透明度熵惩罚", false, true);
                 float_row("GUT 可见透明惩罚", "gut_vis_opacity_entropy_reg",
                           opt.gut_vis_opacity_entropy_reg, def_opt.gut_vis_opacity_entropy_reg,
                           0.001f, 0.0f, 10.0f, "%.4f", "GUT 下对低可见贡献高斯的透明熵惩罚 (需 MRNF + 误差图)", false, true);
@@ -1585,8 +1546,6 @@ namespace geosun::splat::gui {
                           0.001f, 0.0f, 1.0f, "%.4f", "低于此不透明度的高斯将被剪枝剔除", false, true);
                 slider_float_row("初始透明度", "init_opacity", opt.init_opacity, def_opt.init_opacity,
                                  0.01f, 0.99f, "%.2f", "新建高斯点的初始不透明度");
-                float_row("初始尺度", "init_scaling", opt.init_scaling, def_opt.init_scaling,
-                          0.01f, 0.001f, 10.0f, "%.3f", "新建高斯点的初始尺度缩放倍率", false, true);
                 size_row("Morton 重排", "morton_reorder_interval", opt.morton_reorder_interval, def_opt.morton_reorder_interval,
                          100.0f, 0, 50000, "按空间 Morton 码重排显存顺序的步数间隔 (0 关闭)");
                 float_row("透明度衰减", "opacity_decay", opt.opacity_decay, def_opt.opacity_decay,
@@ -1646,9 +1605,6 @@ namespace geosun::splat::gui {
             if (beginPropertyTable("##TblLossOptim")) {
                 slider_float_row("DSSIM 权重", "lambda_dssim", opt.lambda_dssim, def_opt.lambda_dssim,
                                  0.0f, 1.0f, "%.2f", "结构相似性损失在总损失中的权重");
-                slider_float_row("过曝忽略阈值", "loss_saturation_threshold",
-                                 opt.loss_saturation_threshold, def_opt.loss_saturation_threshold,
-                                 0.0f, 1.0f, "%.2f", "高于该亮度的过曝像素不计入重建损失 (0 关闭)");
                 slider_float_row("梯度损失权重", "gradient_loss_weight",
                                  opt.gradient_loss_weight, def_opt.gradient_loss_weight,
                                  0.0f, 8.0f, "%.2f", "高频图像梯度一致性损失权重");

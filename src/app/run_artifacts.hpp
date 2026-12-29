@@ -127,12 +127,6 @@ namespace geosun::splat::app {
             int max_iter_inclusive = std::numeric_limits<int>::max(),
             std::string* warning_out = nullptr);
 
-        // metrics.csv append compatible with v1.2.4 MetricsReporter columns.
-        [[nodiscard]] static std::expected<void, std::string> append_metrics_csv(
-            const std::filesystem::path& output_dir,
-            const geosun::splat::training::EvalMetrics& metrics,
-            bool include_aligned_columns = false);
-
         // Hot-attach / detach <output_dir>/train.log on the global Logger.
         [[nodiscard]] static std::expected<std::filesystem::path, std::string> attach_run_log(
             const std::filesystem::path& output_dir,

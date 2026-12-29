@@ -5,7 +5,6 @@
 #pragma once
 
 #include "core/assert.hpp"
-#include "core/cuda_error.hpp"
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -22,8 +21,8 @@ namespace geosun::splat::training {
                                            Loss = 2,
                                            Backward = 3 };
 
-        RasterizerPhaseArena(std::function<char*(size_t)> backing, cudaStream_t stream, bool poison = false)
-            : backing_(std::move(backing)), stream_(stream), poison_(poison) {}
+        explicit RasterizerPhaseArena(std::function<char*(size_t)> backing)
+            : backing_(std::move(backing)) {}
 
         void begin_phase(Phase phase, size_t minimum_bytes) {
             LFS_ASSERT_MSG(phase != Phase::Forward || !started_,
@@ -50,14 +49,6 @@ namespace geosun::splat::training {
                         throw std::runtime_error("OUT_OF_MEMORY: rasterizer phase slice extension was not contiguous");
                     }
                     capacity_ = requested;
-                }
-                if (poison_ && capacity_ > retained_bytes_) {
-                    // 0xff is a quiet NaN for IEEE float/float2/float3/float4
-                    // storage and is cheap to enqueue on the frame stream.
-                    LFS_CUDA_CHECK_MSG(
-                        cudaMemsetAsync(base_ + retained_bytes_, 0xff,
-                                        capacity_ - retained_bytes_, stream_),
-                        "cudaMemsetAsync(rasterizer phase poison)");
                 }
             }
             phase_ = phase;
@@ -111,26 +102,6 @@ namespace geosun::splat::training {
             return true;
         }
 
-        char* retain_prefix(const void* source, size_t size) {
-            LFS_DEBUG_ASSERT_MSG(started_ && phase_ == Phase::Forward,
-                                 "rasterizer retained prefix requires the forward phase");
-            const size_t aligned = align_allocation_size(size);
-            LFS_ASSERT_MSG(aligned <= cursor_, "rasterizer retained prefix exceeds the phase high-water");
-            if (size > 0 && source != base_) {
-                const auto source_address = reinterpret_cast<std::uintptr_t>(source);
-                const auto destination_address = reinterpret_cast<std::uintptr_t>(base_);
-                LFS_ASSERT_MSG(source_address >= destination_address &&
-                                   source_address - destination_address >= size,
-                               "rasterizer retained prefix overlaps its source");
-                LFS_CUDA_CHECK_MSG(
-                    cudaMemcpyAsync(base_, source, size, cudaMemcpyDeviceToDevice, stream_),
-                    "cudaMemcpyAsync(rasterizer retained prefix)");
-            }
-            retained_bytes_ = aligned;
-            cursor_ = aligned;
-            return base_;
-        }
-
     private:
         static size_t align_size(size_t size) {
             constexpr size_t alignment = 256;
@@ -182,14 +153,12 @@ namespace geosun::splat::training {
         }
 
         std::function<char*(size_t)> backing_;
-        cudaStream_t stream_ = nullptr;
         char* base_ = nullptr;
         size_t capacity_ = 0;
         size_t cursor_ = 0;
         size_t retained_bytes_ = 0;
         Phase phase_ = Phase::Forward;
         bool started_ = false;
-        bool poison_ = false;
     };
 
 } // namespace geosun::splat::training

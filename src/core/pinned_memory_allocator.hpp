@@ -26,7 +26,7 @@ namespace geosun::splat::core {
      * Features:
      * - Caches freed blocks to avoid expensive cudaHostAlloc/cudaFreeHost calls
      * - Size-based bucketing for efficient reuse
-     * - LRU eviction under an LFS_PINNED_CACHE_LIMIT_MB byte budget (1 GiB default)
+     * - LRU eviction under a GSPLAT_PINNED_CACHE_LIMIT_MB byte budget (1 GiB default)
      * - Thread-safe allocation and cache operations
      * - Similar design to PyTorch's CachingHostAllocator
      *
@@ -92,19 +92,6 @@ namespace geosun::splat::core {
         void empty_cache();
 
         /**
-         * @brief Pre-allocate common tensor sizes to avoid cold-start penalties
-         *
-         * Allocates and immediately frees pinned memory for common image sizes,
-         * warming up the cache so subsequent allocations are instant.
-         *
-         * This eliminates the cudaHostAlloc penalty (e.g., 23.8ms for 4K) on
-         * first use, matching LibTorch's pre-warmed pool performance.
-         *
-         * Call once during application startup.
-         */
-        void prewarm();
-
-        /**
          * @brief Explicitly shut down the allocator and release all resources
          *
          * Should be called before CUDA context destruction to ensure safe cleanup.
@@ -136,25 +123,9 @@ namespace geosun::splat::core {
 
         Stats get_stats() const;
         void reset_stats();
-
-        /**
-         * @brief Enable/disable pinned memory (for testing/debugging)
-         *
-         * When disabled, falls back to regular malloc/free.
-         */
-        void set_enabled(bool enabled) { enabled_.store(enabled, std::memory_order_release); }
-        bool is_enabled() const { return enabled_.load(std::memory_order_acquire); }
-
-        /** Internal fault-injection and cache-policy hooks used by regression tests. */
-        void set_force_fallback_for_testing(bool force) {
-            force_fallback_for_testing_.store(force, std::memory_order_release);
-        }
-        void set_cache_limit_for_testing(size_t bytes);
         size_t cache_limit_bytes() const;
 
     private:
-        friend class PinnedMemoryAllocatorTest;
-
         PinnedMemoryAllocator();
         ~PinnedMemoryAllocator();
 
@@ -225,8 +196,6 @@ namespace geosun::splat::core {
         Stats stats_;
         size_t cache_limit_bytes_{0};
         uint64_t lru_clock_{0};
-        std::atomic<bool> enabled_{true}; // Can disable for A/B testing
-        std::atomic<bool> force_fallback_for_testing_{false};
         std::atomic<bool> shutdown_{false};
     };
 

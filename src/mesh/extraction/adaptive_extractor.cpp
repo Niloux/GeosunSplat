@@ -1445,12 +1445,6 @@ namespace geosun::splat::mesh {
 
     } // namespace
 
-    std::expected<float, std::string> estimate_spatial_spacing_xyz(
-        const std::vector<float>& means_xyz,
-        const std::size_t num_splats) {
-        return estimate_spatial_spacing(means_xyz, num_splats);
-    }
-
     std::expected<TriangleMesh, std::string> extract_adaptive_surface(
         const MeshInputScene& scene,
         const SplatMeshSettings& settings,

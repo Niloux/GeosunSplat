@@ -176,7 +176,6 @@ namespace geosun::splat::core {
                 stats_.cross_stream_reuse.fetch_add(1, std::memory_order_relaxed);
             }
             stats_.cache_hits.fetch_add(1, std::memory_order_relaxed);
-            publish_cache_bytes();
             return block.ptr;
         }
 
@@ -246,7 +245,6 @@ namespace geosun::splat::core {
                     reinterpret_cast<uintptr_t>(old.stream));
                 free_exact_async(old.ptr, old.bytes, old.stream, "cudaFreeAsync(exact training cache eviction)");
             }
-            publish_cache_bytes();
         }
 
         // Stream-ordered release of exact-cached training blocks without a host sync.
@@ -266,9 +264,6 @@ namespace geosun::splat::core {
                     reinterpret_cast<uintptr_t>(block.ptr), block.bytes,
                     reinterpret_cast<uintptr_t>(block.stream));
                 free_exact_async(block.ptr, block.bytes, block.stream, "cudaFreeAsync(exact training cache trim)");
-            }
-            if (!dropped.empty()) {
-                publish_cache_bytes();
             }
         }
 
@@ -305,7 +300,6 @@ namespace geosun::splat::core {
                     stats_.bytes_cached.fetch_sub(bucket_size, std::memory_order_relaxed);
                     stats_.bytes_wasted.fetch_add(bucket_size - bytes, std::memory_order_relaxed);
                     account_live_allocation(bytes);
-                    publish_cache_bytes();
                     return block.ptr;
                 }
                 bucket.misses++;
@@ -341,7 +335,6 @@ namespace geosun::splat::core {
                                                                   static_cast<void*>(stream)),
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     }
-                    publish_cache_bytes();
                     return true;
                 }
 
@@ -374,7 +367,6 @@ namespace geosun::splat::core {
             }
 
             enforce_cache_budget();
-            publish_cache_bytes();
             return true;
         }
 
@@ -483,7 +475,6 @@ namespace geosun::splat::core {
                 buckets_[i].cached_bytes = 0;
             }
             trim_exact_cache();
-            publish_cache_bytes();
         }
 
         struct TakenBlock {
@@ -516,7 +507,6 @@ namespace geosun::splat::core {
                 }
                 exact_cache_.clear();
             }
-            publish_cache_bytes();
             return taken;
         }
 
@@ -546,17 +536,6 @@ namespace geosun::splat::core {
         void account_live_allocation(const size_t bytes) {
             stats_.live_rounding_waste.fetch_add(
                 get_bucket_size(bytes) - bytes, std::memory_order_relaxed);
-            publish_cache_bytes();
-        }
-
-        // Fault-isolated policy hook for allocator regression tests. Zero
-        // restores automatic device-sized budgeting on the next cache use.
-        void set_cache_budget_for_testing(const size_t bytes) {
-            cache_budget_bytes_.store(bytes, std::memory_order_release);
-            if (bytes != 0) {
-                enforce_cache_budget();
-                publish_cache_bytes();
-            }
         }
 
         // Training keeps a tighter reuse cache because its long-lived working set
@@ -566,7 +545,6 @@ namespace geosun::splat::core {
             const bool was_active = training_active_.exchange(active, std::memory_order_acq_rel);
             if (active && !was_active) {
                 enforce_cache_budget();
-                publish_cache_bytes();
             } else if (!active && was_active) {
                 trim_exact_cache();
             }
@@ -586,12 +564,9 @@ namespace geosun::splat::core {
         SizeBucketedPool& operator=(const SizeBucketedPool&) = delete;
 
     private:
-        void publish_cache_bytes() const {}
-
         void retire_live_allocation(const size_t bytes) {
             stats_.live_rounding_waste.fetch_sub(
                 get_bucket_size(bytes) - bytes, std::memory_order_relaxed);
-            publish_cache_bytes();
         }
 
         size_t current_cache_budget() {

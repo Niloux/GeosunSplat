@@ -114,9 +114,7 @@ namespace geosun::splat::gui {
         bool editing_steps_scaler_ = false;
         float steps_scaler_draft_ = 1.0f;
         char eval_steps_buf_[256]{};
-        char save_steps_buf_[256]{};
         size_t last_eval_hash_ = 0;
-        size_t last_save_hash_ = 0;
         bool steps_synced_ = false;
         std::filesystem::path cached_out_dir_path_;
         bool cached_out_dir_exists_ = false;

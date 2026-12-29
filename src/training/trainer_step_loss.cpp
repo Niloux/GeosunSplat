@@ -371,14 +371,7 @@ namespace geosun::splat::training {
             opt_params.depth_distortion_weight > 0.0f ||
             opt_params.color_variance_weight > 0.0f;
 
-        const bool apply_sat_mask =
-            opt_params.loss_saturation_threshold > 0.0f &&
-            corrected.is_valid() && gt_image.is_valid() &&
-            corrected.dtype() == DataType::Float32 &&
-            (gt_image.dtype() == DataType::Float32 || gt_image.dtype() == DataType::UInt8) &&
-            corrected.shape() == gt_image.shape() && corrected.ndim() == 3;
-
-        // Fused mask preprocess: when saturation mask is off and both user mask and structure map are active,
+        // Fused mask preprocess: when both user mask and structure map are active,
         // fuse mask band remap + ROI + thin-structure boost into a single kernel pass (saves 1 full-frame read/launch).
         Tensor base_photometric_weight;
         Tensor effective_base_weight;
@@ -387,7 +380,7 @@ namespace geosun::splat::training {
         Tensor base_denominator_weight;
         bool structure_weight_fused = false;
         const bool fuse_mask_and_struct =
-            !apply_sat_mask && user_masks_photometric &&
+            user_masks_photometric &&
             mask_2d.device() == Device::CUDA && mask_2d.ndim() == 2 &&
             structure_map.is_valid() && structure_map.device() == Device::CUDA &&
             structure_map.ndim() == 2 && structure_map.shape() == mask_2d.shape() &&
@@ -412,121 +405,9 @@ namespace geosun::splat::training {
                 user_masks_photometric ? mask_2d : Tensor{},
                 roi_weight,
                 mode == param::MaskMode::SegmentAndIgnore,
-                (user_masks_photometric && normal_terms_on) || opt_params.loss_saturation_threshold > 0.0f);
+                user_masks_photometric && normal_terms_on);
             effective_base_weight = base_photometric_weight;
             photometric_weight = effective_base_weight;
-        }
-        if (apply_sat_mask) {
-            const auto corr_contig = corrected.is_contiguous() ? corrected : corrected.contiguous();
-            const auto gt_contig = gt_image.is_contiguous() ? gt_image : gt_image.contiguous();
-            const int sat_h = static_cast<int>(corr_contig.shape()[1]);
-            const int sat_w = static_cast<int>(corr_contig.shape()[2]);
-            const TensorShape sat_shape{static_cast<size_t>(sat_h), static_cast<size_t>(sat_w)};
-            if (!sat_mask_buffer_.is_valid() ||
-                sat_mask_buffer_.device() != Device::CUDA ||
-                sat_mask_buffer_.dtype() != DataType::Float32 ||
-                sat_mask_buffer_.shape() != sat_shape ||
-                !sat_mask_buffer_.is_contiguous()) {
-                sat_mask_buffer_ = Tensor::empty(sat_shape, Device::CUDA, DataType::Float32);
-            }
-            const cudaStream_t sat_stream = corr_contig.stream();
-            sat_mask_buffer_.sync_to_stream(sat_stream);
-            sat_mask_buffer_.set_stream(sat_stream);
-            Tensor base_contig;
-            const float* base_ptr = nullptr;
-            if (base_photometric_weight.is_valid() && base_photometric_weight.numel() > 0) {
-                LFS_ASSERT_MSG(
-                    base_photometric_weight.device() == Device::CUDA &&
-                        base_photometric_weight.dtype() == DataType::Float32 &&
-                        base_photometric_weight.shape() == sat_shape,
-                    "saturation mask requires CUDA Float32 [H, W] base photometric weight");
-                base_contig = base_photometric_weight.is_contiguous()
-                                  ? base_photometric_weight
-                                  : base_photometric_weight.contiguous();
-                base_contig.sync_to_stream(sat_stream);
-                base_ptr = base_contig.ptr<float>();
-            }
-            gt_contig.sync_to_stream(sat_stream);
-
-            const bool fuse_sat_and_struct =
-                structure_map.is_valid() &&
-                structure_map.device() == Device::CUDA &&
-                structure_map.ndim() == 2 &&
-                structure_map.shape() == sat_shape &&
-                (structure_map.dtype() == DataType::UInt8 || structure_map.dtype() == DataType::Float32);
-            if (fuse_sat_and_struct) {
-                const auto struct_contig =
-                    structure_map.is_contiguous() ? structure_map : structure_map.contiguous();
-                struct_contig.sync_to_stream(sat_stream);
-                if (!thin_structure_weight_buffer_.is_valid() ||
-                    thin_structure_weight_buffer_.device() != Device::CUDA ||
-                    thin_structure_weight_buffer_.dtype() != DataType::Float32 ||
-                    thin_structure_weight_buffer_.shape() != sat_shape ||
-                    !thin_structure_weight_buffer_.is_contiguous()) {
-                    thin_structure_weight_buffer_ = Tensor::empty(sat_shape, Device::CUDA, DataType::Float32);
-                }
-                thin_structure_weight_buffer_.sync_to_stream(sat_stream);
-                thin_structure_weight_buffer_.set_stream(sat_stream);
-                const bool struct_is_u8 = (struct_contig.dtype() == DataType::UInt8);
-                const void* const struct_ptr =
-                    struct_is_u8 ? static_cast<const void*>(struct_contig.ptr<uint8_t>())
-                                 : static_cast<const void*>(struct_contig.ptr<float>());
-                if (gt_contig.dtype() == DataType::UInt8) {
-                    kernels::launch_apply_saturation_and_structure_weight_u8(
-                        corr_contig.ptr<float>(),
-                        gt_contig.ptr<uint8_t>(),
-                        base_ptr,
-                        struct_ptr,
-                        struct_is_u8,
-                        sat_mask_buffer_.ptr<float>(),
-                        thin_structure_weight_buffer_.ptr<float>(),
-                        sat_h, sat_w,
-                        opt_params.loss_saturation_threshold,
-                        opt_params.thin_structure_weight,
-                        /*valid_padding=*/false,
-                        sat_stream);
-                } else {
-                    kernels::launch_apply_saturation_and_structure_weight(
-                        corr_contig.ptr<float>(),
-                        gt_contig.ptr<float>(),
-                        base_ptr,
-                        struct_ptr,
-                        struct_is_u8,
-                        sat_mask_buffer_.ptr<float>(),
-                        thin_structure_weight_buffer_.ptr<float>(),
-                        sat_h, sat_w,
-                        opt_params.loss_saturation_threshold,
-                        opt_params.thin_structure_weight,
-                        /*valid_padding=*/false,
-                        sat_stream);
-                }
-                effective_base_weight = sat_mask_buffer_;
-                photometric_weight = thin_structure_weight_buffer_;
-                base_denominator_weight = sat_mask_buffer_;
-                structure_weight_fused = true;
-            } else {
-                if (gt_contig.dtype() == DataType::UInt8) {
-                    kernels::launch_apply_saturation_mask_u8(
-                        corr_contig.ptr<float>(),
-                        gt_contig.ptr<uint8_t>(),
-                        base_ptr,
-                        sat_mask_buffer_.ptr<float>(),
-                        sat_h, sat_w,
-                        opt_params.loss_saturation_threshold,
-                        sat_stream);
-                } else {
-                    kernels::launch_apply_saturation_mask(
-                        corr_contig.ptr<float>(),
-                        gt_contig.ptr<float>(),
-                        base_ptr,
-                        sat_mask_buffer_.ptr<float>(),
-                        sat_h, sat_w,
-                        opt_params.loss_saturation_threshold,
-                        sat_stream);
-                }
-                effective_base_weight = sat_mask_buffer_;
-                photometric_weight = effective_base_weight;
-            }
         }
 
         if (structure_map.is_valid() && !structure_weight_fused) {
@@ -636,12 +517,6 @@ namespace geosun::splat::training {
                     opt_params.mask_opacity_penalty_weight > 0.0f;
                 const float solid_scale =
                     apply_solid_barrier ? (0.10f * opt_params.mask_opacity_penalty_weight) : 0.0f;
-                geosun::splat::core::Tensor solid_override;
-                if (apply_solid_barrier && !mask_solid_band_authored_ &&
-                    legacy_solid_mask_.is_valid() && legacy_solid_mask_.shape() == mask_2d.shape()) {
-                    legacy_solid_mask_.sync_to_stream(geosun::splat::core::getCurrentCUDAStream());
-                    solid_override = legacy_solid_mask_;
-                }
                 const auto penalty = losses::fuse_mask_opacity_penalty(
                     mask_preprocess_workspace_,
                     alpha_2d,
@@ -651,8 +526,7 @@ namespace geosun::splat::training {
                     opt_params.mask_opacity_penalty_weight,
                     true,
                     opt_params.bg_mode == param::BackgroundMode::Skybox,
-                    solid_scale,
-                    solid_override);
+                    solid_scale);
                 grad_alpha = penalty.grad_alpha;
                 loss = loss + penalty.loss;
                 mask_regularization_loss = penalty.loss;
@@ -2011,7 +1885,6 @@ namespace geosun::splat::training {
                             diffuse_sidecar.has_value() && *diffuse_sidecar < 0.9999f;
                         const bool used_masked_fused =
                             (step_params.thin_structure_weight > 0.0f || roi_weight.is_valid() ||
-                             step_params.loss_saturation_threshold > 0.0f ||
                              (use_mask &&
                               (step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore ||
                                step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore))) &&
@@ -2022,8 +1895,7 @@ namespace geosun::splat::training {
                             geosun::splat::core::Tensor tile_pure_photo_loss;
                             geosun::splat::core::Tensor tile_grad_residual_loss;
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
-                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid() ||
-                                step_params.loss_saturation_threshold > 0.0f) {
+                            if (use_mask || roi_weight.is_valid() || structure_map.is_valid()) {
 
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, roi_weight, output.alpha,
@@ -2954,22 +2826,9 @@ namespace geosun::splat::training {
                                                     alpha_2d.sync_to_stream(err_stream);
                                                     ep.alpha = alpha_2d.ptr<float>();
                                                     ep.solid_boost = 0.5f;
-                                                    if (!mask_solid_band_authored_ && legacy_solid_mask_.is_valid() &&
-                                                        legacy_solid_mask_.shape() == tile_error_map.shape()) {
-                                                        legacy_solid_mask_.sync_to_stream(err_stream);
-                                                        ep.solid_override = legacy_solid_mask_.ptr<uint8_t>();
-                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    if (step_params.loss_saturation_threshold > 0.0f &&
-                                        sat_mask_buffer_.is_valid() &&
-                                        sat_mask_buffer_.shape() == tile_error_map.shape() &&
-                                        sat_mask_buffer_.device() == geosun::splat::core::Device::CUDA &&
-                                        sat_mask_buffer_.dtype() == geosun::splat::core::DataType::Float32) {
-                                        sat_mask_buffer_.sync_to_stream(err_stream);
-                                        ep.photo_weight = sat_mask_buffer_.ptr<float>();
                                     }
                                     if (obs_weight_valid && obs_weight_map_.is_valid() &&
                                         obs_weight_map_.shape() == tile_error_map.shape() &&
@@ -3099,23 +2958,17 @@ namespace geosun::splat::training {
                                         mask_2d = mask_2d.is_contiguous() ? mask_2d : mask_2d.contiguous();
                                         alpha_2d.sync_to_stream(err_stream);
                                         mask_2d.sync_to_stream(err_stream);
-                                        const uint8_t* solid_override_ptr = nullptr;
-                                        if (!mask_solid_band_authored_ && legacy_solid_mask_.is_valid() &&
-                                            legacy_solid_mask_.shape() == tile_error_map.shape()) {
-                                            legacy_solid_mask_.sync_to_stream(err_stream);
-                                            solid_override_ptr = legacy_solid_mask_.ptr<uint8_t>();
-                                        }
                                         constexpr float kSolidAlphaErrorBoost = 0.5f;
                                         if (mask_2d.dtype() == geosun::splat::core::DataType::Float32) {
                                             geosun::splat::training::kernels::launch_add_solid_alpha_error_f32(
-                                                alpha_2d.ptr<float>(), mask_2d.ptr<float>(), solid_override_ptr,
+                                                alpha_2d.ptr<float>(), mask_2d.ptr<float>(),
                                                 tile_error_map.ptr<float>(),
                                                 static_cast<int>(tile_error_map.shape()[0]),
                                                 static_cast<int>(tile_error_map.shape()[1]),
                                                 kSolidAlphaErrorBoost, err_stream);
                                         } else {
                                             geosun::splat::training::kernels::launch_add_solid_alpha_error_u8(
-                                                alpha_2d.ptr<float>(), mask_2d.ptr<uint8_t>(), solid_override_ptr,
+                                                alpha_2d.ptr<float>(), mask_2d.ptr<uint8_t>(),
                                                 tile_error_map.ptr<float>(),
                                                 static_cast<int>(tile_error_map.shape()[0]),
                                                 static_cast<int>(tile_error_map.shape()[1]),

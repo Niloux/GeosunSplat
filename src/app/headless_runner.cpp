@@ -131,11 +131,10 @@ namespace geosun::splat::app {
         apply_process_tuning();
         if (const auto gpu = preflight_gpu(min_sm, params->gpu_device); !gpu.ok) {
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", gpu.error}});
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
 
         install_image_loader(params->dataset.loading_params.use_cpu_memory);
-        initialize_training_runtime();
 
         HeadlessRunCoordinator coordinator(params->cancel_event_name);
         progress.emit({{"type", "stage"}, {"stage", "loading"}});
@@ -163,7 +162,7 @@ namespace geosun::splat::app {
                         "Partitioned training does not support SOG export yet; use --export ply";
                     LOG_ERROR("{}", err_msg);
                     progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", err_msg}});
-                    teardown_and_exit(1, false);
+                    teardown_and_exit(1);
                 }
                 const auto part_cfg =
                     geosun::splat::training::partition::build_partition_run_config(*params, part_decision);
@@ -238,7 +237,7 @@ namespace geosun::splat::app {
                             {"current_iteration", last_global_step.load(std::memory_order_relaxed)},
                             {"total_iterations", 1000},
                         });
-                        teardown_and_exit(coordinator.interrupted_exit_code(), true);
+                        teardown_and_exit(coordinator.interrupted_exit_code());
                     }
 #ifdef GSPLAT_DELIVERY_MODE
                     const std::string err_msg = classify_delivery_init_error("Training failed", part_res.error());
@@ -248,7 +247,7 @@ namespace geosun::splat::app {
                     LOG_ERROR("Partitioned training failed: {}", part_res.error());
                     progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", part_res.error()}});
 #endif
-                    teardown_and_exit(1, false);
+                    teardown_and_exit(1);
                 }
 
 #ifdef GSPLAT_DELIVERY_MODE
@@ -273,7 +272,7 @@ namespace geosun::splat::app {
                     {"has_background", part_res->export_summary.has_background},
                     {"files", std::move(files_json)},
                 });
-                teardown_and_exit(0, true);
+                teardown_and_exit(0);
             }
         }
 
@@ -292,7 +291,7 @@ namespace geosun::splat::app {
             LOG_ERROR("Failed to load training data: {}", result.error());
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
 #endif
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
         if (coordinator.interrupted()) {
 #ifdef GSPLAT_DELIVERY_MODE
@@ -306,7 +305,7 @@ namespace geosun::splat::app {
                 {"current_iteration", 0},
                 {"total_iterations", params->optimization.iterations},
             });
-            teardown_and_exit(coordinator.interrupted_exit_code(), true);
+            teardown_and_exit(coordinator.interrupted_exit_code());
         }
         if (const auto result = geosun::splat::training::initializeTrainingModel(*params, scene); !result) {
 #ifdef GSPLAT_DELIVERY_MODE
@@ -317,7 +316,7 @@ namespace geosun::splat::app {
             LOG_ERROR("Failed to initialize model: {}", result.error());
             progress.emit({{"type", "failed"}, {"stage", "loading"}, {"error", result.error()}});
 #endif
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
         if (coordinator.interrupted()) {
 #ifdef GSPLAT_DELIVERY_MODE
@@ -331,7 +330,7 @@ namespace geosun::splat::app {
                 {"current_iteration", 0},
                 {"total_iterations", params->optimization.iterations},
             });
-            teardown_and_exit(coordinator.interrupted_exit_code(), true);
+            teardown_and_exit(coordinator.interrupted_exit_code());
         }
 
         auto trainer = std::make_unique<geosun::splat::training::Trainer>(scene);
@@ -346,7 +345,7 @@ namespace geosun::splat::app {
 #endif
             trainer->shutdown();
             static_cast<void>(trainer.release());
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
         configure_lpips_preparer(*trainer, *params);
         geosun::splat::core::Tensor::trim_memory_pool();
@@ -394,7 +393,7 @@ namespace geosun::splat::app {
             progress.emit({{"type", "failed"}, {"stage", "training"}, {"error", err_msg}});
             trainer->shutdown();
             static_cast<void>(trainer.release());
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
 
         if (coordinator.interrupted() && params->skip_export_on_cancel) {
@@ -416,7 +415,7 @@ namespace geosun::splat::app {
 #endif
             trainer->shutdown();
             static_cast<void>(trainer.release());
-            teardown_and_exit(coordinator.interrupted_exit_code(), true);
+            teardown_and_exit(coordinator.interrupted_exit_code());
         }
 
         const int cur_export_iter = trainer->get_current_iteration();
@@ -448,7 +447,7 @@ namespace geosun::splat::app {
                     {"current_iteration", cur_export_iter},
                     {"total_iterations", total_export_iters},
                 });
-                teardown_and_exit(coordinator.interrupted_exit_code(), true);
+                teardown_and_exit(coordinator.interrupted_exit_code());
             }
 #ifdef GSPLAT_DELIVERY_MODE
             const std::string user_msg(exported.error().user_message());
@@ -458,7 +457,7 @@ namespace geosun::splat::app {
 #endif
             LOG_ERROR("{}", err_msg);
             progress.emit({{"type", "failed"}, {"stage", "exporting"}, {"error", err_msg}});
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
 #ifdef GSPLAT_DELIVERY_MODE
         LOG_DELIVERY("Completed ({} files exported)", export_summary.files.size());
@@ -480,7 +479,7 @@ namespace geosun::splat::app {
             {"files", std::move(files_json)},
         });
 
-        teardown_and_exit(coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0, true);
+        teardown_and_exit(coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0);
     }
 
 #ifndef GSPLAT_DELIVERY_MODE
@@ -504,16 +503,15 @@ namespace geosun::splat::app {
 
         apply_process_tuning();
         if (const auto gpu = preflight_gpu(min_sm, params->gpu_device); !gpu.ok) {
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
 
         install_image_loader(params->dataset.loading_params.use_cpu_memory);
-        initialize_training_runtime();
 
         geosun::splat::core::Scene scene;
         if (const auto result = geosun::splat::training::loadTrainingDataIntoScene(*params, scene); !result) {
             LOG_ERROR("Failed to load evaluation dataset: {}", result.error());
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
 
         auto cameras = scene.getActiveCameras();
@@ -527,7 +525,7 @@ namespace geosun::splat::app {
         }
         if (eval_cameras.empty()) {
             LOG_ERROR("No evaluation cameras selected (check --eval-all / --val-list / --test-every)");
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
         LOG_INFO("Offline evaluation cameras: {} / {}", eval_cameras.size(), cameras.size());
 
@@ -535,7 +533,7 @@ namespace geosun::splat::app {
                 params->dataset.data_path, eval_cameras);
             !rs) {
             LOG_ERROR("Failed to attach rolling shutter metadata: {}", rs.error());
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
 
         auto model_loader = geosun::splat::io::Loader::create();
@@ -544,13 +542,13 @@ namespace geosun::splat::app {
             LOG_ERROR("Failed to load model '{}': {}",
                       geosun::splat::core::path_to_utf8(params->eval_only_model_path),
                       loaded_model.error().format());
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
         auto* splat_ptr = std::get_if<std::shared_ptr<geosun::splat::core::SplatData>>(&loaded_model->data);
         if (!splat_ptr || !*splat_ptr || (*splat_ptr)->size() == 0) {
             LOG_ERROR("Loaded file '{}' is not a non-empty splat model",
                       geosun::splat::core::path_to_utf8(params->eval_only_model_path));
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
 
         auto model_owned = ((*splat_ptr)->means_raw().device() == geosun::splat::core::Device::CUDA)
@@ -565,7 +563,7 @@ namespace geosun::splat::app {
         const auto* eval_splat = scene.getTrainingModel();
         if (!eval_splat) {
             LOG_ERROR("Evaluation model unavailable from scene");
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
 
         const auto crop_geom = geosun::splat::training::resolve_training_cropbox_geom(scene);
@@ -606,7 +604,7 @@ namespace geosun::splat::app {
             auto installed = evaluator.install_eval_mask_source();
             if (!installed) {
                 LOG_ERROR("Failed to install eval mask: {}", installed.error().user_message());
-                teardown_and_exit(1, false);
+                teardown_and_exit(1);
             }
         }
 
@@ -621,10 +619,10 @@ namespace geosun::splat::app {
 
         if (!metrics.valid || metrics.cancelled) {
             LOG_ERROR("Offline evaluation produced no valid metrics");
-            teardown_and_exit(1, false);
+            teardown_and_exit(1);
         }
         LOG_INFO("Offline evaluation result: {}", metrics.to_string());
-        teardown_and_exit(0, true);
+        teardown_and_exit(0);
     }
 #endif
 

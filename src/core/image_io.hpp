@@ -26,8 +26,6 @@ namespace geosun::splat::core {
 
     LFS_CORE_API std::tuple<int, int, int>
     get_image_info(std::filesystem::path p);
-    // Diagnostic count of full pixel decodes triggered by get_image_info's fallback.
-    LFS_CORE_API std::uint64_t image_info_full_decode_count_for_testing() noexcept;
     // Advisory content sniff; reads at most 4096 bytes and never decodes pixels.
     LFS_CORE_API bool probe_image_header_bounded(const std::filesystem::path& p, std::string& error);
     // Header-only validation; unlike get_image_info, never falls back to pixel decoding.
@@ -159,10 +157,6 @@ namespace geosun::splat::core::image_io {
         // Get number of pending saves
         size_t pending_count() const;
 
-        // Enable/disable batch saving (useful for debugging)
-        void set_enabled(bool enabled) { enabled_ = enabled; }
-        bool is_enabled() const { return enabled_; }
-
     private:
         BatchImageSaver(size_t num_workers = 4);
         ~BatchImageSaver();
@@ -187,7 +181,6 @@ namespace geosun::splat::core::image_io {
         std::condition_variable cv_finished_;
         std::atomic<bool> stop_{false};
         std::atomic<size_t> active_tasks_{0};
-        std::atomic<bool> enabled_{true};
         size_t num_workers_;
         size_t max_pending_tasks_;
     };

@@ -234,12 +234,10 @@ namespace geosun::splat::io {
             opt.iterations = target_iters;
         } else if (target_iters == opt.iterations) {
             opt.steps_scaler = 1.0f;
-            opt.image_count_scaler = 1.0f;
         } else {
             try {
                 opt.steps_scaler = 1.0f;
                 opt = opt.scaled_to_iterations(target_iters);
-                opt.image_count_scaler = 1.0f;
             } catch (const std::exception& e) {
                 return std::unexpected(std::format("Invalid iteration schedule: {}", e.what()));
             }

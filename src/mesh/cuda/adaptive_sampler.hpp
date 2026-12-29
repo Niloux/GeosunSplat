@@ -106,19 +106,6 @@ namespace geosun::splat::mesh::cuda {
         Impl* impl_ = nullptr;
     };
 
-    // One-shot convenience wrapper: builds a StaticSplatLbvh with fixed 4-sigma cutoff and evaluates.
-    [[nodiscard]] bool adaptive_eval_static_lbvh_impl(
-        const float* splat_means,
-        const float* splat_scales,
-        const float* splat_quats,
-        const float* splat_opacities,
-        std::size_t num_splats,
-        const float* query_points,
-        std::size_t num_queries,
-        float* out_static_occupancy,
-        std::string* error_out,
-        cudaStream_t stream = nullptr);
-
     // Computes a GPU uint8 keep mask [N] filtering non-finite values, opacity <= 1/255,
     // optional soft-deleted rows, optional rotated ROI cropbox (world_to_box + half_extents),
     // and optional max_range from the nearest active camera center.
@@ -158,26 +145,6 @@ namespace geosun::splat::mesh::cuda {
         bool invert,
         float threshold,
         cudaStream_t stream = nullptr);
-
-    [[nodiscard]] inline std::expected<void, std::string> adaptive_eval_static_lbvh(
-        const float* splat_means,
-        const float* splat_scales,
-        const float* splat_quats,
-        const float* splat_opacities,
-        const std::size_t num_splats,
-        const float* query_points,
-        const std::size_t num_queries,
-        float* out_static_occupancy,
-        const cudaStream_t stream = nullptr) {
-        std::string err;
-        if (!adaptive_eval_static_lbvh_impl(
-                splat_means, splat_scales, splat_quats, splat_opacities,
-                num_splats, query_points, num_queries, out_static_occupancy,
-                &err, stream)) {
-            return std::unexpected(std::move(err));
-        }
-        return {};
-    }
 #endif // !__CUDACC__
 
 } // namespace geosun::splat::mesh::cuda

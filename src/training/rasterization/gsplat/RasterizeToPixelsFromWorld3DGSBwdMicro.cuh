@@ -331,7 +331,7 @@
 
         constexpr bool kUseCv = kColorVariance && (CDIM >= 3);
         constexpr uint32_t kSplatColors = bwd_splat_color_count<CDIM>();
-        constexpr bool kHasRayDepth = (CDIM == 1 || CDIM == 4 || CDIM == 8);
+        constexpr bool kHasRayDepth = (CDIM == 4 || CDIM == 8);
         constexpr bool kHasDepthSq = (CDIM == 8);
         constexpr uint32_t kRsSpan = kGlobalShutter ? 1u : (kRowShutter ? 4u : kSplatBwdSub);
 
@@ -905,7 +905,7 @@
                             }
                         }
                         if constexpr (kHasRayDepth) {
-                            const float v_d = (CDIM == 1) ? vc0 : vc3;
+                            const float v_d = vc3;
                             if (!val_only_depth_ch) {
                                 color_dot += depth * v_d;
                             }

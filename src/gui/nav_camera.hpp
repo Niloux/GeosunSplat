@@ -105,7 +105,6 @@ namespace geosun::splat::gui {
         float& speed() noexcept { return move_speed_; }
         float speed() const noexcept { return move_speed_; }
         void setMoveSpeed(float s) noexcept { move_speed_ = std::clamp(s, 0.05f, 200.0f); }
-        glm::vec3 orbitTarget() const noexcept { return target_; }
         float orbitDistance() const noexcept { return orbit_dist_; }
 
         bool projectWorldPoint(const glm::vec3& world_pt, ImVec2 rect_min, ImVec2 rect_max, ImVec2& out_screen) const;

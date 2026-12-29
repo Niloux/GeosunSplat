@@ -648,20 +648,6 @@ namespace geosun::splat::gui {
         setUiScale(1.0f);
     }
 
-    void GuiAppContext::cycleUiScale() {
-        int nearest = 0;
-        float best_dist = 1e9f;
-        for (int i = 0; i < static_cast<int>(kUiScalePresets.size()); ++i) {
-            const float d = std::abs(kUiScalePresets[static_cast<size_t>(i)] - ui_scale_multiplier);
-            if (d < best_dist) {
-                best_dist = d;
-                nearest = i;
-            }
-        }
-        const int next = (nearest + 1) % static_cast<int>(kUiScalePresets.size());
-        setUiScale(kUiScalePresets[static_cast<size_t>(next)]);
-    }
-
     void GuiAppContext::showToast(
         const std::string& message,
         double now_sec,

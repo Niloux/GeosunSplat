@@ -13,9 +13,6 @@
 
 namespace geosun::splat::core::tensor_ops {
 
-    LFS_CORE_API bool cub_workspace_failure_is_forced();
-    LFS_CORE_API void set_cub_workspace_failure_for_testing(bool fail);
-
     struct MemoryPoolCudaAllocator {
         [[nodiscard]] void* allocate(const size_t bytes,
                                      const cudaStream_t stream,
@@ -33,16 +30,6 @@ namespace geosun::splat::core::tensor_ops {
         }
     };
 
-    struct TensorCubAllocationHooks {
-        void before_allocate(std::string_view) const {
-            LFS_ASSERT_MSG(!cub_workspace_failure_is_forced(),
-                           "tensor CUB workspace allocation failure injected");
-        }
-
-        void after_allocate(void*, size_t, std::string_view) const noexcept {}
-        void before_deallocate(void*) const noexcept {}
-    };
-
     struct TensorCubWorkspaceTraits {
         static constexpr std::string_view allocation_label = "tensor.cub_workspace";
         static constexpr std::string_view diagnostic_scope = "tensor";
@@ -50,7 +37,7 @@ namespace geosun::splat::core::tensor_ops {
 
     using ScopedDeviceBuffer = UniqueCudaAllocation<MemoryPoolCudaAllocator>;
     using TensorCubWorkspace = CudaCubWorkspace<
-        UniqueCudaAllocation<MemoryPoolCudaAllocator, TensorCubAllocationHooks>,
+        UniqueCudaAllocation<MemoryPoolCudaAllocator>,
         TensorCubWorkspaceTraits>;
 
     template <typename Operation>

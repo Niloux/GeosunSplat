@@ -20,8 +20,6 @@ namespace geosun::splat::io {
 
     /// Error codes for I/O operations (enables localized GUI messages)
     enum class ErrorCode {
-        SUCCESS = 0,
-
         // Filesystem (100-199)
         PATH_NOT_FOUND = 100,
         NOT_A_DIRECTORY = 101,
@@ -37,7 +35,6 @@ namespace geosun::splat::io {
         UNSUPPORTED_FORMAT = 203,
         EMPTY_DATASET = 204,
         INVALID_HEADER = 205,
-        MALFORMED_JSON = 206,
         MASK_SIZE_MISMATCH = 207,
         DEPTH_SIZE_MISMATCH = 208,
         NORMAL_SIZE_MISMATCH = 209,
@@ -61,7 +58,6 @@ namespace geosun::splat::io {
 
     constexpr std::string_view error_code_to_string(ErrorCode code) {
         switch (code) {
-        case ErrorCode::SUCCESS: return "Success";
         case ErrorCode::PATH_NOT_FOUND: return "Path not found";
         case ErrorCode::NOT_A_DIRECTORY: return "Not a directory";
         case ErrorCode::NOT_A_FILE: return "Not a file";
@@ -74,7 +70,6 @@ namespace geosun::splat::io {
         case ErrorCode::UNSUPPORTED_FORMAT: return "Unsupported format";
         case ErrorCode::EMPTY_DATASET: return "Empty dataset";
         case ErrorCode::INVALID_HEADER: return "Invalid header";
-        case ErrorCode::MALFORMED_JSON: return "Malformed JSON";
         case ErrorCode::MASK_SIZE_MISMATCH: return "Mask size mismatch";
         case ErrorCode::DEPTH_SIZE_MISMATCH: return "Depth size mismatch";
         case ErrorCode::NORMAL_SIZE_MISMATCH: return "Normal size mismatch";
@@ -228,76 +223,6 @@ namespace geosun::splat::io {
         return {};
     }
 
-    // Phase 1 error-architecture adapter: maps this legacy io::Error into the
-    // stable geosun::splat::ErrorCode/ErrorDomain taxonomy for callers migrating to
-    // geosun::splat::Result<T>. This mapping is a reasonable best-effort starting
-    // point, not the frozen per-format taxonomy Phase 3A defines for PLY
-    // (NotFound/InvalidHeader/TruncatedData/...); it exists so any call site
-    // can bridge today without waiting for that phase. Header-only: this
-    // header must not be included from a CUDA translation unit as a result
-    // (core/error.hpp already enforces that with a hard #error if it is).
-    // A deliberately-divergent sibling map lives in src/python/lfs/py_io.cpp
-    // (map_io_code) with different NotFound/InvalidArgument biases and the
-    // `requested_bytes` field-name variant. When adding an ErrorCode, update both.
-    constexpr geosun::splat::ErrorCode to_lfs_error_code(const ErrorCode code) noexcept {
-        switch (code) {
-        case ErrorCode::SUCCESS: return geosun::splat::ErrorCode::Internal; // precondition: caller has a failure
-        case ErrorCode::PATH_NOT_FOUND: return geosun::splat::ErrorCode::NotFound;
-        case ErrorCode::NOT_A_DIRECTORY: return geosun::splat::ErrorCode::InvalidArgument;
-        case ErrorCode::NOT_A_FILE: return geosun::splat::ErrorCode::InvalidArgument;
-        case ErrorCode::PERMISSION_DENIED: return geosun::splat::ErrorCode::PermissionDenied;
-        case ErrorCode::INSUFFICIENT_DISK_SPACE: return geosun::splat::ErrorCode::ResourceExhausted;
-        case ErrorCode::PATH_NOT_WRITABLE: return geosun::splat::ErrorCode::PermissionDenied;
-        case ErrorCode::INVALID_DATASET: return geosun::splat::ErrorCode::InvalidArgument;
-        case ErrorCode::MISSING_REQUIRED_FILES: return geosun::splat::ErrorCode::NotFound;
-        case ErrorCode::CORRUPTED_DATA: return geosun::splat::ErrorCode::DataLoss;
-        case ErrorCode::UNSUPPORTED_FORMAT: return geosun::splat::ErrorCode::Unsupported;
-        case ErrorCode::EMPTY_DATASET: return geosun::splat::ErrorCode::InvalidArgument;
-        case ErrorCode::INVALID_HEADER: return geosun::splat::ErrorCode::DataLoss;
-        case ErrorCode::MALFORMED_JSON: return geosun::splat::ErrorCode::DataLoss;
-        case ErrorCode::MASK_SIZE_MISMATCH: return geosun::splat::ErrorCode::InvalidArgument;
-        case ErrorCode::DEPTH_SIZE_MISMATCH: return geosun::splat::ErrorCode::InvalidArgument;
-        case ErrorCode::NORMAL_SIZE_MISMATCH: return geosun::splat::ErrorCode::InvalidArgument;
-        case ErrorCode::WRITE_FAILURE: return geosun::splat::ErrorCode::Internal;
-        case ErrorCode::ENCODING_FAILED: return geosun::splat::ErrorCode::Internal;
-        case ErrorCode::ARCHIVE_CREATION_FAILED: return geosun::splat::ErrorCode::Internal;
-        case ErrorCode::READ_FAILURE: return geosun::splat::ErrorCode::Internal;
-        case ErrorCode::DECODING_FAILED: return geosun::splat::ErrorCode::DataLoss;
-        case ErrorCode::CANCELLED: return geosun::splat::ErrorCode::Cancelled;
-        case ErrorCode::INTERNAL_ERROR: return geosun::splat::ErrorCode::Internal;
-        case ErrorCode::RESOURCE_EXHAUSTED: return geosun::splat::ErrorCode::ResourceExhausted;
-        }
-        return geosun::splat::ErrorCode::Internal;
-    }
-
-    // `legacy` must represent an actual failure (never call with
-    // ErrorCode::SUCCESS). Carries path/required_bytes/available_bytes
-    // through as SmallFields and records one detection frame at `site`.
-    [[nodiscard]] inline geosun::splat::Error to_lfs_error(const Error& legacy, const geosun::splat::core::SourceSite site) {
-        geosun::splat::SmallFields fields;
-        if (!legacy.path.empty()) {
-            fields.add("path", geosun::splat::core::path_to_utf8(legacy.path));
-        }
-        if (legacy.required_bytes != 0) {
-            fields.add("required_bytes", static_cast<std::uint64_t>(legacy.required_bytes));
-        }
-        if (legacy.available_bytes != 0) {
-            fields.add("available_bytes", static_cast<std::uint64_t>(legacy.available_bytes));
-        }
-        return geosun::splat::make_error(geosun::splat::ErrorInit{
-            .code = to_lfs_error_code(legacy.code),
-            .domain = geosun::splat::ErrorDomain::IO,
-            .severity = geosun::splat::Severity::Error,
-            .retryability = geosun::splat::Retryability::NotRetryable,
-            .operation_id = geosun::splat::OperationId{},
-            .user_message = legacy.message,
-            .detail = legacy.format(),
-            .detection = site,
-            .fields = std::move(fields),
-            .native = std::nullopt,
-        });
-    }
-
     // A non-fatal condition attached to an otherwise-successful load: rows
     // discarded, a feature degraded, etc. Carries the same stable ErrorCode
     // taxonomy as a failure so a diagnostic and a failure of the same class
@@ -338,10 +263,10 @@ namespace geosun::splat::io {
 
     } // namespace detail
 
-    // Inverse of to_lfs_error_code: maps the stable lfs taxonomy back onto this
-    // module's narrower legacy codes for callers that have not migrated. Not a
-    // bijection — several geosun::splat::ErrorCode values collapse onto INTERNAL_ERROR
-    // because this legacy enum has no matching bucket; that is an accepted,
+    // Maps the stable lfs taxonomy back onto this module's narrower legacy
+    // codes for callers that have not migrated. Not a bijection — several
+    // geosun::splat::ErrorCode values collapse onto INTERNAL_ERROR because
+    // this legacy enum has no matching bucket; that is an accepted,
     // documented narrowing, not a bug to fix here.
     constexpr ErrorCode from_lfs_error_code(const geosun::splat::ErrorCode code) noexcept {
         switch (code) {

@@ -82,20 +82,6 @@ namespace gsplat_lfs {
         uint32_t n_elements,
         cudaStream_t stream);
 
-    void launch_fill_isect_sentinels_kernel(
-        int64_t* isect_ids,
-        int32_t* flatten_ids,
-        int64_t n,
-        int64_t sentinel_key,
-        cudaStream_t stream);
-
-    void launch_fill_isect_sentinels_u32_kernel(
-        uint32_t* isect_keys32,
-        int32_t* flatten_ids,
-        int64_t n,
-        uint32_t sentinel_key,
-        cudaStream_t stream);
-
     void launch_fill_isect_sentinels_tail_kernel(
         const int64_t* d_n_isects,
         int64_t* isect_ids,

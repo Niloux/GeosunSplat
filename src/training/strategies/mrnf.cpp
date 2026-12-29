@@ -2698,14 +2698,6 @@ namespace geosun::splat::training {
                     } else {
                         state->grad = Tensor::zeros(param_t->shape(), param_t->device());
                     }
-                } else if (!state->has_moments()) {
-                    // Legacy fallback: moments share param shape
-                    if (cap > 0) {
-                        state->grad = Tensor::zeros_direct(
-                            state->exp_avg.shape(), cap, state->exp_avg.device());
-                    } else {
-                        state->grad = Tensor::zeros(state->exp_avg.shape(), state->exp_avg.device());
-                    }
                 }
             }
             // Capacity invariant after compact: capacity >= size.
@@ -3046,7 +3038,6 @@ namespace geosun::splat::training {
 
         // One fused kernel writes all attrs + clears free mask; joint-Adam
         // moments on reused free slots are reset explicitly below.
-        const int opacity_dim = (_splat_data->opacity_raw().ndim() == 2) ? 1 : 0;
         auto pos_slice = positions.slice(0, 0, slots_to_fill);
         auto rot_slice = rotations.slice(0, 0, slots_to_fill);
         auto scale_slice = scales.slice(0, 0, slots_to_fill);
@@ -3066,9 +3057,6 @@ namespace geosun::splat::training {
             _splat_data->scaling_raw().ptr<float>(),
             _splat_data->sh0().ptr<float>(),
             _splat_data->opacity_raw().ptr<float>(),
-            opacity_dim,
-            nullptr,
-            0,
             _free_mask.ptr<bool>(),
             current_size);
 

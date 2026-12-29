@@ -11,86 +11,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <float.h>
 #include <mma.h>
 #include <mutex>
 
 namespace geosun::splat::core::nn::kernels {
     namespace {
-
-        __global__ void im2col_kernel(const void* __restrict__ input, void* __restrict__ col,
-                                      int n, int c, int h, int w, int k_h, int k_w, int out_h,
-                                      int out_w, int stride_h, int stride_w, int pad_h, int pad_w,
-                                      int dil_h, int dil_w, int c_start, int c_count, int pad_mode,
-                                      bool is_half) {
-            const int m = n * out_h * out_w;
-            const int kk = c_count * k_h * k_w;
-            const int total = m * kk;
-            for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < total;
-                 idx += static_cast<int>(blockDim.x * gridDim.x)) {
-                const int row = idx / kk;
-                const int col_i = idx % kk;
-                const int ow = row % out_w;
-                const int oh = (row / out_w) % out_h;
-                const int ni = row / (out_w * out_h);
-                const int kw = col_i % k_w;
-                const int kh = (col_i / k_w) % k_h;
-                const int ci = col_i / (k_w * k_h);
-                const int ih = oh * stride_h - pad_h + kh * dil_h;
-                const int iw = ow * stride_w - pad_w + kw * dil_w;
-                const int ic = c_start + ci;
-                float v = 0.0f;
-                int yh = ih;
-                int xw = iw;
-                if (pad_mode == 1) {
-                    yh = yh < 0 ? 0 : (yh >= h ? h - 1 : yh);
-                    xw = xw < 0 ? 0 : (xw >= w ? w - 1 : xw);
-                }
-                if (yh >= 0 && yh < h && xw >= 0 && xw < w && ic >= 0 && ic < c) {
-                    const long long in_i =
-                        (((static_cast<long long>(ni) * c + ic) * h + yh) * w + xw);
-                    v = device::ld_strided(input, in_i, is_half);
-                }
-                device::st_strided(col, idx, v, is_half);
-            }
-        }
-
-        __global__ void max_pool_kernel(const void* __restrict__ input, void* __restrict__ output,
-                                        int n, int c, int in_h, int in_w, int out_h, int out_w,
-                                        int k_h, int k_w, int stride_h, int stride_w, int pad_h,
-                                        int pad_w, bool is_half) {
-            const int total = n * c * out_h * out_w;
-            for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < total;
-                 idx += static_cast<int>(blockDim.x * gridDim.x)) {
-                const int ow = idx % out_w;
-                const int oh = (idx / out_w) % out_h;
-                const int ch = (idx / (out_w * out_h)) % c;
-                const int ni = idx / (out_w * out_h * c);
-                const int h0 = oh * stride_h - pad_h;
-                const int w0 = ow * stride_w - pad_w;
-                float best = -FLT_MAX;
-                for (int kh = 0; kh < k_h; ++kh) {
-                    const int ih = h0 + kh;
-                    if (ih < 0 || ih >= in_h) {
-                        continue;
-                    }
-                    for (int kw = 0; kw < k_w; ++kw) {
-                        const int iw = w0 + kw;
-                        if (iw < 0 || iw >= in_w) {
-                            continue;
-                        }
-                        const long long in_i =
-                            (((static_cast<long long>(ni) * c + ch) * in_h + ih) * in_w + iw);
-                        best = fmaxf(best, device::ld_strided(input, in_i, is_half));
-                    }
-                }
-                device::st_strided(output, idx, best, is_half);
-            }
-        }
 
         __global__ void avg_pool_kernel(const void* __restrict__ input, void* __restrict__ output,
                                         int n, int c, int in_h, int in_w, int out_h, int out_w,
@@ -125,43 +52,6 @@ namespace geosun::splat::core::nn::kernels {
                 }
                 const float v = count > 0 ? sum / static_cast<float>(count) : 0.0f;
                 device::st_strided(output, idx, v, is_half);
-            }
-        }
-
-        // One output per thread of a convolution with one input and one output channel per group. Taps accumulate in
-        // im2col order with one FMA each, out-of-image taps as zeros, then the zero products of the GEMM's K-tile
-        // padding and the channel bias: the result equals im2col + GEMM + channel_bias bit for bit.
-        __global__ void depthwise_conv2d_kernel(const float* __restrict__ input, const float* __restrict__ weight,
-                                                const float* __restrict__ bias, float* __restrict__ output, int n,
-                                                int c, int h, int w, int k_h, int k_w, int out_h, int out_w,
-                                                int stride_h, int stride_w, int pad_h, int pad_w, int dil_h,
-                                                int dil_w, int pad_mode, bool padded_k) {
-            const long long total = static_cast<long long>(n) * c * out_h * out_w;
-            for (long long idx = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; idx < total;
-                 idx += static_cast<long long>(blockDim.x) * gridDim.x) {
-                const int ow = static_cast<int>(idx % out_w);
-                const int oh = static_cast<int>((idx / out_w) % out_h);
-                const long long plane = idx / (static_cast<long long>(out_w) * out_h);
-                const int ch = static_cast<int>(plane % c);
-                const float* channel = input + plane * h * w;
-                const float* taps = weight + static_cast<long long>(ch) * k_h * k_w;
-                float acc = 0.0f;
-                for (int kh = 0; kh < k_h; ++kh) {
-                    for (int kw = 0; kw < k_w; ++kw) {
-                        int y = oh * stride_h - pad_h + kh * dil_h;
-                        int x = ow * stride_w - pad_w + kw * dil_w;
-                        if (pad_mode == 1) {
-                            y = y < 0 ? 0 : (y >= h ? h - 1 : y);
-                            x = x < 0 ? 0 : (x >= w ? w - 1 : x);
-                        }
-                        const float v = y >= 0 && y < h && x >= 0 && x < w ? __ldg(&channel[y * w + x]) : 0.0f;
-                        acc = fmaf(v, __ldg(&taps[kh * k_w + kw]), acc);
-                    }
-                }
-                if (padded_k) {
-                    acc = fmaf(0.0f, 0.0f, acc);
-                }
-                output[idx] = bias ? acc + __ldg(&bias[ch]) : acc;
             }
         }
 
@@ -213,72 +103,10 @@ namespace geosun::splat::core::nn::kernels {
             return X[((static_cast<long long>(ni) * cin + ic) * h + ih) * w + iw];
         }
 
-        __device__ __forceinline__ float load_im2col_nchw_f32(
-            const float* X, int ni, int cin, int h, int w, int m_idx, int k_idx,
-            int out_w, int pad_h, int pad_w, int pad_mode, int spatial, int kdim) {
-            if (m_idx >= spatial || k_idx >= kdim) {
-                return 0.0f;
-            }
-            const int ow = m_idx % out_w;
-            const int oh = m_idx / out_w;
-            const int kw = k_idx % 3;
-            const int kh = (k_idx / 3) % 3;
-            const int ic = k_idx / 9;
-            int ih = oh - pad_h + kh;
-            int iw = ow - pad_w + kw;
-            if (pad_mode == 1) {
-                ih = ih < 0 ? 0 : (ih >= h ? h - 1 : ih);
-                iw = iw < 0 ? 0 : (iw >= w ? w - 1 : iw);
-            }
-            if (static_cast<unsigned>(ih) >= static_cast<unsigned>(h) ||
-                static_cast<unsigned>(iw) >= static_cast<unsigned>(w) ||
-                static_cast<unsigned>(ic) >= static_cast<unsigned>(cin)) {
-                return 0.0f;
-            }
-            return X[((static_cast<long long>(ni) * cin + ic) * h + ih) * w + iw];
-        }
-
-        template <bool kHalf>
-        __device__ __forceinline__ float load_simt_3x3(const void* X, int ni, int cin, int h,
-                                                       int w, int m_idx, int k_idx, int out_w,
-                                                       int pad_h, int pad_w, int pad_mode,
-                                                       int spatial, int kdim) {
-            if constexpr (kHalf) {
-                return __half2float(load_im2col_nchw(
-                    static_cast<const __half*>(X), ni, cin, h, w, m_idx, k_idx, out_w,
-                    pad_h, pad_w, pad_mode, spatial, kdim));
-            } else {
-                return load_im2col_nchw_f32(
-                    static_cast<const float*>(X), ni, cin, h, w, m_idx, k_idx, out_w,
-                    pad_h, pad_w, pad_mode, spatial, kdim);
-            }
-        }
-
-        template <bool kHalf>
-        __device__ __forceinline__ float load_simt_weight(const void* W, long long index) {
-            if constexpr (kHalf) {
-                return __half2float(static_cast<const __half*>(W)[index]);
-            } else {
-                return static_cast<const float*>(W)[index];
-            }
-        }
-
-        template <bool kHalf>
-        __device__ __forceinline__ void store_simt_output(void* Y, long long index, float value) {
-            if constexpr (kHalf) {
-                static_cast<__half*>(Y)[index] = __float2half_rn(value);
-            } else {
-                static_cast<float*>(Y)[index] = value;
-            }
-        }
-
-        // SIMT implicit GEMM for 3x3 NCHW convolution. Each 256-thread block
-        // computes a 64x64 output tile with a 4x4 register tile per thread.
-        // The A operand is gathered directly from NCHW and no im2col workspace is used.
-        template <bool kHalf>
+        // SIMT implicit GEMM for 3x3 FP16 NCHW convolution (fallback on sm_75 when faster than WMMA).
         __global__ __launch_bounds__(256) void conv2d_implicit_simt_kernel(
-            const void* __restrict__ X, const void* __restrict__ W,
-            const void* __restrict__ bias, void* __restrict__ Y,
+            const __half* __restrict__ X, const __half* __restrict__ W,
+            const __half* __restrict__ bias, __half* __restrict__ Y,
             int n, int cin, int h, int w, int cout, int out_h, int out_w,
             int pad_h, int pad_w, int pad_mode, int activation) {
             constexpr int BM = 64;
@@ -300,16 +128,16 @@ namespace geosun::splat::core::nn::kernels {
                 for (int index = tid; index < BM * BK; index += 256) {
                     const int r = index / BK;
                     const int k = index % BK;
-                    As[r][k] = load_simt_3x3<kHalf>(
+                    As[r][k] = __half2float(load_im2col_nchw(
                         X, ni, cin, h, w, block_row + r, k0 + k, out_w,
-                        pad_h, pad_w, pad_mode, spatial, kdim);
+                        pad_h, pad_w, pad_mode, spatial, kdim));
                 }
                 for (int index = tid; index < BK * BN; index += 256) {
                     const int k = index / BN;
                     const int c = index % BN;
                     const int gc = block_col + c;
                     Bs[k][c] = gc < cout && k0 + k < kdim
-                                   ? load_simt_weight<kHalf>(W, static_cast<long long>(gc) * kdim + k0 + k)
+                                   ? __half2float(W[static_cast<long long>(gc) * kdim + k0 + k])
                                    : 0.0f;
                 }
                 __syncthreads();
@@ -335,11 +163,10 @@ namespace geosun::splat::core::nn::kernels {
                     if (ni < n && gr < spatial && gc < cout) {
                         float value = acc[r][c];
                         if (bias)
-                            value += load_simt_weight<kHalf>(bias, gc);
+                            value += __half2float(bias[gc]);
                         value = device::apply_activation(value, activation);
-                        store_simt_output<kHalf>(
-                            Y, static_cast<long long>(ni) * cout * spatial + static_cast<long long>(gc) * spatial + gr,
-                            value);
+                        Y[static_cast<long long>(ni) * cout * spatial +
+                          static_cast<long long>(gc) * spatial + gr] = __float2half_rn(value);
                     }
                 }
             }
@@ -654,51 +481,6 @@ namespace geosun::splat::core::nn::kernels {
 
     } // namespace
 
-    void im2col(const void* input, void* col, int n, int c, int h, int w, int k_h, int k_w,
-                int out_h, int out_w, int stride_h, int stride_w, int pad_h, int pad_w,
-                int dil_h, int dil_w, int c_start, int c_count, int pad_mode, DataType dtype,
-                cudaStream_t stream) {
-        NvtxRange nvtx("nn.op/im2col");
-        const int total = n * out_h * out_w * c_count * k_h * k_w;
-        if (total <= 0) {
-            return;
-        }
-        im2col_kernel<<<grid_for(total), 256, 0, stream>>>(
-            input, col, n, c, h, w, k_h, k_w, out_h, out_w, stride_h, stride_w, pad_h, pad_w,
-            dil_h, dil_w, c_start, c_count, pad_mode, dtype == DataType::Float16);
-        LFS_CUDA_LAUNCH_CHECK(stream, "nn.conv.im2col");
-    }
-
-    void depthwise_conv2d(const float* input, const float* weight, const float* bias, float* output, int n, int c,
-                          int h, int w, int k_h, int k_w, int out_h, int out_w, int stride_h, int stride_w, int pad_h,
-                          int pad_w, int dil_h, int dil_w, int pad_mode, cudaStream_t stream) {
-        NvtxRange nvtx("nn.op/depthwise_conv2d");
-        const long long total = static_cast<long long>(n) * c * out_h * out_w;
-        if (total <= 0) {
-            return;
-        }
-        // The fp32 GEMM pads K to tiles of eight.
-        const bool padded_k = k_h * k_w % 8 != 0;
-        const int blocks = static_cast<int>(std::min<long long>(65535, (total + 255) / 256));
-        depthwise_conv2d_kernel<<<blocks, 256, 0, stream>>>(input, weight, bias, output, n, c, h, w, k_h, k_w, out_h,
-                                                            out_w, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
-                                                            pad_mode, padded_k);
-        LFS_CUDA_LAUNCH_CHECK(stream, "nn.conv.depthwise_conv2d");
-    }
-
-    void max_pool2d(const void* input, void* output, int n, int c, int in_h, int in_w,
-                    int out_h, int out_w, int k_h, int k_w, int stride_h, int stride_w,
-                    int pad_h, int pad_w, DataType dtype, cudaStream_t stream) {
-        const int total = n * c * out_h * out_w;
-        if (total <= 0) {
-            return;
-        }
-        max_pool_kernel<<<grid_for(total), 256, 0, stream>>>(
-            input, output, n, c, in_h, in_w, out_h, out_w, k_h, k_w, stride_h, stride_w, pad_h,
-            pad_w, dtype == DataType::Float16);
-        LFS_CUDA_LAUNCH_CHECK(stream, "nn.pool.max2d");
-    }
-
     std::size_t conv2d_weight_scratch_bytes(const int cout, const int cin, const DataType dtype) {
         if (dtype != DataType::Float16 || cin % 8 != 0 || !conv3x3_mma_available()) {
             return 0;
@@ -720,32 +502,18 @@ namespace geosun::splat::core::nn::kernels {
         if (n <= 0 || cout <= 0 || out_h <= 0 || out_w <= 0) {
             return;
         }
-        LFS_ASSERT_MSG(dtype == DataType::Float16 || dtype == DataType::Float32,
-                       "implicit conv requires float16 or float32");
+        LFS_ASSERT_MSG(dtype == DataType::Float16, "implicit conv requires float16");
         LFS_ASSERT_MSG(kh == 3 && kw == 3, "implicit conv requires a 3x3 kernel");
         const int spatial = out_h * out_w;
         const int kdim = cin * 9;
-        if (dtype == DataType::Float32) {
-            dim3 block(256);
-            dim3 grid((spatial + 63) / 64, (cout + 63) / 64, n);
-            conv2d_implicit_simt_kernel<false><<<grid, block, 0, stream>>>(
-                input, weight, bias, output, n, cin, h, w, cout, out_h, out_w,
-                pad_h, pad_w, pad_mode, activation);
-            LFS_CUDA_LAUNCH_CHECK(stream, "nn.conv.implicit_3x3_f32");
-            return;
-        }
         auto* x = static_cast<const __half*>(input);
         auto* wt = static_cast<const __half*>(weight);
         auto* y = static_cast<__half*>(output);
         auto* b = static_cast<const __half*>(bias);
-        const char* const forced_path = std::getenv("GSPLAT_LPIPS_CONV");
-        const bool force_simt = forced_path && std::strcmp(forced_path, "simt") == 0;
-        const bool force_wmma = forced_path && std::strcmp(forced_path, "wmma") == 0;
-        const bool force_mma = forced_path && std::strcmp(forced_path, "mma") == 0;
         auto launch_simt = [&]() {
             dim3 block(256);
             dim3 grid((spatial + 63) / 64, (cout + 63) / 64, n);
-            conv2d_implicit_simt_kernel<true><<<grid, block, 0, stream>>>(
+            conv2d_implicit_simt_kernel<<<grid, block, 0, stream>>>(
                 x, wt, b, y, n, cin, h, w, cout, out_h, out_w, pad_h, pad_w, pad_mode, activation);
             LFS_CUDA_LAUNCH_CHECK(stream, "nn.conv.implicit_3x3_simt_f16");
         };
@@ -779,24 +547,13 @@ namespace geosun::splat::core::nn::kernels {
                 x, wt, y, b, n, cin, h, w, cout, out_h, out_w, pad_h, pad_w, pad_mode, activation);
             LFS_CUDA_LAUNCH_CHECK(stream, "nn.conv.implicit_3x3_64x64");
         };
-        if (force_simt) {
-            launch_simt();
-            return;
-        }
-        const bool auto75 = forced_path && std::strcmp(forced_path, "auto75") == 0;
         int device = 0;
         int major = 0;
         LFS_CUDA_CHECK(cudaGetDevice(&device));
         LFS_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-        // WMMA kernels compile to no-op branches before Volta. Do not benchmark
-        // or honor a forced WMMA/MMA path when the device cannot execute them.
-        if (major < 7) {
-            launch_simt();
-            return;
-        }
         static std::once_flag auto_once[16];
         static std::atomic<int> auto_choice[16] = {};
-        if (!force_wmma && !force_mma && (auto75 || major < 8) && device >= 0 && device < 16) {
+        if (major < 8 && device >= 0 && device < 16) {
             std::call_once(auto_once[device], [&] {
                 cudaEvent_t begin = nullptr;
                 cudaEvent_t wmma_done = nullptr;
@@ -828,7 +585,7 @@ namespace geosun::splat::core::nn::kernels {
             }
             return;
         }
-        if (!force_wmma && (force_mma || weight_taps != nullptr || weight_scratch != nullptr) &&
+        if ((weight_taps != nullptr || weight_scratch != nullptr) &&
             conv2d_weight_scratch_bytes(cout, cin, dtype) > 0) {
             if (weight_taps == nullptr) {
                 conv3x3_weight_taps(wt, weight_scratch, cout, cin, stream);

@@ -58,23 +58,6 @@ namespace geosun::splat::core {
         cudaStream_t cuda_stream = nullptr,
         bool suppress_mixed_sky_keep = true);
 
-    /**
-     * High-quality Lanczos resampling for planar 3-channel float images on GPU
-     *
-     * @param input Input tensor in [C, H, W] format (float32, 3 channels)
-     * @param output_h Target height
-     * @param output_w Target width
-     * @param kernel_size Lanczos kernel size (typically 2 or 3)
-     * @param cuda_stream CUDA stream for async execution
-     * @return Resized tensor in [C, H, W] format (float32)
-     */
-    LFS_CORE_API Tensor lanczos_resize_float_chw(
-        const Tensor& input,
-        int output_h,
-        int output_w,
-        int kernel_size = 2,
-        cudaStream_t cuda_stream = nullptr);
-
     // Bilinear prior resampling excludes invalid neighbors and carries validity
     // with nearest sampling; depth resampling also excludes neighbors across >5%
     // relative depth jumps from the nearest sample to prevent phantom mid-air depths.

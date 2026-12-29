@@ -4,11 +4,8 @@
 #include "core/crash_handler.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
-#include "core/nn/activation_arena.hpp"
 #include "core/pinned_memory_allocator.hpp"
-#include "core/tensor_trace.hpp"
 #include "internal/cuda_stream_context.hpp"
-#include "internal/lazy_config.hpp"
 #include "internal/lazy_executor.hpp"
 #include "internal/lazy_ir.hpp"
 #include "internal/memory_pool.hpp"
@@ -370,7 +367,6 @@ namespace geosun::splat::core {
                                    std::numeric_limits<size_t>::max() / result.shape_.elements(),
                            "tensor allocation byte count overflow");
             size_t bytes = result.shape_.elements() * dtype_size(result.dtype_);
-            internal::telemetry_record_materialization(bytes);
 
             if (bytes == 0) {
                 // Null-owner path: zero-numel tensors need a live data_owner_ for
@@ -386,17 +382,6 @@ namespace geosun::splat::core {
 
             if (result.device_ == Device::CUDA) {
                 cudaStream_t s = result.stream();
-                if (auto* arena = nn::ActivationArena::current()) {
-                    if (void* arena_ptr = arena->try_alloc(bytes)) {
-                        auto owner = arena->owner();
-                        result.adopt_storage(arena_ptr, [owner](void*) { (void)owner; });
-                        result.data_ = result.data_owner_.get();
-                        result.compute_alignment();
-                        result.storage_meta_->external_kind = "nn.arena";
-                        result.storage_meta_->external_owner = std::move(owner);
-                        return result;
-                    }
-                }
                 void* ptr = allocate_cuda_storage(bytes, s);
                 // Do not call CudaMemoryPool::instance() from the
                 // deleter — after ordered process teardown the Meyers singleton
@@ -407,13 +392,6 @@ namespace geosun::splat::core {
                 });
                 result.data_ = result.data_owner_.get();
                 result.compute_alignment(); // Compute alignment flags once
-
-                // Record tensor allocation for profiling
-                CudaMemoryPool::instance().record_tensor(
-                    result.data_,
-                    result.shape().dims(),
-                    bytes,
-                    dtype_name(result.dtype_));
             } else {
                 // CPU tensor allocation - choose between pinned and regular memory
                 void* ptr = nullptr;
@@ -677,12 +655,6 @@ namespace geosun::splat::core {
                     safe_cuda_pool_deallocate(p, s);
                 });
                 result.data_ = result.data_owner_.get();
-
-                CudaMemoryPool::instance().record_tensor(
-                    result.data_,
-                    result.shape().dims(),
-                    bytes,
-                    dtype_name(result.dtype_));
 
                 if (result.dtype_ == DataType::Float32) {
                     std::vector<float> data(count);
@@ -1168,7 +1140,6 @@ namespace geosun::splat::core {
                            op_value <= static_cast<int>(ReduceOp::Norm),
                        "reduce received an unknown operation");
         const char* op_name = op_names[static_cast<size_t>(op_value)];
-        debug::OpTraceGuard trace(op_name, *this, LFS_SOURCE_SITE_CURRENT());
 
         validate_unary_op();
         if (op == ReduceOp::Argmax || op == ReduceOp::Argmin) {
@@ -1339,9 +1310,6 @@ namespace geosun::splat::core {
                                 chain, op, execution_stream);
                         }
 
-                        internal::lazy_executor_diagnostics_counters_increment_fused();
-                        internal::lazy_executor_diagnostics_counters_increment_fused_reduce();
-                        internal::lazy_ir_record_reduce(*this, result, op_name);
                         return result;
                     }
                 }
@@ -1474,9 +1442,6 @@ namespace geosun::splat::core {
                                 num_segments, segment_size, chain, op, execution_stream);
                         }
 
-                        internal::lazy_executor_diagnostics_counters_increment_fused();
-                        internal::lazy_executor_diagnostics_counters_increment_fused_reduce();
-                        internal::lazy_ir_record_reduce(*this, result, op_name);
                         return result;
                     } // rhs_ok
                 }
@@ -1491,32 +1456,24 @@ namespace geosun::splat::core {
 
         // FAST PATH: 2D dim=0 reduction (column sums) - use specialized kernel
         // This is faster than transpose+contiguous+reduce because it avoids the copy.
-        // Honor path override so microbench can A/B strided_fast vs transpose on 2D.
-        {
-            using RP = tensor_ops::ReducePathForTesting;
-            const RP override = tensor_ops::reduce_path_override_for_testing();
-            const bool force_w2 = (override == RP::StridedFast || override == RP::Transpose);
-            if (!force_w2 && args.axes.size() == 1 && device_ == Device::CUDA &&
-                shape_.rank() == 2 && dtype_ == DataType::Float32 && is_contiguous_) {
-                int dim = args.axes[0];
-                if (dim < 0)
-                    dim += 2;
-                if (dim == 0 && (op == ReduceOp::Sum || op == ReduceOp::Mean ||
-                                 op == ReduceOp::Max || op == ReduceOp::Min)) {
-                    size_t M = shape_[0]; // rows (reduction dim)
-                    size_t N = shape_[1]; // cols (output size)
+        if (args.axes.size() == 1 && device_ == Device::CUDA &&
+            shape_.rank() == 2 && dtype_ == DataType::Float32 && is_contiguous_) {
+            int dim = args.axes[0];
+            if (dim < 0)
+                dim += 2;
+            if (dim == 0 && (op == ReduceOp::Sum || op == ReduceOp::Mean ||
+                             op == ReduceOp::Max || op == ReduceOp::Min)) {
+                size_t M = shape_[0]; // rows (reduction dim)
+                size_t N = shape_[1]; // cols (output size)
 
-                    std::vector<size_t> out_shape =
-                        args.keepdim ? std::vector<size_t>{1, N} : std::vector<size_t>{N};
-                    auto result =
-                        empty_on_tensor_stream(TensorShape(out_shape), device_, dtype_, *this);
+                std::vector<size_t> out_shape =
+                    args.keepdim ? std::vector<size_t>{1, N} : std::vector<size_t>{N};
+                auto result =
+                    empty_on_tensor_stream(TensorShape(out_shape), device_, dtype_, *this);
 
-                    tensor_ops::launch_column_reduce(ptr<float>(), result.ptr<float>(), M, N, op,
-                                                     result.stream());
-                    tensor_ops::set_reduce_last_path_for_testing(RP::Column);
-                    internal::lazy_ir_record_reduce(*this, result, op_name);
-                    return result;
-                }
+                tensor_ops::launch_column_reduce(ptr<float>(), result.ptr<float>(), M, N, op,
+                                                 result.stream());
+                return result;
             }
         }
 
@@ -1545,16 +1502,9 @@ namespace geosun::splat::core {
                 }
 
                 if (inner_size >= 256) {
-                    using RP = tensor_ops::ReducePathForTesting;
-                    const RP override = tensor_ops::reduce_path_override_for_testing();
-                    bool use_strided =
+                    const bool use_strided =
                         tensor_ops::should_prefer_strided_over_transpose(
                             outer_size, reduce_size, inner_size);
-                    if (override == RP::StridedFast) {
-                        use_strided = true;
-                    } else if (override == RP::Transpose) {
-                        use_strided = false;
-                    }
 
                     if (use_strided) {
                         std::vector<size_t> out_dims;
@@ -1571,8 +1521,6 @@ namespace geosun::splat::core {
                         tensor_ops::launch_strided_reduce_fast(
                             ptr<float>(), result.ptr<float>(),
                             outer_size, reduce_size, inner_size, op, result.stream());
-                        tensor_ops::set_reduce_last_path_for_testing(RP::StridedFast);
-                        internal::lazy_ir_record_reduce(*this, result, op_name);
                         return result;
                     }
 
@@ -1586,7 +1534,6 @@ namespace geosun::splat::core {
                     perm.push_back(dim);
 
                     Tensor transposed = this->permute(perm).contiguous();
-                    tensor_ops::set_reduce_last_path_for_testing(RP::Transpose);
 
                     ReduceArgs new_args = args;
                     new_args.axes = {static_cast<int>(transposed.shape().rank()) - 1};
@@ -2047,7 +1994,6 @@ namespace geosun::splat::core {
             }
         }
 
-        internal::lazy_ir_record_reduce(*input, result, op_name);
         return result;
     }
 

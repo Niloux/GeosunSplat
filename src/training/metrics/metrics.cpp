@@ -772,16 +772,6 @@ namespace geosun::splat::training {
         };
     }
 
-    std::optional<float> mean_normal_angle_deg(
-        const geosun::splat::core::Tensor& rendered_normal,
-        const geosun::splat::core::Tensor& prior_normal,
-        const geosun::splat::core::Tensor& rendered_alpha) {
-        const auto metrics = compute_normal_metrics(rendered_normal, prior_normal, rendered_alpha);
-        if (!metrics)
-            return std::nullopt;
-        return metrics->mean_angle_deg;
-    }
-
     namespace {
         std::optional<float> median_depth_absrel_impl(
             const geosun::splat::core::Tensor& rendered_depth,
@@ -2202,19 +2192,6 @@ namespace geosun::splat::training {
                                 view.normal_flip_gt90_frac = nm->flip_gt90_frac;
                                 normal_values.push_back(nm->mean_angle_deg);
                                 normal_flip_values.push_back(nm->flip_gt90_frac);
-                            }
-                            if (_params.optimization.enable_save_eval_images &&
-                                std::getenv("GSPLAT_EVAL_SAVE_NORMALS")) {
-                                const std::vector<geosun::splat::core::Tensor> normal_maps = {
-                                    r_output.normal.clamp(-1.0f, 1.0f).mul(0.5f) + 0.5f,
-                                    prior.clamp(-1.0f, 1.0f).mul(0.5f) + 0.5f};
-                                geosun::splat::core::image_io::save_images_async(
-                                    eval_dir / (image_stems[image_idx] + "_normals.png"),
-                                    normal_maps,
-                                    true, // horizontal: rendered | prior
-                                    4,
-                                    geosun::splat::core::provenance_to_json(
-                                        geosun::splat::core::make_minimal_provenance_stamp()));
                             }
                         }
                     }

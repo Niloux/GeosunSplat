@@ -66,53 +66,6 @@ namespace geosun::splat::io {
         }
 
         /**
-         * @brief Get all supported file extensions
-         * @return Sorted vector of unique extensions
-         */
-        std::vector<std::string> getAllSupportedExtensions() const {
-            std::lock_guard lock(mutex_);
-
-            std::vector<std::string> extensions;
-            for (const auto& loader : loaders_) {
-                auto loader_exts = loader->supportedExtensions();
-                extensions.insert(extensions.end(),
-                                  loader_exts.begin(),
-                                  loader_exts.end());
-            }
-
-            // Remove duplicates and sort
-            std::ranges::sort(extensions);
-            auto [first, last] = std::ranges::unique(extensions);
-            extensions.erase(first, last);
-
-            return extensions;
-        }
-
-        /**
-         * @brief Get information about all registered loaders
-         */
-        struct LoaderInfo {
-            std::string name;
-            std::vector<std::string> extensions;
-            int priority;
-        };
-
-        std::vector<LoaderInfo> getLoaderInfo() const {
-            std::lock_guard lock(mutex_);
-
-            std::vector<LoaderInfo> info;
-            info.reserve(loaders_.size());
-
-            for (const auto& loader : loaders_) {
-                info.push_back({.name = loader->name(),
-                                .extensions = loader->supportedExtensions(),
-                                .priority = loader->priority()});
-            }
-
-            return info;
-        }
-
-        /**
          * @brief Get number of registered loaders
          */
         size_t size() const {

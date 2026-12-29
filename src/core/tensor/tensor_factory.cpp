@@ -58,20 +58,16 @@ namespace geosun::splat::core {
         const size_t effective_capacity = capacity == 0 && shape.rank() > 0 ? shape[0] : capacity;
         LFS_ASSERT_MSG(shape.rank() == 0 || effective_capacity >= shape[0],
                        "from_external_owner capacity is smaller than the logical row count");
-        const size_t allocation_bytes = storage_allocation_bytes(shape, effective_capacity, dtype);
+        (void)storage_allocation_bytes(shape, effective_capacity, dtype);
         auto external_owner = owner;
         auto owner_box = std::make_shared<std::shared_ptr<void>>(std::move(owner));
-        record_storage_allocation(StorageAccountingKind::VulkanExternal, allocation_bytes);
 
         Tensor t;
         t.data_ = data;
         t.data_owner_ = std::shared_ptr<void>(
             data,
-            [owner_box = std::move(owner_box), allocation_bytes](void*) mutable {
+            [owner_box = std::move(owner_box)](void*) mutable {
                 owner_box->reset();
-                Tensor::record_storage_deallocation(
-                    StorageAccountingKind::VulkanExternal,
-                    allocation_bytes);
             });
         t.shape_ = std::move(shape);
         t.strides_ = t.shape_.strides();

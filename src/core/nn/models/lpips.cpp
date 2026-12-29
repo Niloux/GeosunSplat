@@ -20,10 +20,8 @@
 
 namespace geosun::splat::core::nn::models {
     namespace {
-        constexpr float kNormEps = 1.0e-10f;
         constexpr int kBlocks = 5;
         constexpr std::size_t kTileHalo = 112;
-        constexpr std::size_t kExactBytesPerPixel = 1400;
         constexpr std::size_t kFastBytesPerPixel = 560;
         struct Layer {
             int index;
@@ -70,19 +68,6 @@ namespace geosun::splat::core::nn::models {
         Tensor as_batch(const Tensor& image) {
             return image.ndim() == 3 ? image.unsqueeze(0) : image;
         }
-
-        void recapture(Tensor& slot, const Tensor& src) {
-            if (!slot.is_valid() || slot.dtype() != src.dtype() || slot.device() != src.device() ||
-                slot.shape() != src.shape()) {
-                slot = src.clone();
-                return;
-            }
-            slot.set_stream(src.stream());
-            if (src.bytes() > 0) {
-                LFS_CUDA_CHECK(cudaMemcpyAsync(slot.data_ptr(), src.data_ptr(), src.bytes(),
-                                               cudaMemcpyDeviceToDevice, src.stream()));
-            }
-        }
     } // namespace
 
     geosun::splat::Result<Lpips> Lpips::load(const std::filesystem::path& weights, Device device,
@@ -102,10 +87,10 @@ namespace geosun::splat::core::nn::models {
                                "LPIPS requires a CUDA device");
         }
 
-        const DataType dtype = compute.value_or(DataType::Float32);
-        if (dtype != DataType::Float16 && dtype != DataType::Float32) {
+        const DataType dtype = compute.value_or(DataType::Float16);
+        if (dtype != DataType::Float16) {
             return lpips_error(geosun::splat::ErrorCode::InvalidArgument,
-                               "LPIPS compute dtype must be float16 or float32");
+                               "LPIPS compute dtype must be float16");
         }
         auto loaded = file.load_all(device, dtype);
         if (!loaded)
@@ -162,29 +147,21 @@ namespace geosun::splat::core::nn::models {
     std::size_t Lpips::tile_size_for(const int height, const int width) const {
         if (height <= 0 || width <= 0)
             return 0;
-        const std::size_t pixels = static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
-        const std::size_t bytes_per_pixel = compute_ == DataType::Float16
-                                                ? kFastBytesPerPixel
-                                                : kExactBytesPerPixel;
-        const auto untiled_bytes = compute_ == DataType::Float16
-                                       ? fast_activation_bytes(height, width, false)
-                                       : pixels * bytes_per_pixel;
+        const auto untiled_bytes = fast_activation_bytes(height, width, false);
         if (untiled_bytes <= activation_budget_bytes_)
             return std::max(static_cast<std::size_t>(height), static_cast<std::size_t>(width));
-        if (activation_budget_bytes_ <= bytes_per_pixel * kTileHalo * kTileHalo)
+        if (activation_budget_bytes_ <= kFastBytesPerPixel * kTileHalo * kTileHalo)
             return 16;
-        const auto max_crop_pixels = activation_budget_bytes_ / bytes_per_pixel;
+        const auto max_crop_pixels = activation_budget_bytes_ / kFastBytesPerPixel;
         const auto max_crop_edge = static_cast<std::size_t>(std::sqrt(
             static_cast<double>(max_crop_pixels)));
         if (max_crop_edge <= 2 * kTileHalo + 16)
             return 16;
         auto tile = std::max<std::size_t>(16, ((max_crop_edge - 2 * kTileHalo) / 16) * 16);
-        if (compute_ == DataType::Float16) {
-            while (tile > 16 && fast_activation_bytes(std::min<std::size_t>(height, tile + 2 * kTileHalo),
-                                                      std::min<std::size_t>(width, tile + 2 * kTileHalo), true) >
-                                    activation_budget_bytes_)
-                tile -= 16;
-        }
+        while (tile > 16 && fast_activation_bytes(std::min<std::size_t>(height, tile + 2 * kTileHalo),
+                                                  std::min<std::size_t>(width, tile + 2 * kTileHalo), true) >
+                                activation_budget_bytes_)
+            tile -= 16;
         return tile;
     }
 
@@ -205,8 +182,6 @@ namespace geosun::splat::core::nn::models {
                 mask_bytes += SizeBucketedPool::get_bucket_size(
                     static_cast<std::size_t>(height >> block) * static_cast<std::size_t>(width >> block) * sizeof(float));
         }
-        if (compute_ == DataType::Float32)
-            return crop_h * crop_w * kExactBytesPerPixel + mask_bytes;
 
         // Count new allocations, including pool rounding. Existing buffers are
         // already reflected in cudaMemGetInfo; they need no second reservation.
@@ -242,12 +217,6 @@ namespace geosun::splat::core::nn::models {
     }
 
     void Lpips::release_activations() {
-        arena_ = ActivationArena{};
-        workspace_ = Tensor{};
-        feature_x_hold_ = Tensor{};
-        feature_y_hold_ = Tensor{};
-        normalized_x_hold_ = Tensor{};
-        normalized_y_hold_ = Tensor{};
         for (auto& buffer : fast_features_)
             buffer = Tensor{};
         fast_scores_ = Tensor{};
@@ -260,58 +229,9 @@ namespace geosun::splat::core::nn::models {
         return it->second;
     }
 
-    Tensor Lpips::ensure_workspace(std::size_t bytes, const Tensor& like) {
-        if (bytes == 0)
-            return like;
-        if (workspace_.is_valid() && workspace_.bytes() >= bytes &&
-            workspace_.dtype() == like.dtype() && workspace_.device() == like.device()) {
-            workspace_.set_stream(like.stream());
-            return workspace_;
-        }
-        const std::size_t elem = dtype_size(like.dtype());
-        // The workspace outlives the forward pass, so it must not come from the activation arena, which every forward
-        // rewinds and hands out again.
-        ActivationArena* prev = ActivationArena::current();
-        ActivationArena::bind(nullptr);
-        workspace_ = Tensor::empty(shape_of({(bytes + elem - 1) / elem}), like.device(), like.dtype());
-        ActivationArena::bind(prev);
-        workspace_.set_stream(like.stream());
-        return workspace_;
-    }
-
-    Tensor Lpips::conv(const Tensor& x, std::string_view weight, std::string_view bias) {
-        Conv2dParams params;
-        if (w(weight).ndim() == 4 && w(weight).shape()[2] == 3 && w(weight).shape()[3] == 3) {
-            params.pad_h = 1;
-            params.pad_w = 1;
-        }
-        const auto& ww = w(weight);
-        const auto bytes = conv2d_workspace_bytes(x.shape(), ww.shape(), params, x.dtype());
-        auto workspace = ensure_workspace(bytes, x);
-        const Tensor* bb = bias.empty() ? nullptr : &w(bias);
-        return conv2d(x, ww, bb, params, &workspace);
-    }
-
-    Tensor Lpips::conv(const Tensor& x, const Tensor& weight) {
-        Conv2dParams params;
-        if (weight.ndim() == 4 && weight.shape()[2] == 3 && weight.shape()[3] == 3) {
-            params.pad_h = 1;
-            params.pad_w = 1;
-        }
-        const auto bytes = conv2d_workspace_bytes(x.shape(), weight.shape(), params, x.dtype());
-        auto workspace = ensure_workspace(bytes, x);
-        return conv2d(x, weight, nullptr, params, &workspace);
-    }
-
-    Tensor Lpips::normalize_feature(const Tensor& x) {
-        const auto fp32 = x.to(DataType::Float32);
-        const auto norm = fp32.mul(fp32).sum(1, true).add(kNormEps).sqrt();
-        return fp32.div(norm).to(x.dtype());
-    }
-
     geosun::splat::Result<float> Lpips::forward(const Tensor& pred, const Tensor& target,
                                       std::optional<InputScaling> scaling) {
-        return run(pred, target, scaling.value_or(scaling_), nullptr);
+        return run_fast(pred, target, scaling.value_or(scaling_), nullptr);
     }
 
     geosun::splat::Result<float> Lpips::forward(const Tensor& pred, const Tensor& target, const Tensor& mask,
@@ -341,31 +261,7 @@ namespace geosun::splat::core::nn::models {
             if (!(weights.sums[static_cast<std::size_t>(stage)] > 0.0))
                 return lpips_error(geosun::splat::ErrorCode::InvalidArgument, "LPIPS mask covers no pixel");
         }
-        return run(pred, target, scaling.value_or(scaling_), nullptr, &weights);
-    }
-
-    geosun::splat::Result<LpipsTaps> Lpips::forward_with_taps(const Tensor& pred, const Tensor& target,
-                                                    std::optional<InputScaling> scaling) {
-        LpipsTaps taps;
-        auto value = run(pred, target, scaling.value_or(scaling_), &taps);
-        if (!value)
-            return std::move(value.error());
-        return taps;
-    }
-
-    geosun::splat::Result<float> Lpips::run(const Tensor& pred, const Tensor& target,
-                                  const InputScaling scaling, LpipsTaps* taps,
-                                  const MaskWeights* mask) {
-        if (taps == nullptr && pred.is_valid() && target.is_valid() &&
-            (pred.ndim() == 3 || pred.ndim() == 4) && pred.shape() == target.shape()) {
-            const int height = static_cast<int>(pred.shape()[pred.ndim() - 2]);
-            const int width = static_cast<int>(pred.shape()[pred.ndim() - 1]);
-            if (compute_ == DataType::Float16)
-                return run_fast(pred, target, scaling, mask);
-            if (tile_size_for(height, width) < static_cast<std::size_t>(std::max(height, width)))
-                return run_tiled(pred, target, scaling, mask);
-        }
-        return run_untiled(pred, target, scaling, taps, mask);
+        return run_fast(pred, target, scaling.value_or(scaling_), &weights);
     }
 
     std::optional<geosun::splat::Error> Lpips::validate_pair(const Tensor& pred, const Tensor& target) const {
@@ -575,243 +471,6 @@ namespace geosun::splat::core::nn::models {
             const float value = values[static_cast<std::size_t>(stage)];
             total += mask ? static_cast<float>(value / mask->sums[static_cast<std::size_t>(stage)]) : value;
         }
-        if (!std::isfinite(total))
-            return lpips_error(geosun::splat::ErrorCode::Internal, "LPIPS produced a non-finite value");
-        return total;
-    }
-
-    geosun::splat::Result<float> Lpips::run_tiled(const Tensor& pred, const Tensor& target,
-                                        const InputScaling scaling, const MaskWeights* mask) {
-        if (pred.ndim() != 3 && pred.ndim() != 4)
-            return lpips_error(geosun::splat::ErrorCode::InvalidArgument, "LPIPS tiled inputs must be rank 3 or 4");
-        const int height = static_cast<int>(pred.shape()[pred.ndim() - 2]);
-        const int width = static_cast<int>(pred.shape()[pred.ndim() - 1]);
-        const std::size_t tile = tile_size_for(height, width);
-        if (tile == 0)
-            return lpips_error(geosun::splat::ErrorCode::InvalidArgument, "LPIPS tiled input has an empty shape");
-
-        std::array<double, kBlocks> weighted{};
-        std::array<std::size_t, kBlocks> counts{};
-        const auto full_dim = [](const int dimension, const int block) {
-            return static_cast<int>(static_cast<std::size_t>(dimension) >> block);
-        };
-        const auto crop = [](const Tensor& input, const int y0, const int y1,
-                             const int x0, const int x1) {
-            const auto batched = as_batch(input);
-            return batched.slice(2, static_cast<std::size_t>(y0), static_cast<std::size_t>(y1))
-                .slice(3, static_cast<std::size_t>(x0), static_cast<std::size_t>(x1));
-        };
-
-        for (int y0 = 0; y0 < height; y0 += static_cast<int>(tile)) {
-            const int y1 = std::min(height, y0 + static_cast<int>(tile));
-            const int cy0 = std::max(0, y0 - static_cast<int>(kTileHalo));
-            const int cy1 = std::min(height, y1 + static_cast<int>(kTileHalo));
-            for (int x0 = 0; x0 < width; x0 += static_cast<int>(tile)) {
-                const int x1 = std::min(width, x0 + static_cast<int>(tile));
-                const int cx0 = std::max(0, x0 - static_cast<int>(kTileHalo));
-                const int cx1 = std::min(width, x1 + static_cast<int>(kTileHalo));
-                const auto target_tile = crop(target, cy0, cy1, cx0, cx1);
-                const auto pred_tile = crop(pred, cy0, cy1, cx0, cx1);
-
-                LpipsTaps target_taps;
-                auto target_result = run_untiled(target_tile, target_tile, scaling, &target_taps, nullptr);
-                if (!target_result)
-                    return std::move(target_result.error());
-                release_activations();
-                LpipsTaps pred_taps;
-                auto pred_result = run_untiled(pred_tile, pred_tile, scaling, &pred_taps, nullptr);
-                if (!pred_result)
-                    return std::move(pred_result.error());
-                release_activations();
-                for (int block = 0; block < kBlocks; ++block) {
-                    const int factor = 1 << block;
-                    const int feature_h = full_dim(height, block);
-                    const int feature_w = full_dim(width, block);
-                    const int gy0 = y0 / factor;
-                    const int gy1 = std::min(feature_h, y1 / factor);
-                    const int gx0 = x0 / factor;
-                    const int gx1 = std::min(feature_w, x1 / factor);
-                    const int ly0 = gy0 - cy0 / factor;
-                    const int ly1 = gy1 - cy0 / factor;
-                    const int lx0 = gx0 - cx0 / factor;
-                    const int lx1 = gx1 - cx0 / factor;
-                    if (ly1 <= ly0 || lx1 <= lx0)
-                        continue;
-                    const auto& target_feature = target_taps.normalized_features[block];
-                    const auto& pred_feature = pred_taps.normalized_features[block];
-                    const auto target_region = target_feature.slice(
-                                                                 2, static_cast<std::size_t>(ly0), static_cast<std::size_t>(ly1))
-                                                   .slice(3, static_cast<std::size_t>(lx0),
-                                                          static_cast<std::size_t>(lx1));
-                    const auto pred_region = pred_feature.slice(
-                                                             2, static_cast<std::size_t>(ly0), static_cast<std::size_t>(ly1))
-                                                 .slice(3, static_cast<std::size_t>(lx0),
-                                                        static_cast<std::size_t>(lx1));
-                    const auto difference = pred_region.sub(target_region).square();
-                    const auto linear_weight = w(std::format("lin{}.weight", block)).to(DataType::Float32);
-                    const auto score = conv(difference, linear_weight);
-                    const auto region_count = static_cast<std::size_t>(ly1 - ly0) *
-                                              static_cast<std::size_t>(lx1 - lx0);
-                    if (mask) {
-                        const auto region_weights =
-                            mask->maps[static_cast<std::size_t>(block)]
-                                .slice(0, static_cast<std::size_t>(gy0), static_cast<std::size_t>(gy1))
-                                .slice(1, static_cast<std::size_t>(gx0), static_cast<std::size_t>(gx1))
-                                .contiguous()
-                                .unsqueeze(0)
-                                .unsqueeze(0);
-                        weighted[block] += static_cast<double>(score.mul(region_weights).sum().item<float>());
-                    } else {
-                        weighted[block] += static_cast<double>(score.mean().item<float>()) * region_count;
-                    }
-                    counts[block] += region_count;
-                }
-                target_taps = LpipsTaps{};
-                pred_taps = LpipsTaps{};
-            }
-        }
-        double total = 0.0;
-        for (int block = 0; block < kBlocks; ++block) {
-            const auto denominator = static_cast<std::size_t>(full_dim(height, block)) *
-                                     static_cast<std::size_t>(full_dim(width, block));
-            if (counts[block] != denominator)
-                return lpips_error(geosun::splat::ErrorCode::Internal, "LPIPS tiled coverage is incomplete");
-            total += weighted[block] /
-                     (mask ? mask->sums[static_cast<std::size_t>(block)] : static_cast<double>(denominator));
-        }
-        return static_cast<float>(total);
-    }
-
-    geosun::splat::Result<float> Lpips::run_untiled(const Tensor& pred, const Tensor& target,
-                                          const InputScaling scaling, LpipsTaps* taps,
-                                          const MaskWeights* mask) {
-        if (auto error = validate_pair(pred, target))
-            return std::move(*error);
-
-        const auto scale_input = [&](const Tensor& input) {
-            if (scaling == InputScaling::Normalize) {
-                const Tensor scaled = as_batch(input)
-                                          .mul(2.0f)
-                                          .sub(1.0f)
-                                          .sub(w("scaling.shift"))
-                                          .div(w("scaling.scale"))
-                                          .contiguous();
-                return scaled;
-            }
-            const Tensor scaled = as_batch(input)
-                                      .sub(w("scaling.shift"))
-                                      .div(w("scaling.scale"))
-                                      .contiguous();
-            return scaled;
-        };
-        Tensor x = scale_input(pred);
-        Tensor y = scale_input(target);
-        if (compute_ != DataType::Float32) {
-            x = cast(x, compute_);
-            y = cast(y, compute_);
-        }
-        const cudaStream_t stream = x.stream();
-        geosun::splat::core::CUDAStreamGuard stream_guard(stream);
-        bind_weights_to_stream(stream);
-        ActivationArenaGuard arena_guard(arena_);
-        arena_.begin(stream);
-        struct ArenaCloser {
-            ActivationArena& arena;
-            ~ArenaCloser() {
-                arena.end();
-            }
-        } arena_closer{arena_};
-
-        auto persist_feature_pair = [&] {
-            ActivationArena::bind(nullptr);
-            recapture(feature_x_hold_, x);
-            recapture(feature_y_hold_, y);
-            x = Tensor{};
-            y = Tensor{};
-            ActivationArena::bind(&arena_);
-            arena_.rewind(0);
-            x = feature_x_hold_;
-            y = feature_y_hold_;
-        };
-        persist_feature_pair();
-
-        std::array<float, kBlocks> values{};
-        int layer = 0;
-        for (int i = 0; i <= 30; ++i) {
-            if (i == 1 || i == 3 || i == 6 || i == 8 || i == 11 || i == 13 || i == 15 ||
-                i == 18 || i == 20 || i == 22 || i == 25 || i == 27 || i == 29) {
-                x = relu(x);
-                y = relu(y);
-            } else if (i == 4 || i == 9 || i == 16 || i == 23 || i == 30) {
-                persist_feature_pair();
-                const auto feature_mark = arena_.mark();
-                {
-                    auto normalized_x = normalize_feature(x);
-                    ActivationArena::bind(nullptr);
-                    recapture(normalized_x_hold_, normalized_x);
-                    Tensor normalized_x_snapshot;
-                    if (taps) {
-                        normalized_x_snapshot = normalized_x_hold_.to(DataType::Float32).clone();
-                    }
-                    ActivationArena::bind(&arena_);
-                    normalized_x = Tensor{};
-                    arena_.rewind(feature_mark);
-
-                    auto normalized_y = normalize_feature(y);
-                    ActivationArena::bind(nullptr);
-                    recapture(normalized_y_hold_, normalized_y);
-                    ActivationArena::bind(&arena_);
-                    normalized_y = Tensor{};
-                    arena_.rewind(feature_mark);
-
-                    auto diff = normalized_x_hold_.sub(normalized_y_hold_);
-                    diff = diff.mul(diff);
-                    auto score = conv(diff, std::format("lin{}.weight", layer));
-                    const auto stage = static_cast<std::size_t>(layer);
-                    values[stage] =
-                        mask ? static_cast<float>(
-                                   score.to(DataType::Float32)
-                                       .mul(mask->maps[stage].unsqueeze(0).unsqueeze(0))
-                                       .sum()
-                                       .item<float>() /
-                                   mask->sums[stage])
-                             : score.mean().to(DataType::Float32).item<float>();
-                    if (taps) {
-                        taps->normalized_features[static_cast<std::size_t>(layer)] =
-                            std::move(normalized_x_snapshot);
-                        taps->scalars[static_cast<std::size_t>(layer)] =
-                            values[static_cast<std::size_t>(layer)];
-                    }
-                    normalized_x = Tensor{};
-                    normalized_y = Tensor{};
-                    diff = Tensor{};
-                    arena_.rewind(feature_mark);
-                }
-                ++layer;
-            }
-            if (i == 4 || i == 9 || i == 16 || i == 23 || i == 30) {
-                if (i != 30) {
-                    x = max_pool2d(x, 2, 2, 2, 2, 0, 0);
-                    y = max_pool2d(y, 2, 2, 2, 2, 0, 0);
-                    persist_feature_pair();
-                }
-            } else if (i == 0 || i == 2 || i == 5 || i == 7 || i == 10 || i == 12 ||
-                       i == 14 || i == 17 || i == 19 || i == 21 || i == 24 || i == 26 || i == 28) {
-                x = conv(x, std::format("vgg.features.{}.weight", i),
-                         std::format("vgg.features.{}.bias", i));
-                y = conv(y, std::format("vgg.features.{}.weight", i),
-                         std::format("vgg.features.{}.bias", i));
-            }
-            if (i == 1 || i == 3 || i == 6 || i == 8 || i == 11 || i == 13 || i == 15 ||
-                i == 18 || i == 20 || i == 22 || i == 25 || i == 27 || i == 29) {
-                persist_feature_pair();
-            }
-        }
-        float total = 0.0f;
-        for (const float value : values)
-            total += value;
-        if (taps)
-            LFS_CUDA_CHECK(cudaDeviceSynchronize());
         if (!std::isfinite(total))
             return lpips_error(geosun::splat::ErrorCode::Internal, "LPIPS produced a non-finite value");
         return total;

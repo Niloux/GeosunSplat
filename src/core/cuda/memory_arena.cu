@@ -41,30 +41,9 @@ namespace geosun::splat::core {
                   config_.max_physical >> 30, config_.granularity >> 20);
     }
 
-    namespace {
-        void log_teardown_status(const cudaError_t status, const char* what) {
-            if (status != cudaSuccess) {
-                ensure_cuda_success(status, what, "context=arena teardown",
-                                    LFS_SOURCE_SITE_CURRENT(),
-                                    CudaFailureDisposition::LogOnlyNoLatch);
-            }
-        }
-    } // namespace
-
     RasterizerMemoryArena::~RasterizerMemoryArena() {
-        drain_external_release();
-
         {
             std::lock_guard<std::mutex> event_lock(last_frame_event_mutex_);
-            if (release_event_) {
-                if (release_pending_) {
-                    // A viewer batch may still read the backing released below.
-                    log_teardown_status(cudaEventSynchronize(release_event_), "drain viewer release event (arena destruction)");
-                    release_pending_ = false;
-                }
-                log_teardown_status(cudaEventDestroy(release_event_), "destroy viewer release event");
-                release_event_ = nullptr;
-            }
             if (last_frame_event_) {
                 const cudaError_t destroy_status = cudaEventDestroy(last_frame_event_);
                 if (destroy_status != cudaSuccess) {
@@ -92,7 +71,7 @@ namespace geosun::splat::core {
 
     RasterizerMemoryArena::RasterizerMemoryArena(RasterizerMemoryArena&& other) noexcept {
         std::scoped_lock lock(other.arena_mutex_, other.frame_mutex_, other.sync_mutex_,
-                              other.last_frame_event_mutex_, other.stats_mutex_);
+                              other.last_frame_event_mutex_);
         device_arenas_ = std::move(other.device_arenas_);
         frame_contexts_ = std::move(other.frame_contexts_);
         config_ = other.config_;
@@ -101,45 +80,15 @@ namespace geosun::splat::core {
         total_frames_processed_ = other.total_frames_processed_.load();
         active_frames_ = other.active_frames_;
         pending_render_frames_ = other.pending_render_frames_;
-        active_training_frames_ = other.active_training_frames_;
         last_handoff_frame_id_ = other.last_handoff_frame_id_;
-        render_handoff_token_ = other.render_handoff_token_;
-        next_render_handoff_token_ = other.next_render_handoff_token_;
-        render_handoff_deadline_ = other.render_handoff_deadline_;
-        training_turns_owed_ = other.training_turns_owed_;
-        viewer_admission_ = other.viewer_admission_;
-        other.viewer_admission_ = {};
-        other.training_turns_owed_ = 0;
-        other.render_handoff_token_ = 0;
         last_frame_event_ = other.last_frame_event_;
         last_frame_event_valid_ = other.last_frame_event_valid_;
-        last_frame_gpu_complete_ = other.last_frame_gpu_complete_;
-        external_release_semaphore_ = other.external_release_semaphore_;
-        external_release_value_ = other.external_release_value_;
-        release_stream_ = other.release_stream_;
-        release_event_ = other.release_event_;
-        release_pending_ = other.release_pending_;
-        release_stream_failed_ = other.release_stream_failed_;
-        release_submitted_at_ = other.release_submitted_at_;
-        std::copy(std::begin(other.viewer_turn_ring_), std::end(other.viewer_turn_ring_), viewer_turn_ring_);
-        viewer_turn_count_ = other.viewer_turn_count_;
-        training_step_ms_ = other.training_step_ms_;
-        viewer_record_ms_ = other.viewer_record_ms_;
-        last_training_begin_ = other.last_training_begin_;
-        last_tenant_was_training_ = other.last_tenant_was_training_;
         other.last_frame_event_ = nullptr;
         other.last_frame_event_valid_ = false;
-        other.last_frame_gpu_complete_ = false;
-        other.external_release_semaphore_ = nullptr;
-        other.external_release_value_ = 0;
-        other.release_stream_ = nullptr;
-        other.release_event_ = nullptr;
-        other.release_pending_ = false;
     }
 
     RasterizerMemoryArena& RasterizerMemoryArena::operator=(RasterizerMemoryArena&& other) noexcept {
         if (this != &other) {
-            drain_external_release();
             std::scoped_lock lock(
                 arena_mutex_,
                 other.arena_mutex_,
@@ -148,9 +97,7 @@ namespace geosun::splat::core {
                 sync_mutex_,
                 other.sync_mutex_,
                 last_frame_event_mutex_,
-                other.last_frame_event_mutex_,
-                stats_mutex_,
-                other.stats_mutex_);
+                other.last_frame_event_mutex_);
             device_arenas_ = std::move(other.device_arenas_);
             frame_contexts_ = std::move(other.frame_contexts_);
             config_ = other.config_;
@@ -159,36 +106,7 @@ namespace geosun::splat::core {
             total_frames_processed_ = other.total_frames_processed_.load();
             active_frames_ = other.active_frames_;
             pending_render_frames_ = other.pending_render_frames_;
-            active_training_frames_ = other.active_training_frames_;
             last_handoff_frame_id_ = other.last_handoff_frame_id_;
-            render_handoff_token_ = other.render_handoff_token_;
-            next_render_handoff_token_ = other.next_render_handoff_token_;
-            render_handoff_deadline_ = other.render_handoff_deadline_;
-            training_turns_owed_ = other.training_turns_owed_;
-            viewer_admission_ = other.viewer_admission_;
-            other.viewer_admission_ = {};
-            other.training_turns_owed_ = 0;
-            other.render_handoff_token_ = 0;
-            if (release_event_) {
-                if (release_pending_) {
-                    log_teardown_status(cudaEventSynchronize(release_event_), "drain viewer release event (arena move assignment)");
-                }
-                log_teardown_status(cudaEventDestroy(release_event_), "destroy viewer release event (arena move assignment)");
-            }
-            release_stream_ = other.release_stream_;
-            release_event_ = other.release_event_;
-            release_pending_ = other.release_pending_;
-            release_stream_failed_ = other.release_stream_failed_;
-            release_submitted_at_ = other.release_submitted_at_;
-            std::copy(std::begin(other.viewer_turn_ring_), std::end(other.viewer_turn_ring_), viewer_turn_ring_);
-            viewer_turn_count_ = other.viewer_turn_count_;
-            training_step_ms_ = other.training_step_ms_;
-            viewer_record_ms_ = other.viewer_record_ms_;
-            last_training_begin_ = other.last_training_begin_;
-            last_tenant_was_training_ = other.last_tenant_was_training_;
-            other.release_stream_ = nullptr;
-            other.release_event_ = nullptr;
-            other.release_pending_ = false;
             if (last_frame_event_) {
                 const cudaError_t destroy_status = cudaEventDestroy(last_frame_event_);
                 if (destroy_status != cudaSuccess) {
@@ -200,14 +118,8 @@ namespace geosun::splat::core {
             }
             last_frame_event_ = other.last_frame_event_;
             last_frame_event_valid_ = other.last_frame_event_valid_;
-            last_frame_gpu_complete_ = other.last_frame_gpu_complete_;
-            external_release_semaphore_ = other.external_release_semaphore_;
-            external_release_value_ = other.external_release_value_;
             other.last_frame_event_ = nullptr;
             other.last_frame_event_valid_ = false;
-            other.last_frame_gpu_complete_ = false;
-            other.external_release_semaphore_ = nullptr;
-            other.external_release_value_ = 0;
         }
         return *this;
     }
@@ -303,483 +215,33 @@ namespace geosun::splat::core {
         return begin_frame_impl(stream, from_rendering, timeout_ms);
     }
 
-    RasterizerMemoryArena::RenderHandoffToken
-    RasterizerMemoryArena::request_render_handoff(const RenderHandoffToken current_token) {
-        std::lock_guard<std::mutex> lock(sync_mutex_);
-        const auto now = std::chrono::steady_clock::now();
-        if (render_handoff_token_ != 0 && render_handoff_deadline_ <= now) {
-            render_handoff_token_ = 0;
-        }
-        if (current_token != 0 && current_token == render_handoff_token_) {
-            render_handoff_deadline_ = now + std::chrono::milliseconds(kRenderHandoffLeaseMs);
-            sync_cv_.notify_all();
-            return current_token;
-        }
-        if (render_handoff_token_ != 0) {
-            return 0;
-        }
-        RenderHandoffToken token = next_render_handoff_token_++;
-        if (token == 0) {
-            token = next_render_handoff_token_++;
-        }
-        render_handoff_token_ = token;
-        render_handoff_deadline_ = now + std::chrono::milliseconds(kRenderHandoffLeaseMs);
-        sync_cv_.notify_all();
-        return token;
-    }
-
-    void RasterizerMemoryArena::owe_training_frames(const uint32_t frames) {
-        {
-            std::lock_guard<std::mutex> lock(sync_mutex_);
-            training_turns_owed_ = std::min<uint64_t>(uint64_t(training_turns_owed_) + frames, 64u);
-        }
-        sync_cv_.notify_all();
-    }
-
-    void RasterizerMemoryArena::prepare_viewer_frame() {
-        std::lock_guard<std::mutex> lock(sync_mutex_);
-        viewer_admission_.prepare(std::chrono::steady_clock::now());
-    }
-
-    void RasterizerMemoryArena::cancel_viewer_prediction() {
-        {
-            std::lock_guard<std::mutex> lock(sync_mutex_);
-            viewer_admission_ = {};
-        }
-        sync_cv_.notify_all();
-    }
-
-    RasterizerMemoryArena::RenderHandoffToken
-    RasterizerMemoryArena::reserve_next_viewer_turn(const RenderHandoffToken current_token) {
-        {
-            std::lock_guard<std::mutex> lock(sync_mutex_);
-            if (viewer_admission_.predicted(std::chrono::steady_clock::now())) {
-                // The forecast replaces the standing post-release lease. Active
-                // requests still reserve through request_render_handoff.
-                return 0;
-            }
-        }
-        return request_render_handoff(current_token);
-    }
-
-    RasterizerMemoryArena::TurnStats RasterizerMemoryArena::turn_stats() const {
-        std::lock_guard<std::mutex> lock(stats_mutex_);
-        TurnStats stats;
-        stats.training_step_ms = training_step_ms_;
-        stats.viewer_record_ms = viewer_record_ms_;
-        const uint32_t count = std::min<uint32_t>(viewer_turn_count_, 5u);
-        if (count != 0) {
-            double sorted[5];
-            std::copy(viewer_turn_ring_, viewer_turn_ring_ + count, sorted);
-            std::sort(sorted, sorted + count);
-            stats.viewer_turn_ms = sorted[count / 2];
-        }
-        return stats;
-    }
-
-    void RasterizerMemoryArena::update_viewer_turn_cost(const double turn_ms) {
-        std::lock_guard<std::mutex> lock(stats_mutex_);
-        viewer_turn_ring_[viewer_turn_count_ % 5u] = turn_ms;
-        ++viewer_turn_count_;
-        last_tenant_was_training_ = false;
-    }
-
-    void RasterizerMemoryArena::cancel_render_handoff(const RenderHandoffToken token) {
-        if (token == 0) {
-            return;
-        }
-        bool cancelled = false;
-        {
-            std::lock_guard<std::mutex> lock(sync_mutex_);
-            if (render_handoff_token_ == token) {
-                render_handoff_token_ = 0;
-                cancelled = true;
-            }
-        }
-        if (cancelled) {
-            sync_cv_.notify_all();
-        }
-    }
-
-    bool RasterizerMemoryArena::has_render_handoff(const RenderHandoffToken token) const {
-        if (token == 0) {
-            return false;
-        }
-        std::lock_guard<std::mutex> lock(sync_mutex_);
-        return render_handoff_token_ == token &&
-               render_handoff_deadline_ > std::chrono::steady_clock::now();
-    }
-
-    bool RasterizerMemoryArena::render_handoff_owes_training(const RenderHandoffToken token) const {
-        if (token == 0) {
-            return false;
-        }
-        std::lock_guard<std::mutex> lock(sync_mutex_);
-        return render_handoff_token_ == token &&
-               render_handoff_deadline_ > std::chrono::steady_clock::now() &&
-               training_turns_owed_ != 0;
-    }
-
-    void RasterizerMemoryArena::withdraw_render_handoff_training_frames(const RenderHandoffToken token) {
-        if (token == 0) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(sync_mutex_);
-        if (render_handoff_token_ == token && active_training_frames_ == 0 && viewer_release_waiters_ == 0 &&
-            !previous_frame_still_running()) {
-            // The grace period only reclaims turns from an idle trainer, never
-            // one still waiting for the viewer or executing its owed step.
-            training_turns_owed_ = 0;
-        }
-    }
-
-    std::optional<uint64_t> RasterizerMemoryArena::try_begin_render_frame_for(
-        const uint32_t timeout_ms, const RenderHandoffToken token) {
-        return begin_frame_impl(nullptr, true, timeout_ms, token, true);
-    }
-
-    bool RasterizerMemoryArena::render_frame_ready(const RenderHandoffToken token) const {
-        std::lock_guard<std::mutex> sync_lock(sync_mutex_);
-        if (active_frames_ != 0) {
-            return false;
-        }
-        const bool other_reservation =
-            render_handoff_token_ != 0 && render_handoff_token_ != token &&
-            render_handoff_deadline_ > std::chrono::steady_clock::now();
-        return !other_reservation && !previous_frame_still_running();
-    }
-
-    bool RasterizerMemoryArena::release_event_pending_locked() const {
-        if (!release_pending_ || !release_event_) {
-            return false;
-        }
-        const cudaError_t status = cudaEventQuery(release_event_);
-        if (status == cudaErrorNotReady) {
-            return true;
-        }
-        if (status != cudaSuccess) {
-            ensure_cuda_success(status, "cudaEventQuery(viewer release)", "fallback=event wait",
-                                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-        }
-        return false;
-    }
-
-    bool RasterizerMemoryArena::previous_frame_still_running() const {
-        std::lock_guard<std::mutex> event_lock(last_frame_event_mutex_);
-        // A viewer batch registered through await_external_release counts as the
-        // previous frame until its release event completes: neither tenant may
-        // begin behind it, so at most one viewer frame is ever in flight and the
-        // trainer's wait for it happens before it claims the arena.
-        if (release_event_pending_locked()) {
-            return true;
-        }
-        if (external_release_semaphore_ != nullptr || !last_frame_event_valid_ || !last_frame_event_) {
-            return false;
-        }
-        const cudaError_t status = cudaEventQuery(last_frame_event_);
-        if (status == cudaErrorNotReady) {
-            return true;
-        }
-        if (status != cudaSuccess) {
-            ensure_cuda_success(status, "cudaEventQuery(arena frame completion)", "fallback=event wait",
-                                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-        }
-        return false;
-    }
-
-    void RasterizerMemoryArena::await_external_release(cudaExternalSemaphore_t semaphore, uint64_t value, cudaStream_t viewer_stream) {
-        std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
-        external_release_semaphore_ = semaphore;
-        external_release_value_ = value;
-        if (semaphore == nullptr || value == 0 || viewer_stream == nullptr || release_stream_failed_) {
-            return;
-        }
-        // Input uploads were enqueued before the Vulkan submit. Its completion
-        // wait can follow on that same non-blocking stream: one-in-flight
-        // admission prevents another upload until this event has completed.
-        // The renderer drains this borrow before destroying the stream.
-        release_stream_ = viewer_stream;
-        if (!release_event_) {
-            const cudaError_t event_status =
-                cudaEventCreateWithFlags(&release_event_, cudaEventDisableTiming);
-            if (event_status != cudaSuccess) {
-                ensure_cuda_success(event_status, "cudaEventCreateWithFlags(viewer release)",
-                                    "fallback=semaphore wait on the tenant stream",
-                                    LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-                release_event_ = nullptr;
-                release_stream_failed_ = true;
-                return;
-            }
-        }
-        cudaExternalSemaphoreWaitParams wait_params{};
-        wait_params.params.fence.value = value;
-        const cudaError_t wait_status =
-            cudaWaitExternalSemaphoresAsync(&semaphore, &wait_params, 1, release_stream_);
-        if (wait_status != cudaSuccess) {
-            release_pending_ = false;
-            release_stream_failed_ = true;
-            ensure_cuda_success(
-                wait_status, "cudaWaitExternalSemaphoresAsync(viewer release)",
-                detail::format_cuda_safe("release_value={}, fallback=semaphore wait on the tenant stream",
-                                         value),
-                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-            return;
-        }
-        const cudaError_t record_status = cudaEventRecord(release_event_, release_stream_);
-        if (record_status != cudaSuccess) {
-            release_pending_ = false;
-            release_stream_failed_ = true;
-            ensure_cuda_success(record_status, "cudaEventRecord(viewer release)",
-                                "fallback=semaphore wait on the tenant stream",
-                                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-            return;
-        }
-        if (!release_pending_) {
-            // A chained batch (selection overlay after the forward pass) keeps
-            // the first submit time: the turn cost is the whole viewer turn.
-            release_submitted_at_ = std::chrono::steady_clock::now();
-        }
-        release_pending_ = true;
-    }
-
-    void RasterizerMemoryArena::set_release_event_for_testing(cudaEvent_t event, cudaStream_t viewer_stream) {
-        std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
-        if (release_event_ && release_event_ != event) {
-            log_teardown_status(cudaEventDestroy(release_event_), "replace viewer release event (test)");
-        }
-        release_event_ = event;
-        release_stream_ = viewer_stream;
-        release_pending_ = event != nullptr;
-        release_submitted_at_ = std::chrono::steady_clock::now();
-    }
-
-    bool RasterizerMemoryArena::wait_release_event() {
-        cudaEvent_t event = nullptr;
-        std::chrono::steady_clock::time_point submitted_at{};
-        {
-            std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
-            if (!release_pending_ || !release_event_) {
-                return false;
-            }
-            event = release_event_;
-            submitted_at = release_submitted_at_;
-        }
-        // Bounded by the viewer batch itself. The event may be re-recorded by a
-        // chained viewer submit meanwhile; the caller re-checks afterwards.
-        const cudaError_t status = cudaEventSynchronize(event);
-        if (status != cudaSuccess) {
-            ensure_cuda_success(status, "cudaEventSynchronize(viewer release)",
-                                "fallback=semaphore wait on the tenant stream",
-                                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-        }
-        const double turn_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitted_at).count();
-        bool consumed = false;
-        {
-            std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
-            if (status != cudaSuccess) {
-                release_pending_ = false;
-                release_stream_failed_ = true;
-                return false;
-            }
-            if (release_pending_ && release_event_ == event &&
-                cudaEventQuery(release_event_) == cudaSuccess) {
-                release_pending_ = false;
-                release_submitted_at_ = {};
-                last_frame_gpu_complete_ = true;
-                // The imported-timeline wait is already satisfied; drop the
-                // semaphore so the tenant stream does not wait it again.
-                external_release_semaphore_ = nullptr;
-                external_release_value_ = 0;
-                consumed = true;
-            }
-        }
-        if (consumed) {
-            update_viewer_turn_cost(turn_ms);
-            LOG_PERF("arena.viewer_turn took %.3fms", turn_ms);
-        }
-        return consumed;
-    }
-
-    void RasterizerMemoryArena::drain_external_release() {
-        while (wait_release_event()) {
-        }
-        cudaExternalSemaphore_t release_semaphore = nullptr;
-        uint64_t release_value = 0;
-        {
-            std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
-            if (release_stream_) {
-                log_teardown_status(cudaStreamSynchronize(release_stream_), "drain viewer release stream");
-                release_stream_ = nullptr;
-            }
-            release_semaphore = external_release_semaphore_;
-            release_value = external_release_value_;
-            external_release_semaphore_ = nullptr;
-            external_release_value_ = 0;
-        }
-        if (release_semaphore == nullptr || release_value == 0) {
-            return;
-        }
-        // A device sync cannot observe the in-flight Vulkan batch that signals
-        // this release, so host-block on the fence before backing is freed or
-        // replaced under it.
-        cudaExternalSemaphoreWaitParams wait_params{};
-        wait_params.params.fence.value = release_value;
-        const cudaError_t wait_status =
-            cudaWaitExternalSemaphoresAsync(&release_semaphore, &wait_params, 1, nullptr);
-        if (wait_status != cudaSuccess) {
-            ensure_cuda_success(
-                wait_status, "cudaWaitExternalSemaphoresAsync(arena drain)",
-                detail::format_cuda_safe("release_value={}, fallback=device sync", release_value),
-                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-            // The GPU-side fence wait couldn't be enqueued; fall back to a full
-            // device sync so the caller doesn't free/replace the backing under
-            // in-flight CUDA work (the Vulkan batch can't be observed here).
-            const cudaError_t sync_status = cudaDeviceSynchronize();
-            if (sync_status != cudaSuccess) {
-                ensure_cuda_success(
-                    sync_status, "cudaDeviceSynchronize(arena drain fallback)",
-                    detail::format_cuda_safe("release_value={}", release_value),
-                    LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-            }
-            return;
-        }
-        const cudaError_t sync_status = cudaStreamSynchronize(nullptr);
-        if (sync_status != cudaSuccess) {
-            ensure_cuda_success(
-                sync_status, "cudaStreamSynchronize(arena drain)",
-                detail::format_cuda_safe("release_value={}", release_value),
-                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-        }
-    }
-
     // Orders the new frame's work after the previous frame before the arena
     // offset resets and memory gets overwritten. Stream-aware frames chain via
     // the completion event and streamless frames host-wait on it; only a broken
-    // chain falls back to a device-wide sync. A pending Vulkan release is waited
-    // explicitly because neither the chain event nor a device sync can see
-    // in-flight Vulkan work.
+    // chain falls back to a device-wide sync.
     cudaError_t RasterizerMemoryArena::wait_for_previous_frame(cudaStream_t stream) {
-        cudaExternalSemaphore_t release_semaphore = nullptr;
-        uint64_t release_value = 0;
         bool chain_ok = false;
         cudaEvent_t previous_frame_event = nullptr;
-        std::optional<double> sampled_turn_ms;
-        if (!stream) {
-            // Streamless tenants host-wait on any pending viewer release.
-            (void)wait_release_event();
-        }
         {
             std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
-            if (stream && release_pending_ && release_event_) {
-                const cudaError_t q = cudaEventQuery(release_event_);
-                if (q == cudaSuccess) {
-                    const double turn_ms =
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - release_submitted_at_)
-                            .count();
-                    release_pending_ = false;
-                    release_submitted_at_ = {};
-                    last_frame_gpu_complete_ = true;
-                    external_release_semaphore_ = nullptr;
-                    external_release_value_ = 0;
-                    sampled_turn_ms = turn_ms;
-                } else if (q == cudaErrorNotReady) {
-                    // Chain the training stream GPU-side behind the viewer's
-                    // release event so the training thread never drains the
-                    // GPU pipeline on the host.
-                    const cudaError_t wait_status = cudaStreamWaitEvent(stream, release_event_, 0);
-                    if (wait_status == cudaSuccess) {
-                        release_pending_ = false;
-                        external_release_semaphore_ = nullptr;
-                        external_release_value_ = 0;
-                        chain_ok = true;
-                    } else {
-                        ensure_cuda_success(
-                            wait_status, "cudaStreamWaitEvent(viewer release)",
-                            "fallback=semaphore wait on the tenant stream",
-                            LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-                    }
-                }
-            } else if (stream && !release_pending_ && release_event_ &&
-                       release_submitted_at_ != std::chrono::steady_clock::time_point{} &&
-                       cudaEventQuery(release_event_) == cudaSuccess) {
-                sampled_turn_ms =
-                    std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - release_submitted_at_)
-                        .count();
-                release_submitted_at_ = {};
-            }
-            release_semaphore = external_release_semaphore_;
-            release_value = external_release_value_;
-            external_release_semaphore_ = nullptr;
-            external_release_value_ = 0;
-            if (last_frame_gpu_complete_ && release_semaphore == nullptr) {
-                chain_ok = true;
-            }
-            if (!chain_ok && !stream && last_frame_event_valid_) {
+            if (!stream && last_frame_event_valid_) {
                 previous_frame_event = last_frame_event_;
-            }
-            if (!chain_ok && stream) {
-                if (last_frame_event_valid_) {
-                    const cudaError_t chain_status =
-                        cudaStreamWaitEvent(stream, last_frame_event_, 0);
-                    chain_ok = chain_status == cudaSuccess;
-                    if (!chain_ok) {
-                        ensure_cuda_success(
-                            chain_status, "cudaStreamWaitEvent(arena frame chain)",
-                            "fallback=device sync", LFS_SOURCE_SITE_CURRENT(),
-                            CudaFailureDisposition::LogOnly);
-                    }
+            } else if (stream && last_frame_event_valid_) {
+                const cudaError_t chain_status =
+                    cudaStreamWaitEvent(stream, last_frame_event_, 0);
+                chain_ok = chain_status == cudaSuccess;
+                if (!chain_ok) {
+                    ensure_cuda_success(
+                        chain_status, "cudaStreamWaitEvent(arena frame chain)",
+                        "fallback=device sync", LFS_SOURCE_SITE_CURRENT(),
+                        CudaFailureDisposition::LogOnly);
                 }
             }
         }
-        if (sampled_turn_ms.has_value()) {
-            update_viewer_turn_cost(*sampled_turn_ms);
-            LOG_PERF("arena.viewer_turn took %.3fms", *sampled_turn_ms);
-        }
-
-        if (release_semaphore != nullptr && release_value != 0) {
-            // Enqueue on the frame's stream (or the default stream for streamless
-            // frames, where the device sync below then blocks until it passes).
-            cudaExternalSemaphoreWaitParams wait_params{};
-            wait_params.params.fence.value = release_value;
-            const cudaStream_t wait_stream = stream;
-            const cudaError_t wait_status = cudaWaitExternalSemaphoresAsync(
-                &release_semaphore, &wait_params, 1, wait_stream);
-            if (wait_status != cudaSuccess) {
-                ensure_cuda_success(
-                    wait_status, "cudaWaitExternalSemaphoresAsync(arena frame)",
-                    detail::format_cuda_safe("release_value={}, fallback=default stream", release_value),
-                    LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-                // The GPU-side wait wasn't enqueued; host-block on the fence so the
-                // arena isn't reset/reused while the Vulkan batch still reads it
-                // (the device-sync fallback below only covers in-flight CUDA work).
-                const cudaError_t fallback_wait_status =
-                    cudaWaitExternalSemaphoresAsync(
-                        &release_semaphore, &wait_params, 1, nullptr);
-                if (fallback_wait_status != cudaSuccess) {
-                    return fallback_wait_status;
-                }
-                const cudaError_t fallback_sync_status = cudaStreamSynchronize(nullptr);
-                if (fallback_sync_status != cudaSuccess) {
-                    return fallback_sync_status;
-                }
-                chain_ok = false;
-            } else if (wait_stream != nullptr) {
-                // The Vulkan tenant waited for all prior CUDA arena work at its
-                // own streamless begin, and its arena work is Vulkan-only, so
-                // this wait alone re-establishes the chain GPU-side.
-                chain_ok = true;
-            }
-        }
-
         if (chain_ok) {
             return cudaSuccess;
         }
-        // The chain event covers every access of the previous stream-ordered
-        // frame; unrelated work queued after it need not drain first.
-        if (previous_frame_event != nullptr && release_semaphore == nullptr) {
+        if (previous_frame_event != nullptr) {
             return cudaEventSynchronize(previous_frame_event);
         }
         LOG_PERF("cudaDeviceSynchronize(arena frame fallback)");
@@ -788,141 +250,27 @@ namespace geosun::splat::core {
 
     std::optional<uint64_t> RasterizerMemoryArena::begin_frame_impl(
         cudaStream_t stream, const bool from_rendering,
-        const std::optional<uint32_t> wait_timeout_ms,
-        const RenderHandoffToken render_handoff_token,
-        const bool decline_while_previous_frame_runs) {
+        const std::optional<uint32_t> wait_timeout_ms) {
         LFS_CUDA_BREADCRUMB_STREAM("arena.begin_frame", stream);
         {
             std::unique_lock<std::mutex> sync_lock(sync_mutex_);
-            const auto handoff_active = [this]() {
-                return render_handoff_token_ != 0 &&
-                       render_handoff_deadline_ > std::chrono::steady_clock::now();
-            };
-            const auto expire_handoff = [this]() {
-                if (render_handoff_token_ != 0 &&
-                    render_handoff_deadline_ <= std::chrono::steady_clock::now() &&
-                    training_turns_owed_ == 0) {
-                    render_handoff_token_ = 0;
-                }
-            };
-            const auto can_begin = [this, from_rendering, render_handoff_token,
-                                    &handoff_active]() {
+            const auto can_begin = [this, from_rendering]() {
                 if (active_frames_ != 0) {
                     return false;
                 }
-                if (!from_rendering) {
-                    std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-                    return pending_render_frames_ == 0 &&
-                           (!handoff_active() || training_turns_owed_ != 0) &&
-                           viewer_admission_.admits(std::chrono::steady_clock::now(), training_step_ms_, training_turns_owed_);
-                }
-                return !handoff_active() ||
-                       (render_handoff_token_ == render_handoff_token && training_turns_owed_ == 0);
-            };
-            const auto previous_frame_blocks = [this, from_rendering, decline_while_previous_frame_runs]() {
-                // A forecast budgets one step, not a queue of CUDA frames. In
-                // navigation, finish the prior GPU turn before admitting more
-                // training. Idle training retains its asynchronous chaining.
-                return (decline_while_previous_frame_runs ||
-                        (!from_rendering && viewer_admission_.expires() > std::chrono::steady_clock::now())) &&
-                       previous_frame_still_running();
-            };
-            const auto sample_training_step = [this, from_rendering, &previous_frame_blocks]() {
-                if (from_rendering || active_frames_ != 0 || previous_frame_blocks())
-                    return;
-                // Measure through GPU completion, before any admission wait.
-                // CPU enqueue time alone can be much shorter than the step.
-                std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-                if (last_tenant_was_training_ && last_training_begin_ != std::chrono::steady_clock::time_point{}) {
-                    const double period_ms = std::chrono::duration<double, std::milli>(
-                                                 std::chrono::steady_clock::now() - last_training_begin_)
-                                                 .count();
-                    training_step_ms_ = training_step_ms_ == 0.0
-                                            ? period_ms
-                                            : 0.9 * training_step_ms_ + 0.1 * period_ms;
-                }
-                last_tenant_was_training_ = false;
-            };
-            // Streamless training frames wait for a pending viewer batch on
-            // the host outside the arena frame. Stream-ordered training frames
-            // chain asynchronously on the GPU inside wait_for_previous_frame()
-            // so the training CPU thread never drains the GPU pipeline.
-            const auto viewer_turn_pending = [this, from_rendering, stream]() {
-                if (from_rendering || stream != nullptr) {
-                    return false;
-                }
-                std::lock_guard<std::mutex> event_lock(last_frame_event_mutex_);
-                return release_pending_;
+                return from_rendering || pending_render_frames_ == 0;
             };
             if (!wait_timeout_ms.has_value()) {
-                expire_handoff();
-                sample_training_step();
-                if (!can_begin() || previous_frame_blocks() ||
-                    (viewer_turn_pending() && previous_frame_still_running())) {
+                if (!can_begin()) {
                     return std::nullopt;
                 }
-            } else {
-                const auto acquire_deadline =
-                    *wait_timeout_ms == 0u
-                        ? std::chrono::steady_clock::time_point::max()
-                        : std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(*wait_timeout_ms);
-                while (true) {
-                    expire_handoff();
-                    sample_training_step();
-                    const bool arena_free = can_begin();
-                    if (arena_free && viewer_turn_pending()) {
-                        ++viewer_release_waiters_;
-                        sync_lock.unlock();
-                        (void)wait_release_event();
-                        sync_lock.lock();
-                        --viewer_release_waiters_;
-                        continue;
-                    }
-                    if (arena_free && !previous_frame_blocks()) {
-                        break;
-                    }
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= acquire_deadline) {
-                        return std::nullopt;
-                    }
-                    auto wake_deadline = acquire_deadline;
-                    if (arena_free || previous_frame_blocks()) {
-                        // Only the previous frame's GPU work is left; nothing
-                        // signals its completion, so poll the event.
-                        wake_deadline = std::min(wake_deadline, now + std::chrono::microseconds(50));
-                    } else if (handoff_active()) {
-                        wake_deadline = std::min(wake_deadline, render_handoff_deadline_);
-                    }
-                    if (!from_rendering && viewer_admission_.expires() > now) {
-                        wake_deadline = std::min(wake_deadline, viewer_admission_.expires());
-                    }
-                    if (wake_deadline == std::chrono::steady_clock::time_point::max()) {
-                        sync_cv_.wait(sync_lock);
-                    } else {
-                        sync_cv_.wait_until(sync_lock, wake_deadline);
-                    }
-                }
+            } else if (*wait_timeout_ms == 0u) {
+                sync_cv_.wait(sync_lock, can_begin);
+            } else if (!sync_cv_.wait_for(
+                           sync_lock, std::chrono::milliseconds(*wait_timeout_ms), can_begin)) {
+                return std::nullopt;
             }
             ++active_frames_;
-            if (!from_rendering) {
-                ++active_training_frames_;
-                if (training_turns_owed_ != 0) {
-                    --training_turns_owed_;
-                }
-                const auto now = std::chrono::steady_clock::now();
-                std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-                last_training_begin_ = now;
-                last_tenant_was_training_ = true;
-            } else {
-                viewer_admission_.acquired(std::chrono::steady_clock::now());
-                std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-                last_tenant_was_training_ = false;
-            }
-            if (from_rendering && render_handoff_token != 0 &&
-                render_handoff_token_ == render_handoff_token) {
-                render_handoff_token_ = 0;
-            }
         }
 
         uint64_t frame_id = frame_counter_.fetch_add(1, std::memory_order_relaxed);
@@ -935,12 +283,9 @@ namespace geosun::splat::core {
                 detail::format_cuda_safe("frame_id={}, stream={}", frame_id, static_cast<void*>(stream)));
         }
 
-        // This is the ownership handoff point for the shared external block.
-        // wait_for_previous_frame consumes the existing CUDA event or the
-        // viewer's imported Vulkan completion timeline before offset zero is
-        // reset below. For a stream-aware CUDA frame the Vulkan wait is queued
-        // on `stream`; the first CUDA access is therefore ordered after the
-        // Vulkan release without adding a new synchronization primitive.
+        // wait_for_previous_frame consumes the existing CUDA completion event
+        // before offset zero is reset below so the next frame's first CUDA
+        // access is ordered after the prior frame completes.
         {
             std::lock_guard<std::mutex> sync_lock(sync_mutex_);
             last_handoff_frame_id_ = frame_id;
@@ -990,13 +335,12 @@ namespace geosun::splat::core {
             "shared scratch frame claim bypassed the prior-owner handoff");
     }
 
-    void RasterizerMemoryArena::end_frame(uint64_t frame_id, cudaStream_t stream, bool from_rendering) {
+    void RasterizerMemoryArena::end_frame(uint64_t frame_id, cudaStream_t stream, bool /*from_rendering*/) {
         // Record the frame's completion event before releasing frame ownership:
         // once active_frames_ drops, the next begin_frame may chain on it. A
         // frame ended without a stream breaks the chain (next begin device-syncs).
         {
             std::lock_guard<std::mutex> event_lock(last_frame_event_mutex_);
-            last_frame_gpu_complete_ = false;
             if (stream) {
                 if (!last_frame_event_) {
                     const cudaError_t create_status = cudaEventCreateWithFlags(
@@ -1080,15 +424,6 @@ namespace geosun::splat::core {
 
         auto it = frame_contexts_.find(frame_id);
         if (it != frame_contexts_.end()) {
-            if (from_rendering) {
-                const double record_ms = std::chrono::duration<double, std::milli>(
-                                             std::chrono::steady_clock::now() - it->second.timestamp)
-                                             .count();
-                std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-                viewer_record_ms_ = viewer_record_ms_ == 0.0
-                                        ? record_ms
-                                        : 0.9 * viewer_record_ms_ + 0.1 * record_ms;
-            }
             it->second.is_active = false;
         }
 
@@ -1101,20 +436,6 @@ namespace geosun::splat::core {
                 --active_frames_;
             } else {
                 LOG_WARN("RasterizerMemoryArena::end_frame called with no active arena frames");
-            }
-            if (!from_rendering) {
-                if (active_training_frames_ > 0) {
-                    --active_training_frames_;
-                    if (render_handoff_token_ != 0 && training_turns_owed_ == 0) {
-                        // The owed step is useful GPU work, not an abandoned
-                        // viewer's idle lease. Give the viewer its short claim
-                        // window after that step, preserving navigation cadence.
-                        render_handoff_deadline_ = std::chrono::steady_clock::now() +
-                                                   std::chrono::milliseconds(kRenderHandoffLeaseMs);
-                    }
-                } else {
-                    LOG_WARN("RasterizerMemoryArena::end_frame called with no active training frames");
-                }
             }
         }
         sync_cv_.notify_all();
@@ -1307,7 +628,7 @@ namespace geosun::splat::core {
             arena.virtual_size = 0;
         }
 
-        if (arena.fallback_buffer && arena.owns_fallback_buffer) {
+        if (arena.fallback_buffer) {
             const cudaError_t free_status = cudaFree(arena.fallback_buffer);
             if (free_status != cudaSuccess) {
                 ensure_cuda_success(
@@ -1317,13 +638,6 @@ namespace geosun::splat::core {
             }
         }
         arena.fallback_buffer = nullptr;
-        arena.owns_fallback_buffer = true;
-        arena.external_backing = false;
-        arena.external_owner.reset();
-        arena.external_label.clear();
-        arena.external_grow = nullptr;
-        arena.external_shrink = nullptr;
-        arena.external_minimum_size = nullptr;
         arena.committed_size = 0;
         arena.capacity = 0;
         arena.offset.store(0, std::memory_order_release);
@@ -1338,23 +652,6 @@ namespace geosun::splat::core {
         sync_cv_.wait(sync_lock, [this]() {
             return active_frames_ == 0 && pending_render_frames_ == 0;
         });
-
-        // A submitted viewport batch may still be reading arena scratch; drain
-        // its release fence before the reset frees or decommits the backing.
-        drain_external_release();
-
-        render_handoff_token_ = 0;
-        training_turns_owed_ = 0;
-        viewer_admission_ = {};
-        {
-            // A new session must not inherit another model's over-budget policy.
-            std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-            viewer_turn_count_ = 0;
-            viewer_record_ms_ = 0.0;
-            training_step_ms_ = 0.0;
-            last_training_begin_ = {};
-            last_tenant_was_training_ = false;
-        }
 
         {
             const std::scoped_lock lock(arena_mutex_, frame_mutex_);
@@ -1411,7 +708,6 @@ namespace geosun::splat::core {
 
             active_frames_ = 0;
             pending_render_frames_ = 0;
-            active_training_frames_ = 0;
 
             try {
                 empty_cuda_cache();
@@ -1443,259 +739,6 @@ namespace geosun::splat::core {
         sync_lock.unlock();
         sync_cv_.notify_all();
         LOG_DEBUG("Arena reset");
-    }
-
-    bool RasterizerMemoryArena::install_external_backing(ExternalBacking backing) {
-        return install_external_backing_impl(std::move(backing), true);
-    }
-
-    bool RasterizerMemoryArena::try_install_external_backing(ExternalBacking backing, const uint32_t timeout_ms) {
-        return install_external_backing_impl(std::move(backing), false, timeout_ms);
-    }
-
-    bool RasterizerMemoryArena::install_external_backing_impl(ExternalBacking backing, const bool wait,
-                                                              const uint32_t timeout_ms) {
-        if (!backing.valid()) {
-            LOG_WARN("RasterizerMemoryArena::install_external_backing called with invalid backing");
-            return false;
-        }
-
-        std::unique_lock<std::mutex> sync_lock(sync_mutex_, std::defer_lock);
-        if (wait) {
-            sync_lock.lock();
-        } else if (!sync_lock.try_lock()) {
-            return false;
-        }
-        const auto can_install = [this]() {
-            return active_frames_ == 0 && pending_render_frames_ == 0;
-        };
-        if (wait) {
-            sync_cv_.wait(sync_lock, can_install);
-        } else if (!can_install()) {
-            if (timeout_ms == 0 || pending_render_frames_ != 0) {
-                return false;
-            }
-            // Installation happens before the renderer acquires its arena frame.
-            // Reserve the next idle window so resumed training cannot continuously
-            // win it and leave a detached viewer backing permanently uninstalled.
-            ++pending_render_frames_;
-            bool idle = false;
-            try {
-                idle = sync_cv_.wait_for(sync_lock, std::chrono::milliseconds(timeout_ms),
-                                         [this] { return active_frames_ == 0; });
-            } catch (...) {
-                --pending_render_frames_;
-                sync_cv_.notify_all();
-                throw;
-            }
-            --pending_render_frames_;
-            sync_cv_.notify_all();
-            if (!idle) {
-                return false;
-            }
-            // Keep sync_mutex_ through installation: no training frame can enter
-            // after the reservation is released and before the backing is visible.
-        }
-
-        // A submitted viewport batch may still be reading the current backing;
-        // drain its release fence before the swap releases that storage.
-        drain_external_release();
-
-        const cudaError_t set_device_status = cudaSetDevice(backing.device);
-        if (set_device_status != cudaSuccess) {
-            ensure_cuda_success(
-                set_device_status, "cudaSetDevice(external arena install)",
-                detail::format_cuda_safe("device={}", backing.device), LFS_SOURCE_SITE_CURRENT(),
-                CudaFailureDisposition::LogOnly);
-            return false;
-        }
-        const cudaError_t sync_status = cudaDeviceSynchronize();
-        if (sync_status != cudaSuccess) {
-            ensure_cuda_success(
-                sync_status, "cudaDeviceSynchronize(external arena install)",
-                detail::format_cuda_safe("device={}", backing.device), LFS_SOURCE_SITE_CURRENT(),
-                CudaFailureDisposition::LogOnly);
-            return false;
-        }
-
-        std::scoped_lock lock(arena_mutex_, frame_mutex_);
-        frame_contexts_.clear();
-
-        auto& arena_ptr = device_arenas_[backing.device];
-        if (!arena_ptr) {
-            arena_ptr = std::make_unique<Arena>();
-        } else {
-            release_arena_storage(*arena_ptr);
-        }
-
-        auto& arena = *arena_ptr;
-        arena.device = backing.device;
-        arena.fallback_buffer = backing.device_ptr;
-        arena.owns_fallback_buffer = false;
-        arena.external_backing = true;
-        arena.external_owner = std::move(backing.owner);
-        arena.external_label = std::move(backing.label);
-        arena.external_grow = std::move(backing.grow);
-        arena.external_shrink = std::move(backing.shrink);
-        arena.external_minimum_size = std::move(backing.minimum_size);
-        arena.committed_size = backing.size;
-        arena.capacity = backing.size;
-        arena.granularity = std::max(config_.alignment, config_.granularity);
-        arena.generation = generation_counter_.fetch_add(1, std::memory_order_relaxed);
-        arena.last_log_time = std::chrono::steady_clock::now();
-        arena.offset.store(0, std::memory_order_release);
-        arena.peak_usage.store(0, std::memory_order_release);
-        arena.peak_usage_period.store(0, std::memory_order_release);
-        arena.total_allocated.store(0, std::memory_order_release);
-        arena.realloc_count.fetch_add(1, std::memory_order_relaxed);
-
-        sync_lock.unlock();
-        sync_cv_.notify_all();
-        return true;
-    }
-
-    void RasterizerMemoryArena::clear_external_backing(const void* device_ptr) {
-        std::unique_lock<std::mutex> sync_lock(sync_mutex_);
-        sync_cv_.wait(sync_lock, [this]() {
-            return active_frames_ == 0 && pending_render_frames_ == 0;
-        });
-
-        // No drain_external_release here (#1621): a submitted Vulkan batch may
-        // still read the backing, but the caller contract is to retire its import
-        // timeline-deferred (vksplat retired_scratch_buffers_), and that import
-        // reference keeps the physical pages alive after the owner drops CUDA's.
-        LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
-                           "clearing external RasterizerMemoryArena backing");
-
-        std::scoped_lock lock(arena_mutex_, frame_mutex_);
-        for (auto it = device_arenas_.begin(); it != device_arenas_.end();) {
-            if (!it->second) {
-                it = device_arenas_.erase(it);
-                continue;
-            }
-            auto& arena = *it->second;
-            const bool matches =
-                arena.external_backing &&
-                (device_ptr == nullptr || arena.fallback_buffer == device_ptr);
-            if (!matches) {
-                ++it;
-                continue;
-            }
-
-            release_arena_storage(arena);
-            it = device_arenas_.erase(it);
-        }
-        frame_contexts_.clear();
-        sync_lock.unlock();
-        sync_cv_.notify_all();
-    }
-
-    bool RasterizerMemoryArena::grow_external_backing(const void* device_ptr, size_t new_size,
-                                                      const std::function<bool(size_t)>& commit,
-                                                      const uint32_t timeout_ms,
-                                                      ExternalGrowFailure* failure) {
-        if (failure) {
-            *failure = ExternalGrowFailure::None;
-        }
-        const auto fail = [failure](ExternalGrowFailure reason) {
-            if (failure) {
-                *failure = reason;
-            }
-            return false;
-        };
-        std::unique_lock<std::mutex> sync_lock(sync_mutex_, std::try_to_lock);
-        if (!sync_lock.owns_lock() || pending_render_frames_ != 0) {
-            return fail(ExternalGrowFailure::Busy);
-        }
-        if (active_frames_ != 0) {
-            if (timeout_ms == 0) {
-                return fail(ExternalGrowFailure::Busy);
-            }
-            // Growth happens before the renderer acquires its arena frame.
-            // Reserve that same idle window here, otherwise consecutive training
-            // frames can starve growth and leave the viewport on its cached image.
-            // Never wait indefinitely: refining can hold the arena while waiting
-            // for the caller's shared model lock to be released.
-            ++pending_render_frames_;
-            bool idle = false;
-            try {
-                idle = sync_cv_.wait_for(sync_lock, std::chrono::milliseconds(timeout_ms),
-                                         [this] { return active_frames_ == 0; });
-            } catch (...) {
-                --pending_render_frames_;
-                sync_cv_.notify_all();
-                throw;
-            }
-            --pending_render_frames_;
-            sync_cv_.notify_all();
-            if (!idle) {
-                return fail(ExternalGrowFailure::Busy);
-            }
-            // Keep sync_mutex_ through commit: no new frame can enter between
-            // releasing the reservation and updating the physical backing.
-        }
-
-        const cudaError_t sync_status = cudaDeviceSynchronize();
-        if (sync_status != cudaSuccess) {
-            ensure_cuda_success(
-                sync_status, "cudaDeviceSynchronize(external arena growth)",
-                detail::format_cuda_safe("requested_bytes={}", new_size),
-                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-            return fail(ExternalGrowFailure::CudaFailure);
-        }
-
-        std::scoped_lock lock(arena_mutex_, frame_mutex_);
-
-        Arena* target = nullptr;
-        for (auto& entry : device_arenas_) {
-            auto& arena_ptr = entry.second;
-            if (arena_ptr && arena_ptr->external_backing && arena_ptr->fallback_buffer == device_ptr) {
-                target = arena_ptr.get();
-                break;
-            }
-        }
-        if (!target) {
-            sync_lock.unlock();
-            sync_cv_.notify_all();
-            return fail(ExternalGrowFailure::BackingMissing);
-        }
-        if (new_size <= target->committed_size) {
-            sync_lock.unlock();
-            sync_cv_.notify_all();
-            return true;
-        }
-
-        // commit() performs the in-place physical grow + Vulkan re-import while the
-        // device is drained and no frame is active. device_ptr must stay constant.
-        // The last submitted batch may still be in flight (#1621): commit must
-        // retire the old import timeline-deferred, never destroy it inline.
-        if (!commit(new_size)) {
-            sync_lock.unlock();
-            sync_cv_.notify_all();
-            return fail(ExternalGrowFailure::CommitFailure);
-        }
-        target->committed_size = new_size;
-        target->capacity = new_size;
-        target->boundaries_since_growth = 0;
-        target->realloc_count.fetch_add(1, std::memory_order_relaxed);
-        target->offset.store(0, std::memory_order_release);
-        frame_contexts_.clear();
-
-        sync_lock.unlock();
-        sync_cv_.notify_all();
-        return true;
-    }
-
-    bool RasterizerMemoryArena::using_external_backing(const void* device_ptr) const {
-        std::lock_guard<std::mutex> lock(arena_mutex_);
-        for (const auto& entry : device_arenas_) {
-            const auto& arena_ptr = entry.second;
-            if (arena_ptr && arena_ptr->external_backing &&
-                (!device_ptr || arena_ptr->fallback_buffer == device_ptr)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     RasterizerMemoryArena::Arena& RasterizerMemoryArena::get_or_create_arena(int device) {
@@ -1896,50 +939,8 @@ namespace geosun::splat::core {
             arena.peak_usage_period.store(0, std::memory_order_release);
         };
 
-        if (arena.external_backing) {
-            // External shared scratch has a second tenant (the viewer). Keep
-            // one growth granule above the larger recent trainer peak and
-            // peer high-water. The arena's timeline drain happens in
-            // shrink_at_boundary() before this callback is reached.
-            const size_t viewer_high_water = arena.external_minimum_size
-                                                 ? arena.external_minimum_size()
-                                                 : 0;
-            const size_t tenant_high_water = release_all
-                                                 ? viewer_high_water
-                                                 : std::max(recent_peak, viewer_high_water);
-            const size_t with_headroom =
-                tenant_high_water > std::numeric_limits<size_t>::max() - granularity
-                    ? std::numeric_limits<size_t>::max()
-                    : tenant_high_water + granularity;
-            const size_t desired_size = align_up(with_headroom, granularity);
-            if (arena.external_shrink && desired_size != 0 && desired_size < arena.committed_size &&
-                (release_all ||
-                 (allow_reclaim && arena.committed_size - desired_size > granularity))) {
-                const size_t old_size = arena.committed_size;
-                const size_t shrunk_size = arena.external_shrink(desired_size);
-                if (shrunk_size != 0 && shrunk_size <= old_size) {
-                    arena.committed_size = shrunk_size;
-                    arena.capacity = shrunk_size;
-                    LOG_DEBUG("Shrank external arena '%s' from %zu MiB to %zu MiB "
-                              "(trainer_peak=%zu MiB, viewer_high_water=%zu MiB)",
-                              arena.external_label.empty() ? "unnamed" : arena.external_label.c_str(),
-                              old_size >> 20,
-                              shrunk_size >> 20,
-                              recent_peak >> 20,
-                              viewer_high_water >> 20);
-                } else if (shrunk_size != 0) {
-                    LOG_WARN("External arena '%s' shrink returned invalid size %zu MiB (old %zu MiB)",
-                             arena.external_label.empty() ? "unnamed" : arena.external_label.c_str(),
-                             shrunk_size >> 20,
-                             old_size >> 20);
-                }
-            }
-            reset_logical_peak();
-            return;
-        }
-
         if (arena.d_ptr == 0) {
-            if (current_offset == 0 && arena.fallback_buffer && arena.owns_fallback_buffer) {
+            if (current_offset == 0 && arena.fallback_buffer) {
                 void* const released = arena.fallback_buffer;
                 const size_t released_bytes = arena.committed_size;
                 const cudaError_t free_status = cudaFree(released);
@@ -2031,7 +1032,6 @@ namespace geosun::splat::core {
         } else if (active_frames_ != 0) {
             return false;
         }
-        drain_external_release();
 
         bool success = true;
         {
@@ -2050,16 +1050,11 @@ namespace geosun::splat::core {
                 }
             }
             const auto would_decommit = [vram_plentiful](const Arena& arena) {
-                // Mirrors decommit_unused_memory()'s non-release decision after the
-                // boundary count advances. An external backing always takes the
-                // synchronized path: its peer high-water can change between checks.
-                if (arena.external_backing)
-                    return true;
                 if (vram_plentiful)
                     return false;
                 const size_t current_offset = arena.offset.load(std::memory_order_acquire);
                 if (arena.d_ptr == 0)
-                    return current_offset == 0 && arena.fallback_buffer != nullptr && arena.owns_fallback_buffer;
+                    return current_offset == 0 && arena.fallback_buffer != nullptr;
                 const std::uint32_t boundaries = std::min<std::uint32_t>(
                     arena.boundaries_since_growth + 1, std::numeric_limits<std::uint32_t>::max());
                 if (boundaries < 2)
@@ -2170,7 +1165,7 @@ namespace geosun::splat::core {
         }
         size_t released = 0;
         for (auto& [device, arena_ptr] : device_arenas_) {
-            if (!arena_ptr || arena_ptr->external_backing || arena_ptr->committed_size == 0 ||
+            if (!arena_ptr || arena_ptr->committed_size == 0 ||
                 cudaSetDevice(device) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
                 (void)cudaGetLastError();
                 continue;
@@ -2203,14 +1198,6 @@ namespace geosun::splat::core {
         LFS_CUDA_BREADCRUMB("arena.allocate");
         size_t aligned_size = align_size(size);
 
-        if (config_.enable_profiling && (frame_id % config_.log_interval == 0)) {
-            const size_t size_mb = aligned_size >> 20;
-            if (size_mb > 0) {
-                LOG_TRACE("Frame %lu: requesting %zu MB (offset=%zu MB)",
-                          frame_id, size_mb, arena.offset.load() >> 20);
-            }
-        }
-
         // Sanity check
         if (aligned_size > config_.max_physical) {
             LOG_ERROR("Arena allocation '%s' request %zu MB exceeds max physical size %zu MB",
@@ -2222,76 +1209,6 @@ namespace geosun::splat::core {
                 arena.peak_usage.load(std::memory_order_relaxed));
             return nullptr;
         }
-
-        enum class ExternalGrowResult {
-            Grown,
-            Retry,
-            Failed,
-        };
-
-        // Grows the shared exportable backing in place under its stable virtual
-        // address. This path runs inside the current training frame, so that one
-        // frame is the sole permitted owner. Taking sync_mutex_ first prevents a
-        // render frame from entering while the callback detaches the Vulkan import
-        // and changes the CUDA physical mapping. arena_mutex_ is acquired second,
-        // matching the arena's boundary operations and avoiding lock inversion.
-        const auto try_grow_external = [&]() -> ExternalGrowResult {
-            std::unique_lock<std::mutex> sync_lock(sync_mutex_, std::try_to_lock);
-            if (!sync_lock.owns_lock() || pending_render_frames_ != 0) {
-                return ExternalGrowResult::Retry;
-            }
-            if (active_frames_ != 1 || active_training_frames_ != 1) {
-                LOG_ERROR("External rasterizer arena grow requires the sole active training frame "
-                          "(active=%zu training=%zu)",
-                          static_cast<size_t>(active_frames_),
-                          static_cast<size_t>(active_training_frames_));
-                return ExternalGrowResult::Failed;
-            }
-
-            std::lock_guard<std::mutex> arena_lock(arena_mutex_);
-            const size_t current_offset = arena.offset.load(std::memory_order_acquire);
-            const size_t need = current_offset + aligned_size;
-            if (need <= arena.committed_size) {
-                return ExternalGrowResult::Grown;
-            }
-            if (!arena.external_backing || !arena.external_grow) {
-                return ExternalGrowResult::Failed;
-            }
-
-            // The grow callback changes CUDA physical mappings and invalidates the
-            // old Vulkan import. The frame gate only blocks NEW render entry; it
-            // cannot see the last submitted Vulkan batch. That batch is still
-            // covered twice over (#1621): this frame's begin consumed the batch's
-            // release semaphore (wait_for_previous_frame enqueued a GPU-side wait),
-            // so the device sync below transitively drains it; and the grow
-            // callback retires the old import timeline-deferred (vksplat
-            // retired_scratch_buffers_), whose import reference keeps the old
-            // physical pages alive past cuMemRelease until the batch completes.
-            const cudaError_t sync_status = cudaDeviceSynchronize();
-            if (sync_status != cudaSuccess) {
-                ensure_cuda_success(
-                    sync_status, "cudaDeviceSynchronize(external arena training growth)",
-                    detail::format_cuda_safe("requested_bytes={}", need),
-                    LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
-                return ExternalGrowResult::Failed;
-            }
-
-            // external_grow preserves the stable virtual base and returns the new
-            // committed size. The Vulkan side re-imports its new handle later.
-            const size_t new_committed = arena.external_grow(need);
-            if (new_committed < need) {
-                LOG_ERROR("External rasterizer arena '%s' grow failed (need=%zu MiB, capacity=%zu MiB)",
-                          arena.external_label.empty() ? "unnamed" : arena.external_label.c_str(),
-                          static_cast<size_t>(need >> 20),
-                          static_cast<size_t>(new_committed >> 20));
-                return ExternalGrowResult::Failed;
-            }
-            arena.committed_size = new_committed;
-            arena.capacity = new_committed;
-            arena.boundaries_since_growth = 0;
-            arena.realloc_count.fetch_add(1, std::memory_order_relaxed);
-            return ExternalGrowResult::Grown;
-        };
 
         // Retry loop - keep trying until we succeed or hit max retries
         const int MAX_RETRIES = 5;
@@ -2343,44 +1260,6 @@ namespace geosun::splat::core {
 
             // Allocation failed - revert the offset
             arena.offset.fetch_sub(aligned_size, std::memory_order_acq_rel);
-
-            if (arena.external_backing) {
-                // A render request queued behind this training frame clears its
-                // pending flag after the renderer's bounded 15 ms acquisition.
-                // Retry past that window instead of invoking the grow callback
-                // while Vulkan may be about to claim the arena.
-                constexpr auto EXTERNAL_GROW_CONTENTION_BUDGET = std::chrono::milliseconds(50);
-                const auto deadline = std::chrono::steady_clock::now() +
-                                      EXTERNAL_GROW_CONTENTION_BUDGET;
-                while (true) {
-                    const ExternalGrowResult result = try_grow_external();
-                    if (result == ExternalGrowResult::Grown) {
-                        break;
-                    }
-                    if (result == ExternalGrowResult::Failed) {
-                        LOG_ERROR("External rasterizer arena '%s' exhausted and could not grow: "
-                                  "capacity=%zu MiB request=%zu MiB allocation='%s'",
-                                  arena.external_label.empty() ? "unnamed" : arena.external_label.c_str(),
-                                  static_cast<size_t>(arena.committed_size >> 20),
-                                  static_cast<size_t>(aligned_size >> 20),
-                                  label ? label : "unnamed");
-                        log_arena_failure_vram_snapshot(
-                            label ? label : "unnamed", arena.committed_size,
-                            arena.peak_usage.load(std::memory_order_relaxed));
-                        return nullptr;
-                    }
-                    if (std::chrono::steady_clock::now() >= deadline) {
-                        LOG_ERROR("External rasterizer arena '%s' grow timed out waiting for the render gate",
-                                  arena.external_label.empty() ? "unnamed" : arena.external_label.c_str());
-                        log_arena_failure_vram_snapshot(
-                            label ? label : "unnamed", arena.committed_size,
-                            arena.peak_usage.load(std::memory_order_relaxed));
-                        return nullptr;
-                    }
-                    std::this_thread::yield();
-                }
-                continue; // retry allocation against the grown capacity
-            }
 
             // Try to grow the arena
             std::lock_guard<std::mutex> lock(arena_mutex_);
@@ -2677,7 +1556,6 @@ namespace geosun::splat::core {
             config.max_physical = total_mem;   // Auto-detected from GPU
             config.granularity = 2 << 20;      // 2MB chunks
             config.alignment = 256;
-            config.enable_profiling = false; // Disable profiling for production
             config.log_interval = 1000;      // Log every 1000 frames
 
             arena_ = std::make_unique<RasterizerMemoryArena>(config);
@@ -2706,46 +1584,9 @@ namespace geosun::splat::core {
         return shutdown_ ? nullptr : arena_.get();
     }
 
-    bool GlobalArenaManager::install_external_backing(RasterizerMemoryArena::ExternalBacking backing) {
-        return get_arena().install_external_backing(std::move(backing));
-    }
-
-    bool GlobalArenaManager::try_install_external_backing(RasterizerMemoryArena::ExternalBacking backing,
-                                                          const uint32_t timeout_ms) {
-        return get_arena().try_install_external_backing(std::move(backing), timeout_ms);
-    }
-
-    bool GlobalArenaManager::grow_external_backing(const void* device_ptr, size_t new_size,
-                                                   const std::function<bool(size_t)>& commit,
-                                                   const uint32_t timeout_ms,
-                                                   RasterizerMemoryArena::ExternalGrowFailure* failure) {
-        return get_arena().grow_external_backing(device_ptr, new_size, commit, timeout_ms, failure);
-    }
-
-    void GlobalArenaManager::clear_external_backing(const void* device_ptr) {
-        // Clearing waits for active frames to finish. Their owners may need
-        // get_arena() to release those frames, so never hold init_mutex_ across
-        // that wait. As with install/grow, arena lifetime is owned by the
-        // runtime and shutdown must happen after its users have stopped.
-        if (auto* arena = try_get_arena()) {
-            arena->clear_external_backing(device_ptr);
-        }
-    }
-
     void GlobalArenaManager::reset() {
         std::lock_guard<std::mutex> lock(init_mutex_);
         arena_.reset();
-    }
-
-    void GlobalArenaManager::reconfigure_for_testing(RasterizerMemoryArena::Config config) {
-        std::lock_guard<std::mutex> lock(init_mutex_);
-        shutdown_ = false;
-        arena_ = std::make_unique<RasterizerMemoryArena>(std::move(config));
-    }
-
-    bool RasterizerMemoryArena::has_last_frame_event_for_testing() const {
-        std::lock_guard<std::mutex> event_lock(last_frame_event_mutex_);
-        return last_frame_event_ != nullptr;
     }
 
     bool RasterizerMemoryArena::is_rendering_active() const {

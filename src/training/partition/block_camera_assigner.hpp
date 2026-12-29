@@ -30,9 +30,6 @@ namespace geosun::splat::training::partition {
         int assign_render_max_width = 384;
         std::size_t max_blocks_per_camera = 4u;
         std::size_t min_cameras_per_block = 16u;
-        // 0 = unbounded; when > 0 caps extreme camera clusters in a single block while
-        // preserving spatial uniformity.
-        std::size_t max_cameras_per_block = 0u;
     };
 
     struct CameraAssignmentSummary {
@@ -44,16 +41,10 @@ namespace geosun::splat::training::partition {
         std::size_t max_cameras_in_any_block = 0;
     };
 
-    // O(1)-multiplicity metric-LAS local camera assignment (CPU geometric fallback):
-    // Each camera binds unconditionally to its owning core block, then adds visible non-core
-    // blocks within max_range_m (auto-derived when <= 0) whose camera-normalized visibility
-    // share >= tau_vis until max_blocks_per_camera or cumulative_vis_stop is reached.
-    // Every block is guaranteed at least min(min_cameras_per_block, cameras.size()) cameras.
-    [[nodiscard]] CameraAssignmentSummary assign_cameras_to_blocks(
-        const PartitionPlan& plan,
-        std::span<const std::shared_ptr<core::Camera>> cameras,
-        std::span<const glm::dvec3> scene_sample_points,
-        const BlockCameraAssignerConfig& config = {});
+    // Trivial assignment summary for 0- or 1-block plans (all cameras assigned to block 0).
+    [[nodiscard]] CameraAssignmentSummary make_single_block_camera_assignment(
+        std::size_t num_blocks,
+        std::size_t num_cameras);
 
     // 3DGUT forward-only occlusion-aware camera assignment using the coarse scaffold model
     // and a CUDA per-block visibility histogram over median depth/id intersections.
