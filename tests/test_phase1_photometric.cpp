@@ -4425,3 +4425,258 @@ TEST(Phase1PhotometricTest, MaskedFusedSSIMBrightIsolatedPixelFiniteAndMatchesFD
         }
     }
 }
+
+TEST(Phase1PhotometricTest, BilateralGridEvZeroPriorAndDepthCurvatureNotchSuppression) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr int L = 8;
+    constexpr int H = 4;
+    constexpr int W = 4;
+    BilateralGridConfig cfg;
+    cfg.lr = 0.25;
+    cfg.beta1 = 0.7;
+    cfg.beta2 = 0.85;
+    cfg.eps = 1e-6;
+    cfg.warmup_steps = 0;
+    cfg.final_lr_factor = 0.05;
+    cfg.per_image_adam = true;
+    cfg.charbonnier_tv = true;
+    cfg.zero_prior_weight = 0.012f;
+
+    // 1. Finite-difference gradient parity across ALL L=0..7 stencil positions (endpoints, li=1, interior, li=L-2)
+    //    covering negative EV, positive EV, range barrier, depth curvature, and chroma channels.
+    {
+        BilateralGrid grid(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        auto& host_grids = grid.grids();
+        auto cpu_g = host_grids.contiguous();
+        float* ptr = cpu_g.ptr<float>();
+        const size_t spatial = static_cast<size_t>(L) * H * W;
+        const std::array<float, L> col_evs = {-0.3f, -1.8f, -4.6f, -3.2f, -4.9f, -1.1f, +2.4f, +4.3f};
+        for (int z = 0; z < L; ++z) {
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const size_t off = (static_cast<size_t>(z) * H + y) * W + x;
+                    ptr[0 * spatial + off] = col_evs[static_cast<size_t>(z)] + 0.12f * static_cast<float>(x - y);
+                    ptr[2 * spatial + off] = 0.08f * std::sin(static_cast<float>(off) * 0.41f);
+                }
+            }
+        }
+        host_grids.copy_from(cpu_g);
+
+        constexpr float kTvWeight = 10.0f;
+        grid.zero_grad();
+        grid.tv_backward(kTvWeight, 0);
+        const Tensor tv_grad_cpu = grid.grad_slice().cpu().contiguous();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        constexpr float kEps = 1e-3f;
+        std::vector<size_t> probe_indices;
+        for (int z = 0; z < L; ++z) {
+            probe_indices.push_back(static_cast<size_t>((z * H + 1) * W + 2));
+        }
+        probe_indices.push_back(2 * spatial + (3 * H + 2) * W + 1);
+        for (const size_t idx : probe_indices) {
+            Tensor base = grid.grids().clone();
+            Tensor plus = base.clone();
+            plus.ptr<float>()[idx] += kEps;
+            grid.grids().copy_from(plus);
+            const float lp = grid.tv_loss_gpu(0).item() * kTvWeight;
+
+            Tensor minus = base.clone();
+            minus.ptr<float>()[idx] -= kEps;
+            grid.grids().copy_from(minus);
+            const float lm = grid.tv_loss_gpu(0).item() * kTvWeight;
+            grid.grids().copy_from(base);
+
+            const float fd = (lp - lm) / (2.0f * kEps);
+            EXPECT_NEAR(tv_grad_cpu.ptr<float>()[idx], fd, std::max(2e-3f, 5e-3f * std::fabs(fd)))
+                << "idx=" << idx;
+        }
+    }
+
+    // 2. Mid-depth notch [0, 0, -4.5, -4.5, 0, 0, 0, 0] incurs substantially higher penalty than a
+    //    monotonic linear depth ramp of the same total drop [0, -0.64, ..., -4.5], and unsupported
+    //    deep-negative EV cells relax cleanly back toward 0 EV instead of stalling below Adam eps.
+    {
+        BilateralGrid notch_grid(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        BilateralGrid ramp_grid(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        auto cn = notch_grid.grids().contiguous();
+        auto cr = ramp_grid.grids().contiguous();
+        for (int z = 0; z < L; ++z) {
+            const float notch_v = (z == 2 || z == 3) ? -4.5f : 0.0f;
+            const float ramp_v = -4.5f * static_cast<float>(z) / static_cast<float>(L - 1);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const size_t off = (static_cast<size_t>(z) * H + y) * W + x;
+                    cn.ptr<float>()[off] = notch_v;
+                    cr.ptr<float>()[off] = ramp_v;
+                }
+            }
+        }
+        notch_grid.grids().copy_from(cn);
+        ramp_grid.grids().copy_from(cr);
+
+        const float loss_notch = notch_grid.tv_loss_gpu(0).item();
+        const float loss_ramp = ramp_grid.tv_loss_gpu(0).item();
+        EXPECT_GT(loss_notch, 3.0f * loss_ramp)
+            << "Mid-depth EV notch must be penalized much harder than a monotonic ramp (notch="
+            << loss_notch << ", ramp=" << loss_ramp << ")";
+
+        // Pure TV + EV-space zero_prior steps must relax the unsupported -4.5 EV notch cleanly toward 0.
+        for (int s = 0; s < 20; ++s) {
+            notch_grid.zero_grad();
+            notch_grid.step_image(0, 10.0f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto relaxed = notch_grid.grids().cpu().contiguous();
+        const float notch_after = relaxed.ptr<float>()[(2 * H + 1) * W + 1];
+        EXPECT_GT(notch_after, -1.5f)
+            << "Unsupported mid-depth -4.5 EV notch must relax back toward 0 EV (got " << notch_after << ")";
+
+        // Even a uniform -4.5 EV slice (zero spatial/depth TV) must relax under EV-space zero_prior
+        // rather than stalling below Adam eps=1e-6 as gain-space zero_prior did.
+        BilateralGrid flat_neg(1, W, H, L, 200, cfg, BilateralGridParameterization::ExposureChroma);
+        {
+            auto cf = flat_neg.grids().contiguous();
+            const size_t spatial = static_cast<size_t>(L) * H * W;
+            for (size_t i = 0; i < spatial; ++i)
+                cf.ptr<float>()[i] = -4.5f;
+            flat_neg.grids().copy_from(cf);
+        }
+        for (int s = 0; s < 10; ++s) {
+            flat_neg.zero_grad();
+            flat_neg.step_image(0, 10.0f);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float flat_after = flat_neg.grids().cpu().contiguous().ptr<float>()[0];
+        EXPECT_GT(flat_after, -3.0f)
+            << "EV-space zero_prior must relax uniform -4.5 EV slice toward 0 EV (got " << flat_after << ")";
+    }
+}
+
+TEST(Phase1PhotometricTest, PpispVisitOneScalarExposureInitExcludesExtremesAndHonorsMask) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training;
+
+    constexpr int h = 32;
+    constexpr int w = 32;
+
+    // 1. Midtone +1.0 EV scene with embedded pitch-black tunnel mouth (y_gt=0.005) and clipped bright
+    //    doorway (y_gt=0.99): scalar PPISP cold-start must ignore both extremes and track midtone ~+0.75 EV.
+    {
+        PPISP ppisp(100);
+        ppisp.register_frame(0, 0);
+        ppisp.finalize();
+        EXPECT_EQ(ppisp.frame_step_count(0), 0);
+
+        std::vector<float> in_h(3 * h * w, 0.20f);
+        std::vector<float> gt_h(3 * h * w, 0.40f);
+        std::vector<float> alpha_h(h * w, 1.0f);
+        std::vector<uint8_t> mask_h(h * w, 255u);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t p = static_cast<size_t>(y) * w + x;
+                if (y < 8 && x < 8) {
+                    // Pitch-black shadow/tunnel mouth -> excluded (< 0.02).
+                    for (int c = 0; c < 3; ++c)
+                        gt_h[c * h * w + p] = 0.005f;
+                } else if (y < 8 && x >= 8 && x < 16) {
+                    // Clipped bright doorway -> excluded (> 0.95).
+                    for (int c = 0; c < 3; ++c)
+                        gt_h[c * h * w + p] = 0.99f;
+                } else if (y < 8 && x >= 16 && x < 24) {
+                    // Sky mask band -> excluded in SegmentAndIgnore.
+                    mask_h[p] = 128u;
+                    for (int c = 0; c < 3; ++c)
+                        gt_h[c * h * w + p] = 0.05f;
+                } else if (y < 8 && x >= 24) {
+                    // Low-alpha hole -> excluded (< 0.80).
+                    alpha_h[p] = 0.2f;
+                    for (int c = 0; c < 3; ++c)
+                        gt_h[c * h * w + p] = 0.05f;
+                }
+            }
+        }
+        const Tensor in_t = Tensor::from_vector(in_h, {3, h, w}, Device::CUDA);
+        const Tensor gt_t = Tensor::from_vector(gt_h, {3, h, w}, Device::CUDA);
+        const Tensor alpha_t = Tensor::from_vector(alpha_h, {h, w}, Device::CUDA);
+        Tensor mask_t = Tensor::empty({h, w}, Device::CUDA, DataType::UInt8);
+        ASSERT_EQ(cudaMemcpy(mask_t.ptr<uint8_t>(), mask_h.data(), h * w, cudaMemcpyHostToDevice), cudaSuccess);
+
+        ppisp.initialize_frame_exposure_from_luminance(0, in_t, gt_t, alpha_t, mask_t, true, false);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_TRUE(ppisp.is_frame_exposure_initialized(0));
+        const float ev = ppisp.exposure_params().cpu().to_vector()[0];
+        // log2((0.405)/(0.205)) = 0.982 EV; 768 pixels -> conf = 768/(768+256) = 0.75; 0.75*0.75*0.982 ~= 0.55 EV.
+        EXPECT_GT(ev, 0.48f);
+        EXPECT_LT(ev, 0.65f);
+    }
+
+    // 2. UInt8 target matches Float32, and composite render (I_fg + (1-alpha)*I_bg) recovers
+    //    exact non-zero +1.0 EV and -1.0 EV under bg_separate (where PPISP scales fg + bg jointly).
+    {
+        PPISP ppisp_f32(100), ppisp_u8(100), ppisp_bg_pos(100), ppisp_bg_neg(100);
+        for (PPISP* p : {&ppisp_f32, &ppisp_u8, &ppisp_bg_pos, &ppisp_bg_neg}) {
+            p->register_frame(0, 0);
+            p->finalize();
+            EXPECT_FALSE(p->is_frame_exposure_initialized(0));
+        }
+
+        const Tensor in_t = Tensor::full({3, h, w}, 0.40f, Device::CUDA, DataType::Float32);
+        const Tensor gt_f32 = Tensor::full({3, h, w}, 51.0f / 255.0f, Device::CUDA, DataType::Float32);
+        Tensor gt_u8 = Tensor::empty({3, h, w}, Device::CUDA, DataType::UInt8);
+        const std::vector<uint8_t> gt_u8_h(static_cast<size_t>(3 * h * w), 51u);
+        ASSERT_EQ(cudaMemcpy(gt_u8.ptr<uint8_t>(), gt_u8_h.data(), gt_u8_h.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        const Tensor alpha_t = Tensor::full({h, w}, 1.0f, Device::CUDA, DataType::Float32);
+
+        ppisp_f32.initialize_frame_exposure_from_luminance(0, in_t, gt_f32, alpha_t);
+        ppisp_u8.initialize_frame_exposure_from_luminance(0, in_t, gt_u8, alpha_t);
+
+        // Composite render with bright skybox bg=0.90 and alpha=0.85: scene_lit = 0.85*0.25 + 0.15*0.90 = 0.3475.
+        constexpr float kSceneLit = 0.85f * 0.25f + 0.15f * 0.90f;
+        const Tensor comp_in = Tensor::full({3, h, w}, kSceneLit, Device::CUDA, DataType::Float32);
+        const Tensor gt_pos = Tensor::full({3, h, w}, 2.0f * kSceneLit, Device::CUDA, DataType::Float32);
+        const Tensor gt_neg = Tensor::full({3, h, w}, 0.5f * kSceneLit, Device::CUDA, DataType::Float32);
+        const Tensor alpha_85 = Tensor::full({h, w}, 0.85f, Device::CUDA, DataType::Float32);
+        ppisp_bg_pos.initialize_frame_exposure_from_luminance(0, comp_in, gt_pos, alpha_85);
+        ppisp_bg_neg.initialize_frame_exposure_from_luminance(0, comp_in, gt_neg, alpha_85);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const float ev_f32 = ppisp_f32.exposure_params().cpu().to_vector()[0];
+        const float ev_u8 = ppisp_u8.exposure_params().cpu().to_vector()[0];
+        const float ev_pos = ppisp_bg_pos.exposure_params().cpu().to_vector()[0];
+        const float ev_neg = ppisp_bg_neg.exposure_params().cpu().to_vector()[0];
+        EXPECT_NEAR(ev_u8, ev_f32, 1e-4f);
+        EXPECT_LT(ev_f32, -0.45f);
+        // Weight w = 0.85 * 1024 = 870.4 -> conf = 870.4 / (870.4 + 256) = 0.7727 -> 0.75 * conf * +/-1.0 ~= +/-0.57 EV.
+        EXPECT_NEAR(ev_pos, +0.57f, 0.04f);
+        EXPECT_NEAR(ev_neg, -0.57f, 0.04f);
+    }
+
+    // 3. Mid-epoch checkpoint resume (0 < step < num_frames) marks frames as initialized so
+    //    previously trained PPISP exposure is never clobbered even when step / num_frames == 0.
+    {
+        PPISP src(100);
+        src.register_frame(0, 0);
+        src.register_frame(1, 0);
+        src.register_frame(2, 0);
+        src.finalize();
+        const Tensor in_t = Tensor::full({3, h, w}, 0.25f, Device::CUDA, DataType::Float32);
+        const Tensor gt_t = Tensor::full({3, h, w}, 0.50f, Device::CUDA, DataType::Float32);
+        src.initialize_frame_exposure_from_luminance(0, in_t, gt_t);
+        src.scheduler_step(); // step_ = 1 < num_frames_ = 3
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::stringstream ss;
+        src.serialize(ss);
+
+        PPISP restored(100);
+        restored.deserialize(ss);
+        EXPECT_EQ(restored.frame_step_count(0), 0);
+        EXPECT_TRUE(restored.is_frame_exposure_initialized(0));
+        EXPECT_TRUE(restored.is_frame_exposure_initialized(1));
+        EXPECT_TRUE(restored.is_frame_exposure_initialized(2));
+        EXPECT_GT(restored.exposure_params().cpu().to_vector()[0], 0.5f);
+    }
+}

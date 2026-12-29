@@ -1755,6 +1755,31 @@ namespace geosun::splat::training::partition {
             if (s1_train_cams.empty()) {
                 return fail("Stage-1 has zero training cameras");
             }
+            const size_t s1_cam_count = s1_train_cams.size();
+            const size_t s1_total_iters = s1_params.optimization.iterations;
+            if (s1_params.optimization.bilateral_grid_active() &&
+                s1_params.optimization.exposure_correction_grid_start_iter >= 0 &&
+                s1_cam_count > 0) {
+                if (!base_params.overrides.has_optimization_key("exposure_correction_grid_start_iter")) {
+                    const size_t min_grid_start = std::min({
+                        s1_cam_count,
+                        (s1_total_iters * 10u) / 100u,
+                        s1_params.optimization.stop_refine});
+                    if (static_cast<size_t>(s1_params.optimization.exposure_correction_grid_start_iter) < min_grid_start) {
+                        s1_params.optimization.exposure_correction_grid_start_iter = static_cast<int>(min_grid_start);
+                    }
+                }
+                if (!base_params.overrides.has_optimization_key("start_refine")) {
+                    const size_t grid_start = static_cast<size_t>(s1_params.optimization.exposure_correction_grid_start_iter);
+                    const size_t min_start_refine = std::min({
+                        grid_start + (s1_cam_count + 1u) / 2u,
+                        (s1_total_iters * 14u) / 100u,
+                        s1_params.optimization.stop_refine});
+                    if (s1_params.optimization.start_refine < min_start_refine) {
+                        s1_params.optimization.start_refine = min_start_refine;
+                    }
+                }
+            }
             s1_scene.setCameras(std::move(s1_train_cams));
             s1_params.dataset.val_list_path.clear();
 

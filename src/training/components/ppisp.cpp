@@ -217,6 +217,7 @@ namespace geosun::splat::training {
                                             color_params_.ptr<float>(), crf_params_.ptr<float>(), num_cameras_,
                                             num_frames_, geosun::splat::core::getCurrentCUDAStream());
         frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
+        exposure_initialized_.assign(static_cast<size_t>(num_frames_), 0);
 
         init_color_pinv_block_diag();
     }
@@ -745,6 +746,107 @@ namespace geosun::splat::training {
             clamp_main, clamp_aux, mask_aux_lt_one);
     }
 
+    void PPISP::initialize_frame_exposure_from_luminance(
+        const int uid,
+        const geosun::splat::core::Tensor& input_rgb_chw,
+        const geosun::splat::core::Tensor& target_rgb_chw,
+        const geosun::splat::core::Tensor& alpha_hw,
+        const geosun::splat::core::Tensor& mask_hw,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore) {
+        if (!finalized_ || !is_known_frame(uid))
+            return;
+        if (!input_rgb_chw.is_valid() || input_rgb_chw.ndim() != 3 ||
+            input_rgb_chw.shape()[0] != 3 ||
+            input_rgb_chw.device() != geosun::splat::core::Device::CUDA ||
+            input_rgb_chw.dtype() != geosun::splat::core::DataType::Float32) {
+            return;
+        }
+        const int h = static_cast<int>(input_rgb_chw.shape()[1]);
+        const int w = static_cast<int>(input_rgb_chw.shape()[2]);
+        if (h <= 0 || w <= 0 ||
+            !target_rgb_chw.is_valid() || target_rgb_chw.ndim() != 3 ||
+            target_rgb_chw.shape()[0] != 3 ||
+            static_cast<int>(target_rgb_chw.shape()[1]) != h ||
+            static_cast<int>(target_rgb_chw.shape()[2]) != w ||
+            target_rgb_chw.device() != geosun::splat::core::Device::CUDA) {
+            return;
+        }
+
+        const auto in_cont = input_rgb_chw.is_contiguous() ? input_rgb_chw : input_rgb_chw.contiguous();
+        const auto tgt_cont = target_rgb_chw.is_contiguous() ? target_rgb_chw : target_rgb_chw.contiguous();
+        const float* tgt_f32 =
+            (tgt_cont.dtype() == geosun::splat::core::DataType::Float32) ? tgt_cont.ptr<float>() : nullptr;
+        const unsigned char* tgt_u8 =
+            (tgt_cont.dtype() == geosun::splat::core::DataType::UInt8) ? tgt_cont.ptr<unsigned char>() : nullptr;
+        if (!tgt_f32 && !tgt_u8)
+            return;
+
+        geosun::splat::core::Tensor alpha_cont;
+        const float* alpha_ptr = nullptr;
+        if (alpha_hw.is_valid() && alpha_hw.numel() > 0 &&
+            alpha_hw.device() == geosun::splat::core::Device::CUDA &&
+            alpha_hw.dtype() == geosun::splat::core::DataType::Float32) {
+            geosun::splat::core::Tensor a2d =
+                (alpha_hw.ndim() == 3 && alpha_hw.shape()[0] == 1) ? alpha_hw.squeeze(0) : alpha_hw;
+            if (a2d.ndim() == 2 &&
+                static_cast<int>(a2d.shape()[0]) == h &&
+                static_cast<int>(a2d.shape()[1]) == w) {
+                alpha_cont = a2d.is_contiguous() ? a2d : a2d.contiguous();
+                alpha_ptr = alpha_cont.ptr<float>();
+            }
+        }
+
+        geosun::splat::core::Tensor mask_cont;
+        const float* mask_f32 = nullptr;
+        const unsigned char* mask_u8 = nullptr;
+        if ((mask_segment_and_ignore || mask_ignore) && mask_hw.is_valid() && mask_hw.numel() > 0 &&
+            mask_hw.device() == geosun::splat::core::Device::CUDA) {
+            geosun::splat::core::Tensor m2d =
+                (mask_hw.ndim() == 3 && mask_hw.shape()[0] == 1) ? mask_hw.squeeze(0) : mask_hw;
+            if (m2d.ndim() == 2 &&
+                static_cast<int>(m2d.shape()[0]) == h &&
+                static_cast<int>(m2d.shape()[1]) == w) {
+                mask_cont = m2d.is_contiguous() ? m2d : m2d.contiguous();
+                if (mask_cont.dtype() == geosun::splat::core::DataType::Float32) {
+                    mask_f32 = mask_cont.ptr<float>();
+                } else if (mask_cont.dtype() == geosun::splat::core::DataType::UInt8 ||
+                           mask_cont.dtype() == geosun::splat::core::DataType::Bool) {
+                    mask_u8 = mask_cont.ptr<unsigned char>();
+                }
+            }
+        }
+
+        const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
+        if (!init_scratch_.is_valid() || init_scratch_.numel() != 2) {
+            init_scratch_ = geosun::splat::core::Tensor::empty(
+                {2}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+        }
+        init_scratch_.sync_to_stream(stream);
+        exposure_params_.sync_to_stream(stream);
+        in_cont.sync_to_stream(stream);
+        tgt_cont.sync_to_stream(stream);
+        if (alpha_cont.is_valid())
+            alpha_cont.sync_to_stream(stream);
+        if (mask_cont.is_valid())
+            mask_cont.sync_to_stream(stream);
+
+        const int frame_idx = translate_frame(uid);
+        kernels::launch_ppisp_init_frame_exposure_from_luminance(
+            exposure_params_.ptr<float>() + frame_idx,
+            init_scratch_.ptr<float>(),
+            in_cont.ptr<float>(), tgt_f32, tgt_u8,
+            alpha_ptr, mask_f32, mask_u8,
+            mask_segment_and_ignore, mask_ignore,
+            h, w, stream);
+        init_scratch_.set_stream(stream);
+        exposure_params_.set_stream(stream);
+        if (exposure_initialized_.size() != static_cast<size_t>(num_frames_)) {
+            exposure_initialized_.assign(static_cast<size_t>(num_frames_), 0);
+        }
+        exposure_initialized_[static_cast<size_t>(frame_idx)] = 1;
+    }
+
     namespace {
         // Smooth L1 loss (Huber loss): 0.5*x^2/beta if |x| < beta, else |x| - 0.5*beta
         inline float smooth_l1(float x, float beta) {
@@ -958,6 +1060,10 @@ namespace geosun::splat::training {
                 frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
             }
             const int64_t fstep = frame_steps_[static_cast<size_t>(frame_idx)]++;
+            if (exposure_initialized_.size() != static_cast<size_t>(num_frames_)) {
+                exposure_initialized_.assign(static_cast<size_t>(num_frames_), 0);
+            }
+            exposure_initialized_[static_cast<size_t>(frame_idx)] = 1;
             const float f_bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, fstep + 1)));
             const float f_bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(config_.beta2, fstep + 1)));
             const double frame_lr_scale = std::clamp(static_cast<double>(num_frames_) / 50.0, 1.0, 10.0);
@@ -986,6 +1092,7 @@ namespace geosun::splat::training {
             {color_params_.ptr<float>(), color_exp_avg_.ptr<float>(), color_exp_avg_sq_.ptr<float>(),
              col_g, static_cast<int>(color_params_.numel()), zero_grad_after ? col_g : nullptr},
             {}, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);
+        exposure_initialized_.assign(static_cast<size_t>(num_frames_), 1);
     }
 
     void PPISP::zero_grad() {
@@ -1229,6 +1336,7 @@ namespace geosun::splat::training {
         color_grad_.zero_();
         step_ = 0;
         frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
+        exposure_initialized_.assign(static_cast<size_t>(num_frames_), 1);
         current_lr_ = config_.warmup_steps > 0
                           ? initial_lr_ * config_.warmup_start_factor
                           : initial_lr_;
@@ -1412,6 +1520,7 @@ namespace geosun::splat::training {
 
         init_color_pinv_block_diag();
         frame_steps_.assign(static_cast<size_t>(num_frames), std::max<int64_t>(0, step / std::max(1, num_frames)));
+        exposure_initialized_.assign(static_cast<size_t>(num_frames), step > 0 ? uint8_t{1} : uint8_t{0});
         finalized_ = true;
     }
 
@@ -1428,6 +1537,7 @@ namespace geosun::splat::training {
         std::swap(color_grad_, loaded.color_grad_);
         std::swap(crf_params_, loaded.crf_params_);
         std::swap(vig_reg_loss_, loaded.vig_reg_loss_);
+        std::swap(init_scratch_, loaded.init_scratch_);
         std::swap(config_, loaded.config_);
         std::swap(step_, loaded.step_);
         std::swap(current_lr_, loaded.current_lr_);
@@ -1440,6 +1550,7 @@ namespace geosun::splat::training {
         uid_to_camera_id_.swap(loaded.uid_to_camera_id_);
         std::swap(finalized_, loaded.finalized_);
         std::swap(frame_steps_, loaded.frame_steps_);
+        std::swap(exposure_initialized_, loaded.exposure_initialized_);
     }
 
     void PPISP::serialize_inference(std::ostream& os) const {

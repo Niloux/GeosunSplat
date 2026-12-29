@@ -1096,4 +1096,140 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP init kernel launch failed");
     }
 
+    __global__ void ppisp_init_frame_exposure_accum_kernel(
+        float* __restrict__ scratch_2,
+        const float* __restrict__ input_rgb_chw,
+        const float* __restrict__ target_f32_chw,
+        const unsigned char* __restrict__ target_u8_chw,
+        const float* __restrict__ alpha_hw,
+        const float* __restrict__ mask_f32_hw,
+        const unsigned char* __restrict__ mask_u8_hw,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore,
+        const int hw) {
+        using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
+        __shared__ typename BlockReduce::TempStorage temp_w;
+        __shared__ typename BlockReduce::TempStorage temp_ev;
+
+        float local_w = 0.0f;
+        float local_ev = 0.0f;
+        const int stride = gridDim.x * blockDim.x;
+        for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < hw; idx += stride) {
+            if (mask_segment_and_ignore) {
+                if (mask_f32_hw != nullptr) {
+                    if (!(mask_f32_hw[idx] > kMaskKeepMin))
+                        continue;
+                } else if (mask_u8_hw != nullptr) {
+                    if (!(static_cast<float>(mask_u8_hw[idx]) > static_cast<float>(kMaskKeepByteMin)))
+                        continue;
+                }
+            } else if (mask_ignore) {
+                if (mask_f32_hw != nullptr) {
+                    if (!(mask_f32_hw[idx] > 0.5f))
+                        continue;
+                } else if (mask_u8_hw != nullptr) {
+                    if (mask_u8_hw[idx] == 0u)
+                        continue;
+                }
+            }
+
+            float alpha = 1.0f;
+            if (alpha_hw != nullptr) {
+                alpha = alpha_hw[idx];
+                if (!isfinite(alpha) || alpha < 0.80f)
+                    continue;
+                alpha = fminf(1.0f, alpha);
+            }
+
+            const float ir = input_rgb_chw[0 * hw + idx];
+            const float ig = input_rgb_chw[1 * hw + idx];
+            const float ib = input_rgb_chw[2 * hw + idx];
+            if (!isfinite(ir) || !isfinite(ig) || !isfinite(ib))
+                continue;
+            const float y_in = fmaxf(0.0f, 0.2126f * ir + 0.7152f * ig + 0.0722f * ib);
+            if (y_in < 0.01f)
+                continue;
+
+            float tr = 0.0f, tg = 0.0f, tb = 0.0f;
+            if (target_f32_chw != nullptr) {
+                tr = target_f32_chw[0 * hw + idx];
+                tg = target_f32_chw[1 * hw + idx];
+                tb = target_f32_chw[2 * hw + idx];
+            } else if (target_u8_chw != nullptr) {
+                constexpr float kInv255 = 1.0f / 255.0f;
+                tr = static_cast<float>(target_u8_chw[0 * hw + idx]) * kInv255;
+                tg = static_cast<float>(target_u8_chw[1 * hw + idx]) * kInv255;
+                tb = static_cast<float>(target_u8_chw[2 * hw + idx]) * kInv255;
+            } else {
+                continue;
+            }
+            if (!isfinite(tr) || !isfinite(tg) || !isfinite(tb))
+                continue;
+
+            const float y_gt = fmaxf(0.0f, 0.2126f * tr + 0.7152f * tg + 0.0722f * tb);
+            // Exclude pitch-black shadows/tunnels and right-censored clipped doorways so global
+            // scalar PPISP exposure anchors on well-exposed midtones. Because PPISP multiplies
+            // the full post-background composite (I_fg + (1 - alpha) * I_bg), comparing y_gt
+            // directly against y_in of the composite render is exact for all alpha.
+            if (y_gt < 0.02f || y_gt > 0.95f)
+                continue;
+
+            constexpr float kEps = 0.005f;
+            const float pix_ev = fminf(fmaxf(log2f((y_gt + kEps) / (y_in + kEps)), -4.0f), 4.0f);
+            local_w += alpha;
+            local_ev += alpha * pix_ev;
+        }
+
+        const float block_w = BlockReduce(temp_w).Sum(local_w);
+        const float block_ev = BlockReduce(temp_ev).Sum(local_ev);
+        if (threadIdx.x == 0 && block_w > 0.0f) {
+            atomicAdd(&scratch_2[0], block_w);
+            atomicAdd(&scratch_2[1], block_ev);
+        }
+    }
+
+    __global__ void ppisp_init_frame_exposure_finalize_kernel(
+        float* __restrict__ exposure_slot,
+        const float* __restrict__ scratch_2) {
+        if (threadIdx.x != 0 || blockIdx.x != 0)
+            return;
+        const float w = scratch_2[0];
+        if (!(w > 64.0f) || !isfinite(w))
+            return;
+        const float mean_ev = scratch_2[1] / w;
+        constexpr float kSupportHalf = 256.0f;
+        const float conf = w / (w + kSupportHalf);
+        const float ev = 0.75f * conf * mean_ev;
+        if (isfinite(ev)) {
+            exposure_slot[0] = fminf(fmaxf(ev, -2.5f), 2.5f);
+        }
+    }
+
+    void launch_ppisp_init_frame_exposure_from_luminance(
+        float* exposure_slot,
+        float* scratch_2,
+        const float* input_rgb_chw,
+        const float* target_f32_chw,
+        const unsigned char* target_u8_chw,
+        const float* alpha_hw,
+        const float* mask_f32_hw,
+        const unsigned char* mask_u8_hw,
+        const bool mask_segment_and_ignore,
+        const bool mask_ignore,
+        const int h, const int w,
+        cudaStream_t stream) {
+        assert(exposure_slot != nullptr && scratch_2 != nullptr && input_rgb_chw != nullptr);
+        assert(h > 0 && w > 0);
+        stream = resolve_stream(stream);
+        LFS_CUDA_CHECK(cudaMemsetAsync(scratch_2, 0, size_t{2} * sizeof(float), stream));
+        const int hw = h * w;
+        const int blocks = std::min(divUp(hw, PPISP_BLOCK_SIZE), 512);
+        ppisp_init_frame_exposure_accum_kernel<<<blocks, PPISP_BLOCK_SIZE, 0, stream>>>(
+            scratch_2, input_rgb_chw, target_f32_chw, target_u8_chw, alpha_hw,
+            mask_f32_hw, mask_u8_hw, mask_segment_and_ignore, mask_ignore, hw);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP init frame exposure accum kernel launch failed");
+        ppisp_init_frame_exposure_finalize_kernel<<<1, 1, 0, stream>>>(exposure_slot, scratch_2);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP init frame exposure finalize kernel launch failed");
+    }
+
 } // namespace geosun::splat::training::kernels

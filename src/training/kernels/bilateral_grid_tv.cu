@@ -246,6 +246,11 @@ namespace geosun::splat::training::kernels {
     constexpr float kEvRangeSoftMin = -6.0f;
     constexpr float kEvRangeSoftMax = 4.0f;
     constexpr float kEvRangeBarrierWeight = 0.25f;
+    // Second-order EV curvature weight along depth axis L (ci == 0, L >= 3), applied to both
+    // per-frame BilateralGrid and shared CameraLightGrid (both ExposureChroma over log-depth L).
+    // Zero on constant or monotonic near-to-far exposure ramps (e.g., tunnel/doorway boundaries),
+    // while penalizing non-monotonic mid-depth notches in raw EV space without 2^ev gradient collapse.
+    constexpr float kEvDepthCurvatureWeight = 0.75f;
 
     __device__ __forceinline__ float ev_to_tv_coord(const float ev) {
         if (ev > kGainEvCeil) {
@@ -297,6 +302,7 @@ namespace geosun::splat::training::kernels {
         const float inv_x = (W > 1) ? (1.0f / static_cast<float>(L * H * (W - 1))) : 0.0f;
         const float inv_y = (H > 1) ? (1.0f / static_cast<float>(L * (H - 1) * W)) : 0.0f;
         const float inv_z = (L > 1) ? (z_weight / static_cast<float>((L - 1) * H * W)) : 0.0f;
+        const float inv_zz = (L > 2) ? (kEvDepthCurvatureWeight / static_cast<float>((L - 2) * H * W)) : 0.0f;
         const float inv_cell = 1.0f / static_cast<float>(L * H * W);
         const float inv_0 = (zero_prior_rel_weight > 0.0f)
                                 ? (zero_prior_rel_weight * inv_cell)
@@ -333,14 +339,22 @@ namespace geosun::splat::training::kernels {
                     const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
                     local_sum += charbonnier(val - val0, eps) * inv_z;
                 }
-                if (inv_0 > 0.0f) {
-                    local_sum += charbonnier(val, eps) * inv_0;
-                }
                 if (ci == 0) {
+                    if (inv_0 > 0.0f) {
+                        local_sum += charbonnier(raw_val, eps) * inv_0;
+                    }
+                    if (L > 2 && li > 0 && li < L - 1) {
+                        const float prev = load_cs(&grids[cell_idx - W * H]);
+                        const float next = load_cs(&grids[cell_idx + W * H]);
+                        const float curv = prev - 2.0f * raw_val + next;
+                        local_sum += 0.5f * curv * curv * inv_zz;
+                    }
                     const float excess = ev_range_excess(raw_val);
                     if (excess != 0.0f) {
                         local_sum += 0.5f * kEvRangeBarrierWeight * excess * excess * inv_cell;
                     }
+                } else if (inv_0 > 0.0f) {
+                    local_sum += charbonnier(val, eps) * inv_0;
                 }
             }
         }
@@ -374,10 +388,12 @@ namespace geosun::splat::training::kernels {
         const float sx = (W > 1) ? (s / static_cast<float>(L * H * (W - 1))) : 0.0f;
         const float sy = (H > 1) ? (s / static_cast<float>(L * (H - 1) * W)) : 0.0f;
         const float sz = (L > 1) ? (s * z_weight / static_cast<float>((L - 1) * H * W)) : 0.0f;
+        const float s_zz = (L > 2) ? (s * kEvDepthCurvatureWeight / static_cast<float>((L - 2) * H * W)) : 0.0f;
         const float s_cell = s / static_cast<float>(L * H * W);
         const float s0 = (zero_prior_rel_weight > 0.0f)
                              ? (s * zero_prior_rel_weight / static_cast<float>(L * H * W))
                              : 0.0f;
+        const int plane = W * H;
 
         for (int ci = 0; ci < C; ++ci) {
             int cell_idx = (((ni * C + ci) * L + li) * H + hi) * W + wi;
@@ -405,25 +421,46 @@ namespace geosun::splat::training::kernels {
                 const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
                 g_acc += charbonnier_grad(val - val0, eps) * sy;
             }
+            float raw_zm1 = 0.0f;
+            float raw_zp1 = 0.0f;
             if (L > 1 && li > 0) {
-                const float raw0 = load_ro(&grids[cell_idx - W * H]);
-                const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                raw_zm1 = load_ro(&grids[cell_idx - plane]);
+                const float val0 = (ci == 0) ? ev_to_tv_coord(raw_zm1) : raw_zm1;
                 g_acc += charbonnier_grad(val - val0, eps) * sz;
             }
             if (L > 1 && li < L - 1) {
-                const float raw0 = load_ro(&grids[cell_idx + W * H]);
-                const float val0 = (ci == 0) ? ev_to_tv_coord(raw0) : raw0;
+                raw_zp1 = load_ro(&grids[cell_idx + plane]);
+                const float val0 = (ci == 0) ? ev_to_tv_coord(raw_zp1) : raw_zp1;
                 g_acc += charbonnier_grad(val - val0, eps) * sz;
-            }
-            if (s0 > 0.0f) {
-                g_acc += charbonnier_grad(val, eps) * s0;
             }
 
             if (ci == 0) {
+                float ev_direct_grad = 0.0f;
+                if (s0 > 0.0f) {
+                    ev_direct_grad += charbonnier_grad(raw_val, eps) * s0;
+                }
+                if (L > 2) {
+                    if (li >= 2) {
+                        const float vm2 = load_ro(&grids[cell_idx - 2 * plane]);
+                        ev_direct_grad += (vm2 - 2.0f * raw_zm1 + raw_val) * s_zz;
+                    }
+                    if (li >= 1 && li <= L - 2) {
+                        ev_direct_grad += -2.0f * (raw_zm1 - 2.0f * raw_val + raw_zp1) * s_zz;
+                    }
+                    if (li <= L - 3) {
+                        const float vp2 = load_ro(&grids[cell_idx + 2 * plane]);
+                        ev_direct_grad += (raw_val - 2.0f * raw_zp1 + vp2) * s_zz;
+                    }
+                }
                 const float excess = ev_range_excess(raw_val);
-                const float range_grad = (excess != 0.0f) ? (kEvRangeBarrierWeight * excess * s_cell) : 0.0f;
-                grad_grids[cell_idx] += g_acc * ev_to_tv_deriv(raw_val) + range_grad;
+                if (excess != 0.0f) {
+                    ev_direct_grad += kEvRangeBarrierWeight * excess * s_cell;
+                }
+                grad_grids[cell_idx] += g_acc * ev_to_tv_deriv(raw_val) + ev_direct_grad;
             } else {
+                if (s0 > 0.0f) {
+                    g_acc += charbonnier_grad(val, eps) * s0;
+                }
                 grad_grids[cell_idx] += g_acc;
             }
         }

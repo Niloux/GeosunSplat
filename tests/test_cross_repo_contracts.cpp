@@ -471,6 +471,28 @@ namespace {
             EXPECT_TRUE(params.optimization.validate().empty()) << params.optimization.validate();
         }
 
+        // 1d. Large camera counts (>= 8% of iterations) cap grid_start at 5% so BilateralGrid keeps
+        //     a positive warmup window before start_refine (capped at 8%).
+        {
+            TrainingParameters params;
+            params.optimization = OptimizationParameters::mrnf_defaults();
+            params.optimization.iterations = 40000;
+            params.overrides.optimization_json = R"({"iterations": 40000})";
+
+            geosun::splat::io::SceneBundle bundle;
+            bundle.flags = geosun::splat::io::SceneBundle::kFlagHasSupervision;
+            bundle.registered_images = 6000;
+            bundle.geom_point_count = 10000000;
+
+            geosun::splat::io::ScenePolicyOptions opts;
+            opts.vram_gb_override = 24.0;
+            ASSERT_TRUE(geosun::splat::io::apply_scene_bundle_policy(params, bundle, opts).has_value());
+            EXPECT_EQ(params.optimization.exposure_correction_grid_start_iter, 2000);
+            EXPECT_EQ(params.optimization.start_refine, 3200u);
+            EXPECT_LT(static_cast<size_t>(params.optimization.exposure_correction_grid_start_iter),
+                      params.optimization.start_refine);
+        }
+
         // 2. 24 GiB VRAM + 296 images + 800k geom points -> iterations == 21000, max_cap == 2400000.
         {
             TrainingParameters params;

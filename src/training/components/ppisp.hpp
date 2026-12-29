@@ -185,6 +185,41 @@ namespace geosun::splat::training {
                                     bool accum_vignetting = true,
                                     bool mask_aux_lt_one = false);
 
+        /// Visit-1 closed-form scalar exposure initialization for one frame from midtone luminance
+        /// of the pre-PPISP composite render (already including background when bg_separate is active).
+        void initialize_frame_exposure_from_luminance(
+            int uid,
+            const geosun::splat::core::Tensor& input_rgb_chw,
+            const geosun::splat::core::Tensor& target_rgb_chw,
+            const geosun::splat::core::Tensor& alpha_hw = {},
+            const geosun::splat::core::Tensor& mask_hw = {},
+            bool mask_segment_and_ignore = false,
+            bool mask_ignore = false);
+
+        [[nodiscard]] bool is_frame_exposure_initialized(const int uid) const {
+            if (!finalized_)
+                return true;
+            const auto it = uid_to_frame_idx_.find(uid);
+            if (it == uid_to_frame_idx_.end())
+                return true;
+            const int frame_idx = it->second;
+            if (frame_idx < 0 || static_cast<size_t>(frame_idx) >= exposure_initialized_.size())
+                return true;
+            return exposure_initialized_[static_cast<size_t>(frame_idx)] != 0;
+        }
+
+        [[nodiscard]] int64_t frame_step_count(const int uid) const {
+            if (!finalized_)
+                return 0;
+            const auto it = uid_to_frame_idx_.find(uid);
+            if (it == uid_to_frame_idx_.end())
+                return 0;
+            const int frame_idx = it->second;
+            if (frame_idx < 0 || static_cast<size_t>(frame_idx) >= frame_steps_.size())
+                return 0;
+            return frame_steps_[static_cast<size_t>(frame_idx)];
+        }
+
         /// Compute regularization loss (returns GPU tensor for async accumulation)
         geosun::splat::core::Tensor reg_loss_gpu();
 
@@ -312,6 +347,8 @@ namespace geosun::splat::training {
 
         // Persistent GPU scalar for the fused regulariser.
         geosun::splat::core::Tensor vig_reg_loss_;
+        // Lazy [2] CUDA float32 scratch for visit-1 scalar exposure initialization.
+        geosun::splat::core::Tensor init_scratch_;
 
         Config config_;
         int64_t step_ = 0;
@@ -331,6 +368,7 @@ namespace geosun::splat::training {
         geosun::splat::core::Tensor color_pinv_block_diag_;
 
         std::vector<int64_t> frame_steps_;
+        std::vector<uint8_t> exposure_initialized_;
     };
 
 } // namespace geosun::splat::training

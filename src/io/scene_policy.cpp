@@ -244,6 +244,23 @@ namespace geosun::splat::io {
         }
 
         if (options.apply_adaptive_schedule &&
+            !params.overrides.has_optimization_key("exposure_correction_grid_start_iter") &&
+            opt.bilateral_grid_active() &&
+            opt.exposure_correction_grid_start_iter >= 0 &&
+            train_images > 0) {
+            // Give PPISP and base SH0 up to one full camera epoch (capped at 5% of iterations so
+            // start_refine's 8% cap always preserves a >=3% BilateralGrid warmup gap) before
+            // activating per-frame BilateralGrid.
+            const size_t min_grid_start = std::min({
+                train_images,
+                (target_iters * 5u) / 100u,
+                opt.stop_refine});
+            if (static_cast<size_t>(opt.exposure_correction_grid_start_iter) < min_grid_start) {
+                opt.exposure_correction_grid_start_iter = static_cast<int>(min_grid_start);
+            }
+        }
+
+        if (options.apply_adaptive_schedule &&
             !params.overrides.has_optimization_key("start_refine") &&
             opt.bilateral_grid_active() &&
             train_images > 0) {

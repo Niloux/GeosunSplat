@@ -1571,6 +1571,10 @@ namespace geosun::splat::training {
                                 buf.set_stream(stream);
                             };
 
+                            const bool need_ppisp_cold_init =
+                                ppisp_on && !ppisp_frozen_ && !appearance_settlement_active_ &&
+                                ppisp_->is_known_frame(cam->uid()) &&
+                                !ppisp_->is_frame_exposure_initialized(cam->uid());
                             const bool need_cold_init =
                                 grid_active_this_iter && !bilateral_grid_frozen_ &&
                                 bilateral_grid_->image_step_count(bilat_frame_slot) == 0;
@@ -1606,6 +1610,21 @@ namespace geosun::splat::training {
                                 }
                             } else {
                                 fg_base = output.image;
+                            }
+
+                            if (need_ppisp_cold_init) {
+                                nvtxRangePush("ppisp_cold_start_init");
+                                const bool init_seg_ign =
+                                    use_mask &&
+                                    step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore;
+                                const bool init_ign_only =
+                                    use_mask &&
+                                    step_params.mask_mode == geosun::splat::core::param::MaskMode::Ignore;
+                                ppisp_->initialize_frame_exposure_from_luminance(
+                                    cam->uid(), output.image, gt_tile, output.alpha,
+                                    use_mask ? mask_tile : geosun::splat::core::Tensor{},
+                                    init_seg_ign, init_ign_only);
+                                nvtxRangePop();
                             }
 
                             if (need_cold_init) {

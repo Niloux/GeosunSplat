@@ -87,4 +87,20 @@ namespace geosun::splat::training::kernels {
     void launch_ppisp_init_identity(float* exposure, float* vignetting, float* color, float* crf, int num_cameras,
                                     int num_frames, cudaStream_t stream = nullptr);
 
+    // Visit-1 closed-form scalar exposure initialization for one PPISP frame from midtone luminance
+    // of the pre-PPISP composite render (which already includes background under bg_separate).
+    void launch_ppisp_init_frame_exposure_from_luminance(
+        float* exposure_slot,
+        float* scratch_2,
+        const float* input_rgb_chw,
+        const float* target_f32_chw,
+        const unsigned char* target_u8_chw,
+        const float* alpha_hw,
+        const float* mask_f32_hw,
+        const unsigned char* mask_u8_hw,
+        bool mask_segment_and_ignore,
+        bool mask_ignore,
+        int h, int w,
+        cudaStream_t stream = nullptr);
+
 } // namespace geosun::splat::training::kernels

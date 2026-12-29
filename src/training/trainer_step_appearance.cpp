@@ -148,13 +148,13 @@ namespace geosun::splat::training {
                 std::max(8.0, static_cast<double>(schedule_iters) / static_cast<double>(n_train));
             config.per_image_adam = true;
             config.charbonnier_tv = true;
-            config.zero_prior_weight = 0.003f;
+            config.zero_prior_weight = 0.012f;
             config.beta1 = 0.7;
             config.beta2 = 0.85;
             config.eps = 1e-6;
             config.warmup_steps = 0;
             config.final_lr_factor = 0.05;
-            config.lr = std::clamp(0.45 * (50.0 / v_est), 0.05, 0.55);
+            config.lr = std::clamp(0.20 * (50.0 / v_est), 0.05, 0.25);
 
             bilateral_grid_ = std::make_unique<BilateralGrid>(
                 camera_slots,
