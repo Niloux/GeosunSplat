@@ -134,4 +134,37 @@ namespace geosun::splat::core {
                                                     std::string& error,
                                                     int zstd_level = 1);
 
+    // Lossless RLE mask format (.gsmk, gsmk_rle_v1) matching upstream GeosunPre:
+    // 8-byte magic + LE uint32 width + LE uint32 height + LE uint32 runs ((len << 8) | value).
+    inline constexpr std::array<std::uint8_t, 8> kGsmkMagic{
+        'G', 'S', 'M', 'K', '\0', '\0', '\0', '\1'};
+    inline constexpr std::size_t kGsmkHeaderBytes = 16;
+    inline constexpr std::uint32_t kGsmkMaxDim = 65536u;
+    inline constexpr std::uint64_t kGsmkMaxPixels = 1ULL << 30;
+
+    struct GsmkHeader {
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    };
+
+    [[nodiscard]] inline bool is_gsmk_mask(const std::span<const std::uint8_t> data) noexcept {
+        return data.size() >= kGsmkMagic.size() &&
+               std::equal(kGsmkMagic.begin(), kGsmkMagic.end(), data.begin());
+    }
+
+    LFS_CORE_API bool parse_gsmk_header(const std::uint8_t* data, std::size_t size,
+                                        GsmkHeader& out_header, std::string& error);
+
+    LFS_CORE_API bool probe_gsmk_mask(const std::filesystem::path& path,
+                                      GsmkHeader& out_header, std::string& error);
+
+    LFS_CORE_API bool decode_gsmk_mask_u8(const std::uint8_t* data, std::size_t size,
+                                          std::vector<std::uint8_t>& out_u8,
+                                          GsmkHeader& out_header, std::string& error);
+
+    LFS_CORE_API bool encode_gsmk_mask_u8(const std::uint8_t* mask_u8,
+                                          std::uint32_t width, std::uint32_t height,
+                                          std::vector<std::uint8_t>& out_bytes,
+                                          std::string& error);
+
 } // namespace geosun::splat::core

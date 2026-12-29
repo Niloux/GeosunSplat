@@ -4209,6 +4209,21 @@ namespace geosun::splat::io {
                                 };
                                 mask_tensor = geosun::splat::core::cuda::normalize_mask_bytes(
                                     decode_raw_pixel_cache(bytes, decode_stream_, upload_fn));
+                            } else if (geosun::splat::core::is_gsmk_mask(bytes)) {
+                                geosun::splat::core::GsmkHeader hdr{};
+                                std::vector<uint8_t> mask_u8;
+                                std::string decode_err;
+                                if (!geosun::splat::core::decode_gsmk_mask_u8(
+                                        bytes.data(), bytes.size(), mask_u8, hdr, decode_err)) {
+                                    throw std::runtime_error("Failed to decode cached GSMK mask: " + decode_err);
+                                }
+                                auto uploaded = upload_bytes_pinned_async(
+                                    mask_u8.data(), mask_u8.size(),
+                                    geosun::splat::core::TensorShape(
+                                        {static_cast<size_t>(hdr.height), static_cast<size_t>(hdr.width)}),
+                                    geosun::splat::core::DataType::UInt8,
+                                    decode_stream_);
+                                mask_tensor = geosun::splat::core::cuda::normalize_mask_bytes(uploaded);
                             } else if (is_lossless_sidecar_cache(bytes)) {
                                 // UINT8 sidecars decode to raw bytes; UINT16 sidecars (16-bit alpha)
                                 // decode to normalized Float32.
@@ -4429,6 +4444,21 @@ namespace geosun::splat::io {
                                 };
                                 mask_tensor = geosun::splat::core::cuda::normalize_mask_bytes(
                                     decode_raw_pixel_cache(bytes, sidecar_stream, upload_fn));
+                            } else if (geosun::splat::core::is_gsmk_mask(bytes)) {
+                                geosun::splat::core::GsmkHeader hdr{};
+                                std::vector<uint8_t> mask_u8;
+                                std::string decode_err;
+                                if (!geosun::splat::core::decode_gsmk_mask_u8(
+                                        bytes.data(), bytes.size(), mask_u8, hdr, decode_err)) {
+                                    throw std::runtime_error("Failed to decode cached GSMK mask: " + decode_err);
+                                }
+                                auto uploaded = upload_bytes_pinned_async(
+                                    mask_u8.data(), mask_u8.size(),
+                                    geosun::splat::core::TensorShape(
+                                        {static_cast<size_t>(hdr.height), static_cast<size_t>(hdr.width)}),
+                                    geosun::splat::core::DataType::UInt8,
+                                    sidecar_stream);
+                                mask_tensor = geosun::splat::core::cuda::normalize_mask_bytes(uploaded);
                             } else if (is_lossless_sidecar_cache(bytes)) {
                                 auto raw = decode_lossless_sidecar_to_gpu(
                                     bytes, sidecar_stream, false, true, !item.alpha_is_transparency,
@@ -4652,13 +4682,53 @@ namespace geosun::splat::io {
                         }
                     }
 
+                    std::vector<uint8_t> gsmk_passthrough;
                     if (!used_gpu && item.is_mask) {
-                        auto mask_params = item.params;
-                        mask_params.cuda_stream = aux_stream;
-                        mask_params.resize_factor = item.mask_source_promise ? 1 : item.params.resize_factor;
-                        mask_params.max_width = item.mask_source_promise ? 0 : item.params.max_width;
-                        aux_tensor = load_mask_image_cpu_decoded(item.path, mask_params).squeeze(0);
-                        used_gpu = true;
+                        const bool is_gsmk_sidecar =
+                            (extension == ".gsmk") ||
+                            (!item.raw_bytes.empty() && geosun::splat::core::is_gsmk_mask(item.raw_bytes));
+                        if (is_gsmk_sidecar) {
+                            std::vector<uint8_t> gsmk_bytes =
+                                !item.raw_bytes.empty() ? std::move(item.raw_bytes) : read_file(item.path);
+                            item.raw_bytes.clear();
+                            item.raw_bytes.shrink_to_fit();
+                            geosun::splat::core::GsmkHeader hdr{};
+                            std::vector<uint8_t> mask_u8;
+                            std::string decode_err;
+                            if (!geosun::splat::core::decode_gsmk_mask_u8(
+                                    gsmk_bytes.data(), gsmk_bytes.size(), mask_u8, hdr, decode_err)) {
+                                throw std::runtime_error("Failed to decode GSMK mask: " + decode_err);
+                            }
+                            const int src_w = static_cast<int>(hdr.width);
+                            const int src_h = static_cast<int>(hdr.height);
+                            const geosun::splat::core::TensorShape shape(
+                                {static_cast<size_t>(src_h), static_cast<size_t>(src_w)});
+                            auto gpu_u8 = upload_bytes_pinned_async(
+                                mask_u8.data(), mask_u8.size(), shape,
+                                geosun::splat::core::DataType::UInt8, aux_stream);
+                            const auto [target_w, target_h] = sidecar_target_size(item, src_w, src_h);
+                            if (item.mask_source_promise) {
+                                aux_tensor = geosun::splat::core::cuda::normalize_mask_bytes(gpu_u8);
+                                if (target_w == src_w && target_h == src_h) {
+                                    gsmk_passthrough = std::move(gsmk_bytes);
+                                }
+                            } else if (target_w != src_w || target_h != src_h) {
+                                aux_tensor = item.params.mask_nearest
+                                                 ? geosun::splat::core::resize_mask_nearest(gpu_u8, target_h, target_w, aux_stream)
+                                                 : geosun::splat::core::lanczos_resize_grayscale(gpu_u8, target_h, target_w, 2, aux_stream, true);
+                            } else {
+                                aux_tensor = geosun::splat::core::cuda::normalize_mask_bytes(gpu_u8);
+                                gsmk_passthrough = std::move(gsmk_bytes);
+                            }
+                            used_gpu = true;
+                        } else {
+                            auto mask_params = item.params;
+                            mask_params.cuda_stream = aux_stream;
+                            mask_params.resize_factor = item.mask_source_promise ? 1 : item.params.resize_factor;
+                            mask_params.max_width = item.mask_source_promise ? 0 : item.params.max_width;
+                            aux_tensor = load_mask_image_cpu_decoded(item.path, mask_params).squeeze(0);
+                            used_gpu = true;
+                        }
                     }
                     if (item.mask_source_promise && used_gpu) {
                         if (!aux_tensor.is_valid() || aux_tensor.ndim() != 2)
@@ -4881,9 +4951,15 @@ namespace geosun::splat::io {
                         }
                     } else if (item.is_mask && decoder) {
                         try {
-                            auto sidecar_bytes = encode_grayscale_to_lossless_sidecar(mask_bytes, aux_stream, true);
-                            put_in_jpeg_cache(item.cache_key,
-                                              std::make_shared<std::vector<uint8_t>>(std::move(sidecar_bytes)));
+                            if (!gsmk_passthrough.empty()) {
+                                put_in_jpeg_cache(
+                                    item.cache_key,
+                                    std::make_shared<std::vector<uint8_t>>(std::move(gsmk_passthrough)));
+                            } else {
+                                auto sidecar_bytes = encode_grayscale_to_lossless_sidecar(mask_bytes, aux_stream, true);
+                                put_in_jpeg_cache(item.cache_key,
+                                                  std::make_shared<std::vector<uint8_t>>(std::move(sidecar_bytes)));
+                            }
                         } catch (...) {
                             LOG_DEBUG("[PipelinedImageLoader] Mask cache encode skipped for {}: {}",
                                       geosun::splat::core::path_to_utf8(item.path),

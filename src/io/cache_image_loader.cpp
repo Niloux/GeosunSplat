@@ -7,6 +7,7 @@
 #include "core/cuda/mask_normalization.hpp"
 #include "core/cuda_device.hpp"
 #include "core/image_io.hpp"
+#include "core/supervision_map.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
@@ -389,15 +390,69 @@ namespace geosun::splat::io {
         return upload_rgb_image(owned.get(), width, height, channels, params);
     }
 
+    namespace {
+        geosun::splat::core::Tensor upload_and_resize_mask_bytes(
+            const geosun::splat::core::Tensor& cpu, const int width, const int height,
+            const LoadParams& params, const cudaStream_t stream) {
+            const auto bytes = cpu.to(geosun::splat::core::Device::CUDA, stream);
+            const auto [target_w, target_h] =
+                geosun::splat::core::resized_image_dimensions(width, height, params.resize_factor, params.max_width);
+            geosun::splat::core::Tensor mask;
+            if (target_w == width && target_h == height) {
+                mask = geosun::splat::core::cuda::normalize_mask_bytes(bytes);
+            } else if (params.mask_nearest) {
+                mask = geosun::splat::core::resize_mask_nearest(bytes, target_h, target_w, stream);
+            } else {
+                mask = geosun::splat::core::lanczos_resize_grayscale(bytes, target_h, target_w, 2, stream, true);
+            }
+            synchronize_decode_stream(stream);
+            mask.set_stream(geosun::splat::core::getCurrentCUDAStream());
+            return mask.unsqueeze(0);
+        }
+
+        geosun::splat::core::Tensor decode_gsmk_mask_bytes_to_gpu(
+            const std::uint8_t* const raw_data, const std::size_t raw_size,
+            const std::filesystem::path& path, const LoadParams& params) {
+            using namespace geosun::splat::core;
+            const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
+            const CUDAStreamGuard guard(stream);
+            GsmkHeader hdr{};
+            std::vector<std::uint8_t> mask_u8;
+            std::string err;
+            if (!decode_gsmk_mask_u8(raw_data, raw_size, mask_u8, hdr, err))
+                throw std::runtime_error("Failed to decode GSMK mask '" + path_to_utf8(path) + "': " + err);
+            const int width = static_cast<int>(hdr.width);
+            const int height = static_cast<int>(hdr.height);
+            auto cpu = Tensor::empty({static_cast<size_t>(height), static_cast<size_t>(width)}, Device::CPU, DataType::UInt8);
+            std::memcpy(cpu.data_ptr(), mask_u8.data(), cpu.bytes());
+            return upload_and_resize_mask_bytes(cpu, width, height, params, stream);
+        }
+    } // namespace
+
     geosun::splat::core::Tensor load_mask_image_cpu_decoded(const std::filesystem::path& path, const LoadParams& params) {
         using namespace geosun::splat::core;
+        auto ext = path_to_utf8(path.extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".gsmk") {
+            std::ifstream file(native_fs::native_path(path), std::ios::binary | std::ios::ate);
+            if (!file)
+                throw std::runtime_error("Failed to open GSMK mask: " + path_to_utf8(path));
+            const auto end = file.tellg();
+            if (end < 0)
+                throw std::runtime_error("Failed to size GSMK mask: " + path_to_utf8(path));
+            std::vector<std::uint8_t> raw(static_cast<size_t>(end));
+            file.seekg(0);
+            if (!raw.empty() && !file.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size())))
+                throw std::runtime_error("Failed to read GSMK mask: " + path_to_utf8(path));
+            return decode_gsmk_mask_bytes_to_gpu(raw.data(), raw.size(), path, params);
+        }
         const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
         const CUDAStreamGuard guard(stream);
         int width = 0, height = 0, channels = 0;
+        Tensor cpu;
         const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(geosun::splat::core::open_file(path, "rb"), &std::fclose);
         const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> gray(
             file ? stbi_load_from_file(file.get(), &width, &height, &channels, 1) : nullptr, &stbi_image_free);
-        Tensor cpu;
         if (gray) {
             cpu = Tensor::empty({static_cast<size_t>(height), static_cast<size_t>(width)}, Device::CPU, DataType::UInt8);
             std::memcpy(cpu.data_ptr(), gray.get(), cpu.bytes());
@@ -414,19 +469,7 @@ namespace geosun::splat::io {
             for (size_t i = 0; i < cpu.numel(); ++i)
                 output[i] = static_cast<uint8_t>((77 * data[i * 3] + 150 * data[i * 3 + 1] + 29 * data[i * 3 + 2]) >> 8);
         }
-        const auto bytes = cpu.to(Device::CUDA, stream);
-        const auto [target_w, target_h] = resized_image_dimensions(width, height, params.resize_factor, params.max_width);
-        Tensor mask;
-        if (target_w == width && target_h == height) {
-            mask = geosun::splat::core::cuda::normalize_mask_bytes(bytes);
-        } else if (params.mask_nearest) {
-            mask = resize_mask_nearest(bytes, target_h, target_w, stream);
-        } else {
-            mask = lanczos_resize_grayscale(bytes, target_h, target_w, 2, stream, true);
-        }
-        synchronize_decode_stream(stream);
-        mask.set_stream(getCurrentCUDAStream());
-        return mask.unsqueeze(0);
+        return upload_and_resize_mask_bytes(cpu, width, height, params, stream);
     }
 
     geosun::splat::core::Tensor load_rgba_image_cpu_decoded(
@@ -706,6 +749,22 @@ namespace geosun::splat::io {
 
         const bool is_jpeg = jpeg_bytes.size() >= 2 && jpeg_bytes[0] == 0xFF && jpeg_bytes[1] == 0xD8;
         const bool is_sidecar = is_lossless_sidecar_cache(jpeg_bytes);
+
+        if (params.mask_grayscale && geosun::splat::core::is_gsmk_mask(jpeg_bytes)) {
+            auto mask = decode_gsmk_mask_bytes_to_gpu(jpeg_bytes.data(), jpeg_bytes.size(), path, params);
+            if (!from_cache && !params.skip_blob_cache) {
+                const std::size_t blob_size = jpeg_bytes.size();
+                std::lock_guard lock(jpeg_blob_mutex_);
+                if (has_sufficient_memory(blob_size)) {
+                    evict_jpeg_blobs_if_needed(blob_size);
+                    jpeg_blob_cache_[cache_key] = {
+                        .compressed_data = std::move(jpeg_bytes),
+                        .size_bytes = blob_size,
+                        .last_access = std::chrono::steady_clock::now()};
+                }
+            }
+            return mask;
+        }
 
         if (is_jpeg || is_sidecar) {
             try {

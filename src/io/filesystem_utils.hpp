@@ -66,7 +66,8 @@ namespace geosun::splat::io {
         ".gs/c0",
     };
 
-    inline constexpr std::array<const char*, 4> MASK_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 5> MASK_SEARCH_EXTENSIONS = {
+        ".gsmk",
         ".png",
         ".jpg",
         ".jpeg",
@@ -97,7 +98,8 @@ namespace geosun::splat::io {
         ".gs/c0",
     };
 
-    inline constexpr std::array<const char*, 4> MASK_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 5> MASK_SEARCH_EXTENSIONS = {
+        ".gsmk",
         ".png",
         ".jpg",
         ".jpeg",
@@ -928,7 +930,7 @@ namespace geosun::splat::io {
             if (safe_is_directory(search_root / name)) {
                 info.masks_path = search_root / name;
                 info.has_masks = true;
-                info.mask_count = count_image_files(info.masks_path, true);
+                info.mask_count = count_sidecar_files(info.masks_path, MASK_SEARCH_EXTENSIONS, true);
                 break;
             }
         }

@@ -1027,4 +1027,295 @@ namespace {
         }
     }
 
+    TEST(CrossRepoContracts, GsmkMaskCodecRoundTripAndValidation) {
+        using namespace geosun::splat::core;
+        ScopedTempDir root("gsmk_codec");
+
+        constexpr uint32_t kW = 19u;
+        constexpr uint32_t kH = 13u;
+        constexpr size_t kN = static_cast<size_t>(kW) * static_cast<size_t>(kH);
+        std::vector<uint8_t> src(kN, 255u);
+        for (size_t i = 0; i < kN; ++i) {
+            if (i < 37u) {
+                src[i] = 0u;
+            } else if (i < 91u) {
+                src[i] = 128u;
+            } else if (i < 150u) {
+                src[i] = 192u;
+            } else if (i < 190u) {
+                constexpr uint8_t kCycle[4] = {0u, 128u, 192u, 255u};
+                src[i] = kCycle[i & 3u];
+            }
+        }
+
+        std::vector<uint8_t> encoded;
+        std::string err;
+        ASSERT_TRUE(encode_gsmk_mask_u8(src.data(), kW, kH, encoded, err)) << err;
+        ASSERT_GE(encoded.size(), kGsmkHeaderBytes);
+        EXPECT_TRUE(is_gsmk_mask(encoded));
+        EXPECT_EQ(std::memcmp(encoded.data(), "GSMK\0\0\0\1", 8), 0);
+
+        GsmkHeader parsed{};
+        ASSERT_TRUE(parse_gsmk_header(encoded.data(), encoded.size(), parsed, err)) << err;
+        EXPECT_EQ(parsed.width, kW);
+        EXPECT_EQ(parsed.height, kH);
+
+        std::vector<uint8_t> decoded;
+        GsmkHeader dec_hdr{};
+        ASSERT_TRUE(decode_gsmk_mask_u8(encoded.data(), encoded.size(), decoded, dec_hdr, err)) << err;
+        EXPECT_EQ(dec_hdr.width, kW);
+        EXPECT_EQ(dec_hdr.height, kH);
+        EXPECT_EQ(decoded, src);
+
+        const fs::path gsmk_path = root.path / "frame_0001.gsmk";
+        {
+            std::ofstream f(native_fs::native_path(gsmk_path), std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(f.good());
+            f.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+        }
+
+        GsmkHeader probed{};
+        ASSERT_TRUE(probe_gsmk_mask(gsmk_path, probed, err)) << err;
+        EXPECT_EQ(probed.width, kW);
+        EXPECT_EQ(probed.height, kH);
+
+        EXPECT_TRUE(probe_image_header_bounded(gsmk_path, err)) << err;
+        const auto [pi_w, pi_h, pi_c] = probe_image_info(gsmk_path);
+        EXPECT_EQ(pi_w, static_cast<int>(kW));
+        EXPECT_EQ(pi_h, static_cast<int>(kH));
+        EXPECT_EQ(pi_c, 1);
+        const auto [gi_w, gi_h, gi_c] = get_image_info(gsmk_path);
+        EXPECT_EQ(gi_w, static_cast<int>(kW));
+        EXPECT_EQ(gi_h, static_cast<int>(kH));
+        EXPECT_EQ(gi_c, 1);
+
+        image_codecs::Image img{};
+        ASSERT_TRUE(image_codecs::decode(gsmk_path, img, err)) << err;
+        EXPECT_EQ(img.width, static_cast<int>(kW));
+        EXPECT_EQ(img.height, static_cast<int>(kH));
+        EXPECT_EQ(img.channels, 1);
+        EXPECT_EQ(img.sample_type, image_codecs::SampleType::UInt8);
+        EXPECT_EQ(img.data, src);
+
+        // 3-channel gray replication via decode_to_buffer and decode_memory_to_buffer.
+        {
+            std::vector<uint8_t> rgb_buf(kN * 3u, 0u);
+            image_codecs::DecodeTarget tgt{3, image_codecs::SampleType::UInt8, rgb_buf.data(), nullptr, nullptr, 0};
+            image_codecs::Probe p_out{};
+            ASSERT_TRUE(image_codecs::decode_to_buffer(gsmk_path, tgt, p_out, err)) << err;
+            EXPECT_EQ(p_out.width, static_cast<int>(kW));
+            EXPECT_EQ(p_out.height, static_cast<int>(kH));
+            EXPECT_EQ(p_out.channels, 3);
+            for (size_t i = 0; i < kN; ++i) {
+                EXPECT_EQ(rgb_buf[i * 3u + 0u], src[i]);
+                EXPECT_EQ(rgb_buf[i * 3u + 1u], src[i]);
+                EXPECT_EQ(rgb_buf[i * 3u + 2u], src[i]);
+            }
+            std::vector<uint8_t> mem_buf(kN * 3u, 0u);
+            image_codecs::DecodeTarget mem_tgt{3, image_codecs::SampleType::UInt8, mem_buf.data(), nullptr, nullptr, 0};
+            ASSERT_TRUE(image_codecs::decode_memory_to_buffer(encoded.data(), encoded.size(), mem_tgt, p_out, err)) << err;
+            EXPECT_EQ(mem_buf, rgb_buf);
+        }
+
+        // Adversarial corruption checks.
+        {
+            // Header-only 16-byte file (zero RLE payload records) must fail both probe and decode.
+            std::vector<uint8_t> hdr_only(encoded.begin(), encoded.begin() + static_cast<std::ptrdiff_t>(kGsmkHeaderBytes));
+            EXPECT_FALSE(decode_gsmk_mask_u8(hdr_only.data(), hdr_only.size(), decoded, dec_hdr, err));
+            const fs::path hdr_only_path = root.path / "header_only.gsmk";
+            std::ofstream f(native_fs::native_path(hdr_only_path), std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(hdr_only.data()), static_cast<std::streamsize>(hdr_only.size()));
+            f.close();
+            EXPECT_FALSE(probe_gsmk_mask(hdr_only_path, probed, err));
+            EXPECT_FALSE(probe_image_header_bounded(hdr_only_path, err));
+        }
+        {
+            auto bad_magic = encoded;
+            bad_magic[7] = 2u;
+            EXPECT_FALSE(is_gsmk_mask(bad_magic));
+            EXPECT_FALSE(decode_gsmk_mask_u8(bad_magic.data(), bad_magic.size(), decoded, dec_hdr, err));
+            EXPECT_FALSE(err.empty());
+        }
+        {
+            EXPECT_FALSE(decode_gsmk_mask_u8(encoded.data(), 15u, decoded, dec_hdr, err));
+            auto misaligned = encoded;
+            misaligned.push_back(0u);
+            misaligned.push_back(0u);
+            EXPECT_FALSE(decode_gsmk_mask_u8(misaligned.data(), misaligned.size(), decoded, dec_hdr, err));
+            const fs::path bad_sz = root.path / "misaligned.gsmk";
+            std::ofstream f(native_fs::native_path(bad_sz), std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(misaligned.data()), static_cast<std::streamsize>(misaligned.size()));
+            f.close();
+            EXPECT_FALSE(probe_gsmk_mask(bad_sz, probed, err));
+            EXPECT_FALSE(probe_image_header_bounded(bad_sz, err));
+        }
+        {
+            auto bad_dim = encoded;
+            const uint32_t bad_w = kGsmkMaxDim + 1u;
+            std::memcpy(bad_dim.data() + 8, &bad_w, 4);
+            EXPECT_FALSE(parse_gsmk_header(bad_dim.data(), bad_dim.size(), parsed, err));
+            const uint32_t zero_w = 0u;
+            std::memcpy(bad_dim.data() + 8, &zero_w, 4);
+            EXPECT_FALSE(parse_gsmk_header(bad_dim.data(), bad_dim.size(), parsed, err));
+        }
+        {
+            // Zero run length.
+            std::vector<uint8_t> zero_run(kGsmkHeaderBytes + 4u, 0u);
+            std::memcpy(zero_run.data(), encoded.data(), kGsmkHeaderBytes);
+            const uint32_t rec = 255u; // run = 0, val = 255
+            std::memcpy(zero_run.data() + kGsmkHeaderBytes, &rec, 4);
+            EXPECT_FALSE(decode_gsmk_mask_u8(zero_run.data(), zero_run.size(), decoded, dec_hdr, err));
+        }
+        {
+            // Run overflow past width * height.
+            std::vector<uint8_t> over_run(kGsmkHeaderBytes + 4u, 0u);
+            std::memcpy(over_run.data(), encoded.data(), kGsmkHeaderBytes);
+            const uint32_t rec = (static_cast<uint32_t>(kN + 1u) << 8u) | 255u;
+            std::memcpy(over_run.data() + kGsmkHeaderBytes, &rec, 4);
+            EXPECT_FALSE(decode_gsmk_mask_u8(over_run.data(), over_run.size(), decoded, dec_hdr, err));
+        }
+        {
+            // Truncated RLE stream (sum < width * height).
+            std::vector<uint8_t> short_run(kGsmkHeaderBytes + 4u, 0u);
+            std::memcpy(short_run.data(), encoded.data(), kGsmkHeaderBytes);
+            const uint32_t rec = (static_cast<uint32_t>(kN - 1u) << 8u) | 255u;
+            std::memcpy(short_run.data() + kGsmkHeaderBytes, &rec, 4);
+            EXPECT_FALSE(decode_gsmk_mask_u8(short_run.data(), short_run.size(), decoded, dec_hdr, err));
+        }
+    }
+
+    TEST(CrossRepoContracts, GsmkMaskDiscoveryCpuAndPipelinedLoader) {
+        using namespace geosun::splat::core;
+        int dev_count = 0;
+        if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        ScopedTempDir root("gsmk_loader");
+        std::error_code ec;
+        native_fs::create_directories(root.path / "images" / "L", ec);
+        native_fs::create_directories(root.path / "masks" / "L", ec);
+
+        constexpr uint32_t kW = 16u;
+        constexpr uint32_t kH = 8u;
+        constexpr size_t kN = static_cast<size_t>(kW) * static_cast<size_t>(kH);
+        const fs::path img_path = root.path / "images" / "L" / "0001.jpg";
+        {
+            auto rgb = Tensor::full({kH, kW, 3u}, 0.5f, Device::CPU, DataType::Float32);
+            save_image(img_path, rgb);
+        }
+
+        std::vector<uint8_t> mask_vals(kN, 255u);
+        for (size_t i = 0; i < kN; ++i) {
+            constexpr uint8_t kBands[4] = {0u, 128u, 192u, 255u};
+            mask_vals[i] = kBands[i & 3u];
+        }
+        std::vector<uint8_t> gsmk_bytes;
+        std::string err;
+        ASSERT_TRUE(encode_gsmk_mask_u8(mask_vals.data(), kW, kH, gsmk_bytes, err)) << err;
+        const fs::path gsmk_path = root.path / "masks" / "L" / "0001.gsmk";
+        {
+            std::ofstream f(native_fs::native_path(gsmk_path), std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(f.good());
+            f.write(reinterpret_cast<const char*>(gsmk_bytes.data()), static_cast<std::streamsize>(gsmk_bytes.size()));
+        }
+
+        // 1. detect_dataset_info counts .gsmk masks and MaskDirCache resolves .gsmk.
+        const auto ds_info = geosun::splat::io::detect_dataset_info(root.path);
+        EXPECT_TRUE(ds_info.has_masks);
+        EXPECT_EQ(ds_info.mask_count, 1);
+        {
+            geosun::splat::io::MaskDirCache cache(root.path);
+            EXPECT_EQ(cache.find("L/0001.jpg"), gsmk_path);
+        }
+        // Prefer .gsmk over legacy .png when both exist (both stem-based and GeosunPre full-name conventions).
+        const fs::path png_shadow = root.path / "masks" / "L" / "0001.png";
+        {
+            auto g = Tensor::full({kH, kW, 1u}, 0.0f, Device::CPU, DataType::Float32);
+            save_image(png_shadow, g);
+            geosun::splat::io::MaskDirCache cache(root.path);
+            EXPECT_EQ(cache.find("L/0001.jpg"), gsmk_path);
+            fs::remove(png_shadow, ec);
+        }
+        {
+            ScopedTempDir pre_root("gsmk_geosunpre_naming");
+            native_fs::create_directories(pre_root.path / "masks" / "L", ec);
+            const fs::path full_gsmk = pre_root.path / "masks" / "L" / "0001.JPG.gsmk";
+            const fs::path full_png = pre_root.path / "masks" / "L" / "0001.JPG.png";
+            {
+                std::ofstream f(native_fs::native_path(full_gsmk), std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(gsmk_bytes.data()), static_cast<std::streamsize>(gsmk_bytes.size()));
+            }
+            save_image(full_png, Tensor::full({kH, kW, 1u}, 0.0f, Device::CPU, DataType::Float32));
+            geosun::splat::io::MaskDirCache cache(pre_root.path);
+            EXPECT_EQ(cache.find("L/0001.JPG"), full_gsmk);
+            // Delivery folder (.gs/c0) lookup parity.
+            ScopedTempDir del_root("gsmk_delivery_c0");
+            native_fs::create_directories(del_root.path / ".gs" / "c0" / "L", ec);
+            const fs::path del_gsmk = del_root.path / ".gs" / "c0" / "L" / "0001.JPG.gsmk";
+            {
+                std::ofstream f(native_fs::native_path(del_gsmk), std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(gsmk_bytes.data()), static_cast<std::streamsize>(gsmk_bytes.size()));
+            }
+            geosun::splat::io::MaskDirCache del_cache(del_root.path);
+            EXPECT_EQ(del_cache.find("L/0001.JPG"), del_gsmk);
+        }
+
+        // 2. Direct CPU-decoded & CacheLoader (cold + warm blob cache hit) mask loads preserve exact 4-band values.
+        {
+            geosun::splat::io::LoadParams lp{};
+            lp.resize_factor = 1;
+            lp.max_width = 0;
+            lp.mask_grayscale = true;
+            lp.mask_nearest = true;
+            const Tensor t = geosun::splat::io::load_mask_image_cpu_decoded(gsmk_path, lp);
+            ASSERT_TRUE(t.is_valid());
+            ASSERT_EQ(t.shape(), TensorShape({1u, size_t(kH), size_t(kW)}));
+            const auto v = t.cpu().to_vector();
+            ASSERT_EQ(v.size(), kN);
+            for (size_t i = 0; i < kN; ++i) {
+                EXPECT_NEAR(v[i], static_cast<float>(mask_vals[i]) / 255.0f, 1e-6f);
+            }
+            // Exercise CacheLoader path twice (cold + repeat load) to verify exact 4-band parity.
+            auto& cache_loader = geosun::splat::io::CacheLoader::getInstance(false);
+            for (int pass = 0; pass < 2; ++pass) {
+                const Tensor ct = cache_loader.load_cached_image(gsmk_path, lp);
+                ASSERT_TRUE(ct.is_valid()) << "pass=" << pass;
+                const auto cv = ct.cpu().to_vector();
+                ASSERT_EQ(cv.size(), kN);
+                for (size_t i = 0; i < kN; ++i) {
+                    EXPECT_NEAR(cv[i], static_cast<float>(mask_vals[i]) / 255.0f, 1e-6f) << "pass=" << pass << " i=" << i;
+                }
+            }
+            cache_loader.reset_cache();
+        }
+
+        // 3. PipelinedImageLoader cold decode + warm .gsmk cache hit (pass-through when raw budget is 0).
+        {
+            geosun::splat::io::PipelinedLoaderConfig cfg;
+            cfg.io_threads = 1;
+            cfg.cold_process_threads = 1;
+            cfg.use_gpu_jpeg_decode = true;
+            cfg.raw_cache_memory_ratio = 0.0f; // forces compact .gsmk pass-through cache path
+            cfg.mask_policy = geosun::splat::io::SidecarPolicy::Required;
+            geosun::splat::io::PipelinedImageLoader loader(cfg);
+            for (uint64_t seq = 1u; seq <= 2u; ++seq) {
+                geosun::splat::io::ImageRequest req;
+                req.sequence_id = seq;
+                req.path = img_path;
+                req.mask_path = gsmk_path;
+                req.mask_keep_high_band = true;
+                req.mask_params.nearest = true;
+                loader.prefetch({req});
+                auto ready = loader.get();
+                ASSERT_TRUE(ready.mask.has_value()) << "seq=" << seq;
+                const auto v = ready.mask->cpu().to_vector();
+                ASSERT_EQ(v.size(), kN);
+                for (size_t i = 0; i < kN; ++i) {
+                    EXPECT_NEAR(v[i], static_cast<float>(mask_vals[i]) / 255.0f, 1e-6f) << "seq=" << seq << " i=" << i;
+                }
+            }
+            loader.shutdown();
+        }
+    }
+
 } // namespace

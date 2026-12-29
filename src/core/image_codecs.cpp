@@ -111,6 +111,77 @@ namespace geosun::splat::core::image_codecs {
             return target.data;
         }
 
+        Probe probe_from_gsmk_header(const GsmkHeader& hdr) {
+            return {static_cast<int>(hdr.width), static_cast<int>(hdr.height), 1, SampleType::UInt8};
+        }
+
+        bool decode_gsmk_memory(const std::uint8_t* data, const std::size_t size,
+                                Image& result, std::string& error) {
+            GsmkHeader hdr{};
+            std::vector<std::uint8_t> mask_u8;
+            if (!decode_gsmk_mask_u8(data, size, mask_u8, hdr, error)) {
+                return false;
+            }
+            result.width = static_cast<int>(hdr.width);
+            result.height = static_cast<int>(hdr.height);
+            result.channels = 1;
+            result.sample_type = SampleType::UInt8;
+            result.data = std::move(mask_u8);
+            return true;
+        }
+
+        bool decode_gsmk_memory_to_buffer(const std::uint8_t* data, const std::size_t size,
+                                          DecodeTarget& target, Probe& result, std::string& error) {
+            if ((target.channels != 1 && target.channels != 3) ||
+                (target.sample_type != SampleType::UInt8 && target.sample_type != SampleType::UInt16)) {
+                error = "GSMK mask layout requires conversion";
+                return false;
+            }
+            GsmkHeader hdr{};
+            std::vector<std::uint8_t> mask_u8;
+            if (!decode_gsmk_mask_u8(data, size, mask_u8, hdr, error)) {
+                return false;
+            }
+            const std::size_t pixels = static_cast<std::size_t>(hdr.width) * static_cast<std::size_t>(hdr.height);
+            if (target.sample_type == SampleType::UInt8) {
+                const std::size_t bytes = pixels * static_cast<std::size_t>(target.channels);
+                if (!allocate_target(target, bytes, error)) {
+                    return false;
+                }
+                auto* dst = static_cast<std::uint8_t*>(target.data);
+                if (target.channels == 1) {
+                    std::memcpy(dst, mask_u8.data(), bytes);
+                } else {
+                    for (std::size_t i = 0; i < pixels; ++i) {
+                        const std::uint8_t v = mask_u8[i];
+                        dst[i * 3u + 0u] = v;
+                        dst[i * 3u + 1u] = v;
+                        dst[i * 3u + 2u] = v;
+                    }
+                }
+            } else {
+                const std::size_t bytes = pixels * static_cast<std::size_t>(target.channels) * sizeof(std::uint16_t);
+                if (!allocate_target(target, bytes, error)) {
+                    return false;
+                }
+                auto* dst = static_cast<std::uint16_t*>(target.data);
+                if (target.channels == 1) {
+                    for (std::size_t i = 0; i < pixels; ++i) {
+                        dst[i] = static_cast<std::uint16_t>(static_cast<std::uint16_t>(mask_u8[i]) * 257u);
+                    }
+                } else {
+                    for (std::size_t i = 0; i < pixels; ++i) {
+                        const std::uint16_t v = static_cast<std::uint16_t>(static_cast<std::uint16_t>(mask_u8[i]) * 257u);
+                        dst[i * 3u + 0u] = v;
+                        dst[i * 3u + 1u] = v;
+                        dst[i * 3u + 2u] = v;
+                    }
+                }
+            }
+            result = {static_cast<int>(hdr.width), static_cast<int>(hdr.height), target.channels, target.sample_type};
+            return true;
+        }
+
         Probe probe_from_supervision_header(const SupervisionMapHeader& hdr) {
             if (hdr.format == SupervisionMapFormat::DepthU16) {
                 return {static_cast<int>(hdr.width), static_cast<int>(hdr.height), 1, SampleType::UInt16};
@@ -609,6 +680,12 @@ namespace geosun::splat::core::image_codecs {
                 return false;
             return decode_supervision_memory_to_buffer(data.data(), data.size(), target, result, error);
         }
+        if (extension == ".gsmk") {
+            std::vector<std::uint8_t> data;
+            if (!read_file(path, data, error))
+                return false;
+            return decode_gsmk_memory_to_buffer(data.data(), data.size(), target, result, error);
+        }
         error = "Unsupported image extension: " + path_to_utf8(path);
         return false;
     }
@@ -625,6 +702,8 @@ namespace geosun::splat::core::image_codecs {
             return decode_png_memory_to_buffer(data, size, target, result, error);
         if (is_supervision_map({data, size}))
             return decode_supervision_memory_to_buffer(data, size, target, result, error);
+        if (is_gsmk_mask({data, size}))
+            return decode_gsmk_memory_to_buffer(data, size, target, result, error);
         error = "Unsupported image buffer format";
         return false;
     }
@@ -638,6 +717,10 @@ namespace geosun::splat::core::image_codecs {
         if (is_supervision_map(header)) {
             SupervisionMapHeader sup_hdr{};
             return parse_supervision_map_header(header.data(), header.size(), sup_hdr, error);
+        }
+        if (is_gsmk_mask(header)) {
+            GsmkHeader gsmk_hdr{};
+            return probe_gsmk_mask(path, gsmk_hdr, error);
         }
         if (is_png(header)) {
             if (header.size() >= 26 && std::memcmp(header.data() + 12, "IHDR", 4) == 0 &&
@@ -675,6 +758,13 @@ namespace geosun::splat::core::image_codecs {
             result = probe_from_supervision_header(sup_hdr);
             return true;
         }
+        if (extension == ".gsmk") {
+            GsmkHeader gsmk_hdr{};
+            if (!probe_gsmk_mask(path, gsmk_hdr, error))
+                return false;
+            result = probe_from_gsmk_header(gsmk_hdr);
+            return true;
+        }
 
         std::vector<std::uint8_t> data;
         if (!read_file(path, data, error))
@@ -684,6 +774,17 @@ namespace geosun::splat::core::image_codecs {
             if (!parse_supervision_map_header(data.data(), data.size(), sup_hdr, error))
                 return false;
             result = probe_from_supervision_header(sup_hdr);
+            return true;
+        }
+        if (is_gsmk_mask(data)) {
+            if (data.size() < kGsmkHeaderBytes + 4u || ((data.size() - kGsmkHeaderBytes) % 4u) != 0u) {
+                error = "Corrupt GSMK mask payload size";
+                return false;
+            }
+            GsmkHeader gsmk_hdr{};
+            if (!parse_gsmk_header(data.data(), data.size(), gsmk_hdr, error))
+                return false;
+            result = probe_from_gsmk_header(gsmk_hdr);
             return true;
         }
         if (is_png(data)) {
@@ -721,6 +822,8 @@ namespace geosun::splat::core::image_codecs {
             return false;
         if (is_supervision_map(data))
             return decode_supervision_memory(data.data(), data.size(), result, error);
+        if (is_gsmk_mask(data))
+            return decode_gsmk_memory(data.data(), data.size(), result, error);
         if (is_jpeg(data))
             return decode_jpeg_bytes(data.data(), data.size(), result, error);
         if (is_png(data))
@@ -736,6 +839,8 @@ namespace geosun::splat::core::image_codecs {
         }
         if (is_supervision_map({data, size}))
             return decode_supervision_memory(data, size, result, error);
+        if (is_gsmk_mask({data, size}))
+            return decode_gsmk_memory(data, size, result, error);
         if (size >= 2 && data[0] == 0xff && data[1] == 0xd8)
             return decode_jpeg_bytes(data, size, result, error);
         if (size >= kPngSignature.size() && std::equal(kPngSignature.begin(), kPngSignature.end(), data)) {

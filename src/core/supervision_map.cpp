@@ -572,4 +572,128 @@ namespace geosun::splat::core {
                                zstd_level, out_bytes, error);
     }
 
+    bool parse_gsmk_header(const std::uint8_t* data, const std::size_t size,
+                           GsmkHeader& out_header, std::string& error) {
+        if (!data || size < kGsmkHeaderBytes) {
+            error = "Truncated GSMK mask header";
+            return false;
+        }
+        if (std::memcmp(data, kGsmkMagic.data(), kGsmkMagic.size()) != 0) {
+            error = "Invalid GSMK mask magic";
+            return false;
+        }
+        const std::uint32_t w = read_u32_le(data + 8);
+        const std::uint32_t h = read_u32_le(data + 12);
+        if (w == 0u || h == 0u || w > kGsmkMaxDim || h > kGsmkMaxDim ||
+            static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) > kGsmkMaxPixels) {
+            error = "Invalid GSMK mask dimensions";
+            return false;
+        }
+        out_header = GsmkHeader{.width = w, .height = h};
+        return true;
+    }
+
+    bool probe_gsmk_mask(const std::filesystem::path& path,
+                         GsmkHeader& out_header, std::string& error) {
+        std::error_code ec;
+        const std::uint64_t file_size = native_fs::file_size(path, ec);
+        if (ec) {
+            error = "Could not determine GSMK file size for " + path_to_utf8(path);
+            return false;
+        }
+        if (file_size < kGsmkHeaderBytes + 4u || ((file_size - kGsmkHeaderBytes) % 4u) != 0u) {
+            error = "Corrupt GSMK mask size: " + path_to_utf8(path);
+            return false;
+        }
+        std::ifstream file(native_fs::native_path(path), std::ios::binary);
+        if (!file) {
+            error = "Could not open file " + path_to_utf8(path);
+            return false;
+        }
+        std::array<std::uint8_t, kGsmkHeaderBytes> hdr{};
+        if (!file.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()))) {
+            error = "Truncated GSMK mask header: " + path_to_utf8(path);
+            return false;
+        }
+        return parse_gsmk_header(hdr.data(), hdr.size(), out_header, error);
+    }
+
+    bool decode_gsmk_mask_u8(const std::uint8_t* data, const std::size_t size,
+                             std::vector<std::uint8_t>& out_u8,
+                             GsmkHeader& out_header, std::string& error) {
+        if (!data || size < kGsmkHeaderBytes + 4u || ((size - kGsmkHeaderBytes) % 4u) != 0u) {
+            error = "Corrupt GSMK mask payload size";
+            return false;
+        }
+        if (!parse_gsmk_header(data, size, out_header, error)) {
+            return false;
+        }
+        const std::size_t total =
+            static_cast<std::size_t>(out_header.width) * static_cast<std::size_t>(out_header.height);
+        out_u8.resize(total);
+        std::uint8_t* dst = out_u8.data();
+        const std::size_t n_runs = (size - kGsmkHeaderBytes) / 4u;
+        std::size_t pos = 0u;
+        for (std::size_t r = 0u; r < n_runs; ++r) {
+            const std::uint32_t rec = read_u32_le(data + kGsmkHeaderBytes + r * 4u);
+            const std::size_t run = static_cast<std::size_t>(rec >> 8u);
+            const std::uint8_t val = static_cast<std::uint8_t>(rec & 0xFFu);
+            if (run == 0u || run > total - pos) {
+                out_u8.clear();
+                error = "Corrupt GSMK RLE stream";
+                return false;
+            }
+            std::memset(dst + pos, val, run);
+            pos += run;
+        }
+        if (pos != total) {
+            out_u8.clear();
+            error = "Truncated GSMK RLE stream";
+            return false;
+        }
+        return true;
+    }
+
+    bool encode_gsmk_mask_u8(const std::uint8_t* mask_u8,
+                             const std::uint32_t width, const std::uint32_t height,
+                             std::vector<std::uint8_t>& out_bytes,
+                             std::string& error) {
+        const std::uint64_t n64 = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+        if (!mask_u8 || width == 0u || height == 0u || width > kGsmkMaxDim || height > kGsmkMaxDim ||
+            n64 > kGsmkMaxPixels) {
+            error = "Invalid mask dimensions for GSMK encoding";
+            return false;
+        }
+        const std::size_t n = static_cast<std::size_t>(n64);
+        std::vector<std::uint32_t> runs;
+        runs.reserve(std::min<std::size_t>(n, 32768u));
+        constexpr std::size_t kMaxRun = 0x00FFFFFFu;
+        std::size_t i = 0u;
+        while (i < n) {
+            const std::uint8_t val = mask_u8[i];
+            const std::size_t start = i;
+            const std::size_t limit = std::min(n, start + kMaxRun);
+            const std::uint64_t pat = static_cast<std::uint64_t>(val) * 0x0101010101010101ULL;
+            ++i;
+            while (i + 8u <= limit) {
+                if (read_u64_le(mask_u8 + i) != pat) {
+                    break;
+                }
+                i += 8u;
+            }
+            while (i < limit && mask_u8[i] == val) {
+                ++i;
+            }
+            runs.push_back((static_cast<std::uint32_t>(i - start) << 8u) | static_cast<std::uint32_t>(val));
+        }
+        out_bytes.resize(kGsmkHeaderBytes + runs.size() * sizeof(std::uint32_t));
+        std::memcpy(out_bytes.data(), kGsmkMagic.data(), kGsmkMagic.size());
+        write_u32_le(out_bytes.data() + 8, width);
+        write_u32_le(out_bytes.data() + 12, height);
+        if (!runs.empty()) {
+            std::memcpy(out_bytes.data() + kGsmkHeaderBytes, runs.data(), runs.size() * sizeof(std::uint32_t));
+        }
+        return true;
+    }
+
 } // namespace geosun::splat::core
