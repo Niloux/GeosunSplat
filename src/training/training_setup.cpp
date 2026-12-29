@@ -490,9 +490,10 @@ namespace geosun::splat::training {
         if (auto* model = scene.getTrainingModel()) {
             applyTrainingSHDegree(*model);
             const int max_cap = params.optimization.max_cap;
-            if (max_cap > 0 && model->size() > max_cap) {
+            const size_t initial_trainable = model->active_trainable_count();
+            if (max_cap > 0 && initial_trainable > static_cast<size_t>(max_cap)) {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
-                         max_cap, model->size(), max_cap);
+                         max_cap, initial_trainable, max_cap);
                 geosun::splat::core::random_choose(*model, max_cap);
             }
             return {};
@@ -506,9 +507,10 @@ namespace geosun::splat::training {
             }
             model = std::move(*loaded);
             const int max_cap = params.optimization.max_cap;
-            if (max_cap > 0 && model->size() > max_cap) {
+            const size_t initial_trainable = model->active_trainable_count();
+            if (max_cap > 0 && initial_trainable > static_cast<size_t>(max_cap)) {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
-                         max_cap, model->size(), max_cap);
+                         max_cap, initial_trainable, max_cap);
                 geosun::splat::core::random_choose(*model, max_cap);
             }
         } else {

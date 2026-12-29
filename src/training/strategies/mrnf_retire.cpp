@@ -88,7 +88,7 @@ namespace geosun::splat::training {
             flush_blend_peak_scale();
         }
         const auto device = _splat_data->means().device();
-        const size_t capacity = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
+        const size_t capacity = std::max(reserved_trainable_capacity(), n);
         for (auto* row : {&_blend_peak, &_step_blend_peak, &_renders}) {
             // GUT still needs the current view's visibility for shape regularization after refinement.
             const bool is_step = (row == &_step_blend_peak);

@@ -353,6 +353,7 @@ namespace geosun::splat::training {
             const geosun::splat::core::Tensor& opacities,
             int64_t count,
             const geosun::splat::core::Tensor* sb_params = nullptr);
+        [[nodiscard]] size_t reserved_trainable_capacity() const;
         [[nodiscard]] mrnf_strategy::EdgeGuidance edge_guidance();
 
         std::unique_ptr<AdamOptimizer> _optimizer;

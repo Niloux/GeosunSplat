@@ -223,7 +223,7 @@ namespace geosun::splat::training {
         }
 
         inline size_t reported_gaussian_count(const geosun::splat::core::SplatData& model) {
-            const size_t count = model.size();
+            const size_t count = model.active_trainable_count();
             return count - std::min(count, model.deleted_count());
         }
 

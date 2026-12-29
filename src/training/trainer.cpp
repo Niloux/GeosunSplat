@@ -2038,9 +2038,10 @@ namespace geosun::splat::training {
             auto& splat = strategy_->get_model();
 
             const int max_cap = params.optimization.max_cap;
-            if (max_cap > 0 && max_cap < splat.size()) {
+            const size_t initial_trainable = splat.active_trainable_count();
+            if (max_cap > 0 && static_cast<size_t>(max_cap) < initial_trainable) {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
-                         max_cap, splat.size(), max_cap);
+                         max_cap, initial_trainable, max_cap);
                 geosun::splat::core::random_choose(splat, max_cap);
             }
 
@@ -3933,7 +3934,7 @@ namespace geosun::splat::training {
             }
 
             const size_t current_model_splats =
-                strategy_ ? static_cast<size_t>(std::max<int64_t>(0, strategy_->get_model().size())) : 0;
+                strategy_ ? strategy_->get_model().active_trainable_count() : 0;
             const size_t max_cap_splats =
                 params_.optimization.max_cap > 0 ? static_cast<size_t>(params_.optimization.max_cap) : 0;
             const size_t remaining_splats =
@@ -4419,8 +4420,9 @@ namespace geosun::splat::training {
             }
             write_training_diagnostics_reports(terminal_iteration, user_stopped);
             if (progress_ && strategy_) {
-                progress_->print_final_summary(static_cast<int>(strategy_->get_model().size()),
-                                               terminal_iteration, user_stopped);
+                progress_->print_final_summary(
+                    static_cast<int>(reported_gaussian_count(strategy_->get_model())),
+                    terminal_iteration, user_stopped);
             }
         } catch (const std::exception& e) {
             append_terminal_error(geosun::splat::make_error(geosun::splat::ErrorInit{

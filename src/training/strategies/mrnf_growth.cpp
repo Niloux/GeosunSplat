@@ -232,7 +232,7 @@ namespace geosun::splat::training {
                        : Tensor::zeros({n}, dev))
                 : Tensor();
         reset_exchange_window_outputs();
-        const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
+        const size_t cap = std::max(reserved_trainable_capacity(), n);
         const auto make_direct_zero = [&](const DataType dtype) {
             return dev == Device::CUDA ? Tensor::zeros_direct({n}, cap, dev, dtype)
                                        : Tensor::zeros({n}, dev, dtype);
@@ -487,7 +487,7 @@ namespace geosun::splat::training {
         Tensor born = _free_mask.is_valid()
                           ? _exchange_free_before_growth.logical_and(_free_mask.slice(0, 0, before).logical_not())
                           : Tensor::zeros_bool({before}, Device::CUDA);
-        const size_t cap = std::max(static_cast<size_t>(_splat_data->means().capacity()), n);
+        const size_t cap = std::max(reserved_trainable_capacity(), n);
         if (n > before) {
             born = Tensor::cat(std::vector<Tensor>{born, Tensor::ones_bool({n - before}, Device::CUDA)}, 0);
         }

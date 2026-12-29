@@ -562,20 +562,24 @@ namespace geosun::splat::core {
             return;
         }
 
-        const int num_points = splat_data._means.size(0);
-
         if (num_required_splat <= 0) {
             LOG_WARN("num_splat must be positive, got {}", num_required_splat);
             return;
         }
 
-        if (num_required_splat >= num_points) {
-            LOG_DEBUG("num_splat ({}) >= total points ({}), keeping all data",
-                      num_required_splat, num_points);
+        const size_t active_points = splat_data.active_trainable_count();
+        if (static_cast<size_t>(num_required_splat) >= active_points) {
+            LOG_DEBUG("num_splat ({}) >= active points ({}), keeping all data",
+                      num_required_splat, active_points);
             return;
         }
 
-        LOG_DEBUG("Randomly selecting {} points from {} total points (seed: {})",
+        // Preserve any frozen exterior proxy tail untouched and subsample strictly
+        // [0, active_trainable_count()) so trainable-only tensors (e.g. _sb_params) stay aligned.
+        SplatData::ScopedFrozenTailDetach frozen_tail_guard(&splat_data);
+        const int num_points = static_cast<int>(splat_data._means.size(0));
+
+        LOG_DEBUG("Randomly selecting {} points from {} active points (seed: {})",
                   num_required_splat, num_points, seed);
 
         std::vector<int> all_indices(num_points);
@@ -591,6 +595,8 @@ namespace geosun::splat::core {
             TensorShape({static_cast<size_t>(num_required_splat)}),
             splat_data._means.device());
 
+        // Gather into local tensors before committing so an exception (e.g. OOM) leaves
+        // splat_data intact for ScopedFrozenTailDetach's destructor to reattach safely.
         Tensor shN_selected;
         const auto layout_rest = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
         if (splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0) {
@@ -598,68 +604,102 @@ namespace geosun::splat::core {
         }
 
         const bool has_sb = splat_data.has_spherical_beta();
-        splat_data._means = splat_data._means.index_select(0, indices_tensor).contiguous();
-        splat_data._sh0 = splat_data._sh0.index_select(0, indices_tensor).contiguous();
+        Tensor means_selected = splat_data._means.index_select(0, indices_tensor).contiguous();
+        Tensor sh0_selected = splat_data._sh0.index_select(0, indices_tensor).contiguous();
+        Tensor scaling_selected = splat_data._scaling.index_select(0, indices_tensor).contiguous();
+        Tensor rotation_selected = splat_data._rotation.index_select(0, indices_tensor).contiguous();
+        Tensor opacity_selected = splat_data._opacity.index_select(0, indices_tensor).contiguous();
+        Tensor sb_selected;
+        if (has_sb) {
+            sb_selected = splat_data._sb_params.index_select(0, indices_tensor).contiguous();
+        }
+
+        Tensor densification_selected;
+        bool update_densification = false;
+        if (splat_data._densification_info.is_valid()) {
+            if (splat_data._densification_info.ndim() == 1 &&
+                splat_data._densification_info.size(0) == num_points) {
+                densification_selected =
+                    splat_data._densification_info.index_select(0, indices_tensor).contiguous();
+                update_densification = true;
+            } else if (splat_data._densification_info.ndim() == 2 &&
+                       splat_data._densification_info.size(1) == num_points) {
+                densification_selected =
+                    splat_data._densification_info.index_select(1, indices_tensor).contiguous();
+                update_densification = true;
+            }
+        }
+
+        Tensor max_screen_share_selected;
+        bool update_max_screen_share = false;
+        if (splat_data._max_screen_share.is_valid() &&
+            splat_data._max_screen_share.ndim() == 1 &&
+            splat_data._max_screen_share.size(0) == num_points) {
+            max_screen_share_selected =
+                splat_data._max_screen_share.index_select(0, indices_tensor).contiguous();
+            update_max_screen_share = true;
+        }
+
+        Tensor deleted_selected;
+        bool update_deleted_gathered = false;
+        bool reconcile_deleted = false;
+        if (splat_data.has_deleted_mask()) {
+            if (static_cast<size_t>(splat_data.deleted().numel()) == static_cast<size_t>(num_points)) {
+                deleted_selected = splat_data.deleted()
+                                       .index_select(0, indices_tensor)
+                                       .contiguous();
+                if (deleted_selected.dtype() != DataType::Bool) {
+                    deleted_selected = deleted_selected.to(DataType::Bool);
+                }
+                if (deleted_selected.device() != Device::CUDA) {
+                    deleted_selected = deleted_selected.cuda();
+                }
+                deleted_selected.set_name("splat.deleted_mask");
+                update_deleted_gathered = true;
+            } else {
+                reconcile_deleted = true;
+            }
+        }
+
+        float new_scene_scale = splat_data._scene_scale;
+        if (num_required_splat > 1) {
+            Tensor scene_center = means_selected.mean({0}, false);
+            Tensor dists = means_selected.sub(scene_center).norm(2.0f, {1}, false);
+            auto sorted_dists = dists.sort(0, false);
+            new_scene_scale = sorted_dists.first[num_required_splat / 2].item();
+        }
+
+        // Commit all gathered tensors atomically (noexcept moves).
+        const float old_scene_scale = splat_data._scene_scale;
+        splat_data._means = std::move(means_selected);
+        splat_data._sh0 = std::move(sh0_selected);
         if (shN_selected.is_valid() && shN_selected.numel() > 0) {
             splat_data._shN = std::move(shN_selected);
             splat_data._shN.set_name("splat.shN");
         }
-        splat_data._scaling = splat_data._scaling.index_select(0, indices_tensor).contiguous();
-        splat_data._rotation = splat_data._rotation.index_select(0, indices_tensor).contiguous();
-        splat_data._opacity = splat_data._opacity.index_select(0, indices_tensor).contiguous();
+        splat_data._scaling = std::move(scaling_selected);
+        splat_data._rotation = std::move(rotation_selected);
+        splat_data._opacity = std::move(opacity_selected);
         if (has_sb) {
-            splat_data._sb_params = splat_data._sb_params.index_select(0, indices_tensor).contiguous();
+            splat_data._sb_params = std::move(sb_selected);
         }
-
-        if (splat_data._densification_info.is_valid()) {
-            if (splat_data._densification_info.ndim() == 1 &&
-                splat_data._densification_info.size(0) == num_points) {
-                splat_data._densification_info =
-                    splat_data._densification_info.index_select(0, indices_tensor).contiguous();
-            } else if (splat_data._densification_info.ndim() == 2 &&
-                       splat_data._densification_info.size(1) == num_points) {
-                splat_data._densification_info =
-                    splat_data._densification_info.index_select(1, indices_tensor).contiguous();
-            }
+        if (update_densification) {
+            splat_data._densification_info = std::move(densification_selected);
         }
-        if (splat_data._max_screen_share.is_valid() &&
-            splat_data._max_screen_share.ndim() == 1 &&
-            splat_data._max_screen_share.size(0) == num_points) {
-            splat_data._max_screen_share =
-                splat_data._max_screen_share.index_select(0, indices_tensor).contiguous();
+        if (update_max_screen_share) {
+            splat_data._max_screen_share = std::move(max_screen_share_selected);
         }
-
-        // keep deleted mask sized to the new N (or invalidate).
-        if (splat_data.has_deleted_mask()) {
-            if (static_cast<size_t>(splat_data.deleted().numel()) == static_cast<size_t>(num_points)) {
-                Tensor gathered = splat_data.deleted()
-                                      .index_select(0, indices_tensor)
-                                      .contiguous();
-                if (gathered.dtype() != DataType::Bool) {
-                    gathered = gathered.to(DataType::Bool);
-                }
-                if (gathered.device() != Device::CUDA) {
-                    gathered = gathered.cuda();
-                }
-                gathered.set_name("splat.deleted_mask");
-                splat_data.deleted() = std::move(gathered);
-                splat_data.refresh_deleted_count();
-                splat_data.notify_deleted_mask_changed();
-            } else {
-                splat_data.reconcile_deleted_mask();
-            }
+        if (update_deleted_gathered) {
+            splat_data.deleted() = std::move(deleted_selected);
+            splat_data.refresh_deleted_count();
+            splat_data.notify_deleted_mask_changed();
+        } else if (reconcile_deleted) {
+            splat_data.reconcile_deleted_mask();
         }
-
-        Tensor scene_center = splat_data._means.mean({0}, false);
-        Tensor dists = splat_data._means.sub(scene_center).norm(2.0f, {1}, false);
-
-        float old_scene_scale = splat_data._scene_scale;
-        if (num_required_splat > 1) {
-            auto sorted_dists = dists.sort(0, false);
-            splat_data._scene_scale = sorted_dists.first[num_required_splat / 2].item();
-        }
+        splat_data._scene_scale = new_scene_scale;
 
         splat_data.invalidate_chunk_aabb();
+        splat_data.invalidate_chunk_max_log_scale();
         LOG_DEBUG("Successfully selected {} random splats in-place (scale: {:.4f} -> {:.4f})",
                   num_required_splat, old_scene_scale, splat_data._scene_scale);
     }
@@ -755,6 +795,11 @@ namespace geosun::splat::core {
     }
 
     SplatData extract_by_mask(const SplatData& splat_data, const Tensor& mask) {
+        if (splat_data.has_frozen_tail()) {
+            throw std::invalid_argument(
+                "extract_by_mask: cannot extract rows while frozen proxy tail is attached; "
+                "detach or strip frozen tail first");
+        }
         if (!splat_data._means.is_valid() || splat_data._means.size(0) == 0) {
             return SplatData();
         }

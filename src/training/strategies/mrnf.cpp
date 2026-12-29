@@ -103,8 +103,10 @@ namespace geosun::splat::training {
             return std::pow(end / start, 1.0 / static_cast<double>(steps));
         }
 
-        [[nodiscard]] size_t splat_reserved_capacity(const geosun::splat::core::SplatData& splat_data) {
-            const size_t n = static_cast<size_t>(splat_data.size());
+        [[nodiscard]] size_t splat_reserved_capacity(
+            const geosun::splat::core::SplatData& splat_data,
+            const geosun::splat::core::param::OptimizationParameters* const params = nullptr) {
+            const size_t n = splat_data.active_trainable_count();
             if (!splat_data.means().is_valid()) {
                 return n;
             }
@@ -112,8 +114,13 @@ namespace geosun::splat::training {
             // grows that reservation through preflight_grow_capacity().  The
             // headless path may already be reserved to max_cap.  Use the
             // parameter reservation in both cases, never the configured cap
-            // as an independent scratch allocation policy.
-            return std::max(splat_data.means().capacity(), n);
+            // as an independent scratch allocation policy — while clamping away
+            // excess capacity inflated solely by an attached frozen proxy tail.
+            size_t reserved = std::max(splat_data.means().capacity(), n);
+            if (params && params->max_cap > 0) {
+                reserved = std::min(reserved, std::max(n, static_cast<size_t>(params->max_cap)));
+            }
+            return reserved;
         }
 
         void grow_tensor_preserving_prefix(
@@ -470,6 +477,13 @@ namespace geosun::splat::training {
 
     MRNF::MRNF(geosun::splat::core::SplatData& splat_data) : _splat_data(&splat_data) {}
 
+    size_t MRNF::reserved_trainable_capacity() const {
+        if (!_splat_data) {
+            return 0;
+        }
+        return splat_reserved_capacity(*_splat_data, _params.get());
+    }
+
     void MRNF::initialize(const geosun::splat::core::param::OptimizationParameters& optimParams) {
         using namespace geosun::splat::core;
         SplatData::ScopedFrozenTailDetach tail_guard(_splat_data);
@@ -530,13 +544,13 @@ namespace geosun::splat::training {
         if (_params->stop_refine > 0)
             ensure_densification_info_shape();
 
-        const size_t capacity = splat_reserved_capacity(*_splat_data);
+        const size_t capacity = reserved_trainable_capacity();
         _free_mask = Tensor::zeros_direct(
             TensorShape({capacity}), capacity, _splat_data->means().device(), DataType::Bool);
         sync_deleted_mask_from_free_mask(*_splat_data, _free_mask);
 
         const size_t n = static_cast<size_t>(_splat_data->size());
-        const size_t tracking_capacity = splat_reserved_capacity(*_splat_data);
+        const size_t tracking_capacity = reserved_trainable_capacity();
         reset_vector_buffer(_refine_weight_max, n, _splat_data->means().device(), tracking_capacity);
         if (_params->opacity_decay_rendered_only)
             reset_vector_buffer(_rendered_count, n, _splat_data->means().device(), tracking_capacity, DataType::Float16);
@@ -1550,7 +1564,7 @@ namespace geosun::splat::training {
         sync_ray_depth();
 
         const size_t new_n = static_cast<size_t>(_splat_data->size());
-        const size_t tracking_capacity = splat_reserved_capacity(*_splat_data);
+        const size_t tracking_capacity = reserved_trainable_capacity();
         reset_vector_buffer(_refine_weight_max, new_n, _splat_data->means().device(), tracking_capacity);
         if (_params->opacity_decay_rendered_only)
             reset_vector_buffer(_rendered_count, new_n, _splat_data->means().device(), tracking_capacity, DataType::Float16);
@@ -3201,7 +3215,7 @@ namespace geosun::splat::training {
         }
 
         const auto device = _splat_data->means().device();
-        const size_t reserved = std::max(target_size, splat_reserved_capacity(*_splat_data));
+        const size_t reserved = std::max(target_size, reserved_trainable_capacity());
         const auto ensure = [&](Tensor& tensor, const DataType dtype) {
             if (!tensor.is_valid() || tensor.ndim() != 1 || tensor.device() != device ||
                 tensor.dtype() != dtype) {
@@ -3333,7 +3347,7 @@ namespace geosun::splat::training {
     void MRNF::ensure_ray_depth_rows(const size_t n) {
         using namespace geosun::splat::core;
         constexpr size_t stride = static_cast<size_t>(ray_depth::kStateStride);
-        const size_t reserved = std::max(n, splat_reserved_capacity(*_splat_data));
+        const size_t reserved = std::max(n, reserved_trainable_capacity());
         auto& state = _ray_depth_state;
         if (!state.is_valid() || state.ndim() != 2 || state.shape()[1] != stride ||
             state.device() != Device::CUDA || state.shape()[0] > n) {
@@ -3702,7 +3716,7 @@ namespace geosun::splat::training {
             return;
 
         const auto dev = _splat_data->means().device();
-        const size_t capacity = splat_reserved_capacity(*_splat_data);
+        const size_t capacity = reserved_trainable_capacity();
         if (refine_weight.is_valid()) {
             if (refine_weight.device() != dev)
                 refine_weight = refine_weight.to(dev);
@@ -3811,14 +3825,14 @@ namespace geosun::splat::training {
             read_peak_state(is);
 
         if (!_free_mask.is_valid()) {
-            const size_t capacity = splat_reserved_capacity(*_splat_data);
+            const size_t capacity = reserved_trainable_capacity();
             _free_mask = geosun::splat::core::Tensor::zeros_direct(
                 {capacity}, capacity, _splat_data->means().device(), geosun::splat::core::DataType::Bool);
         }
         sync_deleted_mask_from_free_mask(*_splat_data, _free_mask);
 
         const size_t n = static_cast<size_t>(_splat_data->size());
-        const size_t capacity = splat_reserved_capacity(*_splat_data);
+        const size_t capacity = reserved_trainable_capacity();
         const size_t tracking_capacity = capacity;
         reset_vector_buffer(_refine_weight_max, n, _splat_data->means().device(), tracking_capacity);
         if (_params->opacity_decay_rendered_only) {
@@ -3924,7 +3938,7 @@ namespace geosun::splat::training {
         if (_splat_data && support_changed) {
             if (params.opacity_decay_rendered_only)
                 reset_vector_buffer(_rendered_count, _splat_data->active_trainable_count(), _splat_data->means().device(),
-                                    splat_reserved_capacity(*_splat_data), geosun::splat::core::DataType::Float16);
+                                    reserved_trainable_capacity(), geosun::splat::core::DataType::Float16);
             else
                 _rendered_count = geosun::splat::core::Tensor();
         }

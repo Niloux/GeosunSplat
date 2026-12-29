@@ -10,6 +10,7 @@
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "training/components/background_sh.hpp"
 #include "training/components/bilateral_grid.hpp"
@@ -2145,6 +2146,298 @@ namespace {
         EXPECT_EQ(s2_po_trainer.getBilateralGrid(), nullptr);
         ASSERT_TRUE(s2_po_trainer.train().has_value());
         s2_po_trainer.shutdown();
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, RandomChooseSubsamplesActiveOnlyAndPreservesFrozenTail) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        constexpr size_t kActive = 80;
+        constexpr size_t kFrozen = 120;
+        constexpr int kSbLobes = 2;
+
+        // Disjoint z ranges make active/proxy mixing immediately detectable.
+        auto active = make_synthetic_splats(kActive, 2.0f, 4.0f, 501u, kSbLobes);
+        auto proxy = make_synthetic_splats(kFrozen, 10.0f, 12.0f, 602u, /*sb_lobes=*/0);
+
+        auto model = active.clone();
+        model.append_frozen_tail(proxy);
+        ASSERT_EQ(model.size(), kActive + kFrozen);
+        ASSERT_EQ(model.active_trainable_count(), kActive);
+        ASSERT_EQ(model.frozen_tail_count(), kFrozen);
+        ASSERT_EQ(model.sb_params().shape()[0], kActive);
+
+        // Attach a valid deleted mask covering active + frozen rows with non-empty
+        // active deletions so we verify deleted_count() stays aligned after subsampling.
+        std::vector<bool> del_host(kActive + kFrozen, false);
+        for (size_t i = 0; i < 20u; ++i) {
+            del_host[i] = true;
+        }
+        auto del_mask = core::Tensor::from_vector(del_host, {kActive + kFrozen}, core::Device::CUDA);
+        model.deleted() = std::move(del_mask);
+        model.refresh_deleted_count();
+        ASSERT_EQ(model.deleted_count(), 20u);
+
+        const auto active_means_before = model.means().slice(0, 0, kActive).clone();
+        const auto tail_means_before = model.means().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_sh0_before = model.sh0().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_scales_before = model.scaling_raw().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_rots_before = model.rotation_raw().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_opacs_before = model.opacity_raw().slice(0, kActive, kActive + kFrozen).clone();
+
+        // 0. extract_by_mask rejects frozen-tail models explicitly instead of indexing past _sb_params.
+        {
+            auto keep_all = core::Tensor::ones_bool({kActive + kFrozen}, core::Device::CUDA);
+            EXPECT_THROW((void)core::extract_by_mask(model, keep_all), std::invalid_argument);
+        }
+
+        // 1. Target between active (80) and total (200) must be a no-op.
+        core::random_choose(model, 100, /*seed=*/42);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(model.active_trainable_count(), kActive);
+        EXPECT_EQ(model.frozen_tail_count(), kFrozen);
+        EXPECT_EQ(model.size(), kActive + kFrozen);
+        EXPECT_EQ(model.sb_params().shape()[0], kActive);
+        EXPECT_EQ(model.deleted_count(), 20u);
+        EXPECT_EQ(max_abs_diff(active_means_before, model.means().slice(0, 0, kActive)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_means_before, model.means().slice(0, kActive, kActive + kFrozen)), 0.0f);
+
+        // 2. Target below active (48 < 80) subsamples active rows only and preserves frozen tail.
+        constexpr size_t kKept = 48;
+        core::random_choose(model, static_cast<int>(kKept), /*seed=*/42);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_TRUE(model.has_frozen_tail());
+        EXPECT_EQ(model.active_trainable_count(), kKept);
+        EXPECT_EQ(model.frozen_tail_count(), kFrozen);
+        EXPECT_EQ(model.size(), kKept + kFrozen);
+        EXPECT_TRUE(model.has_spherical_beta());
+        EXPECT_EQ(model.sb_params().shape()[0], kKept);
+        EXPECT_TRUE(model.deleted_mask_matches_size());
+        EXPECT_EQ(model.deleted().numel(), kKept + kFrozen);
+        const size_t kept_deleted_active = model.deleted().slice(0, 0, kKept).count_nonzero();
+        const size_t kept_deleted_tail = model.deleted().slice(0, kKept, kKept + kFrozen).count_nonzero();
+        EXPECT_EQ(kept_deleted_tail, 0u);
+        EXPECT_EQ(model.deleted_count(), kept_deleted_active);
+        EXPECT_GT(kept_deleted_active, 0u);
+        EXPECT_LE(kept_deleted_active, 20u);
+
+        EXPECT_EQ(max_abs_diff(tail_means_before, model.means().slice(0, kKept, kKept + kFrozen)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_sh0_before, model.sh0().slice(0, kKept, kKept + kFrozen)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_scales_before, model.scaling_raw().slice(0, kKept, kKept + kFrozen)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_rots_before, model.rotation_raw().slice(0, kKept, kKept + kFrozen)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_opacs_before, model.opacity_raw().slice(0, kKept, kKept + kFrozen)), 0.0f);
+
+        auto kept_means_cpu = model.means().slice(0, 0, kKept).cpu().contiguous();
+        const float* p = kept_means_cpu.ptr<float>();
+        for (size_t i = 0; i < kKept; ++i) {
+            EXPECT_GE(p[i * 3 + 2], 2.0f - 1e-5f);
+            EXPECT_LE(p[i * 3 + 2], 4.0f + 1e-5f)
+                << "Active row " << i << " was mixed with frozen tail splats";
+        }
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, MrnfAuxCapacityDoesNotInflateFromFrozenTail) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        constexpr size_t kActive = 64;
+        constexpr size_t kFrozen = 8192;
+        constexpr int kMaxCap = 128;
+
+        auto base_active = make_synthetic_splats(kActive, 2.0f, 4.0f, 901u, /*sb_lobes=*/2);
+        auto proxy = make_synthetic_splats(kFrozen, 6.0f, 10.0f, 902u, /*sb_lobes=*/0);
+
+        auto model_plain = base_active.clone();
+        auto model_tail = base_active.clone();
+        model_tail.append_frozen_tail(proxy);
+        ASSERT_GE(model_tail.means().capacity(), kActive + kFrozen);
+
+        core::param::OptimizationParameters mrnf_params;
+        mrnf_params.iterations = 20;
+        mrnf_params.start_refine = 1;
+        mrnf_params.stop_refine = 10;
+        mrnf_params.refine_every = 2;
+        mrnf_params.max_cap = kMaxCap;
+        mrnf_params.opacity_decay_rendered_only = true;
+        mrnf_params.use_error_map = true;
+        mrnf_params.use_edge_map = false;
+        mrnf_params.sb_lobes = 2;
+
+        training::MRNF mrnf_plain(model_plain);
+        mrnf_plain.initialize(mrnf_params);
+        training::MRNF mrnf_tail(model_tail);
+        mrnf_tail.initialize(mrnf_params);
+
+        // MRNF's auxiliary buffers (e.g. _free_mask, _refine_weight_max, _rendered_count)
+        // serve strictly active trainable rows and must not scale with frozen proxy tail size.
+        EXPECT_EQ(mrnf_tail.strategy_aux_gpu_bytes(), mrnf_plain.strategy_aux_gpu_bytes());
+    }
+
+    TEST(M2FrozenTailAndAppearanceTest, TrainerInitializeIgnoresFrozenTailAgainstMaxCap) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        ScopedTempDir tmp("trainer_frozen_tail_cap");
+        const fs::path img_dir = tmp.path() / "images";
+        std::error_code ec;
+        core::native_fs::create_directories(img_dir, ec);
+
+        constexpr int kW = 32;
+        constexpr int kH = 32;
+        constexpr int kNumViews = 4;
+        std::vector<fs::path> img_paths;
+        for (int v = 0; v < kNumViews; ++v) {
+            std::vector<uint8_t> pix(static_cast<size_t>(kW * kH * 3), static_cast<uint8_t>(80 + v * 20));
+            const fs::path p = img_dir / std::format("v{:02d}.png", v);
+            ASSERT_TRUE(core::save_png(p, pix.data(), kW, kH, 3, 8, 1));
+            img_paths.push_back(p);
+        }
+
+        core::Scene scene;
+        std::vector<std::shared_ptr<core::Camera>> cams;
+        for (int v = 0; v < kNumViews; ++v) {
+            auto R = core::Tensor::eye(3, core::Device::CPU);
+            auto T = core::Tensor::from_vector({0.05f * static_cast<float>(v - 2), 0.0f, 0.0f}, {3u}, core::Device::CPU);
+            cams.push_back(std::make_shared<core::Camera>(
+                R, T, 32.0f, 32.0f, 16.0f, 16.0f,
+                core::Tensor{}, core::Tensor{},
+                core::CameraModelType::PINHOLE,
+                std::format("cam0/v{:02d}.png", v),
+                img_paths[static_cast<size_t>(v)],
+                fs::path{},
+                kW, kH, v, 1));
+        }
+        scene.setCameras(std::move(cams));
+
+        // Mirror Stage-2 block B0000: active (64) <= max_cap (128) < active + frozen_tail (224), sb_lobes = 2.
+        constexpr size_t kActive = 64;
+        constexpr size_t kFrozen = 160;
+        constexpr int kMaxCap = 128;
+        constexpr int kSbLobes = 2;
+
+        auto active = make_synthetic_splats(kActive, 2.0f, 4.0f, 701u, kSbLobes);
+        auto proxy = make_synthetic_splats(kFrozen, 6.0f, 10.0f, 802u, /*sb_lobes=*/0);
+        auto model = std::make_unique<core::SplatData>(std::move(active));
+        model->set_scene_scale(15.5f);
+        model->append_frozen_tail(proxy);
+        ASSERT_EQ(model->size(), kActive + kFrozen);
+        ASSERT_EQ(model->active_trainable_count(), kActive);
+        ASSERT_EQ(model->sb_params().shape()[0], kActive);
+
+        const auto tail_means_before = model->means().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_sh0_before = model->sh0().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_scales_before = model->scaling_raw().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_rots_before = model->rotation_raw().slice(0, kActive, kActive + kFrozen).clone();
+        const auto tail_opacs_before = model->opacity_raw().slice(0, kActive, kActive + kFrozen).clone();
+        scene.setTrainingModel(std::move(model));
+
+        core::param::TrainingParameters params;
+        params.dataset.data_path = tmp.path();
+        params.dataset.output_path = tmp.path() / "out";
+        params.dataset.resize_factor = 1;
+        params.dataset.max_width = kW;
+        params.optimization.headless = true;
+        params.optimization.enable_eval = false;
+        params.optimization.iterations = 6;
+        params.optimization.max_cap = kMaxCap;
+        params.optimization.start_refine = 1;
+        params.optimization.refine_every = 2;
+        params.optimization.stop_refine = 5;
+        params.optimization.use_exposure_correction = false;
+        params.optimization.bg_mode = core::param::BackgroundMode::SolidColor;
+        params.optimization.use_depth_loss = false;
+        params.optimization.use_normal_loss = false;
+        params.optimization.calibration_correction = false;
+        params.optimization.sb_lobes = kSbLobes;
+        params.optimization.sb_start_iter = 0;
+
+        training::Trainer trainer(scene);
+        trainer.set_write_training_config_on_start(false);
+        trainer.set_write_eval_summary_on_eval(false);
+        trainer.set_write_eval_report_on_finish(false);
+
+        const auto init_res = trainer.initialize(params);
+        ASSERT_TRUE(init_res.has_value()) << init_res.error();
+
+        auto* trained = scene.getTrainingModel();
+        ASSERT_NE(trained, nullptr);
+        EXPECT_TRUE(trained->has_frozen_tail());
+        EXPECT_EQ(trained->active_trainable_count(), kActive);
+        EXPECT_EQ(trained->frozen_tail_count(), kFrozen);
+        EXPECT_EQ(trained->size(), kActive + kFrozen);
+        EXPECT_EQ(trained->sb_params().shape()[0], kActive);
+        EXPECT_FLOAT_EQ(trained->get_scene_scale(), 15.5f);
+
+        const auto train_res = trainer.train();
+        ASSERT_TRUE(train_res.has_value()) << train_res.error().detail();
+
+        // Telemetry must report active trainable splats rather than active + frozen proxy tail.
+        std::vector<training::LossTelemetrySample> samples;
+        trainer.drain_loss_telemetry(samples);
+        ASSERT_FALSE(samples.empty());
+        for (const auto& s : samples) {
+            EXPECT_GT(s.active_splats, 0);
+            EXPECT_LE(s.active_splats, static_cast<int64_t>(kMaxCap))
+                << "Telemetry active_splats must exclude frozen proxy tail";
+        }
+
+        ASSERT_TRUE(trained->has_frozen_tail());
+        const size_t final_active = trained->active_trainable_count();
+        const size_t final_total = static_cast<size_t>(trained->size());
+        EXPECT_LE(final_active, static_cast<size_t>(kMaxCap));
+        EXPECT_EQ(trained->frozen_tail_count(), kFrozen);
+        EXPECT_EQ(final_total, final_active + kFrozen);
+        EXPECT_EQ(trained->sb_params().shape()[0], final_active);
+        EXPECT_EQ(max_abs_diff(tail_means_before, trained->means().slice(0, final_active, final_total)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_sh0_before, trained->sh0().slice(0, final_active, final_total)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_scales_before, trained->scaling_raw().slice(0, final_active, final_total)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_rots_before, trained->rotation_raw().slice(0, final_active, final_total)), 0.0f);
+        EXPECT_EQ(max_abs_diff(tail_opacs_before, trained->opacity_raw().slice(0, final_active, final_total)), 0.0f);
+
+        trainer.shutdown();
+
+        // Also verify Trainer::initialize when max_cap < active_trainable_count() with frozen tail attached:
+        // subsamples strictly active rows and preserves the frozen tail untouched.
+        core::Scene cap_scene;
+        std::vector<std::shared_ptr<core::Camera>> cap_cams;
+        for (int v = 0; v < kNumViews; ++v) {
+            auto R = core::Tensor::eye(3, core::Device::CPU);
+            auto T = core::Tensor::from_vector({0.05f * static_cast<float>(v - 2), 0.0f, 0.0f}, {3u}, core::Device::CPU);
+            cap_cams.push_back(std::make_shared<core::Camera>(
+                R, T, 32.0f, 32.0f, 16.0f, 16.0f,
+                core::Tensor{}, core::Tensor{},
+                core::CameraModelType::PINHOLE,
+                std::format("cam0/v{:02d}.png", v),
+                img_paths[static_cast<size_t>(v)],
+                fs::path{},
+                kW, kH, v, 1));
+        }
+        cap_scene.setCameras(std::move(cap_cams));
+        constexpr size_t kCapActive = 96;
+        constexpr int kSmallCap = 48;
+        auto cap_model = std::make_unique<core::SplatData>(
+            make_synthetic_splats(kCapActive, 2.0f, 4.0f, 703u, kSbLobes));
+        cap_model->append_frozen_tail(proxy);
+        cap_scene.setTrainingModel(std::move(cap_model));
+
+        auto cap_params = params;
+        cap_params.dataset.output_path = tmp.path() / "out_cap";
+        cap_params.optimization.max_cap = kSmallCap;
+        training::Trainer cap_trainer(cap_scene);
+        cap_trainer.set_write_training_config_on_start(false);
+        cap_trainer.set_write_eval_summary_on_eval(false);
+        cap_trainer.set_write_eval_report_on_finish(false);
+        const auto cap_init = cap_trainer.initialize(cap_params);
+        ASSERT_TRUE(cap_init.has_value()) << cap_init.error();
+        auto* capped = cap_scene.getTrainingModel();
+        ASSERT_NE(capped, nullptr);
+        EXPECT_TRUE(capped->has_frozen_tail());
+        EXPECT_EQ(capped->active_trainable_count(), static_cast<size_t>(kSmallCap));
+        EXPECT_EQ(capped->frozen_tail_count(), kFrozen);
+        EXPECT_EQ(capped->size(), static_cast<size_t>(kSmallCap) + kFrozen);
+        EXPECT_EQ(capped->sb_params().shape()[0], static_cast<size_t>(kSmallCap));
+        EXPECT_EQ(max_abs_diff(tail_means_before, capped->means().slice(0, kSmallCap, kSmallCap + kFrozen)), 0.0f);
+        cap_trainer.shutdown();
     }
 
 } // namespace

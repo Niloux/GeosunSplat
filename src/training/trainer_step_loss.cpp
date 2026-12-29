@@ -718,7 +718,7 @@ namespace geosun::splat::training {
         const double elapsed_s = std::chrono::duration<double>(now - loss_diag_window_.train_start).count();
 
         const size_t active_splats = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0;
-        const size_t total_slots = strategy_ ? static_cast<size_t>(strategy_->get_model().size()) : 0;
+        const size_t total_slots = strategy_ ? strategy_->get_model().active_trainable_count() : 0;
         const int sh_deg = strategy_ ? strategy_->get_model().get_active_sh_degree() : 0;
         const double means_lr = strategy_ ? strategy_->get_optimizer().get_param_lr(ParamType::Means) : 0.0;
         const int total_iters = get_total_iterations();
