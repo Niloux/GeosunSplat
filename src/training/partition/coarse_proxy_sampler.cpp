@@ -24,14 +24,18 @@ namespace geosun::splat::training::partition {
         [[nodiscard]] inline int classify_exterior_band(
             const double x, const double y, const double z,
             const glm::dvec3& bmin, const glm::dvec3& bmax,
+            const GlobalRoiObb& global_roi,
             const double near_m, const double mid_m) noexcept {
             if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
                 return -1;
             }
-            if (x >= bmin.x && x <= bmax.x &&
+            const bool in_halo =
+                x >= bmin.x && x <= bmax.x &&
                 y >= bmin.y && y <= bmax.y &&
-                z >= bmin.z && z <= bmax.z) {
-                return -1; // inside Halo (actively trained, exclude from frozen proxy)
+                z >= bmin.z && z <= bmax.z;
+            if (in_halo && (!global_roi.active ||
+                            global_roi.contains(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)))) {
+                return -1; // inside actively trained halo ∩ global_roi (exclude from frozen proxy)
             }
             const double d = dist_to_box(x, y, z, bmin, bmax);
             if (!std::isfinite(d)) {
@@ -118,7 +122,7 @@ namespace geosun::splat::training::partition {
                 for (const auto& r : chunk) {
                     const int band = classify_exterior_band(
                         r.x, r.y, r.z, block_halo_min, block_halo_max,
-                        config.near_band_m, config.mid_band_m);
+                        config.global_roi, config.near_band_m, config.mid_band_m);
                     if (band < 0) {
                         continue;
                     }
@@ -216,7 +220,7 @@ namespace geosun::splat::training::partition {
                 for (const auto& r : chunk) {
                     const int band = classify_exterior_band(
                         r.x, r.y, r.z, block_halo_min, block_halo_max,
-                        config.near_band_m, config.mid_band_m);
+                        config.global_roi, config.near_band_m, config.mid_band_m);
                     if (band < 0) {
                         continue;
                     }

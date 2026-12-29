@@ -2809,4 +2809,114 @@ namespace {
         }
     }
 
+    TEST(PartitioningTest, ClipExteriorHaloAndRotatedObbProxyExclusion) {
+        constexpr double kTol = 1e-6;
+
+        // 1. clip_exterior_halo_to_world=true aligns exterior faces strictly to core/world (ext_margin=0),
+        //    while keeping full blk.halo_m on every interior seam shared with a neighbor.
+        {
+            std::vector<part::DensitySample> samples;
+            samples.reserve(1600);
+            for (int ix = 0; ix < 40; ++ix) {
+                for (int iy = 0; iy < 40; ++iy) {
+                    samples.push_back({{2.5 * ix + 1.0, 2.5 * iy + 1.0, 4.0}, 1.0});
+                }
+            }
+            part::PartitionPlannerConfig cfg;
+            cfg.halo_m = 10.0;
+            cfg.adaptive_halo = false;
+            cfg.clip_exterior_halo_to_world = true;
+            cfg.force_block_count = 4u;
+
+            const auto plan = part::plan_scene_partition(
+                samples, {}, {0.0, 0.0, 0.0}, {100.0, 100.0, 8.0}, 16'000'000u, cfg);
+            ASSERT_TRUE(plan.has_value()) << plan.error();
+            ASSERT_EQ(plan->blocks.size(), 4u);
+            for (const auto& b : plan->blocks) {
+                EXPECT_NEAR(b.core_min.x - b.halo_min.x, b.has_neighbor_x_neg ? 10.0 : 0.0, kTol);
+                EXPECT_NEAR(b.halo_max.x - b.core_max.x, b.has_neighbor_x_pos ? 10.0 : 0.0, kTol);
+                EXPECT_NEAR(b.core_min.y - b.halo_min.y, b.has_neighbor_y_neg ? 10.0 : 0.0, kTol);
+                EXPECT_NEAR(b.halo_max.y - b.core_max.y, b.has_neighbor_y_pos ? 10.0 : 0.0, kTol);
+                EXPECT_NEAR(b.core_min.z - b.halo_min.z, 0.0, kTol);
+                EXPECT_NEAR(b.halo_max.z - b.core_max.z, 0.0, kTol);
+            }
+        }
+
+        // 2. Rotated global_roi OBB in CoarseProxyConfig keeps corner triangles (blk.halo \ global_roi)
+        //    and out-of-halo exterior absorbers in the frozen proxy, while strictly excluding (blk.halo ∩ global_roi).
+        {
+            ScopedTempDir tmp("obb_proxy");
+            const fs::path gshard_path = tmp.path() / "coarse_obb.gshard";
+            const float c45 = std::cos(glm::radians(45.0f));
+            const float s45 = std::sin(glm::radians(45.0f));
+            part::GlobalRoiObb roi{};
+            roi.active = true;
+            roi.min_local = {-10.0f, -10.0f, -5.0f};
+            roi.max_local = {10.0f, 10.0f, 5.0f};
+            glm::mat4 box_to_world{1.0f};
+            box_to_world[0][0] = c45;
+            box_to_world[0][1] = s45;
+            box_to_world[1][0] = -s45;
+            box_to_world[1][1] = c45;
+            roi.world_to_box = glm::inverse(box_to_world);
+
+            auto make_rec = [](const float x, const float y, const float z) {
+                io::DiffuseSplatRecord r{};
+                r.x = x;
+                r.y = y;
+                r.z = z;
+                r.scale[0] = r.scale[1] = r.scale[2] = std::log(0.5f);
+                r.rot[0] = 1.0f;
+                r.opacity = 2.0f; // high opacity
+                return r;
+            };
+
+            // AABB halo [-14, 14] x [-14, 14] x [-5, 5] encloses the 45-deg rotated square [-10, 10]^2.
+            // (0, 0, 0): inside halo ∩ roi -> MUST be excluded.
+            // (12, 12, 0): inside AABB halo, outside rotated roi (|x'| = 16.97 > 10) -> MUST be retained as proxy.
+            // (25, 0, 0): outside halo and outside roi -> MUST be retained as proxy.
+            const std::vector<io::DiffuseSplatRecord> recs = {
+                make_rec(0.0f, 0.0f, 0.0f),
+                make_rec(12.0f, 12.0f, 0.0f),
+                make_rec(25.0f, 0.0f, 0.0f),
+            };
+            ASSERT_TRUE(io::write_gshard_atomic(gshard_path, recs).has_value());
+
+            part::CoarseProxyConfig pcfg{};
+            pcfg.max_proxy_splats = 100u;
+            pcfg.global_roi = roi;
+            const auto sampled = part::sample_coarse_exterior_records(
+                gshard_path, {-14.0, -14.0, -5.0}, {14.0, 14.0, 5.0}, pcfg);
+            ASSERT_TRUE(sampled.has_value()) << sampled.error();
+            ASSERT_EQ(sampled->size(), 2u);
+            bool saw_corner = false;
+            bool saw_exterior = false;
+            for (const auto& r : *sampled) {
+                EXPECT_FALSE(roi.contains(r.x, r.y, r.z));
+                if (std::abs(r.x - 12.0f) < 1e-3f && std::abs(r.y - 12.0f) < 1e-3f) saw_corner = true;
+                if (std::abs(r.x - 25.0f) < 1e-3f) saw_exterior = true;
+            }
+            EXPECT_TRUE(saw_corner);
+            EXPECT_TRUE(saw_exterior);
+        }
+
+        // 3. Toggling crop_to_cropbox with an active cropbox invalidates both stage1_config_hash and plan_config_hash.
+        {
+            core::param::TrainingParameters p_crop;
+            p_crop.dataset.data_path = "C:/dummy/scene";
+            p_crop.cropbox = std::array<float, 6>{-10.0f, -10.0f, -5.0f, 10.0f, 10.0f, 5.0f};
+            p_crop.optimization.crop_to_cropbox = true;
+
+            core::param::TrainingParameters p_nocrop = p_crop;
+            p_nocrop.optimization.crop_to_cropbox = false;
+
+            const part::PartitionRunConfig pcfg{};
+            const std::vector<std::string> cams = {"0001.jpg", "0002.jpg"};
+            const auto fp_crop = part::compute_partition_fingerprints(p_crop, pcfg, cams);
+            const auto fp_nocrop = part::compute_partition_fingerprints(p_nocrop, pcfg, cams);
+            EXPECT_NE(fp_crop.stage1_config_hash, fp_nocrop.stage1_config_hash);
+            EXPECT_NE(fp_crop.plan_config_hash, fp_nocrop.plan_config_hash);
+        }
+    }
+
 } // namespace

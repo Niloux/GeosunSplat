@@ -238,25 +238,8 @@ namespace geosun::splat::training::partition {
             return out;
         }
 
-        struct GlobalRoiFilter {
-            bool active = false;
-            glm::vec3 min_local{0.0f};
-            glm::vec3 max_local{0.0f};
-            glm::mat4 world_to_box{1.0f};
-
-            [[nodiscard]] bool contains(const float x, const float y, const float z) const noexcept {
-                if (!active) {
-                    return true;
-                }
-                const glm::vec4 p = world_to_box * glm::vec4(x, y, z, 1.0f);
-                return p.x >= min_local.x && p.x <= max_local.x &&
-                       p.y >= min_local.y && p.y <= max_local.y &&
-                       p.z >= min_local.z && p.z <= max_local.z;
-            }
-        };
-
-        [[nodiscard]] GlobalRoiFilter build_global_roi_filter(const core::param::TrainingParameters& params) {
-            GlobalRoiFilter f;
+        [[nodiscard]] GlobalRoiObb build_global_roi_filter(const core::param::TrainingParameters& params) {
+            GlobalRoiObb f;
             if (!params.cropbox.has_value()) {
                 return f;
             }
@@ -281,15 +264,17 @@ namespace geosun::splat::training::partition {
             return f;
         }
 
-        // Builds a PointCloud cropped to `[halo_min, halo_max]` from init_shards (preferred)
-        // or the master initial PointCloud, supplemented with Stage-1 coarse splats inside
-        // the Halo if the local seed count is sparse.
+        // Builds a PointCloud cropped to `[halo_min, halo_max]` (and `global_roi` when
+        // `apply_global_roi_crop` is enabled) from init_shards (preferred) or the master initial
+        // PointCloud, supplemented with Stage-1 coarse splats inside the Halo if sparse.
         [[nodiscard]] std::expected<std::shared_ptr<core::PointCloud>, std::string> build_block_init_point_cloud(
             const std::optional<io::InitShardIndex>& init_shards,
             const std::shared_ptr<core::PointCloud>& fallback_pc,
             const std::filesystem::path& coarse_gshard_path,
             const glm::dvec3& halo_min,
             const glm::dvec3& halo_max,
+            const GlobalRoiObb& global_roi,
+            const bool apply_global_roi_crop,
             const std::size_t max_init_points,
             const std::stop_token stop) {
             std::vector<float> xyz;
@@ -302,8 +287,28 @@ namespace geosun::splat::training::partition {
                 if (!loaded) {
                     return std::unexpected(loaded.error());
                 }
-                xyz = std::move(loaded->xyz);
-                rgb = std::move(loaded->rgb);
+                if (apply_global_roi_crop && global_roi.active) {
+                    const std::size_t n_loaded = loaded->xyz.size() / 3u;
+                    xyz.reserve(loaded->xyz.size());
+                    rgb.reserve(loaded->rgb.size());
+                    for (std::size_t i = 0; i < n_loaded; ++i) {
+                        const float x = loaded->xyz[i * 3u + 0u];
+                        const float y = loaded->xyz[i * 3u + 1u];
+                        const float z = loaded->xyz[i * 3u + 2u];
+                        if (!global_roi.contains(x, y, z)) {
+                            continue;
+                        }
+                        xyz.push_back(x);
+                        xyz.push_back(y);
+                        xyz.push_back(z);
+                        rgb.push_back(loaded->rgb[i * 3u + 0u]);
+                        rgb.push_back(loaded->rgb[i * 3u + 1u]);
+                        rgb.push_back(loaded->rgb[i * 3u + 2u]);
+                    }
+                } else {
+                    xyz = std::move(loaded->xyz);
+                    rgb = std::move(loaded->rgb);
+                }
             }
 
             // Priority 2: crop master initial PointCloud (points3D.ply).
@@ -325,7 +330,8 @@ namespace geosun::splat::training::partition {
                     const float z = pm[i * 3u + 2u];
                     if (x >= halo_min.x && x <= halo_max.x &&
                         y >= halo_min.y && y <= halo_max.y &&
-                        z >= halo_min.z && z <= halo_max.z) {
+                        z >= halo_min.z && z <= halo_max.z &&
+                        (!apply_global_roi_crop || global_roi.contains(x, y, z))) {
                         inside.push_back(i);
                     }
                 }
@@ -365,7 +371,8 @@ namespace geosun::splat::training::partition {
                             }
                             if (r.x >= halo_min.x && r.x <= halo_max.x &&
                                 r.y >= halo_min.y && r.y <= halo_max.y &&
-                                r.z >= halo_min.z && r.z <= halo_max.z) {
+                                r.z >= halo_min.z && r.z <= halo_max.z &&
+                                (!apply_global_roi_crop || global_roi.contains(r.x, r.y, r.z))) {
                                 xyz.push_back(r.x);
                                 xyz.push_back(r.y);
                                 xyz.push_back(r.z);
@@ -431,7 +438,7 @@ namespace geosun::splat::training::partition {
         [[nodiscard]] std::expected<std::pair<std::size_t, std::size_t>, std::string> save_block_shard_atomic(
             core::SplatData& model,
             const PartitionBlock& block,
-            const GlobalRoiFilter& global_roi,
+            const GlobalRoiObb& global_roi,
             const bool apply_global_roi_crop,
             const std::filesystem::path& shard_path) {
             // Ensure frozen tail & SB are stripped before extraction.
@@ -868,7 +875,9 @@ namespace geosun::splat::training::partition {
 
         // 2. stage1_config_hash
         {
+            constexpr std::uint32_t kStage1AlgoVersion = 2u;
             std::uint64_t h = kFnv1a64Offset;
+            fnv1a_mix_pod(h, kStage1AlgoVersion);
             fnv1a_mix_pod(h, config.stage1_max_width);
             const std::uint64_t s1_cap = static_cast<std::uint64_t>(config.stage1_max_cap);
             const std::uint64_t s1_iters = static_cast<std::uint64_t>(config.stage1_iterations);
@@ -877,6 +886,8 @@ namespace geosun::splat::training::partition {
             fnv1a_mix_pod(h, base_params.dataset.resize_factor);
             fnv1a_mix_pod(h, base_params.dataset.max_width);
             fnv1a_mix_cropbox(h, base_params.cropbox, base_params.cropbox_rotation);
+            const std::uint8_t crop_to_cb_b = base_params.optimization.crop_to_cropbox ? 1u : 0u;
+            fnv1a_mix_pod(h, crop_to_cb_b);
             fnv1a_mix_pod(h, base_params.dataset.test_every);
             const std::uint8_t eval_all_b = base_params.optimization.eval_all ? 1u : 0u;
             const std::uint8_t enable_eval_b = base_params.optimization.enable_eval ? 1u : 0u;
@@ -899,7 +910,7 @@ namespace geosun::splat::training::partition {
 
         // 3. plan_config_hash
         {
-            constexpr std::uint32_t kPlannerAlgoVersion = 2u;
+            constexpr std::uint32_t kPlannerAlgoVersion = 3u;
             std::uint64_t h = kFnv1a64Offset;
             fnv1a_mix_pod(h, kPlannerAlgoVersion);
             fnv1a_mix_pod(h, fp.dataset_fingerprint);
@@ -907,6 +918,9 @@ namespace geosun::splat::training::partition {
             fnv1a_mix_double(h, config.halo_m);
             const std::uint8_t adaptive_halo_b = config.adaptive_halo ? 1u : 0u;
             fnv1a_mix_pod(h, adaptive_halo_b);
+            const std::uint8_t clip_ext_halo_b =
+                (base_params.optimization.crop_to_cropbox && base_params.cropbox.has_value()) ? 1u : 0u;
+            fnv1a_mix_pod(h, clip_ext_halo_b);
             fnv1a_mix_double(h, config.min_block_extent_m);
             const std::uint64_t t_splats = static_cast<std::uint64_t>(config.target_block_splats);
             const std::uint64_t m_splats = static_cast<std::uint64_t>(config.max_block_splats);
@@ -920,7 +934,7 @@ namespace geosun::splat::training::partition {
 
         // 4. stage2_config_hash
         {
-            constexpr std::uint32_t kStage2AlgoVersion = 2u;
+            constexpr std::uint32_t kStage2AlgoVersion = 3u;
             std::uint64_t h = kFnv1a64Offset;
             fnv1a_mix_pod(h, kStage2AlgoVersion);
             const std::uint32_t app_bundle_ver = GlobalAppearanceBundle::kVersion;
@@ -1303,7 +1317,7 @@ namespace geosun::splat::training::partition {
         glm::vec3 data_origin{0.0f};
         core::Tensor scene_center;
         bool images_have_alpha = false;
-        GlobalRoiFilter global_roi{};
+        GlobalRoiObb global_roi{};
         bool apply_global_roi_crop = false;
         std::optional<io::InitShardIndex> init_shards;
 
@@ -1650,6 +1664,8 @@ namespace geosun::splat::training::partition {
             return fail("Failed writing partition run_config.json: " + wcfg.error());
         }
 
+        impl_->global_roi = build_global_roi_filter(base_params);
+        impl_->apply_global_roi_crop = base_params.optimization.crop_to_cropbox && impl_->global_roi.active;
         impl_->prepared = true;
         return {};
     }
@@ -1740,6 +1756,9 @@ namespace geosun::splat::training::partition {
             s1_params.optimization.eval_all = false;
             s1_params.optimization.eval_steps.clear();
             s1_params.optimization.max_cap = static_cast<int>(config.stage1_max_cap);
+            // Keep Stage-1 exterior splats uncropped in coarse_model.gshard so Stage-2 frozen_tail
+            // inherits out-of-ROI background absorbers; final ROI cropping happens on Stage-2 export.
+            s1_params.optimization.crop_to_cropbox = false;
             s1_params.optimization.resolve_mrnf_capacity_defaults();
             s1_params.export_formats.clear();
             s1_params.overrides = {};
@@ -1923,8 +1942,6 @@ namespace geosun::splat::training::partition {
         impl_->data_origin = impl_->master_scene.getTrainingDataOrigin();
         impl_->scene_center = impl_->master_scene.getSceneCenter();
         impl_->images_have_alpha = impl_->master_scene.imagesHaveAlpha();
-        impl_->global_roi = build_global_roi_filter(base_params);
-        impl_->apply_global_roi_crop = base_params.optimization.crop_to_cropbox && impl_->global_roi.active;
 
         {
             const auto shards_candidate = base_params.dataset.data_path / "sparse" / "0" / "init_shards";
@@ -2105,6 +2122,7 @@ namespace geosun::splat::training::partition {
             planner_cfg.macro_tile_align_m = config.macro_tile_align_m;
             planner_cfg.halo_m = config.halo_m;
             planner_cfg.adaptive_halo = config.adaptive_halo;
+            planner_cfg.clip_exterior_halo_to_world = impl_->apply_global_roi_crop;
             planner_cfg.min_block_extent_m = config.min_block_extent_m;
             planner_cfg.target_block_splats = config.target_block_splats;
             planner_cfg.max_block_splats = config.max_block_splats;
@@ -2404,7 +2422,8 @@ namespace geosun::splat::training::partition {
         const std::size_t max_seed_pts = std::min<std::size_t>(blk_max_cap / 2u, 4'000'000u);
         auto blk_pc = build_block_init_point_cloud(
             impl_->init_shards, impl_->master_init_pc, impl_->coarse_gshard_path,
-            blk.halo_min, blk.halo_max, max_seed_pts, stop);
+            blk.halo_min, blk.halo_max, impl_->global_roi, impl_->apply_global_roi_crop,
+            max_seed_pts, stop);
         if (!blk_pc) {
             return stop.stop_requested()
                        ? cancel(std::format("Cancelled during block {} init point cloud", blk.id))
@@ -2473,12 +2492,15 @@ namespace geosun::splat::training::partition {
         blk_model->set_scene_scale(impl_->scene_scale);
 
         std::size_t proxy_count = 0;
-        if (config.max_proxy_splats > 0u && plan.blocks.size() > 1u) {
+        if (config.max_proxy_splats > 0u && (plan.blocks.size() > 1u || impl_->apply_global_roi_crop)) {
             CoarseProxyConfig pcfg;
             pcfg.max_proxy_splats = config.max_proxy_splats;
             const double max_xy = std::max(blk.core_max.x - blk.core_min.x, blk.core_max.y - blk.core_min.y);
             pcfg.near_band_m = std::clamp(0.6 * max_xy, 25.0, 60.0);
             pcfg.mid_band_m = std::clamp(2.0 * max_xy, 80.0, 180.0);
+            if (impl_->apply_global_roi_crop) {
+                pcfg.global_roi = impl_->global_roi;
+            }
             auto proxy_res = sample_coarse_exterior_proxy(
                 impl_->coarse_gshard_path, blk.halo_min, blk.halo_max, impl_->scene_scale, pcfg, core::Device::CUDA, stop);
             if (!proxy_res) {

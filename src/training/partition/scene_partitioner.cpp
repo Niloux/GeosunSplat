@@ -817,7 +817,8 @@ namespace geosun::splat::training::partition {
             } else {
                 blk.halo_m = config.halo_m;
             }
-            const double ext_margin = std::min(blk.halo_m, 2.0);
+            const double ext_margin =
+                config.clip_exterior_halo_to_world ? 0.0 : std::min(blk.halo_m, 2.0);
             blk.halo_min.x = blk.core_min.x - (blk.has_neighbor_x_neg ? blk.halo_m : ext_margin);
             blk.halo_max.x = blk.core_max.x + (blk.has_neighbor_x_pos ? blk.halo_m : ext_margin);
             blk.halo_min.y = blk.core_min.y - (blk.has_neighbor_y_neg ? blk.halo_m : ext_margin);

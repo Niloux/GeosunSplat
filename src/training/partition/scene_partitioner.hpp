@@ -70,6 +70,7 @@ namespace geosun::splat::training::partition {
         double macro_tile_align_m = 50.0;
         double halo_m = 10.0;
         bool adaptive_halo = true;
+        bool clip_exterior_halo_to_world = false;
         std::size_t target_block_splats = 4'000'000u;
         std::size_t max_block_splats = 5'000'000u;
         double min_block_extent_m = 20.0;

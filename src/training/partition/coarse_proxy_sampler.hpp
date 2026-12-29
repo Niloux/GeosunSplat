@@ -18,6 +18,23 @@
 
 namespace geosun::splat::training::partition {
 
+    struct GlobalRoiObb {
+        bool active = false;
+        glm::vec3 min_local{0.0f};
+        glm::vec3 max_local{0.0f};
+        glm::mat4 world_to_box{1.0f};
+
+        [[nodiscard]] bool contains(const float x, const float y, const float z) const noexcept {
+            if (!active) {
+                return true;
+            }
+            const glm::vec4 p = world_to_box * glm::vec4(x, y, z, 1.0f);
+            return p.x >= min_local.x && p.x <= max_local.x &&
+                   p.y >= min_local.y && p.y <= max_local.y &&
+                   p.z >= min_local.z && p.z <= max_local.z;
+        }
+    };
+
     struct CoarseProxyConfig {
         std::size_t max_proxy_splats = 500'000u;
         double near_band_m = 25.0;
@@ -26,6 +43,10 @@ namespace geosun::splat::training::partition {
         double mid_quota_share = 0.35;
         double far_quota_share = 0.15;
         float min_opacity = 0.05f;
+        // Optional global ROI OBB: when active, only splats inside (block_halo ∩ global_roi)
+        // are excluded as actively trained, so rotated-OBB corner triangles (block_halo \ global_roi)
+        // remain seamlessly covered by the Stage-1 frozen proxy.
+        GlobalRoiObb global_roi{};
     };
 
     // Streams Stage-1 coarse SH0 splats from `coarse_gshard_path`, drops everything inside
