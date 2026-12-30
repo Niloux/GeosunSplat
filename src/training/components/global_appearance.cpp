@@ -39,7 +39,8 @@ namespace geosun::splat::training {
             GlobalAppearanceBundle::kFlagBackgroundClosedBlack |
             GlobalAppearanceBundle::kFlagHasBilateralGrid |
             GlobalAppearanceBundle::kFlagHasCameraLightGrid |
-            GlobalAppearanceBundle::kFlagHasCameraVeilingGlare;
+            GlobalAppearanceBundle::kFlagHasCameraVeilingGlare |
+            GlobalAppearanceBundle::kFlagBilateralLinearLight;
 
         constexpr size_t kHeaderBytes = 8u + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint64_t);
         constexpr size_t kChecksumBytes = sizeof(uint64_t);
@@ -1945,6 +1946,10 @@ namespace geosun::splat::training {
         if (has_bilat) flags |= kFlagHasBilateralGrid;
         if (has_cam_light) flags |= kFlagHasCameraLightGrid;
         if (has_glare) flags |= kFlagHasCameraVeilingGlare;
+        if ((has_bilat && bilateral_grid->get_config().linear_light) ||
+            (has_cam_light && camera_light_grid->get_config().linear_light)) {
+            flags |= kFlagBilateralLinearLight;
+        }
 
         return write_bundle_atomic(
             path, flags, "GlobalAppearanceBundle::capture_and_save_atomic",
@@ -2228,15 +2233,20 @@ namespace geosun::splat::training {
                 }
                 out.background_sh = std::move(*bg);
             }
+            const bool bilat_lin = (parsed->hdr.flags & kFlagBilateralLinearLight) != 0u;
             if (parsed->bilat_subset_cpu_f32.is_valid()) {
                 out.bilateral_grid = BilateralGrid::create_frozen(
-                    std::move(parsed->bilat_subset_cpu_f32), BilateralGridParameterization::ExposureChroma);
+                    std::move(parsed->bilat_subset_cpu_f32),
+                    BilateralGridParameterization::ExposureChroma,
+                    {},
+                    bilat_lin);
             }
             if (cam_light_cpu_f32.is_valid()) {
                 out.camera_light_grid = BilateralGrid::create_frozen(
                     std::move(cam_light_cpu_f32),
                     BilateralGridParameterization::ExposureChroma,
-                    parsed->cam_light_gates_subset_cpu_f32);
+                    parsed->cam_light_gates_subset_cpu_f32,
+                    bilat_lin);
                 out.camera_light_slot_map = local_cam_slot_map;
                 out.global_depth_bounds = parsed->depth_bounds;
             }
@@ -2513,6 +2523,7 @@ namespace geosun::splat::training {
         if (has_bilateral_grid) flags |= kFlagHasBilateralGrid;
         if (has_camera_light_grid) flags |= kFlagHasCameraLightGrid;
         if (has_camera_veiling_glare) flags |= kFlagHasCameraVeilingGlare;
+        if (bilateral_linear_light) flags |= kFlagBilateralLinearLight;
 
         return write_bundle_atomic(
             path, flags, "GlobalAppearanceBundle::save_atomic",
@@ -2605,6 +2616,7 @@ namespace geosun::splat::training {
         bundle.has_bilateral_grid = parsed->hdr.has_bilat();
         bundle.has_camera_light_grid = parsed->hdr.has_cam_light();
         bundle.has_camera_veiling_glare = parsed->hdr.has_glare();
+        bundle.bilateral_linear_light = (parsed->hdr.flags & kFlagBilateralLinearLight) != 0u;
 
         bundle.ppisp_uid_to_name = std::move(parsed->ppisp_uid_to_name);
         bundle.ppisp_blob = std::move(parsed->ppisp_blob);

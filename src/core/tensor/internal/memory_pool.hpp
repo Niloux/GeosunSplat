@@ -106,6 +106,13 @@ namespace geosun::splat::core {
                     sync_status, "cudaDeviceSynchronize(memory-pool shutdown)", {},
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
             }
+            {
+                std::lock_guard<std::mutex> lock(map_mutex_);
+                for (auto& [ptr, info] : allocation_map_) {
+                    (void)ptr;
+                    info.extra_fences.clear();
+                }
+            }
             SizeBucketedPool::instance().shutdown();
             GPUSlabAllocator::instance().shutdown();
             CudaEventPool::instance().shutdown();
@@ -319,6 +326,9 @@ namespace geosun::splat::core {
                     if (std::find(info.extra_streams.begin(), info.extra_streams.end(), stream) ==
                         info.extra_streams.end()) {
                         info.extra_streams.push_back(stream);
+                        if (stream != nullptr) {
+                            non_null_extra_stream_entries_.fetch_add(1, std::memory_order_release);
+                        }
                     }
                     return;
                 }
@@ -358,7 +368,10 @@ namespace geosun::splat::core {
                 std::lock_guard<std::mutex> lock(map_mutex_);
                 for (auto& entry : allocation_map_) {
                     auto& info = entry.second;
-                    std::erase(info.extra_streams, stream);
+                    const size_t erased = std::erase(info.extra_streams, stream);
+                    if (erased > 0 && stream != nullptr) {
+                        non_null_extra_stream_entries_.fetch_sub(erased, std::memory_order_release);
+                    }
                     if (info.home_stream == stream) {
                         info.home_stream = nullptr;
                     }
@@ -371,6 +384,52 @@ namespace geosun::splat::core {
             // latched error so LFS_CUDA_LAUNCH_CHECK does not blame a later launch.
             (void)cudaGetLastError();
             retire_stream(stream);
+        }
+
+        // Converts any recorded cross-stream uses on `stream` into a shared pooled
+        // cudaEvent_t fence while `stream` is still alive (e.g. on CUDAStreamGuard
+        // exit), so later tensor destruction never touches a destroyed stream handle.
+        void fence_recorded_stream(cudaStream_t stream) noexcept {
+            if (!stream || shutdown_.load(std::memory_order_acquire) || !is_cuda_stream_handle_valid(stream)) {
+                return;
+            }
+            if (non_null_extra_stream_entries_.load(std::memory_order_acquire) == 0) {
+                return;
+            }
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+                capture != cudaStreamCaptureStatusNone) {
+                (void)cudaGetLastError();
+                return;
+            }
+
+            std::lock_guard<std::mutex> lock(map_mutex_);
+            if (non_null_extra_stream_entries_.load(std::memory_order_relaxed) == 0) {
+                return;
+            }
+            std::shared_ptr<SharedStreamFence> fence;
+            for (auto& [ptr, info] : allocation_map_) {
+                (void)ptr;
+                auto it = std::find(info.extra_streams.begin(), info.extra_streams.end(), stream);
+                if (it == info.extra_streams.end()) {
+                    continue;
+                }
+                if (!fence) {
+                    cudaEvent_t ev = CudaEventPool::instance().acquire();
+                    if (!ev) {
+                        return;
+                    }
+                    if (cudaEventRecord(ev, stream) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        CudaEventPool::instance().release(ev);
+                        return;
+                    }
+                    fence = std::make_shared<SharedStreamFence>(ev);
+                }
+                const size_t erased = std::erase(info.extra_streams, stream);
+                non_null_extra_stream_entries_.fetch_sub(erased, std::memory_order_release);
+                info.extra_fences.push_back(fence);
+            }
         }
 
         // Moves `ptr`'s home to `stream` (declarative re-homing for tensors whose
@@ -392,8 +451,14 @@ namespace geosun::splat::core {
                     if (std::find(info.extra_streams.begin(), info.extra_streams.end(), info.home_stream) ==
                         info.extra_streams.end()) {
                         info.extra_streams.push_back(info.home_stream);
+                        if (info.home_stream != nullptr) {
+                            non_null_extra_stream_entries_.fetch_add(1, std::memory_order_release);
+                        }
                     }
-                    std::erase(info.extra_streams, stream);
+                    const size_t erased = std::erase(info.extra_streams, stream);
+                    if (erased > 0 && stream != nullptr) {
+                        non_null_extra_stream_entries_.fetch_sub(erased, std::memory_order_release);
+                    }
                     info.home_stream = stream;
                     return;
                 }
@@ -621,11 +686,24 @@ namespace geosun::splat::core {
             std::atomic<uint64_t> direct_bytes{0};
         };
 
+        struct SharedStreamFence {
+            cudaEvent_t event = nullptr;
+            explicit SharedStreamFence(cudaEvent_t ev) noexcept : event(ev) {}
+            ~SharedStreamFence() {
+                if (event) {
+                    CudaEventPool::instance().release(event);
+                }
+            }
+            SharedStreamFence(const SharedStreamFence&) = delete;
+            SharedStreamFence& operator=(const SharedStreamFence&) = delete;
+        };
+
         struct AllocationInfo {
             size_t size = 0;
             AllocMethod method = AllocMethod::Direct;
             cudaStream_t home_stream = nullptr;
             std::vector<cudaStream_t> extra_streams;
+            std::vector<std::shared_ptr<SharedStreamFence>> extra_fences;
         };
 
         CudaMemoryPool() {
@@ -663,7 +741,18 @@ namespace geosun::splat::core {
 
         void track_allocation(void* ptr, size_t size, AllocMethod method, cudaStream_t stream = nullptr) {
             std::lock_guard<std::mutex> lock(map_mutex_);
-            allocation_map_[ptr] = {size, method, stream, {}};
+            if (auto old_it = allocation_map_.find(ptr); old_it != allocation_map_.end()) {
+                size_t old_non_null = 0;
+                for (cudaStream_t s : old_it->second.extra_streams) {
+                    if (s != nullptr) {
+                        ++old_non_null;
+                    }
+                }
+                if (old_non_null > 0) {
+                    non_null_extra_stream_entries_.fetch_sub(old_non_null, std::memory_order_release);
+                }
+            }
+            allocation_map_[ptr] = {size, method, stream, {}, {}};
         }
 
         bool take_allocation(void* ptr, AllocationInfo& info) {
@@ -671,6 +760,15 @@ namespace geosun::splat::core {
             auto it = allocation_map_.find(ptr);
             if (it == allocation_map_.end())
                 return false;
+            size_t non_null_count = 0;
+            for (cudaStream_t s : it->second.extra_streams) {
+                if (s != nullptr) {
+                    ++non_null_count;
+                }
+            }
+            if (non_null_count > 0) {
+                non_null_extra_stream_entries_.fetch_sub(non_null_count, std::memory_order_release);
+            }
             info = std::move(it->second);
             allocation_map_.erase(it);
             return true;
@@ -680,25 +778,43 @@ namespace geosun::splat::core {
         // stream-ordered on home. The block is reusable the moment the GPU passes
         // the edges — no host sync, no deferred retention.
         void free_routed(void* ptr, const AllocationInfo& info) {
+            cudaStream_t home_stream = info.home_stream;
+            if (home_stream != nullptr && !is_cuda_stream_handle_valid(home_stream)) {
+                // Home stream was retired or destroyed via raw cudaStreamDestroy without release_stream;
+                // re-home the free to the legacy default stream so WaitEvent/Slab/cudaFreeAsync stay valid.
+                home_stream = nullptr;
+            }
+            for (const auto& fence : info.extra_fences) {
+                if (!fence || !fence->event)
+                    continue;
+                const cudaError_t q = cudaEventQuery(fence->event);
+                if (q == cudaErrorNotReady) {
+                    if (cudaStreamWaitEvent(home_stream, fence->event, 0) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                } else if (q != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
             for (cudaStream_t extra : info.extra_streams) {
                 // The legacy stream is bridged too: a non-blocking home stream has
                 // no implicit ordering against it. Bridging a destroyed capture
                 // stream can SIGSEGV inside the driver; callers should rehome
                 // first, but free must stay best-effort.
-                if (extra == info.home_stream || is_stream_retired(extra))
+                if (extra == home_stream || is_stream_retired(extra))
                     continue;
-                bridgeStreams(extra, info.home_stream);
+                bridgeStreams(extra, home_stream);
             }
 
             switch (info.method) {
             case AllocMethod::Slab:
-                GPUSlabAllocator::instance().deallocate(ptr, info.size, info.home_stream);
+                GPUSlabAllocator::instance().deallocate(ptr, info.size, home_stream);
                 return;
             case AllocMethod::Bucketed:
-                SizeBucketedPool::instance().deallocate(ptr, info.size, info.home_stream);
+                SizeBucketedPool::instance().deallocate(ptr, info.size, home_stream);
                 return;
             case AllocMethod::ExactCached:
-                SizeBucketedPool::instance().deallocate_exact(ptr, info.size, info.home_stream);
+                SizeBucketedPool::instance().deallocate_exact(ptr, info.size, home_stream);
                 return;
             case AllocMethod::Direct:
                 if (const cudaError_t status = cudaFree(ptr); status != cudaSuccess) {
@@ -714,7 +830,7 @@ namespace geosun::splat::core {
             }
 
 #if CUDART_VERSION >= 12080
-            const cudaError_t free_status = cudaFreeAsync(ptr, info.home_stream);
+            const cudaError_t free_status = cudaFreeAsync(ptr, home_stream);
 #else
             const cudaError_t free_status = cudaFree(ptr);
 #endif
@@ -722,7 +838,7 @@ namespace geosun::splat::core {
                 ensure_cuda_success(
                     free_status, "CUDA memory-pool async-tier free",
                     ::geosun::splat::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, info.size,
-                                                          static_cast<void*>(info.home_stream)),
+                                                          static_cast<void*>(home_stream)),
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
             }
         }
@@ -814,6 +930,7 @@ namespace geosun::splat::core {
         std::unordered_map<void*, AllocationInfo> allocation_map_;
         mutable std::mutex map_mutex_;
         std::shared_mutex stream_routing_mutex_;
+        std::atomic<size_t> non_null_extra_stream_entries_{0};
         std::atomic<size_t> direct_alloc_count_{0};
         bool slab_enabled_{false};
         std::atomic<bool> shutdown_{false};

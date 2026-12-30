@@ -1727,6 +1727,7 @@ namespace geosun::splat::training {
                         grad_planes.v_normal = bind_grad(grad_normal, 3);
                         grad_planes.v_depth_sq = bind_grad(grad_depth_sq, 1);
                         grad_planes.normal_prior = bind_grad(normal_prior, 3);
+                        grad_planes.value_only_normal_grad = value_only_geometry_grad && !couple_normal_alpha;
                     }
                 } else {
                     const size_t plane_bytes = static_cast<size_t>(H) * W * sizeof(float);

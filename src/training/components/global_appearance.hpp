@@ -45,6 +45,7 @@ namespace geosun::splat::training {
         static constexpr uint32_t kFlagHasBilateralGrid = 1u << 3;
         static constexpr uint32_t kFlagHasCameraLightGrid = 1u << 4;
         static constexpr uint32_t kFlagHasCameraVeilingGlare = 1u << 5;
+        static constexpr uint32_t kFlagBilateralLinearLight = 1u << 6;
 
         bool has_ppisp = false;
         bool has_background_sh = false;
@@ -52,6 +53,7 @@ namespace geosun::splat::training {
         bool has_bilateral_grid = false;
         bool has_camera_light_grid = false;
         bool has_camera_veiling_glare = false;
+        bool bilateral_linear_light = false;
 
         // Maps Stage-1 PPISP frame UID -> normalized image name (e.g. "cam0/0001.jpg").
         std::unordered_map<int, std::string> ppisp_uid_to_name;

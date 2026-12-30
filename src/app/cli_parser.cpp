@@ -1388,6 +1388,10 @@ namespace geosun::splat::app {
                 output_dev_group, "skip_export_on_cancel",
                 "Skip final splat export when headless training is cancelled",
                 {"skip-export-on-cancel"});
+            ::args::Flag save_checkpoint_flag(
+                output_dev_group, "save_checkpoint",
+                "Write final checkpoint.resume to output directory upon completion",
+                {"save-checkpoint"});
 
             // =========================================================================
             // TRAINING OVERRIDES
@@ -1832,6 +1836,9 @@ namespace geosun::splat::app {
             }
             if (skip_export_on_cancel) {
                 params->skip_export_on_cancel = true;
+            }
+            if (save_checkpoint_flag) {
+                params->save_checkpoint = true;
             }
             if (max_width && ::args::get(max_width) < 0) {
                 return std::unexpected("ERROR: --max-width must be 0 or greater");

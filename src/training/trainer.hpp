@@ -826,6 +826,7 @@ namespace geosun::splat::training {
         core::Tensor free_space_limit_;
         core::Tensor free_space_weight_;
         core::Tensor bilateral_depth_guide_;
+        core::Tensor bilateral_coarse_target_depth_;
         core::Tensor bilateral_depth_reduce_buf_;
         core::Tensor bilateral_depth_bounds_buf_;
         core::Tensor camera_light_depth_guide_;
@@ -835,6 +836,7 @@ namespace geosun::splat::training {
         core::Tensor scene_lit_buf_;
         core::Tensor corrected_image_buf_;
         core::Tensor obs_weight_map_;
+        core::Tensor splat_obs_weight_map_;
         core::Tensor grad_scene_total_buf_;
         core::Tensor raw_grad_buf_;
         core::Tensor prev_vis_gids_;

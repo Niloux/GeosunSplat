@@ -1050,6 +1050,11 @@ namespace gsplat_lfs {
                         T *= ra;
                         const float fac = alpha * T;
                         blend_peak = fac;
+                        const float fs_eff =
+                            kHasRayDepth ? free_space_effective_weight(depth, fs_lim, fs_w) : 0.0f;
+                        const bool in_free_space = (fs_eff > 0.0f);
+                        const bool val_only_norm =
+                            grad_planes.value_only_normal_grad || extra_depth.value_only_normal_grad;
                         float v_depth = 0.f;
                         float v_alpha = 0.f;
 #pragma unroll
@@ -1058,6 +1063,9 @@ namespace gsplat_lfs {
                             float c_val;
                             const bool is_normal_ch =
                                 (k >= 4u) && !(kHasDepthSq && k == kDepthSqChannel);
+                            if (is_normal_ch && in_free_space) {
+                                continue;
+                            }
                             if constexpr (kHasRayDepth) {
                                 if (k == kDepthChannel) {
                                     c_val = depth;
@@ -1080,14 +1088,14 @@ namespace gsplat_lfs {
                             }
                             const bool skip_alpha =
                                 (kHasRayDepth && extra_depth.value_only_depth_channel && k == kDepthChannel) ||
-                                (extra_depth.value_only_normal_grad && is_normal_ch);
+                                (val_only_norm && is_normal_ch);
                             if (!skip_alpha) {
                                 v_alpha += (c_val * T - buffer[k] * ra) * v_c;
                                 buffer[k] += c_val * fac;
                             }
                         }
                         if constexpr (CDIM == 8) {
-                            if (nprior_pix.w > 0.f) {
+                            if (nprior_pix.w > 0.f && !in_free_space) {
                                 nprior_local[0] = fac * nprior_pix.x;
                                 nprior_local[1] = fac * nprior_pix.y;
                                 nprior_local[2] = fac * nprior_pix.z;
@@ -1101,7 +1109,9 @@ namespace gsplat_lfs {
                         }
                         if (do_dens) {
                             densification_weight_local = fac;
-                            densification_error_weighted_local = fac * pixel_error;
+                            if (!in_free_space) {
+                                densification_error_weighted_local = fac * pixel_error;
+                            }
                         }
                         if constexpr (kEdgeScoring) {
                             const float edge_contribution = fac * edge_weight;
@@ -1157,6 +1167,11 @@ namespace gsplat_lfs {
                                 cv_buf += u * fac;
                             }
                         }
+                        if constexpr (kHasRayDepth) {
+                            if (in_free_space && v_alpha < 0.f) {
+                                v_alpha = fminf(0.f, v_alpha + fs_eff);
+                            }
+                        }
                         const bool alpha_grad = (opac * vis <= 0.999f);
                         const bool depth_grad =
                             kHasRayDepth && (v_depth != 0.f && t_hit > 0.f && inv_grd_len > 0.f);
@@ -1189,9 +1204,10 @@ namespace gsplat_lfs {
                                 quat, scale_act, R, glm::transpose(v_Mt), v_quat_local, v_scale_local);
                         }
                         if constexpr (kHasRayDepth) {
-                            const float fs_eff = free_space_effective_weight(depth, fs_lim, fs_w);
-                            if (fs_eff > 0.f) {
-                                v_opacity_local += vis * fs_eff;
+                            if (in_free_space) {
+                                const float fs_opac_gain =
+                                    (opac < 0.20f) ? (0.20f / fmaxf(opac, 0.025f)) : 1.0f;
+                                v_opacity_local += (vis * fs_eff) * fs_opac_gain;
                             }
                         }
                     }
@@ -1996,6 +2012,19 @@ namespace gsplat_lfs {
                                 const float fac = alpha * T;
                                 if (blend_peak_out)
                                     blend_peak = fmaxf(blend_peak, fac);
+                                float fs_eff = 0.f;
+                                if constexpr (kHasRayDepth && kExtraDepth) {
+                                    if (warp_flags & kFlagFree) {
+                                        const float2 fs = s_free[p];
+                                        fs_eff = free_space_effective_weight(depth, fs.x, fs.y);
+                                        if (fs_eff > 0.f) {
+                                            const float fs_opac_gain =
+                                                (opac < 0.20f) ? (0.20f / fmaxf(opac, 0.025f)) : 1.0f;
+                                            v_opacity += (vis * fs_eff) * fs_opac_gain;
+                                        }
+                                    }
+                                }
+                                [[maybe_unused]] const bool in_free_space = (fs_eff > 0.f);
                                 float v_depth = 0.f;
                                 float v_alpha_med = 0.f;
                                 float color_dot = 0.f;
@@ -2008,8 +2037,10 @@ namespace gsplat_lfs {
                                     }
                                 }
                                 if constexpr (CDIM == 8) {
-                                    if (warp_flags & kFlagVNorm) {
-                                        const bool couple_norm = !(kExtraDepth && extra_depth.value_only_normal_grad);
+                                    if ((warp_flags & kFlagVNorm) && !in_free_space) {
+                                        const bool couple_norm =
+                                            !(grad_planes.value_only_normal_grad ||
+                                              (kExtraDepth && extra_depth.value_only_normal_grad));
                                         constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
                                         const float* const norm_c_ptr =
                                             couple_norm ? (colors + static_cast<size_t>(vid) * kColorStride + 3u) : nullptr;
@@ -2028,7 +2059,7 @@ namespace gsplat_lfs {
                                             }
                                         }
                                     }
-                                    if (warp_flags & kFlagNormPrior) {
+                                    if ((warp_flags & kFlagNormPrior) && !in_free_space) {
                                         const float4 np_cur = s_nprior[p];
                                         if (np_cur.w > 0.f) {
                                             nprior_T.x += fac * np_cur.x;
@@ -2110,13 +2141,6 @@ namespace gsplat_lfs {
                                                 }
                                             }
                                         }
-                                        if (warp_flags & kFlagFree) {
-                                            const float2 fs = s_free[p];
-                                            const float fs_eff = free_space_effective_weight(depth, fs.x, fs.y);
-                                            if (fs_eff > 0.f) {
-                                                v_opacity += vis * fs_eff;
-                                            }
-                                        }
                                     }
                                 }
                                 const float buffer_dot = s_buffer_dot[p];
@@ -2143,9 +2167,17 @@ namespace gsplat_lfs {
                                         }
                                     }
                                 }
+                                const bool alpha_grad = (opac * vis <= 0.999f);
+                                if constexpr (kHasRayDepth && kExtraDepth) {
+                                    if (in_free_space && v_alpha < 0.f) {
+                                        v_alpha = fminf(0.f, v_alpha + fs_eff);
+                                    }
+                                }
                                 if (do_dens) {
                                     dens_w += fac;
-                                    dens_e += fac * s_error[p];
+                                    if (!in_free_space) {
+                                        dens_e += fac * s_error[p];
+                                    }
                                 }
                                 if constexpr (kEdgeScoring) {
                                     if (warp_flags & kFlagEdge) {
@@ -2156,7 +2188,6 @@ namespace gsplat_lfs {
                                         }
                                     }
                                 }
-                                const bool alpha_grad = (opac * vis <= 0.999f);
                                 const bool depth_grad =
                                     kHasRayDepth && (v_depth != 0.f && t_hit > 0.f && inv_grd_len > 0.f);
                                 if (alpha_grad || depth_grad) {
@@ -2726,6 +2757,9 @@ namespace gsplat_lfs {
         const bool global_shutter = is_global_shutter_launch(rs_type, viewmats1);
         const bool perfect_pinhole = is_perfect_pinhole_launch(
             camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs);
+        RenderGradPlanes eff_grad_planes = grad_planes;
+        eff_grad_planes.value_only_normal_grad =
+            grad_planes.value_only_normal_grad || extra_depth.value_only_normal_grad;
 
         auto launch_args = [&](auto kernel, dim3 grid, dim3 threads, int64_t shmem_size) {
             set_kernel_max_dynamic_smem(
@@ -2774,7 +2808,7 @@ namespace gsplat_lfs {
                 densification_error,
                 densification_error_map,
                 edge_weight_map,
-                edge_score_out, tiles, color_variance, blend_peak_out, grad_planes, edge_weight_fp16, extra_depth, vis_gids,
+                edge_score_out, tiles, color_variance, blend_peak_out, eff_grad_planes, edge_weight_fp16, extra_depth, vis_gids,
                 compact_vjp.active_trainable_count);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd");
         };
@@ -2799,7 +2833,7 @@ namespace gsplat_lfs {
                             v_means, v_quats, v_scales, v_colors, v_opacities,
                             densification_weight, densification_error, densification_error_map,
                             edge_weight_map, edge_score_out, stream, tiles, footprint,
-                            color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
+                            color_variance, blend_peak_out, eff_grad_planes, edge_weight_fp16,
                             extra_depth, vis_gids, visible_splats, compact_vjp);
                         return;
                     }
@@ -2816,7 +2850,7 @@ namespace gsplat_lfs {
                                 v_means, v_quats, v_scales, v_colors, v_opacities,
                                 densification_weight, densification_error, densification_error_map,
                                 edge_weight_map, edge_score_out, stream, tiles, footprint,
-                                color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
+                                color_variance, blend_peak_out, eff_grad_planes, edge_weight_fp16,
                                 extra_depth, vis_gids, visible_splats, compact_vjp);
                             return;
                         }
@@ -2832,7 +2866,7 @@ namespace gsplat_lfs {
                             v_means, v_quats, v_scales, v_colors, v_opacities,
                             densification_weight, densification_error, densification_error_map,
                             edge_weight_map, edge_score_out, stream, tiles, footprint,
-                            color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
+                            color_variance, blend_peak_out, eff_grad_planes, edge_weight_fp16,
                             extra_depth, vis_gids, visible_splats, compact_vjp);
                         return;
                     }
@@ -2848,7 +2882,7 @@ namespace gsplat_lfs {
                         v_means, v_quats, v_scales, v_colors, v_opacities,
                         densification_weight, densification_error, densification_error_map,
                         edge_weight_map, edge_score_out, stream, tiles, footprint,
-                        color_variance, blend_peak_out, grad_planes, edge_weight_fp16,
+                        color_variance, blend_peak_out, eff_grad_planes, edge_weight_fp16,
                         extra_depth, vis_gids, visible_splats, compact_vjp);
                     return;
                 }

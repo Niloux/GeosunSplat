@@ -105,11 +105,14 @@ namespace geosun::splat::mesh::cuda {
                 v = 1.0f - v;
             }
             if (segment_and_ignore) {
-                if (v > training::kernels::kMaskKeepMin) {
+                if (v > training::kernels::kMaskInBoxKeepMin) {
                     dst[i] = static_cast<std::uint8_t>(MaskPixelClass::Keep);
-                } else if (v >= training::kernels::kMaskSegmentMin) {
+                } else if (v >= training::kernels::kMaskSegmentMin &&
+                           v <= training::kernels::kMaskKeepMin) {
                     dst[i] = static_cast<std::uint8_t>(MaskPixelClass::Sky);
                 } else {
+                    // Both 0 (Ignore) and 176 (Exterior Transition out-of-box terrain/buildings)
+                    // abstain from mesh surface voting, sky carving, and photo texture baking.
                     dst[i] = static_cast<std::uint8_t>(MaskPixelClass::Ignore);
                 }
             } else {

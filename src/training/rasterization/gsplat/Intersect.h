@@ -141,6 +141,11 @@ namespace gsplat_lfs {
         uint32_t n,
         cudaStream_t stream = nullptr);
 
+    [[nodiscard]] size_t query_depth_sort_workspace_bytes_u64(
+        uint32_t n,
+        uint32_t end_bit,
+        cudaStream_t stream = nullptr);
+
     [[nodiscard]] bool compute_depth_u24_key_params(
         float near_plane,
         float far_plane,
@@ -217,6 +222,22 @@ namespace gsplat_lfs {
         uint32_t min_bits,
         uint32_t max_bits,
         uint32_t shift,
+        cudaStream_t stream,
+        const int32_t* radii = nullptr,
+        void* explicit_cub_ws = nullptr,
+        size_t explicit_cub_ws_bytes = 0);
+
+    // Full 32-bit IEEE-754 float depth pre-sort with canonical GID tie-breaking so
+    // atomic-compacted visible-splat permutations produce bit-identical tile orders.
+    const int32_t* sort_by_depth_deterministic_gids(
+        const float* depths,
+        const int32_t* compact_gids,
+        uint32_t n,
+        uint32_t gid_bits,
+        uint64_t* keys,
+        uint64_t* keys_alt,
+        int32_t* values,
+        int32_t* values_alt,
         cudaStream_t stream,
         const int32_t* radii = nullptr,
         void* explicit_cub_ws = nullptr,

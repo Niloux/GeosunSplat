@@ -2461,4 +2461,47 @@ namespace {
         }
     }
 
+    TEST(MeshTextureAndStoreTest, ClassifyMaskGpuExcludesExterior176BandFromMeshKeepAndSkyCarve) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+
+        // Exact 5-band outdoor mask values {0, 128, 176, 192, 255} normalized to [0, 1]:
+        //   0   -> Ignore (0)
+        //   128 -> Sky    (1)
+        //   176 -> Ignore (0) — exterior out-of-box transition must neither vote Keep nor bake exterior RGB nor carve wires
+        //   192 -> Keep   (2) — in-box transition foreground
+        //   255 -> Keep   (2) — solid foreground
+        const std::vector<float> h_src = {
+            0.0f / 255.0f,
+            128.0f / 255.0f,
+            176.0f / 255.0f,
+            192.0f / 255.0f,
+            255.0f / 255.0f,
+        };
+        auto d_src = core::Tensor::from_vector(h_src, {1u, h_src.size()}, core::Device::CUDA);
+        auto d_cls = core::Tensor::empty({1u, h_src.size()}, core::Device::CUDA, core::DataType::UInt8);
+
+        mesh::cuda::launch_classify_mask_gpu(
+            d_src.ptr<float>(),
+            d_cls.ptr<std::uint8_t>(),
+            h_src.size(),
+            /*segment_and_ignore=*/true,
+            /*invert=*/false,
+            /*threshold=*/0.5f,
+            nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<std::uint8_t> h_cls(h_src.size(), 0xFFu);
+        ASSERT_EQ(
+            cudaMemcpy(h_cls.data(), d_cls.ptr<std::uint8_t>(), h_cls.size(), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+
+        EXPECT_EQ(h_cls[0], static_cast<std::uint8_t>(mesh::cuda::MaskPixelClass::Ignore));
+        EXPECT_EQ(h_cls[1], static_cast<std::uint8_t>(mesh::cuda::MaskPixelClass::Sky));
+        EXPECT_EQ(h_cls[2], static_cast<std::uint8_t>(mesh::cuda::MaskPixelClass::Ignore));
+        EXPECT_EQ(h_cls[3], static_cast<std::uint8_t>(mesh::cuda::MaskPixelClass::Keep));
+        EXPECT_EQ(h_cls[4], static_cast<std::uint8_t>(mesh::cuda::MaskPixelClass::Keep));
+    }
+
 } // namespace

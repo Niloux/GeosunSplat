@@ -197,8 +197,19 @@ namespace geosun::splat::training::kernels {
                     m00 * camera_direction.x + m01 * camera_direction.y + m02 * camera_direction.z,
                     m10 * camera_direction.x + m11 * camera_direction.y + m12 * camera_direction.z,
                     m20 * camera_direction.x + m21 * camera_direction.y + m22 * camera_direction.z);
+                const bool authored_outside_roi =
+                    !inverse && solid_mask_is_band &&
+                    ((unrendered_solid_f32 != nullptr && unrendered_solid_f32[idx] <= kMaskInBoxKeepMin) ||
+                     (unrendered_solid_u8 != nullptr && unrendered_solid_u8[idx] <= kMaskInBoxKeepByteMin));
                 bool in_roi;
-                if (surface_depth && surface_alpha) {
+                if (authored_outside_roi) {
+                    // Authored exterior-transition (176), sky (128), and ignore (0) rays must stay
+                    // pinned outside the ROI even when an inflated in-box splat renders alpha >= 0.5
+                    // in front of them; otherwise dynamic surface_depth/alpha ROI flipping rewards
+                    // foreground branches/ridges for expanding into 6 m dark saucers over exterior
+                    // unseeded buildings.
+                    in_roi = false;
+                } else if (surface_depth && surface_alpha) {
                     // Mostly background colour: no surface, so nothing in the box is seen here.
                     // When keep_unrendered_in_roi is set (semantic sky mask active), unrendered holes
                     // keep full ROI weight while solid outside surfaces are damped.

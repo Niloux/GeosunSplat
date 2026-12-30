@@ -186,6 +186,27 @@ namespace geosun::splat::training::kernels {
         const float* pixel_weight = nullptr,
         const DepthRayGrid* ray_grid = nullptr);
 
+    // Optional exterior-box ray-exit free-space constraints for authored 176 Exterior Keep rays:
+    // on unmeasured pixels (target_depth == 0) whose 3x3 mask neighborhood lies strictly in the
+    // 176 Exterior Keep band and whose thin-structure response is zero, protects empty in-box air
+    // up to d_free = t_exit - max(1.0m, 0.05 * t_exit) at full 1x uniform free_space weight.
+    struct ExteriorFreeSpaceConfig {
+        const float* world_to_camera = nullptr; // [16] CUDA row-major
+        const float* camera_position = nullptr; // [3] CUDA world
+        float world_to_cropbox_rows[12] = {};   // 3x4 row-major affine
+        float crop_min[3] = {};
+        float crop_max[3] = {};
+        float fx = 0.0f;
+        float fy = 0.0f;
+        float cx = 0.0f;
+        float cy = 0.0f;
+        const float* camera_rays = nullptr;     // [H, W, 3] CUDA camera-space rays, or null for pinhole
+        const uint8_t* mask_u8 = nullptr;       // [H, W] CUDA authored band mask (optional)
+        const float* mask_f32 = nullptr;        // [H, W] CUDA authored band mask (optional)
+        const uint8_t* thin_struct_u8 = nullptr;// [H, W] CUDA thin-structure ridge map (optional)
+        const float* thin_struct_f32 = nullptr; // [H, W] CUDA thin-structure ridge map (optional)
+    };
+
     // Builds conservative per-pixel empty-air depth limit from verified 3x3 all-valid LAS depth:
     //   d_free = d_min - max(0.20m, 0.10 * d_min)
     // Converted by 1 / ray_len when ray_grid != nullptr (pinhole camera-z convention).
@@ -201,6 +222,7 @@ namespace geosun::splat::training::kernels {
         float* free_space_weight_out,
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
-        const DepthRayGrid* ray_grid = nullptr);
+        const DepthRayGrid* ray_grid = nullptr,
+        const ExteriorFreeSpaceConfig* exterior_cfg = nullptr);
 
 } // namespace geosun::splat::training::kernels

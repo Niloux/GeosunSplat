@@ -735,6 +735,7 @@ namespace geosun::splat::training {
 
     void Trainer::release_step_scratch() {
         bilateral_depth_guide_ = {};
+        bilateral_coarse_target_depth_ = {};
         bilateral_depth_reduce_buf_ = {};
         bilateral_depth_bounds_buf_ = {};
         camera_light_depth_guide_ = {};
@@ -744,6 +745,7 @@ namespace geosun::splat::training {
         scene_lit_buf_ = {};
         corrected_image_buf_ = {};
         obs_weight_map_ = {};
+        splat_obs_weight_map_ = {};
         grad_scene_total_buf_ = {};
         raw_grad_buf_ = {};
         prev_vis_gids_ = {};
@@ -2052,6 +2054,45 @@ namespace geosun::splat::training {
                     return std::unexpected(std::format(
                         "Loaded model has {} Spherical Beta lobes, expected {}",
                         splat.get_sb_lobes(), params_.optimization.sb_lobes));
+                }
+            }
+
+            // FOV-normalize the default angular screen-share cap (tuned for ~60-70 deg pinhole views,
+            // 2*f/max(W,H) >= 1.40) when training on wide-angle fisheye / panoramic datasets without
+            // an explicit user/config max_screen_share override or resumed checkpoint parameter state.
+            if (!params.resume_checkpoint.has_value() &&
+                !params.overrides.has_optimization_key("max_screen_share") &&
+                train_dataset_ &&
+                std::fabs(params_.optimization.max_screen_share -
+                          geosun::splat::core::param::OptimizationParameters::mrnf_defaults().max_screen_share) <
+                    1.0e-6f) {
+                bool has_wide_model = false;
+                float min_fov_ratio = 1.40f;
+                for (const auto& cam_ptr : train_dataset_->get_cameras()) {
+                    if (!cam_ptr)
+                        continue;
+                    const auto model_t = cam_ptr->camera_model_type();
+                    if (model_t == geosun::splat::core::CameraModelType::EQUIRECTANGULAR) {
+                        has_wide_model = true;
+                        min_fov_ratio = std::min(min_fov_ratio, 0.32f);
+                    } else if (model_t == geosun::splat::core::CameraModelType::FISHEYE ||
+                               model_t == geosun::splat::core::CameraModelType::THIN_PRISM_FISHEYE) {
+                        has_wide_model = true;
+                        const float max_dim = static_cast<float>(
+                            std::max({1, cam_ptr->camera_width(), cam_ptr->camera_height()}));
+                        const float f_mean = 0.5f * (cam_ptr->focal_x() + cam_ptr->focal_y());
+                        if (std::isfinite(f_mean) && f_mean > 0.0f) {
+                            min_fov_ratio = std::min(min_fov_ratio, (2.0f * f_mean) / max_dim);
+                        }
+                    }
+                }
+                if (has_wide_model) {
+                    const float fov_scale = std::clamp(min_fov_ratio / 1.40f, 0.45f, 1.0f);
+                    if (fov_scale < 0.999f) {
+                        params_.optimization.max_screen_share *= fov_scale;
+                        LOG_INFO("FOV-normalized max_screen_share for wide-angle cameras: {:.4f} (scale {:.3f})",
+                                 params_.optimization.max_screen_share, fov_scale);
+                    }
                 }
             }
 

@@ -238,12 +238,12 @@ namespace geosun::splat::training::kernels {
     // Symmetric bounded gain-space coordinate preserves TV scaling across [-5.5, +3.5] EV so both
     // small dark tunnel openings (ev < 0) and bright sunlit doorway/courtyard openings (ev > 0)
     // can bridge large indoor/outdoor exposure jumps without being choked by linear-EV TV. Beyond
-    // [-5.5, +3.5] EV it continues linearly with a positive slope floor so spatial TV never collapses
-    // to zero; outside the 10-stop physical range [-6, +4] EV, a C1-smooth quadratic range barrier
-    // prevents unphysical EV runaway.
-    constexpr float kGainEvFloor = -5.5f;
+    // [-3.5, +3.5] EV it continues linearly with an exact odd-symmetric positive slope floor so spatial
+    // TV never collapses to 1/45x on negative EV cells; outside the symmetric 8-stop residual range
+    // [-4, +4] EV, a C1-smooth quadratic range barrier prevents unphysical EV runaway.
+    constexpr float kGainEvFloor = -3.5f;
     constexpr float kGainEvCeil = 3.5f;
-    constexpr float kEvRangeSoftMin = -6.0f;
+    constexpr float kEvRangeSoftMin = -4.0f;
     constexpr float kEvRangeSoftMax = 4.0f;
     constexpr float kEvRangeBarrierWeight = 0.25f;
     // Second-order EV curvature weight along depth axis L (ci == 0, L >= 3), applied to both

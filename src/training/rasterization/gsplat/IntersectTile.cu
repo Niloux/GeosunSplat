@@ -970,6 +970,21 @@ namespace gsplat_lfs {
         return ws;
     }
 
+    size_t query_depth_sort_workspace_bytes_u64(uint32_t n, uint32_t end_bit, cudaStream_t stream) {
+        if (n == 0) {
+            return 0;
+        }
+        const uint32_t clamped_end = std::min<uint32_t>(64u, std::max<uint32_t>(33u, end_bit));
+        cub::DoubleBuffer<uint64_t> d_keys(nullptr, nullptr);
+        cub::DoubleBuffer<int32_t> d_values(nullptr, nullptr);
+        size_t ws = 0;
+        LFS_CUDA_CHECK_MSG(
+            cub::DeviceRadixSort::SortPairs(
+                nullptr, ws, d_keys, d_values, n, 0, static_cast<int>(clamped_end), stream),
+            "cub::DeviceRadixSort::SortPairs (depth order u64 gid) workspace query");
+        return ws;
+    }
+
     bool compute_depth_u24_key_params(
         const float near_plane,
         const float far_plane,
@@ -1254,6 +1269,69 @@ namespace gsplat_lfs {
             [&](void* workspace, size_t& workspace_bytes) {
                 return cub::DeviceRadixSort::SortPairs(
                     workspace, workspace_bytes, d_keys, d_values, n, 0, 24, stream);
+            });
+        return d_values.Current();
+    }
+
+    __global__ void depth_order_keys_u64_gid_kernel(
+        const float* __restrict__ depths,
+        const int32_t* __restrict__ radii,
+        const int32_t* __restrict__ compact_gids,
+        const uint32_t n,
+        const uint32_t gid_bits,
+        const uint64_t gid_mask,
+        uint64_t* __restrict__ keys,
+        int32_t* __restrict__ values) {
+        const uint32_t i = cg::this_grid().thread_rank();
+        if (i >= n) {
+            return;
+        }
+        const bool culled = radii != nullptr && (radii[i * 2] <= 0 || radii[i * 2 + 1] <= 0);
+        const float d = depths[i];
+        const bool valid_d = !culled && isfinite(d) && d > 0.0f;
+        const uint32_t depth_u32 = valid_d ? __float_as_uint(d) : 0xffffffffu;
+        const int32_t raw_gid = compact_gids[i];
+        const uint64_t gid_u64 =
+            static_cast<uint64_t>(static_cast<uint32_t>(raw_gid >= 0 ? raw_gid : 0)) & gid_mask;
+        keys[i] = (gid_bits >= 32u)
+                      ? ((static_cast<uint64_t>(depth_u32) << 32u) | gid_u64)
+                      : ((static_cast<uint64_t>(depth_u32) << gid_bits) | gid_u64);
+        values[i] = static_cast<int32_t>(i);
+    }
+
+    const int32_t* sort_by_depth_deterministic_gids(
+        const float* depths,
+        const int32_t* compact_gids,
+        const uint32_t n,
+        const uint32_t gid_bits_in,
+        uint64_t* keys,
+        uint64_t* keys_alt,
+        int32_t* values,
+        int32_t* values_alt,
+        cudaStream_t stream,
+        const int32_t* radii,
+        void* explicit_cub_ws,
+        size_t explicit_cub_ws_bytes) {
+        if (n == 0) {
+            return values;
+        }
+        const uint32_t gid_bits = std::min<uint32_t>(32u, std::max<uint32_t>(1u, gid_bits_in));
+        const uint64_t gid_mask = (gid_bits >= 32u) ? 0xffffffffull : ((1ull << gid_bits) - 1ull);
+        const uint32_t end_bit = 32u + gid_bits;
+        const bool odd_passes = (((end_bit + 7u) / 8u) & 1u) != 0u;
+        int32_t* const init_vals = odd_passes ? values_alt : values;
+        int32_t* const alt_vals = odd_passes ? values : values_alt;
+        depth_order_keys_u64_gid_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+            depths, radii, compact_gids, n, gid_bits, gid_mask, keys, init_vals);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.depth_order_keys_u64_gid");
+        cub::DoubleBuffer<uint64_t> d_keys(keys, keys_alt);
+        cub::DoubleBuffer<int32_t> d_values(init_vals, alt_vals);
+        run_cub_with_optional_ws(
+            "cub::DeviceRadixSort::SortPairs (depth order u64 gid)", stream,
+            explicit_cub_ws, explicit_cub_ws_bytes,
+            [&](void* workspace, size_t& workspace_bytes) {
+                return cub::DeviceRadixSort::SortPairs(
+                    workspace, workspace_bytes, d_keys, d_values, n, 0, static_cast<int>(end_bit), stream);
             });
         return d_values.Current();
     }

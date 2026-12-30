@@ -37,12 +37,24 @@ namespace geosun::splat::training::kernels {
             }
             return g;
         }
+
+        // Exact analytical VJP of y_srgb = linear_to_srgb(soft_knee_linear(v_lin)) for v_lin > 0,
+        // preserving restoring leak when v_lin <= 0 and g < 0 while blocking g > 0 below black.
+        __device__ __forceinline__ float ppisp_linear_soft_knee_to_srgb_bwd_grad(const float v_lin, const float g) {
+            if (v_lin <= 0.0f) {
+                return (g < 0.0f) ? (g * PPISP_SRGB_INV_LINEAR_SLOPE) : 0.0f;
+            }
+            const float kneed = ppisp_soft_knee_linear(v_lin);
+            const float d_knee = ppisp_soft_knee_linear_deriv(v_lin);
+            const float d_srgb = ppisp_linear_to_srgb_deriv(kneed);
+            return g * (d_srgb * d_knee);
+        }
     } // namespace
 
     // Forward kernel (CHW layout). Processes a full-width row band starting at
     // y_offset within an image of full_height rows; vignetting is evaluated in
     // full-image coordinates so banded application matches the full-image pass.
-    template <bool ApplyCRF, bool ClampWithoutCRF = true>
+    template <bool ApplyCRF, bool ClampWithoutCRF = true, bool LinearLight = false>
     __global__ void ppisp_forward_chw_kernel(int height, int width, int y_offset, int full_height, int num_cameras,
                                              int num_frames, const float* __restrict__ exposure_params,
                                              const VignettingChannelParams* __restrict__ vignetting_params,
@@ -110,6 +122,9 @@ namespace geosun::splat::training::kernels {
         // Load RGB from CHW layout
         float3 rgb =
             make_float3(rgb_in[0 * num_pixels + idx], rgb_in[1 * num_pixels + idx], rgb_in[2 * num_pixels + idx]);
+        if constexpr (LinearLight) {
+            rgb = ppisp_srgb_to_linear(rgb);
+        }
 
         // ISP Pipeline
         if (frame_idx != -1) {
@@ -151,7 +166,34 @@ namespace geosun::splat::training::kernels {
             rgb = make_float3(out_r, out_g, intensity - out_r - out_g);
         }
 
-        if constexpr (ApplyCRF) {
+        if constexpr (LinearLight) {
+            if constexpr (ApplyCRF || ClampWithoutCRF) {
+                if (camera_idx != -1) {
+                    rgb = ppisp_soft_knee_linear(rgb);
+                }
+            }
+            rgb = ppisp_linear_to_srgb(rgb);
+            if constexpr (ApplyCRF) {
+                if (camera_idx != -1) {
+                    const float3 rgb_clamped = ppisp_clamp(rgb, 0.0f, 1.0f);
+                    const float in_arr[3] = {rgb_clamped.x, rgb_clamped.y, rgb_clamped.z};
+                    float out_arr[3];
+#pragma unroll
+                    for (int i = 0; i < 3; ++i) {
+                        const float xv = in_arr[i];
+                        const float center = s_crf_center[i];
+                        float yv;
+                        if (xv <= center) {
+                            yv = s_crf_a[i] * __powf(__fdividef(xv, center), s_crf_toe[i]);
+                        } else {
+                            yv = 1.0f - s_crf_b[i] * __powf(__fdividef(1.0f - xv, 1.0f - center), s_crf_shoulder[i]);
+                        }
+                        out_arr[i] = __powf(fmaxf(0.0f, yv), s_crf_gamma[i]);
+                    }
+                    rgb = make_float3(out_arr[0], out_arr[1], out_arr[2]);
+                }
+            }
+        } else if constexpr (ApplyCRF) {
             if (camera_idx != -1) {
                 const float3 rgb_clamped = ppisp_clamp(rgb, 0.0f, 1.0f);
                 const float in_arr[3] = {rgb_clamped.x, rgb_clamped.y, rgb_clamped.z};
@@ -182,7 +224,7 @@ namespace geosun::splat::training::kernels {
         rgb_out[2 * num_pixels + idx] = rgb.z;
     }
 
-    template <typename InputT>
+    template <typename InputT, bool LinearLight = false>
     __global__ void ppisp_inverse_chw_kernel(int height, int width, const float* __restrict__ exposure_params,
                                              const VignettingChannelParams* __restrict__ vignetting_params,
                                              const ColorPPISPParams* __restrict__ color_params,
@@ -239,6 +281,32 @@ namespace geosun::splat::training::kernels {
         } else {
             raw_rgb = make_float3(rgb_in[idx], rgb_in[num_pixels + idx], rgb_in[2 * num_pixels + idx]);
         }
+        if constexpr (LinearLight) {
+            raw_rgb = ppisp_srgb_to_linear(raw_rgb);
+            if (camera_idx != -1) {
+                const bool is_sky_photo = (sky_mask_u8 != nullptr || sky_mask_f32 != nullptr);
+                if (is_sky_photo) {
+                    // Sensor-captured sky photographs are 8-bit quantized & right-censored at 255
+                    // rather than produced by analytic per-channel soft-knee roll-off: invert above-
+                    // knee highlights via max-channel norm and smoothly desaturate sensor-clipped
+                    // highlights (m_lin > 0.88) so minor 1-4 LSB sun-glare clipping asymmetry
+                    // (e.g. RGB = 255, 252, 244) cannot diverge 1/(1 - y) into 4x salmon/orange.
+                    const float m_lin = fmaxf(raw_rgb.x, fmaxf(raw_rgb.y, raw_rgb.z));
+                    if (m_lin > PPISP_SOFT_KNEE_LIN_START) {
+                        const float clip_t = fminf(1.0f, fmaxf(0.0f, (m_lin - 0.88f) * 10.0f));
+                        raw_rgb.x += clip_t * (m_lin - raw_rgb.x);
+                        raw_rgb.y += clip_t * (m_lin - raw_rgb.y);
+                        raw_rgb.z += clip_t * (m_lin - raw_rgb.z);
+                        const float inv_scale = ppisp_soft_knee_linear_inv(m_lin) / m_lin;
+                        raw_rgb = raw_rgb * inv_scale;
+                    }
+                } else {
+                    raw_rgb = make_float3(ppisp_soft_knee_linear_inv(raw_rgb.x),
+                                          ppisp_soft_knee_linear_inv(raw_rgb.y),
+                                          ppisp_soft_knee_linear_inv(raw_rgb.z));
+                }
+            }
+        }
         const float3 rgb_pos = make_float3(fmaxf(raw_rgb.x, 0.0f), fmaxf(raw_rgb.y, 0.0f), fmaxf(raw_rgb.z, 0.0f));
         const float intensity = rgb_pos.x + rgb_pos.y + rgb_pos.z;
         const float3 rgi_out = make_float3(rgb_pos.x, rgb_pos.y, intensity);
@@ -265,6 +333,9 @@ namespace geosun::splat::training::kernels {
             const float r4 = r2 * r2;
             const float falloff = __fmaf_rn(p.alpha2, r4 * r2, __fmaf_rn(p.alpha1, r4, __fmaf_rn(p.alpha0, r2, 1.0f)));
             out_arr[i] = __fdividef(out_arr[i], fmaxf(PPISP_MIN_INVERSE_FALLOFF, fminf(1.0f, falloff))) * s_exp_inv;
+            if constexpr (LinearLight) {
+                out_arr[i] = ppisp_linear_to_srgb(out_arr[i]);
+            }
         }
         rgb_out[idx] = out_arr[0];
         rgb_out[num_pixels + idx] = out_arr[1];
@@ -275,7 +346,7 @@ namespace geosun::splat::training::kernels {
     // accumulates linear grad_H per thread and calls ppisp_compute_homography_bwd ONCE per block,
     // and optionally fuses an auxiliary RGB-only backward pass (DualAux) reusing forward state.
     template <int BLOCK_SIZE, bool ClampMain = true, bool DualAux = false, bool ClampAux = false,
-              bool AccumParams = true, bool AccumVig = AccumParams>
+              bool AccumParams = true, bool AccumVig = AccumParams, bool LinearLight = false>
     __global__ void __launch_bounds__(BLOCK_SIZE, AccumVig ? 2 : 3)
     ppisp_backward_chw_kernel(int height, int width, int num_cameras, int num_frames,
                                               const float* __restrict__ exposure_params,
@@ -373,8 +444,14 @@ namespace geosun::splat::training::kernels {
             }
 
             // Load input from CHW
-            const float3 rgb_input = make_float3(rgb_in[0 * num_pixels + idx], rgb_in[1 * num_pixels + idx],
-                                                 rgb_in[2 * num_pixels + idx]);
+            const float3 rgb_srgb_input = make_float3(
+                rgb_in[0 * num_pixels + idx], rgb_in[1 * num_pixels + idx], rgb_in[2 * num_pixels + idx]);
+            const float3 rgb_input = LinearLight ? ppisp_srgb_to_linear(rgb_srgb_input) : rgb_srgb_input;
+            const float3 in_srgb_deriv = LinearLight
+                                             ? make_float3(ppisp_srgb_to_linear_deriv(rgb_srgb_input.x),
+                                                           ppisp_srgb_to_linear_deriv(rgb_srgb_input.y),
+                                                           ppisp_srgb_to_linear_deriv(rgb_srgb_input.z))
+                                             : make_float3(1.0f, 1.0f, 1.0f);
 
             // Recompute forward pass once (shared between main_grad and aux_grad)
             float3 rgb = rgb_input;
@@ -440,7 +517,23 @@ namespace geosun::splat::training::kernels {
 
             // Main backward pass (full RGB + parameter gradients when AccumParams == true)
             if (main_nz) {
-                if constexpr (ClampMain) {
+                if constexpr (LinearLight) {
+                    if constexpr (ClampMain) {
+                        if (camera_idx != -1) {
+                            main_grad.x = ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.x, main_grad.x);
+                            main_grad.y = ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.y, main_grad.y);
+                            main_grad.z = ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.z, main_grad.z);
+                        } else {
+                            main_grad.x *= ppisp_linear_to_srgb_deriv(rgb_after_color.x);
+                            main_grad.y *= ppisp_linear_to_srgb_deriv(rgb_after_color.y);
+                            main_grad.z *= ppisp_linear_to_srgb_deriv(rgb_after_color.z);
+                        }
+                    } else {
+                        main_grad.x *= ppisp_linear_to_srgb_deriv(rgb_after_color.x);
+                        main_grad.y *= ppisp_linear_to_srgb_deriv(rgb_after_color.y);
+                        main_grad.z *= ppisp_linear_to_srgb_deriv(rgb_after_color.z);
+                    }
+                } else if constexpr (ClampMain) {
                     if (camera_idx != -1) {
                         main_grad.x = ppisp_clamp_bwd_grad(rgb_after_color.x, main_grad.x);
                         main_grad.y = ppisp_clamp_bwd_grad(rgb_after_color.y, main_grad.y);
@@ -520,6 +613,11 @@ namespace geosun::splat::training::kernels {
                     main_grad = main_grad * s_exp_factor;
                 }
 
+                if constexpr (LinearLight) {
+                    main_grad.x *= in_srgb_deriv.x;
+                    main_grad.y *= in_srgb_deriv.y;
+                    main_grad.z *= in_srgb_deriv.z;
+                }
                 grad_rgb_in[0 * num_pixels + idx] = main_grad.x;
                 grad_rgb_in[1 * num_pixels + idx] = main_grad.y;
                 grad_rgb_in[2 * num_pixels + idx] = main_grad.z;
@@ -532,19 +630,49 @@ namespace geosun::splat::training::kernels {
             // Auxiliary RGB-only backward pass (never accumulates parameter gradients)
             if constexpr (DualAux) {
                 if (aux_nz) {
-                    if (mask_aux_lt_one) {
-                        if (rgb_after_color.x <= 0.0f || rgb_after_color.x >= 1.0f)
-                            aux_grad.x = 0.0f;
-                        if (rgb_after_color.y <= 0.0f || rgb_after_color.y >= 1.0f)
-                            aux_grad.y = 0.0f;
-                        if (rgb_after_color.z <= 0.0f || rgb_after_color.z >= 1.0f)
-                            aux_grad.z = 0.0f;
-                    }
-                    if constexpr (ClampAux) {
-                        if (camera_idx != -1) {
-                            aux_grad.x = ppisp_clamp_bwd_grad(rgb_after_color.x, aux_grad.x);
-                            aux_grad.y = ppisp_clamp_bwd_grad(rgb_after_color.y, aux_grad.y);
-                            aux_grad.z = ppisp_clamp_bwd_grad(rgb_after_color.z, aux_grad.z);
+                    if constexpr (LinearLight) {
+                        if (mask_aux_lt_one) {
+                            // raw_loss_input == soft-kneed sRGB output: exact derivative is 0 for x <= 0
+                            // and d(linear_to_srgb)/dy * d(soft_knee)/dx for x > 0.
+                            aux_grad.x = (rgb_after_color.x <= 0.0f)
+                                             ? 0.0f
+                                             : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.x, aux_grad.x);
+                            aux_grad.y = (rgb_after_color.y <= 0.0f)
+                                             ? 0.0f
+                                             : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.y, aux_grad.y);
+                            aux_grad.z = (rgb_after_color.z <= 0.0f)
+                                             ? 0.0f
+                                             : ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.z, aux_grad.z);
+                        } else if constexpr (ClampAux) {
+                            if (camera_idx != -1) {
+                                aux_grad.x = ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.x, aux_grad.x);
+                                aux_grad.y = ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.y, aux_grad.y);
+                                aux_grad.z = ppisp_linear_soft_knee_to_srgb_bwd_grad(rgb_after_color.z, aux_grad.z);
+                            } else {
+                                aux_grad.x *= ppisp_linear_to_srgb_deriv(rgb_after_color.x);
+                                aux_grad.y *= ppisp_linear_to_srgb_deriv(rgb_after_color.y);
+                                aux_grad.z *= ppisp_linear_to_srgb_deriv(rgb_after_color.z);
+                            }
+                        } else {
+                            aux_grad.x *= ppisp_linear_to_srgb_deriv(rgb_after_color.x);
+                            aux_grad.y *= ppisp_linear_to_srgb_deriv(rgb_after_color.y);
+                            aux_grad.z *= ppisp_linear_to_srgb_deriv(rgb_after_color.z);
+                        }
+                    } else {
+                        if (mask_aux_lt_one) {
+                            if (rgb_after_color.x <= 0.0f || rgb_after_color.x >= 1.0f)
+                                aux_grad.x = 0.0f;
+                            if (rgb_after_color.y <= 0.0f || rgb_after_color.y >= 1.0f)
+                                aux_grad.y = 0.0f;
+                            if (rgb_after_color.z <= 0.0f || rgb_after_color.z >= 1.0f)
+                                aux_grad.z = 0.0f;
+                        }
+                        if constexpr (ClampAux) {
+                            if (camera_idx != -1) {
+                                aux_grad.x = ppisp_clamp_bwd_grad(rgb_after_color.x, aux_grad.x);
+                                aux_grad.y = ppisp_clamp_bwd_grad(rgb_after_color.y, aux_grad.y);
+                                aux_grad.z = ppisp_clamp_bwd_grad(rgb_after_color.z, aux_grad.z);
+                            }
                         }
                     }
 
@@ -577,6 +705,11 @@ namespace geosun::splat::training::kernels {
 
                     if (frame_idx != -1) {
                         aux_grad = aux_grad * s_exp_factor;
+                    }
+                    if constexpr (LinearLight) {
+                        aux_grad.x *= in_srgb_deriv.x;
+                        aux_grad.y *= in_srgb_deriv.y;
+                        aux_grad.z *= in_srgb_deriv.z;
                     }
 
                     aux_grad_io[0 * num_pixels + idx] = aux_grad.x;
@@ -885,7 +1018,8 @@ namespace geosun::splat::training::kernels {
                                          const float* color_params, const float* crf_params, const float* rgb_in,
                                          float* rgb_out, int band_height, int width, int y_offset, int full_height,
                                          int num_cameras, int num_frames, int camera_idx, int frame_idx,
-                                         cudaStream_t stream, bool apply_crf, bool clamp_without_crf) {
+                                         cudaStream_t stream, bool apply_crf, bool clamp_without_crf,
+                                         bool linear_light) {
         assert(band_height > 0 && width > 0);
         assert(y_offset >= 0 && y_offset + band_height <= full_height);
         stream = resolve_stream(stream);
@@ -893,19 +1027,25 @@ namespace geosun::splat::training::kernels {
         int threads = PPISP_BLOCK_SIZE;
         int blocks = divUp(num_pixels, threads);
 
-        auto launch = [&](auto apply_crf_tag, auto clamp_tag) {
-            ppisp_forward_chw_kernel<apply_crf_tag.value, clamp_tag.value><<<blocks, threads, 0, stream>>>(
+        auto launch = [&](auto apply_crf_tag, auto clamp_tag, auto lin_tag) {
+            ppisp_forward_chw_kernel<apply_crf_tag.value, clamp_tag.value, lin_tag.value><<<blocks, threads, 0, stream>>>(
                 band_height, width, y_offset, full_height, num_cameras, num_frames, exposure_params,
                 reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
                 reinterpret_cast<const ColorPPISPParams*>(color_params),
                 reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, rgb_out, camera_idx, frame_idx);
         };
+        auto dispatch_lin = [&](auto apply_crf_tag, auto clamp_tag) {
+            if (linear_light)
+                launch(apply_crf_tag, clamp_tag, std::true_type{});
+            else
+                launch(apply_crf_tag, clamp_tag, std::false_type{});
+        };
         if (apply_crf) {
-            launch(std::true_type{}, std::false_type{});
+            dispatch_lin(std::true_type{}, std::false_type{});
         } else if (clamp_without_crf) {
-            launch(std::false_type{}, std::true_type{});
+            dispatch_lin(std::false_type{}, std::true_type{});
         } else {
-            launch(std::false_type{}, std::false_type{});
+            dispatch_lin(std::false_type{}, std::false_type{});
         }
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP forward kernel launch failed");
@@ -914,28 +1054,44 @@ namespace geosun::splat::training::kernels {
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                   const float* rgb_in, float* rgb_out, int height, int width,
                                   int camera_idx, int frame_idx, cudaStream_t stream,
-                                  const uint8_t* sky_mask_u8, const float* sky_mask_f32) {
+                                  const uint8_t* sky_mask_u8, const float* sky_mask_f32,
+                                  bool linear_light) {
         if (height <= 0 || width <= 0)
             return;
         stream = resolve_stream(stream);
-        ppisp_inverse_chw_kernel<float><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
-            height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-            reinterpret_cast<const ColorPPISPParams*>(color_params),
-            rgb_in, rgb_out, camera_idx, frame_idx, sky_mask_u8, sky_mask_f32);
+        if (linear_light) {
+            ppisp_inverse_chw_kernel<float, true><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+                height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+                reinterpret_cast<const ColorPPISPParams*>(color_params),
+                rgb_in, rgb_out, camera_idx, frame_idx, sky_mask_u8, sky_mask_f32);
+        } else {
+            ppisp_inverse_chw_kernel<float, false><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+                height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+                reinterpret_cast<const ColorPPISPParams*>(color_params),
+                rgb_in, rgb_out, camera_idx, frame_idx, sky_mask_u8, sky_mask_f32);
+        }
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP inverse kernel launch failed");
     }
 
     void launch_ppisp_inverse_chw_u8(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                      const uint8_t* rgb_in, float* rgb_out, int height, int width,
                                      int camera_idx, int frame_idx, cudaStream_t stream,
-                                     const uint8_t* sky_mask_u8, const float* sky_mask_f32) {
+                                     const uint8_t* sky_mask_u8, const float* sky_mask_f32,
+                                     bool linear_light) {
         if (height <= 0 || width <= 0)
             return;
         stream = resolve_stream(stream);
-        ppisp_inverse_chw_kernel<uint8_t><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
-            height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-            reinterpret_cast<const ColorPPISPParams*>(color_params),
-            rgb_in, rgb_out, camera_idx, frame_idx, sky_mask_u8, sky_mask_f32);
+        if (linear_light) {
+            ppisp_inverse_chw_kernel<uint8_t, true><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+                height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+                reinterpret_cast<const ColorPPISPParams*>(color_params),
+                rgb_in, rgb_out, camera_idx, frame_idx, sky_mask_u8, sky_mask_f32);
+        } else {
+            ppisp_inverse_chw_kernel<uint8_t, false><<<divUp(height * width, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+                height, width, exposure_params, reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+                reinterpret_cast<const ColorPPISPParams*>(color_params),
+                rgb_in, rgb_out, camera_idx, frame_idx, sky_mask_u8, sky_mask_f32);
+        }
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP inverse u8 kernel launch failed");
     }
 
@@ -945,7 +1101,7 @@ namespace geosun::splat::training::kernels {
                                    float* grad_vignetting_params, float* grad_color_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream,
-                                   bool clamp_without_crf) {
+                                   bool clamp_without_crf, bool linear_light) {
         stream = resolve_stream(stream);
         int num_pixels = height * width;
         if (num_pixels <= 0)
@@ -957,8 +1113,8 @@ namespace geosun::splat::training::kernels {
                                   (grad_color_params != nullptr);
         int blocks = accum_params ? min(divUp(num_pixels, threads), 560) : divUp(num_pixels, threads);
 
-        auto launch = [&](auto clamp_tag, auto accum_tag, auto vig_tag) {
-            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, clamp_tag.value, false, false, accum_tag.value, vig_tag.value>
+        auto launch = [&](auto clamp_tag, auto accum_tag, auto vig_tag, auto lin_tag) {
+            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, clamp_tag.value, false, false, accum_tag.value, vig_tag.value, lin_tag.value>
                 <<<blocks, threads, 0, stream>>>(
                     height, width, num_cameras, num_frames, exposure_params,
                     reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
@@ -968,13 +1124,19 @@ namespace geosun::splat::training::kernels {
                     reinterpret_cast<ColorPPISPParams*>(grad_color_params), grad_rgb_in, nullptr,
                     camera_idx, frame_idx, false);
         };
+        auto dispatch_lin = [&](auto clamp_tag, auto accum_tag, auto vig_tag) {
+            if (linear_light)
+                launch(clamp_tag, accum_tag, vig_tag, std::true_type{});
+            else
+                launch(clamp_tag, accum_tag, vig_tag, std::false_type{});
+        };
         auto dispatch_accum = [&](auto clamp_tag) {
             if (!accum_params)
-                launch(clamp_tag, std::false_type{}, std::false_type{});
+                dispatch_lin(clamp_tag, std::false_type{}, std::false_type{});
             else if (accum_vig)
-                launch(clamp_tag, std::true_type{}, std::true_type{});
+                dispatch_lin(clamp_tag, std::true_type{}, std::true_type{});
             else
-                launch(clamp_tag, std::true_type{}, std::false_type{});
+                dispatch_lin(clamp_tag, std::true_type{}, std::false_type{});
         };
         if (clamp_without_crf) {
             dispatch_accum(std::true_type{});
@@ -992,7 +1154,8 @@ namespace geosun::splat::training::kernels {
                                         float* grad_rgb_in, float* aux_grad_io,
                                         int height, int width, int num_cameras, int num_frames,
                                         int camera_idx, int frame_idx, cudaStream_t stream,
-                                        bool clamp_main, bool clamp_aux, bool mask_aux_lt_one) {
+                                        bool clamp_main, bool clamp_aux, bool mask_aux_lt_one,
+                                        bool linear_light) {
         stream = resolve_stream(stream);
         int num_pixels = height * width;
         if (num_pixels <= 0)
@@ -1004,8 +1167,8 @@ namespace geosun::splat::training::kernels {
                                   (grad_color_params != nullptr);
         int blocks = accum_params ? min(divUp(num_pixels, threads), 560) : divUp(num_pixels, threads);
 
-        auto launch = [&](auto clamp_main_tag, auto clamp_aux_tag, auto accum_tag, auto vig_tag) {
-            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, clamp_main_tag.value, true, clamp_aux_tag.value, accum_tag.value, vig_tag.value>
+        auto launch = [&](auto clamp_main_tag, auto clamp_aux_tag, auto accum_tag, auto vig_tag, auto lin_tag) {
+            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, clamp_main_tag.value, true, clamp_aux_tag.value, accum_tag.value, vig_tag.value, lin_tag.value>
                 <<<blocks, threads, 0, stream>>>(
                     height, width, num_cameras, num_frames, exposure_params,
                     reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
@@ -1015,13 +1178,19 @@ namespace geosun::splat::training::kernels {
                     reinterpret_cast<ColorPPISPParams*>(grad_color_params), grad_rgb_in, aux_grad_io,
                     camera_idx, frame_idx, mask_aux_lt_one);
         };
+        auto dispatch_lin = [&](auto clamp_main_tag, auto clamp_aux_tag, auto accum_tag, auto vig_tag) {
+            if (linear_light)
+                launch(clamp_main_tag, clamp_aux_tag, accum_tag, vig_tag, std::true_type{});
+            else
+                launch(clamp_main_tag, clamp_aux_tag, accum_tag, vig_tag, std::false_type{});
+        };
         auto dispatch_accum = [&](auto clamp_main_tag, auto clamp_aux_tag) {
             if (!accum_params)
-                launch(clamp_main_tag, clamp_aux_tag, std::false_type{}, std::false_type{});
+                dispatch_lin(clamp_main_tag, clamp_aux_tag, std::false_type{}, std::false_type{});
             else if (accum_vig)
-                launch(clamp_main_tag, clamp_aux_tag, std::true_type{}, std::true_type{});
+                dispatch_lin(clamp_main_tag, clamp_aux_tag, std::true_type{}, std::true_type{});
             else
-                launch(clamp_main_tag, clamp_aux_tag, std::true_type{}, std::false_type{});
+                dispatch_lin(clamp_main_tag, clamp_aux_tag, std::true_type{}, std::false_type{});
         };
         if (clamp_main && !clamp_aux) {
             dispatch_accum(std::true_type{}, std::false_type{});
@@ -1097,7 +1266,7 @@ namespace geosun::splat::training::kernels {
     }
 
     __global__ void ppisp_init_frame_exposure_accum_kernel(
-        float* __restrict__ scratch_2,
+        float* __restrict__ scratch_3,
         const float* __restrict__ input_rgb_chw,
         const float* __restrict__ target_f32_chw,
         const unsigned char* __restrict__ target_u8_chw,
@@ -1106,21 +1275,24 @@ namespace geosun::splat::training::kernels {
         const unsigned char* __restrict__ mask_u8_hw,
         const bool mask_segment_and_ignore,
         const bool mask_ignore,
-        const int hw) {
+        const int hw,
+        const bool linear_light) {
         using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
         __shared__ typename BlockReduce::TempStorage temp_w;
-        __shared__ typename BlockReduce::TempStorage temp_ev;
+        __shared__ typename BlockReduce::TempStorage temp_a;
+        __shared__ typename BlockReduce::TempStorage temp_b;
 
         float local_w = 0.0f;
-        float local_ev = 0.0f;
+        float local_a = 0.0f;
+        float local_b = 0.0f;
         const int stride = gridDim.x * blockDim.x;
         for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < hw; idx += stride) {
             if (mask_segment_and_ignore) {
                 if (mask_f32_hw != nullptr) {
-                    if (!(mask_f32_hw[idx] > kMaskKeepMin))
+                    if (!(mask_f32_hw[idx] > kMaskInBoxKeepMin))
                         continue;
                 } else if (mask_u8_hw != nullptr) {
-                    if (!(static_cast<float>(mask_u8_hw[idx]) > static_cast<float>(kMaskKeepByteMin)))
+                    if (!(static_cast<float>(mask_u8_hw[idx]) > static_cast<float>(kMaskInBoxKeepByteMin)))
                         continue;
                 }
             } else if (mask_ignore) {
@@ -1146,8 +1318,11 @@ namespace geosun::splat::training::kernels {
             const float ib = input_rgb_chw[2 * hw + idx];
             if (!isfinite(ir) || !isfinite(ig) || !isfinite(ib))
                 continue;
-            const float y_in = fmaxf(0.0f, 0.2126f * ir + 0.7152f * ig + 0.0722f * ib);
-            if (y_in < 0.01f)
+            const float3 in_val = linear_light ? ppisp_srgb_to_linear(make_float3(ir, ig, ib))
+                                               : make_float3(ir, ig, ib);
+            const float y_in = fmaxf(0.0f, 0.2126f * in_val.x + 0.7152f * in_val.y + 0.0722f * in_val.z);
+            const float min_y_in = linear_light ? 0.001f : 0.01f;
+            if (y_in < min_y_in)
                 continue;
 
             float tr = 0.0f, tg = 0.0f, tb = 0.0f;
@@ -1166,48 +1341,75 @@ namespace geosun::splat::training::kernels {
             if (!isfinite(tr) || !isfinite(tg) || !isfinite(tb))
                 continue;
 
-            const float y_gt = fmaxf(0.0f, 0.2126f * tr + 0.7152f * tg + 0.0722f * tb);
+            const float3 gt_val = linear_light ? ppisp_srgb_to_linear(make_float3(tr, tg, tb))
+                                               : make_float3(tr, tg, tb);
+            const float y_gt = fmaxf(0.0f, 0.2126f * gt_val.x + 0.7152f * gt_val.y + 0.0722f * gt_val.z);
             // Exclude pitch-black shadows/tunnels and right-censored clipped doorways so global
-            // scalar PPISP exposure anchors on well-exposed midtones. Because PPISP multiplies
-            // the full post-background composite (I_fg + (1 - alpha) * I_bg), comparing y_gt
-            // directly against y_in of the composite render is exact for all alpha.
-            if (y_gt < 0.02f || y_gt > 0.95f)
+            // scalar PPISP exposure anchors on well-exposed midtones.
+            const float min_y_gt = linear_light ? 0.0015f : 0.02f;
+            const float max_y_gt = linear_light ? 0.89f : 0.95f;
+            if (y_gt < min_y_gt || y_gt > max_y_gt)
                 continue;
 
-            constexpr float kEps = 0.005f;
-            const float pix_ev = fminf(fmaxf(log2f((y_gt + kEps) / (y_in + kEps)), -4.0f), 4.0f);
+            const float eps = linear_light ? 0.001f : 0.005f;
             local_w += alpha;
-            local_ev += alpha * pix_ev;
+            if (linear_light) {
+                // Linear-light ratio estimator avoids Jensen's inequality bias (E[log2(M)] < log2(E[M]))
+                // on high-contrast scenes where BilateralGrid is constrained to unit linear-light gain.
+                const float in_e = y_in + eps;
+                const float gt_e = fminf(fmaxf(y_gt + eps, in_e * 0.0625f), in_e * 16.0f);
+                local_a += alpha * in_e;
+                local_b += alpha * gt_e;
+            } else {
+                const float pix_ev = fminf(fmaxf(log2f((y_gt + eps) / (y_in + eps)), -4.0f), 4.0f);
+                local_a += alpha * pix_ev;
+            }
         }
 
         const float block_w = BlockReduce(temp_w).Sum(local_w);
-        const float block_ev = BlockReduce(temp_ev).Sum(local_ev);
+        const float block_a = BlockReduce(temp_a).Sum(local_a);
+        const float block_b = BlockReduce(temp_b).Sum(local_b);
         if (threadIdx.x == 0 && block_w > 0.0f) {
-            atomicAdd(&scratch_2[0], block_w);
-            atomicAdd(&scratch_2[1], block_ev);
+            atomicAdd(&scratch_3[0], block_w);
+            atomicAdd(&scratch_3[1], block_a);
+            if (linear_light) {
+                atomicAdd(&scratch_3[2], block_b);
+            }
         }
     }
 
     __global__ void ppisp_init_frame_exposure_finalize_kernel(
         float* __restrict__ exposure_slot,
-        const float* __restrict__ scratch_2) {
+        const float* __restrict__ scratch_3,
+        const bool linear_light) {
         if (threadIdx.x != 0 || blockIdx.x != 0)
             return;
-        const float w = scratch_2[0];
+        const float w = scratch_3[0];
         if (!(w > 64.0f) || !isfinite(w))
             return;
-        const float mean_ev = scratch_2[1] / w;
+        float mean_ev = 0.0f;
+        if (linear_light) {
+            const float sum_in = scratch_3[1];
+            const float sum_gt = scratch_3[2];
+            if (!(sum_in > 1.0e-8f) || !(sum_gt > 1.0e-8f) || !isfinite(sum_in) || !isfinite(sum_gt))
+                return;
+            mean_ev = fminf(fmaxf(log2f(sum_gt / sum_in), -4.0f), 4.0f);
+        } else {
+            mean_ev = scratch_3[1] / w;
+        }
         constexpr float kSupportHalf = 256.0f;
         const float conf = w / (w + kSupportHalf);
-        const float ev = 0.75f * conf * mean_ev;
+        const float damp = linear_light ? 0.90f : 0.75f;
+        const float max_abs_ev = linear_light ? 3.5f : 2.5f;
+        const float ev = damp * conf * mean_ev;
         if (isfinite(ev)) {
-            exposure_slot[0] = fminf(fmaxf(ev, -2.5f), 2.5f);
+            exposure_slot[0] = fminf(fmaxf(ev, -max_abs_ev), max_abs_ev);
         }
     }
 
     void launch_ppisp_init_frame_exposure_from_luminance(
         float* exposure_slot,
-        float* scratch_2,
+        float* scratch_3,
         const float* input_rgb_chw,
         const float* target_f32_chw,
         const unsigned char* target_u8_chw,
@@ -1217,18 +1419,19 @@ namespace geosun::splat::training::kernels {
         const bool mask_segment_and_ignore,
         const bool mask_ignore,
         const int h, const int w,
-        cudaStream_t stream) {
-        assert(exposure_slot != nullptr && scratch_2 != nullptr && input_rgb_chw != nullptr);
+        cudaStream_t stream,
+        const bool linear_light) {
+        assert(exposure_slot != nullptr && scratch_3 != nullptr && input_rgb_chw != nullptr);
         assert(h > 0 && w > 0);
         stream = resolve_stream(stream);
-        LFS_CUDA_CHECK(cudaMemsetAsync(scratch_2, 0, size_t{2} * sizeof(float), stream));
+        LFS_CUDA_CHECK(cudaMemsetAsync(scratch_3, 0, size_t{3} * sizeof(float), stream));
         const int hw = h * w;
         const int blocks = std::min(divUp(hw, PPISP_BLOCK_SIZE), 512);
         ppisp_init_frame_exposure_accum_kernel<<<blocks, PPISP_BLOCK_SIZE, 0, stream>>>(
-            scratch_2, input_rgb_chw, target_f32_chw, target_u8_chw, alpha_hw,
-            mask_f32_hw, mask_u8_hw, mask_segment_and_ignore, mask_ignore, hw);
+            scratch_3, input_rgb_chw, target_f32_chw, target_u8_chw, alpha_hw,
+            mask_f32_hw, mask_u8_hw, mask_segment_and_ignore, mask_ignore, hw, linear_light);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP init frame exposure accum kernel launch failed");
-        ppisp_init_frame_exposure_finalize_kernel<<<1, 1, 0, stream>>>(exposure_slot, scratch_2);
+        ppisp_init_frame_exposure_finalize_kernel<<<1, 1, 0, stream>>>(exposure_slot, scratch_3, linear_light);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP init frame exposure finalize kernel launch failed");
     }
 

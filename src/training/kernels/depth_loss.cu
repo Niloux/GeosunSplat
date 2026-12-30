@@ -5,6 +5,7 @@
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "depth_loss.hpp"
+#include "mask_preprocess.hpp"
 #include "training/core/warp_reduce.cuh"
 #include "mask_preprocess.hpp"
 
@@ -1394,7 +1395,68 @@ namespace geosun::splat::training::kernels {
             }
         }
 
-        template <bool Weighted, bool HasRayGrid>
+        __device__ __forceinline__ bool pixel_is_exterior_keep_band(
+            const ExteriorFreeSpaceConfig& ext,
+            const size_t idx) {
+            if (ext.mask_u8 != nullptr) {
+                const uint8_t mv = ext.mask_u8[idx];
+                return mv > kMaskKeepByteMin && mv <= kMaskInBoxKeepByteMin;
+            }
+            if (ext.mask_f32 != nullptr) {
+                const float mv = ext.mask_f32[idx];
+                return mv > kMaskKeepMin && mv <= kMaskInBoxKeepMin;
+            }
+            return false;
+        }
+
+        __device__ __forceinline__ bool pixel_has_thin_structure(
+            const ExteriorFreeSpaceConfig& ext,
+            const size_t idx) {
+            if (ext.thin_struct_u8 != nullptr) {
+                return ext.thin_struct_u8[idx] > 4u;
+            }
+            if (ext.thin_struct_f32 != nullptr) {
+                return ext.thin_struct_f32[idx] > 0.06f;
+            }
+            return false;
+        }
+
+        __device__ __forceinline__ float ray_aabb_positive_exit(
+            const float3 origin,
+            const float3 direction,
+            const float3 bounds_min,
+            const float3 bounds_max) {
+            constexpr float kEps = 1.0e-8f;
+            float t_enter = -1.0e30f;
+            float t_exit = 1.0e30f;
+            const float o[3] = {origin.x, origin.y, origin.z};
+            const float d[3] = {direction.x, direction.y, direction.z};
+            const float lo[3] = {bounds_min.x, bounds_min.y, bounds_min.z};
+            const float hi[3] = {bounds_max.x, bounds_max.y, bounds_max.z};
+#pragma unroll
+            for (int axis = 0; axis < 3; ++axis) {
+                if (fabsf(d[axis]) < kEps) {
+                    if (o[axis] < lo[axis] || o[axis] > hi[axis])
+                        return 0.0f;
+                    continue;
+                }
+                const float inv_d = 1.0f / d[axis];
+                float t0 = (lo[axis] - o[axis]) * inv_d;
+                float t1 = (hi[axis] - o[axis]) * inv_d;
+                if (t0 > t1) {
+                    const float tmp = t0;
+                    t0 = t1;
+                    t1 = tmp;
+                }
+                t_enter = fmaxf(t_enter, t0);
+                t_exit = fminf(t_exit, t1);
+                if (t_exit < t_enter)
+                    return 0.0f;
+            }
+            return (t_exit > 0.0f && isfinite(t_exit)) ? t_exit : 0.0f;
+        }
+
+        template <bool Weighted, bool HasRayGrid, bool HasExterior>
         __global__ void build_free_space_map_kernel(
             const float* __restrict__ target_depth,
             const float* __restrict__ pixel_weight,
@@ -1405,7 +1467,31 @@ namespace geosun::splat::training::kernels {
             const float a,
             const float b,
             const float base_weight,
-            const DepthRayGrid ray_grid) {
+            const DepthRayGrid ray_grid,
+            const ExteriorFreeSpaceConfig ext_cfg) {
+            __shared__ float s_cam_to_box[12]; // 3x3 linear (unit-world-ray -> box-dir) + origin_in_box[3]
+            if constexpr (HasExterior) {
+                if (threadIdx.x == 0) {
+                    const float* r = ext_cfg.world_to_cropbox_rows;
+                    const float* w2c = ext_cfg.world_to_camera;
+                    const float wx = ext_cfg.camera_position[0];
+                    const float wy = ext_cfg.camera_position[1];
+                    const float wz = ext_cfg.camera_position[2];
+                    s_cam_to_box[9]  = r[0] * wx + r[1] * wy + r[2] * wz + r[3];
+                    s_cam_to_box[10] = r[4] * wx + r[5] * wy + r[6] * wz + r[7];
+                    s_cam_to_box[11] = r[8] * wx + r[9] * wy + r[10] * wz + r[11];
+                    // Camera-to-world rotation columns are rows 0..2 of orthonormal w2c.
+                    for (int col = 0; col < 3; ++col) {
+                        const float cx_w = w2c[col * 4 + 0];
+                        const float cy_w = w2c[col * 4 + 1];
+                        const float cz_w = w2c[col * 4 + 2];
+                        s_cam_to_box[0 * 3 + col] = r[0] * cx_w + r[1] * cy_w + r[2] * cz_w;
+                        s_cam_to_box[1 * 3 + col] = r[4] * cx_w + r[5] * cy_w + r[6] * cz_w;
+                        s_cam_to_box[2 * 3 + col] = r[8] * cx_w + r[9] * cy_w + r[10] * cz_w;
+                    }
+                }
+                __syncthreads();
+            }
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels) {
@@ -1416,9 +1502,9 @@ namespace geosun::splat::training::kernels {
             const int x = static_cast<int>(idx % width);
             const int y = static_cast<int>(idx / width);
             const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
-            if (w > 0.0f && a > 0.0f && base_weight > 0.0f &&
-                x >= 1 && x + 1 < width && y >= 1 && y + 1 < height) {
-                const float tc = target_depth[idx];
+            const bool interior_px = (x >= 1 && x + 1 < width && y >= 1 && y + 1 < height);
+            const float tc = target_depth != nullptr ? target_depth[idx] : 0.0f;
+            if (w > 0.0f && a > 0.0f && base_weight > 0.0f && interior_px) {
                 const float dc = a * tc + b;
                 if (tc >= kMetricMinTargetCode && isfinite(tc) &&
                     dc >= kMetricMinTargetDepth && isfinite(dc)) {
@@ -1457,6 +1543,63 @@ namespace geosun::splat::training::kernels {
                         if (d_free > kFreeSpaceMinLimitM && isfinite(d_free)) {
                             limit_out = d_free;
                             weight_out = base_weight * w;
+                        }
+                    }
+                }
+            }
+            if constexpr (HasExterior) {
+                if (limit_out == 0.0f && base_weight > 0.0f && interior_px &&
+                    !(tc >= kMetricMinTargetCode) && !pixel_has_thin_structure(ext_cfg, idx)) {
+                    bool all_ext_3x3 = true;
+                    for (int dy = -1; dy <= 1 && all_ext_3x3; ++dy) {
+                        const int ny = y + dy;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const size_t nidx = static_cast<size_t>(ny) * width + (x + dx);
+                            if (!pixel_is_exterior_keep_band(ext_cfg, nidx)) {
+                                all_ext_3x3 = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (all_ext_3x3) {
+                        float3 cam_dir;
+                        if (ext_cfg.camera_rays != nullptr) {
+                            cam_dir = make_float3(
+                                ext_cfg.camera_rays[3 * idx + 0],
+                                ext_cfg.camera_rays[3 * idx + 1],
+                                ext_cfg.camera_rays[3 * idx + 2]);
+                        } else {
+                            cam_dir = make_float3(
+                                (static_cast<float>(x) + 0.5f - ext_cfg.cx) / ext_cfg.fx,
+                                (static_cast<float>(y) + 0.5f - ext_cfg.cy) / ext_cfg.fy,
+                                1.0f);
+                        }
+                        const float norm2 = cam_dir.x * cam_dir.x + cam_dir.y * cam_dir.y + cam_dir.z * cam_dir.z;
+                        if (isfinite(norm2) && norm2 > 1.0e-12f) {
+                            const float inv_len = rsqrtf(norm2);
+                            const float3 origin_in_box = make_float3(
+                                s_cam_to_box[9], s_cam_to_box[10], s_cam_to_box[11]);
+                            const float3 dir_in_box = make_float3(
+                                s_cam_to_box[0] * cam_dir.x + s_cam_to_box[1] * cam_dir.y + s_cam_to_box[2] * cam_dir.z,
+                                s_cam_to_box[3] * cam_dir.x + s_cam_to_box[4] * cam_dir.y + s_cam_to_box[5] * cam_dir.z,
+                                s_cam_to_box[6] * cam_dir.x + s_cam_to_box[7] * cam_dir.y + s_cam_to_box[8] * cam_dir.z);
+                            const float t_exit = ray_aabb_positive_exit(
+                                origin_in_box, dir_in_box,
+                                make_float3(ext_cfg.crop_min[0], ext_cfg.crop_min[1], ext_cfg.crop_min[2]),
+                                make_float3(ext_cfg.crop_max[0], ext_cfg.crop_max[1], ext_cfg.crop_max[2]));
+                            if (t_exit > 0.0f) {
+                                // Parameter t of p(t) = origin + t * cam_dir is already in exact rasterizer
+                                // depths[gid] units (Euclidean meters when camera_rays are unit vectors,
+                                // camera-Z when cam_dir = ((x-cx)/fx, (y-cy)/fy, 1)); scale the 1 m physical
+                                // margin by 1 / ||cam_dir|| = inv_len.
+                                const float d_free = t_exit - fmaxf(1.0f * inv_len, 0.05f * t_exit);
+                                const float min_t = kFreeSpaceMinLimitM * inv_len;
+                                if (d_free > min_t && isfinite(d_free)) {
+                                    limit_out = d_free;
+                                    // Full 1x uniform free-space weight independent of zeroed 176 photometric weight.
+                                    weight_out = base_weight;
+                                }
+                            }
                         }
                     }
                 }
@@ -1642,7 +1785,8 @@ namespace geosun::splat::training::kernels {
         float* free_space_weight_out,
         cudaStream_t stream,
         const float* pixel_weight,
-        const DepthRayGrid* ray_grid) {
+        const DepthRayGrid* ray_grid,
+        const ExteriorFreeSpaceConfig* exterior_cfg) {
         stream = resolve_stream(stream);
         const size_t num_pixels = static_cast<size_t>(width) * height;
         if (num_pixels == 0) {
@@ -1651,25 +1795,35 @@ namespace geosun::splat::training::kernels {
         const int blocks = static_cast<int>((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
         const float base_weight = weight / static_cast<float>(num_pixels);
         const DepthRayGrid grid = ray_grid ? *ray_grid : DepthRayGrid{};
+        const bool has_ext =
+            exterior_cfg != nullptr &&
+            exterior_cfg->world_to_camera != nullptr &&
+            exterior_cfg->camera_position != nullptr &&
+            (exterior_cfg->mask_u8 != nullptr || exterior_cfg->mask_f32 != nullptr) &&
+            (exterior_cfg->camera_rays != nullptr || (exterior_cfg->fx > 0.0f && exterior_cfg->fy > 0.0f));
+        const ExteriorFreeSpaceConfig ext = has_ext ? *exterior_cfg : ExteriorFreeSpaceConfig{};
+        auto launch = [&]<bool kW, bool kR>() {
+            if (has_ext) {
+                build_free_space_map_kernel<kW, kR, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                    target_depth, kW ? pixel_weight : nullptr, free_space_limit_out, free_space_weight_out,
+                    width, height, anchor_scale, anchor_shift, base_weight, grid, ext);
+            } else {
+                build_free_space_map_kernel<kW, kR, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                    target_depth, kW ? pixel_weight : nullptr, free_space_limit_out, free_space_weight_out,
+                    width, height, anchor_scale, anchor_shift, base_weight, grid, ext);
+            }
+        };
         if (pixel_weight) {
             if (ray_grid) {
-                build_free_space_map_kernel<true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, pixel_weight, free_space_limit_out, free_space_weight_out,
-                    width, height, anchor_scale, anchor_shift, base_weight, grid);
+                launch.template operator()<true, true>();
             } else {
-                build_free_space_map_kernel<true, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, pixel_weight, free_space_limit_out, free_space_weight_out,
-                    width, height, anchor_scale, anchor_shift, base_weight, grid);
+                launch.template operator()<true, false>();
             }
         } else {
             if (ray_grid) {
-                build_free_space_map_kernel<false, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, nullptr, free_space_limit_out, free_space_weight_out,
-                    width, height, anchor_scale, anchor_shift, base_weight, grid);
+                launch.template operator()<false, true>();
             } else {
-                build_free_space_map_kernel<false, false><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                    target_depth, nullptr, free_space_limit_out, free_space_weight_out,
-                    width, height, anchor_scale, anchor_shift, base_weight, grid);
+                launch.template operator()<false, false>();
             }
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.build_free_space_map");

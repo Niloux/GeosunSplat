@@ -128,7 +128,10 @@ namespace geosun::splat::training::kernels {
         float* grad_cubemap = nullptr,
         int cubemap_res = 0,
         int erode_radius = 0,
-        int* sky_obs_count = nullptr);
+        int* sky_obs_count = nullptr,
+        const float* raw_photo_f32 = nullptr,
+        const uint8_t* raw_photo_u8 = nullptr,
+        const float* ppisp_ev_ptr = nullptr);
 
     // One Adam step on state [3, K, 3] (coefficients, first and second moments) from grad [K, 3], which it clears.
     // Adds exact gradients of the convex anchor, Dirichlet l(l+1) smoothness, and 4pi positive-floor hinge regularizers

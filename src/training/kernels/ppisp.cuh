@@ -15,19 +15,21 @@ namespace geosun::splat::training::kernels {
                                          float* rgb_out, int band_height, int width, int y_offset, int full_height,
                                          int num_cameras, int num_frames, int camera_idx, int frame_idx,
                                          cudaStream_t stream = nullptr, bool apply_crf = true,
-                                         bool clamp_without_crf = true);
+                                         bool clamp_without_crf = true, bool linear_light = false);
 
     // Takes a photo back to what the forward pass was given.
     // Optional sky_mask (SegmentAndIgnore UInt8 or Float32 [H, W]) skips inverting non-sky pixels.
     void launch_ppisp_inverse_chw(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                   const float* rgb_in, float* rgb_out, int height, int width,
                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                  const uint8_t* sky_mask_u8 = nullptr, const float* sky_mask_f32 = nullptr);
+                                  const uint8_t* sky_mask_u8 = nullptr, const float* sky_mask_f32 = nullptr,
+                                  bool linear_light = false);
 
     void launch_ppisp_inverse_chw_u8(const float* exposure_params, const float* vignetting_params, const float* color_params,
                                      const uint8_t* rgb_in, float* rgb_out, int height, int width,
                                      int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                     const uint8_t* sky_mask_u8 = nullptr, const float* sky_mask_f32 = nullptr);
+                                     const uint8_t* sky_mask_u8 = nullptr, const float* sky_mask_f32 = nullptr,
+                                     bool linear_light = false);
 
     // Backward pass (CHW layout). Parameter gradient pointers may all be null for RGB-only backward.
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
@@ -36,7 +38,7 @@ namespace geosun::splat::training::kernels {
                                    float* grad_vignetting_params, float* grad_color_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                   bool clamp_without_crf = true);
+                                   bool clamp_without_crf = true, bool linear_light = false);
 
     // Fused dual backward pass (CHW layout): accumulates parameter gradients from grad_rgb_out,
     // writes main dL/drgb_in into grad_rgb_in, and transforms aux_grad_io in-place without
@@ -49,7 +51,7 @@ namespace geosun::splat::training::kernels {
                                         int height, int width, int num_cameras, int num_frames,
                                         int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
                                         bool clamp_main = true, bool clamp_aux = false,
-                                        bool mask_aux_lt_one = false);
+                                        bool mask_aux_lt_one = false, bool linear_light = false);
 
     struct PPISPAdamGroup {
         float* params = nullptr;
@@ -89,9 +91,10 @@ namespace geosun::splat::training::kernels {
 
     // Visit-1 closed-form scalar exposure initialization for one PPISP frame from midtone luminance
     // of the pre-PPISP composite render (which already includes background under bg_separate).
+    // scratch_3 must hold at least 3 floats on device.
     void launch_ppisp_init_frame_exposure_from_luminance(
         float* exposure_slot,
-        float* scratch_2,
+        float* scratch_3,
         const float* input_rgb_chw,
         const float* target_f32_chw,
         const unsigned char* target_u8_chw,
@@ -101,6 +104,7 @@ namespace geosun::splat::training::kernels {
         bool mask_segment_and_ignore,
         bool mask_ignore,
         int h, int w,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        bool linear_light = false);
 
 } // namespace geosun::splat::training::kernels

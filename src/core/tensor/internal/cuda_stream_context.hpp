@@ -35,6 +35,10 @@ namespace geosun::splat::core {
     LFS_CORE_API cudaError_t memcpy_ordered(void* dst, const void* src, size_t bytes,
                                             cudaMemcpyKind kind, cudaStream_t stream);
 
+    // Restores `prev_stream` and fences cross-stream memory-pool uses recorded on
+    // `active_stream` while `active_stream` is still guaranteed live.
+    LFS_CORE_API void leaveCUDAStreamGuard(cudaStream_t active_stream, cudaStream_t prev_stream) noexcept;
+
     /**
      * RAII guard for temporarily setting the current CUDA stream
      * (PyTorch's CUDAStreamGuard pattern)
@@ -42,12 +46,13 @@ namespace geosun::splat::core {
     class CUDAStreamGuard {
     public:
         explicit CUDAStreamGuard(cudaStream_t stream)
-            : prev_stream_(getCurrentCUDAStream()) {
+            : prev_stream_(getCurrentCUDAStream()),
+              active_stream_(stream) {
             setCurrentCUDAStream(stream);
         }
 
         ~CUDAStreamGuard() {
-            setCurrentCUDAStream(prev_stream_);
+            leaveCUDAStreamGuard(active_stream_, prev_stream_);
         }
 
         CUDAStreamGuard(const CUDAStreamGuard&) = delete;
@@ -57,6 +62,7 @@ namespace geosun::splat::core {
 
     private:
         cudaStream_t prev_stream_;
+        cudaStream_t active_stream_;
     };
 
 } // namespace geosun::splat::core

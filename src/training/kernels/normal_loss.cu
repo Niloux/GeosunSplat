@@ -74,7 +74,7 @@ namespace geosun::splat::training::kernels {
             if (mask_is_band) {
                 if (mask_f32 != nullptr) {
                     const float m = mask_f32[idx];
-                    if (!isfinite(m) || m <= kMaskKeepMin) {
+                    if (!isfinite(m) || m <= kMaskInBoxKeepMin) {
                         return s;
                     }
                     if (m <= kMaskSolidMin) {
@@ -83,7 +83,7 @@ namespace geosun::splat::training::kernels {
                     }
                 } else if (mask_u8 != nullptr) {
                     const uint8_t m = mask_u8[idx];
-                    if (m <= kMaskKeepByteMin) {
+                    if (m <= kMaskInBoxKeepByteMin) {
                         return s;
                     }
                     if (m <= kMaskSolidByteMin) {

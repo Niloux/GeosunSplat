@@ -180,6 +180,91 @@ __device__ __forceinline__ float ppisp_exposure_value(const float raw) {
     return fminf(PPISP_MAX_EXPOSURE_EV, fmaxf(PPISP_MIN_EXPOSURE_EV, ppisp_finite_or_zero(raw)));
 }
 
+// Exact C1-joined IEC 61966-2-1 sRGB <-> linear-light transfer (extended smoothly outside [0, 1]
+// so intermediate unclamped radiance between BilateralGrid and PPISP round-trips losslessly).
+// Join point: s0 = 0.055 / 1.4 = 0.0392857143f, slope m = ((s0 + 0.055)/1.055)^2.4 / s0 = 1 / 12.9232102f.
+constexpr float PPISP_SRGB_TOE_S0 = 0.0392857143f;
+constexpr float PPISP_SRGB_LINEAR_SLOPE = 0.0773801532f;     // 1.0f / 12.9232102f
+constexpr float PPISP_SRGB_INV_LINEAR_SLOPE = 12.9232102f;
+constexpr float PPISP_SRGB_TOE_L0 = 0.0030402477f;           // PPISP_SRGB_TOE_S0 * PPISP_SRGB_LINEAR_SLOPE
+constexpr float PPISP_SOFT_KNEE_LIN_START = 0.83f;           // linear_to_srgb(0.83) = 0.9201 sRGB
+constexpr float PPISP_SOFT_KNEE_LIN_SPAN = 1.0f - PPISP_SOFT_KNEE_LIN_START; // 0.17f
+
+__device__ __forceinline__ float ppisp_srgb_to_linear(const float s) {
+    if (s <= PPISP_SRGB_TOE_S0) {
+        return s * PPISP_SRGB_LINEAR_SLOPE;
+    }
+    const float base = (s + 0.055f) * (1.0f / 1.055f);
+    return __powf(base, 2.4f);
+}
+
+__device__ __forceinline__ float3 ppisp_srgb_to_linear(const float3& s) {
+    return make_float3(ppisp_srgb_to_linear(s.x), ppisp_srgb_to_linear(s.y), ppisp_srgb_to_linear(s.z));
+}
+
+__device__ __forceinline__ float ppisp_srgb_to_linear_deriv(const float s) {
+    if (s <= PPISP_SRGB_TOE_S0) {
+        return PPISP_SRGB_LINEAR_SLOPE;
+    }
+    const float base = (s + 0.055f) * (1.0f / 1.055f);
+    return (2.4f / 1.055f) * __powf(base, 1.4f);
+}
+
+__device__ __forceinline__ float ppisp_linear_to_srgb(const float l) {
+    if (l <= PPISP_SRGB_TOE_L0) {
+        return l * PPISP_SRGB_INV_LINEAR_SLOPE;
+    }
+    return 1.055f * __powf(l, 1.0f / 2.4f) - 0.055f;
+}
+
+__device__ __forceinline__ float3 ppisp_linear_to_srgb(const float3& l) {
+    return make_float3(ppisp_linear_to_srgb(l.x), ppisp_linear_to_srgb(l.y), ppisp_linear_to_srgb(l.z));
+}
+
+__device__ __forceinline__ float ppisp_linear_to_srgb_deriv(const float l) {
+    if (l <= PPISP_SRGB_TOE_L0) {
+        return PPISP_SRGB_INV_LINEAR_SLOPE;
+    }
+    return (1.055f / 2.4f) * __powf(l, (1.0f / 2.4f) - 1.0f);
+}
+
+// C1 hyperbolic highlight soft knee in linear light: exact identity on [0, 0.83] (sRGB [0, 0.920]),
+// C1-smooth asymptotic roll-off to 1.0 as l -> +inf.
+__device__ __forceinline__ float ppisp_soft_knee_linear(const float l) {
+    if (l <= 0.0f) {
+        return 0.0f;
+    }
+    if (l <= PPISP_SOFT_KNEE_LIN_START) {
+        return l;
+    }
+    const float d = l - PPISP_SOFT_KNEE_LIN_START;
+    return PPISP_SOFT_KNEE_LIN_START + (PPISP_SOFT_KNEE_LIN_SPAN * d) / (d + PPISP_SOFT_KNEE_LIN_SPAN);
+}
+
+__device__ __forceinline__ float3 ppisp_soft_knee_linear(const float3& l) {
+    return make_float3(ppisp_soft_knee_linear(l.x), ppisp_soft_knee_linear(l.y), ppisp_soft_knee_linear(l.z));
+}
+
+__device__ __forceinline__ float ppisp_soft_knee_linear_deriv(const float l) {
+    if (l <= 0.0f) {
+        return 0.0f;
+    }
+    if (l <= PPISP_SOFT_KNEE_LIN_START) {
+        return 1.0f;
+    }
+    const float denom = (l - PPISP_SOFT_KNEE_LIN_START) + PPISP_SOFT_KNEE_LIN_SPAN;
+    return (PPISP_SOFT_KNEE_LIN_SPAN * PPISP_SOFT_KNEE_LIN_SPAN) / (denom * denom);
+}
+
+__device__ __forceinline__ float ppisp_soft_knee_linear_inv(const float y) {
+    if (y <= PPISP_SOFT_KNEE_LIN_START) {
+        return y;
+    }
+    const float num = PPISP_SOFT_KNEE_LIN_SPAN * (y - PPISP_SOFT_KNEE_LIN_START);
+    const float denom = fmaxf(1.0f - y, 0.01f);
+    return PPISP_SOFT_KNEE_LIN_START + num / denom;
+}
+
 // Color correction pinv blocks (constant memory)
 static __constant__ float PPISP_COLOR_PINV_BLOCKS[4][4] = {
     {0.0480542f, -0.0043631f, -0.0043631f, 0.0481283f},

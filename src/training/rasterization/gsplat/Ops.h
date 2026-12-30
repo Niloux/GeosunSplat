@@ -115,7 +115,9 @@ namespace gsplat_lfs {
         bool allow_speculative = false,
         int64_t spec_cap_override = 0,
         float near_plane = 0.0f,
-        float far_plane = 0.0f);
+        float far_plane = 0.0f,
+        const int32_t* compact_gids = nullptr,
+        uint32_t max_gid_bound = 0u);
 
     void launch_gather_band_counts_kernel(
         const int32_t* tiles_per_gauss,
@@ -517,6 +519,7 @@ namespace gsplat_lfs {
         const float* v_depth_sq = nullptr;   // [1, H, W]
         const float* normal_prior = nullptr; // [C, 3, H, W] CHW: w_tilde(p) * t_hat(p) on solid pixels (0 if inactive)
         float* splat_normal_prior = nullptr; // [C * active_n, 4] non-AoS fallback accumulator (T_cam[0..2], W_sum)
+        bool value_only_normal_grad = false; // keep normal channels (4..6) off opacity/transmittance even when kExtraDepth == false
 
 #ifdef __CUDACC__
         __host__ __device__
@@ -556,7 +559,7 @@ namespace gsplat_lfs {
 #endif
         [[nodiscard]] bool enabled() const {
             return has_median() || has_free_space() ||
-                   has_value_only_depth() || value_only_depth_channel || value_only_normal_grad ||
+                   has_value_only_depth() || value_only_depth_channel ||
                    value_only_median_alpha;
         }
     };

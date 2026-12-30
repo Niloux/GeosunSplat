@@ -45,8 +45,8 @@ namespace geosun::splat::training {
             write_little_endian(os, config.exposure_mean, "PPISP config exposure_mean");
             write_little_endian(os, config.color_mean, "PPISP config color_mean");
             write_little_endian(os, config.color_l2, "PPISP config color_l2");
-            write_little_endian(os, static_cast<int32_t>(config.direct_frame_lr ? 1 : 0),
-                                "PPISP config direct_frame_lr");
+            const int32_t flags = (config.direct_frame_lr ? 1 : 0) | (config.linear_light ? 2 : 0);
+            write_little_endian(os, flags, "PPISP config direct_frame_lr");
         }
 
         [[nodiscard]] PPISP::Config deserialize_config(std::istream& is) {
@@ -75,9 +75,10 @@ namespace geosun::splat::training {
             config.exposure_mean = read_little_endian<float>(is, "PPISP config exposure_mean");
             config.color_mean = read_little_endian<float>(is, "PPISP config color_mean");
             config.color_l2 = read_little_endian<float>(is, "PPISP config color_l2");
-            const int32_t direct_frame_lr =
+            const int32_t flags =
                 read_little_endian<int32_t>(is, "PPISP config direct_frame_lr");
-            config.direct_frame_lr = direct_frame_lr != 0;
+            config.direct_frame_lr = (flags & 1) != 0;
+            config.linear_light = (flags & 2) != 0;
             return config;
         }
 
@@ -263,7 +264,7 @@ namespace geosun::splat::training {
         kernels::launch_ppisp_forward_chw_region(exposure, vignetting_params_.ptr<float>(), color,
                                                  crf_params_.ptr<float>(), rgb.ptr<float>(), output.ptr<float>(), h, w,
                                                  region.y_offset, full_h, num_cameras_, num_frames, camera_idx,
-                                                 frame_idx, stream, false, clamp_without_crf);
+                                                 frame_idx, stream, false, clamp_without_crf, config_.linear_light);
 
         return output;
     }
@@ -317,7 +318,7 @@ namespace geosun::splat::training {
             color_params_.ptr<float>(), crf_params_.ptr<float>(),
             rgb_contig.ptr<float>(), output.ptr<float>(),
             h, w, region.y_offset, full_h, num_cameras_, num_frames_,
-            camera_idx, frame_idx, stream, false, clamp_without_crf);
+            camera_idx, frame_idx, stream, false, clamp_without_crf, config_.linear_light);
         output.set_stream(stream);
     }
 
@@ -383,13 +384,13 @@ namespace geosun::splat::training {
                 exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
                 photo_contig.ptr<uint8_t>(), output.ptr<float>(), static_cast<int>(shape[1]),
                 static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), eff_stream,
-                sky_mask_u8, sky_mask_f32);
+                sky_mask_u8, sky_mask_f32, config_.linear_light);
         } else {
             kernels::launch_ppisp_inverse_chw(
                 exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
                 photo_contig.ptr<float>(), output.ptr<float>(), static_cast<int>(shape[1]),
                 static_cast<int>(shape[2]), translate_camera(camera_id), translate_frame(uid), eff_stream,
-                sky_mask_u8, sky_mask_f32);
+                sky_mask_u8, sky_mask_f32, config_.linear_light);
         }
         output.set_stream(eff_stream);
     }
@@ -561,7 +562,8 @@ namespace geosun::splat::training {
         kernels::launch_ppisp_forward_chw_region(exposure.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, 1, camera_idx, 0, stream, apply_crf);
+                                                 num_cameras_, 1, camera_idx, 0, stream, apply_crf, true,
+                                                 config_.linear_light);
         return output;
     }
 
@@ -656,7 +658,8 @@ namespace geosun::splat::training {
         kernels::launch_ppisp_forward_chw_region(exposure_modified.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_modified.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, num_frames_, camera_idx, frame_idx, stream, apply_crf);
+                                                 num_cameras_, num_frames_, camera_idx, frame_idx, stream, apply_crf,
+                                                 true, config_.linear_light);
 
         return output;
     }
@@ -680,7 +683,7 @@ namespace geosun::splat::training {
             rgb.ptr<float>(), grad_output.ptr<float>(), exposure_grad_.ptr<float>(),
             vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), grad_rgb.ptr<float>(), h,
             w, num_cameras_, num_frames_, camera_idx, frame_idx, geosun::splat::core::getCurrentCUDAStream(),
-            clamp_without_crf);
+            clamp_without_crf, config_.linear_light);
 
         return grad_rgb;
     }
@@ -700,7 +703,7 @@ namespace geosun::splat::training {
             rgb.ptr<float>(), grad.ptr<float>(), exposure_grad_.ptr<float>(),
             accum_vignetting ? vignetting_grad_.ptr<float>() : nullptr, color_grad_.ptr<float>(), grad.ptr<float>(),
             static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_, camera_idx, frame_idx,
-            geosun::splat::core::getCurrentCUDAStream(), clamp_without_crf);
+            geosun::splat::core::getCurrentCUDAStream(), clamp_without_crf, config_.linear_light);
     }
 
     void PPISP::backward_rgb_only_in_place(const geosun::splat::core::Tensor& rgb, geosun::splat::core::Tensor& grad, int camera_id, int uid,
@@ -717,7 +720,7 @@ namespace geosun::splat::training {
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
             rgb.ptr<float>(), grad.ptr<float>(), nullptr, nullptr, nullptr,
             grad.ptr<float>(), static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_,
-            camera_idx, frame_idx, geosun::splat::core::getCurrentCUDAStream(), clamp_without_crf);
+            camera_idx, frame_idx, geosun::splat::core::getCurrentCUDAStream(), clamp_without_crf, config_.linear_light);
     }
 
     void PPISP::backward_dual_in_place(const geosun::splat::core::Tensor& rgb,
@@ -743,7 +746,7 @@ namespace geosun::splat::training {
             main_grad.ptr<float>(), aux_grad.ptr<float>(),
             static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_,
             camera_idx, frame_idx, geosun::splat::core::getCurrentCUDAStream(),
-            clamp_main, clamp_aux, mask_aux_lt_one);
+            clamp_main, clamp_aux, mask_aux_lt_one, config_.linear_light);
     }
 
     void PPISP::initialize_frame_exposure_from_luminance(
@@ -818,9 +821,9 @@ namespace geosun::splat::training {
         }
 
         const cudaStream_t stream = geosun::splat::core::getCurrentCUDAStream();
-        if (!init_scratch_.is_valid() || init_scratch_.numel() != 2) {
+        if (!init_scratch_.is_valid() || init_scratch_.numel() != 3) {
             init_scratch_ = geosun::splat::core::Tensor::empty(
-                {2}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
+                {3}, geosun::splat::core::Device::CUDA, geosun::splat::core::DataType::Float32);
         }
         init_scratch_.sync_to_stream(stream);
         exposure_params_.sync_to_stream(stream);
@@ -838,7 +841,7 @@ namespace geosun::splat::training {
             in_cont.ptr<float>(), tgt_f32, tgt_u8,
             alpha_ptr, mask_f32, mask_u8,
             mask_segment_and_ignore, mask_ignore,
-            h, w, stream);
+            h, w, stream, config_.linear_light);
         init_scratch_.set_stream(stream);
         exposure_params_.set_stream(stream);
         if (exposure_initialized_.size() != static_cast<size_t>(num_frames_)) {
@@ -1334,6 +1337,7 @@ namespace geosun::splat::training {
         color_exp_avg_.zero_();
         color_exp_avg_sq_.zero_();
         color_grad_.zero_();
+        config_.linear_light = source.config_.linear_light;
         step_ = 0;
         frame_steps_.assign(static_cast<size_t>(num_frames_), 0);
         exposure_initialized_.assign(static_cast<size_t>(num_frames_), 1);

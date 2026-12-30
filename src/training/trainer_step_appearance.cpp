@@ -96,6 +96,7 @@ namespace geosun::splat::training {
                     BilateralGrid::Config cam_cfg;
                     cam_cfg.per_image_adam = true;
                     cam_cfg.charbonnier_tv = true;
+                    cam_cfg.linear_light = true;
                     cam_cfg.zero_prior_weight = 0.006f;
                     cam_cfg.beta1 = 0.7;
                     cam_cfg.beta2 = 0.85;
@@ -148,6 +149,8 @@ namespace geosun::splat::training {
                 std::max(8.0, static_cast<double>(schedule_iters) / static_cast<double>(n_train));
             config.per_image_adam = true;
             config.charbonnier_tv = true;
+            config.linear_light = true;
+            config.zero_dc_per_image = params_.optimization.ppisp_active();
             config.zero_prior_weight = 0.012f;
             config.beta1 = 0.7;
             config.beta2 = 0.85;
@@ -299,6 +302,7 @@ namespace geosun::splat::training {
             const double v_est = std::max(
                 8.0, static_cast<double>(std::max(1, get_total_iterations())) / static_cast<double>(n_frames));
             config.direct_frame_lr = true;
+            config.linear_light = true;
             config.beta1 = 0.7;
             config.beta2 = 0.85;
             config.eps = 1e-4;

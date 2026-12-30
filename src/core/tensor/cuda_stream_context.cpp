@@ -5,6 +5,8 @@
 #include "core/cuda_error.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "internal/cuda_event_pool.hpp"
+#include "internal/gpu_slab_allocator.hpp"
+#include "internal/memory_pool.hpp"
 #include "internal/stream_lifetime.hpp"
 #include "internal/tensor_impl.hpp"
 
@@ -24,6 +26,16 @@ namespace geosun::splat::core {
             unretire_stream(stream);
         }
         tl_current_stream = stream;
+    }
+
+    void leaveCUDAStreamGuard(cudaStream_t active_stream, cudaStream_t prev_stream) noexcept {
+        setCurrentCUDAStream(prev_stream);
+        if (active_stream != nullptr && active_stream != prev_stream && !is_stream_retired(active_stream)) {
+            if (auto* pool = try_live_cuda_memory_pool()) {
+                pool->fence_recorded_stream(active_stream);
+                GPUSlabAllocator::instance().record_stream_tail(active_stream);
+            }
+        }
     }
 
     void waitForCUDAStream(cudaStream_t execution_stream, cudaStream_t dependency_stream) {

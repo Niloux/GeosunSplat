@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cuda_runtime.h>
 #include <format>
@@ -175,7 +176,9 @@ namespace gsplat_lfs {
         bool allow_speculative,
         int64_t spec_cap_override,
         float near_plane,
-        float far_plane) {
+        float far_plane,
+        const int32_t* compact_gids,
+        uint32_t max_gid_bound) {
         auto bounds_failure = [](const std::string& message, geosun::splat::ErrorCode code = geosun::splat::ErrorCode::BoundsViolation) {
             throw geosun::splat::Exception(geosun::splat::make_error(geosun::splat::ErrorInit{
                 .code = code,
@@ -221,8 +224,18 @@ namespace gsplat_lfs {
         uint32_t depth_u24_min_bits = 0u;
         uint32_t depth_u24_max_bits = 0u;
         uint32_t depth_u24_shift = 0u;
+        const bool use_deterministic_gid_depth = (sort && !packed && compact_gids != nullptr);
+        const uint32_t gid_bits =
+            !use_deterministic_gid_depth
+                ? 0u
+                : ((max_gid_bound == 0u)
+                       ? 32u
+                       : std::clamp<uint32_t>(
+                             static_cast<uint32_t>(std::bit_width(max_gid_bound > 1u ? (max_gid_bound - 1u) : 1u)),
+                             1u, 32u));
+        const uint32_t det_depth_end_bit = 32u + gid_bits;
         const bool use_depth_u24 =
-            sort && !packed &&
+            sort && !packed && !use_deterministic_gid_depth &&
             compute_depth_u24_key_params(
                 near_plane, far_plane, depth_u24_min_bits, depth_u24_max_bits, depth_u24_shift);
 
@@ -431,8 +444,10 @@ namespace gsplat_lfs {
                 const size_t scan_cub_bytes = query_cumsum_workspace_bytes(n_elements, stream);
                 const size_t shared_cub_bytes = std::max(sort_cub_bytes, scan_cub_bytes);
                 const size_t depth_cub_bytes =
-                    use_depth_u24 ? query_depth_sort_workspace_bytes_u24(n_elements, stream)
-                                  : query_depth_sort_workspace_bytes(n_elements, stream);
+                    use_deterministic_gid_depth
+                        ? query_depth_sort_workspace_bytes_u64(n_elements, det_depth_end_bit, stream)
+                        : (use_depth_u24 ? query_depth_sort_workspace_bytes_u24(n_elements, stream)
+                                         : query_depth_sort_workspace_bytes(n_elements, stream));
                 const size_t lpt_cub_bytes =
                     emit_tile_order ? query_tile_order_workspace_bytes(n_tiles, stream) : 0u;
 
@@ -440,8 +455,11 @@ namespace gsplat_lfs {
                     align256(out_vals_bytes) + align256(out_keys_bytes) + align256(out_tile_order_bytes);
                 const size_t depth_order_buf_bytes =
                     align256(static_cast<size_t>(n_elements) * sizeof(int32_t));
+                const size_t depth_key_bytes =
+                    use_deterministic_gid_depth ? sizeof(uint64_t) : sizeof(uint32_t);
                 const size_t depth_temp_peak =
-                    3u * align256(static_cast<size_t>(n_elements) * sizeof(uint32_t)) +
+                    2u * align256(static_cast<size_t>(n_elements) * depth_key_bytes) +
+                    align256(static_cast<size_t>(n_elements) * sizeof(int32_t)) +
                     align256(depth_cub_bytes);
                 const size_t band_temp_peak =
                     align256(static_cast<size_t>(n_elements) * sizeof(int64_t)) +
@@ -487,25 +505,37 @@ namespace gsplat_lfs {
                 {
                     GutProfScope prof_depth(GutProfStage::IsectDepthSort, stream);
                     const size_t elem_i32_bytes = static_cast<size_t>(n_elements) * sizeof(int32_t);
+                    const size_t elem_key_bytes = static_cast<size_t>(n_elements) * depth_key_bytes;
                     int32_t* const depth_order_buf =
                         reinterpret_cast<int32_t*>(arena_hooks->allocate(elem_i32_bytes));
                     const size_t after_order = arena_hooks->mark();
-                    auto* const d_keys_a = reinterpret_cast<uint32_t*>(arena_hooks->allocate(elem_i32_bytes));
-                    auto* const d_keys_b = reinterpret_cast<uint32_t*>(arena_hooks->allocate(elem_i32_bytes));
+                    void* const d_keys_a_raw = arena_hooks->allocate(elem_key_bytes);
+                    void* const d_keys_b_raw = arena_hooks->allocate(elem_key_bytes);
                     auto* const d_vals_b = reinterpret_cast<int32_t*>(arena_hooks->allocate(elem_i32_bytes));
                     void* const d_cub_depth =
                         depth_cub_bytes > 0 ? arena_hooks->allocate(depth_cub_bytes) : nullptr;
                     const int32_t* const sorted_order =
-                        use_depth_u24
-                            ? sort_by_depth_u24(
-                                  depths, n_elements, d_keys_a, d_keys_b,
-                                  depth_order_buf, d_vals_b,
-                                  depth_u24_min_bits, depth_u24_max_bits, depth_u24_shift,
-                                  stream, radii, d_cub_depth, depth_cub_bytes)
-                            : sort_by_depth(
-                                  depths, n_elements, d_keys_a, d_keys_b,
+                        use_deterministic_gid_depth
+                            ? sort_by_depth_deterministic_gids(
+                                  depths, compact_gids, n_elements, gid_bits,
+                                  static_cast<uint64_t*>(d_keys_a_raw),
+                                  static_cast<uint64_t*>(d_keys_b_raw),
                                   depth_order_buf, d_vals_b, stream,
-                                  radii, d_cub_depth, depth_cub_bytes);
+                                  radii, d_cub_depth, depth_cub_bytes)
+                            : (use_depth_u24
+                                   ? sort_by_depth_u24(
+                                         depths, n_elements,
+                                         static_cast<uint32_t*>(d_keys_a_raw),
+                                         static_cast<uint32_t*>(d_keys_b_raw),
+                                         depth_order_buf, d_vals_b,
+                                         depth_u24_min_bits, depth_u24_max_bits, depth_u24_shift,
+                                         stream, radii, d_cub_depth, depth_cub_bytes)
+                                   : sort_by_depth(
+                                         depths, n_elements,
+                                         static_cast<uint32_t*>(d_keys_a_raw),
+                                         static_cast<uint32_t*>(d_keys_b_raw),
+                                         depth_order_buf, d_vals_b, stream,
+                                         radii, d_cub_depth, depth_cub_bytes));
                     if (sorted_order == d_vals_b) {
                         LFS_CUDA_CHECK_MSG(
                             cudaMemcpyAsync(depth_order_buf, d_vals_b, elem_i32_bytes,
@@ -832,8 +862,10 @@ namespace gsplat_lfs {
             const size_t shared_cub_bytes = std::max(sort_cub_bytes, scan_cub_bytes);
             const size_t depth_cub_bytes =
                 (sort && !packed)
-                    ? (use_depth_u24 ? query_depth_sort_workspace_bytes_u24(n_elements, stream)
-                                     : query_depth_sort_workspace_bytes(n_elements, stream))
+                    ? (use_deterministic_gid_depth
+                           ? query_depth_sort_workspace_bytes_u64(n_elements, det_depth_end_bit, stream)
+                           : (use_depth_u24 ? query_depth_sort_workspace_bytes_u24(n_elements, stream)
+                                            : query_depth_sort_workspace_bytes(n_elements, stream)))
                     : 0u;
             const size_t lpt_cub_bytes =
                 emit_tile_order ? query_tile_order_workspace_bytes(n_tiles, stream) : 0u;
@@ -842,9 +874,12 @@ namespace gsplat_lfs {
                 align256(out_vals_bytes) + align256(out_keys_bytes) + align256(out_tile_order_bytes);
             const size_t depth_order_buf_bytes =
                 (sort && !packed) ? align256(static_cast<size_t>(n_elements) * sizeof(int32_t)) : 0u;
+            const size_t depth_key_bytes =
+                use_deterministic_gid_depth ? sizeof(uint64_t) : sizeof(uint32_t);
             const size_t depth_temp_peak =
                 (sort && !packed)
-                    ? (3u * align256(static_cast<size_t>(n_elements) * sizeof(uint32_t)) +
+                    ? (2u * align256(static_cast<size_t>(n_elements) * depth_key_bytes) +
+                       align256(static_cast<size_t>(n_elements) * sizeof(int32_t)) +
                        align256(depth_cub_bytes))
                     : 0u;
             const size_t band_temp_peak =
@@ -884,25 +919,37 @@ namespace gsplat_lfs {
             if (sort && !packed) {
                 GutProfScope prof_depth(GutProfStage::IsectDepthSort, stream);
                 const size_t elem_i32_bytes = static_cast<size_t>(n_elements) * sizeof(int32_t);
+                const size_t elem_key_bytes = static_cast<size_t>(n_elements) * depth_key_bytes;
                 int32_t* const depth_order_buf =
                     reinterpret_cast<int32_t*>(arena_hooks->allocate(elem_i32_bytes));
                 const size_t after_order = arena_hooks->mark();
-                auto* const d_keys_a = reinterpret_cast<uint32_t*>(arena_hooks->allocate(elem_i32_bytes));
-                auto* const d_keys_b = reinterpret_cast<uint32_t*>(arena_hooks->allocate(elem_i32_bytes));
+                void* const d_keys_a_raw = arena_hooks->allocate(elem_key_bytes);
+                void* const d_keys_b_raw = arena_hooks->allocate(elem_key_bytes);
                 auto* const d_vals_b = reinterpret_cast<int32_t*>(arena_hooks->allocate(elem_i32_bytes));
                 void* const d_cub_depth =
                     depth_cub_bytes > 0 ? arena_hooks->allocate(depth_cub_bytes) : nullptr;
                 const int32_t* const sorted_order =
-                    use_depth_u24
-                        ? sort_by_depth_u24(
-                              depths, n_elements, d_keys_a, d_keys_b,
-                              depth_order_buf, d_vals_b,
-                              depth_u24_min_bits, depth_u24_max_bits, depth_u24_shift,
-                              stream, radii, d_cub_depth, depth_cub_bytes)
-                        : sort_by_depth(
-                              depths, n_elements, d_keys_a, d_keys_b,
+                    use_deterministic_gid_depth
+                        ? sort_by_depth_deterministic_gids(
+                              depths, compact_gids, n_elements, gid_bits,
+                              static_cast<uint64_t*>(d_keys_a_raw),
+                              static_cast<uint64_t*>(d_keys_b_raw),
                               depth_order_buf, d_vals_b, stream,
-                              radii, d_cub_depth, depth_cub_bytes);
+                              radii, d_cub_depth, depth_cub_bytes)
+                        : (use_depth_u24
+                               ? sort_by_depth_u24(
+                                     depths, n_elements,
+                                     static_cast<uint32_t*>(d_keys_a_raw),
+                                     static_cast<uint32_t*>(d_keys_b_raw),
+                                     depth_order_buf, d_vals_b,
+                                     depth_u24_min_bits, depth_u24_max_bits, depth_u24_shift,
+                                     stream, radii, d_cub_depth, depth_cub_bytes)
+                               : sort_by_depth(
+                                     depths, n_elements,
+                                     static_cast<uint32_t*>(d_keys_a_raw),
+                                     static_cast<uint32_t*>(d_keys_b_raw),
+                                     depth_order_buf, d_vals_b, stream,
+                                     radii, d_cub_depth, depth_cub_bytes));
                 if (sorted_order == d_vals_b) {
                     LFS_CUDA_CHECK_MSG(
                         cudaMemcpyAsync(depth_order_buf, d_vals_b, elem_i32_bytes,

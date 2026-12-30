@@ -49,7 +49,8 @@ namespace geosun::splat::mesh::cuda {
         cudaStream_t stream = nullptr);
 
     // Accumulates one view's BAND profile [3, H, W] = (m0, c0, c1) onto sample_points [N, 3]
-    // using FP32 accumulators, 64-bit indexing, saturating uint16 view_count, and 4-band mask semantics.
+    // using FP32 accumulators, 64-bit indexing, saturating uint16 view_count, and 5-band mask semantics
+    // (192/255 in-box Keep, 128 Sky carve, 0/176 Ignore).
     // `mask_hw` is optional [H, W] uint8 MaskPixelClass (nullptr treats all pixels as Keep).
     void adaptive_sample_view(
         const float* sample_points,

@@ -43,12 +43,14 @@ namespace geosun::splat::training::kernels {
             const int idx,
             const MaskPhotoMode mode) {
             if (mode == MaskPhotoMode::SegmentAndIgnore) {
-                // Comparing authored bytes avoids an unnecessary conversion and
-                // exactly matches the normalized domain at the band midpoints.
+                // Only in-box keep bands (192 Transition, 255 Solid) receive photometric supervision;
+                // 176 Exterior Transition represents confirmed out-of-box geometry (excluded from 128 Skybox
+                // fitting and sky opacity barrier, yet zeroed in photometric loss so in-box splats are never
+                // stretched into dark saucers trying to match unmodelable exterior buildings).
                 if constexpr (std::is_same_v<std::remove_cv_t<MaskT>, uint8_t>)
-                    return mask[idx] > kMaskKeepByteMin ? 1.0f : 0.0f;
+                    return mask[idx] > kMaskInBoxKeepByteMin ? 1.0f : 0.0f;
                 else
-                    return mask[idx] > kMaskKeepMin ? 1.0f : 0.0f;
+                    return mask[idx] > kMaskInBoxKeepMin ? 1.0f : 0.0f;
             }
             // BinaryGt0 matches the reference weight composition:
             //   UInt8/Bool → (v != 0) as float; Float32 → pass-through.
@@ -345,8 +347,8 @@ namespace geosun::splat::training::kernels {
                         const MaskT mv = mask_ptr[idx];
                         if (p.mask_segment_and_ignore) {
                             const bool keep = std::is_same_v<MaskT, uint8_t>
-                                                  ? (static_cast<float>(mv) > static_cast<float>(kMaskKeepByteMin))
-                                                  : (static_cast<float>(mv) > kMaskKeepMin);
+                                                  ? (static_cast<float>(mv) > static_cast<float>(kMaskInBoxKeepByteMin))
+                                                  : (static_cast<float>(mv) > kMaskInBoxKeepMin);
                             if (!keep)
                                 err = 0.0f;
                         } else if (p.mask_ignore) {

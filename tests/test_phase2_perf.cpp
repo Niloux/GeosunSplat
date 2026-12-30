@@ -3678,6 +3678,101 @@ namespace {
         }
     }
 
+    TEST(Phase2PerfTest, SortByDepthDeterministicGidsInvarianceUnderCompactionRace) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "CUDA device required";
+        }
+        using namespace geosun::splat::core;
+
+        // Simulate two scrambled atomic-compaction slot permutations of the same visible splat set,
+        // including exact depth ties, 1-ULP neighbors, culled splats, negative/zero depths, and NaN/Inf.
+        constexpr uint32_t kN = 1024u;
+        constexpr uint32_t kMaxGidBound = 8192u; // gid_bits = 13 -> end_bit = 45 (odd 6 passes)
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        std::vector<float> canon_depths(kN);
+        std::vector<int32_t> canon_radii(kN * 2u, 4);
+        std::vector<int32_t> canon_gids(kN);
+        for (uint32_t i = 0; i < kN; ++i) {
+            canon_gids[i] = static_cast<int32_t>(i * 7u + 3u);
+            if (i % 128u == 0u) {
+                canon_depths[i] = kNan;
+            } else if (i % 128u == 1u) {
+                canon_depths[i] = kInf;
+            } else if (i % 128u == 2u) {
+                canon_depths[i] = -0.5f;
+            } else if (i % 128u == 3u) {
+                canon_depths[i] = 0.0f;
+            } else if (i % 128u == 4u) {
+                canon_depths[i] = 5.0f;
+                canon_radii[i * 2u + 0u] = 0;
+                canon_radii[i * 2u + 1u] = 0;
+            } else {
+                // 16-way exact ties plus 1-ULP steps around 5.830952f.
+                const float base = 5.83095189f;
+                const uint32_t group = (i / 16u) % 8u;
+                canon_depths[i] = std::nextafter(base, base + static_cast<float>(group));
+                for (uint32_t s = 1; s < group; ++s) {
+                    canon_depths[i] = std::nextafter(canon_depths[i], 100.0f);
+                }
+            }
+        }
+
+        auto run_perm = [&](const std::vector<uint32_t>& perm, const uint32_t gid_bits) {
+            std::vector<float> d_h(kN);
+            std::vector<int32_t> r_h(kN * 2u);
+            std::vector<int32_t> g_h(kN);
+            for (uint32_t s = 0; s < kN; ++s) {
+                const uint32_t src = perm[s];
+                d_h[s] = canon_depths[src];
+                r_h[s * 2u + 0u] = canon_radii[src * 2u + 0u];
+                r_h[s * 2u + 1u] = canon_radii[src * 2u + 1u];
+                g_h[s] = canon_gids[src];
+            }
+            const Tensor td = Tensor::from_vector(d_h, {kN}, Device::CUDA);
+            const Tensor tr = Tensor::from_vector(r_h, {kN, 2}, Device::CUDA);
+            const Tensor tg = Tensor::from_vector(g_h, {kN}, Device::CUDA);
+            Tensor tk0 = Tensor::empty({kN * 2u}, Device::CUDA, DataType::Int32);
+            Tensor tk1 = Tensor::empty({kN * 2u}, Device::CUDA, DataType::Int32);
+            Tensor tv0 = Tensor::empty({kN}, Device::CUDA, DataType::Int32);
+            Tensor tv1 = Tensor::empty({kN}, Device::CUDA, DataType::Int32);
+            const size_t ws_bytes = gsplat_lfs::query_depth_sort_workspace_bytes_u64(kN, 32u + gid_bits, nullptr);
+            Tensor tws = Tensor::empty({std::max<size_t>(ws_bytes, 1u)}, Device::CUDA, DataType::UInt8);
+            const int32_t* const sorted_ptr = gsplat_lfs::sort_by_depth_deterministic_gids(
+                td.ptr<float>(), tg.ptr<int32_t>(), kN, gid_bits,
+                reinterpret_cast<uint64_t*>(tk0.data_ptr()),
+                reinterpret_cast<uint64_t*>(tk1.data_ptr()),
+                tv0.ptr<int32_t>(), tv1.ptr<int32_t>(), nullptr, tr.ptr<int32_t>(),
+                tws.data_ptr(), ws_bytes);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<int32_t> ord(kN);
+            EXPECT_EQ(cudaMemcpy(ord.data(), sorted_ptr, kN * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            std::vector<int32_t> sorted_gids(kN);
+            for (uint32_t k = 0; k < kN; ++k) {
+                sorted_gids[k] = g_h[static_cast<size_t>(ord[k])];
+            }
+            return sorted_gids;
+        };
+
+        std::vector<uint32_t> p_ident(kN), p_rev(kN), p_scram(kN);
+        for (uint32_t i = 0; i < kN; ++i) {
+            p_ident[i] = i;
+            p_rev[i] = kN - 1u - i;
+            p_scram[i] = (i * 397u + 71u) & (kN - 1u); // bijection mod 1024 (odd multiplier)
+        }
+
+        // Both odd-pass (gid_bits=13 -> 45 bits -> 6 passes, even) and 20-bit (52 bits -> 7 passes, odd)
+        for (const uint32_t gbits : {13u, 20u, 32u}) {
+            (void)kMaxGidBound;
+            const auto g_ident = run_perm(p_ident, gbits);
+            const auto g_rev = run_perm(p_rev, gbits);
+            const auto g_scram = run_perm(p_scram, gbits);
+            ASSERT_EQ(g_ident, g_rev) << "gid_bits=" << gbits;
+            ASSERT_EQ(g_ident, g_scram) << "gid_bits=" << gbits;
+        }
+    }
+
     TEST(Phase2PerfTest, TaskB1LossFusionParity) {
         if (!has_cuda_device()) {
             GTEST_SKIP() << "CUDA device required";

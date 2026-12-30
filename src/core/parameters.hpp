@@ -434,6 +434,7 @@ namespace geosun::splat::core {
             std::filesystem::path progress_file;
             bool export_background_variants = false;
             bool skip_export_on_cancel = false;
+            bool save_checkpoint = false;
 
             // True when --bg-color was provided on the command line.
             bool cli_bg_color_set = false;

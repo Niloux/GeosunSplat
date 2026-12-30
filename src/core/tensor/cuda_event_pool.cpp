@@ -7,12 +7,27 @@
 #include "internal/stream_lifetime.hpp"
 
 #include <atomic>
+#ifdef _WIN32
+#include <excpt.h>
+#endif
 #include <format>
 #include <string_view>
 
 namespace geosun::splat::core {
 
     namespace {
+        cudaError_t probe_stream_capture_status(cudaStream_t stream,
+                                                cudaStreamCaptureStatus* out) noexcept {
+#ifdef _WIN32
+            __try {
+                return cudaStreamIsCapturing(stream, out);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return cudaErrorInvalidResourceHandle;
+            }
+#else
+            return cudaStreamIsCapturing(stream, out);
+#endif
+        }
         void warn_bridge_skipped_once(cudaStream_t from, cudaStream_t to, const char* reason) {
             static std::atomic<bool> warned{false};
             if (!warned.exchange(true, std::memory_order_relaxed)) {
@@ -110,9 +125,33 @@ namespace geosun::splat::core {
         shutdown();
     }
 
+    bool is_cuda_stream_handle_valid(cudaStream_t stream) noexcept {
+        if (stream == nullptr) {
+            return true;
+        }
+        if (is_stream_retired(stream)) {
+            return false;
+        }
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        const cudaError_t st = probe_stream_capture_status(stream, &capture);
+        if (st != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
+
     void bridgeStreams(cudaStream_t from, cudaStream_t to) {
         if (from == to) {
             return;
+        }
+        if (to != nullptr && !is_cuda_stream_handle_valid(to)) {
+            // Destination stream was already retired or destroyed by raw cudaStreamDestroy;
+            // fall back to ordering against the legacy default stream instead of faulting in nvcuda64.dll.
+            to = nullptr;
+            if (from == to) {
+                return;
+            }
         }
         if (from != nullptr) {
             if (is_stream_retired(from)) {
@@ -122,7 +161,7 @@ namespace geosun::splat::core {
                 return;
             }
             cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-            const cudaError_t capture_status = cudaStreamIsCapturing(from, &capture);
+            const cudaError_t capture_status = probe_stream_capture_status(from, &capture);
             if (capture_status != cudaSuccess) {
                 (void)cudaGetLastError();
                 if (capture_status == cudaErrorInvalidResourceHandle ||

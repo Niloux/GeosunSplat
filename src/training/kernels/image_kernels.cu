@@ -51,9 +51,9 @@ namespace geosun::splat::training::kernels {
         if (mode == MaskPhotoMode::BinaryGt0)
             return value > 0;
         if constexpr (std::is_same_v<MaskT, uint8_t>)
-            return value > kMaskKeepByteMin;
+            return value > kMaskInBoxKeepByteMin;
         else
-            return value > kMaskKeepMin;
+            return value > kMaskInBoxKeepMin;
     }
 
     template <typename InputT, typename MaskT>

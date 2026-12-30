@@ -64,6 +64,10 @@ namespace geosun::splat::core {
     // touching the driver. The driver reuses handle values: a caller holding
     // a live stream goes through waitForCUDAStream (or a guard, set_stream,
     // the pools), which drops the handle from the registry first.
+    // Returns false (without latching CUDA errors or crashing via SEH on Windows)
+    // when a non-null cudaStream_t handle is retired or has already been destroyed.
+    LFS_CORE_API bool is_cuda_stream_handle_valid(cudaStream_t stream) noexcept;
+
     LFS_CORE_API void bridgeStreams(cudaStream_t from, cudaStream_t to);
 
 } // namespace geosun::splat::core

@@ -4,22 +4,25 @@
 
 #include "core/camera.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "io/cuda/masked_image_fill.hpp"
-#include "training/kernels/gut_regularization.cuh"
 #include "training/components/background_sh.hpp"
+#include "training/kernels/depth_loss.hpp"
+#include "training/kernels/gut_regularization.cuh"
 #include "training/kernels/mask_preprocess.hpp"
 #include "training/kernels/roi_weight_map.hpp"
 #include "training/losses/mask_loss.hpp"
+#include "training/metrics/eval_mask.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <sstream>
 #include <vector>
 
 namespace {
@@ -43,7 +46,7 @@ namespace {
             0.5f * static_cast<float>(width),
             0.5f * static_cast<float>(height),
             rad, tan,
-            CameraModelType::PINHOLE,
+            geosun::splat::core::CameraModelType::PINHOLE,
             "test_cam", {}, {},
             width, height,
             0, 0);
@@ -737,6 +740,150 @@ namespace {
             EXPECT_EQ(p[0], 1u);
             EXPECT_EQ(p[1], 1u);
             EXPECT_EQ(p[2], 1u);
+        }
+    }
+
+    TEST(SkyboxBoundaryTest, ExteriorTransition176MaskResizeRoiInvarianceDensifyAndFreeSpace) {
+        using namespace geosun::splat::core;
+        using namespace geosun::splat::training::kernels;
+
+        // 1) resize_mask_nearest preserves 176 on pure 176 and (176 + 128) blocks while promoting
+        //    in-box (192/255 + 128/176) mixtures to 192/255.
+        {
+            const std::vector<uint8_t> src_u8{
+                176, 176, 176, 128,
+                176, 176, 128, 128,
+                255, 176, 192, 176,
+                176, 176, 128, 176,
+            };
+            const auto t_u8 = tensor_from_u8(src_u8, {4, 4});
+            const auto down = resize_mask_nearest(t_u8, 2, 2);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto dv = down.cpu().to_vector();
+            ASSERT_EQ(dv.size(), 4u);
+            EXPECT_NEAR(dv[0], kMaskExteriorKeepValue, 1.0e-5f);   // pure 176 -> 176/255
+            EXPECT_NEAR(dv[1], kMaskExteriorKeepValue, 1.0e-5f);   // 176 + 128 -> 176/255
+            EXPECT_NEAR(dv[2], kMaskTransitionValue, 1.0e-5f);     // 255 + 176 -> 192/255
+            EXPECT_NEAR(dv[3], kMaskTransitionValue, 1.0e-5f);     // 192 + 176 + 128 -> 192/255
+        }
+
+        // 2) roi_weight_map keeps 176 pinned at outside_weight (0.05) even when an inflated foreground
+        //    splat renders alpha=0.85, surface_depth/alpha=5.0m strictly INSIDE cropbox [-10, 10]^3!
+        {
+            auto cam = make_pinhole_camera(4, 1, 8.0f);
+            cam.sync_pose_to_stream(nullptr);
+            const auto mask_u8 = tensor_from_u8({176u, 192u, 255u, 128u}, {1, 4});
+            const Tensor surf_depth = Tensor::from_vector({4.25f, 4.25f, 4.25f, 4.25f}, {1, 4}, Device::CUDA);
+            const Tensor surf_alpha = Tensor::from_vector({0.85f, 0.85f, 0.85f, 0.85f}, {1, 4}, Device::CUDA);
+            Tensor roi_out = Tensor::empty({1, 4}, Device::CUDA, DataType::Float32);
+            launch_roi_weight_map(
+                cam.world_view_transform_ptr(), cam.cam_position_ptr(),
+                8.0f, 8.0f, 2.0f, 0.5f, 4, 1,
+                glm::mat4(1.0f), glm::vec3(-10.0f), glm::vec3(10.0f),
+                /*inverse=*/false, /*outside_weight=*/0.05f,
+                nullptr, surf_depth.ptr<float>(), surf_alpha.ptr<float>(),
+                roi_out.ptr<float>(), nullptr,
+                /*keep_unrendered_in_roi=*/true,
+                mask_u8.ptr<uint8_t>(), nullptr, /*solid_mask_is_band=*/true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rv = roi_out.cpu().to_vector();
+            EXPECT_NEAR(rv[0], 0.05f, 1.0e-5f); // 176 exterior building pinned outside ROI!
+            EXPECT_NEAR(rv[1], 1.00f, 1.0e-5f); // 192 in-box transition inside cropbox
+            EXPECT_NEAR(rv[2], 1.00f, 1.0e-5f); // 255 solid inside cropbox
+            EXPECT_NEAR(rv[3], 0.05f, 1.0e-5f); // 128 sky pinned outside ROI!
+        }
+
+        // 3) Photometric keep weight & densification error map zero {0, 128, 176} and retain {192, 255};
+        //    eval_mask excludes 176.
+        {
+            const auto mask_u8 = tensor_from_u8({0u, 128u, 176u, 192u, 255u}, {1, 5});
+            Tensor photo_w = Tensor::empty({1, 5}, Device::CUDA, DataType::Float32);
+            launch_fuse_photometric_mask_weight_u8(
+                mask_u8.ptr<uint8_t>(), nullptr, photo_w.ptr<float>(), 1, 5,
+                MaskPhotoMode::SegmentAndIgnore, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto pw = photo_w.cpu().to_vector();
+            EXPECT_FLOAT_EQ(pw[0], 0.0f);
+            EXPECT_FLOAT_EQ(pw[1], 0.0f);
+            EXPECT_FLOAT_EQ(pw[2], 0.0f); // 176 has zero photometric pull toward out-of-box dark buildings
+            EXPECT_FLOAT_EQ(pw[3], 1.0f);
+            EXPECT_FLOAT_EQ(pw[4], 1.0f);
+
+            const Tensor ssim_map = Tensor::full({1, 1, 5}, 0.25f, Device::CUDA, DataType::Float32);
+            Tensor err_out = Tensor::empty({1, 5}, Device::CUDA, DataType::Float32);
+            DensifyErrorMapParams ep{};
+            ep.ssim_map = ssim_map.ptr<float>();
+            ep.ssim_channels = 1;
+            ep.mask_u8 = mask_u8.ptr<uint8_t>();
+            ep.mask_segment_and_ignore = true;
+            ep.error_out = err_out.ptr<float>();
+            ep.H = 1;
+            ep.W = 5;
+            launch_build_densification_error_map(ep);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto ev = err_out.cpu().to_vector();
+            EXPECT_FLOAT_EQ(ev[0], 0.0f);
+            EXPECT_FLOAT_EQ(ev[1], 0.0f);
+            EXPECT_FLOAT_EQ(ev[2], 0.0f); // 176 never spawns MRNF splats
+            EXPECT_NEAR(ev[3], 0.75f, 1.0e-5f);
+            EXPECT_NEAR(ev[4], 0.75f, 1.0e-5f);
+
+            const auto eval_keep = geosun::splat::training::classify_keep_mask_for_metrics(mask_u8);
+            const auto kv = eval_keep.to(DataType::Float32).cpu().to_vector();
+            EXPECT_FLOAT_EQ(kv[0], 0.0f);
+            EXPECT_FLOAT_EQ(kv[1], 0.0f);
+            EXPECT_FLOAT_EQ(kv[2], 0.0f); // 176 excluded from foreground eval keep mask
+            EXPECT_FLOAT_EQ(kv[3], 1.0f);
+            EXPECT_FLOAT_EQ(kv[4], 1.0f);
+        }
+
+        // 4) Exterior-box free_space carves mid-air saucers along 3x3 all-176 rays up to cropbox exit - margin
+        //    at full 1x base_weight even when photometric pixel_weight is 0 on 176, while protecting thin_structure!
+        {
+            constexpr int kH = 5, kW = 5;
+            auto cam = make_pinhole_camera(kW, kH, 64.0f);
+            cam.sync_pose_to_stream(nullptr);
+            const auto mask_u8 = tensor_from_u8(std::vector<uint8_t>(kH * kW, 176u), {kH, kW});
+            std::vector<uint8_t> thin_h(kH * kW, 0u);
+            thin_h[2 * kW + 3] = 64u; // thin structure at (3, 2) must be protected!
+            const auto thin_u8 = tensor_from_u8(thin_h, {kH, kW});
+            const Tensor pix_w = Tensor::zeros({kH, kW}, Device::CUDA, DataType::Float32);
+            Tensor fs_lim = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float32);
+            Tensor fs_wt = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float32);
+
+            ExteriorFreeSpaceConfig ext{};
+            ext.mask_u8 = mask_u8.ptr<uint8_t>();
+            ext.thin_struct_u8 = thin_u8.ptr<uint8_t>();
+            ext.world_to_camera = cam.world_view_transform_ptr();
+            ext.camera_position = cam.cam_position_ptr();
+            ext.world_to_cropbox_rows[0] = 1.0f;
+            ext.world_to_cropbox_rows[5] = 1.0f;
+            ext.world_to_cropbox_rows[10] = 1.0f;
+            ext.crop_min[0] = -10.0f;
+            ext.crop_min[1] = -10.0f;
+            ext.crop_min[2] = -10.0f;
+            ext.crop_max[0] = 10.0f;
+            ext.crop_max[1] = 10.0f;
+            ext.crop_max[2] = 10.0f;
+            ext.fx = 64.0f;
+            ext.fy = 64.0f;
+            ext.cx = 2.5f;
+            ext.cy = 2.5f;
+
+            constexpr float kWeight = 0.05f;
+            const float expected_base_w = kWeight / static_cast<float>(kH * kW);
+            launch_build_free_space_map(
+                /*target_depth=*/nullptr, kW, kH, 1.0f, 0.0f, kWeight,
+                fs_lim.ptr<float>(), fs_wt.ptr<float>(), nullptr, pix_w.ptr<float>(), nullptr, &ext);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto lv = fs_lim.cpu().to_vector();
+            const auto wv = fs_wt.cpu().to_vector();
+            // Center pixel (2, 2) looks straight along +Z through z_max = 10.0m -> d_free = 10.0 - 1.0 = 9.0m, full 1x weight!
+            EXPECT_NEAR(lv[2 * kW + 2], 9.0f, 1.0e-3f);
+            EXPECT_NEAR(wv[2 * kW + 2], expected_base_w, expected_base_w * 0.02f);
+            // Thin-structure pixel (3, 2) is protected (exact 0)!
+            EXPECT_FLOAT_EQ(lv[2 * kW + 3], 0.0f);
+            EXPECT_FLOAT_EQ(wv[2 * kW + 3], 0.0f);
         }
     }
 

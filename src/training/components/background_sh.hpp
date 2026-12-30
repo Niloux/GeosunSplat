@@ -142,7 +142,9 @@ namespace geosun::splat::training {
 
         void backward_segment_and_ignore(const geosun::splat::core::Camera& camera, const geosun::splat::core::Tensor& gt_image,
                                          const geosun::splat::core::Tensor& mask, float sky_photo_weight = 1.0f,
-                                         int erode_radius = 0, bool segment_and_ignore = true);
+                                         int erode_radius = 0, bool segment_and_ignore = true,
+                                         const geosun::splat::core::Tensor& raw_photo = {},
+                                         const float* ppisp_ev_ptr = nullptr);
 
         void step();
         void zero_grad();

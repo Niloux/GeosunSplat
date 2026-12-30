@@ -1310,7 +1310,8 @@ namespace geosun::splat::training {
 
     void BackgroundSH::backward_segment_and_ignore(const geosun::splat::core::Camera& camera, const Tensor& gt_image,
                                                    const Tensor& mask, const float sky_photo_weight,
-                                                   const int erode_radius, const bool segment_and_ignore) {
+                                                   const int erode_radius, const bool segment_and_ignore,
+                                                   const Tensor& raw_photo, const float* ppisp_ev_ptr) {
         const auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
@@ -1341,12 +1342,23 @@ namespace geosun::splat::training {
             return;
         const float* gt_f32 = gt_in.dtype() == DataType::Float32 ? gt_in.ptr<float>() : nullptr;
         const uint8_t* gt_u8 = gt_in.dtype() == DataType::UInt8 ? gt_in.ptr<uint8_t>() : nullptr;
+        Tensor raw_in;
+        const float* raw_f32 = nullptr;
+        const uint8_t* raw_u8 = nullptr;
+        if (ppisp_ev_ptr != nullptr && raw_photo.is_valid() &&
+            raw_photo.device() == Device::CUDA && raw_photo.shape() == img_shape &&
+            (raw_photo.dtype() == DataType::Float32 || raw_photo.dtype() == DataType::UInt8)) {
+            raw_in = contiguous_on(raw_photo, stream);
+            raw_f32 = raw_in.dtype() == DataType::Float32 ? raw_in.ptr<float>() : nullptr;
+            raw_u8 = raw_in.dtype() == DataType::UInt8 ? raw_in.ptr<uint8_t>() : nullptr;
+        }
         kernels::launch_background_sh_backward_segment_and_ignore(
             values_.ptr<float>(), degree_, view, kernel_mask, gt_f32, gt_u8, grad_.ptr<float>(),
             sky_photo_weight, !closed_black_, stream,
             use_cube ? cubemap_values_.ptr<float>() : nullptr,
             use_cube ? cubemap_grad_.ptr<float>() : nullptr,
-            use_cube ? cubemap_res_ : 0, erode_radius, sky_obs_count_.ptr<int>());
+            use_cube ? cubemap_res_ : 0, erode_radius, sky_obs_count_.ptr<int>(),
+            raw_f32, raw_u8, ppisp_ev_ptr);
     }
 
     std::int64_t BackgroundSH::step_count() const {

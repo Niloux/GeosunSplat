@@ -15,7 +15,8 @@ namespace geosun::splat::training::kernels {
     /// UInt8 masks still carry 0..255 samples and are normalized by the fused kernels.
     ///
     ///   value > 224       → solid keep      (photometric weight 1, solid alpha→1 barrier)
-    ///   160 < value ≤ 224 → transition keep (photometric weight 1, no opacity penalty)
+    ///   184 < value ≤ 224 → in-box transition keep (photometric weight 1, full ROI weight, no opacity penalty)
+    ///   160 < value ≤ 184 → exterior transition keep (photometric weight 0, excluded from skybox/sky-opacity, pinned outside ROI, cropbox-exit free-space, no densification/eval/mesh-keep)
     ///   128 ≤ value ≤ 160 → sky / segment   (opacity penalty→0, no photometric weight)
     ///   value < 128       → ignore          (no loss at all)
     ///
@@ -23,9 +24,13 @@ namespace geosun::splat::training::kernels {
     /// despite floating-point error in the normalization by 255.
     inline constexpr uint8_t kMaskSegmentByteMin = 128;
     inline constexpr uint8_t kMaskKeepByteMin = 160;
+    inline constexpr uint8_t kMaskExteriorKeepByte = 176;
+    inline constexpr uint8_t kMaskInBoxKeepByteMin = 184;
     inline constexpr uint8_t kMaskSolidByteMin = 224;
     inline constexpr uint8_t kMaskTransitionByte = 192;
     inline constexpr float kMaskKeepMin = 160.5f / 255.0f;
+    inline constexpr float kMaskExteriorKeepValue = 176.0f / 255.0f;
+    inline constexpr float kMaskInBoxKeepMin = 184.5f / 255.0f;
     inline constexpr float kMaskSegmentMin = 127.5f / 255.0f;
     inline constexpr float kMaskSolidMin = 224.5f / 255.0f;
     inline constexpr float kMaskTransitionValue = 192.0f / 255.0f;

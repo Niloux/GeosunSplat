@@ -32,7 +32,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <fstream>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -170,6 +172,9 @@ namespace geosun::splat::app {
                 LOG_DELIVERY("Training started");
                 std::atomic<int> last_logged_bucket{-1};
 #else
+                if (params->save_checkpoint) {
+                    LOG_WARN("--save-checkpoint is ignored for multi-block partitioned training; per-block resume artifacts are managed automatically");
+                }
                 LOG_INFO("Routing to spatial partitioning (reason={}, vram={:.1f} GiB, est_cap={}, single_gpu_cap={})",
                          part_decision.reason, part_decision.vram_gb,
                          part_decision.estimated_scene_cap, part_decision.single_gpu_max_cap);
@@ -422,6 +427,67 @@ namespace geosun::splat::app {
         const int total_export_iters = trainer->get_total_iterations();
 #ifndef GSPLAT_DELIVERY_MODE
         log_headless_perf_summary(*trainer);
+        if (params->save_checkpoint && !params->dataset.output_path.empty() && !coordinator.interrupted()) {
+            std::error_code ec;
+            geosun::splat::core::native_fs::create_directories(params->dataset.output_path, ec);
+            const auto dst_ckpt = params->dataset.output_path / RunArtifacts::kDefaultCheckpointName;
+            auto tmp_ckpt = dst_ckpt;
+            tmp_ckpt += ".tmp";
+            int saved_iter = cur_export_iter;
+            {
+                std::shared_lock<std::shared_mutex> rlock(trainer->getRenderMutex());
+                trainer->flush_optimizer_lazy_steps();
+                std::shared_lock<std::shared_mutex> mlock(trainer->getModelAccessMutex());
+                cudaStreamSynchronize(trainer->trainingStream());
+
+                std::ofstream ofs;
+                if (!geosun::splat::core::open_file_for_write(
+                        tmp_ckpt, std::ios::out | std::ios::binary | std::ios::trunc, ofs)) {
+                    LOG_ERROR("Failed to open checkpoint file for writing: {}",
+                              geosun::splat::core::path_to_utf8(tmp_ckpt));
+                    trainer->shutdown();
+                    static_cast<void>(trainer.release());
+                    teardown_and_exit(1);
+                }
+                const auto snap_params = trainer->getParams();
+                saved_iter = trainer->get_progress_iteration();
+                const auto ckpt_res = geosun::splat::training::serialize_checkpoint(
+                    ofs,
+                    saved_iter,
+                    trainer->get_strategy(),
+                    snap_params,
+                    trainer->getBilateralGrid(),
+                    trainer->getPPISP(),
+                    trainer->getCalibrationCorrection(),
+                    trainer->getSkybox(),
+                    trainer->getCameraLightGrid(),
+                    trainer->getCameraVeilingGlare());
+                ofs.flush();
+                ofs.close();
+                if (!ckpt_res || !ofs) {
+                    geosun::splat::core::native_fs::remove(tmp_ckpt, ec);
+                    LOG_ERROR("Failed to serialize checkpoint '{}': {}",
+                              geosun::splat::core::path_to_utf8(dst_ckpt),
+                              ckpt_res ? std::string("stream write error")
+                                       : geosun::splat::format_for_developer(ckpt_res.error()));
+                    trainer->shutdown();
+                    static_cast<void>(trainer.release());
+                    teardown_and_exit(1);
+                }
+            }
+            geosun::splat::core::native_fs::remove(dst_ckpt, ec);
+            ec.clear();
+            geosun::splat::core::native_fs::rename(tmp_ckpt, dst_ckpt, ec);
+            if (ec) {
+                LOG_ERROR("Failed to finalize checkpoint '{}': {}",
+                          geosun::splat::core::path_to_utf8(dst_ckpt), ec.message());
+                trainer->shutdown();
+                static_cast<void>(trainer.release());
+                teardown_and_exit(1);
+            }
+            LOG_INFO("Saved checkpoint '{}' (iter={})",
+                     geosun::splat::core::path_to_utf8(dst_ckpt), saved_iter);
+        }
 #endif
         progress.emit({
             {"type", "stage"},

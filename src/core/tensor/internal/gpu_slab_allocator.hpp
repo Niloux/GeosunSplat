@@ -7,6 +7,8 @@
 #include "core/export.hpp"
 #include "core/logger.hpp"
 #include "cuda_event_pool.hpp"
+#include "cuda_stream_context.hpp"
+#include "stream_lifetime.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -89,6 +91,10 @@ namespace geosun::splat::core {
         void merge_stream_into_virgin(cudaStream_t stream) {
             for (auto& lists : free_lists_) {
                 std::lock_guard<std::mutex> lock(lists.mutex);
+                if (auto ev_it = lists.tail_events.find(stream); ev_it != lists.tail_events.end()) {
+                    CudaEventPool::instance().release(ev_it->second);
+                    lists.tail_events.erase(ev_it);
+                }
                 auto it = lists.per_stream.find(stream);
                 if (it == lists.per_stream.end()) {
                     continue;
@@ -102,6 +108,11 @@ namespace geosun::splat::core {
         void merge_all_streams_into_virgin() {
             for (auto& lists : free_lists_) {
                 std::lock_guard<std::mutex> lock(lists.mutex);
+                for (auto& [stream, ev] : lists.tail_events) {
+                    (void)stream;
+                    CudaEventPool::instance().release(ev);
+                }
+                lists.tail_events.clear();
                 for (auto& entry : lists.per_stream) {
                     auto& blocks = entry.second;
                     lists.virgin.insert(lists.virgin.end(), blocks.begin(), blocks.end());
@@ -110,8 +121,36 @@ namespace geosun::splat::core {
             }
         }
 
+        // Records a fresh tail event on `stream` for every size class that holds
+        // free blocks bound to `stream`, allowing later cross-stream steals to
+        // wait via cudaEvent_t even if the caller destroys `stream` directly.
+        void record_stream_tail(cudaStream_t stream) noexcept {
+            if (!stream || is_stream_retired(stream) || !enabled_.load(std::memory_order_acquire)) {
+                return;
+            }
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+                capture != cudaStreamCaptureStatusNone) {
+                (void)cudaGetLastError();
+                return;
+            }
+            for (auto& lists : free_lists_) {
+                std::lock_guard<std::mutex> lock(lists.mutex);
+                auto it = lists.per_stream.find(stream);
+                if (it == lists.per_stream.end() || it->second.empty()) {
+                    continue;
+                }
+                record_tail_event_locked(lists, stream);
+            }
+        }
+
+        struct TakenStreamList {
+            std::vector<void*> blocks;
+            cudaEvent_t tail_event = nullptr;
+        };
+
         using StreamFreeLists =
-            std::array<std::unordered_map<cudaStream_t, std::vector<void*>>, NUM_SIZE_CLASSES>;
+            std::array<std::unordered_map<cudaStream_t, TakenStreamList>, NUM_SIZE_CLASSES>;
 
         // Takes every free block still bound to the stream of its last use out
         // of the free lists, so that blocks freed later are not mixed in.
@@ -121,11 +160,16 @@ namespace geosun::splat::core {
                 FreeLists& lists = free_lists_[size_class];
                 std::lock_guard<std::mutex> lock(lists.mutex);
                 size_t blocks = 0;
-                for (const auto& entry : lists.per_stream) {
-                    blocks += entry.second.size();
+                for (auto& [stream, vec] : lists.per_stream) {
+                    blocks += vec.size();
+                    cudaEvent_t ev = nullptr;
+                    if (auto ev_it = lists.tail_events.find(stream); ev_it != lists.tail_events.end()) {
+                        ev = ev_it->second;
+                    }
+                    taken[size_class].emplace(stream, TakenStreamList{std::move(vec), ev});
                 }
-                taken[size_class] = std::move(lists.per_stream);
                 lists.per_stream.clear();
+                lists.tail_events.clear();
                 lists.count.fetch_sub(blocks, std::memory_order_release);
             }
             return taken;
@@ -137,10 +181,25 @@ namespace geosun::splat::core {
             for (size_t size_class = 0; size_class < NUM_SIZE_CLASSES; ++size_class) {
                 FreeLists& lists = free_lists_[size_class];
                 std::lock_guard<std::mutex> lock(lists.mutex);
-                for (auto& [stream, blocks] : taken[size_class]) {
-                    auto& destination = synchronized ? lists.virgin : lists.per_stream[stream];
-                    destination.insert(destination.end(), blocks.begin(), blocks.end());
-                    lists.count.fetch_add(blocks.size(), std::memory_order_release);
+                for (auto& [stream, entry] : taken[size_class]) {
+                    if (synchronized) {
+                        if (entry.tail_event) {
+                            CudaEventPool::instance().release(entry.tail_event);
+                        }
+                        lists.virgin.insert(lists.virgin.end(), entry.blocks.begin(), entry.blocks.end());
+                    } else {
+                        auto& destination = lists.per_stream[stream];
+                        destination.insert(destination.end(), entry.blocks.begin(), entry.blocks.end());
+                        if (entry.tail_event) {
+                            auto& cur_ev = lists.tail_events[stream];
+                            if (cur_ev == nullptr) {
+                                cur_ev = entry.tail_event;
+                            } else {
+                                CudaEventPool::instance().release(entry.tail_event);
+                            }
+                        }
+                    }
+                    lists.count.fetch_add(entry.blocks.size(), std::memory_order_release);
                 }
             }
         }
@@ -331,6 +390,7 @@ namespace geosun::splat::core {
 
         struct FreeLists {
             std::unordered_map<cudaStream_t, std::vector<void*>> per_stream;
+            std::unordered_map<cudaStream_t, cudaEvent_t> tail_events;
             std::vector<void*> virgin;
             std::mutex mutex;
             std::atomic<size_t> count{0};
@@ -413,6 +473,14 @@ namespace geosun::splat::core {
         void cleanup() {
             LFS_CUDA_BREADCRUMB("tensor.slab.free");
             std::lock_guard<std::mutex> expand_lock(expand_mutex_);
+            for (auto& lists : free_lists_) {
+                std::lock_guard<std::mutex> free_lock(lists.mutex);
+                for (auto& [stream, ev] : lists.tail_events) {
+                    (void)stream;
+                    CudaEventPool::instance().release(ev);
+                }
+                lists.tail_events.clear();
+            }
             std::lock_guard<std::mutex> lock(slabs_mutex_);
             for (const auto& slab : slabs_) {
                 const cudaError_t free_status = cudaFree(slab.base);
@@ -428,6 +496,20 @@ namespace geosun::splat::core {
             stats_.total_slab_memory = 0;
         }
 
+        static void record_tail_event_locked(FreeLists& lists, cudaStream_t stream) noexcept {
+            auto& ev = lists.tail_events[stream];
+            if (ev == nullptr) {
+                ev = CudaEventPool::instance().acquire();
+            }
+            if (ev != nullptr) {
+                if (cudaEventRecord(ev, stream) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    CudaEventPool::instance().release(ev);
+                    ev = nullptr;
+                }
+            }
+        }
+
         void* pop_block(size_t size_class, cudaStream_t stream) {
             FreeLists& lists = free_lists_[size_class];
             if (lists.count.load(std::memory_order_acquire) == 0) {
@@ -439,6 +521,13 @@ namespace geosun::splat::core {
                 it != lists.per_stream.end() && !it->second.empty()) {
                 void* ptr = it->second.back();
                 it->second.pop_back();
+                if (it->second.empty()) {
+                    if (auto ev_it = lists.tail_events.find(stream); ev_it != lists.tail_events.end()) {
+                        CudaEventPool::instance().release(ev_it->second);
+                        lists.tail_events.erase(ev_it);
+                    }
+                    lists.per_stream.erase(it);
+                }
                 lists.count.fetch_sub(1, std::memory_order_release);
                 return ptr;
             }
@@ -467,10 +556,32 @@ namespace geosun::splat::core {
                 return nullptr;
             }
 
+            const cudaStream_t victim_stream = victim->first;
             void* ptr = victim->second.back();
             victim->second.pop_back();
             lists.count.fetch_sub(1, std::memory_order_release);
-            bridgeStreams(victim->first, stream);
+            if (victim_stream == nullptr) {
+                bridgeStreams(nullptr, stream);
+            } else if (auto ev_it = lists.tail_events.find(victim_stream);
+                       ev_it != lists.tail_events.end() && ev_it->second != nullptr) {
+                const cudaError_t q = cudaEventQuery(ev_it->second);
+                if (q == cudaErrorNotReady) {
+                    if (cudaStreamWaitEvent(stream, ev_it->second, 0) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                } else if (q != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            } else if (!is_stream_retired(victim_stream)) {
+                bridgeStreams(victim_stream, stream);
+            }
+            if (victim->second.empty()) {
+                if (auto ev_it = lists.tail_events.find(victim_stream); ev_it != lists.tail_events.end()) {
+                    CudaEventPool::instance().release(ev_it->second);
+                    lists.tail_events.erase(ev_it);
+                }
+                lists.per_stream.erase(victim);
+            }
             stats_.steal_count.fetch_add(1, std::memory_order_relaxed);
             return ptr;
         }
@@ -479,6 +590,15 @@ namespace geosun::splat::core {
             FreeLists& lists = free_lists_[size_class];
             std::lock_guard<std::mutex> lock(lists.mutex);
             lists.per_stream[stream].push_back(ptr);
+            if (stream != nullptr && !is_stream_retired(stream) && getCurrentCUDAStream() == stream) {
+                cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+                    capture == cudaStreamCaptureStatusNone) {
+                    record_tail_event_locked(lists, stream);
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
             lists.count.fetch_add(1, std::memory_order_release);
         }
 

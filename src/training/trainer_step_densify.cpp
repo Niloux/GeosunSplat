@@ -431,25 +431,27 @@ namespace geosun::splat::training {
                         const float* unrendered_solid_f32 = nullptr;
                         bool solid_mask_is_band = false;
                         geosun::splat::core::Tensor roi_solid_mask_contig;
-                        if (keep_unrendered_in_roi) {
-                            if (mask_solid_band_authored_ && ctx.skybox_mask &&
-                                ctx.skybox_mask->mask.is_valid() && ctx.skybox_mask->mask.numel() > 0 &&
-                                ctx.skybox_mask->mask.device() == geosun::splat::core::Device::CUDA) {
-                                geosun::splat::core::Tensor m2d =
-                                    (ctx.skybox_mask->mask.ndim() == 3 && ctx.skybox_mask->mask.shape()[0] == 1)
-                                        ? ctx.skybox_mask->mask.squeeze(0)
-                                        : ctx.skybox_mask->mask;
-                                if (m2d.ndim() == 2 && m2d.shape() == roi_shape) {
-                                    roi_solid_mask_contig = m2d.is_contiguous() ? m2d : m2d.contiguous();
-                                    roi_solid_mask_contig.sync_to_stream(roi_stream);
-                                    if (roi_solid_mask_contig.dtype() == geosun::splat::core::DataType::Float32) {
-                                        unrendered_solid_f32 = roi_solid_mask_contig.ptr<float>();
-                                        solid_mask_is_band = true;
-                                    } else if (roi_solid_mask_contig.dtype() == geosun::splat::core::DataType::UInt8 ||
-                                               roi_solid_mask_contig.dtype() == geosun::splat::core::DataType::Bool) {
-                                        unrendered_solid_u8 = roi_solid_mask_contig.ptr<uint8_t>();
-                                        solid_mask_is_band = true;
-                                    }
+                        const bool has_authored_band_mask =
+                            !cropbox_->inverse &&
+                            step_params.mask_mode == geosun::splat::core::param::MaskMode::SegmentAndIgnore &&
+                            mask_solid_band_authored_ && ctx.skybox_mask &&
+                            ctx.skybox_mask->mask.is_valid() && ctx.skybox_mask->mask.numel() > 0 &&
+                            ctx.skybox_mask->mask.device() == geosun::splat::core::Device::CUDA;
+                        if (has_authored_band_mask) {
+                            geosun::splat::core::Tensor m2d =
+                                (ctx.skybox_mask->mask.ndim() == 3 && ctx.skybox_mask->mask.shape()[0] == 1)
+                                    ? ctx.skybox_mask->mask.squeeze(0)
+                                    : ctx.skybox_mask->mask;
+                            if (m2d.ndim() == 2 && m2d.shape() == roi_shape) {
+                                roi_solid_mask_contig = m2d.is_contiguous() ? m2d : m2d.contiguous();
+                                roi_solid_mask_contig.sync_to_stream(roi_stream);
+                                if (roi_solid_mask_contig.dtype() == geosun::splat::core::DataType::Float32) {
+                                    unrendered_solid_f32 = roi_solid_mask_contig.ptr<float>();
+                                    solid_mask_is_band = true;
+                                } else if (roi_solid_mask_contig.dtype() == geosun::splat::core::DataType::UInt8 ||
+                                           roi_solid_mask_contig.dtype() == geosun::splat::core::DataType::Bool) {
+                                    unrendered_solid_u8 = roi_solid_mask_contig.ptr<uint8_t>();
+                                    solid_mask_is_band = true;
                                 }
                             }
                         }

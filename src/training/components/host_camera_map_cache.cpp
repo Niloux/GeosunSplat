@@ -7,6 +7,7 @@
 #include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "io/cache_image_loader.hpp"
 
 #include <algorithm>
@@ -947,6 +948,7 @@ namespace geosun::splat::training {
         release_ring(thin_staging_);
         if (upload_stream_ != nullptr) {
             static_cast<void>(cudaStreamSynchronize(upload_stream_));
+            core::CudaMemoryPool::instance().release_stream(upload_stream_);
             static_cast<void>(cudaStreamDestroy(upload_stream_));
             upload_stream_ = nullptr;
         }

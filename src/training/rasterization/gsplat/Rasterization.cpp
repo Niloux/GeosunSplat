@@ -500,7 +500,8 @@ namespace gsplat_lfs {
                                   nullptr, nullptr, C, active_n, tile_size, tile_width, tile_height,
                                   true, result.tiles_per_gauss, stream, result.tile_offsets, tiles,
                                   result.conics, tile_sub_masks, hooks,
-                                  use_speculative, cap_override, near_plane, far_plane);
+                                  use_speculative, cap_override, near_plane, far_plane,
+                                  active_vis_gids, N);
         };
         // When using the phase arena on a single-camera whole-image frame, speculative
         // intersect queues count + async D2H + bounded fill/sort/offsets without stalling,
@@ -928,7 +929,8 @@ namespace gsplat_lfs {
                                                       C, active_n, tile_size, tile_width, tile_height, true,
                                                       tiles_per_gauss, stream, const_cast<int32_t*>(tile_offsets), saved.tiles,
                                                       conics, tile_sub_masks, &batch_hooks,
-                                                      false, 0, near_plane, far_plane);
+                                                      false, 0, near_plane, far_plane,
+                                                      active_vis_gids, N);
                     LFS_ASSERT(batch.n_isects == saved.count && batch.n_sort > 0);
                     flatten_ids = batch.flatten_ids;
                     tile_keys = (!batch.isect_keys32 && batch.sub_tile_masks) ? batch.isect_ids : nullptr;

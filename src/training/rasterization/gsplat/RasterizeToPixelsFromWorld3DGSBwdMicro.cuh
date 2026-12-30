@@ -870,6 +870,20 @@
 
                         float v_depth = 0.f;
                         float v_opac_extra = 0.f;
+                        float fs_eff = 0.f;
+                        if constexpr (kHasRayDepth && kExtraDepth) {
+                            if (warp_flags & kFlagFree) {
+                                const float fs_lim_cur = s_ro[kOffExtra + 0][lane];
+                                const float fs_w_cur = s_ro[kOffExtra + 1][lane];
+                                fs_eff = free_space_effective_weight(depth, fs_lim_cur, fs_w_cur);
+                                if (fs_eff > 0.f) {
+                                    const float fs_opac_gain =
+                                        (g0_op.w < 0.20f) ? (0.20f / fmaxf(g0_op.w, 0.025f)) : 1.0f;
+                                    v_opac_extra += (vis * fs_eff) * fs_opac_gain;
+                                }
+                            }
+                        }
+                        [[maybe_unused]] const bool in_free_space = (fs_eff > 0.f);
 
                         [[maybe_unused]] float v_alpha_med = 0.f;
                         float color_dot = 0.f;
@@ -880,21 +894,22 @@
                             color_dot += rgb_v.x * vc0 + rgb_v.y * vc1 + rgb_v.z * vc2;
                         }
                         if constexpr (CDIM == 8) {
-                            if (warp_flags & kFlagVNorm) {
+                            if ((warp_flags & kFlagVNorm) && !in_free_space) {
                                 const float vn0 = s_ro[kOffNorm8 + 0][lane];
                                 const float vn1 = s_ro[kOffNorm8 + 1][lane];
                                 const float vn2 = s_ro[kOffNorm8 + 2][lane];
                                 p1[8] = fac * vn0;
                                 p1[9] = fac * vn1;
                                 p1[10] = fac * vn2;
-                                if (!(kExtraDepth && extra_depth.value_only_normal_grad)) {
+                                if (!(grad_planes.value_only_normal_grad ||
+                                      (kExtraDepth && extra_depth.value_only_normal_grad))) {
                                     constexpr uint32_t kColorStride = splat_color_stride_for_channels(CDIM);
                                     const float* const c_ptr = colors + static_cast<size_t>(vid_t) * kColorStride;
                                     color_dot +=
                                         __ldg(c_ptr + 3) * vn0 + __ldg(c_ptr + 4) * vn1 + __ldg(c_ptr + 5) * vn2;
                                 }
                             }
-                            if (warp_flags & kFlagNormPrior) {
+                            if ((warp_flags & kFlagNormPrior) && !in_free_space) {
                                 const float npw_p = s_ro[kOffNorm8 + 7][lane];
                                 if (npw_p > 0.f) {
                                     p1[12] = fac * s_ro[kOffNorm8 + 4][lane];
@@ -968,14 +983,6 @@
                                         }
                                     }
                                 }
-                                if (warp_flags & kFlagFree) {
-                                    const float fs_lim_cur = s_ro[kOffExtra + 0][lane];
-                                    const float fs_w_cur = s_ro[kOffExtra + 1][lane];
-                                    const float fs_eff = free_space_effective_weight(depth, fs_lim_cur, fs_w_cur);
-                                    if (fs_eff > 0.f) {
-                                        v_opac_extra += vis * fs_eff;
-                                    }
-                                }
                             }
                         }
 
@@ -1003,9 +1010,20 @@
                             }
                         }
 
+                        if constexpr (kHasRayDepth && kExtraDepth) {
+                            if (in_free_space && v_alpha < 0.f) {
+                                // Smoothly oppose outward photometric glare/halo alpha expansion into
+                                // verified LAS empty space proportional to fs_eff, keeping positive
+                                // inward shrinkage and zero-photometric VJP exact.
+                                v_alpha = fminf(0.f, v_alpha + fs_eff);
+                            }
+                        }
+
                         if (do_dens) {
                             p1[4] = fac;
-                            p1[5] = fac * err;
+                            if (!in_free_space) {
+                                p1[5] = fac * err;
+                            }
                         }
                         if constexpr (kEdgeScoring) {
                             if (warp_flags & kFlagEdge) {

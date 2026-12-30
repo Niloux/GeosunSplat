@@ -100,11 +100,11 @@ namespace geosun::splat::training {
         }
         if (mask.dtype() == geosun::splat::core::DataType::UInt8 ||
             mask.dtype() == geosun::splat::core::DataType::Bool) {
-            return mask.gt(geosun::splat::training::kernels::kMaskKeepByteMin)
+            return mask.gt(geosun::splat::training::kernels::kMaskInBoxKeepByteMin)
                 .to(geosun::splat::core::DataType::UInt8)
                 .contiguous();
         }
-        return mask.gt(geosun::splat::training::kernels::kMaskKeepMin)
+        return mask.gt(geosun::splat::training::kernels::kMaskInBoxKeepMin)
             .to(geosun::splat::core::DataType::UInt8)
             .contiguous();
     }

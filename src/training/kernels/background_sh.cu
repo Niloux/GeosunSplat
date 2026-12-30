@@ -364,17 +364,25 @@ namespace geosun::splat::training::kernels {
             float* __restrict__ grad_cubemap,
             const int cubemap_res,
             const int erode_radius,
-            int* __restrict__ sky_obs_count) {
+            int* __restrict__ sky_obs_count,
+            const float* __restrict__ raw_photo_f32,
+            const uint8_t* __restrict__ raw_photo_u8,
+            const float* __restrict__ ppisp_ev_ptr) {
             constexpr int K = sky::num_coeffs(Degree);
             constexpr int V = 3 * K;
             __shared__ float shared_coeffs[V];
             __shared__ float shared_w2c[12];
             __shared__ float partial[kWarps][V];
             __shared__ int partial_sky_px[kWarps];
+            __shared__ bool s_pos_ev;
             for (int i = threadIdx.x; i < V; i += blockDim.x)
                 shared_coeffs[i] = coeffs[i];
             for (int i = threadIdx.x; i < 12; i += blockDim.x)
                 shared_w2c[i] = camera.world_to_camera[i];
+            if (threadIdx.x == 0) {
+                const float ev = (ppisp_ev_ptr != nullptr) ? *ppisp_ev_ptr : 0.0f;
+                s_pos_ev = isfinite(ev) && (ev > 0.05f);
+            }
             __syncthreads();
 
             float acc[V];
@@ -384,6 +392,7 @@ namespace geosun::splat::training::kernels {
 
             const bool use_cube = (cubemap != nullptr && cubemap_res > 0);
             const bool write_cube = (use_cube && grad_cubemap != nullptr);
+            const bool check_censored = s_pos_ev && (raw_photo_f32 != nullptr || raw_photo_u8 != nullptr);
             const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
             const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
             const float sky_scale = sky_photo_weight / (3.0f * static_cast<float>(n));
@@ -398,6 +407,18 @@ namespace geosun::splat::training::kernels {
                 ++thread_sky_px;
                 if (!(sky_photo_weight > 0.0f) || (gt_image_f32 == nullptr && gt_image_u8 == nullptr))
                     continue;
+                bool right_censored = false;
+                if (check_censored) {
+                    if (raw_photo_u8 != nullptr) {
+                        const uint8_t mr = max(raw_photo_u8[idx],
+                                               max(raw_photo_u8[n + idx], raw_photo_u8[2 * n + idx]));
+                        right_censored = (mr >= 245u);
+                    } else {
+                        const float mr = fmaxf(raw_photo_f32[idx],
+                                               fmaxf(raw_photo_f32[n + idx], raw_photo_f32[2 * n + idx]));
+                        right_censored = (mr >= 0.96f);
+                    }
+                }
                 CubemapBilinearSample cube_sample{};
                 if (use_cube)
                     cube_sample = cubemap_bilinear_sample(world_dir, cubemap_res);
@@ -412,7 +433,10 @@ namespace geosun::splat::training::kernels {
                     const float target_c = gt_image_f32 != nullptr
                                                ? gt_image_f32[at]
                                                : static_cast<float>(gt_image_u8[at]) * (1.0f / 255.0f);
-                    const float diff = pred_c - target_c;
+                    // One-sided Tobit censored likelihood on sensor-clipped sky pixels under positive
+                    // PPISP exposure boost (ev > 0): saturation at ~255 only provides a lower bound
+                    // I_sky >= target_c, so never pull an already-bright skybox downward.
+                    const float diff = (right_censored && pred_c > target_c) ? 0.0f : (pred_c - target_c);
                     const float huber = fabsf(diff) <= 0.05f ? (diff * 20.0f) : (diff > 0.0f ? 1.0f : -1.0f);
                     const float photo_g = huber * sky_scale;
                     g[c] = (raw_c > 0.0f || (allow_negative_recovery && photo_g < 0.0f)) ? photo_g : 0.0f;
@@ -654,7 +678,8 @@ namespace geosun::splat::training::kernels {
                                         float*, bool, const float*, float*, int);
         using BackwardSegmentAndIgnoreKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask,
                                                         const float*, const uint8_t*, float*, float, bool,
-                                                        const float*, float*, int, int, int*);
+                                                        const float*, float*, int, int, int*,
+                                                        const float*, const uint8_t*, const float*);
 
         constexpr ForwardKernel kForwardKernels[] = {
             background_sh_forward_kernel<0>, background_sh_forward_kernel<1>, background_sh_forward_kernel<2>,
@@ -734,7 +759,10 @@ namespace geosun::splat::training::kernels {
         float* grad_cubemap,
         const int cubemap_res,
         const int erode_radius,
-        int* sky_obs_count) {
+        int* sky_obs_count,
+        const float* raw_photo_f32,
+        const uint8_t* raw_photo_u8,
+        const float* ppisp_ev_ptr) {
         check_inputs(coeffs, degree, camera);
         LFS_ASSERT_MSG(mask.mask_f32 != nullptr || mask.mask_u8 != nullptr,
                        "SegmentAndIgnore sky backward needs a mask");
@@ -746,7 +774,8 @@ namespace geosun::splat::training::kernels {
         kBackwardSegmentAndIgnoreKernels[degree]<<<blocks, kThreads, 0, stream>>>(
             coeffs, camera, mask, gt_image_f32, gt_image_u8, grad_coeffs,
             sky_photo_weight, allow_negative_recovery,
-            cubemap, grad_cubemap, cubemap_res, erode_radius, sky_obs_count);
+            cubemap, grad_cubemap, cubemap_res, erode_radius, sky_obs_count,
+            raw_photo_f32, raw_photo_u8, ppisp_ev_ptr);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.backward_segment_and_ignore");
     }
 

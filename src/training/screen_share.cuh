@@ -193,7 +193,14 @@ namespace geosun::splat::training {
             return 0.0f;
 
         const float opacity = 1.0f / (1.0f + ss_exp(-opacity_raw));
-        const float extend_sq = 2.0f * ss_log(ss_fmax(255.0f * opacity, 1.0f));
+        if (!(opacity > (1.0f / 255.0f)))
+            return 0.0f;
+        // Floor the support-radius opacity at 0.35 (~3.0 sigma) for all render-visible splats
+        // (opacity > 1/255) so semi-transparent ghost curtains (opacity 0.02..0.10, which render
+        // as full-contour rings and bloat multi-tile intersections) cannot evade screen-share
+        // clipping by trading central opacity for 1.7x-3x larger physical extent.
+        const float eff_opacity = ss_fmax(opacity, 0.35f);
+        const float extend_sq = 2.0f * ss_log(255.0f * eff_opacity);
         if (!(extend_sq > 0.0f))
             return 0.0f;
         const float extend = ss_sqrt(extend_sq);

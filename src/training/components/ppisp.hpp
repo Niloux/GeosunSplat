@@ -60,6 +60,7 @@ namespace geosun::splat::training {
         float color_mean = 1.0f;    // Encourage color correction mean ~ 0
         float color_l2 = 0.0f;       // Per-frame L2 penalty on ZCA color latents
         bool direct_frame_lr = false; // When true, per-frame Adam uses current_lr_ directly without the 0.02 cap
+        bool linear_light = false;    // When true, exposure/vignetting/homography operate in linear light with C1 0.92 highlight soft knee
     };
 
     /// Full-width row band of a larger image: vignetting is evaluated in full-image
